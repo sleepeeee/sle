@@ -1,0 +1,60 @@
+---
+name: "sle:ship"
+description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移驗掃 + sync + archive + 產出捕捉 + RAG 索引）
+---
+
+# sle / ship — 做 + 收尾（盡量自主）
+
+> 前提：`/sle:plan` 已拍板。哲學：外科手術式修改、只動該動的。繁中溝通、識別符英文。
+> **追溯前提**：第 6 步寫入 `.rsx/`——若專案無 `.rsx/`，先 `/sle:init`（否則追溯寫入會失敗）。
+
+## 1. 實作（Apply 紀律）
+
+`opsx:apply` 照 `tasks.md` 做。**debug 卡住按順序查根因**，不憑感覺亂調參：
+重現 → 最小化 → 看中間輸出 → 對齊 prior work / 文件 → 回 `.rsx/knowledge/` 既有 REF。
+
+**FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
+列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
+
+## 2. 雙臂審實作
+
+跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」），餵 `git diff`。`/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律（ADR-01），ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
+
+## 3. 漂移獵人驗掃
+
+跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`），餵實際 `git diff` 範圍找實際漂移（寫死的舊路徑 / 失效引用 / 新舊相容問題）。落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
+
+## 4. 唯一機械關卡
+
+`openspec validate <change> --strict` 通過。（openspec 不在 / 未配置 → LLM 人工合規對齊，**不死鎖 ship**。）
+
+## 5. 歸檔
+
+`opsx:sync`（套 spec delta）→ `opsx:archive`。
+
+## 6. 產出捕捉（兼容 .rsx、自然寫、零儀式）
+
+- **Finding**（有門檻，**不是什麼都記**）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」。
+  普通完成摘要**不入** Finding（防 RAG 噪音）。符合 → 照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`。
+- **Negative Result / pivot**：發現**推翻了原假設**或方向轉向 → Finding 標 `status: disproved`、被取代的 ADR 標 `status: superseded`，誠實記，不藏。
+- **ADR catch-all**：架構級決策若 plan 階段沒記 → 這裡補（照 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN`）。
+- **REF catch-all**：explore 沒留、實作中才學到的可重用知識 → 補（照 `templates/ref.md`）。
+- ID 接該專案 `.rsx` 既有流水（max+1）；填模板必要欄即可，**不回填雙向 crossref、不跑 gate**。
+- 沒符合門檻的發現 / 決策 → 只留誠實 commit message + 一句話，**不硬湊檔案**。
+- **BACKLOG parking**：冒出「值得做但現在不做」的 follow-up → 記 `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。沒有就跳過。
+- **latest.md**：更新 `.rsx/notes/latest.md`（Zone A 狀態整段覆寫、Zone B 追加一條本次收尾）。
+- commit：`git add -A && git commit -m "sle ship: <change>"`。
+
+## 7. Post-ship 索引（走 mcall、背景非阻塞）
+
+讓新的 REF/ADR/Finding 能被語義搜。**不要叫 LLM 自己解析 `nvidia-smi`**——資源偵測交給工具層：
+- `mcall doctor` 通 → **背景**跑（不阻塞 ship 收尾）：
+  `RSX_RAG_SCAN_DIRS=".rsx/knowledge;.rsx/decisions;.rsx/findings;.rsx/drift-hunts" mcall vec index --source-type rsx_ref`
+  indexer **內建 VRAM 餘裕守**（`RSX_INDEXER_MIN_FREE_VRAM_GB`）會自己「調用前偵測硬體 + 資源吃緊自降」，
+  滿足全域資源規則、不卡前景遊戲。
+- `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`
+- sle 不直接碰 GPU / bge-m3 / ChromaDB（全交 mcall）。
+
+## 出口
+- 一句話：做了什麼、結果、有沒踩坑、留了哪些追溯。
+- **一句 retro**（自省，誠實）：這次哪裡做不好 / 下次怎麼改 / 哪段可自動化。

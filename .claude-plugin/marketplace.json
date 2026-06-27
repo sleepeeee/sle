@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "sle",
+  "description": "Simple Lazy Engineering — 極簡研發流。OpenSpec 為底，雙臂對抗審查 + 漂移獵人守門，砍掉所有儀式。",
+  "owner": { "name": "sleepeeee" },
+  "plugins": [
+    {
+      "name": "sle",
+      "description": "init 自帶 .rsx/ 初始化 + explore→plan→ship 三階段。80% 想清楚 20% 做，產出兼容 .rsx。",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

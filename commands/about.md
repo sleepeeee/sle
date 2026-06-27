@@ -1,0 +1,61 @@
+---
+name: "sle:about"
+description: sle 設計參考 — 理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 / 規範（跨切，非工作流階段）
+---
+
+# sle / about — 設計與契約參考
+
+> 這**不是工作流階段**（不像 init/explore/plan/ship 會「做事」）。它是 sle 的**跨切設計參考**：
+> 要懂「sle 是什麼、怎麼守品質、跟 srsx 怎麼相容、產出落哪」時叫出來看。各 command 的操作細節在它們自己檔內。
+
+## 理念：保留靈魂、砍掉儀式
+
+rsx 把工作流複雜化 100 倍——schema/gate/checkbox/ledger/enum/crossref 回填/紅旗 regex…LLM 變強後反而綁手。
+sle 保留靈魂、砍掉儀式：
+
+| 靈魂（留）| 儀式（砍）|
+|---|---|
+| 蘇格拉底式釐清需求 | Tier 分流 L0/L1/L2 |
+| 站在巨人肩膀（找現成、避免重造輪子）| Stage 0–7 checkbox 地獄 |
+| 雙臂對抗審查（計劃 + 實作）| Intent Snapshot 機械 gate |
+| 漂移獵人（連帶影響 + 實際漂移）| align ledger / scan_agent enum |
+| 可追溯（產出兼容 .rsx）| 所有 `check_*` 機械關卡、crossref 回填儀式 |
+
+**時間分配理想：80% 想清楚 / 探索邊界 / 建計劃，20% 做。**
+
+## 守門哲學：只靠兩個工具，零機械 gate
+
+1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（ADR-01：允許 background + 必收尾、擋 fire-and-forget）。
+   穩定走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`、缺一臂補 `Agent(subagent_type="Explore")`、雙臂全壞跟 user 攤牌不假裝雙視角。
+   council.py 內部 codex 走 `--json` JSONL 串流（ADR-02、`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（>16k 字元降級）+ live tee 到 `.sle/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.sle/council_traces/<ts>-<arm>.log`（含 token usage）。
+   council.py 寫 per-arm log（`.sle/council_log.<arm>.jsonl`）防雙臂並行寫 race；主代理整合階段合併寫主 `council_log.jsonl`。
+   exit code：0=ok / 3=CLI 不可用 / 4=timeout / 5=weak / 6=rate-limit / 7=silent-arm。
+2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。
+   `--arm` 預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行（recall 翻倍）。
+
+唯一機械關卡 = `openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）。其餘全靠這兩工具 + 你的判斷。
+
+## sle ↔ srsx 交換契約 v0
+
+原則：架構/功能/產出「種類與相容性」一樣（**非逐字相同**）；過程可重設計；srsx 也可為配合 sle 而改（協同演化）。
+
+`/sle:init` 產出 `.rsx/` 最小骨架——`{knowledge,decisions,findings,notes,drift-hunts}/` + 資產 schema +
+`notes/{latest,BACKLOG}.md`（BACKLOG 5 區、srsx 相容）+ REF-001 + CLAUDE.md `sle:awareness` 區塊 +
+`.rsx/sle.lock`（`contract: sle-rsx-exchange-v0` / `generator: sle@ver`）。`drift-hunts/` 為 add-drift-hunt-and-review-commands change 新增（每次 `/sle:drift-hunt` 一檔稽核落點、非 breaking 子域擴充、契約 v0 不升）。
+
+**刻意不產出** srsx 內部機械：`_STANDARDS*` / `config.yaml` / `standards_hash` / `init_magnet` / `AGENTS.md`；
+**用 `sle.lock` 而非 `rsx.lock`** → srsx 視專案「未初始化」→ 裝 srsx 後 `rsx init` 乾淨「認養」（補機械、保留 sle 資產），不誤判為壞 rsx 專案。
+
+## 產出時機地圖（哪種知識資產在哪階段誕生）
+
+**REF → explore**（找到值得重用就 offer、高閾值）、**ADR → plan**（架構級拍板當下；ship 兜底）、
+**Finding → ship**（實測冒出、有門檻）。一律判斷觸發、offer 制、非 gate。
+（各資產的 schema / 怎麼寫，看 explore / plan / ship 各自檔內——刻意各描述一遍。）
+
+## 可追溯（大量簡化、仍留痕）
+
+每步留可回溯痕跡、但無 gate：openspec change artifacts（proposal/tasks/spec）+ `.sle/council_log.jsonl`（雙臂留痕、含 token usage）+ `.sle/council_traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f）+ `.rsx/` findings/ADR/REF + git commit。
+
+## 全域規範
+
+繁體中文溝通 / 文件 / 註解；程式識別符英文。UTF-8 無 BOM。

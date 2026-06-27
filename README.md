@@ -1,0 +1,105 @@
+# sle — Simple Lazy Engineering（極簡研發流）
+
+rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`opsx:*`）為底層，
+砍掉所有 schema / gate / checkbox / ledger / crossref 儀式——只靠**雙臂對抗審查**和**漂移獵人**守門，
+其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
+
+設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 command 自包含）。
+
+## init + 三階段 + 2 個守門指令（plugin command，手動觸發）
+
+| command | 階段 | 做什麼 |
+|---|---|---|
+| `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
+| `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → 找現成 → 定案（對話為主、高閾值 offer REF）|
+| `/sle:plan` | 定計劃 | `opsx:propose` 寫一頁 → `/sle:drift-hunt` 預掃 → `/sle:review` 審 → 你拍板（架構級記 ADR）|
+| `/sle:ship` | 做+收尾 | `opsx:apply`(debug 順序/FAIL→PAUSE) → `/sle:review` 審實作 → `/sle:drift-hunt` 驗掃 → validate → sync/archive → 產出捕捉 → 資源感知 RAG 索引 |
+| `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級 codex→gemini→Explore；`--arm both` 強制雙臂並行 |
+| `/sle:review` | 守門（獨立） | 雙臂對抗審查（codex ‖ gemini 並行、council.py 為主、Explore 為降級補位）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
+
+## 結構
+
+```
+.claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source）
+commands/        init/explore/plan/ship + drift-hunt/review.md + about.md
+                                                    6 個工作流 + 守門 command + /sle:about（跨切設計參考）
+scripts/         sle_init.py council.py             自帶 .rsx 初始化引擎 + 雙臂 CLI dispatch
+prompts/         adversarial_review.md drift_hunt.md  council.py 餵兩臂的 sle-owned prompt（3 placeholder）
+templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板
+README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about）
+```
+
+`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + 新加的 `drift-hunts/`（每次漂移盤點一檔）。
+
+> **為什麼是 command 不是 skill**：plugin skill 的補全觸發名是裸 `/explore`（Claude Code 不自動加 `sle:` 前綴），
+> 會跟系統既有的 `opsx:explore` 等撞名混淆。要乾淨的 `/sle:explore` namespace，只有 command 形式給得了。
+
+## 安裝
+
+```bash
+/plugin marketplace add C:/sle
+/plugin install sle@sle
+```
+
+裝完重啟 session（或 `/reload-plugins`）。**新專案先 `/sle:init`** 建 `.rsx/`，再 `/sle:explore`。
+（已有 `.rsx/`——例如 srsx 建的——可直接 `/sle:explore`。）
+
+## 更新（改了 plugin 後）
+
+directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份，且 `plugin.json` 的 `version`
+是更新開關——**光改檔不 bump version，cache 不會更新**。改完跑：
+
+```bash
+# bump plugin.json 的 version → 再：
+/plugin update sle@sle && /reload-plugins
+# 或最確實：
+/plugin uninstall sle@sle && /plugin install sle@sle   # 然後完全重啟
+```
+
+## 前置（選配）
+
+- **雙臂審查**（`/sle:review`）：`codex` CLI + `gemini`/`agy` CLI 任一在 PATH → 走 `council.py` 穩定路徑；
+  缺一臂或都沒有 → 自動降級 `Agent(subagent_type="Explore")` 補位（Claude Code 內建、權限對齊「除改檔案外都給」）。雙臂全壞時補 1 個 Explore + 跟 user 攤牌不假裝雙視角。
+- **漂移獵人**（`/sle:drift-hunt`）：同樣優先 codex CLI → gemini CLI → Explore 序列降級（單臂預設）。`--arm both` 雙臂並行。
+- **底層**：`openspec` CLI（`opsx:*` 依賴）。
+
+## council.py 進階：env vars + exit codes + log/trace 位置
+
+可選 env vars（設 0 通常為「關閉」逃生口）：
+
+| Env | 預設 | 說明 |
+|---|---|---|
+| `SLE_EARLY_FAIL_S` | `60` | 60s 0 event/chunk 就提早 fail（exit 7 silent-arm）；設 0 完全關閉早夭、等到 timeout |
+| `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
+| `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
+| `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數預檢（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
+
+Exit codes（council.py → 主代理降級判斷）：
+
+| exit | 意義 | 主代理動作 |
+|---|---|---|
+| 0 | ok（verdict ≥ 50 字） | 採信 |
+| 3 | CLI/runtime 不可用 / 預檢失敗 / transport fail | 降級 |
+| 4 | timeout | 降級 |
+| 5 | weak verdict（rc 0 但 < 50 字） | 視情況採信或重派 |
+| 6 | rate-limit（retry 一次仍失敗） | 降級 |
+| 7 | silent-arm（60s 0 event/chunk） | 降級 |
+
+Log / trace 位置（在 cwd 下、`.gitignore` 已 ignore `.sle/`）：
+
+| 檔 | 用途 |
+|---|---|
+| `.sle/council_log.<arm>.jsonl` | per-arm 結構化 log（防雙臂並行 race）|
+| `.sle/council_log.jsonl` | master log（主代理整合階段合併寫入、含 Explore fallback）|
+| `.sle/live.<arm>.log` / `.sle/live.codex.{out,err}.log` | mid-run live tee（`tail -f` 看進度）|
+| `.sle/council_traces/<ts>-<arm>.log` | structured trace（prompt head + stdout + stderr + exit + duration + token usage、size cap 1MB newline-bounded）|
+
+## 與 rsx 的關係
+
+- **不需先裝 srsx**：`/sle:init` 自帶 `.rsx/` 初始化（引擎 `scripts/sle_init.py`，零 srsx import）。只裝 sle + opsx 就能單獨用。
+- **過程**：sle 簡化（無機械關卡、無儀式）。
+- **產出**：架構/功能/產出與 rsx 同種且相容——findings/ADR/REF 寫進 `.rsx/`、能被 rsx RAG 掃到。
+- **協同演化（非位元相同）**：sle 產出合「sle↔srsx 交換契約 v0」（見 `/sle:about`）。刻意不寫 srsx 內部機械
+  （`_STANDARDS`/`config.yaml`/`standards_hash`/`magnet`），改用 `.rsx/sle.lock` 標記來源。日後裝 srsx →
+  跑 `rsx init` 即「認養」本專案（補那些、保留 sle 既有資產）。
+- 兩者共存：同一專案可用 rsx 跑重型 change、用 sle 跑輕量需求。

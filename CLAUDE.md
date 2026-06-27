@@ -1,0 +1,69 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 這是什麼
+
+sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的 Claude Code plugin。
+以 OpenSpec（`opsx:*`）為底層，但**砍掉**所有 schema / gate / checkbox / ledger / crossref 儀式——
+只靠**兩個守門工具**（雙臂對抗審查 + 漂移獵人）+ LLM 判斷。哲學：ponytail（最少檔案/儀式）、**80% 想清楚 20% 做**。
+
+> 設計動機 / 守門哲學 / 交換契約 / 時機地圖 / 規範 → `/sle:about`（`commands/about.md`，跨切設計參考；無中央 SOP 檔）。rsx 本體在 `C:\SRSX`。
+
+## 架構（big picture）
+
+- **init（第 0 階段）+ 三階段（explore/plan/ship）+ 2 個守門 command（drift-hunt/review）+ `/sle:about`（跨切設計參考、非階段）**
+  （`commands/{init,explore,plan,ship,drift-hunt,review,about}.md` → `/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`，各 self-contained）：
+  - `init`：自帶 `.rsx/` 初始化（`scripts/sle_init.py`，無 srsx 依賴）。產出合「sle↔srsx 交換契約 v0」。**新專案先跑這個。**
+  - `explore`：吸收 opsx:explore 姿態 + 意圖逆推 + why-now + 盤本地知識(RAG→grep) + 找現成 + 定案。對話為主、可選知識錨定（高閾值 offer REF），不產 change 儀式檔。
+  - `plan`：`opsx:propose` 寫一頁 → **跑 `/sle:drift-hunt` 預掃**連帶影響 → **跑 `/sle:review` 審計劃** → 使用者拍板。
+  - `ship`：`opsx:apply`（Apply 紀律：debug 順序 + FAIL→PAUSE）→ **跑 `/sle:review` 審實作** → **跑 `/sle:drift-hunt` 驗掃** → `openspec validate` → `opsx:sync`/`opsx:archive` → 產出捕捉（Finding 有門檻 + 負結果/pivot + retro）→ Post-ship 資源感知 RAG 索引（掃 `.rsx/drift-hunts/` 一併）。
+  - `drift-hunt`：派子代理（codex 為主、配 Grep/Glob/Read）掃連帶影響、只列不改、type 分流（literal/contract）、落檔 `.rsx/drift-hunts/<id>.md`。`--arm` 旗標預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行。獨立可呼叫或被 plan/ship 內部呼叫。
+  - `review`：雙臂對抗審查（codex ‖ gemini 並行）。`--arm` 預設 `auto = both`；衝突攤牌、不機械整合；缺一補 Explore、雙臂全壞跟 user 攤牌不假裝雙視角。獨立可呼叫或被 plan/ship 內部呼叫。
+- **`scripts/sle_init.py`**：`/sle:init` 的引擎。對標 srsx `rsx_init.py` 但只產契約最小骨架（`.rsx/` 目錄 6 個：knowledge/decisions/findings/notes/drift-hunts + REF-001 + notes/{latest,BACKLOG} + `sle.lock`）；純 stdlib、零 srsx import、模板內聯。`ensure_upgrade_structure()` 在既有 `.rsx/sle.lock` 場景補建缺失目錄（drift-hunts/ 等）。詳見 `/sle:about` 交換契約段。
+- **`scripts/council.py`**：雙臂審查的 CLI dispatch（harden v2 + ADR-02 後）。codex 走 `--json` JSONL 串流（thread.started 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock、E-2 實證）+ thread.join 防 race（M-1）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm、兩臂通用）+ stderr 捕獲入 log + 真實 gemini rc（pty.wait）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（>16k 字元降級防 ARG_MAX、E-3 實證 agy 無 stdin/file 繞道）+ live tee `.sle/live.<arm>.log`（mid-run tail -f）+ structured trace `.sle/council_traces/<ts>-<arm>.log`（含 token usage、size cap 1MB newline-bounded）+ per-arm log 分流。exit code：0/3=不可用/4=timeout/5=weak/6=rate-limit/7=silent-arm。env vars 見 README 表（SLE_EARLY_FAIL_S / SLE_RATE_LIMIT_RETRY_S / SLE_COUNCIL_TRACE / SLE_GEMINI_PROMPT_LIMIT）。
+- **`prompts/{adversarial_review,drift_hunt}.md`**：council.py 餵兩臂的 sle-owned prompt（3 placeholder：`{{TARGET_LABEL}}` / `{{USER_FOCUS}}` / `{{REVIEW_INPUT}}`，主代理替換）。`adversarial_review.md` 抄 codex plugin v1.0.4 改寫繁中極簡；`drift_hunt.md` 承襲 SRSX L-009 v6 對話式（dogfood 4x recall）。
+- **`templates/{finding,adr,ref,drift-hunt}.md`**（追溯產出模板）：兼容 `.rsx` 的最小 schema。`drift-hunt.md` 新增：frontmatter（id/date/scope/hunter/findings_count）+ Hunter 原始清單表 + 主代理驗證表 + Verdict 段。
+  注意：`sle:init` 的初始化模板**內聯在 `sle_init.py`**，不在此（兩類用途不同）。
+- **`.claude-plugin/`**：`plugin.json`（manifest）+ `marketplace.json`（directory source 指向本 repo）。
+
+## 關鍵紀律（非顯而易見，會踩坑）
+
+- **`C:\sle` 只放 plugin 源碼，dogfood 過程產物去隔壁 `C:\sle_speace`**：本 repo 是要打包分發的 plugin
+  本體（commands/scripts/templates/.claude-plugin），**不該**塞「用 sle 跑 sle 自己」過程產生的
+  `.rsx/` `openspec/changes/*` `.sle/` 等流程治理檔。AI 直接在 `C:\sle` 跑 `sle_init.py` 或
+  `openspec new` 會汙染——清理：`mv CLAUDE.md.sle-bak-* CLAUDE.md` 還原 + `trash .rsx openspec`
+  送回收筒。**正確做法**：dogfood 切到 `cd C:/sle_speace`（已備好 `.rsx/` `openspec/` `.sle/`），
+  artifacts 寫在那邊；只有「最終要改的程式碼」（commands/*.md 等）才寫回 `C:\sle`。
+- **改了 plugin 要 bump version 才生效**：本 plugin 是 directory-source，install 時 Claude Code **複製一份**到
+  `~/.claude/plugins/cache/sle/sle/<version>/`、跑的是 cache 那份。`plugin.json` 有固定 `version`，
+  **光改檔案不 bump version → cache 不更新、改動不生效**。正確流程：
+  改 `C:\sle` → `plugin.json` version 遞增 → `/plugin update sle@sle` → `/reload-plugins`（或重啟 session）。
+  （懶人版：`/plugin uninstall sle@sle` + `/plugin install sle@sle` + `/reload-plugins`。）
+  bump version 同時是**分發紀律**——別人也靠版本號變化才收得到更新。
+  **加 command/script/template/prompt 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
+  description + `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄。
+  ⚠️ `.claude-plugin/plugin.json` / `marketplace.json` 受 ARS scope-guard hook 保護、agent 改不動 → **需手動編輯**。
+- **觸發＝plugin command**：`/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`（規則：`commands/<檔名>.md` → `/<plugin>:<檔名>`，**無子目錄**）。手動觸發、不自動。
+  曾試 skill 形式，但 plugin **skill 的補全名是裸 `/explore`**（Claude Code 不自動加 `sle:` 前綴）、會撞系統既有 `opsx:explore` 等，故定為 command（git 史有完整經過）。
+- **雙臂召喚**（ADR-01 後）：council.py 為主、`Agent(codex:codex-rescue)‖Agent(gemini:gemini-rescue)` 為降級。
+  允許 background Bash 跑 council.py + 主代理輪詢觀察 live log，但**必須** `TaskOutput(block=true)` 等到 task 真正結束才進下一步——擋 fire-and-forget 假成功的紀律保留，只放寬「過程中能不能看」。
+- **產出兼容但簡化**：findings/ADR/REF 寫進**目標專案**的 `.rsx/`（不是寫進本 repo），ID 接該專案流水；
+  填模板必要欄即可，**不回填雙向 crossref、不跑 gate**。
+
+## 常用指令
+
+```bash
+python scripts/council.py --self-check                                  # 驗 council.py
+python scripts/council.py --arm codex --prompt-file P.md --cwd PROJ     # 單臂審查（另開 gemini 臂並行）
+```
+
+## 雙臂調用（已校準 + e2e 實測，參考 SRSX codex/gemini_dispatch.py）
+
+兩臂皆**自包含**（不依賴 gemini-plugin / srsx），符合 sle 標準安裝目標。實測：codex 3449 字 / gemini 3665 字、皆 exit 0。
+
+- **codex 臂**（ADR-02、harden-council-observability）：`shutil.which("codex")` 解析**完整路徑** + `exec --json --skip-git-repo-check -` 吃 stdin。Popen 兩條 daemon thread 並行 drain stdout/stderr（E-2 實證 stderr=PIPE 不讀會死鎖 ≥ 2 min）；proc.wait() 後必 thread.join() 防尾巴 events 漏（gemini M-1）。verdict text = join 所有 `item.completed` 含 `item.text` 的 events（不挑 item.type、forward-compat reasoning/thinking）。token usage 從 `turn.completed.usage` 取入 log。
+- **gemini 臂**：spawn 前 `len(prompt)` > 16000 字元 → 直接 `_ArmUnavailable` 降級（E-3 實證 agy `-p` only argv、無 stdin/file 繞道；Windows CreateProcess UTF-16 wchar_t 32767 上限 + escape 1.5-2x 膨脹）。pywinpty ConPTY spawn `agy -p <prompt> --print-timeout`、chunks 即時 tee 到 live log、`pty.exitstatus` 拿真實 rc（不再寫死 0）。
+- **降級訊號（完整 exit code）**：0=ok / 3=CLI 不可用 / transport fail / 預檢失敗 / 4=timeout / 5=weak verdict / **6=rate-limit（retry 一次仍失敗）** / **7=silent-arm（60s 0 event/chunk）**。主代理據 `exit ≥ 3` 走降級鏈（drift-hunt 序列 codex→gemini→Explore；review 補位 Explore）。
+- **log + trace**：council.py 寫 `.sle/council_log.<arm>.jsonl` 含 `stderr_head/trace_path/token_usage/retry_count/report60s_chars/unknown_event_lines`；structured trace `.sle/council_traces/<ts>-<arm>.log` 含 prompt head + stdout + stderr + exit + duration + token_usage（size cap 1MB、newline-bounded、gemini m-2 修法）；live tee `.sle/live.<arm>.log`（mid-run `tail -f`）。主代理整合階段合併 per-arm log 寫主 `council_log.jsonl`、Explore fallback verdict 也由主代理 append 主檔。
+- **SLE-6 已落地**（harden-council-observability 2026-06-28）：完整 council.py 排查性 / exit code 細分 / rate-limit / structured trace 全在此 change 處理。

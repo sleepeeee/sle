@@ -1,0 +1,98 @@
+---
+name: "sle:drift-hunt"
+description: sle 漂移獵人 — 派子代理掃連帶影響（grep + 語義），只列不改、落檔 .rsx/drift-hunts/<id>.md
+argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降級 codex→gemini→Explore）'
+---
+
+# sle / drift-hunt — 連帶影響盤點（高 recall、寧多報）
+
+> 「我們改了 X、誰會跟著漂？」獨立可用，或被 `/sle:plan` 預掃 / `/sle:ship` 驗掃內部呼叫。
+> 哲學：寧多報、誠實揭露；只列不改；type 分流。繁中溝通、識別符英文。
+
+## ARGUMENTS
+
+- `--arm auto`（**預設**）：單臂**序列降級鏈** `codex → gemini → Claude(Explore)`。一步等回覆、`exit ≥ 3` 才進下一步、不並行 race。
+- `--arm codex` / `--arm gemini`：強制單臂。**壞了 fail loud**（不降級、user 顯式指定 = 信任該臂）。
+- `--arm both`：強制雙臂並行（codex ‖ gemini）。**user「特別提」才用**——recall 翻倍但 token 翻倍；plan/ship 內部呼叫等同 `--arm auto`、不強制 both。
+
+## 主代理執行步驟
+
+### 1. 解析上下文 + 構建 prompt
+
+- **上下文來源**：
+  - `/sle:plan` 內部呼叫 → 上下文 = 當前 change 的 proposal/design/tasks + 受影響檔清單
+  - `/sle:ship` 內部呼叫 → 上下文 = git diff + ship 中改的檔
+  - user 直打 → user 描述「打算改 X / 新增 Y」+ 自選聚焦範圍
+- **構建 prompt 檔**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder：
+  - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述（ad-hoc）
+  - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示（無則空字串）
+  - `{{REVIEW_INPUT}}` = proposal/design/diff 等實際內容
+- 替換後寫入 `<cwd>/.sle/tmp/drift-prompt.md`
+
+### 2. 依 `--arm` 派發
+
+#### auto（預設、序列降級）
+
+依序嘗試，**任一臂 exit 0 即停**、進 step 3：
+
+1. `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.sle/tmp/drift-prompt.md --cwd <cwd>`
+   - exit 0 → 拿 codex verdict、frontmatter `hunter: codex`
+   - exit ≥ 3 → 印「codex 臂 exit=N、降級到 gemini」給 user、進下一步
+2. `Bash python ... --arm gemini ...`
+   - exit 0 → 拿 gemini verdict、frontmatter `hunter: gemini`
+   - exit ≥ 3 → 印「gemini 臂 exit=N、降級到 Claude Explore」、進下一步
+3. `Agent(subagent_type="Explore")` 餵同份 prompt（已替換 placeholder 的內容）跑
+   - frontmatter `hunter: claude-explore-fallback`
+
+> **exit code 完整對照**：3=CLI/runtime 不可用、4=timeout、5=weak verdict、6=rate-limit（retry 一次仍失敗）、7=silent-arm（60s 0 event/chunk）。降級觸發 = exit ≥ 3；精準分類訊息已包在 council.py 印的 `[ARM-*]` stderr_head（含 stderr 前 500 字）、主代理 SHALL 用該訊息給 user 看根因、不另猜。
+
+#### codex / gemini（強制單臂）
+
+- 只發 1 個 Bash council.py、單臂跑。
+- exit 0 → 拿 verdict 進 step 3。
+- exit ≥ 3 → **fail loud**、回報「<arm> 臂 exit=N、user 顯式指定不降級」+ 附 council.py 印的 `[ARM-*]` 訊息（含 stderr_head 前 500 字、含 rate-limit / silent-arm / spawn fail 等根因）、結束。
+
+#### both（強制雙臂）
+
+- 同訊息發 2 個 Bash council.py（codex ‖ gemini）、各 `run_in_background=True`。
+- **mid-run 觀察**（ADR-01）：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.sle/live.<arm>.log` 進度；偵測異常可提早 TaskStop 介入。
+- 最後 `TaskOutput(block=true)` 收尾阻塞等。
+- 兩臂 findings 合併去重（同 file + 同 line 視為同條、保留兩臂的 `why` 文字）。
+- frontmatter `hunter: codex+gemini`。
+
+### 3. 主代理依 type 分流驗證
+
+收到 hunter 清單後：
+
+- `literal` 類 → 跑 Grep 驗證舊字串確實存在；找不到 → **先當可能的 `contract` 重判、不直接刷掉**（防 hunter 策略性誤標、F-077 教訓）；仍是字面 grep 抓不到才刷掉
+- `contract` 類 → Read 邏輯 / 追 code path 確認語意不一致
+
+刷掉湊數造假者；保留真實漂移。
+
+### 4. 寫落檔 `.rsx/drift-hunts/<id>.md`
+
+- **id 命名**：
+  - 內部呼叫（有 change 名）→ `<change-name>`
+  - ad-hoc → `adhoc-<YYYYMMDD-HHMM>`
+- **防蓋檔**：寫檔前 `ls .rsx/drift-hunts/` 確認；若 `<id>.md` 存在 → 序號遞增 `<id>-2.md` / `<id>-3.md`、不覆蓋
+- **frontmatter `id` 欄必跟檔名 stem 完全一致**（防 id/檔名漂移）
+- 照 `${CLAUDE_PLUGIN_ROOT}/templates/drift-hunt.md` 填欄：Hunter 原始清單 + 主代理驗證表 + Verdict 段（真實 N / 湊數 M / 已修 / 未修留待 / 是否阻擋下一階段）
+
+### 5. 攤 verdict 給 user
+
+- 列數字摘要（N 真實 / M 湊數 / 已修 X 條 / 未修 Y 條）
+- 列 `.rsx/drift-hunts/<id>.md` 路徑讓 user 點開
+- 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段
+
+## 約束
+
+- 子代理 SHALL NOT 動手修改任何檔案（prompt 已明文「只列不改、禁止寫入」；Explore fallback 預設無 Edit/Write/NotebookEdit 工具、天然對齊）
+- 落檔路徑硬編 `.rsx/drift-hunts/`、不接受其他位置
+- `--arm auto` 為預設、不要 silently 改 default
+
+## 出口
+
+- drift-hunts/<id>.md 寫入完成
+- verdict 攤給 user
+- 若是 `/sle:plan` 預掃 → 附 verdict 進 proposal.md 連帶影響段、給雙臂審查看到
+- 若是 `/sle:ship` 驗掃 → 在 ship 出口前 user review

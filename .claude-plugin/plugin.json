@@ -1,0 +1,8 @@
+{
+  "name": "sle",
+  "version": "0.3.3",
+  "description": "Simple Lazy Engineering — 極簡研發流。OpenSpec 為底層、雙臂對抗審查 + 漂移獵人守門。init 自帶 .rsx/ + explore→plan→ship + /sle:drift-hunt /sle:review 獨立可呼叫 + .rsx/drift-hunts/ 稽核落檔。80% 想清楚 20% 做。",
+  "author": { "name": "sleepeeee" },
+  "license": "MIT",
+  "keywords": ["workflow", "openspec", "ponytail", "lazy", "rsx-compatible", "dual-council", "drift-hunter", "review", "drift-hunt"]
+}
