@@ -399,8 +399,8 @@ def ensure_upgrade_structure(root: Path) -> None:
         if not d.exists():
             d.mkdir(parents=True, exist_ok=True)
             phase(f"  + .rsx/{sub}/ (升級補建)")
-        # drift-hunts/ 加 .gitkeep 讓 git 追蹤空目錄
-        if sub == "drift-hunts":
+        # 預期一開始為空的目錄都加 .gitkeep（knowledge/notes 有初始檔不需要）
+        if sub in ("decisions", "findings", "drift-hunts"):
             gk = d / ".gitkeep"
             if not gk.exists():
                 gk.write_text("", encoding="utf-8")
@@ -412,10 +412,11 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
     phase("建立 .rsx/ 結構...")
     for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
         (rsx / sub).mkdir(parents=True, exist_ok=True)
-    # drift-hunts/.gitkeep 讓 git 追蹤空目錄（其他目錄第一個 REF/ADR/Finding/note 落地時自然會被追蹤）
-    gk = rsx / "drift-hunts" / ".gitkeep"
-    if not gk.exists():
-        gk.write_text("", encoding="utf-8")
+    # 預期一開始為空的目錄都加 .gitkeep；knowledge 有 REF-001、notes 有 latest+BACKLOG 不需要
+    for sub in ("decisions", "findings", "drift-hunts"):
+        gk = rsx / sub / ".gitkeep"
+        if not gk.exists():
+            gk.write_text("", encoding="utf-8")
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     _write_if_absent(rsx / "knowledge" / "REF-001-why-sle.md", _ref_001(date, ver), ".rsx/knowledge/REF-001-why-sle.md")
     _write_if_absent(rsx / "notes" / "latest.md", _latest_md(date), ".rsx/notes/latest.md")
