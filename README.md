@@ -11,7 +11,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | command | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
-| `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → 找現成 → 定案（對話為主、高閾值 offer REF）|
+| `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → 定案（對話為主、高閾值 offer REF）|
 | `/sle:plan` | 定計劃 | `opsx:propose` 寫一頁 → `/sle:drift-hunt` 預掃 → `/sle:review` 審 → 你拍板（架構級記 ADR）|
 | `/sle:ship` | 做+收尾 | `opsx:apply`(debug 順序/FAIL→PAUSE) → `/sle:review` 審實作 → `/sle:drift-hunt` 驗掃 → validate → sync/archive → 產出捕捉 → 資源感知 RAG 索引 |
 | `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級 codex→gemini→Explore；`--arm both` 強制雙臂並行 |
@@ -25,11 +25,12 @@ commands/        init/explore/plan/ship + drift-hunt/review.md + about.md
                                                     6 個工作流 + 守門 command + /sle:about（跨切設計參考）
 scripts/         sle_init.py council.py             自帶 .rsx 初始化引擎 + 雙臂 CLI dispatch
 prompts/         adversarial_review.md drift_hunt.md  council.py 餵兩臂的 sle-owned prompt（3 placeholder）
+prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板
 README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about）
 ```
 
-`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + 新加的 `drift-hunts/`（每次漂移盤點一檔）。
+`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。
 
 > **為什麼是 command 不是 skill**：plugin skill 的補全觸發名是裸 `/explore`（Claude Code 不自動加 `sle:` 前綴），
 > 會跟系統既有的 `opsx:explore` 等撞名混淆。要乾淨的 `/sle:explore` namespace，只有 command 形式給得了。
@@ -62,6 +63,10 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
   缺一臂或都沒有 → 自動降級 `Agent(subagent_type="Explore")` 補位（Claude Code 內建、權限對齊「除改檔案外都給」）。雙臂全壞時補 1 個 Explore + 跟 user 攤牌不假裝雙視角。
 - **漂移獵人**（`/sle:drift-hunt`）：同樣優先 codex CLI → gemini CLI → Explore 序列降級（單臂預設）。`--arm both` 雙臂並行。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
+- **`/sle:explore` 第 4 步 scout pool**（v1）：
+  - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
+  - **aero**（學術文獻多源搜尋）：lit-scout-light 通道；C: drive aeroscholar-cli venv。
+  - **video-summarizer skill**（YouTube/B站 + 字幕 + 留言）：video-scout 首選；不可用時降級 agent-reach。
 
 ## council.py 進階：env vars + exit codes + log/trace 位置
 

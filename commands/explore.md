@@ -25,10 +25,72 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 3. **盤本地知識**（避免重複造輪 / 重建 REF；順序 RAG→grep→外部）：
    - `mcall doctor` 通 → `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`
      （語義搜既有 `.rsx` 知識；結果按 id 前綴 **REF- / ADR- / F-** 分組看，別把舊 ADR 當背景知識）
+   - **SLE-5 降級**：若 `mcall vec query` exit 0 但 stdout 空回（Bash 經 mcall 已知會吞 stdout）
+     → **直呼 RAG venv python**：
+     ```
+     C:/SRSX/.venv-rag/Scripts/python.exe C:/SRSX/packs/research/scripts/rag/query.py --source-type rsx_ref --top-k 8 "<查詢>"
+     ```
+     （shared-models 紀律：embedding/RAG 共用 venv 為 `C:/SRSX/.venv-rag`，不可裸跑 system python——會 ModuleNotFoundError）
+     **不要靜默掉到 grep**（grep 是 keyword-only、會漏「同義不同詞」的知識）
    - 再 grep `.rsx/knowledge/` 補關鍵字（**grep = keyword-only、非語義**，別誤當等價）
    - `mcall` 不在 / doctor FAIL → 純 grep（標明只做關鍵字匹配）
-4. **站在巨人肩膀**：`WebSearch`（必要時 `WebFetch`）找現成專案 / library / 方法論可直接用或借鏡，避免重造輪子。寧廣勿窄、可並行多查。
+4. **站在巨人肩膀**：主代理 router + scout pool 模式找現成 / prior art（**不再 inline WebSearch 拉雜訊進主 ctx**，詳見下方 § scout pool）。
 5. **攤方案定案**：把「用現成 / 自己做 / 結合優點」附取捨呈現給 user 拍板——需要正式單/多選阻斷決策才用 `AskUserQuestion`，否則對話中直接攤、讓 user 選。
+
+## scout pool — 第 4 步「站在巨人肩膀」執行協定
+
+**為什麼**：主代理 inline 跑 WebSearch / WebFetch / 各通道 → 原始 noise（HTML、清單、低訊號 hits）直接污染主 ctx。改 router 派 child scout 蒸餾後，主 ctx 只進入結論（500-1500 token / 報告），原始 noise 留 child ctx。Anthropic 心智模型：「Will I need this tool output again, or just the conclusion?」只要結論 → 委派。
+
+### 4 個 scout（v1）
+
+| Scout | 通道 | 預設/啟用 | prompt 模板 |
+|---|---|---|---|
+| **tech** | Exa / GitHub / Jina / WebSearch | 預設候選 | `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/tech.md` |
+| **lit-light** | aero search top-5（不下載、不抽圖、不入庫）| 預設候選 | `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/lit-light.md` |
+| **community** | Reddit / Twitter / V2EX / WebSearch | 啟用候選（user 明說口碑 / gotcha 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/community.md` |
+| **video** | 首選 `video-summarizer` skill；skill 不可用降級 agent-reach YouTube/B站 | 啟用候選（user 明說影片 / talk 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/video.md` |
+
+> ⚠️ **不再有 code-scout**——盤本地知識在第 3 步主代理本體做完了，第 4 步再派 code-scout 是重複勞動。SLE-5 降級鏈寫在第 3 步、不在 scout 端。
+
+### 觸發啟發式
+
+| 問題形狀 | 派誰 |
+|---|---|
+| 範圍**廣** + 要候選比較（工程方向）| tech（單）|
+| 學術 / 方法論相關 | tech + lit-light（並行 2）|
+| 純文獻問題 | lit-light（單）|
+| user 明說「網路上口碑怎樣 / 有什麼坑」| tech + community（**swap lit-light，保持 2**）|
+| user 明說「有沒有 talk / 教學影片」| tech + video（**swap lit-light，保持 2**）|
+| user 明說「徹底盤一遍 prior art」| **fan-out 升級**（見下方紀律）|
+
+> ⚠️ **派 ≥ 3 scout 必觸發 fan-out cost gate**（見下方「v1 cost 上限」段）。啟用 community / video 預設 swap 而非疊加，避免靜默繞 cost gate。若 user 想要 3 個（如 tech + lit-light + community）→ 必須先攤 cost 拍板。
+| 單點查證 / 範圍窄 / 只要一個答案 | **不派 scout**，主代理 inline 用 WebSearch + agent-reach 即可 |
+
+### 並行 dispatch 紀律（Opus 4.8 反惰性）
+
+挑出 **≥ 2 個 scout** 時 SHALL **同一訊息內並行 dispatch**（多個 Agent tool call 同 message block），MUST NOT 序列等回應再派下一個。
+（Opus 4.8 預設較少自動開 subagent + 傾向序列；不明寫會浪費並行紅利。）
+
+### v1 cost 上限 + fan-out 升級
+
+- **v1 預設最多 2 scout 並行**——絕大多數 explore 用 tech 或 tech+lit-light 已夠
+- **fan-out ≥ 3** SHALL 先攤預估 token cost 給 user 拍板才派；觸發場景 = user 明說「徹底盤一遍 / 360 度看」
+- 若 fan-out 後 lit-light 命中強訊號 + user 顯然要往深做 → **主代理結合主 ctx 判斷**是否 offer 升級 `/research:explore`（user 拍板才升）；scout 端 MUST NOT 自己加「建議升級」段（child ctx 看不到主對話、無資訊判斷）
+
+### dispatch 前自檢（共同信封強制欄）
+
+派 scout 前主代理 SHALL **自檢共同信封**：
+- 一句話 what：{{ONE_LINE_WHAT}}
+- why-now：{{WHY_NOW}}
+- 決策準則：{{DECISION_CRITERIA}}
+- 本機已盤過的知識：{{LOCAL_KNOWLEDGE}}
+
+**`一句話 what` 或 `決策準則` 空白 → MUST NOT 派 scout**，改先補假設或向 user 校準。
+（scout prompt 開頭已加 `INVALID_BRIEF` 兜底，主代理漏自檢時 scout 端拒收。）
+
+### hint：外部搜尋通道
+
+外部搜尋優先試 `agent-reach doctor` 列出的活通道，特別是 **Exa 語意搜尋**（取代部分 WebSearch、命中率高）。tech-scout / community-scout / video-scout 的通道路由已寫在各自 prompt，主代理不必逐通道指揮。
 
 ## 知識錨定（offer 制、**高閾值**、user 決定）
 

@@ -15,14 +15,15 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
 - **init（第 0 階段）+ 三階段（explore/plan/ship）+ 2 個守門 command（drift-hunt/review）+ `/sle:about`（跨切設計參考、非階段）**
   （`commands/{init,explore,plan,ship,drift-hunt,review,about}.md` → `/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`，各 self-contained）：
   - `init`：自帶 `.rsx/` 初始化（`scripts/sle_init.py`，無 srsx 依賴）。產出合「sle↔srsx 交換契約 v0」。**新專案先跑這個。**
-  - `explore`：吸收 opsx:explore 姿態 + 意圖逆推 + why-now + 盤本地知識(RAG→grep) + 找現成 + 定案。對話為主、可選知識錨定（高閾值 offer REF），不產 change 儀式檔。
+  - `explore`：吸收 opsx:explore 姿態 + 意圖逆推 + why-now + 盤本地知識(RAG→grep) + **scout pool router 找現成** + 定案。對話為主、可選知識錨定（高閾值 offer REF），不產 change 儀式檔。第 4 步「站在巨人肩膀」改為 router + 4 個 scout pool（tech / lit-light / community / video）child-ctx 蒸餾後回主代理；主 ctx 只進結論（非全 noise）。設計見 `C:/sle_speace/.rsx/decisions/ADR-03-scout-pool-router-explore-stage-4.md`。
   - `plan`：`opsx:propose` 寫一頁 → **跑 `/sle:drift-hunt` 預掃**連帶影響 → **跑 `/sle:review` 審計劃** → 使用者拍板。
   - `ship`：`opsx:apply`（Apply 紀律：debug 順序 + FAIL→PAUSE）→ **跑 `/sle:review` 審實作** → **跑 `/sle:drift-hunt` 驗掃** → `openspec validate` → `opsx:sync`/`opsx:archive` → 產出捕捉（Finding 有門檻 + 負結果/pivot + retro）→ Post-ship 資源感知 RAG 索引（掃 `.rsx/drift-hunts/` 一併）。
   - `drift-hunt`：派子代理（codex 為主、配 Grep/Glob/Read）掃連帶影響、只列不改、type 分流（literal/contract）、落檔 `.rsx/drift-hunts/<id>.md`。`--arm` 旗標預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行。獨立可呼叫或被 plan/ship 內部呼叫。
   - `review`：雙臂對抗審查（codex ‖ gemini 並行）。`--arm` 預設 `auto = both`；衝突攤牌、不機械整合；缺一補 Explore、雙臂全壞跟 user 攤牌不假裝雙視角。獨立可呼叫或被 plan/ship 內部呼叫。
-- **`scripts/sle_init.py`**：`/sle:init` 的引擎。對標 srsx `rsx_init.py` 但只產契約最小骨架（`.rsx/` 目錄 6 個：knowledge/decisions/findings/notes/drift-hunts + REF-001 + notes/{latest,BACKLOG} + `sle.lock`）；純 stdlib、零 srsx import、模板內聯。`ensure_upgrade_structure()` 在既有 `.rsx/sle.lock` 場景補建缺失目錄（drift-hunts/ 等）。詳見 `/sle:about` 交換契約段。
+- **`scripts/sle_init.py`**：`/sle:init` 的引擎。對標 srsx `rsx_init.py` 但只產契約最小骨架（`.rsx/` 5 個子目錄：knowledge/decisions/findings/notes/drift-hunts + REF-001-why-sle + notes/{latest,BACKLOG} + `sle.lock`）；純 stdlib、零 srsx import、模板內聯。`ensure_upgrade_structure()` 在既有 `.rsx/sle.lock` 場景補建缺失目錄（drift-hunts/ 等）。詳見 `/sle:about` 交換契約段。
 - **`scripts/council.py`**：雙臂審查的 CLI dispatch（harden v2 + ADR-02 後）。codex 走 `--json` JSONL 串流（thread.started 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock、E-2 實證）+ thread.join 防 race（M-1）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm、兩臂通用）+ stderr 捕獲入 log + 真實 gemini rc（pty.wait）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（>16k 字元降級防 ARG_MAX、E-3 實證 agy 無 stdin/file 繞道）+ live tee `.sle/live.<arm>.log`（mid-run tail -f）+ structured trace `.sle/council_traces/<ts>-<arm>.log`（含 token usage、size cap 1MB newline-bounded）+ per-arm log 分流。exit code：0/3=不可用/4=timeout/5=weak/6=rate-limit/7=silent-arm。env vars 見 README 表（SLE_EARLY_FAIL_S / SLE_RATE_LIMIT_RETRY_S / SLE_COUNCIL_TRACE / SLE_GEMINI_PROMPT_LIMIT）。
 - **`prompts/{adversarial_review,drift_hunt}.md`**：council.py 餵兩臂的 sle-owned prompt（3 placeholder：`{{TARGET_LABEL}}` / `{{USER_FOCUS}}` / `{{REVIEW_INPUT}}`，主代理替換）。`adversarial_review.md` 抄 codex plugin v1.0.4 改寫繁中極簡；`drift_hunt.md` 承襲 SRSX L-009 v6 對話式（dogfood 4x recall）。
+- **`prompts/scouts/{tech,lit-light,community,video}.md`**（add-scout-pool-and-agent-reach 新增）：sle:explore stage 4 scout pool 模板、主代理 dispatch Explore subagent 用、child-ctx 蒸餾。4 個 placeholder（ONE_LINE_WHAT / WHY_NOW / DECISION_CRITERIA / LOCAL_KNOWLEDGE）；主代理 dispatch 前自檢空欄、scout 端 INVALID_BRIEF 兜底。預設候選 tech + lit-light；community / video 屬「user 明說才啟」；v1 預設並行上限 2 scout、fan-out ≥3 須攤 cost。詳 ADR-03。
 - **`templates/{finding,adr,ref,drift-hunt}.md`**（追溯產出模板）：兼容 `.rsx` 的最小 schema。`drift-hunt.md` 新增：frontmatter（id/date/scope/hunter/findings_count）+ Hunter 原始清單表 + 主代理驗證表 + Verdict 段。
   注意：`sle:init` 的初始化模板**內聯在 `sle_init.py`**，不在此（兩類用途不同）。
 - **`.claude-plugin/`**：`plugin.json`（manifest）+ `marketplace.json`（directory source 指向本 repo）。
@@ -42,7 +43,7 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
   （懶人版：`/plugin uninstall sle@sle` + `/plugin install sle@sle` + `/reload-plugins`。）
   bump version 同時是**分發紀律**——別人也靠版本號變化才收得到更新。
   **加 command/script/template/prompt 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
-  description + `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄。
+  description + `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）。
   ⚠️ `.claude-plugin/plugin.json` / `marketplace.json` 受 ARS scope-guard hook 保護、agent 改不動 → **需手動編輯**。
 - **觸發＝plugin command**：`/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`（規則：`commands/<檔名>.md` → `/<plugin>:<檔名>`，**無子目錄**）。手動觸發、不自動。
   曾試 skill 形式，但 plugin **skill 的補全名是裸 `/explore`**（Claude Code 不自動加 `sle:` 前綴）、會撞系統既有 `opsx:explore` 等，故定為 command（git 史有完整經過）。
