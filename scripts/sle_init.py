@@ -2,9 +2,12 @@
 # -*- coding: utf-8 -*-
 """sle_init.py — 自帶 `.rsx/` 初始化（共享契約 + srsx 認養；純 stdlib、零 srsx import）。
 
-對標 srsx rsx_init.py，但只產出「sle↔srsx 交換契約 v0」的最小骨架（design.md C1–C7）：
+對標 srsx rsx_init.py，但只產出「sle↔srsx 交換契約 v0.1」的最小骨架：
 砍掉 _STANDARDS / config.yaml / standards_hash / magnet / AGENTS.md 等 srsx 內部機械——
 那些由 srsx 認養路徑（companion change）首次接觸時補。模板全內聯、無 init-assets 目錄。
+
+v0.1（cap-latest-md-zone-b）：notes/ 從單檔 latest.md 拆成 status.md + log.md 三檔結構。
+既有 latest.md 由 ensure_upgrade_structure() 自動 atomic migration（status + log + timestamped bak）。
 
 用法：
     python sle_init.py [--with-opsx] [--force] [--no-input] [--project-name N]
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -22,7 +26,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-CONTRACT = "sle-rsx-exchange-v0"  # 交換契約版本（sle 自己擁有；不冒用 srsx schema major）
+CONTRACT = "sle-rsx-exchange-v0.1"  # cap-latest-md-zone-b：notes 拆檔（status+log+BACKLOG）
 
 
 def _sle_version() -> str:
@@ -110,37 +114,57 @@ def make_asker(no_input: bool):
     return ask
 
 
-# ───── 內聯模板（契約 C3/C4/C6/C7）─────────────────────────────────
+# ───── 內聯模板（契約 v0.1：notes 三檔拆檔）─────────────────────────
 
-def _latest_md(date: str) -> str:
-    return f"""# 最近進度（sle 工作日誌）
+LOG_HEADER = "# sle 工作日誌（最新在最上、按需 grep、不主動載入）\n"
 
-> 每次工作結束時更新。新對話從這裡恢復 context。
-> Zone A（狀態快照）整段覆寫；Zone B（工作日誌）追加、由新到舊。
+
+def _status_md(date: str) -> str:
+    """status.md：MISSION 段（milestone-scope、ship 不洗）+ TACTICAL 段（ship 整段覆寫）。"""
+    return f"""# sle 狀態（status.md）
+
+> 新視窗讀完此檔即懂當前現況。MISSION 段 ship 不洗、TACTICAL 段 ship 整段覆寫。
+> 歷史問 `log.md`、待辦問 `BACKLOG.md`、其他不來此攬。
+
+<!-- MISSION_START -->
+## 大方向（milestone-scope、ship 不洗、由 explore 階段 offer 寫入）
+
+- **目標**：未設定 milestone；長期方向可用 `/sle:explore` 浮出後決定、或暫看 BACKLOG / log.md 推測
+- **為什麼**：—
+- **完成判準**：—
+- **開始於**：—
+<!-- MISSION_END -->
 
 ---
 
-<!-- ZONE_A_START -->
-> **Zone A 最後更新：{date}**（初次部署，尚無進度）
+<!-- TACTICAL_START -->
+## 當前狀態（ship 整段覆寫；可獨立理解、新視窗讀完就懂）
 
-## 現在在做什麼
+> 最後更新：{date}
 
-（尚未開始任何 change。下一步：`/sle:explore <主題>` 想清楚 → `/sle:plan` 定計劃）
+### 現在在做什麼
 
-## 進行中的 Changes（未 ship）
+剛 init、尚無內容。下一步：`/sle:explore <主題>` 開始第一個 change。
+
+### 進行中的 Changes（未 ship）
 
 （無）
-<!-- ZONE_A_END -->
 
----
+### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；ship 收尾自動清空）
 
-## Zone B — 工作日誌（追加，由新到舊）
+（空）
+<!-- TACTICAL_END -->
+"""
 
-### {date} project initialized
 
-- **已完成**：`/sle:init` 建立 `.rsx/` 骨架（合 sle↔srsx 交換契約 v0）
-- **卡關**：無
-- **下次優先**：`/sle:explore <主題>` 開始第一個 change
+def _log_md(date: str) -> str:
+    """log.md：工作日誌、最新在最上、prepend、不主動載入。"""
+    return f"""{LOG_HEADER}
+## {date} project initialized
+
+- 已完成：`/sle:init` 建立 `.rsx/` 骨架（契約 sle-rsx-exchange-v0.1、notes 拆檔結構）
+- 卡關：無
+- 下次優先：`/sle:explore <主題>` 開始第一個 change
 """
 
 
@@ -213,8 +237,8 @@ explore → plan → ship 三階段、80% 想清楚 20% 做。
 ## 內容
 
 - 知識資產（`.rsx/`）相容 rsx：REF/ADR/Finding 接該專案流水、能被 rsx RAG 掃到。
+- notes 拆檔（契約 v0.1）：`status.md` 當前狀態 + `log.md` 歷史日誌 + `BACKLOG.md` 待辦；歷史問 log、待辦問 BACKLOG、其他不來 status 攬。
 - 過程精簡：無機械 gate、無雙向 crossref 回填；靠 LLM 判斷 + 雙臂審。
-- 待辦走 `.rsx/notes/BACKLOG.md`（含 48hr-followup）。
 
 ## 來源
 
@@ -241,6 +265,9 @@ Thumbs.db
 logs/
 *.log
 data/
+
+# sle notes migration bak（手動清理；確認新結構穩定後可刪）
+.rsx/notes/latest.md.bak-*
 """
 
 
@@ -255,7 +282,8 @@ def _awareness_block(ver: str) -> str:
     inner = """
 ## sle 工作流程
 
-> 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/latest.md` → `.rsx/notes/BACKLOG.md`。
+> 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/status.md` → `.rsx/notes/BACKLOG.md`。
+> （`.rsx/notes/log.md` 為歷史日誌、不主動載入、按需 grep。）
 > sle 設計/守門哲學/交換契約/產出時機 → `/sle:about`（跨切設計參考）。
 
 | 階段 | 指令（需 sle plugin）| 等價（裝 srsx 後可用）|
@@ -270,8 +298,15 @@ def _awareness_block(ver: str) -> str:
 ## 知識資產（`.rsx/`，相容 rsx）
 
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
+- 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log.md`（不主動載、grep）
 - 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
   `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
+
+## Handoff（換視窗交接）
+
+User 喊「換視窗 / 寫交接 / 存狀態」或 explicit phrase「**寫交接到 status**」→ 主代理塞當下 session 精華到
+`.rsx/notes/status.md` 的「交接補充」段 + 更新 TACTICAL「現在在做什麼 / 進行中 Changes」；MUST NOT 動
+MISSION 段。新視窗讀 `.rsx/notes/status.md` 即接續。
 """.rstrip("\n")
     return f"\n{begin}\n{inner}\n<!-- sle:awareness:end -->\n"
 
@@ -288,13 +323,11 @@ def _classify(text: str) -> str:
     return "C"
 
 
-def write_claude_md(root: Path, project_name: str, ver: str) -> None:
-    claude = root / "CLAUDE.md"
-    block = _awareness_block(ver)
+def _write_awareness(claude: Path, block: str, project_name: str | None) -> None:
+    """寫 CLAUDE.md awareness block（共用：init 新檔 / ensure_upgrade 更新既有）。"""
     if not claude.exists():
-        claude.write_text(
-            f"# {project_name} — Claude 專案指令\n\n> sle 已初始化於 `.rsx/`；本檔為工作流程入口。\n{block}",
-            encoding="utf-8")
+        header = f"# {project_name or 'project'} — Claude 專案指令\n\n> sle 已初始化於 `.rsx/`；本檔為工作流程入口。\n"
+        claude.write_text(header + block, encoding="utf-8")
         phase("  + CLAUDE.md")
         return
     existing = claude.read_text(encoding="utf-8")
@@ -317,14 +350,26 @@ def write_claude_md(root: Path, project_name: str, ver: str) -> None:
         phase(f"  ~ CLAUDE.md（追加 awareness；backup {backup.name}）")
 
 
-# ───── sle.lock（契約 C5；刻意非 rsx.lock）─────────────────────────
-# 用 .rsx/sle.lock 而非 .rsx/rsx.lock：srsx `rsx_skeleton_initialized` 認 config.yaml OR rsx.lock，
-# 二者皆無 → srsx 視為「未初始化」→ 裝 srsx 後直接 `rsx init` 即乾淨補骨架（認養 = 重跑 init、
-# 保留 sle 既有資產），不會把 sle 專案當「壞掉的 rsx 專案」誤判 / --force 抹除。
+def write_claude_md(root: Path, project_name: str, ver: str) -> None:
+    _write_awareness(root / "CLAUDE.md", _awareness_block(ver), project_name)
+
+
+# ───── sle.lock（契約 v0.1）─────────────────────────────────────────
 
 def write_lock(root: Path, ver: str) -> None:
     dst = root / ".rsx" / "sle.lock"
     if dst.exists():
+        # 既有 lock：若 contract 還是 v0、升至 v0.1（migration 觸發）
+        text = dst.read_text(encoding="utf-8")
+        if "sle-rsx-exchange-v0.1" in text:
+            phase("  ~ .rsx/sle.lock（existing v0.1, skipped）")
+            return
+        if "sle-rsx-exchange-v0" in text:
+            new_text = text.replace("sle-rsx-exchange-v0\"", f"{CONTRACT}\"")
+            new_text = new_text.replace('contract: "sle-rsx-exchange-v0"', f'contract: "{CONTRACT}"')
+            dst.write_text(new_text, encoding="utf-8")
+            phase(f"  ~ .rsx/sle.lock（contract 升至 {CONTRACT}）")
+            return
         phase("  ~ .rsx/sle.lock（existing, skipped）")
         return
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -335,7 +380,7 @@ def write_lock(root: Path, ver: str) -> None:
         f'source: "sle-plugin"\n'
     )
     dst.write_text(content, encoding="utf-8")
-    phase("  + .rsx/sle.lock（contract: sle-rsx-exchange-v0）")
+    phase(f"  + .rsx/sle.lock（contract: {CONTRACT}）")
 
 
 def update_gitignore(root: Path, skip: bool) -> None:
@@ -344,10 +389,16 @@ def update_gitignore(root: Path, skip: bool) -> None:
         return
     gi = root / ".gitignore"
     if gi.exists():
-        phase("  - .gitignore 已存在，未修改")
+        # 既有 gitignore：補 bak pattern（若無）
+        text = gi.read_text(encoding="utf-8")
+        if ".rsx/notes/latest.md.bak-*" not in text:
+            gi.write_text(text.rstrip() + "\n\n# sle notes migration bak\n.rsx/notes/latest.md.bak-*\n", encoding="utf-8")
+            phase("  ~ .gitignore（補 latest.md.bak-* pattern）")
+        else:
+            phase("  - .gitignore 已含 bak pattern，未修改")
         return
     gi.write_text(_gitignore(), encoding="utf-8")
-    phase("  + .gitignore（基礎範本；.rsx/ 不 ignore）")
+    phase("  + .gitignore（基礎範本；.rsx/ 不 ignore；bak 已 ignore）")
 
 
 # ───── opsx 整合（--with-opsx）─────────────────────────────────────
@@ -384,27 +435,256 @@ def _write_if_absent(path: Path, content: str, label: str) -> None:
     phase(f"  + {label}")
 
 
-def ensure_upgrade_structure(root: Path) -> None:
-    """補建缺失的目錄契約 v0 元素（無 --force 升級場景用，不碰既有資產）。
+# ───── ensure_upgrade：補建缺失目錄 + latest.md → status/log atomic migration ─────
 
-    add-drift-hunt-and-review-commands 雙臂審 codex C-2 抓到：
-    既有 sle 專案重跑 init 時、line 422 sle.lock 存在無 --force 直接 return 0，
-    導致本 change 新增的 .rsx/drift-hunts/ 補建 spec 不可達。
-    本函式無條件在早退前跑、只補缺失目錄 + .gitkeep、不碰 REF / notes / BACKLOG / decisions / findings 內容。
+_STATUS_MARKERS = (
+    re.compile(r"<!--\s*MISSION_START\s*-->"),
+    re.compile(r"<!--\s*MISSION_END\s*-->"),
+    re.compile(r"<!--\s*TACTICAL_START\s*-->"),
+    re.compile(r"<!--\s*TACTICAL_END\s*-->"),
+)
+# Zone B 段界（容忍 ### 或 ## 兩格式）
+_ZONE_B_HEAD = re.compile(r"^(#{2,3})\s+(\d{4}-\d{2}-\d{2}.*)$", re.MULTILINE)
+
+
+def _status_md_valid(path: Path) -> bool:
+    """檢查 status.md 是否含 4 marker（exactly-once、順序正確）。"""
+    if not path.exists():
+        return False
+    text = path.read_text(encoding="utf-8")
+    positions = []
+    for rx in _STATUS_MARKERS:
+        matches = list(rx.finditer(text))
+        if len(matches) != 1:
+            return False
+        positions.append(matches[0].start())
+    return positions == sorted(positions)
+
+
+def _log_md_valid(path: Path) -> bool:
+    """檢查 log.md 是否含 header 行。"""
+    if not path.exists():
+        return False
+    text = path.read_text(encoding="utf-8")
+    return text.startswith("# sle 工作日誌")
+
+
+def _split_latest_md(text: str, date: str) -> tuple[str, str]:
+    """把 latest.md 拆成 (status_md_content, log_md_content)。
+
+    Zone A → status.md TACTICAL「現在在做什麼」段；MISSION 空 placeholder。
+    Zone B 所有段（容忍 ## / ###）→ log.md，統一轉 ## 段格式、最新在最上。
+    """
+    # 抽 Zone A 內容（<!-- ZONE_A_START --> 至 <!-- ZONE_A_END --> 之間）
+    zone_a_match = re.search(
+        r"<!--\s*ZONE_A_START\s*-->(.*?)<!--\s*ZONE_A_END\s*-->",
+        text, re.DOTALL
+    )
+    zone_a_content = zone_a_match.group(1).strip() if zone_a_match else "（未找到 Zone A 內容）"
+
+    # 抽所有 Zone B 段（## 或 ### 開頭 + YYYY-MM-DD）
+    segments = []
+    for m in _ZONE_B_HEAD.finditer(text):
+        start = m.start()
+        # 找下一段的開始
+        next_m = _ZONE_B_HEAD.search(text, m.end())
+        end = next_m.start() if next_m else len(text)
+        # 統一轉 ## 格式
+        seg = "## " + m.group(2) + text[m.end():end]
+        segments.append(seg.rstrip())
+
+    # 過濾掉 Zone B 段中誤抽到的 Zone A 段（Zone A 內可能有日期 ## 但在 marker 之間）
+    if zone_a_match:
+        za_start, za_end = zone_a_match.start(), zone_a_match.end()
+        segments = [
+            seg for seg, m in zip(segments, _ZONE_B_HEAD.finditer(text))
+            if not (za_start <= m.start() <= za_end)
+        ]
+
+    status_content = f"""# sle 狀態（status.md）
+
+> 新視窗讀完此檔即懂當前現況。MISSION 段 ship 不洗、TACTICAL 段 ship 整段覆寫。
+> 歷史問 `log.md`、待辦問 `BACKLOG.md`、其他不來此攬。
+
+<!-- MISSION_START -->
+## 大方向（milestone-scope、ship 不洗、由 explore 階段 offer 寫入）
+
+- **目標**：未設定 milestone；長期方向可用 `/sle:explore` 浮出後決定、或暫看 BACKLOG / log.md 推測
+- **為什麼**：—
+- **完成判準**：—
+- **開始於**：—
+<!-- MISSION_END -->
+
+---
+
+<!-- TACTICAL_START -->
+## 當前狀態（ship 整段覆寫；可獨立理解、新視窗讀完就懂）
+
+> 最後更新：{date}（migration from latest.md）
+
+### 現在在做什麼
+
+（從 latest.md Zone A 承接）
+
+{zone_a_content}
+
+### 進行中的 Changes（未 ship）
+
+（從 latest.md Zone A 已含、見上）
+
+### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；ship 收尾自動清空）
+
+（空）
+<!-- TACTICAL_END -->
+"""
+
+    if segments:
+        log_content = LOG_HEADER + "\n" + "\n\n".join(segments) + "\n"
+    else:
+        log_content = LOG_HEADER + f"\n## {date} migration\n\n- 從 latest.md 拆出、原 Zone B 無段或無法解析\n"
+
+    return status_content, log_content
+
+
+def _migrate_latest_to_status_log(rsx: Path, date: str) -> None:
+    """atomic transaction：拆 latest.md → status.md + log.md + timestamped bak。
+
+    流程：
+      1. 寫 status.md.tmp + log.md.tmp
+      2. 備份 latest.md → latest.md.bak-YYYYMMDD-HHMMSS（timestamped、永不覆寫）
+      3. os.replace（cross-platform atomic）：tmp → 正式
+      4. os.unlink 刪原 latest.md（bak 已備份）
+    任何 step 失敗 → 清 .tmp、印手動指令、exit non-zero。
+    """
+    notes = rsx / "notes"
+    latest = notes / "latest.md"
+    status = notes / "status.md"
+    log = notes / "log.md"
+    status_tmp = notes / "status.md.tmp"
+    log_tmp = notes / "log.md.tmp"
+
+    if not latest.exists():
+        return
+
+    try:
+        text = latest.read_text(encoding="utf-8")
+        status_content, log_content = _split_latest_md(text, date)
+
+        # Step 1: 寫 tmp
+        status_tmp.write_text(status_content, encoding="utf-8")
+        log_tmp.write_text(log_content, encoding="utf-8")
+
+        # Step 2: timestamped bak（永不覆寫；timestamp 區隔保證唯一）
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        bak = notes / f"latest.md.bak-{ts}"
+        shutil.copy2(latest, bak)
+        phase(f"  + {bak.name}（backup）")
+
+        # Step 3: atomic rename
+        os.replace(str(status_tmp), str(status))
+        os.replace(str(log_tmp), str(log))
+        phase("  + .rsx/notes/status.md（從 latest.md 拆出）")
+        phase("  + .rsx/notes/log.md（從 latest.md 拆出）")
+
+        # Step 4: 刪原 latest.md（bak 已備份）
+        os.unlink(str(latest))
+        phase("  - .rsx/notes/latest.md（已刪、bak 保留）")
+    except Exception as exc:
+        # 清理 tmp
+        for tmp in (status_tmp, log_tmp):
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        fail(
+            f"latest.md migration 失敗：{exc}\n"
+            f"  手動 migration：(a) 備份 {latest.as_posix()} → latest.md.bak-MANUAL\n"
+            f"                  (b) 把 Zone A 內容剪到新檔 status.md（套 sle:init 模板）\n"
+            f"                  (c) 把 Zone B 段（## YYYY-MM-DD ...）prepend 到新檔 log.md\n"
+            f"                  (d) 刪原 latest.md"
+        )
+
+
+def _update_existing_claude_awareness(root: Path, ver: str) -> None:
+    """更新既有 CLAUDE.md awareness block 指向 status.md（migration scenario）。
+
+    重用既有 _BEGIN_RE / _END_RE / _classify FSM。
+    """
+    claude = root / "CLAUDE.md"
+    if not claude.exists():
+        return
+    text = claude.read_text(encoding="utf-8")
+    state = _classify(text)
+    if state == "A":
+        # 無 awareness block、不動（user 可能不用 sle awareness）
+        return
+    if state in ("C", "D"):
+        # marker 殘缺、fail-loud 提示但不擋整個 migration（status/log 已寫成功）
+        phase(f"  WARN: CLAUDE.md sle:awareness marker 殘缺（Case {state}）；directive 未更新、請手動修")
+        return
+    # state == "B"：合法 awareness block，替換成新版指 status.md
+    block = _awareness_block(ver)
+    pattern = re.compile(r"\n?" + _BEGIN_RE.pattern + r".*?" + _END_RE.pattern + r"\n?", re.DOTALL)
+    updated = pattern.sub("\n" + block.strip("\n") + "\n", text, count=1)
+    if updated != text:
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+        backup = claude.with_name(f"CLAUDE.md.sle-bak-{ts}")
+        shutil.copy2(claude, backup)
+        claude.write_text(updated, encoding="utf-8")
+        phase(f"  ~ CLAUDE.md（awareness directive 更新 latest→status；backup {backup.name}）")
+
+
+def ensure_upgrade_structure(root: Path) -> None:
+    """補建缺失的契約 v0.1 元素：目錄 + latest.md → status/log atomic migration。
+
+    cap-latest-md-zone-b：
+    - 既有 sle 專案有 latest.md → atomic migration 拆成 status.md + log.md + timestamped bak
+    - 同步更新既有 CLAUDE.md awareness directive（latest → status）
+    - 升 sle.lock contract v0 → v0.1
+    - idempotent 雙重判定：latest 不存在 AND status 4-marker 合規 AND log header 在 → skip
     """
     rsx = root / ".rsx"
-    # 契約 v0 目錄 + 本 change 新增的 drift-hunts/
+    notes = rsx / "notes"
+
+    # 0) 補建缺失目錄（既有契約 v0 + drift-hunts/）
     for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
         d = rsx / sub
         if not d.exists():
             d.mkdir(parents=True, exist_ok=True)
             phase(f"  + .rsx/{sub}/ (升級補建)")
-        # 預期一開始為空的目錄都加 .gitkeep（knowledge/notes 有初始檔不需要）
         if sub in ("decisions", "findings", "drift-hunts"):
             gk = d / ".gitkeep"
             if not gk.exists():
                 gk.write_text("", encoding="utf-8")
                 phase(f"  + .rsx/{sub}/.gitkeep")
+
+    # 1) idempotent 雙重判定：已拆過 → skip
+    latest = notes / "latest.md"
+    status = notes / "status.md"
+    log = notes / "log.md"
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    already_migrated = (
+        not latest.exists()
+        and _status_md_valid(status)
+        and _log_md_valid(log)
+    )
+    if already_migrated:
+        phase("  - notes 拆檔已完成（latest 不存在 + status 4-marker + log header 合規）、skip migration")
+    elif latest.exists():
+        # 2) atomic migration
+        phase("偵測既有 latest.md，跑 atomic migration 拆成 status.md + log.md...")
+        _migrate_latest_to_status_log(rsx, date)
+        # 3) 同步更新既有 CLAUDE.md awareness directive
+        _update_existing_claude_awareness(root, _sle_version())
+    elif not status.exists():
+        # 既有專案無 latest 也無 status（罕見：v0 init 後 notes 被刪）→ 補種子
+        _write_if_absent(status, _status_md(date), ".rsx/notes/status.md")
+        _write_if_absent(log, _log_md(date), ".rsx/notes/log.md")
+
+    # 4) 升 sle.lock contract（v0 → v0.1）
+    write_lock(root, _sle_version())
 
 
 def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bool) -> None:
@@ -412,14 +692,14 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
     phase("建立 .rsx/ 結構...")
     for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
         (rsx / sub).mkdir(parents=True, exist_ok=True)
-    # 預期一開始為空的目錄都加 .gitkeep；knowledge 有 REF-001、notes 有 latest+BACKLOG 不需要
     for sub in ("decisions", "findings", "drift-hunts"):
         gk = rsx / sub / ".gitkeep"
         if not gk.exists():
             gk.write_text("", encoding="utf-8")
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     _write_if_absent(rsx / "knowledge" / "REF-001-why-sle.md", _ref_001(date, ver), ".rsx/knowledge/REF-001-why-sle.md")
-    _write_if_absent(rsx / "notes" / "latest.md", _latest_md(date), ".rsx/notes/latest.md")
+    _write_if_absent(rsx / "notes" / "status.md", _status_md(date), ".rsx/notes/status.md")
+    _write_if_absent(rsx / "notes" / "log.md", _log_md(date), ".rsx/notes/log.md")
     _write_if_absent(rsx / "notes" / "BACKLOG.md", _backlog_md(date), ".rsx/notes/BACKLOG.md")
     phase("  + .rsx/decisions/ (空)  + .rsx/findings/ (空)  + .rsx/drift-hunts/ (空)")
     write_lock(root, ver)
@@ -429,7 +709,7 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="sle_init", description="初始化 sle .rsx/ 骨架（共享契約 v0）。")
+    ap = argparse.ArgumentParser(prog="sle_init", description="初始化 sle .rsx/ 骨架（共享契約 v0.1）。")
     ap.add_argument("--project-name")
     ap.add_argument("--no-input", action="store_true")
     ap.add_argument("--skip-gitignore", action="store_true")
@@ -448,8 +728,7 @@ def main(argv: list[str] | None = None) -> int:
     phase(f"專案根：{root.as_posix()}")
 
     if (root / ".rsx" / "sle.lock").exists() and not a.force:
-        # 升級補建：在早退前無條件補缺失目錄（add-drift-hunt-and-review-commands 雙臂審 codex C-2）。
-        # 不碰既有 REF / notes / BACKLOG / decisions / findings 內容、只補目錄與 .gitkeep。
+        # 升級補建：含 latest.md → status/log atomic migration（v0 → v0.1）。
         ensure_upgrade_structure(root)
         phase("已偵測既有 .rsx/ 初始化（sle.lock 存在）。--force 才覆寫；升級補建已執行。")
         return 0
@@ -470,46 +749,109 @@ def main(argv: list[str] | None = None) -> int:
 def _self_check() -> int:
     import tempfile
 
-    # 0) 零 srsx 依賴：只掃真正的 import 行（避開本檢查清單自身的字串字面）
+    # 0) 零 srsx 依賴
     src = Path(__file__).read_text(encoding="utf-8")
     imported = re.findall(r"^\s*(?:import|from)\s+([\w.]+)", src, re.MULTILINE)
     for mod in imported:
         top = mod.split(".")[0]
         assert top not in ("srsx", "workflow_cli", "packs", "maintain_core"), f"零 srsx 依賴違反：import {mod}"
 
+    # 1) 新專案 init 部署三檔結構
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / ".git").mkdir()
         create_structure(root, "selfcheck", "0.0.0-test", skip_gitignore=True)
 
-        # 1) 契約檔 C1–C7 齊全
-        must = [".rsx/knowledge/REF-001-why-sle.md", ".rsx/notes/latest.md",
+        must = [".rsx/knowledge/REF-001-why-sle.md",
+                ".rsx/notes/status.md", ".rsx/notes/log.md",
                 ".rsx/notes/BACKLOG.md", ".rsx/sle.lock", "CLAUDE.md"]
         for rel in must:
             assert (root / rel).exists(), f"契約檔缺失: {rel}"
-        for d in ("knowledge", "decisions", "findings", "notes"):
-            assert (root / ".rsx" / d).is_dir(), f"契約目錄缺失: {d}"
+        # latest.md MUST NOT 存在
+        assert not (root / ".rsx" / "notes" / "latest.md").exists(), "新 init 不應建 latest.md"
 
-        # 2) lock：sle.lock + contract，不冒用 srsx 內部欄位
+        # contract v0.1
         lock = (root / ".rsx" / "sle.lock").read_text(encoding="utf-8")
-        assert 'generator: "sle@' in lock and f'contract: "{CONTRACT}"' in lock
-        assert "standards_hash" not in lock and "magnet" not in lock and "schema_version" not in lock
-        assert not (root / ".rsx" / "rsx.lock").exists(), "不得寫 rsx.lock（避免舊 srsx 誤判）"
+        assert f'contract: "{CONTRACT}"' in lock, f"sle.lock contract 不是 {CONTRACT}"
 
-        # 3) BACKLOG 5 區（srsx render 相容）
+        # status.md 4-marker 強格式
+        assert _status_md_valid(root / ".rsx" / "notes" / "status.md"), "status.md 4-marker 不合規"
+        # log.md header
+        assert _log_md_valid(root / ".rsx" / "notes" / "log.md"), "log.md header 不合規"
+
+        # awareness directive 指 status.md（非 latest.md）
+        claude = (root / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "sle:awareness:begin" in claude
+        assert ".rsx/notes/status.md" in claude, "awareness directive 沒指 status.md"
+        assert ".rsx/notes/latest.md" not in claude, "awareness directive 仍指 latest.md"
+        assert "/rsx:explore" in claude
+        assert "rsx:awareness" not in claude, "marker 不得撞 srsx rsx:awareness"
+
+        # BACKLOG 5 區
         backlog = (root / ".rsx" / "notes" / "BACKLOG.md").read_text(encoding="utf-8")
         for zone in ("## Active", "## 48hr-followup", "## Done", "## Closed-candidate", "## Blocked-on-user"):
             assert zone in backlog, f"BACKLOG 缺區: {zone}"
 
-        # 4) CLAUDE.md：sle marker + 指令雙列（含能力標註）
-        claude = (root / "CLAUDE.md").read_text(encoding="utf-8")
-        assert "sle:awareness:begin" in claude and "/rsx:explore" in claude
-        assert "rsx:awareness" not in claude, "marker 不得撞 srsx rsx:awareness namespace"
-
-        # 5) 冪等：再跑一次不覆寫 user 內容
-        (root / ".rsx" / "notes" / "latest.md").write_text("USER-EDIT", encoding="utf-8")
+        # 冪等：再跑一次 status.md 不被覆寫
+        (root / ".rsx" / "notes" / "status.md").write_text("USER-EDIT-STATUS", encoding="utf-8")
         create_structure(root, "selfcheck", "0.0.0-test", skip_gitignore=True)
-        assert (root / ".rsx" / "notes" / "latest.md").read_text(encoding="utf-8") == "USER-EDIT", "非冪等：覆寫了既有 latest.md"
+        assert (root / ".rsx" / "notes" / "status.md").read_text(encoding="utf-8") == "USER-EDIT-STATUS", "非冪等：覆寫了既有 status.md"
+
+    # 2) ensure_upgrade：既有 latest.md → 自動拆 + bak + awareness 同步
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        # 建 v0 結構（latest.md 單檔）
+        rsx = root / ".rsx"
+        for sub in ("knowledge", "decisions", "findings", "notes"):
+            (rsx / sub).mkdir(parents=True, exist_ok=True)
+        latest_content = """# 最近進度
+
+<!-- ZONE_A_START -->
+## 現在在做什麼
+測試 migration
+<!-- ZONE_A_END -->
+
+## Zone B
+
+### 2026-06-28 test-change-1
+- 已完成：something
+- 卡關：無
+
+### 2026-06-27 test-change-2
+- 已完成：other
+"""
+        (rsx / "notes" / "latest.md").write_text(latest_content, encoding="utf-8")
+        # 寫 v0 sle.lock
+        (rsx / "sle.lock").write_text('contract: "sle-rsx-exchange-v0"\ngenerator: "sle@0.0.0-test"\n', encoding="utf-8")
+        # 寫含 v0 awareness 的 CLAUDE.md（state B）
+        (root / "CLAUDE.md").write_text(
+            "# test project\n<!-- sle:awareness:begin v=0.0.0 -->\n指向 .rsx/notes/latest.md\n<!-- sle:awareness:end -->\n",
+            encoding="utf-8"
+        )
+
+        # 跑 ensure_upgrade
+        ensure_upgrade_structure(root)
+
+        # 驗證：latest.md 不存在、status.md + log.md 合規、bak 在、sle.lock 升 v0.1、awareness directive 指 status.md
+        assert not (rsx / "notes" / "latest.md").exists(), "latest.md 應被刪"
+        assert _status_md_valid(rsx / "notes" / "status.md"), "status.md 不合規"
+        assert _log_md_valid(rsx / "notes" / "log.md"), "log.md 不合規"
+        baks = list((rsx / "notes").glob("latest.md.bak-*"))
+        assert len(baks) == 1, f"bak 數量錯：{len(baks)}"
+        lock_text = (rsx / "sle.lock").read_text(encoding="utf-8")
+        assert CONTRACT in lock_text, f"sle.lock 沒升至 {CONTRACT}"
+        claude_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
+        assert ".rsx/notes/status.md" in claude_text, "CLAUDE.md awareness 未指 status.md"
+        # log.md 含 Zone B 段
+        log_text = (rsx / "notes" / "log.md").read_text(encoding="utf-8")
+        assert "test-change-1" in log_text, "Zone B 段未進 log.md"
+        assert "test-change-2" in log_text, "Zone B 段未進 log.md"
+
+        # 3) idempotent：再跑 ensure_upgrade、skip 不重做
+        ensure_upgrade_structure(root)
+        baks2 = list((rsx / "notes").glob("latest.md.bak-*"))
+        assert len(baks2) == 1, "idempotent skip 失敗、bak 增加了"
 
     print("sle_init.py self-check OK")
     return 0

@@ -42,7 +42,15 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 - ID 接該專案 `.rsx` 既有流水（max+1）；填模板必要欄即可，**不回填雙向 crossref、不跑 gate**。
 - 沒符合門檻的發現 / 決策 → 只留誠實 commit message + 一句話，**不硬湊檔案**。
 - **BACKLOG parking**：冒出「值得做但現在不做」的 follow-up → 記 `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。沒有就跳過。
-- **latest.md**：更新 `.rsx/notes/latest.md`（Zone A 狀態整段覆寫、Zone B 追加一條本次收尾）。
+- **status.md**（雙 marker 結構、契約 v0.1）：
+  - 讀 `.rsx/notes/status.md` → 切分 MISSION 段 / TACTICAL 段
+  - **驗 4 marker 強格式**：`<!-- MISSION_START -->` / `<!-- MISSION_END -->` / `<!-- TACTICAL_START -->` / `<!-- TACTICAL_END -->` 各 exactly-once、順序固定（MISSION_START < MISSION_END < TACTICAL_START < TACTICAL_END）、不在 fenced code 內；任一不滿足 → **fail-loud、不寫回**
+  - **MISSION 段原樣回寫**（MUST NOT 改動內容；除非 user 此次定下/變更 milestone 才動）
+  - **TACTICAL 段整段覆寫**為新內容（3 子段：「現在在做什麼」「進行中的 Changes（未 ship）」「交接補充」清空）
+- **log.md**（用腳本 prepend、避免 silent data loss）：
+  - 本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）透過腳本 prepend
+  - `cat <<'EOF' | python C:/sle/scripts/prepend_log.py .rsx/notes/log.md` heredoc 餵入新段
+  - **MUST NOT** 由 AI 直接 Read 整 log.md 再 context 內拼接寫回（log.md 大時會踩 tool truncate silent 抹除尾部歷史；cap-latest-md-zone-b review v2 gemini C-1）
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 
 ## 7. Post-ship 索引（走 mcall、背景非阻塞）

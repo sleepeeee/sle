@@ -30,7 +30,7 @@ templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追
 README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about）
 ```
 
-`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。
+`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**：`cap-latest-md-zone-b`）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段、新視窗讀 status.md 即接續。
 
 > **為什麼是 command 不是 skill**：plugin skill 的補全觸發名是裸 `/explore`（Claude Code 不自動加 `sle:` 前綴），
 > 會跟系統既有的 `opsx:explore` 等撞名混淆。要乾淨的 `/sle:explore` namespace，只有 command 形式給得了。

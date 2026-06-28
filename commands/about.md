@@ -35,16 +35,43 @@ sle 保留靈魂、砍掉儀式：
 
 唯一機械關卡 = `openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）。其餘全靠這兩工具 + 你的判斷。
 
-## sle ↔ srsx 交換契約 v0
+## sle ↔ srsx 交換契約 v0.1
 
 原則：架構/功能/產出「種類與相容性」一樣（**非逐字相同**）；過程可重設計；srsx 也可為配合 sle 而改（協同演化）。
 
 `/sle:init` 產出 `.rsx/` 最小骨架——`{knowledge,decisions,findings,notes,drift-hunts}/` + 資產 schema +
-`notes/{latest,BACKLOG}.md`（BACKLOG 5 區、srsx 相容）+ REF-001 + CLAUDE.md `sle:awareness` 區塊 +
-`.rsx/sle.lock`（`contract: sle-rsx-exchange-v0` / `generator: sle@ver`）。`drift-hunts/` 為 add-drift-hunt-and-review-commands change 新增（每次 `/sle:drift-hunt` 一檔稽核落點、非 breaking 子域擴充、契約 v0 不升）。
+`notes/{status,log,BACKLOG}.md`（**v0.1 拆檔**：status = 當前狀態 marker 結構、log = 工作日誌 prepend、BACKLOG = 5 區 srsx 相容）+ REF-001 + CLAUDE.md `sle:awareness` 區塊 +
+`.rsx/sle.lock`（`contract: sle-rsx-exchange-v0.1` / `generator: sle@ver`）。`drift-hunts/` 為 add-drift-hunt-and-review-commands change 新增（每次 `/sle:drift-hunt` 一檔稽核落點、非 breaking 子域擴充）。
 
 **刻意不產出** srsx 內部機械：`_STANDARDS*` / `config.yaml` / `standards_hash` / `init_magnet` / `AGENTS.md`；
 **用 `sle.lock` 而非 `rsx.lock`** → srsx 視專案「未初始化」→ 裝 srsx 後 `rsx init` 乾淨「認養」（補機械、保留 sle 資產），不誤判為壞 rsx 專案。
+
+### v0.1 notes 拆檔（與 SRSX known divergence）
+
+`cap-latest-md-zone-b`（2026-06-29）：sle notes 從單檔 `latest.md`（Zone A + Zone B）拆成：
+- **`status.md`**：當前狀態快照、含 MISSION + TACTICAL 雙 marker 區、ship 收尾 MISSION 不洗 / TACTICAL 覆寫、AI 主動載入
+- **`log.md`**：工作日誌段（`## YYYY-MM-DD <change>` prepend）、最新在最上、不主動載入、按需 grep
+- **`BACKLOG.md`**：5 區待辦（不變）
+
+> ⚠️ **與 SRSX known divergence**：SRSX 仍用單檔 latest.md + `notes/archive/YYYY-MM.md` 按月歸檔結構。SRSX 端工具（`packs/common/checks/notes_checks.py:check_latest_sync` / `context_checks.py` / `packs/rsx/scripts/rotate_zone_b.py`）**不認** status.md / log.md；裝 SRSX 的 user 在 sle 專案內跑 SRSX 工作流（如 `rsx:archive` 觸發 `maintain_checks`）會中斷。要在 sle 專案用 SRSX 工具須等 BACKLOG **SLE-17**（SRSX 對齊 follow-up）完成。本 SSOT MUST NOT 對 SRSX 行為做 SHALL 承諾——divergence 由 user 後續決定 SRSX 端跟拆 / 加識別 / 兩者皆做。
+
+### Notes 結構職責
+
+| 檔 | 在幹嘛 | 載入策略 | 寫入時機 |
+|---|---|---|---|
+| `status.md` | 當前狀態（大方向 + 戰術 + 交接補充）、新視窗讀完就懂 | AI 主動載入 | ship 收尾覆寫 TACTICAL 段；user 喊換視窗時即時更新 |
+| `log.md` | 工作日誌段（prepend、最新在最上、append-only）| 不主動載入、按需 grep | ship 收尾 prepend 一段 |
+| `BACKLOG.md` | 待辦追蹤 SSOT（5 區）| 按需讀 | ship parking + user 編 |
+
+**職責分界**：歷史問 `log.md`、待辦問 `BACKLOG.md`、其他不來 status 攬。
+
+### Handoff 流程（換視窗交接）
+
+User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性語法）或 explicit backup phrase「**寫交接到 status**」（必定觸發 handoff、不允許判為非交接意圖）→ 主代理：
+- 把當下 session 精華（剛 user 拍板、tool 結果、下一步、warning）塞 `.rsx/notes/status.md` 「交接補充」段
+- 同步更新 TACTICAL「現在在做什麼 / 進行中 Changes」反映當下實況
+- **MUST NOT** 動 MISSION 段
+- 寫完告知 user：新視窗讀 `.rsx/notes/status.md` 即接續
 
 ## 產出時機地圖（哪種知識資產在哪階段誕生）
 
@@ -54,7 +81,7 @@ sle 保留靈魂、砍掉儀式：
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡、但無 gate：openspec change artifacts（proposal/tasks/spec）+ `.sle/council_log.jsonl`（雙臂留痕、含 token usage）+ `.sle/council_traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f）+ `.rsx/` findings/ADR/REF + git commit。
+每步留可回溯痕跡、但無 gate：openspec change artifacts（proposal/tasks/spec）+ `.sle/council_log.jsonl`（雙臂留痕、含 token usage）+ `.sle/council_traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f）+ `.rsx/` findings/ADR/REF + `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。
 
 ## 全域規範
 

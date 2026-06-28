@@ -86,6 +86,14 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 
 外部搜尋優先試 `agent-reach doctor` 列出的活通道，特別是 **Exa 語意搜尋**（取代部分 WebSearch、命中率高）。tech-scout / community-scout / video-scout 的通道路由已寫在各自 prompt，主代理不必逐通道指揮。
 
+## Milestone 錨定（offer 制、**高閾值**、user 決定）
+
+探索收尾若浮出 **milestone-level 大方向**（跨多 change、幾週生命週期、非單一 change 內 task）→ offer user 寫入 `.rsx/notes/status.md` 的 MISSION 段（4 欄位：目標 / 為什麼 / 完成判準 / 開始於）。對標 REF offer 模式：高閾值（值得跨 change 持有的方向才 offer）、user 拍板才寫、非 gate 非強制。純單一 change scope / 無跨 change 戰略意涵 → **MUST NOT** offer（防 offer 疲勞）。
+
+User 拍板「是」→ AI 覆寫 MISSION 段（ship 收尾 MUST NOT 動 MISSION、需手動 explore offer 才覆寫）。
+User 拍板「否」/「暫不寫」→ 不寫、不重複 offer。
+Milestone 結束 → user 顯式喊「milestone X 完成」清空 MISSION 段 / 或 explore 定下新 milestone 取代。
+
 ## 知識錨定（offer 制、**高閾值**、user 決定）
 
 探索中**只有**遇到「值得跨 change 重用、且非顯而易見」的知識才 offer 建 REF——典型：
