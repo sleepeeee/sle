@@ -447,14 +447,41 @@ _STATUS_MARKERS = (
 _ZONE_B_HEAD = re.compile(r"^(#{2,3})\s+(\d{4}-\d{2}-\d{2}.*)$", re.MULTILINE)
 
 
+_FENCE_RE = re.compile(r"^```", re.MULTILINE)
+
+
+def _fenced_ranges(text: str) -> list[tuple[int, int]]:
+    """回 fenced code block 的 (start, end) 範圍清單。
+
+    K-4 修法（ship review 雙臂 M-1 共識）：marker 在 fenced code 內不算數。
+    用 ^``` 配對切 ranges；奇數個 fence → 最後一個視為到 EOF。
+    """
+    fences = [m.start() for m in _FENCE_RE.finditer(text)]
+    ranges = []
+    for i in range(0, len(fences), 2):
+        start = fences[i]
+        end = fences[i + 1] if i + 1 < len(fences) else len(text)
+        ranges.append((start, end))
+    return ranges
+
+
+def _in_fence(pos: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(s <= pos <= e for s, e in ranges)
+
+
 def _status_md_valid(path: Path) -> bool:
-    """檢查 status.md 是否含 4 marker（exactly-once、順序正確）。"""
+    """檢查 status.md 是否含 4 marker（exactly-once、順序正確、非 fenced code 內）。
+
+    K-4 修法：過濾 fenced code block 內的 marker matches。
+    """
     if not path.exists():
         return False
     text = path.read_text(encoding="utf-8")
+    fences = _fenced_ranges(text)
     positions = []
     for rx in _STATUS_MARKERS:
-        matches = list(rx.finditer(text))
+        # 只計非 fence 內的 matches
+        matches = [m for m in rx.finditer(text) if not _in_fence(m.start(), fences)]
         if len(matches) != 1:
             return False
         positions.append(matches[0].start())
@@ -480,7 +507,15 @@ def _split_latest_md(text: str, date: str) -> tuple[str, str]:
         r"<!--\s*ZONE_A_START\s*-->(.*?)<!--\s*ZONE_A_END\s*-->",
         text, re.DOTALL
     )
-    zone_a_content = zone_a_match.group(1).strip() if zone_a_match else "（未找到 Zone A 內容）"
+    zone_a_raw = zone_a_match.group(1).strip() if zone_a_match else "（未找到 Zone A 內容）"
+    # K-5 修法（ship review gemini M-2）：剝掉 Zone A 內 `## 現在在做什麼` / `## 進行中的 Changes` 等子標題
+    # 避免跟新模板 TACTICAL 子段標題重疊；只保留實質條目內容。
+    zone_a_content = re.sub(
+        r"^#{1,3}\s+(現在在做什麼|進行中的\s*Changes[^\n]*|Zone A[^\n]*)\s*\n",
+        "",
+        zone_a_raw,
+        flags=re.MULTILINE,
+    ).strip()
 
     # 抽所有 Zone B 段（## 或 ### 開頭 + YYYY-MM-DD）
     segments = []
@@ -566,39 +601,98 @@ def _migrate_latest_to_status_log(rsx: Path, date: str) -> None:
     if not latest.exists():
         return
 
+    # K-3 修法（ship review 雙臂共識）：rollback support。
+    # 既有 status/log 若已存在、先搬 .pre 暫存；後續任一步驟失敗時 rollback。
+    status_pre = notes / "status.md.pre-migration"
+    log_pre = notes / "log.md.pre-migration"
+    bak_created: Path | None = None
+    status_replaced = False
+    log_replaced = False
+
     try:
         text = latest.read_text(encoding="utf-8")
         status_content, log_content = _split_latest_md(text, date)
+
+        # Step 0: 既有 status/log 先搬 .pre 暫存（防覆寫無 rollback）
+        if status.exists():
+            os.replace(str(status), str(status_pre))
+        if log.exists():
+            os.replace(str(log), str(log_pre))
 
         # Step 1: 寫 tmp
         status_tmp.write_text(status_content, encoding="utf-8")
         log_tmp.write_text(log_content, encoding="utf-8")
 
-        # Step 2: timestamped bak（永不覆寫；timestamp 區隔保證唯一）
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        bak = notes / f"latest.md.bak-{ts}"
+        # Step 2: timestamped bak（K-7 修法：collision-loop 處理同秒重跑/既有同名）
+        ts_base = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        bak = notes / f"latest.md.bak-{ts_base}"
+        suffix = 0
+        while bak.exists():
+            suffix += 1
+            bak = notes / f"latest.md.bak-{ts_base}-{suffix}"
         shutil.copy2(latest, bak)
+        bak_created = bak
         phase(f"  + {bak.name}（backup）")
 
-        # Step 3: atomic rename
+        # Step 3: atomic rename（K-3：失敗時 rollback 已 replace 的）
         os.replace(str(status_tmp), str(status))
+        status_replaced = True
         os.replace(str(log_tmp), str(log))
+        log_replaced = True
         phase("  + .rsx/notes/status.md（從 latest.md 拆出）")
         phase("  + .rsx/notes/log.md（從 latest.md 拆出）")
 
         # Step 4: 刪原 latest.md（bak 已備份）
         os.unlink(str(latest))
         phase("  - .rsx/notes/latest.md（已刪、bak 保留）")
+
+        # 成功：清 .pre 暫存
+        for pre in (status_pre, log_pre):
+            if pre.exists():
+                try:
+                    pre.unlink()
+                except OSError:
+                    pass
     except Exception as exc:
-        # 清理 tmp
+        # K-3 修法：rollback 順序 = 還原 status/log → 清 tmp → 刪剛建的 bak（不留半成品）
+        # 先還原 status/log（若已 replace）
+        if status_replaced and status_pre.exists():
+            try:
+                os.replace(str(status_pre), str(status))
+            except OSError:
+                pass
+        if log_replaced and log_pre.exists():
+            try:
+                os.replace(str(log_pre), str(log))
+            except OSError:
+                pass
+        # 若 status/log 沒 replace 但 .pre 已建（step 0 完成）→ 還原
+        if status_pre.exists():
+            try:
+                os.replace(str(status_pre), str(status))
+            except OSError:
+                pass
+        if log_pre.exists():
+            try:
+                os.replace(str(log_pre), str(log))
+            except OSError:
+                pass
+        # 清 tmp
         for tmp in (status_tmp, log_tmp):
             if tmp.exists():
                 try:
                     tmp.unlink()
                 except OSError:
                     pass
+        # 清剛建的 bak（若 step 0/1 後失敗、bak 已建但 migration 沒完成、bak 屬於半成品）
+        if bak_created and bak_created.exists():
+            try:
+                bak_created.unlink()
+            except OSError:
+                pass
         fail(
             f"latest.md migration 失敗：{exc}\n"
+            f"  已 rollback 既有 status/log（如有）、清 tmp/bak。\n"
             f"  手動 migration：(a) 備份 {latest.as_posix()} → latest.md.bak-MANUAL\n"
             f"                  (b) 把 Zone A 內容剪到新檔 status.md（套 sle:init 模板）\n"
             f"                  (c) 把 Zone B 段（## YYYY-MM-DD ...）prepend 到新檔 log.md\n"
@@ -617,7 +711,14 @@ def _update_existing_claude_awareness(root: Path, ver: str) -> None:
     text = claude.read_text(encoding="utf-8")
     state = _classify(text)
     if state == "A":
-        # 無 awareness block、不動（user 可能不用 sle awareness）
+        # K-2 修法（ship review gemini C-2）：state A 不可靜默 return、SHALL fail-loud
+        # 警告 user CLAUDE.md 無 sle:awareness block、awareness directive 沒進來 → handoff 入口失效。
+        # 仍 print 範例引導手動加入；不擋 migration 完成（status/log 已寫好）。
+        phase("  WARN: CLAUDE.md 無 sle:awareness block（state A）；directive 未自動加入")
+        phase("  範例：手動把以下加到 CLAUDE.md 末尾：")
+        phase("    <!-- sle:awareness:begin v=" + ver + " -->")
+        phase("    > 本專案用 sle。新對話載入：本檔 → .rsx/notes/status.md → .rsx/notes/BACKLOG.md")
+        phase("    <!-- sle:awareness:end -->")
         return
     if state in ("C", "D"):
         # marker 殘缺、fail-loud 提示但不擋整個 migration（status/log 已寫成功）
@@ -797,6 +898,27 @@ def _self_check() -> int:
         create_structure(root, "selfcheck", "0.0.0-test", skip_gitignore=True)
         assert (root / ".rsx" / "notes" / "status.md").read_text(encoding="utf-8") == "USER-EDIT-STATUS", "非冪等：覆寫了既有 status.md"
 
+        # K-8: skip-if-exists log/BACKLOG（補 self-check）
+        (root / ".rsx" / "notes" / "log.md").write_text("USER-EDIT-LOG", encoding="utf-8")
+        (root / ".rsx" / "notes" / "BACKLOG.md").write_text("USER-EDIT-BACKLOG", encoding="utf-8")
+        create_structure(root, "selfcheck", "0.0.0-test", skip_gitignore=True)
+        assert (root / ".rsx" / "notes" / "log.md").read_text(encoding="utf-8") == "USER-EDIT-LOG", "非冪等：覆寫了既有 log.md"
+        assert (root / ".rsx" / "notes" / "BACKLOG.md").read_text(encoding="utf-8") == "USER-EDIT-BACKLOG", "非冪等：覆寫了既有 BACKLOG.md"
+
+    # 1b) K-4 fenced code 內 marker 不算數
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        bad_status = Path(td) / "status_in_fence.md"
+        bad_status.write_text("""# bad
+```markdown
+<!-- MISSION_START -->
+<!-- MISSION_END -->
+<!-- TACTICAL_START -->
+<!-- TACTICAL_END -->
+```
+""", encoding="utf-8")
+        assert not _status_md_valid(bad_status), "K-4: marker 在 fenced code 內應視為不合規"
+
     # 2) ensure_upgrade：既有 latest.md → 自動拆 + bak + awareness 同步
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -847,11 +969,61 @@ def _self_check() -> int:
         log_text = (rsx / "notes" / "log.md").read_text(encoding="utf-8")
         assert "test-change-1" in log_text, "Zone B 段未進 log.md"
         assert "test-change-2" in log_text, "Zone B 段未進 log.md"
+        # K-5: status.md 不含 Zone A 重複標題（_split 已剝）
+        status_text = (rsx / "notes" / "status.md").read_text(encoding="utf-8")
+        # 「現在在做什麼」應只出現一次（新模板自帶的 ### 子段）
+        assert status_text.count("現在在做什麼") == 1, "K-5: Zone A 子標題未剝、重複了"
 
         # 3) idempotent：再跑 ensure_upgrade、skip 不重做
         ensure_upgrade_structure(root)
         baks2 = list((rsx / "notes").glob("latest.md.bak-*"))
         assert len(baks2) == 1, "idempotent skip 失敗、bak 增加了"
+
+    # 4) K-7: timestamped bak collision-loop
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        rsx = root / ".rsx"
+        for sub in ("knowledge", "decisions", "findings", "notes"):
+            (rsx / sub).mkdir(parents=True, exist_ok=True)
+        (rsx / "notes" / "latest.md").write_text(
+            "<!-- ZONE_A_START -->\n## 現在在做什麼\nx\n<!-- ZONE_A_END -->\n## Zone B\n## 2026-06-29 x\n",
+            encoding="utf-8"
+        )
+        (rsx / "sle.lock").write_text('contract: "sle-rsx-exchange-v0"\n', encoding="utf-8")
+        # 預先放一個同秒 timestamp bak、模擬 collision
+        ts_now = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        existing_bak = rsx / "notes" / f"latest.md.bak-{ts_now}"
+        existing_bak.write_text("OLD-BAK-CONTENT", encoding="utf-8")
+        ensure_upgrade_structure(root)
+        # 既有 bak 應未被覆寫、新 bak 用 -1 後綴
+        assert existing_bak.read_text(encoding="utf-8") == "OLD-BAK-CONTENT", "K-7: 既有 bak 被覆寫"
+        new_baks = [b for b in (rsx / "notes").glob("latest.md.bak-*") if b != existing_bak]
+        assert len(new_baks) == 1, f"K-7: 新 bak 應 1 個、得 {len(new_baks)}"
+
+    # 5) K-2: ensure_upgrade 對 state=A CLAUDE.md fail-loud（不 silent return）
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        rsx = root / ".rsx"
+        for sub in ("knowledge", "decisions", "findings", "notes"):
+            (rsx / sub).mkdir(parents=True, exist_ok=True)
+        (rsx / "notes" / "latest.md").write_text(
+            "<!-- ZONE_A_START -->\nx\n<!-- ZONE_A_END -->\n",
+            encoding="utf-8"
+        )
+        (rsx / "sle.lock").write_text('contract: "sle-rsx-exchange-v0"\n', encoding="utf-8")
+        # state A：CLAUDE.md 存在但無 sle:awareness block
+        (root / "CLAUDE.md").write_text("# proj\n沒有 awareness block\n", encoding="utf-8")
+        # 跑 ensure_upgrade、應印 WARN（不 fail 整個 migration、不靜默）
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ensure_upgrade_structure(root)
+        output = buf.getvalue()
+        assert "WARN: CLAUDE.md 無 sle:awareness block" in output, "K-2: state A 應 WARN"
+        assert "<!-- sle:awareness:begin" in output, "K-2: 應印範例引導手動加入"
 
     print("sle_init.py self-check OK")
     return 0

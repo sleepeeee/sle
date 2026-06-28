@@ -27,7 +27,12 @@ HEADER = "# sle 工作日誌（最新在最上、按需 grep、不主動載入�
 
 
 def prepend(log_path: Path, new_content: str) -> None:
-    """把 new_content prepend 到 log_path 開頭；不存在則建檔 + header。"""
+    """把 new_content prepend 到 log_path 開頭；不存在則建檔 + header。
+
+    K-1 修法（ship review gemini C-1）：既有 log.md 首行不是標準 header 時、
+    不切首行（防把日誌段標題誤當 header 切掉、之後寫回會把段標題釘最頂、
+    內容割裂在新段之後）；改為「不認 header 就視為純 body、補新 header 在最上」。
+    """
     new_content = new_content.rstrip() + "\n"
 
     if not log_path.exists():
@@ -36,17 +41,23 @@ def prepend(log_path: Path, new_content: str) -> None:
         return
 
     text = log_path.read_text(encoding="utf-8")
-    # 分離 header（首行）與 body
-    first_nl = text.find("\n")
-    if first_nl == -1:
-        header_line, body = text, ""
+    # 嚴格匹配 header（首行精確匹配 HEADER trim、否則視為純 body 補 header）
+    header_strip = HEADER.rstrip("\n")
+    if text.startswith(header_strip):
+        # 標準 header → 切首段
+        first_nl = text.find("\n")
+        header_line = text[:first_nl] if first_nl > -1 else text
+        body = text[first_nl + 1 :] if first_nl > -1 else ""
+        log_path.write_text(
+            header_line + "\n\n" + new_content + "\n" + body.lstrip("\n"),
+            encoding="utf-8",
+        )
     else:
-        header_line, body = text[:first_nl], text[first_nl + 1 :]
-
-    log_path.write_text(
-        header_line + "\n\n" + new_content + "\n" + body.lstrip("\n"),
-        encoding="utf-8",
-    )
+        # 非標準 → 補 header、原文整段視為 body（不切首行、防 corrupt）
+        log_path.write_text(
+            HEADER + "\n" + new_content + "\n" + text.lstrip("\n"),
+            encoding="utf-8",
+        )
 
 
 def _self_check() -> int:
@@ -76,11 +87,25 @@ def _self_check() -> int:
         for i in range(1, 6):
             assert f"test-{i}" in text, f"test-{i} 不見了"
 
-        # 4) 空 input 不接受
+        # 4) 空 input 由 main 攔（rc=2、不寫檔）— K-9 修：真實覆蓋 CLI contract
+        import io
+        original_stdin = sys.stdin
         try:
-            prepend(log, "")
-        except Exception:
-            pass  # 空 input 應該被 main() 攔；prepend() 本身容忍
+            sys.stdin = io.StringIO("")  # 空 stdin
+            rc = main([str(log)])
+            assert rc == 2, f"空 stdin 應 rc=2、實得 {rc}"
+        finally:
+            sys.stdin = original_stdin
+
+        # 5) 非標準 header log.md：K-1 修法保護
+        bad_log = Path(td) / "bad_log.md"
+        bad_log.write_text("## 2026-06-29 first-section\n- some content\n", encoding="utf-8")
+        prepend(bad_log, "## 2026-06-29 new-section\n- new content")
+        text = bad_log.read_text(encoding="utf-8")
+        assert text.startswith(HEADER.rstrip()), "K-1: 非標準 header 應自動補 standard header"
+        assert "## 2026-06-29 new-section" in text, "K-1: 新段失蹤"
+        assert "## 2026-06-29 first-section" in text, "K-1: 舊段被切爛"
+        assert "first-section\n- some content" in text, "K-1: 舊段內容跟標題被割裂"
 
     print("prepend_log.py self-check OK")
     return 0

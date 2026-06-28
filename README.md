@@ -104,7 +104,7 @@ Log / trace 位置（在 cwd 下、`.gitignore` 已 ignore `.sle/`）：
 - **不需先裝 srsx**：`/sle:init` 自帶 `.rsx/` 初始化（引擎 `scripts/sle_init.py`，零 srsx import）。只裝 sle + opsx 就能單獨用。
 - **過程**：sle 簡化（無機械關卡、無儀式）。
 - **產出**：架構/功能/產出與 rsx 同種且相容——findings/ADR/REF 寫進 `.rsx/`、能被 rsx RAG 掃到。
-- **協同演化（非位元相同）**：sle 產出合「sle↔srsx 交換契約 v0」（見 `/sle:about`）。刻意不寫 srsx 內部機械
+- **協同演化（非位元相同）**：sle 產出合「sle↔srsx 交換契約 v0.1」（見 `/sle:about`、含 notes 拆檔 known divergence）。刻意不寫 srsx 內部機械
   （`_STANDARDS`/`config.yaml`/`standards_hash`/`magnet`），改用 `.rsx/sle.lock` 標記來源。日後裝 srsx →
   跑 `rsx init` 即「認養」本專案（補那些、保留 sle 既有資產）。
 - 兩者共存：同一專案可用 rsx 跑重型 change、用 sle 跑輕量需求。

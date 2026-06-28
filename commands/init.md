@@ -5,7 +5,7 @@ description: sle 第 0 階段 — 初始化 .rsx/ 知識資產骨架（自帶、
 
 # sle / init — 初始化（建出 .rsx/）
 
-> 何時用：在**還沒有 `.rsx/`** 的專案開始用 sle。產出合「sle↔srsx 交換契約 v0」的 `.rsx/` 骨架，
+> 何時用：在**還沒有 `.rsx/`** 的專案開始用 sle。產出合「sle↔srsx 交換契約 v0.1」（notes 拆檔、與 SRSX known divergence）的 `.rsx/` 骨架，
 > 全自帶、**不依賴 srsx**。已有 `.rsx/sle.lock` 則跳過（除非 `--force`）。
 > 哲學：最少檔案、最少儀式。產出相容 rsx，過程精簡。繁中溝通、識別符英文。
 

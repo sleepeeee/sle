@@ -14,7 +14,7 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
 
 - **init（第 0 階段）+ 三階段（explore/plan/ship）+ 2 個守門 command（drift-hunt/review）+ `/sle:about`（跨切設計參考、非階段）**
   （`commands/{init,explore,plan,ship,drift-hunt,review,about}.md` → `/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`，各 self-contained）：
-  - `init`：自帶 `.rsx/` 初始化（`scripts/sle_init.py`，無 srsx 依賴）。產出合「sle↔srsx 交換契約 v0」。**新專案先跑這個。**
+  - `init`：自帶 `.rsx/` 初始化（`scripts/sle_init.py`，無 srsx 依賴）。產出合「sle↔srsx 交換契約 v0.1」（notes 拆檔、與 SRSX known divergence）。**新專案先跑這個。**
   - `explore`：吸收 opsx:explore 姿態 + 意圖逆推 + why-now + 盤本地知識(RAG→grep) + **scout pool router 找現成** + 定案。對話為主、可選知識錨定（高閾值 offer REF），不產 change 儀式檔。第 4 步「站在巨人肩膀」改為 router + 4 個 scout pool（tech / lit-light / community / video）child-ctx 蒸餾後回主代理；主 ctx 只進結論（非全 noise）。設計見 `C:/sle_speace/.rsx/decisions/ADR-03-scout-pool-router-explore-stage-4.md`。
   - `plan`：`opsx:propose` 寫一頁 → **跑 `/sle:drift-hunt` 預掃**連帶影響 → **跑 `/sle:review` 審計劃** → 使用者拍板。
   - `ship`：`opsx:apply`（Apply 紀律：debug 順序 + FAIL→PAUSE）→ **跑 `/sle:review` 審實作** → **跑 `/sle:drift-hunt` 驗掃** → `openspec validate` → `opsx:sync`/`opsx:archive` → 產出捕捉（Finding 有門檻 + 負結果/pivot + retro）→ Post-ship 資源感知 RAG 索引（掃 `.rsx/drift-hunts/` 一併）。
