@@ -49,7 +49,9 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 
 讓新的 REF/ADR/Finding 能被語義搜。**不要叫 LLM 自己解析 `nvidia-smi`**——資源偵測交給工具層：
 - `mcall doctor` 通 → **背景**跑（不阻塞 ship 收尾）：
-  `RSX_RAG_SCAN_DIRS=".rsx/knowledge;.rsx/decisions;.rsx/findings;.rsx/drift-hunts" mcall vec index --source-type rsx_ref`
+  `RSX_RAG_SCAN_DIRS=".rsx/knowledge;.rsx/decisions;.rsx/findings;.rsx/drift-hunts;openspec/changes/archive;openspec/specs" mcall vec index --source-type rsx_ref`
+  （范围扩大含 archive change artifacts 与 main specs，跟 auto_index_hook `_KNOWLEDGE_GLOBS`
+  对齐；harden-rag-infrastructure、2026-06-28）。
   indexer **內建 VRAM 餘裕守**（`RSX_INDEXER_MIN_FREE_VRAM_GB`）會自己「調用前偵測硬體 + 資源吃緊自降」，
   滿足全域資源規則、不卡前景遊戲。
 - `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`

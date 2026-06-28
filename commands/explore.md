@@ -24,16 +24,10 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 2. **why-now 兩問**：① 為何**現在**需要處理？（容工程式答，如「擋住當前 ship」）② 相對既有做法，**新資訊 / 新意**是什麼？
 3. **盤本地知識**（避免重複造輪 / 重建 REF；順序 RAG→grep→外部）：
    - `mcall doctor` 通 → `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`
-     （語義搜既有 `.rsx` 知識；結果按 id 前綴 **REF- / ADR- / F-** 分組看，別把舊 ADR 當背景知識）
-   - **SLE-5 降級**：若 `mcall vec query` exit 0 但 stdout 空回（Bash 經 mcall 已知會吞 stdout）
-     → **直呼 RAG venv python**：
-     ```
-     C:/SRSX/.venv-rag/Scripts/python.exe C:/SRSX/packs/research/scripts/rag/query.py --source-type rsx_ref --top-k 8 "<查詢>"
-     ```
-     （shared-models 紀律：embedding/RAG 共用 venv 為 `C:/SRSX/.venv-rag`，不可裸跑 system python——會 ModuleNotFoundError）
-     **不要靜默掉到 grep**（grep 是 keyword-only、會漏「同義不同詞」的知識）
+     （語義搜既有 `.rsx` 知識；`rsx_ref` 是 **catch-all** 含 REF + ADR + Finding + drift-hunt + openspec archive 過去 change artifacts + main specs；結果按 id 前綴 **REF- / ADR- / F-** 分組看）
    - 再 grep `.rsx/knowledge/` 補關鍵字（**grep = keyword-only、非語義**，別誤當等價）
    - `mcall` 不在 / doctor FAIL → 純 grep（標明只做關鍵字匹配）
+   - **SLE-5 已修**（`harden-rag-infrastructure` 2026-06-28）：mcall stdout 透傳 OK、不必降級直呼 venv（曾在 add-scout-pool-and-agent-reach 加過、本輪移除）
 4. **站在巨人肩膀**：主代理 router + scout pool 模式找現成 / prior art（**不再 inline WebSearch 拉雜訊進主 ctx**，詳見下方 § scout pool）。
 5. **攤方案定案**：把「用現成 / 自己做 / 結合優點」附取捨呈現給 user 拍板——需要正式單/多選阻斷決策才用 `AskUserQuestion`，否則對話中直接攤、讓 user 選。
 
@@ -50,7 +44,7 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 | **community** | Reddit / Twitter / V2EX / WebSearch | 啟用候選（user 明說口碑 / gotcha 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/community.md` |
 | **video** | 首選 `video-summarizer` skill；skill 不可用降級 agent-reach YouTube/B站 | 啟用候選（user 明說影片 / talk 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/video.md` |
 
-> ⚠️ **不再有 code-scout**——盤本地知識在第 3 步主代理本體做完了，第 4 步再派 code-scout 是重複勞動。SLE-5 降級鏈寫在第 3 步、不在 scout 端。
+> ⚠️ **不再有 code-scout**——盤本地知識在第 3 步主代理本體做完了，第 4 步再派 code-scout 是重複勞動。（SLE-5 已修、第 3 步 mcall 走 stdout 透傳；之前的降級鏈已移除。）
 
 ### 觸發啟發式
 
