@@ -26,7 +26,7 @@ commands/        init/explore/plan/ship + drift-hunt/review.md + about.md
 scripts/         sle_init.py sle_upgrade.py council.py sle_guard.py prepend_log.py
                                                     .rsx 初始化（sle_init 781 行）+ migration helpers（sle_upgrade 460 行、late import 子模組）+ 雙臂 CLI dispatch + ship 事件閘門 CLI + log.md 安全 prepend
 hooks/           pre_tool_use.py test_pre_tool_use.py README.md hooks.json
-                                                    PreToolUse hook（406 行 production 路徑）+ 17 case self-check 獨立檔（cap-hook-and-migration-split v0.7.1 拆分）
+                                                    PreToolUse hook（production 路徑）+ 28 case self-check 獨立檔（cap-hook-and-migration-split v0.7.1 拆分；harden-commit-guard 擴 28 case）
 prompts/         adversarial_review.md drift_hunt.md  council.py 餵兩臂的 sle-owned prompt（3 placeholder）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板

@@ -49,7 +49,8 @@ def _check_file_exists() -> int:
 
 def _check_frontmatter_name() -> int:
     try:
-        content = UPSTREAM_SKILL.read_text(encoding="utf-8", errors="replace")
+        # utf-8-sig：自動移除 Notepad 等編輯器存檔加的 BOM（SLE-13）；無 BOM 時等同 utf-8
+        content = UPSTREAM_SKILL.read_text(encoding="utf-8-sig", errors="replace")
     except Exception as exc:
         print(f"[FAIL] 讀 SKILL.md 失敗：{exc}", file=sys.stderr)
         return 2

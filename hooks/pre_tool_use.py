@@ -36,6 +36,9 @@ from pathlib import Path
 
 CHANGE_RE = re.compile(r"sle ship:\s*(\S+)")
 GIT_GLOBAL_KW = {"-C", "--git-dir", "--work-tree", "--namespace", "-c"}
+# heredoc 起始：`<<DELIM` / `<< DELIM` / `<<'DELIM'` / `<<"DELIM"` / `<<-DELIM`（SLE-23）
+# delimiter 用 [\w-]+ 容忍 dash（如 <<EOF-TAG、gemini M-2），否則該 heredoc 不被剝、body 內字面 commit 誤擋
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([\w-]+)\1")
 
 
 def _plugin_root() -> Path:
@@ -162,14 +165,15 @@ def _parse_commit_argv(argv: list[str]) -> tuple[bool, str | None, bool]:
                 has_arg = True
                 i += 2
                 continue
+        # 緊貼 -m"x" / 分隔 -am "x"。緊貼 -am"x" 刻意不接：posix=False 對含空白的緊貼引號會切碎
+        # （-am"sle ship: bar" → -am"sle / ship: / bar"），勉強接會把「互動式 fail-safe deny」變 FN 繞過、
+        # 對 trust boundary 是錯方向。維持 fall-through → 互動式 deny（fail-safe）。緊貼引號含空白屬 SLE-29 park。
         if tok == "-am" or tok.startswith("-am") or tok.startswith("-m"):
-            # combined short form: -m"msg" / -am... — simpler: if -m<value>
             if tok.startswith("-m") and len(tok) > 2:
                 msgs.append(_strip_quotes(tok[2:]))
                 has_arg = True
                 i += 1
                 continue
-            # bare -am followed by value
             if tok == "-am" and i + 1 < len(argv):
                 msgs.append(_strip_quotes(argv[i + 1]))
                 has_arg = True
@@ -199,9 +203,128 @@ def _parse_commit_argv(argv: list[str]) -> tuple[bool, str | None, bool]:
                 pass
             i += 1
             continue
+        # -F 緊貼 value（-Fmsg.txt）— gemini m-1
+        if tok.startswith("-F") and len(tok) > 2:
+            try:
+                file_msg = Path(tok[2:]).read_text(encoding="utf-8")
+                msgs.append(file_msg)
+                has_arg = True
+            except OSError:
+                pass
+            i += 1
+            continue
         i += 1
     msg = "\n\n".join(msgs) if msgs else None
     return True, msg, has_arg
+
+
+def _find_heredoc_start(line: str) -> tuple[str, bool] | None:
+    """找 line 中第一個**未在 quote 內、未被 `#` 註解**的 heredoc 起點 `<<DELIM` / `<<-DELIM`。
+    回 (delim, is_dash) 或 None。
+
+    quote/comment aware（雙臂 ship review codex C-1 + gemini C-2）：`echo "<<EOF"`、`# <<EOF`
+    內的 `<<` MUST NOT 被當 heredoc operator（否則誤剝後面真 commit → false-negative 繞過）。
+    `<<<`（here-string）不是 heredoc：`_HEREDOC_RE.match` 因 delimiter 非 `\\w` 自然不命中。
+    """
+    quote = None
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if quote:
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            i += 1
+            continue
+        if c == "#" and (i == 0 or line[i - 1].isspace()):
+            break  # 行內註解、其後不算命令
+        if c == "<" and i + 1 < n and line[i + 1] == "<":
+            m = _HEREDOC_RE.match(line, i)
+            if m:
+                return m.group(2), m.group(0).startswith("<<-")
+            i += 2
+            continue
+        i += 1
+    return None
+
+
+def _strip_heredocs(command: str) -> str:
+    """剝除**已閉合** heredoc body（`<<DELIM ... DELIM`），避免 body 內字面 `git commit`
+    被 tokenize 當真命令誤擋（SLE-23）。
+
+    line scanner（非大 regex、雙臂共識）：相容 `\\r?\\n`、`<<-` 容忍前置 tab 結束行；起點偵測
+    走 quote/comment-aware `_find_heredoc_start`（防 `echo "<<EOF"` / `# <<EOF` 誤剝）。
+    **只剝找得到閉合 delimiter 的 heredoc**；未閉合不剝（避免吃掉後續真命令、false-negative）。
+    含 `<<DELIM` 的起始行**保留**（其前的真 token 如 `git add -A &&` 要留著被 parse）。
+    ponytail: 一行單 heredoc 的 99.9% 情境；不處理一行多 heredoc。
+    """
+    lines = command.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        hd = _find_heredoc_start(line.rstrip("\r\n"))
+        if hd is None:
+            out.append(line)
+            i += 1
+            continue
+        delim, dash = hd
+        j = i + 1
+        found = False
+        while j < n:
+            body = lines[j].rstrip("\r\n")
+            check = body.lstrip("\t") if dash else body
+            if check == delim:
+                found = True
+                break
+            j += 1
+        out.append(line)  # 保留起始行
+        i = j + 1 if found else i + 1  # 閉合：跳 body+結束行；未閉合：只前進一行
+    return "".join(out)
+
+
+def _normalize_newlines(command: str) -> str:
+    """把**不在 quote 內**的換行轉成 `;`，讓多行命令被當獨立 segment（gemini C-1）；
+    同時丟棄**未在 quote 內**的 `#` 行內註解（gemini C-2：否則換行轉 `;` 後註解範圍會延長、
+    把後面真 commit 一起吃掉）。
+
+    Why：`_split_chained` 只切 `&&`/`||`/`;`/`|`、不切 `\\n`；`git add -A\\ngit commit -m "sle ship: x"`
+    會融成一段、parser 只看第一個 git（=add）→ 真 commit 繞過。先把裸換行轉 `;` 即修。
+    `#` 註解到**行尾**（非到 `;`）；故必須在此處按行尾語意丟棄、不能交給 shlex commenter（會吃過頭）。
+    ponytail: quote 追蹤不處理 `\\"` 跳脫（罕見、誤判方向保守＝多切多查、不產生繞過）；
+    `#` 僅在 word boundary（前一字元為空白 / `;` / 行首）視為註解、避免誤砍 `foo#bar`。
+    """
+    out: list[str] = []
+    quote = None
+    in_comment = False
+    for c in command:
+        if c in ("\n", "\r"):
+            in_comment = False
+            out.append(";")
+            continue
+        if in_comment:
+            continue
+        if quote:
+            out.append(c)
+            if c == quote:
+                quote = None
+            continue
+        if c in ("'", '"'):
+            quote = c
+            out.append(c)
+            continue
+        if c == "#":
+            prev = out[-1] if out else ""
+            if prev == "" or prev.isspace() or prev == ";":
+                in_comment = True
+                continue
+        out.append(c)
+    return "".join(out)
 
 
 def _split_chained(command: str) -> list[list[str]]:
@@ -286,87 +409,94 @@ def evaluate(tool_name: str, tool_input: dict, cwd: Path) -> dict:
     command = tool_input.get("command", "")
     if not isinstance(command, str) or not command.strip():
         return _allow()
-    # 切 chained command 各段、依序檢查
+    # 解析管線（順序關鍵）：剝已閉合 heredoc body（SLE-23）→ 裸換行轉 ;（gemini C-1）→ 切段
     try:
-        segments = _split_chained(command)
+        segments = _split_chained(_normalize_newlines(_strip_heredocs(command)))
     except Exception as e:
         # parser 自身壞 → safe pass + log
         print(f"[sle-guard hook] parse error: {e}", file=sys.stderr)
         return _allow()
+    # 跨**所有** segment 累積缺事件（codex C-2：不可第一段過就 return allow、後段未審繞過）
+    missing_report: list[str] = []
     for argv in segments:
         if not argv or not any(_is_git(t) for t in argv):
             continue
         is_commit, msg, has_arg = _parse_commit_argv(argv)
         if not is_commit:
             continue
-        # 一般 commit（msg 不含 sle ship:）→ safe pass
+        # 一般 commit（msg 不含 sle ship:）→ 略過此段、續查其他段
         if msg is not None and not CHANGE_RE.search(msg):
             continue
-        # 互動式 commit（無 -m/-F）：sle 專案內 deny（v3 gemini C-1 採納：用 _find_sle_root 向上遞迴）
+        # 互動式 commit（無 -m/-F）：sle 專案內 deny（_find_sle_root 向上遞迴）
         if not has_arg:
             if _find_sle_root(cwd) is not None:
                 return _deny(
                     "sle 專案 commit 請用 -m 顯式 message 以供機械審查"
                     "（範例：git commit -m 'sle ship: <change>' 或 'wip'）"
                 )
-            return _allow()
+            continue
         # 有 msg + 含 sle ship: → ship gate
-        m = CHANGE_RE.search(msg or "")
-        if not m:
-            return _allow()
-        change = m.group(1)
-        # 非 SLE 專案 → safe pass + warn（v3 gemini C-1：向上遞迴找 root；子目錄 commit 也通）
+        # SLE-25：抽**所有** change name、逐一查（防 `-m x -m y` 夾帶未審 change）
+        changes = CHANGE_RE.findall(msg or "")
+        if not changes:
+            continue
+        # 非 SLE 專案 → safe pass + warn（向上遞迴找 root；同 cwd 故所有段共用、可直接 return）
         root = _find_sle_root(cwd)
         if root is None:
             print(
-                f"[sle-guard hook] cwd={cwd} 與祖先目錄無 .rsx/sle.lock、skip ship gate（change={change}）",
+                f"[sle-guard hook] cwd={cwd} 與祖先目錄無 .rsx/sle.lock、skip ship gate（changes={changes}）",
                 file=sys.stderr,
             )
             return _allow()
-        # switch-review-to-file-path-mode：SLE_BYPASS_GUARD scope-to-change 救援（v3 採納）
-        bypass_ok, bypass_reason = _bypass_matches(change)
-        if bypass_ok:
-            _bypass_log(change, root)
-            print(
-                f"\033[1;33m[SLE_BYPASS_GUARD]\033[0m change={change} bypass 放行；"
-                f"bypass 為 dogfood / 救援用、勿習慣性啟用、ship 完 SHALL `unset SLE_BYPASS_GUARD`",
-                file=sys.stderr,
-            )
-            return _allow(f"sle ship gate: {change} SLE_BYPASS_GUARD 匹配、放行（appended bypass_used event）")
-        if bypass_reason == "reject_global":
-            print(
-                "[sle-guard hook] \033[1;31mSLE_BYPASS_GUARD=1 已棄用\033[0m、"
-                "必須等於 commit msg 中的 change name（scope-to-change），仍走原 guard.jsonl 機制",
-                file=sys.stderr,
-            )
-        elif bypass_reason.startswith("mismatch:"):
-            env_val = bypass_reason.split(":", 1)[1]
-            print(
-                f"[sle-guard hook] SLE_BYPASS_GUARD={env_val!r} 與 commit change={change!r} 不符、忽略",
-                file=sys.stderr,
-            )
-        # ship gate：查兩個事件（v3 ship review M-1：distinguish corrupt vs missing）
-        rc_review = _check_event(change, "ship", "review_done", root)
-        rc_drift = _check_event(change, "ship", "drift_hunt_done", root)
-        # corrupt（rc=2）優先：spec 寫 corrupt → safe deny + msg「檢查或刪重建」
-        if rc_review == 2 or rc_drift == 2:
-            return _deny(
-                f"sle ship gate: change={change} guard.jsonl corrupt 或讀取失敗（rc_review={rc_review}, rc_drift={rc_drift}）。"
-                f"檢查 .rsx/run/guard.jsonl 內容、或刪除後重跑 /sle:review + /sle:drift-hunt"
-            )
-        if rc_review == 0 and rc_drift == 0:
-            return _allow(f"sle ship gate: {change} 雙事件齊、放行")
-        missing = []
-        if rc_review != 0:
-            missing.append("review_done")
-        if rc_drift != 0:
-            missing.append("drift_hunt_done")
+        for change in changes:
+            # switch-review-to-file-path-mode：SLE_BYPASS_GUARD scope-to-change 救援
+            bypass_ok, bypass_reason = _bypass_matches(change)
+            if bypass_ok:
+                _bypass_log(change, root)
+                print(
+                    f"\033[1;33m[SLE_BYPASS_GUARD]\033[0m change={change} bypass 放行；"
+                    f"bypass 為 dogfood / 救援用、勿習慣性啟用、ship 完 SHALL `unset SLE_BYPASS_GUARD`",
+                    file=sys.stderr,
+                )
+                continue
+            if bypass_reason == "reject_global":
+                print(
+                    "[sle-guard hook] \033[1;31mSLE_BYPASS_GUARD=1 已棄用\033[0m、"
+                    "必須等於 commit msg 中的 change name（scope-to-change），仍走原 guard.jsonl 機制",
+                    file=sys.stderr,
+                )
+            elif bypass_reason.startswith("mismatch:"):
+                env_val = bypass_reason.split(":", 1)[1]
+                print(
+                    f"[sle-guard hook] SLE_BYPASS_GUARD={env_val!r} 與 commit change={change!r} 不符、忽略",
+                    file=sys.stderr,
+                )
+            # ship gate：查兩個事件（ship review M-1：distinguish corrupt vs missing）
+            rc_review = _check_event(change, "ship", "review_done", root)
+            rc_drift = _check_event(change, "ship", "drift_hunt_done", root)
+            # corrupt（rc=2）優先 fail-fast：safe deny
+            if rc_review == 2 or rc_drift == 2:
+                return _deny(
+                    f"sle ship gate: change={change} guard.jsonl corrupt 或讀取失敗（rc_review={rc_review}, rc_drift={rc_drift}）。"
+                    f"檢查 .rsx/run/guard.jsonl 內容、或刪除後重跑 /sle:review + /sle:drift-hunt"
+                )
+            if rc_review == 0 and rc_drift == 0:
+                continue
+            miss = []
+            if rc_review != 0:
+                miss.append("review_done")
+            if rc_drift != 0:
+                miss.append("drift_hunt_done")
+            missing_report.append(f"{change}: 缺 {miss}")
+    # 所有 segment / change 掃完才裁決（codex C-2：不可提早 return allow、否則後段 commit 繞過）
+    if missing_report:
         sle_guard = _sle_guard_py()
+        detail = "; ".join(missing_report)
         return _deny(
-            f"sle ship gate: change={change} ship 階段缺事件 {missing}。"
+            f"sle ship gate: ship 階段缺事件 [{detail}]。"
             f"修法：跑 /sle:review + /sle:drift-hunt（建議）、"
             f"或手動 `python {sle_guard} append "
-            f"'{{\"event\":\"<missing>\",\"phase\":\"ship\",\"change\":\"{change}\"}}'`"
+            f"'{{\"event\":\"<missing>\",\"phase\":\"ship\",\"change\":\"<change>\"}}'`"
         )
     return _allow()
 
