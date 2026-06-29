@@ -93,6 +93,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 ## 出口
 
 - drift-hunts/<id>.md 寫入完成
-- verdict 攤給 user
+- verdict 攤給 user（或 unattended 模式自動 append 進 proposal）
 - 若是 `/sle:plan` 預掃 → 附 verdict 進 proposal.md 連帶影響段、給雙臂審查看到
-- 若是 `/sle:ship` 驗掃 → 在 ship 出口前 user review
+- 若是 `/sle:ship` 驗掃 → 寫 guard event + 主代理依 type 分流驗證後修
+- **SHALL append guard event**（add-review-event-gate 後紀律）：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）

@@ -23,7 +23,7 @@ sle 保留靈魂、砍掉儀式：
 
 **時間分配理想：80% 想清楚 / 探索邊界 / 建計劃，20% 做。**
 
-## 守門哲學：只靠兩個工具，零機械 gate
+## 守門哲學：兩個工具 + 一個事件閘門
 
 1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（ADR-01：允許 background + 必收尾、擋 fire-and-forget）。
    穩定走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`、缺一臂補 `Agent(subagent_type="Explore")`、雙臂全壞跟 user 攤牌不假裝雙視角。
@@ -33,7 +33,9 @@ sle 保留靈魂、砍掉儀式：
 2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。
    `--arm` 預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行（recall 翻倍）。
 
-唯一機械關卡 = `openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）。其餘全靠這兩工具 + 你的判斷。
+3. **ship 事件閘門**（add-review-event-gate 2026-06-29）= PreToolUse hook + `.sle/guard.jsonl` 事件流：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.sle/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。F-005 教訓的機械強制版（極小 scope、不查 verdict 內容、不擋 push、踩到再開新 change 升級）。
+
+機械關卡：`openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）+ ship 事件閘門。其餘全靠這兩工具 + 你的判斷。
 
 ## sle ↔ srsx 交換契約 v0.1
 
@@ -81,7 +83,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡、但無 gate：openspec change artifacts（proposal/tasks/spec）+ `.sle/council_log.jsonl`（雙臂留痕、含 token usage）+ `.sle/council_traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f）+ `.rsx/` findings/ADR/REF + `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。
+每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29）：openspec change artifacts（proposal/tasks/spec）+ `.sle/council_log.jsonl`（雙臂留痕、含 token usage）+ `.sle/council_traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f）+ `.sle/guard.jsonl`（ship 事件、PreToolUse hook 查）+ `.rsx/` findings/ADR/REF + `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。
 
 ## 全域規範
 

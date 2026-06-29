@@ -79,3 +79,4 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 - jsonl 紀錄完整
 - 無嚴重疑慮 → 進下一階段（plan→ship 或 ship→archive）
 - 有嚴重疑慮 → 回工修改、再跑一輪
+- **SHALL append guard event**（add-review-event-gate 後紀律）：跑完 review SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）

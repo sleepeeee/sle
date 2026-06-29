@@ -1,8 +1,8 @@
 # sle — Simple Lazy Engineering（極簡研發流）
 
-rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`opsx:*`）為底層，
-砍掉所有 schema / gate / checkbox / ledger / crossref 儀式——只靠**雙臂對抗審查**和**漂移獵人**守門，
-其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
+rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`opsx:*`）為底層、
+砍掉繁重儀式——靠**雙臂對抗審查**、**漂移獵人**和 **ship 階段事件閘門**（add-review-event-gate
+2026-06-29）三層守門，其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
 
 設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 command 自包含）。
 
@@ -20,10 +20,11 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 ## 結構
 
 ```
-.claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source）
+.claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source、含 hooks 段註冊 PreToolUse）
 commands/        init/explore/plan/ship + drift-hunt/review.md + about.md
                                                     6 個工作流 + 守門 command + /sle:about（跨切設計參考）
-scripts/         sle_init.py council.py             自帶 .rsx 初始化引擎 + 雙臂 CLI dispatch
+scripts/         sle_init.py council.py sle_guard.py    .rsx 初始化引擎 + 雙臂 CLI dispatch + ship 事件閘門 CLI
+hooks/           pre_tool_use.py README.md           PreToolUse hook（ship commit 事件閘門、add-review-event-gate）
 prompts/         adversarial_review.md drift_hunt.md  council.py 餵兩臂的 sle-owned prompt（3 placeholder）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板
@@ -98,11 +99,12 @@ Log / trace 位置（在 cwd 下、`.gitignore` 已 ignore `.sle/`）：
 | `.sle/council_log.jsonl` | master log（主代理整合階段合併寫入、含 Explore fallback）|
 | `.sle/live.<arm>.log` / `.sle/live.codex.{out,err}.log` | mid-run live tee（`tail -f` 看進度）|
 | `.sle/council_traces/<ts>-<arm>.log` | structured trace（prompt head + stdout + stderr + exit + duration + token usage、size cap 1MB newline-bounded）|
+| `.sle/guard.jsonl` | ship 階段事件閘門（add-review-event-gate）—review/drift-hunt 跑完 append 事件、PreToolUse hook 查事件決定是否擋 commit |
 
 ## 與 rsx 的關係
 
 - **不需先裝 srsx**：`/sle:init` 自帶 `.rsx/` 初始化（引擎 `scripts/sle_init.py`，零 srsx import）。只裝 sle + opsx 就能單獨用。
-- **過程**：sle 簡化（無機械關卡、無儀式）。
+- **過程**：sle 簡化（只剩 ship 階段事件閘門當機械關卡、其餘無儀式）。
 - **產出**：架構/功能/產出與 rsx 同種且相容——findings/ADR/REF 寫進 `.rsx/`、能被 rsx RAG 掃到。
 - **協同演化（非位元相同）**：sle 產出合「sle↔srsx 交換契約 v0.1」（見 `/sle:about`、含 notes 拆檔 known divergence）。刻意不寫 srsx 內部機械
   （`_STANDARDS`/`config.yaml`/`standards_hash`/`magnet`），改用 `.rsx/sle.lock` 標記來源。日後裝 srsx →

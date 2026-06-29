@@ -16,13 +16,17 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 **FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
 列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
 
-## 2. 雙臂審實作
+## 2. 雙臂審實作（SHALL、F-005 教訓不可省）
 
 跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」），餵 `git diff`。`/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律（ADR-01），ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
 
-## 3. 漂移獵人驗掃
+**SHALL append guard event**（add-review-event-gate 後）：review 完成 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"ship","change":"<name>"}'`；否則第 5 步 commit 會被 PreToolUse hook 擋。
+
+## 3. 漂移獵人驗掃（SHALL、F-005 教訓不可省）
 
 跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`），餵實際 `git diff` 範圍找實際漂移（寫死的舊路徑 / 失效引用 / 新舊相容問題）。落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
+
+**SHALL append guard event**（add-review-event-gate 後）：drift-hunt 完成 SHALL append `drift_hunt_done` ship 事件；否則第 5 步 commit 會被 PreToolUse hook 擋。
 
 ## 4. 唯一機械關卡
 

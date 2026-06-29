@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## 這是什麼
 
 sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的 Claude Code plugin。
-以 OpenSpec（`opsx:*`）為底層，但**砍掉**所有 schema / gate / checkbox / ledger / crossref 儀式——
-只靠**兩個守門工具**（雙臂對抗審查 + 漂移獵人）+ LLM 判斷。哲學：ponytail（最少檔案/儀式）、**80% 想清楚 20% 做**。
+以 OpenSpec（`opsx:*`）為底層、砍掉繁重儀式（schema / checkbox / ledger / crossref）——
+靠**雙臂對抗審查**、**漂移獵人**和 **ship 階段事件閘門**（add-review-event-gate 2026-06-29）三層守門 + LLM 判斷。哲學：ponytail（最少檔案/儀式）、**80% 想清楚 20% 做**。
 
 > 設計動機 / 守門哲學 / 交換契約 / 時機地圖 / 規範 → `/sle:about`（`commands/about.md`，跨切設計參考；無中央 SOP 檔）。rsx 本體在 `C:\SRSX`。
 
@@ -25,6 +25,7 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
 - **`scripts/council.py`**：雙臂審查的 CLI dispatch（harden v2 + ADR-02 後）。codex 走 `--json` JSONL 串流（thread.started 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock、E-2 實證）+ thread.join 防 race（M-1）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm、兩臂通用）+ stderr 捕獲入 log + 真實 gemini rc（pty.wait）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（>16k 字元降級防 ARG_MAX、E-3 實證 agy 無 stdin/file 繞道）+ live tee `.sle/live.<arm>.log`（mid-run tail -f）+ structured trace `.sle/council_traces/<ts>-<arm>.log`（含 token usage、size cap 1MB newline-bounded）+ per-arm log 分流。exit code：0/3=不可用/4=timeout/5=weak/6=rate-limit/7=silent-arm。env vars 見 README 表（SLE_EARLY_FAIL_S / SLE_RATE_LIMIT_RETRY_S / SLE_COUNCIL_TRACE / SLE_GEMINI_PROMPT_LIMIT）。
 - **`prompts/{adversarial_review,drift_hunt}.md`**：council.py 餵兩臂的 sle-owned prompt（3 placeholder：`{{TARGET_LABEL}}` / `{{USER_FOCUS}}` / `{{REVIEW_INPUT}}`，主代理替換）。`adversarial_review.md` 抄 codex plugin v1.0.4 改寫繁中極簡；`drift_hunt.md` 承襲 SRSX L-009 v6 對話式（dogfood 4x recall）。
 - **`prompts/scouts/{tech,lit-light,community,video}.md`**（add-scout-pool-and-agent-reach 新增）：sle:explore stage 4 scout pool 模板、主代理 dispatch Explore subagent 用、child-ctx 蒸餾。4 個 placeholder（ONE_LINE_WHAT / WHY_NOW / DECISION_CRITERIA / LOCAL_KNOWLEDGE）；主代理 dispatch 前自檢空欄、scout 端 INVALID_BRIEF 兜底。預設候選 tech + lit-light；community / video 屬「user 明說才啟」；v1 預設並行上限 2 scout、fan-out ≥3 須攤 cost。詳 ADR-03。
+- **`scripts/sle_guard.py` + `hooks/pre_tool_use.py`**（add-review-event-gate 2026-06-29）：ship 階段事件閘門最小機械強制——review/drift-hunt 跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append <event-json>` 寫 `.sle/guard.jsonl`；ship commit（msg 含 `sle ship:`）前 PreToolUse hook（plugin root `hooks/pre_tool_use.py`）shlex argv-parse 攔 Bash、查 guard.jsonl 缺事件 deny + actionable msg。設計重點：shlex argv parse 防 chained / quoting 繞過、change name regex `\S+` 支援 dash、互動式 commit 在 sle 專案 deny、非 SLE 專案 / 一般 commit + exception → safe pass、ship commit + 缺 / 損壞 / exception → safe deny、不擋 push、不查 verdict 內容（踩到再升級）。F-005 教訓的機械版（F-006 教訓拆小 change 重啟）。
 - **`templates/{finding,adr,ref,drift-hunt}.md`**（追溯產出模板）：兼容 `.rsx` 的最小 schema。`drift-hunt.md` 新增：frontmatter（id/date/scope/hunter/findings_count）+ Hunter 原始清單表 + 主代理驗證表 + Verdict 段。
   注意：`sle:init` 的初始化模板**內聯在 `sle_init.py`**，不在此（兩類用途不同）。
 - **`.claude-plugin/`**：`plugin.json`（manifest）+ `marketplace.json`（directory source 指向本 repo）。
@@ -43,9 +44,9 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
   改 `C:\sle` → `plugin.json` version 遞增 → `/plugin update sle@sle` → `/reload-plugins`（或重啟 session）。
   （懶人版：`/plugin uninstall sle@sle` + `/plugin install sle@sle` + `/reload-plugins`。）
   bump version 同時是**分發紀律**——別人也靠版本號變化才收得到更新。
-  **加 command/script/template/prompt 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
-  description + `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）。
-  ⚠️ `.claude-plugin/plugin.json` / `marketplace.json` 受 ARS scope-guard hook 保護、agent 改不動 → **需手動編輯**。
+  **加 command/script/template/prompt/hooks 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
+  description + `plugin.json` hooks 段（add-review-event-gate 後）+ `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）+ `hooks/` 目錄 + `scripts/sle_guard.py` 等新 script。
+  ⚠️ `.claude-plugin/plugin.json` / `marketplace.json` / `hooks/hooks.json` 受 ARS scope-guard hook 保護、agent 改不動 → **需手動編輯**。
 - **觸發＝plugin command**：`/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`（規則：`commands/<檔名>.md` → `/<plugin>:<檔名>`，**無子目錄**）。手動觸發、不自動。
   曾試 skill 形式，但 plugin **skill 的補全名是裸 `/explore`**（Claude Code 不自動加 `sle:` 前綴）、會撞系統既有 `opsx:explore` 等，故定為 command（git 史有完整經過）。
 - **雙臂召喚**（ADR-01 後）：council.py 為主、`Agent(codex:codex-rescue)‖Agent(gemini:gemini-rescue)` 為降級。
