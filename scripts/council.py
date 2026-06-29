@@ -66,10 +66,25 @@ EXIT_RATE_LIMIT = 6
 EXIT_SILENT = 7
 
 # ---- env config ----
-EARLY_FAIL_S = int(os.environ.get("SLE_EARLY_FAIL_S", "60"))
-RATE_LIMIT_RETRY_S = int(os.environ.get("SLE_RATE_LIMIT_RETRY_S", "30"))
+def _safe_env_int(key: str, default: int) -> int:
+    """env 空字串 / 非整數 → 回 default（ship review gemini M-2 防 ValueError crash）。"""
+    val = os.environ.get(key, "").strip()
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+EARLY_FAIL_S = _safe_env_int("SLE_EARLY_FAIL_S", 60)
+RATE_LIMIT_RETRY_S = _safe_env_int("SLE_RATE_LIMIT_RETRY_S", 30)
 COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
-GEMINI_PROMPT_LIMIT = int(os.environ.get("SLE_GEMINI_PROMPT_LIMIT", "16000"))
+GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
+# switch-review-to-file-path-mode：file-path mode 後 prompt 該 ≤ 8000、兩臂共用機械 gate
+SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
+# 跨 root 場景：user 用 env 加額外 workspace dir（agy --add-dir 多次）
+SLE_GEMINI_EXTRA_DIRS = [d.strip() for d in os.environ.get("SLE_GEMINI_EXTRA_DIRS", "").split(os.pathsep) if d.strip()]
 
 _RATE_LIMIT_RE = re.compile(r"rate.?limit|429|quota.?exceed", re.I)
 
@@ -303,13 +318,23 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
     except ImportError as exc:
         raise _ArmUnavailable(f"pywinpty 不可用（{exc}）；pip install pywinpty") from exc
 
+    # switch-review-to-file-path-mode（v2 codex C-2 + gemini C-3 + v3 C-2 採納、ship m-1 共識）：
+    # (a) --dangerously-skip-permissions：file-path mode 下 agy 跨 root 讀檔可能彈 y/n 卡死
+    # (b) --add-dir <cwd> + SLE_GEMINI_EXTRA_DIRS：workspace 顯式含 cwd + user 加額外 root
+    # (c) os.chdir(cwd) best-effort + finally restore（PtyProcess.spawn 無 cwd kwarg）
+    argv = [agy, "--dangerously-skip-permissions", "--add-dir", str(cwd)]
+    for extra in SLE_GEMINI_EXTRA_DIRS:
+        argv += ["--add-dir", extra]
+    argv += ["-p", prompt, "--print-timeout", f"{max(timeout - 10, 30)}s"]
+    _orig_cwd = os.getcwd()
     try:
-        pty = winpty.PtyProcess.spawn(
-            [agy, "-p", prompt, "--print-timeout", f"{max(timeout - 10, 30)}s"],
-            dimensions=(50, 220),
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise _ArmUnavailable(f"ConPTY spawn 失敗（{exc}）") from exc
+        os.chdir(str(cwd))
+        try:
+            pty = winpty.PtyProcess.spawn(argv, dimensions=(50, 220))
+        except Exception as exc:  # noqa: BLE001
+            raise _ArmUnavailable(f"ConPTY spawn 失敗（{exc}）") from exc
+    finally:
+        os.chdir(_orig_cwd)
 
     live_fp = _setup_live_log(cwd, "gemini")
     chunks: list[str] = []
@@ -688,6 +713,8 @@ def main() -> int:
     ap.add_argument("--prompt-file")
     ap.add_argument("--cwd", default=".")
     ap.add_argument("--timeout", type=int, default=1200)
+    ap.add_argument("--prompt-limit", type=int, default=None,
+                    help="prompt-file 字元數上限（CLI > env SLE_PROMPT_LIMIT > 8000）；switch-review-to-file-path-mode v2 加")
     ap.add_argument("--self-check", action="store_true")
     a = ap.parse_args()
     if a.self_check:
@@ -695,6 +722,16 @@ def main() -> int:
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
+    # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
+    limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
+    if limit > 0 and len(prompt) > limit:
+        print(
+            f"[ARM-UNAVAILABLE: {a.arm}] prompt-file 字元數 {len(prompt)} > {limit} "
+            f"上限；file-path mode 該列路徑 + 摘要、不貼全文。修法：縮摘要 / 列檔案路徑讓 reviewer 自讀 / "
+            f"--prompt-limit N 覆寫（debug only）",
+            file=sys.stderr,
+        )
+        return EXIT_UNAVAILABLE
     return run_arm(a.arm, prompt, Path(a.cwd).resolve(), a.timeout)
 
 

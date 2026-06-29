@@ -45,7 +45,72 @@ def _sle_guard_py() -> Path:
 
 
 def _has_dot_sle(cwd: Path) -> bool:
+    """legacy 直接判斷、保留 backward compat；新邏輯 SHALL 用 _find_sle_root。"""
     return (cwd / ".sle").is_dir()
+
+
+def _find_sle_root(cwd: Path) -> Path | None:
+    """switch-review-to-file-path-mode v2 gemini C-1 / v3 gemini C-1 / ship M-1 採納：
+    向上遞迴爬父目錄找含 `.sle/` 的最近 root。
+    用 cur.parent == cur 自然終止（磁碟根、絕對安全、不會無限）；
+    棄用 max_depth=20 人工硬限（超深 monorepo 會被誤判非 sle 專案、ship gemini M-1）。
+    """
+    cur = cwd.resolve()
+    while True:
+        if (cur / ".sle").is_dir():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _bypass_matches(change: str) -> tuple[bool, str]:
+    """檢查 SLE_BYPASS_GUARD env（switch-review-to-file-path-mode、scope-to-change）。
+    回 (matched, reason)：
+    - env 未設 / 空 → (False, "")
+    - env == "1" → (False, "reject_global")（拒絕全域 bypass、v3 共識）
+    - env == change → (True, "matched")
+    - env 其他 → (False, "mismatch:{env_value}")
+    """
+    env = os.environ.get("SLE_BYPASS_GUARD", "").strip()
+    if not env:
+        return False, ""
+    if env == "1":
+        return False, "reject_global"
+    if env == change:
+        return True, "matched"
+    return False, f"mismatch:{env}"
+
+
+def _bypass_log(change: str, root: Path) -> None:
+    """best-effort append `bypass_used` event 至 guard.jsonl（v3 gemini C-3 Catch-22 採納：
+    不可 raise、guard.jsonl 損壞時也不阻 commit）。"""
+    import subprocess
+    from datetime import datetime, timezone
+
+    payload = json.dumps({
+        "event": "bypass_used",
+        "phase": "ship",
+        "change": change,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    })
+    try:
+        cp = subprocess.run(
+            [sys.executable, str(_sle_guard_py()), "append", payload],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        # ship review codex M-1：rc != 0 也要透明 warning（不只是 exception）
+        if cp.returncode != 0:
+            stderr_head = (cp.stderr or "").strip()[:200]
+            print(
+                f"[sle-guard hook] bypass_used append rc={cp.returncode} (best-effort skipped) stderr={stderr_head!r}",
+                file=sys.stderr,
+            )
+    except Exception as e:  # noqa: BLE001
+        print(f"[sle-guard hook] bypass_used append best-effort failed: {e!r}", file=sys.stderr)
 
 
 def _is_git(token: str) -> bool:
@@ -149,8 +214,13 @@ def _split_chained(command: str) -> list[list[str]]:
     不會切 token。用 shlex.shlex(punctuation_chars=True) 才能讓 punctuation 即使貼著
     token 也分離。
     """
+    # switch-review-to-file-path-mode ship gemini C-1（信心 1.0、致命）：
+    # Windows posix=True 會把 `git commit -F C:\path\msg.txt` 的反斜線當 escape 吞掉、
+    # Path.read_text 失敗 → msg=None+has_arg=True → 走 _allow() 繞過守門。
+    # Windows 用 posix=False（保留反斜線字面）；其他平台保留 posix=True。
+    is_posix = (os.name != "nt")
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(command, posix=is_posix, punctuation_chars=True)
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
@@ -235,9 +305,9 @@ def evaluate(tool_name: str, tool_input: dict, cwd: Path) -> dict:
         # 一般 commit（msg 不含 sle ship:）→ safe pass
         if msg is not None and not CHANGE_RE.search(msg):
             continue
-        # 互動式 commit（無 -m/-F）：sle 專案內 deny
+        # 互動式 commit（無 -m/-F）：sle 專案內 deny（v3 gemini C-1 採納：用 _find_sle_root 向上遞迴）
         if not has_arg:
-            if _has_dot_sle(cwd):
+            if _find_sle_root(cwd) is not None:
                 return _deny(
                     "sle 專案 commit 請用 -m 顯式 message 以供機械審查"
                     "（範例：git commit -m 'sle ship: <change>' 或 'wip'）"
@@ -248,16 +318,39 @@ def evaluate(tool_name: str, tool_input: dict, cwd: Path) -> dict:
         if not m:
             return _allow()
         change = m.group(1)
-        # 非 SLE 專案 → safe pass + warn
-        if not _has_dot_sle(cwd):
+        # 非 SLE 專案 → safe pass + warn（v3 gemini C-1：向上遞迴找 root；子目錄 commit 也通）
+        root = _find_sle_root(cwd)
+        if root is None:
             print(
-                f"[sle-guard hook] cwd={cwd} 無 .sle/、skip ship gate（change={change}）",
+                f"[sle-guard hook] cwd={cwd} 與祖先目錄無 .sle/、skip ship gate（change={change}）",
                 file=sys.stderr,
             )
             return _allow()
+        # switch-review-to-file-path-mode：SLE_BYPASS_GUARD scope-to-change 救援（v3 採納）
+        bypass_ok, bypass_reason = _bypass_matches(change)
+        if bypass_ok:
+            _bypass_log(change, root)
+            print(
+                f"\033[1;33m[SLE_BYPASS_GUARD]\033[0m change={change} bypass 放行；"
+                f"bypass 為 dogfood / 救援用、勿習慣性啟用、ship 完 SHALL `unset SLE_BYPASS_GUARD`",
+                file=sys.stderr,
+            )
+            return _allow(f"sle ship gate: {change} SLE_BYPASS_GUARD 匹配、放行（appended bypass_used event）")
+        if bypass_reason == "reject_global":
+            print(
+                "[sle-guard hook] \033[1;31mSLE_BYPASS_GUARD=1 已棄用\033[0m、"
+                "必須等於 commit msg 中的 change name（scope-to-change），仍走原 guard.jsonl 機制",
+                file=sys.stderr,
+            )
+        elif bypass_reason.startswith("mismatch:"):
+            env_val = bypass_reason.split(":", 1)[1]
+            print(
+                f"[sle-guard hook] SLE_BYPASS_GUARD={env_val!r} 與 commit change={change!r} 不符、忽略",
+                file=sys.stderr,
+            )
         # ship gate：查兩個事件（v3 ship review M-1：distinguish corrupt vs missing）
-        rc_review = _check_event(change, "ship", "review_done", cwd)
-        rc_drift = _check_event(change, "ship", "drift_hunt_done", cwd)
+        rc_review = _check_event(change, "ship", "review_done", root)
+        rc_drift = _check_event(change, "ship", "drift_hunt_done", root)
         # corrupt（rc=2）優先：spec 寫 corrupt → safe deny + msg「檢查或刪重建」
         if rc_review == 2 or rc_drift == 2:
             return _deny(
@@ -485,10 +578,51 @@ def _self_check() -> int:
             "allow",
         )
 
+        # 13. 子目錄 commit 仍走守門（v3 gemini C-1 致命、向上遞迴）
+        subdir = cwd / "openspec" / "changes" / "foo"
+        subdir.mkdir(parents=True)
+        _test(
+            "13_subdir_ship_with_events",
+            {"tool_name": "Bash", "tool_input": {"command": 'git commit -m "sle ship: foo"'}},
+            subdir,
+            "allow",  # case 12 已 append 兩事件、子目錄向上遞迴也找得到
+        )
+
+        # 14. 子目錄互動式 commit 也 deny（v3 gemini C-1）
+        _test(
+            "14_subdir_interactive_deny",
+            {"tool_name": "Bash", "tool_input": {"command": "git commit"}},
+            subdir,
+            "deny",
+        )
+
+        # 15. SLE_BYPASS_GUARD scope-to-change 匹配 → allow（switch-review-to-file-path-mode）
+        with tempfile.TemporaryDirectory() as td3:
+            cwd3 = Path(td3)
+            (cwd3 / ".sle").mkdir()
+            os.environ["SLE_BYPASS_GUARD"] = "bar"
+            try:
+                _test(
+                    "15_bypass_matched",
+                    {"tool_name": "Bash", "tool_input": {"command": 'git commit -m "sle ship: bar"'}},
+                    cwd3,
+                    "allow",  # 缺事件、但 bypass 匹配放行
+                )
+                # 16. SLE_BYPASS_GUARD=1 拒絕（不可全域 bypass）
+                os.environ["SLE_BYPASS_GUARD"] = "1"
+                _test(
+                    "16_bypass_1_rejected",
+                    {"tool_name": "Bash", "tool_input": {"command": 'git commit -m "sle ship: bar"'}},
+                    cwd3,
+                    "deny",  # =1 拒絕、走原邏輯、缺事件 deny
+                )
+            finally:
+                os.environ.pop("SLE_BYPASS_GUARD", None)
+
     if fails:
         print(f"[hook self_check] FAIL: {fails}", file=sys.stderr)
         return 1
-    print("pre_tool_use.py self_check OK (12 cases passed)")
+    print("pre_tool_use.py self_check OK (16 cases passed)")
     return 0
 
 

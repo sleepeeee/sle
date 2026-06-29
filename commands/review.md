@@ -24,11 +24,21 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
   - **plan 審計劃**：「挑計劃毛病——未列風險、漏案例、是否最小化、有無過度設計、scope 是否合理」
   - **ship 審實作**：「挑實作毛病——是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」
   - **ad-hoc**：user 引導確認審什麼、套對應 frame；或自由聚焦
-- **構建 prompt 檔**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/adversarial_review.md` → 替換 placeholder：
+- **構建 prompt 檔（file-path mode、switch-review-to-file-path-mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/adversarial_review.md` → 替換 placeholder：
   - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述
   - `{{USER_FOCUS}}` = 對應 frame 文字
-  - `{{REVIEW_INPUT}}` = proposal/design/specs/tasks/diff/被審內容
+  - `{{REVIEW_INPUT}}` = **檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus**（MUST NOT 貼 proposal/spec/diff 全文）。範本：
+    ```
+    請先 Read 以下檔案、再依下方 focus 給 verdict：
+      1. <絕對路徑 1>
+      2. <絕對路徑 2>
+      ...
+    改動摘要（≤300 字）：<...>
+    ```
+  - 若有 git diff 要審：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff、v3 gemini C-4）→ `git diff HEAD > <cwd>/.sle/tmp/<change>-diff.txt` → 把暫存檔絕對路徑列入；新檔（add -N 後仍無對照）改列原檔路徑標註「新檔 / 全文即 diff」
+  - **ad-hoc 場景**：user 描述 / 貼 context、主代理 SHALL **自動寫進 `<cwd>/.sle/tmp/adhoc-<ts>.md`**、把路徑列入；user 明說不要落檔則 fail loud 告知需路徑；ad-hoc review 結束 SHALL 刪除該暫存檔（user 指定 `--keep` 才保留）
 - 替換後寫入 `<cwd>/.sle/tmp/review-prompt.md`
+- **prompt 字元數 SHALL ≤ 8000**（CLI `--prompt-limit N` > env `SLE_PROMPT_LIMIT` > 預設 8000）；council.py 機械預檢、超 → exit 3 fail loud、不重組
 
 ### 2. 依 `--arm` 派發
 
@@ -52,6 +62,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 
 ### 3. 主代理整合 verdict
 
+- **格式檢查（防偷懶、switch-review-to-file-path-mode 加）**：兩臂 verdict SHALL 含「已讀證據」段、列 2-5 個非 prompt 檔案的 `file:line`；每個 Critical/Major SHALL 至少引用 1 個檔案行號。**主代理只檢格式（regex），不驗內容真偽**；格式不符 → 視同 weak verdict、要求重跑
 - **基本整合**：兩方一致 PROCEED → 通過；任一臂 Critical → 阻擋下一階段（plan→ship / ship→archive）、要求修到通過
 - **衝突攤牌**：兩臂 verdict 不一致時（**一 PROCEED / 一 FAIL** 或 **評分差 ≥ 3 分**），主代理 SHALL：
   1. 列出兩方分歧的具體 finding

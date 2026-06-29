@@ -78,7 +78,10 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
 | `SLE_EARLY_FAIL_S` | `60` | 60s 0 event/chunk 就提早 fail（exit 7 silent-arm）；設 0 完全關閉早夭、等到 timeout |
 | `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
-| `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數預檢（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
+| `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
+| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（switch-review-to-file-path-mode、file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud |
+| `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>` |
+| `SLE_BYPASS_GUARD` | `""` | hook bypass scope-to-change：值 SHALL == commit msg 中的 change name（不接受 `=1`）；放行時 append `bypass_used` event + 顯眼 stderr warning；ship 完 SHALL `unset` |
 
 Exit codes（council.py → 主代理降級判斷）：
 

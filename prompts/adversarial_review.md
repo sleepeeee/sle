@@ -4,6 +4,17 @@ sle 雙臂對抗審查 prompt
 強模型過度結構化反限制發揮（SRSX L-009 教訓延伸應用）。
 council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 --arm 配置決定。
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
+
+# file-path mode（switch-review-to-file-path-mode 2026-06-29）
+# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus」、
+# MUST NOT 為檔案 / spec / diff 全文。reviewer 是 agentic CLI（codex / agy）、
+# 該自己 Read 列出的檔案才能評論。範例組合：
+#   **改動檔案**：
+#     - C:/sle_speace/openspec/changes/<name>/proposal.md
+#     - C:/sle_speace/openspec/changes/<name>/tasks.md
+#     - C:/sle_speace/.sle/tmp/<name>-diff.txt（git diff HEAD 暫存）
+#   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 commands/prompts
+#   **focus**：reviewer 真的會自讀檔嗎？mechanical gate 缺否？
 -->
 
 # 對抗式審查 — {{TARGET_LABEL}}
@@ -12,11 +23,17 @@ council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 
 
 User 額外關注：{{USER_FOCUS}}
 
+**SHALL Read the listed files before commenting; do not respond from inference.**
+列出的檔案 SHALL 用你的工具實際讀取後才能評論、不可靠 prompt 內摘要或自己腦補回答。
+prompt 內摘要僅供導航 / 對焦、絕非完整內容。
+
 預設懷疑——假設它會以細微、高代價或難以察覺的方式失敗，直到證據顯示否則。Happy path 才成立的設計視為真實弱點。**利用所有工具**核對 code、文件、context。
 
 挑你能站得住腳的問題就好。每個發現答四問：**什麼會出錯 / 為什麼漏洞 / 影響範圍 / 怎麼修**，引用具體 `file:line`。
 
 不報風格、命名、低價值清理、無依據的推測。**寧一強發現勝多弱發現**。若真的設計健全，直接說、回零發現。
+
+注意：要符合ponytail理念
 
 ---
 
@@ -40,6 +57,10 @@ User 額外關注：{{USER_FOCUS}}
 - 評分：X/10
 - Verdict：**PROCEED** (≥7) / **CONDITIONAL** (5–6) / **FAIL** (<5)
 - 一句話理由：<ship / no-ship 判斷而非中性 recap>
+
+## 已讀證據（防偷懶、switch-review-to-file-path-mode v2 共識）
+列 2-5 個你實際 Read 過的 `file:line`（非 prompt 內列出的、是你工具讀的）；
+每個 Critical / Major SHALL 至少引用 1 個非 prompt 檔案的具體行號。
 ```
 
 ---

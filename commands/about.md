@@ -27,7 +27,7 @@ sle 保留靈魂、砍掉儀式：
 
 1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（ADR-01：允許 background + 必收尾、擋 fire-and-forget）。
    穩定走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`、缺一臂補 `Agent(subagent_type="Explore")`、雙臂全壞跟 user 攤牌不假裝雙視角。
-   council.py 內部 codex 走 `--json` JSONL 串流（ADR-02、`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（>16k 字元降級）+ live tee 到 `.sle/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.sle/council_traces/<ts>-<arm>.log`（含 token usage）。
+   council.py 內部 codex 走 `--json` JSONL 串流（ADR-02、`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（物理 fail-safe >16k 字元降級）+ **SLE_PROMPT_LIMIT=8000 mechanical gate**（sle 紀律、CLI `--prompt-limit` > env > 8000、超 exit 3、switch-review-to-file-path-mode/ADR-06 加）+ live tee 到 `.sle/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.sle/council_traces/<ts>-<arm>.log`（含 token usage）。**review/drift prompt 採 file-path mode**（REVIEW_INPUT 為路徑清單 + 摘要 + focus、reviewer 自讀檔；ADR-06、SLE-20 ladder 最高 rung）。
    council.py 寫 per-arm log（`.sle/council_log.<arm>.jsonl`）防雙臂並行寫 race；主代理整合階段合併寫主 `council_log.jsonl`。
    exit code：0=ok / 3=CLI 不可用 / 4=timeout / 5=weak / 6=rate-limit / 7=silent-arm。
 2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。

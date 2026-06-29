@@ -23,11 +23,12 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
   - `/sle:plan` 內部呼叫 → 上下文 = 當前 change 的 proposal/design/tasks + 受影響檔清單
   - `/sle:ship` 內部呼叫 → 上下文 = git diff + ship 中改的檔
   - user 直打 → user 描述「打算改 X / 新增 Y」+ 自選聚焦範圍
-- **構建 prompt 檔**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder：
+- **構建 prompt 檔（file-path mode、switch-review-to-file-path-mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder：
   - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述（ad-hoc）
   - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示（無則空字串）
-  - `{{REVIEW_INPUT}}` = proposal/design/diff 等實際內容
+  - `{{REVIEW_INPUT}}` = **檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus**（MUST NOT 貼 proposal/design/diff 全文；hunter 自讀）。git diff 場景同 review 處理（git add -N + 寫暫存檔列路徑）
 - 替換後寫入 `<cwd>/.sle/tmp/drift-prompt.md`
+- **prompt 字元數 SHALL ≤ 8000**（council.py 機械預檢、超 → exit 3 fail loud）
 
 ### 2. 依 `--arm` 派發
 

@@ -18,13 +18,17 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 
 ## 2. 雙臂審實作（SHALL、F-005 教訓不可省）
 
-跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」），餵 `git diff`。`/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律（ADR-01），ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
+跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」）。
+**REVIEW_INPUT 走 file-path mode**（switch-review-to-file-path-mode）：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff、v3 gemini C-4）→ `git diff HEAD > <cwd>/.sle/tmp/<change>-diff.txt` → REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus、不貼 diff 全文。
+`/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律（ADR-01），ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
 
 **SHALL append guard event**（add-review-event-gate 後）：review 完成 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"ship","change":"<name>"}'`；否則第 5 步 commit 會被 PreToolUse hook 擋。
 
 ## 3. 漂移獵人驗掃（SHALL、F-005 教訓不可省）
 
-跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`），餵實際 `git diff` 範圍找實際漂移（寫死的舊路徑 / 失效引用 / 新舊相容問題）。落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
+跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`），找實際漂移（寫死的舊路徑 / 失效引用 / 新舊相容問題）。
+**走 file-path mode**：REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔（重用第 2 步的 `<cwd>/.sle/tmp/<change>-diff.txt`、或重新生成）+ 摘要，不貼 diff 全文。
+落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
 
 **SHALL append guard event**（add-review-event-gate 後）：drift-hunt 完成 SHALL append `drift_hunt_done` ship 事件；否則第 5 步 commit 會被 PreToolUse hook 擋。
 

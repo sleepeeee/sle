@@ -25,7 +25,8 @@ description: sle 第 2 階段 — 定計劃（opsx:propose + 漂移獵人預掃 
 
 3. **雙臂對抗審計劃**：跑 `/sle:review`（內部呼叫等同 `--arm auto = both`、雙臂並行），
    frame = 審計劃（注入 `{{USER_FOCUS}}` placeholder = 「挑計劃毛病：未列風險、漏案例、是否最小化、有無過度設計、scope 是否合理」），
-   餵 proposal/design/specs/tasks + drift-hunt verdict。`/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律（ADR-01）。
+   **REVIEW_INPUT 列檔案絕對路徑 + 改動摘要（≤300 字）+ focus**（switch-review-to-file-path-mode、不貼 proposal/design/spec 全文、reviewer 自讀檔）。
+   `/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律（ADR-01）。
    雙臂 verdict 衝突時主代理 SHALL 攤牌（列分歧 + 整合判斷 + 詢問 user），**MUST NOT** 機械取平均放行。
    嚴重疑慮未解不准進 ship。
 
