@@ -94,16 +94,18 @@ Exit codes（council.py → 主代理降級判斷）：
 | 6 | rate-limit（retry 一次仍失敗） | 降級 |
 | 7 | silent-arm（60s 0 event/chunk） | 降級 |
 
-Log / trace 位置（v0.6.0 起 functional state 落 `.rsx/`、純工作落 `.sle/`、relocate-sle-state-to-rsx；`.gitignore` 已 ignore `.sle/` + `.sle.bak-*/`）：
+Log / trace 位置（v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、`.sle/` 完全 retire、ADR-08 supersede ADR-07）：
 
-| 檔 | 性質 | 用途 |
-|---|---|---|
-| `.rsx/council/log.<arm>.jsonl` | functional（進 git） | per-arm 結構化 log（防雙臂並行 race）|
-| `.rsx/council/log.jsonl` | functional | master log（主代理整合階段合併寫入、含 Explore fallback）|
-| `.rsx/council/traces/<ts>-<arm>.log` | functional | structured trace（prompt head + stdout + stderr + exit + duration + token usage、size cap 1MB newline-bounded）|
-| `.rsx/guard/guard.jsonl` | functional | ship 階段事件閘門（add-review-event-gate）—review/drift-hunt 跑完 append 事件、PreToolUse hook 查事件決定是否擋 commit |
-| `.sle/live.<arm>.log` / `.sle/live.codex.{out,err}.log` | 純工作（ignore） | mid-run live tee（`tail -f` 看進度）|
-| `.sle/tmp/*` | 純工作（ignore） | git diff 暫存等 |
+v0.7.0（ADR-08 supersede ADR-07）：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、**不進 git**——避免並行 append merge conflict + git diff 雜訊 + 假稽核（三臂顧問共識）。
+
+| 檔 | 用途 |
+|---|---|
+| `.rsx/run/guard.jsonl` | ship 階段事件閘門票根（add-review-event-gate）|
+| `.rsx/run/council/log.<arm>.jsonl` | 雙臂 per-arm 結構化 log |
+| `.rsx/run/council/log.jsonl` | master log（主代理整合階段合併） |
+| `.rsx/run/council/traces/<ts>-<arm>.log` | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
+| `.rsx/run/council/live.<arm>.log` + `live.codex.err.log` | mid-run live tee（`tail -f` 看進度） |
+| `.rsx/run/tmp/*` | git diff 暫存、review/ship/drift-hunt prompt 暫存 |
 
 ## 與 rsx 的關係
 

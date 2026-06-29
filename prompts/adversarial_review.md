@@ -12,7 +12,7 @@ council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 
 #   **改動檔案**：
 #     - C:/sle_speace/openspec/changes/<name>/proposal.md
 #     - C:/sle_speace/openspec/changes/<name>/tasks.md
-#     - C:/sle_speace/.sle/tmp/<name>-diff.txt（git diff HEAD 暫存）
+#     - C:/sle_speace/.rsx/run/tmp/<name>-diff.txt（git diff HEAD 暫存）
 #   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 commands/prompts
 #   **focus**：reviewer 真的會自讀檔嗎？mechanical gate 缺否？
 -->

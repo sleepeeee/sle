@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """sle_guard.py — ship 階段事件閘門 CLI（add-review-event-gate v3 + relocate-sle-state-to-rsx）。
 
-職責：append-only `.rsx/guard/guard.jsonl` 寫入 + 查詢 API。本 change 不做 hash chain /
+職責：append-only `.rsx/run/guard.jsonl` 寫入 + 查詢 API。本 change 不做 hash chain /
 schema_version / monotonic seq / 檔案鎖（並行寫入屬 SLE-21 未來範圍）。
 
-路徑：v0.6.0 起 functional state 落 `.rsx/`、`.sle/` 只剩純工作（live tee / tmp）。
+路徑：v0.7.0 起 functional state 全 ignored、落 `.rsx/run/`（ADR-08 supersede ADR-07）。
 
 每筆事件 schema（最小）：
     {"event": "review_done|drift_hunt_done",
@@ -29,7 +29,7 @@ import os
 import sys
 from pathlib import Path
 
-GUARD_PATH = Path(".rsx/guard/guard.jsonl")
+GUARD_PATH = Path(".rsx/run/guard.jsonl")
 REQUIRED_FIELDS = {"event", "phase", "change"}
 
 

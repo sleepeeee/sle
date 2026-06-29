@@ -27,7 +27,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
   - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述（ad-hoc）
   - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示（無則空字串）
   - `{{REVIEW_INPUT}}` = **檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus**（MUST NOT 貼 proposal/design/diff 全文；hunter 自讀）。git diff 場景同 review 處理（git add -N + 寫暫存檔列路徑）
-- 替換後寫入 `<cwd>/.sle/tmp/drift-prompt.md`
+- 替換後寫入 `<cwd>/.rsx/run/tmp/drift-prompt.md`（Python Write/Bash heredoc mkdir-safe；shell `>` redirect 須先 `mkdir -p <cwd>/.rsx/run/tmp`、v0.7.0 init 不預建 ignored 目錄）
 - **prompt 字元數 SHALL ≤ 8000**（council.py 機械預檢、超 → exit 3 fail loud）
 
 ### 2. 依 `--arm` 派發
@@ -36,7 +36,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 
 依序嘗試，**任一臂 exit 0 即停**、進 step 3：
 
-1. `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.sle/tmp/drift-prompt.md --cwd <cwd>`
+1. `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.rsx/run/tmp/drift-prompt.md --cwd <cwd>`
    - exit 0 → 拿 codex verdict、frontmatter `hunter: codex`
    - exit ≥ 3 → 印「codex 臂 exit=N、降級到 gemini」給 user、進下一步
 2. `Bash python ... --arm gemini ...`
@@ -56,7 +56,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 #### both（強制雙臂）
 
 - 同訊息發 2 個 Bash council.py（codex ‖ gemini）、各 `run_in_background=True`。
-- **mid-run 觀察**（ADR-01）：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.sle/live.<arm>.log` 進度；偵測異常可提早 TaskStop 介入。
+- **mid-run 觀察**（ADR-01）：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.rsx/run/council/live.<arm>.log` 進度；偵測異常可提早 TaskStop 介入。
 - 最後 `TaskOutput(block=true)` 收尾阻塞等。
 - 兩臂 findings 合併去重（同 file + 同 line 視為同條、保留兩臂的 `why` 文字）。
 - frontmatter `hunter: codex+gemini`。

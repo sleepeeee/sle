@@ -1,8 +1,8 @@
 {
   "name": "sle",
-  "version": "0.6.0",
-  "description": "Simple Lazy Engineering — 極簡研發流。OpenSpec 為底層、雙臂對抗審查 + 漂移獵人 + ship 階段事件閘門三層守門。v0.6.0：functional state（guard/council log/trace）搬進 .rsx/、.sle/ 留純工作目錄、hook root marker 改 .rsx/sle.lock（relocate-sle-state-to-rsx）。review/drift prompt 採 file-path mode（reviewer 自讀檔不貼全文、根治 16k 上限、ADR-06）。init 自帶 .rsx/ + explore→plan→ship + /sle:drift-hunt /sle:review 獨立可呼叫 + .rsx/drift-hunts/ 稽核落檔 + SLE_BYPASS_GUARD scope-to-change 救援。80% 想清楚 20% 做。",
+  "version": "0.7.0",
+  "description": "Simple Lazy Engineering — 極簡研發流。OpenSpec 為底層、雙臂對抗審查 + 漂移獵人 + ship 階段事件閘門三層守門。v0.7.0：functional state（guard / council log / trace / live tee / tmp）全 ignored、落 `.rsx/run/`、不進 git（ADR-08 supersede ADR-07；三臂顧問共識：append-only 進 git 引 merge conflict + diff 雜訊 + 假稽核三問題）。`.sle/` 完全 retire。review/drift prompt 採 file-path mode（reviewer 自讀檔不貼全文、根治 16k 上限、ADR-06）。init 自帶 .rsx/ + explore→plan→ship + /sle:drift-hunt /sle:review 獨立可呼叫 + .rsx/drift-hunts/ 稽核落檔 + SLE_BYPASS_GUARD scope-to-change 救援。80% 想清楚 20% 做。",
   "author": { "name": "sleepeeee" },
   "license": "MIT",
-  "keywords": ["workflow", "openspec", "ponytail", "lazy", "rsx-compatible", "dual-council", "drift-hunter", "review", "drift-hunt", "event-gate", "file-path-mode", "state-in-rsx"]
+  "keywords": ["workflow", "openspec", "ponytail", "lazy", "rsx-compatible", "dual-council", "drift-hunter", "review", "drift-hunt", "event-gate", "file-path-mode", "state-ignored"]
 }

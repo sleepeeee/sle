@@ -38,7 +38,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
     python council.py --self-check
 
 主代理在 commands/{review,drift-hunt}.md 內派發；雙臂並行用 background Bash + TaskOutput
-block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .sle/live.<arm>.log。
+block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/council/live.<arm>.log。
 """
 from __future__ import annotations
 
@@ -144,9 +144,13 @@ class _ArmResult:
 
 
 def _setup_live_log(cwd: Path, arm: str, suffix: str = ""):
-    """Open live log file (truncate per run、不 append)。"""
-    d = cwd / ".sle"
-    d.mkdir(exist_ok=True)
+    """Open live log file (truncate per run、不 append)。
+
+    v0.7.0：path 改 `.rsx/run/council/`（functional-state-no-git；ADR-08 supersede ADR-07）。
+    mkdir(parents=True) 自舉、init 不預建 ignored 空目錄。
+    """
+    d = cwd / ".rsx" / "run" / "council"
+    d.mkdir(parents=True, exist_ok=True)
     name = f"live.{arm}{suffix}.log"
     return (d / name).open("w", encoding="utf-8", errors="replace")
 
@@ -161,8 +165,8 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
     if exe is None:
         raise _ArmUnavailable("codex CLI 不在 PATH")
 
-    # codex impl-review C-2 修法：commands 統一輪詢 `.sle/live.<arm>.log`、所以 codex stdout
-    # 寫 `.sle/live.codex.log`（不加 `.out`）；stderr 單獨 `.sle/live.codex.err.log`。
+    # v0.7.0：commands 統一輪詢 `.rsx/run/council/live.<arm>.log`、所以 codex stdout
+    # 寫 `.rsx/run/council/live.codex.log`；stderr 單獨 `.rsx/run/council/live.codex.err.log`。
     # 兩臂 mid-run 觀察介面統一（gemini 也是 `live.gemini.log`）。
     live_out = _setup_live_log(cwd, "codex")
     live_err = _setup_live_log(cwd, "codex", ".err")
@@ -436,11 +440,12 @@ def _is_rate_limited(stdout: str, stderr: str) -> bool:
 
 # ---- log + trace ----
 def _log(cwd: Path, rec: dict) -> None:
-    """寫 per-arm jsonl 防雙臂並行 race；主代理整合階段合併到 master `.rsx/council/log.jsonl`。
+    """寫 per-arm jsonl 防雙臂並行 race；主代理整合階段合併到 master `.rsx/run/council/log.jsonl`。
 
-    v0.6.0：functional state 路徑改 `.rsx/council/`（relocate-sle-state-to-rsx）。
+    v0.7.0：functional state 全 ignored、路徑改 `.rsx/run/council/`（functional-state-no-git、
+    ADR-08 supersede ADR-07）。mkdir(parents=True) 自舉、init 不預建。
     """
-    d = cwd / ".rsx" / "council"
+    d = cwd / ".rsx" / "run" / "council"
     d.mkdir(parents=True, exist_ok=True)
     arm = rec.get("arm", "unknown")
     with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
@@ -450,11 +455,11 @@ def _log(cwd: Path, rec: dict) -> None:
 def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: str) -> str:
     """寫 structured trace；可調 SLE_COUNCIL_TRACE=0 關（隱私逃生口）。
 
-    v0.6.0：trace 落 `.rsx/council/traces/`（relocate-sle-state-to-rsx）。
+    v0.7.0：trace 落 `.rsx/run/council/traces/`（functional-state-no-git）。
     """
     if not COUNCIL_TRACE:
         return ""
-    d = cwd / ".rsx" / "council" / "traces"
+    d = cwd / ".rsx" / "run" / "council" / "traces"
     d.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     path = d / f"{ts}-{arm}.log"
@@ -604,10 +609,24 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         cwd = Path(td)
         _log(cwd, {"ts": "t", "arm": "test", "status": "ok"})
-        logf = cwd / ".rsx" / "council" / "log.test.jsonl"
-        assert logf.exists() and logf.read_text(encoding="utf-8").count("\n") == 1, "per-arm log 寫入 .rsx/council/"
-        # 反向驗（ship review Explore M-5 採納）：functional 不在舊路徑 .sle/
-        assert not (cwd / ".sle" / "council_log.test.jsonl").exists(), "log 不應寫 .sle/（functional state 已搬 .rsx/）"
+        logf = cwd / ".rsx" / "run" / "council" / "log.test.jsonl"
+        assert logf.exists() and logf.read_text(encoding="utf-8").count("\n") == 1, "per-arm log 寫入 .rsx/run/council/"
+        # 反向驗：functional 不在舊路徑 .sle/ 或 .rsx/council/
+        assert not (cwd / ".sle" / "council_log.test.jsonl").exists(), "log 不應寫 .sle/"
+        assert not (cwd / ".rsx" / "council" / "log.test.jsonl").exists(), "log 不應寫 .rsx/council/（v0.6.0 已廢、ADR-08）"
+
+    # 1b. _write_trace 反向 assert（plan review Codex Major #1 採納）
+    import tempfile as _tmp
+    with _tmp.TemporaryDirectory() as td:
+        cwd = Path(td)
+        result = _ArmResult()
+        result.exit = 0
+        result.elapsed_s = 0.1
+        path = _write_trace(cwd, "test", "p", result, "ok")
+        if COUNCIL_TRACE:
+            assert path and (cwd / ".rsx" / "run" / "council" / "traces").is_dir(), "trace 寫 .rsx/run/council/traces/"
+            assert not (cwd / ".sle" / "council_traces").exists(), "trace 不應寫 .sle/council_traces/"
+            assert not (cwd / ".rsx" / "council" / "traces").exists(), "trace 不應寫 .rsx/council/traces/（v0.6.0 已廢）"
 
     # 2. 終端碼 strip
     assert _strip_terminal("\x1b]0;title\x07\x1b[31mPASS\x1b[0m\r\n") == "PASS", "ANSI/OSC strip"
@@ -693,7 +712,7 @@ def _self_check() -> int:
             assert rc == EXIT_RATE_LIMIT, f"rate-limit retry path: expected {EXIT_RATE_LIMIT}, got {rc}"
             assert call_count[0] == 2, f"expected 2 dispatch calls (initial + retry), got {call_count[0]}"
             # 驗 log rec 有 retry_count=1
-            log_text = (Path(td) / ".rsx" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
+            log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             log_lines = [json.loads(l) for l in log_text.strip().split("\n") if l]
             final_rec = log_lines[-1]
             assert final_rec["retry_count"] == 1, f"log rec retry_count expected 1, got {final_rec['retry_count']}"
@@ -702,14 +721,15 @@ def _self_check() -> int:
         _run_one = _orig_run_one
         time.sleep = _orig_sleep  # type: ignore[assignment]
 
-    # 9. live log file 命名（codex impl-review C-2 修法、驗統一命名 `.sle/live.<arm>.log`）
+    # 9. live log file 命名（v0.7.0 改 `.rsx/run/council/live.<arm>.log`；functional-state-no-git）
     with tempfile.TemporaryDirectory() as td:
         fp_codex = _setup_live_log(Path(td), "codex")
         fp_codex.write("test"); fp_codex.close()
-        assert (Path(td) / ".sle" / "live.codex.log").exists(), "codex 統一命名 live.codex.log"
+        assert (Path(td) / ".rsx" / "run" / "council" / "live.codex.log").exists(), "codex live log 落 .rsx/run/council/"
+        assert not (Path(td) / ".sle" / "live.codex.log").exists(), "live log MUST NOT 寫 .sle/（v0.7.0 已廢）"
         fp_codex_err = _setup_live_log(Path(td), "codex", ".err")
         fp_codex_err.write("err"); fp_codex_err.close()
-        assert (Path(td) / ".sle" / "live.codex.err.log").exists(), "codex stderr 分流 live.codex.err.log"
+        assert (Path(td) / ".rsx" / "run" / "council" / "live.codex.err.log").exists(), "codex stderr 落 .rsx/run/council/"
 
     print("council.py self-check OK (9 cases passed)")
     return EXIT_OK

@@ -35,9 +35,9 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
       ...
     改動摘要（≤300 字）：<...>
     ```
-  - 若有 git diff 要審：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff、v3 gemini C-4）→ `git diff HEAD > <cwd>/.sle/tmp/<change>-diff.txt` → 把暫存檔絕對路徑列入；新檔（add -N 後仍無對照）改列原檔路徑標註「新檔 / 全文即 diff」
-  - **ad-hoc 場景**：user 描述 / 貼 context、主代理 SHALL **自動寫進 `<cwd>/.sle/tmp/adhoc-<ts>.md`**、把路徑列入；user 明說不要落檔則 fail loud 告知需路徑；ad-hoc review 結束 SHALL 刪除該暫存檔（user 指定 `--keep` 才保留）
-- 替換後寫入 `<cwd>/.sle/tmp/review-prompt.md`
+  - 若有 git diff 要審：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff、v3 gemini C-4）→ `mkdir -p <cwd>/.rsx/run/tmp && git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt`（mkdir 前綴必加、shell `>` 不自建 parent；v0.7.0 functional-state-no-git、init 不預建 ignored 目錄）→ 把暫存檔絕對路徑列入；新檔（add -N 後仍無對照）改列原檔路徑標註「新檔 / 全文即 diff」
+  - **ad-hoc 場景**：user 描述 / 貼 context、主代理 SHALL **自動寫進 `<cwd>/.rsx/run/tmp/adhoc-<ts>.md`**、把路徑列入；user 明說不要落檔則 fail loud 告知需路徑；ad-hoc review 結束 SHALL 刪除該暫存檔（user 指定 `--keep` 才保留）
+- 替換後寫入 `<cwd>/.rsx/run/tmp/review-prompt.md`
 - **prompt 字元數 SHALL ≤ 8000**（CLI `--prompt-limit N` > env `SLE_PROMPT_LIMIT` > 預設 8000）；council.py 機械預檢、超 → exit 3 fail loud、不重組
 
 ### 2. 依 `--arm` 派發
@@ -45,9 +45,9 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 #### auto / both（預設、雙臂並行）
 
 - 同訊息發 2 個 Bash tool call、各 `run_in_background=True`：
-  - `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.sle/tmp/review-prompt.md --cwd <cwd>`
+  - `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.rsx/run/tmp/review-prompt.md --cwd <cwd>`
   - `Bash python ... --arm gemini ...`
-- **mid-run 觀察**（ADR-01 新允許）：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.sle/live.<arm>.log` 進度（30-60s 間隔）；若看到 `[REPORT60s: <arm>]` 顯示 0 event/chunk、或 live log 停止成長 → 可提早 TaskStop 介入而非空等 timeout
+- **mid-run 觀察**（ADR-01 新允許）：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.rsx/run/council/live.<arm>.log` 進度（30-60s 間隔）；若看到 `[REPORT60s: <arm>]` 顯示 0 event/chunk、或 live log 停止成長 → 可提早 TaskStop 介入而非空等 timeout
 - 用 `TaskOutput(block=true)` **收尾等**兩臂完成回覆。`run_in_background=True` + `block=true` **收尾紀律保留**（不是 fire-and-forget 假成功；ADR-01 規則「不准不等結果」）
 - 任一臂 exit ≥ 3（含 6=rate-limit retry 後失敗、7=silent-arm）→ 派 1 個 `Agent(subagent_type="Explore")` 補位、餵同份 prompt 跑、合併 verdict、Explore log 主代理 append（見 step 4）
 - **兩臂均 exit ≥ 3** → 派 **1 個** Explore + **明文跟 user 攤牌**：「雙臂均失敗、只有 Claude 自審、verdict 可信度降」、**不假裝雙視角**
@@ -73,9 +73,9 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 
 ### 4. verdict 記錄（per-arm log 防並行 race + Explore fallback log）
 
-- council.py 自動寫 per-arm 檔（`.rsx/council/log.codex.jsonl` / `.rsx/council/log.gemini.jsonl`）防雙臂並行行交錯（v0.6.0 起 functional state 落 `.rsx/`）
-- 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.rsx/council/traces/<ts>-<arm>.log`）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
-- 主代理整合階段 SHALL 讀兩 per-arm 檔合併 append 主 `.rsx/council/log.jsonl`、單線寫無 race
+- council.py 自動寫 per-arm 檔（`.rsx/run/council/log.codex.jsonl` / `.rsx/run/council/log.gemini.jsonl`）防雙臂並行行交錯（v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、ADR-08 supersede ADR-07）
+- 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.rsx/run/council/traces/<ts>-<arm>.log`）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
+- 主代理整合階段 SHALL 讀兩 per-arm 檔合併 append 主 `.rsx/run/council/log.jsonl`、單線寫無 race
 - Explore fallback verdict（council.py 沒寫）由主代理 append 主 log：欄位 `arm=explore-fallback / exit_code=null / verdict_chars=<len> / fallback_reason=<arm-failed reason 含對應 stderr_head>`
 
 ## 約束

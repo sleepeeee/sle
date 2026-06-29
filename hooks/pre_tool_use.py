@@ -3,10 +3,11 @@
 """sle PreToolUse hook — ship 階段 commit 事件閘門（add-review-event-gate v3）。
 
 職責：攔截 Claude Code PreToolUse event、若 Bash command 為 ship 階段 git commit
-（msg 含 `sle ship: <change>`）→ 查 `.rsx/guard/guard.jsonl` 是否有對應 review_done +
+（msg 含 `sle ship: <change>`）→ 查 `.rsx/run/guard.jsonl` 是否有對應 review_done +
 drift_hunt_done 事件、缺則 deny + actionable msg。
 
-v0.6.0：root marker 從 `.sle/` 改為 `.rsx/sle.lock`（functional state 已搬進 `.rsx/`）。
+v0.7.0（functional-state-no-git、ADR-08 supersede ADR-07）：guard 路徑改 `.rsx/run/guard.jsonl`（不進 git）；
+root marker 仍 `.rsx/sle.lock`（不動）。
 
 設計要點（plan review v3 雙臂吸收）：
 - **shlex.split argv parse**（非 regex 字串掃）：防 chained command / shell quoting /
@@ -351,7 +352,7 @@ def evaluate(tool_name: str, tool_input: dict, cwd: Path) -> dict:
         if rc_review == 2 or rc_drift == 2:
             return _deny(
                 f"sle ship gate: change={change} guard.jsonl corrupt 或讀取失敗（rc_review={rc_review}, rc_drift={rc_drift}）。"
-                f"檢查 .rsx/guard/guard.jsonl 內容、或刪除後重跑 /sle:review + /sle:drift-hunt"
+                f"檢查 .rsx/run/guard.jsonl 內容、或刪除後重跑 /sle:review + /sle:drift-hunt"
             )
         if rc_review == 0 and rc_drift == 0:
             return _allow(f"sle ship gate: {change} 雙事件齊、放行")
