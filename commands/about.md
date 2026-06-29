@@ -27,13 +27,13 @@ sle 保留靈魂、砍掉儀式：
 
 1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（ADR-01：允許 background + 必收尾、擋 fire-and-forget）。
    穩定走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`、缺一臂補 `Agent(subagent_type="Explore")`、雙臂全壞跟 user 攤牌不假裝雙視角。
-   council.py 內部 codex 走 `--json` JSONL 串流（ADR-02、`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（物理 fail-safe >16k 字元降級）+ **SLE_PROMPT_LIMIT=8000 mechanical gate**（sle 紀律、CLI `--prompt-limit` > env > 8000、超 exit 3、switch-review-to-file-path-mode/ADR-06 加）+ live tee 到 `.sle/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.sle/council_traces/<ts>-<arm>.log`（含 token usage）。**review/drift prompt 採 file-path mode**（REVIEW_INPUT 為路徑清單 + 摘要 + focus、reviewer 自讀檔；ADR-06、SLE-20 ladder 最高 rung）。
-   council.py 寫 per-arm log（`.sle/council_log.<arm>.jsonl`）防雙臂並行寫 race；主代理整合階段合併寫主 `council_log.jsonl`。
+   council.py 內部 codex 走 `--json` JSONL 串流（ADR-02、`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（物理 fail-safe >16k 字元降級）+ **SLE_PROMPT_LIMIT=8000 mechanical gate**（sle 紀律、CLI `--prompt-limit` > env > 8000、超 exit 3、switch-review-to-file-path-mode/ADR-06 加）+ live tee 到 `.sle/live.<arm>.log`（mid-run 可 `tail -f`、`.sle/` 為純工作目錄）+ structured trace 到 `.rsx/council/traces/<ts>-<arm>.log`（含 token usage、v0.6.0 起 functional state 落 `.rsx/`、relocate-sle-state-to-rsx）。**review/drift prompt 採 file-path mode**（REVIEW_INPUT 為路徑清單 + 摘要 + focus、reviewer 自讀檔；ADR-06、SLE-20 ladder 最高 rung）。
+   council.py 寫 per-arm log（`.rsx/council/log.<arm>.jsonl`）防雙臂並行寫 race；主代理整合階段合併寫主 `.rsx/council/log.jsonl`。
    exit code：0=ok / 3=CLI 不可用 / 4=timeout / 5=weak / 6=rate-limit / 7=silent-arm。
 2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。
    `--arm` 預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行（recall 翻倍）。
 
-3. **ship 事件閘門**（add-review-event-gate 2026-06-29）= PreToolUse hook + `.sle/guard.jsonl` 事件流：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.sle/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。F-005 教訓的機械強制版（極小 scope、不查 verdict 內容、不擋 push、踩到再開新 change 升級）。
+3. **ship 事件閘門**（add-review-event-gate 2026-06-29 + relocate-sle-state-to-rsx v0.6.0）= PreToolUse hook + `.rsx/guard/guard.jsonl` 事件流：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.rsx/guard/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。root marker 從 `.sle/` 改為 `.rsx/sle.lock`（functional state 已從 runtime-built `.sle/` 搬進 init-authorized `.rsx/`、`.sle/` 留純工作）。F-005 教訓的機械強制版（極小 scope、不查 verdict 內容、不擋 push、踩到再開新 change 升級）。
 
 機械關卡：`openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）+ ship 事件閘門。其餘全靠這兩工具 + 你的判斷。
 
@@ -83,7 +83,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29）：openspec change artifacts（proposal/tasks/spec）+ `.sle/council_log.jsonl`（雙臂留痕、含 token usage）+ `.sle/council_traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f）+ `.sle/guard.jsonl`（ship 事件、PreToolUse hook 查）+ `.rsx/` findings/ADR/REF + `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。
+每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29 + relocate-sle-state-to-rsx v0.6.0）：openspec change artifacts（proposal/tasks/spec）+ `.rsx/council/log.jsonl`（雙臂留痕、含 token usage）+ `.rsx/council/traces/<ts>-<arm>.log`（structured trace、可隨時排查；`SLE_COUNCIL_TRACE=0` 為隱私逃生口）+ `.sle/live.<arm>.log`（mid-run tail-f、純工作）+ `.rsx/guard/guard.jsonl`（ship 事件、PreToolUse hook 查）+ `.rsx/` findings/ADR/REF + `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。
 
 ## 全域規範
 

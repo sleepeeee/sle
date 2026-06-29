@@ -3,8 +3,10 @@
 """sle PreToolUse hook — ship 階段 commit 事件閘門（add-review-event-gate v3）。
 
 職責：攔截 Claude Code PreToolUse event、若 Bash command 為 ship 階段 git commit
-（msg 含 `sle ship: <change>`）→ 查 `.sle/guard.jsonl` 是否有對應 review_done +
+（msg 含 `sle ship: <change>`）→ 查 `.rsx/guard/guard.jsonl` 是否有對應 review_done +
 drift_hunt_done 事件、缺則 deny + actionable msg。
+
+v0.6.0：root marker 從 `.sle/` 改為 `.rsx/sle.lock`（functional state 已搬進 `.rsx/`）。
 
 設計要點（plan review v3 雙臂吸收）：
 - **shlex.split argv parse**（非 regex 字串掃）：防 chained command / shell quoting /
@@ -44,20 +46,14 @@ def _sle_guard_py() -> Path:
     return _plugin_root() / "scripts" / "sle_guard.py"
 
 
-def _has_dot_sle(cwd: Path) -> bool:
-    """legacy 直接判斷、保留 backward compat；新邏輯 SHALL 用 _find_sle_root。"""
-    return (cwd / ".sle").is_dir()
-
-
 def _find_sle_root(cwd: Path) -> Path | None:
-    """switch-review-to-file-path-mode v2 gemini C-1 / v3 gemini C-1 / ship M-1 採納：
-    向上遞迴爬父目錄找含 `.sle/` 的最近 root。
-    用 cur.parent == cur 自然終止（磁碟根、絕對安全、不會無限）；
-    棄用 max_depth=20 人工硬限（超深 monorepo 會被誤判非 sle 專案、ship gemini M-1）。
+    """relocate-sle-state-to-rsx 改 root marker：向上遞迴找 `.rsx/sle.lock` 檔案（非目錄）。
+    `.rsx/sle.lock` 是 `/sle:init` 寫入的 canonical marker、比 `.sle/`（runtime 自建、可能不存在）穩定。
+    用 cur.parent == cur 自然終止；棄用 max_depth 人工硬限。
     """
     cur = cwd.resolve()
     while True:
-        if (cur / ".sle").is_dir():
+        if (cur / ".rsx" / "sle.lock").is_file():
             return cur
         if cur.parent == cur:
             return None
@@ -322,7 +318,7 @@ def evaluate(tool_name: str, tool_input: dict, cwd: Path) -> dict:
         root = _find_sle_root(cwd)
         if root is None:
             print(
-                f"[sle-guard hook] cwd={cwd} 與祖先目錄無 .sle/、skip ship gate（change={change}）",
+                f"[sle-guard hook] cwd={cwd} 與祖先目錄無 .rsx/sle.lock、skip ship gate（change={change}）",
                 file=sys.stderr,
             )
             return _allow()
@@ -355,7 +351,7 @@ def evaluate(tool_name: str, tool_input: dict, cwd: Path) -> dict:
         if rc_review == 2 or rc_drift == 2:
             return _deny(
                 f"sle ship gate: change={change} guard.jsonl corrupt 或讀取失敗（rc_review={rc_review}, rc_drift={rc_drift}）。"
-                f"檢查 .sle/guard.jsonl 內容、或刪除後重跑 /sle:review + /sle:drift-hunt"
+                f"檢查 .rsx/guard/guard.jsonl 內容、或刪除後重跑 /sle:review + /sle:drift-hunt"
             )
         if rc_review == 0 and rc_drift == 0:
             return _allow(f"sle ship gate: {change} 雙事件齊、放行")
@@ -406,7 +402,7 @@ def main() -> int:
 
 
 def _self_check() -> int:
-    """自測 12 個場景。tempdir 模擬 cwd + .sle/。"""
+    """自測 17 個場景。tempdir 模擬 cwd + .rsx/sle.lock（v0.6.0 root marker）。"""
     import tempfile
 
     fails: list[str] = []
@@ -423,7 +419,8 @@ def _self_check() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         cwd = Path(td)
-        (cwd / ".sle").mkdir()
+        (cwd / ".rsx").mkdir()
+        (cwd / ".rsx" / "sle.lock").write_text("contract: sle-rsx-exchange-v0.1\n", encoding="utf-8")
 
         # 1. 非 Bash tool → allow
         _test("1", {"tool_name": "Write", "tool_input": {}}, cwd, "allow")
@@ -599,7 +596,8 @@ def _self_check() -> int:
         # 15. SLE_BYPASS_GUARD scope-to-change 匹配 → allow（switch-review-to-file-path-mode）
         with tempfile.TemporaryDirectory() as td3:
             cwd3 = Path(td3)
-            (cwd3 / ".sle").mkdir()
+            (cwd3 / ".rsx").mkdir()
+            (cwd3 / ".rsx" / "sle.lock").write_text("contract: sle-rsx-exchange-v0.1\n", encoding="utf-8")
             os.environ["SLE_BYPASS_GUARD"] = "bar"
             try:
                 _test(
@@ -619,10 +617,24 @@ def _self_check() -> int:
             finally:
                 os.environ.pop("SLE_BYPASS_GUARD", None)
 
+        # 17. 子目錄 ship commit 缺事件 → deny（ship review Explore M-4 採納；補 case 13 反向）
+        with tempfile.TemporaryDirectory() as td4:
+            cwd4 = Path(td4)
+            (cwd4 / ".rsx").mkdir()
+            (cwd4 / ".rsx" / "sle.lock").write_text("contract: sle-rsx-exchange-v0.1\n", encoding="utf-8")
+            subdir4 = cwd4 / "openspec" / "changes" / "missing-events"
+            subdir4.mkdir(parents=True)
+            _test(
+                "17_subdir_missing_events_deny",
+                {"tool_name": "Bash", "tool_input": {"command": 'git commit -m "sle ship: missing-events"'}},
+                subdir4,
+                "deny",
+            )
+
     if fails:
         print(f"[hook self_check] FAIL: {fails}", file=sys.stderr)
         return 1
-    print("pre_tool_use.py self_check OK (16 cases passed)")
+    print("pre_tool_use.py self_check OK (17 cases passed)")
     return 0
 
 

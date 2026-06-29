@@ -436,19 +436,25 @@ def _is_rate_limited(stdout: str, stderr: str) -> bool:
 
 # ---- log + trace ----
 def _log(cwd: Path, rec: dict) -> None:
-    """寫 per-arm jsonl 防雙臂並行 race；主代理整合階段合併到 master council_log.jsonl。"""
-    d = cwd / ".sle"
-    d.mkdir(exist_ok=True)
+    """寫 per-arm jsonl 防雙臂並行 race；主代理整合階段合併到 master `.rsx/council/log.jsonl`。
+
+    v0.6.0：functional state 路徑改 `.rsx/council/`（relocate-sle-state-to-rsx）。
+    """
+    d = cwd / ".rsx" / "council"
+    d.mkdir(parents=True, exist_ok=True)
     arm = rec.get("arm", "unknown")
-    with (d / f"council_log.{arm}.jsonl").open("a", encoding="utf-8") as f:
+    with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
 def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: str) -> str:
-    """寫 structured trace；可調 SLE_COUNCIL_TRACE=0 關（隱私逃生口）。"""
+    """寫 structured trace；可調 SLE_COUNCIL_TRACE=0 關（隱私逃生口）。
+
+    v0.6.0：trace 落 `.rsx/council/traces/`（relocate-sle-state-to-rsx）。
+    """
     if not COUNCIL_TRACE:
         return ""
-    d = cwd / ".sle" / "council_traces"
+    d = cwd / ".rsx" / "council" / "traces"
     d.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     path = d / f"{ts}-{arm}.log"
@@ -598,8 +604,10 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         cwd = Path(td)
         _log(cwd, {"ts": "t", "arm": "test", "status": "ok"})
-        logf = cwd / ".sle" / "council_log.test.jsonl"
-        assert logf.exists() and logf.read_text(encoding="utf-8").count("\n") == 1, "per-arm log 寫入"
+        logf = cwd / ".rsx" / "council" / "log.test.jsonl"
+        assert logf.exists() and logf.read_text(encoding="utf-8").count("\n") == 1, "per-arm log 寫入 .rsx/council/"
+        # 反向驗（ship review Explore M-5 採納）：functional 不在舊路徑 .sle/
+        assert not (cwd / ".sle" / "council_log.test.jsonl").exists(), "log 不應寫 .sle/（functional state 已搬 .rsx/）"
 
     # 2. 終端碼 strip
     assert _strip_terminal("\x1b]0;title\x07\x1b[31mPASS\x1b[0m\r\n") == "PASS", "ANSI/OSC strip"
@@ -685,7 +693,7 @@ def _self_check() -> int:
             assert rc == EXIT_RATE_LIMIT, f"rate-limit retry path: expected {EXIT_RATE_LIMIT}, got {rc}"
             assert call_count[0] == 2, f"expected 2 dispatch calls (initial + retry), got {call_count[0]}"
             # 驗 log rec 有 retry_count=1
-            log_text = (Path(td) / ".sle" / "council_log.codex.jsonl").read_text(encoding="utf-8")
+            log_text = (Path(td) / ".rsx" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             log_lines = [json.loads(l) for l in log_text.strip().split("\n") if l]
             final_rec = log_lines[-1]
             assert final_rec["retry_count"] == 1, f"log rec retry_count expected 1, got {final_rec['retry_count']}"

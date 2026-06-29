@@ -73,9 +73,9 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 
 ### 4. verdict 記錄（per-arm log 防並行 race + Explore fallback log）
 
-- council.py 自動寫 per-arm 檔（`council_log.codex.jsonl` / `council_log.gemini.jsonl`）防雙臂並行行交錯
-- 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.sle/council_traces/<ts>-<arm>.log`）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
-- 主代理整合階段 SHALL 讀兩 per-arm 檔合併 append 主 `.sle/council_log.jsonl`、單線寫無 race
+- council.py 自動寫 per-arm 檔（`.rsx/council/log.codex.jsonl` / `.rsx/council/log.gemini.jsonl`）防雙臂並行行交錯（v0.6.0 起 functional state 落 `.rsx/`）
+- 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.rsx/council/traces/<ts>-<arm>.log`）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
+- 主代理整合階段 SHALL 讀兩 per-arm 檔合併 append 主 `.rsx/council/log.jsonl`、單線寫無 race
 - Explore fallback verdict（council.py 沒寫）由主代理 append 主 log：欄位 `arm=explore-fallback / exit_code=null / verdict_chars=<len> / fallback_reason=<arm-failed reason 含對應 stderr_head>`
 
 ## 約束

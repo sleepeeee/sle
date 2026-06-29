@@ -1,12 +1,12 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "Simple Lazy Engineering — 極簡研發流。OpenSpec 為底，scout pool 找現成 + Agent-Reach 多平台搜尋通道 + 雙臂對抗審查（file-path mode、reviewer 自讀檔）+ 漂移獵人守門 + ship 事件閘門，砍掉所有儀式。",
+  "description": "Simple Lazy Engineering — 極簡研發流。OpenSpec 為底，scout pool 找現成 + Agent-Reach 多平台搜尋通道 + 雙臂對抗審查（file-path mode、reviewer 自讀檔）+ 漂移獵人守門 + ship 事件閘門（v0.6.0 起 functional state 落 .rsx/）。砍掉所有儀式。",
   "owner": { "name": "sleepeeee" },
   "plugins": [
     {
       "name": "sle",
-      "description": "init 自帶 .rsx/ + explore→plan→ship + scout pool router 找現成（tech / lit-light / community / video）+ Agent-Reach 多平台搜尋通道 + 雙臂審（file-path mode、SLE_PROMPT_LIMIT mechanical gate）+ 漂移獵人 + ship 事件閘門 + council 可觀測性 + bypass scope-to-change 救援。80% 想清楚 20% 做。",
+      "description": "init 自帶 .rsx/ + explore→plan→ship + scout pool router 找現成（tech / lit-light / community / video）+ Agent-Reach 多平台搜尋通道 + 雙臂審（file-path mode、SLE_PROMPT_LIMIT mechanical gate）+ 漂移獵人 + ship 事件閘門（v0.6.0 .rsx/guard/ + .rsx/council/、relocate-sle-state-to-rsx）+ council 可觀測性 + bypass scope-to-change 救援。80% 想清楚 20% 做。",
       "source": "./",
       "category": "productivity"
     }

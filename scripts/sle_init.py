@@ -268,6 +268,11 @@ data/
 
 # sle notes migration bak（手動清理；確認新結構穩定後可刪）
 .rsx/notes/latest.md.bak-*
+
+# sle v0.6.0 純工作目錄（live tee / tmp）；functional state 已搬進 .rsx/{guard,council}/
+.sle/
+# v0.6.0 migration bak（relocate-sle-state-to-rsx；手動清理）
+.sle.bak-*/
 """
 
 
@@ -384,21 +389,35 @@ def write_lock(root: Path, ver: str) -> None:
 
 
 def update_gitignore(root: Path, skip: bool) -> None:
+    """逐項冪等補各條 ignore pattern；既有 gitignore 也補新增條目。
+
+    v0.6.0（relocate-sle-state-to-rsx ship Gemini M-1 修法）：原本偵測到 `.rsx/notes/latest.md.bak-*`
+    就 return、會漏補 `.sle/` 和 `.sle.bak-*/`。改為逐項冪等檢查、缺哪條補哪條。
+    """
     if skip:
         phase("  - 跳過 .gitignore（--skip-gitignore）")
         return
     gi = root / ".gitignore"
-    if gi.exists():
-        # 既有 gitignore：補 bak pattern（若無）
-        text = gi.read_text(encoding="utf-8")
-        if ".rsx/notes/latest.md.bak-*" not in text:
-            gi.write_text(text.rstrip() + "\n\n# sle notes migration bak\n.rsx/notes/latest.md.bak-*\n", encoding="utf-8")
-            phase("  ~ .gitignore（補 latest.md.bak-* pattern）")
-        else:
-            phase("  - .gitignore 已含 bak pattern，未修改")
+    needs = [
+        (".rsx/notes/latest.md.bak-*", "# sle notes migration bak（手動清理）"),
+        (".sle/", "# sle v0.6.0 純工作目錄（live tee / tmp）"),
+        (".sle.bak-*/", "# v0.6.0 migration bak（relocate-sle-state-to-rsx；手動清理）"),
+    ]
+    if not gi.exists():
+        gi.write_text(_gitignore(), encoding="utf-8")
+        phase("  + .gitignore（基礎範本；.rsx/ 不 ignore；bak / .sle/ 已 ignore）")
         return
-    gi.write_text(_gitignore(), encoding="utf-8")
-    phase("  + .gitignore（基礎範本；.rsx/ 不 ignore；bak 已 ignore）")
+    text = gi.read_text(encoding="utf-8")
+    appended: list[str] = []
+    for pat, comment in needs:
+        if pat not in text:
+            text = text.rstrip() + f"\n\n{comment}\n{pat}\n"
+            appended.append(pat)
+    if appended:
+        gi.write_text(text, encoding="utf-8")
+        phase(f"  ~ .gitignore（補 {len(appended)} 條：{', '.join(appended)}）")
+    else:
+        phase("  - .gitignore 已含所有 pattern，未修改")
 
 
 # ───── opsx 整合（--with-opsx）─────────────────────────────────────
@@ -736,6 +755,123 @@ def _update_existing_claude_awareness(root: Path, ver: str) -> None:
         phase(f"  ~ CLAUDE.md（awareness directive 更新 latest→status；backup {backup.name}）")
 
 
+def _migrate_sle_to_rsx(root: Path) -> bool:
+    """relocate-sle-state-to-rsx：搬 `.sle/` functional state 到 `.rsx/{guard,council}/`。
+
+    資料夾級原子操作（plan review 雙臂共識）：
+      1. rename `.sle/` → `.sle.bak-YYYYMMDD-HHMMSS/`（一次性、atomic）
+      2. 建空 `.sle/`（runtime 後續寫 live/tmp）
+      3. 從 bak 複製 functional 檔到 `.rsx/{guard,council}/`
+      4. 任一步 raise → rollback：刪目標已建檔 + 刪空 `.sle/` + rename bak 回 `.sle/`
+
+    idempotent：若 `.rsx/guard/guard.jsonl` 已存在且 `.sle/` 內無 functional 檔 → skip。
+
+    回 True 代表執行了遷移、False 代表 skip。失敗 raise SystemExit。
+    """
+    import shutil
+
+    rsx = root / ".rsx"
+    sle = root / ".sle"
+    guard_dst = rsx / "guard" / "guard.jsonl"
+
+    # 偵測：.sle/ 內有 functional 檔？
+    has_functional = False
+    if sle.is_dir():
+        if (sle / "guard.jsonl").exists():
+            has_functional = True
+        elif any(sle.glob("council_log*.jsonl")):
+            has_functional = True
+        elif (sle / "council_traces").is_dir():
+            has_functional = True
+
+    if not has_functional:
+        # idempotent skip：要嘛沒有 .sle/、要嘛裡面只剩 live/tmp 純工作
+        return False
+
+    # 確保目標目錄存在（可能本次 init 才剛建）
+    (rsx / "guard").mkdir(parents=True, exist_ok=True)
+    (rsx / "council" / "traces").mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    bak = root / f".sle.bak-{ts}"
+    phase(f"偵測 .sle/ 內有 functional 檔、跑 relocate migration → {bak.name}")
+
+    copied: list[Path] = []
+    try:
+        # Step 1: rename 整個 .sle/ → bak（一次性）
+        sle.rename(bak)
+        # Step 2: 建空 .sle/（runtime 後續寫 live/tmp）
+        sle.mkdir()
+        # Step 3: 複製 functional 檔
+        # guard.jsonl
+        src = bak / "guard.jsonl"
+        if src.exists():
+            dst = guard_dst
+            if dst.exists():
+                # idempotent guard：目標已存在、保留兩份避免覆蓋
+                dst = dst.with_suffix(f".jsonl.from-bak-{ts}")
+            shutil.copy2(src, dst)
+            copied.append(dst)
+            phase(f"  + 搬 .sle/guard.jsonl → {dst.relative_to(root)}")
+        # council_log*.jsonl（含 master + per-arm）
+        for src in bak.glob("council_log*.jsonl"):
+            # 命名轉換：council_log.jsonl → log.jsonl、council_log.<arm>.jsonl → log.<arm>.jsonl
+            new_name = src.name.replace("council_log", "log", 1)
+            dst = rsx / "council" / new_name
+            if dst.exists():
+                dst = dst.with_name(f"{dst.stem}.from-bak-{ts}{dst.suffix}")
+            shutil.copy2(src, dst)
+            copied.append(dst)
+            phase(f"  + 搬 .sle/{src.name} → {dst.relative_to(root)}")
+        # council_traces/
+        traces_src = bak / "council_traces"
+        traces_dst = rsx / "council" / "traces"
+        if traces_src.is_dir():
+            for f in traces_src.iterdir():
+                if f.is_file():
+                    target = traces_dst / f.name
+                    if target.exists():
+                        target = target.with_name(f"{target.stem}.from-bak-{ts}{target.suffix}")
+                    shutil.copy2(f, target)
+                    copied.append(target)
+            phase(f"  + 搬 .sle/council_traces/ → .rsx/council/traces/")
+        phase(f"  ~ .sle/ 已 rename 為 {bak.name}（含 live/tmp、user 自審刪）")
+        return True
+    except Exception as exc:  # rollback
+        phase(f"  ! migration 失敗：{exc!r}、跑 rollback")
+        # 先卸已 copy 到目標的檔（catch OSError 但繼續清、不因一項失敗停止；ship drift Explore C-1 採納）
+        for f in copied:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        # ship drift verify Drift 3 採納（Critical）：rmtree(sle) 只在 bak 確實存在時跑。
+        # 否則代表 Step 1 sle.rename(bak) 失敗、原 .sle/ 仍是 functional state 來源、誤刪會災難。
+        if bak.exists():
+            try:
+                if sle.exists():
+                    shutil.rmtree(sle)
+            except OSError:
+                pass
+            try:
+                bak.rename(sle)
+            except OSError as e:
+                # bak 還原失敗 fail-loud（user 必須手動介入、勿沉默）
+                raise SystemExit(
+                    f"sle_init rollback CRITICAL：bak rename 回 .sle/ 失敗 {e!r}\n"
+                    f"  bak 路徑：{bak}\n  .sle/ 路徑：{sle}\n"
+                    f"  手動指令：mv {bak.name} .sle"
+                )
+            phase(f"  ! rollback 完成、原 .sle/ 已從 bak 還原")
+        else:
+            # bak 未建（Step 1 rename 失敗）→ 原 .sle/ 仍在原處、什麼都不動
+            phase(f"  ! rollback：Step 1 失敗、原 .sle/ 未動、無需 rollback")
+        raise SystemExit(
+            f"sle_init migration 失敗：{exc!r}\n"
+            f"手動 migration 指令：mv .sle .sle.bak-manual && mkdir .sle && cp .sle.bak-manual/guard.jsonl .rsx/guard/ ..."
+        )
+
+
 def ensure_upgrade_structure(root: Path) -> None:
     """補建缺失的契約 v0.1 元素：目錄 + latest.md → status/log atomic migration。
 
@@ -748,17 +884,23 @@ def ensure_upgrade_structure(root: Path) -> None:
     rsx = root / ".rsx"
     notes = rsx / "notes"
 
-    # 0) 補建缺失目錄（既有契約 v0 + drift-hunts/）
-    for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
+    # 0) 補建缺失目錄（既有契約 v0 + drift-hunts/ + v0.6.0 guard/council/）
+    for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts", "guard", "council"):
         d = rsx / sub
         if not d.exists():
             d.mkdir(parents=True, exist_ok=True)
             phase(f"  + .rsx/{sub}/ (升級補建)")
-        if sub in ("decisions", "findings", "drift-hunts"):
+        if sub in ("decisions", "findings", "drift-hunts", "guard", "council"):
             gk = d / ".gitkeep"
             if not gk.exists():
                 gk.write_text("", encoding="utf-8")
                 phase(f"  + .rsx/{sub}/.gitkeep")
+    # v0.6.0：council/traces/ 子目錄（relocate-sle-state-to-rsx）
+    traces = rsx / "council" / "traces"
+    if not traces.exists():
+        traces.mkdir(parents=True, exist_ok=True)
+        (traces / ".gitkeep").write_text("", encoding="utf-8")
+        phase("  + .rsx/council/traces/.gitkeep")
 
     # 1) idempotent 雙重判定：已拆過 → skip
     latest = notes / "latest.md"
@@ -791,12 +933,14 @@ def ensure_upgrade_structure(root: Path) -> None:
 def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bool) -> None:
     rsx = root / ".rsx"
     phase("建立 .rsx/ 結構...")
-    for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
+    for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts", "guard", "council"):
         (rsx / sub).mkdir(parents=True, exist_ok=True)
-    for sub in ("decisions", "findings", "drift-hunts"):
+    (rsx / "council" / "traces").mkdir(parents=True, exist_ok=True)
+    for sub in ("decisions", "findings", "drift-hunts", "guard", "council"):
         gk = rsx / sub / ".gitkeep"
         if not gk.exists():
             gk.write_text("", encoding="utf-8")
+    (rsx / "council" / "traces" / ".gitkeep").write_text("", encoding="utf-8")
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     _write_if_absent(rsx / "knowledge" / "REF-001-why-sle.md", _ref_001(date, ver), ".rsx/knowledge/REF-001-why-sle.md")
     _write_if_absent(rsx / "notes" / "status.md", _status_md(date), ".rsx/notes/status.md")
@@ -831,6 +975,10 @@ def main(argv: list[str] | None = None) -> int:
     if (root / ".rsx" / "sle.lock").exists() and not a.force:
         # 升級補建：含 latest.md → status/log atomic migration（v0 → v0.1）。
         ensure_upgrade_structure(root)
+        # v0.6.0：.sle/ → .rsx/ functional state 搬遷（relocate-sle-state-to-rsx、plan review v1 Gemini M-2）
+        _migrate_sle_to_rsx(root)
+        # ship drift verify Drift 1 採納：升級路徑也須觸發 update_gitignore、否則 .sle/ + .sle.bak-*/ 補不到
+        update_gitignore(root, a.skip_gitignore)
         phase("已偵測既有 .rsx/ 初始化（sle.lock 存在）。--force 才覆寫；升級補建已執行。")
         return 0
 
@@ -839,6 +987,8 @@ def main(argv: list[str] | None = None) -> int:
 
     create_structure(root, project_name, ver, a.skip_gitignore)
     maybe_init_opsx(root, a.with_opsx)
+    # v0.6.0：首次 init 也跑 migration（防 user 先跑 council.py 留下 .sle/ 後才跑 init、Gemini M-2）
+    _migrate_sle_to_rsx(root)
 
     phase(f"Done. sle {ver} 初始化於 {(root / '.rsx').as_posix()}")
     phase("下一步：`/sle:explore <主題>` 開始第一個 change。")
