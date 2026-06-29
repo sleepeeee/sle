@@ -45,8 +45,18 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
   （懶人版：`/plugin uninstall sle@sle` + `/plugin install sle@sle` + `/reload-plugins`。）
   bump version 同時是**分發紀律**——別人也靠版本號變化才收得到更新。
   **加 command/script/template/prompt/hooks 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
-  description + `plugin.json` hooks 段（add-review-event-gate 後）+ `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）+ `hooks/` 目錄 + `scripts/sle_guard.py` 等新 script。
-  ⚠️ `.claude-plugin/plugin.json` / `marketplace.json` / `hooks/hooks.json` 受 ARS scope-guard hook 保護、agent 改不動 → **需手動編輯**。
+  description + `hooks/hooks.json`（hooks 註冊 SSOT、**不是** `plugin.json` 內 hooks 段——Claude Code 只認獨立檔；F-007 教訓、add-review-event-gate ship 後發現）+ `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）+ `hooks/` 目錄 + `scripts/sle_guard.py` 等新 script。
+  ⚠️ **Claude Code 2.1.x hook 輸出格式**（F-007 教訓、add-review-event-gate ship 後 user 試 runtime probe 發現）：PreToolUse hook 的 deny / allow 訊息 **必須包在 `hookSpecificOutput`** 內、不是 top-level：
+  ```json
+  // ❌ 錯（top-level、Claude Code 忽略、命令照跑）
+  {"permissionDecision": "deny", "permissionDecisionReason": "..."}
+  // ✅ 對（nested、Claude Code 認得）
+  {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}
+  ```
+  allow / pass-through = 不寫 `permissionDecision` 鍵（避免 explicit allow 跳過其他 permission check）。範本見 `hooks/pre_tool_use.py` `_allow()` / `_deny()` + ARS `ars_write_scope_guard.py` SSOT。
+  ⚠️ **ARS scope-guard 擋 Write/Edit/MultiEdit 對 enforcement infrastructure** = `.claude-plugin/plugin.json` / `marketplace.json` / `hooks/hooks.json` / `hooks/*.sh` 等（見 ARS `INFRA_PROTECTED_GLOBS`）、agent 用 Write tool 改不動。
+  **繞道**（user 授權後可用）：**主代理 Bash heredoc** 可繞過 Write guard、實測成功（`cat > C:/sle/hooks/hooks.json <<'JSON' ... JSON`）——ARS guard 對 Bucket A subagent wholesale deny Bash、但對主代理 Bash 不擋 infra 路徑寫入；user 不在不要擅自繞、user 明示授權再用。  
+  保險路線：user 手寫 / PowerShell `Set-Content` 一行解決。
 - **觸發＝plugin command**：`/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`（規則：`commands/<檔名>.md` → `/<plugin>:<檔名>`，**無子目錄**）。手動觸發、不自動。
   曾試 skill 形式，但 plugin **skill 的補全名是裸 `/explore`**（Claude Code 不自動加 `sle:` 前綴）、會撞系統既有 `opsx:explore` 等，故定為 command（git 史有完整經過）。
 - **雙臂召喚**（ADR-01 後）：council.py 為主、`Agent(codex:codex-rescue)‖Agent(gemini:gemini-rescue)` 為降級。

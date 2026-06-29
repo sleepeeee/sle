@@ -194,16 +194,21 @@ def _check_event(change: str, phase: str, event: str, cwd: Path) -> int:
 
 
 def _allow(reason: str = "") -> dict:
-    out = {"permissionDecision": "allow"}
+    """Claude Code 2.1.x: pass-through 不寫 permissionDecision（避免 explicit allow 跳過其他 permission check、ARS spec §3.2）。"""
+    out: dict = {"hookSpecificOutput": {"hookEventName": "PreToolUse"}}
     if reason:
         out["systemMessage"] = reason
     return out
 
 
 def _deny(msg: str) -> dict:
+    """Claude Code 2.1.x: deny 必須包在 hookSpecificOutput 內、否則被忽略（F-007 教訓）。"""
     return {
-        "permissionDecision": "deny",
-        "permissionDecisionReason": msg,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": msg,
+        }
     }
 
 
@@ -317,7 +322,9 @@ def _self_check() -> int:
         tool_name = payload.get("tool_name", "")
         tool_input = payload.get("tool_input", {})
         d = evaluate(tool_name, tool_input, cwd)
-        got = d.get("permissionDecision")
+        # Claude Code 2.1.x: permissionDecision 在 hookSpecificOutput 內、"allow" = 缺鍵（pass-through）
+        nested = d.get("hookSpecificOutput", {})
+        got = nested.get("permissionDecision", "allow")
         if got != expect:
             fails.append(f"{name}: expect {expect} got {got} ({d})")
 
