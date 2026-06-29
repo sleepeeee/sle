@@ -23,8 +23,10 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 .claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source、含 hooks 段註冊 PreToolUse）
 commands/        init/explore/plan/ship + drift-hunt/review.md + about.md
                                                     6 個工作流 + 守門 command + /sle:about（跨切設計參考）
-scripts/         sle_init.py council.py sle_guard.py    .rsx 初始化引擎 + 雙臂 CLI dispatch + ship 事件閘門 CLI
-hooks/           pre_tool_use.py README.md           PreToolUse hook（ship commit 事件閘門、add-review-event-gate）
+scripts/         sle_init.py sle_upgrade.py council.py sle_guard.py prepend_log.py
+                                                    .rsx 初始化（sle_init 781 行）+ migration helpers（sle_upgrade 460 行、late import 子模組）+ 雙臂 CLI dispatch + ship 事件閘門 CLI + log.md 安全 prepend
+hooks/           pre_tool_use.py test_pre_tool_use.py README.md hooks.json
+                                                    PreToolUse hook（406 行 production 路徑）+ 17 case self-check 獨立檔（cap-hook-and-migration-split v0.7.1 拆分）
 prompts/         adversarial_review.md drift_hunt.md  council.py 餵兩臂的 sle-owned prompt（3 placeholder）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板
