@@ -83,7 +83,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 
 - 列數字摘要（N 真實 / M 湊數 / 已修 X 條 / 未修 Y 條）
 - 列 `.rsx/drift-hunts/<id>.md` 路徑讓 user 點開
-- 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段
+- 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**（ADR-09）
 
 ## 約束
 
@@ -94,7 +94,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 ## 出口
 
 - drift-hunts/<id>.md 寫入完成
-- verdict 攤給 user（或 unattended 模式自動 append 進 proposal）
-- 若是 `/sle:plan` 預掃 → 附 verdict 進 proposal.md 連帶影響段、給雙臂審查看到
+- verdict 攤給 user。**若由 `/sle:plan` 自動迴圈內部呼叫，本條「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**（ADR-09）
+- 若是 `/sle:plan` 預掃 → verdict 寫入 `proposal.md` 連帶影響段；**在 `/sle:plan` 自動迴圈內每輪重跑時，SHALL 只反映本輪最新結果（覆寫，非累加），歷史細節查對應編號的 `.rsx/drift-hunts/` 檔**（ADR-09；單次預掃/ad-hoc 呼叫則正常寫入一次，無覆寫問題）
 - 若是 `/sle:ship` 驗掃 → 寫 guard event + 主代理依 type 分流驗證後修
 - **SHALL append guard event**（add-review-event-gate 後紀律）：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）

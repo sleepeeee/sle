@@ -16,7 +16,7 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
   （`commands/{init,explore,plan,ship,drift-hunt,review,about}.md` → `/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review`，各 self-contained）：
   - `init`：自帶 `.rsx/` 初始化（`scripts/sle_init.py`，無 srsx 依賴）。產出合「sle↔srsx 交換契約 v0.1」（notes 拆檔、與 SRSX known divergence）。**新專案先跑這個。**
   - `explore`：吸收 opsx:explore 姿態 + 意圖逆推 + why-now + 盤本地知識(RAG→grep) + **scout pool router 找現成** + 定案。對話為主、可選知識錨定（高閾值 offer REF），不產 change 儀式檔。第 4 步「站在巨人肩膀」改為 router + 4 個 scout pool（tech / lit-light / community / video）child-ctx 蒸餾後回主代理；主 ctx 只進結論（非全 noise）。設計見 `C:/sle_speace/.rsx/decisions/ADR-03-scout-pool-router-explore-stage-4.md`。
-  - `plan`：`opsx:propose` 寫一頁 → **跑 `/sle:drift-hunt` 預掃**連帶影響 → **跑 `/sle:review` 審計劃** → 使用者拍板。
+  - `plan`：`opsx:propose` 寫一頁（PAUSE 後重呼叫先探測 artifacts 是否已存在，存在則跳過）→ **drift-hunt + review 自動收斂迴圈**（三態判定：態 1 衝突即停 / 態 2 兩臂一致 PROCEED 即唯一出口 / 態 3 其餘一律自動修正重跑，連 3 輪落態 3 才 PAUSE 問 user；ADR-09）→ 使用者拍板。
   - `ship`：`opsx:apply`（Apply 紀律：debug 順序 + FAIL→PAUSE）→ **跑 `/sle:review` 審實作** → **跑 `/sle:drift-hunt` 驗掃** → `openspec validate` → `opsx:sync`/`opsx:archive` → 產出捕捉（Finding 有門檻 + 負結果/pivot + retro）→ Post-ship 資源感知 RAG 索引（掃 `.rsx/drift-hunts/` 一併）。
   - `drift-hunt`：派子代理（codex 為主、配 Grep/Glob/Read）掃連帶影響、只列不改、type 分流（literal/contract）、落檔 `.rsx/drift-hunts/<id>.md`。`--arm` 旗標預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行。獨立可呼叫或被 plan/ship 內部呼叫。
   - `review`：雙臂對抗審查（codex ‖ gemini 並行）。`--arm` 預設 `auto = both`；衝突攤牌、不機械整合；缺一補 Explore、雙臂全壞跟 user 攤牌不假裝雙視角。獨立可呼叫或被 plan/ship 內部呼叫。
@@ -45,7 +45,7 @@ sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的
   改 `C:\sle` → `plugin.json` version 遞增 → `/plugin update sle@sle` → `/reload-plugins`（或重啟 session）。
   （懶人版：`/plugin uninstall sle@sle` + `/plugin install sle@sle` + `/reload-plugins`。）
   bump version 同時是**分發紀律**——別人也靠版本號變化才收得到更新。
-  **版本紀律（user 2026-06-30 拍板）**：每次 ship 一律 +0.0.1（patch）、不要 +0.1.0（minor）。目前 0.7.1、下次 ship → 0.7.2 → 0.7.3... 不再走「functional change → minor、breaking → major」semver 慣例；理由：sle 還在 dogfood 迭代、minor/major 區分對 user 無實際價值（user = 自己），patch-only 簡單一致。要回 semver 等 sle 對外發布或多人協作再議。
+  **版本紀律（user 2026-06-30 拍板）**：每次 ship 一律 +0.0.1（patch）、不要 +0.1.0（minor）。目前 0.7.3、下次 ship → 0.7.4 → 0.7.5... 不再走「functional change → minor、breaking → major」semver 慣例；理由：sle 還在 dogfood 迭代、minor/major 區分對 user 無實際價值（user = 自己），patch-only 簡單一致。要回 semver 等 sle 對外發布或多人協作再議。
   **加 command/script/template/prompt/hooks 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
   description + `hooks/hooks.json`（hooks 註冊 SSOT、**不是** `plugin.json` 內 hooks 段——Claude Code 只認獨立檔；F-007 教訓、add-review-event-gate ship 後發現）+ `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）+ `hooks/` 目錄 + `scripts/sle_guard.py` 等新 script。
   ⚠️ **Claude Code 2.1.x hook 輸出格式**（F-007 教訓、add-review-event-gate ship 後 user 試 runtime probe 發現）：PreToolUse hook 的 deny / allow 訊息 **必須包在 `hookSpecificOutput`** 內、不是 top-level：
