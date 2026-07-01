@@ -16,6 +16,8 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 **FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
 列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
 
+> FAIL→PAUSE 卡關時，也可手動 `/sle:muse` 召異質雙臂補盲點（純選用、不改本流程）。
+
 ## 2. 雙臂審實作（SHALL、F-005 教訓不可省）
 
 跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」）。

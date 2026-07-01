@@ -36,10 +36,10 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 
 依序嘗試，**任一臂 exit 0 即停**、進 step 3：
 
-1. `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.rsx/run/tmp/drift-prompt.md --cwd <cwd>`
+1. `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.rsx/run/tmp/drift-prompt.md --cwd <cwd> --command drift_hunt`
    - exit 0 → 拿 codex verdict、frontmatter `hunter: codex`
    - exit ≥ 3 → 印「codex 臂 exit=N、降級到 gemini」給 user、進下一步
-2. `Bash python ... --arm gemini ...`
+2. `Bash python ... --arm gemini ... --command drift_hunt`
    - exit 0 → 拿 gemini verdict、frontmatter `hunter: gemini`
    - exit ≥ 3 → 印「gemini 臂 exit=N、降級到 Claude Explore」、進下一步
 3. `Agent(subagent_type="Explore")` 餵同份 prompt（已替換 placeholder 的內容）跑
@@ -60,6 +60,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 - 最後 `TaskOutput(block=true)` 收尾阻塞等。
 - 兩臂 findings 合併去重（同 file + 同 line 視為同條、保留兩臂的 `why` 文字）。
 - frontmatter `hunter: codex+gemini`。
+- 若需要讀 per-arm log（`.rsx/run/council/log.<arm>.jsonl`）核對本次結果，**SHALL 排除 `rec.get("command") == "muse"` 的行**（add-muse-command：`/sle:muse` 若並行跑會寫入同一份 per-arm 檔）。
 
 ### 3. 主代理依 type 分流驗證
 

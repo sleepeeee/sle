@@ -302,6 +302,11 @@ def _awareness_block(ver: str) -> str:
 
 > 只裝 sle → 用左欄。裝了 srsx（且已 `rsx init` 認養本專案）→ 右欄亦可。兩套指令對應同一套 `.rsx/` 資產。
 
+## 發想（ad-hoc、非階段）
+
+`/sle:muse`：手動召 codex‖gemini 異質雙臂當發想夥伴補角度（早喊深挖問題 / 晚喊檢查方案），不是守門、
+不出 verdict、不擋任何流程。任何階段都能喊，純選用。
+
 ## 知識資產（`.rsx/`，相容 rsx）
 
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
@@ -518,12 +523,15 @@ def ensure_upgrade_structure(root: Path) -> None:
         # 2) atomic migration
         phase("偵測既有 latest.md，跑 atomic migration 拆成 status.md + log.md...")
         _migrate_latest_to_status_log(rsx, date)
-        # 3) 同步更新既有 CLAUDE.md awareness directive
-        _update_existing_claude_awareness(root, _sle_version())
     elif not status.exists():
         # 既有專案無 latest 也無 status（罕見：v0 init 後 notes 被刪）→ 補種子
         _write_if_absent(status, _status_md(date), ".rsx/notes/status.md")
         _write_if_absent(log, _log_md(date), ".rsx/notes/log.md")
+
+    # 3) 同步更新既有 CLAUDE.md awareness directive（add-muse-command round 8 gemini M-2：
+    # 無條件呼叫一次，不只在 latest→status migration 分支——already_migrated 的既有專案
+    # 也可能漏了 muse 等後續新增的 awareness 內容，需每次升級都補到最新版本）
+    _update_existing_claude_awareness(root, _sle_version())
 
     # 4) 升 sle.lock contract（v0 → v0.1）
     write_lock(root, _sle_version())

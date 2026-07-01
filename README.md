@@ -6,7 +6,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 command 自包含）。
 
-## init + 三階段 + 2 個守門指令（plugin command，手動觸發）
+## init + 三階段 + 2 個守門指令 + 1 個發想指令（plugin command，手動觸發）
 
 | command | 階段 | 做什麼 |
 |---|---|---|
@@ -16,18 +16,19 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:ship` | 做+收尾 | `opsx:apply`(debug 順序/FAIL→PAUSE) → `/sle:review` 審實作 → `/sle:drift-hunt` 驗掃 → validate → sync/archive → 產出捕捉 → 資源感知 RAG 索引 |
 | `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級 codex→gemini→Explore；`--arm both` 強制雙臂並行 |
 | `/sle:review` | 守門（獨立） | 雙臂對抗審查（codex ‖ gemini 並行、council.py 為主、Explore 為降級補位）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
+| `/sle:muse` | 發想（獨立、純手動） | 手動召 codex‖gemini 異質雙臂當發想夥伴補角度（早喊深挖問題 / 晚喊檢查方案）。**非守門**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
 
 ## 結構
 
 ```
 .claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source、含 hooks 段註冊 PreToolUse）
-commands/        init/explore/plan/ship + drift-hunt/review.md + about.md
-                                                    6 個工作流 + 守門 command + /sle:about（跨切設計參考）
+commands/        init/explore/plan/ship + drift-hunt/review/muse.md + about.md
+                                                    7 個工作流 + 守門 command + 發想 command + /sle:about（跨切設計參考）
 scripts/         sle_init.py sle_upgrade.py council.py sle_guard.py prepend_log.py
-                                                    .rsx 初始化（sle_init 781 行）+ migration helpers（sle_upgrade 460 行、late import 子模組）+ 雙臂 CLI dispatch + ship 事件閘門 CLI + log.md 安全 prepend
+                                                    .rsx 初始化（sle_init 781 行）+ migration helpers（sle_upgrade 460 行、late import 子模組）+ 雙臂 CLI dispatch（review/drift-hunt/muse 三個 caller）+ ship 事件閘門 CLI + log.md 安全 prepend
 hooks/           pre_tool_use.py test_pre_tool_use.py README.md hooks.json
                                                     PreToolUse hook（production 路徑）+ 28 case self-check 獨立檔（cap-hook-and-migration-split v0.7.1 拆分；harden-commit-guard 擴 28 case）
-prompts/         adversarial_review.md drift_hunt.md  council.py 餵兩臂的 sle-owned prompt（3 placeholder）
+prompts/         adversarial_review.md drift_hunt.md muse.md  council.py 餵三個 caller 的 sle-owned prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板
 README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about）
@@ -81,20 +82,26 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
 | `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
-| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（switch-review-to-file-path-mode、file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud |
+| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（switch-review-to-file-path-mode、file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`/sle:muse` 傳 `--prompt-limit 0` 關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>` |
 | `SLE_BYPASS_GUARD` | `""` | hook bypass scope-to-change：值 SHALL == commit msg 中的 change name（不接受 `=1`）；放行時 append `bypass_used` event + 顯眼 stderr warning；ship 完 SHALL `unset` |
+
+CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`，add-muse-command 加）：muse 是發想（非審查），
+`/sle:muse` 顯式傳 `--min-chars 0`（免 weak verdict 降級）+ `--early-fail-s 0`（muse 會呼叫工具深挖、
+期間無 stdout、免 60s 早夭誤殺）+ `--command muse`（live/trace 檔名帶前綴、log rec 帶 `command` 欄位供
+`/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行）。`--command` 預設 `review`（向後相容，
+不影響既有 live/trace 檔名）。
 
 Exit codes（council.py → 主代理降級判斷）：
 
 | exit | 意義 | 主代理動作 |
 |---|---|---|
-| 0 | ok（verdict ≥ 50 字） | 採信 |
+| 0 | ok（verdict ≥ 50 字；muse 傳 `--min-chars 0` 則任何非空輸出皆算） | 採信 |
 | 3 | CLI/runtime 不可用 / 預檢失敗 / transport fail | 降級 |
-| 4 | timeout | 降級 |
-| 5 | weak verdict（rc 0 但 < 50 字） | 視情況採信或重派 |
+| 4 | timeout（**muse 例外**：已讀到內容時改回 0，保全部分輸出、不觸發降級） | 降級 |
+| 5 | weak verdict（rc 0 但 < 50 字；**muse 傳 `--min-chars 0` 免疫**） | 視情況採信或重派 |
 | 6 | rate-limit（retry 一次仍失敗） | 降級 |
-| 7 | silent-arm（60s 0 event/chunk） | 降級 |
+| 7 | silent-arm（60s 0 event/chunk；**muse 傳 `--early-fail-s 0` 關閉**） | 降級 |
 
 Log / trace 位置（v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、`.sle/` 完全 retire、ADR-08 supersede ADR-07）：
 
@@ -105,8 +112,8 @@ v0.7.0（ADR-08 supersede ADR-07）：所有 runtime state 落 `.rsx/run/`、整
 | `.rsx/run/guard.jsonl` | ship 階段事件閘門票根（add-review-event-gate）|
 | `.rsx/run/council/log.<arm>.jsonl` | 雙臂 per-arm 結構化 log |
 | `.rsx/run/council/log.jsonl` | master log（主代理整合階段合併） |
-| `.rsx/run/council/traces/<ts>-<arm>.log` | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
-| `.rsx/run/council/live.<arm>.log` + `live.codex.err.log` | mid-run live tee（`tail -f` 看進度） |
+| `.rsx/run/council/traces/<ts>-<arm>.log`（muse：`<ts>-muse-<arm>.log`） | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
+| `.rsx/run/council/live.<arm>.log` + `live.codex.err.log`（muse：`live.muse.<arm>.log`） | mid-run live tee（`tail -f` 看進度） |
 | `.rsx/run/tmp/*` | git diff 暫存、review/ship/drift-hunt prompt 暫存 |
 
 ## 與 rsx 的關係

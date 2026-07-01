@@ -33,9 +33,24 @@ sle 保留靈魂、砍掉儀式：
 2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。**plan 內部呼叫時走自動收斂迴圈**（每輪都重跑、與 review 三態判定並用），僅衝突 / 連 3 輪未過才攤給 user，細節見 `plan.md`（ADR-09）。
    `--arm` 預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行（recall 翻倍）。
 
+   **muse 例外**（add-muse-command）：`/sle:muse` 是 council.py 的**第三個 caller**，非審查、非 file-path mode——`CURRENT_THINKING` 帶 context 直接餵、非路徑清單。muse 呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`（放寬三個 review 專用機制），council.py 對 `command==muse` 有輸出保全分支（timeout/非0退出碼有內容時不降級）。**muse 不是守門工具**——不出 verdict、不擋任何流程，是發想夥伴（見下）。
 3. **ship 事件閘門**（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）= PreToolUse hook + `.rsx/run/guard.jsonl` 事件流（ignored、不進 git；append-only 進 git 會引並行 merge conflict 三問題）：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.rsx/run/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。root marker 仍 `.rsx/sle.lock`（與 functional state 路徑解耦、hook 找專案 root 機制保留）。F-005 教訓的機械強制版（極小 scope、不查 verdict 內容、不擋 push、踩到再開新 change 升級）。
 
 機械關卡：`openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）+ ship 事件閘門。其餘全靠這兩工具 + 你的判斷。
+
+## 發想工具：`/sle:muse`（跟守門分開，非攻擊姿態）
+
+`/sle:review`（批判、出 verdict、擋放行）跟 `/sle:muse`（brainstorm、補角度、不擋）是**不同認知任務**，
+同用 council.py 基建但姿態相反。muse 補的洞：`opsx:explore` 只是同一顆 Claude 腦袋換姿態、推理分布沒變；
+scout pool 找的是外部 prior art（蒐集），不是「另一顆腦袋幫你想這題」——異質模型視角這個洞，muse 補。
+
+一個 command 兩用法（靠喊的時機自分）：**早喊**＝思考還模糊 → 雙臂拆問題/挑假設；**晚喊**＝已有方案 →
+雙臂補漏的替代路徑/盲區。純手動、獨立可呼叫、任何階段都能喊，例行成本零（不用的人完全不受影響）。
+
+產出當線索，主代理蒸餾時分 `idea`（發想線索）vs `fact-claim`（事實宣稱，未經驗證 MUST NOT 進決策）；
+交還 user 過濾，**不寫入 proposal/decision/REF 等決策資產**（F-002 防線：外部模型的「面向」可能憑印象
+捏造，不能直接進決策）；真的浮出的洞見，走既有 `.rsx/knowledge/` REF offer 流程。runtime trace 仍留
+`.rsx/run/council/`（可 `SLE_COUNCIL_TRACE=0` 關）。
 
 ## sle ↔ srsx 交換契約 v0.1
 
@@ -80,6 +95,10 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 **REF → explore**（找到值得重用就 offer、高閾值）、**ADR → plan**（架構級拍板當下；ship 兜底）、
 **Finding → ship**（實測冒出、有門檻）。一律判斷觸發、offer 制、非 gate。
 （各資產的 schema / 怎麼寫，看 explore / plan / ship 各自檔內——刻意各描述一遍。）
+
+**muse（任何階段手動喊）→ 線索不落檔、真洞才走既有 REF offer**：muse 的雙臂輸出本身 MUST NOT
+自動寫入任何決策資產（idea/fact-claim 交還 user 過濾），僅當使用者判斷「這是值得跨 change 重用的
+真洞」才走上面 explore 的 REF offer 流程——muse 自己不是知識資產的誕生點，只是觸發契機。
 
 ## 可追溯（大量簡化、仍留痕）
 

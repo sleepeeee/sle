@@ -29,6 +29,8 @@ description: sle 第 2 階段 — 定計劃（opsx:propose + 漂移獵人/雙臂
 - `design.md` **只在真的複雜時才寫**（多決策 / 不可逆 / 跨模組）
 - 專案無 `openspec/` → 先 `openspec init`
 
+> 寫完一頁計劃、進第 2 步前，可手動 `/sle:muse` 換角度檢查方案（純選用、不改本流程）。
+
 ## 2. 自動收斂迴圈（drift-hunt + review，三態判定，ADR-09）
 
 ```

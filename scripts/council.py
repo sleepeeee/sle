@@ -18,26 +18,39 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
   留 buffer 後 16k 字元為穩定門檻；超過直接 raise _ArmUnavailable、不嘗試 spawn。
 
 ## Exit codes
-- 0  = ok（verdict ≥ 50 字）
+- 0  = ok（verdict ≥ MIN_VERDICT_CHARS 字；muse 呼叫另有輸出保全分支見下）
 - 3  = CLI/runtime 不可用（codex/agy missing、pywinpty 缺、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空）
-- 4  = timeout
-- 5  = weak verdict（rc 0 但 verdict < MIN_VERDICT_CHARS）
+- 4  = timeout（muse 呼叫且已有 verdict 內容時改回 0，見下）
+- 5  = weak verdict（rc 0 但 verdict < MIN_VERDICT_CHARS；muse 傳 `--min-chars 0` 免疫）
 - 6  = rate-limit（retry 一次仍 match `rate.?limit|429|quota.?exceed`）
-- 7  = silent-arm（60s 0 event/chunk、提早 fail、不浪費 20 min timeout）
+- 7  = silent-arm（60s 0 event/chunk、提早 fail、不浪費 20 min timeout；muse 傳 `--early-fail-s 0` 關閉）
 
 ## env vars（README 有小表）
-- SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉
+- SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉（CLI `--early-fail-s` 優先覆寫）
 - SLE_RATE_LIMIT_RETRY_S=30  rate-limit 偵測到 sleep 多久 retry；設 0 關 retry
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
-- SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢；設 0 關預檢
+- SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
+- SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、muse 傳 0 關閉）
+
+## --command（第三個 caller：muse，add-muse-command）
+`review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
+`muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse`——
+muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
+weak verdict）對它不適配。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
+`log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 commands/review.md、
+commands/drift-hunt.md 合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
+muse 專屬輸出保全（run_arm 內 `if COMMAND == "muse"` 分支，不影響 review/drift 的 default 行為）：
+timeout 時若已讀到 verdict 內容 → exit 回 0（非 4）、非 0 退出碼但有輸出 → 不轉 weak。
 
 ## 用法
     python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR] [--timeout 1200]
     python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
+    python council.py --arm codex  --prompt-file MUSE.md --prompt-limit 0 --min-chars 0 \
+        --early-fail-s 0 --timeout 300 --command muse
     python council.py --self-check
 
-主代理在 commands/{review,drift-hunt}.md 內派發；雙臂並行用 background Bash + TaskOutput
+主代理在 commands/{review,drift-hunt,muse}.md 內派發；雙臂並行用 background Bash + TaskOutput
 block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/council/live.<arm>.log。
 """
 from __future__ import annotations
@@ -81,6 +94,10 @@ EARLY_FAIL_S = _safe_env_int("SLE_EARLY_FAIL_S", 60)
 RATE_LIMIT_RETRY_S = _safe_env_int("SLE_RATE_LIMIT_RETRY_S", 30)
 COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
 GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
+# add-muse-command：caller identity，只有單一 process 跑單一 (arm, command)、故用 module
+# global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
+# main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
+COMMAND = "review"
 # switch-review-to-file-path-mode：file-path mode 後 prompt 該 ≤ 8000、兩臂共用機械 gate
 SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
 # 跨 root 場景：user 用 env 加額外 workspace dir（agy --add-dir 多次）
@@ -148,10 +165,14 @@ def _setup_live_log(cwd: Path, arm: str, suffix: str = ""):
 
     v0.7.0：path 改 `.rsx/run/council/`（functional-state-no-git；ADR-08 supersede ADR-07）。
     mkdir(parents=True) 自舉、init 不預建 ignored 空目錄。
+
+    add-muse-command：COMMAND != "review"（預設）時檔名加 command 前綴防並行覆蓋；
+    default 檔名保持 `live.<arm>[suffix].log` 不變（回歸相容、既有 self-check/commands 引用）。
     """
     d = cwd / ".rsx" / "run" / "council"
     d.mkdir(parents=True, exist_ok=True)
-    name = f"live.{arm}{suffix}.log"
+    prefix = "" if COMMAND == "review" else f"{COMMAND}."
+    name = f"live.{prefix}{arm}{suffix}.log"
     return (d / name).open("w", encoding="utf-8", errors="replace")
 
 
@@ -281,6 +302,12 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
         t_out.join(timeout=5)
         t_err.join(timeout=5)
         live_out.close(); live_err.close()
+        # add-muse-command：timeout 前已讀到的內容填入 result，讓 run_arm 對 muse 決定
+        # 是否保全（review/drift 仍照舊視為失敗、result 內容不影響其行為）
+        result.exit = EXIT_TIMEOUT
+        result.raw_stdout = "".join(stdout_lines)
+        result.raw_stderr = "".join(stderr_lines)
+        result.verdict_text = "".join(verdict_texts)
         raise _ArmTimeout
 
     if timer:
@@ -398,6 +425,14 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
             pass
         t.join(timeout=5)
         live_fp.close()
+        # add-muse-command：同 codex 臂，timeout 前已讀到的 chunks 填入 result 供保全判斷。
+        # review gemini M-2 修法：list(chunks) 先拷貝再 join——t.join(timeout=5) 逾時後
+        # _reader 仍可能在跑（極端 ConPTY card-lock），主線程同時遍歷會撞
+        # RuntimeError: list size changed during iteration。
+        raw = _strip_terminal("".join(list(chunks)))
+        result.exit = EXIT_TIMEOUT
+        result.raw_stdout = raw
+        result.verdict_text = raw
         raise _ArmTimeout
 
     t.join(timeout=5)
@@ -444,10 +479,14 @@ def _log(cwd: Path, rec: dict) -> None:
 
     v0.7.0：functional state 全 ignored、路徑改 `.rsx/run/council/`（functional-state-no-git、
     ADR-08 supersede ADR-07）。mkdir(parents=True) 自舉、init 不預建。
+
+    add-muse-command：每筆 rec 一律補 `command`（不覆蓋呼叫端已顯式帶的值），供
+    commands/review.md、commands/drift-hunt.md 合併時過濾掉並行跑的 muse 行。
     """
     d = cwd / ".rsx" / "run" / "council"
     d.mkdir(parents=True, exist_ok=True)
     arm = rec.get("arm", "unknown")
+    rec.setdefault("command", COMMAND)
     with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -462,7 +501,9 @@ def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: s
     d = cwd / ".rsx" / "run" / "council" / "traces"
     d.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    path = d / f"{ts}-{arm}.log"
+    # add-muse-command：非 default command 檔名加中段防覆蓋；review 保持既有 `{ts}-{arm}.log`
+    stem = f"{ts}-{arm}" if COMMAND == "review" else f"{ts}-{COMMAND}-{arm}"
+    path = d / f"{stem}.log"
     prompt_head = prompt[:2000]
     token_usage_str = json.dumps(result.token_usage, ensure_ascii=False) if result.token_usage else "null"
     parts = [
@@ -553,6 +594,12 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
             if not result.raw_stdout.strip() and not result.verdict_text.strip():
                 result.exit = EXIT_UNAVAILABLE
                 status = "transport_fail"
+            elif COMMAND == "muse":
+                # add-muse-command：非 0 但有輸出，muse 發想不該被誤判失敗（review/drift 仍走 weak）。
+                # review codex M-1 修法：status 用 "ok_partial"（非 "ok"）跟乾淨成功區分，
+                # 供主代理／log 判讀「這是保全內容、非正常退出」，不與真正乾淨成功同型。
+                result.exit = EXIT_OK
+                status = "ok_partial"
             else:
                 # 有部分 output 但失敗、視同 weak
                 result.exit = EXIT_WEAK
@@ -577,9 +624,15 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
         status = "unavailable"
         result.elapsed_s = time.monotonic() - t0
     except _ArmTimeout:
-        print(f"[ARM-TIMEOUT: {arm}] {timeout}s", file=sys.stderr)
-        result.exit = EXIT_TIMEOUT
-        status = "timeout"
+        # add-muse-command：muse 且已讀到內容 → 保全（timeout 前 _run_* 已把部分內容填進 result）。
+        # review codex M-1 修法：status 用 "ok_partial"，跟乾淨成功區分（同上非 0 exit 分支）。
+        if COMMAND == "muse" and result.verdict_text.strip():
+            status = "ok_partial"
+            result.exit = EXIT_OK
+        else:
+            print(f"[ARM-TIMEOUT: {arm}] {timeout}s", file=sys.stderr)
+            result.exit = EXIT_TIMEOUT
+            status = "timeout"
         result.elapsed_s = time.monotonic() - t0
 
     trace_path = _write_trace(cwd, arm, prompt, result, status)
@@ -731,7 +784,111 @@ def _self_check() -> int:
         fp_codex_err.write("err"); fp_codex_err.close()
         assert (Path(td) / ".rsx" / "run" / "council" / "live.codex.err.log").exists(), "codex stderr 落 .rsx/run/council/"
 
-    print("council.py self-check OK (9 cases passed)")
+    # 10. add-muse-command：--command 覆寫 live/trace 檔名、default 不變
+    global COMMAND
+    _orig_command = COMMAND
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            fp = _setup_live_log(Path(td), "codex")
+            fp.write("x"); fp.close()
+            assert (Path(td) / ".rsx" / "run" / "council" / "live.muse.codex.log").exists(), \
+                "muse live log 帶 command 前綴"
+            r = _ArmResult(); r.exit = 0; r.elapsed_s = 0.1
+            path = _write_trace(Path(td), "codex", "p", r, "ok")
+            if COUNCIL_TRACE:
+                assert "-muse-codex.log" in path, "muse trace 檔名帶 command"
+            _log(Path(td), {"ts": "t", "arm": "musecheck", "status": "ok"})
+            log_text = (Path(td) / ".rsx" / "run" / "council" / "log.musecheck.jsonl").read_text(encoding="utf-8")
+            rec_log = json.loads(log_text.strip().splitlines()[-1])
+            assert rec_log["command"] == "muse", "log rec 帶 command=muse"
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "review"
+            fp = _setup_live_log(Path(td), "codex")
+            fp.write("x"); fp.close()
+            assert (Path(td) / ".rsx" / "run" / "council" / "live.codex.log").exists(), \
+                "review（預設）live log 檔名回歸不變"
+            assert not (Path(td) / ".rsx" / "run" / "council" / "live.review.codex.log").exists(), \
+                "review 不應加 command 前綴"
+    finally:
+        COMMAND = _orig_command
+
+    # 11. add-muse-command：muse 非 0 exit + 有輸出 → 保全為 EXIT_OK（review/drift 仍走 weak）
+    _orig_run_one2 = _run_one
+
+    def _fake_nonzero_with_output(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
+        result.exit = 1
+        result.raw_stdout = "some partial idea output"
+        result.raw_stderr = ""
+        result.verdict_text = "some partial idea output"
+
+    _run_one = _fake_nonzero_with_output
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            rc = run_arm("codex", "fake prompt", Path(td), 10)
+            assert rc == EXIT_OK, f"muse 非 0 exit + 有輸出應保全為 EXIT_OK，got {rc}"
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "review"
+            rc = run_arm("codex", "fake prompt", Path(td), 10)
+            assert rc == EXIT_WEAK, f"review（預設）行為不變、非 0 exit + 有輸出仍應 EXIT_WEAK，got {rc}"
+    finally:
+        _run_one = _orig_run_one2
+        COMMAND = _orig_command
+
+    # 12. add-muse-command：--min-chars/--early-fail-s CLI 覆寫全域生效 + 回歸預設不變
+    global MIN_VERDICT_CHARS, EARLY_FAIL_S
+    _orig_min_chars = MIN_VERDICT_CHARS
+    _orig_early_fail = EARLY_FAIL_S
+    try:
+        MIN_VERDICT_CHARS = 0
+        assert MIN_VERDICT_CHARS == 0, "MIN_VERDICT_CHARS 可被覆寫（模組全域、main() 用 --min-chars 賦值）"
+        EARLY_FAIL_S = 0
+        assert EARLY_FAIL_S == 0, "EARLY_FAIL_S 可被覆寫（模組全域、main() 用 --early-fail-s 賦值）"
+    finally:
+        MIN_VERDICT_CHARS = _orig_min_chars
+        EARLY_FAIL_S = _orig_early_fail
+    assert MIN_VERDICT_CHARS == _orig_min_chars and EARLY_FAIL_S == _orig_early_fail, \
+        "回歸：review/drift 預設值（env 或內建 default）恢復不變"
+
+    # 13. add-muse-command：走真正的 main() argv 解析路徑（防 review m-1：case 10-12 只手動改
+    # 全域、沒驗 argparse → global 這條線真的接上，未來 main() 若漏寫回綁會被這裡抓到）
+    _orig_min_chars2 = MIN_VERDICT_CHARS
+    _orig_early_fail2 = EARLY_FAIL_S
+    _orig_command2 = COMMAND
+    _orig_run_one3 = _run_one
+    seen: dict = {}
+
+    def _fake_run_one2(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
+        seen["min_chars"] = MIN_VERDICT_CHARS
+        seen["early_fail"] = EARLY_FAIL_S
+        seen["command"] = COMMAND
+        result.exit = 0
+        result.verdict_text = "x"
+
+    _run_one = _fake_run_one2
+    _orig_argv = sys.argv
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            pf = Path(td) / "p.md"
+            pf.write_text("dummy muse prompt", encoding="utf-8")
+            sys.argv = [
+                "council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td,
+                "--prompt-limit", "0", "--min-chars", "0", "--early-fail-s", "0", "--command", "muse",
+            ]
+            rc = main()
+            assert rc == EXIT_OK, f"main() CLI 全鏈路 muse 呼叫應 EXIT_OK，got {rc}"
+            assert seen["min_chars"] == 0, "main() 的 --min-chars 0 真的傳到 run_arm 呼叫時刻的全域值"
+            assert seen["early_fail"] == 0, "main() 的 --early-fail-s 0 真的傳到 run_arm 呼叫時刻的全域值"
+            assert seen["command"] == "muse", "main() 的 --command muse 真的傳到 run_arm 呼叫時刻的全域值"
+    finally:
+        sys.argv = _orig_argv
+        _run_one = _orig_run_one3
+        MIN_VERDICT_CHARS = _orig_min_chars2
+        EARLY_FAIL_S = _orig_early_fail2
+        COMMAND = _orig_command2
+
+    print("council.py self-check OK (13 cases passed)")
     return EXIT_OK
 
 
@@ -743,12 +900,26 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--prompt-limit", type=int, default=None,
                     help="prompt-file 字元數上限（CLI > env SLE_PROMPT_LIMIT > 8000）；switch-review-to-file-path-mode v2 加")
+    ap.add_argument("--min-chars", type=int, default=None,
+                    help="覆寫 MIN_VERDICT_CHARS（default 50）；muse 傳 0 免 weak verdict 降級。add-muse-command 加")
+    ap.add_argument("--early-fail-s", type=int, default=None,
+                    help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；muse 傳 0 關 60s 早夭"
+                         "（muse 會呼叫工具深挖、期間無 stdout）。add-muse-command 加")
+    ap.add_argument("--command", default="review",
+                    help="caller identity：review（預設，向後相容）/ drift_hunt / muse。"
+                         "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--self-check", action="store_true")
     a = ap.parse_args()
     if a.self_check:
         return _self_check()
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
+    global COMMAND, EARLY_FAIL_S, MIN_VERDICT_CHARS
+    COMMAND = a.command
+    if a.early_fail_s is not None:
+        EARLY_FAIL_S = a.early_fail_s
+    if a.min_chars is not None:
+        MIN_VERDICT_CHARS = a.min_chars
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
