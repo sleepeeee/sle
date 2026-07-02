@@ -6,7 +6,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 # sle / exp — 實驗記錄（陪一個實驗走完一生）
 
-> **工具型 command**（ADR-11 形態）：獨立可呼叫、**不參與 ship 事件閘門**（同 muse/lit，不寫 guard event）。
+> **工具型 command**：獨立可呼叫、**不參與 ship 事件閘門**（同 muse/lit，不寫 guard event）。
 > **兩用法一個入口**：change 內（`/sle:ship` 執行 task 含訓練/評估/數值實驗時以此慣例執行）＋ ad-hoc 獨立呼叫（探索性小實驗、不開 change、`change: ad-hoc`）。
 > **EXP 卡 = 過程層**：可多、可失敗、**永不刪**——放棄的實驗改 `status: aborted`，不刪檔。
 > 前提：專案已 `/sle:init`（`experiments/` 落專案根、`/sle:exp` 開第一張卡時 lazy 建，非 init 預建）。schema SSOT = `${CLAUDE_PLUGIN_ROOT}/templates/exp.md`。

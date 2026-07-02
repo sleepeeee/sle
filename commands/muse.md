@@ -18,7 +18,7 @@ description: sle 發想夥伴 — 手動召 codex‖gemini 異質雙臂補角度
   可帶**相關檔案絕對路徑**供雙臂參考錨定（對話提及過的路徑 / `git status` 未 commit 的檔，上限約 5 個，
   非強制自讀）。
 - **動態尾部截斷**：先算模板 + `PROBLEM_AND_GOAL` + 檔案路徑的長度，餘額 = `max(0, 14000 − 該長度)`
-  （**SHALL 用 `max(0, ...)` 夾下限**——review gemini C-1：若模板開銷本身就 ≥ 14000，餘額算出負數時
+  （**SHALL 用 `max(0, ...)` 夾下限**——若模板開銷本身就 ≥ 14000，餘額算出負數時
   `[-餘額:]` 在切片語意上會變成從正索引往後取、等於「幾乎不截斷」，反而讓總 prompt 大幅超出 gemini
   16k 物理上限、被 council.py 預檢擋下 `_ArmUnavailable`、直接癱瘓 muse）；留 2000 buffer 防 Windows
   argv 膨脹、對齊 gemini 16k 物理上限。`CURRENT_THINKING` 取 `[-餘額:]`（餘額 > 0 時，尾部對齊到最近的
@@ -39,14 +39,14 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse
 ```
 
-`TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律，ADR-01）。
+`TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；Windows ConPTY 偶有截斷風險時，`.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
 - 任一臂 exit ≥ 3 → 走 council.py 既有降級鏈（同 review：補 1 個 `Agent(Explore)`，誠實標明視角減少）。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
-→ **fail loud 列出路徑、不蒸餾輸出**（F-008：gemini 臂 `--dangerously-skip-permissions` 物理能改檔，
+→ **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，
 prompt 約束非 adversary-proof）。
 
 ## 4. 產出蒸餾（分 idea / fact-claim）

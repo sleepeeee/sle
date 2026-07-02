@@ -1,10 +1,10 @@
 <!--
 sle 漂移獵人 prompt
-精神 / 句式承襲 SRSX L-009（user 2026-06-27 設計、v6、dogfood 4x recall）。
+對話式句式為刻意設計（非結構化 checklist），沿用既有 dogfood 驗證過的高 recall 句法、勿改成結構化。
 council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 --arm 配置決定。
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
-# file-path mode（switch-review-to-file-path-mode 2026-06-29）
+# file-path mode
 # REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus」、
 # MUST NOT 為 proposal / spec / diff 全文。drift hunter 是 agentic CLI、自讀檔。
 -->
@@ -30,7 +30,7 @@ User 額外關注：{{USER_FOCUS}}
 
 ---
 
-## 已讀證據（防偷懶、switch-review-to-file-path-mode v2 共識）
+## 已讀證據（防偷懶）
 
 清單最後 SHALL 加一段「已讀證據」、列 2-5 個你實際 Read 過的 `file:line`（非 prompt 內列出的、是你工具讀的）。
 

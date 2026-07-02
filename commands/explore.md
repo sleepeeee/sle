@@ -29,7 +29,7 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
    - 專案有 `.rsx/literature/` → 補一輪 `mcall vec query --source-type literature "<語義查詢>"`（≥2 種措辭；
      LIT 文獻卡住獨立 collection，只查 rsx_ref 永遠看不到它們）
    - `mcall` 不在 / doctor FAIL → 純 grep（標明只做關鍵字匹配）
-   - **SLE-5 已修**（`harden-rag-infrastructure` 2026-06-28）：mcall stdout 透傳 OK、不必降級直呼 venv（曾在 add-scout-pool-and-agent-reach 加過、本輪移除）
+   - mcall stdout 透傳 OK、不必降級直呼 venv
    - 專案有 `experiments/` → grep 一輪既有 EXP 卡（標題／`primary_metric`），命中則列出供參考（資訊面向、不強制決策——供 user 判斷是否與本次探索相關，非機械 skip）
 4. **站在巨人肩膀**：主代理 router + scout pool 模式找現成 / prior art（**不再 inline WebSearch 拉雜訊進主 ctx**，詳見下方 § scout pool）。
 5. **攤方案定案**：把「用現成 / 自己做 / 結合優點」附取捨呈現給 user 拍板——需要正式單/多選阻斷決策才用 `AskUserQuestion`，否則對話中直接攤、讓 user 選。
@@ -47,7 +47,7 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 | **community** | Reddit / Twitter / V2EX / WebSearch | 啟用候選（user 明說口碑 / gotcha 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/community.md` |
 | **video** | 首選 `video-summarizer` skill；skill 不可用降級 agent-reach YouTube/B站 | 啟用候選（user 明說影片 / talk 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/video.md` |
 
-> ⚠️ **不再有 code-scout**——盤本地知識在第 3 步主代理本體做完了，第 4 步再派 code-scout 是重複勞動。（SLE-5 已修、第 3 步 mcall 走 stdout 透傳；之前的降級鏈已移除。）
+> ⚠️ **不再有 code-scout**——盤本地知識在第 3 步主代理本體做完了，第 4 步再派 code-scout 是重複勞動（第 3 步 mcall 走 stdout 透傳，無需降級鏈）。
 
 ### 觸發啟發式
 
