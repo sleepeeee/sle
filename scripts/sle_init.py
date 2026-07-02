@@ -272,6 +272,9 @@ data/
 # sle v0.7.0：functional state 全 ignored 落 .rsx/run/（ADR-08 supersede ADR-07）
 .rsx/run/
 
+# sle lit 全文 PDF 快取（/sle:lit 下載、輪後保留；不進 repo）
+.rsx/literature/pdfs/
+
 # 歷史 bak（v0.6.0 `.sle/` 純工作 + v0.7.0 retire bak、手動清理）
 .sle/
 .sle.bak-*/
@@ -307,9 +310,15 @@ def _awareness_block(ver: str) -> str:
 `/sle:muse`：手動召 codex‖gemini 異質雙臂當發想夥伴補角度（早喊深挖問題 / 晚喊檢查方案），不是守門、
 不出 verdict、不擋任何流程。任何階段都能喊，純選用。
 
+## 文獻深探（ad-hoc、非階段）
+
+`/sle:lit <主題們>`：多主題批量文獻深探——aero 搜尋 → 下載全文 → Sonnet 子代理建三層 LIT 卡 →
+literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。工具型 command、不參與 ship 事件閘門。
+
 ## 知識資產（`.rsx/`，相容 rsx）
 
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
+- LIT 文獻卡 + RUN log → `.rsx/literature/`（`/sle:lit` 產；PDF 快取在其 `pdfs/`、gitignore）
 - 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log.md`（不主動載、grep）
 - 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
   `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
@@ -410,6 +419,7 @@ def update_gitignore(root: Path, skip: bool) -> None:
     needs = [
         (".rsx/notes/latest.md.bak-*", "# sle notes migration bak（手動清理）"),
         (".rsx/run/", "# sle v0.7.0 functional state（全 ignored；ADR-08 supersede ADR-07）"),
+        (".rsx/literature/pdfs/", "# sle lit 全文 PDF 快取（/sle:lit 下載、輪後保留；不進 repo）"),
         (".sle/", "# 歷史：v0.6.0 純工作目錄（v0.7.0 已 retire；bak 仍 ignore）"),
         (".sle.bak-*/", "# sle retire bak（v0.6.0 + v0.7.0 migration；手動清理）"),
     ]

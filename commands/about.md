@@ -52,6 +52,17 @@ scout pool 找的是外部 prior art（蒐集），不是「另一顆腦袋幫�
 捏造，不能直接進決策）；真的浮出的洞見，走既有 `.rsx/knowledge/` REF offer 流程。runtime trace 仍留
 `.rsx/run/council/`（可 `SLE_COUNCIL_TRACE=0` 關）。
 
+## 研究工具：`/sle:lit`（文獻深探，工具型、非守門）
+
+多主題批量文獻深探（add-sle-lit-command、正式承接 research pack `/research:explore`）：aero 搜尋（誠實
+留痕票根、SEARCH_FAILED 工具故障≠缺口）→ recall-first 負向過濾（僅剔明確不相關）→ **主代理序列**下載＋
+pypdf 驗檔（90s/篇＋連 3 篇失敗熔斷）→ **並行 Sonnet 子代理**建三層 LIT 卡（≤3 分批、全知識點抽取、
+abstract-only 誠實分級）→ 結構化回報對帳（`N = F + A + E + 排除`）→ literature RAG 索引。產物落
+`.rsx/literature/`（LIT 卡＋RUN log 流水帳；PDF 快取 `pdfs/` gitignore）。
+**不參與 ship 事件閘門**（同 muse、不寫 guard event）；架構＝主代理序列 IO、子代理並行認知（ADR-12）。
+與 explore 的 lit-light scout 分工：scout 只偵察摘要層（情報、用完即丟）、lit 深探入庫（持久資產）；
+scout 強命中 → 主代理 offer 升級 `/sle:lit`。
+
 ## sle ↔ srsx 交換契約 v0.1
 
 原則：架構/功能/產出「種類與相容性」一樣（**非逐字相同**）；過程可重設計；srsx 也可為配合 sle 而改（協同演化）。
@@ -94,7 +105,9 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 **REF → explore**（找到值得重用就 offer、高閾值）、**ADR → plan**（架構級拍板當下；ship 兜底）、
 **Finding → ship**（實測冒出、有門檻）。一律判斷觸發、offer 制、非 gate。
-（各資產的 schema / 怎麼寫，看 explore / plan / ship 各自檔內——刻意各描述一遍。）
+**LIT ＋ RUN log → `/sle:lit`**（文獻深探當場批量建卡＋流水帳——唯一非 offer 制的資產誕生點，批量
+入庫是該 command 本職；缺口卡仍 offer 制、三件套齊備才建）。
+（各資產的 schema / 怎麼寫，看 explore / plan / ship / lit 各自檔內——刻意各描述一遍。）
 
 **muse（任何階段手動喊）→ 線索不落檔、真洞才走既有 REF offer**：muse 的雙臂輸出本身 MUST NOT
 自動寫入任何決策資產（idea/fact-claim 交還 user 過濾），僅當使用者判斷「這是值得跨 change 重用的
@@ -102,7 +115,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f）+ `.rsx/` findings/ADR/REF（進 git）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
+每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
 
 ## 全域規範
 

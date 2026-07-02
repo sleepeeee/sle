@@ -26,6 +26,8 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
    - `mcall doctor` 通 → `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`
      （語義搜既有 `.rsx` 知識；`rsx_ref` 是 **catch-all** 含 REF + ADR + Finding + drift-hunt + openspec archive 過去 change artifacts + main specs；結果按 id 前綴 **REF- / ADR- / F-** 分組看）
    - 再 grep `.rsx/knowledge/` 補關鍵字（**grep = keyword-only、非語義**，別誤當等價）
+   - 專案有 `.rsx/literature/` → 補一輪 `mcall vec query --source-type literature "<語義查詢>"`（≥2 種措辭；
+     LIT 文獻卡住獨立 collection，只查 rsx_ref 永遠看不到它們）
    - `mcall` 不在 / doctor FAIL → 純 grep（標明只做關鍵字匹配）
    - **SLE-5 已修**（`harden-rag-infrastructure` 2026-06-28）：mcall stdout 透傳 OK、不必降級直呼 venv（曾在 add-scout-pool-and-agent-reach 加過、本輪移除）
 4. **站在巨人肩膀**：主代理 router + scout pool 模式找現成 / prior art（**不再 inline WebSearch 拉雜訊進主 ctx**，詳見下方 § scout pool）。
@@ -40,7 +42,7 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 | Scout | 通道 | 預設/啟用 | prompt 模板 |
 |---|---|---|---|
 | **tech** | Exa / GitHub / Jina / WebSearch | 預設候選 | `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/tech.md` |
-| **lit-light** | aero search top-5（不下載、不抽圖、不入庫）| 預設候選 | `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/lit-light.md` |
+| **lit-light** | aero search --limit 8 挑 3-5 篇（不下載、不抽圖、不入庫）| 預設候選 | `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/lit-light.md` |
 | **community** | Reddit / Twitter / V2EX / WebSearch | 啟用候選（user 明說口碑 / gotcha 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/community.md` |
 | **video** | 首選 `video-summarizer` skill；skill 不可用降級 agent-reach YouTube/B站 | 啟用候選（user 明說影片 / talk 才派）| `${CLAUDE_PLUGIN_ROOT}/prompts/scouts/video.md` |
 
@@ -69,7 +71,7 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 
 - **v1 預設最多 2 scout 並行**——絕大多數 explore 用 tech 或 tech+lit-light 已夠
 - **fan-out ≥ 3** SHALL 先攤預估 token cost 給 user 拍板才派；觸發場景 = user 明說「徹底盤一遍 / 360 度看」
-- 若 fan-out 後 lit-light 命中強訊號 + user 顯然要往深做 → **主代理結合主 ctx 判斷**是否 offer 升級 `/research:explore`（user 拍板才升）；scout 端 MUST NOT 自己加「建議升級」段（child ctx 看不到主對話、無資訊判斷）
+- 若 fan-out 後 lit-light 命中強訊號 + user 顯然要往深做 → **主代理結合主 ctx 判斷**是否 offer 升級 `/sle:lit`（文獻深探：下載全文→建 LIT 卡→入庫；user 拍板才升）；scout 端 MUST NOT 自己加「建議升級」段（child ctx 看不到主對話、無資訊判斷）
 
 ### dispatch 前自檢（共同信封強制欄）
 

@@ -11,7 +11,7 @@ council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 
 
 # 漂移獵人
 
-欸，我們這次改動 **{{TARGET_LABEL}}** 完成之後，**至少有 10 處漂移或需要更新**——也包含過去累積、沒被注意到的。**請利用所有工具找出來，但不要動手修改任何檔案**。
+欸，我們這次改動 **{{TARGET_LABEL}}** 完成之後，**至少有 10 處以上漂移或需要更新**——也包含過去累積、沒被注意到的。**請利用所有工具找出來，但不要動手修改任何檔案**。
 
 **SHALL Read the listed files before listing drifts; do not respond from inference.**
 列出的檔案 SHALL 用你的工具實際讀取後才能列漂移、不可靠 prompt 摘要腦補。
@@ -25,6 +25,8 @@ User 額外關注：{{USER_FOCUS}}
 - `contract`：契約 / 邏輯漂移，grep 抓不到、要讀邏輯才知不一致
 
 每條給：`file / line（或區段）/ old_ref / why（這次哪個改動讓它過時、≥15 字）/ type`。
+
+**固定加查一條（L14 孤兒引用）**：若專案存在 `.rsx/literature/`——本次改動中引用的論文（DOI / LIT-id）是否都有對應 LIT 卡（該目錄下 `LIT-*.md`）？缺卡的引用列為漂移（type: `contract`）。**專案無此目錄 → 本條直接跳過、不算漂移**（尚未跑過 `/sle:lit` 的專案沒有文獻庫是正常態）。
 
 ---
 

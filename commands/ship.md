@@ -70,9 +70,11 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
   `RSX_RAG_SCAN_DIRS=".rsx/knowledge;.rsx/decisions;.rsx/findings;.rsx/drift-hunts;openspec/changes/archive;openspec/specs" mcall vec index --source-type rsx_ref`
   （范围扩大含 archive change artifacts 与 main specs，跟 auto_index_hook `_KNOWLEDGE_GLOBS`
   对齐；harden-rag-infrastructure、2026-06-28）。
+  專案有 `.rsx/literature/` → 同背景一併：`RSX_RAG_SCAN_DIRS=".rsx/literature" mcall vec index --source-type literature`
+  （ship 期間手動改 LIT 卡的兜底重刷；indexer 重建型、冪等——add-sle-lit-command）。
   indexer **內建 VRAM 餘裕守**（`RSX_INDEXER_MIN_FREE_VRAM_GB`）會自己「調用前偵測硬體 + 資源吃緊自降」，
   滿足全域資源規則、不卡前景遊戲。
-- `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`
+- `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令（含 literature 那條、若專案有 .rsx/literature/）]`
 - sle 不直接碰 GPU / bge-m3 / ChromaDB（全交 mcall）。
 
 ## 出口

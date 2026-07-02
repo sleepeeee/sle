@@ -20,8 +20,9 @@ sle:explore stage 4 — lit-scout-light prompt
 
 ## 通道（唯一）
 
-- `aero search "<查詢字串>" --expand --translate --top-k 8`
-  （跨 9 個學術源：Semantic Scholar / OpenAlex / arXiv / Crossref / PubMed / CORE / OpenAIRE / BASE / CYCU）
+- `C:/aeroscholar-cli/.venv/Scripts/aero.exe search "<查詢字串>" --expand deterministic --translate --limit 8`
+  （跨 10 個學術源：Semantic Scholar / OpenAlex / arXiv / Crossref / PubMed / CORE / OpenAIRE / BASE / CYCU / GS 個人模式；
+  裸 `aero` 不在 PATH、`--top-k` 旗標不存在、`--expand` 必帶值——2026-07-02 三個實測坑，勿改回）
 
 ## 好輸出長這樣
 
@@ -33,9 +34,9 @@ sle:explore stage 4 — lit-scout-light prompt
 ## 絕對不要做
 
 - ❌ 不要 `aero download` 全文下載——這是 light 版，只看摘要層
-- ❌ 不要抽圖表（MinerU）、不要建 LIT 卡、不要 RAG index——那是 `/research:explore` 的工作，越界 = 重複勞動
+- ❌ 不要抽圖表（MinerU）、不要建 LIT 卡、不要 RAG index——那是 `/sle:lit` 的工作，越界 = 重複勞動
 - ❌ 不要 claim mining——你不讀全文、別假裝讀過
-- ❌ **不要自己判斷「該升級到 /research:explore」並寫進報告**——升級判斷由主代理結合主 ctx 對話脈絡決定。你只負責客觀呈現事實基礎
+- ❌ **不要自己判斷「該升級到 /sle:lit」並寫進報告**——升級判斷由主代理結合主 ctx 對話脈絡決定。你只負責客觀呈現事實基礎
 
 ## 回傳 schema
 
@@ -59,5 +60,5 @@ sle:explore stage 4 — lit-scout-light prompt
 ### 高訊號候選（客觀排序）
 依排序依據（fit / 年份 / peer-review 狀態）X 排第一、理由：...
 
-（**不寫升級建議**——主代理會結合主 ctx 自己判斷是否 offer `/research:explore`）
+（**不寫升級建議**——主代理會結合主 ctx 自己判斷是否 offer `/sle:lit`）
 （**不下價值判斷**——只列客觀依據，最終由主代理跟 user 攤）
