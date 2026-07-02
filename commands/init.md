@@ -33,7 +33,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 ├── notes/BACKLOG.md                      # 待辦 SSOT（5 區，srsx 相容）
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
 CLAUDE.md   # sle:awareness 區塊、指令雙列（/sle + 裝 srsx 後 /rsx）
-.gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* 已 ignore（migration 備份）
+.gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / .rsx/run/ / experiments/*/results/ 已 ignore（migration 備份 / runtime state / 實驗重產物）
 ```
 
 > **既有 sle v0 專案升級**：對既有 `latest.md` 的專案重跑 `/sle:init`、`ensure_upgrade_structure()` 會 atomic migration 自動拆成 `status.md` + `log.md` + timestamped `latest.md.bak-YYYYMMDD-HHMMSS`，並同步更新 project CLAUDE.md awareness directive。失敗 fail-loud 印手動指令。

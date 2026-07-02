@@ -29,7 +29,7 @@ if hasattr(sys.stdout, "reconfigure"):
 TIMEOUT_S = 3
 BREAK_AFTER = 3  # 連續 transient 次數達此值即熔斷
 # OpenAlex polite pool（帶 mailto 可提高 rate limit）
-UA = "sle-lit/0.7.5 (mailto:a25196790@gmail.com)"
+UA = "sle-lit/0.7.6 (mailto:a25196790@gmail.com)"
 
 
 def rebuild_abstract(aii):

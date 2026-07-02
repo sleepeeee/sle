@@ -16,6 +16,8 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 **FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
 列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
 
+**task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 command）。
+
 > FAIL→PAUSE 卡關時，也可手動 `/sle:muse` 召異質雙臂補盲點（純選用、不改本流程）。
 
 ## 2. 雙臂審實作（SHALL、F-005 教訓不可省）
@@ -49,6 +51,11 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
 - **Negative Result / pivot**：發現**推翻了原假設**或方向轉向 → Finding 標 `status: disproved`、被取代的 ADR 標 `status: superseded`，誠實記，不藏。
 - **ADR catch-all**：架構級決策若 plan 階段沒記 → 這裡補（照 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN`）。
 - **REF catch-all**：explore 沒留、實作中才學到的可重用知識 → 補（照 `templates/ref.md`）。
+- **實驗彙整（CONDITIONAL，`experiments/` 存在才做，幂等）**：掃「本 change 的卡」＋「無主卡」（`change: ad-hoc` 且（無 `integrated_in` 欄 OR `integrated_in` 等於當前 change-name——後者保 ship 中途失敗重跑不漏卡）者）：
+  ① **死路彙整**：failed/aborted＋done-但無 Finding/next 引用者列清單＋原因
+  ② **升級評估**：「具體數據＋影響決策」→ 建 Finding（frontmatter 引用 EXP id）；無卡達門檻 → 明示「無升級」
+  ③ **比較摘要表**：done 卡橫向（id/mode/primary_metric mean±std/confidence）；done 卡 ≤1 → 明示「量不足、略過比較表」不強行產表
+  彙整完成 SHALL 回寫各卡 `integrated_in: <change-name>`（防之後每次 ship 重複彙整）；產出落既有捕捉載體（對話總結＋log.md＋達門檻 Finding），不另建彙整檔；EXP 卡 MUST NOT 因彙整被刪除或改寫結果欄。**幂等性運作方式**：`integrated_in` 已等於「其他」change-name 的卡不落入掃描條件（不重複彙整）；同一 change 內重跑（ship 中途失敗修復後續跑）掃到 `integrated_in` 已是**當前** change-name 的卡屬正常重新納入（每次都是重新掃描＋重新計算，非累加，同一批卡重算結果一致，不會產生重複列項）。
 - ID 接該專案 `.rsx` 既有流水（max+1）；填模板必要欄即可，**不回填雙向 crossref、不跑 gate**。
 - 沒符合門檻的發現 / 決策 → 只留誠實 commit message + 一句話，**不硬湊檔案**。
 - **BACKLOG parking**：冒出「值得做但現在不做」的 follow-up → 記 `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。沒有就跳過。
@@ -59,7 +66,7 @@ description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移�
   - **TACTICAL 段整段覆寫**為新內容（3 子段：「現在在做什麼」「進行中的 Changes（未 ship）」「交接補充」清空）
 - **log.md**（用腳本 prepend、避免 silent data loss）：
   - 本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）透過腳本 prepend
-  - `cat <<'EOF' | python C:/sle/scripts/prepend_log.py .rsx/notes/log.md` heredoc 餵入新段
+  - `cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md` heredoc 餵入新段
   - **MUST NOT** 由 AI 直接 Read 整 log.md 再 context 內拼接寫回（log.md 大時會踩 tool truncate silent 抹除尾部歷史；cap-latest-md-zone-b review v2 gemini C-1）
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 

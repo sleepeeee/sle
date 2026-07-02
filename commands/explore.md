@@ -30,6 +30,7 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
      LIT 文獻卡住獨立 collection，只查 rsx_ref 永遠看不到它們）
    - `mcall` 不在 / doctor FAIL → 純 grep（標明只做關鍵字匹配）
    - **SLE-5 已修**（`harden-rag-infrastructure` 2026-06-28）：mcall stdout 透傳 OK、不必降級直呼 venv（曾在 add-scout-pool-and-agent-reach 加過、本輪移除）
+   - 專案有 `experiments/` → grep 一輪既有 EXP 卡（標題／`primary_metric`），命中則列出供參考（資訊面向、不強制決策——供 user 判斷是否與本次探索相關，非機械 skip）
 4. **站在巨人肩膀**：主代理 router + scout pool 模式找現成 / prior art（**不再 inline WebSearch 拉雜訊進主 ctx**，詳見下方 § scout pool）。
 5. **攤方案定案**：把「用現成 / 自己做 / 結合優點」附取捨呈現給 user 拍板——需要正式單/多選阻斷決策才用 `AskUserQuestion`，否則對話中直接攤、讓 user 選。
 

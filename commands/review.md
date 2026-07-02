@@ -24,6 +24,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
   - **plan 審計劃**：「挑計劃毛病——未列風險、漏案例、是否最小化、有無過度設計、scope 是否合理」
   - **ship 審實作**：「挑實作毛病——是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」
   - **ad-hoc**：user 引導確認審什麼、套對應 frame；或自由聚焦
+  - **審查對象含 EXP 卡或實驗相關改動時**（`/sle:exp` 三紅線純紀律 A 的抽查防線落點），`{{USER_FOCUS}}` SHALL 追加抽查句**與查法**（審查臂為 agentic CLI、需明示去哪查）：① 讀卡 frontmatter 核對 `runs` 條數 ≥ `repro.seeds` 條數 ② `mode: confirmatory` → prereg 三欄非空 ③ 新 `primary_metric` 首個非-baseline 的 confirmatory → 掃 `experiments/*/config.yaml` 確認同 metric 且 `baseline: true` 且 `status: done` 的卡存在 ④ `git log --follow <卡>` 核對 prereg commit 早於結果 commit
 - **構建 prompt 檔（file-path mode、switch-review-to-file-path-mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/adversarial_review.md` → 替換 placeholder：
   - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述
   - `{{USER_FOCUS}}` = 對應 frame 文字

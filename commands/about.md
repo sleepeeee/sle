@@ -63,6 +63,20 @@ abstract-only 誠實分級）→ 結構化回報對帳（`N = F + A + E + 排除
 與 explore 的 lit-light scout 分工：scout 只偵察摘要層（情報、用完即丟）、lit 深探入庫（持久資產）；
 scout 強命中 → 主代理 offer 升級 `/sle:lit`。
 
+## 研究工具：`/sle:exp`（實驗記錄，工具型、非守門）
+
+陪一個實驗走完一生（add-sle-exp-command、完成 sle-research milestone 第二子）：設計站六問（mode
+分級：exploratory ①② 即可、confirmatory 全過）→ 開卡（`experiments/EXP-NN_<slug>/`、主代理串行編
+號、prereg 落檔）→ 跑（confirmatory 跑前先路徑限定 commit 卡目錄取得時序證據；repro 四欄 AI 順手
+擷取；長訓練背景發出 + task_id 記卡 + 卡標 running + 結束回合，由 harness 完成通知驅動收卡，非發
+出即當成功）→ 收卡（runs 全記、mean±std+n 級 confidence、失敗照寫、debug 5 步、G2 不讀 results/
+大檔）。三紅線（runs 全記／prereg 先行／baseline 強制）走**純紀律 A**（零機械驗證器）、抽查物證留
+卡 frontmatter、`/sle:review` 抽查兜底。**兩用法一入口**：change 內（`ship.md` apply 段路由）＋
+ad-hoc（`change: ad-hoc`，升級為正式 change 不改此欄）。`/sle:ship` 收尾掛 CONDITIONAL 幂等實驗彙
+整（死路清單＋升級評估＋比較表，回寫 `integrated_in`）。**不參與 ship 事件閘門**；零新腳本（repro
+擷取用現成指令、不建 helper）；schema SSOT = `templates/exp.md`。與 lit 的本質差異：lit 是批量管線
+（一次呼叫有頭有尾），exp 是生命週期慣例（陪一個實驗走完一生）。
+
 ## sle ↔ srsx 交換契約 v0.1
 
 原則：架構/功能/產出「種類與相容性」一樣（**非逐字相同**）；過程可重設計；srsx 也可為配合 sle 而改（協同演化）。
@@ -107,6 +121,8 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 **Finding → ship**（實測冒出、有門檻）。一律判斷觸發、offer 制、非 gate。
 **LIT ＋ RUN log → `/sle:lit`**（文獻深探當場批量建卡＋流水帳——唯一非 offer 制的資產誕生點，批量
 入庫是該 command 本職；缺口卡仍 offer 制、三件套齊備才建）。
+**EXP → `/sle:exp`**（隨實驗當下建，過程層永不刪、非 offer 制——開實驗就開卡是該 command 本職；
+`/sle:ship` 收尾彙整死路清單／升級評估／比較表，見 sle-exp spec）。
 （各資產的 schema / 怎麼寫，看 explore / plan / ship / lit 各自檔內——刻意各描述一遍。）
 
 **muse（任何階段手動喊）→ 線索不落檔、真洞才走既有 REF offer**：muse 的雙臂輸出本身 MUST NOT
@@ -115,7 +131,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
+每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ 專案根 `experiments/` EXP 卡＋config.yaml（進 git；`results/` 重產物除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
 
 ## 全域規範
 
