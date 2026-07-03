@@ -21,7 +21,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 | 4 | **機械關卡** → `openspec validate <change> --strict` | 通過（未配置 → 人工對齊、不死鎖） | [ ] | §4 |
 | 5 | **歸檔** → `opsx:sync` → `opsx:archive` | 兩者皆執行 | [ ] | §5 |
 | 6 | **產出捕捉 + commit** → Finding/ADR/REF（有門檻）、status.md、log.md | 寫完 → `git commit -m "sle ship: <change>"` | [ ] | §6 |
-| 7 | **Post-ship 索引** → `mcall vec index`（背景、資源感知、非阻塞） | mcall 不可用 → 略過、不卡收尾 | [ ] | §7 |
+| 7 | **Post-ship 兜底索引** → 前景呼叫 auto-index helper（standalone、與 hook 同鎖互斥） | mcall 不可用 → 略過、不卡收尾 | [ ] | §7 |
 | ✔ | **出口** → 一句話（做了什麼/結果/踩坑/追溯）+ 一句 retro | — | [ ] | 出口 |
 
 > 🔴 **不可跳過紅線**：step 2（review）、step 3（drift-hunt）是硬紅線，MUST NOT 因
@@ -95,18 +95,21 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
   - **MUST NOT** 由 AI 直接 Read 整 log.md 再 context 內拼接寫回（log.md 大時會踩 tool truncate silent 抹除尾部歷史）
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 
-## 7. Post-ship 索引（走 mcall、背景非阻塞）
+## 7. Post-ship 兜底索引（前景呼叫 auto-index helper、與 hook 同鎖互斥）
 
-讓新的 REF/ADR/Finding 能被語義搜。**不要叫 LLM 自己解析 `nvidia-smi`**——資源偵測交給工具層：
-- `mcall doctor` 通 → **背景**跑（不阻塞 ship 收尾）：
-  `RSX_RAG_SCAN_DIRS=".rsx/knowledge;.rsx/decisions;.rsx/findings;.rsx/drift-hunts;openspec/changes/archive;openspec/specs" mcall vec index --source-type rsx_ref`
-  （范围扩大含 archive change artifacts 与 main specs，跟 auto_index_hook `_KNOWLEDGE_GLOBS`
-  对齐）。
-  專案有 `.rsx/literature/` → 同背景一併：`RSX_RAG_SCAN_DIRS=".rsx/literature" mcall vec index --source-type literature`
-  （ship 期間手動改 LIT 卡的兜底重刷；indexer 重建型、冪等）。
+`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做 best-effort 增量索引（add-auto-index-hook）；
+本步是**完整性兜底**——確保這次 ship 產出的所有卡（含彙整回填 `integrated_in` 等批次改動）都進索引：
+
+- `mcall doctor` 通 → 前景呼叫同一支 helper（standalone 模式，與 hook 共用同一把鎖、天然互斥、無需人工判斷順序）：
+  `python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"`
+  helper 內建靜態 scan dirs（`.rsx/knowledge` + `.rsx/decisions` + `.rsx/findings` + `.rsx/drift-hunts` +
+  `openspec/changes/archive` + `openspec/specs` → `rsx_ref`；`.rsx/literature/` 存在則另跑 `literature`），
+  平台分隔符（Windows `;` / POSIX `:`）由 helper 內部 `os.pathsep` 處理，不需手拼 `RSX_RAG_SCAN_DIRS`。
+  **exit 3** = 撞上 hook 背景索引正在跑（helper 內部已每秒輪詢最多 60 次仍撞才回此碼、非機率性失敗）→
+  等 60-90 秒重試一次；**exit 0/1** = 已執行完成（1 = rsx_ref 與 literature 兩者皆失敗，查 `.rsx/run/index.log`）。
   indexer **內建 VRAM 餘裕守**（`RSX_INDEXER_MIN_FREE_VRAM_GB`）會自己「調用前偵測硬體 + 資源吃緊自降」，
   滿足全域資源規則、不卡前景遊戲。
-- `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令（含 literature 那條、若專案有 .rsx/literature/）]`
+- `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`
 - sle 不直接碰 GPU / bge-m3 / ChromaDB（全交 mcall）。
 
 ## 出口

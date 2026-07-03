@@ -38,6 +38,14 @@ sle 保留靈魂、砍掉儀式：
 
 機械關卡：`openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）+ ship 事件閘門。其餘全靠這兩工具 + 你的判斷。
 
+## 背景自動化：auto-index hook（跟守門分開，非階段非守門）
+
+`hooks/post_tool_use_index.py` + `hooks/_run_index.py`（add-auto-index-hook）：知識卡（`.rsx/{knowledge,decisions,findings,literature,drift-hunts}` + openspec archive/specs）寫入當下**嘗試觸發 best-effort 增量向量索引**（撞鎖即讓、不排隊，非每次必達），讓 explore 中 ad-hoc 建的 REF 通常不必等到 `/sle:ship` 才進索引。三重 guard（Write/Edit/MultiEdit + 知識卡路徑 + `.rsx/sle.lock` 專案）皆滿足才 spawn 背景 helper；引擎（mcall/RAG）未裝 → WARNING + exit 0、不阻擋寫入、grep 仍可查。
+
+索引語意誠實定位：**hook 是 best-effort 即時層、`/sle:ship` 第 7 步的前景呼叫才是完整性兜底**（同一鎖天然互斥、無需人工判斷順序）。鎖協定內聚在 helper 單一進程、背景永不搶 stale（撞鎖即讓，殘留鎖最遲一個 ship 週期由前景清理）——這是刻意的簡化取捨：曾設計過雙向雙鎖協定應付「本機全域索引 hook 與 plugin hook 並存」，但複雜度全為伺候單一機器的過渡狀態，故改讓 sle 專案的自動索引寫入路徑唯一化。**已知限制**：若某專案同時具備其他 rsx 相容工具的 root marker（例如 `.rsx/config.yaml`）與本 plugin 的 `.rsx/sle.lock`，該類「雙棲」專案仍可能雙寫入——純 sle 專案（僅有 sle.lock）不受影響。
+
+不隨 `/sle:review`/`/sle:drift-hunt` 守門、不寫 guard event、不影響 ship 事件閘門判定。
+
 ## 發想工具：`/sle:muse`（跟守門分開，非攻擊姿態）
 
 `/sle:review`（批判、出 verdict、擋放行）跟 `/sle:muse`（brainstorm、補角度、不擋）是**不同認知任務**，
@@ -131,7 +139,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡 + ship 階段事件閘門：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ 專案根 `experiments/` EXP 卡＋config.yaml（進 git；`results/` 重產物除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
+每步留可回溯痕跡 + ship 階段事件閘門：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f / index.lock 自動索引鎖 / index.log 自動索引背景輸出——`.rsx/run/index.log` 是 auto-index hook 唯一可觀測窗口，背景失敗查這裡）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ 專案根 `experiments/` EXP 卡＋config.yaml（進 git；`results/` 重產物除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
 
 ## 全域規範
 

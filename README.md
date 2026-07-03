@@ -2,6 +2,7 @@
 
 rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`opsx:*`）為底層、
 砍掉繁重儀式——靠**雙臂對抗審查**、**漂移獵人**和 **ship 階段事件閘門**三層守門，其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
+知識卡寫入即自動向量索引（`post_tool_use_index.py`，引擎選配——不裝一切照常、grep 兜底）。
 
 設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 command 自包含）。
 
@@ -27,8 +28,10 @@ commands/        init/explore/plan/ship + drift-hunt/review/muse/lit/exp.md + ab
                                                     9 個工作流 + 守門 command + 發想 command + 工具型 command + /sle:about（跨切設計參考）
 scripts/         sle_init.py sle_upgrade.py council.py sle_guard.py prepend_log.py lit_openalex.py
                                                     .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 雙臂 CLI dispatch（review/drift-hunt/muse 三個 caller）+ ship 事件閘門 CLI + log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
-hooks/           pre_tool_use.py test_pre_tool_use.py README.md hooks.json
-                                                    PreToolUse hook（production 路徑，hooks.json 為 hooks 註冊 SSOT——Claude Code 只認獨立 hooks.json、不認 plugin.json 內 hooks 段）+ 28 case self-check 獨立檔
+hooks/           pre_tool_use.py test_pre_tool_use.py post_tool_use_index.py _run_index.py
+                 test_post_tool_use_index.py README.md hooks.json
+                                                    hooks.json 為 hooks 註冊 SSOT——Claude Code 只認獨立 hooks.json、不認 plugin.json 內 hooks 段。
+                                                    PreToolUse commit guard（28 case self-check）+ PostToolUse auto-index hook（知識卡寫入即向量索引、12 group self-check）
 prompts/         adversarial_review.md drift_hunt.md muse.md lit_ingest.md  council.py 餵三個 caller 的 prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder）+ lit 建卡子代理 prompt（2 placeholder、Sonnet）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md lit.md exp.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板 + 三層 LIT 文獻卡模板 + EXP 卡+config.yaml 合一模板
@@ -64,6 +67,14 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
 
 ## 前置（選配）
 
+- **向量索引引擎**（`post_tool_use_index.py` 自動索引 + `/sle:ship` 第 7 步兜底）：
+  不裝一切照常——知識仍可 grep，ship 收尾的索引步驟自動略過、不卡收尾。要開語意搜尋，
+  推薦裝法：PATH 上放一支 `mcall`（或設 `RSX_MCALL_PATH` env 指到它），底層需要
+  Python venv + `sentence-transformers` + `chromadb` + `BAAI/bge-m3` 權重（約 2GB）。
+  引擎本身尚未打包成獨立 repo（追蹤中，見 BACKLOG SLE-41）——這段先寫需求綱要，
+  獨立 repo 就緒後補安裝連結。`~/.local/bin/mcall` 只是 mcall 解析的 fallback 路徑之一，
+  不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
+  另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
 - **雙臂審查**（`/sle:review`）：`codex` CLI + `gemini`/`agy` CLI 任一在 PATH → 走 `council.py` 穩定路徑；
   缺一臂或都沒有 → 自動降級 `Agent(subagent_type="Explore")` 補位（Claude Code 內建、權限對齊「除改檔案外都給」）。雙臂全壞時補 1 個 Explore + 跟 user 攤牌不假裝雙視角。
 - **漂移獵人**（`/sle:drift-hunt`）：同樣優先 codex CLI → gemini CLI → Explore 序列降級（單臂預設）。`--arm both` 雙臂並行。
