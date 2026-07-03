@@ -25,18 +25,26 @@ sle 保留靈魂、砍掉儀式：
 
 ## 守門哲學：兩個工具 + 一個事件閘門
 
-1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（ADR-01：允許 background + 必收尾、擋 fire-and-forget）。
+1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（允許 background + 必收尾、擋 fire-and-forget）。
    穩定走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`、缺一臂補 `Agent(subagent_type="Explore")`、雙臂全壞跟 user 攤牌不假裝雙視角。
-   council.py 內部 codex 走 `--json` JSONL 串流（ADR-02、`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（物理 fail-safe >16k 字元降級）+ **SLE_PROMPT_LIMIT=8000 mechanical gate**（sle 紀律、CLI `--prompt-limit` > env > 8000、超 exit 3、switch-review-to-file-path-mode/ADR-06 加）+ live tee 到 `.rsx/run/council/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.rsx/run/council/traces/<ts>-<arm>.log`（含 token usage；v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、ADR-08 supersede ADR-07）。**review/drift prompt 採 file-path mode**（REVIEW_INPUT 為路徑清單 + 摘要 + focus、reviewer 自讀檔；ADR-06、SLE-20 ladder 最高 rung）。
+   council.py 內部 codex 走 `--json` JSONL 串流（`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（物理 fail-safe >16k 字元降級）+ **SLE_PROMPT_LIMIT=8000 mechanical gate**（sle 紀律、CLI `--prompt-limit` > env > 8000、超 exit 3）+ live tee 到 `.rsx/run/council/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.rsx/run/council/traces/<ts>-<arm>.log`（含 token usage；所有 runtime state 全 ignored 落 `.rsx/run/`）。**review/drift prompt 採 file-path mode**（REVIEW_INPUT 為路徑清單 + 摘要 + focus、reviewer 自讀檔）。
    council.py 寫 per-arm log（`.rsx/run/council/log.<arm>.jsonl`）防雙臂並行寫 race；主代理整合階段合併寫主 `.rsx/run/council/log.jsonl`。
    exit code：0=ok / 3=CLI 不可用 / 4=timeout / 5=weak / 6=rate-limit / 7=silent-arm。
-2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。**plan 內部呼叫時走自動收斂迴圈**（每輪都重跑、與 review 三態判定並用），僅衝突 / 連 3 輪未過才攤給 user，細節見 `plan.md`（ADR-09）。
+2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。**plan 內部呼叫時走自動收斂迴圈**（每輪都重跑、與 review 三態判定並用），僅衝突 / 連 3 輪未過才攤給 user，細節見 `plan.md`。
    `--arm` 預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行（recall 翻倍）。
 
-   **muse 例外**（add-muse-command）：`/sle:muse` 是 council.py 的**第三個 caller**，非審查、非 file-path mode——`CURRENT_THINKING` 帶 context 直接餵、非路徑清單。muse 呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`（放寬三個 review 專用機制），council.py 對 `command==muse` 有輸出保全分支（timeout/非0退出碼有內容時不降級）。**muse 不是守門工具**——不出 verdict、不擋任何流程，是發想夥伴（見下）。
-3. **ship 事件閘門**（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）= PreToolUse hook + `.rsx/run/guard.jsonl` 事件流（ignored、不進 git；append-only 進 git 會引並行 merge conflict 三問題）：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.rsx/run/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。root marker 仍 `.rsx/sle.lock`（與 functional state 路徑解耦、hook 找專案 root 機制保留）。F-005 教訓的機械強制版（極小 scope、不查 verdict 內容、不擋 push、踩到再開新 change 升級）。
+   **muse 例外**：`/sle:muse` 是 council.py 的**第三個 caller**，非審查、非 file-path mode——`CURRENT_THINKING` 帶 context 直接餵、非路徑清單。muse 呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`（放寬三個 review 專用機制），council.py 對 `command==muse` 有輸出保全分支（timeout/非0退出碼有內容時不降級）。**muse 不是守門工具**——不出 verdict、不擋任何流程，是發想夥伴（見下）。
+3. **ship 事件閘門** = PreToolUse hook + `.rsx/run/guard.jsonl` 事件流（ignored、不進 git；append-only 進 git 會引並行 merge conflict 三問題）：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.rsx/run/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。root marker 仍 `.rsx/sle.lock`（與 functional state 路徑解耦、hook 找專案 root 機制保留）。極小 scope 的機械強制（不查 verdict 內容、不擋 push、踩到再開新 change 升級）。
 
 機械關卡：`openspec validate --strict`（archive 前；openspec 不在則人工對齊、不死鎖）+ ship 事件閘門。其餘全靠這兩工具 + 你的判斷。
+
+## 背景自動化：auto-index hook（跟守門分開，非階段非守門）
+
+`hooks/post_tool_use_index.py` + `hooks/_run_index.py`（add-auto-index-hook）：知識卡（`.rsx/{knowledge,decisions,findings,literature,drift-hunts}` + openspec archive/specs）寫入當下**嘗試觸發 best-effort 增量向量索引**（撞鎖即讓、不排隊，非每次必達），讓 explore 中 ad-hoc 建的 REF 通常不必等到 `/sle:ship` 才進索引。三重 guard（Write/Edit/MultiEdit + 知識卡路徑 + `.rsx/sle.lock` 專案）皆滿足才 spawn 背景 helper；引擎（mcall/RAG）未裝 → WARNING + exit 0、不阻擋寫入、grep 仍可查。
+
+索引語意誠實定位：**hook 是 best-effort 即時層、`/sle:ship` 第 7 步的前景呼叫才是完整性兜底**（同一鎖天然互斥、無需人工判斷順序）。鎖協定內聚在 helper 單一進程、背景永不搶 stale（撞鎖即讓，殘留鎖最遲一個 ship 週期由前景清理）——這是刻意的簡化取捨：曾設計過雙向雙鎖協定應付「本機全域索引 hook 與 plugin hook 並存」，但複雜度全為伺候單一機器的過渡狀態，故改讓 sle 專案的自動索引寫入路徑唯一化。**已知限制**：若某專案同時具備其他 rsx 相容工具的 root marker（例如 `.rsx/config.yaml`）與本 plugin 的 `.rsx/sle.lock`，該類「雙棲」專案仍可能雙寫入——純 sle 專案（僅有 sle.lock）不受影響。
+
+不隨 `/sle:review`/`/sle:drift-hunt` 守門、不寫 guard event、不影響 ship 事件閘門判定。
 
 ## 發想工具：`/sle:muse`（跟守門分開，非攻擊姿態）
 
@@ -48,24 +56,24 @@ scout pool 找的是外部 prior art（蒐集），不是「另一顆腦袋幫�
 雙臂補漏的替代路徑/盲區。純手動、獨立可呼叫、任何階段都能喊，例行成本零（不用的人完全不受影響）。
 
 產出當線索，主代理蒸餾時分 `idea`（發想線索）vs `fact-claim`（事實宣稱，未經驗證 MUST NOT 進決策）；
-交還 user 過濾，**不寫入 proposal/decision/REF 等決策資產**（F-002 防線：外部模型的「面向」可能憑印象
+交還 user 過濾，**不寫入 proposal/decision/REF 等決策資產**（防線：外部模型的「面向」可能憑印象
 捏造，不能直接進決策）；真的浮出的洞見，走既有 `.rsx/knowledge/` REF offer 流程。runtime trace 仍留
 `.rsx/run/council/`（可 `SLE_COUNCIL_TRACE=0` 關）。
 
 ## 研究工具：`/sle:lit`（文獻深探，工具型、非守門）
 
-多主題批量文獻深探（add-sle-lit-command、正式承接 research pack `/research:explore`）：aero 搜尋（誠實
+多主題批量文獻深探（正式承接 research pack `/research:explore`）：aero 搜尋（誠實
 留痕票根、SEARCH_FAILED 工具故障≠缺口）→ recall-first 負向過濾（僅剔明確不相關）→ **主代理序列**下載＋
 pypdf 驗檔（90s/篇＋連 3 篇失敗熔斷）→ **並行 Sonnet 子代理**建三層 LIT 卡（≤3 分批、全知識點抽取、
 abstract-only 誠實分級）→ 結構化回報對帳（`N = F + A + E + 排除`）→ literature RAG 索引。產物落
 `.rsx/literature/`（LIT 卡＋RUN log 流水帳；PDF 快取 `pdfs/` gitignore）。
-**不參與 ship 事件閘門**（同 muse、不寫 guard event）；架構＝主代理序列 IO、子代理並行認知（ADR-12）。
+**不參與 ship 事件閘門**（同 muse、不寫 guard event）；架構＝主代理序列 IO、子代理並行認知。
 與 explore 的 lit-light scout 分工：scout 只偵察摘要層（情報、用完即丟）、lit 深探入庫（持久資產）；
 scout 強命中 → 主代理 offer 升級 `/sle:lit`。
 
 ## 研究工具：`/sle:exp`（實驗記錄，工具型、非守門）
 
-陪一個實驗走完一生（add-sle-exp-command、完成 sle-research milestone 第二子）：設計站六問（mode
+陪一個實驗走完一生（sle 內建研究能力的一環）：設計站六問（mode
 分級：exploratory ①② 即可、confirmatory 全過）→ 開卡（`experiments/EXP-NN_<slug>/`、主代理串行編
 號、prereg 落檔）→ 跑（confirmatory 跑前先路徑限定 commit 卡目錄取得時序證據；repro 四欄 AI 順手
 擷取；長訓練背景發出 + task_id 記卡 + 卡標 running + 結束回合，由 harness 完成通知驅動收卡，非發
@@ -83,19 +91,19 @@ ad-hoc（`change: ad-hoc`，升級為正式 change 不改此欄）。`/sle:ship`
 
 `/sle:init` 產出 `.rsx/` 最小骨架——`{knowledge,decisions,findings,notes,drift-hunts}/` + 資產 schema +
 `notes/{status,log,BACKLOG}.md`（**v0.1 拆檔**：status = 當前狀態 marker 結構、log = 工作日誌 prepend、BACKLOG = 5 區 srsx 相容）+ REF-001 + CLAUDE.md `sle:awareness` 區塊 +
-`.rsx/sle.lock`（`contract: sle-rsx-exchange-v0.1` / `generator: sle@ver`）。`drift-hunts/` 為 add-drift-hunt-and-review-commands change 新增（每次 `/sle:drift-hunt` 一檔稽核落點、非 breaking 子域擴充）。
+`.rsx/sle.lock`（`contract: sle-rsx-exchange-v0.1` / `generator: sle@ver`）。`drift-hunts/` 為每次 `/sle:drift-hunt` 一檔的稽核落點。
 
 **刻意不產出** srsx 內部機械：`_STANDARDS*` / `config.yaml` / `standards_hash` / `init_magnet` / `AGENTS.md`；
 **用 `sle.lock` 而非 `rsx.lock`** → srsx 視專案「未初始化」→ 裝 srsx 後 `rsx init` 乾淨「認養」（補機械、保留 sle 資產），不誤判為壞 rsx 專案。
 
 ### v0.1 notes 拆檔（與 SRSX known divergence）
 
-`cap-latest-md-zone-b`（2026-06-29）：sle notes 從單檔 `latest.md`（Zone A + Zone B）拆成：
+sle notes 從單檔 `latest.md`（Zone A + Zone B）拆成：
 - **`status.md`**：當前狀態快照、含 MISSION + TACTICAL 雙 marker 區、ship 收尾 MISSION 不洗 / TACTICAL 覆寫、AI 主動載入
 - **`log.md`**：工作日誌段（`## YYYY-MM-DD <change>` prepend）、最新在最上、不主動載入、按需 grep
 - **`BACKLOG.md`**：5 區待辦（不變）
 
-> ⚠️ **與 SRSX known divergence**：SRSX 仍用單檔 latest.md + `notes/archive/YYYY-MM.md` 按月歸檔結構。SRSX 端工具（`packs/common/checks/notes_checks.py:check_latest_sync` / `context_checks.py` / `packs/rsx/scripts/rotate_zone_b.py`）**不認** status.md / log.md；裝 SRSX 的 user 在 sle 專案內跑 SRSX 工作流（如 `rsx:archive` 觸發 `maintain_checks`）會中斷。要在 sle 專案用 SRSX 工具須等 BACKLOG **SLE-17**（SRSX 對齊 follow-up）完成。本 SSOT MUST NOT 對 SRSX 行為做 SHALL 承諾——divergence 由 user 後續決定 SRSX 端跟拆 / 加識別 / 兩者皆做。
+> ⚠️ **與 SRSX known divergence**：SRSX 仍用單檔 latest.md + `notes/archive/YYYY-MM.md` 按月歸檔結構。SRSX 端工具（`packs/common/checks/notes_checks.py:check_latest_sync` / `context_checks.py` / `packs/rsx/scripts/rotate_zone_b.py`）**不認** status.md / log.md；裝 SRSX 的 user 在 sle 專案內跑 SRSX 工作流（如 `rsx:archive` 觸發 `maintain_checks`）會中斷。要在 sle 專案用 SRSX 工具須等 SRSX 對齊 follow-up 完成（尚未著手）。本 SSOT MUST NOT 對 SRSX 行為做 SHALL 承諾——divergence 由 user 後續決定 SRSX 端跟拆 / 加識別 / 兩者皆做。
 
 ### Notes 結構職責
 
@@ -131,7 +139,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 
 ## 可追溯（大量簡化、仍留痕）
 
-每步留可回溯痕跡 + ship 階段事件閘門（add-review-event-gate 2026-06-29 + functional-state-no-git v0.7.0、ADR-08）：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ 專案根 `experiments/` EXP 卡＋config.yaml（進 git；`results/` 重產物除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
+每步留可回溯痕跡 + ship 階段事件閘門：openspec change artifacts（proposal/tasks/spec、進 git）+ runtime state 全落 `.rsx/run/`（ignored、不進 git；含 guard.jsonl ship 票根 / council/log.*.jsonl 雙臂留痕 / traces/ structured trace / live.<arm>.log mid-run tail-f / index.lock 自動索引鎖 / index.log 自動索引背景輸出——`.rsx/run/index.log` 是 auto-index hook 唯一可觀測窗口，背景失敗查這裡）+ `.rsx/` findings/ADR/REF/LIT 卡+RUN log（進 git；literature 的 `pdfs/` 除外、ignored）+ 專案根 `experiments/` EXP 卡＋config.yaml（進 git；`results/` 重產物除外、ignored）+ `.rsx/notes/log.md`（工作日誌歸檔、不入 RAG 但 grep 可達）+ git commit。`SLE_COUNCIL_TRACE=0` 為 trace 隱私逃生口。
 
 ## 全域規範
 

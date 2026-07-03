@@ -1,6 +1,6 @@
 ---
 name: "sle:plan"
-description: sle 第 2 階段 — 定計劃（opsx:propose + 漂移獵人/雙臂對抗審自動收斂迴圈，ADR-09）
+description: sle 第 2 階段 — 定計劃（opsx:propose + 漂移獵人/雙臂對抗審自動收斂迴圈）
 ---
 
 # sle / plan — 定計劃（最貴、要審）
@@ -9,6 +9,36 @@ description: sle 第 2 階段 — 定計劃（opsx:propose + 漂移獵人/雙臂
 > 哲學：最少檔案、最少儀式。靠雙臂對抗審查 + 漂移獵人守門，不靠機械 gate。繁中溝通、識別符英文。
 > **開場**：若專案有 `.rsx/notes/BACKLOG.md`，先掃 `48hr-followup` 區、提醒逾期未處理項（sle 無排程，
 > 靠進工作流時 review）。若專案無 `.rsx/`，本 change 的追溯收尾需先 `/sle:init`。
+
+## 完整流程總覽（進來先讀完，別急著動手）
+
+plan = propose 一頁計劃 → drift-hunt+review 自動收斂迴圈 → 你拍板。
+核心是中間的迴圈：每輪先 drift-hunt 再 review，用三態決定「放行 / 自動修 / 停下問你」。
+
+| # | 步驟 → 做什麼 | 完成條件 / 出口 | 打勾 | 細節 |
+|---|---|---|---|---|
+| 0 | **開場探測** → Glob 查 change artifacts 是否已存在（PAUSE 後重呼防呆） | 判定全新 / 續跑 / 已完成 | [ ] | §0 開場探測 |
+| 1 | **寫一頁計劃** → `opsx:propose` 產 proposal/tasks/最小 spec delta | 精簡不灌水；複雜才寫 design.md | [ ] | §1 |
+| 2 | **自動收斂迴圈** → 每輪 drift-hunt→review，三態判定（見下框） | 態 2 兩臂 PROCEED 才出迴圈 | [ ] | §2 |
+| 3 | **拍板記 ADR** → 架構級決策當下記 `.rsx/decisions/` | 一般小改免 | [ ] | §3 |
+| ✔ | **出口** → 計劃 + 連帶影響攤給你、拍板才進 `/sle:ship` | commit `sle plan: <change>` | [ ] | 出口 |
+
+    迴圈三態（step 2 每輪固定順序）：
+      ① drift-hunt 先跑 ──阻擋訊號?──是──→ 停、問你（不跑 review、省雙臂 token）
+                          │否
+      ② review 再跑 ──判定──→
+          態1 衝突（兩臂分歧 / 降級剩一臂 / 無有效 verdict）→ 停、問你
+          態2 兩臂皆 PROCEED（唯一放行出口）───────────→ 出迴圈、拍板
+          態3 其餘（單臂 Critical / 兩臂 FAIL / 兩臂 CONDITIONAL）→ 自動修、回頭重跑
+      連 3 輪落態3 ────────────────────────────────→ PAUSE 問你
+
+> 🔴 **不可跳過紅線**：step 2 迴圈裡的 drift-hunt + review 是硬紅線，MUST NOT 跳。
+> 態 2（兩臂都 PROCEED）是唯一能出迴圈的出口——沒跑到、或自行認定「應該沒問題」就放行，
+> 違反契約。要跳必須明說、問你。
+>
+> **打勾語義**：打勾 = 每完成一步在對話內明文報告、非改檔、`[ ]` 僅視覺參考。
+> **定位**：plan 打勾**純提示層**（plan 無機械閘門、靠 LLM 自律 + 迴圈三態的客觀 verdict）；
+> 不像 ship 第 2/3 步有 commit hook 兜底。本表是流程 anchor、非機械驗證器。
 
 ## 0. 開場探測（PAUSE 後重新呼叫的防呆）
 
@@ -31,7 +61,7 @@ description: sle 第 2 階段 — 定計劃（opsx:propose + 漂移獵人/雙臂
 
 > 寫完一頁計劃、進第 2 步前，可手動 `/sle:muse` 換角度檢查方案（純選用、不改本流程）。
 
-## 2. 自動收斂迴圈（drift-hunt + review，三態判定，ADR-09）
+## 2. 自動收斂迴圈（drift-hunt + review，三態判定）
 
 ```
 propose 完成（或第 0 步探測後跳過）
@@ -60,7 +90,7 @@ propose 完成（或第 0 步探測後跳過）
 - **態 1(d) 檢查（在此時間點做，review 還沒跑）**：若本輪 drift-hunt 依其既有規則（`drift-hunt.md` 第 5 步）判定「未修留待」或「contract 漂移嚴重」、SHALL 阻擋下一階段 → 這是需要人判斷的訊號，**立即停止本輪、列出 drift-hunt 的具體發現、問使用者，MUST NOT 繼續跑 review**（省下這輪雙臂 review 的 token，ponytail：不做用不到的貴呼叫）
 - 未觸發 (d) → 繼續跑 review
 
-**時間點 2（review 跑完，只剩 (a)/(b)/(c) 三態判定）**：跑 `/sle:review`（內部呼叫等同 `--arm auto = both`、雙臂並行），frame = 審計劃（注入 `{{USER_FOCUS}}` = 「挑計劃毛病：未列風險、漏案例、是否最小化、有無過度設計、scope 是否合理」），**REVIEW_INPUT 列檔案絕對路徑 + 改動摘要（≤300 字）+ focus**（switch-review-to-file-path-mode、不貼 proposal/design/spec 全文、reviewer 自讀檔）。吃 review.md 第 3 步已產出的整合結果判定：
+**時間點 2（review 跑完，只剩 (a)/(b)/(c) 三態判定）**：跑 `/sle:review`（內部呼叫等同 `--arm auto = both`、雙臂並行），frame = 審計劃（注入 `{{USER_FOCUS}}` = 「挑計劃毛病：未列風險、漏案例、是否最小化、有無過度設計、scope 是否合理」），**REVIEW_INPUT 列檔案絕對路徑 + 改動摘要（≤300 字）+ focus**（走 file-path mode、不貼 proposal/design/spec 全文、reviewer 自讀檔）。吃 review.md 第 3 步已產出的整合結果判定：
 
 - (a) 一臂 PROCEED、另一臂**非** PROCEED（CONDITIONAL 或 FAIL 皆算，不論評分差多少）→ 態 1 衝突。這是唯一真正代表「該不該 ship」方向性分歧的情況。**兩臂皆 PROCEED**（不論分差多少，如 10 分 vs 7 分）→ 一律走態 2 直接放行；**兩臂皆非 PROCEED**（如 FAIL=3 vs CONDITIONAL=6）→ 兩臂已達成「還沒好」的共識、不是分歧，一律走態 3 自動修正（依兩臂全部 Critical/Major 修，嚴重的那臂天然涵蓋較寬鬆那臂的疑慮）。**(a) 的單臂情境僅限使用者顯式指定單臂**（`--arm codex`/`--arm gemini`）——此時沒有「另一臂」可比較，唯一產出的 verdict 若為 PROCEED 直接走態 2、非 PROCEED 直接走態 3，MUST NOT 因「另一臂不存在」誤判為 (a) 衝突。**雙臂模式（`--arm auto`/`both`）下沒有「降級到只剩 1 個 verdict 但未觸發 (b)/(c)」這種情況**——雙臂模式真的降到剩 1 個 verdict，必然已經是走 (b) 或 (c)。
 - (b) 雙臂降級至僅剩 1 個 Explore 補位自審、`review.md` 依其既有規則明文「攤牌、信心降」→ 態 1 衝突
@@ -80,7 +110,7 @@ propose 完成（或第 0 步探測後跳過）
 
 **per-arm log 合併**：由 `review.md` 第 4 步統一處理（只合併每次呼叫新增的行，含提早 exit 無新行的例外），此處不重複規則。
 
-**呼叫 drift-hunt 與 review 時的內部覆寫**：迴圈內部呼叫 `/sle:review`/`/sle:drift-hunt` 時，這兩份文件自身的通用出口語意（「攤給 user」「回工修改、再跑一輪」）由本節定義的兩條停止條件（態 1 衝突 / 連 3 輪落態 3）主導出口決策——`review.md`/`drift-hunt.md` 各自已加一句「若由 `/sle:plan` 迴圈呼叫則交回 plan 規則決定」澄清句（見 ADR-09），此處不重複覆寫。
+**呼叫 drift-hunt 與 review 時的內部覆寫**：迴圈內部呼叫 `/sle:review`/`/sle:drift-hunt` 時，這兩份文件自身的通用出口語意（「攤給 user」「回工修改、再跑一輪」）由本節定義的兩條停止條件（態 1 衝突 / 連 3 輪落態 3）主導出口決策——`review.md`/`drift-hunt.md` 各自已加一句「若由 `/sle:plan` 迴圈呼叫則交回 plan 規則決定」澄清句，此處不重複覆寫。
 
 ## 3. 拍板若是架構級決策 → 當下記 ADR
 

@@ -1,6 +1,6 @@
 <!--
 sle EXP 卡模板（/sle:exp 開卡規格 SSOT；卡＋config.yaml 合一檔，沿 lit.md 模板慣例）
-改造自 srsx research pack exp_record_template.md ＋ exp_config_template.yaml（add-sle-exp-command 2026-07-02；
+改造自 srsx research pack exp_record_template.md ＋ exp_config_template.yaml（
 砍 template_version／prereg_confirmed／repro.content_hash 旗標等機械 gate 專屬欄——sle 誠實紅線改走純紀律 A，
 見 commands/exp.md「三紅線」段；review 抽查兜底、不建機械驗證器）。
 三層定位：EXP = 過程層（可多、可失敗、永不刪）｜ Finding = 決策層（sle 無 claims 層，supports_findings 直接指 F-NNN）。

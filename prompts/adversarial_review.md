@@ -1,18 +1,18 @@
 <!--
 sle 雙臂對抗審查 prompt
-精神承襲 codex plugin v1.0.4 prompts/adversarial-review.md 的核心立場，但大幅簡化——
-強模型過度結構化反限制發揮（SRSX L-009 教訓延伸應用）。
+精神承襲 codex plugin 的 adversarial-review 核心立場，但大幅簡化——
+強模型過度結構化反而限制發揮，故對話式句式為刻意設計、勿改成結構化 checklist。
 council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 --arm 配置決定。
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
-# file-path mode（switch-review-to-file-path-mode 2026-06-29）
+# file-path mode
 # REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus」、
 # MUST NOT 為檔案 / spec / diff 全文。reviewer 是 agentic CLI（codex / agy）、
 # 該自己 Read 列出的檔案才能評論。範例組合：
-#   **改動檔案**：
-#     - C:/sle_speace/openspec/changes/<name>/proposal.md
-#     - C:/sle_speace/openspec/changes/<name>/tasks.md
-#     - C:/sle_speace/.rsx/run/tmp/<name>-diff.txt（git diff HEAD 暫存）
+#   **改動檔案**（示意；實際 SHALL 填絕對路徑）：
+#     - <專案絕對路徑>/openspec/changes/<name>/proposal.md
+#     - <專案絕對路徑>/openspec/changes/<name>/tasks.md
+#     - <專案絕對路徑>/.rsx/run/tmp/<name>-diff.txt（git diff HEAD 暫存）
 #   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 commands/prompts
 #   **focus**：reviewer 真的會自讀檔嗎？mechanical gate 缺否？
 -->
@@ -58,7 +58,7 @@ prompt 內摘要僅供導航 / 對焦、絕非完整內容。
 - Verdict：**PROCEED** (≥7) / **CONDITIONAL** (5–6) / **FAIL** (<5)
 - 一句話理由：<ship / no-ship 判斷而非中性 recap>
 
-## 已讀證據（防偷懶、switch-review-to-file-path-mode v2 共識）
+## 已讀證據（防偷懶）
 列 2-5 個你實際 Read 過的 `file:line`（非 prompt 內列出的、是你工具讀的）；
 每個 Critical / Major SHALL 至少引用 1 個非 prompt 檔案的具體行號。
 ```

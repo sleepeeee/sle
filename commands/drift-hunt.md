@@ -23,11 +23,11 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
   - `/sle:plan` 內部呼叫 → 上下文 = 當前 change 的 proposal/design/tasks + 受影響檔清單
   - `/sle:ship` 內部呼叫 → 上下文 = git diff + ship 中改的檔
   - user 直打 → user 描述「打算改 X / 新增 Y」+ 自選聚焦範圍
-- **構建 prompt 檔（file-path mode、switch-review-to-file-path-mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder：
+- **構建 prompt 檔（file-path mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder：
   - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述（ad-hoc）
   - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示（無則空字串）
   - `{{REVIEW_INPUT}}` = **檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus**（MUST NOT 貼 proposal/design/diff 全文；hunter 自讀）。git diff 場景同 review 處理（git add -N + 寫暫存檔列路徑）
-- 替換後寫入 `<cwd>/.rsx/run/tmp/drift-prompt.md`（Python Write/Bash heredoc mkdir-safe；shell `>` redirect 須先 `mkdir -p <cwd>/.rsx/run/tmp`、v0.7.0 init 不預建 ignored 目錄）
+- 替換後寫入 `<cwd>/.rsx/run/tmp/drift-prompt.md`（Python Write/Bash heredoc mkdir-safe；shell `>` redirect 須先 `mkdir -p <cwd>/.rsx/run/tmp`、init 不預建 ignored 目錄）
 - **prompt 字元數 SHALL ≤ 8000**（council.py 機械預檢、超 → exit 3 fail loud）
 
 ### 2. 依 `--arm` 派發
@@ -56,17 +56,17 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 #### both（強制雙臂）
 
 - 同訊息發 2 個 Bash council.py（codex ‖ gemini）、各 `run_in_background=True`。
-- **mid-run 觀察**（ADR-01）：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.rsx/run/council/live.<arm>.log` 進度；偵測異常可提早 TaskStop 介入。
+- **mid-run 觀察**：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.rsx/run/council/live.<arm>.log` 進度；偵測異常可提早 TaskStop 介入。
 - 最後 `TaskOutput(block=true)` 收尾阻塞等。
 - 兩臂 findings 合併去重（同 file + 同 line 視為同條、保留兩臂的 `why` 文字）。
 - frontmatter `hunter: codex+gemini`。
-- 若需要讀 per-arm log（`.rsx/run/council/log.<arm>.jsonl`）核對本次結果，**SHALL 排除 `rec.get("command") == "muse"` 的行**（add-muse-command：`/sle:muse` 若並行跑會寫入同一份 per-arm 檔）。
+- 若需要讀 per-arm log（`.rsx/run/council/log.<arm>.jsonl`）核對本次結果，**SHALL 排除 `rec.get("command") == "muse"` 的行**（`/sle:muse` 若並行跑會寫入同一份 per-arm 檔）。
 
 ### 3. 主代理依 type 分流驗證
 
 收到 hunter 清單後：
 
-- `literal` 類 → 跑 Grep 驗證舊字串確實存在；找不到 → **先當可能的 `contract` 重判、不直接刷掉**（防 hunter 策略性誤標、F-077 教訓）；仍是字面 grep 抓不到才刷掉
+- `literal` 類 → 跑 Grep 驗證舊字串確實存在；找不到 → **先當可能的 `contract` 重判、不直接刷掉**（防 hunter 策略性誤標）；仍是字面 grep 抓不到才刷掉
 - `contract` 類 → Read 邏輯 / 追 code path 確認語意不一致
 
 刷掉湊數造假者；保留真實漂移。
@@ -84,7 +84,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 
 - 列數字摘要（N 真實 / M 湊數 / 已修 X 條 / 未修 Y 條）
 - 列 `.rsx/drift-hunts/<id>.md` 路徑讓 user 點開
-- 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**（ADR-09）
+- 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
 
 ## 約束
 
@@ -95,7 +95,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 ## 出口
 
 - drift-hunts/<id>.md 寫入完成
-- verdict 攤給 user。**若由 `/sle:plan` 自動迴圈內部呼叫，本條「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**（ADR-09）
-- 若是 `/sle:plan` 預掃 → verdict 寫入 `proposal.md` 連帶影響段；**在 `/sle:plan` 自動迴圈內每輪重跑時，SHALL 只反映本輪最新結果（覆寫，非累加），歷史細節查對應編號的 `.rsx/drift-hunts/` 檔**（ADR-09；單次預掃/ad-hoc 呼叫則正常寫入一次，無覆寫問題）
+- verdict 攤給 user。**若由 `/sle:plan` 自動迴圈內部呼叫，本條「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
+- 若是 `/sle:plan` 預掃 → verdict 寫入 `proposal.md` 連帶影響段；**在 `/sle:plan` 自動迴圈內每輪重跑時，SHALL 只反映本輪最新結果（覆寫，非累加），歷史細節查對應編號的 `.rsx/drift-hunts/` 檔**（單次預掃/ad-hoc 呼叫則正常寫入一次，無覆寫問題）
 - 若是 `/sle:ship` 驗掃 → 寫 guard event + 主代理依 type 分流驗證後修
-- **SHALL append guard event**（add-review-event-gate 後紀律）：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）
+- **SHALL append guard event**：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）

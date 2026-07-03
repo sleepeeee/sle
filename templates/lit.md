@@ -1,6 +1,6 @@
 <!--
 sle LIT 卡模板（/sle:lit 建卡規格 SSOT；lit_ingest 子代理與手動建卡皆照此）
-改造自 srsx research pack lit_card_template.md（add-sle-lit-command 2026-07-02；砍 subitems/prisma 細項儀式）。
+改造自 srsx research pack lit_card_template.md（砍 subitems/prisma 細項儀式）。
 上下文紀律：搜尋命中 → 預設只讀常駐層；需要才讀按需層；查公式/圖才開指標層（pdf/fulltext_md）。
 **禁直接餵 PDF 進對話。**
 -->
