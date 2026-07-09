@@ -2,7 +2,7 @@
 sle EXP 卡模板（/sle:exp 開卡規格 SSOT；卡＋config.yaml 合一檔，沿 lit.md 模板慣例）
 改造自 srsx research pack exp_record_template.md ＋ exp_config_template.yaml（
 砍 template_version／prereg_confirmed／repro.content_hash 旗標等機械 gate 專屬欄——sle 誠實紅線改走純紀律 A，
-見 commands/exp.md「三紅線」段；review 抽查兜底、不建機械驗證器）。
+見 skills/exp/SKILL.md「三紅線」段；review 抽查兜底、不建機械驗證器）。
 三層定位：EXP = 過程層（可多、可失敗、永不刪）｜ Finding = 決策層（sle 無 claims 層，supports_findings 直接指 F-NNN）。
 上下文紀律：主代理讀卡本體，MUST NOT 讀 results/ 原始大檔取結論（G2）。
 -->
@@ -19,7 +19,7 @@ id: EXP-<NN>                      # 全域流水號；主代理串行分配（�
 change: <openspec change name>    # ad-hoc 呼叫填 "ad-hoc"；升級為正式 change 後此欄 MUST NOT 改（歷史誠實）
 status: pending                   # pending | running | done | failed | aborted | interrupted
                                    # 狀態機：pending→running→done|failed|aborted；running→interrupted→（恢復）running
-mode: exploratory                 # exploratory | confirmatory —— 深度分級（六問全過或僅①②）見 commands/exp.md 設計站
+mode: exploratory                 # exploratory | confirmatory —— 深度分級（六問全過或僅①②）見 skills/exp/SKILL.md 設計站
 gpu_hours: 0.0
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
 supports_findings: []             # 佐證哪些 F-NNN；sle 無 claims 層，Finding 即決策層；n<3（tentative）SHALL 為空
@@ -83,5 +83,5 @@ notes: ""
 2. **一實驗一資料夾**：`experiments/EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；`results/` 為重產物（checkpoint／曲線／env.txt）SHALL gitignore，卡本體進 git 可追溯。
 3. **n 分級與 Finding 門檻**：n<3 標 `tentative`、`supports_findings` SHALL 為空、MUST NOT 在對話中當確認性結論陳述；exploratory 結果 MUST NOT 升格為確認性主張。
 4. **repro 零人工**：四欄由 AI 跑實驗當下代填；`data_version` 依資料量級選對 hash 策略（見欄位註解），MUST NOT 事後補。
-5. **prereg 時序誠實**：confirmatory 卡 SHALL 先 commit（開卡＋prereg）再跑，使 prereg 與結果分屬不同 commit（時序證據）；完整跑前檢查步驟見 `commands/exp.md` 第 3 步。
-6. **完整慣例在 command**：設計站六問 → 開卡 → 跑（含背景生命週期）→ 收卡的完整流程與三紅線，見 `${CLAUDE_PLUGIN_ROOT}/commands/exp.md`；本檔只定 schema。
+5. **prereg 時序誠實**：confirmatory 卡 SHALL 先 commit（開卡＋prereg）再跑，使 prereg 與結果分屬不同 commit（時序證據）；完整跑前檢查步驟見 `skills/exp/SKILL.md` 第 3 步。
+6. **完整慣例在 skill**：設計站六問 → 開卡 → 跑（含背景生命週期）→ 收卡的完整流程與三紅線，見 `${CLAUDE_PLUGIN_ROOT}/skills/exp/SKILL.md`；本檔只定 schema。

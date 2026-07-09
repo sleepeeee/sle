@@ -316,13 +316,13 @@ def _awareness_block(ver: str) -> str:
 ## 文獻深探（ad-hoc、非階段）
 
 `/sle:lit <主題們>`：多主題批量文獻深探——aero 搜尋 → 下載全文 → Sonnet 子代理建三層 LIT 卡 →
-literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。工具型 command、不參與 ship 事件閘門。
+literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。工具型 skill、不參與 ship 事件閘門。
 
 ## 實驗記錄（ad-hoc、非階段）
 
 `/sle:exp <想跑什麼>`：陪一個實驗走完一生——設計站六問（mode 分級）→ 開卡 → 跑（含背景長訓練生命週期）→
 收卡。change 內（ship 執行含訓練/評估/數值實驗的 task）與 ad-hoc 獨立呼叫共用一個入口。產物落專案根
-`experiments/EXP-NN_<slug>/`（EXP 卡 + config.yaml + results/，results/ gitignore）。工具型 command、
+`experiments/EXP-NN_<slug>/`（EXP 卡 + config.yaml + results/，results/ gitignore）。工具型 skill、
 不參與 ship 事件閘門；EXP 卡過程層、永不刪。
 
 ## 知識資產（`.rsx/`，相容 rsx）

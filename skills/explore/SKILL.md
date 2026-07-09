@@ -1,6 +1,6 @@
 ---
-name: "sle:explore"
-description: sle 第 1 階段 — 想清楚（呼叫 opsx:explore 當思考夥伴 + 找現成 + 知識錨定）
+name: explore
+description: user 拋模糊方向時可主動建議 — sle 想清楚階段：找現成＋知識錨定
 ---
 
 # sle / explore — 想清楚（花最多時間在這）
@@ -10,7 +10,7 @@ description: sle 第 1 階段 — 想清楚（呼叫 opsx:explore 當思考夥�
 
 ## Step 0：先呼叫 opsx:explore 當思考夥伴（必做）
 
-**這個 command 一開始就直接 invoke `opsx:explore` skill**（用 Skill 工具，`skill: "opsx:explore"`），把使用者的話原樣帶進去當思考起點。
+**這個 skill 一開始就直接 invoke `opsx:explore` skill**（用 Skill 工具，`skill: "opsx:explore"`），把使用者的話原樣帶進去當思考起點。
 opsx:explore 是專門的「思考夥伴」姿態：好奇不預設結論、開多條線讓使用者選、跟著有價值的線走、必要時畫 ASCII 圖。
 **這階段只思考、不實作、不產 change 儀式檔（proposal/tasks）**；但**可在使用者同意下錨定知識（offer 建 REF，見下）**。
 
@@ -37,6 +37,8 @@ opsx:explore 的對話告一段落 / 已浮出方向後，**接著繼續走下�
 ## scout pool — 第 4 步「站在巨人肩膀」執行協定
 
 **為什麼**：主代理 inline 跑 WebSearch / WebFetch / 各通道 → 原始 noise（HTML、清單、低訊號 hits）直接污染主 ctx。改 router 派 child scout 蒸餾後，主 ctx 只進入結論（500-1500 token / 報告），原始 noise 留 child ctx。Anthropic 心智模型：「Will I need this tool output again, or just the conclusion?」只要結論 → 委派。
+
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
 ### 4 個 scout（v1）
 

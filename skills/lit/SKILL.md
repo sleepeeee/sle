@@ -1,12 +1,12 @@
 ---
-name: "sle:lit"
-description: sle 文獻深探 — 多主題批量：aero 搜尋 → recall-first 過濾 → 序列下載 → 並行 Sonnet 建三層 LIT 卡 → literature RAG 索引
+name: lit
+description: 需要深探文獻入庫時可用（批量下載前 SHALL 告知）— 建三層 LIT 卡＋RAG 索引
 argument-hint: '<主題（可多個、對話中已討論出的）>'
 ---
 
 # sle / lit — 文獻深探（搜 → 讀 → 建卡 → 入庫）
 
-> **工具型 command**：獨立可呼叫、不參與 ship 事件閘門；正式承接 research pack `/research:explore` 職責，作為 sle 內建文獻研究能力的一環。
+> **工具型 skill**：獨立可呼叫、不參與 ship 事件閘門；正式承接 research pack `/research:explore` 職責，作為 sle 內建文獻研究能力的一環。
 > 前提：專案已 `/sle:init`（產物落 `.rsx/literature/`）。aero 入口 = `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（本機安裝；**不存在 → fail loud 提示「需安裝 aeroscholar-cli」**、不猜替代路徑）。
 > 架構：**主代理序列 IO、子代理並行認知**——凡碰共享資源（網路、既有卡、檔名空間）歸主代理序列；讀 PDF 建新卡歸子代理並行。
 
@@ -32,6 +32,8 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 ### 2. 缺摘要補值（走 helper、防轉義地獄）
 
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
+
 - 收集 `abstract` 為空的候選 DOI，一行批次補值（**每個 DOI 必加引號**——DOI 可含 `<>()&` 等 shell 特殊字元）：
   ```
   python ${CLAUDE_PLUGIN_ROOT}/scripts/lit_openalex.py "<doi1>" "<doi2>" ...
@@ -48,6 +50,7 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 ### 4. 序列下載＋驗檔（主代理、防共享資源衝突）
 
+- **批量下載前 SHALL 先告知 user**（篇數＋預估時間），MUST NOT 靜默開跑——本 skill 開放模型自動取用後，這句是重成本動作的唯一告知紅線。
 - 逐篇（**序列、不並行**——防搶 CDP :9222／來源 rate limit）：
   ```
   C:/aeroscholar-cli/.venv/Scripts/aero.exe download "<doi>" --auto-browser -o "<cwd>/.rsx/literature/pdfs"

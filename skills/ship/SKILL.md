@@ -1,6 +1,6 @@
 ---
-name: "sle:ship"
-description: sle 第 3 階段 — 做+收尾（opsx:apply + 雙臂審 + 漂移驗掃 + sync + archive + 產出捕捉 + RAG 索引）
+name: ship
+description: 實作要收尾歸檔時可主動建議 — 審查＋驗掃＋歸檔＋索引
 ---
 
 # sle / ship — 做 + 收尾（盡量自主）
@@ -41,11 +41,13 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 **FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
 列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
 
-**task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 command）。
+**task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 skill）。
 
 > FAIL→PAUSE 卡關時，也可手動 `/sle:muse` 召異質雙臂補盲點（純選用、不改本流程）。
 
 ## 2. 雙臂審實作（SHALL、不可省）
+
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
 跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」）。
 **REVIEW_INPUT 走 file-path mode**：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff）→ `mkdir -p <cwd>/.rsx/run/tmp && git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt`（mkdir 前綴必加、init 不預建 ignored 目錄）→ REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus、不貼 diff 全文。

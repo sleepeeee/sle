@@ -7,7 +7,9 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 自動 retry 一次 + gemini prompt 長度預檢防 ARG_MAX + size cap 防 trace 撐爆）。
 
 ## CLI 調用
-- codex：`codex exec --json --skip-git-repo-check -` 吃 stdin。Popen + 兩條 daemon thread
+- codex：`codex exec --json --skip-git-repo-check -` 吃 stdin。`shutil.which("codex")`
+  應解析到 PATH shim；不要改成 real binary 絕對路徑，否則會繞過 Headroom required-mode。
+  Popen + 兩條 daemon thread
   各讀 stdout/stderr 並行 drain（**stderr 不可不讀**：E-2 實證會死鎖 ≥ 2 分鐘+；
   `proc.wait()` 後 SHALL `thread.join()` 防 race condition 切斷尾巴 events）。
   verdict text = join 所有 `item.completed` 含 `item.text` 的 events（不挑 item.type、
@@ -38,8 +40,8 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 `muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse`——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
 weak verdict）對它不適配。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
-`log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 commands/review.md、
-commands/drift-hunt.md 合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
+`log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 skills/review/SKILL.md、
+skills/drift-hunt/SKILL.md 合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
 muse 專屬輸出保全（run_arm 內 `if COMMAND == "muse"` 分支，不影響 review/drift 的 default 行為）：
 timeout 時若已讀到 verdict 內容 → exit 回 0（非 4）、非 0 退出碼但有輸出 → 不轉 weak。
 
@@ -50,7 +52,7 @@ timeout 時若已讀到 verdict 內容 → exit 回 0（非 4）、非 0 退出�
         --early-fail-s 0 --timeout 300 --command muse
     python council.py --self-check
 
-主代理在 commands/{review,drift-hunt,muse}.md 內派發；雙臂並行用 background Bash + TaskOutput
+主代理在 skills/{review,drift-hunt,muse}/SKILL.md 內派發；雙臂並行用 background Bash + TaskOutput
 block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/council/live.<arm>.log。
 """
 from __future__ import annotations
@@ -104,6 +106,18 @@ SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
 SLE_GEMINI_EXTRA_DIRS = [d.strip() for d in os.environ.get("SLE_GEMINI_EXTRA_DIRS", "").split(os.pathsep) if d.strip()]
 
 _RATE_LIMIT_RE = re.compile(r"rate.?limit|429|quota.?exceed", re.I)
+
+
+def _codex_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("ANTHROPIC_"):
+            env.pop(key, None)
+    shim_dir = Path.home() / ".local" / "shims"
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
+    return env
+
 
 # ---- ANSI / terminal sequence strip ----
 _ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
@@ -182,7 +196,8 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
 
     See ADR-02 for design rationale.
     """
-    exe = shutil.which("codex")
+    codex_env = _codex_env()
+    exe = shutil.which("codex", path=codex_env.get("PATH"))
     if exe is None:
         raise _ArmUnavailable("codex CLI 不在 PATH")
 
@@ -196,7 +211,7 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
         proc = subprocess.Popen(
             [exe, "exec", "--json", "--skip-git-repo-check", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", cwd=str(cwd),
+            text=True, encoding="utf-8", cwd=str(cwd), env=codex_env,
         )
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close(); live_err.close()
@@ -481,7 +496,7 @@ def _log(cwd: Path, rec: dict) -> None:
     ADR-08 supersede ADR-07）。mkdir(parents=True) 自舉、init 不預建。
 
     add-muse-command：每筆 rec 一律補 `command`（不覆蓋呼叫端已顯式帶的值），供
-    commands/review.md、commands/drift-hunt.md 合併時過濾掉並行跑的 muse 行。
+    skills/review/SKILL.md、skills/drift-hunt/SKILL.md 合併時過濾掉並行跑的 muse 行。
     """
     d = cwd / ".rsx" / "run" / "council"
     d.mkdir(parents=True, exist_ok=True)
@@ -888,7 +903,28 @@ def _self_check() -> int:
         EARLY_FAIL_S = _orig_early_fail2
         COMMAND = _orig_command2
 
-    print("council.py self-check OK (13 cases passed)")
+    # 14. codex env isolation：Claude/Anthropic proxy env 不可外洩到 Codex 子程序。
+    _orig_auth = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    _orig_base = os.environ.get("ANTHROPIC_BASE_URL")
+    try:
+        os.environ["ANTHROPIC_AUTH_TOKEN"] = "PROXY_MANAGED"
+        os.environ["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:15721"
+        env = _codex_env()
+        assert "ANTHROPIC_AUTH_TOKEN" not in env, "codex env MUST strip ANTHROPIC_AUTH_TOKEN"
+        assert "ANTHROPIC_BASE_URL" not in env, "codex env MUST strip ANTHROPIC_BASE_URL"
+        assert env["AGENT_CLI_HEADROOM_REQUIRED"] == "1", "codex env MUST require Headroom routing"
+        assert Path(env["PATH"].split(os.pathsep)[0]).name == "shims", "codex env MUST put shim dir first"
+    finally:
+        if _orig_auth is None:
+            os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+        else:
+            os.environ["ANTHROPIC_AUTH_TOKEN"] = _orig_auth
+        if _orig_base is None:
+            os.environ.pop("ANTHROPIC_BASE_URL", None)
+        else:
+            os.environ["ANTHROPIC_BASE_URL"] = _orig_base
+
+    print("council.py self-check OK (14 cases passed)")
     return EXIT_OK
 
 

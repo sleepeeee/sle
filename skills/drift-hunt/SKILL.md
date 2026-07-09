@@ -1,6 +1,6 @@
 ---
-name: "sle:drift-hunt"
-description: sle 漂移獵人 — 派子代理掃連帶影響（grep + 語義），只列不改、落檔 .rsx/drift-hunts/<id>.md
+name: drift-hunt
+description: 改動可能有連帶影響／文件計數引用變動時可主動掃 — 派子代理找連帶影響，只列不改
 argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降級 codex→gemini→Explore）'
 ---
 
@@ -18,6 +18,8 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 ## 主代理執行步驟
 
 ### 1. 解析上下文 + 構建 prompt
+
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
 - **上下文來源**：
   - `/sle:plan` 內部呼叫 → 上下文 = 當前 change 的 proposal/design/tasks + 受影響檔清單
@@ -98,4 +100,4 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 - verdict 攤給 user。**若由 `/sle:plan` 自動迴圈內部呼叫，本條「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
 - 若是 `/sle:plan` 預掃 → verdict 寫入 `proposal.md` 連帶影響段；**在 `/sle:plan` 自動迴圈內每輪重跑時，SHALL 只反映本輪最新結果（覆寫，非累加），歷史細節查對應編號的 `.rsx/drift-hunts/` 檔**（單次預掃/ad-hoc 呼叫則正常寫入一次，無覆寫問題）
 - 若是 `/sle:ship` 驗掃 → 寫 guard event + 主代理依 type 分流驗證後修
-- **SHALL append guard event**：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）
+- **SHALL append guard event**：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`；hook 只查 `phase="ship"` 的事件（缺則 ship commit 被擋）

@@ -4,11 +4,11 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 砍掉繁重儀式——靠**雙臂對抗審查**、**漂移獵人**和 **ship 階段事件閘門**三層守門，其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
 知識卡寫入即自動向量索引（`post_tool_use_index.py`，引擎選配——不裝一切照常、grep 兜底）。
 
-設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 command 自包含）。
+設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
-## init + 三階段 + 2 個守門指令 + 1 個發想指令 + 2 個工具型指令（plugin command，手動觸發）
+## init + 三階段 + 2 個守門技能 + 1 個發想技能 + 2 個工具型技能（plugin skill，手動＋模型雙觸發）
 
-| command | 階段 | 做什麼 |
+| skill | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
 | `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → 定案（對話為主、高閾值 offer REF）|
@@ -24,8 +24,8 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 ```
 .claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source）；hooks 註冊在 hooks/hooks.json（非 plugin.json，見下）
-commands/        init/explore/plan/ship + drift-hunt/review/muse/lit/exp.md + about.md
-                                                    9 個工作流 + 守門 command + 發想 command + 工具型 command + /sle:about（跨切設計參考）
+skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/SKILL.md + about/SKILL.md
+                                                    9 個工作流 + 守門 skill + 發想 skill + 工具型 skill + /sle:about（跨切設計參考）
 scripts/         sle_init.py sle_upgrade.py council.py sle_guard.py prepend_log.py lit_openalex.py
                                                     .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 雙臂 CLI dispatch（review/drift-hunt/muse 三個 caller）+ ship 事件閘門 CLI + log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
 hooks/           pre_tool_use.py test_pre_tool_use.py post_tool_use_index.py _run_index.py
@@ -40,8 +40,10 @@ README.md  CLAUDE.md                                （無 SOP.md——跨切內
 
 `/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段、新視窗讀 status.md 即接續。`experiments/`（`/sle:exp` 產物）落**專案根**、非 `.rsx/` 內，且由 `/sle:exp` 開第一張卡時 lazy 建，`/sle:init` 不預建此目錄。
 
-> **為什麼是 command 不是 skill**：plugin skill 的補全觸發名是裸 `/explore`（Claude Code 不自動加 `sle:` 前綴），
-> 會跟系統既有的 `opsx:explore` 等撞名混淆。要乾淨的 `/sle:explore` namespace，只有 command 形式給得了。
+> **為什麼現在是 skill**：曾因「plugin skill 補全觸發名是裸 `/explore`、會跟系統既有 `opsx:explore` 等撞名」
+> 而選 command 形式。現行做法：frontmatter `name:` 填裸名（如 `name: explore`），plugin 安裝時自動加上
+> `sle:` 前綴，`/sle:explore` 這條乾淨 namespace 一樣拿得到，撞名疑慮已解——遂改回 skill 形式，換得
+> model 可自動觸發（不必 user 手動打 `/sle:xxx`）。
 
 ## 安裝
 

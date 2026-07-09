@@ -1,6 +1,6 @@
 ---
-name: "sle:review"
-description: sle 雙臂對抗審查 — codex ‖ gemini 並行（council.py 為主、Agent Explore 為降級補位）
+name: review
+description: 非瑣碎改動完成後可主動取用（召雙臂前告知）— 對抗審查，codex‖gemini 挑毛病
 argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並行）'
 ---
 
@@ -9,6 +9,8 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 > 核心命題：**動搖對這次變更的信心，不是驗證它**。兩個獨立 LLM 視角 + 主代理整合。
 > 獨立可用，或被 `/sle:plan`（審計劃）/ `/sle:ship`（審實作）內部呼叫。
 > 哲學：寧一強發現勝多弱發現；mid-run 可觀察、必 `TaskOutput(block=true)` 收尾；衝突攤牌、不機械整合。繁中溝通、識別符英文。
+
+> **動手前告知**：雙臂並行審查為重成本動作（2 個 CLI 呼叫、分鐘級 token 開銷），發出前 SHALL 一句話告知 user 即將召雙臂。
 
 ## ARGUMENTS
 
@@ -19,6 +21,8 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 ## 主代理執行步驟
 
 ### 1. 解析上下文 + 構建 prompt
+
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
 - **上下文 frame**（注入 `{{USER_FOCUS}}` placeholder）：
   - **plan 審計劃**：「挑計劃毛病——未列風險、漏案例、是否最小化、有無過度設計、scope 是否合理」
@@ -91,4 +95,4 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 - jsonl 紀錄完整
 - 無嚴重疑慮 → 進下一階段（plan→ship 或 ship→archive）
 - 有嚴重疑慮 → 回工修改、再跑一輪。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user / 回工修改再跑一輪」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
-- **SHALL append guard event**：跑完 review SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`、讓 ship 階段 PreToolUse hook 能查到（缺則 ship commit 被擋）
+- **SHALL append guard event**：跑完 review SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`；hook 只查 `phase="ship"` 的事件（缺則 ship commit 被擋）

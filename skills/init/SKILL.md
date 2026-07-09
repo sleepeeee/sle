@@ -1,6 +1,6 @@
 ---
-name: "sle:init"
-description: sle 第 0 階段 — 初始化 .rsx/ 知識資產骨架（自帶、不需先裝 srsx）
+name: init
+description: user 想在專案啟用 SLE 時可主動建議 — 初始化 .rsx/ 知識資產骨架
 ---
 
 # sle / init — 初始化（建出 .rsx/）
@@ -10,6 +10,8 @@ description: sle 第 0 階段 — 初始化 .rsx/ 知識資產骨架（自帶、
 > 哲學：最少檔案、最少儀式。產出相容 rsx，過程精簡。繁中溝通、識別符英文。
 
 ## 一步
+
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
 跑自包含腳本（純 stdlib、零 srsx import、模板內聯）：
 

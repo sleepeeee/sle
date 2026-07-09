@@ -29,7 +29,7 @@ findings_count: 0                    # 主代理驗證後的「真實漂移數�
 | <path/to/file> | <行號 或 區段> | <舊引用字面 或 問題描述> | <為何這是漂移：哪個概念 / 契約讓它過時> | literal \| contract |
 
 > **type 兩值定義**：
-> - `literal`：字面引用過時——舊路徑、檔名、函式名、token 寫死、**grep 抓得到**。例：把 `commands/explore.md` 改名 `think.md`，但 `README.md` 結構圖還寫 `explore.md`。
+> - `literal`：字面引用過時——舊路徑、檔名、函式名、token 寫死、**grep 抓得到**。例：把 `skills/explore/SKILL.md` 改名 `think/SKILL.md`，但 `README.md` 結構圖還寫 `explore`。
 > - `contract`：契約 / 邏輯漂移——承諾或語意變了，但說明 / 上游 / 下游沒跟上、**grep 抓不到、要讀邏輯**才知不一致。例：把 `/sle:plan` 改成不再呼叫 `opsx:propose`，但 `CLAUDE.md` 還寫「plan 進入 opsx:propose」。
 
 ## 主代理驗證（依 type 分流）

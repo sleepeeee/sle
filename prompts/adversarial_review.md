@@ -13,7 +13,7 @@ council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 
 #     - <專案絕對路徑>/openspec/changes/<name>/proposal.md
 #     - <專案絕對路徑>/openspec/changes/<name>/tasks.md
 #     - <專案絕對路徑>/.rsx/run/tmp/<name>-diff.txt（git diff HEAD 暫存）
-#   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 commands/prompts
+#   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 skills/prompts
 #   **focus**：reviewer 真的會自讀檔嗎？mechanical gate 缺否？
 -->
 
