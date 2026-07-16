@@ -15,7 +15,7 @@ id 格式：
 ---
 id: <change-name>                    # change-name 或 adhoc-YYYYMMDD-HHMM
 date: 2026-MM-DD                     # ISO 日期
-scope: <change 名 或 ad-hoc 描述>     # 例：「add-drift-hunt-and-review-commands」或「reviewer 改用 codex 內建後盤連帶影響」
+scope: <change 名 或 ad-hoc 描述>     # 例：「add-dark-mode」或「reviewer 改用 codex 內建後盤連帶影響」
 hunter: codex                        # codex | gemini | claude-explore-fallback | codex+gemini（雙臂並行）
 findings_count: 0                    # 主代理驗證後的「真實漂移數」（非 hunter 原報數）
 ---

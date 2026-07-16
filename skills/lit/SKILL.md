@@ -27,8 +27,8 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
   ```
   （`--full` 才有摘要；JSON 結構 `{total, data[]}`；`--limit 10` 為建議值非硬上限）
 - **留痕票根**（L1、每次搜尋一筆記入第 6 步 run log）：query / sources / hits 數。
-- **SEARCH_FAILED 判定**（D4、精神：工具故障 ≠ 文獻缺口）：aero 非零退出／超時／回傳結構異常 = 標 `SEARCH_FAILED`、對話中明示工具故障、**MUST NOT 當零命中或據以下缺口結論**；成功但 `data[]` 空 = 真零命中（可談缺口）。**失敗後管線行為**：單一主題 SEARCH_FAILED → 該主題標記後**其他主題照常繼續**；全部主題皆 SEARCH_FAILED → 產出只含票根與故障記錄的 run log、明示 user、正常結束（不 fail-loud 中斷、不建任何卡）。
-- **SI DOI 正規化**（D4b、REF-071）：DOI 尾綴 `.s001`/`.s002`… = Crossref 補充材料記錄 → 剝尾綴回正文 DOI 再與其他候選去重；run log 記正規化篇數。
+- **SEARCH_FAILED 判定**（精神：工具故障 ≠ 文獻缺口）：aero 非零退出／超時／回傳結構異常 = 標 `SEARCH_FAILED`、對話中明示工具故障、**MUST NOT 當零命中或據以下缺口結論**；成功但 `data[]` 空 = 真零命中（可談缺口）。**失敗後管線行為**：單一主題 SEARCH_FAILED → 該主題標記後**其他主題照常繼續**；全部主題皆 SEARCH_FAILED → 產出只含票根與故障記錄的 run log、明示 user、正常結束（不 fail-loud 中斷、不建任何卡）。
+- **SI DOI 正規化**：DOI 尾綴 `.s001`/`.s002`… = Crossref 補充材料記錄 → 剝尾綴回正文 DOI 再與其他候選去重；run log 記正規化篇數。
 
 ### 2. 缺摘要補值（走 helper、防轉義地獄）
 

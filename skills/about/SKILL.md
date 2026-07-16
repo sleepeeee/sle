@@ -43,7 +43,7 @@ sle 保留靈魂、砍掉儀式：
 
 ## 背景自動化：auto-index hook（跟守門分開，非階段非守門）
 
-`hooks/post_tool_use_index.py` + `hooks/_run_index.py`（add-auto-index-hook）：知識卡（`.rsx/{knowledge,decisions,findings,literature,drift-hunts}` + openspec archive/specs）寫入當下**嘗試觸發 best-effort 增量向量索引**（撞鎖即讓、不排隊，非每次必達），讓 explore 中 ad-hoc 建的 REF 通常不必等到 `/sle:ship` 才進索引。三重 guard（Write/Edit/MultiEdit + 知識卡路徑 + `.rsx/sle.lock` 專案）皆滿足才 spawn 背景 helper；引擎（mcall/RAG）未裝 → WARNING + exit 0、不阻擋寫入、grep 仍可查。
+`hooks/post_tool_use_index.py` + `hooks/_run_index.py`：知識卡（`.rsx/{knowledge,decisions,findings,literature,drift-hunts}` + openspec archive/specs）寫入當下**嘗試觸發 best-effort 增量向量索引**（撞鎖即讓、不排隊，非每次必達），讓 explore 中 ad-hoc 建的 REF 通常不必等到 `/sle:ship` 才進索引。三重 guard（Write/Edit/MultiEdit + 知識卡路徑 + `.rsx/sle.lock` 專案）皆滿足才 spawn 背景 helper；引擎（mcall/RAG）未裝 → WARNING + exit 0、不阻擋寫入、grep 仍可查。
 
 索引語意誠實定位：**hook 是 best-effort 即時層、`/sle:ship` 第 7 步的前景呼叫才是完整性兜底**（同一鎖天然互斥、無需人工判斷順序）。鎖協定內聚在 helper 單一進程、背景永不搶 stale（撞鎖即讓，殘留鎖最遲一個 ship 週期由前景清理）——這是刻意的簡化取捨：曾設計過雙向雙鎖協定應付「本機全域索引 hook 與 plugin hook 並存」，但複雜度全為伺候單一機器的過渡狀態，故改讓 sle 專案的自動索引寫入路徑唯一化。**已知限制**：若某專案同時具備其他 rsx 相容工具的 root marker（例如 `.rsx/config.yaml`）與本 plugin 的 `.rsx/sle.lock`，該類「雙棲」專案仍可能雙寫入——純 sle 專案（僅有 sle.lock）不受影響。
 

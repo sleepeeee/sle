@@ -41,9 +41,13 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 **FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
 列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
 
-**task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 skill）。
-
 > FAIL→PAUSE 卡關時，也可手動 `/sle:muse` 召異質雙臂補盲點（純選用、不改本流程）。
+
+**實作預設派便宜模型 executor**：本步預設派便宜模型（Sonnet 級）executor 子代理照 `tasks.md` 執行；主代理任指揮官——給 tasks、驗收 diff、把關測試。四條收回主代理條件：(a) 微小改動（單檔、無邏輯分支的小修訂）——派工開銷大於節省，主代理直接做；(b) 派發失敗或環境不支援子代理——fallback 主代理、不停擺；(c) 涉架構級判斷、高風險操作、或需權限互動；(d) executor 測試失敗且非單純語法修復——主代理接管，防便宜模型盲目調參迴圈。**派發紀律**：子代理在獨立 context 工作、主代理無法中途攔截，派發時 SHALL 把退回條件（特別是 (d)：測試失敗即停、回報而非自行多輪試錯）明文寫進派發 prompt。第 2 步之後（review/drift-hunt/歸檔/產出捕捉）一律主代理執行。
+
+**多檔同步先列清單**：實作涉及多檔同步一致（版本號、描述、README、awareness、模板等）→ SHALL 動手前先列出完整同步清單——change 內落 `tasks.md`（追加 task 項）、ad-hoc 則動手前在對話明文列出——做完逐項核對，MUST NOT 邊做邊補。
+
+**task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 skill）。
 
 ## 2. 雙臂審實作（SHALL、不可省）
 
@@ -95,11 +99,12 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
   - 本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）透過腳本 prepend
   - `cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md` heredoc 餵入新段
   - **MUST NOT** 由 AI 直接 Read 整 log.md 再 context 內拼接寫回（log.md 大時會踩 tool truncate silent 抹除尾部歷史）
+- **版本化分發產物核對**（commit 前）：專案含 manifest 類版本化分發產物（如 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml`）→ SHALL 核對版本已 bump、且該 manifest **所有** description 欄已同步本次改動——否則分發快取不會更新、改動不生效。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 
 ## 7. Post-ship 兜底索引（前景呼叫 auto-index helper、與 hook 同鎖互斥）
 
-`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做 best-effort 增量索引（add-auto-index-hook）；
+`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做 best-effort 增量索引；
 本步是**完整性兜底**——確保這次 ship 產出的所有卡（含彙整回填 `integrated_in` 等批次改動）都進索引：
 
 - `mcall doctor` 通 → 前景呼叫同一支 helper（standalone 模式，與 hook 共用同一把鎖、天然互斥、無需人工判斷順序）：

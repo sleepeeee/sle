@@ -33,8 +33,8 @@ plugin 靠 version 變化才更新 cache）。
 ## 驗證 hook 真的有載入
 
 ```bash
-# PreToolUse commit guard：進 sle_speace 工作區、開個 dummy change、嘗試 ship commit、看是否被擋
-cd C:/sle_speace
+# PreToolUse commit guard：進任一 sle 專案工作區（有 .rsx/sle.lock 的專案根）、開個 dummy change、嘗試 ship commit、看是否被擋
+cd <你的-sle-專案根>
 mkdir -p openspec/changes/dummy-test
 echo > openspec/changes/dummy-test/proposal.md
 git commit -m "sle ship: dummy-test" 2>&1
@@ -48,6 +48,6 @@ cat .rsx/run/index.log
 # 手動 stdin payload 模擬（不需真的觸發 Write 事件、直接測 hook 本體是否運作）：
 # file_path SHALL 給絕對路徑（guard 從 file_path 自身目錄找專案根、與 payload 的 cwd 無關，
 # 也與呼叫時的實際 process cwd 無關——這是 review 修過的跨專案 bug 修正，見 CLAUDE.md）
-echo '{"tool_name":"Write","tool_input":{"file_path":"C:/sle_speace/.rsx/knowledge/REF-test.md"}}' \
+echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rsx/knowledge/REF-test.md"}}' \
   | python "${CLAUDE_PLUGIN_ROOT}/hooks/post_tool_use_index.py"
 ```
