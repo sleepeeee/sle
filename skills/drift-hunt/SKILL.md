@@ -1,7 +1,7 @@
 ---
 name: drift-hunt
 description: 改動可能有連帶影響／文件計數引用變動時可主動掃 — 派子代理找連帶影響，只列不改
-argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降級 codex→gemini→Explore）'
+argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto（單臂序列降級 codex→gemini→Explore）'
 ---
 
 # sle / drift-hunt — 連帶影響盤點（高 recall、寧多報）
@@ -30,7 +30,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
   - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示（無則空字串）
   - `{{REVIEW_INPUT}}` = **檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus**（MUST NOT 貼 proposal/design/diff 全文；hunter 自讀）。git diff 場景同 review 處理（git add -N + 寫暫存檔列路徑）
 - 替換後寫入 `<cwd>/.rsx/run/tmp/drift-prompt.md`（Python Write/Bash heredoc mkdir-safe；shell `>` redirect 須先 `mkdir -p <cwd>/.rsx/run/tmp`、init 不預建 ignored 目錄）
-- **prompt 字元數 SHALL ≤ 8000**（council.py 機械預檢、超 → exit 3 fail loud）
+- **active prompt limit**：解析 `--prompt-limit N` > `SLE_PROMPT_LIMIT` > 8000；空值、非整數、負值或 1–400 直接 `status: PAUSE`、`pause_reason: prompt-limit-too-small`，不得靜默回退。安全目標為 `active_limit=0` 時 7600，否則 `min(7600, active_limit - 400)`；替換後全文必須嚴格小於安全目標，否則 `prompt-exceeds-safety-target`，不得交給 council 才以 exit 3 停止。解析後同一 active limit 傳給 council `--prompt-limit`。
 
 ### 2. 依 `--arm` 派發
 
@@ -87,6 +87,15 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（單臂序列降�
 - 列數字摘要（N 真實 / M 湊數 / 已修 X 條 / 未修 Y 條）
 - 列 `.rsx/drift-hunts/<id>.md` 路徑讓 user 點開
 - 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
+
+### 固定結果、查證與失效臂集合
+
+- 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`。派發前或預掃未完成時，阻擋數與落檔路徑寫 `none`；已取得的結果不得因 PAUSE 清空。`pause_reason` 為封閉枚舉，僅可為六值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification` / `guard-event-write-failed`，MUST NOT 自造新值，caller 收到列表外值一律 fail-safe `PAUSE`。
+- drift-hunt 屬預掃非裁決，`verdicts` 欄放實際產出席位的結果標識，格式 `<席位名>: scan-complete（N 項）`（席位名為實際執行者 codex／gemini／explore；Explore 承接時另以 `replaces_arm` 表達佔位關係）；席位完整性對 drift-hunt 指本輪唯一要求席位有此結果標識。
+- active limit 與 review 相同；block 結構解析失敗、探索結果缺 `file/line/old_ref/why/type` 五欄、空輸出或要求席位缺失，回 `required-review-seats-unavailable` 並不得寫 done event。`--arm` 顯式單臂失敗時 fail-loud，不降級。
+- auto 序列遵守 codex→gemini→Explore；若本 invocation 的失效臂集合已含某臂，直接跳過並在 evidence 列前置跳過臂。若剩餘 CLI 本輪失敗，Explore 的 `replaces_arm` 記實際失敗臂；雙 CLI 預先失效只派一個 Explore，`replaces_arm: none`，不可假裝完整雙臂。
+- literal finding 先 Grep，contract finding 讀邏輯；環境規則／不存在類 finding 必須記 `roots / patterns / result / classification`。構建 prompt 前把已知 roots 分成「本輪必要 verification roots」（proposal Impact 絕對路徑所屬 repo root、`REVIEW_INPUT` 列出的檔案所屬 repo root、user 明列的 workspace roots、呼叫前既有 `SLE_GEMINI_EXTRA_DIRS`）與「已知但未被 finding 精確引用的其他 roots」；只有前者需搜尋或授權，後者僅供臂指出應補查、不得無條件遞迴搜尋（Gemini `--add-dir` 只接受目錄，授權轉最小可讀父目錄、只以子程序環境一次性傳入；路徑分隔用 `os.pathsep`）。`classification` 僅可為 `confirmed`（原文＋來源層級/適用範圍吻合）、`claim-refuted`（原文存在但適用範圍不吻合，或不存在類找到既有實體）、`unsupported-claim`（完整必要 roots 查無原文）、`not-yet-created`（proposal/tasks 明列將於實作階段建立）、`confirmed-absent`（完整必要 roots 搜尋後確認不存在）、`incomplete-verification`（必要 roots 無法解析或補不齊，先補齊重查仍不完整立即 PAUSE）。必要修法指向唯讀 target、明確不動項或 user 底線時回 `direction-conflict`，不得靜默駁回。
+- 只有落檔驗證表與 Verdict 段的阻擋數都可解析時才判定阻擋；兩者矛盾以落檔為準。落檔、暫存清理、append `drift_hunt_done` 事件、marker 讀回核對全成功才回 `COMPLETED`；任一完成側寫入或 marker 讀回失敗時回 `PAUSE` 與 `pause_reason: guard-event-write-failed`、evidence 記實際失敗對象；不修改 `sle_guard.py`。
 
 ## 約束
 

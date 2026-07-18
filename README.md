@@ -12,7 +12,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
 | `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → 定案（對話為主、高閾值 offer REF）|
-| `/sle:plan` | 定計劃 | **開頭「完整流程總覽」契約表（總覽+打勾+紅線+三態、純提示層）** → `opsx:propose` 寫一頁 → drift-hunt+review **自動收斂迴圈**（三態判定，衝突/連3輪不過才問你）→ 你拍板（架構級記 ADR）|
+| `/sle:plan` | 定計劃 | **開頭「完整流程總覽」契約表（總覽+打勾+紅線+三態、純提示層）** → `opsx:propose` 寫一頁 → drift-hunt+review **自動收斂迴圈**（必要外擴不限輪數自動吸收，drift-hunt 阻擋先自動修正回下一輪重跑；只有因果惡化 Critical 或同根因連續 3 輪無實質進展才停問你）→ 你拍板（架構級記 ADR）|
 | `/sle:ship` | 做+收尾 | **開頭「§0 完整流程總覽」契約表（7 步+打勾+不可跳過紅線；step 2/3 打勾有 commit hook 兜底）** → `opsx:apply`(debug 順序/FAIL→PAUSE，含 `/sle:exp` 路由) → `/sle:review` 審實作 → `/sle:drift-hunt` 驗掃 → validate → sync/archive → 產出捕捉（含 CONDITIONAL 實驗彙整） → 資源感知 RAG 索引；v0.7.11 起 §1 預設派便宜模型 executor 實作、多檔同步先列清單、§6 commit 前核對 manifest 版本 |
 | `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級 codex→gemini→Explore；`--arm both` 強制雙臂並行 |
 | `/sle:review` | 守門（獨立） | 雙臂對抗審查（codex ‖ gemini 並行、council.py 為主、Explore 為降級補位）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |

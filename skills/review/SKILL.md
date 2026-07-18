@@ -1,7 +1,7 @@
 ---
 name: review
 description: 非瑣碎改動完成後可主動取用（召雙臂前告知）— 對抗審查，codex‖gemini 挑毛病
-argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並行）'
+argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto（=both 雙臂並行）'
 ---
 
 # sle / review — 雙臂對抗審查（核心守門）
@@ -43,7 +43,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
   - 若有 git diff 要審：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff）→ `mkdir -p <cwd>/.rsx/run/tmp && git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt`（mkdir 前綴必加、shell `>` 不自建 parent、init 不預建 ignored 目錄）→ 把暫存檔絕對路徑列入；新檔（add -N 後仍無對照）改列原檔路徑標註「新檔 / 全文即 diff」
   - **ad-hoc 場景**：user 描述 / 貼 context、主代理 SHALL **自動寫進 `<cwd>/.rsx/run/tmp/adhoc-<ts>.md`**、把路徑列入；user 明說不要落檔則 fail loud 告知需路徑；ad-hoc review 結束 SHALL 刪除該暫存檔（user 指定 `--keep` 才保留）
 - 替換後寫入 `<cwd>/.rsx/run/tmp/review-prompt.md`
-- **prompt 字元數 SHALL ≤ 8000**（CLI `--prompt-limit N` > env `SLE_PROMPT_LIMIT` > 預設 8000）；council.py 機械預檢、超 → exit 3 fail loud、不重組
+- **active prompt limit**：解析 `--prompt-limit N` > `SLE_PROMPT_LIMIT` > 8000；空值、非整數、負值或 1–400 直接 `status: PAUSE`、`pause_reason: prompt-limit-too-small`，不得靜默回退。安全目標為 `active_limit=0` 時 7600，否則 `min(7600, active_limit - 400)`；替換後全文必須嚴格小於安全目標，否則 `prompt-exceeds-safety-target`，不得交給 council 才以 exit 3 停止。解析後同一 active limit 傳給 council `--prompt-limit`。
 
 ### 2. 依 `--arm` 派發
 
@@ -79,9 +79,22 @@ argument-hint: '[--arm {auto|codex|gemini|both}]  預設 auto（=both 雙臂並�
 ### 4. verdict 記錄（per-arm log 防並行 race + Explore fallback log）
 
 - council.py 自動寫 per-arm 檔（`.rsx/run/council/log.codex.jsonl` / `.rsx/run/council/log.gemini.jsonl`）防雙臂並行行交錯（所有 runtime state 全 ignored 落 `.rsx/run/`）
-- 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.rsx/run/council/traces/<ts>-<arm>.log`，**含完整 prompt + verdict 全文，非只有 metadata**——PAUSE 後新對話 session 若需重建「之前卡在哪」的細節，SHALL 讀取歷史輪次 log rec 的 `trace_path` 取得原文，不需另建新的持久化機制）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
+- 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.rsx/run/council/traces/<ts>-<arm>.log`，**只保存 prompt head 而非完整 prompt**（同 council.py trace size cap 與 active prompt limit 紀律一致）——PAUSE 後新對話 session 若需重建「之前卡在哪」的細節，SHALL 讀取歷史輪次 log rec 的 `trace_path` 取得可用片段，不需另建新的持久化機制）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
 - 主代理整合階段 SHALL 讀兩 per-arm 檔合併 append 主 `.rsx/run/council/log.jsonl`、單線寫無 race。**per-arm 檔為專案全域累積檔**（跨所有 change / 所有呼叫持續 append，且 `/sle:muse` 也寫同一份 per-arm 檔），故不論本次是獨立呼叫、`/sle:ship` 呼叫、或 `/sle:plan` 自動迴圈的某一輪，一律 SHALL **只合併本次執行新增的行、且 SHALL 排除 `rec.get("command") == "muse"` 的行**（muse 若與本次 review 並行跑，行數差合併法可能誤併 muse 的行、污染 verdict/gate；每筆 rec 皆含 `command` 欄位，council.py 預設寫 `"review"`）（呼叫前先記下各 per-arm 檔的行數 / 最後一筆 `ts`，呼叫後只取新增部分），MUST NOT 重複合併呼叫前就已存在的舊行。**若某臂本次呼叫提早 exit（如 prompt 超限）而未寫入新行**，該臂本次無新行可合併，MUST NOT 誤把呼叫前就存在的舊行當成本次結果，改由主代理 append 一筆簡化記錄（單行合法 JSON，`json.dumps` 或等效方式產生，MUST NOT 帶 Markdown code fence 或跨行格式化；欄位 `exit` 對齊 council.py 自動寫入記錄的命名，非 `exit_code`；**SHALL 帶 `"command": "review"`**，否則後續按 command 過濾時會被誤篩除），格式：`{"ts": "<當前 ISO 時間戳>", "arm": "<arm>", "command": "review", "change": "<change-name，ad-hoc 呼叫則填描述>", "status": "early_exit", "exit": <council.py 印出的 exit 碼>, "stderr_head": "<[ARM-*] 訊息前 500 字>"}`
 - Explore fallback verdict（council.py 沒寫）主代理 SHALL 先把 Explore 回覆的 verdict 全文寫入 `.rsx/run/council/traces/<ts>-explore-fallback.log`（純文字，同 council.py trace 檔的角色，供事後或新 session 重建細節），再 append 主 log（**單行合法 JSON**，`json.dumps` 或等效方式產生，MUST NOT 帶 Markdown code fence 或跨行格式化，避免破壞 `log.jsonl` 的 JSONL 格式；**SHALL 帶 `"command": "review"`**，同上理由），格式：`{"ts": "<當前 ISO 時間戳>", "arm": "explore-fallback", "command": "review", "change": "<change-name，ad-hoc 呼叫則填描述>", "exit": null, "verdict_chars": <len>, "trace_path": "<剛寫入的 trace 檔路徑>", "fallback_reason": "<arm-failed reason 含對應 stderr_head>"}`
+- Explore fallback verdict（council.py 沒寫）主代理 SHALL 先把 Explore 回覆的 verdict 全文寫入 `.rsx/run/council/traces/<ts>-explore-fallback.log`（純文字，同 council.py trace 檔的角色，供事後或新 session 重建細節），再 append 主 log（**單行合法 JSON**，`json.dumps` 或等效方式產生，MUST NOT 帶 Markdown code fence 或跨行格式化，避免破壞 `log.jsonl` 的 JSONL 格式；**SHALL 帶 `"command": "review"`**，同上理由），格式：`{"ts": "<當前 ISO 時間戳>", "arm": "explore-fallback", "command": "review", "change": "<change-name，ad-hoc 呼叫則填描述>", "exit": null, "verdict_chars": <len>, "trace_path": "<剛寫入的 trace 檔路徑>", "fallback_reason": "<arm-failed reason 含對應 stderr_head>"}`
+
+### 固定結果與 invocation 斷路器
+
+- 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`，且已取得的 verdict 不得清空。
+- `pause_reason` 為封閉枚舉，僅可為六值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification` / `guard-event-write-failed`。出現無法歸類的新停止情境屬規格缺口、SHALL 先補規格，MUST NOT 自造新值；caller 收到列表外值一律 fail-safe `PAUSE`。
+- `verdicts` 必須與本輪要求席位一一對應、每席最多一筆。Explore 佔外部席位時標 `via-explore`；降信心自審標 `explore-self-review`，不得冒充外部席位。block 結構或席位驗證失敗時 fail-safe `PAUSE`，不得採信 event 或補寫 event。
+- `evidence` 每筆都記來源臂、exit code、訊號類型與匹配原文出處；只有 exit 7 或可分離的 quota/rate-limit/429 diagnostic 才能加入本次 invocation 的失效臂集合。一般失敗照實記錄，不斷路。
+- **verification roots 分組**：構建 prompt 前把已知 roots 分成「本輪必要 verification roots」（proposal Impact 絕對路徑所屬 repo root、`REVIEW_INPUT` 列出的檔案所屬 repo root、user 明列的 workspace roots、呼叫前既有 `SLE_GEMINI_EXTRA_DIRS`）與「已知但未被 finding 精確引用的其他 roots」；只有前者需搜尋或授權，後者僅供臂指出應補查、不得無條件遞迴搜尋。Gemini `--add-dir` 只接受目錄，授權一律轉最小可讀父目錄、不得傳檔案路徑；本輪新增授權只以子程序環境一次性傳入，MUST NOT 寫回 session/user 持久環境；跨平台路徑分隔一律用 `os.pathsep`（Windows 為 `;`）。無法解析必要 root 分類 `incomplete-verification`。
+- **特殊 finding 查證**：審查臂提出「環境規則存在」或「檔案／實體不存在」類 finding 時，主代理 SHALL 先在本輪必要 verification roots 內以 Grep/Glob/Read/ls 查證、confidence 分數不算證據，再分類六種之一：`confirmed`（查到原文且來源層級/適用範圍吻合）、`claim-refuted`（查到原文但適用層級/agent/workspace/範圍不吻合，或不存在類找到既有實體）、`unsupported-claim`（完整必要 roots 查無原文）、`not-yet-created`（不存在類但 proposal/tasks 明列將於實作階段建立）、`confirmed-absent`（完整必要 roots 搜尋後確認不存在、記錄 patterns）、`incomplete-verification`（必要 roots 無法解析或補不齊，先補齊重查、仍不完整立即 PAUSE，不得空轉下一輪）。
+- auto/both 中已在集合的臂不得再次呼叫；只用 Explore 補原席位。兩 CLI 預先均失效時只派一個 Explore，`replaces_arm: none` 並回 `PAUSE`；一席補位後另一席再失敗不得派第二個 Explore。
+- 只有審查工作、暫存清理與 event 讀回核對全部成功，且 append 行含主代理生成的唯一 `marker` 並由 caller Grep 讀回吻合，才回 `COMPLETED`。完成側任一寫入（append `review_done`、暫存清理）或 marker 讀回失敗時，回 `PAUSE` 與 `pause_reason: guard-event-write-failed`、evidence 記實際失敗對象，MUST NOT 宣稱完成或留下可被 hook 採信的完成票根。不修改 `sle_guard.py`，機械驗證限制須在 evidence 誠實揭露。
+- mid-run 只觀察進度；不得因 log 暫停成長提前 TaskStop。所有背景呼叫都必須 `TaskOutput(block=true)` 收尾。
 
 ## 約束
 

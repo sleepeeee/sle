@@ -47,6 +47,8 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 
 **多檔同步先列清單**：實作涉及多檔同步一致（版本號、描述、README、awareness、模板等）→ SHALL 動手前先列出完整同步清單——change 內落 `tasks.md`（追加 task 項）、ad-hoc 則動手前在對話明文列出——做完逐項核對，MUST NOT 邊做邊補。
 
+**子流程結果契約（step 2/3 打勾前 SHALL 核對，非事後補查）**：消費 `/sle:review` 與 `/sle:drift-hunt` 的固定六欄結果 block 前，先驗證欄位順序、唯一性、合法 `status/pause_reason` 與要求席位完整性。收到 `status: PAUSE`、結果結構無法解析、`COMPLETED` 缺 evidence/verdicts，或 event marker 讀回不吻合時，立即停止；ship 不得自行補寫 event、降級、繼續或把 `COMPLETED` 當審查通過。**step 2 打勾前**另 SHALL 檢查 review `verdicts`——任一席非 PROCEED 仍依既有 FAIL→PAUSE 紀律，MUST NOT 把 `COMPLETED` 當審查通過。**step 3 打勾前**另 SHALL 檢查 drift-hunt `evidence` 阻擋數並開落檔核對內容——阻擋數非零或落檔仍列未修阻擋也停止，MUST NOT 把 `COMPLETED` 當無阻擋。**兩步打勾前均 SHALL 核對 evidence 內 event 讀回行確為本次寫入**（比對 marker 值與本次呼叫識別串），不得以舊票根充數。
+
 **task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 skill）。
 
 ## 2. 雙臂審實作（SHALL、不可省）
@@ -57,7 +59,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 **REVIEW_INPUT 走 file-path mode**：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff）→ `mkdir -p <cwd>/.rsx/run/tmp && git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt`（mkdir 前綴必加、init 不預建 ignored 目錄）→ REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus、不貼 diff 全文。
 `/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律，ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
 
-**SHALL append guard event**：review 完成 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"ship","change":"<name>"}'`；否則第 5 步 commit 會被 PreToolUse hook 擋。
+**SHALL append guard event**：review 完成 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"ship","change":"<name>"}'`；否則第 6 步 commit 會被 PreToolUse hook 擋。
 
 ## 3. 漂移獵人驗掃（SHALL、不可省）
 
@@ -65,7 +67,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 **走 file-path mode**：REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔（重用第 2 步的 `<cwd>/.rsx/run/tmp/<change>-diff.txt`、或重新生成；重新生成需先 `mkdir -p <cwd>/.rsx/run/tmp`）+ 摘要，不貼 diff 全文。
 落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
 
-**SHALL append guard event**：drift-hunt 完成 SHALL append `drift_hunt_done` ship 事件；否則第 5 步 commit 會被 PreToolUse hook 擋。
+**SHALL append guard event**：drift-hunt 完成 SHALL append `drift_hunt_done` ship 事件；否則第 6 步 commit 會被 PreToolUse hook 擋。
 
 ## 4. 唯一機械關卡
 
