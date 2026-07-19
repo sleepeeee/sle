@@ -95,6 +95,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
   - ad-hoc → `adhoc-<YYYYMMDD-HHMM>`
 - **防蓋檔**：寫檔前 `ls .rsx/drift-hunts/` 確認；若 `<id>.md` 存在 → 序號遞增 `<id>-2.md` / `<id>-3.md`、不覆蓋
 - **frontmatter `id` 欄必跟檔名 stem 完全一致**（防 id/檔名漂移）
+- **frontmatter `title` 欄 SHALL 填一句話標題**（缺此欄 RAG 索引器會 skip 整份卡片、SLE-60 教訓）
 - 照 `${CLAUDE_PLUGIN_ROOT}/templates/drift-hunt.md` 填欄：Hunter 原始清單 + 主代理驗證表 + Verdict 段（真實 N / 湊數 M / 已修 / 未修留待 / 是否阻擋下一階段）
 
 ### 5. 攤 verdict 給 user

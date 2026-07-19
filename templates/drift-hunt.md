@@ -14,6 +14,7 @@ id 格式：
 
 ---
 id: <change-name>                    # change-name 或 adhoc-YYYYMMDD-HHMM
+title: <一句話標題>                   # 索引器要求欄位，缺此欄該卡片不會進 RAG；例：「add-dark-mode 連帶影響掃描」
 date: 2026-MM-DD                     # ISO 日期
 scope: <change 名 或 ad-hoc 描述>     # 例：「add-dark-mode」或「reviewer 改用 codex 內建後盤連帶影響」
 hunter: codex                        # codex | gemini | claude | claude-explore-fallback | codex+gemini | claude+gemini（雙臂並行、臂集合依主駕駛）
