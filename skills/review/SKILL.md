@@ -25,9 +25,11 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 | 主駕駛偵測 | 臂集合 | 降級末端 fallback |
 |---|---|---|
 | 有 `CLAUDECODE` env（Claude Code 開車） | **codex ‖ gemini** | `Agent(subagent_type="Explore")`（Claude 專屬構造） |
-| 無 `CLAUDECODE` 且確認 Codex（Codex 指紋） | **claude ‖ gemini** | **無 Explore 構造**、雙 CLI 均失效 SHALL fail-safe `PAUSE`（`required-review-seats-unavailable`）、不假裝自審 |
+| 無 `CLAUDECODE` 且確認 Codex（有 `CODEX_THREAD_ID` env、`CODEX_MANAGED_*` 佐證） | **claude ‖ gemini** | **無 Explore 構造**、雙 CLI 均失效 SHALL fail-safe `PAUSE`（`required-review-seats-unavailable`）、不假裝自審 |
 | 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式 `--arm`，MUST NOT 靜默當 Codex 召 claude‖gemini |
 
+> **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
+>
 > 下方派發步驟的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`python … --arm claude … --timeout 180`——claude json 非串流、180s 短兜底防死鎖、無 mid-run live log），`gemini` 位不變。
 
 ## 主代理執行步驟

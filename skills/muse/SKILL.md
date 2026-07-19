@@ -19,9 +19,11 @@ description: 卡關、需要異質視角時可主動召（召雙臂前告知成�
 | 主駕駛偵測 | 臂集合 | 降級補位 |
 |---|---|---|
 | 有 `CLAUDECODE` env（Claude Code 開車） | **codex ‖ gemini** | 任一臂 exit ≥ 3 補 1 個 `Agent(subagent_type="Explore")`（Claude 專屬構造）、誠實標明視角減少 |
-| 無 `CLAUDECODE` 且確認 Codex（Codex 指紋） | **claude ‖ gemini** | **無 Explore 構造**、單臂降級或雙 CLI 均失效則 fail-safe `PAUSE`、不假裝雙視角 |
+| 無 `CLAUDECODE` 且確認 Codex（有 `CODEX_THREAD_ID` env、`CODEX_MANAGED_*` 佐證） | **claude ‖ gemini** | **無 Explore 構造**、單臂降級或雙 CLI 均失效則 fail-safe `PAUSE`、不假裝雙視角 |
 | 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式指定臂，MUST NOT 靜默當 Codex |
 
+> **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
+>
 > 下方 step 3 code block 的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`--arm claude … --timeout 180`——claude json 非串流、180s 短兜底、無 live log；muse 既有的 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse` 照帶，claude 臂本就不套早夭、`--early-fail-s 0` 無害對齊），`gemini` 位不變。
 
 ## 1. 主代理濃縮 → 兩個 placeholder
