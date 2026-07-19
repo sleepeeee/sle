@@ -12,6 +12,18 @@ description: 卡關、需要異質視角時可主動召（召雙臂前告知成�
 
 > **動手前告知**：muse 為重成本動作（雙臂 CLI 呼叫），發起前 SHALL 一句話告知 user 即將召雙臂。
 
+## 0. 主駕駛偵測 → 臂集合（依 `council-arm-routing` spec，防自審）
+
+召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）。三態（單一 SSOT = `council-arm-routing` spec，此處不重述臂集合字串）：
+
+| 主駕駛偵測 | 臂集合 | 降級補位 |
+|---|---|---|
+| 有 `CLAUDECODE` env（Claude Code 開車） | **codex ‖ gemini** | 任一臂 exit ≥ 3 補 1 個 `Agent(subagent_type="Explore")`（Claude 專屬構造）、誠實標明視角減少 |
+| 無 `CLAUDECODE` 且確認 Codex（Codex 指紋） | **claude ‖ gemini** | **無 Explore 構造**、單臂降級或雙 CLI 均失效則 fail-safe `PAUSE`、不假裝雙視角 |
+| 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式指定臂，MUST NOT 靜默當 Codex |
+
+> 下方 step 3 code block 的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`--arm claude … --timeout 180`——claude json 非串流、180s 短兜底、無 live log；muse 既有的 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse` 照帶，claude 臂本就不套早夭、`--early-fail-s 0` 無害對齊），`gemini` 位不變。
+
 ## 1. 主代理濃縮 → 兩個 placeholder
 
 - `{{PROBLEM_AND_GOAL}}`：一句話大局——現在想解決什麼、目的是什麼。
@@ -50,7 +62,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；Windows ConPTY 偶有截斷風險時，`.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → 走 council.py 既有降級鏈（同 review：補 1 個 `Agent(Explore)`，誠實標明視角減少）。
+- 任一臂 exit ≥ 3 → **降級補位依主駕駛**（見 §0）：**Claude 開車**補 1 個 `Agent(subagent_type="Explore")`、誠實標明視角減少；**Codex 開車無 Explore 構造** → 單臂降級或雙 CLI 均失效則 fail-safe `PAUSE`、不假裝雙視角。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，

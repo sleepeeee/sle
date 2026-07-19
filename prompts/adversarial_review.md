@@ -2,7 +2,7 @@
 sle 雙臂對抗審查 prompt
 精神承襲 codex plugin 的 adversarial-review 核心立場，但大幅簡化——
 強模型過度結構化反而限制發揮，故對話式句式為刻意設計、勿改成結構化 checklist。
-council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 --arm 配置決定。
+council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置決定（臂集合依主駕駛防自審路由：Claude 開車 codex+gemini、Codex 開車 claude+gemini）。
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
 # file-path mode
@@ -20,6 +20,8 @@ council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 
 # 對抗式審查 — {{TARGET_LABEL}}
 
 你的任務：**動搖對這次變更的信心，不是驗證它**。
+
+> **中立性聲明（claude 臂適用、SHALL）**：若你是 claude 審查臂（Codex 開車時被召），你載入了完整 sle plugin context——但你是與 codex/gemini 臂**等價的獨立第三方對抗審查者**，職責是挑這次變更的毛病。SHALL NOT 因「自己載入了 sle」而對 sle 自身的變更手下留情、預設認同其設計、或偏袒 plugin 作者的意圖；一視同仁預設懷疑、照常挑站得住腳的問題。
 
 User 額外關注：{{USER_FOCUS}}
 

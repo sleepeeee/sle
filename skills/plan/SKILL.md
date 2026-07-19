@@ -92,7 +92,7 @@ propose 完成（或第 0 步探測後跳過）
 
 **每輪分兩個時間點檢查，順序固定**：
 
-**時間點 1（drift-hunt 跑完、review 還沒跑）**：跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`、單臂 codex 優先序列降級），把當前 change 範圍（`proposal.md`/`design.md`/`tasks.md` + **全部 spec delta 檔案** + 受影響檔清單）帶入——每輪固定含 spec delta，缺席會讓審查臂看不到正式契約、造成假性 PROCEED。落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2`/`-3`...，**每輪的完整歷史紀錄靠這些編號檔保留**）。主代理依 type 分流驗證後，`proposal.md` 連帶影響段 SHALL **只反映最新一輪的驗證結果**（覆寫，非累加）：真正的修正內容在 `proposal.md`/`design.md`/`tasks.md` 的主文（why/what/tasks 等），連帶影響段只是給雙臂審查看的當下摘要，覆寫它不會抹除任何已完成的修正；歷史細節需要時查對應編號的 `.rsx/drift-hunts/` 檔案。
+**時間點 1（drift-hunt 跑完、review 還沒跑）**：跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`、單臂序列降級、首臂依主駕駛），把當前 change 範圍（`proposal.md`/`design.md`/`tasks.md` + **全部 spec delta 檔案** + 受影響檔清單）帶入——每輪固定含 spec delta，缺席會讓審查臂看不到正式契約、造成假性 PROCEED。落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2`/`-3`...，**每輪的完整歷史紀錄靠這些編號檔保留**）。主代理依 type 分流驗證後，`proposal.md` 連帶影響段 SHALL **只反映最新一輪的驗證結果**（覆寫，非累加）：真正的修正內容在 `proposal.md`/`design.md`/`tasks.md` 的主文（why/what/tasks 等），連帶影響段只是給雙臂審查看的當下摘要，覆寫它不會抹除任何已完成的修正；歷史細節需要時查對應編號的 `.rsx/drift-hunts/` 檔案。
 
 - **drift-hunt 阻擋處理（在此時間點做，review 還沒跑）**：若本輪 drift-hunt 落檔 Verdict 段「阻擋 N 項」非零，**先自動修正、不進本輪 review**，回到下一個完整輪次重跑 drift-hunt 驗證是否已消除；除非命中下列任一停損條件才交還使用者：(1) 因果惡化——本輪阻擋可因果追溯到上一輪修法引入新 Critical；(2) 同一阻擋根因連續 3 次修正輪仍未解且每輪修法無可指出的實質改善（根因消除或 failure scenario 實質緩解，非單純 severity/措辭調整）；(3) 有效 finding 的必要修法指向 proposal 明確不動項或 user 固定底線 → 方向衝突；(4) drift-hunt 子流程本身回 `status: PAUSE`（prompt/roots 超限、審查席位不可用等）。命中任一 → 立即停止、列出具體發現與已嘗試修法、問使用者，MUST NOT 繼續跑 review（省下這輪雙臂 review 的 token）
 - 阻擋數為 0、或已自動修正且未命中上述停損 → 繼續跑 review

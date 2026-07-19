@@ -25,7 +25,7 @@ sle 保留靈魂、砍掉儀式：
 
 ## 守門哲學：兩個工具 + 一個事件閘門
 
-1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：codex ‖ gemini 各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（允許 background + 必收尾、擋 fire-and-forget）。
+1. **雙臂對抗審查** = `/sle:review`（plan 審計劃 + ship 審實作 + ad-hoc 可獨立呼叫）：異質雙臂各持反方挑毛病、**mid-run 觀察 + `TaskOutput(block=true)` 收尾**（允許 background + 必收尾、擋 fire-and-forget）。**臂集合依主駕駛防自審路由**：Claude Code 開車召 codex ‖ gemini、Codex 開車召 claude ‖ gemini——防「主駕駛召同源臂 = 自己審自己」違背對抗審查獨立性。
 
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
@@ -33,8 +33,9 @@ sle 保留靈魂、砍掉儀式：
    council.py 內部 codex 走 `--json` JSONL 串流（`thread.started` 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（物理 fail-safe >16k 字元降級）+ **SLE_PROMPT_LIMIT=8000 mechanical gate**（sle 紀律、CLI `--prompt-limit` > env > 8000、超 exit 3）+ live tee 到 `.rsx/run/council/live.<arm>.log`（mid-run 可 `tail -f`）+ structured trace 到 `.rsx/run/council/traces/<ts>-<arm>.log`（含 token usage；所有 runtime state 全 ignored 落 `.rsx/run/`）。**review/drift prompt 採 file-path mode**（REVIEW_INPUT 為路徑清單 + 摘要 + focus、reviewer 自讀檔）。
    council.py 寫 per-arm log（`.rsx/run/council/log.<arm>.jsonl`）防雙臂並行寫 race；主代理整合階段合併寫主 `.rsx/run/council/log.jsonl`。
    exit code：0=ok / 3=CLI 不可用 / 4=timeout / 5=weak / 6=rate-limit / 7=silent-arm。
+   **claude 臂（SLE 雙平台化最後一塊）職責分界**：`--arm claude` = headless `claude -p --output-format json --no-session-persistence`，**只在 Codex 開車時被召**（Codex 環境無 Claude Code 內建 subagent、與 codex/gemini CLI 臂對稱）。因 json 非串流不套 60s 早夭（等效 `--early-fail-s 0`、muse 先例）、靠 skill 傳短 `--timeout 180` 兜底、無 mid-run live log；`_claude_env` 剝全 `ANTHROPIC_*` 防路由回 driver 後端自審 + 防殘留 proxy token 覆蓋 OAuth 打官方 401。**防自審路由智能全住 skill 層**（review/drift-hunt/muse），council.py 保持 dumb dispatcher（只加「能跑 claude 臂」、不偵測主駕駛）；主駕駛偵測 = `CLAUDECODE` env 三態（有=Claude / 無且確認 Codex / 都不確認 fail loud 要顯式 `--arm`），`council-arm-routing` spec 為路由單一 SSOT、三 skill 以「依 council-arm-routing」DRY 引用。**Codex 側降級鏈末端無 Explore 構造** → 雙 CLI 均失效 fail-safe `PAUSE`、不假裝自審。claude 臂載入完整 sle plugin 為 v1 已知代價（獨立性不如不載 sle 的 codex/gemini、於 `prompts/adversarial_review.md` 加中立聲明補強）；整合層（spawn/auth/env）留 Codex 側實測關卡。
 2. **漂移獵人** = `/sle:drift-hunt`（plan 預掃 + ship 驗掃 + ad-hoc 可獨立呼叫）：派子代理（codex 為主、配 Grep/Glob/Read）**只列不改**找連帶影響/漂移，type 分流（literal/contract）；主代理依 type 驗證、落檔 `.rsx/drift-hunts/<id>.md`、verdict 攤給 user。**plan 內部呼叫時走自動收斂迴圈**（每輪都重跑、與 review 三態判定並用），阻擋項先自動修正、回下一輪重跑驗證，僅衝突 / 因果惡化 Critical / 同根因連續 3 輪無實質進展才攤給 user，細節見 `plan.md`。
-   `--arm` 預設 `auto`（單臂序列降級 codex→gemini→Explore）；`--arm both` 強制雙臂並行（recall 翻倍）。
+   `--arm` 預設 `auto`（單臂序列降級、首臂依主駕駛：Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→fail-safe PAUSE）；`--arm both` 強制雙臂並行（recall 翻倍）。
 
    **muse 例外**：`/sle:muse` 是 council.py 的**第三個 caller**，非審查、非 file-path mode——`CURRENT_THINKING` 帶 context 直接餵、非路徑清單。muse 呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`（放寬三個 review 專用機制），council.py 對 `command==muse` 有輸出保全分支（timeout/非0退出碼有內容時不降級）。**muse 不是守門工具**——不出 verdict、不擋任何流程，是發想夥伴（見下）。
 3. **ship 事件閘門** = PreToolUse hook + `.rsx/run/guard.jsonl` 事件流（ignored、不進 git；append-only 進 git 會引並行 merge conflict 三問題）：review/drift-hunt 跑完 SHALL append guard event；ship commit（msg 含 `sle ship:`）前 hook 查 `.rsx/run/guard.jsonl` 是否有 ship phase review_done + drift_hunt_done、缺則 deny。root marker 仍 `.rsx/sle.lock`（與 functional state 路徑解耦、hook 找專案 root 機制保留）。極小 scope 的機械強制（不查 verdict 內容、不擋 push、踩到再開新 change 升級）。

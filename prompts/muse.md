@@ -1,6 +1,6 @@
 <!--
 sle 發想 prompt（muse）
-借你這顆腦袋換角度——異質雙臂（codex + gemini）當發想夥伴，不是審查者。
+借你這顆腦袋換角度——異質雙臂當發想夥伴，不是審查者（臂集合依主駕駛：Claude 開車 codex+gemini、Codex 開車 claude+gemini）。
 council.py 餵入；muse 呼叫時關閉三個 review 專用機制（prompt-limit/weak/early-fail）。
 2 placeholder：{{PROBLEM_AND_GOAL}} / {{CURRENT_THINKING}}
 

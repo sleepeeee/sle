@@ -1,7 +1,7 @@
 <!--
 sle 漂移獵人 prompt
 對話式句式為刻意設計（非結構化 checklist），沿用既有 dogfood 驗證過的高 recall 句法、勿改成結構化。
-council.py 餵入；雙臂並行（codex + gemini）或單臂、由主代理依 --arm 配置決定。
+council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置決定（臂集合依主駕駛防自審路由：Claude 開車 codex+gemini、Codex 開車 claude+gemini）。
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
 # file-path mode

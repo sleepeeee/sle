@@ -1,7 +1,7 @@
 ---
 name: review
-description: 非瑣碎改動完成後可主動取用（召雙臂前告知）— 對抗審查，codex‖gemini 挑毛病
-argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto（=both 雙臂並行）'
+description: 非瑣碎改動完成後可主動取用（召雙臂前告知）— 對抗審查，異質雙臂挑毛病
+argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預設 auto（=both 雙臂並行，臂集合依主駕駛）'
 ---
 
 # sle / review — 雙臂對抗審查（核心守門）
@@ -14,9 +14,21 @@ argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto
 
 ## ARGUMENTS
 
-- `--arm auto`（**預設**）：語意同 `--arm both`，雙臂並行。
-- `--arm codex` / `--arm gemini`：強制單臂。**壞了 fail loud**（不降級補位、user 顯式指定 = 信任該臂）。
+- `--arm auto`（**預設**）：語意同 `--arm both`，雙臂並行（臂集合依主駕駛路由、見下段）。
+- `--arm codex` / `--arm gemini` / `--arm claude`：強制單臂。**壞了 fail loud**（不降級補位、user 顯式指定 = 信任該臂）。
 - `--arm both`：顯式雙臂並行（同 auto）。
+
+## 主駕駛偵測 → 臂集合（依 `council-arm-routing` spec，防自審）
+
+召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）。三態（單一 SSOT = `council-arm-routing` spec，此處不重述臂集合字串）：
+
+| 主駕駛偵測 | 臂集合 | 降級末端 fallback |
+|---|---|---|
+| 有 `CLAUDECODE` env（Claude Code 開車） | **codex ‖ gemini** | `Agent(subagent_type="Explore")`（Claude 專屬構造） |
+| 無 `CLAUDECODE` 且確認 Codex（Codex 指紋） | **claude ‖ gemini** | **無 Explore 構造**、雙 CLI 均失效 SHALL fail-safe `PAUSE`（`required-review-seats-unavailable`）、不假裝自審 |
+| 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式 `--arm`，MUST NOT 靜默當 Codex 召 claude‖gemini |
+
+> 下方派發步驟的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`python … --arm claude … --timeout 180`——claude json 非串流、180s 短兜底防死鎖、無 mid-run live log），`gemini` 位不變。
 
 ## 主代理執行步驟
 
@@ -54,8 +66,8 @@ argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto
   - `Bash python ... --arm gemini ...`
 - **mid-run 觀察**：發出後**至少 1 次** `TaskOutput(block=false)` 看 `.rsx/run/council/live.<arm>.log` 進度（30-60s 間隔）；若看到 `[REPORT60s: <arm>]` 顯示 0 event/chunk、或 live log 停止成長 → 可提早 TaskStop 介入而非空等 timeout
 - 用 `TaskOutput(block=true)` **收尾等**兩臂完成回覆。`run_in_background=True` + `block=true` **收尾紀律保留**（不是 fire-and-forget 假成功、規則「不准不等結果」）
-- 任一臂 exit ≥ 3（含 6=rate-limit retry 後失敗、7=silent-arm）→ 派 1 個 `Agent(subagent_type="Explore")` 補位、餵同份 prompt 跑、合併 verdict、Explore log 主代理 append（見 step 4）
-- **兩臂均 exit ≥ 3** → 派 **1 個** Explore + **明文跟 user 攤牌**：「雙臂均失敗、只有 Claude 自審、verdict 可信度降」、**不假裝雙視角**。**若由 `/sle:plan` 自動迴圈內部呼叫，「跟 user 攤牌」的實際發問動作 MUST NOT 在此執行**——只記錄「雙臂均失敗、信心降」這個事實，交回 `/sle:plan` 態 1(b) 統一向使用者發問
+- 任一臂 exit ≥ 3（含 6=rate-limit retry 後失敗、7=silent-arm）→ **降級補位依主駕駛**（見上「主駕駛偵測」段）：**Claude 開車**派 1 個 `Agent(subagent_type="Explore")` 補位、餵同份 prompt 跑、合併 verdict、Explore log 主代理 append（見 step 4）；**Codex 開車無 Explore 構造** → 僅餘臂單獨出 verdict（誠實標明單視角），若餘臂也 ≥ 3 見下條
+- **兩臂均 exit ≥ 3** → **依主駕駛**：**Claude 開車**派 **1 個** Explore + **明文跟 user 攤牌**「雙臂均失敗、只有 Claude 自審、verdict 可信度降」、**不假裝雙視角**；**Codex 開車無 Explore 構造** → **fail-safe `PAUSE`**（`required-review-seats-unavailable`）、不假裝有第三 floor 自審。**若由 `/sle:plan` 自動迴圈內部呼叫，「跟 user 攤牌」的實際發問動作 MUST NOT 在此執行**——只記錄「雙臂均失敗、信心降」這個事實，交回 `/sle:plan` 態 1(b) 統一向使用者發問
 
 #### codex / gemini（強制單臂）
 

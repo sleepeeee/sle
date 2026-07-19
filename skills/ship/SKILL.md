@@ -16,7 +16,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 | # | 步驟 → 這步在做什麼 | 完成條件 / 紅線 | 打勾 | 細節 |
 |---|---|---|---|---|
 | 1 | **實作** → `opsx:apply` 照 tasks.md 做；debug 按根因順序；含訓練/評估 → 走 `/sle:exp` | 測試過；FAIL 連兩次且假設可能錯 → PAUSE 問 user | [ ] | §1 |
-| 2 | **雙臂審實作** → `/sle:review`（codex‖gemini 並行）挑實作毛病 | 衝突攤牌 → 修；跑完 append `review_done` | [ ] | §2 |
+| 2 | **雙臂審實作** → `/sle:review`（異質雙臂並行、臂集合依主駕駛）挑實作毛病 | 衝突攤牌 → 修；跑完 append `review_done` | [ ] | §2 |
 | 3 | **漂移獵人驗掃** → `/sle:drift-hunt` 找寫死舊路徑/失效引用/相容 | 落檔 `.rsx/drift-hunts/`；跑完 append `drift_hunt_done` | [ ] | §3 |
 | 4 | **機械關卡** → `openspec validate <change> --strict` | 通過（未配置 → 人工對齊、不死鎖） | [ ] | §4 |
 | 5 | **歸檔** → `opsx:sync` → `opsx:archive` | 兩者皆執行 | [ ] | §5 |

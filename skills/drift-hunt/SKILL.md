@@ -1,7 +1,7 @@
 ---
 name: drift-hunt
 description: 改動可能有連帶影響／文件計數引用變動時可主動掃 — 派子代理找連帶影響，只列不改
-argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto（單臂序列降級 codex→gemini→Explore）'
+argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預設 auto（單臂序列降級、首臂依主駕駛）'
 ---
 
 # sle / drift-hunt — 連帶影響盤點（高 recall、寧多報）
@@ -11,9 +11,21 @@ argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto
 
 ## ARGUMENTS
 
-- `--arm auto`（**預設**）：單臂**序列降級鏈** `codex → gemini → Claude(Explore)`。一步等回覆、`exit ≥ 3` 才進下一步、不並行 race。
-- `--arm codex` / `--arm gemini`：強制單臂。**壞了 fail loud**（不降級、user 顯式指定 = 信任該臂）。
-- `--arm both`：強制雙臂並行（codex ‖ gemini）。**user「特別提」才用**——recall 翻倍但 token 翻倍；plan/ship 內部呼叫等同 `--arm auto`、不強制 both。
+- `--arm auto`（**預設**）：單臂**序列降級鏈** `首臂 → gemini → 末端 fallback`（首臂與末端依主駕駛路由、見下段）。一步等回覆、`exit ≥ 3` 才進下一步、不並行 race。
+- `--arm codex` / `--arm gemini` / `--arm claude`：強制單臂。**壞了 fail loud**（不降級、user 顯式指定 = 信任該臂）。
+- `--arm both`：強制雙臂並行（臂集合依主駕駛）。**user「特別提」才用**——recall 翻倍但 token 翻倍；plan/ship 內部呼叫等同 `--arm auto`、不強制 both。
+
+## 主駕駛偵測 → 臂集合（依 `council-arm-routing` spec，防自審）
+
+召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 以與主駕駛同源的臂當首發**（防自審）。三態（單一 SSOT = `council-arm-routing` spec，此處不重述臂集合字串）：
+
+| 主駕駛偵測 | 序列首臂 / 次臂 | 末端 fallback |
+|---|---|---|
+| 有 `CLAUDECODE` env（Claude Code 開車） | **codex → gemini** | `Agent(subagent_type="Explore")`（Claude 專屬構造） |
+| 無 `CLAUDECODE` 且確認 Codex（Codex 指紋） | **claude → gemini** | **無 Explore 構造**、雙 CLI 均失效 SHALL fail-safe `PAUSE`（`required-review-seats-unavailable`）、不假裝自審 |
+| 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式 `--arm`，MUST NOT 靜默當 Codex |
+
+> 下方派發步驟的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`python … --arm claude … --timeout 180 --command drift_hunt`——claude json 非串流、180s 短兜底、無 live log），`gemini` 位不變、末端 Explore 換 fail-safe `PAUSE`。
 
 ## 主代理執行步驟
 
@@ -41,11 +53,12 @@ argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto
 1. `Bash python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex --prompt-file <cwd>/.rsx/run/tmp/drift-prompt.md --cwd <cwd> --command drift_hunt`
    - exit 0 → 拿 codex verdict、frontmatter `hunter: codex`
    - exit ≥ 3 → 印「codex 臂 exit=N、降級到 gemini」給 user、進下一步
-2. `Bash python ... --arm gemini ... --command drift_hunt`
+2. `Bash python ... --arm gemini ... --command drift_hunt`（Codex 開車時首臂已是 claude、此步 gemini 位不變）
    - exit 0 → 拿 gemini verdict、frontmatter `hunter: gemini`
-   - exit ≥ 3 → 印「gemini 臂 exit=N、降級到 Claude Explore」、進下一步
-3. `Agent(subagent_type="Explore")` 餵同份 prompt（已替換 placeholder 的內容）跑
-   - frontmatter `hunter: claude-explore-fallback`
+   - exit ≥ 3 → 進末端 fallback（步驟 3）
+3. **末端 fallback 依主駕駛**（見上「主駕駛偵測」段）：
+   - **Claude 開車** → `Agent(subagent_type="Explore")` 餵同份 prompt（已替換 placeholder 的內容）跑、frontmatter `hunter: claude-explore-fallback`
+   - **Codex 開車無 Explore 構造** → **fail-safe `PAUSE`**（`required-review-seats-unavailable`）、不假裝有第三 floor
 
 > **exit code 完整對照**：3=CLI/runtime 不可用、4=timeout、5=weak verdict、6=rate-limit（retry 一次仍失敗）、7=silent-arm（60s 0 event/chunk）。降級觸發 = exit ≥ 3；精準分類訊息已包在 council.py 印的 `[ARM-*]` stderr_head（含 stderr 前 500 字）、主代理 SHALL 用該訊息給 user 看根因、不另猜。
 
@@ -93,7 +106,7 @@ argument-hint: '[--arm {auto|codex|gemini|both}] [--prompt-limit N]  預設 auto
 - 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`。派發前或預掃未完成時，阻擋數與落檔路徑寫 `none`；已取得的結果不得因 PAUSE 清空。`pause_reason` 為封閉枚舉，僅可為六值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification` / `guard-event-write-failed`，MUST NOT 自造新值，caller 收到列表外值一律 fail-safe `PAUSE`。
 - drift-hunt 屬預掃非裁決，`verdicts` 欄放實際產出席位的結果標識，格式 `<席位名>: scan-complete（N 項）`（席位名為實際執行者 codex／gemini／explore；Explore 承接時另以 `replaces_arm` 表達佔位關係）；席位完整性對 drift-hunt 指本輪唯一要求席位有此結果標識。
 - active limit 與 review 相同；block 結構解析失敗、探索結果缺 `file/line/old_ref/why/type` 五欄、空輸出或要求席位缺失，回 `required-review-seats-unavailable` 並不得寫 done event。`--arm` 顯式單臂失敗時 fail-loud，不降級。
-- auto 序列遵守 codex→gemini→Explore；若本 invocation 的失效臂集合已含某臂，直接跳過並在 evidence 列前置跳過臂。若剩餘 CLI 本輪失敗，Explore 的 `replaces_arm` 記實際失敗臂；雙 CLI 預先失效只派一個 Explore，`replaces_arm: none`，不可假裝完整雙臂。
+- auto 序列遵守主駕駛路由的序列（Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→fail-safe PAUSE；見上「主駕駛偵測」段）；若本 invocation 的失效臂集合已含某臂，直接跳過並在 evidence 列前置跳過臂。若剩餘 CLI 本輪失敗，末端 fallback 依主駕駛：Claude 開車 Explore 的 `replaces_arm` 記實際失敗臂、雙 CLI 預先失效只派一個 Explore（`replaces_arm: none`、不可假裝完整雙臂）；Codex 開車無 Explore 構造、剩餘 CLI 均失效即回 `required-review-seats-unavailable` 的 `PAUSE`，不假裝有第三 floor。
 - literal finding 先 Grep，contract finding 讀邏輯；環境規則／不存在類 finding 必須記 `roots / patterns / result / classification`。構建 prompt 前把已知 roots 分成「本輪必要 verification roots」（proposal Impact 絕對路徑所屬 repo root、`REVIEW_INPUT` 列出的檔案所屬 repo root、user 明列的 workspace roots、呼叫前既有 `SLE_GEMINI_EXTRA_DIRS`）與「已知但未被 finding 精確引用的其他 roots」；只有前者需搜尋或授權，後者僅供臂指出應補查、不得無條件遞迴搜尋（Gemini `--add-dir` 只接受目錄，授權轉最小可讀父目錄、只以子程序環境一次性傳入；路徑分隔用 `os.pathsep`）。`classification` 僅可為 `confirmed`（原文＋來源層級/適用範圍吻合）、`claim-refuted`（原文存在但適用範圍不吻合，或不存在類找到既有實體）、`unsupported-claim`（完整必要 roots 查無原文）、`not-yet-created`（proposal/tasks 明列將於實作階段建立）、`confirmed-absent`（完整必要 roots 搜尋後確認不存在）、`incomplete-verification`（必要 roots 無法解析或補不齊，先補齊重查仍不完整立即 PAUSE）。必要修法指向唯讀 target、明確不動項或 user 底線時回 `direction-conflict`，不得靜默駁回。
 - 只有落檔驗證表與 Verdict 段的阻擋數都可解析時才判定阻擋；兩者矛盾以落檔為準。落檔、暫存清理、append `drift_hunt_done` 事件、marker 讀回核對全成功才回 `COMPLETED`；任一完成側寫入或 marker 讀回失敗時回 `PAUSE` 與 `pause_reason: guard-event-write-failed`、evidence 記實際失敗對象；不修改 `sle_guard.py`。
 

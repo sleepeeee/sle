@@ -7,7 +7,7 @@ id 格式：
   - ad-hoc 獨立呼叫 → adhoc-<YYYYMMDD-HHMM>.md（時間戳）
 
 主代理職責：
-  1. 派 codex hunter（或 claude-fallback）跑出 findings 表
+  1. 派 hunter 臂跑出 findings 表（首臂依主駕駛：Claude 開車 codex 首發、Codex 開車 claude 首發；或末端 Explore fallback）
   2. 依 type 分流驗證（literal → grep / contract → 讀邏輯）刷掉湊數
   3. 寫入本模板對應欄位、verdict 段紀錄驗證結果 + 已修清單
 -->
@@ -16,7 +16,7 @@ id 格式：
 id: <change-name>                    # change-name 或 adhoc-YYYYMMDD-HHMM
 date: 2026-MM-DD                     # ISO 日期
 scope: <change 名 或 ad-hoc 描述>     # 例：「add-dark-mode」或「reviewer 改用 codex 內建後盤連帶影響」
-hunter: codex                        # codex | gemini | claude-explore-fallback | codex+gemini（雙臂並行）
+hunter: codex                        # codex | gemini | claude | claude-explore-fallback | codex+gemini | claude+gemini（雙臂並行、臂集合依主駕駛）
 findings_count: 0                    # 主代理驗證後的「真實漂移數」（非 hunter 原報數）
 ---
 

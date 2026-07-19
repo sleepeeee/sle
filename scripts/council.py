@@ -119,6 +119,21 @@ def _codex_env() -> dict[str, str]:
     return env
 
 
+def _claude_env() -> dict[str, str]:
+    """claude 審查臂 env（add-claude-arm、ADR-22）。剝**全** ANTHROPIC_* 對稱 _codex_env——
+    BASE_URL 防路由回 driver 後端=又自審、AUTH_TOKEN/API_KEY 防殘留 proxy token 依 SDK 認證
+    優先序覆蓋 OAuth 打官方得 401；claude 臂純依 shim/headroom Claude profile 或 ~/.claude.json OAuth。"""
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("ANTHROPIC_"):
+            env.pop(key, None)
+    env.pop("CLAUDECODE", None)  # 防 headless claude 臂繼承 driver 的 CLAUDECODE 誤認自己在開車（review m-1）
+    shim_dir = Path.home() / ".local" / "shims"
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
+    return env
+
+
 # ---- ANSI / terminal sequence strip ----
 _ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 _ANSI_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -131,6 +146,28 @@ def _strip_terminal(raw: str) -> str:
     s = _OSC_BARE.sub("", s)
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+def _parse_claude_json(stdout: str) -> tuple[str, dict | None, bool]:
+    """claude -p --output-format json 的 verdict 解析（add-claude-arm、ADR-22）。
+    claude json 為單行完整物件；逐行從後往前找第一個 json.loads 成功的 dict。
+    MUST NOT 用 rfind 或貪婪 regex——usage 是巢狀 {...}、rfind 誤抓內層、貪婪吞前綴雜訊。
+    回 (verdict_text, token_usage, is_error)；全失敗 fail-safe 回 ("", None, True)。"""
+    cleaned = _strip_terminal(stdout or "")
+    for line in reversed(cleaned.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if "result" not in obj and "is_error" not in obj:
+            continue  # 只認 claude result envelope（防尾部非-envelope JSON 行如 shim 洩漏被劫、gemini C-1）
+        return obj.get("result", "") or "", obj.get("usage"), bool(obj.get("is_error", False))
+    return "", None, True
 
 
 def _truncate_cap(s: str, cap: int = TRACE_CAP_BYTES) -> str:
@@ -545,12 +582,44 @@ def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: s
         return ""
 
 
+def _run_claude(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
+    """claude 審查臂（add-claude-arm、ADR-22）。headless `claude -p --output-format json`。
+    因 json 非串流（stdout 完成才一次吐）**不套 60s 早夭**（套會誤殺 >60s 審查、同 muse --early-fail-s 0
+    先例）、無 live log；用 subprocess.run + timeout 兜底（比 codex/gemini 簡單、無 pty/reader thread）。"""
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise _ArmUnavailable("claude CLI 不在 PATH")
+    try:
+        proc = subprocess.run(
+            [claude_bin, "-p", "--output-format", "json", "--no-session-persistence"],
+            input=prompt, capture_output=True, text=True,
+            env=_claude_env(), cwd=str(cwd), timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise _ArmTimeout from exc
+    result.raw_stdout = proc.stdout or ""
+    result.raw_stderr = proc.stderr or ""
+    verdict_text, token_usage, is_error = _parse_claude_json(proc.stdout or "")
+    # is_error 或 CLI 非 0 退出 → EXIT_UNAVAILABLE（spec：is_error SHALL 映 3）。走 _ArmUnavailable
+    # 既有 except 慣例（不用 `result.exit=3; return`——那會落 run_arm 非 0 分支、因 stdout 非空被重分類為
+    # weak(5)、且漏 proc.returncode 檢查讓「非 0 退出但 stdout 有 JSON 無 is_error」誤判 ok。review 兩臂 M-1）。
+    if is_error or proc.returncode != 0:
+        raise _ArmUnavailable(
+            verdict_text or (proc.stderr or "").strip() or f"claude exit={proc.returncode}"
+        )
+    result.verdict_text = verdict_text
+    result.token_usage = token_usage
+    result.exit = 0
+
+
 # ---- 主 dispatch ----
 def _run_one(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
     if arm == "codex":
         _run_codex_json(prompt, cwd, timeout, result)
     elif arm == "gemini":
         _run_gemini(prompt, cwd, timeout, result)
+    elif arm == "claude":
+        _run_claude(prompt, cwd, timeout, result)
     else:
         raise _ArmUnavailable(f"未知 arm {arm}")
 
@@ -924,13 +993,44 @@ def _self_check() -> int:
         else:
             os.environ["ANTHROPIC_BASE_URL"] = _orig_base
 
-    print("council.py self-check OK (14 cases passed)")
+    # 15-19. claude 臂 _parse_claude_json（add-claude-arm、ADR-22）。只驗 pure-parse——
+    # claude 臂整合層（spawn/auth/plugin/早夭）未經自動化覆蓋、需真呼 claude、留 ship 實測。
+    _v, _u, _e = _parse_claude_json('{"result":"審查通過","usage":{"input_tokens":5},"is_error":false}')
+    assert _v == "審查通過" and _u == {"input_tokens": 5} and _e is False, "claude parse: 正常含巢狀 usage"
+    _v, _u, _e = _parse_claude_json('{"result":"Not logged in","is_error":true}')
+    assert _e is True and _v == "Not logged in", "claude parse: is_error=true 取到訊息"
+    _v, _u, _e = _parse_claude_json('headroom shim error: exit 1\n{"result":"ok","is_error":false}')
+    assert _v == "ok" and _e is False, "claude parse: 前綴雜訊行後仍取對（逐行、非貪婪 rfind）"
+    _v, _u, _e = _parse_claude_json('not json at all')
+    assert _e is True and _v == "", "claude parse: 壞 json fail-safe 回 error"
+    # envelope 守衛（gemini C-1）：尾部非-result-envelope JSON 行（如 shim 洩漏）不得劫走 verdict
+    _v, _u, _e = _parse_claude_json('{"result":"真 verdict","is_error":false}\n{"debug":"trailing noise"}')
+    assert _v == "真 verdict" and _e is False, "claude parse: 尾部非-envelope JSON 被跳過、取真 result"
+
+    # 20. claude 臂 _claude_env 剝除（review m-1）：ANTHROPIC_* 全剝 + CLAUDECODE 剝 + shim 置頂。
+    _saved = {k: os.environ.get(k) for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE")}
+    try:
+        os.environ["ANTHROPIC_AUTH_TOKEN"] = "leak-tok"
+        os.environ["ANTHROPIC_BASE_URL"] = "http://proxy"
+        os.environ["CLAUDECODE"] = "1"
+        _ce = _claude_env()
+        assert not any(k.startswith("ANTHROPIC_") for k in _ce), "claude env: ANTHROPIC_* 全剝"
+        assert "CLAUDECODE" not in _ce, "claude env: CLAUDECODE 剝（防誤認自己開車）"
+        assert _ce["PATH"].startswith(str(Path.home() / ".local" / "shims")), "claude env: shim 置頂"
+    finally:
+        for k, v in _saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    print("council.py self-check OK (20 cases passed)")
     return EXIT_OK
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）")
-    ap.add_argument("--arm", choices=["codex", "gemini"])
+    ap.add_argument("--arm", choices=["codex", "gemini", "claude"])
     ap.add_argument("--prompt-file")
     ap.add_argument("--cwd", default=".")
     ap.add_argument("--timeout", type=int, default=1200)

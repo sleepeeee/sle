@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .sle/
+
+# dogfood 治理污染（council --cwd 誤指本 repo 時會寫入；治理產物應落 C:/sle_speace）
+.rsx/

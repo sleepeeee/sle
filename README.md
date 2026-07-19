@@ -14,9 +14,9 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → 定案（對話為主、高閾值 offer REF）|
 | `/sle:plan` | 定計劃 | **開頭「完整流程總覽」契約表（總覽+打勾+紅線+三態、純提示層）** → `opsx:propose` 寫一頁 → drift-hunt+review **自動收斂迴圈**（必要外擴不限輪數自動吸收，drift-hunt 阻擋先自動修正回下一輪重跑；只有因果惡化 Critical 或同根因連續 3 輪無實質進展才停問你）→ 你拍板（架構級記 ADR）|
 | `/sle:ship` | 做+收尾 | **開頭「§0 完整流程總覽」契約表（7 步+打勾+不可跳過紅線；step 2/3 打勾有 commit hook 兜底）** → `opsx:apply`(debug 順序/FAIL→PAUSE，含 `/sle:exp` 路由) → `/sle:review` 審實作 → `/sle:drift-hunt` 驗掃 → validate → sync/archive → 產出捕捉（含 CONDITIONAL 實驗彙整） → 資源感知 RAG 索引；v0.7.11 起 §1 預設派便宜模型 executor 實作、多檔同步先列清單、§6 commit 前核對 manifest 版本 |
-| `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級 codex→gemini→Explore；`--arm both` 強制雙臂並行 |
-| `/sle:review` | 守門（獨立） | 雙臂對抗審查（codex ‖ gemini 並行、council.py 為主、Explore 為降級補位）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
-| `/sle:muse` | 發想（獨立、純手動） | 手動召 codex‖gemini 異質雙臂當發想夥伴補角度（早喊深挖問題 / 晚喊檢查方案）。**非守門**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
+| `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級（首臂依主駕駛：Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→PAUSE）；`--arm both` 強制雙臂並行 |
+| `/sle:review` | 守門（獨立） | 雙臂對抗審查（臂集合**依主駕駛防自審路由**：Claude 開車 codex ‖ gemini、Codex 開車 claude ‖ gemini、council.py 為主、Explore 為降級補位〔Codex 側無 Explore→fail-safe PAUSE〕）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
+| `/sle:muse` | 發想（獨立、純手動） | 手動召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非守門**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
 | `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 事件閘門（序列 IO/並行認知） |
 | `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：設計站六問(mode 分級) → 開卡 → 跑(repro 四欄自動擷取、跑前 commit 檢查、長訓練通知驅動收卡) → 收卡(runs 全記、mean±std+confidence)。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`（`/sle:exp` 開第一張卡時 lazy 建、非 init 預建）。不參與 ship 事件閘門 |
 
@@ -27,7 +27,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/SKILL.md + about/SKILL.md
                                                     9 個工作流 + 守門 skill + 發想 skill + 工具型 skill + /sle:about（跨切設計參考）
 scripts/         sle_init.py sle_upgrade.py council.py sle_guard.py prepend_log.py lit_openalex.py
-                                                    .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 雙臂 CLI dispatch（review/drift-hunt/muse 三個 caller）+ ship 事件閘門 CLI + log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
+                                                    .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse 三個 caller、主駕駛防自審路由住 skill 層）+ ship 事件閘門 CLI + log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
 hooks/           pre_tool_use.py test_pre_tool_use.py post_tool_use_index.py _run_index.py
                  test_post_tool_use_index.py README.md hooks.json
                                                     hooks.json 為 hooks 註冊 SSOT——Claude Code 只認獨立 hooks.json、不認 plugin.json 內 hooks 段。
@@ -77,9 +77,8 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
   獨立 repo 就緒後補安裝連結。`~/.local/bin/mcall` 只是 mcall 解析的 fallback 路徑之一，
   不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
   另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
-- **雙臂審查**（`/sle:review`）：`codex` CLI + `gemini`/`agy` CLI 任一在 PATH → 走 `council.py` 穩定路徑；
-  缺一臂或都沒有 → 自動降級 `Agent(subagent_type="Explore")` 補位（Claude Code 內建、權限對齊「除改檔案外都給」）。雙臂全壞時補 1 個 Explore + 跟 user 攤牌不假裝雙視角。
-- **漂移獵人**（`/sle:drift-hunt`）：同樣優先 codex CLI → gemini CLI → Explore 序列降級（單臂預設）。`--arm both` 雙臂並行。
+- **雙臂審查**（`/sle:review`）：**臂集合依主駕駛防自審路由**（v0.7.13 add-claude-arm）——Claude Code 開車召 `codex` + `gemini`/`agy` CLI、Codex 開車召 `claude`（headless `claude -p`）+ `gemini`（防自己審自己）；任一在 PATH → 走 `council.py` 穩定路徑。缺一臂或都沒有 → Claude 開車自動降級 `Agent(subagent_type="Explore")` 補位（Claude Code 內建、權限對齊「除改檔案外都給」），**Codex 開車無 Explore 構造 → 雙 CLI 均失效 fail-safe `PAUSE` 不假裝自審**。雙臂全壞時（Claude 側）補 1 個 Explore + 跟 user 攤牌不假裝雙視角。主駕駛偵測 = `CLAUDECODE` env 三態（有=Claude / 無且確認 Codex / 都不確認 fail loud 要顯式 `--arm`）。
+- **漂移獵人**（`/sle:drift-hunt`）：同樣依主駕駛序列降級——Claude 開車 codex → gemini → Explore、Codex 開車 claude → gemini → fail-safe PAUSE（單臂預設）。`--arm both` 雙臂並行。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
 - **`/sle:explore` 第 4 步 scout pool**（v1）：
   - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
@@ -124,7 +123,7 @@ v0.7.0：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、**不進 g
 | 檔 | 用途 |
 |---|---|
 | `.rsx/run/guard.jsonl` | ship 階段事件閘門票根 |
-| `.rsx/run/council/log.<arm>.jsonl` | 雙臂 per-arm 結構化 log |
+| `.rsx/run/council/log.<arm>.jsonl` | 各臂 per-arm 結構化 log |
 | `.rsx/run/council/log.jsonl` | master log（主代理整合階段合併） |
 | `.rsx/run/council/traces/<ts>-<arm>.log`（muse：`<ts>-muse-<arm>.log`） | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
 | `.rsx/run/council/live.<arm>.log` + `live.codex.err.log`（muse：`live.muse.<arm>.log`） | mid-run live tee（`tail -f` 看進度） |
