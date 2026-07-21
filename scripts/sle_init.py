@@ -150,7 +150,7 @@ def _status_md(date: str) -> str:
 
 （無）
 
-### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；內容依性質分流到此段、findings 或 log.md；ship 收尾自動清空）
+### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；內容依性質分流到此段、findings 或 log.md；ship 收尾自動清空。{HANDOFF_SELF_SUFFICIENCY}）
 
 （空）
 <!-- TACTICAL_END -->
@@ -289,10 +289,17 @@ experiments/*/results/
 _BEGIN_RE = re.compile(r"<!--\s*sle:awareness:begin(?:\s+v=[^\s>]+)?\s*-->")
 _END_RE = re.compile(r"<!--\s*sle:awareness:end\s*-->")
 
+# 交接自足句（sle_init._status_md 與 sle_upgrade._split_latest_md 共用、late-import 引用，
+# 架構上杜絕雙模板措辭漂移——add-question-style-discipline）。
+HANDOFF_SELF_SUFFICIENCY = (
+    "交接內容 SHALL 自足：引用的問題／結論／待辦／警告寫全文，"
+    "MUST NOT 只寫「有 N 個問題」「已分析完」這類需要前一場對話 context 才能解讀的代稱。"
+)
+
 
 def _awareness_block(ver: str) -> str:
     begin = f"<!-- sle:awareness:begin v={ver} -->"
-    inner = """
+    inner = f"""
 ## sle 工作流程
 
 > 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/status.md` → `.rsx/notes/BACKLOG.md`。
@@ -334,11 +341,19 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 - 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
   `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
 
+## 提問紀律（向使用者提問時）
+
+SHALL：不要求先懂內部術語／開發史代號；多岔路要使用者拍板時用 `AskUserQuestion` 選項式、
+每個選項寫清楚「選了會怎樣」、有推薦解排第一標「（推薦）」；比喻與解釋深度視使用者背景調整。
+MUST NOT 用純文字開放問句要求使用者自己解碼術語。**邊界**：只管真正阻斷點（方案方向／
+破壞性或不可逆操作／正式決策）；常規實作細節依「預設最大自主權」直接推進、事後說明，
+MUST NOT 把一般技術選擇擴大為阻斷式提問。
+
 ## Handoff（換視窗交接）
 
 User 喊「換視窗 / 寫交接 / 存狀態」或 explicit phrase「**寫交接到 status**」→ 主代理塞當下 session 精華到
 `.rsx/notes/status.md` 的「交接補充」段 + 更新 TACTICAL「現在在做什麼 / 進行中 Changes」。交接內容依性質分流；
-handoff 動作本身不動 MISSION。新視窗讀 `.rsx/notes/status.md` 即接續。
+handoff 動作本身不動 MISSION。新視窗讀 `.rsx/notes/status.md` 即接續。{HANDOFF_SELF_SUFFICIENCY}
 """.rstrip("\n")
     return f"\n{begin}\n{inner}\n<!-- sle:awareness:end -->\n"
 
@@ -669,6 +684,24 @@ def _self_check() -> int:
         assert "/rsx:explore" in claude
         assert "rsx:awareness" not in claude, "marker 不得撞 srsx rsx:awareness"
 
+        # 提問紀律五項＋適用邊界（add-question-style-discipline）
+        # scoped 到 marker 區塊內斷言、非全檔面 substring（防假陽性——review codex M-1）
+        _aw_begin = _BEGIN_RE.search(claude)
+        _aw_end = _END_RE.search(claude)
+        assert _aw_begin and _aw_end, "CLAUDE.md 缺 sle:awareness 起訖 marker、無法 scoped 驗證提問紀律"
+        awareness_content = claude[_aw_begin.end():_aw_end.start()]
+        assert "AskUserQuestion" in awareness_content and "選項式" in awareness_content, "awareness 缺提問紀律：AskUserQuestion 選項式"
+        assert "選了會怎樣" in awareness_content, "awareness 缺提問紀律：選項寫後果"
+        assert "（推薦）" in awareness_content, "awareness 缺提問紀律：推薦排第一標記"
+        assert "視使用者背景調整" in awareness_content, "awareness 缺提問紀律：比喻視背景"
+        assert "不要求先懂內部術語" in awareness_content, "awareness 缺提問紀律：禁術語前提"
+        assert "常規實作細節" in awareness_content and "預設最大自主權" in awareness_content, "awareness 缺提問紀律：適用邊界"
+        assert "交接內容 SHALL 自足" in awareness_content, "awareness Handoff 段缺交接自足句"
+
+        # status.md 模板交接補充段含同一交接自足句（HANDOFF_SELF_SUFFICIENCY 常數）
+        status_text_init = (root / ".rsx" / "notes" / "status.md").read_text(encoding="utf-8")
+        assert "交接內容 SHALL 自足" in status_text_init, "status.md 模板缺交接自足句"
+
         # BACKLOG 5 區
         backlog = (root / ".rsx" / "notes" / "BACKLOG.md").read_text(encoding="utf-8")
         for zone in ("## Active", "## 48hr-followup", "## Done", "## Closed-candidate", "## Blocked-on-user"):
@@ -746,6 +779,11 @@ def _self_check() -> int:
         assert CONTRACT in lock_text, f"sle.lock 沒升至 {CONTRACT}"
         claude_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
         assert ".rsx/notes/status.md" in claude_text, "CLAUDE.md awareness 未指 status.md"
+        # state B 刷新：既有 awareness block 完好時無條件刷新內容，含提問紀律段（scoped 到 marker 區塊）
+        _up_begin = _BEGIN_RE.search(claude_text)
+        _up_end = _END_RE.search(claude_text)
+        assert _up_begin and _up_end, "升級後 CLAUDE.md 缺 sle:awareness 起訖 marker"
+        assert "AskUserQuestion" in claude_text[_up_begin.end():_up_end.start()], "升級刷新未帶提問紀律"
         # log.md 含 Zone B 段
         log_text = (rsx / "notes" / "log.md").read_text(encoding="utf-8")
         assert "test-change-1" in log_text, "Zone B 段未進 log.md"
@@ -754,6 +792,8 @@ def _self_check() -> int:
         status_text = (rsx / "notes" / "status.md").read_text(encoding="utf-8")
         # 「現在在做什麼」應只出現一次（新模板自帶的 ### 子段）
         assert status_text.count("現在在做什麼") == 1, "K-5: Zone A 子標題未剝、重複了"
+        # migration 版 status.md 模板同用 HANDOFF_SELF_SUFFICIENCY 常數（防雙模板措辭漂移）
+        assert "交接內容 SHALL 自足" in status_text, "migration status.md 模板缺交接自足句"
 
         # 3) idempotent：再跑 ensure_upgrade、skip 不重做
         ensure_upgrade_structure(root)

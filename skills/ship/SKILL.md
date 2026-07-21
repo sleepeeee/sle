@@ -99,10 +99,12 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
   - **驗 4 marker 強格式**：`<!-- MISSION_START -->` / `<!-- MISSION_END -->` / `<!-- TACTICAL_START -->` / `<!-- TACTICAL_END -->` 各 exactly-once、順序固定（MISSION_START < MISSION_END < TACTICAL_START < TACTICAL_END）、不在 fenced code 內；任一不滿足 → **fail-loud、不寫回**
   - **MISSION 段原樣回寫**（MUST NOT 改動內容；除非 user 此次定下/變更 milestone 才動）
   - **TACTICAL 段整段覆寫**為新內容（3 子段：「現在在做什麼」「進行中的 Changes（未 ship）」「交接補充」清空）
+  - **覆寫內容 SHALL 自足**：引用的問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」「已分析完」這類需要前一場對話 context 才能解讀的代稱
 - **log.md**（用腳本 prepend、避免 silent data loss）：
   - 本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）透過腳本 prepend
   - `cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md` heredoc 餵入新段
   - **MUST NOT** 由 AI 直接 Read 整 log.md 再 context 內拼接寫回（log.md 大時會踩 tool truncate silent 抹除尾部歷史）
+  - prepend 的「卡關／下次優先」等交接屬性內容同樣 SHALL 自足（同上禁代稱要求）
 - **版本化分發產物核對**（commit 前）：專案含 manifest 類版本化分發產物（如 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml`）→ SHALL 核對版本已 bump、且該 manifest **所有** description 欄已同步本次改動——否則分發快取不會更新、改動不生效。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 

@@ -84,7 +84,7 @@ def _split_latest_md(text: str, date: str) -> tuple[str, str]:
     Zone A → status.md TACTICAL「現在在做什麼」段；MISSION 空 placeholder。
     Zone B 所有段（容忍 ## / ###）→ log.md，統一轉 ## 段格式、最新在最上。
     """
-    from sle_init import LOG_HEADER  # late import: 避免 circular
+    from sle_init import LOG_HEADER, HANDOFF_SELF_SUFFICIENCY  # late import: 避免 circular
 
     # 抽 Zone A 內容（<!-- ZONE_A_START --> 至 <!-- ZONE_A_END --> 之間）
     zone_a_match = re.search(
@@ -151,7 +151,7 @@ def _split_latest_md(text: str, date: str) -> tuple[str, str]:
 
 （從 latest.md Zone A 已含、見上）
 
-### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；交接內容 MUST NOT 寫入 MISSION，依性質分流到此段、findings 或 log.md；ship 收尾自動清空）
+### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；交接內容 MUST NOT 寫入 MISSION，依性質分流到此段、findings 或 log.md；ship 收尾自動清空。{HANDOFF_SELF_SUFFICIENCY}）
 
 （空）
 <!-- TACTICAL_END -->

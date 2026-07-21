@@ -38,7 +38,7 @@ CLAUDE.md   # sle:awareness 區塊、指令雙列（/sle + 裝 srsx 後 /rsx）
 .gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / .rsx/run/ / experiments/*/results/ 已 ignore（migration 備份 / runtime state / 實驗重產物）
 ```
 
-> **既有 sle v0 專案升級**：對既有 `latest.md` 的專案重跑 `/sle:init`、`ensure_upgrade_structure()` 會 atomic migration 自動拆成 `status.md` + `log.md` + timestamped `latest.md.bak-YYYYMMDD-HHMMSS`，並同步更新 project CLAUDE.md awareness directive。失敗 fail-loud 印手動指令。
+> **既有 sle v0 專案升級**：對既有 `latest.md` 的專案重跑 `/sle:init`、`ensure_upgrade_structure()` 會 atomic migration 自動拆成 `status.md` + `log.md` + timestamped `latest.md.bak-YYYYMMDD-HHMMSS`；awareness block 完好時同步更新 project CLAUDE.md awareness directive，殘缺（無 block／marker 損毀）時維持 WARN fail-loud＋手動修復指引、不自動補寫。失敗 fail-loud 印手動指令。
 >
 > **log.md 由 ship 觸發**：本檔由 `/sle:ship` 第 6 步用 `scripts/prepend_log.py` 寫入新段、init 預先建空 log.md 含 header。
 

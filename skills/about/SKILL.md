@@ -127,6 +127,7 @@ User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性
 - **交接補充是交接內容唯一入口**，MUST NOT 另建 `.rsx/handoffs/` 或其他交接檔案／資料夾
 - **MUST NOT** 動 MISSION 段
 - 若浮出 milestone 級目標／門檻／安全邊界，先留交接補充並提醒走 `/sle:explore` milestone offer；handoff 本身仍不得寫 MISSION
+- **交接內容 SHALL 自足**：引用的問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」「已分析完」這類需要前一場對話 context 才能解讀的代稱；新視窗僅憑 status.md 即可無損接手
 - 寫完告知 user：新視窗讀 `.rsx/notes/status.md` 即接續
 
 ### `.rsx/` 根目錄白名單
