@@ -150,7 +150,7 @@ def _status_md(date: str) -> str:
 
 （無）
 
-### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；ship 收尾自動清空）
+### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；內容依性質分流到此段、findings 或 log.md；ship 收尾自動清空）
 
 （空）
 <!-- TACTICAL_END -->
@@ -322,7 +322,7 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 
 `/sle:exp <想跑什麼>`：陪一個實驗走完一生——設計站六問（mode 分級）→ 開卡 → 跑（含背景長訓練生命週期）→
 收卡。change 內（ship 執行含訓練/評估/數值實驗的 task）與 ad-hoc 獨立呼叫共用一個入口。產物落專案根
-`experiments/EXP-NN_<slug>/`（EXP 卡 + config.yaml + results/，results/ gitignore）。工具型 skill、
+`experiments/` 根目錄只允許 `EXP-NN_<slug>/`、`probe-<slug>/`、`shared/`、`README.md`；probe 需 Trigger/Status，confirmatory 三特徵升級正式 EXP，`Reviewed: yes` 且被本 change 觸及仍須重掃。工具型 skill、
 不參與 ship 事件閘門；EXP 卡過程層、永不刪。
 
 ## 知識資產（`.rsx/`，相容 rsx）
@@ -337,8 +337,8 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 ## Handoff（換視窗交接）
 
 User 喊「換視窗 / 寫交接 / 存狀態」或 explicit phrase「**寫交接到 status**」→ 主代理塞當下 session 精華到
-`.rsx/notes/status.md` 的「交接補充」段 + 更新 TACTICAL「現在在做什麼 / 進行中 Changes」；MUST NOT 動
-MISSION 段。新視窗讀 `.rsx/notes/status.md` 即接續。
+`.rsx/notes/status.md` 的「交接補充」段 + 更新 TACTICAL「現在在做什麼 / 進行中 Changes」。交接內容依性質分流；
+handoff 動作本身不動 MISSION。新視窗讀 `.rsx/notes/status.md` 即接續。
 """.rstrip("\n")
     return f"\n{begin}\n{inner}\n<!-- sle:awareness:end -->\n"
 
@@ -663,6 +663,9 @@ def _self_check() -> int:
         assert "sle:awareness:begin" in claude
         assert ".rsx/notes/status.md" in claude, "awareness directive 沒指 status.md"
         assert ".rsx/notes/latest.md" not in claude, "awareness directive 仍指 latest.md"
+        assert "交接內容依性質分流" in claude, "awareness 缺 handoff 內容分流提示"
+        assert "handoff 動作本身不動 MISSION" in claude, "awareness 缺 MISSION 不變提示"
+        assert "experiments/" in claude and "probe-<slug>/" in claude, "awareness 缺 experiments/ 根目錄白名單提示"
         assert "/rsx:explore" in claude
         assert "rsx:awareness" not in claude, "marker 不得撞 srsx rsx:awareness"
 

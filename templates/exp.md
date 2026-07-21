@@ -9,7 +9,25 @@ sle EXP 卡模板（/sle:exp 開卡規格 SSOT；卡＋config.yaml 合一檔，�
 
 # EXP 卡 — 實驗記錄（一實驗一卡，陪它走完一生）
 
-## 模板（複製後替換 `<>`；存於 `experiments/EXP-NN_<slug>/`）
+## 根目錄白名單與批次探針
+
+`experiments/` 根目錄只允許 `EXP-NN_<slug>/`、`probe-<slug>/`（`<slug>` 不可為空）、`shared/`、一份 `README.md`，另豁免 `.gitkeep`／`.gitignore` 等版本控制工具鏈檔案。白名單只管根目錄層級；`probe-<slug>/` 內除 README 外可自由保存 log、截圖、暫存資料等過程檔，不延伸管控內部結構。
+
+### `probe-<slug>/README.md`
+
+```markdown
+Trigger: <為何開這一批的具體觸發事件>
+Status: active | concluded | promoted-to-EXP-<NN>   # `<NN>` 是占位符；升級時 MUST 替換為實際 EXP 編號，例如 `promoted-to-EXP-01`，不可留字面 `<NN>`
+Reviewed: no | yes                 # Status 首次變為 concluded/promoted 時加；active 不需要
+```
+
+批次探針是連續 live probe／敘事型除錯的輕量容器，不走 EXP 六問設計站或 prereg 三欄。`probe-<slug>/` 一旦建立不可用同名 slug 重開或覆寫 Trigger；新一輪要開新 slug。探針不得承載同時具備 `primary_metric`、baseline 比較、支撐決策三特徵的 confirmatory 結論；出現時必須升級正式 `EXP-NN_<slug>/`，將 Status 改為 `promoted-to-EXP-<NN>`，並在新卡目的或 notes 寫明「由 `probe-<slug>` 升級」。原探針不刪，升級時先寫 `Reviewed: no`；由 `/sle:review` 或 `/sle:ship` 核實乾淨/已升級後才寫 `Reviewed: yes`。續添實質內容要開新 slug，訂正舊內容則先維持 `Reviewed: no`。
+
+`Reviewed` 預設為 `no`，由 `/sle:ship` 或 `/sle:review` 抽查後，確認沒有未升級的 confirmatory 宣稱才由呼叫端主代理寫回 `yes`；ad-hoc `/sle:drift-hunt` 只列建議、MUST NOT 改檔；`/sle:plan` 自動收斂迴圈內部呼叫（drift-hunt 或 review）本輪同樣 MUST NOT 寫回；hunter 子代理維持只讀。
+
+### 正式 EXP 卡
+
+（複製後替換 `<>`；存於 `experiments/EXP-NN_<slug>/`）
 
 ### `EXP-NN.md`
 

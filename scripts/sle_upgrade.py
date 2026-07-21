@@ -151,7 +151,7 @@ def _split_latest_md(text: str, date: str) -> tuple[str, str]:
 
 （從 latest.md Zone A 已含、見上）
 
-### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；ship 收尾自動清空）
+### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；交接內容 MUST NOT 寫入 MISSION，依性質分流到此段、findings 或 log.md；ship 收尾自動清空）
 
 （空）
 <!-- TACTICAL_END -->

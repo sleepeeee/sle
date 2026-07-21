@@ -16,7 +16,7 @@ id 格式：
 id: <change-name>                    # change-name 或 adhoc-YYYYMMDD-HHMM
 title: <一句話標題>                   # 索引器要求欄位，缺此欄該卡片不會進 RAG；例：「add-dark-mode 連帶影響掃描」
 date: 2026-MM-DD                     # ISO 日期
-scope: <change 名 或 ad-hoc 描述>     # 例：「add-dark-mode」或「reviewer 改用 codex 內建後盤連帶影響」
+scope: <change 名 或 ad-hoc 描述>     # 報告 frontmatter 的 scope；與下方 finding 表逐條的 finding scope（current-change|unrelated|unknown）不同
 hunter: codex                        # codex | gemini | claude | claude-explore-fallback | codex+gemini | claude+gemini（雙臂並行、臂集合依主駕駛）
 findings_count: 0                    # 主代理驗證後的「真實漂移數」（非 hunter 原報數）
 ---
@@ -25,9 +25,11 @@ findings_count: 0                    # 主代理驗證後的「真實漂移數�
 
 ## Hunter 原始清單（高 recall，沒有最低數量；寧多報、由主代理驗證刷掉湊數）
 
-| file | line | old_ref | why（≥15 字） | type |
-|---|---|---|---|---|
-| <path/to/file> | <行號 或 區段> | <舊引用字面 或 問題描述> | <為何這是漂移：哪個概念 / 契約讓它過時> | literal \| contract |
+| file | line | old_ref | why（≥15 字，含建議去處） | type | scope |
+|---|---|---|---|---|---|
+| <path/to/file> | <行號 或 區段> | <舊引用字面 或 問題描述> | <為何這是漂移、scope 歸因、建議搬去哪> | literal \| contract | current-change \| unrelated \| unknown |
+| experiments/notes.txt | 1 | 根目錄散落資產 | `experiments/` 白名單違規；本次 change 新產生，建議移入 `experiments/shared/` | contract | current-change |
+| experiments/harness.py | 12 | 根目錄散落共用腳本 | `experiments/` 白名單違規；共用腳本應搬入 `experiments/shared/` | contract | current-change |
 
 > **type 兩值定義**：
 > - `literal`：字面引用過時——舊路徑、檔名、函式名、token 寫死、**grep 抓得到**。例：把 `skills/explore/SKILL.md` 改名 `think/SKILL.md`，但 `README.md` 結構圖還寫 `explore`。
@@ -43,7 +45,7 @@ findings_count: 0                    # 主代理驗證後的「真實漂移數�
 
 - **真實漂移**：N 條
 - **湊數刷掉**：M 條
-- **阻擋 N 項**：阻擋只指「驗證表屬實且仍未修」；已修、駁回、預期落差不算阻擋
+- **阻擋 N 項**：阻擋只指「驗證表屬實且仍未修」；對白名單佈局違規還必須是 `scope: current-change`。`scope: unrelated|unknown`、已修、駁回、預期落差不算阻擋
 - **主代理已修**：
   - `<file:line>`：<一句話描述修了什麼>
   - `<file:line>`：<...>

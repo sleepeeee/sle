@@ -24,7 +24,7 @@ User 額外關注：{{USER_FOCUS}}
 - `literal`：舊路徑、檔名、函式名寫死，grep 抓得到
 - `contract`：契約 / 邏輯漂移，grep 抓不到、要讀邏輯才知不一致
 
-每條給：`file / line（或區段）/ old_ref / why（這次哪個改動讓它過時、≥15 字）/ type`。
+每條給：`file / line（或區段）/ old_ref / why（這次哪個改動讓它過時、≥15 字）/ type / scope`（佈局類 finding 才需填 `scope`，其餘可留空）。
 
 **固定加查一條（L14 孤兒引用）**：若專案存在 `.rsx/literature/`——本次改動中引用的論文（DOI / LIT-id）是否都有對應 LIT 卡（該目錄下 `LIT-*.md`）？缺卡的引用列為漂移（type: `contract`）。**專案無此目錄 → 本條直接跳過、不算漂移**（尚未跑過 `/sle:lit` 的專案沒有文獻庫是正常態）。同理：本次改動檔案中引用的 EXP-NN（**語境判斷是實質引用**、非機械 grep——排除舉例／反例等非引用語境；判斷提示：「基於 EXP-N」「EXP-N 顯示」「參考 EXP-N 結果」多為實質引用，「例如 EXP-N」「類似 EXP-N 的情況」需視上下文再判斷）是否都有 `experiments/` 對應卡；**專案無 `experiments/` 目錄 → 本項跳過**。
 

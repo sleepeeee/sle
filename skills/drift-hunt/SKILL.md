@@ -39,9 +39,13 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
   - `/sle:plan` 內部呼叫 → 上下文 = 當前 change 的 proposal/design/tasks + 受影響檔清單
   - `/sle:ship` 內部呼叫 → 上下文 = git diff + ship 中改的檔
   - user 直打 → user 描述「打算改 X / 新增 Y」+ 自選聚焦範圍
-- **構建 prompt 檔（file-path mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder：
+- **白名單掃描（每次呼叫固定注入，不依賴 `{{USER_FOCUS}}`）**：要求 hunter 同時掃描 `experiments/` 根目錄（只允許 `EXP-NN_<slug>`、`probe-<slug>` 且 slug 非空、`shared/`、`README.md`，另豁免 `.gitkeep`／`.gitignore`）與 `.rsx/` 根目錄（允許 `knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`literature/`、`sle.lock`，以及 SRSX 認養後的 `rsx.lock`／`config.yaml`／`_STANDARDS*`／`init_magnet`）。`.rsx/` 只管 AI 產出的知識資產，根目錄合法工具／設定檔與使用者個人檔案排除；產出者不明回非阻擋 warning。每個佈局類 finding 除 `file/line/old_ref/why/type` 外 SHALL 輸出 `scope: current-change | unrelated | unknown`；`why` 必須說明違規成立理由、scope 歸因證據與建議搬去哪裡。scope 判斷交給 hunter 的 LLM 契約判讀：SHALL 對照 `REVIEW_INPUT` 的當前 change proposal/tasks 敘事；若違規檔案無法明確鏈接至當前 change，不得僅因未 commit 即判 `current-change`，應標 `unknown`。主代理再依 type 分流核實，不使用 git status/diff 或靜態清單機械比對。`unknown` 是證據不足的誠實 warning，不得被用來掩蓋已知高風險；主代理若在必要 verification roots 內無法完成核實，改標 `incomplete-verification` 並 PAUSE。
+- **專案根目錄 AI 資產掃描（每次呼叫固定注入）**：除 `.rsx/` 白名單外，亦 SHALL 掃描專案根目錄層的 ADR、Finding、REF、診斷報告等 AI 產出知識資產；若應歸位至 `.rsx/` 但散落根目錄，依既有 type/scope 規則回報去處建議。若高風險散落資產的 scope 無法核實，不得只留 non-blocking unknown，主代理須補查必要 roots，仍無法完成則 `incomplete-verification` / PAUSE。
+- **檔案內容邊界（每次呼叫固定注入）**：probe 需掃整個資料夾，但送入 council 的只限可讀文字檔（Markdown、JSON、CSV、HTML、程式碼與註解）；二進位、超出 prompt 安全上限或疑似 secret 的檔案不得外送，主代理 SHALL 在本地核實並記錄 warning／`incomplete-verification`，不得為湊 prompt 靜默截斷。
+- **probe schema 與抽查責任（每次呼叫固定注入）**：要求 hunter 檢查每個 `probe-<slug>/` 至少有 README、第一行是非空 `Trigger: ...`、第二行 `Status` 只可為 `active|concluded|promoted-to-EXP-<實際編號>`（字面 `<NN>` 未替換視為格式違規）；結束狀態的 `Reviewed` 缺行或為 `no` 都視為未查。**幽靈升級檢測**：`Status` 為 `promoted-to-EXP-<NN>` 時，hunter SHALL 核對 `experiments/EXP-<NN>_*/EXP-<NN>.md` 是否實際存在；不存在即回報 `type=contract` 違規（幽靈升級），不得因 `Status` 字面合法就放行。**不論 `Status` 是否曾轉換**（`active` 亦同，防止探針永遠不轉 `concluded` 而躲開內容檢查），主代理（不是只讀 hunter）每次呼叫都 SHALL 掃整個資料夾內容是否已出現未升級的 confirmatory 三特徵宣稱；發現即列 Critical。只有 `Status` 已轉為 concluded/promoted 且確認無未升級宣稱、或已核實升級三條件，才可寫／補 `Reviewed: yes`；`active` 探針發現三特徵宣稱只列 Critical 建議升級，不涉及 `Reviewed` 欄位（該欄本就只在轉換後才存在）。但 ad-hoc `/sle:drift-hunt` 只列建議、MUST NOT 改檔，`/sle:review` 或 `/sle:ship` 通過其既有出口後才可由主代理寫回 `Reviewed: yes`；否則維持／補 `Reviewed: no`。此責任涵蓋 `/sle:ship` 內部呼叫與 ad-hoc drift-hunt。**若由 `/sle:plan` 自動收斂迴圈內部呼叫，本輪 MUST NOT 寫回 `Reviewed`**（比照 `/sle:review` 同一排除 pattern）——只記錄判斷與清單，留待 `/sle:ship` 或後續 ad-hoc `/sle:drift-hunt`／`/sle:review` 出口核實後執行，避免實作展開前就側寫工作樹。
+- **構建 prompt 檔（file-path mode）**：Read `${CLAUDE_PLUGIN_ROOT}/prompts/drift_hunt.md` → 替換 placeholder；主代理 SHALL 將本節固定注入的白名單、probe schema、scope 必填、可讀檔外送邊界與 `unknown` 補查規則實際 prepend/append 到最終 prompt（不得只留在本 skill 說明、也不得假設 `{{USER_FOCUS}}` 一定非空），確保 hunter 看到同一份操作契約：
   - `{{TARGET_LABEL}}` = change 名（內部呼叫）或 user 描述（ad-hoc）
-  - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示（無則空字串）
+  - `{{USER_FOCUS}}` = 主代理或 user 提供的聚焦提示，並包含上述固定規則
   - `{{REVIEW_INPUT}}` = **檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus**（MUST NOT 貼 proposal/design/diff 全文；hunter 自讀）。git diff 場景同 review 處理（git add -N + 寫暫存檔列路徑）
 - 替換後寫入 `<cwd>/.rsx/run/tmp/drift-prompt.md`（Python Write/Bash heredoc mkdir-safe；shell `>` redirect 須先 `mkdir -p <cwd>/.rsx/run/tmp`、init 不預建 ignored 目錄）
 - **active prompt limit**：解析 `--prompt-limit N` > `SLE_PROMPT_LIMIT` > 8000；空值、非整數、負值或 1–400 直接 `status: PAUSE`、`pause_reason: prompt-limit-too-small`，不得靜默回退。安全目標為 `active_limit=0` 時 7600，否則 `min(7600, active_limit - 400)`；替換後全文必須嚴格小於安全目標，否則 `prompt-exceeds-safety-target`，不得交給 council 才以 exit 3 停止。解析後同一 active limit 傳給 council `--prompt-limit`。
@@ -85,6 +89,10 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 
 - `literal` 類 → 跑 Grep 驗證舊字串確實存在；找不到 → **先當可能的 `contract` 重判、不直接刷掉**（防 hunter 策略性誤標）；仍是字面 grep 抓不到才刷掉
 - `contract` 類 → Read 邏輯 / 追 code path 確認語意不一致
+- 白名單類（`type=contract` 且描述 `experiments/` 或 `.rsx/` 佈局）→ 除違規成立外，讀上下文核實 hunter 的 `scope`；只有 `scope: current-change` 且本次未修才計入阻擋，`unrelated`／`unknown` 只列 warning。`.rsx/` 產出者不明優先視為非阻擋 warning，無論 scope 值為何。缺 `scope` 或值不在 `current-change|unrelated|unknown` → 結果完整性不符，fail-safe 視同 weak verdict。
+- 所有 Hunter 原始清單條目一律輸出 `scope: current-change|unrelated|unknown`；非佈局條目也不得省略，主代理仍只用 scope 計算白名單佈局阻擋數。
+- `scope: unknown` 只表示「違規事實已確認，但無法確認是否由本次 change 造成」；仍無法證實違規事實本身（路徑不存在、必要 root 缺失、檔案不可讀）才用既有 `incomplete-verification` 並 PAUSE，兩者不得混用。
+- probe 抽查若發現本次 change 的 `scope: current-change` 涉及已標 `Reviewed: yes` 的 `probe-<slug>/` 任一檔案，仍 SHALL 掃整個資料夾；視同封存旗標失效，未完成 confirmatory 升級者列 Critical，確認乾淨或已升級後由主代理把 README 改回 `Reviewed: no` 再核實寫回 `yes`。
 
 刷掉湊數造假者；保留真實漂移。
 
@@ -97,10 +105,12 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 - **frontmatter `id` 欄必跟檔名 stem 完全一致**（防 id/檔名漂移）
 - **frontmatter `title` 欄 SHALL 填一句話標題**（缺此欄 RAG 索引器會 skip 整份卡片、SLE-60 教訓）
 - 照 `${CLAUDE_PLUGIN_ROOT}/templates/drift-hunt.md` 填欄：Hunter 原始清單 + 主代理驗證表 + Verdict 段（真實 N / 湊數 M / 已修 / 未修留待 / 是否阻擋下一階段）
+- **同 change 多輪索引（只增不改）**：若 change 名為 `<change-name>`，第一輪同時建立 `.rsx/drift-hunts/<change-name>-INDEX.md`；每輪報告完成後只在索引檔尾端 append 一行 `- <輪次>（<檔名>）：<為何再查>`，禁止 prepend、改寫或刪除既有行。重跑同一輪次時不得重複 append 同一 filename；filename-set 核對排除 INDEX 檔本身。**核對報告檔清單時 MUST NOT 用寬鬆前綴（如 `<change-name>*`）掃描**——`<change-name>-bar` 這類共用字首的另一個 change 也會被誤採集；SHALL 用精確匹配 `<change-name>.md` 或 `<change-name>-<純數字>.md`（不含 INDEX 檔）圈定屬於本 change 的報告集合。
+- append 失敗時 SHALL fail-loud，禁止自動重試或假裝完成。下次接觸該 change 時，先對報告檔清單與索引中的 filename set 做雙向核對：缺行可補寫並附本輪摘要依據；索引指向不存在報告或有重複行一律 fail-loud，禁止靜默刪改。
 
 ### 5. 攤 verdict 給 user
 
-- 列數字摘要（N 真實 / M 湊數 / 已修 X 條 / 未修 Y 條）
+- 列數字摘要（N 真實 / M 湊數 / 已修 X 條 / 未修 Y 條；阻擋數 = 經主代理核實為真實、仍未修者，其中白名單佈局違規另需 `scope: current-change` 才計入、`unrelated`／`unknown` 不算）
 - 列 `.rsx/drift-hunts/<id>.md` 路徑讓 user 點開
 - 若有「未修留待」或「contract 漂移嚴重」→ 攤給 user 決定是否進下一階段。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
 
@@ -108,7 +118,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 
 - 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`。派發前或預掃未完成時，阻擋數與落檔路徑寫 `none`；已取得的結果不得因 PAUSE 清空。`pause_reason` 為封閉枚舉，僅可為六值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification` / `guard-event-write-failed`，MUST NOT 自造新值，caller 收到列表外值一律 fail-safe `PAUSE`。
 - drift-hunt 屬預掃非裁決，`verdicts` 欄放實際產出席位的結果標識，格式 `<席位名>: scan-complete（N 項）`（席位名為實際執行者 codex／gemini／explore；Explore 承接時另以 `replaces_arm` 表達佔位關係）；席位完整性對 drift-hunt 指本輪唯一要求席位有此結果標識。
-- active limit 與 review 相同；block 結構解析失敗、探索結果缺 `file/line/old_ref/why/type` 五欄、空輸出或要求席位缺失，回 `required-review-seats-unavailable` 並不得寫 done event。`--arm` 顯式單臂失敗時 fail-loud，不降級。
+- active limit 與 review 相同；block 結構解析失敗、探索結果缺 `file/line/old_ref/why/type` 五欄或缺 `scope`、空輸出或要求席位缺失，回 `required-review-seats-unavailable` 並不得寫 done event。任何 finding 的 `scope` 非 `current-change|unrelated|unknown` 時，視同格式不符、fail-safe 依既有 weak-verdict 紀律處理。`--arm` 顯式單臂失敗時 fail-loud，不降級。
 - auto 序列遵守主駕駛路由的序列（Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→fail-safe PAUSE；見上「主駕駛偵測」段）；若本 invocation 的失效臂集合已含某臂，直接跳過並在 evidence 列前置跳過臂。若剩餘 CLI 本輪失敗，末端 fallback 依主駕駛：Claude 開車 Explore 的 `replaces_arm` 記實際失敗臂、雙 CLI 預先失效只派一個 Explore（`replaces_arm: none`、不可假裝完整雙臂）；Codex 開車無 Explore 構造、剩餘 CLI 均失效即回 `required-review-seats-unavailable` 的 `PAUSE`，不假裝有第三 floor。
 - literal finding 先 Grep，contract finding 讀邏輯；環境規則／不存在類 finding 必須記 `roots / patterns / result / classification`。構建 prompt 前把已知 roots 分成「本輪必要 verification roots」（proposal Impact 絕對路徑所屬 repo root、`REVIEW_INPUT` 列出的檔案所屬 repo root、user 明列的 workspace roots、呼叫前既有 `SLE_GEMINI_EXTRA_DIRS`）與「已知但未被 finding 精確引用的其他 roots」；只有前者需搜尋或授權，後者僅供臂指出應補查、不得無條件遞迴搜尋（Gemini `--add-dir` 只接受目錄，授權轉最小可讀父目錄、只以子程序環境一次性傳入；路徑分隔用 `os.pathsep`）。`classification` 僅可為 `confirmed`（原文＋來源層級/適用範圍吻合）、`claim-refuted`（原文存在但適用範圍不吻合，或不存在類找到既有實體）、`unsupported-claim`（完整必要 roots 查無原文）、`not-yet-created`（proposal/tasks 明列將於實作階段建立）、`confirmed-absent`（完整必要 roots 搜尋後確認不存在）、`incomplete-verification`（必要 roots 無法解析或補不齊，先補齊重查仍不完整立即 PAUSE）。必要修法指向唯讀 target、明確不動項或 user 底線時回 `direction-conflict`，不得靜默駁回。
 - 只有落檔驗證表與 Verdict 段的阻擋數都可解析時才判定阻擋；兩者矛盾以落檔為準。落檔、暫存清理、append `drift_hunt_done` 事件、marker 讀回核對全成功才回 `COMPLETED`；任一完成側寫入或 marker 讀回失敗時回 `PAUSE` 與 `pause_reason: guard-event-write-failed`、evidence 記實際失敗對象；不修改 `sle_guard.py`。

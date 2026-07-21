@@ -122,10 +122,16 @@ sle notes 從單檔 `latest.md`（Zone A + Zone B）拆成：
 ### Handoff 流程（換視窗交接）
 
 User 喊「換視窗 / 寫交接 / 存狀態」（自然語觸發詞、無硬性語法）或 explicit backup phrase「**寫交接到 status**」（必定觸發 handoff、不允許判為非交接意圖）→ 主代理：
-- 把當下 session 精華（剛 user 拍板、tool 結果、下一步、warning）塞 `.rsx/notes/status.md` 「交接補充」段
-- 同步更新 TACTICAL「現在在做什麼 / 進行中 Changes」反映當下實況
+- 當下進度歸 TACTICAL「現在在做什麼」；本 session 結論、下一步、warning 歸「交接補充」
+- 已沉澱的長期結論歸 `.rsx/findings/` 或 `log.md`，MUST NOT 持續堆在交接補充
+- **交接補充是交接內容唯一入口**，MUST NOT 另建 `.rsx/handoffs/` 或其他交接檔案／資料夾
 - **MUST NOT** 動 MISSION 段
+- 若浮出 milestone 級目標／門檻／安全邊界，先留交接補充並提醒走 `/sle:explore` milestone offer；handoff 本身仍不得寫 MISSION
 - 寫完告知 user：新視窗讀 `.rsx/notes/status.md` 即接續
+
+### `.rsx/` 根目錄白名單
+
+只允許 `knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、存在即代表有使用的 `literature/`、`sle.lock`，以及 SRSX 認養後合法產生的 `rsx.lock`／`config.yaml`／`_STANDARDS*`／`init_magnet` 等機械資產。AI 產出的 ADR、Finding、REF、診斷或交接等知識資產 MUST 放到對應子目錄，不可散落專案根或另創 `.rsx/` 子目錄。使用者個人檔案與專案既有工具／設定檔不在這條 AI-only 規則管轄範圍；產出者不明只列非阻擋 warning。
 
 ## 產出時機地圖（哪種知識資產在哪階段誕生）
 

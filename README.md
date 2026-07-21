@@ -18,7 +18,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:review` | 守門（獨立） | 雙臂對抗審查（臂集合**依主駕駛防自審路由**：Claude 開車 codex ‖ gemini、Codex 開車 claude ‖ gemini、council.py 為主、Explore 為降級補位〔Codex 側無 Explore→fail-safe PAUSE〕）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
 | `/sle:muse` | 發想（獨立、純手動） | 手動召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非守門**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
 | `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 事件閘門（序列 IO/並行認知） |
-| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：設計站六問(mode 分級) → 開卡 → 跑(repro 四欄自動擷取、跑前 commit 檢查、長訓練通知驅動收卡) → 收卡(runs 全記、mean±std+confidence)。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`（`/sle:exp` 開第一張卡時 lazy 建、非 init 預建）。不參與 ship 事件閘門 |
+| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 事件閘門 |
 
 ## 結構
 
@@ -35,10 +35,10 @@ hooks/           pre_tool_use.py test_pre_tool_use.py post_tool_use_index.py _ru
 prompts/         adversarial_review.md drift_hunt.md muse.md lit_ingest.md  council.py 餵三個 caller 的 prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder）+ lit 建卡子代理 prompt（2 placeholder、Sonnet）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md lit.md exp.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板 + 三層 LIT 文獻卡模板 + EXP 卡+config.yaml 合一模板
-README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about）
+README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about；experiments/ 與 .rsx/ 根目錄白名單由 drift-hunt 契約掃描）
 ```
 
-`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段、新視窗讀 status.md 即接續。`experiments/`（`/sle:exp` 產物）落**專案根**、非 `.rsx/` 內，且由 `/sle:exp` 開第一張卡時 lazy 建，`/sle:init` 不預建此目錄。
+`/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。`experiments/` 根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單與 SRSX 認養例外由 drift-hunt 契約掃描。
 
 > **為什麼現在是 skill**：曾因「plugin skill 補全觸發名是裸 `/explore`、會跟系統既有 `opsx:explore` 等撞名」
 > 而選 command 形式。現行做法：frontmatter `name:` 填裸名（如 `name: explore`），plugin 安裝時自動加上

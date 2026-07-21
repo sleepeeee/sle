@@ -67,6 +67,8 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 **走 file-path mode**：REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔（重用第 2 步的 `<cwd>/.rsx/run/tmp/<change>-diff.txt`、或重新生成；重新生成需先 `mkdir -p <cwd>/.rsx/run/tmp`）+ 摘要，不貼 diff 全文。
 落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
 
+**probe `Reviewed` 寫回責任**：本步是 drift-hunt 的合法內部呼叫（非 ad-hoc），若掃描觸及 `experiments/probe-<slug>/` 且核實無未解 confirmatory 宣稱或已完成升級，SHALL 由 ship 主代理（非 drift-hunt 的 hunter 子代理）依既有規則寫回 `Reviewed: yes`；發現未解宣稱則維持/補 `Reviewed: no` 並視為本步驟需處理的漂移項。
+
 **SHALL append guard event**：drift-hunt 完成 SHALL append `drift_hunt_done` ship 事件；否則第 6 步 commit 會被 PreToolUse hook 擋。
 
 ## 4. 唯一機械關卡
