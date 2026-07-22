@@ -1,90 +1,60 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+## 專案定位
 
-## 這是什麼
+sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenSpec（`opsx:*`）為底層。核心只有三件事：
 
-sle（Simple Lazy Engineering）＝ rsx 的**極簡替身**，做成可分發的 Claude Code plugin。
-以 OpenSpec（`opsx:*`）為底層、砍掉繁重儀式（schema / checkbox / ledger / crossref）——
-靠**雙臂對抗審查**、**漂移獵人**和 **ship 階段事件閘門**（add-review-event-gate 2026-06-29）三層守門 + LLM 判斷。哲學：ponytail（最少檔案/儀式）、**80% 想清楚 20% 做**。
+- `explore → plan → ship`：想清楚、定計劃、實作收尾。
+- `review` 與 `drift-hunt`：非瑣碎變更的對抗審查與連帶影響掃描。
+- `sle_guard.py` + PreToolUse hook：ship commit 前的 review／drift-hunt 事件閘門。
 
-> 設計動機 / 守門哲學 / 交換契約 / 時機地圖 / 規範 → `/sle:about`（`skills/about/SKILL.md`，跨切設計參考；無中央 SOP 檔）。rsx 本體在 `C:\SRSX`。
+完整設計動機、交換契約、流程細節與各 skill 職責請讀 `/sle:about` 及對應 `skills/*/SKILL.md`。不要把本檔當 SOP。
 
-## 架構（big picture）
+## 目錄與工作邊界
 
-- **init（第 0 階段）+ 三階段（explore/plan/ship）+ 2 個守門 skill（drift-hunt/review）+ 1 個發想 skill（muse）+ 2 個工具型 skill（lit/exp）+ `/sle:about`（跨切設計參考、非階段）**
-  （`skills/{init,explore,plan,ship,drift-hunt,review,muse,lit,exp,about}/SKILL.md` → `/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review` `/sle:muse` `/sle:lit` `/sle:exp`，各 self-contained、開放模型自動觸發＋手動雙途徑）：
-  - `init`：自帶 `.rsx/` 初始化（`scripts/sle_init.py`，無 srsx 依賴）。產出合「sle↔srsx 交換契約 v0.1」（notes 拆檔、與 SRSX known divergence）。**新專案先跑這個。**
-  - `explore`：吸收 opsx:explore 姿態 + 意圖逆推 + why-now + 盤本地知識(RAG→grep) + **scout pool router 找現成** + 定案。對話為主、可選知識錨定（高閾值 offer REF），不產 change 儀式檔。第 4 步「站在巨人肩膀」改為 router + 4 個 scout pool（tech / lit-light / community / video）child-ctx 蒸餾後回主代理；主 ctx 只進結論（非全 noise）。設計見 `C:/sle_speace/.rsx/decisions/ADR-03-scout-pool-router-explore-stage-4.md`。想不清楚時可手動 `/sle:muse` 換角度（純選用）；決定點多、需逐題逼問式收斂時，若已裝 `mattpocock-skills` 可手動 `/grill-me`（裸指令、不帶 plugin 前綴——實測 `mattpocock-skills:grill-me` 打不出來；外部 plugin、純選用、不改本流程；add-grilling-explore-hint）。
-  - `plan`：**開頭有「完整流程總覽」契約表（總覽+打勾+不可跳過紅線+迴圈三態、純提示層 anchor）**。`opsx:propose` 寫一頁（PAUSE 後重呼叫先探測 artifacts 是否已存在，存在則跳過）→ **drift-hunt + review 自動收斂迴圈**（三態判定：態 1 衝突即停 / 態 2 兩臂一致 PROCEED 即唯一出口 / 態 3 其餘一律自動修正重跑；態 3 出圈唯二停損＝上一輪修法因果追溯地引入新 Critical，或同一根因連續 3 個計數輪次〔完整 review 輪次或 drift-hunt 修正輪〕沒有實質改善，非固定輪數；drift-hunt 阻擋項先自動修正回下一輪重跑驗證、不再一有阻擋就停問；ADR-09 已由 ADR-21 取代）→ 使用者拍板。第 1 步寫完、進第 2 步前可手動 `/sle:muse` 檢查方案（純選用）。v0.7.11 起 §1 加「關鍵假設先實跑（單次唯讀驗證呼叫）＋實測數字附出處」誠實紀律（discipline-lines-and-cheap-executor）。
-  - `ship`：**開頭有「§0 完整流程總覽」契約表（7 步+打勾+不可跳過紅線；step 2/3 打勾有 commit hook 兜底、非純裝飾）**。`opsx:apply`（Apply 紀律：debug 順序 + FAIL→PAUSE；task 含訓練/評估/數值實驗 → 以 `/sle:exp` 慣例執行）→ **跑 `/sle:review` 審實作** → **跑 `/sle:drift-hunt` 驗掃** → `openspec validate` → `opsx:sync`/`opsx:archive` → 產出捕捉（Finding 有門檻 + 負結果/pivot + `experiments/` 存在時 CONDITIONAL 實驗彙整、幂等 + retro）→ Post-ship 資源感知 RAG 索引（掃 `.rsx/drift-hunts/` 一併）。FAIL→PAUSE 卡關時可手動 `/sle:muse` 召異質雙臂補盲點（純選用）。v0.7.11 起 §1 預設派 Sonnet 級 executor 實作（四條收回條件＋退回條件寫進派發 prompt、ADR-20）＋多檔同步先列清單；§6 commit 前核對 manifest 版本與 description 全同步。
-  - `drift-hunt`：派子代理（配 Grep/Glob/Read）掃連帶影響、只列不改、type 分流（literal/contract）、落檔 `.rsx/drift-hunts/<id>.md`。`--arm` 旗標預設 `auto`（單臂序列降級、首臂依主駕駛：Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→fail-safe PAUSE）；`--arm both` 強制雙臂並行。獨立可呼叫或被 plan/ship 內部呼叫。所有 finding 一律附 `scope`（`current-change|unrelated|unknown`，非只限白名單佈局違規）；同一 change 多輪報告寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改；交接內容留在 `.rsx/notes/status.md` 的「交接補充」，MUST NOT 寫入 MISSION。
-  - `review`：雙臂對抗審查（臂集合依主駕駛路由：Claude 開車 codex ‖ gemini、Codex 開車 claude ‖ gemini，v0.7.13 add-claude-arm）。`--arm` 預設 `auto = both`；衝突攤牌、不機械整合；缺一補 Explore（Codex 側無 Explore→fail-safe PAUSE）、雙臂全壞跟 user 攤牌不假裝雙視角。獨立可呼叫或被 plan/ship 內部呼叫。
-  - `muse`（add-muse-command 新增）：**發想、非守門**——手動召異質雙臂（臂集合依主駕駛路由：Claude 開車 codex‖gemini、Codex 開車 claude‖gemini）當發想夥伴補角度，不出 verdict、不擋任何流程。一個 skill 兩用法（早喊深挖問題 / 晚喊檢查方案，靠喊的時機自分）。複用 council.py（第三個 caller `--command muse`），產出當線索（分 idea/fact-claim）交還 user 過濾、不寫入決策資產。純手動、獨立可呼叫、例行成本零。
-  - `lit`（add-sle-lit-command 新增）：**研究工具、非守門**——多主題批量文獻深探，正式承接 research pack `/research:explore` 職責（sle-research milestone）。管線：aero 搜尋（票根留痕、SEARCH_FAILED 工具故障≠缺口、SI DOI 正規化）→ OpenAlex 缺摘要補值（`scripts/lit_openalex.py`、熔斷）→ recall-first 負向過濾（僅剔明確不相關；庫內 abstract-only 卡有升級例外）→ **主代理序列** download+pypdf 驗檔（90s/篇+連 3 篇失敗熔斷、card_path 唯一化）→ **並行 Sonnet 子代理** ≤3 分批建三層 LIT 卡（`prompts/lit_ingest.md`、全知識點抽取、>10 卡攤規模問 user）→ 結構化回報對帳（failed 重派 1 次；等式 N=F+A+E+排除）→ 主代理序列回填 crossref → RUN log 流水帳 → literature RAG 索引。產物落 `.rsx/literature/`（PDF 快取 `pdfs/` gitignore、輪後保留）。**不參與 ship 事件閘門**；架構=主代理序列 IO、子代理並行認知（`C:/sle_speace/.rsx/decisions/ADR-12`）。與 lit-light scout 分工：scout 偵察摘要層用完即丟、lit 深探入庫；scout 強命中 → 主代理 offer 升級 lit。
-  - `exp`（add-sle-exp-command 新增）：**研究工具、非守門**——陪一個實驗走完一生（生命週期慣例、非批量管線）：設計站六問（mode 分級：exploratory ①② 即可、confirmatory 全過）→ 開卡（`experiments/EXP-NN_<slug>/`、主代理串行編號、prereg 落檔）→ 跑（confirmatory 跑前先路徑限定 commit 卡目錄——D5 時序證據；repro 四欄 AI 順手擷取；長訓練背景 Bash 發出 + task_id 記卡 + 卡標 running + 結束回合、由 harness 完成通知驅動收卡、非發出即當成功——D6）→ 收卡（runs 全記、mean±std+n 級 confidence、失敗照寫、debug 5 步、G2 不讀 results/ 大檔）。**三紅線走純紀律 A**（零機械驗證器）：runs 全記／prereg 先行／新 metric 首個非-baseline confirmatory 前需 baseline done 卡，抽查物證留卡 frontmatter、由 `/sle:review` 抽查（見 `review.md`）。**兩用法一入口**：change 內（`ship.md` apply 段路由）＋ ad-hoc（`change: ad-hoc`，升級為正式 change 不改此欄）。`experiments/*/results/` gitignore、卡本體進 git、EXP 卡過程層永不刪。`/sle:ship` 收尾掛 CONDITIONAL 幂等彙整（死路清單＋升級評估＋比較表，回寫 `integrated_in`）。**不參與 ship 事件閘門**；schema SSOT = `templates/exp.md`；零新腳本（repro 擷取用現成指令、不建 helper）。批次探針 `concluded`/`promoted` 需 `Reviewed`；三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。
-- **`scripts/sle_init.py`**（v0.7.1 瘦身 migration helpers 抽出獨立檔）：`/sle:init` 的引擎。`_awareness_block` 含**提問紀律段**（不要求先懂內部術語、多岔路拍板 SHALL `AskUserQuestion` 選項式、選項寫後果、推薦排第一標「（推薦）」、比喻視背景、只管真正阻斷點的邊界句；`add-question-style-discipline` v0.7.17）；交接自足句（引用內容寫全文、禁代稱）抽模組級常數 `HANDOFF_SELF_SUFFICIENCY`、`sle_upgrade.py` late-import 共用，防雙份 status.md 模板措辭漂移。對標 srsx `rsx_init.py` 但只產契約最小骨架（`.rsx/` 5 個子目錄：knowledge/decisions/findings/notes/drift-hunts + REF-001-why-sle + **notes/{status,log,BACKLOG}**（契約 v0.1 拆檔；status = 當前狀態 MISSION/TACTICAL marker 結構、log = 工作日誌 prepend、BACKLOG = 5 區）+ `sle.lock` contract `sle-rsx-exchange-v0.1`）；純 stdlib、零 srsx import、模板內聯。`ensure_upgrade_structure()` 在既有 `.rsx/sle.lock` 場景補建缺失目錄（drift-hunts/）+ **atomic migration 既有 latest.md → status/log + timestamped bak + 同步更新 CLAUDE.md awareness directive**（cap-latest-md-zone-b 2026-06-29）；migration helpers 抽到 [scripts/sle_upgrade.py](scripts/sle_upgrade.py)（cap-hook-and-migration-split v0.7.1）。**project CLAUDE awareness 模板**（`_awareness_block`）加了 `/sle:muse`、`/sle:lit`、`/sle:exp` 三個獨立段（非塞進四階段表——三者是 ad-hoc 工具、非階段；lit 段含 `.rsx/literature/` 資產指引、exp 段含 `experiments/` 資產指引）；既有專案升級路徑（`ensure_upgrade_structure` 內 `already_migrated=True` 分支）也**無條件呼叫一次** `_update_existing_claude_awareness`，避免舊專案漏補 muse/lit/exp awareness。詳見 `/sle:about` 交換契約段。
-- **`scripts/sle_upgrade.py`**（v0.7.1 新增、460 行）：sle_init.py 的 migration 子模組。抽出 `_status_md_valid` / `_log_md_valid` / `_split_latest_md` / `_migrate_latest_to_status_log` / `_update_existing_claude_awareness` / `_migrate_to_run`（含 _STATUS_MARKERS / _ZONE_B_HEAD / _FENCE_RE / _fenced_ranges / _in_fence / _next_bak_name helpers）。對 sle_init.py 的依賴用 **late import**（避免 circular）：phase / fail / LOG_HEADER / _BEGIN_RE / _END_RE / _classify / _awareness_block 在 function body 內 import。只被 sle_init 呼叫、不暴露公開 API。
-- **`scripts/prepend_log.py`**：log.md 安全 prepend 工具（cap-latest-md-zone-b 新增）。Why：AI 直接 Read 整 log.md 再寫回有 context truncate 上限（~3200 行）、大 log.md 反寫會 silent 抹除尾部歷史；本腳本在 Python 層做檔案 IO、不經 LLM context、不受 truncate 限制。ship 第 6 步 log.md 寫入 SHALL 用此腳本（`cat <<'EOF' | python prepend_log.py .rsx/notes/log.md`）、MUST NOT AI 直接拼接。
-- **`scripts/council.py`**：對抗審查的 CLI dispatch（harden v2 + ADR-02 後；**v0.7.13 add-claude-arm 起三臂**——Claude 開車 codex‖gemini、Codex 開車 claude‖gemini、防自審路由住 skill 層、council.py 保持 dumb dispatcher 只加「能跑 claude 臂」）。codex 走 `--json` JSONL 串流（thread.started 0.5s 即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock、E-2 實證）+ thread.join 防 race（M-1）+ 60s 報告卡 + 60s 0 event 早夭（exit 7 silent-arm、兩臂通用）+ stderr 捕獲入 log + 真實 gemini rc（pty.wait）+ rate-limit retry 一次（exit 6）+ gemini prompt 長度預檢（>16k 字元降級防 ARG_MAX、E-3 實證 agy 無 stdin/file 繞道）+ live tee `.rsx/run/council/live.<arm>.log`（mid-run tail -f、純工作）+ structured trace `.rsx/run/council/traces/<ts>-<arm>.log`（含 token usage、size cap 1MB newline-bounded、v0.6.0 起 functional state 落 `.rsx/`、relocate-sle-state-to-rsx）+ per-arm log 分流。exit code：0/3=不可用/4=timeout/5=weak/6=rate-limit/7=silent-arm。env vars 見 README 表（SLE_EARLY_FAIL_S / SLE_RATE_LIMIT_RETRY_S / SLE_COUNCIL_TRACE / SLE_GEMINI_PROMPT_LIMIT）。**v0.7.4（add-muse-command）**：新增第三個 caller `--command`（review/drift_hunt/muse，預設 review、向後相容既有 live/trace 檔名）+ `--min-chars`（覆寫 `MIN_VERDICT_CHARS`）+ `--early-fail-s`（覆寫 `EARLY_FAIL_S`）——三者皆為 module-level global（單 process 只服務單一 arm+command、main() 用 `global` 賦值直接覆寫既有全域讀取點，無需逐層傳參）；`command==muse` 時 `run_arm` 有輸出保全分支（timeout/非 0 退出碼但有內容 → exit 回 0、不降級）；`_log`/`_setup_live_log`/`_write_trace` 皆帶 command 資訊（log rec 加 `command` 欄位供合併過濾、live/trace 檔名非 review 時加前綴）；self-check 擴到 14 cases（含一條走真正 `main()` argv 解析路徑的端到端驗證）。**v0.7.13（add-claude-arm、ADR-22）**：加第三審查臂 `--arm claude`（`_run_claude` = `subprocess.run` spawn headless `claude -p --output-format json --no-session-persistence`、比 codex/gemini 簡單無 pty/reader thread）+ `_claude_env()` 剝**全** `ANTHROPIC_*`（比照 `_codex_env`——BASE_URL 防路由回 driver 後端自審、AUTH_TOKEN/API_KEY 防殘留 proxy token 覆蓋 OAuth 打官方 401）+ 加 `~/.local/shims` PATH + `AGENT_CLI_HEADROOM_REQUIRED=1`；claude 臂因 `--output-format json` **非串流**（stdout 完成才一次吐）**不套 60s 早夭**（套會 100% 誤殺 >60s 審查、等效 `--early-fail-s 0`、muse 先例）、靠 skill 傳的短 `--timeout 180` 兜底、無 mid-run live log；`_parse_claude_json(stdout) -> (verdict_text, token_usage, is_error)` 純函數逐行從後找第一個 `json.loads` 成功的 dict 取 `result`（MUST NOT `rfind("{")`/貪婪 `\{.*\}`——`usage` 巢狀會誤抓內層、貪婪吞前綴 shim error 雜訊）、**`is_error==true` 或 `proc.returncode != 0` → `raise _ArmUnavailable`**（走既有 except 慣例映 `EXIT_UNAVAILABLE(3)`；不用 `result.exit=3; return`——那會落 run_arm 非 0 分支因 stdout 非空被重分類為 weak(5)、且漏 returncode 檢查讓「非 0 退出但 stdout 有 JSON 無 is_error」誤判 ok；review 兩臂 M-1 修）；`main()` `--arm choices` 加 `"claude"`；self-check 擴到 **20 cases**（+6：4 claude parse case〔正常含巢狀 usage / is_error / 前綴雜訊行後仍取對 / 壞 json fail-safe〕+ envelope 守衛〔尾部非-result-envelope JSON 行不劫走 verdict〕+ `_claude_env` 剝除斷言〔ANTHROPIC_*/CLAUDECODE 全剝、shim 置頂〕），**claude 臂整合層（spawn/auth/plugin/env/早夭）未經自動化覆蓋、僅 pure-parse**，整合層留 Codex 側實測關卡——**v0.7.14 已由 Codex 環境實測三項全通過**：① Codex 指紋 = `CODEX_THREAD_ID`（`CODEX_MANAGED_*` 佐證、`CLAUDECODE` 確認不存在）② claude 臂實跑 exit 0、自述 Claude Opus 4.8、`currentProviderClaude="claude-official"` + 真 Anthropic token usage（`HEADROOM_SHIM_ACTIVE port=18787`）＝確認打官方非路由回 Codex 同後端 ③ Codex 側雙 CLI 失效回 fail-safe `PAUSE`（無 Explore、不假裝自審）→ F-021。主駕駛偵測 = `CLAUDECODE` env 三態（有=Claude〔查確切變數名、**非** `CLAUDE_CODE_*` 前綴——Codex 環境亦帶 `CLAUDE_CODE_*` 會誤判〕/ 無且確認 Codex〔有 `CODEX_THREAD_ID`〕/ 都不確認 fail loud 要顯式 `--arm`）、住 review/drift-hunt/muse skill 層，`council-arm-routing` spec 為路由單一 SSOT。
-- **`prompts/{adversarial_review,drift_hunt}.md`**：council.py 餵兩臂的 sle-owned prompt（3 placeholder：`{{TARGET_LABEL}}` / `{{USER_FOCUS}}` / `{{REVIEW_INPUT}}`，主代理替換）。`adversarial_review.md` 抄 codex plugin v1.0.4 改寫繁中極簡；`drift_hunt.md` 承襲 SRSX L-009 v6 對話式（dogfood 4x recall）。**REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus」**（switch-review-to-file-path-mode 2026-06-29、SLE-20 ladder 最高 rung：reviewer 是 agentic CLI、自讀檔比塞全文準）、MUST NOT 貼 proposal/spec/diff 全文。template 加 SHALL Read 指示 + 已讀證據格式要求（防偷懶）。council.py 加 `SLE_PROMPT_LIMIT=8000` mechanical gate（CLI `--prompt-limit` > env > 8000）、超 exit 3 fail loud。
-- **`prompts/muse.md`**（add-muse-command 新增）：council.py 第三個 caller 的發想 prompt，**2 placeholder**（`{{PROBLEM_AND_GOAL}}` / `{{CURRENT_THINKING}}`，非上面兩份的 3 個）+ 放開所有工具、唯一紅線不改檔 + ponytail；非 file-path mode（muse 是發想非審查，內容直接濃縮帶入、不強制列路徑自讀）。
-- **`prompts/scouts/{tech,lit-light,community,video}.md`**（add-scout-pool-and-agent-reach 新增）：sle:explore stage 4 scout pool 模板、主代理 dispatch Explore subagent 用、child-ctx 蒸餾。4 個 placeholder（ONE_LINE_WHAT / WHY_NOW / DECISION_CRITERIA / LOCAL_KNOWLEDGE）；主代理 dispatch 前自檢空欄、scout 端 INVALID_BRIEF 兜底。預設候選 tech + lit-light；community / video 屬「user 明說才啟」；v1 預設並行上限 2 scout、fan-out ≥3 須攤 cost。詳 ADR-03。
-- **`scripts/sle_guard.py` + `hooks/pre_tool_use.py`**（v0.7.1 hook 瘦身 645→406 行；add-review-event-gate 2026-06-29 + relocate-sle-state-to-rsx v0.6.0 + cap-hook-and-migration-split v0.7.1 把 17 case self-check 拆到 [hooks/test_pre_tool_use.py](hooks/test_pre_tool_use.py)；驗證跑 `python hooks/test_pre_tool_use.py`）：ship 階段事件閘門最小機械強制——review/drift-hunt 跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append <event-json>` 寫 **`.rsx/run/guard.jsonl`**；ship commit（msg 含 `sle ship:`）前 PreToolUse hook 攔 Bash、查 guard.jsonl 缺事件 deny + actionable msg。**v0.7.0 起 functional state 全 ignored 落 `.rsx/run/`**（ADR-08 supersede ADR-07；三臂顧問共識：append-only 進 git 引 merge conflict + diff 雜訊 + 假稽核三問題）；**v0.6.0 root marker `.sle/` → `.rsx/sle.lock`** 不動（hook 找專案 root 機制保留）；**v0.7.0 `.sle/` 完全 retire**（升級 migration 自動 rename 為 `.sle.bak-<ts>-retired-N/`）。設計重點：shlex argv parse 防 chained / quoting 繞過、change name regex `\S+` 支援 dash、互動式 commit 在 sle 專案 deny、非 SLE 專案 / 一般 commit + exception → safe pass、ship commit + 缺 / 損壞 / exception → safe deny、不擋 push、不查 verdict 內容（踩到再升級）。**v0.7.2（harden-commit-guard）健壯化**：`CHANGE_RE.findall` 抽**所有** `sle ship:` change 逐一驗（防 `-m x -m y` 夾帶未審、SLE-25）+ `_strip_heredocs` line scanner 剝**已閉合** heredoc body（避免 body 內字面 `git commit` 誤擋、SLE-23、未閉合不剝防 false-negative）+ `pointer_check.py` 讀 SKILL.md 用 `utf-8-sig` 容忍 BOM（SLE-13）；self-check 28 cases（SLE-35：本行舊標 21 為過時數字，add-sle-exp-command 順手核對修正）。muse 不擋任何流程、不加 hook（F-005 教訓的機械版；F-006 教訓拆小 change 重啟）。
-- **`hooks/post_tool_use_index.py` + `hooks/_run_index.py`**（add-auto-index-hook 新增；驗證跑 `python hooks/test_post_tool_use_index.py`）：PostToolUse 知識卡寫入即自動向量索引（best-effort 即時增量）。三重 guard（Write/Edit/MultiEdit + 知識卡路徑 + `.rsx/sle.lock` 專案）皆滿足才 spawn detached helper；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入。鎖全內聚 helper 單一進程、背景不搶 stale（hook 模式鎖在即讓、standalone 模式供 `/sle:ship` 第 7 步前景呼叫，fresh 每秒輪詢最多 60 次仍撞 exit 3、stale≥600s 刪重取）；log 於取鎖後才開、handle 顯式傳給子進程（`sys.stdout` 重定向管不到 OS 層 FD）。本 change 一併 revert SRSX 側全域 hook 對 `.rsx/sle.lock` 的偵測，sle 專案索引寫入路徑唯一化（ADR-15）。
-- **`templates/{finding,adr,ref,drift-hunt,lit,exp}.md`**（追溯產出模板）：兼容 `.rsx` 的最小 schema。`drift-hunt.md`：frontmatter（id/date/scope/hunter/findings_count）+ Hunter 原始清單表 + 主代理驗證表 + Verdict 段。`lit.md`（add-sle-lit-command）：三層 LIT 文獻卡（常駐/按需/指標層、abstract-only WARNING 三級紀律、DOI 去重+升級例外、ID 生成規則）——改造自 srsx research pack `lit_card_template.md`、`/sle:lit` 建卡規格 SSOT。`exp.md`（add-sle-exp-command）：EXP 卡＋`config.yaml` 合一檔（id/change/status/mode/gpu_hours/references_to/supports_findings/prereg/repro/runs/next/created + optional integrated_in/task_id）——改造自 srsx research pack `exp_record_template.md`＋`exp_config_template.yaml`，砍 `template_version`/`prereg_confirmed`/`repro.content_hash` 等機械 gate 專屬欄；`/sle:exp` 開卡規格 SSOT。
-- **`scripts/lit_openalex.py`** + **`prompts/lit_ingest.md`**（add-sle-lit-command）：前者 = OpenAlex 批次摘要補值 helper（stdlib、3s timeout/篇、連 3 次 transient 熔斷、`--selfcheck` 5 assertions）；後者 = lit 建卡 Sonnet 子代理 prompt（2 placeholder：`{{DISPATCH_JSON}}` D9 格式 / `{{TOPICS_CONTEXT}}`；只寫指定 card_path、cites 只列 DOI 或精確標題、結尾強制結構化回報 JSON）。
-  注意：`sle:init` 的初始化模板**內聯在 `sle_init.py`**，不在此（兩類用途不同）。
-- **`.claude-plugin/`**：`plugin.json`（manifest）+ `marketplace.json`（directory source 指向本 repo）。
+- `skills/`：可分發的 plugin skills。
+- `scripts/`：初始化、migration、council dispatch、guard、index 輔助程式。
+- `hooks/`：Claude Code hook 與 self-check。
+- `prompts/`、`templates/`：可分發的 prompt／產出模板。
+- `.claude-plugin/`：`plugin.json` 與 `marketplace.json`。
 
-## 關鍵紀律（非顯而易見，會踩坑）
+`C:\sle` 只放 plugin 源碼。SLE 自己的 dogfood artifacts（`.rsx/`、`openspec/changes/`、實驗紀錄）放在 `C:\sle_speace`；不要在本 repo 執行 `/sle:init` 或 `openspec new` 產生治理檔。改動 plugin 源碼時才寫回 `C:\sle`。
 
-- **`C:\sle` 只放 plugin 源碼，dogfood 過程產物去隔壁 `C:\sle_speace`**：本 repo 是要打包分發的 plugin
-  本體（skills/scripts/templates/.claude-plugin），**不該**塞「用 sle 跑 sle 自己」過程產生的
-  `.rsx/` `openspec/changes/*` `.sle/` 等流程治理檔。AI 直接在 `C:\sle` 跑 `sle_init.py` 或
-  `openspec new` 會汙染——清理：`mv CLAUDE.md.sle-bak-* CLAUDE.md` 還原 + `trash .rsx openspec`
-  送回收筒。**正確做法**：dogfood 切到 `cd C:/sle_speace`（已備好 `.rsx/` `openspec/` `.sle/`），
-  artifacts 寫在那邊；只有「最終要改的程式碼」（skills/*/SKILL.md 等）才寫回 `C:\sle`。
-- **改了 plugin 要 bump version 才生效**：本 plugin 是 directory-source，install 時 Claude Code **複製一份**到
-  `~/.claude/plugins/cache/sle/sle/<version>/`、跑的是 cache 那份。`plugin.json` 有固定 `version`，
-  **光改檔案不 bump version → cache 不更新、改動不生效**。正確流程：
-  改 `C:\sle` → `plugin.json` version 遞增 → `/plugin update sle@sle` → `/reload-plugins`（或重啟 session）。
-  （懶人版：`/plugin uninstall sle@sle` + `/plugin install sle@sle` + `/reload-plugins`。）
-  bump version 同時是**分發紀律**——別人也靠版本號變化才收得到更新。
-  **版本紀律（user 2026-06-30 拍板）**：每次 ship 一律 +0.0.1（patch）、不要 +0.1.0（minor）；當前版本以 `plugin.json` `version` 欄為準（本紀律固定不 hardcode 具體版號範例，避免每次 ship 都過期）。不再走「functional change → minor、breaking → major」semver 慣例；理由：sle 還在 dogfood 迭代、minor/major 區分對 user 無實際價值（user = 自己），patch-only 簡單一致。要回 semver 等 sle 對外發布或多人協作再議。
-  **加 skill/script/template/prompt/hooks 時，同步 checklist（一起改才不漂移）**：`plugin.json` version + `plugin.json`
-  description + `hooks/hooks.json`（hooks 註冊 SSOT、**不是** `plugin.json` 內 hooks 段——Claude Code 只認獨立檔；F-007 教訓、add-review-event-gate ship 後發現）+ `marketplace.json` description + `README.md` 結構圖 + 本檔架構段 + **`skills/about/SKILL.md`**（跨切設計參考、muse 這類新工具的定位/職責分界要在此補——add-muse-command 踩到一次漏列、順手補進本 checklist）+ 含 `prompts/` 目錄（**含子目錄 `prompts/scouts/`**）+ `hooks/` 目錄 + `scripts/sle_guard.py` 等新 script。**會分發檔（skills/prompts/templates）MUST NOT 寫指向 sle_speace 開發史的懸空代號**（F-NNN/ADR-NN/SLE-NN/change 名/council 編號/SRSX L-NNN）——教訓寫實質規則、不寫代號（安裝到別專案後代號變死連結）。清代號三問：(1) 指代碼/檔案還是純開發史？(2) 移除後規則是否完整？(3) 同時是活操作名（如 `file-path mode`）則只刪 provenance、留操作描述。界線：本檔 `CLAUDE.md` / `openspec/specs/*` / `scripts/` 註解**不清**（不隨 plugin 分發、代號對 sle repo 內 agent 仍有效）。
-  ⚠️ **Claude Code 2.1.x hook 輸出格式**（F-007 教訓、add-review-event-gate ship 後 user 試 runtime probe 發現）：PreToolUse hook 的 deny / allow 訊息 **必須包在 `hookSpecificOutput`** 內、不是 top-level：
-  ```json
-  // ❌ 錯（top-level、Claude Code 忽略、命令照跑）
-  {"permissionDecision": "deny", "permissionDecisionReason": "..."}
-  // ✅ 對（nested、Claude Code 認得）
-  {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}
-  ```
-  allow / pass-through = 不寫 `permissionDecision` 鍵（避免 explicit allow 跳過其他 permission check）。範本見 `hooks/pre_tool_use.py` `_allow()` / `_deny()` + ARS `ars_write_scope_guard.py` SSOT。
-  ⚠️ **ARS scope-guard 擋 Write/Edit/MultiEdit 對 enforcement infrastructure** = `.claude-plugin/plugin.json` / `marketplace.json` / `hooks/hooks.json` / `hooks/*.sh` 等（見 ARS `INFRA_PROTECTED_GLOBS`）、agent 用 Write tool 改不動。
-  **繞道**（user 授權後可用）：**主代理 Bash heredoc** 可繞過 Write guard、實測成功（`cat > C:/sle/hooks/hooks.json <<'JSON' ... JSON`）——ARS guard 對 Bucket A subagent wholesale deny Bash、但對主代理 Bash 不擋 infra 路徑寫入；user 不在不要擅自繞、user 明示授權再用。  
-  保險路線：user 手寫 / PowerShell `Set-Content` 一行解決。
-- **觸發＝plugin skill**：`/sle:init` `/sle:explore` `/sle:plan` `/sle:ship` `/sle:drift-hunt` `/sle:review` `/sle:muse` `/sle:lit` `/sle:exp`（規則：`skills/<name>/SKILL.md` 的 frontmatter `name:` 填裸名、plugin 安裝時自動加 `sle:` 前綴 → `/sle:<name>`）。手動＋模型自動雙觸發（無 `disable-model-invocation`）。
-  曾因「plugin skill 補全名是裸 `/explore`、會撞系統既有 `opsx:explore` 等」改走 command 形式；現用裸名 frontmatter + plugin 自動前綴解掉撞名疑慮，改回 skill（migrate-commands-to-skills，git 史有完整經過）。
-- **雙臂召喚**（ADR-01 後、路由由 `council-arm-routing` spec 更新至 ADR-22）：council.py 為主；單臂序列降級鏈末端依主駕駛——Claude 開車 fallback 到 `Agent(subagent_type="Explore")`，Codex 開車無 Explore 構造、雙 CLI 失效走 fail-safe `PAUSE`（不假裝自審）。
-  允許 background Bash 跑 council.py + 主代理輪詢觀察 live log，但**必須** `TaskOutput(block=true)` 等到 task 真正結束才進下一步——擋 fire-and-forget 假成功的紀律保留，只放寬「過程中能不能看」。
-- **產出兼容但簡化**：findings/ADR/REF 寫進**目標專案**的 `.rsx/`（不是寫進本 repo），ID 接該專案流水；
-  填模板必要欄即可，**不回填雙向 crossref、不跑 gate**。`.rsx/` 根目錄只留契約子目錄、`sle.lock` 與 SRSX 認養機械資產，AI 知識資產不得散落；handoff 內容唯一落 `status.md` 交接補充並依性質分流（交接內容 SHALL 自足：引用問題／結論／待辦／警告寫全文，MUST NOT 只寫代稱）。EXP 實驗卡例外落**目標專案根** `experiments/`（非 `.rsx/` 內——過程層性質異於 `.rsx/` 知識資產，`results/` 重產物 gitignore、卡本體進 git）；根目錄另允許 `probe-<slug>/` 批次探針、`shared/` 與 README，probe 需 confirmatory 結論時升級正式 EXP。
+## 修改 plugin 的必要同步
 
-## 常用指令
+改動會分發的 skill、script、template、prompt 或 hook 時，檢查：
+
+1. `plugin.json` version + description。
+2. `marketplace.json` description。
+3. `hooks/hooks.json`（hook 註冊 SSOT，不是 `plugin.json`）。
+4. `README.md` 結構與 `/sle:about` 職責說明。
+5. 本檔只在常駐規則真的改變時更新；詳細規格放對應 skill。
+
+每次 ship 版本只增加 patch `+0.0.1`。directory-source plugin 會複製到 cache；改完必須 bump `plugin.json` version，之後 `/plugin update sle@sle`、`/reload-plugins`。
+
+分發檔（skills、prompts、templates）不要留下只對 sle 開發史有意義的 `F-NNN`、`ADR-NN`、`SLE-NN`、change 名或內部節代號；把規則寫成可獨立理解的文字。
+
+## 必須遵守的安全邊界
+
+- review／drift-hunt 是獨立守門；缺審查席位時要 fail-safe `PAUSE`，不可假裝自審或假造雙視角。完整 routing／輸出契約在對應 skill。
+- `review`／`drift-hunt` 完成後才可 append 對應 guard event；ship commit（commit message 含 `sle ship:`）由 `hooks/pre_tool_use.py` 檢查事件。不要修改 hook 來繞過流程。
+- 所有 SLE runtime state 寫到目標專案 `.rsx/run/`，不要寫 `.sle/`；`.rsx/run/` 是 ignored 工作狀態。
+- 產出專案知識資產放目標專案 `.rsx/` 對應子目錄；EXP 過程卡例外放目標專案根 `experiments/`，依 `skills/exp/SKILL.md` 白名單。
+- `status.md` 是交接唯一入口；handoff 不改 MISSION，內容要自足，不用只在前文才有意義的代稱。歷史查 `log.md`，待辦查 `BACKLOG.md`。
+- 互動式多分支拍板使用 `AskUserQuestion`；選項寫明後果，推薦選項排第一並標「（推薦）」。常規技術細節依預設最大自主權推進，不要把每個選擇都變成阻斷式提問。
+
+## 工具與審查
+
+council dispatch 的實作細節、exit code、env vars、log／trace 路徑以 `scripts/council.py`、README 與 `skills/{review,drift-hunt,muse}/SKILL.md` 為準。雙 repo 呼叫時，`--cwd` 指向有 `.rsx/` 的治理 repo；要審查源碼 repo，prompt 列絕對路徑，必要時用 `SLE_GEMINI_EXTRA_DIRS`。
+
+常用檢查：
 
 ```bash
-python scripts/council.py --self-check                                  # 驗 council.py
-python scripts/council.py --arm codex --prompt-file P.md --cwd PROJ     # 單臂審查（另開 gemini 臂並行）
+python scripts/council.py --self-check
+python scripts/sle_init.py --self-check
+python hooks/test_pre_tool_use.py
+python hooks/test_post_tool_use_index.py
+python scripts/lit_openalex.py --selfcheck
 ```
 
-## 雙臂調用（已校準 + e2e 實測，參考 SRSX codex/gemini_dispatch.py）
-
-兩臂皆**自包含**（不依賴 gemini-plugin / srsx），符合 sle 標準安裝目標。實測：codex 3449 字 / gemini 3665 字、皆 exit 0。
-
-- **codex 臂**（ADR-02、harden-council-observability）：`shutil.which("codex")` 解析**完整路徑** + `exec --json --skip-git-repo-check -` 吃 stdin。Popen 兩條 daemon thread 並行 drain stdout/stderr（E-2 實證 stderr=PIPE 不讀會死鎖 ≥ 2 min）；proc.wait() 後必 thread.join() 防尾巴 events 漏（gemini M-1）。verdict text = join 所有 `item.completed` 含 `item.text` 的 events（不挑 item.type、forward-compat reasoning/thinking）。token usage 從 `turn.completed.usage` 取入 log。
-- **gemini 臂**：spawn 前 `len(prompt)` > 16000 字元 → 直接 `_ArmUnavailable` 降級（agy `-p` only argv、Windows CreateProcess UTF-16 wchar_t 32767 + escape 1.5-2x 膨脹）。pywinpty ConPTY spawn `agy --dangerously-skip-permissions --add-dir <cwd> -p <prompt> --print-timeout`、`os.chdir(cwd)` best-effort + finally restore（PtyProcess.spawn 無 cwd kwarg）、chunks 即時 tee 到 live log、`pty.exitstatus` 拿真實 rc。**SLE_PROMPT_LIMIT=8000 是 sle 紀律 mechanical gate**（switch-review-to-file-path-mode、file-path mode 後 prompt 該 ≤ 8000）、`SLE_GEMINI_PROMPT_LIMIT=16000` 留作 agy 物理 fail-safe（雙層守）。跨 root 用 env `SLE_GEMINI_EXTRA_DIRS` 加額外 workspace dir。
-- **降級訊號（完整 exit code）**：0=ok / 3=CLI 不可用 / transport fail / 預檢失敗 / 4=timeout / 5=weak verdict / **6=rate-limit（retry 一次仍失敗）** / **7=silent-arm（60s 0 event/chunk）**。主代理據 `exit ≥ 3` 走降級鏈、末端 fallback 依主駕駛（Claude 開車 drift-hunt 序列 codex→gemini→Explore、review 補位 Explore；**Codex 開車 claude→gemini→無 Explore 構造、雙 CLI 失效 fail-safe PAUSE**）。muse 呼叫傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse` 放寬三個 review 專用機制（見上「架構」段 council.py 條目）。
-- **log + trace**（v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、ADR-08 supersede ADR-07、`.sle/` 完全 retire）：council.py 寫 `.rsx/run/council/log.<arm>.jsonl` 含 `stderr_head/trace_path/token_usage/retry_count/report60s_chars/unknown_event_lines/command`；structured trace `.rsx/run/council/traces/<ts>-<arm>.log`（muse：`<ts>-muse-<arm>.log`）含 prompt head + stdout + stderr + exit + duration + token_usage（size cap 1MB、newline-bounded）；live tee `.rsx/run/council/live.<arm>.log`（muse：`live.muse.<arm>.log`，mid-run `tail -f`）。主代理整合階段合併 per-arm log 寫主 `.rsx/run/council/log.jsonl`（**SHALL 排除 `command=="muse"` 的行**、防並行跑污染）、Explore fallback verdict 也由主代理 append 主檔（帶 `command` 欄位）。
-- **SLE-6 已落地**（harden-council-observability 2026-06-28）：完整 council.py 排查性 / exit code 細分 / rate-limit / structured trace 全在此 change 處理。
+非瑣碎變更完成後，依序使用 `/sle:review`、`/sle:drift-hunt`，再由 `/sle:ship` 收尾。self-check 綠只代表被測路徑綠；新增 CLI／hook／plugin 入口仍要親跑一次真實 invocation。
