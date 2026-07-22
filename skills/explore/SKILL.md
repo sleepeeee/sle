@@ -130,5 +130,5 @@ offer 且使用者同意 → 照 `${CLAUDE_PLUGIN_ROOT}/templates/ref.md` 寫 `.
 - 還沒對齊就**不准往下**——這階段慢下來是設計目的。
 
 > 想不清楚時可手動 `/sle:muse`（借異質雙臂換角度、深挖問題或方向 divergence check），純選用、不改本流程。
-> 決定點多、彼此有依賴、需要逐題逼問式收斂時，若已裝 `mattpocock-skills` 可手動 `/mattpocock-skills:grill-me`
-> （grilling 技術的使用者入口；跟 muse 不同：muse 補角度不下判斷，grilling 每題給推薦答案、逼你確認到收斂），純選用、不改本流程。
+> 決定點多、彼此有依賴、需要逐題逼問式收斂時，若已裝 `mattpocock-skills` 可手動 `/grill-me`（裸指令、不帶 plugin 前綴）
+> （跟 muse 不同：muse 補角度不下判斷，grilling 每題給推薦答案、逼你確認到收斂），純選用、不改本流程。
