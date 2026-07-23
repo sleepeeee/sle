@@ -17,8 +17,9 @@ id: <change-name>                    # change-name 或 adhoc-YYYYMMDD-HHMM
 title: <一句話標題>                   # 索引器要求欄位，缺此欄該卡片不會進 RAG；例：「add-dark-mode 連帶影響掃描」
 date: 2026-MM-DD                     # ISO 日期
 scope: <change 名 或 ad-hoc 描述>     # 報告 frontmatter 的 scope；與下方 finding 表逐條的 finding scope（current-change|unrelated|unknown）不同
-hunter: codex                        # codex | gemini | claude | claude-explore-fallback | codex+gemini | claude+gemini（雙臂並行、臂集合依主駕駛）
-findings_count: 0                    # 主代理驗證後的「真實漂移數」（非 hunter 原報數）
+hunter: codex                        # 實際執行掃描的臂（含降級後、MUST NOT 只在正文敘述降級而欄位留首發臂）：codex | gemini | claude | claude-explore-fallback | codex+gemini | claude+gemini | claude-explore-fallback+gemini（Explore fallback 與 Gemini 同輪完成）（雙臂並行、臂集合依主駕駛）
+raw_count: 0                         # 送交主代理驗證的條數：單臂＝hunter 原始回報數；雙臂＝同輪 file+line 初篩後以語意鍵（同 type＋同 file＋old_ref/failure scenario 語意相同）覆核之條數——語意同而行號異可合併並保留雙臂 evidence、無法可靠判定同一時 MUST NOT 合併而各自計數（fail 朝多計）；若驗證後群組內 evidence outcome 不一致而拆分，SHALL 重算為最終驗證列/群組數
+new_true_count: 0                    # 驗證表 outcome=new-true 的列數（真實且非與本 invocation 既往輪次重複）；由 outcome 對帳產生、MUST NOT 自由心證填數；與 raw_count 語意 MUST NOT 互換
 ---
 
 # Drift Hunt: <scope 摘要>
@@ -37,15 +38,22 @@ findings_count: 0                    # 主代理驗證後的「真實漂移數�
 
 ## 主代理驗證（依 type 分流）
 
-| 原條目 | 驗證手段 | 結果 |
-|---|---|---|
-| <條目 ref，如 file:line> | literal → `grep "<old_ref>" <path>` / contract → 讀 <相關區段> | 真實 ✅ / 湊數刷掉 ❌（理由：...） |
+| 原條目 | arm | source_ref | 驗證手段 | 結果（證據摘要） | validated_scope | outcome | merged_from |
+|---|---|---|---|---|---|---|---|
+| <條目 ref，如 file:line> | codex/gemini/claude/explore（該條原始來源臂） | <該臂原始輸出/trace 的定位> | literal → `grep "<old_ref>" <path>` / contract → 讀 <相關區段> | 真實 ✅（證據摘要）/ 湊數 ❌（理由：...） | current-change / unrelated / unknown | new-true / repeat / rejected | <合併時逐筆 `被併入原條目 ref（arm:source_ref）— 理由`（見下方欄位規則）；未合併留空> |
+
+> **欄位規則**：
+> - `validated_scope`（真實漂移的歸因）與 `outcome`（分類計數）是**兩個獨立維度**，語意 MUST NOT 互換；真實但 `unrelated`／`unknown` 的條目**不得**以 `rejected` 取代其 scope。
+> - `outcome` 三值：`new-true`＝真實且非與本 invocation 既往輪次重複；`repeat`＝重複，SHALL 在 `結果` 或本列附既往輪次報告檔名＋條目比對證據，無證據 MUST 填 `new-true`；`rejected`＝湊數／誤報，附理由。
+> - **雙臂可重算 raw_count**（一列＝一個語意群組＝一個真實 finding；`raw_count`＝群組總數）：主列的 `arm`／`source_ref` 記該群組**主 evidence** 的來源臂與定位；先 file+line 初篩、再語意鍵（同 type＋同 file＋old_ref/failure scenario 語意相同）形成候選群組。合併群組時，`merged_from` **SHALL 用結構化格式逐筆列出每條被併入的原始 evidence**：`<被併入原條目 ref>（<arm>:<source_ref>）— <語意鍵/合併理由>`，使讀者能由「主列 arm/source_ref ＋ merged_from 各筆 arm/source_ref」還原**每條原始 evidence** 的來源臂與定位（對齊 spec「為每條原始 evidence 記錄 arm/source_ref」）。合併群組內若任一原始 evidence 的驗證結果不同（一條成立、另一條湊數／誤報），MUST 拆分為獨立列與 outcome、`raw_count` 於拆分完成後重算為最終群組數；只有所有成員結果一致才可合併計一群組（避免真 finding 掩護 rejected evidence）。
 
 ## Verdict
 
-- **真實漂移**：N 條
-- **湊數刷掉**：M 條
-- **阻擋 N 項**：阻擋只指「驗證表屬實且仍未修」；對白名單佈局違規還必須是 `scope: current-change`。`scope: unrelated|unknown`、已修、駁回、預期落差不算阻擋
+- **raw_count**：N 條（送驗條數；下方三類細目合計 SHALL 等於此數）
+  - **新真（outcome=new-true）**：a 條 ＝ `new_true_count`
+  - **重複（outcome=repeat）**：b 條（每條附既往輪次報告檔名＋條目比對證據）
+  - **駁回（outcome=rejected）**：c 條（湊數／誤報，附理由）
+- **阻擋 N 項**：阻擋只指「驗證表屬實（outcome≠rejected）且仍未修」；對白名單佈局違規還必須是 `validated_scope: current-change`。`validated_scope: unrelated|unknown`、已修、駁回、plan 階段 apply 前預期落差不算阻擋
 - **主代理已修**：
   - `<file:line>`：<一句話描述修了什麼>
   - `<file:line>`：<...>

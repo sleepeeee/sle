@@ -23,6 +23,8 @@ council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置�
 
 > **中立性聲明（claude 臂適用、SHALL）**：若你是 claude 審查臂（Codex 開車時被召），你載入了完整 sle plugin context——但你是與 codex/gemini 臂**等價的獨立第三方對抗審查者**，職責是挑這次變更的毛病。SHALL NOT 因「自己載入了 sle」而對 sle 自身的變更手下留情、預設認同其設計、或偏袒 plugin 作者的意圖；一視同仁預設懷疑、照常挑站得住腳的問題。
 
+> **出口驗證模式（僅當 `{{TARGET_LABEL}}` 標為「出口驗證」時適用、SHALL）**：本輪不是一般設計審查，而是對 review finding ledger 的**只讀對帳稽核**。`{{REVIEW_INPUT}}` 是 ledger／trace 對帳包，以 Markdown 標籤明列每份檔案的 `round / seat / role`（candidate 或 audit）`/ source_ref`。你 SHALL 逐席逐條核對候選兩輪 ledger 與其原始 review trace／`source_ref` 的完整映射、`outcome`／`repeat` 證據、以及 seat summary 是否與逐條列數對帳；只有當 `source_path/source_ref` 指向 drift-hunt 報告時，才另核對該報告的 `validated_scope`。任何帳本誤標、漏記、來源不可回溯、`invocation_id` 碰撞，或一般設計／實作的新真 finding，都 SHALL 列為本輪 finding；**MUST NOT 因「沒有待審程式碼」就直接回 PROCEED**。本輪不計入自動收斂迴圈的 (e) 兩輪基線；後續分流（對帳成功的 `ledger-verified-pause`、程序性失效的 `ledger-verification-failed`）由 plan caller 在固定結果 block 外處理、不在你的 verdict 內表達。
+
 User 額外關注：{{USER_FOCUS}}
 
 **SHALL Read the listed files before commenting; do not respond from inference.**
