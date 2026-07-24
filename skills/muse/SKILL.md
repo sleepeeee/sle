@@ -84,4 +84,4 @@ prompt 約束非 adversary-proof）。
 ## 出口
 
 - 把雙臂角度（idea + 待驗證 fact-claim）攤給 user，一句話標明視角完整度（雙臂 / 單臂降級 / 全降級 Explore）。
-- 不擋任何流程、不寫 guard event（非 review/drift-hunt，ship commit gate 不查 muse）。
+- 不擋任何流程（非 review/drift-hunt，ship 收尾不檢查 muse 產出）。

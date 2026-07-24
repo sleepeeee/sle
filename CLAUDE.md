@@ -6,14 +6,13 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 - `explore → plan → ship`：想清楚、定計劃、實作收尾。
 - `review` 與 `drift-hunt`：非瑣碎變更的對抗審查與連帶影響掃描。
-- `sle_guard.py` + PreToolUse hook：ship commit 前的 review／drift-hunt 事件閘門。
 
 完整設計動機、交換契約、流程細節與各 skill 職責請讀 `/sle:about` 及對應 `skills/*/SKILL.md`。不要把本檔當 SOP。
 
 ## 目錄與工作邊界
 
 - `skills/`：可分發的 plugin skills。
-- `scripts/`：初始化、migration、council dispatch、guard、index 輔助程式。
+- `scripts/`：初始化、migration、council dispatch、index 輔助程式。
 - `hooks/`：Claude Code hook 與 self-check。
 - `prompts/`、`templates/`：可分發的 prompt／產出模板。
 - `.claude-plugin/`：`plugin.json` 與 `marketplace.json`。
@@ -36,8 +35,7 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 ## 必須遵守的安全邊界
 
-- review／drift-hunt 是獨立守門；缺審查席位時要 fail-safe `PAUSE`，不可假裝自審或假造雙視角。完整 routing／輸出契約在對應 skill。
-- `review`／`drift-hunt` 完成後才可 append 對應 guard event；ship commit（commit message 含 `sle ship:`）由 `hooks/pre_tool_use.py` 檢查事件。不要修改 hook 來繞過流程。
+- review／drift-hunt 是獨立守門；缺審查席位時要 fail-safe `PAUSE`，不可假裝自審或假造雙視角。完整 routing／輸出契約在對應 skill。ship 前 SHALL 確認兩者皆已完成——這是提示詞紀律要求（SKILL.md 的 SHALL/MUST NOT），不是機械驗證；不要假裝自審或跳過。
 - 所有 SLE runtime state 寫到目標專案 `.rsx/run/`，不要寫 `.sle/`；`.rsx/run/` 是 ignored 工作狀態。
 - 產出專案知識資產放目標專案 `.rsx/` 對應子目錄；EXP 過程卡例外放目標專案根 `experiments/`，依 `skills/exp/SKILL.md` 白名單。
 - `status.md` 是交接唯一入口；handoff 不改 MISSION，內容要自足，不用只在前文才有意義的代稱。歷史查 `log.md`，待辦查 `BACKLOG.md`。
@@ -52,7 +50,6 @@ council dispatch 的實作細節、exit code、env vars、log／trace 路徑以 
 ```bash
 python scripts/council.py --self-check
 python scripts/sle_init.py --self-check
-python hooks/test_pre_tool_use.py
 python hooks/test_post_tool_use_index.py
 python scripts/lit_openalex.py --selfcheck
 ```

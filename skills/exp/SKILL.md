@@ -6,7 +6,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 # sle / exp — 實驗記錄（陪一個實驗走完一生）
 
-> **工具型 skill**：獨立可呼叫、**不參與 ship 事件閘門**（同 muse/lit，不寫 guard event）。
+> **工具型 skill**：獨立可呼叫、**不參與 ship 收尾守門**（同 muse/lit）。
 > **兩用法一個入口**：change 內（`/sle:ship` 執行 task 含訓練/評估/數值實驗時以此慣例執行）＋ ad-hoc 獨立呼叫（探索性小實驗、不開 change、`change: ad-hoc`）。
 > **EXP 卡 = 過程層**：可多、可失敗、**永不刪**——放棄的實驗改 `status: aborted`，不刪檔。
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。

@@ -16,8 +16,8 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 | # | 步驟 → 這步在做什麼 | 完成條件 / 紅線 | 打勾 | 細節 |
 |---|---|---|---|---|
 | 1 | **實作** → `opsx:apply` 照 tasks.md 做；debug 按根因順序；含訓練/評估 → 走 `/sle:exp` | 測試過；FAIL 連兩次且假設可能錯 → PAUSE 問 user | [ ] | §1 |
-| 2 | **雙臂審實作** → `/sle:review`（異質雙臂並行、臂集合依主駕駛）挑實作毛病 | 衝突攤牌 → 修；跑完 append `review_done` | [ ] | §2 |
-| 3 | **漂移獵人驗掃** → `/sle:drift-hunt` 找寫死舊路徑/失效引用/相容 | 落檔 `.rsx/drift-hunts/`；跑完 append `drift_hunt_done` | [ ] | §3 |
+| 2 | **雙臂審實作** → `/sle:review`（異質雙臂並行、臂集合依主駕駛）挑實作毛病 | 衝突攤牌 → 修；回 `COMPLETED` 且全席 `PROCEED` | [ ] | §2 |
+| 3 | **漂移獵人驗掃** → `/sle:drift-hunt` 找寫死舊路徑/失效引用/相容 | 落檔 `.rsx/drift-hunts/`；回 `COMPLETED` 且阻擋數為 0 | [ ] | §3 |
 | 4 | **機械關卡** → `openspec validate <change> --strict` | 通過（未配置 → 人工對齊、不死鎖） | [ ] | §4 |
 | 5 | **歸檔** → `opsx:sync` → `opsx:archive` | 兩者皆執行 | [ ] | §5 |
 | 6 | **產出捕捉 + commit** → Finding/ADR/REF（有門檻）、status.md、log.md | 寫完 → `git commit -m "sle ship: <change>"` | [ ] | §6 |
@@ -25,13 +25,13 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 | ✔ | **出口** → 一句話（做了什麼/結果/踩坑/追溯）+ 一句 retro | — | [ ] | 出口 |
 
 > 🔴 **不可跳過紅線**：step 2（review）、step 3（drift-hunt）是硬紅線，MUST NOT 因
-> 「改動小 / 有把握 / 趕時間」自行判斷可略——這兩步跑完各自 append 的 guard 事件，是
-> commit（step 6）能過機械閘門的前提，省了它們 commit 會被擋。**若真判斷某步不適用**：
-> SHALL 明說哪步、為什麼、徵得 user 同意才跳，不得默默省略。沒真跑卻 append 事件視同違反契約。
+> 「改動小 / 有把握 / 趕時間」自行判斷可略——這兩步是否真的做過，純靠提示詞紀律要求（SHALL
+> 不可省），commit（step 6）前 SHALL 自行確認兩步皆已完成，不由外部程式碼驗證。**若真判斷某步不適用**：
+> SHALL 明說哪步、為什麼、徵得 user 同意才跳，不得默默省略。沒真跑卻聲稱完成視同違反契約。
 >
 > **打勾語義**：打勾 = 每完成一步在對話內明文報告（如「✅ 第 2 步 review 完成」）、非改檔、`[ ]` 僅視覺參考。
-> **定位**：本表是**提示層第一道防線**（治判斷失誤/偷懶）；不宣稱能防謊報或目標專案 hook 失效（那屬機械/版本層）。
-> step 2/3 打勾**有既有 commit hook 機械兜底**（打勾＝guard 事件＝commit 時被驗）、非純裝飾。
+> **定位**：本表是**提示層第一道防線**（治判斷失誤/偷懶）；step 2/3 純提示層紀律、無機械兜底，
+> MUST NOT 因此輕看——不宣稱能防謊報（那屬 §4 openspec 機械關卡以外，本 change 已無其他機械層）。
 
 ## 1. 實作（Apply 紀律）
 
@@ -47,7 +47,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 
 **多檔同步先列清單**：實作涉及多檔同步一致（版本號、描述、README、awareness、模板等）→ SHALL 動手前先列出完整同步清單——change 內落 `tasks.md`（追加 task 項）、ad-hoc 則動手前在對話明文列出——做完逐項核對，MUST NOT 邊做邊補。
 
-**子流程結果契約（step 2/3 打勾前 SHALL 核對，非事後補查）**：消費 `/sle:review` 與 `/sle:drift-hunt` 的固定六欄結果 block 前，先驗證欄位順序、唯一性、合法 `status/pause_reason` 與要求席位完整性。收到 `status: PAUSE`、結果結構無法解析、`COMPLETED` 缺 evidence/verdicts，或 event marker 讀回不吻合時，立即停止；ship 不得自行補寫 event、降級、繼續或把 `COMPLETED` 當審查通過。**step 2 打勾前**另 SHALL 檢查 review `verdicts`——任一席非 PROCEED 仍依既有 FAIL→PAUSE 紀律，MUST NOT 把 `COMPLETED` 當審查通過。**step 3 打勾前**另 SHALL 檢查 drift-hunt `evidence` 阻擋數並開落檔核對內容——阻擋數非零或落檔仍列未修阻擋也停止，MUST NOT 把 `COMPLETED` 當無阻擋。**兩步打勾前均 SHALL 核對 evidence 內 event 讀回行確為本次寫入**（比對 marker 值與本次呼叫識別串），不得以舊票根充數。
+**子流程結果契約（step 2/3 打勾前 SHALL 核對，非事後補查）**：消費 `/sle:review` 與 `/sle:drift-hunt` 的固定六欄結果 block 前，先驗證欄位順序、唯一性、合法 `status/pause_reason` 與要求席位完整性。收到 `status: PAUSE`、或結果結構無法解析、`COMPLETED` 缺 evidence/verdicts 時，立即停止；ship 不得自行降級、繼續或把 `COMPLETED` 當審查通過。**step 2 打勾前**另 SHALL 檢查 review `verdicts`——任一席非 PROCEED 仍依既有 FAIL→PAUSE 紀律，MUST NOT 把 `COMPLETED` 當審查通過。**step 3 打勾前**另 SHALL 檢查 drift-hunt `evidence` 阻擋數並開落檔核對內容——阻擋數非零或落檔仍列未修阻擋也停止，MUST NOT 把 `COMPLETED` 當無阻擋。
 
 **task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 skill）。
 
@@ -59,7 +59,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 **REVIEW_INPUT 走 file-path mode**：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff）→ `mkdir -p <cwd>/.rsx/run/tmp && git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt`（mkdir 前綴必加、init 不預建 ignored 目錄）→ REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus、不貼 diff 全文。
 `/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律，ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
 
-**SHALL append guard event**：review 完成 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"ship","change":"<name>"}'`；否則第 6 步 commit 會被 PreToolUse hook 擋。
+review 是否完成不再寫外部事件，純由本次呼叫的 `COMPLETED`/`PAUSE` 回傳結果與 step 2 打勾前的核對紀律把關（見上方「子流程結果契約」）。
 
 ## 3. 漂移獵人驗掃（SHALL、不可省）
 
@@ -69,7 +69,7 @@ ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「�
 
 **probe `Reviewed` 寫回責任**：本步是 drift-hunt 的合法內部呼叫（非 ad-hoc），若掃描觸及 `experiments/probe-<slug>/` 且核實無未解 confirmatory 宣稱或已完成升級，SHALL 由 ship 主代理（非 drift-hunt 的 hunter 子代理）依既有規則寫回 `Reviewed: yes`；發現未解宣稱則維持/補 `Reviewed: no` 並視為本步驟需處理的漂移項。
 
-**SHALL append guard event**：drift-hunt 完成 SHALL append `drift_hunt_done` ship 事件；否則第 6 步 commit 會被 PreToolUse hook 擋。
+drift-hunt 是否完成不再寫外部事件，純由本次呼叫的 `COMPLETED`/`PAUSE` 回傳結果與 step 3 打勾前的核對紀律把關（見上方「子流程結果契約」）。
 
 ## 4. 唯一機械關卡
 

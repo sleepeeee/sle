@@ -39,7 +39,7 @@ plan = propose 一頁計劃 → drift-hunt+review 自動收斂迴圈 → 你拍�
 >
 > **打勾語義**：打勾 = 每完成一步在對話內明文報告、非改檔、`[ ]` 僅視覺參考。
 > **定位**：plan 打勾**純提示層**（plan 無機械閘門、靠 LLM 自律 + 固定結果 block 與語義停損）；
-> 不像 ship 第 2/3 步有 commit hook 兜底。本表是流程 anchor、非機械驗證器。
+> 本表是流程 anchor、非機械驗證器。
 
 ## 0. 開場探測（PAUSE 後重新呼叫的防呆）
 
@@ -109,7 +109,7 @@ propose 完成（或第 0 步探測後跳過）
 
 **review finding ledger 與出口驗證分流**（供 (e) 交叉抽核，純提示層證據檔、MUST NOT 構成機械 gate）：
 - **每輪落 ledger**：主代理 SHALL 在每輪時間點 2 判定前，以 mkdir-safe 自舉建立 `<cwd>/.rsx/run/review-ledger/`（不要求 init 預建），把本輪整合後的 review finding ledger 落到含不可重複 `invocation_id` 的 `<change>-<invocation_id>-<round>.md`；同名路徑已存在 MUST 改用新唯一 id、不覆寫。此為提示層證據檔、不新增 script/hook/state machine。
-- **ID 碰撞檢查**：產生 `invocation_id` 後 SHALL 先對 `INDEX.md` 與既有 ledger 檔做唯一性／歧義碰撞檢查；ID 已存在或 INDEX 對同一 ID 有歧義時 **fail-closed**、不進 (e) 判定——review command 仍回普通固定六值 block，由 plan caller 在 block 外產生 `plan_stop_reason: ledger-verification-failed`（MUST NOT 寫入 review/drift-hunt 固定六值 `pause_reason`）。
+- **ID 碰撞檢查**：產生 `invocation_id` 後 SHALL 先對 `INDEX.md` 與既有 ledger 檔做唯一性／歧義碰撞檢查；ID 已存在或 INDEX 對同一 ID 有歧義時 **fail-closed**、不進 (e) 判定——review command 仍回普通固定六值 block，由 plan caller 在 block 外產生 `plan_stop_reason: ledger-verification-failed`（MUST NOT 寫入 review/drift-hunt 固定五值 `pause_reason`）。
 - **INDEX**：每次 invocation SHALL 在 `<cwd>/.rsx/run/review-ledger/INDEX.md` append `invocation_id / change / terminal_ledger_path / terminal_status`，供後續 invocation 精確定位前一 invocation 的 terminal ledger、不靠 mtime 推測。
 - **ledger schema**：invocation 識別、round、每個要求席位的 `seat / verdict / findings_checked / new_true_count` 摘要，及逐條 finding 的 `seat / finding_ref / source_path / source_ref / outcome / prior_evidence / verification`；`outcome` 限 `new-true`／`repeat`／`rejected`；`source_path/source_ref` 指向該席位原始 review 輸出或 trace 的絕對路徑與條目；`findings_checked` 必須等於該席位逐條列數（沒有 finding 也 SHALL 明列 `findings_checked: 0`）。`repeat` 每列 MUST 附本 invocation 既往 ledger 或 drift-hunt 報告的絕對路徑與條目、並在 `verification` 明列可核對的等價鍵／failure scenario；缺逐條來源、prior row 或等價鍵時 MUST 以 `new-true` 計、不得用自由文字壓成 repeat，`rejected` 必須寫查證理由。ledger 缺席位、逐條 outcome、source_path/source_ref、prior evidence、verification 或 summary 與逐條列數不相等時，該輪不得計入 (e)。
 - **出口驗證輪的 REVIEW_INPUT**：必須含候選兩輪 ledger、原始 review trace 與 source_ref，並以 Markdown 標籤明列每份 ledger／trace 的 `round / seat / role`（candidate 或 audit）`/ source_ref` 對應關係；平面未標註的檔案清單不算完整對帳資料。若本次是前 invocation (e) PAUSE 後續跑，前 invocation 最終 ledger 依 INDEX 精確定位、只作反造假稽核、不納入新基線。

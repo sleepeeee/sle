@@ -116,12 +116,12 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 
 ### 固定結果、查證與失效臂集合
 
-- 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`。派發前或預掃未完成時，阻擋數與落檔路徑寫 `none`；已取得的結果不得因 PAUSE 清空。`pause_reason` 為封閉枚舉，僅可為六值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification` / `guard-event-write-failed`，MUST NOT 自造新值，caller 收到列表外值一律 fail-safe `PAUSE`。
+- 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`。派發前或預掃未完成時，阻擋數與落檔路徑寫 `none`；已取得的結果不得因 PAUSE 清空。`pause_reason` 為封閉枚舉，僅可為五值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification`，MUST NOT 自造新值，caller 收到列表外值一律 fail-safe `PAUSE`。
 - drift-hunt 屬預掃非裁決，`verdicts` 欄放實際產出席位的結果標識，格式 `<席位名>: scan-complete（N 項）`（席位名為實際執行者 codex／gemini／claude／explore，依主駕駛路由——Claude 開車雙臂為 codex+gemini、Codex 開車雙臂為 claude+gemini；Explore 承接時另以 `replaces_arm` 表達佔位關係）；席位完整性對 drift-hunt 指本輪唯一要求席位有此結果標識。
-- active limit 與 review 相同；block 結構解析失敗、探索結果缺 `file/line/old_ref/why/type/scope` 六欄任一、空輸出或要求席位缺失，回 `required-review-seats-unavailable` 並不得寫 done event。任何 finding 的 `scope` 非 `current-change|unrelated|unknown` 時，視同格式不符、fail-safe 依既有 weak-verdict 紀律處理。`--arm` 顯式單臂失敗時 fail-loud，不降級。
+- active limit 與 review 相同；block 結構解析失敗、探索結果缺 `file/line/old_ref/why/type/scope` 六欄任一、空輸出或要求席位缺失，回 `required-review-seats-unavailable`。任何 finding 的 `scope` 非 `current-change|unrelated|unknown` 時，視同格式不符、fail-safe 依既有 weak-verdict 紀律處理。`--arm` 顯式單臂失敗時 fail-loud，不降級。
 - auto 序列遵守主駕駛路由的序列（Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→fail-safe PAUSE；見上「主駕駛偵測」段）；若本 invocation 的失效臂集合已含某臂，直接跳過並在 evidence 列前置跳過臂。若剩餘 CLI 本輪失敗，末端 fallback 依主駕駛：Claude 開車 Explore 的 `replaces_arm` 記實際失敗臂、雙 CLI 預先失效只派一個 Explore（`replaces_arm` 記原序列本輪首選但被跳過的臂、不可假裝完整雙臂）；Codex 開車無 Explore 構造、剩餘 CLI 均失效即回 `required-review-seats-unavailable` 的 `PAUSE`，不假裝有第三 floor。
 - literal finding 先 Grep，contract finding 讀邏輯；環境規則／不存在類 finding 必須記 `roots / patterns / result / classification`。構建 prompt 前把 cwd repo root、session active workspace roots、proposal Impact 絕對路徑所屬 repo root、`REVIEW_INPUT` 列出的檔案所屬 repo root、user 明列的 workspace roots、呼叫前既有 `SLE_GEMINI_EXTRA_DIRS` 的可觀察聯集分成「本輪必要 verification roots」與「已知但未被 finding 精確引用的其他 roots」；只有前者需搜尋或授權，後者僅供臂指出應補查、不得無條件遞迴搜尋（Gemini `--add-dir` 只接受目錄，授權轉最小可讀父目錄、只以子程序環境一次性傳入；路徑分隔用 `os.pathsep`）。`classification` 僅可為 `confirmed`（原文＋來源層級/適用範圍吻合）、`claim-refuted`（原文存在但適用範圍不吻合，或不存在類找到既有實體）、`unsupported-claim`（完整必要 roots 查無原文）、`not-yet-created`（proposal/tasks 明列將於實作階段建立）、`confirmed-absent`（完整必要 roots 搜尋後確認不存在）、`incomplete-verification`（必要 roots 無法解析或補不齊，先補齊重查仍不完整立即 PAUSE）。必要修法指向唯讀 target、明確不動項或 user 底線時回 `direction-conflict`，不得靜默駁回。
-- 只有落檔驗證表與 Verdict 段的阻擋數都可解析時才判定阻擋；兩者矛盾以落檔為準。落檔、暫存清理、append `drift_hunt_done` 事件、marker 讀回核對全成功才回 `COMPLETED`；任一完成側寫入或 marker 讀回失敗時回 `PAUSE` 與 `pause_reason: guard-event-write-failed`、evidence 記實際失敗對象；不修改 `sle_guard.py`。
+- 只有落檔驗證表與 Verdict 段的阻擋數都可解析時才判定阻擋；兩者矛盾以落檔為準。落檔與暫存清理全部成功才回 `COMPLETED`；落檔或清理失敗回 `PAUSE` 與 `pause_reason: incomplete-verification`、evidence 記實際失敗對象。
 
 ## 約束
 
@@ -134,5 +134,5 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 - drift-hunts/<id>.md 寫入完成
 - verdict 攤給 user。**若由 `/sle:plan` 自動迴圈內部呼叫，本條「攤給 user」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
 - 若是 `/sle:plan` 預掃 → verdict 寫入 `proposal.md` 連帶影響段；**在 `/sle:plan` 自動迴圈內每輪重跑時，SHALL 只反映本輪最新結果（覆寫，非累加），歷史細節查對應編號的 `.rsx/drift-hunts/` 檔**（單次預掃/ad-hoc 呼叫則正常寫入一次，無覆寫問題）
-- 若是 `/sle:ship` 驗掃 → 寫 guard event + 主代理依 type 分流驗證後修
-- **SHALL append guard event**：跑完 SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"drift_hunt_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`；hook 只查 `phase="ship"` 的事件（缺則 ship commit 被擋）
+- 若是 `/sle:ship` 驗掃 → 主代理依 type 分流驗證後修
+- drift-hunt 是否完成不再寫外部事件，純由本次呼叫的 `COMPLETED`/`PAUSE` 回傳結果與呼叫端（`/sle:plan`／`/sle:ship`）的提示詞紀律把關（SHALL 確認 drift-hunt 已完成才可進 ship commit，不由外部程式碼驗證）。

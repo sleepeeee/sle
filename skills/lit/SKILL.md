@@ -6,7 +6,7 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 # sle / lit — 文獻深探（搜 → 讀 → 建卡 → 入庫）
 
-> **工具型 skill**：獨立可呼叫、不參與 ship 事件閘門；正式承接 research pack `/research:explore` 職責，作為 sle 內建文獻研究能力的一環。
+> **工具型 skill**：獨立可呼叫、不參與 ship 收尾守門；正式承接 research pack `/research:explore` 職責，作為 sle 內建文獻研究能力的一環。
 > 前提：專案已 `/sle:init`（產物落 `.rsx/literature/`）。aero 入口 = `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（本機安裝；**不存在 → fail loud 提示「需安裝 aeroscholar-cli」**、不猜替代路徑）。
 > 架構：**主代理序列 IO、子代理並行認知**——凡碰共享資源（網路、既有卡、檔名空間）歸主代理序列；讀 PDF 建新卡歸子代理並行。
 

@@ -2,7 +2,7 @@
 
 抽出 ensure_upgrade_structure 內部所有 migration helpers：
 - latest.md → status.md + log.md atomic migration（cap-latest-md-zone-b）
-- v0.6.0 `.rsx/guard/` + `.rsx/council/` + `.sle/` → `.rsx/run/`（functional-state-no-git）
+- v0.6.0 `.rsx/council/` + `.sle/` → `.rsx/run/`（functional-state-no-git）；`.rsx/guard/` 整個丟棄（guard.jsonl 機制已移除、無讀者）
 - 既有 CLAUDE.md awareness directive 同步更新
 
 對 sle_init.py 的依賴用 **late import**（避免 circular）。本模組只被 sle_init.py 呼叫，
@@ -334,10 +334,11 @@ def _migrate_to_run(root: Path) -> bool:
     """functional-state-no-git v0.7.0（ADR-08 supersede ADR-07）：
 
     把 v0.6.0 functional state 搬出 git：
-      Step A：`.rsx/guard/` + `.rsx/council/` 下實檔 → `.rsx/run/`（git 自動 mark deleted）
+      Step A：`.rsx/council/` 下實檔 → `.rsx/run/`（git 自動 mark deleted）；`.rsx/guard/`（guard.jsonl
+        機制已隨機械閘門移除、無讀者）整個丟棄，不搬移內容
       Step B：若 `.sle/` 存在 → live/tmp 搬 `.rsx/run/`、`.sle/` rename `.sle.bak-<ts>-retired-N/`
 
-    idempotent：`.rsx/run/guard.jsonl` 已存在 + 舊路徑都不存在 → skip。
+    idempotent：`.rsx/guard/`、`.rsx/council/`、`.sle/` 皆不存在 → skip。
     失敗 fail-loud + rollback（bak.exists() 條件化 rmtree、防誤刪）。
 
     回 True 代表執行了遷移、False 代表 skip。
@@ -351,12 +352,10 @@ def _migrate_to_run(root: Path) -> bool:
     run = rsx / "run"
     run_council = run / "council"
     run_tmp = run / "tmp"
-    run_guard_jsonl = run / "guard.jsonl"
 
     # 偵測：是否有東西要搬？
     has_v06_state = (
-        (old_guard / "guard.jsonl").exists()
-        or (old_guard / ".gitkeep").exists()
+        old_guard.is_dir()
         or any(old_council.glob("log*.jsonl") if old_council.is_dir() else [])
         or (old_council / "traces").is_dir()
         or (old_council / ".gitkeep").exists()
@@ -364,8 +363,6 @@ def _migrate_to_run(root: Path) -> bool:
     has_sle = sle.is_dir()
 
     if not has_v06_state and not has_sle:
-        if run_guard_jsonl.exists():
-            return False
         return False  # 全新專案、無事可做
 
     phase("跑 functional-state-no-git migration(搬 functional state 出 git → .rsx/run/)")
@@ -377,16 +374,7 @@ def _migrate_to_run(root: Path) -> bool:
     moved: list[tuple[Path, Path]] = []  # (src, dst) for rollback
 
     try:
-        # === Step A：搬 v0.6.0 路徑（.rsx/guard/ + .rsx/council/）===
-        if (old_guard / "guard.jsonl").exists():
-            src = old_guard / "guard.jsonl"
-            dst = run_guard_jsonl
-            if dst.exists():
-                ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-                dst = run / f"guard.jsonl.from-v06-{ts}"
-            shutil.move(str(src), str(dst))
-            moved.append((src, dst))
-            phase(f"  + 搬 .rsx/guard/guard.jsonl → {dst.relative_to(root).as_posix()}")
+        # === Step A：搬 v0.6.0 路徑（.rsx/council/）；.rsx/guard/ 整個丟棄 ===
         if old_council.is_dir():
             for f in old_council.glob("log*.jsonl"):
                 if not f.is_file():
@@ -451,8 +439,7 @@ def _migrate_to_run(root: Path) -> bool:
                 pass
         raise SystemExit(
             f"sle_init _migrate_to_run 失敗：{exc!r}\n"
-            f"手動 migration 指令：mv .rsx/guard/guard.jsonl .rsx/run/ && "
-            f"mv .rsx/council/* .rsx/run/council/ && mv .sle .sle.bak-manual"
+            f"手動 migration 指令：mv .rsx/council/* .rsx/run/council/ && mv .sle .sle.bak-manual"
         )
 
 

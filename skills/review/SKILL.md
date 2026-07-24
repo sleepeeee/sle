@@ -102,13 +102,13 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 ### 固定結果與 invocation 斷路器
 
 - 每個出口都必須依序回傳唯一的 `status / failed_arm / evidence / replaces_arm / pause_reason / verdicts` block；`status` 只可為 `PAUSE` 或 `COMPLETED`，`PAUSE` 時 `pause_reason` 不得為 `none`，且已取得的 verdict 不得清空。
-- `pause_reason` 為封閉枚舉，僅可為六值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification` / `guard-event-write-failed`。出現無法歸類的新停止情境屬規格缺口、SHALL 先補規格，MUST NOT 自造新值；caller 收到列表外值一律 fail-safe `PAUSE`。
-- `verdicts` 必須與本輪要求席位一一對應、每席最多一筆。Explore 佔外部席位時標 `via-explore`；降信心自審標 `explore-self-review`，不得冒充外部席位。block 結構或席位驗證失敗時 fail-safe `PAUSE`，不得採信 event 或補寫 event。
+- `pause_reason` 為封閉枚舉，僅可為五值之一：`prompt-limit-too-small` / `prompt-exceeds-safety-target` / `required-review-seats-unavailable` / `direction-conflict` / `incomplete-verification`。出現無法歸類的新停止情境屬規格缺口、SHALL 先補規格，MUST NOT 自造新值；caller 收到列表外值一律 fail-safe `PAUSE`。
+- `verdicts` 必須與本輪要求席位一一對應、每席最多一筆。Explore 佔外部席位時標 `via-explore`；降信心自審標 `explore-self-review`，不得冒充外部席位。block 結構或席位驗證失敗時 fail-safe `PAUSE`。
 - `evidence` 每筆都記來源臂、exit code、訊號類型與匹配原文出處；只有 exit 7 或可分離的 quota/rate-limit/429 diagnostic 才能加入本次 invocation 的失效臂集合。一般失敗照實記錄，不斷路。
 - **verification roots 分組**：構建 prompt 前把 cwd repo root、session active workspace roots、proposal Impact 絕對路徑所屬 repo root、`REVIEW_INPUT` 列出的檔案所屬 repo root、user 明列的 workspace roots、呼叫前既有 `SLE_GEMINI_EXTRA_DIRS` 的可觀察聯集分成「本輪必要 verification roots」與「已知但未被 finding 精確引用的其他 roots」；只有前者需搜尋或授權，後者僅供臂指出應補查、不得無條件遞迴搜尋。Gemini `--add-dir` 只接受目錄，授權一律轉最小可讀父目錄、不得傳檔案路徑；本輪新增授權只以子程序環境一次性傳入，MUST NOT 寫回 session/user 持久環境；跨平台路徑分隔一律用 `os.pathsep`（Windows 為 `;`）。無法解析必要 root 分類 `incomplete-verification`。
 - **特殊 finding 查證**：審查臂提出「環境規則存在」或「檔案／實體不存在」類 finding 時，主代理 SHALL 先在本輪必要 verification roots 內以 Grep/Glob/Read/ls 查證、confidence 分數不算證據，再分類六種之一：`confirmed`（查到原文且來源層級/適用範圍吻合）、`claim-refuted`（查到原文但適用層級/agent/workspace/範圍不吻合，或不存在類找到既有實體）、`unsupported-claim`（完整必要 roots 查無原文）、`not-yet-created`（不存在類但 proposal/tasks 明列將於實作階段建立）、`confirmed-absent`（完整必要 roots 搜尋後確認不存在、記錄 patterns）、`incomplete-verification`（必要 roots 無法解析或補不齊，先補齊重查、仍不完整立即 PAUSE，不得空轉下一輪）。
 - auto/both 中已在集合的臂不得再次呼叫；只用 Explore 補原席位。兩 CLI 預先均失效時只派一個 Explore，`replaces_arm: none` 並回 `PAUSE`；一席補位後另一席再失敗不得派第二個 Explore。
-- 只有審查工作、暫存清理與 event 讀回核對全部成功，且 append 行含主代理生成的唯一 `marker` 並由 caller Grep 讀回吻合，才回 `COMPLETED`。完成側任一寫入（append `review_done`、暫存清理）或 marker 讀回失敗時，回 `PAUSE` 與 `pause_reason: guard-event-write-failed`、evidence 記實際失敗對象，MUST NOT 宣稱完成或留下可被 hook 採信的完成票根。不修改 `sle_guard.py`，機械驗證限制須在 evidence 誠實揭露。
+- 只有審查工作與暫存清理全部成功才回 `COMPLETED`；暫存清理失敗為 best-effort（stderr 印警告、不阻擋 COMPLETED——已無外部事件/票根需要保護完整性）。審查工作本身失敗依既有各專用 `pause_reason` 處理，不宣稱完成。
 - mid-run 只觀察進度；不得因 log 暫停成長提前 TaskStop。所有背景呼叫都必須 `TaskOutput(block=true)` 收尾。
 
 ## 約束
@@ -123,4 +123,4 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 - jsonl 紀錄完整
 - 無嚴重疑慮 → 進下一階段（plan→ship 或 ship→archive）
 - 有嚴重疑慮 → 回工修改、再跑一輪。**若由 `/sle:plan` 自動迴圈內部呼叫，本出口的「攤給 user / 回工修改再跑一輪」語意，交回 `/sle:plan` 自身定義的停止條件決定，不在此獨立觸發停點**
-- **SHALL append guard event**：跑完 review SHALL `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_guard.py append '{"event":"review_done","phase":"<plan|ship|adhoc>","change":"<name>"}'`；hook 只查 `phase="ship"` 的事件（缺則 ship commit 被擋）
+- review 是否完成不再寫外部事件，純由本次呼叫的 `COMPLETED`/`PAUSE` 回傳結果與呼叫端（`/sle:plan`／`/sle:ship`）的提示詞紀律把關（SHALL 確認 review 已完成才可進 ship commit，不由外部程式碼驗證）。
