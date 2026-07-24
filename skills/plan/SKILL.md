@@ -137,7 +137,7 @@ propose 完成（或第 0 步探測後跳過）
 - 已嘗試過的修法（每輪迭代 SHALL 累積記錄做了什麼修改 + 為何沒過，PAUSE 輸出直接引用這份累積記錄）
 - 每輪實際呼叫 `council.py` 產生的 log 路徑 + `elapsed_s`/`token_usage` 作為「確實執行過工具、非主代理幻想結果」的佐證；該輪若由 Explore 降級執行，改列 verdict 字數 + 執行時間點
 
-**per-arm log 合併**：由 `review.md` 第 4 步統一處理（只合併每次呼叫新增的行，含提早 exit 無新行的例外），此處不重複規則。
+**per-arm log 合併**：由 `review.md` 第 4 步統一處理（呼叫 `council.py --merge-log` 程式碼原生合併，非手動計算行數差），此處不重複規則。
 
 **呼叫 drift-hunt 與 review 時的內部覆寫**：迴圈內部呼叫 `/sle:review`/`/sle:drift-hunt` 時，這兩份文件自身的通用出口語意（「攤給 user」「回工修改、再跑一輪」）由本節定義的停止條件主導出口決策——含 (a)–(e) 態 1 判定（(e) 漂移枯竭僵持）、審查迴圈停損契約（因果惡化 Critical 或同根因連續 3 輪無實質進展）、出口驗證分流（`plan_stop_reason: ledger-verified-pause`／`ledger-verification-failed`，均在固定 review block 外 PAUSE、後者 MUST NOT 進態 3）、以及子流程明確 PAUSE；**MUST NOT 把本句讀成「只由態 1 與兩種停損主導」而漏掉 (e) 或兩個 `plan_stop_reason`**——`skills/review/SKILL.md`/`skills/drift-hunt/SKILL.md` 各自已加一句「若由 `/sle:plan` 迴圈呼叫則交回 plan 規則決定」澄清句，此處不重複覆寫。傳遞 invocation 失效臂集合給這兩份文件時，SHALL 以本次內部呼叫的 context 覆寫傳入，MUST NOT 偽裝成 user-facing `--arm` 顯式單臂參數（顯式單臂語意保留給使用者真的要強制單臂時用）。
 

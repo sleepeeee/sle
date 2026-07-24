@@ -40,16 +40,24 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 `muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse`——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
 weak verdict）對它不適配。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
-`log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 skills/review/SKILL.md、
-skills/drift-hunt/SKILL.md 合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
+`log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 `--merge-log`（見下）
+合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
 muse 專屬輸出保全（run_arm 內 `if COMMAND == "muse"` 分支，不影響 review/drift 的 default 行為）：
 timeout 時若已讀到 verdict 內容 → exit 回 0（非 4）、非 0 退出碼但有輸出 → 不轉 weak。
+
+## --merge-log（cut-prompt-duplication-and-grill-explore）
+把 per-arm log（`log.codex.jsonl`/`log.gemini.jsonl`/`log.claude.jsonl`）合併進 master
+`log.jsonl`，程式碼原生實作（固定枚舉三個 arm 名、不用 glob；跳過 `command=="muse"` 的行；
+以 `ts` 去重；per-arm 檔或 master 檔不存在時視為 0 行/空集合，不 crash）。取代原本由
+skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只需 `--cwd`，不需要
+`--command`/`--change`——合併邏輯只看每筆記錄自帶的 `command` 欄位，不需要知道 caller 是誰。
 
 ## 用法
     python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR] [--timeout 1200]
     python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
     python council.py --arm codex  --prompt-file MUSE.md --prompt-limit 0 --min-chars 0 \
         --early-fail-s 0 --timeout 300 --command muse
+    python council.py --merge-log [--cwd DIR]
     python council.py --self-check
 
 主代理在 skills/{review,drift-hunt,muse}/SKILL.md 內派發；雙臂並行用 background Bash + TaskOutput
@@ -527,13 +535,13 @@ def _is_rate_limited(stdout: str, stderr: str) -> bool:
 
 # ---- log + trace ----
 def _log(cwd: Path, rec: dict) -> None:
-    """寫 per-arm jsonl 防雙臂並行 race；主代理整合階段合併到 master `.rsx/run/council/log.jsonl`。
+    """寫 per-arm jsonl 防雙臂並行 race；`--merge-log` 原生合併到 master `.rsx/run/council/log.jsonl`。
 
     v0.7.0：functional state 全 ignored、路徑改 `.rsx/run/council/`（functional-state-no-git、
     ADR-08 supersede ADR-07）。mkdir(parents=True) 自舉、init 不預建。
 
     add-muse-command：每筆 rec 一律補 `command`（不覆蓋呼叫端已顯式帶的值），供
-    skills/review/SKILL.md、skills/drift-hunt/SKILL.md 合併時過濾掉並行跑的 muse 行。
+    `_merge_log()` 合併時過濾掉並行跑的 muse 行。
     """
     d = cwd / ".rsx" / "run" / "council"
     d.mkdir(parents=True, exist_ok=True)
@@ -541,6 +549,56 @@ def _log(cwd: Path, rec: dict) -> None:
     rec.setdefault("command", COMMAND)
     with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# cut-prompt-duplication-and-grill-explore：固定枚舉、不用 glob（避免誤吃 master log 自己
+# 或 self-check 遺留的雜項 jsonl 檔）。
+_MERGE_ARMS = ("codex", "gemini", "claude")
+
+
+def _merge_log(cwd: Path) -> int:
+    """把 per-arm log 合併進 master `.rsx/run/council/log.jsonl`，程式碼原生實作、不靠 AI 手動組 JSON。
+
+    跳過 `command == "muse"` 的行（防與 `/sle:muse` 並行跑時誤併）；以 `ts` 去重，只 append
+    本次真正新增的行。per-arm 檔或 master 檔不存在時視為 0 行 / 空去重集合，不 raise。
+    """
+    d = cwd / ".rsx" / "run" / "council"
+    master = d / "log.jsonl"
+    seen_ts: set[str] = set()
+    if master.exists():
+        for line in master.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                seen_ts.add(json.loads(line).get("ts", ""))
+            except (json.JSONDecodeError, ValueError):
+                continue
+    new_lines: list[str] = []
+    for arm in _MERGE_ARMS:
+        per_arm = d / f"log.{arm}.jsonl"
+        if not per_arm.exists():
+            continue
+        for line in per_arm.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if rec.get("command") == "muse":
+                continue
+            ts = rec.get("ts", "")
+            if ts in seen_ts:
+                continue
+            seen_ts.add(ts)
+            new_lines.append(json.dumps(rec, ensure_ascii=False))
+    if new_lines:
+        d.mkdir(parents=True, exist_ok=True)
+        with master.open("a", encoding="utf-8") as f:
+            for line in new_lines:
+                f.write(line + "\n")
+    print(f"[MERGE-LOG] merged {len(new_lines)} new line(s) into {master}")
+    return 0
 
 
 def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: str) -> str:
@@ -1024,7 +1082,34 @@ def _self_check() -> int:
             else:
                 os.environ[k] = v
 
-    print("council.py self-check OK (20 cases passed)")
+    # 21. --merge-log（cut-prompt-duplication-and-grill-explore）：固定枚舉、排除 muse、ts 去重、缺檔不 crash
+    with tempfile.TemporaryDirectory() as td:
+        council_dir = Path(td) / ".rsx" / "run" / "council"
+        council_dir.mkdir(parents=True)
+        # (e) master 與 per-arm 皆不存在時應正常回 0、不 crash（不預先建立任何檔案）
+        rc = _merge_log(Path(td))
+        assert rc == 0, "merge-log：master/per-arm 皆不存在時應正常回 0，不 crash"
+
+        # (a)(b) 正常合併 + 排除 muse 行
+        codex_rec = {"ts": "2026-01-01T00:00:00.000001+00:00", "arm": "codex", "command": "review", "exit": 0}
+        muse_rec = {"ts": "2026-01-01T00:00:00.000002+00:00", "arm": "codex", "command": "muse", "exit": 0}
+        with (council_dir / "log.codex.jsonl").open("w", encoding="utf-8") as f:
+            f.write(json.dumps(codex_rec) + "\n")
+            f.write(json.dumps(muse_rec) + "\n")
+        # (d) gemini/claude 對應 per-arm 檔不存在（單臂模式）應直接跳過、不 crash
+        rc = _merge_log(Path(td))
+        assert rc == 0, "merge-log：單臂模式缺其他 arm per-arm 檔應正常回 0"
+        master_lines = (council_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(master_lines) == 1, f"merge-log：應只合併 1 行（排除 muse），實際 {len(master_lines)}"
+        assert json.loads(master_lines[0])["command"] == "review", "merge-log：合併進主檔的應是 review 那行、非 muse"
+
+        # (c) 重複呼叫不重複合併（ts 去重）
+        rc = _merge_log(Path(td))
+        assert rc == 0
+        master_lines2 = (council_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(master_lines2) == 1, f"merge-log：重複呼叫不應重複合併，實際 {len(master_lines2)} 行"
+
+    print("council.py self-check OK (21 cases passed)")
     return EXIT_OK
 
 
@@ -1045,9 +1130,14 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt / muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--merge-log", action="store_true",
+                    help="把 per-arm log 合併進 master log.jsonl（程式碼原生實作，只需 --cwd）。"
+                         "cut-prompt-duplication-and-grill-explore 加")
     a = ap.parse_args()
     if a.self_check:
         return _self_check()
+    if a.merge_log:
+        return _merge_log(Path(a.cwd).resolve())
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
     global COMMAND, EARLY_FAIL_S, MIN_VERDICT_CHARS

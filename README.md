@@ -104,16 +104,7 @@ CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（�
 `/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行）。`--command` 預設 `review`（向後相容，
 不影響既有 live/trace 檔名）。
 
-Exit codes（council.py → 主代理降級判斷）：
-
-| exit | 意義 | 主代理動作 |
-|---|---|---|
-| 0 | ok（verdict ≥ 50 字；muse 傳 `--min-chars 0` 則任何非空輸出皆算） | 採信 |
-| 3 | CLI/runtime 不可用 / 預檢失敗 / transport fail | 降級 |
-| 4 | timeout（**muse 例外**：已讀到內容時改回 0，保全部分輸出、不觸發降級） | 降級 |
-| 5 | weak verdict（rc 0 但 < 50 字；**muse 傳 `--min-chars 0` 免疫**） | 視情況採信或重派 |
-| 6 | rate-limit（retry 一次仍失敗） | 降級 |
-| 7 | silent-arm（60s 0 event/chunk；**muse 傳 `--early-fail-s 0` 關閉**） | 降級 |
+Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫，timeout 已讀到內容時改回 0。完整分類的唯一參考版在 `skills/about/SKILL.md`，各呼叫端只需知道「≥3 就降級」這條操作規則。
 
 Log / trace 位置（v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、`.sle/` 完全 retire）：
 
@@ -122,7 +113,7 @@ v0.7.0：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、**不進 g
 | 檔 | 用途 |
 |---|---|
 | `.rsx/run/council/log.<arm>.jsonl` | 各臂 per-arm 結構化 log |
-| `.rsx/run/council/log.jsonl` | master log（主代理整合階段合併） |
+| `.rsx/run/council/log.jsonl` | master log（`council.py --merge-log` 原生合併，非主代理手動整合） |
 | `.rsx/run/council/traces/<ts>-<arm>.log`（muse：`<ts>-muse-<arm>.log`） | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
 | `.rsx/run/council/live.<arm>.log` + `live.codex.err.log`（muse：`live.muse.<arm>.log`） | mid-run live tee（`tail -f` 看進度） |
 | `.rsx/run/tmp/*` | git diff 暫存、review/ship/drift-hunt prompt 暫存 |

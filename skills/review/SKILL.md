@@ -20,13 +20,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 
 ## 主駕駛偵測 → 臂集合（依 `council-arm-routing` spec，防自審）
 
-召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）。三態（單一 SSOT = `council-arm-routing` spec，此處不重述臂集合字串）：
-
-| 主駕駛偵測 | 臂集合 | 降級末端 fallback |
-|---|---|---|
-| 有 `CLAUDECODE` env（Claude Code 開車） | **codex ‖ gemini** | `Agent(subagent_type="Explore")`（Claude 專屬構造） |
-| 無 `CLAUDECODE` 且確認 Codex（有 `CODEX_THREAD_ID` env、`CODEX_MANAGED_*` 佐證） | **claude ‖ gemini** | **無 Explore 構造**、雙 CLI 均失效 SHALL fail-safe `PAUSE`（`required-review-seats-unavailable`）、不假裝自審 |
-| 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式 `--arm`，MUST NOT 靜默當 Codex 召 claude‖gemini |
+召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）——臂集合與降級末端 fallback 依 `council-arm-routing` spec（單一 SSOT，此處不重述臂集合字串）。
 
 > **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
 >
@@ -79,7 +73,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 - exit 0 → 拿單臂 verdict 進 step 3。
 - exit ≥ 3 → **fail loud**、回報「<arm> 臂 exit=N、user 顯式指定不降級」+ 附 council.py 印的 `[ARM-*]` 訊息（含 stderr_head 前 500 字）、結束。
 
-> **exit code 完整對照**：3=CLI/runtime 不可用、4=timeout、5=weak verdict、6=rate-limit（retry 一次仍失敗）、7=silent-arm（60s 0 event/chunk）。所有 ≥ 3 皆走降級鏈；精準分類訊息已包在 council.py `[ARM-*]` stderr_head 中可靠拿到。
+> exit ≥ 3 = 該臂失敗、走降級鏈，根因見 council.py `[ARM-*]` stderr_head。
 
 ### 3. 主代理整合 verdict
 
@@ -96,7 +90,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 
 - council.py 自動寫 per-arm 檔（`.rsx/run/council/log.codex.jsonl` / `.rsx/run/council/log.gemini.jsonl`）防雙臂並行行交錯（所有 runtime state 全 ignored 落 `.rsx/run/`）
 - 每筆 log rec 含：`arm` / `status` / `exit` / `elapsed_s` / `chars` / `retry_count`（rate-limit retry 過幾次）/ `stderr_head`（前 500 字）/ `trace_path`（指向 `.rsx/run/council/traces/<ts>-<arm>.log`，**只保存 prompt head 而非完整 prompt**（同 council.py trace size cap 與 active prompt limit 紀律一致）——PAUSE 後新對話 session 若需重建「之前卡在哪」的細節，SHALL 讀取歷史輪次 log rec 的 `trace_path` 取得可用片段，不需另建新的持久化機制）/ `token_usage`（codex --json 拿到的 input/output/reasoning/cached）/ `report60s_chars`（60s snapshot 字數）/ `unknown_event_lines`（JSONL parse fail 行數）
-- 主代理整合階段 SHALL 讀兩 per-arm 檔合併 append 主 `.rsx/run/council/log.jsonl`、單線寫無 race。**per-arm 檔為專案全域累積檔**（跨所有 change / 所有呼叫持續 append，且 `/sle:muse` 也寫同一份 per-arm 檔），故不論本次是獨立呼叫、`/sle:ship` 呼叫、或 `/sle:plan` 自動迴圈的某一輪，一律 SHALL **只合併本次執行新增的行、且 SHALL 排除 `rec.get("command") == "muse"` 的行**（muse 若與本次 review 並行跑，行數差合併法可能誤併 muse 的行、污染 verdict/gate；每筆 rec 皆含 `command` 欄位，council.py 預設寫 `"review"`）（呼叫前先記下各 per-arm 檔的行數 / 最後一筆 `ts`，呼叫後只取新增部分），MUST NOT 重複合併呼叫前就已存在的舊行。**若某臂本次呼叫提早 exit（如 prompt 超限）而未寫入新行**，該臂本次無新行可合併，MUST NOT 誤把呼叫前就存在的舊行當成本次結果，改由主代理 append 一筆簡化記錄（單行合法 JSON，`json.dumps` 或等效方式產生，MUST NOT 帶 Markdown code fence 或跨行格式化；欄位 `exit` 對齊 council.py 自動寫入記錄的命名，非 `exit_code`；**SHALL 帶 `"command": "review"`**，否則後續按 command 過濾時會被誤篩除），格式：`{"ts": "<當前 ISO 時間戳>", "arm": "<arm>", "command": "review", "change": "<change-name，ad-hoc 呼叫則填描述>", "status": "early_exit", "exit": <council.py 印出的 exit 碼>, "stderr_head": "<[ARM-*] 訊息前 500 字>"}`
+- 主代理整合階段 SHALL 呼叫 `python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --merge-log --cwd <cwd>` 把 per-arm 檔合併進主 `.rsx/run/council/log.jsonl`——合併、排除 `/sle:muse` 並行寫入的行、`ts` 去重全部由 council.py 原生實作，MUST NOT 手動讀取 per-arm 檔、手算行數差、手動組 JSON 字串 append。
 - Explore fallback verdict（council.py 沒寫）主代理 SHALL 先把 Explore 回覆的 verdict 全文寫入 `.rsx/run/council/traces/<ts>-explore-fallback.log`（純文字，同 council.py trace 檔的角色，供事後或新 session 重建細節），再 append 主 log（**單行合法 JSON**，`json.dumps` 或等效方式產生，MUST NOT 帶 Markdown code fence 或跨行格式化，避免破壞 `log.jsonl` 的 JSONL 格式；**SHALL 帶 `"command": "review"`**，同上理由），格式：`{"ts": "<當前 ISO 時間戳>", "arm": "explore-fallback", "command": "review", "change": "<change-name，ad-hoc 呼叫則填描述>", "exit": null, "verdict_chars": <len>, "trace_path": "<剛寫入的 trace 檔路徑>", "fallback_reason": "<arm-failed reason 含對應 stderr_head>"}`
 
 ### 固定結果與 invocation 斷路器

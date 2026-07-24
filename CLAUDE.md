@@ -43,7 +43,7 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 ## 工具與審查
 
-council dispatch 的實作細節、exit code、env vars、log／trace 路徑以 `scripts/council.py`、README 與 `skills/{review,drift-hunt,muse}/SKILL.md` 為準。雙 repo 呼叫時，`--cwd` 指向有 `.rsx/` 的治理 repo；要審查源碼 repo，prompt 列絕對路徑，必要時用 `SLE_GEMINI_EXTRA_DIRS`。
+council dispatch 的實作細節、env vars、log／trace 路徑以 `scripts/council.py`、README 與 `skills/{review,drift-hunt,muse}/SKILL.md` 為準；exit code 完整分類的唯一權威版在 `skills/about/SKILL.md`。雙 repo 呼叫時，`--cwd` 指向有 `.rsx/` 的治理 repo；要審查源碼 repo，prompt 列絕對路徑，必要時用 `SLE_GEMINI_EXTRA_DIRS`。
 
 常用檢查：
 

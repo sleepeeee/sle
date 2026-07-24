@@ -17,13 +17,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
 
 ## 主駕駛偵測 → 臂集合（依 `council-arm-routing` spec，防自審）
 
-召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 以與主駕駛同源的臂當首發**（防自審）。三態（單一 SSOT = `council-arm-routing` spec，此處不重述臂集合字串）：
-
-| 主駕駛偵測 | 序列首臂 / 次臂 | 末端 fallback |
-|---|---|---|
-| 有 `CLAUDECODE` env（Claude Code 開車） | **codex → gemini** | `Agent(subagent_type="Explore")`（Claude 專屬構造） |
-| 無 `CLAUDECODE` 且確認 Codex（有 `CODEX_THREAD_ID` env、`CODEX_MANAGED_*` 佐證） | **claude → gemini** | **無 Explore 構造**、雙 CLI 均失效 SHALL fail-safe `PAUSE`（`required-review-seats-unavailable`）、不假裝自審 |
-| 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式 `--arm`，MUST NOT 靜默當 Codex |
+召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 以與主駕駛同源的臂當首發**（防自審）——序列首臂/次臂與末端 fallback 依 `council-arm-routing` spec（單一 SSOT，此處不重述臂集合字串）。
 
 > **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
 >
@@ -66,7 +60,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]  預�
    - **Claude 開車** → `Agent(subagent_type="Explore")` 餵同份 prompt（已替換 placeholder 的內容）跑、frontmatter `hunter: claude-explore-fallback`
    - **Codex 開車無 Explore 構造** → **fail-safe `PAUSE`**（`required-review-seats-unavailable`）、不假裝有第三 floor
 
-> **exit code 完整對照**：3=CLI/runtime 不可用、4=timeout、5=weak verdict、6=rate-limit（retry 一次仍失敗）、7=silent-arm（60s 0 event/chunk）。降級觸發 = exit ≥ 3；精準分類訊息已包在 council.py 印的 `[ARM-*]` stderr_head（含 stderr 前 500 字）、主代理 SHALL 用該訊息給 user 看根因、不另猜。
+> exit ≥ 3 = 該臂失敗、走降級鏈，根因見 council.py 印的 `[ARM-*]` stderr_head（含 stderr 前 500 字）、主代理 SHALL 用該訊息給 user 看根因、不另猜。
 
 #### codex / gemini（強制單臂）
 

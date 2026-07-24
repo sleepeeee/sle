@@ -14,13 +14,7 @@ description: 卡關、需要異質視角時可主動召（召雙臂前告知成�
 
 ## 0. 主駕駛偵測 → 臂集合（依 `council-arm-routing` spec，防自審）
 
-召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）。三態（單一 SSOT = `council-arm-routing` spec，此處不重述臂集合字串）：
-
-| 主駕駛偵測 | 臂集合 | 降級補位 |
-|---|---|---|
-| 有 `CLAUDECODE` env（Claude Code 開車） | **codex ‖ gemini** | 任一臂 exit ≥ 3 補 1 個 `Agent(subagent_type="Explore")`（Claude 專屬構造）、誠實標明視角減少 |
-| 無 `CLAUDECODE` 且確認 Codex（有 `CODEX_THREAD_ID` env、`CODEX_MANAGED_*` 佐證） | **claude ‖ gemini** | **無 Explore 構造**、單臂降級或雙 CLI 均失效則 fail-safe `PAUSE`、不假裝雙視角 |
-| 兩者都不確認（CI / 純 shell / 其他 harness） | — | **fail loud**、要求 user 顯式指定臂，MUST NOT 靜默當 Codex |
+召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）——臂集合與降級補位依 `council-arm-routing` spec（單一 SSOT，此處不重述臂集合字串）。
 
 > **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
 >
