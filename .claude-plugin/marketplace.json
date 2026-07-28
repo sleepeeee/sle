@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.7.27：/sle:muse 的降級補位改為引用統一階梯（一臂掛補一個、兩臂掛補兩個，不縮成單一視角），CLAUDE.md 的 exit code 權威版指向 skills/about/references/council.md。 Simple Lazy Engineering：以 OpenSpec/opsx 為底；plan 先跑 opsx:propose 建立／接續相符 change，再 drift-hunt → review，最多五輪。僅可驗收的 Minor CONDITIONAL 殘項接 ship；高風險則 PAUSE。drift-hunt 非阻擋，外部審查臂失敗由等權 subagent 補位。explore 六動作全跑無快速通道、muse 必跑；外部臂降級維持席位數量。skill 文件依 Anthropic skill authoring 最佳實踐撰寫，細節下沉 references/ 按需載入。",
+  "description": "v0.7.28：/sle:muse 刪除 SKILL.md 內的 prompt 長度手算（多項減法＋負索引切片），改為一句話說明意圖；四處降級階梯指路與 review 的可執行腳本路徑改成可解析形式；scripts/council.py 未改動。 Simple Lazy Engineering：rsx 的極簡 Claude Code plugin，以 OpenSpec/opsx 為底。explore 六動作全跑、沒有快速通道，muse 必跑；explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review 與 drift-hunt 兩個守門工具。review 是唯一阻擋點，drift-hunt 只提供連帶影響資訊；外部審查臂失敗時由等權 subagent 補位、維持席位數量。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.7.27：/sle:muse 的降級補位改為引用統一階梯（一臂掛補一個、兩臂掛補兩個，不縮成單一視角），CLAUDE.md 的 exit code 權威版指向 skills/about/references/council.md。 opsx:propose → drift-hunt → review（最多五輪）→ ship；Minor CONDITIONAL 殘項可帶入 tasks，高風險 PAUSE；drift-hunt 非阻擋，受影響的已通過席位做 delta review，外部審查臂失敗由等權 subagent 補位。explore 六動作全跑、muse 必跑；skill 文件精簡化，explore/about 細節放 references/。",
+      "description": "v0.7.28：/sle:muse 刪除 prompt 長度手算改為一句話；四處降級階梯指路與 review 可執行腳本路徑改成可解析形式；council.py 未改動。 Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 六動作全跑無快速通道、muse 必跑；opsx:propose 建立／接續 change → drift-hunt → review 收斂 → ship 實作歸檔；review 唯一阻擋、drift-hunt 非阻擋、外部臂失敗由 subagent 等權補位。",
       "source": "./",
       "category": "productivity"
     }

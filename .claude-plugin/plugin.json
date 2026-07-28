@@ -1,7 +1,7 @@
 {
   "name": "sle",
-  "version": "0.7.27",
-  "description": "v0.7.27：/sle:muse 的降級補位改為引用統一階梯（一臂掛補一個、兩臂掛補兩個，不縮成單一視角），CLAUDE.md 的 exit code 權威版指向 skills/about/references/council.md。 v0.7.26：explore 取消所有快速通道——六動作全跑（本地知識、外部搜尋、/sle:muse 異質視角必跑），提問須寫出具體差別／好處／代價，出口列出實際查了什麼；外部臂降級階梯統一為維持席位數量（一臂掛補一個、兩臂掛補兩個、subagent 壞先修環境）。skill 文件依 Anthropic skill authoring 最佳實踐撰寫，細節下沉 references/ 按需載入。",
+  "version": "0.7.28",
+  "description": "v0.7.28：/sle:muse 刪除 SKILL.md 內的 prompt 長度手算（多項減法＋負索引切片），改為一句話說明意圖；四處降級階梯指路與 review 的可執行腳本路徑改成可解析形式。scripts/council.py 未改動。 Simple Lazy Engineering：以 OpenSpec/opsx 為底；explore 六動作全跑無快速通道、muse 必跑；plan 先跑 opsx:propose 建立／接續 change，再 drift-hunt → review 收斂；僅可驗收的 Minor CONDITIONAL 殘項接 ship，高風險則 PAUSE。review 是唯一阻擋點，drift-hunt 只提供資訊；外部審查臂失敗由等權 subagent 補位、維持席位數量。",
   "author": {
     "name": "sleepeeee"
   },

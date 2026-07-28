@@ -18,7 +18,7 @@
 穩定路徑走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`。
 
 - **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ rate-limit 重試一次（exit 6）。
-- **gemini 臂**：prompt 長度預檢，超過 16k 字元是物理上限，預檢先降級而不是讓它炸在半路。
+- **gemini 臂**：prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
 - **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。
 - **structured trace**：`.rsx/run/council/traces/<ts>-<arm>.log`，含 token usage。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。

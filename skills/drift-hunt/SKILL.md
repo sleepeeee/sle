@@ -11,7 +11,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 ## 執行
 
 1. 讀取 `{{REVIEW_INPUT}}` 列出的絕對路徑，再建立 drift-hunt prompt。
-2. 依 `council-arm-routing` 使用可用掃描臂。外部臂失敗時照降級階梯補位：一臂掛派一個 subagent、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回，完整階梯見 `skills/about/references/council.md`。
+2. 依 `council-arm-routing` 使用可用掃描臂。外部臂失敗時照降級階梯補位：一臂掛派一個 subagent、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回，完整階梯見 [../about/references/council.md](../about/references/council.md)。
 3. 每條 finding 記 `file / line / old_ref / why / type / scope`；`type` 為 `literal` 或 `contract`，`scope` 為 `current-change`、`unrelated` 或 `unknown`。
 4. 主代理核實 finding 後，依既有模板落檔 `.rsx/drift-hunts/<change>.md`；同 change 重跑使用新檔名，不覆寫歷史。
 5. 回傳固定 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`。

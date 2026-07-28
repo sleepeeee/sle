@@ -27,18 +27,10 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
   晚喊完整保留方案核心特徵），不加 mode 標籤（守 `prompts/muse.md` 極簡定案）。
   可帶**相關檔案絕對路徑**供雙臂參考錨定（對話提及過的路徑 / `git status` 未 commit 的檔，上限約 5 個，
   非強制自讀）。
-- **動態尾部截斷**：先算模板 + `PROBLEM_AND_GOAL` + 檔案路徑的長度，餘額 = `max(0, 14000 − 該長度)`
-  （**SHALL 用 `max(0, ...)` 夾下限**——若模板開銷本身就 ≥ 14000，餘額算出負數時
-  `[-餘額:]` 在切片語意上會變成從正索引往後取、等於「幾乎不截斷」，反而讓總 prompt 大幅超出 gemini
-  16k 物理上限、被 council.py 預檢擋下 `_ArmUnavailable`、直接癱瘓 muse）；留 2000 buffer 防 Windows
-  argv 膨脹、對齊 gemini 16k 物理上限。`CURRENT_THINKING` 取 `[-餘額:]`（餘額 > 0 時，尾部對齊到最近的
-  換行）——保留**最新**思考，不是最前面；餘額 == 0 → `CURRENT_THINKING` 直接留空字串（極端情況下模板 +
-  路徑本身已逼近上限，寧可犧牲 thinking 內容也不讓呼叫直接失敗）。**餘額 == 0 時 SHALL 顯式判斷、不可
-  直接套用 `[-餘額:]` 切片公式**（`[-0:]` 在 Python 語意上等於全文、非空字串，是切片陷阱，需獨立分支
-  處理）。
+- **長度**：`CURRENT_THINKING` 先濃縮過再帶入。整份 prompt 上限 14000 字元，比 council.py 對 gemini 臂的 16000 預檢再留一段餘裕；那個預檢不是模型讀不下，是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制。
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
-- 替換進 `${CLAUDE_PLUGIN_ROOT}/prompts/muse.md`，寫入 `<cwd>/.rsx/run/tmp/muse-prompt.md`。
+- 替換進 `${CLAUDE_PLUGIN_ROOT}/prompts/muse.md`，寫入 `<cwd>/.rsx/run/tmp/muse-prompt.md`。寫出後量一次字元數；超過 14000 就把 `CURRENT_THINKING` 再濃縮、重寫此檔，再往下走。
 
 
 ## 2. 不改檔紅線機械化
@@ -58,7 +50,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；Windows ConPTY 偶有截斷風險時，`.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore")` 補該席位、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯見 `skills/about/references/council.md`。
+- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore")` 補該席位、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯見 [../about/references/council.md](../about/references/council.md)。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，
