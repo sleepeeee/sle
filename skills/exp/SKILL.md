@@ -22,7 +22,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 若判斷是 `probe-<slug>/` 批次探針，跳過下方六問設計站與 prereg 三欄，直接建立 README：第一行 `Trigger: ...`，第二行 `Status: active`。探針內部可自由保存過程檔；同名 slug 不可重開，須以新 slug 開新一批。Status 升級值中的 `<NN>` 是占位符，MUST 替換為實際 EXP 編號（如 `promoted-to-EXP-01`），不可留字面 `<NN>`。
 
-探針不得承載同時具備明確 `primary_metric`、baseline 比較、支撐決策三特徵的 confirmatory 結論；命中即升級正式 EXP，將 Status 改為 `promoted-to-EXP-<NN>`，新卡目的或 notes 寫「由 `probe-<slug>` 升級」，原 probe 不刪。**升級不豁免 EXP 卡自己的 prereg 先行紀律**：MUST NOT 把探針既有的探索性結果直接回填當成 `EXP-NN.md` 的確認性結果，仍須先過設計站或至少走一輪獨立的 prereg commit、其後才寫入結果 commit，否則 `/sle:review` 會判 prereg/result 時序倒置為 Critical。`Reviewed` 在 Status 首次變為 `concluded`／`promoted-to-EXP-<NN>` 時加 `Reviewed: no`；`/sle:ship`、`/sle:review` 抽查確認乾淨或已升級後，由呼叫端主代理寫回 `Reviewed: yes`（ad-hoc `/sle:drift-hunt` 只列建議、MUST NOT 改檔；`/sle:plan` 自動收斂迴圈內部呼叫本輪同樣 MUST NOT 寫回；hunter 永遠只讀）。`Reviewed: yes` 後視同封存，續添實質內容要新 slug；訂正舊內容須同步改回 `no`。
+探針不得承載同時具備明確 `primary_metric`、baseline 比較、支撐決策三特徵的 confirmatory 結論；命中即升級正式 EXP，將 Status 改為 `promoted-to-EXP-<NN>`，新卡目的或 notes 寫「由 `probe-<slug>` 升級」，原 probe 不刪。**升級不豁免 EXP 卡自己的 prereg 先行紀律**：MUST NOT 把探針既有的探索性結果直接回填當成 `EXP-NN.md` 的確認性結果，仍須先過設計站或至少走一輪獨立的 prereg commit、其後才寫入結果 commit，否則 `/sle:review` 會判 prereg/result 時序倒置為 Critical。`Reviewed` 在 Status 首次變為 `concluded`／`promoted-to-EXP-<NN>` 時加 `Reviewed: no`；`/sle:ship`、`/sle:review` 抽查確認乾淨或已升級後，由呼叫端主代理寫回 `Reviewed: yes`（ad-hoc `/sle:drift-hunt` 只列建議、MUST NOT 改檔；`/sle:plan` 自動審查迴圈內部呼叫本輪同樣 MUST NOT 寫回；hunter 永遠只讀）。`Reviewed: yes` 後視同封存，續添實質內容要新 slug；訂正舊內容須同步改回 `no`。
 
 
 ## 1. 設計站（六問，mode 分級）

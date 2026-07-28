@@ -1,12 +1,12 @@
 ---
 name: muse
-description: 卡關、需要異質視角時可主動召（召雙臂前告知成本）— 發想夥伴，補角度不出 verdict
+description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假設、晚喊補替代路徑與盲區。/sle:explore 第 5 動作固定跑一次；其餘時候卡關、想確認方向有沒有更好走法時也可以喊。產出當線索、不出 verdict、不擋流程。
 ---
 
-# sle / muse — 發想（非守門、非 verdict）
+# sle / muse — 發想（非阻擋、非 verdict）
 
 > 跟 `/sle:review`（批判、出 verdict、擋放行）不同：muse 是 **brainstorm**——借異質模型的腦袋換角度，
-> 產出當線索、user 過濾，不擋任何流程。純手動、獨立可呼叫，任何階段都能喊。
+> 產出當線索、user 過濾，不擋任何流程。`/sle:explore` 第 5 動作固定跑一次（拍板前），其他階段隨時可獨立呼叫。
 > 一個 skill 兩用法（靠喊的時機自分）：**早喊**＝思考還模糊、拆問題挑假設；
 > **晚喊**＝已有方案、補漏的替代路 / 盲區。哲學：ponytail、繁中溝通、識別符英文。
 
@@ -58,7 +58,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；Windows ConPTY 偶有截斷風險時，`.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → **降級補位依主駕駛**（見 §0）：**Claude 開車**補 1 個 `Agent(subagent_type="Explore")`、誠實標明視角減少；**Codex 開車無 Explore 構造** → 單臂降級或雙 CLI 均失效則 fail-safe `PAUSE`、不假裝雙視角。
+- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore")` 補該席位、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯見 `skills/about/references/council.md`。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，

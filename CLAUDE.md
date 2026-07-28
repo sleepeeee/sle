@@ -11,7 +11,7 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 ## 目錄與工作邊界
 
-- `skills/`：可分發的 plugin skills。
+- `skills/`：可分發的 plugin skills。SKILL.md 是主代理進來就讀的流程本體，寫給它看；細節放 `skills/<name>/references/*.md` 按需載入，引用只做一層深（從 SKILL.md 直接連到 reference，reference 不再往下轉），否則模型只會 head 前幾行。
 - `scripts/`：初始化、migration、council dispatch、index 輔助程式。
 - `hooks/`：Claude Code hook 與 self-check。
 - `prompts/`、`templates/`：可分發的 prompt／產出模板。
@@ -35,7 +35,8 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 ## 必須遵守的安全邊界
 
-- review／drift-hunt 是獨立守門；缺審查席位時要 fail-safe `PAUSE`，不可假裝自審或假造雙視角。完整 routing／輸出契約在對應 skill。ship 前 SHALL 確認兩者皆已完成——這是提示詞紀律要求（SKILL.md 的 SHALL/MUST NOT），不是機械驗證；不要假裝自審或跳過。
+- review 是唯一阻擋點；drift-hunt 只讀提供連帶影響資訊，不單獨阻擋 plan 或 ship。
+- 外部審查臂失敗時維持席位數量：一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 機制本身壞掉就先修執行環境再補回席位再繼續原任務。下一次 invocation 重新嘗試原臂。完整階梯是 `skills/about/references/council.md`，改動要同步 review／drift-hunt／muse／plan 的引用句。
 - 所有 SLE runtime state 寫到目標專案 `.rsx/run/`，不要寫 `.sle/`；`.rsx/run/` 是 ignored 工作狀態。
 - 產出專案知識資產放目標專案 `.rsx/` 對應子目錄；EXP 過程卡例外放目標專案根 `experiments/`，依 `skills/exp/SKILL.md` 白名單。
 - `status.md` 是交接唯一入口；handoff 不改 MISSION，內容要自足，不用只在前文才有意義的代稱。歷史查 `log.md`，待辦查 `BACKLOG.md`。
@@ -43,7 +44,7 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 ## 工具與審查
 
-council dispatch 的實作細節、env vars、log／trace 路徑以 `scripts/council.py`、README 與 `skills/{review,drift-hunt,muse}/SKILL.md` 為準；exit code 完整分類的唯一權威版在 `skills/about/SKILL.md`。雙 repo 呼叫時，`--cwd` 指向有 `.rsx/` 的治理 repo；要審查源碼 repo，prompt 列絕對路徑，必要時用 `SLE_GEMINI_EXTRA_DIRS`。
+council dispatch 的實作細節、env vars、log／trace 路徑以 `scripts/council.py`、README 與 `skills/{review,drift-hunt,muse}/SKILL.md` 為準；exit code 完整分類的唯一權威版在 `skills/about/references/council.md`。雙 repo 呼叫時，`--cwd` 指向有 `.rsx/` 的治理 repo；要審查源碼 repo，prompt 列絕對路徑，必要時用 `SLE_GEMINI_EXTRA_DIRS`。
 
 常用檢查：
 
@@ -54,4 +55,6 @@ python hooks/test_post_tool_use_index.py
 python scripts/lit_openalex.py --selfcheck
 ```
 
-非瑣碎變更完成後，依序使用 `/sle:review`、`/sle:drift-hunt`，再由 `/sle:ship` 收尾。self-check 綠只代表被測路徑綠；新增 CLI／hook／plugin 入口仍要親跑一次真實 invocation。
+`/sle:explore` 沒有快速通道：六動作全跑，本地知識盤點、外部搜尋與 `/sle:muse` 異質視角一律實際執行，只有工具故障才降級且要在出口明說。不要為它加回任何「已達成共識就跳過」的條款。
+
+`/sle:plan` 必須先以 `opsx:propose` 建立／接續相符的 OpenSpec change，再固定跑 `/sle:drift-hunt`、`/sle:review`；最多五輪是收斂預算，不是無條件放行：只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後交 `/sle:ship`，其餘高風險、方向衝突或資訊不足一律 `PAUSE`。self-check 綠只代表被測路徑綠；新增 CLI／hook／plugin 入口仍要親跑一次真實 invocation。

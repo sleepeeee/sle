@@ -1,130 +1,117 @@
 ---
 name: ship
-description: 實作要收尾歸檔時可主動建議 — 審查＋驗掃＋歸檔＋索引
+description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
 ---
 
-# sle / ship — 做 + 收尾（盡量自主）
+# sle / ship — 做 + 收尾
 
-> 前提：`/sle:plan` 已拍板。哲學：外科手術式修改、只動該動的。繁中溝通、識別符英文。
-> **追溯前提**：第 6 步寫入 `.rsx/`——若專案無 `.rsx/`，先 `/sle:init`（否則追溯寫入會失敗）。
+前提：`/sle:plan` 已完成並交接，使用者不需再次確認。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先跑 `/sle:init`。
 
-## 0. 完整流程總覽（進來先讀完這段，別急著動手）
+七步順序建立在 OpenSpec 的生命週期上。順序調換的後果是具體的：spec delta 會套用在還沒被審過的實作上，或是沒過 `validate` 的 change 被歸檔進 archive。
 
-ship = 固定 7 步序列 + 出口，順序不可調、**沒有一步能因「這次改動小」被自行跳過**。
-先讀懂整張圖，每步細節在對應章節按需展開（§N），做完一步回來打 [x]。
+| # | 步驟 | 完成條件 |
+|---|---|---|
+| 1 | **實作** — `opsx:apply` 照 `tasks.md` 做 | 測試過；同一測試連兩次失敗且假設可能錯 → PAUSE |
+| 2 | **審實作** — `/sle:review` | 所有要求席位 `PROCEED` |
+| 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
+| 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖） |
+| 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 兩者皆執行 |
+| 6 | **產出捕捉 + commit** | Finding/ADR/REF、status.md、log.md 寫完再 commit |
+| 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
 
-| # | 步驟 → 這步在做什麼 | 完成條件 / 紅線 | 打勾 | 細節 |
-|---|---|---|---|---|
-| 1 | **實作** → `opsx:apply` 照 tasks.md 做；debug 按根因順序；含訓練/評估 → 走 `/sle:exp` | 測試過；FAIL 連兩次且假設可能錯 → PAUSE 問 user | [ ] | §1 |
-| 2 | **雙臂審實作** → `/sle:review`（異質雙臂並行、臂集合依主駕駛）挑實作毛病 | 衝突攤牌 → 修；回 `COMPLETED` 且全席 `PROCEED` | [ ] | §2 |
-| 3 | **漂移獵人驗掃** → `/sle:drift-hunt` 找寫死舊路徑/失效引用/相容 | 落檔 `.rsx/drift-hunts/`；回 `COMPLETED` 且阻擋數為 0 | [ ] | §3 |
-| 4 | **機械關卡** → `openspec validate <change> --strict` | 通過（未配置 → 人工對齊、不死鎖） | [ ] | §4 |
-| 5 | **歸檔** → `opsx:sync` → `opsx:archive` | 兩者皆執行 | [ ] | §5 |
-| 6 | **產出捕捉 + commit** → Finding/ADR/REF（有門檻）、status.md、log.md | 寫完 → `git commit -m "sle ship: <change>"` | [ ] | §6 |
-| 7 | **Post-ship 兜底索引** → 前景呼叫 auto-index helper（standalone、與 hook 同鎖互斥） | mcall 不可用 → 略過、不卡收尾 | [ ] | §7 |
-| ✔ | **出口** → 一句話（做了什麼/結果/踩坑/追溯）+ 一句 retro | — | [ ] | 出口 |
+第 2、3 步是讓別的模型來看這次的 diff。跳過它們，這份改動就沒有任何外部視角看過——自己讀自己剛寫的程式碼，抓不到自己當初想錯的那個點。若真判斷某步不適用，明說是哪步、為什麼，讓使用者決定，不要默默略過。
 
-> 🔴 **不可跳過紅線**：step 2（review）、step 3（drift-hunt）是硬紅線，MUST NOT 因
-> 「改動小 / 有把握 / 趕時間」自行判斷可略——這兩步是否真的做過，純靠提示詞紀律要求（SHALL
-> 不可省），commit（step 6）前 SHALL 自行確認兩步皆已完成，不由外部程式碼驗證。**若真判斷某步不適用**：
-> SHALL 明說哪步、為什麼、徵得 user 同意才跳，不得默默省略。沒真跑卻聲稱完成視同違反契約。
->
-> **打勾語義**：打勾 = 每完成一步在對話內明文報告（如「✅ 第 2 步 review 完成」）、非改檔、`[ ]` 僅視覺參考。
-> **定位**：本表是**提示層第一道防線**（治判斷失誤/偷懶）；step 2/3 純提示層紀律、無機械兜底，
-> MUST NOT 因此輕看——不宣稱能防謊報（那屬 §4 openspec 機械關卡以外，本 change 已無其他機械層）。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層；先組出絕對路徑再執行，不要把含未替換變數的命令丟進 shell。
 
-## 1. 實作（Apply 紀律）
+## 1. 實作
 
-`opsx:apply` 照 `tasks.md` 做。**debug 卡住按順序查根因**，不憑感覺亂調參：
-重現 → 最小化 → 看中間輸出 → 對齊 prior work / 文件 → 回 `.rsx/knowledge/` 既有 REF。
+`opsx:apply` 照 `tasks.md` 做。debug 卡住時按順序查根因，不憑感覺調參：重現 → 最小化 → 看中間輸出 → 對齊 prior work / 文件 → 回 `.rsx/knowledge/` 既有 REF。
 
-**FAIL→PAUSE**：同一測試**連兩次失敗且假設可能本身就錯** → **停掉調參 loop**、交還控制：
-列「假設 vs 實測」衝突表 → 派子代理多角度驗證（理論 / 參考實作 / 替代策略）→ 整合後才改 spec/實作。不要無限試。
+plan 若在第五輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一般 task 完成並驗收。那不是豁免第 2 步的實作 review。
 
-> FAIL→PAUSE 卡關時，也可手動 `/sle:muse` 召異質雙臂補盲點（純選用、不改本流程）。
+**FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參 loop，列「假設 vs 實測」衝突表，派子代理從理論／參考實作／替代策略多角度驗證，整合後才改 spec 或實作。無限試下去只會把錯誤假設埋得更深。
 
-**實作預設派便宜模型 executor**：本步預設派便宜模型（Sonnet 級）executor 子代理照 `tasks.md` 執行；主代理任指揮官——給 tasks、驗收 diff、把關測試。四條收回主代理條件：(a) 微小改動（單檔、無邏輯分支的小修訂）——派工開銷大於節省，主代理直接做；(b) 派發失敗或環境不支援子代理——fallback 主代理、不停擺；(c) 涉架構級判斷、高風險操作、或需權限互動；(d) executor 測試失敗且非單純語法修復——主代理接管，防便宜模型盲目調參迴圈。**派發紀律**：子代理在獨立 context 工作、主代理無法中途攔截，派發時 SHALL 把退回條件（特別是 (d)：測試失敗即停、回報而非自行多輪試錯）明文寫進派發 prompt。第 2 步之後（review/drift-hunt/歸檔/產出捕捉）一律主代理執行。
+**實作派便宜模型 executor**：本步預設派 Sonnet 級 executor 照 `tasks.md` 執行，主代理給 tasks、驗收 diff、把關測試。四種情況收回主代理自己做：
 
-**多檔同步先列清單**：實作涉及多檔同步一致（版本號、描述、README、awareness、模板等）→ SHALL 動手前先列出完整同步清單——change 內落 `tasks.md`（追加 task 項）、ad-hoc 則動手前在對話明文列出——做完逐項核對，MUST NOT 邊做邊補。
+- 單檔、無邏輯分支的小修訂——派工開銷大於節省
+- 派發失敗或環境不支援子代理
+- 涉及架構級判斷、高風險操作，或需要權限互動
+- executor 測試失敗且不是單純語法修復——防便宜模型盲目調參
 
-**子流程結果契約（step 2/3 打勾前 SHALL 核對，非事後補查）**：消費 `/sle:review` 與 `/sle:drift-hunt` 的固定六欄結果 block 前，先驗證欄位順序、唯一性、合法 `status/pause_reason` 與要求席位完整性。收到 `status: PAUSE`、或結果結構無法解析、`COMPLETED` 缺 evidence/verdicts 時，立即停止；ship 不得自行降級、繼續或把 `COMPLETED` 當審查通過。**step 2 打勾前**另 SHALL 檢查 review `verdicts`——任一席非 PROCEED 仍依既有 FAIL→PAUSE 紀律，MUST NOT 把 `COMPLETED` 當審查通過。**step 3 打勾前**另 SHALL 檢查 drift-hunt `evidence` 阻擋數並開落檔核對內容——阻擋數非零或落檔仍列未修阻擋也停止，MUST NOT 把 `COMPLETED` 當無阻擋。
+子代理在獨立 context 工作、主代理無法中途攔截，所以派發 prompt 要寫明退回條件，特別是「測試失敗即停、回報而非自行多輪試錯」。第 2 步之後一律主代理執行。
 
-**task 含訓練 / 評估 / 數值實驗** → SHALL 以 `/sle:exp` 慣例執行（設計站 → 開卡 → 跑 → 收卡，細節見該 skill）。
+**多檔同步先列清單**：改動涉及多檔一致（版本號、描述、README、模板等）→ 動手前先列完整清單，change 內追加成 task、ad-hoc 則在對話列出。邊做邊補一定會漏掉最後一兩個檔。
 
-## 2. 雙臂審實作（SHALL、不可省）
+**含訓練 / 評估 / 數值實驗的 task** → 走 `/sle:exp` 慣例（設計站 → 開卡 → 跑 → 收卡）。
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
+## 2. 審實作
 
-跑 `/sle:review`（內部呼叫等同 `--arm auto = both`），frame = 審實作（注入 `{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」）。
-**REVIEW_INPUT 走 file-path mode**：先 `git add -N <untracked-in-scope>`（intent-to-add、讓未 track 新檔出現在 diff）→ `mkdir -p <cwd>/.rsx/run/tmp && git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt`（mkdir 前綴必加、init 不預建 ignored 目錄）→ REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus、不貼 diff 全文。
-`/sle:review` 內部已含 mid-run 觀察 + `TaskOutput(block=true)` 收尾紀律，ship 不重複描述。雙臂 verdict 衝突攤牌、整合 → 修。
+跑 `/sle:review`，`{{USER_FOCUS}}` = 「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。
 
-review 是否完成不再寫外部事件，純由本次呼叫的 `COMPLETED`/`PAUSE` 回傳結果與 step 2 打勾前的核對紀律把關（見上方「子流程結果契約」）。
+`REVIEW_INPUT` 走 file-path mode：
 
-## 3. 漂移獵人驗掃（SHALL、不可省）
+```bash
+git add -N <untracked-in-scope>        # intent-to-add，讓新檔出現在 diff
+mkdir -p <cwd>/.rsx/run/tmp            # init 不預建 ignored 目錄
+git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
+```
 
-跑 `/sle:drift-hunt`（內部呼叫等同 `--arm auto`），找實際漂移（寫死的舊路徑 / 失效引用 / 新舊相容問題）。
-**走 file-path mode**：REVIEW_INPUT 列改動檔絕對路徑 + diff 暫存檔（重用第 2 步的 `<cwd>/.rsx/run/tmp/<change>-diff.txt`、或重新生成；重新生成需先 `mkdir -p <cwd>/.rsx/run/tmp`）+ 摘要，不貼 diff 全文。
-落檔 `.rsx/drift-hunts/<change-name>.md`（同 change 重跑加序號 `-2` / `-3`）。主代理依 type 分流驗證後修。
+`REVIEW_INPUT` 列改動檔絕對路徑 + 上面的 diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。
 
-**probe `Reviewed` 寫回責任**：本步是 drift-hunt 的合法內部呼叫（非 ad-hoc），若掃描觸及 `experiments/probe-<slug>/` 且核實無未解 confirmatory 宣稱或已完成升級，SHALL 由 ship 主代理（非 drift-hunt 的 hunter 子代理）依既有規則寫回 `Reviewed: yes`；發現未解宣稱則維持/補 `Reviewed: no` 並視為本步驟需處理的漂移項。
+review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），先修執行環境再重跑；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席。席位有非 `PROCEED` 的 finding 就修，修完重審該席位。
 
-drift-hunt 是否完成不再寫外部事件，純由本次呼叫的 `COMPLETED`/`PAUSE` 回傳結果與 step 3 打勾前的核對紀律把關（見上方「子流程結果契約」）。
+## 3. 漂移掃描
 
-## 4. 唯一機械關卡
+跑 `/sle:drift-hunt` 找實際漂移：寫死的舊路徑、失效引用、新舊相容問題。同樣 file-path mode，重用第 2 步的 diff 暫存檔（或重新生成，記得先 `mkdir -p`）。
 
-`openspec validate <change> --strict` 通過。（openspec 不在 / 未配置 → LLM 人工合規對齊，**不死鎖 ship**。）
+落檔 `.rsx/drift-hunts/<change-name>.md`，同 change 重跑加序號 `-2` / `-3`。主代理依 type 分流驗證後修正或記錄。drift-hunt 提供資訊，放行判定在第 2 步。
+
+**probe `Reviewed` 寫回**：掃描觸及 `experiments/probe-<slug>/` 時，若核實無未解 confirmatory 宣稱或已完成升級，由 ship 主代理（不是 drift-hunt 的子代理）寫回 `Reviewed: yes`；發現未解宣稱則維持或補 `Reviewed: no`，並當成本步要處理的漂移項。
+
+## 4. 機械關卡
+
+`openspec validate <change> --strict` 通過。openspec 不在或未配置 → 人工合規對齊，不讓 ship 死鎖。
 
 ## 5. 歸檔
 
 `opsx:sync`（套 spec delta）→ `opsx:archive`。
 
-## 6. 產出捕捉（兼容 .rsx、自然寫、零儀式）
+## 6. 產出捕捉 + commit
 
-- **Finding**（有門檻，**不是什麼都記**）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」。
-  普通完成摘要**不入** Finding（防 RAG 噪音）。符合 → 照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`。
-- **Negative Result / pivot**：發現**推翻了原假設**或方向轉向 → Finding 標 `status: disproved`、被取代的 ADR 標 `status: superseded`，誠實記，不藏。
-- **ADR catch-all**：架構級決策若 plan 階段沒記 → 這裡補（照 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN`）。
-- **REF catch-all**：explore 沒留、實作中才學到的可重用知識 → 補（照 `templates/ref.md`）。
-- **實驗彙整（CONDITIONAL，`experiments/` 存在才做，幂等）**：掃「本 change 的卡」＋「無主卡」（`change: ad-hoc` 且（無 `integrated_in` 欄 OR `integrated_in` 等於當前 change-name——後者保 ship 中途失敗重跑不漏卡）者）：
-  ① **死路彙整**：failed/aborted＋done-但無 Finding/next 引用者列清單＋原因
-  ② **升級評估**：「具體數據＋影響決策」→ 建 Finding（frontmatter 引用 EXP id）；無卡達門檻 → 明示「無升級」
-  ③ **比較摘要表**：done 卡橫向（id/mode/primary_metric mean±std/confidence）；done 卡 ≤1 → 明示「量不足、略過比較表」不強行產表
-  彙整完成 SHALL 回寫各卡 `integrated_in: <change-name>`（防之後每次 ship 重複彙整）；產出落既有捕捉載體（對話總結＋log.md＋達門檻 Finding），不另建彙整檔；EXP 卡 MUST NOT 因彙整被刪除或改寫結果欄。**幂等性運作方式**：`integrated_in` 已等於「其他」change-name 的卡不落入掃描條件（不重複彙整）；同一 change 內重跑（ship 中途失敗修復後續跑）掃到 `integrated_in` 已是**當前** change-name 的卡屬正常重新納入（每次都是重新掃描＋重新計算，非累加，同一批卡重算結果一致，不會產生重複列項）。
-- ID 接該專案 `.rsx` 既有流水（max+1）；填模板必要欄即可，**不回填雙向 crossref、不跑 gate**。
-- 沒符合門檻的發現 / 決策 → 只留誠實 commit message + 一句話，**不硬湊檔案**。
-- **BACKLOG parking**：冒出「值得做但現在不做」的 follow-up → 記 `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。沒有就跳過。
-- **status.md**（雙 marker 結構、契約 v0.1）：
-  - 讀 `.rsx/notes/status.md` → 切分 MISSION 段 / TACTICAL 段
-  - **驗 4 marker 強格式**：`<!-- MISSION_START -->` / `<!-- MISSION_END -->` / `<!-- TACTICAL_START -->` / `<!-- TACTICAL_END -->` 各 exactly-once、順序固定（MISSION_START < MISSION_END < TACTICAL_START < TACTICAL_END）、不在 fenced code 內；任一不滿足 → **fail-loud、不寫回**
-  - **MISSION 段原樣回寫**（MUST NOT 改動內容；除非 user 此次定下/變更 milestone 才動）
-  - **TACTICAL 段整段覆寫**為新內容（3 子段：「現在在做什麼」「進行中的 Changes（未 ship）」「交接補充」清空）
-  - **覆寫內容 SHALL 自足**：引用的問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」「已分析完」這類需要前一場對話 context 才能解讀的代稱
-- **log.md**（用腳本 prepend、避免 silent data loss）：
-  - 本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）透過腳本 prepend
-  - `cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md` heredoc 餵入新段
-  - **MUST NOT** 由 AI 直接 Read 整 log.md 再 context 內拼接寫回（log.md 大時會踩 tool truncate silent 抹除尾部歷史）
-  - prepend 的「卡關／下次優先」等交接屬性內容同樣 SHALL 自足（同上禁代稱要求）
-- **版本化分發產物核對**（commit 前）：專案含 manifest 類版本化分發產物（如 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml`）→ SHALL 核對版本已 bump、且該 manifest **所有** description 欄已同步本次改動——否則分發快取不會更新、改動不生效。
+- **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」。普通完成摘要不入 Finding，那會變成 RAG 噪音。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`。
+- **推翻原假設或方向轉向**：Finding 標 `status: disproved`、被取代的 ADR 標 `status: superseded`。誠實記，不藏。
+- **ADR / REF 兜底**：架構級決策 plan 階段沒記、或實作中才學到的可重用知識，在這裡補（照 `templates/adr.md`、`templates/ref.md`）。
+- **實驗彙整**（`experiments/` 存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出三項——死路清單（failed/aborted，或 done 但無 Finding/next 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要表（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`，之後的 ship 才不會重複彙整。結果落既有載體（對話總結＋log.md＋達門檻的 Finding），不另建彙整檔，也不改 EXP 卡的結果欄。
+- ID 接該專案 `.rsx` 既有流水（max+1），填模板必要欄即可，不回填雙向 crossref。
+- 沒有符合門檻的發現就不寫檔，留誠實的 commit message 與一句話即可。
+- **BACKLOG parking**：冒出「值得做但現在不做」的 follow-up → 記 `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。
+- **status.md**：讀 `.rsx/notes/status.md`，切 MISSION 段與 TACTICAL 段。四個 marker（`<!-- MISSION_START -->` / `<!-- MISSION_END -->` / `<!-- TACTICAL_START -->` / `<!-- TACTICAL_END -->`）必須各出現一次、順序固定、不在 code fence 內；任一不滿足就 fail loud 不寫回，寫壞了交接就斷了。MISSION 段原樣回寫（只有使用者這次定下或變更 milestone 才動），TACTICAL 段整段覆寫。內容要自足：引用的問題、結論、待辦、警告寫全文，新視窗只讀 status.md 就能接手。
+- **log.md**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用腳本 prepend：
+
+  ```bash
+  cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md
+  ```
+
+  不要 Read 整個 log.md 再拼接寫回——log.md 大的時候會踩到工具截斷，尾部歷史被靜默抹掉。
+
+- **版本化分發產物**：專案含 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml` 這類 manifest → commit 前確認版本已 bump、且該 manifest 所有 description 欄已同步本次改動。沒 bump 的話分發快取不會更新，改動不會生效。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 
-## 7. Post-ship 兜底索引（前景呼叫 auto-index helper、與 hook 同鎖互斥）
+## 7. 兜底索引
 
-`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做 best-effort 增量索引；
-本步是**完整性兜底**——確保這次 ship 產出的所有卡（含彙整回填 `integrated_in` 等批次改動）都進索引：
+`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做增量索引；本步確保這次 ship 的所有卡（含批次回填 `integrated_in`）都進索引。
 
-- `mcall doctor` 通 → 前景呼叫同一支 helper（standalone 模式，與 hook 共用同一把鎖、天然互斥、無需人工判斷順序）：
-  `python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"`
-  helper 內建靜態 scan dirs（`.rsx/knowledge` + `.rsx/decisions` + `.rsx/findings` + `.rsx/drift-hunts` +
-  `openspec/changes/archive` + `openspec/specs` → `rsx_ref`；`.rsx/literature/` 存在則另跑 `literature`），
-  平台分隔符（Windows `;` / POSIX `:`）由 helper 內部 `os.pathsep` 處理，不需手拼 `RSX_RAG_SCAN_DIRS`。
-  **exit 3** = 撞上 hook 背景索引正在跑（helper 內部已每秒輪詢最多 60 次仍撞才回此碼、非機率性失敗）→
-  等 60-90 秒重試一次；**exit 0/1** = 已執行完成（1 = rsx_ref 與 literature 兩者皆失敗，查 `.rsx/run/index.log`）。
-  indexer **內建 VRAM 餘裕守**（`RSX_INDEXER_MIN_FREE_VRAM_GB`）會自己「調用前偵測硬體 + 資源吃緊自降」，
-  滿足全域資源規則、不卡前景遊戲。
-- `mcall` 不在 / doctor FAIL → **略過**，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`
-- sle 不直接碰 GPU / bge-m3 / ChromaDB（全交 mcall）。
+`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用同一把鎖）：
+
+```bash
+python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
+```
+
+helper 內建 scan dirs 與平台分隔符處理，不需手拼 `RSX_RAG_SCAN_DIRS`。exit 3 = 撞上 hook 背景索引（helper 已輪詢 60 次仍撞才回此碼），等 60-90 秒重試一次；exit 0/1 = 已執行完成（1 = rsx_ref 與 literature 皆失敗，查 `.rsx/run/index.log`）。indexer 自帶 VRAM 餘裕守（`RSX_INDEXER_MIN_FREE_VRAM_GB`），不會吃滿顯卡。
+
+`mcall` 不在或 doctor FAIL → 略過，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`。sle 不直接碰 GPU / bge-m3 / ChromaDB，全交 mcall。
 
 ## 出口
+
 - 一句話：做了什麼、結果、有沒踩坑、留了哪些追溯。
-- **一句 retro**（自省，誠實）：這次哪裡做不好 / 下次怎麼改 / 哪段可自動化。
+- 一句 retro：這次哪裡做不好 / 下次怎麼改 / 哪段可自動化。

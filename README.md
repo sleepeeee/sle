@@ -1,31 +1,33 @@
 # sle — Simple Lazy Engineering（極簡研發流）
 
 rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`opsx:*`）為底層、
-砍掉繁重儀式——靠**雙臂對抗審查**與**漂移獵人**兩層守門，ship 收尾靠提示詞紀律要求，其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
+砍掉繁重儀式——**異質模型對抗審查**（`review`，唯一阻擋點）配上**漂移掃描**（`drift-hunt`，只提供資訊），其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
 知識卡寫入即自動向量索引（`post_tool_use_index.py`，引擎選配——不裝一切照常、grep 兜底）。
 
-設計理念 / 守門哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
+設計理念 / 流程哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
-## init + 三階段 + 2 個守門技能 + 1 個發想技能 + 2 個工具型技能（plugin skill，手動＋模型雙觸發）
+## init + 三階段 + 2 個審查技能 + 1 個發想技能 + 2 個工具型技能（plugin skill，手動＋模型雙觸發）
 
 | skill | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
-| `/sle:explore` | 想清楚 | 意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → 定案（對話為主、高閾值 offer REF）|
-| `/sle:plan` | 定計劃 | **開頭「完整流程總覽」契約表（總覽+打勾+紅線+三態、純提示層）** → `opsx:propose` 寫一頁 → drift-hunt+review **自動收斂迴圈**（必要外擴不限輪數自動吸收，drift-hunt 阻擋先自動修正回下一輪重跑；只有因果惡化 Critical、同根因連續 3 輪無實質進展、或漂移枯竭僵持〔連 2 完整輪次 0 新真且非 PROCEED 席位無新 finding、經只讀出口驗證抽核〕才停問你）→ 你拍板（架構級記 ADR）|
-| `/sle:ship` | 做+收尾 | **開頭「§0 完整流程總覽」契約表（7 步+打勾+不可跳過紅線）** → `opsx:apply`(debug 順序/FAIL→PAUSE，含 `/sle:exp` 路由) → `/sle:review` 審實作 → `/sle:drift-hunt` 驗掃 → validate → sync/archive → 產出捕捉（含 CONDITIONAL 實驗彙整） → 資源感知 RAG 索引；v0.7.11 起 §1 預設派便宜模型 executor 實作、多檔同步先列清單、§6 commit 前核對 manifest 版本 |
-| `/sle:drift-hunt` | 守門（獨立） | 派子代理掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`。預設單臂序列降級（首臂依主駕駛：Claude 開車 codex→gemini→Explore、Codex 開車 claude→gemini→PAUSE）；`--arm both` 強制雙臂並行 |
-| `/sle:review` | 守門（獨立） | 雙臂對抗審查（臂集合**依主駕駛防自審路由**：Claude 開車 codex ‖ gemini、Codex 開車 claude ‖ gemini、council.py 為主、Explore 為降級補位〔Codex 側無 Explore→fail-safe PAUSE〕）。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
-| `/sle:muse` | 發想（獨立、純手動） | 手動召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非守門**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
-| `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 收尾守門（序列 IO/並行認知） |
-| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 收尾守門 |
+| `/sle:explore` | 想清楚 | 六動作全跑、無快速通道：意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → `/sle:muse` 召異質視角 → 定案。出口列出這次實際查了什麼、問了什麼（對話為主、高閾值 offer REF）|
+| `/sle:plan` | 定計劃 | 先用 `opsx:propose` 建立／接續相符的 OpenSpec change（不得跳過）→ 每輪 `drift-hunt`（只提供資訊）→ 對抗式 `review`（唯一阻擋點）；全席 `PROCEED` 可提前結束，最多五輪。第五輪只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後自動接 `/sle:ship`；高風險或方向不明則 `PAUSE`，不逐輪詢問使用者。|
+| `/sle:ship` | 做+收尾 | 七步序列建立在 OpenSpec 生命週期上：`opsx:apply`（debug 根因順序 / FAIL→PAUSE，含 `/sle:exp` 路由、預設派便宜模型 executor）→ `/sle:review` 審實作 → `/sle:drift-hunt` 掃漂移 → `openspec validate --strict` → `opsx:sync`/`archive` → 產出捕捉（含實驗彙整、manifest 版本核對）→ commit → RAG 索引 |
+| `/sle:drift-hunt` | 影響掃描（獨立） | 派 agent 掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`；plan 內不阻擋流程。|
+| `/sle:review` | 審查（獨立、唯一阻擋點） | 異質模型對抗審查（臂集合依主駕駛防自審路由）；外部臂本次 invocation 失敗時由等權 subagent 補位。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
+| `/sle:muse` | 發想（explore 第 5 動作固定跑，也可獨立喊） | 召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非阻擋**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
+| `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 收尾（序列 IO/並行認知） |
+| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 收尾 |
 
 ## 結構
 
 ```
 .claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source）；hooks 註冊在 hooks/hooks.json（非 plugin.json，見下）
 skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/SKILL.md + about/SKILL.md
-                                                    9 個工作流 + 守門 skill + 發想 skill + 工具型 skill + /sle:about（跨切設計參考）
+                                                    9 個工作流 + 審查 skill + 發想 skill + 工具型 skill + /sle:about（跨切設計參考）
+                 explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）
+                 about/references/{council,rsx-exchange}.md  council 基建與 .rsx 交換契約細節
 scripts/         sle_init.py sle_upgrade.py council.py prepend_log.py lit_openalex.py
                                                     .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse 三個 caller、主駕駛防自審路由住 skill 層）+ log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
 hooks/           post_tool_use_index.py _run_index.py
@@ -39,11 +41,6 @@ README.md  CLAUDE.md                                （無 SOP.md——跨切內
 ```
 
 `/sle:init` 會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。`experiments/` 根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單與 SRSX 認養例外由 drift-hunt 契約掃描。
-
-> **為什麼現在是 skill**：曾因「plugin skill 補全觸發名是裸 `/explore`、會跟系統既有 `opsx:explore` 等撞名」
-> 而選 command 形式。現行做法：frontmatter `name:` 填裸名（如 `name: explore`），plugin 安裝時自動加上
-> `sle:` 前綴，`/sle:explore` 這條乾淨 namespace 一樣拿得到，撞名疑慮已解——遂改回 skill 形式，換得
-> model 可自動觸發（不必 user 手動打 `/sle:xxx`）。
 
 ## 安裝
 
@@ -73,14 +70,14 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
   不裝一切照常——知識仍可 grep，ship 收尾的索引步驟自動略過、不卡收尾。要開語意搜尋，
   推薦裝法：PATH 上放一支 `mcall`（或設 `RSX_MCALL_PATH` env 指到它），底層需要
   Python venv + `sentence-transformers` + `chromadb` + `BAAI/bge-m3` 權重（約 2GB）。
-  引擎本身尚未打包成獨立 repo（追蹤中，見 BACKLOG SLE-41）——這段先寫需求綱要，
+  引擎本身尚未打包成獨立 repo，這段先寫需求綱要，
   獨立 repo 就緒後補安裝連結。`~/.local/bin/mcall` 只是 mcall 解析的 fallback 路徑之一，
   不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
   另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
-- **雙臂審查**（`/sle:review`）：**臂集合依主駕駛防自審路由**（v0.7.13 add-claude-arm）——Claude Code 開車召 `codex` + `gemini`/`agy` CLI、Codex 開車召 `claude`（headless `claude -p`）+ `gemini`（防自己審自己）；任一在 PATH → 走 `council.py` 穩定路徑。缺一臂或都沒有 → Claude 開車自動降級 `Agent(subagent_type="Explore")` 補位（Claude Code 內建、權限對齊「除改檔案外都給」），**Codex 開車無 Explore 構造 → 雙 CLI 均失效 fail-safe `PAUSE` 不假裝自審**。雙臂全壞時（Claude 側）補 1 個 Explore + 跟 user 攤牌不假裝雙視角。主駕駛偵測 = `CLAUDECODE` env 三態（有=Claude / 無且確認 Codex / 都不確認 fail loud 要顯式 `--arm`）。
-- **漂移獵人**（`/sle:drift-hunt`）：同樣依主駕駛序列降級——Claude 開車 codex → gemini → Explore、Codex 開車 claude → gemini → fail-safe PAUSE（單臂預設）。`--arm both` 雙臂並行。
+- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。外部臂失敗時維持席位數量——一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
+- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂本次 invocation 首次失敗時由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`--arm both` 雙臂並行。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
-- **`/sle:explore` 第 4 步 scout pool**（v1）：
+- **`/sle:explore` 第 4 步 scout pool**：
   - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
   - **aero**（學術文獻多源搜尋）：lit-scout-light 與 `/sle:lit` 的通道；本機入口 `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（裸 `aero` 不在 PATH）。`/sle:lit` 另用 OpenAlex 免費 API 補摘要（`scripts/lit_openalex.py`、免 key）。
   - **video-summarizer skill**（YouTube/B站 + 字幕 + 留言）：video-scout 首選；不可用時降級 agent-reach。
@@ -104,11 +101,9 @@ CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（�
 `/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行）。`--command` 預設 `review`（向後相容，
 不影響既有 live/trace 檔名）。
 
-Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫，timeout 已讀到內容時改回 0。完整分類的唯一參考版在 `skills/about/SKILL.md`，各呼叫端只需知道「≥3 就降級」這條操作規則。
+Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫，timeout 已讀到內容時改回 0。完整分類的唯一參考版在 `skills/about/references/council.md`，各呼叫端只需知道「≥3 就降級」這條操作規則。
 
-Log / trace 位置（v0.7.0 起所有 runtime state 全 ignored 落 `.rsx/run/`、`.sle/` 完全 retire）：
-
-v0.7.0：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、**不進 git**——避免並行 append merge conflict + git diff 雜訊 + 假稽核（三臂顧問共識）。
+Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、不進 git——避免並行 append 的 merge conflict、git diff 雜訊與假稽核。
 
 | 檔 | 用途 |
 |---|---|
@@ -121,7 +116,7 @@ v0.7.0：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、**不進 g
 ## 與 rsx 的關係
 
 - **不需先裝 srsx**：`/sle:init` 自帶 `.rsx/` 初始化（引擎 `scripts/sle_init.py`，零 srsx import）。只裝 sle + opsx 就能單獨用。
-- **過程**：sle 簡化（無機械關卡、全靠提示詞紀律要求）。
+- **過程**：sle 簡化——只留 `openspec validate --strict` 一道機械關卡，其餘靠 skill 契約與對抗審查。
 - **產出**：架構/功能/產出與 rsx 同種且相容——findings/ADR/REF 寫進 `.rsx/`、能被 rsx RAG 掃到。
 - **協同演化（非位元相同）**：sle 產出合「sle↔srsx 交換契約 v0.1」（見 `/sle:about`、含 notes 拆檔 known divergence）。刻意不寫 srsx 內部機械
   （`_STANDARDS`/`config.yaml`/`standards_hash`/`magnet`），改用 `.rsx/sle.lock` 標記來源。日後裝 srsx →

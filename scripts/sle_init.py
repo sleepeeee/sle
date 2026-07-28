@@ -231,8 +231,8 @@ referenced_by: []
 ## 重點
 
 本專案於 {date} 經 `/sle:init`（sle {ver}）初始化。sle = rsx 的極簡研發流替身：
-OpenSpec 為底、砍掉 schema/gate/checkbox 儀式，只靠雙臂對抗審查 + 漂移獵人守門，
-explore → plan → ship 三階段、80% 想清楚 20% 做。
+OpenSpec 為底、砍掉 schema/gate/checkbox 儀式，靠異質模型對抗審查（`review`，唯一阻擋點）
+與漂移掃描（`drift-hunt`，只提供資訊），explore → plan → ship 三階段、80% 想清楚 20% 做。
 
 ## 內容
 
@@ -304,7 +304,7 @@ def _awareness_block(ver: str) -> str:
 
 > 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/status.md` → `.rsx/notes/BACKLOG.md`。
 > （`.rsx/notes/log.md` 為歷史日誌、不主動載入、按需 grep。）
-> sle 設計/守門哲學/交換契約/產出時機 → `/sle:about`（跨切設計參考）。
+> sle 設計/流程哲學/交換契約/產出時機 → `/sle:about`（跨切設計參考）。
 
 | 階段 | 指令（需 sle plugin）| 等價（裝 srsx 後可用）|
 |---|---|---|
@@ -315,10 +315,10 @@ def _awareness_block(ver: str) -> str:
 
 > 只裝 sle → 用左欄。裝了 srsx（且已 `rsx init` 認養本專案）→ 右欄亦可。兩套指令對應同一套 `.rsx/` 資產。
 
-## 發想（ad-hoc、非階段）
+## 發想
 
-`/sle:muse`：手動召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案），不是守門、
-不出 verdict、不擋任何流程。任何階段都能喊，純選用。
+`/sle:muse`：召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案），不是阻擋點、
+不出 verdict、不擋任何流程。`/sle:explore` 第 5 動作固定跑一次（拍板前），其他階段隨時可獨立喊。
 
 ## 文獻深探（ad-hoc、非階段）
 

@@ -23,7 +23,7 @@ Reviewed: no | yes                 # Status 首次變為 concluded/promoted 時�
 
 批次探針是連續 live probe／敘事型除錯的輕量容器，不走 EXP 六問設計站或 prereg 三欄。`probe-<slug>/` 一旦建立不可用同名 slug 重開或覆寫 Trigger；新一輪要開新 slug。探針不得承載同時具備 `primary_metric`、baseline 比較、支撐決策三特徵的 confirmatory 結論；出現時必須升級正式 `EXP-NN_<slug>/`，將 Status 改為 `promoted-to-EXP-<NN>`，並在新卡目的或 notes 寫明「由 `probe-<slug>` 升級」。原探針不刪，升級時先寫 `Reviewed: no`；由 `/sle:review` 或 `/sle:ship` 核實乾淨/已升級後才寫 `Reviewed: yes`。續添實質內容要開新 slug，訂正舊內容則先維持 `Reviewed: no`。
 
-`Reviewed` 預設為 `no`，由 `/sle:ship` 或 `/sle:review` 抽查後，確認沒有未升級的 confirmatory 宣稱才由呼叫端主代理寫回 `yes`；ad-hoc `/sle:drift-hunt` 只列建議、MUST NOT 改檔；`/sle:plan` 自動收斂迴圈內部呼叫（drift-hunt 或 review）本輪同樣 MUST NOT 寫回；hunter 子代理維持只讀。
+`Reviewed` 預設為 `no`，由 `/sle:ship` 或 `/sle:review` 抽查後，確認沒有未升級的 confirmatory 宣稱才由呼叫端主代理寫回 `yes`；ad-hoc `/sle:drift-hunt` 只列建議、MUST NOT 改檔；`/sle:plan` 自動審查迴圈內部呼叫（drift-hunt 或 review）本輪同樣 MUST NOT 寫回；hunter 子代理維持只讀。
 
 ### 正式 EXP 卡
 
