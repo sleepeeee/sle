@@ -36,7 +36,7 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 ## 必須遵守的安全邊界
 
 - review 是唯一阻擋點；drift-hunt 只讀提供連帶影響資訊，不單獨阻擋 plan 或 ship。
-- 外部審查臂失敗時維持席位數量：一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 機制本身壞掉就先修執行環境再補回席位再繼續原任務。下一次 invocation 重新嘗試原臂。完整階梯是 `skills/about/references/council.md`，改動要同步 review／drift-hunt／muse／plan 的引用句。
+- 外部審查臂失敗時維持席位數量：一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 機制本身壞掉就先修執行環境再補回席位再繼續原任務。下一次 invocation 重新嘗試原臂。若拿到 `SLE_HEALTH_PROBE_CMD` 診斷證據，先依風險分級（auto/confirm/manual）分流再決定要不要補位。完整階梯與分流準則是 `skills/about/references/council.md`，改動要同步 review／drift-hunt／muse／plan 的引用句。
 - 所有 SLE runtime state 寫到目標專案 `.rsx/run/`，不要寫 `.sle/`；`.rsx/run/` 是 ignored 工作狀態。
 - 產出專案知識資產放目標專案 `.rsx/` 對應子目錄；EXP 過程卡例外放目標專案根 `experiments/`，依 `skills/exp/SKILL.md` 白名單。
 - `status.md` 是交接唯一入口；handoff 不改 MISSION，內容要自足，不用只在前文才有意義的代稱。歷史查 `log.md`，待辦查 `BACKLOG.md`。

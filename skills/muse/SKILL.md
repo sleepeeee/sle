@@ -42,15 +42,17 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 同訊息發 2 個 Bash tool call，各 `run_in_background=True`：
 
 ```
-python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse
-python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
+
+不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。
 
 `TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；Windows ConPTY 偶有截斷風險時，`.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore")` 補該席位、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯見 [../about/references/council.md](../about/references/council.md)。
+- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore", model="sonnet")` 補該席位（顯式帶 `model`，不依賴預設繼承主代理當下的模型）、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，

@@ -46,7 +46,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 通常使用主代理以外的兩個 agent：Claude、Codex、Gemini/AGY 依主駕駛路由選擇。
 
-外部 agent 失敗時照降級階梯補位：一臂掛 → 派一個 subagent 執行同一席位（權限等同外部 agent，結果就是該席位結果）；兩臂都掛 → 派兩個 subagent 補兩個席位，不縮成單一視角；subagent 機制本身也叫不起來 → 先修執行環境，修好後補回席位再繼續，不能把沒審過的計畫當成審過。執行故障修復不計入五輪，下一次 invocation 重新嘗試原 agent。完整階梯見 [../about/references/council.md](../about/references/council.md)。
+外部 agent 失敗時照降級階梯補位：一臂掛 → 派一個 subagent 執行同一席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`；權限等同外部 agent，結果就是該席位結果）；兩臂都掛 → 同規格派兩個 subagent 補兩個席位，不縮成單一視角；subagent 機制本身也叫不起來 → 先修執行環境，修好後補回席位再繼續，不能把沒審過的計畫當成審過。執行故障修復不計入五輪，下一次 invocation 重新嘗試原 agent。拿到 `[HEALTH-PROBE]` 診斷先依風險分級分流再判斷要不要補位。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
 已 `PROCEED` 的席位在同一 invocation 後續輪次預設不再呼叫，避免為純文字修正重複付費。
 

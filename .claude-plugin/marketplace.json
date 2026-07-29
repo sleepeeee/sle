@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.7.28：/sle:muse 刪除 SKILL.md 內的 prompt 長度手算（多項減法＋負索引切片），改為一句話說明意圖；四處降級階梯指路與 review 的可執行腳本路徑改成可解析形式；scripts/council.py 未改動。 Simple Lazy Engineering：rsx 的極簡 Claude Code plugin，以 OpenSpec/opsx 為底。explore 六動作全跑、沒有快速通道，muse 必跑；explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review 與 drift-hunt 兩個守門工具。review 是唯一阻擋點，drift-hunt 只提供連帶影響資訊；外部審查臂失敗時由等權 subagent 補位、維持席位數量。",
+  "description": "v0.7.30：council.py 臂失敗診斷三合一——錯誤哨兵判定（不受 --min-chars 影響）、codex/gemini 改用共用閒置 watchdog 取代固定總時長判定（SLE_IDLE_TIMEOUT_S）、可設定健康探針 SLE_HEALTH_PROBE_CMD 在臂失敗時攤出診斷；降級階梯補風險分級分流準則。v0.7.29：verifier／security-executor 角色 frontmatter 從 opus 降為 sonnet，貼合子代理封頂 sonnet 規則；council.md 降級階梯與各 skill 的 subagent 補位、executor 派工文字全部改成顯式 subagent_type＋model，不再依賴預設繼承主代理模型。 Simple Lazy Engineering：rsx 的極簡 Claude Code plugin，以 OpenSpec/opsx 為底。explore 六動作全跑、沒有快速通道，muse 必跑；explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review 與 drift-hunt 兩個守門工具。review 是唯一阻擋點，drift-hunt 只提供連帶影響資訊；外部審查臂失敗時由等權 subagent 補位、維持席位數量。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.7.28：/sle:muse 刪除 prompt 長度手算改為一句話；四處降級階梯指路與 review 可執行腳本路徑改成可解析形式；council.py 未改動。 Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 六動作全跑無快速通道、muse 必跑；opsx:propose 建立／接續 change → drift-hunt → review 收斂 → ship 實作歸檔；review 唯一阻擋、drift-hunt 非阻擋、外部臂失敗由 subagent 等權補位。",
+      "description": "v0.7.30：council.py 新增臂失敗診斷——錯誤哨兵、閒置 watchdog（取代固定總時長判定）、可設定健康探針攤出。v0.7.29：verifier／security-executor 角色降為 sonnet；council.md 降級階梯與各 skill 的 subagent 補位、executor 派工全改顯式 subagent_type＋model，不再默認繼承主代理模型。 Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 六動作全跑無快速通道、muse 必跑；opsx:propose 建立／接續 change → drift-hunt → review 收斂 → ship 實作歸檔；review 唯一阻擋、drift-hunt 非阻擋、外部臂失敗由 subagent 等權補位。",
       "source": "./",
       "category": "productivity"
     }

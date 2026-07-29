@@ -1,7 +1,7 @@
 {
   "name": "sle",
-  "version": "0.7.28",
-  "description": "v0.7.28：/sle:muse 刪除 SKILL.md 內的 prompt 長度手算（多項減法＋負索引切片），改為一句話說明意圖；四處降級階梯指路與 review 的可執行腳本路徑改成可解析形式。scripts/council.py 未改動。 Simple Lazy Engineering：以 OpenSpec/opsx 為底；explore 六動作全跑無快速通道、muse 必跑；plan 先跑 opsx:propose 建立／接續 change，再 drift-hunt → review 收斂；僅可驗收的 Minor CONDITIONAL 殘項接 ship，高風險則 PAUSE。review 是唯一阻擋點，drift-hunt 只提供資訊；外部審查臂失敗由等權 subagent 補位、維持席位數量。",
+  "version": "0.7.30",
+  "description": "v0.7.30：council.py 臂失敗診斷三合一——run_arm 新增錯誤哨兵判定（單一述詞 _has_known_failure_marker 收斂早夭／閒置／哨兵三種已知死亡標記，兩處不連通控制流各守一次）、codex/gemini 兩臂改用共用閒置 watchdog（SLE_IDLE_TIMEOUT_S 預設 600、同碼 exit 7）取代固定總時長判定、新增可設定健康探針 SLE_HEALTH_PROBE_CMD 在臂失敗時把診斷攤到 stderr 與 log；council.md 降級階梯補風險分級分流準則。v0.7.29：verifier／security-executor 角色 frontmatter 從 opus 降為 sonnet，貼合子代理封頂 sonnet 規則；council.md 降級階梯與 review/drift-hunt/plan/muse/ship 的 subagent 補位、executor 派工文字全部改成顯式 subagent_type＋model，不再依賴預設繼承主代理模型。 Simple Lazy Engineering：以 OpenSpec/opsx 為底；explore 六動作全跑無快速通道、muse 必跑；plan 先跑 opsx:propose 建立／接續 change，再 drift-hunt → review 收斂；僅可驗收的 Minor CONDITIONAL 殘項接 ship，高風險則 PAUSE。review 是唯一阻擋點，drift-hunt 只提供資訊；外部審查臂失敗由等權 subagent 補位、維持席位數量。",
   "author": {
     "name": "sleepeeee"
   },

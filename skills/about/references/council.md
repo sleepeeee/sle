@@ -17,8 +17,8 @@
 
 穩定路徑走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`。
 
-- **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ rate-limit 重試一次（exit 6）。
-- **gemini 臂**：prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。
+- **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。
+- **gemini 臂**：prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
 - **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。
 - **structured trace**：`.rsx/run/council/traces/<ts>-<arm>.log`，含 token usage。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
@@ -37,20 +37,24 @@
 | exit code | 意義 |
 |---|---|
 | 0 | ok |
-| 3 | CLI 不可用（含超過 prompt 上限） |
+| 3 | CLI 不可用（含超過 prompt 上限、輸出整體命中已知錯誤哨兵） |
 | 4 | timeout |
 | 5 | weak（輸出過短） |
 | 6 | rate-limit |
-| 7 | silent-arm（無 event 早夭） |
+| 7 | silent-arm（無 event 早夭，**或啟動後跑到一半停止產出**——閒置超過 `SLE_IDLE_TIMEOUT_S` 同樣映射到這一碼，對呼叫端而言兩者是同一種「臂沒東西出來」的狀況） |
 
 council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，不偵測主駕駛。防自審的路由判斷全住在 skill 層。
+
+**臂輸出的錯誤哨兵**：`run_arm` 在判定成功之前，先檢查輸出本身是否整體即為已知錯誤樣式（如 `Error: Agent execution terminated due to error.`），命中即改判 exit 3，不受 `--min-chars` 影響，也不被任何「非零退出但有輸出即保全」的邏輯繞過。哨兵清單只收實測觀察過的樣式，寧漏不誤。
+
+**閒置 watchdog 與 SLE-72 的相鄰關係**：`SLE_IDLE_TIMEOUT_S` 讓 dispatcher 自己會在臂閒置超時時中止它，這給了「log 停止成長時要不要提早 `TaskStop`」這類主代理判斷一個機械依據——但 idle watchdog 本身不解決 `skills/review/SKILL.md` 內 mid-run TaskStop 的既有敘述張力，那是獨立問題。
 
 ## 外部臂失敗的降級階梯
 
 這是所有 caller（review、drift-hunt、muse、plan、ship）共用的規則。目標始終是**維持席位數量與獨立視角**，不是減少工作量。
 
-1. **一臂失敗** → 主代理立刻派一個 subagent 補做同一席位。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
-2. **兩臂都失敗** → 派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
+1. **一臂失敗** → 主代理立刻派一個 subagent 補做同一席位：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`——一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
+2. **兩臂都失敗** → 同規格派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 3. **subagent 機制本身也失敗** → 先修復執行環境（查是什麼原因叫不起來、修掉），修好後補回席位，再回到原本的任務繼續。這類修復不計入 review 輪次，也不是任務結束的理由——不能因為工具壞掉就把沒審過的東西當成審過。
 4. **平台沒有 subagent 構造**（Codex 開車時）→ 這是環境限制不是故障，沒得修。雙 CLI 均失效就 fail-safe `PAUSE`，不假裝自審。
 
@@ -58,11 +62,21 @@ council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，�
 
 補位過的席位要在回報中標明「由 subagent 補位」，讓使用者知道這一輪的獨立性來源。
 
+## 拿到健康探針證據後怎麼分流
+
+臂失敗（exit ≥ 3）且部署環境設定了 `SLE_HEALTH_PROBE_CMD` 時，stderr 會出現 `[HEALTH-PROBE: <arm>]` 具名區塊、log rec 也帶 `health_probe` 欄位——council.py 只攤出純文字，不解析、不自動執行任何修法。讀到證據的主代理依風險分級分流：
+
+- **`auto`**：可自行套用該修法後重試該臂，不需先問使用者。
+- **`confirm`**：攤給使用者，MUST NOT 自動動手。
+- **`manual`**：只當診斷方向使用，併入本次的 `PAUSE` 或降級證據。
+- **查無匹配**（探針未設定、無輸出、或輸出沒有對應到本次失敗的已知病）：照既有降級階梯補位，MUST NOT 因為診斷機制存在就無限期重試或卡住流程。
+
 ## claude 臂
 
 `--arm claude` = headless `claude -p --output-format json --no-session-persistence`，只在 Codex 開車時被召，與 codex/gemini CLI 臂對稱。
 
-- json 非串流，不套 60 秒早夭（等效 `--early-fail-s 0`），靠 skill 傳短 `--timeout 180` 兜底，沒有 mid-run live log。
+- json 非串流，不套 60 秒早夭（等效 `--early-fail-s 0`），靠 skill 傳短 `--timeout 180` 兜底，沒有 mid-run live log；也不套閒置 watchdog（`SLE_IDLE_TIMEOUT_S` 只對串流臂 codex／gemini 生效，claude 臂非串流無 mid-run 輸出可供判斷）。
+- **muse 下的臂間不對稱（刻意，非疏漏）**：muse 呼叫已刪掉 codex／gemini 位的顯式 `--timeout 300`，這兩臂落回 1200 秒預設、由閒置 600 秒保護；claude 臂仍是 180 秒硬上限、不套 idle。差異來自臂性質——claude 臂是非串流 json，本來就沒有 mid-run 輸出可判斷閒置。
 - `_claude_env` 剝掉全部 `ANTHROPIC_*`：防路由回主駕駛自己的後端變成自審，也防殘留 proxy token 覆蓋 OAuth 打官方 401。
 - **已知限制**：claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex/gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 

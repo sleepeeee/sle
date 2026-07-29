@@ -22,11 +22,13 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 ## Exit codes
 - 0  = ok（verdict ≥ MIN_VERDICT_CHARS 字；muse 呼叫另有輸出保全分支見下）
 - 3  = CLI/runtime 不可用（codex/agy missing、pywinpty 缺、prompt 過長、spawn fail、
-       transport fail = rc != 0 且 stdout 空）
+       transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵）
 - 4  = timeout（muse 呼叫且已有 verdict 內容時改回 0，見下）
 - 5  = weak verdict（rc 0 但 verdict < MIN_VERDICT_CHARS；muse 傳 `--min-chars 0` 免疫）
 - 6  = rate-limit（retry 一次仍 match `rate.?limit|429|quota.?exceed`）
-- 7  = silent-arm（60s 0 event/chunk、提早 fail、不浪費 20 min timeout；muse 傳 `--early-fail-s 0` 關閉）
+- 7  = silent-arm（60s 0 event/chunk 提早 fail，或啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出；
+       兩者同碼——對呼叫端而言「臂沒東西出來」是同一件事。muse 傳 `--early-fail-s 0` 只關早夭，
+       閒置 watchdog 另由 `SLE_IDLE_TIMEOUT_S` 控制、設 0 關閉）
 
 ## env vars（README 有小表）
 - SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉（CLI `--early-fail-s` 優先覆寫）
@@ -34,12 +36,19 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
 - SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
 - SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、muse 傳 0 關閉）
+- SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7）；設 0 關閉、退回單次阻塞等待；
+                             僅對串流臂（codex／gemini）生效，claude 臂非串流無 mid-run 輸出不套用
+- SLE_HEALTH_PROBE_CMD=""    臂失敗（exit ≥ 3）時執行的健康探針指令；預設未設＝完全不執行、
+                             MUST NOT 假設任何機器特有工具；必須是可直接執行的指令，不能是 shell 函式或 alias
+                             不支援帶空格的引號化參數值（如 --config="a b"）；整個路徑加引號可以。
+- SLE_HEALTH_PROBE_TIMEOUT_S=10  健康探針執行逾時
 
 ## --command（第三個 caller：muse，add-muse-command）
 `review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
-`muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --timeout 300 --command muse`——
+`muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
-weak verdict）對它不適配。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
+weak verdict）對它不適配（硬上限落回 argparse 預設 1200，由 idle watchdog 當有效閘門，
+surface-arm-failure-diagnosis 改）。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
 `log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 `--merge-log`（見下）
 合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
 muse 專屬輸出保全（run_arm 內 `if COMMAND == "muse"` 分支，不影響 review/drift 的 default 行為）：
@@ -56,7 +65,7 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
     python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR] [--timeout 1200]
     python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
     python council.py --arm codex  --prompt-file MUSE.md --prompt-limit 0 --min-chars 0 \
-        --early-fail-s 0 --timeout 300 --command muse
+        --early-fail-s 0 --command muse
     python council.py --merge-log [--cwd DIR]
     python council.py --self-check
 
@@ -69,6 +78,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -104,6 +114,16 @@ EARLY_FAIL_S = _safe_env_int("SLE_EARLY_FAIL_S", 60)
 RATE_LIMIT_RETRY_S = _safe_env_int("SLE_RATE_LIMIT_RETRY_S", 30)
 COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
 GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
+# surface-arm-failure-diagnosis：距最後一次新輸出多久判定臂閒置卡死。600 秒依實測本機
+# `.rsx/run/council/log.*.jsonl`：成功結束（status: ok）的 codex 臂常態跑 500–880 秒，
+# 故 600 已避開正常工作區間、又明顯短於呼叫端 1200 硬上限。**逐事件間隔分布未被量測**
+# （現有 log 不記每個 event 的時間戳），單一工具呼叫是否可能靜默超過 600 秒仍未證偽
+# （design.md D2）。設 0 關閉、退回單次阻塞等待。
+IDLE_TIMEOUT_S = _safe_env_int("SLE_IDLE_TIMEOUT_S", 600)
+# surface-arm-failure-diagnosis D3：臂失敗（exit >= 3）時可設定的健康探針。預設未設＝
+# 完全不執行——可分發 plugin MUST NOT 假設任何機器特有診斷工具存在。
+HEALTH_PROBE_CMD = os.environ.get("SLE_HEALTH_PROBE_CMD", "")
+HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 # add-muse-command：caller identity，只有單一 process 跑單一 (arm, command)、故用 module
 # global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
 # main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
@@ -216,7 +236,108 @@ class _ArmResult:
         self.retry_count = 0
         self.report60s_chars: int | None = None
         self.early_failed = False
+        self.idle_failed = False
         self.unknown_event_lines = 0
+
+
+# ---- 已知錯誤哨兵（surface-arm-failure-diagnosis D1）----
+# 只收實測觀察並留有證據的樣式（tasks 1.1：字元碼逐字核對過
+# `.rsx/run/council/traces/20260728T073905-muse-gemini.log`）；MUST NOT 憑推測擴充。
+# 漏判（新死法未收錄）退回既有行為、誤判（誤殺合法 verdict）比漏判嚴重——寧漏不誤。
+ARM_ERROR_SENTINELS = (
+    "Error: Agent execution terminated due to error.",
+)
+
+
+def _is_error_sentinel(text: str) -> bool:
+    """整體比對（strip 後完全相等），MUST NOT 用子字串 `in` 包含——正文引用這句話的
+    合法 verdict（例如審查報告描述上一輪臂失敗）不該被誤殺。"""
+    return (text or "").strip() in ARM_ERROR_SENTINELS
+
+
+def _has_known_failure_marker(result: "_ArmResult") -> bool:
+    """單一共用述詞（design.md D2a）：`early_failed`／`idle_failed`／錯誤哨兵是「result
+    已帶有已知死亡標記」的封閉集合。**三處呼叫**——① try 區塊的分類鏈、② `except
+    _ArmTimeout` 的 muse 保全 guard（與①是不連通的控制流）、③ rate-limit 重試 guard
+    （防重試建新 result 抹掉旗標）。寫成一個述詞、三處呼叫，比各處自行列舉條件不會漂移。
+    """
+    return result.early_failed or result.idle_failed or _is_error_sentinel(result.verdict_text)
+
+
+def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: int, hard_timeout_s: float,
+               poll_interval_s: float = 1.0) -> str:
+    """兩臂共用 idle watchdog 輪詢迴圈（tasks 3.3）。回傳 `"done"` / `"idle"` / `"hard_timeout"`。
+
+    - `is_done()`：非阻塞檢查行程是否已結束。
+    - `get_output_count()`：目前累積輸出的計數（codex `len(stdout_lines)`／gemini `len(chunks)`）。
+    - `native_wait(timeout_s)`：原生單次阻塞等待，行程於期限內結束回 True、否則回 False
+      （codex 包一層 `proc.wait` 吞 `TimeoutExpired`；gemini 直接是 `done.wait`）。
+
+    `idle_timeout_s <= 0` 時直接呼叫 `native_wait(hard_timeout_s)` 一次、完全不進輪詢迴圈——
+    這是「等價回退」的字面意思（round 1 review M-2：關閉狀態下還跑 `time.sleep` 輪詢是無謂
+    CPU 開銷，且行為 SHALL 與導入本要求之前的單次阻塞等待等價）。
+    """
+    if idle_timeout_s <= 0:
+        return "done" if native_wait(hard_timeout_s) else "hard_timeout"
+
+    start = time.monotonic()
+    last_activity = start
+    last_count = get_output_count()
+    while True:
+        elapsed = time.monotonic() - start
+        remaining_hard = hard_timeout_s - elapsed
+        if remaining_hard <= 0:
+            return "hard_timeout"
+        idle_elapsed = time.monotonic() - last_activity
+        remaining_idle = idle_timeout_s - idle_elapsed
+        if remaining_idle <= 0:
+            return "idle"
+        wait_slice = max(0.05, min(poll_interval_s, remaining_hard, remaining_idle))
+        if native_wait(wait_slice):
+            return "done"
+        if is_done():
+            return "done"
+        count = get_output_count()
+        if count > last_count:
+            last_count = count
+            last_activity = time.monotonic()
+
+
+def _split_probe_cmd(cmd: str) -> list[str]:
+    """`shlex.split(cmd, posix=(os.name != "nt"))`——Windows 上 `posix=` 這個參數不可省，
+    預設 posix=True 會把路徑的反斜線當跳脫字元吃掉（round 2 review M-1）。但 Windows 用
+    的 `posix=False` 非 posix 模式不會剝掉引號本身，含空格路徑加引號時 token 會帶著字面
+    引號字元、當成 argv 執行必找不到檔案；逐 token 去掉一層對稱包覆的引號修正（tasks 4.6③）。
+    """
+    tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        tokens = [
+            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
+            for t in tokens
+        ]
+    return tokens
+
+
+def _run_health_probe(arm: str) -> str:
+    """臂失敗時攤出可設定的健康探針（design.md D3）。未設 `SLE_HEALTH_PROBE_CMD` 時
+    完全不執行、回傳空字串。只攤出純文字，不解析、不自動執行任何修法；探針自身故障
+    （不存在／非零 exit／逾時／任何例外）一律捕捉並在區塊內註記一行，MUST NOT 影響
+    呼叫端已判定的臂失敗 exit code / status。"""
+    if not HEALTH_PROBE_CMD:
+        return ""
+    try:
+        argv = _split_probe_cmd(HEALTH_PROBE_CMD)  # round 1 review M-3：MUST NOT shell=True
+        proc = subprocess.run(
+            argv, shell=False, capture_output=True, text=True, timeout=HEALTH_PROBE_TIMEOUT_S,
+        )
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        block = f"[HEALTH-PROBE: {arm}] exit={proc.returncode}\n{output}"
+    except subprocess.TimeoutExpired:
+        block = f"[HEALTH-PROBE: {arm}] 逾時（>{HEALTH_PROBE_TIMEOUT_S}s）"
+    except Exception as exc:  # noqa: BLE001 — 探針故障不得掩蓋原本的臂失敗
+        block = f"[HEALTH-PROBE: {arm}] 執行失敗：{exc}"
+    print(block, file=sys.stderr)
+    return block
 
 
 def _setup_live_log(cwd: Path, arm: str, suffix: str = ""):
@@ -328,7 +449,7 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
     timer: threading.Timer | None = None
     if EARLY_FAIL_S > 0:
         def _report60s() -> None:
-            chars = sum(len(s) for s in verdict_texts)
+            chars = sum(len(s) for s in list(verdict_texts))
             event_count = len(stdout_lines)
             tail_head = (stdout_lines[-1][:200] if stdout_lines else "")
             result.report60s_chars = chars
@@ -352,9 +473,25 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
         timer = threading.Timer(EARLY_FAIL_S, _report60s)
         timer.start()
 
-    try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    # surface-arm-failure-diagnosis tasks 3.4：`proc.wait(timeout=timeout)` 改用共用
+    # idle watchdog helper（結束判定 `proc.poll()`、輸出計數 `len(stdout_lines)`）。
+    # 硬逾時分支既有行為（kill、join reader、填 result、raise _ArmTimeout）完全不動。
+    def _codex_native_wait(t: float) -> bool:
+        try:
+            proc.wait(timeout=t)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+    outcome = _wait_idle(
+        is_done=lambda: proc.poll() is not None,
+        get_output_count=lambda: len(stdout_lines),
+        native_wait=_codex_native_wait,
+        idle_timeout_s=IDLE_TIMEOUT_S,
+        hard_timeout_s=timeout,
+    )
+
+    if outcome == "hard_timeout":
         proc.kill()
         if timer:
             timer.cancel()
@@ -365,10 +502,27 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
         # add-muse-command：timeout 前已讀到的內容填入 result，讓 run_arm 對 muse 決定
         # 是否保全（review/drift 仍照舊視為失敗、result 內容不影響其行為）
         result.exit = EXIT_TIMEOUT
-        result.raw_stdout = "".join(stdout_lines)
-        result.raw_stderr = "".join(stderr_lines)
-        result.verdict_text = "".join(verdict_texts)
+        result.raw_stdout = "".join(list(stdout_lines))
+        result.raw_stderr = "".join(list(stderr_lines))
+        result.verdict_text = "".join(list(verdict_texts))
         raise _ArmTimeout
+
+    if outcome == "idle":
+        # tasks 3.6：比照既有 EARLY_FAIL_S 的 _report60s 做法——設 flag + kill，讓原本
+        # 的 proc.wait() 自然返回，不拋任何例外。MUST NOT 新增 exception 類別。
+        result.idle_failed = True
+        print(
+            f"[ARM-IDLE: codex] 閒置超過 {IDLE_TIMEOUT_S}s 沒有新輸出、中止",
+            file=sys.stderr,
+        )
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
 
     if timer:
         timer.cancel()
@@ -381,10 +535,13 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
     live_out.close()
     live_err.close()
 
+    # 正常結束（proc.poll() 已回真實 rc）或 idle-kill 後上面已 proc.wait() 過，
+    # returncode 此刻必已 populate；防禦性 fallback -1（理論上不會走到）。
+    rc = proc.returncode if proc.returncode is not None else -1
     result.exit = rc
-    result.raw_stdout = "".join(stdout_lines)
-    result.raw_stderr = "".join(stderr_lines)
-    result.verdict_text = "".join(verdict_texts)
+    result.raw_stdout = "".join(list(stdout_lines))
+    result.raw_stderr = "".join(list(stderr_lines))
+    result.verdict_text = "".join(list(verdict_texts))
     result.token_usage = state["token_usage"]
     result.unknown_event_lines = state["unknown_lines"]
 
@@ -452,7 +609,7 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
     timer: threading.Timer | None = None
     if EARLY_FAIL_S > 0:
         def _report60s() -> None:
-            chars = sum(len(c) for c in chunks)
+            chars = sum(len(c) for c in list(chunks))
             chunk_count = len(chunks)
             tail_head = (chunks[-1][:200] if chunks else "")
             result.report60s_chars = chars
@@ -475,10 +632,20 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
         timer = threading.Timer(EARLY_FAIL_S, _report60s)
         timer.start()
 
-    finished = done.wait(timeout)
+    # surface-arm-failure-diagnosis tasks 3.5：`done.wait(timeout)` 改用共用 idle
+    # watchdog helper（結束判定 `done.is_set()`、輸出計數 `len(chunks)`）。硬逾時分支
+    # 既有行為（terminate、join reader、填 result、raise _ArmTimeout）完全不動。
+    outcome = _wait_idle(
+        is_done=done.is_set,
+        get_output_count=lambda: len(chunks),
+        native_wait=done.wait,
+        idle_timeout_s=IDLE_TIMEOUT_S,
+        hard_timeout_s=timeout,
+    )
     if timer:
         timer.cancel()
-    if not finished:
+
+    if outcome == "hard_timeout":
         try:
             pty.terminate()
         except Exception:  # noqa: BLE001
@@ -495,16 +662,61 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
         result.verdict_text = raw
         raise _ArmTimeout
 
+    if outcome == "idle":
+        # tasks 3.6／3.6b：flag + kill（不拋例外）。gemini 側 `terminate(force=False)`
+        # 實際只送 SIGINT、100ms 寬限後對卡死進程什麼都不做（已實讀
+        # winpty/ptyprocess.py:237-255 核對）；SHALL 用 `force=True` 並檢查回傳值。
+        result.idle_failed = True
+        print(
+            f"[ARM-IDLE: gemini] 閒置超過 {IDLE_TIMEOUT_S}s 沒有新輸出、中止",
+            file=sys.stderr,
+        )
+        try:
+            terminated = pty.terminate(force=True)
+            if not terminated:
+                print(
+                    "[ARM-IDLE: gemini] pty.terminate(force=True) 回傳非真值、"
+                    "行程可能未確實終止", file=sys.stderr,
+                )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ARM-IDLE: gemini] terminate 例外：{exc}", file=sys.stderr)
+        # 給 reader thread 機會偵測 EOF/exception 後 done.set()，讓下面的 join 自然收尾。
+        done.wait(5)
+
     t.join(timeout=5)
     live_fp.close()
 
-    raw = _strip_terminal("".join(chunks))
+    # tasks 3.6a：所有串接 chunks 的地方統一先 list(chunks) 拷貝——idle 走「自然返回」
+    # 路徑，kill 後 reader thread 可能仍在 chunks.append()，主線程同時遍歷會撞
+    # RuntimeError: list size changed during iteration（既有硬逾時分支已這樣做，此處補齊）。
+    raw = _strip_terminal("".join(list(chunks)))
 
     # 真實 rc（codex impl-review M-1 修法）：顯式 `pty.wait()` 確保 exit status 被 reap、
     # 不能只信任 EOF 後 exitstatus 屬性已 populated。fallback 到 exitstatus 屬性。
+    #
     rc = 0
+    # ship review C-1：`pty.wait()` 的實作是 `while self.isalive(): time.sleep(0.1)`
+    # ——**無 timeout 的無限迴圈**。任何「行程還活著就走到這裡」的路徑都會永久卡死，
+    # 比原本要修的問題更糟。第一版修法只擋 `idle_failed`，複審指出 `early_failed`
+    # （`_report60s` 的 terminate 不帶 force，同樣可能沒殺成）與「reader thread 因非
+    # EOF 例外而 done.set() 但行程仍存活」也會踩到。
+    # 因此不列舉旗標，直接用**真正的前提條件**守住這個危險操作：呼叫阻塞等待前先問
+    # 行程死了沒。isalive() 自身拋例外時保守視為仍存活。
+    still_alive = False
     try:
-        if hasattr(pty, "wait"):
+        still_alive = bool(pty.isalive())
+    except Exception:  # noqa: BLE001
+        still_alive = True
+    if still_alive:
+        print(
+            "[ARM-GEMINI] 行程於收尾時仍存活、跳過無 timeout 的 pty.wait()，"
+            "改用 fallback exit status（防死鎖）",
+            file=sys.stderr,
+        )
+    try:
+        if still_alive:
+            rc = -9
+        elif hasattr(pty, "wait"):
             rc = int(pty.wait())
         elif hasattr(pty, "get_exitstatus"):
             ex = pty.get_exitstatus()
@@ -692,8 +904,11 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
     try:
         _run_one(arm, prompt, cwd, timeout, result)
 
-        # rate-limit 偵測 → retry 1 次
-        if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
+        # rate-limit 偵測 → retry 1 次。tasks 3.10：guard 加在條件上、不搬移分類鏈——
+        # 已帶已知死亡標記（早夭／閒置／哨兵）的 result 不進 retry，否則 retry 會用
+        # `result = _ArmResult()` 整個抹掉標記（既有缺陷，early_failed 早就有同問題，
+        # 這次一併修掉）。
+        if result.exit != 0 and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
             if RATE_LIMIT_RETRY_S > 0:
                 print(
                     f"[RATE-LIMIT: {arm}] 偵測到 rate-limit pattern、sleep {RATE_LIMIT_RETRY_S}s retry 1 次",
@@ -719,10 +934,18 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
         result.retry_count = retry_count
         result.elapsed_s = time.monotonic() - t0
 
-        # 早夭優先（_run_* 已設 early_failed）
-        if result.early_failed:
+        # 分類鏈順序（design.md D2a／tasks 3.10a，四個插入點寫死在此、順序固定）：
+        # 1. 早夭／閒置優先（_run_* 已設 early_failed／idle_failed）→ EXIT_SILENT
+        # 2. 錯誤哨兵（D1）→ EXIT_UNAVAILABLE，不受 --min-chars 影響、不被 muse 保全繞過
+        # 3. rate-limit → EXIT_RATE_LIMIT
+        # 4. exit == 0 → 長度閘門
+        # 5. 其餘（transport_fail / muse ok_partial 保全 / weak）
+        if result.early_failed or result.idle_failed:
             result.exit = EXIT_SILENT
             status = "silent"
+        elif _is_error_sentinel(result.verdict_text):
+            result.exit = EXIT_UNAVAILABLE
+            status = "transport_fail"
         elif result.exit == EXIT_RATE_LIMIT:
             status = "rate_limit"
         elif result.exit == 0:
@@ -747,8 +970,9 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
                 result.exit = EXIT_WEAK
                 status = "weak"
 
-        # 印 verdict
-        if result.verdict_text:
+        # 印 verdict。tasks 3.11：閒置中止時不把半截內容印到 stdout——呼叫端拿到失敗
+        # exit code 卻同時收到看似完整的破碎內容容易誤判；內容仍留在 trace 與 log。
+        if result.verdict_text and not result.idle_failed:
             print(result.verdict_text)
 
         # transport-fail / silent / rate-limit：印 stderr_head 給主代理看根因
@@ -768,7 +992,11 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
     except _ArmTimeout:
         # add-muse-command：muse 且已讀到內容 → 保全（timeout 前 _run_* 已把部分內容填進 result）。
         # review codex M-1 修法：status 用 "ok_partial"，跟乾淨成功區分（同上非 0 exit 分支）。
-        if COMMAND == "muse" and result.verdict_text.strip():
+        # surface-arm-failure-diagnosis 2.4／design.md D2a：這條路徑（_run_one 直接拋
+        # _ArmTimeout）跟 try 區塊內的分類鏈是兩條彼此不連通的控制流，2.3 的哨兵判定
+        # 在這裡完全不會執行——加 `not _has_known_failure_marker(result)`（單一共用述詞，
+        # 不展開成三個 and not 條件）防止已知死亡標記被這條 muse 保全轉成成功。
+        if COMMAND == "muse" and result.verdict_text.strip() and not _has_known_failure_marker(result):
             status = "ok_partial"
             result.exit = EXIT_OK
         else:
@@ -776,6 +1004,11 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
             result.exit = EXIT_TIMEOUT
             status = "timeout"
         result.elapsed_s = time.monotonic() - t0
+
+    # design.md D3／tasks 4.5：探針只在失敗路徑執行，單一呼叫點涵蓋所有走到這裡的
+    # 控制流（try 區塊成功判定為失敗、_ArmUnavailable、_ArmTimeout）；成功路徑
+    # （result.exit < 3）完全不觸發，不影響正常路徑效能。
+    health_probe = _run_health_probe(arm) if result.exit >= 3 else ""
 
     trace_path = _write_trace(cwd, arm, prompt, result, status)
 
@@ -790,6 +1023,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int) -> int:
         "token_usage": result.token_usage,
         "report60s_chars": result.report60s_chars,
         "unknown_event_lines": result.unknown_event_lines,
+        "health_probe": health_probe,
     }
     _log(cwd, rec)
     return result.exit
@@ -1109,7 +1343,277 @@ def _self_check() -> int:
         master_lines2 = (council_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
         assert len(master_lines2) == 1, f"merge-log：重複呼叫不應重複合併，實際 {len(master_lines2)} 行"
 
-    print("council.py self-check OK (21 cases passed)")
+    # ---- surface-arm-failure-diagnosis: 2. 錯誤哨兵（tasks 2.6，四條）----
+    _orig_run_one4 = _run_one
+    _orig_command3 = COMMAND
+    SENTINEL = ARM_ERROR_SENTINELS[0]
+
+    # 22. ① exit != 0 + 哨兵字串 + COMMAND="muse" → 期望 EXIT_UNAVAILABLE
+    #     （對應唯一實測案例：muse 的輸出保全分支 MUST NOT 繞過哨兵）
+    def _fake_sentinel_nonzero(arm, prompt, cwd, timeout, result):
+        result.exit = 1
+        result.raw_stdout = SENTINEL
+        result.raw_stderr = ""
+        result.verdict_text = SENTINEL
+
+    _run_one = _fake_sentinel_nonzero
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_UNAVAILABLE, f"哨兵 22①：exit!=0+muse 應 EXIT_UNAVAILABLE，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # 23. ② exit 0 + 哨兵字串 + MIN_VERDICT_CHARS=0 → 期望 EXIT_UNAVAILABLE（不受 --min-chars 影響）
+    def _fake_sentinel_zero(arm, prompt, cwd, timeout, result):
+        result.exit = 0
+        result.raw_stdout = SENTINEL
+        result.raw_stderr = ""
+        result.verdict_text = SENTINEL
+
+    _run_one = _fake_sentinel_zero
+    _orig_min_chars3 = MIN_VERDICT_CHARS
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            MIN_VERDICT_CHARS = 0
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_UNAVAILABLE, f"哨兵 23②：exit 0+min-chars 0 仍應 EXIT_UNAVAILABLE，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+        MIN_VERDICT_CHARS = _orig_min_chars3
+
+    # 24. ③ _ArmTimeout + COMMAND="muse" + verdict_text 為哨兵字串 → 期望非 EXIT_OK
+    #     （對應 2.4／round 2 C-1：except _ArmTimeout 的 muse 保全分支也要守哨兵）
+    def _fake_sentinel_timeout(arm, prompt, cwd, timeout, result):
+        result.verdict_text = SENTINEL
+        result.raw_stdout = SENTINEL
+        raise _ArmTimeout
+
+    _run_one = _fake_sentinel_timeout
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc != EXIT_OK, f"哨兵 24③：_ArmTimeout+muse+哨兵內容 MUST NOT EXIT_OK，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # 25. ④ 正文包含（非整體等於）哨兵字串的合法長 verdict → 期望維持 EXIT_OK（防子字串誤殺）
+    def _fake_sentinel_substring(arm, prompt, cwd, timeout, result):
+        result.exit = 0
+        text = ("這是一份合法的審查意見，前一輪臂失敗時吐了：" + SENTINEL +
+                "，本輪已排除該根因並補充以下具體證據與建議" * 3)
+        result.raw_stdout = text
+        result.verdict_text = text
+
+    _run_one = _fake_sentinel_substring
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "review"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_OK, f"哨兵 25④：正文含哨兵子字串的合法長 verdict 不應被誤殺，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # ---- surface-arm-failure-diagnosis: 3. idle watchdog（tasks 3.9，八條）----
+
+    # 26. ① IDLE_TIMEOUT_S<=0 時直接呼叫原生單次阻塞等待、不進輪詢迴圈（回歸等價）
+    _native_calls = [0]
+
+    def _native_wait_count(t):
+        _native_calls[0] += 1
+        return True
+
+    outcome = _wait_idle(
+        is_done=lambda: True, get_output_count=lambda: 0,
+        native_wait=_native_wait_count, idle_timeout_s=0, hard_timeout_s=5,
+    )
+    assert outcome == "done" and _native_calls[0] == 1, \
+        f"idle 26①：idle_timeout_s<=0 應只呼叫一次原生阻塞等待，got outcome={outcome} calls={_native_calls[0]}"
+
+    outcome2 = _wait_idle(
+        is_done=lambda: False, get_output_count=lambda: 0,
+        native_wait=lambda t: False, idle_timeout_s=0, hard_timeout_s=5,
+    )
+    assert outcome2 == "hard_timeout", f"idle 26①：native_wait 逾時應回 hard_timeout，got {outcome2}"
+
+    # 27. ② 輸出計數持續長大（模擬長工作）不被 idle 砍、直到自然完成
+    _poll_state = {"n": 0}
+
+    def _native_wait_grow(t):
+        _poll_state["n"] += 1
+        time.sleep(min(t, 0.02))
+        return _poll_state["n"] >= 5
+
+    outcome = _wait_idle(
+        is_done=lambda: False, get_output_count=lambda: _poll_state["n"],
+        native_wait=_native_wait_grow, idle_timeout_s=1, hard_timeout_s=100,
+        poll_interval_s=0.02,
+    )
+    assert outcome == "done", f"idle 27②：持續有新輸出不應被 idle 砍，got {outcome}"
+
+    # 28. ③ 計數停止成長超過 idle 閾值 → 被砍、回 "idle"
+    def _native_wait_stall(t):
+        time.sleep(min(t, 0.02))
+        return False
+
+    outcome = _wait_idle(
+        is_done=lambda: False, get_output_count=lambda: 3,
+        native_wait=_native_wait_stall, idle_timeout_s=0.15, hard_timeout_s=100,
+        poll_interval_s=0.02,
+    )
+    assert outcome == "idle", f"idle 28③：計數停止成長超過閾值應回 idle，got {outcome}"
+
+    # 29. ④ COMMAND="muse" + 有部分輸出 + idle_failed=True → 期望 EXIT_SILENT，MUST NOT EXIT_OK
+    #     （本節最重要的一條：idle 中止不可被 muse 保全轉成成功）
+    def _fake_idle_partial(arm, prompt, cwd, timeout, result):
+        result.exit = -9
+        result.raw_stdout = "部分輸出，中途被閒置中止"
+        result.verdict_text = "部分輸出，中途被閒置中止"
+        result.idle_failed = True
+
+    _run_one = _fake_idle_partial
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_SILENT, f"idle 29④：idle_failed+muse+部分輸出應 EXIT_SILENT，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # 30. ⑤ idle_failed=True + 輸出含 rate-limit 字樣 → 不觸發重試、直接 EXIT_SILENT
+    _call_count30 = [0]
+
+    def _fake_idle_ratelimit(arm, prompt, cwd, timeout, result):
+        _call_count30[0] += 1
+        result.exit = 1
+        result.raw_stdout = "Rate limit exceeded for org-xxx"
+        result.raw_stderr = ""
+        result.verdict_text = ""
+        result.idle_failed = True
+
+    _run_one = _fake_idle_ratelimit
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "review"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_SILENT, f"idle 30⑤：idle_failed 命中 rate-limit 樣式仍應 EXIT_SILENT，got {rc}"
+            assert _call_count30[0] == 1, f"idle 30⑤：MUST NOT 觸發 rate-limit 重試，got {_call_count30[0]} 次呼叫"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # 31. ⑥ idle_failed=True 時 stdout 不含半截 verdict（內容仍留 trace/log，只是不印 stdout）
+    import contextlib
+    import io as _io
+
+    def _fake_idle_stdout(arm, prompt, cwd, timeout, result):
+        result.exit = -9
+        result.raw_stdout = "半截內容不該出現在 stdout"
+        result.verdict_text = "半截內容不該出現在 stdout"
+        result.idle_failed = True
+
+    _run_one = _fake_idle_stdout
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "review"
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                run_arm("codex", "p", Path(td), 10)
+            assert "半截內容不該出現在 stdout" not in buf.getvalue(), \
+                "idle 31⑥：idle_failed 時 MUST NOT 把半截 verdict 印到 stdout"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # 32. ⑦ _ArmTimeout + COMMAND="muse" + early_failed=True + 有部分輸出 → 期望非 EXIT_OK
+    def _fake_early_timeout(arm, prompt, cwd, timeout, result):
+        result.early_failed = True
+        result.verdict_text = "早夭前的部分內容"
+        result.raw_stdout = "早夭前的部分內容"
+        raise _ArmTimeout
+
+    _run_one = _fake_early_timeout
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc != EXIT_OK, f"idle 32⑦：_ArmTimeout+muse+early_failed+部分輸出 MUST NOT EXIT_OK，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # 33. ⑧ _ArmTimeout + COMMAND="muse" + idle_failed=True + 有部分輸出 → 期望非 EXIT_OK
+    #     （對應 D2 描述的「idle-kill 沒殺死 gemini → 撐到硬上限 → 進 except」場景）
+    def _fake_idle_timeout(arm, prompt, cwd, timeout, result):
+        result.idle_failed = True
+        result.verdict_text = "閒置中止前的部分內容"
+        result.raw_stdout = "閒置中止前的部分內容"
+        raise _ArmTimeout
+
+    _run_one = _fake_idle_timeout
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc != EXIT_OK, f"idle 33⑧：_ArmTimeout+muse+idle_failed+部分輸出 MUST NOT EXIT_OK，got {rc}"
+    finally:
+        _run_one = _orig_run_one4
+        COMMAND = _orig_command3
+
+    # ---- surface-arm-failure-diagnosis: 4. 健康探針攤出（tasks 4.6，三條）----
+    global HEALTH_PROBE_CMD
+    _orig_health_cmd = HEALTH_PROBE_CMD
+
+    # 34. ① 未設 SLE_HEALTH_PROBE_CMD 時失敗路徑行為與現行完全一致（health_probe 空、exit 不變）
+    def _fake_unavailable(arm, prompt, cwd, timeout, result):
+        raise _ArmUnavailable("模擬 CLI 不可用")
+
+    _run_one = _fake_unavailable
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            HEALTH_PROBE_CMD = ""
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_UNAVAILABLE, f"probe 34①：未設探針時 exit 應維持 EXIT_UNAVAILABLE，got {rc}"
+            log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
+            rec_last = json.loads(log_text.strip().splitlines()[-1])
+            assert rec_last["health_probe"] == "", "probe 34①：未設探針時 health_probe 欄位應為空字串"
+    finally:
+        _run_one = _orig_run_one4
+        HEALTH_PROBE_CMD = _orig_health_cmd
+
+    # 35. ② 設一個必定失敗的假指令時，臂的 exit code 不受影響、health_probe 記下失敗原因
+    _run_one = _fake_unavailable
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
+            rc = run_arm("codex", "p", Path(td), 10)
+            assert rc == EXIT_UNAVAILABLE, f"probe 35②：探針失敗 MUST NOT 影響臂的 exit code，got {rc}"
+            log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
+            rec_last = json.loads(log_text.strip().splitlines()[-1])
+            assert rec_last["health_probe"], "probe 35②：health_probe 欄位應記下探針失敗原因"
+    finally:
+        _run_one = _orig_run_one4
+        HEALTH_PROBE_CMD = _orig_health_cmd
+
+    # 36. ③ 含空格與引號的 Windows 路徑經 _split_probe_cmd（posix=False + 去引號）能正確拆成可執行 argv
+    _quoted_cmd = '"C:\\Program Files\\python.exe" x.py --json'
+    _argv = _split_probe_cmd(_quoted_cmd)
+    assert _argv == ["C:\\Program Files\\python.exe", "x.py", "--json"], \
+        f"probe 36③：含空格引號路徑應拆成不帶引號的可執行 argv，got {_argv}"
+    # 反向確認：不帶引號的路徑（無空格）在 posix=False 下反斜線不被吃掉
+    _unquoted_argv = _split_probe_cmd(r"python D:\Dbug\tests\gg-route-health.py --json")
+    assert _unquoted_argv == ["python", "D:\\Dbug\\tests\\gg-route-health.py", "--json"], \
+        f"probe 36③（回歸）：不帶引號路徑反斜線不應被吃掉，got {_unquoted_argv}"
+
+    print("council.py self-check OK (36 cases passed)")
     return EXIT_OK
 
 

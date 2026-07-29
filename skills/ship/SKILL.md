@@ -31,7 +31,7 @@ plan 若在第五輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一�
 
 **FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參 loop，列「假設 vs 實測」衝突表，派子代理從理論／參考實作／替代策略多角度驗證，整合後才改 spec 或實作。無限試下去只會把錯誤假設埋得更深。
 
-**實作派便宜模型 executor**：本步預設派 Sonnet 級 executor 照 `tasks.md` 執行，主代理給 tasks、驗收 diff、把關測試。四種情況收回主代理自己做：
+**實作派便宜模型 executor**：本步預設 `Agent(subagent_type="executor")` 照 `tasks.md` 執行——`executor` 角色已固定 `model: sonnet`，顯式帶 `subagent_type` 名稱才會吃到這個綁定，不要落到沒綁模型的 `general-purpose` 而默默繼承主代理當下的模型。主代理給 tasks、驗收 diff、把關測試。四種情況收回主代理自己做：
 
 - 單檔、無邏輯分支的小修訂——派工開銷大於節省
 - 派發失敗或環境不支援子代理

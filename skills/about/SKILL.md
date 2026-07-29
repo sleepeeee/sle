@@ -30,7 +30,7 @@ rsx 把工作流複雜化 100 倍——schema／gate／checkbox／ledger／enum�
 
 審查席位一律是主代理以外的 agent。同一個模型審自己剛寫的東西，會原封不動複製自己的盲點，所以臂集合依主駕駛路由：Claude Code 開車召 codex ‖ gemini、Codex 開車召 claude ‖ gemini。
 
-外部臂失敗時維持席位數量而不是減少工作：一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 機制本身壞掉就先修環境再補回席位。完整降級階梯見 [references/council.md](references/council.md)。
+外部臂失敗時維持席位數量而不是減少工作：一臂掛派一個 subagent 補位（顯式帶 `model="sonnet"`，不依賴繼承主代理當下模型）、兩臂都掛派兩個、subagent 機制本身壞掉就先修環境再補回席位。若部署環境設了健康探針，先依風險分級分流再決定要不要補位。完整降級階梯與健康探針分流準則見 [references/council.md](references/council.md)。
 
 機械關卡只有一個：`openspec validate --strict`（archive 前；openspec 不在則人工對齊，不死鎖）。其餘靠 skill 契約與既有 log／trace 回溯，不新增 workflow runner、狀態機或 ledger。
 
