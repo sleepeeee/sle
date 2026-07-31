@@ -1,7 +1,8 @@
 {
   "name": "sle",
-  "version": "0.7.30",
-  "description": "v0.7.30：council.py 臂失敗診斷三合一——run_arm 新增錯誤哨兵判定（單一述詞 _has_known_failure_marker 收斂早夭／閒置／哨兵三種已知死亡標記，兩處不連通控制流各守一次）、codex/gemini 兩臂改用共用閒置 watchdog（SLE_IDLE_TIMEOUT_S 預設 600、同碼 exit 7）取代固定總時長判定、新增可設定健康探針 SLE_HEALTH_PROBE_CMD 在臂失敗時把診斷攤到 stderr 與 log；council.md 降級階梯補風險分級分流準則。v0.7.29：verifier／security-executor 角色 frontmatter 從 opus 降為 sonnet，貼合子代理封頂 sonnet 規則；council.md 降級階梯與 review/drift-hunt/plan/muse/ship 的 subagent 補位、executor 派工文字全部改成顯式 subagent_type＋model，不再依賴預設繼承主代理模型。 Simple Lazy Engineering：以 OpenSpec/opsx 為底；explore 六動作全跑無快速通道、muse 必跑；plan 先跑 opsx:propose 建立／接續 change，再 drift-hunt → review 收斂；僅可驗收的 Minor CONDITIONAL 殘項接 ship，高風險則 PAUSE。review 是唯一阻擋點，drift-hunt 只提供資訊；外部審查臂失敗由等權 subagent 補位、維持席位數量。",
+  "version": "0.8.4",
+  "description": "v0.8.4：補上 SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／SLE_CODEX_PROFILE／SLE_CODEX_TIMEOUT_S 四個 Codex 臂覆寫變數的 spec 背書（council-arm-routing 新增 Requirement，預設全不覆寫、源碼不得硬編模型名）；修正 sle-workflow 主 spec 裡與實作相反的 hook 註冊條文（改為各宿主 manifest 分流，F-007「只認獨立 hooks/hooks.json」已被官方 manifest hooks 欄位取代）；修掉 plugin 根目錄 hooks.json 那條解析不到的相對路徑，改為 env + runpy 並在找不到腳本時 fail-open 印 warning。v0.8.2：OpenSpec scaffold guard 上線——Claude/Codex 走 PreToolUse、Gemini CLI 走 BeforeTool、AGY 走 PreToolUse，四宿主共用同一份 hooks/openspec_scaffold_guard.py，擋下寫入缺 .openspec.yaml 的 active change；不攔 Shell 重導向與 Python/sed/awk 直寫是已知 threat-model 邊界。 Simple Lazy Engineering：以 OpenSpec/opsx 為底；explore 六動作全跑無快速通道、muse 必跑；plan 先跑 opsx:propose 建立／接續 change，再 drift-hunt → review 收斂；僅可驗收的 Minor CONDITIONAL 殘項接 ship，高風險則 PAUSE。review 是唯一阻擋點，drift-hunt 只提供資訊；外部審查臂失敗由等權 subagent 補位、維持席位數量。",
+  "hooks": "./hooks/claude-codex-hooks.json",
   "author": {
     "name": "sleepeeee"
   },
@@ -25,6 +26,8 @@
     "literature",
     "deep-dive",
     "exp",
-    "experiment-tracking"
+    "experiment-tracking",
+    "codex-model-override",
+    "multi-agent-hooks"
   ]
 }

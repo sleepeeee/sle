@@ -46,7 +46,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。
+不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。 若部署環境把 Codex 臂固定到 LUNA/xhigh 這類慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。
 
 `TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 

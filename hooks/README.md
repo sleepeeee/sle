@@ -1,12 +1,17 @@
 # sle hooks 註冊
 
-**Hook 註冊 SSOT = `hooks/hooks.json`**（與本檔同層的 `hooks.json`，非本 README 自身），不是 `.claude-plugin/plugin.json`——
-Claude Code 實際載入的是 `hooks.json`。`plugin.json` 只承載 `name`/`version`/`description` 等 manifest 欄位，
-不含 `hooks` 段。
+Hook 腳本共用，但事件 manifest 依宿主分開：Claude 與 Codex 由各自 plugin manifest 指向
+`hooks/claude-codex-hooks.json`；Gemini source 是 `hooks/gemini-hooks.json`，以
+`scripts/stage_gemini_extension.py` 產生其固定要求的 `hooks/hooks.json`；AGY 讀 plugin 根目錄的 `hooks.json`。
 
-`hooks/hooks.json` 是 ARS scope-guard 保護的 enforcement infrastructure 路徑，agent
-用 Write/Edit/MultiEdit 直接改動可能被擋——若被擋，走已授權的替代路徑（主代理 Bash
-heredoc 寫入，或 user 手改）。
+source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/Gemini 的事件 schema 互撞。Gemini 不可直接 `gemini extensions link C:/sle`；validator 會通過，但 runtime 不會載入 guard。必須先 staging：
+
+```powershell
+$version = (Get-Content -Raw C:\sle\gemini-extension.json | ConvertFrom-Json).version
+$stage = Join-Path $env:LOCALAPPDATA "sle\gemini\$version"
+python C:\sle\scripts\stage_gemini_extension.py $stage
+gemini extensions link $stage
+```
 
 ## 現有 hook
 
@@ -41,4 +46,15 @@ cat .rsx/run/index.log
 # 也與呼叫時的實際 process cwd 無關——這是 review 修過的跨專案 bug 修正，見 CLAUDE.md）
 echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rsx/knowledge/REF-test.md"}}' \
   | python "${CLAUDE_PLUGIN_ROOT}/hooks/post_tool_use_index.py"
+```
+## OpenSpec scaffold guard
+
+`openspec_scaffold_guard.py` 以相同 path policy 配接四個宿主：Claude/Codex/AGY 的 `PreToolUse`，以及 Gemini CLI 的 `BeforeTool`。高階寫入工具若目標是沒有 `.openspec.yaml` 的 active change（包含手寫 metadata 本身）會被拒絕；先跑 `openspec new change "<name>"`。已有 metadata 的 artifact、`openspec/specs/**`、`openspec/changes/archive/**` 放行。
+
+限制：這個 hook 不攔 Shell 重導向或 Python/sed/awk 直接寫檔；它是防止 agent 誠實但偷懶手刻 change 的窄 guard，不是完整安全邊界。Gemini/Claude/Codex 的輸出 JSON 由腳本依事件自動切換。
+
+手動 self-check：
+
+```powershell
+py -3.11 C:/sle/hooks/test_openspec_scaffold_guard.py
 ```

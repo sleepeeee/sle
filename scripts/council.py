@@ -7,7 +7,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 自動 retry 一次 + gemini prompt 長度預檢防 ARG_MAX + size cap 防 trace 撐爆）。
 
 ## CLI 調用
-- codex：`codex exec --json --skip-git-repo-check -` 吃 stdin。`shutil.which("codex")`
+- codex：`codex exec [SLE_CODEX_* overrides] --json --skip-git-repo-check -` 吃 stdin。`shutil.which("codex")`
   應解析到 PATH shim；不要改成 real binary 絕對路徑，否則會繞過 Headroom required-mode。
   Popen + 兩條 daemon thread
   各讀 stdout/stderr 並行 drain（**stderr 不可不讀**：E-2 實證會死鎖 ≥ 2 分鐘+；
@@ -42,6 +42,10 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
                              MUST NOT 假設任何機器特有工具；必須是可直接執行的指令，不能是 shell 函式或 alias
                              不支援帶空格的引號化參數值（如 --config="a b"）；整個路徑加引號可以。
 - SLE_HEALTH_PROBE_TIMEOUT_S=10  健康探針執行逾時
+- SLE_CODEX_MODEL=""             Codex 臂 model override；空字串＝沿用 Codex config/profile
+- SLE_CODEX_REASONING_EFFORT=""  Codex 臂 model_reasoning_effort override；例 xhigh
+- SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
+- SLE_CODEX_TIMEOUT_S=0          Codex 臂 hard timeout override；0＝沿用 caller --timeout
 
 ## --command（第三個 caller：muse，add-muse-command）
 `review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
@@ -124,6 +128,10 @@ IDLE_TIMEOUT_S = _safe_env_int("SLE_IDLE_TIMEOUT_S", 600)
 # 完全不執行——可分發 plugin MUST NOT 假設任何機器特有診斷工具存在。
 HEALTH_PROBE_CMD = os.environ.get("SLE_HEALTH_PROBE_CMD", "")
 HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
+SLE_CODEX_MODEL = os.environ.get("SLE_CODEX_MODEL", "").strip()
+SLE_CODEX_REASONING_EFFORT = os.environ.get("SLE_CODEX_REASONING_EFFORT", "").strip()
+SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
+SLE_CODEX_TIMEOUT_S = _safe_env_int("SLE_CODEX_TIMEOUT_S", 0)
 # add-muse-command：caller identity，只有單一 process 跑單一 (arm, command)、故用 module
 # global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
 # main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
@@ -145,6 +153,21 @@ def _codex_env() -> dict[str, str]:
     env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
     env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
     return env
+
+
+def _codex_argv(exe: str) -> list[str]:
+    argv = [exe, "exec"]
+    if SLE_CODEX_PROFILE:
+        argv += ["--profile", SLE_CODEX_PROFILE]
+    if SLE_CODEX_MODEL:
+        argv += ["--model", SLE_CODEX_MODEL]
+    if SLE_CODEX_REASONING_EFFORT:
+        argv += [
+            "--config",
+            f"model_reasoning_effort={json.dumps(SLE_CODEX_REASONING_EFFORT)}",
+        ]
+    argv += ["--json", "--skip-git-repo-check", "-"]
+    return argv
 
 
 def _claude_env() -> dict[str, str]:
@@ -375,7 +398,7 @@ def _run_codex_json(prompt: str, cwd: Path, timeout: int, result: _ArmResult) ->
 
     try:
         proc = subprocess.Popen(
-            [exe, "exec", "--json", "--skip-git-repo-check", "-"],
+            _codex_argv(exe),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", cwd=str(cwd), env=codex_env,
         )
@@ -885,7 +908,8 @@ def _run_claude(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
 # ---- 主 dispatch ----
 def _run_one(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
     if arm == "codex":
-        _run_codex_json(prompt, cwd, timeout, result)
+        codex_timeout = SLE_CODEX_TIMEOUT_S if SLE_CODEX_TIMEOUT_S > 0 else timeout
+        _run_codex_json(prompt, cwd, codex_timeout, result)
     elif arm == "gemini":
         _run_gemini(prompt, cwd, timeout, result)
     elif arm == "claude":
@@ -1285,7 +1309,52 @@ def _self_check() -> int:
         else:
             os.environ["ANTHROPIC_BASE_URL"] = _orig_base
 
-    # 15-19. claude 臂 _parse_claude_json（add-claude-arm、ADR-22）。只驗 pure-parse——
+    # 15. Codex 臂可用 env 顯式覆寫 model/profile/reasoning；未設時回歸既有 argv。
+    global SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT, SLE_CODEX_PROFILE, SLE_CODEX_TIMEOUT_S, _run_codex_json
+    _orig_codex_model = SLE_CODEX_MODEL
+    _orig_codex_effort = SLE_CODEX_REASONING_EFFORT
+    _orig_codex_profile = SLE_CODEX_PROFILE
+    _orig_codex_timeout = SLE_CODEX_TIMEOUT_S
+    _orig_run_codex_json = _run_codex_json
+    try:
+        SLE_CODEX_MODEL = "gpt-5.6-luna"
+        SLE_CODEX_REASONING_EFFORT = "xhigh"
+        SLE_CODEX_PROFILE = "luna-council"
+        argv = _codex_argv("codex")
+        assert argv[:2] == ["codex", "exec"], "codex argv MUST start with codex exec"
+        assert argv[-3:] == ["--json", "--skip-git-repo-check", "-"], "codex argv MUST preserve json/stdin mode"
+        assert argv[2:4] == ["--profile", "luna-council"], "codex argv MUST pass profile before model/config"
+        assert "--model" in argv and argv[argv.index("--model") + 1] == "gpt-5.6-luna", "codex argv MUST pass SLE_CODEX_MODEL"
+        assert "--config" in argv and 'model_reasoning_effort="xhigh"' in argv, "codex argv MUST pass SLE_CODEX_REASONING_EFFORT"
+        SLE_CODEX_MODEL = ""
+        SLE_CODEX_REASONING_EFFORT = ""
+        SLE_CODEX_PROFILE = ""
+        assert _codex_argv("codex") == ["codex", "exec", "--json", "--skip-git-repo-check", "-"], \
+            "codex argv default MUST preserve existing behavior"
+
+        seen_timeout: dict[str, int] = {}
+
+        def _fake_codex(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
+            seen_timeout["timeout"] = timeout
+            result.exit = EXIT_OK
+            result.verdict_text = "codex timeout override self-check verdict"
+
+        _run_codex_json = _fake_codex
+        SLE_CODEX_TIMEOUT_S = 777
+        r = _ArmResult()
+        _run_one("codex", "p", Path("."), 1200, r)
+        assert seen_timeout["timeout"] == 777, "SLE_CODEX_TIMEOUT_S MUST override only codex arm timeout"
+        SLE_CODEX_TIMEOUT_S = 0
+        _run_one("codex", "p", Path("."), 1200, r)
+        assert seen_timeout["timeout"] == 1200, "codex timeout default MUST preserve caller timeout"
+    finally:
+        SLE_CODEX_MODEL = _orig_codex_model
+        SLE_CODEX_REASONING_EFFORT = _orig_codex_effort
+        SLE_CODEX_PROFILE = _orig_codex_profile
+        SLE_CODEX_TIMEOUT_S = _orig_codex_timeout
+        _run_codex_json = _orig_run_codex_json
+
+    # 16-20. claude 臂 _parse_claude_json（add-claude-arm、ADR-22）。只驗 pure-parse——
     # claude 臂整合層（spawn/auth/plugin/早夭）未經自動化覆蓋、需真呼 claude、留 ship 實測。
     _v, _u, _e = _parse_claude_json('{"result":"審查通過","usage":{"input_tokens":5},"is_error":false}')
     assert _v == "審查通過" and _u == {"input_tokens": 5} and _e is False, "claude parse: 正常含巢狀 usage"
@@ -1613,7 +1682,7 @@ def _self_check() -> int:
     assert _unquoted_argv == ["python", "D:\\Dbug\\tests\\gg-route-health.py", "--json"], \
         f"probe 36③（回歸）：不帶引號路徑反斜線不應被吃掉，got {_unquoted_argv}"
 
-    print("council.py self-check OK (36 cases passed)")
+    print("council.py self-check OK (38 cases passed)")
     return EXIT_OK
 
 

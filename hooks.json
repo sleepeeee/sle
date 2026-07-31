@@ -1,0 +1,16 @@
+{
+  "openspec-scaffold-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import os,runpy,sys;p=os.getenv('CLAUDE_PLUGIN_ROOT') or os.getenv('PLUGIN_ROOT') or os.getcwd();f=os.path.join(p,'hooks','openspec_scaffold_guard.py');runpy.run_path(f,run_name='__main__') if os.path.isfile(f) else sys.stderr.write('[sle-openspec-guard] WARNING: guard not found at %s; allowing\\n' % f)\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

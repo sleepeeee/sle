@@ -15,7 +15,8 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 讀取目前專案的 `.rsx/notes/status.md`、`BACKLOG.md`（若存在），並提醒 `48hr-followup` 區的逾期項。專案無 `.rsx/` 時先 `/sle:init`，否則 ADR 與 trace 寫不進去。
    - 以 `/sle:explore` 已定案的核心目標、status 與 proposal 比對 active changes。只接續目標相符且 `tasks.md` 未完成的 change，不覆寫既有內容；沒有相符者就執行 `opsx:propose` 建立 change。
    - 多個候選都相符時，依 status、最近交接與 proposal 範圍選擇；證據仍無法判定時才 `PAUSE`，列出候選與差異讓使用者決定。
-   - 計畫一律走 `opsx:propose`。在 opsx change 之外手寫 proposal/tasks，會讓 `openspec validate`、`opsx:sync` 與 archive 全部失效，change 變成無法追溯的孤兒。
+   - 沒有相符者時，建立 change 固定執行官方 CLI 三步：`openspec new change "<name>"` → `openspec status --change "<name>" --json` → 對每個 artifact 執行 `openspec instructions <artifact> --change "<name>" --json`。
+   - 禁止照舊 change 目錄手刻新目錄或 `.openspec.yaml`。官方 template 會隨 schema 演進，CLI 產生的 metadata 是可追溯入口；若 hook 擋下寫入，先執行上述 CLI，不要改用另一份 markdown 複製品。
 
 2. **補齊 change artifacts**
    - 補齊 `proposal.md`、`tasks.md`、必要的 `design.md` 與最小 spec delta。長度配合內容需要，不補湊章節或重複摘要。

@@ -23,7 +23,10 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 ## 結構
 
 ```
-.claude-plugin/  plugin.json + marketplace.json     plugin manifest（directory source）；hooks 註冊在 hooks/hooks.json（非 plugin.json，見下）
+.claude-plugin/  plugin.json + marketplace.json     Claude manifest；hooks 指向 hooks/claude-codex-hooks.json
+.codex-plugin/   plugin.json                        Codex manifest；hooks 指向 hooks/claude-codex-hooks.json
+gemini-extension.json + stage_gemini_extension.py  Gemini 專用 staging
+plugin.json + hooks.json                            AGY manifest 與 hook
 skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/SKILL.md + about/SKILL.md
                                                     9 個工作流 + 審查 skill + 發想 skill + 工具型 skill + /sle:about（跨切設計參考）
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）
@@ -32,7 +35,7 @@ scripts/         sle_init.py sle_upgrade.py council.py prepend_log.py lit_openal
                                                     .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse 三個 caller、主駕駛防自審路由住 skill 層）+ log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
 hooks/           post_tool_use_index.py _run_index.py
                  test_post_tool_use_index.py README.md hooks.json
-                                                    hooks.json 為 hooks 註冊 SSOT——Claude Code 只認獨立 hooks.json、不認 plugin.json 內 hooks 段。
+                                                    Hook manifest 依宿主分流；source 的 hooks/hooks.json 刻意為空，避免不同事件 schema 互撞。
                                                     PostToolUse auto-index hook（知識卡寫入即向量索引、12 group self-check）
 prompts/         adversarial_review.md drift_hunt.md muse.md lit_ingest.md  council.py 餵三個 caller 的 prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder）+ lit 建卡子代理 prompt（2 placeholder、Sonnet）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
@@ -62,6 +65,15 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
 /plugin update sle@sle && /reload-plugins
 # 或最確實：
 /plugin uninstall sle@sle && /plugin install sle@sle   # 然後完全重啟
+```
+
+Gemini CLI 不可直接 link `C:/sle`：source 的 `hooks/hooks.json` 刻意為空，直連雖會通過 validator，runtime 不會載入 guard。請先建立版本化 staging 再 link：
+
+```powershell
+$version = (Get-Content -Raw C:\sle\gemini-extension.json | ConvertFrom-Json).version
+$stage = Join-Path $env:LOCALAPPDATA "sle\gemini\$version"
+python C:\sle\scripts\stage_gemini_extension.py $stage
+gemini extensions link $stage
 ```
 
 ## 前置（選配）
@@ -97,6 +109,10 @@ directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；設 0 關閉、退回單次阻塞等待。**僅對串流臂（codex／gemini）生效**——claude 臂是非串流 json、無 mid-run 輸出可判斷，不套用 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
+| `SLE_CODEX_MODEL` | `""` | Codex 臂模型覆寫；空字串代表沿用 Codex CLI 自己的 config/profile。例：本機要固定 LUNA 可設 `gpt-5.6-luna` |
+| `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh` |
+| `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
+| `SLE_CODEX_TIMEOUT_S` | `0` | Codex 臂 hard timeout 覆寫；0 代表沿用 caller `--timeout`。LUNA/xhigh 這類慢模型可拉高，避免超時後誤降級 |
 
 CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（非審查），
 `/sle:muse` 顯式傳 `--min-chars 0`（免 weak verdict 降級）+ `--early-fail-s 0`（muse 會呼叫工具深挖、
@@ -125,3 +141,6 @@ Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`�
   （`_STANDARDS`/`config.yaml`/`standards_hash`/`magnet`），改用 `.rsx/sle.lock` 標記來源。日後裝 srsx →
   跑 `rsx init` 即「認養」本專案（補那些、保留 sle 既有資產）。
 - 兩者共存：同一專案可用 rsx 跑重型 change、用 sle 跑輕量需求。
+## OpenSpec change 建立規則
+
+`/sle:plan` 建立新 change 固定走官方 CLI：`openspec new change "<name>"`、`openspec status --change "<name>" --json`、`openspec instructions <artifact> --change "<name>" --json`。不要照舊 change 目錄手刻；Claude、Codex、Gemini CLI、AGY 的寫入 hook 會擋下缺少 `.openspec.yaml` 的 active change。
