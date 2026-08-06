@@ -30,7 +30,9 @@ CONTRACT = "sle-rsx-exchange-v0.1"  # cap-latest-md-zone-b：notes 拆檔（stat
 
 
 def _sle_version() -> str:
-    """從 plugin.json 讀真實版本，避免 generator 版本與 plugin 漂移。"""
+    """從 Claude 宿主 manifest 讀真實版本，避免 generator 版本與 plugin 漂移。
+    sle 另有三份宿主 manifest（Codex/Gemini/Antigravity），version 依約定與此份同步；
+    此函式只取 Claude 那份當代表值。"""
     pj = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
     try:
         return str(json.loads(pj.read_text(encoding="utf-8")).get("version", "unknown"))

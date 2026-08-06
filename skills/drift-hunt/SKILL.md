@@ -13,12 +13,14 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 1. 讀取 `{{REVIEW_INPUT}}` 列出的絕對路徑，再建立 drift-hunt prompt。
 2. 依 `council-arm-routing` 使用可用掃描臂。外部臂失敗時照降級階梯補位：一臂掛派一個 subagent（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回；若拿到 `[HEALTH-PROBE]` 診斷先依風險分級分流。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 3. 每條 finding 記 `file / line / old_ref / why / type / scope`；`type` 為 `literal` 或 `contract`，`scope` 為 `current-change`、`unrelated` 或 `unknown`。
-4. 主代理核實 finding 後，依既有模板落檔 `.rsx/drift-hunts/<change>.md`；同 change 重跑使用新檔名，不覆寫歷史。
+4. 主代理核實 finding 後，依既有模板落檔 `.rsx/drift-hunts/<change>.md`；同 change 重跑使用新檔名 `<change>-N.md`（N 從 2 起算，例：`<change>-2.md`、`<change>-3.md`），不得覆寫或 append 歷史報告。
 5. 回傳固定 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`。
 
 ## Plan 語意
 
-plan 每輪先跑 drift-hunt，再跑 review。drift-hunt 的 finding、阻擋數或 `COMPLETED` 狀態都只提供資訊，**不得單獨停止 plan、跳過 review 或要求使用者裁決**。主代理可把已核實的資訊納入計畫修正，但放行與輪次只由 review 決定。
+plan 每輪先跑 drift-hunt，再跑 review。drift-hunt 的 finding、阻擋數或 `COMPLETED` 狀態都只提供資訊，**不得單獨停止 plan、跳過 review 或要求使用者裁決**——但仍必跑：它與 review 的偵測面不重疊，跳過就可能讓計畫審到全席 PROCEED、同時與既有資產互相矛盾而無人發現。主代理可把已核實的資訊納入計畫修正；放行只由 review 決定，輪次計入則需同時具備 drift-hunt 報告與 review verdict（定義見 `plan/SKILL.md`）。
+
+**報告有時效**：它反映的是掃描當下的計畫檔狀態，不是「這個 change」這件事本身。計畫檔一被修正，上一份報告就過期——修正後的再審是新的一輪，要重跑，不能引用舊報告當本輪產物。
 
 plan 階段若 finding 只是 tasks 已列明、尚未 apply 的預期落差，可略過並引用精確 task；tasks 未涵蓋的缺口仍要列出。
 

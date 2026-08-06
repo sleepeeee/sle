@@ -57,11 +57,13 @@ README.md  CLAUDE.md                                （無 SOP.md——跨切內
 
 ## 更新（改了 plugin 後）
 
-directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份，且 `plugin.json` 的 `version`
-是更新開關——**光改檔不 bump version，cache 不會更新**。改完跑：
+directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份，且各宿主 manifest 的 `version`
+是更新開關——**光改檔不 bump version，cache 不會更新**。sle 有四份宿主 manifest（`.claude-plugin/plugin.json`、
+`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`），version 要一起 bump 到同一版號，
+漏一份該宿主就繼續跑舊版。改完跑：
 
 ```bash
-# bump plugin.json 的 version → 再：
+# 四份宿主 manifest 的 version 都 bump 好 → 再：
 /plugin update sle@sle && /reload-plugins
 # 或最確實：
 /plugin uninstall sle@sle && /plugin install sle@sle   # 然後完全重啟
@@ -87,7 +89,7 @@ gemini extensions link $stage
   不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
   另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
 - **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。外部臂失敗時維持席位數量——一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
-- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂本次 invocation 首次失敗時由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`--arm both` 雙臂並行。
+- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂本次 invocation 首次失敗時由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
 - **`/sle:explore` 第 4 步 scout pool**：
   - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
@@ -109,10 +111,13 @@ gemini extensions link $stage
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；設 0 關閉、退回單次阻塞等待。**僅對串流臂（codex／gemini）生效**——claude 臂是非串流 json、無 mid-run 輸出可判斷，不套用 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
-| `SLE_CODEX_MODEL` | `""` | Codex 臂模型覆寫；空字串代表沿用 Codex CLI 自己的 config/profile。例：本機要固定 LUNA 可設 `gpt-5.6-luna` |
-| `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh` |
+| `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用 `SLE_CODEX_MODEL_LADDER`、只跑該模型一次。單一模型 pin 的唯一正當用途是「我要單獨測這個模型」，**僅供臨時驗證使用、MUST NOT 常駐**——常駐會讓每次呼叫都打同一個可能已壞的模型，症狀會偽裝成站方熔斷 |
+| `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_TIMEOUT_S` | `0` | Codex 臂 hard timeout 覆寫；0 代表沿用 caller `--timeout`。LUNA/xhigh 這類慢模型可拉高，避免超時後誤降級 |
+| `SLE_CODEX_TIMEOUT_S` | `0` | Codex 臂 hard timeout 覆寫；0 代表沿用 caller `--timeout`。慢模型可拉高，避免超時後誤降級 |
+| `SLE_CODEX_MODEL_LADDER` | `""` | Codex 臂模型降級階梯，`model:effort,model:effort,...`（逗號切級、冒號切 effort、effort 可省略）。命中「換級失敗類別」時依序改用下一級重試，階梯耗盡才回傳失敗給呼叫端；解析不出任何一級時視同未設定（fail-open）。`SLE_CODEX_MODEL` 非空時整段停用。三級共用一個整臂總預算——`SLE_CODEX_TIMEOUT_S` 有設定時以它為總預算，否則沿用呼叫端 `--timeout`；每級用當下剩餘預算，總預算在 `run_arm` 迴圈外算一次，不會因換級或級內重試而重新拿到全額 |
+| `SLE_CODEX_MIN_RUNG_S` | `60` | 階梯剩餘預算低於此值時不開新級，直接結束並標示「因預算不足跳過」（不偽裝成全敗） |
+| `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 
 CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（非審查），
 `/sle:muse` 顯式傳 `--min-chars 0`（免 weak verdict 降級）+ `--early-fail-s 0`（muse 會呼叫工具深挖、
@@ -120,7 +125,7 @@ CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（�
 `/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行）。`--command` 預設 `review`（向後相容，
 不影響既有 live/trace 檔名）。
 
-Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫，timeout 已讀到內容時改回 0。silent-arm（exit 7）現涵蓋兩種情況：從頭無產出的早夭，以及啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出——對呼叫端而言都是「臂沒東西出來」。失敗時若設定了 `SLE_HEALTH_PROBE_CMD`，stderr 會多一個 `[HEALTH-PROBE: <arm>]` 診斷區塊供分流判斷。完整分類的唯一參考版在 `skills/about/references/council.md`，各呼叫端只需知道「≥3 就降級」這條操作規則。
+Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈（`8`＝`EXIT_PAUSE`，`phase` 欄位區分兩種來源：Headroom preflight/repair 或 controller 自身例外判定的「換模型也沒用」不觸發探針、不換級；未分類的 in-flight 失敗〔`phase != "PAUSE"`〕仍觸發探針、codex 臂會依階梯換下一級，見下方完整表）；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫，timeout 已讀到內容時改回 0。silent-arm（exit 7）現涵蓋兩種情況：從頭無產出的早夭，以及啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出——對呼叫端而言都是「臂沒東西出來」。設定 `SLE_CODEX_MODEL_LADDER` 時，codex 臂在階梯耗盡後才視為該臂最終失敗；健康探針同步改為階梯耗盡後執行一次（而非每次臂失敗都跑），失敗時若設定了 `SLE_HEALTH_PROBE_CMD`，stderr 會多一個 `[HEALTH-PROBE: <arm>]` 診斷區塊供分流判斷。完整分類的唯一參考版在 `skills/about/references/council.md`。
 
 Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、不進 git——避免並行 append 的 merge conflict、git diff 雜訊與假稽核。
 

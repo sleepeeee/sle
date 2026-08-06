@@ -23,13 +23,13 @@ sle（Simple Lazy Engineering）是 rsx 的極簡 Claude Code plugin，以 OpenS
 
 改動會分發的 skill、script、template、prompt 或 hook 時，檢查：
 
-1. `plugin.json` version + description。
+1. 四份宿主 manifest 的 version 必須同時 bump 到同一個版本，漏一份該宿主就載到舊版：`.claude-plugin/plugin.json`（Claude Code）、`.codex-plugin/plugin.json`（Codex）、`gemini-extension.json`（Gemini CLI）、根目錄 `plugin.json`（Antigravity）。description 各宿主自行維護，不必逐字相同。
 2. `marketplace.json` description。
-3. `hooks/hooks.json`（hook 註冊 SSOT，不是 `plugin.json`）。
+3. hook 註冊依宿主分流，沒有單一 SSOT：Claude 與 Codex 走 `hooks/claude-codex-hooks.json`（由各自 manifest 的 `hooks` 欄位指向）、Gemini 走 `hooks/gemini-hooks.json`、Antigravity 走根目錄 `hooks.json`。`hooks/hooks.json` 已是空殼，不要往裡面加註冊。
 4. `README.md` 結構與 `/sle:about` 職責說明。
 5. 本檔只在常駐規則真的改變時更新；詳細規格放對應 skill。
 
-每次 ship 版本只增加 patch `+0.0.1`。directory-source plugin 會複製到 cache；改完必須 bump `plugin.json` version，之後 `/plugin update sle@sle`、`/reload-plugins`。
+每次 ship 版本只增加 patch `+0.0.1`。directory-source plugin 會複製到 cache；改完必須把四份 manifest 的 version 一起 bump，之後 `/plugin update sle@sle`、`/reload-plugins`。
 
 分發檔（skills、prompts、templates）不要留下只對 sle 開發史有意義的 `F-NNN`、`ADR-NN`、`SLE-NN`、change 名或內部節代號；把規則寫成可獨立理解的文字。
 

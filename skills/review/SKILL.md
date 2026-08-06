@@ -10,7 +10,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 
 ## 路由
 
-依 `council-arm-routing` 選擇主代理以外的兩個 agent，禁止主代理自審。`auto`/`both` 是雙臂；顯式單臂只在使用者要求時使用。
+依 `council-arm-routing` 選擇主代理以外的兩個 agent，禁止主代理自審。`auto`/`both` 是雙臂；顯式單臂只在使用者要求時使用。**注意**：這裡的 `both` 是本 skill 的旗標——主代理據此並行發兩個**單臂** `council.py` 呼叫，`council.py` 本身沒有 `--arm both` 選項；兩者同名不同義，不要當成同一個機制。
 
 外部臂失敗時照降級階梯補位：一臂掛 → 派一個 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）；兩臂都掛 → 同規格派兩個補兩個席位，不縮成單一視角；subagent 也叫不起來 → 先修執行環境，修好再補回席位。補位只在本次 invocation 有效，結果沿用原席位並在回報中標明。若 stderr 出現 `[HEALTH-PROBE: <arm>]` 診斷，先依風險分級分流再決定要不要補位。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 

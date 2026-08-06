@@ -30,8 +30,9 @@ gemini extensions link $stage
 /plugin update sle@sle && /reload-plugins
 ```
 
-（或重啟 session）。同時記得 bump `.claude-plugin/plugin.json` 的 `version`（directory-source
-plugin 靠 version 變化才更新 cache）。
+（或重啟 session）。同時記得把四份宿主 manifest 的 `version` 一起 bump 到同一版號——`.claude-plugin/plugin.json`、
+`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`（directory-source plugin 靠
+version 變化才更新 cache，漏一份該宿主就繼續跑舊版）。
 
 ## 驗證 hook 真的有載入
 

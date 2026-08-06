@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.4：Codex 臂覆寫變數（SLE_CODEX_MODEL／REASONING_EFFORT／PROFILE／TIMEOUT_S）補上 spec 背書；修正 sle-workflow 主 spec 與實作相反的 hook 註冊條文；修掉根目錄 hooks.json 解析不到的相對路徑。v0.8.2：OpenSpec scaffold guard 上線，Claude/Codex/Gemini CLI/AGY 四宿主共用同一份判定，擋下寫入缺 .openspec.yaml 的 active change。 Simple Lazy Engineering：rsx 的極簡 Claude Code plugin，以 OpenSpec/opsx 為底。explore 六動作全跑、沒有快速通道，muse 必跑；explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review 與 drift-hunt 兩個守門工具。review 是唯一阻擋點，drift-hunt 只提供連帶影響資訊；外部審查臂失敗時由等權 subagent 補位、維持席位數量。",
+  "description": "v0.8.8：codex 審查臂加模型降級階梯（SLE_CODEX_MODEL_LADDER，三級各帶推理強度），換級失敗類別依「這一級有沒有產出答案」判定；先修好失敗分類鏈——移除四處把 in_flight 當前置條件的死碼；ship 審查追加修復整臂總預算計算位置、級內重試自身例外的分類短路、muse 空 verdict 不再誤判成功；移除零呼叫者的 --arm both／run_both；self-check 41→61 cases。v0.8.7：健康探針的 EXIT_PAUSE 排除條件收緊，只有 Headroom preflight/repair 自己判定的 PAUSE 才跳過探針，其餘未分類的 in-flight PAUSE 現在會正確觸發探針診斷。v0.8.6：council.py 補 codex 臂 turn.failed 結構化失敗事件偵測（provider 熔斷等，rc 仍可能 0），歸入已知死亡標記機制；修正 PAUSE fallback 排序蓋掉已知診斷的問題。v0.8.5：plan 自動審查迴圈把「輪」定義成需同時具備 drift-hunt 報告與 review verdict 才成立，REVIEW_INPUT 補上輪次清單與上輪處置摘要供覆核；drift-hunt 補齊報告重跑命名慣例。v0.8.4：Codex 臂覆寫變數（SLE_CODEX_MODEL／REASONING_EFFORT／PROFILE／TIMEOUT_S）補上 spec 背書；修正 sle-workflow 主 spec 與實作相反的 hook 註冊條文；修掉根目錄 hooks.json 解析不到的相對路徑。v0.8.2：OpenSpec scaffold guard 上線，Claude/Codex/Gemini CLI/AGY 四宿主共用同一份判定，擋下寫入缺 .openspec.yaml 的 active change。 Simple Lazy Engineering：rsx 的極簡 Claude Code plugin，以 OpenSpec/opsx 為底。explore 六動作全跑、沒有快速通道，muse 必跑；explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review 與 drift-hunt 兩個守門工具。review 是唯一阻擋點，drift-hunt 只提供連帶影響資訊；外部審查臂失敗時由等權 subagent 補位、維持席位數量。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.4：Codex 臂覆寫變數補 spec 背書、修正 hook 註冊條文與根目錄 hooks.json 相對路徑。v0.8.2：OpenSpec scaffold guard 四宿主上線，擋下缺 .openspec.yaml 的手刻 change。 Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 六動作全跑無快速通道、muse 必跑；opsx:propose 建立／接續 change → drift-hunt → review 收斂 → ship 實作歸檔；review 唯一阻擋、drift-hunt 非阻擋、外部臂失敗由 subagent 等權補位。",
+      "description": "v0.8.8：codex 審查臂加模型降級階梯（SLE_CODEX_MODEL_LADDER，三級各帶推理強度），換級失敗類別依「這一級有沒有產出答案」判定；先修好失敗分類鏈——移除四處把 in_flight 當前置條件的死碼；ship 審查追加修復整臂總預算計算位置、級內重試自身例外的分類短路、muse 空 verdict 不再誤判成功；移除零呼叫者的 --arm both／run_both；self-check 41→61 cases。v0.8.7：EXIT_PAUSE 探針排除條件收緊，未分類 in-flight PAUSE 會觸發探針。v0.8.6：council.py 補 turn.failed 偵測、修 PAUSE fallback 排序。v0.8.5：plan「輪」定義收緊為 drift-hunt 報告＋review verdict 雙產物、REVIEW_INPUT 補輪次清單與上輪處置摘要；drift-hunt 補命名慣例。v0.8.4：Codex 臂覆寫變數補 spec 背書、修正 hook 註冊條文與根目錄 hooks.json 相對路徑。v0.8.2：OpenSpec scaffold guard 四宿主上線，擋下缺 .openspec.yaml 的手刻 change。 Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 六動作全跑無快速通道、muse 必跑；opsx:propose 建立／接續 change → drift-hunt → review 收斂 → ship 實作歸檔；review 唯一阻擋、drift-hunt 非阻擋、外部臂失敗由 subagent 等權補位。",
       "source": "./",
       "category": "productivity"
     }

@@ -18,6 +18,15 @@
 穩定路徑走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`。
 
 - **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；空字串時沿用使用者 Codex config，避免分發 plugin 硬綁本機模型。
+- **codex 臂模型降級階梯**（`SLE_CODEX_MODEL_LADDER`）：codex 臂在命中「換級失敗類別」（exit
+  3／4／6／7 一律換級；exit 5 只在 verdict 為空時換；exit 8 只在 `phase != "PAUSE"` 時換——分界
+  是「這一級有沒有產出答案」，不是 exit code 本身）時依序改用下一級模型重試，階梯耗盡才把失敗
+  回給呼叫端、由既有降級階梯補位 subagent。語法 `model:effort,model:effort,...`（逗號切級、冒號切
+  effort，effort 可省略）；設定不出任何一級時視同未設定、fail-open 印 stderr warning。三級共用
+  呼叫端傳入的單次總上限，每級用剩餘時間；剩餘低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）不開新
+  級，直接結束並在 stderr／log rec 標示「因預算不足跳過」而非偽裝成三級全敗。`SLE_CODEX_MODEL`
+  （pin）非空時停用階梯，只跑該模型一次——單獨驗證某個模型時不希望被階梯靜默切走。未設定階
+  梯、非 codex 臂、或 pin 生效時，行為與階梯導入前逐字相同（只跑一級）。
 - **gemini 臂**：prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
 - **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳；`SLE_CODEX_TIMEOUT_S=0` 預設沿用 caller `--timeout`。需要固定 LUNA/xhigh 時在部署環境設定，不在 plugin 內硬編。
@@ -43,8 +52,18 @@
 | 5 | weak（輸出過短） |
 | 6 | rate-limit |
 | 7 | silent-arm（無 event 早夭，**或啟動後跑到一半停止產出**——閒置超過 `SLE_IDLE_TIMEOUT_S` 同樣映射到這一碼，對呼叫端而言兩者是同一種「臂沒東西出來」的狀況） |
+| 8 | PAUSE（`EXIT_PAUSE`）。兩種來源都判「換模型也沒用」：①Headroom preflight/repair 硬性失敗；②dispatcher 自身的非預期例外（含 codex 臂模型降級階梯內、級內 rate-limit 重試撞到的例外）——換一個模型會撞到同一段程式碼，換級沒有意義。只有①**不觸發**健康探針（`phase == "PAUSE"`），②仍會觸發，見下方拿到證據後怎麼分流一節 |
 
 council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，不偵測主駕駛。防自審的路由判斷全住在 skill 層。
+
+**Headroom 路由預檢與修復**（`SLE_HEADROOM_ROUTE_SSOT`）：設定為一份 PowerShell route SSOT
+的絕對路徑時，`run_arm` 在整個階梯迴圈**外**只執行一次 preflight（`Get-HeadroomPortStatus`），
+確認 codex／claude 臂各自的 Headroom port 健康；不健康且可修時呼叫 `Invoke-HeadroomPortRepair`
+修一次再重驗，重驗仍不健康才判定失敗。preflight 檢查的是 port 健康、與這一級要用哪個模型無
+關，放進階梯迴圈只會讓每一級多付一次 PowerShell 子程序成本，還可能把模型層問題誤判成基建層
+PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`），不觸發階梯換級、也
+不觸發健康探針——那不是這一級模型的問題，換模型沒有用。未設定 `SLE_HEADROOM_ROUTE_SSOT`
+時完全不執行這段、行為與此機制引入前相同。
 
 **臂輸出的錯誤哨兵**：`run_arm` 在判定成功之前，先檢查輸出本身是否整體即為已知錯誤樣式（如 `Error: Agent execution terminated due to error.`），命中即改判 exit 3，不受 `--min-chars` 影響，也不被任何「非零退出但有輸出即保全」的邏輯繞過。哨兵清單只收實測觀察過的樣式，寧漏不誤。
 
@@ -65,7 +84,7 @@ council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，�
 
 ## 拿到健康探針證據後怎麼分流
 
-臂失敗（exit ≥ 3）且部署環境設定了 `SLE_HEALTH_PROBE_CMD` 時，stderr 會出現 `[HEALTH-PROBE: <arm>]` 具名區塊、log rec 也帶 `health_probe` 欄位——council.py 只攤出純文字，不解析、不自動執行任何修法。讀到證據的主代理依風險分級分流：
+臂失敗（exit ≥ 3，**Headroom preflight/repair 機制本身判定的 exit 8／`EXIT_PAUSE` 除外**——那不是臂本身的健康問題，探針查的是同一層基礎設施，不重觸發；其他原因導致的 exit 8〔例如未命中任何已知失敗標記的 in-flight 失敗〕仍會觸發探針，那正是探針要診斷的未分類狀況）且部署環境設定了 `SLE_HEALTH_PROBE_CMD` 時，stderr 會出現 `[HEALTH-PROBE: <arm>]` 具名區塊、log rec 也帶 `health_probe` 欄位——council.py 只攤出純文字，不解析、不自動執行任何修法。讀到證據的主代理依風險分級分流：
 
 - **`auto`**：可自行套用該修法後重試該臂，不需先問使用者。
 - **`confirm`**：攤給使用者，MUST NOT 自動動手。
@@ -85,7 +104,7 @@ council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，�
 
 `/sle:muse` 是 council.py 的第三個 caller，不是審查、不走 file-path mode——`CURRENT_THINKING` 直接帶 context 餵進去。
 
-呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`，放寬三個 review 專用機制。council.py 對 `command==muse` 有輸出保全分支：timeout 或非 0 退出碼但有內容時不降級。
+呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`，放寬三個 review 專用機制。council.py 對 `command==muse` 有輸出保全分支：timeout 或非 0 退出碼但 **verdict 本身非空**時不降級（stdout 有雜訊但 verdict 為空不算保全對象，仍判失敗）。`exit == 0`（`--min-chars 0` 使長度閘門形同關閉）但 verdict 完全為空時同樣不算成功，轉判 weak 並依模型降級階梯換級——空答案不能因為 rc 乾淨就被當成產出。
 
 ## 背景自動化：auto-index hook
 

@@ -1,6 +1,6 @@
 {
   "name": "sle",
-  "version": "0.8.4",
+  "version": "0.8.8",
   "description": "Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review（唯一阻擋點）與 drift-hunt（只提供連帶影響資訊）；新 change 固定走 openspec CLI 建立，scaffold guard 擋下缺 .openspec.yaml 的手刻目錄。",
   "skills": "./skills/",
   "hooks": "./hooks/claude-codex-hooks.json"
