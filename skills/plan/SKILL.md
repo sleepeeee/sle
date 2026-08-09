@@ -25,7 +25,8 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 3. **自動審查迴圈**
    - 每輪固定順序：`/sle:drift-hunt` → `/sle:review`。**一輪需同時具備兩個產物才成立**：一份 drift-hunt 報告落檔路徑、一組 review verdict（每席位一個）；缺任一者不計入輪數，也不得依其修正計畫檔。動手修正計畫檔（Edit/Write）**之前**，先在回應內填一行：`Round N: drift-hunt=<報告路徑>, review=<各席位 verdict>`。
-   - 兩者的 `REVIEW_INPUT` 固定列 `proposal.md`、`tasks.md`、存在的 `design.md`、全部 spec delta、本輪 drift-hunt 報告的絕對路徑，與**本次 invocation 已完成輪次清單**（各輪 drift-hunt 路徑＋verdict）。缺 spec delta 會讓審查席位看不到正式契約，回來的 `PROCEED` 是假的；輪次清單不完整時，focus 要求審查席位回報一條 finding。
+   - 任一 drift-hunt/review 回 `PAUSE`、`incomplete-verification` 或 `orphan_reap_failed` 都視為產物不完整：不得計入輪次、不得產生 `PROCEED` 或 done event；先保留 root PID／trace evidence，下一次 invocation 再依同一 change 重新嘗試原席位。
+   - 兩者的 `REVIEW_INPUT` 固定列 `SCAN_ROOTS`（絕對路徑根目錄＋用途）、`proposal.md`、`tasks.md`、存在的 `design.md`、全部 spec delta、本輪 drift-hunt 報告的絕對路徑，與**本次 invocation 已完成輪次清單**（各輪 drift-hunt 路徑＋verdict）。缺 `SCAN_ROOTS` 或 spec delta 會讓審查席位越界或看不到正式契約，回來的 `PROCEED` 是假的；輪次清單不完整時，focus 要求審查席位回報一條 finding。
    - 第二輪起，`REVIEW_INPUT` 另附上一輪的 finding 與處置摘要，focus 要求先驗證「處置是否解決原問題、有無引入新的不一致」，再找新問題。
    - review 的 focus 是挑計劃毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。
    - drift-hunt 只讀掃描連帶影響並落檔，提供資訊但不阻擋——但仍必跑，不因「不阻擋」而略過：它與 review 的偵測面不重疊，跳過等於計畫可能審到全席 PROCEED，同時與既有資產互相矛盾而無人發現。

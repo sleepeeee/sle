@@ -1,7 +1,7 @@
 <!--
 sle LIT 卡模板（/sle:lit 建卡規格 SSOT；lit_ingest 子代理與手動建卡皆照此）
 改造自 srsx research pack lit_card_template.md（砍 subitems/prisma 細項儀式）。
-上下文紀律：搜尋命中 → 預設只讀常駐層；需要才讀按需層；查公式/圖才開指標層（pdf/fulltext_md）。
+上下文紀律：搜尋命中 → 預設只讀常駐層；需要才讀按需層；查公式/圖才開指標層（pdf/fulltext_md/figures）。
 **禁直接餵 PDF 進對話。**
 -->
 
@@ -21,6 +21,7 @@ status: full-text | abstract-only
 evidence_tier: peer-reviewed | preprint | vendor | blog
 pdf: <.rsx/literature/pdfs/<檔名>.pdf 或 "">
 fulltext_md: <全文 md 指標路徑或 "">
+figures: <.rsx/literature/figures/<cid>/manifest.json 指標路徑或 "">
 topics: [<本卡服務的主題（/sle:lit 當輪主題字串）；跨輪命中時追加>]
 source: <aero provider，如 Crossref/OpenAlex>
 query_phrase: "<命中的搜尋詞組>"
@@ -44,7 +45,7 @@ created: <YYYY-MM-DD>
 ## 規則
 
 1. **ID 生成**：FirstAuthor = aero `authors[0]` 姓氏 romanized 原樣（不自行音譯）；TopicSlug = 標題 2-4 個實詞 kebab-case（剔停用詞）；**id 整體僅允許 `[A-Za-z0-9-]`**（撇號/空格/變音符一律剔除或轉寫，如 O'Connor → OConnor——防檔名進 shell/python 字串時引號炸裂）；撞名尾碼優先序：DOI 末 6 碼 → 年月日。**card_path 由主代理於序列階段唯一化後傳入，子代理不改檔名。**
-2. **層數精神**（不機械計數行數）：常駐層（結論＋關聯）要短、一分鐘讀完；按需層放全知識點；引述 fulltext 片段 ≤10 行、其餘以 `fulltext_md:` 指標代替。
+2. **層數精神**（不機械計數行數）：常駐層（結論＋關聯）要短、一分鐘讀完；按需層放全知識點；引述 fulltext 片段 ≤10 行、其餘以 `fulltext_md:` 指標代替；圖表同理不內嵌、以 `figures:` 指標指向 `manifest.json`，查公式/圖才展開讀取。
 3. **abstract-only 誠實分級**：`status: abstract-only` + 正文首行加
    `> [!WARNING] 此卡基於 abstract，所有細節待全文確認（建立日 YYYY-MM-DD）`
    + `pdf:` / `fulltext_md:` 留空。內容三級紀律：摘要明說的可直寫；由摘要推論的**標「推測」**；摘要沒提的**禁寫**。

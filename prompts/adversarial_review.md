@@ -15,6 +15,7 @@ council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置�
 #     - <專案絕對路徑>/.rsx/run/tmp/<name>-diff.txt（git diff HEAD 暫存）
 #   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 skills/prompts
 #   **focus**：reviewer 真的會自讀檔嗎？mechanical gate 缺否？
+#   **SCAN_ROOTS（絕對路徑、用途）**：reviewer 只能在這些根下讀取／搜尋；缺失即回 incomplete-verification。
 -->
 
 # 對抗式審查 — {{TARGET_LABEL}}
@@ -28,6 +29,10 @@ User 額外關注：{{USER_FOCUS}}
 **SHALL Read the listed files before commenting; do not respond from inference.**
 列出的檔案 SHALL 用你的工具實際讀取後才能評論、不可靠 prompt 內摘要或自己腦補回答。
 prompt 內摘要僅供導航 / 對焦、絕非完整內容。
+
+`SCAN_ROOTS` 是硬性資源邊界：只能在列出的絕對根目錄下讀取或搜尋。禁止 `find /`、`find C:\`、
+`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。
+根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`，不要把空結果當成沒有問題。
 
 預設懷疑——假設它會以細微、高代價或難以察覺的方式失敗，直到證據顯示否則。Happy path 才成立的設計視為真實弱點。**利用所有工具**核對 code、文件、context。
 

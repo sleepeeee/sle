@@ -10,11 +10,12 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 
 ## 執行
 
-1. 讀取 `{{REVIEW_INPUT}}` 列出的絕對路徑，再建立 drift-hunt prompt。
+1. 讀取 `{{REVIEW_INPUT}}` 列出的絕對路徑與 `SCAN_ROOTS`（絕對路徑根目錄＋用途），再建立 drift-hunt prompt；缺 `SCAN_ROOTS` 不得派發。
 2. 依 `council-arm-routing` 使用可用掃描臂。外部臂失敗時照降級階梯補位：一臂掛派一個 subagent（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回；若拿到 `[HEALTH-PROBE]` 診斷先依風險分級分流。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
+   - 例外：`status=orphan_reap_failed`、`exit=8`、`phase=PAUSE` 且 recovery cleanup failed 時，立即回 `status: PAUSE`、`pause_reason: required-review-seats-unavailable` 與 root PID／trace evidence；同次 invocation 不派替代臂，不把空輸出當成零漂移。
 3. 每條 finding 記 `file / line / old_ref / why / type / scope`；`type` 為 `literal` 或 `contract`，`scope` 為 `current-change`、`unrelated` 或 `unknown`。
 4. 主代理核實 finding 後，依既有模板落檔 `.rsx/drift-hunts/<change>.md`；同 change 重跑使用新檔名 `<change>-N.md`（N 從 2 起算，例：`<change>-2.md`、`<change>-3.md`），不得覆寫或 append 歷史報告。
-5. 回傳固定 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`。
+5. 回傳固定 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`；`orphan_reap_failed` 不得填 `replaces_arm` 或產生成功 verdict。
 
 ## Plan 語意
 
@@ -23,6 +24,8 @@ plan 每輪先跑 drift-hunt，再跑 review。drift-hunt 的 finding、阻擋�
 **報告有時效**：它反映的是掃描當下的計畫檔狀態，不是「這個 change」這件事本身。計畫檔一被修正，上一份報告就過期——修正後的再審是新的一輪，要重跑，不能引用舊報告當本輪產物。
 
 plan 階段若 finding 只是 tasks 已列明、尚未 apply 的預期落差，可略過並引用精確 task；tasks 未涵蓋的缺口仍要列出。
+
+漂移獵人只能在 `SCAN_ROOTS` 下讀取／搜尋。禁止 `find /`、`find C:\`、`Get-ChildItem C:\ -Recurse` 或未限定根目錄的等價全機掃描；根目錄不存在或需要越界時回 `incomplete-verification`／`PAUSE`，不得把空結果當成零漂移。
 
 ## 獨立或 ship 呼叫
 

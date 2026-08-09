@@ -6,17 +6,17 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 # sle / lit — 文獻深探（搜 → 讀 → 建卡 → 入庫）
 
-> **工具型 skill**：獨立可呼叫、不參與 ship 收尾守門；正式承接 research pack `/research:explore` 職責，作為 sle 內建文獻研究能力的一環。
+> **工具型 skill**：獨立可呼叫、不參與 ship 收尾守門；正式承接已退役的獨立 research exploration 職責，作為 SLE 內建文獻研究能力的一環。
 > 前提：專案已 `/sle:init`（產物落 `.rsx/literature/`）。aero 入口 = `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（本機安裝；**不存在 → fail loud 提示「需安裝 aeroscholar-cli」**、不猜替代路徑）。
 > 架構：**主代理序列 IO、子代理並行認知**——凡碰共享資源（網路、既有卡、檔名空間）歸主代理序列；讀 PDF 建新卡歸子代理並行。
 
 ## 開頭紅線（L2/L3，防範疇漂移）
 
-- **卡片＝交付物**：整理文獻＝讀全文建卡、**到卡片為止**；❌ 禁整批 PDF 灌全文 chunk-RAG。
-- **分層取細節**：之後要卡片以下的細節 → 卡片搜尋 → 讀候選 PDF（秒級）→ 圖表才單篇 MinerU＋cache → 跨論文 chunk Q&A 是例外非預設。
+- **卡片＝交付物**：整理文獻＝讀全文建卡、**到卡片為止**；產出全文 md（含圖資產）是管線的一部分，是否灌進 chunk-RAG 由專案的 profile 契約決定（2026-08-09 使用者已知情拍板，取代舊「❌ 禁整批 PDF 灌全文 chunk-RAG」紅線）。
+- **分層取細節**：之後要卡片以下的細節 → 卡片搜尋 → 讀候選 PDF（秒級）→ 單篇 PaddleOCR-VL 轉檔＋cache → 跨論文 chunk Q&A 是例外非預設。
 - **禁直接餵 PDF 進對話**（G2）：主代理只讀卡的常駐層。
 
-## 管線（七步）
+## 管線（八步）
 
 ### 1. 主題 → 搜尋（誠實留痕）
 
@@ -67,15 +67,43 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
   壞檔分流——HTML 錯誤頁 → 重下 1 次、掃描檔（有頁無字）→ 標記待 OCR、驗壞 → abstract-only 續走（fail-open 不中斷管線）。
 - **card_path 唯一化**：此階段主代理按模板規則 1 算好每篇 card_path（含撞名尾碼避讓）——**雙重去重**：對照磁碟既有檔 + **當輪已分配集合**（同批兩篇 slug 相同時磁碟檢查抓不到、必須記住本輪已發出的名字）；子代理不自行決定檔名。
 - 下載失敗／壞檔篇：**主代理直接照 `${CLAUDE_PLUGIN_ROOT}/templates/lit.md` 建 abstract-only 卡**（首行 WARNING＋三級紀律），不派子代理（省 token）。
-- 首跑 lazy mkdir（一次建齊）：`mkdir -p <cwd>/.rsx/literature/pdfs <cwd>/.rsx/run/tmp`——**run/tmp 必建**（v0.7.0 init 不預建 ignored 目錄；子代理寫全文暫存 txt 會 FileNotFoundError 全滅假降級）。
+- 首跑 lazy mkdir（一次建齊）：`mkdir -p <cwd>/.rsx/literature/pdfs <cwd>/.rsx/run/tmp`——**run/tmp 必建**（v0.7.0 init 不預建 ignored 目錄；轉檔／建卡過程的暫存產物會 FileNotFoundError 全滅假降級）。
 
-### 5. 並行建卡（Sonnet 子代理、≤3 分批）
+### 5. 全文轉檔（PaddleOCR-VL）
+
+- 引擎：PaddleOCR-VL 1.6（venv `C:/aeroscholar-cli/.venv-paddleocr/`），取代舊「圖表才單篇 MinerU＋cache」敘述——現在全文轉檔＋圖資產抽取是主線步驟，非例外。
+- 有 `scripts/rag_profiles.py` 契約的專案：呼叫該專案既有的轉檔腳本，例如：
+  ```
+  <PaddleOCR-VL venv python> .rsx/scripts/convert_pdf_to_fulltext.py <cid>
+  ```
+  無此契約的專案：仍可產出全文 md 與 `figures/<cid>/` + `manifest.json`，但索引行為見步驟 8（無 profile 契約時略過索引，MUST NOT 回退呼叫 `mcall`）。
+- **原子安裝**：md 與圖同一工作單元落地——不得先寫 md、圖片留到之後補；任一半失敗，本篇轉檔視為未完成。
+- 落點：`.rsx/literature/pdfs-md/<cid>.md` ＋ `.rsx/literature/figures/<cid>/fig-<NNN>.png` ＋ 同目錄 `manifest.json`（欄位：`cid`/`pdf_sha256`/`engine`/`engine_backend`/`engine_options`/`extracted_at`/`derived_caption_accuracy`/`figures[]`/`filtered_out[]`；`figures[]` 每筆含 `file`/`asset_sha256`/`page`/`bbox`/`label`/`caption`/`caption_source`）。
+- 轉檔完成後**回填卡片 frontmatter** `fulltext_md:` 與 `figures:`（schema 見 `templates/lit.md`）——只落檔不回填 = 未完成。
+
+管線總覽：
+
+```
+下載 PDF ─┬─→ 驗檔（既有）
+          └─→ PaddleOCR-VL 轉檔 ─→ md + figures/<cid>/ + manifest.json
+                              ↓
+                     原子安裝：md 與圖同一工作單元落地
+                              ↓
+                     回填 fulltext_md: 與 figures:
+                              ↓
+                     建卡代理人讀 md + 開圖 ─→ 卡片 + graph fragment
+                              ↓
+                     rag_profiles.py index（三個 profile）
+```
+
+### 6. 並行建卡（Sonnet 子代理、≤3 分批）
 
 - 每篇一個 **Sonnet** 子代理（內容性工作不下放 haiku）、**同訊息並行、≤3 一批**、批間序列。
-- Prompt = Read `${CLAUDE_PLUGIN_ROOT}/prompts/lit_ingest.md` 替換 `{{DISPATCH_JSON}}`（D9 格式：`{doi, title, abstract, pdf_path, card_path, topics}`）＋`{{TOPICS_CONTEXT}}`。
+- Prompt = Read `${CLAUDE_PLUGIN_ROOT}/prompts/lit_ingest.md` 替換 `{{DISPATCH_JSON}}`（D9 格式：`{doi, title, abstract, fulltext_md, figures, card_path, topics}`）＋`{{TOPICS_CONTEXT}}`。
 - **回報對帳**（D9）：逐篇收結構化回報（派發數 = 回報數、無靜默消失篇）；`failed` 篇**以原 dispatch（含 abstract）重派 1 次**——但 `reason: card_path-exists` 例外：SHALL 先重算撞名尾碼換新 card_path 再重派（原路徑重派必再炸、白燒 token）→ 再失敗：有摘要 → 主代理直建 abstract-only 卡（計降級）、無任何內容 → 計 failed 類 E。
+- **graph fragment 存在性檢查（fail-closed）**：每篇收報後檢查 `.rsx/run/graph-fragments/<cid>.json` 是否存在；缺 → 對該篇重派 1 次（同原 dispatch）；重派後仍缺 → 記為 `fragment-missing` 降級，寫進 run log 與 `.rsx/notes/BACKLOG.md` 待補，MUST NOT 無限重試、MUST NOT 因此卡住整批其他篇。
 
-### 6. 收帳（回填 ＋ run log）
+### 7. 收帳（回填 ＋ run log）
 
 - **crossref 序列回填**（G3、主代理單線）：收齊各篇 `cites`（DOI 優先／精確標題次之）→ 建庫內卡 `DOI → card` / `title-slug → card` 對照表 → 逐條匹配回填被引卡 `referenced_by`；已含該 id 跳過（去重）；**匹配不到或 target 卡不存在 → 靜默跳過＋run log 記一行**、不中斷收尾。
 - **run log 落檔** `.rsx/literature/RUN-<YYYYMMDD>-<slug>.md`（D10 格式）：
@@ -99,18 +127,22 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
   **對帳等式**：`N = F + A + E + irrelevant + duplicate`（降級類 paywall/extract-failed 計數 = A 的理由分佈）。
 - **缺口卡 offer**（L5、高閾值）：真零命中方向預設只記 run log；**值得建缺口卡才 offer user**（建則 SHALL 附三件套：文獻空白證據含票根＋自製推導依據＋補搜計畫，缺一不建）。
 
-### 7. 索引 ＋ 總結
+### 8. 索引 ＋ 總結
 
-- RAG 索引（資源感知交給 mcall；`mcall doctor` 通才跑、不通印手動指令略過）：
-  ```
-  RSX_RAG_SCAN_DIRS=".rsx/literature" mcall vec index --source-type literature
-  ```
-  （bash 語法——Claude Bash tool 直接可跑；user 手動 pwsh 執行需改 `$env:RSX_RAG_SCAN_DIRS=".rsx/literature"; mcall vec index --source-type literature`。）
-- 輪末清暫存：`.rsx/run/tmp/lit-fulltext-*.txt` 刪除（回收筒）——全文素材以 PDF 為準、txt 是一次性讀取媒介，留著只累積垃圾。
+- **索引指令為專案感知分派**（MUST NOT 在無 profile 契約時回退呼叫 `mcall`）：
+  - 專案有 `scripts/rag_profiles.py`（如碩班主題研究）→ 用它索引三個 profile：
+    ```
+    python scripts/rag_profiles.py index literature_cards
+    python scripts/rag_profiles.py index literature_fulltext
+    python scripts/rag_profiles.py index project
+    ```
+  - 專案沒有 `scripts/rag_profiles.py` → 產出 md 與圖資產但不索引，run log 記一行「本專案無 RAG profile 契約，已略過索引」；MUST NOT 回退呼叫 `mcall vec index --source-type literature`（那會把資產寫進與專案契約無關的 collection）。
+  - 舊有 `mcall vec index --source-type literature` 指令僅為無 `rag_profiles.py` 契約專案的歷史行為說明，非本 skill 現行預設路徑。
+- 輪末清暫存：轉檔與建卡過程若留有一次性暫存檔（非 `.rsx/literature/` 卡片目錄、非 `pdfs-md/`／`figures/` 正式產物），落 `.rsx/run/tmp/` 者清除（回收筒）。
 - **主代理讀新卡的常駐層**（G2：不讀全文）→ 回對話總結：各主題讀到什麼、對 user 問題的意義、卡片清單。
 - **有方向補搜**（L10）：總結時發現證據缺口（強假設沒反例／弱證據 <2 篇直接支持）→ 定向補搜一輪（回步驟 1、單主題），非空泛「再查查」。
 
 ## 出口
 
-- 卡片＋run log 落 `.rsx/literature/`、RAG 可搜（`mcall vec query --source-type literature "<問題>"`）。
+- 卡片＋run log 落 `.rsx/literature/`（含 `figures/<cid>/` 與 `manifest.json`）；有 `scripts/rag_profiles.py` 契約的專案可查詢：`python scripts/rag_profiles.py query <profile> "<問題>"`；無此契約的專案索引已於步驟 8 略過，改以卡片搜尋／grep 取代。
 - 總結＋對帳數字攤給 user。之後同主題細節 → 先卡片搜尋再按需讀 PDF（L3），不重跑本 command。

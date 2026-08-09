@@ -18,21 +18,19 @@
 穩定路徑走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`。
 
 - **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；空字串時沿用使用者 Codex config，避免分發 plugin 硬綁本機模型。
-- **codex 臂模型降級階梯**（`SLE_CODEX_MODEL_LADDER`）：codex 臂在命中「換級失敗類別」（exit
+- **codex 臂模型降級階梯**：自動路由固定 Luna/high → Terra/high；命中「換級失敗類別」（exit
   3／4／6／7 一律換級；exit 5 只在 verdict 為空時換；exit 8 只在 `phase != "PAUSE"` 時換——分界
-  是「這一級有沒有產出答案」，不是 exit code 本身）時依序改用下一級模型重試，階梯耗盡才把失敗
-  回給呼叫端、由既有降級階梯補位 subagent。語法 `model:effort,model:effort,...`（逗號切級、冒號切
-  effort，effort 可省略）；設定不出任何一級時視同未設定、fail-open 印 stderr warning。三級共用
-  呼叫端傳入的單次總上限，每級用剩餘時間；剩餘低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）不開新
-  級，直接結束並在 stderr／log rec 標示「因預算不足跳過」而非偽裝成三級全敗。`SLE_CODEX_MODEL`
-  （pin）非空時停用階梯，只跑該模型一次——單獨驗證某個模型時不希望被階梯靜默切走。未設定階
-  梯、非 codex 臂、或 pin 生效時，行為與階梯導入前逐字相同（只跑一級）。
+  是「這一級有沒有產出答案」，不是 exit code 本身）才改用 Terra。兩級共用呼叫端傳入的總上限，
+  剩餘低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）不開新級，並明確記錄預算不足。`SLE_CODEX_MODEL`
+  （pin）非空時停用自動階梯，只跑使用者指定的單一模型；舊 `SLE_CODEX_MODEL_LADDER` 值會被提示
+  後忽略，不能靜默改用 Sol 或其他模型。
 - **gemini 臂**：prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
 - **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳；`SLE_CODEX_TIMEOUT_S=0` 預設沿用 caller `--timeout`。需要固定 LUNA/xhigh 時在部署環境設定，不在 plugin 內硬編。
 - **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。
 - **structured trace**：`.rsx/run/council/traces/<ts>-<arm>.log`，含 token usage。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
 - **per-arm log**：`.rsx/run/council/log.<arm>.jsonl`，避免雙臂並行寫入 race。`council.py --merge-log` 原生合併寫主 `.rsx/run/council/log.jsonl`（固定枚舉 codex/gemini/claude、排除 muse 行、以 ts 去重），不要主代理手動讀寫合併。
+- **Claude owned lifecycle**：Claude root 與其 descendants 由 Windows Job Object（`KILL_ON_JOB_CLOSE`）或 POSIX process group 擁有；正常結束與 timeout 都先收回 owned scope，再由父程序 bounded reap。timeout 若已收回，log/trace `status=orphan_reaped`、exit 4；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，禁止沿同一次 invocation fallback。不得用未限定 PID 的 `taskkill`、`Stop-Process` 或 `kill` 代替 ownership。
 
 所有 runtime state 落 `.rsx/run/`，該目錄 ignored。
 
@@ -48,11 +46,11 @@
 |---|---|
 | 0 | ok |
 | 3 | CLI 不可用（含超過 prompt 上限、輸出整體命中已知錯誤哨兵） |
-| 4 | timeout |
+| 4 | timeout；Claude 的 owned tree 已收回時會在 log/trace 標 `status=orphan_reaped` |
 | 5 | weak（輸出過短） |
 | 6 | rate-limit |
 | 7 | silent-arm（無 event 早夭，**或啟動後跑到一半停止產出**——閒置超過 `SLE_IDLE_TIMEOUT_S` 同樣映射到這一碼，對呼叫端而言兩者是同一種「臂沒東西出來」的狀況） |
-| 8 | PAUSE（`EXIT_PAUSE`）。兩種來源都判「換模型也沒用」：①Headroom preflight/repair 硬性失敗；②dispatcher 自身的非預期例外（含 codex 臂模型降級階梯內、級內 rate-limit 重試撞到的例外）——換一個模型會撞到同一段程式碼，換級沒有意義。只有①**不觸發**健康探針（`phase == "PAUSE"`），②仍會觸發，見下方拿到證據後怎麼分流一節 |
+| 8 | PAUSE（`EXIT_PAUSE`）。除既有的 Headroom／dispatcher PAUSE 外，owned process tree 無法證明已收回時標 `status=orphan_reap_failed`、`phase=PAUSE`；這三類都禁止同一次 invocation 換級或 fallback。 |
 
 council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，不偵測主駕駛。防自審的路由判斷全住在 skill 層。
 
@@ -95,10 +93,16 @@ PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`�
 
 `--arm claude` = headless `claude -p --output-format json --no-session-persistence`，只在 Codex 開車時被召，與 codex/gemini CLI 臂對稱。
 
-- json 非串流，不套 60 秒早夭（等效 `--early-fail-s 0`），靠 skill 傳短 `--timeout 180` 兜底，沒有 mid-run live log；也不套閒置 watchdog（`SLE_IDLE_TIMEOUT_S` 只對串流臂 codex／gemini 生效，claude 臂非串流無 mid-run 輸出可供判斷）。
+- json 非串流，不套 60 秒早夭（等效 `--early-fail-s 0`），靠 skill 傳短 `--timeout 180` 兜底，沒有 mid-run live log；也不套閒置 watchdog（`SLE_IDLE_TIMEOUT_S` 只對串流臂 codex／gemini 生效，claude 臂非串流無 mid-run 輸出可供判斷）。`subprocess.run(timeout=...)` 不足以處理子孫程序，因此實作必須使用 owned process lease：Windows Job Object／POSIX process group；timeout 先收回 lease，再分類 `orphan_reaped` 或 `orphan_reap_failed`。
 - **muse 下的臂間不對稱（刻意，非疏漏）**：muse 呼叫已刪掉 codex／gemini 位的顯式 `--timeout 300`，這兩臂落回 1200 秒預設、由閒置 600 秒保護；claude 臂仍是 180 秒硬上限、不套 idle。差異來自臂性質——claude 臂是非串流 json，本來就沒有 mid-run 輸出可判斷閒置。
 - `_claude_env` 剝掉全部 `ANTHROPIC_*`：防路由回主駕駛自己的後端變成自審，也防殘留 proxy token 覆蓋 OAuth 打官方 401。
 - **已知限制**：claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex/gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
+
+## file-path mode 的掃描邊界
+
+`review` 與 `drift-hunt` 的 `REVIEW_INPUT` SHALL 明列 `SCAN_ROOTS`：本次 change 需要讀取的**絕對路徑根目錄**，以及每個根的用途。審查臂只能在這些根下讀取或搜尋；根目錄不存在、清單缺失或需要越界才能完成判斷時，回報 `incomplete-verification`／`PAUSE`，不得把「全機掃描」當成補救。
+
+禁止 `find /`、`find C:\`、`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。這是安全與資源邊界，不是建議；需要更多範圍時由主代理擴充 `SCAN_ROOTS` 後重新派發。
 
 ## muse 的例外參數
 
@@ -111,6 +115,8 @@ PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`�
 `hooks/post_tool_use_index.py` + `hooks/_run_index.py`：知識卡（`.rsx/{knowledge,decisions,findings,literature,drift-hunts}` + openspec archive/specs）寫入當下嘗試觸發 best-effort 增量向量索引，讓 explore 中 ad-hoc 建的 REF 通常不必等到 `/sle:ship` 才進索引。
 
 三重 guard 都滿足才 spawn 背景 helper：Write/Edit/MultiEdit 工具 + 知識卡路徑 + 專案有 `.rsx/sle.lock`。引擎（mcall/RAG）未裝 → WARNING + exit 0，不阻擋寫入，知識仍可 grep。
+
+**索引指令為專案感知分派**（`hooks/_run_index.py`）：rsx_ref（規則／決策／Finding）一律走 `mcall vec index --source-type rsx_ref`，mcall 缺席該段自行略過並記警告、不影響文獻索引。文獻索引改看專案是否有 `scripts/rag_profiles.py` 契約——有 → 呼叫該腳本索引三個 profile（`literature_cards`／`literature_fulltext`／`project`），與 mcall 無關；無 → 略過、`.rsx/run/index.log` 記一行「本專案無 RAG profile 契約，已略過索引」，MUST NOT 回退呼叫 `mcall vec index --source-type literature`（那會把資產寫進與專案契約無關的 collection）。因此 `post_tool_use_index.py` 的整段略過判斷改成「mcall 缺席**且**無 `rag_profiles.py` 契約」才整段不 spawn；只缺 mcall、有 `rag_profiles.py` 契約時仍會 spawn（rsx_ref 那段自行略過）。
 
 索引語意誠實定位：hook 是 best-effort 即時層（撞鎖即讓、不排隊，非每次必達），`/sle:ship` 第 7 步的前景呼叫才是完整性兜底。兩者共用同一把鎖、天然互斥。背景永不搶 stale 鎖，殘留鎖最遲一個 ship 週期由前景清理。
 

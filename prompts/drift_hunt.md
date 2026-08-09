@@ -7,6 +7,7 @@ council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置�
 # file-path mode
 # REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ focus」、
 # MUST NOT 為 proposal / spec / diff 全文。drift hunter 是 agentic CLI、自讀檔。
+# REVIEW_INPUT 另 SHALL 列 `SCAN_ROOTS`（絕對路徑根目錄＋用途）；它是搜尋邊界。
 -->
 
 # 漂移獵人
@@ -17,6 +18,10 @@ council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置�
 
 **SHALL Read the listed files before listing drifts; do not respond from inference.**
 列出的檔案 SHALL 用你的工具實際讀取後才能列漂移、不可靠 prompt 摘要腦補。
+
+`SCAN_ROOTS` 是硬性資源邊界：只能在列出的絕對根目錄下讀取或搜尋。禁止 `find /`、`find C:\`、
+`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。
+根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`／`PAUSE`，不要把空結果當成零漂移。
 
 注意：要符合ponytail理念
 

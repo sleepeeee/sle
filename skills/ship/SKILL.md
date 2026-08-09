@@ -109,7 +109,9 @@ python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
 
 helper 內建 scan dirs 與平台分隔符處理，不需手拼 `RSX_RAG_SCAN_DIRS`。exit 3 = 撞上 hook 背景索引（helper 已輪詢 60 次仍撞才回此碼），等 60-90 秒重試一次；exit 0/1 = 已執行完成（1 = rsx_ref 與 literature 皆失敗，查 `.rsx/run/index.log`）。indexer 自帶 VRAM 餘裕守（`RSX_INDEXER_MIN_FREE_VRAM_GB`），不會吃滿顯卡。
 
-`mcall` 不在或 doctor FAIL → 略過，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`。sle 不直接碰 GPU / bge-m3 / ChromaDB，全交 mcall。
+**文獻索引為專案感知分派**：專案有 `scripts/rag_profiles.py` 契約 → 文獻索引走該腳本的三個 profile（`literature_cards`／`literature_fulltext`／`project`），與 mcall 無關；MUST NOT 回退呼叫 `mcall vec index --source-type literature`。無此契約 → 文獻索引略過，`.rsx/run/index.log` 記一行「本專案無 RAG profile 契約，已略過索引」。rsx_ref（規則／決策／Finding）索引仍走 mcall，兩段互不阻擋——`mcall` 缺席只讓 rsx_ref 那段略過，有 `rag_profiles.py` 契約的專案文獻索引照常執行。
+
+`mcall` 不在或 doctor FAIL → rsx_ref 索引略過，印一行：`[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`；若專案有 `rag_profiles.py` 契約仍照常跑文獻索引那三個 profile。sle 不直接碰 GPU / bge-m3 / ChromaDB，全交 mcall 或該專案自己的 rag_profiles 契約。
 
 ## 出口
 

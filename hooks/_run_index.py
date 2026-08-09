@@ -27,6 +27,7 @@ from pathlib import Path
 _LOCK_STALE_SECS = 600
 _STANDALONE_RETRY_SLEEP_SECS = 60
 _RSX_REF_SCAN_SUBDIRS = ("knowledge", "decisions", "findings", "drift-hunts")
+_RAG_PROFILES = ("literature_cards", "literature_fulltext", "project")
 
 
 def find_project_root(start: Path) -> Path | None:
@@ -64,6 +65,16 @@ def resolve_mcall_entry() -> list[str] | None:
         if candidate.is_file():
             return [str(candidate)]
     return None
+
+
+def has_rag_profiles_contract(project_root: Path) -> bool:
+    """專案是否有 `scripts/rag_profiles.py` 契約（新文獻圖片管線的索引入口）。
+
+    有 → 文獻索引一律走它的三個 profile（literature_cards / literature_fulltext /
+    project），不得回退呼叫 `mcall vec index --source-type literature`——那會把資產
+    寫進與專案契約無關的 collection。無 → 略過文獻索引，不影響 rsx_ref 索引。
+    """
+    return (project_root / "scripts" / "rag_profiles.py").is_file()
 
 
 def rsx_ref_scan_dirs(project_root: Path) -> list[Path]:
@@ -195,7 +206,9 @@ def main() -> int:
     cwd = payload.get("cwd")
     lock_path_str = payload.get("lock_path", "")
     log_path_str = payload.get("log_path", "")
-    if not mcall_argv or not cwd or not lock_path_str:
+    # mcall_argv 不再是硬性必要——有 `scripts/rag_profiles.py` 契約的專案，文獻索引
+    # 全走該腳本、與 mcall 無關；rsx_ref 索引才需要 mcall，缺 mcall 時該段自行略過。
+    if not cwd or not lock_path_str:
         return 2
     lock_path = Path(lock_path_str)
     log_path = Path(log_path_str)
@@ -224,38 +237,51 @@ def main() -> int:
         if log_fh:
             _log(log_fh, f"index start mode={payload.get('mode')} cwd={cwd}")
 
-        rsx_env = os.environ.copy()
-        if rsx_ref_dirs:
-            rsx_env["RSX_RAG_SCAN_DIRS"] = rsx_ref_dirs
-        rsx_ref_cmd = [*mcall_argv, "vec", "index", "--source-type", "rsx_ref", "--incremental"]
-        try:
-            rc_rsx = subprocess.run(
-                rsx_ref_cmd, cwd=cwd, env=rsx_env, creationflags=no_window,
-                stdout=out_stream, stderr=out_stream,
-            ).returncode
-        except Exception as e:  # noqa: BLE001
-            if log_fh:
-                _log(log_fh, f"ERROR rsx_ref spawn failed: {e!r}")
-            rc_rsx = 1
-        if rc_rsx != 0 and log_fh:
-            _log(log_fh, f"WARN rsx_ref indexer exit {rc_rsx}")
-
-        rc_lit = 0
-        if literature_dir:
-            lit_env = os.environ.copy()
-            lit_env["RSX_RAG_SCAN_DIRS"] = literature_dir
-            lit_cmd = [*mcall_argv, "vec", "index", "--source-type", "literature", "--incremental"]
+        rc_rsx = 0
+        if mcall_argv:
+            rsx_env = os.environ.copy()
+            if rsx_ref_dirs:
+                rsx_env["RSX_RAG_SCAN_DIRS"] = rsx_ref_dirs
+            rsx_ref_cmd = [*mcall_argv, "vec", "index", "--source-type", "rsx_ref", "--incremental"]
             try:
-                rc_lit = subprocess.run(
-                    lit_cmd, cwd=cwd, env=lit_env, creationflags=no_window,
+                rc_rsx = subprocess.run(
+                    rsx_ref_cmd, cwd=cwd, env=rsx_env, creationflags=no_window,
                     stdout=out_stream, stderr=out_stream,
                 ).returncode
             except Exception as e:  # noqa: BLE001
                 if log_fh:
-                    _log(log_fh, f"ERROR literature spawn failed: {e!r}")
-                rc_lit = 1
-            if rc_lit != 0 and log_fh:
-                _log(log_fh, f"WARN literature indexer exit {rc_lit}")
+                    _log(log_fh, f"ERROR rsx_ref spawn failed: {e!r}")
+                rc_rsx = 1
+            if rc_rsx != 0 and log_fh:
+                _log(log_fh, f"WARN rsx_ref indexer exit {rc_rsx}")
+        elif log_fh:
+            _log(log_fh, "WARN mcall not found，rsx_ref 索引略過（不阻擋，知識仍可 grep）")
+
+        # 文獻索引為專案感知分派：有 `scripts/rag_profiles.py` 契約 → 用它索引三個
+        # profile；無 → 略過，MUST NOT 回退呼叫 `mcall vec index --source-type literature`
+        # （那會把資產寫進與專案契約無關的 collection，見 has_rag_profiles_contract）。
+        rc_lit = 0
+        if literature_dir:
+            project_root = Path(cwd)
+            if has_rag_profiles_contract(project_root):
+                rag_profiles_script = project_root / "scripts" / "rag_profiles.py"
+                for profile in _RAG_PROFILES:
+                    rag_cmd = [sys.executable, str(rag_profiles_script), "index", profile]
+                    try:
+                        rc_p = subprocess.run(
+                            rag_cmd, cwd=cwd, env=os.environ.copy(), creationflags=no_window,
+                            stdout=out_stream, stderr=out_stream,
+                        ).returncode
+                    except Exception as e:  # noqa: BLE001
+                        if log_fh:
+                            _log(log_fh, f"ERROR rag_profiles index {profile} spawn failed: {e!r}")
+                        rc_p = 1
+                    if rc_p != 0:
+                        rc_lit = 1
+                        if log_fh:
+                            _log(log_fh, f"WARN rag_profiles index {profile} exit {rc_p}")
+            elif log_fh:
+                _log(log_fh, "本專案無 RAG profile 契約，已略過索引")
 
         if log_fh:
             _log(log_fh, f"index done rc_rsx={rc_rsx} rc_lit={rc_lit}")

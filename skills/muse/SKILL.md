@@ -46,7 +46,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。 若部署環境把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。若部署環境設定了 `SLE_CODEX_MODEL_LADDER`，Codex 臂在單一模型逾時／換級失敗時會依階梯改用下一級重試、三級共用同一個硬上限，慢模型的等待體感因此不只取決於 `SLE_CODEX_TIMEOUT_S`；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時階梯會提早結束而非硬撐開新的一級。
+不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。若使用者明確把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。未 pin 時 Codex 臂只會按 Luna/high → Terra/high 自動重試，兩級共用一個硬上限；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時提早結束而非硬撐開新的一級。
 
 `TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 

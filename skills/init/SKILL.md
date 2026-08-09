@@ -34,7 +34,8 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 ├── notes/log.md                          # 工作日誌段（prepend、不主動載入、按需 grep）
 ├── notes/BACKLOG.md                      # 待辦 SSOT（5 區，srsx 相容）
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
-CLAUDE.md   # sle:awareness 區塊、指令雙列（/sle + 裝 srsx 後 /rsx）
+AGENTS.md   # Codex 原生共同規則入口（既有檔保留）
+CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
 .gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / .rsx/run/ / experiments/*/results/ 已 ignore（migration 備份 / runtime state / 實驗重產物）
 ```
 
@@ -42,8 +43,8 @@ CLAUDE.md   # sle:awareness 區塊、指令雙列（/sle + 裝 srsx 後 /rsx）
 >
 > **log.md 由 ship 觸發**：本檔由 `/sle:ship` 第 6 步用 `scripts/prepend_log.py` 寫入新段、init 預先建空 log.md 含 header。
 
-**刻意不產出** `_STANDARDS` / `config.yaml` / `standards_hash` / `magnet` / `AGENTS.md`／`rsx.lock`——
-那些是 srsx 內部機械。日後裝 srsx → 跑 `rsx init` 即「認養」本專案（補那些、保留 sle 既有資產）。
+`AGENTS.md` 是 Codex 的原生入口：不存在時建立、既有時保留。`CLAUDE.md` 匯入它，讓兩個
+宿主共用同一份專案規則。`.rsx/` 僅保留 SLE 的狀態與知識資產；不提供第二套工作流程。
 
 ## 出口
 

@@ -41,7 +41,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 | skill | 幹嘛 | 產出 |
 |---|---|---|
 | `/sle:muse` | 借異質模型換角度：早喊拆問題挑假設、晚喊補替代路徑與盲區。explore 第 5 動作固定跑一次，其餘時候手動喊 | 不落檔；真洞才走 REF offer |
-| `/sle:lit` | 多主題批量文獻深探：搜尋 → recall-first 過濾 → 主代理序列下載驗檔 → 子代理並行建三層卡 → RAG 索引 | `.rsx/literature/` LIT 卡 + RUN log |
+| `/sle:lit` | 多主題批量文獻深探：搜尋 → recall-first 過濾 → 主代理序列下載驗檔 → PaddleOCR-VL 轉檔（md＋圖）→ 子代理並行建三層卡 + graph fragment → RAG 索引 | `.rsx/literature/` LIT 卡 + RUN log + `figures/<cid>/manifest.json` + 圖檔 + `.rsx/run/graph-fragments/<cid>.json` |
 | `/sle:exp` | 陪一個實驗走完一生：設計站六問 → 開卡 → 跑 → 收卡 | 專案根 `experiments/` |
 
 muse 跟 review 用同一套 council 基建但姿態相反：review 批判、出 verdict、擋放行；muse 補角度、不下判斷。muse 的輸出不自動寫進任何決策資產——外部模型講的「某個面向」可能是憑印象捏造的，要使用者過濾過才算數。
@@ -66,7 +66,7 @@ muse 跟 review 用同一套 council 基建但姿態相反：review 批判、出
 
 `/sle:init` 產出 `.rsx/` 最小骨架，刻意不產出 srsx 內部機械，並用 `sle.lock` 而非 `rsx.lock`——這樣裝了 srsx 之後 `rsx init` 會乾淨認養，不誤判成壞掉的 rsx 專案。
 
-完整契約、notes 三檔結構、handoff 流程、`.rsx/` 根目錄白名單與追溯落點 → 見 [references/rsx-exchange.md](references/rsx-exchange.md)。
+完整契約、notes 三檔結構、handoff 流程、`.rsx/` 根目錄白名單與追溯落點 → 見 [references/rsx-exchange.md](references/rsx-exchange.md)。`.rsx/` 是 SLE 資料目錄，不是可切換的工作流程。
 
 ## 全域規範
 

@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """sle_init.py — 自帶 `.rsx/` 初始化（共享契約 + srsx 認養；純 stdlib、零 srsx import）。
 
-對標 srsx rsx_init.py，但只產出「sle↔srsx 交換契約 v0.1」的最小骨架：
-砍掉 _STANDARDS / config.yaml / standards_hash / magnet / AGENTS.md 等 srsx 內部機械——
-那些由 srsx 認養路徑（companion change）首次接觸時補。模板全內聯、無 init-assets 目錄。
+建立 SLE 專案的最小 `.rsx/` 狀態骨架與跨 agent 指令入口。
+`.rsx/` 僅是 SLE 的資料目錄；本工具不提供或宣告任何 RSX 工作流程。模板全內聯、
+無 init-assets 目錄。
 
 v0.1（cap-latest-md-zone-b）：notes/ 從單檔 latest.md 拆成 status.md + log.md 三檔結構。
 既有 latest.md 由 ensure_upgrade_structure() 自動 atomic migration（status + log + timestamped bak）。
@@ -302,20 +302,20 @@ HANDOFF_SELF_SUFFICIENCY = (
 def _awareness_block(ver: str) -> str:
     begin = f"<!-- sle:awareness:begin v={ver} -->"
     inner = f"""
-## sle 工作流程
+@AGENTS.md
+
+## SLE 工作流程
 
 > 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/status.md` → `.rsx/notes/BACKLOG.md`。
 > （`.rsx/notes/log.md` 為歷史日誌、不主動載入、按需 grep。）
-> sle 設計/流程哲學/交換契約/產出時機 → `/sle:about`（跨切設計參考）。
+> SLE 設計/流程哲學/資料目錄契約/產出時機 → `/sle:about`（跨切設計參考）。
 
-| 階段 | 指令（需 sle plugin）| 等價（裝 srsx 後可用）|
-|---|---|---|
-| 初始化 | `/sle:init`（已完成）| `/rsx:init` |
-| explore | `/sle:explore` | `/rsx:explore` |
-| plan | `/sle:plan` | `/rsx:propose` |
-| ship | `/sle:ship` | `/rsx:apply` + `/rsx:archive` |
-
-> 只裝 sle → 用左欄。裝了 srsx（且已 `rsx init` 認養本專案）→ 右欄亦可。兩套指令對應同一套 `.rsx/` 資產。
+| 階段 | 指令 |
+|---|---|
+| 初始化 | `/sle:init`（已完成） |
+| explore | `/sle:explore` |
+| plan | `/sle:plan` |
+| ship | `/sle:ship` |
 
 ## 發想
 
@@ -334,7 +334,7 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 `experiments/` 根目錄只允許 `EXP-NN_<slug>/`、`probe-<slug>/`、`shared/`、`README.md`；probe 需 Trigger/Status，confirmatory 三特徵升級正式 EXP，`Reviewed: yes` 且被本 change 觸及仍須重掃。工具型 skill、
 不參與 ship 收尾守門；EXP 卡過程層、永不刪。
 
-## 知識資產（`.rsx/`，相容 rsx）
+## SLE 知識資產（`.rsx/`）
 
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
 - LIT 文獻卡 + RUN log → `.rsx/literature/`（`/sle:lit` 產；PDF 快取在其 `pdfs/`、gitignore）
@@ -375,7 +375,7 @@ def _classify(text: str) -> str:
 def _write_awareness(claude: Path, block: str, project_name: str | None) -> None:
     """寫 CLAUDE.md awareness block（共用：init 新檔 / ensure_upgrade 更新既有）。"""
     if not claude.exists():
-        header = f"# {project_name or 'project'} — Claude 專案指令\n\n> sle 已初始化於 `.rsx/`；本檔為工作流程入口。\n"
+        header = f"# {project_name or 'project'} — Claude 專案指令\n\n@AGENTS.md\n\n> SLE 已初始化於 `.rsx/`；本檔匯入共同規則並補充 SLE 流程。\n"
         claude.write_text(header + block, encoding="utf-8")
         phase("  + CLAUDE.md")
         return
@@ -401,6 +401,25 @@ def _write_awareness(claude: Path, block: str, project_name: str | None) -> None
 
 def write_claude_md(root: Path, project_name: str, ver: str) -> None:
     _write_awareness(root / "CLAUDE.md", _awareness_block(ver), project_name)
+
+
+def write_agents_md(root: Path, project_name: str) -> None:
+    """建立 Codex 原生入口；既有專案規則永遠不覆寫。"""
+    agents = root / "AGENTS.md"
+    if agents.exists():
+        phase("  ~ AGENTS.md（existing, skipped）")
+        return
+    agents.write_text(
+        f"# {project_name} — 專案指令\n\n"
+        "## SLE 工作流程\n\n"
+        "本專案唯一研發流程是 SLE：`/sle:init` → `/sle:explore` → `/sle:plan` → `/sle:ship`；"
+        "獨立守門使用 `/sle:review`、`/sle:drift-hunt`。`.rsx/` 是 SLE 狀態與知識資料目錄，"
+        "不是另一套工作流程入口。\n\n"
+        "新對話先讀 `AGENTS.md`，再視需要讀 `.rsx/notes/status.md` 與 `BACKLOG.md`；"
+        "歷史日誌 `log.md` 僅按需查閱。\n",
+        encoding="utf-8",
+    )
+    phase("  + AGENTS.md")
 
 
 # ───── sle.lock（契約 v0.1）─────────────────────────────────────────
@@ -593,7 +612,8 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
     _write_if_absent(rsx / "notes" / "BACKLOG.md", _backlog_md(date), ".rsx/notes/BACKLOG.md")
     phase("  + .rsx/decisions/ (空)  + .rsx/findings/ (空)  + .rsx/drift-hunts/ (空)")
     write_lock(root, ver)
-    phase("寫 CLAUDE.md...")
+    phase("寫 AGENTS.md 與 CLAUDE.md...")
+    write_agents_md(root, project_name)
     write_claude_md(root, project_name, ver)
     update_gitignore(root, skip_gitignore)
 
@@ -622,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         ensure_upgrade_structure(root)
         # v0.6.0：.sle/ → .rsx/ functional state 搬遷（relocate-sle-state-to-rsx、plan review v1 Gemini M-2）
         _migrate_to_run(root)
+        write_agents_md(root, detect_project_name(root, a.project_name))
         # ship drift verify Drift 1 採納：升級路徑也須觸發 update_gitignore、否則 .sle/ + .sle.bak-*/ 補不到
         update_gitignore(root, a.skip_gitignore)
         phase("已偵測既有 .rsx/ 初始化（sle.lock 存在）。--force 才覆寫；升級補建已執行。")
@@ -660,7 +681,7 @@ def _self_check() -> int:
 
         must = [".rsx/knowledge/REF-001-why-sle.md",
                 ".rsx/notes/status.md", ".rsx/notes/log.md",
-                ".rsx/notes/BACKLOG.md", ".rsx/sle.lock", "CLAUDE.md"]
+                ".rsx/notes/BACKLOG.md", ".rsx/sle.lock", "AGENTS.md", "CLAUDE.md"]
         for rel in must:
             assert (root / rel).exists(), f"契約檔缺失: {rel}"
         # latest.md MUST NOT 存在
@@ -683,8 +704,10 @@ def _self_check() -> int:
         assert "交接內容依性質分流" in claude, "awareness 缺 handoff 內容分流提示"
         assert "handoff 動作本身不動 MISSION" in claude, "awareness 缺 MISSION 不變提示"
         assert "experiments/" in claude and "probe-<slug>/" in claude, "awareness 缺 experiments/ 根目錄白名單提示"
-        assert "/rsx:explore" in claude
-        assert "rsx:awareness" not in claude, "marker 不得撞 srsx rsx:awareness"
+        agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+        assert "唯一研發流程是 SLE" in agents, "AGENTS.md 缺 SLE 唯一流程宣告"
+        assert "@AGENTS.md" in claude, "CLAUDE.md 必須匯入共同 AGENTS.md"
+        assert not re.search(r"/(?:rsx):|/(?:rsx)-", agents + "\n" + claude), "新專案入口不得輸出 RSX 指令"
 
         # 提問紀律五項＋適用邊界（add-question-style-discipline）
         # scoped 到 marker 區塊內斷言、非全檔面 substring（防假陽性——review codex M-1）

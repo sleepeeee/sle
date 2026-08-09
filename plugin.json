@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.8",
-  "description": "Simple Lazy Engineering：以 OpenSpec/opsx 為底的極簡工作流 plugin。explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review（唯一阻擋點）與 drift-hunt（只提供連帶影響資訊）；新 change 固定走 openspec CLI 建立，scaffold guard 擋下缺 .openspec.yaml 的手刻目錄。"
+  "version": "0.8.10",
+  "description": "Simple Lazy Engineering 0.8.10：SLE 是唯一使用者工作流；OpenSpec 只作內部 artifact 層。explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review（唯一阻擋點）與 drift-hunt（只提供連帶影響資訊）；新 change 固定走 openspec CLI 建立，scaffold guard 擋下缺 .openspec.yaml 的手刻目錄。"
 }

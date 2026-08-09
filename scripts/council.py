@@ -26,25 +26,24 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 - 3  = CLI/runtime 不可用（codex/agy missing、pywinpty 缺、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵、codex 收到
        turn.failed 事件——provider 熔斷等後端路由失敗，rc 仍可能乾淨 0）
-- 4  = timeout（muse 呼叫且已有 verdict 內容時改回 0，見下）
+- 4  = timeout（Claude timeout 後 owned tree 已收回時 status=orphan_reaped；muse 呼叫且已有 verdict
+        內容時改回 0，見下）
 - 5  = weak verdict（rc 0 但 verdict < MIN_VERDICT_CHARS；muse 傳 `--min-chars 0` 免疫）
 - 6  = rate-limit（retry 一次仍 match `rate.?limit|429|quota.?exceed`）
 - 7  = silent-arm（60s 0 event/chunk 提早 fail，或啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出；
        兩者同碼——對呼叫端而言「臂沒東西出來」是同一件事。muse 傳 `--early-fail-s 0` 只關早夭，
        閒置 watchdog 另由 `SLE_IDLE_TIMEOUT_S` 控制、設 0 關閉）
-- 8  = PAUSE。兩種來源、`phase` 欄位區分：`phase == "PAUSE"` 是 Headroom preflight／repair
+- 8  = PAUSE。包含 owned tree 無法證明已收回的 `orphan_reap_failed`；其餘兩種來源、`phase` 欄位區分：
+        `phase == "PAUSE"` 是 Headroom preflight／repair
        或 dispatcher 自身非預期例外判定的「換模型也沒用」；`phase != "PAUSE"`（多半停在
        `IN_FLIGHT`）是已派工但沒命中任何已知失敗標記的未分類異常，codex 臂會依階梯換下
        一級（design add-codex-model-ladder D3）。健康探針豁免與換級判定共用同一個
        `phase` 判準，見 `_should_advance_rung`。
 
-## Codex 臂模型降級階梯（add-codex-model-ladder）
-`SLE_CODEX_MODEL_LADDER="model:effort,model:effort,..."` 設定時，codex 臂在命中「換級失敗
-類別」（design D3：exit 3／4／6／7 一律換級；exit 5 只在 verdict 為空時換；exit 8 只在
-`phase != "PAUSE"` 時換）依序改用下一級重試，階梯耗盡才把失敗回給呼叫端。三級共用呼叫端
-傳入的單次總上限，每級用剩餘時間；剩餘低於 `SLE_CODEX_MIN_RUNG_S` 不開新級。`SLE_CODEX_MODEL`
-（單一模型 pin）非空時停用階梯，只跑該模型一次——debug 特定模型時不希望被階梯靜默切走。
-未設定階梯、非 codex 臂、或 pin 生效時，行為與階梯導入前逐字相同（只跑一級）。
+## Codex 臂模型降級階梯
+自動階梯固定為 `gpt-5.6-luna:high → gpt-5.6-terra:high`。命中可換級失敗類別（exit
+3／4／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）才嘗試 Terra；兩級共用
+同一總時間預算。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
 ## env vars（README 有小表）
 - SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉（CLI `--early-fail-s` 優先覆寫）
@@ -64,8 +63,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
                                  pin 生效時／階梯某級未寫 effort 時的回退值；例 xhigh
 - SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
 - SLE_CODEX_TIMEOUT_S=0          Codex 臂 hard timeout override；0＝沿用 caller --timeout
-- SLE_CODEX_MODEL_LADDER=""      Codex 臂降級階梯，逗號切級、每級 `model:effort`（effort 可省略）；
-                                 空或解析不出任何一級＝未設定、fail-open 回退單級行為
+- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/high → Terra/high
 - SLE_CODEX_MIN_RUNG_S=60        階梯剩餘預算低於此值時不開新級，直接結束並標示預算不足
 - SLE_HEADROOM_ROUTE_SSOT=""     Headroom route 的 PowerShell SSOT 絕對路徑；設定時
                                  `run_arm` 在階梯迴圈外執行一次 preflight（`_preflight_arm`／
@@ -108,6 +106,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import shlex
 import shutil
 import subprocess
@@ -163,32 +162,23 @@ SLE_CODEX_TIMEOUT_S = _safe_env_int("SLE_CODEX_TIMEOUT_S", 0)
 ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 
 
+DEFAULT_MODEL_LADDER = [("gpt-5.6-luna", "high"), ("gpt-5.6-terra", "high")]
+
+
 def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
-    """add-codex-model-ladder：解析 `SLE_CODEX_MODEL_LADDER`（design D7）。逗號切級、
-    每級以第一個冒號切 model/effort，兩者皆 strip()；effort 可省略；空白項略過。整串解析不出
-    任何一級時回空 list（呼叫端視同未設定、fail-open，不擋審查臂整個不能跑）。MUST NOT 驗證
-    model 名稱合法性——可分發 plugin 不知道部署環境有哪些模型，硬驗只會製造假失敗。"""
-    rungs: list[tuple[str, str]] = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        model, _, effort = part.partition(":")
-        model = model.strip()
-        effort = effort.strip()
-        if model:
-            rungs.append((model, effort))
-    return rungs
+    """保留舊 env 名作診斷相容，不允許舊設定改變自動模型路由。"""
+    if raw.strip():
+        print(
+            "[LADDER-DEPRECATED] SLE_CODEX_MODEL_LADDER 已退役；"
+            "自動階梯固定 gpt-5.6-luna:high → gpt-5.6-terra:high。"
+            "如需單一模型驗證，請明確設定 SLE_CODEX_MODEL。",
+            file=sys.stderr,
+        )
+    return list(DEFAULT_MODEL_LADDER)
 
 
 _SLE_CODEX_MODEL_LADDER_RAW = os.environ.get("SLE_CODEX_MODEL_LADDER", "").strip()
 MODEL_LADDER = _parse_model_ladder(_SLE_CODEX_MODEL_LADDER_RAW)
-if _SLE_CODEX_MODEL_LADDER_RAW and not MODEL_LADDER:
-    print(
-        f"[LADDER-PARSE] SLE_CODEX_MODEL_LADDER 無法解析出任何一級（{_SLE_CODEX_MODEL_LADDER_RAW!r}），"
-        f"視同未設定、codex 臂回退單級行為",
-        file=sys.stderr,
-    )
 # design D4：三級共用呼叫端傳入的單次總上限，每級用剩餘時間；低於此值不開新級。
 # 60 而非更大的值——大門檻會在低 timeout 部署下靜默關掉階梯（見 design.md D4）。
 SLE_CODEX_MIN_RUNG_S = _safe_env_int("SLE_CODEX_MIN_RUNG_S", 60)
@@ -237,6 +227,15 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
             "--config",
             f"model_reasoning_effort={json.dumps(use_effort)}",
         ]
+    else:
+        # 2026-08-08 實測（D:\Dbug §30）：`~/.local/shims/codex.exe` 注入 Headroom base_url
+        # override 時，若我方 argv 完全不含任一 -c/--config 旗標（含只有 --model、沒有
+        # --config 的情況），會漏注 `model_providers.custom.name`，codex 以
+        # 「provider name must not be empty」exit=1 崩潰。任一 --config（甚至與 provider
+        # 無關）即可讓 shim 正確注入兩者。用本機已是全域基準值的 approval_policy 當無害錨點
+        # ——不改變實際行為，純粹避開 shim 的插入 bug。MUST NOT 拿掉，也 MUST NOT 改回
+        # 「兩者皆無不傳 --config」。
+        argv += ["--config", 'approval_policy="never"']
     argv += ["--json", "--skip-git-repo-check", "-"]
     return argv
 
@@ -314,7 +313,212 @@ class _ArmUnavailable(Exception):
 
 
 class _ArmTimeout(Exception):
-    """逾時。"""
+    """逾時；`lifecycle_status` 用來區分已收回與未能證明收回。"""
+
+    def __init__(self, lifecycle_status: str = "timeout") -> None:
+        super().__init__(lifecycle_status)
+        self.lifecycle_status = lifecycle_status
+
+
+class _ArmLifecycleFailure(Exception):
+    """無法證明外部臂的 owned process scope 已清理，必須 PAUSE。"""
+
+    def __init__(self, message: str, recovery: dict[str, object]) -> None:
+        super().__init__(message)
+        self.recovery = recovery
+
+
+def _as_text(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else ""
+
+
+class _ClaudeProcessLease:
+    """Own exactly one Claude root and its descendants for this invocation.
+
+    Windows uses a Job Object with KILL_ON_JOB_CLOSE; POSIX uses a fresh
+    process group.  The lease is deliberately Claude-only so existing Codex
+    and Headroom ownership rules remain unchanged.
+    """
+
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+    def __init__(self, proc: subprocess.Popen[str], scope: str, job_handle: int | None = None) -> None:
+        self.proc = proc
+        self.scope = scope
+        self.job_handle = job_handle
+
+    @classmethod
+    def start(cls, argv: list[str], cwd: Path, env: dict[str, str]) -> "_ClaudeProcessLease":
+        kwargs: dict[str, object] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": env,
+            "cwd": str(cwd),
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+
+        try:
+            proc = subprocess.Popen(argv, **kwargs)
+        except OSError as exc:
+            raise _ArmUnavailable(f"claude spawn 失敗：{exc}") from exc
+
+        try:
+            if os.name == "nt":
+                job_handle = cls._attach_windows_job(proc)
+                return cls(proc, "windows_job_object", job_handle)
+            return cls(proc, "posix_process_group")
+        except Exception as exc:  # noqa: BLE001 — owned scope 建立失敗，fail closed
+            root_reaped = cls._kill_root(proc)
+            recovery = {
+                "owner": "claude",
+                "scope": "windows_job_object" if os.name == "nt" else "posix_process_group",
+                "root_pid": proc.pid,
+                "cleanup": "failed",
+                "root_reaped": root_reaped,
+                "reason": type(exc).__name__,
+            }
+            raise _ArmLifecycleFailure(f"claude owned process scope 建立失敗：{exc}", recovery) from exc
+
+    @classmethod
+    def _attach_windows_job(cls, proc: subprocess.Popen[str]) -> int:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle_type = ctypes.c_void_p
+
+        class _BasicLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_uint64),
+                        ("WriteOperationCount", ctypes.c_uint64),
+                        ("OtherOperationCount", ctypes.c_uint64),
+                        ("ReadTransferCount", ctypes.c_uint64),
+                        ("WriteTransferCount", ctypes.c_uint64),
+                        ("OtherTransferCount", ctypes.c_uint64)]
+
+        class _ExtendedLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInformation),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32.CreateJobObjectW.argtypes = [handle_type, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = handle_type
+        kernel32.SetInformationJobObject.argtypes = [
+            handle_type, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+        ]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [handle_type, handle_type]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [handle_type]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            raise OSError(ctypes.get_last_error(), "CreateJobObjectW")
+        try:
+            info = _ExtendedLimitInformation()
+            info.BasicLimitInformation.LimitFlags = cls._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                job,
+                cls._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            ):
+                raise OSError(ctypes.get_last_error(), "SetInformationJobObject")
+            process_handle = getattr(proc, "_handle", None)
+            if process_handle is None or not kernel32.AssignProcessToJobObject(job, process_handle):
+                raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject")
+            return int(job)
+        except Exception:
+            kernel32.CloseHandle(job)
+            raise
+
+    @staticmethod
+    def _kill_root(proc: subprocess.Popen[str]) -> bool:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+            return True
+        except (OSError, subprocess.TimeoutExpired):
+            return proc.poll() is not None
+
+    def _close_job(self) -> bool:
+        if self.job_handle is None:
+            return True
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = self.job_handle
+        closed = bool(kernel32.CloseHandle(ctypes.c_void_p(handle)))
+        if closed:
+            self.job_handle = None
+        return closed
+
+    def close(self) -> bool:
+        """Release the owned scope after the root has been reaped."""
+        if os.name == "nt":
+            return self._close_job()
+        return True
+
+    def terminate_and_collect(self) -> tuple[str, str, bool]:
+        """Kill only this lease, then boundedly reap stdout/stderr and root."""
+        cleanup_ok = True
+        if os.name == "nt":
+            cleanup_ok = self._close_job()
+        else:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                cleanup_ok = False
+
+        stdout = stderr = ""
+        try:
+            stdout, stderr = self.proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            stdout = _as_text(getattr(exc, "output", None))
+            stderr = _as_text(getattr(exc, "stderr", None))
+            root_reaped = self._kill_root(self.proc)
+            cleanup_ok = cleanup_ok and root_reaped
+            if root_reaped:
+                try:
+                    tail_out, tail_err = self.proc.communicate(timeout=5)
+                    stdout += _as_text(tail_out)
+                    stderr += _as_text(tail_err)
+                except subprocess.TimeoutExpired:
+                    cleanup_ok = False
+            else:
+                cleanup_ok = False
+        return _as_text(stdout), _as_text(stderr), cleanup_ok and self.proc.poll() is not None
 
 
 class _ArmResult:
@@ -1086,27 +1290,69 @@ def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: s
 def _run_claude(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
     """claude 審查臂（add-claude-arm、ADR-22）。headless `claude -p --output-format json`。
     因 json 非串流（stdout 完成才一次吐）**不套 60s 早夭**（套會誤殺 >60s 審查、同 muse --early-fail-s 0
-    先例）、無 live log；用 subprocess.run + timeout 兜底（比 codex/gemini 簡單、無 pty/reader thread）。"""
+    先例）、無 live log；用 owned process lease + timeout 兜底。"""
     claude_bin = shutil.which("claude")
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
+    argv = [claude_bin, "-p", "--output-format", "json", "--no-session-persistence"]
     try:
-        proc = subprocess.run(
-            [claude_bin, "-p", "--output-format", "json", "--no-session-persistence"],
-            input=prompt, capture_output=True, text=True,
-            env=_claude_env(), cwd=str(cwd), timeout=timeout,
-        )
+        lease = _ClaudeProcessLease.start(argv, cwd, _claude_env())
+    except _ArmLifecycleFailure as exc:
+        result.phase = "PAUSE"
+        result.recovery = exc.recovery
+        raise
+
+    try:
+        try:
+            stdout, stderr = lease.proc.communicate(prompt, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            stdout, stderr, cleanup_ok = lease.terminate_and_collect()
+            result.raw_stdout = stdout
+            result.raw_stderr = stderr
+            result.recovery = {
+                "owner": "claude",
+                "scope": lease.scope,
+                "root_pid": lease.proc.pid,
+                "cleanup": "reaped" if cleanup_ok else "failed",
+            }
+            if not cleanup_ok:
+                result.phase = "PAUSE"
+                raise _ArmLifecycleFailure(
+                    "claude timeout 後無法證明 owned process tree 已收回",
+                    result.recovery,
+                ) from exc
+            raise _ArmTimeout("orphan_reaped") from exc
+        if not lease.close():
+            result.phase = "PAUSE"
+            result.recovery = {
+                "owner": "claude",
+                "scope": lease.scope,
+                "root_pid": lease.proc.pid,
+                "cleanup": "failed",
+                "reason": "owned scope close failed",
+            }
+            raise _ArmLifecycleFailure("claude owned process scope close 失敗", result.recovery)
+        result.recovery = {
+            "owner": "claude",
+            "scope": lease.scope,
+            "root_pid": lease.proc.pid,
+            "cleanup": "reaped",
+        }
+        proc_stdout = _as_text(stdout)
+        proc_stderr = _as_text(stderr)
     except subprocess.TimeoutExpired as exc:
+        # `communicate` timeout is translated above after owned cleanup; this
+        # guard is only defensive if a future lease implementation changes it.
         raise _ArmTimeout from exc
-    result.raw_stdout = proc.stdout or ""
-    result.raw_stderr = proc.stderr or ""
-    verdict_text, token_usage, is_error = _parse_claude_json(proc.stdout or "")
+    result.raw_stdout = proc_stdout
+    result.raw_stderr = proc_stderr
+    verdict_text, token_usage, is_error = _parse_claude_json(proc_stdout)
     # is_error 或 CLI 非 0 退出 → EXIT_UNAVAILABLE（spec：is_error SHALL 映 3）。走 _ArmUnavailable
     # 既有 except 慣例（不用 `result.exit=3; return`——那會落 run_arm 非 0 分支、因 stdout 非空被重分類為
     # weak(5)、且漏 proc.returncode 檢查讓「非 0 退出但 stdout 有 JSON 無 is_error」誤判 ok。review 兩臂 M-1）。
-    if is_error or proc.returncode != 0:
+    if is_error or lease.proc.returncode != 0:
         raise _ArmUnavailable(
-            verdict_text or (proc.stderr or "").strip() or f"claude exit={proc.returncode}"
+            verdict_text or proc_stderr.strip() or f"claude exit={lease.proc.returncode}"
         )
     result.verdict_text = verdict_text
     result.token_usage = token_usage
@@ -1226,14 +1472,20 @@ def _run_rung(
                         _run_one(arm, prompt, cwd, retry_timeout, result, model=model, effort=effort, append_live_log=True)
                         if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
                             result.exit = EXIT_RATE_LIMIT
+                    except _ArmLifecycleFailure as exc:
+                        print(f"[RETRY-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
+                        result.phase = "PAUSE"
+                        result.recovery = exc.recovery
+                        result.exit = EXIT_PAUSE
+                        retry_terminal_status = "orphan_reap_failed"
                     except _ArmUnavailable as exc:
                         print(f"[RETRY-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
                         result.exit = EXIT_UNAVAILABLE
                         retry_terminal_status = "unavailable"
-                    except _ArmTimeout:
-                        print(f"[RETRY-TIMEOUT: {arm}]", file=sys.stderr)
+                    except _ArmTimeout as exc:
+                        print(f"[RETRY-TIMEOUT: {arm}] status={exc.lifecycle_status}", file=sys.stderr)
                         result.exit = EXIT_TIMEOUT
-                        retry_terminal_status = "timeout"
+                        retry_terminal_status = exc.lifecycle_status
                     except Exception as exc:  # noqa: BLE001 — dispatcher 自身 bug，換模型會撞同段程式碼
                         result.phase = "PAUSE"
                         result.recovery = {"reason": type(exc).__name__, "in_flight": result.in_flight}
@@ -1321,6 +1573,13 @@ def _run_rung(
                 file=sys.stderr,
             )
 
+    except _ArmLifecycleFailure as exc:
+        print(f"[ARM-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
+        result.phase = "PAUSE"
+        result.recovery = exc.recovery
+        result.exit = EXIT_PAUSE
+        status = "orphan_reap_failed"
+        result.elapsed_s = time.monotonic() - t0
     except _ArmUnavailable as exc:
         print(f"[ARM-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
         if result.phase == "PAUSE" or result.exit == EXIT_PAUSE:
@@ -1330,7 +1589,7 @@ def _run_rung(
             result.exit = EXIT_UNAVAILABLE
             status = "unavailable"
         result.elapsed_s = time.monotonic() - t0
-    except _ArmTimeout:
+    except _ArmTimeout as exc:
         # add-muse-command：muse 且已讀到內容 → 保全（timeout 前 _run_* 已把部分內容填進 result）。
         # surface-arm-failure-diagnosis 2.4／design.md D2a：這條路徑（_run_one 直接拋
         # _ArmTimeout）跟 try 區塊內的分類鏈是兩條彼此不連通的控制流。design D2a：MUST NOT
@@ -1341,9 +1600,12 @@ def _run_rung(
             status = "ok_partial"
             result.exit = EXIT_OK
         else:
-            print(f"[ARM-TIMEOUT: {arm}] {rung_timeout:.0f}s", file=sys.stderr)
+            print(
+                f"[ARM-TIMEOUT: {arm}] {rung_timeout:.0f}s status={exc.lifecycle_status}",
+                file=sys.stderr,
+            )
             result.exit = EXIT_TIMEOUT
-            status = "timeout"
+            status = exc.lifecycle_status
         result.elapsed_s = time.monotonic() - t0
     except Exception as exc:  # noqa: BLE001 — unknown controller/runtime failure，換模型會撞同段程式碼、不換級
         result.phase = "PAUSE"
@@ -1596,9 +1858,9 @@ def _self_check() -> int:
     time.sleep = lambda _s: None  # type: ignore[assignment]
     try:
         with tempfile.TemporaryDirectory() as td:
-            rc = run_arm("codex", "fake prompt", Path(td), 10)
+            rc = run_arm("codex", "fake prompt", Path(td), 120)
             assert rc == EXIT_RATE_LIMIT, f"rate-limit retry path: expected {EXIT_RATE_LIMIT}, got {rc}"
-            assert call_count[0] == 2, f"expected 2 dispatch calls (initial + retry), got {call_count[0]}"
+            assert call_count[0] == 4, f"expected Luna/Terra each initial + retry, got {call_count[0]}"
             # 驗 log rec 有 retry_count=1
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             log_lines = [json.loads(l) for l in log_text.strip().split("\n") if l]
@@ -1767,8 +2029,10 @@ def _self_check() -> int:
         SLE_CODEX_MODEL = ""
         SLE_CODEX_REASONING_EFFORT = ""
         SLE_CODEX_PROFILE = ""
-        assert _codex_argv("codex") == ["codex", "exec", "--json", "--skip-git-repo-check", "-"], \
-            "codex argv default MUST preserve existing behavior"
+        assert _codex_argv("codex") == [
+            "codex", "exec", "--config", 'approval_policy="never"',
+            "--json", "--skip-git-repo-check", "-",
+        ], "codex argv default MUST carry the anti-shim-bug --config anchor（見 §30）"
 
         seen_timeout: dict[str, int] = {}
 
@@ -2243,16 +2507,9 @@ def _self_check() -> int:
     # pin 生效的那一分支。真正的機器原始值留到本節結尾才還原。
     SLE_CODEX_MODEL = ""
 
-    # 40. 階梯解析（tasks 5.8）：合法串、缺 effort、含空白項、完全無法解析四種輸入
-    assert _parse_model_ladder("gpt-5.6-luna:xhigh,gpt-5.6-terra:high,gpt-5.6-sol:medium") == [
-        ("gpt-5.6-luna", "xhigh"), ("gpt-5.6-terra", "high"), ("gpt-5.6-sol", "medium"),
-    ], "ladder parse：合法串"
-    assert _parse_model_ladder("gpt-5.6-luna,gpt-5.6-terra:high") == [
-        ("gpt-5.6-luna", ""), ("gpt-5.6-terra", "high"),
-    ], "ladder parse：缺 effort"
-    assert _parse_model_ladder(" a:x , , b:y ,") == [("a", "x"), ("b", "y")], "ladder parse：含空白項略過"
-    assert _parse_model_ladder("::::") == [], "ladder parse：完全無法解析回空 list"
-    assert _parse_model_ladder("") == [], "ladder parse：空字串回空 list"
+    # 40. 自動階梯只允許 Luna/high → Terra/high；舊 env 不得改變它。
+    assert _parse_model_ladder("") == DEFAULT_MODEL_LADDER, "自動階梯必須是 Luna → Terra/high"
+    assert _parse_model_ladder("legacy:model") == DEFAULT_MODEL_LADDER, "舊 ladder 不得改變自動模型路由"
 
     # 41. _codex_argv 優先序（design D5，tasks 5.15）：pin 生效忽略傳入階梯 model/effort；
     # 未 pin 時該級自帶 effort 優先、未寫回退全域、兩者皆無不傳 --config。
@@ -2269,13 +2526,14 @@ def _self_check() -> int:
         assert argv2[argv2.index("--model") + 1] == "gpt-5.6-terra", "ladder argv：無 pin 時用傳入的階梯 model"
         assert argv2[argv2.index("--config") + 1] == 'model_reasoning_effort="high"', \
             "ladder argv：無 pin 時該級自帶 effort 優先"
-        SLE_CODEX_REASONING_EFFORT = "medium"
-        argv3 = _codex_argv("codex", model="gpt-5.6-sol", effort="")
-        assert argv3[argv3.index("--config") + 1] == 'model_reasoning_effort="medium"', \
+        SLE_CODEX_REASONING_EFFORT = "xhigh"
+        argv3 = _codex_argv("codex", model="gpt-5.6-terra", effort="")
+        assert argv3[argv3.index("--config") + 1] == 'model_reasoning_effort="xhigh"', \
             "ladder argv：該級未寫 effort 時回退全域 SLE_CODEX_REASONING_EFFORT"
         SLE_CODEX_REASONING_EFFORT = ""
-        argv4 = _codex_argv("codex", model="gpt-5.6-sol", effort="")
-        assert "--config" not in argv4, "ladder argv：兩者皆無不傳 --config"
+        argv4 = _codex_argv("codex", model="gpt-5.6-terra", effort="")
+        assert argv4[argv4.index("--config") + 1] == 'approval_policy="never"', \
+            "ladder argv：兩者皆無時仍傳無害 --config 錨點（防 shim 插入 bug，見 §30）"
     finally:
         SLE_CODEX_MODEL = ""  # 本節其餘 case 需要未 pin 的前提，真正原始值留到本節結尾還原
         SLE_CODEX_REASONING_EFFORT = _orig_effort5
@@ -2429,15 +2687,16 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
-    # 48. 可攜性紅線（tasks 5.22）：council.py 模組層級與四份宿主 manifest 不含具體模型名
-    # 樣式當預設值／範例值（self-check 內的測試字串本身不算違規、比對範圍排除本函式）。
+    # 48. 自動路由紅線：唯一內建階梯為 Luna/high → Terra/high，manifest 不得塞其他模型。
     _model_name_pattern = re.compile(r"gpt-5\.6-(luna|terra|sol)\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
     _module_level_src = _council_text[:_self_check_start]
-    assert not _model_name_pattern.search(_module_level_src), \
-        "5.22：council.py 模組層級（self-check 以外）MUST NOT 含具體模型名當預設值"
+    assert DEFAULT_MODEL_LADDER == [("gpt-5.6-luna", "high"), ("gpt-5.6-terra", "high")], \
+        "5.22：自動階梯必須固定 Luna/high → Terra/high"
+    assert "gpt-5.6-sol" not in _module_level_src, \
+        "5.22：council.py 自動路由不得含 Sol"
     for _manifest_rel in (
         ".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
         "gemini-extension.json", "plugin.json",
@@ -2909,8 +3168,166 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
+    # 62. council-arm-lifecycle：owned scope 必須同時收回 root 與它在 lease 內建立的 child。
+    # gate 讓 child 在 Job Object / process group 已掛上後才 spawn，避免把 race 當成測試結果。
+    def _pid_alive(_pid: int) -> bool:
+        if os.name == "nt":
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.OpenProcess(0x1000, False, _pid)
+            if not handle:
+                return False
+            code = ctypes.c_uint32()
+            ok = bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code)))
+            kernel32.CloseHandle(handle)
+            return ok and code.value == 259  # STILL_ACTIVE
+        try:
+            os.kill(_pid, 0)
+            return True
+        except OSError:
+            return False
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        ready = root / "ready"
+        gate = root / "gate"
+        child_pid_file = root / "child.pid"
+        root_script = (
+            "import pathlib, subprocess, sys, time\n"
+            "ready, gate, child_pid = map(pathlib.Path, sys.argv[1:])\n"
+            "ready.write_text('ready', encoding='utf-8')\n"
+            "while not gate.exists(): time.sleep(0.01)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "child_pid.write_text(str(child.pid), encoding='ascii')\n"
+            "time.sleep(120)\n"
+        )
+        lease = _ClaudeProcessLease.start(
+            [sys.executable, "-c", root_script, str(ready), str(gate), str(child_pid_file)],
+            root,
+            os.environ.copy(),
+        )
+        try:
+            _deadline = time.monotonic() + 3
+            while not ready.exists() and time.monotonic() < _deadline:
+                time.sleep(0.01)
+            assert ready.exists(), "62：owned lease 測試 root 未進入 ready"
+            gate.write_text("go", encoding="ascii")
+            _deadline = time.monotonic() + 3
+            while not child_pid_file.exists() and time.monotonic() < _deadline:
+                time.sleep(0.01)
+            assert child_pid_file.exists(), "62：owned lease 測試 child 未建立"
+            child_pid = int(child_pid_file.read_text(encoding="ascii"))
+            _, _, cleanup_ok = lease.terminate_and_collect()
+            assert cleanup_ok, "62：timeout cleanup 應收回 owned root/tree"
+            _deadline = time.monotonic() + 2
+            while _pid_alive(child_pid) and time.monotonic() < _deadline:
+                time.sleep(0.01)
+            assert not _pid_alive(child_pid), "62：owned child 不得在 timeout 後存活"
+        finally:
+            if lease.proc.poll() is None:
+                lease.terminate_and_collect()
+
+    # 63. outer-runner termination：wrapper 被精確終止後，Job Object handle close
+    # 必須仍收回 Claude root/tree；不使用 broad process kill。
+    with tempfile.TemporaryDirectory() as td:
+        state = Path(td)
+        wrapper_script = (
+            "import os, pathlib, subprocess, sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from council import _ClaudeProcessLease\n"
+            "state = pathlib.Path(sys.argv[2])\n"
+            "ready = state / 'ready'\n"
+            "gate = state / 'gate'\n"
+            "child_pid_file = state / 'child.pid'\n"
+            "root_script = (\n"
+            "  \"import pathlib, subprocess, sys, time\\n\"\n"
+            "  \"ready, gate, child_pid = map(pathlib.Path, sys.argv[1:])\\n\"\n"
+            "  \"ready.write_text('ready', encoding='utf-8')\\n\"\n"
+            "  \"while not gate.exists(): time.sleep(0.01)\\n\"\n"
+            "  \"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\\n\"\n"
+            "  \"child_pid.write_text(str(child.pid), encoding='ascii')\\n\"\n"
+            "  \"time.sleep(120)\\n\"\n"
+            ")\n"
+            "lease = _ClaudeProcessLease.start([sys.executable, '-c', root_script, str(ready), str(gate), str(child_pid_file)], state, os.environ.copy())\n"
+            "deadline = time.monotonic() + 3\n"
+            "while not ready.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+            "gate.write_text('go', encoding='ascii')\n"
+            "deadline = time.monotonic() + 3\n"
+            "while not child_pid_file.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+            "(state / 'pids').write_text(f'{lease.proc.pid},{child_pid_file.read_text(encoding=\"ascii\")}', encoding='ascii')\n"
+            "while True: time.sleep(1)\n"
+        )
+        wrapper = subprocess.Popen(
+            [sys.executable, "-c", wrapper_script, str(Path(__file__).resolve().parent), str(state)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            _deadline = time.monotonic() + 6
+            while not (state / "pids").exists() and time.monotonic() < _deadline:
+                time.sleep(0.02)
+            assert (state / "pids").exists(), "63：outer wrapper 未建立 lifecycle fixture"
+            root_pid, child_pid = [int(v) for v in (state / "pids").read_text(encoding="ascii").split(",")]
+            wrapper.kill()
+            wrapper.wait(timeout=5)
+            _deadline = time.monotonic() + 3
+            while (_pid_alive(root_pid) or _pid_alive(child_pid)) and time.monotonic() < _deadline:
+                time.sleep(0.02)
+            assert not _pid_alive(root_pid), "63：outer wrapper 終止後 root 不得存活"
+            assert not _pid_alive(child_pid), "63：outer wrapper 終止後 child 不得存活"
+        finally:
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=5)
+
+    # 64-65. lifecycle status 不得被既有 muse 保全或 ladder fallback 混成成功／換級。
+    _orig_run_one_lifecycle = _run_one
+    _orig_command_lifecycle = COMMAND
+    _orig_ladder_lifecycle = MODEL_LADDER
+
+    def _fake_reaped_timeout(arm, prompt, cwd, timeout, result, **_kw):
+        result.recovery = {"owner": "claude", "scope": "windows_job_object", "cleanup": "reaped"}
+        raise _ArmTimeout("orphan_reaped")
+
+    def _fake_orphan_reap_failed(arm, prompt, cwd, timeout, result, **_kw):
+        raise _ArmLifecycleFailure(
+            "模擬 owned cleanup failure",
+            {"owner": "claude", "scope": "windows_job_object", "cleanup": "failed"},
+        )
+
+    _run_one = _fake_reaped_timeout
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "muse"
+            MODEL_LADDER = []
+            rc = run_arm("claude", "p", Path(td), 10)
+            assert rc == EXIT_TIMEOUT, f"64：orphan_reaped 應仍是 timeout，got {rc}"
+            rec = json.loads((Path(td) / ".rsx" / "run" / "council" / "log.claude.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            assert rec["status"] == "orphan_reaped", f"64：應保留 lifecycle status，got {rec['status']!r}"
+    finally:
+        _run_one = _fake_orphan_reap_failed
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                COMMAND = "review"
+                MODEL_LADDER = []
+                rc = run_arm("claude", "p", Path(td), 10)
+                assert rc == EXIT_PAUSE, f"65：orphan_reap_failed 應 PAUSE，got {rc}"
+                rec = json.loads((Path(td) / ".rsx" / "run" / "council" / "log.claude.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+                assert rec["status"] == "orphan_reap_failed", f"65：status 應明確，got {rec['status']!r}"
+                assert rec["phase"] == "PAUSE", f"65：cleanup failure 不得 fallback，got phase={rec['phase']!r}"
+        finally:
+            _run_one = _orig_run_one_lifecycle
+            COMMAND = _orig_command_lifecycle
+            MODEL_LADDER = _orig_ladder_lifecycle
+
     SLE_CODEX_TIMEOUT_S = _orig_codex_timeout_env
-    print("council.py self-check OK (61 cases passed)")
+    print("council.py self-check OK (65 cases passed)")
     return EXIT_OK
 
 

@@ -8,6 +8,8 @@ helper 全流程（mock mcall、log 於取鎖後建立、finally 釋放）。
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -396,10 +398,136 @@ def _self_check() -> int:
         check("12b_hook_main_mcall_miss_warning", "mcall not found" in proc.stderr, proc.stderr)
         check("12c_hook_main_no_lock_spawned", not (root / ".rsx" / "run" / "index.lock").exists())
 
+    # ── 13. has_rag_profiles_contract ────────────────────────────────────
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        check("13a_no_rag_profiles", not helper_mod.has_rag_profiles_contract(root))
+        (root / "scripts").mkdir(parents=True, exist_ok=True)
+        (root / "scripts" / "rag_profiles.py").write_text("x", encoding="utf-8")
+        check("13b_has_rag_profiles", helper_mod.has_rag_profiles_contract(root))
+
+    # ── 14. _run_index.py 文獻索引：有 rag_profiles.py 契約 → 索引三個 profile，
+    #        且不需要 mcall（rsx_ref 才需要、缺 mcall 該段自行略過不影響文獻索引）───
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _mk_sle_project(root)
+        scripts_dir = root / "scripts"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        rag_profiles_script = scripts_dir / "rag_profiles.py"
+        rag_profiles_script.write_text(
+            "import sys\nprint('RAG_PROFILE_INDEX', sys.argv[1:])\nsys.exit(0)\n",
+            encoding="utf-8",
+        )
+        lit_dir = root / ".rsx" / "literature"
+        lit_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = root / ".rsx" / "run"
+        lock_path = run_dir / "index.lock"
+        log_path = run_dir / "index.log"
+        payload = {
+            "mode": "hook",
+            "mcall_argv": None,
+            "rsx_ref_scan_dirs": "",
+            "literature_scan_dir": lit_dir.as_posix(),
+            "cwd": str(root),
+            "lock_path": str(lock_path),
+            "log_path": str(log_path),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "_run_index.py"), json.dumps(payload)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        check("14a_helper_exit_0_no_mcall_but_rag_present", proc.returncode == 0, f"stdout={proc.stdout} stderr={proc.stderr}")
+        log_content = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        check(
+            "14b_all_three_profiles_indexed",
+            all(f"RAG_PROFILE_INDEX ['index', '{p}']" in log_content for p in helper_mod._RAG_PROFILES),
+            log_content,
+        )
+        check("14c_rsx_ref_skipped_warned", "rsx_ref 索引略過" in log_content, log_content)
+        check("14d_lock_released", not lock_path.exists())
+
+    # ── 15. _run_index.py 文獻索引：無 rag_profiles.py 契約 → 略過、不回退呼叫 mcall ──
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _mk_sle_project(root)
+        lit_dir = root / ".rsx" / "literature"
+        lit_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = root / ".rsx" / "run"
+        lock_path = run_dir / "index.lock"
+        log_path = run_dir / "index.log"
+        payload = {
+            "mode": "hook",
+            "mcall_argv": None,
+            "rsx_ref_scan_dirs": "",
+            "literature_scan_dir": lit_dir.as_posix(),
+            "cwd": str(root),
+            "lock_path": str(lock_path),
+            "log_path": str(log_path),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "_run_index.py"), json.dumps(payload)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        check("15a_helper_exit_0_no_contract", proc.returncode == 0, f"stdout={proc.stdout} stderr={proc.stderr}")
+        log_content = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        check("15b_skip_message_logged", "本專案無 RAG profile 契約，已略過索引" in log_content, log_content)
+
+    # ── 16. post_tool_use_index.main()：mcall miss + rag_profiles.py 契約存在
+    #        → 不整段略過（不印「自動索引略過」），改印 rsx_ref 索引略過警告後仍嘗試 spawn。
+    #        呼叫 hook.main() in-process（同 group 4 手法假 Popen）而非真 subprocess——
+    #        真的 detached spawn 會在背景繼續跑、與 tempdir 清理競態（Windows 刪不掉）。
+    orig_stdin_16 = sys.stdin
+    orig_resolve_16 = helper_mod.resolve_mcall_entry
+    orig_popen_16 = hook.subprocess.Popen
+    captured_16: dict = {}
+
+    def _fake_popen_16(argv, **kwargs):
+        captured_16["argv"] = argv
+        captured_16["kwargs"] = kwargs
+
+        class _FakeProc16:
+            pass
+
+        return _FakeProc16()
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _mk_sle_project(root)
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            (root / "scripts" / "rag_profiles.py").write_text("x", encoding="utf-8")
+            kf = root / ".rsx" / "knowledge" / "REF-e2e2.md"
+            kf.parent.mkdir(parents=True, exist_ok=True)
+            kf.write_text("x", encoding="utf-8")
+            stdin_payload = json.dumps({
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(kf)},
+                "cwd": str(root),
+            })
+            sys.stdin = io.StringIO(stdin_payload)
+            helper_mod.resolve_mcall_entry = lambda: None
+            hook.subprocess.Popen = _fake_popen_16
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc16 = hook.main()
+            stderr_16 = stderr_buf.getvalue()
+            check("16a_hook_main_exit0", rc16 == 0, stderr_16)
+            check("16b_hook_main_no_blanket_skip", "自動索引略過" not in stderr_16, stderr_16)
+            check("16c_hook_main_rsx_ref_warning", "rsx_ref 索引略過" in stderr_16, stderr_16)
+            check("16d_hook_main_spawn_attempted", "argv" in captured_16, str(captured_16))
+    finally:
+        sys.stdin = orig_stdin_16
+        helper_mod.resolve_mcall_entry = orig_resolve_16
+        hook.subprocess.Popen = orig_popen_16
+
     if fails:
         print(f"[hook self_check] FAIL: {fails}", file=sys.stderr)
         return 1
-    print("post_tool_use_index.py + _run_index.py self_check OK (12 groups passed)")
+    print("post_tool_use_index.py + _run_index.py self_check OK (16 groups passed)")
     return 0
 
 

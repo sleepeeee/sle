@@ -130,16 +130,28 @@ def main() -> int:
             return 0
 
         sys.path.insert(0, str(helper.parent))
-        from _run_index import resolve_mcall_entry, rsx_ref_scan_dirs  # noqa: E402
+        from _run_index import (  # noqa: E402
+            has_rag_profiles_contract,
+            resolve_mcall_entry,
+            rsx_ref_scan_dirs,
+        )
 
         mcall_argv = resolve_mcall_entry()
-        if mcall_argv is None:
+        # 有 `scripts/rag_profiles.py` 契約的專案，文獻索引不依賴 mcall——mcall 缺席
+        # 只影響 rsx_ref 索引，不該連帶讓文獻索引也不觸發。兩者皆無才整段略過。
+        if mcall_argv is None and not has_rag_profiles_contract(project_root):
             print(
                 "[sle-auto-index] WARNING: mcall not found in env/PATH/~/.local/bin，"
                 "自動索引略過（知識仍可 grep；要建手動跑 mcall vec index）",
                 file=sys.stderr,
             )
             return 0
+        if mcall_argv is None:
+            print(
+                "[sle-auto-index] WARNING: mcall not found，rsx_ref 索引略過；"
+                "本專案有 scripts/rag_profiles.py，仍嘗試文獻 profile 索引",
+                file=sys.stderr,
+            )
 
         helper_payload = build_helper_payload(project_root, mcall_argv, rsx_ref_scan_dirs)
         spawn_helper(helper, project_root, helper_payload)
