@@ -4,7 +4,17 @@
 
 - `C:\sle` 是可分發 plugin 的 source SSOT：`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/` 與四宿主 manifest 都在此維護。
 - `C:\sle_speace` 才是 SLE dogfood 的規格、變更與研究資料 SSOT；不要把 spec/change 或目標專案的 runtime 產物寫回本 repo。
-- 本 repo 的 `.rsx/` 只作被忽略的 SLE 狀態/資料；不得把它當另一套命令入口或提交執行期檔案。
+- 本 repo **不應該存在 `.rsx/`**。它一旦出現，代表某次呼叫把治理/執行期狀態寫錯地方了（見下方 `--cwd` 鐵則），應直接 `trash C:/sle/.rsx` 清掉，而不是留著或提交。`.gitignore` 只保證它不進 git，不代表它可以存在。
+- 同理，`.claude/`、`.agents/`、`.codex/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體；本體只維護 `.claude-plugin/`、`.codex-plugin/`、`gemini-extension.json`、根 `plugin.json` 四份 manifest。
+
+## dogfood 呼叫 council.py 的 `--cwd` 鐵則
+
+在本 repo 改東西、要跑 `/sle:review`、`/sle:drift-hunt`、`/sle:muse`（底層都是 `scripts/council.py`）時：
+
+- `--cwd` **一律指 `C:/sle_speace`**，絕不指 `C:/sle`。council.py 的 `log`/`live`/`traces`/`tmp` 落點綁定 `--cwd`，指到本體就會生出 `C:/sle/.rsx/run/`。
+- 這不只是弄髒目錄：審查臂拿到的 `git diff HEAD` 也在 `--cwd` 底下跑，指錯 repo 等於整輪審查看的是錯的變更、結論不可信。
+- 要讓審查臂讀到本體的源碼檔案，靠 prompt 內列**絕對路徑**（file-path mode 本來就這樣用），不要為此改 `--cwd`；gemini/agy 臂需跨 root 時用 `SLE_GEMINI_EXTRA_DIRS=C:/sle`。
+- 這條已在 2026-07-02、2026-08-06、2026-08-09 各漏一次，是本 repo 最常踩的坑；已決定不在 council.py 加程式守門，只能靠呼叫前自己確認。
 
 ## 唯一工作流程與改動邊界
 
@@ -32,3 +42,4 @@ python hooks/test_post_tool_use_index.py
 
 - 不提交 plugin cache、`.env`、token、hook log、`.rsx/run/` 或其他生成物；Gemini 的 source 不可直接 link，必須依 `hooks/README.md` 的 staging 邊界驗證。
 - 開始前查看 `git status --short`，保留他人 dirty-tree 變更；完成前重讀修改檔並執行 `git diff --check`。
+- 收尾另外掃一次頂層 `ls -a`：`.rsx/`、`.claude/`、`.agents/`、`.codex/`、`__pycache__/` 都已被 ignore，**`git status` 乾淨不代表工作樹乾淨**——這幾個目錄只有肉眼掃頂層才看得到，發現就 `trash` 掉。
