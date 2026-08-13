@@ -18,7 +18,7 @@
 
 ## 唯一工作流程與改動邊界
 
-本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
+本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不 commit／archive），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
 修改任何會分發的 skill、script、template、prompt 或 hook 時，四份版本必須同步檢查：`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根 `plugin.json`。hook schema 依宿主分流：Claude/Codex 使用 `hooks/claude-codex-hooks.json`，Gemini 先由 `scripts/stage_gemini_extension.py` staging，AGY 使用根 `hooks.json`；不要直接改 plugin cache 或把不同宿主 schema 混用。
 

@@ -71,7 +71,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
                                  健康，判定失敗回 EXIT_PAUSE（`phase == "PAUSE"`，不觸發階梯換級
                                  也不觸發健康探針）；未設定時完全不執行、行為與階梯導入前相同
 
-## --command（第三個 caller：muse，add-muse-command）
+## --command（caller identity；muse 由 add-muse-command 加）
 `review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
 `muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
@@ -97,7 +97,7 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
     python council.py --merge-log [--cwd DIR]
     python council.py --self-check
 
-主代理在 skills/{review,drift-hunt,muse}/SKILL.md 內派發；雙臂並行用 background Bash + TaskOutput
+主代理在 skills/{review,drift-hunt,muse,autopilot}/SKILL.md 內派發（autopilot 為決策諮詢、沿用 --command review，已知限制＝trace 身分與一般 review 混用）；雙臂並行用 background Bash + TaskOutput
 block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/council/live.<arm>.log。
 """
 from __future__ import annotations

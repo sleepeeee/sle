@@ -49,6 +49,13 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔。SRSX �
 
 ## Handoff 流程（換視窗交接）
 
+> **與 `/sle:autopilot` 的分界（同樣寫「交接補充」，做的事完全不同）**：
+> handoff 是**輕動作**——寫完交接補充就結束，不執行任何後續工作。
+> autopilot 是**重動作**——寫完交接補充之後**才開始自動執行**（接管 `plan` 續跑與 `ship`，不接 `explore`）。
+> 使用者說「寫交接到 status」時 **MUST NOT 啟動 autopilot**；autopilot 必須由他顯式呼叫 `/sle:autopilot`
+> 並確認待辦清單，且 **SHALL 先完成等同 handoff 的落檔再開始執行**。
+> autopilot 權限止於改工作樹檔案（不 commit／archive／push），細則見 `skills/autopilot/SKILL.md`。
+
 使用者喊「換視窗 / 寫交接 / 存狀態」等自然語觸發詞，或說「寫交接到 status」這個備援句（一律觸發 handoff，不做意圖判讀）→ 主代理：
 
 - 當下進度歸 TACTICAL 的「現在在做什麼」；本 session 結論、下一步、warning 歸「交接補充」

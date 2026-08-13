@@ -34,8 +34,9 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 「只重審尚未通過的席位」是**輪內的席位選擇**，省的是已通過席位的重複付費，不是略過 drift-hunt 的理由。修正若動到已通過席位審過的決策、範圍或驗收條件，把變更摘要與相關路徑送回該席位做 delta review。
    - 若修正方式是**整檔重寫**（Write 取代逐點 Edit），SHALL 逐條核對前面各輪 drift-hunt/review 的處置清單是否仍在檔內。
    - 所有要求席位 `PROCEED` 可提前結束。最多五輪，第一輪計入；只計本次 invocation 實跑的輪數，重新呼叫從 1 起算，不讀歷史 log 回推。
+   - **autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 生效期間**五輪上限不適用**，改由 autopilot 的降級階梯控制（同一項目連 3 輪無實質改善才換路徑）；態 1 的「升級使用者裁決」改為記錄後再試。細則見 `skills/autopilot/SKILL.md`。
 
-4. **第五輪風險分流**
+4. **第五輪風險分流**（autopilot 期間輪數上限不適用，本節改為「達降級門檻時的風險分流」——判準相同，只是觸發點由第五輪換成 autopilot 的降級階梯；細則見 `skills/autopilot/SKILL.md`）
    - **寫進 `tasks.md` 後接 `/sle:ship`**：只剩 `CONDITIONAL` 的 Minor finding，且每項都具體、局部、可逆、能寫成明確 task 與驗收條件。寫入時記下來源席位、finding、修正方式與驗收條件。
    - **回傳 `PAUSE`**，列出 evidence、已嘗試的修正與需要的決策：
      - 任一 `FAIL`、Critical/Major finding，或席位自己回 `PAUSE`
@@ -57,7 +58,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 ## 自動修正邊界
 
-主代理可補漏掉的 task、spec delta、受影響檔案與驗收條件，但使用者已拍板的核心目標、核心方案與明確不做項不能改——那是他離席前唯一給定的東西。第五輪帶入 ship 的殘項只能是低風險、可驗收工作；它不豁免 ship 對實作的完整 review。
+主代理可補漏掉的 task、spec delta、受影響檔案與驗收條件，但使用者已拍板的核心目標、核心方案與明確不做項不能改——那是他離席前唯一給定的東西。第五輪（autopilot 期間為達降級門檻時）帶入 ship 的殘項只能是低風險、可驗收工作；它不豁免 ship 對實作的完整 review。
 
 主代理環境或 subagent 機制本身故障時，先修復執行環境再補回該席位，這類修復不算 review 輪。一般審查 finding 自己修掉，不要逐輪回頭問使用者。
 

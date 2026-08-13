@@ -38,7 +38,7 @@
 
 ## 臂路由與 exit code
 
-`council-arm-routing` spec 是路由的唯一 SSOT，review / drift-hunt / muse 三個 skill 都以「依 council-arm-routing」引用它。
+`council-arm-routing` spec 是路由的唯一 SSOT，review / drift-hunt / muse / autopilot 四個 skill 都以「依 council-arm-routing」引用它。
 
 主駕駛偵測 = `CLAUDECODE` env 三態：有 = Claude Code 開車、無且確認 Codex = Codex 開車、都無法確認則 fail loud 要求顯式 `--arm`。
 
@@ -69,7 +69,7 @@ PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`�
 
 ## 外部臂失敗的降級階梯
 
-這是所有 caller（review、drift-hunt、muse、plan、ship）共用的規則。目標始終是**維持席位數量與獨立視角**，不是減少工作量。
+這是所有 caller（review、drift-hunt、muse、autopilot、plan、ship）共用的規則。目標始終是**維持席位數量與獨立視角**，不是減少工作量。
 
 1. **一臂失敗** → 主代理立刻派一個 subagent 補做同一席位：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`——一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
 2. **兩臂都失敗** → 同規格派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
@@ -106,9 +106,13 @@ PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`�
 
 ## muse 的例外參數
 
-`/sle:muse` 是 council.py 的第三個 caller，不是審查、不走 file-path mode——`CURRENT_THINKING` 直接帶 context 餵進去。
+`/sle:muse` 是 council.py 的發想型 caller，不是審查、不走 file-path mode——`CURRENT_THINKING` 直接帶 context 餵進去。
 
 呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`，放寬三個 review 專用機制。council.py 對 `command==muse` 有輸出保全分支：timeout 或非 0 退出碼但 **verdict 本身非空**時不降級（stdout 有雜訊但 verdict 為空不算保全對象，仍判失敗）。`exit == 0`（`--min-chars 0` 使長度閘門形同關閉）但 verdict 完全為空時同樣不算成功，轉判 weak 並依模型降級階梯換級——空答案不能因為 rc 乾淨就被當成產出。
+
+## autopilot 的 caller 身分（已知限制）
+
+`/sle:autopilot` 在使用者離場期間拿 council.py 當**決策顧問**——原本要問使用者的岔路改問兩個異質臂，兩臂不綁定、主代理自己拍板並記錄採納方／證據／異議。它沿用 `--command review`（沒有專屬 command identity），因此 **autopilot 的諮詢與一般 review 在 `log.<arm>.jsonl` 與 trace 混在同一個 caller identity**；要區分只能靠 prompt 內容與時間戳。新增 `--command autopilot` 屬執行邏輯改動，留待後續 change 與憑證機制一起做。
 
 ## 背景自動化：auto-index hook
 

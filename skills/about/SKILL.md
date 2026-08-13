@@ -43,6 +43,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 | `/sle:muse` | 借異質模型換角度：早喊拆問題挑假設、晚喊補替代路徑與盲區。explore 第 5 動作固定跑一次，其餘時候手動喊 | 不落檔；真洞才走 REF offer |
 | `/sle:lit` | 多主題批量文獻深探：搜尋 → recall-first 過濾 → 主代理序列下載驗檔 → PaddleOCR-VL 轉檔（md＋圖）→ 子代理並行建三層卡 + graph fragment → RAG 索引 | `.rsx/literature/` LIT 卡 + RUN log + `figures/<cid>/manifest.json` + 圖檔 + `.rsx/run/graph-fragments/<cid>.json` |
 | `/sle:exp` | 陪一個實驗走完一生：設計站六問 → 開卡 → 跑 → 收卡 | 專案根 `experiments/` |
+| `/sle:autopilot` | 使用者離場時接管 `plan` 續跑與 `ship`（**不接 `explore`**）；岔路改呼叫 `council.py` 取兩個異質臂的顧問意見後主代理拍板。**僅使用者顯式呼叫、僅 Claude Code** | 只改工作樹檔案，不 commit／archive／push；收尾報告列做了什麼／卡點／決策／改動檔 |
 
 muse 跟 review 用同一套 council 基建但姿態相反：review 批判、出 verdict、擋放行；muse 補角度、不下判斷。muse 的輸出不自動寫進任何決策資產——外部模型講的「某個面向」可能是憑印象捏造的，要使用者過濾過才算數。
 
