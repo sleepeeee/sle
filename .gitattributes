@@ -1,0 +1,3 @@
+# 這個 repo 的檔案是 Windows 換行（CRLF）。告訴 git 行尾的 CR 是正常的，
+# 不要把它當成 trailing whitespace 誤報。只改檢查標準，不改任何檔案內容。
+* whitespace=cr-at-eol
