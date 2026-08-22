@@ -16,14 +16,15 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
   forward-compat reasoning / thinking 等）。token usage 從 `turn.completed.usage` 取；
   `turn.failed`（取代 turn.completed 的官方失敗信號）標 `result.turn_failed`，歸入
   `_has_known_failure_marker`，分類鏈視同錯誤哨兵 → EXIT_UNAVAILABLE。
-- gemini：`agy -p <prompt> --print-timeout` via pywinpty ConPTY。chunks 即時 tee 到
-  live log。`pty.exitstatus` / `pty.wait()` 拿真實 rc。**prompt 超 16000 字元預檢**：
+- gemini：`agy --output-format stream-json -p <prompt> --print-timeout` via stdlib
+  `subprocess.Popen`。JSONL events 即時 tee 到 live log、`result.response` 作 verdict。
+  **prompt 超 16000 字元預檢**：
   Windows CreateProcess UTF-16 wchar_t 32767 上限 + subprocess escape 1.5-2x 膨脹、
   留 buffer 後 16k 字元為穩定門檻；超過直接 raise _ArmUnavailable、不嘗試 spawn。
 
 ## Exit codes
 - 0  = ok（verdict ≥ MIN_VERDICT_CHARS 字；muse 呼叫另有輸出保全分支見下）
-- 3  = CLI/runtime 不可用（codex/agy missing、pywinpty 缺、prompt 過長、spawn fail、
+- 3  = CLI/runtime 不可用（codex/agy missing、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵、codex 收到
        turn.failed 事件——provider 熔斷等後端路由失敗，rc 仍可能乾淨 0）
 - 4  = timeout（Claude timeout 後 owned tree 已收回時 status=orphan_reaped；muse 呼叫且已有 verdict
@@ -50,6 +51,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 - SLE_RATE_LIMIT_RETRY_S=30  rate-limit 偵測到 sleep 多久 retry；設 0 關 retry
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
 - SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
+- SLE_GEMINI_MODEL=""           agy 模型 pin；非空時顯式傳入 --model，避開預設模型初始化失敗
 - SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、muse 傳 0 關閉）
 - SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7）；設 0 關閉、退回單次阻塞等待；
                              僅對串流臂（codex／gemini）生效，claude 臂非串流無 mid-run 輸出不套用
@@ -145,6 +147,7 @@ RATE_LIMIT_RETRY_S = _safe_env_int("SLE_RATE_LIMIT_RETRY_S", 30)
 HEADROOM_PREFLIGHT_TIMEOUT_S = 30
 COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
 GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
+SLE_GEMINI_MODEL = os.environ.get("SLE_GEMINI_MODEL", "").strip()
 # surface-arm-failure-diagnosis：距最後一次新輸出多久判定臂閒置卡死。600 秒依實測本機
 # `.rsx/run/council/log.*.jsonl`：成功結束（status: ok）的 codex 臂常態跑 500–880 秒，
 # 故 600 已避開正常工作區間、又明顯短於呼叫端 1200 硬上限。**逐事件間隔分布未被量測**
@@ -162,7 +165,12 @@ SLE_CODEX_TIMEOUT_S = _safe_env_int("SLE_CODEX_TIMEOUT_S", 0)
 ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 
 
-DEFAULT_MODEL_LADDER = [("gpt-5.6-luna", "high"), ("gpt-5.6-terra", "high")]
+# 第一級的 `("", "")` 是刻意的「不指定」：`_codex_argv` 對空 model/effort 不傳 `--model`
+# 與 `--config model_reasoning_effort`，該級直接沿用 `~/.codex/config.toml` 當下的模型與
+# reasoning effort。理由是 SLE 這層硬編模型會跟使用者切站後的 config.toml 脫節，而那正是
+# 2026-08-06「假熔斷」事故的形狀（殘留覆寫打到已下線模型、症狀偽裝成站方問題）。第二級保留
+# 具名 Terra 當備援——第一級真的失敗時仍有一個獨立席位，不會因為單一渠道掛掉就整臂消失。
+DEFAULT_MODEL_LADDER = [("", ""), ("gpt-5.6-terra", "high")]
 
 
 def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
@@ -170,7 +178,7 @@ def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
     if raw.strip():
         print(
             "[LADDER-DEPRECATED] SLE_CODEX_MODEL_LADDER 已退役；"
-            "自動階梯固定 gpt-5.6-luna:high → gpt-5.6-terra:high。"
+            "自動階梯固定為「第一級沿用 ~/.codex/config.toml → 第二級 gpt-5.6-terra:high」。"
             "如需單一模型驗證，請明確設定 SLE_CODEX_MODEL。",
             file=sys.stderr,
         )
@@ -981,9 +989,23 @@ def _run_codex_json(
     result.unknown_event_lines = state["unknown_lines"]
 
 
-# ---- gemini 臂（pywinpty ConPTY）----
+# ---- gemini 臂（agy stream-json + stdlib subprocess）----
+def _gemini_argv(agy: str, prompt: str, cwd: Path, timeout: int) -> list[str]:
+    argv = [agy, "--dangerously-skip-permissions", "--add-dir", str(cwd)]
+    if SLE_GEMINI_MODEL:
+        argv += ["--model", SLE_GEMINI_MODEL]
+    for extra in SLE_GEMINI_EXTRA_DIRS:
+        argv += ["--add-dir", extra]
+    argv += [
+        "--output-format", "stream-json",
+        "-p", prompt,
+        "--print-timeout", f"{max(timeout - 10, 30)}s",
+    ]
+    return argv
+
+
 def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
-    """Run agy via pywinpty。Prompt 長度預檢 → spawn → pty stream → wait + 真實 rc。"""
+    """Run agy stream-json via stdlib Popen，保留 live tee、早夭、idle 與 hard timeout。"""
     # prompt 長度預檢（字元數、近似 UTF-16 wchar）
     if GEMINI_PROMPT_LIMIT > 0 and len(prompt) > GEMINI_PROMPT_LIMIT:
         raise _ArmUnavailable(
@@ -992,88 +1014,126 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
             f"膨脹 → spawn 必 fail；降級 Explore"
         )
 
-    if shutil.which("agy") is None:
-        raise _ArmUnavailable("agy CLI 不在 PATH")
     agy = shutil.which("agy")
-
-    try:
-        import winpty  # pywinpty
-    except ImportError as exc:
-        raise _ArmUnavailable(f"pywinpty 不可用（{exc}）；pip install pywinpty") from exc
+    if agy is None:
+        raise _ArmUnavailable("agy CLI 不在 PATH")
 
     # switch-review-to-file-path-mode（v2 codex C-2 + gemini C-3 + v3 C-2 採納、ship m-1 共識）：
     # (a) --dangerously-skip-permissions：file-path mode 下 agy 跨 root 讀檔可能彈 y/n 卡死
     # (b) --add-dir <cwd> + SLE_GEMINI_EXTRA_DIRS：workspace 顯式含 cwd + user 加額外 root
-    # (c) os.chdir(cwd) best-effort + finally restore（PtyProcess.spawn 無 cwd kwarg）
-    argv = [agy, "--dangerously-skip-permissions", "--add-dir", str(cwd)]
-    for extra in SLE_GEMINI_EXTRA_DIRS:
-        argv += ["--add-dir", extra]
-    argv += ["-p", prompt, "--print-timeout", f"{max(timeout - 10, 30)}s"]
-    _orig_cwd = os.getcwd()
+    argv = _gemini_argv(agy, prompt, cwd, timeout)
+    live_out = _setup_live_log(cwd, "gemini")
+    live_err = _setup_live_log(cwd, "gemini", ".err")
     try:
-        os.chdir(str(cwd))
-        try:
-            pty = winpty.PtyProcess.spawn(argv, dimensions=(50, 220))
-        except Exception as exc:  # noqa: BLE001
-            raise _ArmUnavailable(f"ConPTY spawn 失敗（{exc}）") from exc
-    finally:
-        os.chdir(_orig_cwd)
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd),
+        )
+    except Exception as exc:  # noqa: BLE001 — spawn fail
+        live_out.close()
+        live_err.close()
+        raise _ArmUnavailable(f"agy Popen 失敗（{exc}）") from exc
 
-    live_fp = _setup_live_log(cwd, "gemini")
-    chunks: list[str] = []
-    done = threading.Event()
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    partial_texts: list[str] = []
+    state = {"final_response": "", "token_usage": None, "unknown_lines": 0}
 
-    def _reader() -> None:
-        try:
-            while True:
-                c = pty.read(4096)
-                if c:
-                    chunks.append(c)
-                    try:
-                        live_fp.write(c); live_fp.flush()
-                    except Exception:  # noqa: BLE001
-                        pass
-        except EOFError:
-            done.set()
-        except Exception:  # noqa: BLE001
-            done.set()
+    def _stdout_reader() -> None:
+        for line in proc.stdout:
+            stdout_lines.append(line)
+            try:
+                live_out.write(line)
+                live_out.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                evt = json.loads(stripped)
+            except json.JSONDecodeError:
+                state["unknown_lines"] += 1
+                partial_texts.append(line)
+                continue
+            if not isinstance(evt, dict):
+                state["unknown_lines"] += 1
+                continue
+            event = evt.get("event")
+            payload = evt.get(event) if isinstance(event, str) else None
+            if event == "step_update" and isinstance(payload, dict):
+                delta = payload.get("text_delta")
+                if isinstance(delta, str):
+                    partial_texts.append(delta)
+            elif event == "result" and isinstance(payload, dict):
+                response = payload.get("response")
+                if isinstance(response, str):
+                    state["final_response"] = response
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
+                    state["token_usage"] = usage
+                status = str(payload.get("status") or "").upper()
+                if status in {"ERROR", "FAILED", "FAILURE", "CANCELLED"}:
+                    result.turn_failed = True
+                    result.turn_failed_reason = status
 
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
+    def _stderr_reader() -> None:
+        for line in proc.stderr:
+            stderr_lines.append(line)
+            try:
+                live_err.write(line)
+                live_err.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    t_out = threading.Thread(target=_stdout_reader, daemon=True)
+    t_err = threading.Thread(target=_stderr_reader, daemon=True)
+    t_out.start()
+    t_err.start()
 
     timer: threading.Timer | None = None
     if EARLY_FAIL_S > 0:
         def _report60s() -> None:
-            chars = sum(len(c) for c in list(chunks))
-            chunk_count = len(chunks)
-            tail_head = (chunks[-1][:200] if chunks else "")
+            chars = sum(len(line) for line in list(stdout_lines))
+            event_count = len(stdout_lines)
+            tail_head = (stdout_lines[-1][:200] if stdout_lines else "")
             result.report60s_chars = chars
             print(
-                f"[REPORT60s: gemini] chars={chars} chunks={chunk_count} (early-fail-if-0={EARLY_FAIL_S}s)",
+                f"[REPORT60s: gemini] chars={chars} events={event_count} "
+                f"(early-fail-if-0={EARLY_FAIL_S}s)",
                 file=sys.stderr,
             )
-            # codex impl-review M-2 修法（同 codex 臂）：寫 structured log rec
             _log(cwd, {
                 "ts": datetime.now(timezone.utc).isoformat(), "arm": "gemini",
-                "status": "report60s", "chars": chars, "chunks": chunk_count,
+                "status": "report60s", "chars": chars, "events": event_count,
                 "tail_head": tail_head,
             })
-            if chunk_count == 0:
+            if event_count == 0:
                 result.early_failed = True
                 try:
-                    pty.terminate()
+                    proc.kill()
                 except Exception:  # noqa: BLE001
                     pass
         timer = threading.Timer(EARLY_FAIL_S, _report60s)
         timer.start()
 
-    # surface-arm-failure-diagnosis tasks 3.5：`done.wait(timeout)` 改用共用 idle
-    # watchdog helper（結束判定 `done.is_set()`、輸出計數 `len(chunks)`）。硬逾時分支
-    # 既有行為（terminate、join reader、填 result、raise _ArmTimeout）完全不動。
+    def _native_wait(t: float) -> bool:
+        try:
+            proc.wait(timeout=t)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
     outcome = _wait_idle(
-        is_done=done.is_set,
-        get_output_count=lambda: len(chunks),
-        native_wait=done.wait,
+        is_done=lambda: proc.poll() is not None,
+        get_output_count=lambda: len(stdout_lines),
+        native_wait=_native_wait,
         idle_timeout_s=IDLE_TIMEOUT_S,
         hard_timeout_s=timeout,
     )
@@ -1082,95 +1142,52 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
 
     if outcome == "hard_timeout":
         try:
-            pty.terminate()
+            proc.kill()
         except Exception:  # noqa: BLE001
             pass
-        t.join(timeout=5)
-        live_fp.close()
-        # add-muse-command：同 codex 臂，timeout 前已讀到的 chunks 填入 result 供保全判斷。
-        # review gemini M-2 修法：list(chunks) 先拷貝再 join——t.join(timeout=5) 逾時後
-        # _reader 仍可能在跑（極端 ConPTY card-lock），主線程同時遍歷會撞
-        # RuntimeError: list size changed during iteration。
-        raw = _strip_terminal("".join(list(chunks)))
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        live_out.close()
+        live_err.close()
         result.exit = EXIT_TIMEOUT
-        result.raw_stdout = raw
-        result.verdict_text = raw
+        result.raw_stdout = "".join(list(stdout_lines))
+        result.raw_stderr = "".join(list(stderr_lines))
+        result.verdict_text = _strip_terminal(
+            str(state["final_response"]) or "".join(list(partial_texts))
+        )
+        result.token_usage = state["token_usage"]
+        result.unknown_event_lines = int(state["unknown_lines"])
         raise _ArmTimeout
 
     if outcome == "idle":
-        # tasks 3.6／3.6b：flag + kill（不拋例外）。gemini 側 `terminate(force=False)`
-        # 實際只送 SIGINT、100ms 寬限後對卡死進程什麼都不做（已實讀
-        # winpty/ptyprocess.py:237-255 核對）；SHALL 用 `force=True` 並檢查回傳值。
         result.idle_failed = True
         print(
             f"[ARM-IDLE: gemini] 閒置超過 {IDLE_TIMEOUT_S}s 沒有新輸出、中止",
             file=sys.stderr,
         )
         try:
-            terminated = pty.terminate(force=True)
-            if not terminated:
-                print(
-                    "[ARM-IDLE: gemini] pty.terminate(force=True) 回傳非真值、"
-                    "行程可能未確實終止", file=sys.stderr,
-                )
+            proc.kill()
         except Exception as exc:  # noqa: BLE001
-            print(f"[ARM-IDLE: gemini] terminate 例外：{exc}", file=sys.stderr)
-        # 給 reader thread 機會偵測 EOF/exception 後 done.set()，讓下面的 join 自然收尾。
-        done.wait(5)
-
-    t.join(timeout=5)
-    live_fp.close()
-
-    # tasks 3.6a：所有串接 chunks 的地方統一先 list(chunks) 拷貝——idle 走「自然返回」
-    # 路徑，kill 後 reader thread 可能仍在 chunks.append()，主線程同時遍歷會撞
-    # RuntimeError: list size changed during iteration（既有硬逾時分支已這樣做，此處補齊）。
-    raw = _strip_terminal("".join(list(chunks)))
-
-    # 真實 rc（codex impl-review M-1 修法）：顯式 `pty.wait()` 確保 exit status 被 reap、
-    # 不能只信任 EOF 後 exitstatus 屬性已 populated。fallback 到 exitstatus 屬性。
-    #
-    rc = 0
-    # ship review C-1：`pty.wait()` 的實作是 `while self.isalive(): time.sleep(0.1)`
-    # ——**無 timeout 的無限迴圈**。任何「行程還活著就走到這裡」的路徑都會永久卡死，
-    # 比原本要修的問題更糟。第一版修法只擋 `idle_failed`，複審指出 `early_failed`
-    # （`_report60s` 的 terminate 不帶 force，同樣可能沒殺成）與「reader thread 因非
-    # EOF 例外而 done.set() 但行程仍存活」也會踩到。
-    # 因此不列舉旗標，直接用**真正的前提條件**守住這個危險操作：呼叫阻塞等待前先問
-    # 行程死了沒。isalive() 自身拋例外時保守視為仍存活。
-    still_alive = False
-    try:
-        still_alive = bool(pty.isalive())
-    except Exception:  # noqa: BLE001
-        still_alive = True
-    if still_alive:
-        print(
-            "[ARM-GEMINI] 行程於收尾時仍存活、跳過無 timeout 的 pty.wait()，"
-            "改用 fallback exit status（防死鎖）",
-            file=sys.stderr,
-        )
-    try:
-        if still_alive:
-            rc = -9
-        elif hasattr(pty, "wait"):
-            rc = int(pty.wait())
-        elif hasattr(pty, "get_exitstatus"):
-            ex = pty.get_exitstatus()
-            if ex is not None:
-                rc = int(ex)
-        elif hasattr(pty, "exitstatus") and pty.exitstatus is not None:
-            rc = int(pty.exitstatus)
-    except Exception:  # noqa: BLE001
-        # wait 失敗 fallback 到屬性
+            print(f"[ARM-IDLE: gemini] kill 例外：{exc}", file=sys.stderr)
         try:
-            if hasattr(pty, "exitstatus") and pty.exitstatus is not None:
-                rc = int(pty.exitstatus)
-        except Exception:  # noqa: BLE001
-            rc = 0
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
 
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    live_out.close()
+    live_err.close()
+
+    rc = proc.returncode if proc.returncode is not None else -1
     result.exit = rc
-    result.raw_stdout = raw
-    result.raw_stderr = ""  # pty 預設 stderr/stdout 合流、stderr 留空
-    result.verdict_text = raw
+    result.raw_stdout = "".join(list(stdout_lines))
+    result.raw_stderr = "".join(list(stderr_lines))
+    result.verdict_text = _strip_terminal(
+        str(state["final_response"]) or "".join(list(partial_texts))
+    )
+    result.token_usage = state["token_usage"]
+    result.unknown_event_lines = int(state["unknown_lines"])
 
 
 # ---- rate-limit 偵測 ----
@@ -1799,7 +1816,65 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         assert run_arm("nonexistent-arm", "x", Path(td), 1) == EXIT_UNAVAILABLE, "unknown arm"
 
-    # 6. gemini prompt 長度預檢
+    # 6. gemini model pin 與 prompt 長度預檢
+    global SLE_GEMINI_MODEL
+    _orig_gemini_model = SLE_GEMINI_MODEL
+    SLE_GEMINI_MODEL = "gemini-test-model"
+    try:
+        _argv = _gemini_argv("agy", "prompt", Path("workspace"), 40)
+        assert _argv.count("--model") == 1 and _argv[_argv.index("--model") + 1] == SLE_GEMINI_MODEL, \
+            "SLE_GEMINI_MODEL 非空時必須顯式傳給 agy"
+        assert _argv[_argv.index("--output-format") + 1] == "stream-json", \
+            "Gemini 臂必須走 agy 原生 stream-json，不能再依賴 pywinpty"
+    finally:
+        SLE_GEMINI_MODEL = _orig_gemini_model
+
+    # 6b. 無 pywinpty 的 stdlib Popen 路徑仍可解析 Gemini result event。
+    import io as _gemini_io
+
+    class _FakeGeminiProcess:
+        def __init__(self, *_args, **_kwargs):
+            events = [
+                {"event": "init", "init": {"model": "gemini-test-model"}},
+                {"event": "step_update", "step_update": {"text_delta": "GEMINI_STDLIB_OK"}},
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "GEMINI_STDLIB_OK\n",
+                        "usage": {"total_tokens": 2},
+                    },
+                },
+            ]
+            self.stdout = _gemini_io.StringIO("".join(json.dumps(e) + "\n" for e in events))
+            self.stderr = _gemini_io.StringIO("")
+            self.returncode = None
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    _orig_gemini_popen = subprocess.Popen
+    _orig_gemini_which = shutil.which
+    subprocess.Popen = _FakeGeminiProcess
+    shutil.which = lambda _name: "agy"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), 10, r)
+            assert r.exit == 0 and r.verdict_text == "GEMINI_STDLIB_OK", \
+                f"Gemini stdlib stream-json 應成功解析 verdict，實際 exit={r.exit} verdict={r.verdict_text!r}"
+            assert r.token_usage == {"total_tokens": 2}, "Gemini result usage 應保留"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
     with tempfile.TemporaryDirectory() as td:
         long_prompt = "x" * (GEMINI_PROMPT_LIMIT + 100)
         # 直接呼 _run_gemini 拿 _ArmUnavailable
@@ -2507,8 +2582,8 @@ def _self_check() -> int:
     # pin 生效的那一分支。真正的機器原始值留到本節結尾才還原。
     SLE_CODEX_MODEL = ""
 
-    # 40. 自動階梯只允許 Luna/high → Terra/high；舊 env 不得改變它。
-    assert _parse_model_ladder("") == DEFAULT_MODEL_LADDER, "自動階梯必須是 Luna → Terra/high"
+    # 40. 自動階梯只允許「沿用 config.toml → Terra/high」；舊 env 不得改變它。
+    assert _parse_model_ladder("") == DEFAULT_MODEL_LADDER, "自動階梯必須是 沿用 config.toml → Terra/high"
     assert _parse_model_ladder("legacy:model") == DEFAULT_MODEL_LADDER, "舊 ladder 不得改變自動模型路由"
 
     # 41. _codex_argv 優先序（design D5，tasks 5.15）：pin 生效忽略傳入階梯 model/effort；
@@ -2687,14 +2762,17 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
-    # 48. 自動路由紅線：唯一內建階梯為 Luna/high → Terra/high，manifest 不得塞其他模型。
+    # 48. 自動路由紅線：唯一內建階梯為「沿用 config.toml → Terra/high」，manifest 不得塞模型名。
     _model_name_pattern = re.compile(r"gpt-5\.6-(luna|terra|sol)\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
     _module_level_src = _council_text[:_self_check_start]
-    assert DEFAULT_MODEL_LADDER == [("gpt-5.6-luna", "high"), ("gpt-5.6-terra", "high")], \
-        "5.22：自動階梯必須固定 Luna/high → Terra/high"
+    assert DEFAULT_MODEL_LADDER == [("", ""), ("gpt-5.6-terra", "high")], \
+        "5.22：自動階梯必須固定 沿用 config.toml → Terra/high"
+    # 第一級為空＝該級不傳 --model / --config model_reasoning_effort，沿用 ~/.codex/config.toml。
+    assert _codex_argv("codex", model="", effort="").count("--model") == 0, \
+        "5.22：階梯第一級 MUST NOT 指定模型（沿用 config.toml）"
     assert "gpt-5.6-sol" not in _module_level_src, \
         "5.22：council.py 自動路由不得含 Sol"
     for _manifest_rel in (
@@ -3327,7 +3405,7 @@ def _self_check() -> int:
             MODEL_LADDER = _orig_ladder_lifecycle
 
     SLE_CODEX_TIMEOUT_S = _orig_codex_timeout_env
-    print("council.py self-check OK (65 cases passed)")
+    print("council.py self-check OK (67 cases passed)")
     return EXIT_OK
 
 

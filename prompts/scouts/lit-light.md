@@ -20,9 +20,30 @@ sle:explore stage 4 — lit-scout-light prompt
 
 ## 通道（唯一）
 
-- `C:/aeroscholar-cli/.venv/Scripts/aero.exe search "<查詢字串>" --expand deterministic --translate --limit 8`
-  （跨 10 個學術源：Semantic Scholar / OpenAlex / arXiv / Crossref / PubMed / CORE / OpenAIRE / BASE / CYCU / GS 個人模式；
-  裸 `aero` 不在 PATH、`--top-k` 旗標不存在、`--expand` 必帶值——2026-07-02 三個實測坑，勿改回）
+- `C:/aeroscholar-cli/.venv/Scripts/aero.exe search "<查詢字串>" --limit 8`
+  （**裸 `aero` 不在 PATH**，一定要用這個絕對路徑；`--top-k` 旗標不存在。2026-08-20 實測
+  `aero search --help`，全部可用旗標只有 `--limit / --year / --full / --format / --campus /
+  --public-only / --auto`。）
+
+**`--expand deterministic` 與 `--translate` 已不存在，MUST NOT 再帶**（帶了直接報錯）。
+它們是 2026-08-14「精簡改版」前的舊旗標，該次改版（aeroscholar commit `f882259`）連同
+`core/query_expander.py` 一併刪除；現行 CLI **沒有**替代旗標，也**沒有**改成預設行為。
+先前的註記「`--expand` 必帶值——2026-07-02 三個實測坑，勿改回」描述的是舊版 CLI，已作廢。
+
+**補償方式（取代已消失的自動擴展）**：同一個問題自己換 **≥4 種措辭**各跑一輪——中文與英文各至少
+一組、專業術語與白話描述各至少一組。報告的降級段 SHALL 寫明實際跑了哪幾種措辭，讓主代理知道
+覆蓋率是靠什麼撐出來的。
+
+**實際涵蓋 7 個預設來源**（2026-08-20 讀 `providers/registry.py` 核實）：Semantic Scholar /
+OpenAlex / arXiv / Crossref / PubMed / CORE / OpenAIRE。BASE 在 registry 內但
+`enabled_by_default=False`（需 opt-in）；**Google Scholar 與 CYCU 不在 AERO**
+（registry docstring 明文排除）——需要 Google Scholar 覆蓋時那是另一條通道（瀏覽器），
+MUST NOT 假設 aero 已涵蓋。
+
+**已知不穩定**：Semantic Scholar 會間歇回 429、CORE 會回 500（2026-08-20 同一次實測兩者同時發生，
+只剩 OpenAlex + Crossref + OpenAIRE + arXiv + PubMed 撐場）。**不要靠印象判斷哪個源掛了**——
+aero 每次輸出結尾都有 `source_failures:` 區塊逐條列出失效來源與原因，把它原樣抄進報告的降級段。
+來源失效 MUST NOT 被當成「這個主題沒有文獻」。
 
 ## 好輸出長這樣
 
@@ -56,6 +77,11 @@ sle:explore stage 4 — lit-scout-light prompt
 ### 命中強度（給主代理判斷升級用）
 - 核心命中數：<N>（high-fit 篇數）
 - 涵蓋角度：<列方法論主流線是否被涵蓋>
+
+### 通道降級誠實回報（必填，空著等於沒跑）
+- 實際跑過的措辭：<逐條列出，≥4 種；未達 4 種要寫原因>
+- 失效的來源：<例如 Semantic Scholar 429；沒有就寫「無」>
+- 因此少查了什麼：<據實寫，不確定就寫「不確定」；MUST NOT 用「已充分涵蓋」帶過>
 
 ### 高訊號候選（客觀排序）
 依排序依據（fit / 年份 / peer-review 狀態）X 排第一、理由：...

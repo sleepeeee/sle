@@ -1,5 +1,5 @@
 {
   "name": "sle",
-  "version": "0.8.11",
-  "description": "v0.8.11：新增 /sle:autopilot——使用者離場時接管 plan/ship，岔路改問異質雙臂並由主代理拍板；僅 Claude Code、只改工作樹檔案，不 commit／archive／push。 Simple Lazy Engineering 0.8.10：SLE 是唯一使用者工作流；OpenSpec 只作內部 artifact 層。explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review（唯一阻擋點）與 drift-hunt（只提供連帶影響資訊）；新 change 固定走 openspec CLI 建立，scaffold guard 擋下缺 .openspec.yaml 的手刻目錄。"
+  "version": "0.8.13",
+  "description": "v0.8.13：Gemini 臂改用 agy 原生 stream-json + Python stdlib subprocess，移除 Windows pywinpty hard dependency。v0.8.12：Gemini 臂支援 SLE_GEMINI_MODEL，顯式傳入 agy --model，避開預設模型初始化卡死。v0.8.11：新增 /sle:autopilot——使用者離場時接管 plan/ship，岔路改問異質雙臂並由主代理拍板；僅 Claude Code、只改工作樹檔案，不 commit／archive／push。 Simple Lazy Engineering 0.8.10：SLE 是唯一使用者工作流；OpenSpec 只作內部 artifact 層。explore 想清楚 → plan 定計劃 → ship 做完收尾，配 review（唯一阻擋點）與 drift-hunt（只提供連帶影響資訊）；新 change 固定走 openspec CLI 建立，scaffold guard 擋下缺 .openspec.yaml 的手刻目錄。"
 }

@@ -50,7 +50,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 `TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 
-- 拿發想成果：讀 `TaskOutput` stdout 為主；Windows ConPTY 偶有截斷風險時，`.rsx/run/council/log.<arm>.jsonl`
+- 拿發想成果：讀 `TaskOutput` stdout 為主；顯示層截斷時讀 `.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
 - 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore", model="sonnet")` 補該席位（顯式帶 `model`，不依賴預設繼承主代理當下的模型）、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
