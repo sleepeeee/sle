@@ -1968,8 +1968,12 @@ def _self_check() -> int:
 
     _orig_gemini_popen = subprocess.Popen
     _orig_gemini_which = shutil.which
+    def _fake_gemini_which(name, path=None):
+        assert name == "agy", f"Gemini resolver 應查詢 agy，實際收到 {name!r}"
+        return "agy"
+
     subprocess.Popen = _FakeGeminiProcess
-    shutil.which = lambda _name, path=None: "agy"
+    shutil.which = _fake_gemini_which
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -2016,7 +2020,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": {"message": "e" * 600}, "response": ""}},
     ])
-    shutil.which = lambda _n, path=None: "agy"
+    shutil.which = _fake_gemini_which
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -2032,7 +2036,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": "x" * 501, "response": ""}},
     ])
-    shutil.which = lambda _n, path=None: "agy"
+    shutil.which = _fake_gemini_which
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -2050,7 +2054,7 @@ def _self_check() -> int:
         subprocess.Popen = _fake_gemini_events([
             {"event": "result", "result": {"status": "CANCELED", "error": _padded_error, "response": ""}},
         ])
-        shutil.which = lambda _n, path=None: "agy"
+        shutil.which = _fake_gemini_which
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
@@ -2065,7 +2069,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "ERROR", "response": ""}},
     ])
-    shutil.which = lambda _n, path=None: "agy"
+    shutil.which = _fake_gemini_which
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -2081,7 +2085,7 @@ def _self_check() -> int:
         subprocess.Popen = _fake_gemini_events([
             {"event": "result", "result": {"status": "ERROR", "error": _bad_error, "response": ""}},
         ])
-        shutil.which = lambda _n, path=None: "agy"
+        shutil.which = _fake_gemini_which
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
@@ -2097,7 +2101,7 @@ def _self_check() -> int:
         {"event": "step_update", "step_update": {"tool_info": {"error": "unrelated tool error"}}},
         {"event": "result", "result": {"status": "ERROR", "error": "actual result error", "response": ""}},
     ])
-    shutil.which = lambda _n, path=None: "agy"
+    shutil.which = _fake_gemini_which
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -2113,7 +2117,7 @@ def _self_check() -> int:
         subprocess.Popen = _fake_gemini_events([
             {"event": "result", "result": {"status": _dead_status, "response": "ok"}},
         ])
-        shutil.which = lambda _n, path=None: "agy"
+        shutil.which = _fake_gemini_which
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
@@ -2137,7 +2141,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": "exit status 1536", "response": ""}},
     ])
-    shutil.which = lambda _n, path=None: "agy"
+    shutil.which = _fake_gemini_which
     try:
         with tempfile.TemporaryDirectory() as td:
             _stderr_buf = _gemini_io.StringIO()
