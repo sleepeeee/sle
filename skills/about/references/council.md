@@ -17,6 +17,19 @@
 
 穩定路徑走 `${CLAUDE_PLUGIN_ROOT}/scripts/council.py`。
 
+- **執行檔解析**：codex、agy、claude、pwsh 一律先查已知的本機 shim／安裝候選；候選未命中時，
+  只把絕對本機 PATH 項目交給 `shutil.which`，UNC、相對路徑與空項目先丟棄。這是為了避免
+  Windows 的 PATH 掃描在 spawn 前對網路或失效路徑無界卡住；解析失敗要在派工前回報 unavailable／PAUSE。
+- **nested council guard**：送給外部 CLI 臂的子程序會繼承 `SLE_COUNCIL_NESTED=1`；council.py
+  在解析參數前看到此 marker 就快速回 `EXIT_UNAVAILABLE`，因此外部臂即使自行再呼叫 council.py，
+  也不會遞迴佔用席位、建立第二輪 Headroom／binary 探測或留下孤兒。這是 process boundary guard，
+  不是對外部 CLI 行為的 sandbox。
+- **可觀測性邊界**：`log.<arm>.jsonl`、trace 與 merge-log 只記錄我方直接啟動的 council invocation。
+  外部 codex／gemini／claude 臂若在自己的工具權限內自主呼叫 council.py 或其他子程序，該次呼叫的
+  parent session、決策理由與未進入我方 dispatcher 的過程不會自動出現在這些結構化記錄；遇到此模式時
+  要把外部 session trace、精確 PID／parent PID 與 process tree 當成額外 evidence，不能宣稱 council log
+  已完整涵蓋整個 process tree。
+
 - **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；空字串時沿用使用者 Codex config，避免分發 plugin 硬綁本機模型。
 - **codex 臂模型降級階梯**：自動路由固定「第一級沿用 `~/.codex/config.toml`（不傳 `--model`／
   `model_reasoning_effort`）→ 第二級 Terra/high」；命中「換級失敗類別」（exit
@@ -31,7 +44,7 @@
 - **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。
 - **structured trace**：`.rsx/run/council/traces/<ts>-<arm>.log`，含 token usage。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
 - **per-arm log**：`.rsx/run/council/log.<arm>.jsonl`，避免雙臂並行寫入 race。`council.py --merge-log` 原生合併寫主 `.rsx/run/council/log.jsonl`（固定枚舉 codex/gemini/claude、排除 muse 行、以 ts 去重），不要主代理手動讀寫合併。
-- **Claude owned lifecycle**：Claude root 與其 descendants 由 Windows Job Object（`KILL_ON_JOB_CLOSE`）或 POSIX process group 擁有；正常結束與 timeout 都先收回 owned scope，再由父程序 bounded reap。timeout 若已收回，log/trace `status=orphan_reaped`、exit 4；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，禁止沿同一次 invocation fallback。不得用未限定 PID 的 `taskkill`、`Stop-Process` 或 `kill` 代替 ownership。
+- **Claude owned lifecycle**：Claude root 與其 descendants 由 Windows Job Object（`KILL_ON_JOB_CLOSE`）或 POSIX process group 擁有；正常結束與 timeout 都先收回 owned scope，再由父程序 bounded reap。timeout 若已收回，log/trace `status=orphan_reaped`、exit 4；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，禁止沿同一次 invocation fallback。binary resolver 必須在建立 lease 前完成；若 resolver／Headroom preflight 卡住，lease 尚未存在，不能假裝 owned lifecycle 已接管。不得用未限定 PID 的 `taskkill`、`Stop-Process` 或 `kill` 代替 ownership。
 
 所有 runtime state 落 `.rsx/run/`，該目錄 ignored。
 

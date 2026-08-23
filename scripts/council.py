@@ -7,8 +7,12 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 自動 retry 一次 + gemini prompt 長度預檢防 ARG_MAX + size cap 防 trace 撐爆）。
 
 ## CLI 調用
-- codex：`codex exec [SLE_CODEX_* overrides] --json --skip-git-repo-check -` 吃 stdin。`shutil.which("codex")`
-  應解析到 PATH shim；不要改成 real binary 絕對路徑，否則會繞過 Headroom required-mode。
+- 執行檔解析（harden-council-arm-binary-resolution）：codex/gemini(agy)/claude/pwsh 一律經
+  `_resolve_trusted_binary(name, env_path=None)`——已知 shim/安裝路徑候選優先命中；未命中才
+  對過濾後的 PATH 子集呼叫 `shutil.which`，不對完整 PATH 做無界掃描。
+- codex：`codex exec [SLE_CODEX_* overrides] --json --skip-git-repo-check -` 吃 stdin。
+  已知候選是 `~/.local/shims/codex.exe`，仍是 Headroom shim；不要改成 real binary 絕對路徑，
+  否則會繞過 Headroom required-mode。
   Popen + 兩條 daemon thread
   各讀 stdout/stderr 並行 drain（**stderr 不可不讀**：E-2 實證會死鎖 ≥ 2 分鐘+；
   `proc.wait()` 後 SHALL `thread.join()` 防 race condition 切斷尾巴 events）。
@@ -194,6 +198,7 @@ SLE_CODEX_MIN_RUNG_S = _safe_env_int("SLE_CODEX_MIN_RUNG_S", 60)
 # global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
 # main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
 COMMAND = "review"
+COUNCIL_NESTED_ENV = "SLE_COUNCIL_NESTED"
 # switch-review-to-file-path-mode：file-path mode 後 prompt 該 ≤ 8000、兩臂共用機械 gate
 SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
 # 跨 root 場景：user 用 env 加額外 workspace dir（agy --add-dir 多次）
@@ -207,9 +212,12 @@ def _codex_env() -> dict[str, str]:
     for key in list(env):
         if key.startswith("ANTHROPIC_"):
             env.pop(key, None)
-    shim_dir = Path.home() / ".local" / "shims"
-    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    home = _safe_home()
+    if home is not None:
+        shim_dir = Path(home) / ".local" / "shims"
+        env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
     env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
+    env[COUNCIL_NESTED_ENV] = "1"
     return env
 
 
@@ -257,10 +265,88 @@ def _claude_env() -> dict[str, str]:
         if key.startswith("ANTHROPIC_"):
             env.pop(key, None)
     env.pop("CLAUDECODE", None)  # 防 headless claude 臂繼承 driver 的 CLAUDECODE 誤認自己在開車（review m-1）
-    shim_dir = Path.home() / ".local" / "shims"
-    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    home = _safe_home()
+    if home is not None:
+        shim_dir = Path(home) / ".local" / "shims"
+        env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
     env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
+    env[COUNCIL_NESTED_ENV] = "1"
     return env
+
+
+def _usable_base_dir(value: str | None) -> str | None:
+    """Return an absolute local-looking base directory, else ``None``."""
+    if not value:
+        return None
+    candidate = Path(value)
+    if not candidate.is_absolute():
+        return None
+    if str(candidate).startswith(("\\\\", "//")):
+        return None
+    return value
+
+
+def _safe_home() -> str | None:
+    """Return a trusted local home path without allowing home lookup exceptions."""
+    try:
+        home = str(Path.home())
+    except (RuntimeError, OSError):
+        return None
+    return _usable_base_dir(home)
+
+
+def _known_binary_candidates(name: str) -> list[Path]:
+    """Return known local install candidates before any PATH scan."""
+    if name in ("codex", "claude"):
+        home = _safe_home()
+        if home is None:
+            return []
+        suffix = ".exe" if os.name == "nt" else ""
+        return [Path(home) / ".local" / "shims" / f"{name}{suffix}"]
+    if name == "agy":
+        if os.name != "nt":
+            return []
+        local_appdata = _usable_base_dir(os.environ.get("LOCALAPPDATA"))
+        if local_appdata is None:
+            home = _safe_home()
+            if home is None:
+                return []
+            local_appdata = str(Path(home) / "AppData" / "Local")
+        return [Path(local_appdata) / "agy" / "bin" / "agy.exe"]
+    if name == "pwsh":
+        if os.name != "nt":
+            return []
+        program_files = _usable_base_dir(os.environ.get("ProgramFiles")) or r"C:\Program Files"
+        return [Path(program_files) / "PowerShell" / "7" / "pwsh.exe"]
+    return []
+
+
+def _sanitized_path_dirs(raw_path: str) -> list[str]:
+    """Filter PATH text only; this function MUST NOT perform filesystem I/O."""
+    dirs: list[str] = []
+    for part in raw_path.split(os.pathsep):
+        item = part.strip().strip('"').strip("'")
+        if os.name == "nt":
+            if len(item) < 3 or item.startswith(("\\\\", "//")):
+                continue
+            if not (item[0].isalpha() and item[1] == ":" and item[2] in ("\\", "/")):
+                continue
+        elif not item or not item.startswith("/"):
+            continue
+        dirs.append(item)
+    return dirs
+
+
+def _resolve_trusted_binary(name: str, env_path: str | None = None) -> str | None:
+    """Resolve known local binaries first, then search only filtered PATH text."""
+    for candidate in _known_binary_candidates(name):
+        if candidate.is_file():
+            return str(candidate)
+    raw_path = os.environ.get("PATH", "") if env_path is None else env_path
+    dirs = _sanitized_path_dirs(raw_path)
+    if not dirs:
+        return None
+    return shutil.which(name, path=os.pathsep.join(dirs))
 
 
 # ---- ANSI / terminal sequence strip ----
@@ -597,10 +683,13 @@ def _arm_uses_headroom(arm: str) -> bool:
     return _headroom_port(arm) > 0
 
 
-def _route_command(route: Path, function_name: str, port: int) -> list[str]:
+def _route_command(route: Path, function_name: str, port: int) -> list[str] | None:
+    pwsh = _resolve_trusted_binary("pwsh")
+    if pwsh is None:
+        return None
     source = str(route).replace("'", "''")
     command = f"& {{ . '{source}'; {function_name} -Port {port} | ConvertTo-Json -Compress }}"
-    return ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command]
+    return [pwsh, "-NoProfile", "-NonInteractive", "-Command", command]
 
 
 def _repair_headroom(arm: str, cwd: Path, result: _ArmResult) -> bool:
@@ -613,6 +702,10 @@ def _repair_headroom(arm: str, cwd: Path, result: _ArmResult) -> bool:
         return False
     result.phase = "REPAIR"
     command = _route_command(route, "Invoke-HeadroomPortRepair", port)
+    if command is None:
+        result.phase = "PAUSE"
+        result.recovery = {"action": "repair", "status": "PAUSE", "reason": "pwsh_not_found", "arm": arm, "port": port}
+        return False
     try:
         proc = subprocess.run(command, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", timeout=30)
     except Exception as exc:  # noqa: BLE001
@@ -644,6 +737,10 @@ def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool =
         result.recovery = {"action": "preflight", "status": "PAUSE", "reason": "route_ssot_missing_or_invalid", "arm": arm, "port": port}
         return False
     command = _route_command(route, "Get-HeadroomPortStatus", port)
+    if command is None:
+        result.phase = "PAUSE"
+        result.recovery = {"action": "preflight", "status": "PAUSE", "reason": "pwsh_not_found", "arm": arm, "port": port}
+        return False
     try:
         proc = subprocess.run(
             command,
@@ -785,7 +882,7 @@ def _run_codex_json(
     truncate 前一級的即時輸出）。
     """
     codex_env = _codex_env()
-    exe = shutil.which("codex", path=codex_env.get("PATH"))
+    exe = _resolve_trusted_binary("codex", codex_env.get("PATH"))
     if exe is None:
         raise _ArmUnavailable("codex CLI 不在 PATH")
 
@@ -1014,7 +1111,7 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
             f"膨脹 → spawn 必 fail；降級 Explore"
         )
 
-    agy = shutil.which("agy")
+    agy = _resolve_trusted_binary("agy")
     if agy is None:
         raise _ArmUnavailable("agy CLI 不在 PATH")
 
@@ -1024,6 +1121,8 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
     argv = _gemini_argv(agy, prompt, cwd, timeout)
     live_out = _setup_live_log(cwd, "gemini")
     live_err = _setup_live_log(cwd, "gemini", ".err")
+    gemini_env = os.environ.copy()
+    gemini_env[COUNCIL_NESTED_ENV] = "1"
     try:
         proc = subprocess.Popen(
             argv,
@@ -1033,6 +1132,7 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
             encoding="utf-8",
             errors="replace",
             cwd=str(cwd),
+            env=gemini_env,
         )
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close()
@@ -1312,12 +1412,13 @@ def _run_claude(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
     """claude 審查臂（add-claude-arm、ADR-22）。headless `claude -p --output-format json`。
     因 json 非串流（stdout 完成才一次吐）**不套 60s 早夭**（套會誤殺 >60s 審查、同 muse --early-fail-s 0
     先例）、無 live log；用 owned process lease + timeout 兜底。"""
-    claude_bin = shutil.which("claude")
+    claude_env = _claude_env()
+    claude_bin = _resolve_trusted_binary("claude", claude_env.get("PATH"))
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
     argv = [claude_bin, "-p", "--output-format", "json", "--no-session-persistence"]
     try:
-        lease = _ClaudeProcessLease.start(argv, cwd, _claude_env())
+        lease = _ClaudeProcessLease.start(argv, cwd, claude_env)
     except _ArmLifecycleFailure as exc:
         result.phase = "PAUSE"
         result.recovery = exc.recovery
@@ -1769,6 +1870,7 @@ def _self_check() -> int:
     # guard 永遠不觸發。單一入口重設為 0（沿用 caller timeout）、函式結尾整體還原，比逐一
     # 修每條受影響的 case 更不容易漏。
     global SLE_CODEX_TIMEOUT_S, HEALTH_PROBE_CMD
+    global _resolve_trusted_binary, _known_binary_candidates, _claude_env
     _orig_codex_timeout_env = SLE_CODEX_TIMEOUT_S
     SLE_CODEX_TIMEOUT_S = 0
 
@@ -1867,7 +1969,7 @@ def _self_check() -> int:
     _orig_gemini_popen = subprocess.Popen
     _orig_gemini_which = shutil.which
     subprocess.Popen = _FakeGeminiProcess
-    shutil.which = lambda _name: "agy"
+    shutil.which = lambda _name, path=None: "agy"
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -1914,7 +2016,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": {"message": "e" * 600}, "response": ""}},
     ])
-    shutil.which = lambda _n: "agy"
+    shutil.which = lambda _n, path=None: "agy"
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -1930,7 +2032,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": "x" * 501, "response": ""}},
     ])
-    shutil.which = lambda _n: "agy"
+    shutil.which = lambda _n, path=None: "agy"
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -1948,7 +2050,7 @@ def _self_check() -> int:
         subprocess.Popen = _fake_gemini_events([
             {"event": "result", "result": {"status": "CANCELED", "error": _padded_error, "response": ""}},
         ])
-        shutil.which = lambda _n: "agy"
+        shutil.which = lambda _n, path=None: "agy"
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
@@ -1963,7 +2065,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "ERROR", "response": ""}},
     ])
-    shutil.which = lambda _n: "agy"
+    shutil.which = lambda _n, path=None: "agy"
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -1979,7 +2081,7 @@ def _self_check() -> int:
         subprocess.Popen = _fake_gemini_events([
             {"event": "result", "result": {"status": "ERROR", "error": _bad_error, "response": ""}},
         ])
-        shutil.which = lambda _n: "agy"
+        shutil.which = lambda _n, path=None: "agy"
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
@@ -1995,7 +2097,7 @@ def _self_check() -> int:
         {"event": "step_update", "step_update": {"tool_info": {"error": "unrelated tool error"}}},
         {"event": "result", "result": {"status": "ERROR", "error": "actual result error", "response": ""}},
     ])
-    shutil.which = lambda _n: "agy"
+    shutil.which = lambda _n, path=None: "agy"
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
@@ -2011,7 +2113,7 @@ def _self_check() -> int:
         subprocess.Popen = _fake_gemini_events([
             {"event": "result", "result": {"status": _dead_status, "response": "ok"}},
         ])
-        shutil.which = lambda _n: "agy"
+        shutil.which = lambda _n, path=None: "agy"
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
@@ -2035,7 +2137,7 @@ def _self_check() -> int:
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": "exit status 1536", "response": ""}},
     ])
-    shutil.which = lambda _n: "agy"
+    shutil.which = lambda _n, path=None: "agy"
     try:
         with tempfile.TemporaryDirectory() as td:
             _stderr_buf = _gemini_io.StringIO()
@@ -3575,12 +3677,220 @@ def _self_check() -> int:
             COMMAND = _orig_command_lifecycle
             MODEL_LADDER = _orig_ladder_lifecycle
 
+    # 66-78. harden-council-arm-binary-resolution + nested council guard。
+    _orig_resolver_66 = _resolve_trusted_binary
+    _orig_which_66 = shutil.which
+    _orig_is_file_66 = Path.is_file
+    Path.is_file = lambda _self: True
+    shutil.which = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("66：已知候選命中時不應掃描 PATH")
+    )
+    try:
+        candidate_66 = _known_binary_candidates("codex")[0]
+        assert _resolve_trusted_binary("codex") == str(candidate_66), "66：應直接命中已知 shim"
+    finally:
+        Path.is_file = _orig_is_file_66
+        shutil.which = _orig_which_66
+        _resolve_trusted_binary = _orig_resolver_66
+
+    _orig_os_name_67 = os.name
+    _orig_pathsep_67 = os.pathsep
+    _orig_known_67 = _known_binary_candidates
+    _orig_which_67 = shutil.which
+    calls_67: list[tuple[str, str | None]] = []
+    _known_binary_candidates = lambda _name: []
+    shutil.which = lambda name, path=None: (calls_67.append((name, path)) or None)
+    os.name = "nt"
+    os.pathsep = ";"
+    try:
+        assert _resolve_trusted_binary("claude", r"\\server\share;C:\safe;relative") is None, "67：找不到候選應回傳 None"
+        assert calls_67 == [("claude", r"C:\safe")], f"67：PATH 應只傳合法本機項目，got {calls_67}"
+    finally:
+        os.name = _orig_os_name_67
+        os.pathsep = _orig_pathsep_67
+        _known_binary_candidates = _orig_known_67
+        shutil.which = _orig_which_67
+
+    _orig_os_name_68 = os.name
+    _orig_pathsep_68 = os.pathsep
+    os.name = "nt"
+    os.pathsep = ";"
+    try:
+        assert _sanitized_path_dirs(r"C:\ok;\\server\share;relative;D:/also-ok") == [r"C:\ok", "D:/also-ok"], "68：Windows PATH 過濾錯誤"
+    finally:
+        os.name = _orig_os_name_68
+        os.pathsep = _orig_pathsep_68
+    _orig_os_name_68b = os.name
+    _orig_pathsep_68b = os.pathsep
+    os.name = "posix"
+    os.pathsep = ":"
+    try:
+        assert _sanitized_path_dirs("/usr/bin::relative") == ["/usr/bin"], "68：POSIX PATH 過濾錯誤"
+    finally:
+        os.name = _orig_os_name_68b
+        os.pathsep = _orig_pathsep_68b
+
+    _orig_which_69 = shutil.which
+    _orig_os_name_69 = os.name
+    _orig_pathsep_69 = os.pathsep
+    calls_69: list[tuple[str, str | None]] = []
+    shutil.which = lambda name, path=None: (calls_69.append((name, path)) or None)
+    os.name = "nt"
+    os.pathsep = ";"
+    try:
+        assert _known_binary_candidates("unknown-arm") == [], "69：未知名稱不應產生候選"
+        assert _resolve_trusted_binary("unknown-arm", r"C:\safe") is None
+        assert calls_69 == [("unknown-arm", r"C:\safe")], "69：未知名稱仍應走有限 PATH fallback"
+    finally:
+        shutil.which = _orig_which_69
+        os.name = _orig_os_name_69
+        os.pathsep = _orig_pathsep_69
+
+    _orig_resolver_70 = _resolve_trusted_binary
+    _resolve_trusted_binary = lambda name, env_path=None: "FAKE_PWSH" if name == "pwsh" else _orig_resolver_70(name, env_path)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            route_70 = Path(td) / "route.ps1"
+            route_70.write_text("# test", encoding="utf-8")
+            assert _route_command(route_70, "Get-HeadroomPortStatus", 18787)[0] == "FAKE_PWSH", "70：route 應使用 resolver"
+    finally:
+        _resolve_trusted_binary = _orig_resolver_70
+    _orig_resolver_70b = _resolve_trusted_binary
+    _orig_subprocess_run_70 = subprocess.run
+    _resolve_trusted_binary = lambda name, env_path=None: None if name == "pwsh" else _orig_resolver_70b(name, env_path)
+    subprocess.run = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("70：pwsh 缺失時不應 spawn"))
+    _orig_route_ssot_70 = ROUTE_SSOT
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            route_70 = Path(td) / "route.ps1"
+            route_70.write_text("# test", encoding="utf-8")
+            ROUTE_SSOT = str(route_70)
+            r_70 = _ArmResult()
+            assert not _preflight_arm("codex", Path(td), r_70) and r_70.phase == "PAUSE", "70：pwsh 缺失應 PAUSE"
+            assert r_70.recovery.get("reason") == "pwsh_not_found", "70：應記錄 pwsh_not_found"
+    finally:
+        ROUTE_SSOT = _orig_route_ssot_70
+        subprocess.run = _orig_subprocess_run_70
+        _resolve_trusted_binary = _orig_resolver_70b
+
+    _orig_is_file_71 = Path.is_file
+    Path.is_file = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("71：sanitizer 不得 I/O"))
+    try:
+        assert _sanitized_path_dirs(r"C:\safe;D:\other") == [r"C:\safe", r"D:\other"], "71：sanitizer 應為純字串"
+    finally:
+        Path.is_file = _orig_is_file_71
+
+    assert _usable_base_dir("relative") is None and _usable_base_dir(r"\\server\share") is None, "72：不可信 base 應拒絕"
+    _orig_home_72 = Path.home
+    Path.home = staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("home unavailable")))
+    try:
+        assert _safe_home() is None, "72：home lookup 例外應安全回傳 None"
+    finally:
+        Path.home = _orig_home_72
+
+    _orig_known_73 = _known_binary_candidates
+    _orig_which_73 = shutil.which
+    _known_binary_candidates = lambda _name: []
+    shutil.which = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("73：空 PATH 不應呼叫 which"))
+    try:
+        assert _resolve_trusted_binary("codex", r"\\server\share") is None, "73：空的過濾 PATH 應短路"
+    finally:
+        _known_binary_candidates = _orig_known_73
+        shutil.which = _orig_which_73
+
+    sentinel_env_74 = {"PATH": "SENTINEL"}
+    calls_74: dict[str, object] = {}
+    _orig_claude_env_74 = _claude_env
+    _orig_resolver_74 = _resolve_trusted_binary
+    _orig_lease_start_74 = _ClaudeProcessLease.start
+    _claude_env = lambda: sentinel_env_74
+    _resolve_trusted_binary = lambda name, env_path=None: calls_74.update({"name": name, "path": env_path}) or "FAKE_CLAUDE"
+    def _fake_lease_start_74(argv, cwd, env):
+        calls_74.update({"argv": argv, "env": env})
+        raise _ArmLifecycleFailure("74: wiring", {"scope": "test", "cleanup": "n/a"})
+    _ClaudeProcessLease.start = _fake_lease_start_74
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                _run_claude("p", Path(td), 1, _ArmResult())
+            except _ArmLifecycleFailure:
+                pass
+        assert calls_74["name"] == "claude" and calls_74["path"] == "SENTINEL", "74：Claude resolver 接線錯誤"
+        assert calls_74["argv"][0] == "FAKE_CLAUDE" and calls_74["env"] is sentinel_env_74, "74：Claude lease 接線錯誤"
+    finally:
+        _claude_env = _orig_claude_env_74
+        _resolve_trusted_binary = _orig_resolver_74
+        _ClaudeProcessLease.start = _orig_lease_start_74
+
+    _orig_resolver_75 = _resolve_trusted_binary
+    _orig_popen_75 = subprocess.Popen
+    captured_75: dict[str, object] = {}
+    def _fake_resolver_75(name, env_path=None):
+        captured_75.setdefault("calls", []).append((name, env_path))
+        return {"codex": "FAKE_CODEX", "agy": "FAKE_AGY"}.get(name)
+    def _fake_popen_75(argv, **kwargs):
+        captured_75.setdefault("argvs", []).append(argv)
+        captured_75.setdefault("envs", []).append(kwargs.get("env"))
+        raise OSError("75: wiring")
+    _resolve_trusted_binary = _fake_resolver_75
+    subprocess.Popen = _fake_popen_75
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                _run_codex_json("p", Path(td), 1, _ArmResult())
+            except _ArmUnavailable:
+                pass
+            try:
+                _run_gemini("p", Path(td), 1, _ArmResult())
+            except _ArmUnavailable:
+                pass
+        assert [c[0] for c in captured_75["calls"]] == ["codex", "agy"], "75：四臂 resolver 呼叫名稱錯誤"
+        assert all(env.get(COUNCIL_NESTED_ENV) == "1" for env in captured_75["envs"]), "75：外部臂子程序應繼承 nested marker"
+    finally:
+        _resolve_trusted_binary = _orig_resolver_75
+        subprocess.Popen = _orig_popen_75
+
+    # 76-77：home 防護也必須覆蓋兩個外部 env builder，且不得污染 parent env。
+    _orig_home_76 = Path.home
+    baseline_path_76 = os.environ.get("PATH", "")
+    Path.home = staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("home unavailable")))
+    try:
+        assert _codex_env()["PATH"] == baseline_path_76 and _claude_env()["PATH"] == baseline_path_76, "76：home 失敗不得注入 shim PATH"
+        assert os.environ.get(COUNCIL_NESTED_ENV) != "1", "77：parent env 不得被 builder 改寫"
+    finally:
+        Path.home = _orig_home_76
+
+    # 78：真實子程序 fixture；guard 必須早於 parser、prompt、Headroom、binary 與 self-check。
+    with tempfile.TemporaryDirectory() as td:
+        for args_78 in (
+            ["--help"],
+            ["--not-a-real-option"],
+            ["--self-check"],
+            ["--merge-log", "--cwd", td],
+            ["--arm", "claude", "--prompt-file", str(Path(td) / "missing")],
+        ):
+            child_env_78 = os.environ.copy()
+            child_env_78[COUNCIL_NESTED_ENV] = "1"
+            child_78 = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), *args_78],
+                env=child_env_78, capture_output=True, text=True, encoding="utf-8", timeout=5,
+            )
+            assert child_78.returncode == EXIT_UNAVAILABLE, f"78：{args_78} 應快速回 EXIT_UNAVAILABLE"
+            assert COUNCIL_NESTED_ENV in child_78.stderr and "nested council invocation blocked" in child_78.stderr, "78：nested guard 訊息缺失"
+
+
     SLE_CODEX_TIMEOUT_S = _orig_codex_timeout_env
-    print("council.py self-check OK (75 cases passed)")
+    print("council.py self-check OK (87 cases passed)")
     return EXIT_OK
 
 
 def main() -> int:
+    if os.environ.get(COUNCIL_NESTED_ENV) == "1":
+        print(
+            f"[ARM-UNAVAILABLE] nested council invocation blocked: {COUNCIL_NESTED_ENV}=1",
+            file=sys.stderr,
+        )
+        return EXIT_UNAVAILABLE
     ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）")
     ap.add_argument("--arm", choices=["codex", "gemini", "claude"])
     ap.add_argument("--prompt-file")
