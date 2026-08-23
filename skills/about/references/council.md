@@ -25,7 +25,7 @@
   剩餘低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）不開新級，並明確記錄預算不足。`SLE_CODEX_MODEL`
   （pin）非空時停用自動階梯，只跑使用者指定的單一模型；舊 `SLE_CODEX_MODEL_LADDER` 值會被提示
   後忽略，不能靜默改用 Sol 或其他模型。
-- **gemini 臂**：`agy --output-format stream-json` 走 Python stdlib `subprocess.Popen`，不依賴 `pywinpty`；JSONL events 提供即時 liveness，最終 `result.response` 作 verdict。同時做 prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。
+- **gemini 臂**：`agy --output-format stream-json` 走 Python stdlib `subprocess.Popen`，不依賴 `pywinpty`；JSONL events 提供即時 liveness，最終 `result.response` 作 verdict。同時做 prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。臂被判定失敗（`turn.failed`／`result.status` 命中失敗值）時，`turn_failed_reason` 會優先記錄上游回報的實際錯誤訊息（codex 讀 `error.message`、gemini 讀 `result.error`），不是只記一個空泛的 status 列舉值——這個欄位會出現在失敗時的 stderr 輸出與結構化 log，是排障第一手線索。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
 - **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳；`SLE_CODEX_TIMEOUT_S=0` 預設沿用 caller `--timeout`。階梯第一級刻意留空模型／effort，讓外部席位跟著使用者當下的 Codex 設定走，不在 plugin 內硬編偏好模型。
 - **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。

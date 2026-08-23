@@ -1079,9 +1079,13 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
                 if isinstance(usage, dict):
                     state["token_usage"] = usage
                 status = str(payload.get("status") or "").upper()
-                if status in {"ERROR", "FAILED", "FAILURE", "CANCELLED"}:
+                if status in {"ERROR", "CANCELED"}:
                     result.turn_failed = True
-                    result.turn_failed_reason = status
+                    err = payload.get("error")
+                    msg = err.get("message") if isinstance(err, dict) else err
+                    result.turn_failed_reason = (
+                        msg.strip()[:500] if isinstance(msg, str) and msg.strip() else status
+                    )
 
     def _stderr_reader() -> None:
         for line in proc.stderr:
@@ -1764,7 +1768,7 @@ def _self_check() -> int:
     # 它的 case（例如 5.5 預算截斷測試傳入小 timeout）都會被這個機器層的真實值污染、budget
     # guard 永遠不觸發。單一入口重設為 0（沿用 caller timeout）、函式結尾整體還原，比逐一
     # 修每條受影響的 case 更不容易漏。
-    global SLE_CODEX_TIMEOUT_S
+    global SLE_CODEX_TIMEOUT_S, HEALTH_PROBE_CMD
     _orig_codex_timeout_env = SLE_CODEX_TIMEOUT_S
     SLE_CODEX_TIMEOUT_S = 0
 
@@ -1884,6 +1888,171 @@ def _self_check() -> int:
             print("  WARN: 預檢沒擋住 25k prompt（agy 可能不裝、後續 spawn 才掛）", file=sys.stderr)
         except _ArmUnavailable as exc:
             assert "太長" in str(exc), f"預檢訊息應含「太長」、實際 {exc}"
+
+    # 6c-6i (tasks.md 2.1-2.7) add-gemini-arm-error-diagnostics：turn_failed_reason 優先
+    # 讀 result event 的 error 欄位、CANCELED/ERROR 判定集合訂正。共用 6b 的 _FakeGeminiProcess
+    # 模式，抽成 factory 減少重複。
+    def _fake_gemini_events(events):
+        class _P:
+            def __init__(self, *_a, **_kw):
+                self.stdout = _gemini_io.StringIO("".join(json.dumps(e) + "\n" for e in events))
+                self.stderr = _gemini_io.StringIO("")
+                self.returncode = None
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+        return _P
+
+    # 2.1: CANCELED + dict error 超過 500 字元 → 截斷至 500
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "result", "result": {"status": "CANCELED", "error": {"message": "e" * 600}, "response": ""}},
+    ])
+    shutil.which = lambda _n: "agy"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), 10, r)
+            assert r.turn_failed is True, "2.1：CANCELED + dict error 應標記 turn_failed"
+            assert r.turn_failed_reason == ("e" * 600)[:500], \
+                f"2.1：turn_failed_reason 應截斷至 500 字元，got len={len(r.turn_failed_reason)}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.2: CANCELED + 純字串 error 501 字元 → 截斷至 500
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "result", "result": {"status": "CANCELED", "error": "x" * 501, "response": ""}},
+    ])
+    shutil.which = lambda _n: "agy"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), 10, r)
+            assert r.turn_failed_reason == ("x" * 501)[:500], \
+                "2.2：純字串 error 應截斷至 500 字元"
+            assert len(r.turn_failed_reason) == 500, \
+                f"2.2：turn_failed_reason 長度應為 500，got {len(r.turn_failed_reason)}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.2b: 正向分支的頭尾空白要被 strip 掉，不能原樣保留（純字串與 dict 兩種型態）
+    for _padded_error in ("  actual  ", {"message": "  actual  "}):
+        subprocess.Popen = _fake_gemini_events([
+            {"event": "result", "result": {"status": "CANCELED", "error": _padded_error, "response": ""}},
+        ])
+        shutil.which = lambda _n: "agy"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r = _ArmResult()
+                _run_gemini("prompt", Path(td), 10, r)
+                assert r.turn_failed_reason == "actual", \
+                    f"2.2b：error={_padded_error!r} 應 strip 頭尾空白後得到 'actual'，got {r.turn_failed_reason!r}"
+        finally:
+            subprocess.Popen = _orig_gemini_popen
+            shutil.which = _orig_gemini_which
+
+    # 2.3: ERROR 且 error 欄位缺失 → fallback 回 status
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "result", "result": {"status": "ERROR", "response": ""}},
+    ])
+    shutil.which = lambda _n: "agy"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), 10, r)
+            assert r.turn_failed_reason == "ERROR", \
+                f"2.3：error 欄位缺失應 fallback 為 status，got {r.turn_failed_reason!r}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.4: ERROR 且 error 為空字串／空 dict／{"message": ""}／純空白／非字串型態 → 皆 fallback 回 status
+    for _bad_error in ("", {}, {"message": ""}, "   \t\n", {"message": "  "}, {"message": 1}, [], True):
+        subprocess.Popen = _fake_gemini_events([
+            {"event": "result", "result": {"status": "ERROR", "error": _bad_error, "response": ""}},
+        ])
+        shutil.which = lambda _n: "agy"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r = _ArmResult()
+                _run_gemini("prompt", Path(td), 10, r)
+                assert r.turn_failed_reason == "ERROR", \
+                    f"2.4：error={_bad_error!r} 應 fallback 為 status，got {r.turn_failed_reason!r}"
+        finally:
+            subprocess.Popen = _orig_gemini_popen
+            shutil.which = _orig_gemini_which
+
+    # 2.5: result.error 與 step_update.tool_info.error（巢狀、不同層）並存 → 只取 result.error
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "step_update", "step_update": {"tool_info": {"error": "unrelated tool error"}}},
+        {"event": "result", "result": {"status": "ERROR", "error": "actual result error", "response": ""}},
+    ])
+    shutil.which = lambda _n: "agy"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), 10, r)
+            assert r.turn_failed_reason == "actual result error", \
+                f"2.5：應只取 result.error、不受 step_update.tool_info.error 干擾，got {r.turn_failed_reason!r}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.6: 官方 enum 不存在的 FAILED/FAILURE 已從判定集合移除 → turn_failed 維持 False
+    for _dead_status in ("FAILED", "FAILURE"):
+        subprocess.Popen = _fake_gemini_events([
+            {"event": "result", "result": {"status": _dead_status, "response": "ok"}},
+        ])
+        shutil.which = lambda _n: "agy"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                r = _ArmResult()
+                _run_gemini("prompt", Path(td), 10, r)
+                assert r.turn_failed is False, \
+                    f"2.6：status={_dead_status!r} 已從判定集合移除、turn_failed 應維持 False，got {r.turn_failed}"
+        finally:
+            subprocess.Popen = _orig_gemini_popen
+            shutil.which = _orig_gemini_which
+
+    # 2.7: 端到端經 run_arm("gemini", ...) 驗證分類鏈／stderr／_log() 三條下游都拿到
+    # turn_failed_reason，不只是 _ArmResult 欄位本身填對（mock 錨點限於 Popen/which，
+    # 不 patch _run_one/_run_gemini/_log，見 tasks.md 2.7）。
+    # ship 審實作 round 3 codex M-1：全域 Popen mock 若部署環境設了 SLE_HEALTH_PROBE_CMD，
+    # 會連 run_arm 內部呼叫的健康探針 subprocess.run 一起攔截、探針例外被吞掉、case 仍綠但
+    # 測不到真實探針路徑——本 case 隔離期間暫時清空 HEALTH_PROBE_CMD，跟其他 case 一樣不測探針。
+    import contextlib
+    global HEALTH_PROBE_CMD
+    _orig_health_probe_cmd_27 = HEALTH_PROBE_CMD
+    HEALTH_PROBE_CMD = ""
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "result", "result": {"status": "CANCELED", "error": "exit status 1536", "response": ""}},
+    ])
+    shutil.which = lambda _n: "agy"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            _stderr_buf = _gemini_io.StringIO()
+            with contextlib.redirect_stderr(_stderr_buf):
+                rc = run_arm("gemini", "p", Path(td), 10)
+            assert rc == EXIT_UNAVAILABLE, f"2.7：CANCELED+error 應 EXIT_UNAVAILABLE，got {rc}"
+            assert "exit status 1536" in _stderr_buf.getvalue(), \
+                "2.7：stderr 應含 turn_failed_reason 內容"
+            log_path = Path(td) / ".rsx" / "run" / "council" / "log.gemini.jsonl"
+            last_line = log_path.read_text(encoding="utf-8").strip().splitlines()[-1]
+            log_rec = json.loads(last_line)
+            assert "exit status 1536" in log_rec.get("turn_failed_reason", ""), \
+                f"2.7：_log() 寫入的 rec 應帶 turn_failed_reason，got {log_rec.get('turn_failed_reason')!r}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+        HEALTH_PROBE_CMD = _orig_health_probe_cmd_27
 
     # 7. case A: stderr-only flood 200KB（防 Popen stderr deadlock、E-2 修法）
     with tempfile.TemporaryDirectory() as td:
@@ -2448,7 +2617,9 @@ def _self_check() -> int:
         COMMAND = _orig_command3
 
     # ---- surface-arm-failure-diagnosis: 4. 健康探針攤出（tasks 4.6，三條）----
-    global HEALTH_PROBE_CMD
+    # HEALTH_PROBE_CMD 已在函式開頭與 SLE_CODEX_TIMEOUT_S 一起宣告 global（case 2.7 也用到），
+    # 此處不可重複宣告（Python 對同一函式內重複 global 同名變數會拋
+    # SyntaxError: used prior to global declaration）。
     _orig_health_cmd = HEALTH_PROBE_CMD
 
     # 34. ① 未設 SLE_HEALTH_PROBE_CMD 時失敗路徑行為與現行完全一致（health_probe 空、exit 不變）
@@ -3405,7 +3576,7 @@ def _self_check() -> int:
             MODEL_LADDER = _orig_ladder_lifecycle
 
     SLE_CODEX_TIMEOUT_S = _orig_codex_timeout_env
-    print("council.py self-check OK (67 cases passed)")
+    print("council.py self-check OK (75 cases passed)")
     return EXIT_OK
 
 
