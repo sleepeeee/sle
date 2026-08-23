@@ -7,7 +7,7 @@ id 格式：
   - ad-hoc 獨立呼叫 → adhoc-<YYYYMMDD-HHMM>.md（時間戳）
 
 主代理職責：
-  1. 派 hunter 臂跑出 findings 表（首臂依主駕駛：Claude 開車 codex 首發、Codex 開車 claude 首發；或末端 Explore fallback）
+  1. 派 hunter 臂跑出 findings 表（首臂依主駕駛：Claude 開車 codex 首發、Codex 開車 claude 首發；或末端補位 subagent）
   2. 依 type 分流驗證（literal → grep / contract → 讀邏輯）刷掉湊數
   3. 寫入本模板對應欄位、verdict 段紀錄驗證結果 + 已修清單
 -->
@@ -17,7 +17,7 @@ id: <change-name>                    # change-name 或 adhoc-YYYYMMDD-HHMM
 title: <一句話標題>                   # 索引器要求欄位，缺此欄該卡片不會進 RAG；例：「add-dark-mode 連帶影響掃描」
 date: 2026-MM-DD                     # ISO 日期
 scope: <change 名 或 ad-hoc 描述>     # 報告 frontmatter 的 scope；與下方 finding 表逐條的 finding scope（current-change|unrelated|unknown）不同
-hunter: codex                        # 實際執行掃描的臂（含降級後、MUST NOT 只在正文敘述降級而欄位留首發臂）：codex | gemini | claude | claude-explore-fallback | codex+gemini | claude+gemini | claude-explore-fallback+gemini（Explore fallback 與 Gemini 同輪完成）（雙臂並行、臂集合依主駕駛）
+hunter: codex                        # 實際執行掃描的臂（含降級後、MUST NOT 只在正文敘述降級而欄位留首發臂）——**依組合規則產生、MUST NOT 用固定列舉**：單席為 `<席位>`，雙席為 `<席位1>+<席位2>`（依派發順序）；每個 `<席位>` 為該席位實際執行者——外部臂成功時填原臂名（codex／gemini／claude），由補位 subagent 承接時填 `<原席位名>-subagent-fallback`。**前綴依被替換的原席位而非執行者**：Claude driver 的兩席是 codex／gemini，故 Codex 席位補位為 `codex-subagent-fallback`（不是 `claude-`）。例：codex+gemini、codex-subagent-fallback+gemini、codex-subagent-fallback+gemini-subagent-fallback（雙臂並行、臂集合依主駕駛）
 raw_count: 0                         # 送交主代理驗證的條數：單臂＝hunter 原始回報數；雙臂＝同輪 file+line 初篩後以語意鍵（同 type＋同 file＋old_ref/failure scenario 語意相同）覆核之條數——語意同而行號異可合併並保留雙臂 evidence、無法可靠判定同一時 MUST NOT 合併而各自計數（fail 朝多計）；若驗證後群組內 evidence outcome 不一致而拆分，SHALL 重算為最終驗證列/群組數
 new_true_count: 0                    # 驗證表 outcome=new-true 的列數（真實且非與本 invocation 既往輪次重複）；由 outcome 對帳產生、MUST NOT 自由心證填數；與 raw_count 語意 MUST NOT 互換
 ---
@@ -40,7 +40,7 @@ new_true_count: 0                    # 驗證表 outcome=new-true 的列數（�
 
 | 原條目 | arm | source_ref | 驗證手段 | 結果（證據摘要） | validated_scope | outcome | merged_from |
 |---|---|---|---|---|---|---|---|
-| <條目 ref，如 file:line> | codex/gemini/claude/explore（該條原始來源臂） | <該臂原始輸出/trace 的定位> | literal → `grep "<old_ref>" <path>` / contract → 讀 <相關區段> | 真實 ✅（證據摘要）/ 湊數 ❌（理由：...） | current-change / unrelated / unknown | new-true / repeat / rejected | <合併時逐筆 `被併入原條目 ref（arm:source_ref）— 理由`（見下方欄位規則）；未合併留空> |
+| <條目 ref，如 file:line> | codex/gemini/claude（該條原始來源席位；由補位 subagent 承接時仍填**原席位名**並註 `via-subagent`） | <該臂原始輸出/trace 的定位> | literal → `grep "<old_ref>" <path>` / contract → 讀 <相關區段> | 真實 ✅（證據摘要）/ 湊數 ❌（理由：...） | current-change / unrelated / unknown | new-true / repeat / rejected | <合併時逐筆 `被併入原條目 ref（arm:source_ref）— 理由`（見下方欄位規則）；未合併留空> |
 
 > **欄位規則**：
 > - `validated_scope`（真實漂移的歸因）與 `outcome`（分類計數）是**兩個獨立維度**，語意 MUST NOT 互換；真實但 `unrelated`／`unknown` 的條目**不得**以 `rejected` 取代其 scope。

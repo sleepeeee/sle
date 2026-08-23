@@ -52,7 +52,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；顯示層截斷時讀 `.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個 `Agent(subagent_type="Explore", model="sonnet")` 補該席位（顯式帶 `model`，不依賴預設繼承主代理當下的模型）、兩臂都掛派兩個，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
+- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個補位 subagent 補該席位（優先 `Agent(subagent_type="verifier")`，該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`——一律顯式帶 `model`，不依賴預設繼承主代理當下的模型；**權限與職責等同外部臂，結果就是該席位的結果，不標記為次等**）、兩臂都掛派兩個獨立補位 subagent，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，
@@ -71,5 +71,5 @@ prompt 約束非 adversary-proof）。
 
 ## 出口
 
-- 把雙臂角度（idea + 待驗證 fact-claim）攤給 user，一句話標明視角完整度（雙臂 / 單臂降級 / 全降級 Explore）。
+- 把雙臂角度（idea + 待驗證 fact-claim）攤給 user，一句話標明視角完整度（雙臂 / 單臂降級 / 全降級補位 subagent）。
 - 不擋任何流程（非 review/drift-hunt，ship 收尾不檢查 muse 產出）。

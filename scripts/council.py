@@ -403,7 +403,7 @@ def _truncate_cap(s: str, cap: int = TRACE_CAP_BYTES) -> str:
 
 # ---- Exceptions ----
 class _ArmUnavailable(Exception):
-    """CLI / runtime / 預檢 fail → 主代理依降級鏈處理（drift-hunt 序列 / review 補 Explore）"""
+    """CLI / runtime / 預檢 fail → 主代理依降級鏈處理（drift-hunt 序列 / review 補 subagent）"""
 
 
 class _ArmTimeout(Exception):
@@ -1108,7 +1108,7 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
         raise _ArmUnavailable(
             f"prompt 太長（{len(prompt)} 字元 > {GEMINI_PROMPT_LIMIT} 字元限制）、"
             f"agy 命令列吃 argv + Windows ARG_MAX 32767 wchar_t + subprocess escape 1.5-2x "
-            f"膨脹 → spawn 必 fail；降級 Explore"
+            f"膨脹 → spawn 必 fail；降級補位 subagent"
         )
 
     agy = _resolve_trusted_binary("agy")
