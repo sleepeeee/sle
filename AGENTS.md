@@ -20,7 +20,11 @@
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不 commit／archive），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改任何會分發的 skill、script、template、prompt 或 hook 時，四份版本必須同步檢查：`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根 `plugin.json`。hook schema 依宿主分流：Claude/Codex 使用 `hooks/claude-codex-hooks.json`，Gemini 先由 `scripts/stage_gemini_extension.py` staging，AGY 使用根 `hooks.json`；不要直接改 plugin cache 或把不同宿主 schema 混用。
+修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**，五份檔案一起改：`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根 `plugin.json`（四份帶 `version` 欄位）與 `.claude-plugin/marketplace.json`（無 `version` 欄位，但 description 掛著版本字串，不同步會誤導 `codex plugin list`）。「四份彼此一致」不等於做完——**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當 cache key（`~/.codex/plugins/cache/sle/sle/<version>/`），版本號沒動就判定「已是最新」直接跳過，內容改了也永遠拉不到。2026-08-28 的 F117（`89d9e89`，把雙臂監看與分診內嵌進四個 caller skill）只改 skill 內容沒 bump，Codex 與 AGY 一路停在 8/23 的 `26f8b9b`，隔天才發現。
+
+發布後的驗收不是看版本號、是比檔案 hash——`md5sum C:/sle/skills/<改過的>/SKILL.md` 對上該宿主 cache 裡的同一支。四宿主部署方式不同：Claude 走 directory marketplace（`C:\sle`）會自動同步檔案，但要重啟 app 才建新版本目錄；Gemini CLI 經 `~/.gemini/extensions/sle` symlink 直通本體、免部署；Codex 跑 `codex plugin add sle@sle`；AGY 先 `trash ~/.gemini/config/plugins/sle` 再 `python scripts/stage_gemini_extension.py C:/Users/a2519/.gemini/config/plugins/sle`（staging 腳本要求 destination 不存在）。
+
+hook schema 依宿主分流：Claude/Codex 使用 `hooks/claude-codex-hooks.json`，Gemini 先由 `scripts/stage_gemini_extension.py` staging，AGY 使用根 `hooks.json`；不要直接改 plugin cache 或把不同宿主 schema 混用。
 
 ## 可跑的 self-check
 
