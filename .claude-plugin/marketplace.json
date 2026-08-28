@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.16：bounded binary resolution、nested council leaf guard 與 owned-process lifecycle。",
+  "description": "v0.8.17：雙臂監看與失敗分診內嵌到四個 caller skill（F117）；審查臂補位 subagent 階梯、owned-process lifecycle。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.16：bounded binary resolution、nested council leaf guard 與 owned-process lifecycle。",
+      "description": "v0.8.17：雙臂監看與失敗分診內嵌到四個 caller skill（F117）；審查臂補位 subagent 階梯、owned-process lifecycle。",
       "source": "./",
       "category": "productivity"
     }
