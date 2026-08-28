@@ -68,7 +68,15 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review
 ```
 
-prompt 開頭加一行 `autopilot acceptance` 之外的識別字串沒有機械效力——`--command` 目前沿用 `review`，**已知限制是 autopilot 的諮詢與一般 review 在 log／trace 混在同一個 caller identity**。
+prompt 開頭加一行 `autopilot acceptance` 之外的識別字串沒有機械效力——`--command` 目前沿用 `review`，**已知限制是 autopilot 的諮詢與一般 review 在 log／trace 混在同一個 caller identity**（live log 也因此都叫 `live.<arm>.log`，不帶前綴）。
+
+**監看**：使用者離場期間更沒有人會發現臂卡住，所以一定要看 live log——那是唯一的 mid-run 窗口，council.py 的 stdout 要等臂結束才有東西：
+
+```bash
+tail -f "<目標專案>/.rsx/run/council/live.codex.log"
+```
+
+上面兩個背景指令 **MUST NOT 接 `| tail -N`**（`tail` 吃完全部輸入才吐，被監看的輸出檔會全程 0 bytes、看起來像掛了）。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛。** 逾時或 exit 非 0 時先讀 [完整九條失敗分診表](../about/references/council.md) 再決定重試或補位；離場期間照錯的型態處置會空燒整段無人看管的時間。
 
 **兩臂是顧問，不綁定。** 它們的作用是多給候選與反例，不是審查閘門。主代理自己拍板，並記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議是什麼。
 

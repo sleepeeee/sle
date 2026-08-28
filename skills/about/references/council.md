@@ -2,12 +2,62 @@
 
 ## 目錄
 
+- **跑起來之後怎麼看、掛了怎麼分診**（操作 runbook，排障先看這節）
 - 路徑解析
 - council.py 內部機制
 - 臂路由與 exit code
 - claude 臂
 - muse 的例外參數
 - 背景自動化：auto-index hook
+
+## 跑起來之後怎麼看、掛了怎麼分診
+
+這節是**操作 runbook**，不是設計說明。`review`／`drift-hunt`／`muse`／`autopilot` 的 SKILL.md 只內嵌最小操作段（監看指令＋三條紀律），完整分診表只有這一份，改行為或新增失敗模式時只改這裡。
+
+### 監看：唯一的 mid-run 觀察窗口是 live log
+
+```bash
+tail -f "<cwd>/.rsx/run/council/live.<arm>.log"
+```
+
+檔名規則 `live.[<command>.]<arm>.log`：`--command review`（預設值，也是 drift-hunt 與 autopilot 實際傳的值）不帶前綴 → `live.codex.log`；`--command muse` → `live.muse.codex.log`。
+
+三條會直接造成誤判的紀律：
+
+1. **背景指令 MUST NOT 接 `| tail -N`。** `tail` 要吃完全部輸入才吐，於是被監看的任務輸出檔全程 0 bytes，看起來像「掛了」，而 live log 正在逐行累積。（2026-08-28 實測踩過，並據此寫下一個錯誤的根因。）
+2. **council.py 的 stdout 不是觀察窗口**——verdict 要等臂結束才會出來。判斷「還活著嗎」看 live log 的 mtime 有沒有前進，不看輸出檔大小。
+3. **claude 臂沒有 live log**（非串流 json），也不套閒置 watchdog，中途無法觀察。這是臂性質差異，不是故障。
+
+live log 檔名固定、每次 run 以 `"w"` truncate（同一 command 的階梯第二級起才 append），**下一次 run 會蓋掉失敗現場**。事後驗屍改看 `.rsx/run/council/traces/<ts>-<command>-<arm>.log`（JSONL，逐行 `json.loads`）。
+
+### 派工前先確認生效的環境覆寫
+
+```bash
+env | grep ^SLE_ | sort
+```
+
+`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。最容易誤判的是 `SLE_CODEX_TIMEOUT_S`：非 0 時**取代**呼叫端傳的 `--timeout`（不是取大者、也不會警告），此時再怎麼加 `--timeout` 都沒有用。plugin 預設是 `0`＝沿用 caller，看到非 0 就是部署環境的本機覆寫，要先確認那個值還成立。
+
+### 失敗分診表
+
+按「先查什麼」排序。**照錯的型態處置最貴的一次是每輪空燒 timeout ×N 個席位，先花 60 秒分診。**
+
+| # | 症狀 | 真因 | 處置 |
+|---|---|---|---|
+| 1 | 輸出檔 0 bytes，但 live log 還在長 | 沒掛。監看看錯檔案，或背景指令接了 `\| tail -N` | 改 `tail -f` live log；拿掉管線 |
+| 2 | 輸出檔 0 bytes ＋ traceback 有 `FileNotFoundError` | 呼叫端路徑錯（Bash 工作目錄跨呼叫延續，相對路徑會漂） | `--prompt-file`／`--cwd` 一律絕對路徑 |
+| 3 | `LADDER-SUMMARY` 是 rung1 `timeout` ＋ rung2 `budget_exhausted`（`elapsed_s: 0.0`） | **時間**預算被第一級吃光，第二級連派工都沒有。與 API 額度／token 費用／站方限流**無關**（限流有獨立的 exit 6） | 拆小任務；查 `SLE_CODEX_TIMEOUT_S` 是否鎖住總預算 |
+| 4 | exit 3，但 `log.<arm>.jsonl` 最後一筆 `chars` 是大數字 | 有產出、只是傳輸失敗 | 去 trace 撈 `event=="result"` 的 `result.response` 再判斷，不要當它沒回 |
+| 5 | exit 7 | 早夭（60 秒 0 event）**或**啟動後閒置超過 `SLE_IDLE_TIMEOUT_S`（預設 600 秒），兩者同碼 | 看 live log 最後一次輸出時間分辨；確係啟動慢用 `--early-fail-s 0` |
+| 6 | 完全無輸出、無 `LADDER-SUMMARY`、掛數小時 | spawn 前卡死（binary resolver／PATH 掃描），council.py 自己的 timeout 保護不到那個階段 | 呼叫端外層自包 `timeout`；不要靠 `--timeout` |
+| 7 | 大面積 403/503、多席位同時掛 | 上游渠道熔斷，不是本機設定壞掉 | 照階梯退到第二級；同因連敗 ≥3 次直接換臂並在回報揭露獨立性偏差 |
+| 8 | 症狀像站方熔斷，但只有 codex 臂中招 | 設定檔殘留 `SLE_CODEX_MODEL` pin 打到已下線模型（pin 一設就停用階梯，沒有備援） | 查各層設定清掉殘留；`SLE_CODEX_MODEL` MUST NOT 常駐 |
+| 9 | exit 8／`phase=PAUSE`／`status=orphan_reap_failed` | 不是可安全補位的普通 CLI failure | 回 `PAUSE` ＋ evidence，同次 invocation 不派替代臂、不換級 |
+
+### 兩個最有用的欄位
+
+- **`turn_failed_reason`**：臂被判失敗時優先記錄**上游回報的實際錯誤訊息**（codex 讀 `error.message`、gemini 讀 `result.error`），不是空泛的 status 列舉值。出現在失敗時的 stderr 與結構化 log，**排障第一手線索**。
+- **`LADDER-SUMMARY`**：stderr 的逐級摘要（model／effort／死法／耗時）。第一級不指定模型，記成 `model=(default)`——實際打哪個模型看當下的 `~/.codex/config.toml`。兩級死法相同 ⇒ 路由或站方問題；第二級通過 ⇒ 是你 `config.toml` 當下那個模型的單一渠道問題。**被時間預算截斷的級（`budget_exhausted`）不列入這個比對**，它根本沒跑。
 
 ## 路徑解析
 

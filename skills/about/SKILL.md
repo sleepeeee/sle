@@ -1,11 +1,13 @@
 ---
 name: about
-description: SLE 的設計動機、契約與職責分界參考。需要知道 sle 為什麼這樣設計、審查工具怎麼分工、知識產出落在哪個階段、跟 srsx 怎麼相容時查閱。這不是工作流階段，不會動任何檔案。
+description: SLE 的設計動機、契約與職責分界參考，外加雙臂的操作 runbook。需要知道 sle 為什麼這樣設計、審查工具怎麼分工、知識產出落在哪個階段、跟 srsx 怎麼相容時查閱；**外部審查臂（codex／gemini／claude）跑起來看不到進度、掛住、逾時、exit 非 0 時，失敗分診表也在這裡**（`references/council.md` 第一節）。本 skill 不動任何檔案。
 ---
 
 # sle / about — 設計與契約參考
 
-跨切設計參考，不做事。各 skill 的操作細節在它們自己的 SKILL.md。
+跨切設計參考，本 skill 自己不動檔案。**但 [references/council.md](references/council.md) 的第一節是雙臂的操作 runbook**——監看指令、live log 檔名規則、九條失敗分診、`turn_failed_reason` 與 `LADDER-SUMMARY` 怎麼讀。各 skill 的 SKILL.md 只內嵌最小操作段，完整分診表只有那一份。
+
+**正在跑 review／drift-hunt／muse 而臂沒有回應、逾時或 exit 非 0 → 直接跳那一節，不用讀完本檔。**
 
 ## 理念：保留靈魂、砍掉儀式
 

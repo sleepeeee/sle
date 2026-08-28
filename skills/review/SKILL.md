@@ -12,7 +12,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 
 依 `council-arm-routing` 選擇主代理以外的兩個 agent，禁止主代理自審。`auto`/`both` 是雙臂；顯式單臂只在使用者要求時使用。**注意**：這裡的 `both` 是本 skill 的旗標——主代理據此並行發兩個**單臂** `council.py` 呼叫，`council.py` 本身沒有 `--arm both` 選項；兩者同名不同義，不要當成同一個機制。
 
-外部臂失敗時照降級階梯補位：一臂掛 → 派一個 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）；兩臂都掛 → 同規格派兩個補兩個席位，不縮成單一視角；subagent 也叫不起來 → 先修執行環境，修好再補回席位。補位只在本次 invocation 有效，結果沿用原席位並在回報中標明。若 stderr 出現 `[HEALTH-PROBE: <arm>]` 診斷，先依風險分級分流再決定要不要補位。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
+外部臂失敗時照降級階梯補位：一臂掛 → 派一個 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）；兩臂都掛 → 同規格派兩個補兩個席位，不縮成單一視角；subagent 也叫不起來 → 先修執行環境，修好再補回席位。補位只在本次 invocation 有效，結果沿用原席位並在回報中標明。若 stderr 出現 `[HEALTH-PROBE: <arm>]` 診斷，先依風險分級分流再決定要不要補位。完整階梯、九條失敗分診表與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
 例外：若 council 回報 `status=orphan_reap_failed`、`exit=8` 或 `phase=PAUSE` 且 recovery cleanup failed，這不是可安全補位的普通 CLI failure。立即回傳 `status: PAUSE`、`failed_arm`、root PID／trace evidence 與 `pause_reason: required-review-seats-unavailable`；同一次 invocation 不得派替代臂、不產生該席 `PROCEED`，也不得把它計入 plan 輪次。
 
@@ -21,10 +21,19 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 ## 執行
 
 1. 建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}` 與 `{{REVIEW_INPUT}}`。`REVIEW_INPUT` 必須列 `SCAN_ROOTS`（絕對路徑根目錄＋用途）、檔案絕對路徑、改動摘要與 focus；沒有 `SCAN_ROOTS` 不得派發。
-2. 依主駕駛並行呼叫要求席位；等待所有已發出的工作完成，不使用 fire-and-forget。
-3. 每席回報 `PROCEED`、`CONDITIONAL` 或 `FAIL`，並附 Critical/Major/Minor、具體 `file:line` 與已讀證據。
-4. 回傳唯一固定結果 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`。`status` 只能是 `COMPLETED` 或 `PAUSE`，結構不完整就 `PAUSE`；`orphan_reap_failed` 固定走 `PAUSE`，不得填 `replaces_arm` 來掩蓋未收回的 process tree。
-5. 用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --merge-log --cwd <cwd>` 合併 per-arm log；不要手動組 JSON。
+2. 派工前跑一次 `env | grep ^SLE_ | sort`：`SLE_*` 覆寫會靜默改變行為。特別是 `SLE_CODEX_TIMEOUT_S` 非 0 時**取代**你傳的 `--timeout`（不是取大者、不會警告），此時加時間沒有用。
+3. 依主駕駛並行呼叫要求席位；等待所有已發出的工作完成，不使用 fire-and-forget。`--prompt-file` 與 `--cwd` 一律給絕對路徑（Bash 工作目錄跨呼叫延續，相對路徑會漂成 `FileNotFoundError`）。
+4. **監看**：外部臂唯一的 mid-run 觀察窗口是 live log，不是 council.py 的 stdout（verdict 要等臂結束才出來）。
+
+   ```bash
+   tail -f "<cwd>/.rsx/run/council/live.<arm>.log"
+   ```
+
+   背景執行的 council 指令 **MUST NOT 接 `| tail -N`**——`tail` 要吃完全部輸入才吐，會讓被監看的輸出檔全程 0 bytes，看起來像掛了。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛**；判斷死活看 live log 的 mtime 有沒有前進。claude 臂非串流、無 live log，只有 `--timeout` 兜底。
+5. 逾時、exit 非 0、或完全沒回應時，**先分診再決定重試或補位**——完整九條表在 [about/references/council.md 第一節](../about/references/council.md)。最常誤判的三條：`budget_exhausted` 是**時間**預算不是 API 額度；exit 3 但 `log.<arm>.jsonl` 的 `chars` 很大代表有產出只是傳輸失敗，去 trace 撈；完全無輸出又無 `LADDER-SUMMARY` 且掛數小時是 spawn 前卡死，要外層自包 `timeout`。
+6. 每席回報 `PROCEED`、`CONDITIONAL` 或 `FAIL`，並附 Critical/Major/Minor、具體 `file:line` 與已讀證據。
+7. 回傳唯一固定結果 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`。`status` 只能是 `COMPLETED` 或 `PAUSE`，結構不完整就 `PAUSE`；`orphan_reap_failed` 固定走 `PAUSE`，不得填 `replaces_arm` 來掩蓋未收回的 process tree。
+8. 用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --merge-log --cwd <cwd>` 合併 per-arm log；不要手動組 JSON。
 
 ## 被 plan 或 ship 呼叫時
 

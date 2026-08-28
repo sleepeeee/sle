@@ -46,13 +46,22 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。若使用者明確把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。未 pin 時 Codex 臂只會按 Luna/high → Terra/high 自動重試，兩級共用一個硬上限；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時提早結束而非硬撐開新的一級。
+不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。若使用者明確把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。未 pin 時 Codex 臂按兩級階梯自動重試——第一級**不指定模型**（沿用 `~/.codex/config.toml` 當下的 `model` 與 `model_reasoning_effort`，log 與 `LADDER-SUMMARY` 記成 `model=(default)`）→ 第二級 Terra/high（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-08-22 起；在此之前才是硬編 Luna/high）——兩級共用一個硬上限；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時提早結束而非硬撐開新的一級。
+
+**監看**：兩臂唯一的 mid-run 觀察窗口是 live log，不是 council.py 的 stdout。muse 顯式傳 `--command muse`，所以檔名帶前綴：
+
+```bash
+tail -f "<cwd>/.rsx/run/council/live.muse.codex.log"
+tail -f "<cwd>/.rsx/run/council/live.muse.gemini.log"
+```
+
+上面兩個背景 council 指令 **MUST NOT 接 `| tail -N`**——`tail` 要吃完全部輸入才吐，會讓被監看的輸出檔全程 0 bytes、看起來像掛了。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛。** Codex 開車時的 claude 臂非串流、無 live log，只有 180 秒 `--timeout` 兜底。派工前跑 `env | grep ^SLE_ | sort` 確認有沒有覆寫在改行為（`SLE_CODEX_TIMEOUT_S` 非 0 會取代呼叫端的 `--timeout`，不會警告）。
 
 `TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；顯示層截斷時讀 `.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個補位 subagent 補該席位（優先 `Agent(subagent_type="verifier")`，該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`——一律顯式帶 `model`，不依賴預設繼承主代理當下的模型；**權限與職責等同外部臂，結果就是該席位的結果，不標記為次等**）、兩臂都掛派兩個獨立補位 subagent，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
+- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個補位 subagent 補該席位（優先 `Agent(subagent_type="verifier")`，該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`——一律顯式帶 `model`，不依賴預設繼承主代理當下的模型；**權限與職責等同外部臂，結果就是該席位的結果，不標記為次等**）、兩臂都掛派兩個獨立補位 subagent，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯、九條失敗分診表與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，
