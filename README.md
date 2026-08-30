@@ -6,11 +6,12 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 設計理念 / 流程哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
-## init + 三階段 + 2 個審查技能 + 1 個發想技能 + 2 個工具型技能 + 1 個託管技能（plugin skill，手動＋模型雙觸發；**`autopilot` 例外＝僅使用者顯式呼叫、僅 Claude Code**）
+## 技能入口（plugin skill，手動＋模型雙觸發；**`autopilot` 例外＝僅使用者顯式呼叫、僅 Claude Code**）
 
 | skill | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
+| `/sle:research-goal` | 研究情境協調 | 從研究交接完整盤點RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案，**使用者拍板後**編製完整長goal與預核分支，接既有plan／ship。每研究子階段muse＋review、單層最多五輪、透明有限補位；分層理論與實驗、合格負結果、知識卡／本機提交／歸檔及索引各自留證。不是autopilot；只讀或只要提示詞時不啟動執行。 |
 | `/sle:explore` | 想清楚 | 六動作全跑、無快速通道：意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → `/sle:muse` 召異質視角 → 定案。出口列出這次實際查了什麼、問了什麼（對話為主、高閾值 offer REF）|
 | `/sle:plan` | 定計劃 | 先用 `opsx:propose` 建立／接續相符的 OpenSpec change（不得跳過）→ 每輪 `drift-hunt`（只提供資訊）→ 對抗式 `review`（唯一阻擋點）；全席 `PROCEED` 可提前結束，最多五輪（**autopilot 期間輪數上限不適用**）。第五輪（autopilot 期間改為達降級門檻時）只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後自動接 `/sle:ship`；高風險或方向不明則 `PAUSE`，不逐輪詢問使用者。|
 | `/sle:ship` | 做+收尾 | 七步序列建立在 OpenSpec 生命週期上：`opsx:apply`（debug 根因順序 / FAIL→PAUSE，含 `/sle:exp` 路由、預設派便宜模型 executor）→ `/sle:review` 審實作 → `/sle:drift-hunt` 掃漂移 → `openspec validate --strict` → `opsx:sync`/`archive` → 產出捕捉（含實驗彙整、manifest 版本核對）→ commit → RAG 索引（**autopilot 期間只跑到第 4 步 `validate` 為止，不 sync／archive／commit／索引**）|
@@ -28,8 +29,9 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 .codex-plugin/   plugin.json                        Codex manifest；hooks 指向 hooks/claude-codex-hooks.json
 gemini-extension.json + stage_gemini_extension.py  Gemini 專用 staging
 plugin.json + hooks.json                            AGY manifest 與 hook
-skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/autopilot/SKILL.md + about/SKILL.md
-                                                    10 個工作流 + 審查 skill + 發想 skill + 工具型 skill + 託管 skill + /sle:about（跨切設計參考）
+skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/autopilot/research-goal/SKILL.md + about/SKILL.md
+                                                    既有三階段、審查/工具/託管與研究情境協調入口；about 為跨切設計參考
+                 research-goal/references/goal-contract.md  長goal契約、科學證據及雙臂focus
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）
                  about/references/{council,rsx-exchange}.md  council 基建與 .rsx 交換契約細節
 scripts/         sle_init.py sle_upgrade.py council.py prepend_log.py lit_openalex.py
@@ -47,6 +49,8 @@ README.md  CLAUDE.md                                （無 SOP.md——跨切內
 `/sle:init` 會建立/保留 `AGENTS.md`，並讓 `CLAUDE.md` 匯入 `@AGENTS.md`；兩個宿主因此共用同一份專案規則。它也會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。`experiments/` 根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單由 drift-hunt 契約掃描。
 
 ## 安裝
+
+研究交接可呼叫 `/sle:research-goal <交接內容或檔案>`。先討論後執行：選定方向與範圍後才接plan／ship；原生 `/goal` 由宿主實際能力決定，不支援時明示使用Markdown契約。完整說明見 [research-goal](skills/research-goal/SKILL.md)。技能是提示層契約，不是新增的機械閘門或自動復活服務。
 
 ```bash
 /plugin marketplace add C:/sle
