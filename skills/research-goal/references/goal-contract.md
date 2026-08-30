@@ -58,6 +58,30 @@ scope/root/權限未確定時不開始plan寫入或執行；資源上限未定�
 
 每個會影響決策的數字、方程式、表格或圖，都要記錄實際讀過的原始證據、可得的版本／hash，以及它是 caption、observed、derived 還是 uncertain。摘要、卡片或模型共識不可代替原文與原始資料。
 
+### 持續RAG／圖譜查證與決策影響
+
+每研究stage開始/中斷恢復、新增或實質修訂假設/模型/參數/量測方法、用於決策的新觀測或分析結果到達、實際切換預核分支、形成/升格結論、實質寫卡及交接前，都要針對本輪問題查RAG內容與圖譜關係。純拼字排版不額外重查全庫；初始全面盤點仍保留。
+
+每個當前檢索包填下表，raw票根放允許且不入索引的runtime，摘要併已有design/tasks/log/status。表可重用但不是另建ledger。
+
+| 欄位 | 本輪實際證據 |
+|---|---|
+| 觸發與決策 | trigger、stage、claim、decision、branch/action；每觸發各自記影響 |
+| 本輪研究輸入 | 輸入/觀測/分析產物的原檔指標、版本/hash；不可得寫未知，不能據此復用 |
+| RAG查詢 | 實際問題、入口/profile/collection/scope、時間、health、可得來源與索引版本 |
+| 圖譜查詢 | 實際關係問題、入口/scope、時間、health與可得graph版本；支持/矛盾/限制/取代與下游影響 |
+| 命中與核對 | 實際ID/原始證據路徑、來源身分；回原文/數據，不用邊或摘要代替 |
+| 相對前包的變化 | 新增、矛盾、撤回/取代、失效依據與受影響主張/分支/stage/票根 |
+| 決策影響 | 採納/修正/否決/暫停/無改變及理由；雙臂需讀delta、票根與原檔 |
+
+擬查問題不是已執行票根：未呼叫寫待執行，未取得的health/時間/版本/命中寫未知，案例預期命中不能冒充實測。限制內容與適用性未核實、必要review未過前，決策寫待評估/暫停或明示條件，不預填採納。來源被取代先查影響範圍，不推定整份舊證據皆錯。
+
+RAG回答內容/方法/公式參數適用性與反例，graph回答關係與影響，兩者不可互代。成功零命中、blocked、not-configured與unknown分開記；直接讀檔/grep的fallback不得標成已查graph或RAG。
+
+相鄰觸發只有在同一當前包已涵蓋全部claim/decision/branch/action，且本輪研究輸入/觀測/分析、來源/索引/圖譜版本、scope與健康可證明未變，才可共用；每個trigger仍有獨立影響說明。不能只因同stage、時間很近或外部庫未變就沿用舊包；新結果、不同問題或未知版本須補查，不自訂TTL。
+
+發現來源撤回/取代/新限制或版本變動時，沿已知依賴核對下游主張/分支/stage與review票根、標明失效或未知範圍；補審不重置五輪。缺必要證據就暫停依賴決策，只能做不依賴缺件的已核准工作/補件分支或交未定稿。不得自行安裝、寫圖或繞過專案健康gate；index/validate/fragment依授權及契約，在新卡後、下次需用前處理。自產候選卡及其衍生邊不是獨立證據，標provenance並回獨立原始來源，不編造filter參數。
+
 ## 3. 可觀測量與可識別性
 
 - 目標潛在量或機制：
@@ -109,9 +133,9 @@ scope/root/權限未確定時不開始plan寫入或執行；資源上限未定�
 
 既有票根只有在問題、產物版本、scope 與科研證據涵蓋完全相同，且審查者實際讀過那些證據時才可供該席復用。版本或 scope 改變須做 delta review，但仍使用同一 stage 的剩餘預算。只審程式 diff 的票根永遠不能滿足研究 gate。
 
-plan必須把每stage展成tasks中的顯式muse、執行、科研review及gate核對項。review項內嵌下節USER_FOCUS與實際證據路徑/SCAN_ROOTS、stage剩餘輪次，指回本goal；不得依賴ship通用code-review猜科研需求。所有要求席位PROCEED且無未解blocking才可轉場；CONDITIONAL/FAIL/缺席不能由平均分數或多數決補過。
+plan必須把每stage展成tasks中的當前RAG/graph檢索、muse、執行、觸發後補查/影響、科研review及gate核對項；不能只在S0有檢索任務。分支切換、結論及交接前的檢索任務也需顯式列出。review項內嵌下節USER_FOCUS、當前票根、實際證據路徑/SCAN_ROOTS、stage剩餘輪次，指回本goal；不得依賴ship通用code-review猜科研需求。所有要求席位PROCEED且無未解blocking才可轉場；CONDITIONAL/FAIL/缺席不能由平均分數或多數決補過。
 
-handoff內容核對：逐stage列出`muse-task / work-task / science-review-task / gate`的對應task編號；任何一格缺失先補齊再交付，包含最終整合/收尾stage。不要另寫runner或把此紀律描述成機械強制。
+handoff先查當前RAG/graph，再逐stage列出`knowledge-refresh-task / decision-impact / muse-task / work-task / science-review-task / gate`的對應task編號與票根；任何一格缺失先補齊再交付，包含最終整合/收尾stage。不要另寫runner或把此紀律描述成機械強制。
 
 ## 7. 研究 review 必備的 USER_FOCUS
 
@@ -127,6 +151,7 @@ handoff內容核對：逐stage列出`muse-task / work-task / science-review-task
 4. 確認性資格：preregistration 的準則／stopping rule 與資料／程式版本是否在執行前鎖定；否則標 exploratory 或 post-hoc；
 5. 反例與替代機制，以及證據是否真的能區分它們；
 6. 哪些主張有證據支持、哪些仍是候選、哪些超出 scope。
+7. 每個觸發的RAG/graph是否實際重查、票根是否綁定當前輸入/觀測/分析版本與兩路健康；是否有新反例/取代/失效依據，如何影響本輪及下游決策。檢查合併條件，不把開場票根、自產候選卡或「已查」口號當新證據。
 
 不要把卡片摘要、模型共識、代數回擬、seed 數、hash、unit test 或語法 validation 當成原始證據或物理驗證。負結果只有在 goal 是已核准的判別問題、且所有資格工作完成時才可通過；工具或 infrastructure failure 不是科學負結果。
 ```
@@ -151,7 +176,7 @@ handoff內容核對：逐stage列出`muse-task / work-task / science-review-task
 | B-inconclusive | <合格評估但精度/資料無法區分> | 依核准範圍回報無定論 | <上限> | <必做工作未完成或此出口未核准> | <紀錄> |
 | B-data | <coverage 或資格缺口> | 只蒐集已核准的缺件 | <上限> | <證據仍不足> | <紀錄> |
 
-只能自動切換表內分支；記錄實際 trigger、選擇、行動、異議與結果。分支外方向、昂貴實驗、新設備、追加花費或高影響外部操作必須回問使用者。依當前宿主提問工具一次問一題，提供三個真實可行方案與推薦；少於三個就如實列出，不捏造，未核准前不行動。
+只能自動切換表內分支；實際切換前先完成當前RAG/graph查證，記錄實際 trigger、票根、選擇、行動、異議與結果，不能把事前核准當作免查證。分支外方向、昂貴實驗、新設備、追加花費或高影響外部操作必須回問使用者。依當前宿主提問工具一次問一題，提供三個真實可行方案與推薦；少於三個就如實列出，不捏造，未核准前不行動。
 
 ## 10. 資源、權限、停止與恢復
 
@@ -168,7 +193,7 @@ handoff內容核對：逐stage列出`muse-task / work-task / science-review-task
 ## 11. 追溯與完成條件
 
 - run/work log 位置與開始時間：
-- 每個 stage、分支、pause、resume 的 status 更新：
+- 每個 stage、分支、pause、resume 的 status 更新及當前檢索票根/決策影響：
 - EXP 卡、prereg／result commit 順序與 raw result 位置：
 - ADR／REF／Finding／LIT 更新、來源、限制與 review 票根：
 - design/tasks change 與精確核准 scope：
@@ -191,5 +216,5 @@ handoff內容核對：逐stage列出`muse-task / work-task / science-review-task
 
 1. 沒有使用者核准，不跑 plan／ship 或正式實驗。
 2. 沒有原始證據，不把候選、摘要、共識或程式綠燈升格成科學結論。
-3. 每個 stage 都有 muse、科研 focus 的 review、跨版本累計的 `r`／`5-r` 與可恢復追溯。
+3. 每個 stage 與關鍵決策/結論/交接都有當前RAG/圖譜查證及影響；muse、科研focus review、跨版本累計 `r`／`5-r` 與可恢復追溯齊備。
 4. 研究、流程、卡片、索引四種結果分開回報；負結果與工具失敗不混寫。

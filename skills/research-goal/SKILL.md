@@ -1,6 +1,6 @@
 ---
 name: research-goal
-description: 將研究交接、上一輪結果或下一階段意圖整理成可驗證的長期 goal；先盤點與三方案拍板，再依既有 SLE plan/ship 推進，並為每個研究 stage 保留雙臂審查、分支與證據邊界。
+description: 將研究交接、上一輪結果或下一階段意圖整理成可驗證的長期 goal；先盤點與三方案拍板，再依既有 SLE plan/ship 推進，每個研究 stage 持續查 RAG／圖譜並保留雙臂審查、決策影響與證據邊界。
 ---
 
 # sle / research-goal — 科研目標入口
@@ -64,9 +64,24 @@ S0即使還沒有change，也要先把盤點/候選保存為目標專案允許�
 
 goal 事先列出有實質輸入與輸出的 stages；每段依序做：
 
-1. 主協調者透過既有 `/sle:muse` 讓兩個非主駕駛視角挑戰方法與假設；muse 是線索，不是 verdict。
-2. 執行該 stage 的核准工作，並保留輸入、產物版本與 scope。
-3. 主協調者透過既有 `/sle:review` 審查產物；所有要求席位與科研證據 focus 齊備且放行後，才把產物交給依賴 stage。
+1. 依下方觸發規則查RAG內容與圖譜關係，形成綁定本輪輸入/結果版本的當前檢索包。
+2. 主協調者透過既有 `/sle:muse` 讓兩個非主駕駛視角挑戰方法與假設，提供該檢索包與原始證據；muse 是線索，不是 verdict。
+3. 執行該 stage 的核准工作，並保留輸入、產物版本與 scope；新假設/結果/分支再觸發查證，不能只沿用本段開頭資料。
+4. 形成結論前補齊當前查證，將delta與票根送 `/sle:review`；所有要求席位與科研證據 focus 齊備且放行後，才把產物交給依賴 stage。
+
+**持續查證觸發**：每研究stage開始/中斷恢復；提出或實質修訂假設、模型、參數或量測方法；用於決策的新觀測/分析結果到達；實際切換預核分支前；形成/升格結論、實質寫卡及交接前，都必須重查RAG＋圖譜。純拼字排版不觸發本要求，也不放寬其他review規則。中途按本輪問題做定向查詢，不是反覆dump全庫。
+
+RAG查內容、公式/參數適用性、既有方法、反例與已否決路徑；圖譜查支持/矛盾/限制/取代的證據鏈及受影響下游卡片/stage。命中後回原始來源核對，不能把關係邊當因果證明。每包先存允許且不入索引的runtime，摘要併現有design/tasks/log/status，不另建ledger。
+
+每次觸發的票根必記：trigger及stage/claim/decision/branch/action；本輪輸入/觀測/分析產物的原檔指標與版本/hash；兩路實際查詢字串、入口/profile/scope、時間、健康及可得來源/索引/圖譜版本；命中ID/原始證據路徑、新增/矛盾/失效內容；這些證據如何改變本輪決策（無改變也須理由）。版本不可得明記未知，不補造hash或只寫「已查」。雙臂讀delta摘要、票根與原檔，而非整庫傾倒。
+
+擬查問題與已執行票根分開：未實際呼叫就寫「待執行」，health/時間/版本/命中未取得就寫未知；案例中的預期命中也不可填成實測。未讀限制內容、未判斷適用性及未過必要審查前，決策只能是「待評估／暫停」或明示條件分支，不預填採納；來源被取代先核對影響範圍，不自動宣稱舊來源全部錯誤。
+
+只有同一當前檢索包已涵蓋相鄰觸發的全部claim/decision/branch/action，且本輪輸入/觀測/分析、來源/索引/圖譜版本、scope與健康有未變證據，才可共用；每個trigger仍有影響欄。不同問題、結果v2取代v1、未知版本或僅時間很近，都不能復用開場/舊票根，須補查。
+
+發現來源撤回/取代/新限制或來源、索引、圖譜版本變化時，核對受影響主張、分支、已知下游stage及review票根，標失效範圍並針對相關scope補審，不重置五輪。依賴鏈不完整就明記範圍未知，不捏造完整圖。
+
+兩路健康分報：blocked/not-configured/unknown不能冒稱查詢成功，grep/直接讀檔不能冒充RAG或graph。缺必要證據時暫停依賴它的決策/主張，只能保留候選、走已核准補件分支或做不依賴缺件的已核准工作。不得擅裝引擎、改圖或繞fail-closed；正常index/validate/fragment只依專案契約及授權做，寫新卡後於下次依賴檢索前處理必要更新，不為審計票根自我重索引循環。自己/同輪代理剛寫的候選卡及其衍生邊只作線索，需標provenance、回獨立原始證據，不算獨立背書，不假設後端有未驗證filter參數。
 
 文獻、圖譜與 RAG 操作先採目標專案指定的 skill 與 contract；若專案有 `lit-sweep` override 就遵守它，不直接改用 `/sle:lit`，沒有 override 才用既有 SLE 研究入口。重用既有 [muse](../muse/SKILL.md)、[review](../review/SKILL.md)、[exp](../exp/SKILL.md)、[plan](../plan/SKILL.md)、[ship](../ship/SKILL.md) 路由，不新造下載／OCR 管線或複製 dispatcher。只有主協調者派臂；外部臂或補位者只能讀指定 scope，不得遞迴呼叫 `research-goal`、muse、review 或 council。相同問題、相同產物版本、相同 scope 且實際讀過相同科研證據的票根可復用；版本或 scope 改變要做 delta review，舊票根失效但已花輪次不歸零。
 
@@ -103,8 +118,8 @@ remaining = 5 - r
 
 使用者拍板且 goal 契約核准後立即交 `/sle:plan` 建／續 change，再交 `/sle:ship`；把研究 stages 與 gates 寫入 `design.md`／`tasks.md`，由 ship 的 apply 依 tasks 執行。每個 stage 的研究 gate 與卡片草稿須在依賴轉場及最終收尾 review 前通過對應科研審查；最後依既有 ship 七步順序收尾，取得知識捕捉、精確 scope 本機提交、歸檔與索引的實際證據。不 push、不吸入旁人修改。交付時分開報告研究結果、程式／流程結果、卡片與索引健康；required index／asset gate 未完成就如實標示，不能以卡片存在、validate 通過或負結果冒稱全完成。保留 MISSION 與無關工作樹變更。
 
-plan生成tasks時，每個研究stage都必須有顯式任務：`muse（問題與輸入）→核准工作→review（科研USER_FOCUS、原始證據路徑、SCAN_ROOTS、剩餘輪次、兩席verdict）→gate核對`。科學focus文字及可回讀的goal段落須交入tasks，不能只寫「做完後review」或等ship通用程式審查自行猜到科研需求。ship執行這些tasks取得stage票根，最終review只在scope真正覆蓋時復用。
+plan生成tasks時，每個研究stage都必須有顯式任務：`RAG/graph當前查證→muse（問題與輸入）→核准工作→依觸發補查與決策影響→review（科研USER_FOCUS、原始證據路徑、SCAN_ROOTS、剩餘輪次、兩席verdict）→gate核對`。新結果/分支/結論/交接的檢索點與科學focus文字須寫入tasks並指回goal；不能只寫「多用知識庫」或讓ship通用review猜需求。ship執行這些tasks取得stage票根，最終review只在scope真正覆蓋時復用。
 
-handoff前逐stage對帳goal与tasks中的muse項、工作項、科研review項及gate；缺任一項先補齊，不因「精簡goal」省掉最後的整合/收尾stage之muse。這是內容核對，不聲稱新增了腳本層防呆。
+handoff前完成當前RAG/graph查證，逐stage對帳goal與tasks中的檢索/影響項、muse項、工作項、科研review項及gate；缺任一項先補齊，不因「精簡goal」省掉最後的整合/收尾stage之muse或知識查證。這是內容核對，不聲稱新增了腳本層防呆。
 
 若已建立原生 goal，只有全部必做工作完成才依宿主工具更新完成狀態並讀回。本文的 `PAUSE`、`qualification_failed` 等是報告分類，不是可直接傳給所有宿主的 API 枚舉；暫停、阻塞與完成均遵守該宿主當前工具的條件，不能虛構状态或為取代另一active goal而先假報完成。

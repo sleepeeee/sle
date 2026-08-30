@@ -11,7 +11,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | skill | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
-| `/sle:research-goal` | 研究情境協調 | 從研究交接完整盤點RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案，**使用者拍板後**編製完整長goal與預核分支，接既有plan／ship。每研究子階段muse＋review、單層最多五輪、透明有限補位；分層理論與實驗、合格負結果、知識卡／本機提交／歸檔及索引各自留證。不是autopilot；只讀或只要提示詞時不啟動執行。 |
+| `/sle:research-goal` | 研究情境協調 | 從研究交接完整盤點RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案，**使用者拍板後**編製完整長goal與預核分支，接既有plan／ship。每研究子階段muse＋review、單層最多五輪、透明有限補位；分層理論與實驗、合格負結果、知識卡／本機提交／歸檔及索引各自留證。不是autopilot；只讀或只要提示詞時不啟動執行。各研究階段、假設/方法或結果更新、分支切換與結論/交接前，持續查RAG內容與圖譜關係，並記錄本輪決策影響。 |
 | `/sle:explore` | 想清楚 | 六動作全跑、無快速通道：意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → `/sle:muse` 召異質視角 → 定案。出口列出這次實際查了什麼、問了什麼（對話為主、高閾值 offer REF）|
 | `/sle:plan` | 定計劃 | 先用 `opsx:propose` 建立／接續相符的 OpenSpec change（不得跳過）→ 每輪 `drift-hunt`（只提供資訊）→ 對抗式 `review`（唯一阻擋點）；全席 `PROCEED` 可提前結束，最多五輪（**autopilot 期間輪數上限不適用**）。第五輪（autopilot 期間改為達降級門檻時）只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後自動接 `/sle:ship`；高風險或方向不明則 `PAUSE`，不逐輪詢問使用者。|
 | `/sle:ship` | 做+收尾 | 七步序列建立在 OpenSpec 生命週期上：`opsx:apply`（debug 根因順序 / FAIL→PAUSE，含 `/sle:exp` 路由、預設派便宜模型 executor）→ `/sle:review` 審實作 → `/sle:drift-hunt` 掃漂移 → `openspec validate --strict` → `opsx:sync`/`archive` → 產出捕捉（含實驗彙整、manifest 版本核對）→ commit → RAG 索引（**autopilot 期間只跑到第 4 步 `validate` 為止，不 sync／archive／commit／索引**）|

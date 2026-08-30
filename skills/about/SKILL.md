@@ -40,7 +40,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 
 ## 研究情境協調入口
 
-[`/sle:research-goal`](../research-goal/SKILL.md) 將研究交接轉為完整goal與預核分支，仍走既有explore→plan→ship，不是新的runner或autopilot。每次先完整盤點本地/外部證據、雙臂思考、白話三方案及推薦，**等待使用者核准方向、範圍與分支**才執行；只讀/只要提示詞的指示優先。
+[`/sle:research-goal`](../research-goal/SKILL.md) 將研究交接轉為完整goal與預核分支，仍走既有explore→plan→ship，不是新的runner或autopilot。每次先完整盤點本地/外部證據、雙臂思考、白話三方案及推薦，**等待使用者核准方向、範圍與分支**才執行；只讀/只要提示詞的指示優先。各研究階段、假設/方法或結果更新、分支切換與結論/交接前，持續查RAG內容與圖譜關係，並記錄本輪決策影響。
 
 每個研究子階段均用muse與review，plan既有同版同scope票根可復用；科研結果還需科學focus與實讀證據，code-only審查不能代替。此入口採有限五輪及resume剩餘預算、透明補位，詳見skill；不改其他caller規則。分層理論、觀測映射、對照與不確定度形成EXP設計，事後探索不得冒充事前確認。假設未成立、工具故障、流程完成與索引健康分開記。
 
