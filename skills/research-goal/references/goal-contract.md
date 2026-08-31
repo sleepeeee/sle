@@ -1,6 +1,6 @@
 # research-goal 長契約與科研審查焦點
 
-這份 reference 是 `research-goal` 的唯一長格式契約。需要完整 goal 時，依目前專案與使用者核准內容填寫下方正文；它可以直接作為 Claude `/goal` 的 Markdown body，也可以交給沒有原生 goal 工具的宿主作為「Markdown 執行契約」。填寫後不得把它當成已建立原生 goal：需在正文記錄宿主能力與實際保存位置。
+這份reference是內部完整性清單，不是要交給使用者填寫的計畫報告。依已核准內容把下方各面向編成命令式指令；最終只輸出一個text區塊，第一行/goal加可驗收完成條件，再寫角色與研究工作。不能逐欄照抄空表，不能僅交附件或指回上一對話；未知寫清楚及補件/停止規則，不捏造。生成者prompt-only與接收者的研究執行授權分開，前者不帶進新對話。
 
 本 reference/source 不硬編作者機器的預設路徑、宿主、樣本數或資源值。生成給當前專案的 goal 時，必須先解析並填入該專案實際可解析的絕對路徑（含需要交給審查者的 scope root）；不得猜路徑或沿用作者環境預設。不要把 `<...>` 佔位符、未決欄位或推測數值當成已核准事實。缺件要列在 `Open gaps`，只有使用者核准的資料蒐集分支才能處理。
 
@@ -8,23 +8,35 @@
 
 填寫規則：每個「已知事實」必須可定位至輸入或實讀證據；未提供的種類/條件/期間/ID/精度/路徑填未提供，不能因模板有欄位就補一個看似合理的值。方法或閾值的設計提議明標待核准，不標成reported/verified/passed。不適用時寫N/A與原因；未知不能填N/A來免除必要gate。
 
-## 可直接生成的 goal body
+## Claude /goal 原生規範
 
-````markdown
-# 研究 goal：<短標題>
+依[官方goal文件](https://code.claude.com/docs/en/goal)（2026-09-01查核；本機2.1.228亦核對到4000上限）：`/goal <condition>`立即開回合並取代同session舊goal，空參數查狀態，`/goal clear`清除。生成者須在交付前討論提醒只貼到無其他active goal的新對話；正文不能阻止已發生的覆寫，不要求接收者重設同一goal。
+
+condition至多4000字元；**code block內除了開頭一次/goal前綴，其後所有文字（包括後續段落）都要計數**，不是只計首行。用文字工具對原樣完整輸出作UTF-16/CRLF驗長，未過不得交最終版。以終點、背景授權、科研方法、stages與共用守門、停止追溯五段編寫，共同約束只寫一次；下方清單用來核對覆蓋，不把每個欄位與review全文逐段展開複製。先寫可驗收研究終點、實際檢查方式及限制，再寫執行指令，不能把「扮演專家／完成計畫書」當研究完成。
+
+原生評估器只看對話、不獨立讀檔或跑工具；指示接收者每輪將實際查驗摘要、原始證據指標、雙席verdict、尚缺項/停止原因呈現在對話中。評估器放行不能代替原文/數據/科學資格或SLE雙臂；原生清除/失敗不等於研究成功或物理反證。
+
+/goal不更改permission mode，受workspace trust/hooks政策限制；不得為執行goal自動關閉保護。resume/背景check-in/自動清除細節依接收者版本核對，不套較新文件為舊版保證；SLE已花review輪次從持久紀錄續計。未實際測試的原生命令行為不可稱已實測。
+
+## 內部goal內容清單（編譯成指令，不原樣交付）
+
+````text
+/goal <在核准範圍完成的可驗收研究終點、必要證明及終止界線>
+
+你是<與本題相符的研究角色>。接收者任務是執行以下已核准研究，不是再次設計提示詞；先核對專案/證據與必要gate，不因已核准方向就假定結果已通過。
 
 ## 0. 核准與執行模式
 
 - 負責人／日期：
 - 目標專案與 repository scope（填目前專案實際解析的絕對路徑）：
-- 宿主與原生 goal 能力：<available / unavailable / not checked>
-- 執行模式：<read-only | prompt-only | execute>
+- 接收宿主與原生goal能力：<實際已知或待核對；不沿用生成者狀態>
+- 接收者允許的研究動作：<真實核准範圍；不是生成者的prompt-only限制>
 - 研究主張模式：<exploratory | confirmatory | mixed>
 - 使用者已核准的方向：
 - 使用者已核准的執行範圍：
 - 使用者已核准的分支與上限：
 - 明確不在範圍內：
-- active goal/change 檢查：<same goal to continue | no matching change | different active goal: PAUSE>
+- 接收者goal/change現況：<待核對或真實證據；已由/goal建立則不重複建立>
 - 契約狀態：<draft | approved | paused | complete>
 
 原生能力先看本回合實際工具與schema，按功能而非名稱前綴判斷；沒有可用能力就用Markdown模式，不猜shell子命令。S0盤點在允許runtime留下實體審查檔、以絕對路徑與SCAN_ROOTS送review；若不允許此類落盤就保留未審草稿。
@@ -213,6 +225,8 @@ handoff先查當前RAG/graph，再逐stage列出`knowledge-refresh-task / decisi
 ````
 
 ## 交付前最小核對
+
+只交單一/goal文字區塊、condition實測≤4000；正文可獨立理解且無空欄/聊天回指，明示接收者執行核准研究而非再產文。必要警語留在block。已核准方向不重問；新矛盾、越界或路徑失效先停並請求核准/映射，不猜cwd。下列科研要件不可因壓字數省略。
 
 1. 沒有使用者核准，不跑 plan／ship 或正式實驗。
 2. 沒有原始證據，不把候選、摘要、共識或程式綠燈升格成科學結論。

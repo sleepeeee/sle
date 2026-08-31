@@ -1,17 +1,17 @@
 ---
 name: research-goal
-description: 將研究交接、上一輪結果或下一階段意圖整理成可驗證的長期 goal；先盤點與三方案拍板，再依既有 SLE plan/ship 推進，每個研究 stage 持續查 RAG／圖譜並保留雙臂審查、決策影響與證據邊界。
+description: 先討論研究方向，再交付可直接貼入新Claude對話的完整 /goal 指令；預設只設計提示詞，納入第一性原理、實驗、SLE雙臂、RAG／圖譜與plan/ship追溯，只有明示在當前對話執行研究才啟動執行。
 ---
 
 # sle / research-goal — 科研目標入口
 
-這是跨研究主題的協調層，不是新的 runner、狀態機、goal API 或 autopilot，也不取代 `/sle:explore`、`/sle:plan`、`/sle:ship`。它把研究問題、證據、實驗與收尾接成一份可追溯契約；執行仍交給既有 SLE 工具。
+這是跨研究主題的協調層，不是新的 runner、狀態機、goal API 或 autopilot，也不取代 `/sle:explore`、`/sle:plan`、`/sle:ship`。它把研究問題、證據、實驗與收尾編成一份可直接交給下一對話的指令；研究執行仍交給既有 SLE 工具。
 
 ## 先判斷模式與權限
 
-1. 把輸入當成研究交接、上一輪結果、下一階段意圖或明確的 prompt 請求。先確認目前的目標專案、宿主能力與使用者允許的範圍。
-2. 使用者說「只讀」、「只要 prompt」、「paste-only」或只是在討論時，只查證、整理與審查；不得建立原生 goal、開 change、跑 plan/ship、實驗、訓練、設備操作或其他外部副作用。prompt-only 仍須在討論後經兩席研究審查，再交付可貼入的 Markdown。
-3. 只有使用者明確核准研究方向、執行範圍與預核分支後，才可進入 plan/ship。goal 不會替使用者擴大時間、費用、權限、資料或外部操作授權。
+1. 預設是提示詞設計（prompt-only）：把研究交接、上一輪結果或下一步意圖拿來討論與產文。先確認目標專案、接收宿主和允許範圍；「選方案1／好／給最終版」是內容核准，不是授權本對話執行研究。
+2. 使用者說「只讀」、「只要 prompt」、「paste-only」或只是在討論時，只查證、整理與審查；不得建立原生 goal、開 change、跑 plan/ship、實驗、訓練、設備操作或其他外部副作用。prompt-only 仍須在討論後對最終prompt完成兩席研究審查，再依下方最終交付規則輸出；不得拿計畫報告或檔案連結代替正文。
+3. 只有使用者另有明示「現在在這個對話執行研究」且研究方向、範圍與預核分支均已核准，才進入 execute 模式及 plan/ship。貼入新對話且明確要求執行的goal屬execute；不要把生成者的prompt-only限制套給接收者。已明確核准的同一選擇不重問，仍驗證證據/gate；新矛盾或超出核准範圍才回問。goal 不會替使用者擴大時間、費用、權限、資料或外部操作授權。
 
 ## 工作流程
 
@@ -49,9 +49,9 @@ S0即使還沒有change，也要先把盤點/候選保存為目標專案允許�
 
 ### 3. 形成長 goal 契約
 
-使用者拍板後，讀唯一的 [goal contract reference](references/goal-contract.md)，逐欄形成通常涵蓋完整研究生命週期的 goal。不得用想像的數值、樣本、CLI、作者機器預設或宿主語法填空；生成給當前專案的 goal 必須先解析並填入實際可解析的絕對路徑。缺資料就標為未決並放進核准的資料蒐集分支。契約至少包含主問題、分層假設、觀測映射、對照與變因、樣本與不確定度、分析準則、研究 stages、雙臂時點、預核分支、資源／權限、停止／恢復與知識捕捉。
+使用者拍板後，讀唯一的 [goal contract reference](references/goal-contract.md)，依完整性清單編製通常涵蓋完整研究生命週期的指令，不把空欄表單逐欄照抄成報告。不得用想像的數值、樣本、CLI、作者機器預設或宿主語法填空；生成給當前專案的 goal 必須先解析並填入實際可解析的絕對路徑。缺資料就標為未決並放進核准的資料蒐集分支。契約至少包含主問題、分層假設、觀測映射、對照與變因、樣本與不確定度、分析準則、研究 stages、雙臂時點、預核分支、資源／權限、停止／恢復與知識捕捉。
 
-先檢查原生 goal 能力與現況：
+只有execute模式才在當前對話執行下列原生goal/plan檢查。prompt-only不建立goal/change，不因生成者沒有API或有另一goal而阻擋產文；接收宿主能力未驗證就寫成待核對，而非沿用生成者狀態。Claude的/goal本身已設定goal時不要再次建立；送出即替換舊goal的風險必須在貼上前告知，正文內檢查無法攔截。
 
 先查看本回合實際暴露的工具/宿主能力說明與schema，按語意辨識建立、查詢與更新能力，不用固定`goal_*`前綴猜名稱。未暴露且無已驗證入口就標unavailable，不發明`codex goal`/`agy goal`等shell探針，也不因文字出現`/goal`就聲稱有API。
 
@@ -60,9 +60,17 @@ S0即使還沒有change，也要先把盤點/候選保存為目標專案允許�
 - 有不同的 active goal 時保留原目標，明示衝突並請使用者決定；不得覆寫、另開 task/session 逃避或隱式啟動 autopilot。
 - 有相符的 goal/change 時只續接未完成範圍；沒有相符 change 時，核准前只保留草案，核准後才交 `/sle:plan` 用官方 CLI scaffold 建立 change，把核准正文存入 `design.md`、把執行步驟對齊 `tasks.md`。不得手刻 change 目錄、另建 goal ledger 或在未審前啟動依賴工作。
 
-### 4. 以研究 stage 推進
+## 最終交付：可直接複製到新對話
 
-goal 事先列出有實質輸入與輸出的 stages；每段依序做：
+前期仍正常討論、三方案/推薦與雙臂；正式review未通或必要選擇未定，先留在討論，不包裝成核准最終版。成功交付的最終回答**只含一個text程式碼區塊**，區塊首行是 `/goal <可驗收的研究完成條件>`，接著是給下一代理的完整命令式正文。角色/任務寫在完成條件之後；不得加區塊外前言、報告、版本比較或以附件連結代替，也不在正文再套code fence。
+
+正文寫明「接收者任務：執行以下已核准研究，不是再次設計提示詞」，含已選方案實質內容、現況/證據與未知、核准scope/禁令、分層原理與假設、實驗/驗收/停止、各stage雙臂與持續RAG/graph、plan→ship及卡片追溯。不靠「上面／先前／方案1」補上下文，不留待填空欄或虛構路徑/数值/通過票根。必要警語、實際審查席位/補位與限制放同一block。來源帶已核對的絕對路徑及可得repo-relative/ID；接收者路徑不符即PAUSE請求映射，不默用cwd。
+
+先讀reference的Claude原生規範。交付前把**最終整個code block的原樣文字**交文字工具驗長：只去外層fence及開頭一次 `/goal `，其餘全部都是condition，包含換行後的角色、方法、SLE步驟、警語和來源；不是只算首行的「完成條件」。保守以UTF-16碼元並將換行計為CRLF，必須≤4000，未通過就不能交付為最終版。先以五段組織（終點/背景授權/科研方法/stages與共用守門/停止追溯），共同規則只寫一次，不逐stage複製review全文。去冗詞不刪科研/授權gate；仍超限就回討論拆目標，不自動縮scope或截斷。不能驗長時不得聲稱已驗長。交付前的討論提醒：只貼到無其他active goal的新Claude對話，送出會立即執行並取代舊goal。接收者每輪在對話呈現實際查驗/審查結果、證據指標、未完成項與停止原因，不只寫「已完成」；原生evaluator不是SLE雙臂或科研驗證的替代品。
+
+### 4. 以研究 stage 推進（設計時編入正文，execute時才執行）
+
+下列第4–7節是接收者的研究工作要求；prompt-only只將其編入最終指令，不在設計對話執行研究、建研究卡或收尾。goal 事先列出有實質輸入與輸出的 stages；每段依序做：
 
 1. 依下方觸發規則查RAG內容與圖譜關係，形成綁定本輪輸入/結果版本的當前檢索包。
 2. 主協調者透過既有 `/sle:muse` 讓兩個非主駕駛視角挑戰方法與假設，提供該檢索包與原始證據；muse 是線索，不是 verdict。
@@ -116,7 +124,7 @@ remaining = 5 - r
 
 從開始就寫既有 run/work log；stage 切換與 `PAUSE` 更新目標專案的 status、log 與相關 EXP 卡，使下一個 session 能恢復。關鍵數字、圖、公式、版本、反例、限制、票根摘要與處置寫成文字，不只留 ignored trace。只有可重用的新決策／知識／發現才依專案 schema 建立或更新 ADR、REF、Finding、LIT／EXP；沒有新知不湊卡，修正回原來源。
 
-使用者拍板且 goal 契約核准後立即交 `/sle:plan` 建／續 change，再交 `/sle:ship`；把研究 stages 與 gates 寫入 `design.md`／`tasks.md`，由 ship 的 apply 依 tasks 執行。每個 stage 的研究 gate 與卡片草稿須在依賴轉場及最終收尾 review 前通過對應科研審查；最後依既有 ship 七步順序收尾，取得知識捕捉、精確 scope 本機提交、歸檔與索引的實際證據。不 push、不吸入旁人修改。交付時分開報告研究結果、程式／流程結果、卡片與索引健康；required index／asset gate 未完成就如實標示，不能以卡片存在、validate 通過或負結果冒稱全完成。保留 MISSION 與無關工作樹變更。
+僅execute模式且已獲當前研究執行授權時，交 `/sle:plan` 建／續 change，再交 `/sle:ship`；把研究 stages 與 gates 寫入 `design.md`／`tasks.md`，由 ship 的 apply 依 tasks 執行。每個 stage 的研究 gate 與卡片草稿須在依賴轉場及最終收尾 review 前通過對應科研審查；最後依既有 ship 七步順序收尾，取得知識捕捉、精確 scope 本機提交、歸檔與索引的實際證據。不 push、不吸入旁人修改。交付時分開報告研究結果、程式／流程結果、卡片與索引健康；required index／asset gate 未完成就如實標示，不能以卡片存在、validate 通過或負結果冒稱全完成。保留 MISSION 與無關工作樹變更。
 
 plan生成tasks時，每個研究stage都必須有顯式任務：`RAG/graph當前查證→muse（問題與輸入）→核准工作→依觸發補查與決策影響→review（科研USER_FOCUS、原始證據路徑、SCAN_ROOTS、剩餘輪次、兩席verdict）→gate核對`。新結果/分支/結論/交接的檢索點與科學focus文字須寫入tasks並指回goal；不能只寫「多用知識庫」或讓ship通用review猜需求。ship執行這些tasks取得stage票根，最終review只在scope真正覆蓋時復用。
 

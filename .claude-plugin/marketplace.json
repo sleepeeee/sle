@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.19：research-goal 強化研究途中 RAG／圖譜重查，保留當前輸入版本、來源新鮮度與決策影響票根。v0.8.18：新增 /sle:research-goal，完整研究盤點、每階段雙臂與預核分支串接plan/ship、知識追溯。v0.8.17：雙臂監看與失敗分診內嵌到四個 caller skill（F117）；審查臂補位 subagent 階梯、owned-process lifecycle。",
+  "description": "v0.8.20：research-goal 預設討論後交付可貼入新Claude對話的 /goal 指令，完成條件先行、4000字元驗長，區分提示詞設計與研究執行授權。v0.8.19：research-goal 強化研究途中 RAG／圖譜重查，保留當前輸入版本、來源新鮮度與決策影響票根。v0.8.18：新增 /sle:research-goal，完整研究盤點、每階段雙臂與預核分支串接plan/ship、知識追溯。v0.8.17：雙臂監看與失敗分診內嵌到四個 caller skill（F117）；審查臂補位 subagent 階梯、owned-process lifecycle。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.19：research-goal 強化研究途中 RAG／圖譜重查，保留當前輸入版本、來源新鮮度與決策影響票根。v0.8.18：新增 /sle:research-goal，完整研究盤點、每階段雙臂與預核分支串接plan/ship、知識追溯。v0.8.17：雙臂監看與失敗分診內嵌到四個 caller skill（F117）；審查臂補位 subagent 階梯、owned-process lifecycle。",
+      "description": "v0.8.20：research-goal 預設討論後交付可貼入新Claude對話的 /goal 指令，完成條件先行、4000字元驗長，區分提示詞設計與研究執行授權。v0.8.19：research-goal 強化研究途中 RAG／圖譜重查，保留當前輸入版本、來源新鮮度與決策影響票根。v0.8.18：新增 /sle:research-goal，完整研究盤點、每階段雙臂與預核分支串接plan/ship、知識追溯。v0.8.17：雙臂監看與失敗分診內嵌到四個 caller skill（F117）；審查臂補位 subagent 階梯、owned-process lifecycle。",
       "source": "./",
       "category": "productivity"
     }
