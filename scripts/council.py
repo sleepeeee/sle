@@ -113,10 +113,14 @@ import json
 import os
 import re
 import signal
+import contextlib
+import locale
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -692,6 +696,210 @@ def _route_command(route: Path, function_name: str, port: int) -> list[str] | No
     return [pwsh, "-NoProfile", "-NonInteractive", "-Command", command]
 
 
+# review C-1：watchdog 走 `os._exit`，會跳過 `_run_capture` 的 finally。這份清單讓 watchdog
+# 在結束前仍能盡力清掉暫存檔（best-effort，刪不掉就印 `[CAPTURE-LEAK]` 留證據）。
+_CAPTURE_TEMPFILES: set[str] = set()
+
+# review R2 X-1：**檔名前綴不是所有權證明**。原本 reaper 直接 glob `%TEMP%/sle-cap-*`，
+# 任何別的程式（或舊版本）留下同名檔都會被刪。改成只在自己建的專用子目錄裡活動——
+# 目錄即邊界，reaper 永遠碰不到目錄外的東西。
+_CAPTURE_DIR_NAME = "sle-council-capture"
+_CAPTURE_PREFIX = "sle-cap-"
+
+
+def _capture_dir() -> Path | None:
+    """回傳可信的專用暫存目錄；驗不過就回 None（**fail-closed**）。
+
+    review R3 X-1a：「我建的目錄」不等於「這個目錄是我的」——`mkdir(exist_ok=True)` 遇到
+    早就存在的同名 reparse point（symlink／junction）會安靜地成功，之後 reaper 就在**別人的
+    目錄**裡刪東西。所以建完必須驗：是真目錄、且不是 reparse point。
+
+    Windows 的 junction 用 `Path.is_symlink()` 驗不出來（那是 3.13 才有的 `is_junction`），
+    改查 `st_file_attributes` 的 `FILE_ATTRIBUTE_REPARSE_POINT` 位元。
+    驗不過就回 None，呼叫端退回系統預設 `%TEMP%`——寧可洩漏可見，也不要在可疑目錄裡刪檔。
+    """
+    d = Path(tempfile.gettempdir()) / _CAPTURE_DIR_NAME
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        st = os.lstat(d)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None  # symlink／junction：不是我們建的，不碰
+    return d
+
+
+def _cleanup_capture_tempfile(name: str, close=None) -> bool:
+    """關檔並刪除一個 capture 暫存檔；刪不掉就把洩漏印成一行（不拋例外）。回傳有沒有刪掉。"""
+    try:
+        if close is not None:
+            close.close()
+        os.unlink(name)
+        _CAPTURE_TEMPFILES.discard(name)
+        return True
+    except FileNotFoundError:
+        # 已經不在了（例如另一個 council 的 reaper 先刪掉）——目的達成，不是洩漏，別誤報
+        _CAPTURE_TEMPFILES.discard(name)
+        return True
+    except OSError as exc:  # 刪不掉 == 還有人持有 handle（就是我們在追的那個洩漏）
+        print(f"[CAPTURE-LEAK] 暫存檔刪除失敗，可能仍被孫程序持有：{name}（{exc}）",
+              file=sys.stderr, flush=True)
+        return False
+
+
+def _reap_stale_capture_tempfiles() -> int:
+    """回收前幾輪留下、當時刪不掉的 capture 暫存檔。回傳回收數量。
+
+    review M-3：`_cleanup_capture_tempfile` 只能把洩漏「變可見」——孫程序活著時
+    `unlink` 必定失敗（實測：fixture 造出繼承 handle 的孫程序後就會留下殘留）。
+    真正讓它不累積的是這一步：**下次啟動時再刪一次**，那時持有 handle 的孫程序多半
+    已經結束。刪不掉就跳過（代表還在用），下一輪再試。
+
+    review R2 X-1／R3 X-1a：所有權要三個條件同時成立才算數——
+    (1) 在**驗證過**的專用目錄裡（`_capture_dir()` 已排除 reparse point，驗不過回 None 就整個不做），
+    (2) 檔名是我們的前綴，
+    (3) 是普通檔案（不是子目錄／連結）。
+    只滿足其中一項都不刪。目錄外的東西不管叫什麼名字都碰不到。
+
+    併發安全靠 Windows 的 handle 鎖：別的 council 正在用的檔案 `unlink` 會拿到
+    WinError 32，直接跳過，下一輪再試。
+    """
+    d = _capture_dir()
+    if d is None:
+        return 0  # fail-closed：目錄不可信就什麼都不刪
+    reaped = 0
+    try:
+        for p in d.iterdir():
+            if not p.name.startswith(_CAPTURE_PREFIX):
+                continue  # 目錄裡有別人的東西也不碰
+            try:
+                if not stat.S_ISREG(os.lstat(p).st_mode):
+                    continue  # 只刪普通檔案
+                p.unlink()
+                reaped += 1
+            except OSError:
+                pass  # 還有人持有 handle，留給下一輪
+    except OSError:
+        pass
+    return reaped
+
+
+def _run_capture(command, timeout: float, cwd: Path | None = None,
+                 encoding: str | None = None, errors: str | None = None,
+                 shell: bool = False) -> tuple[int, str, str, int | None]:
+    """有界的 capture 版 subprocess，取代 `subprocess.run(capture_output=True, timeout=N)`。
+
+    **為什麼不能用 `subprocess.run`**（fix-council-preflight-hang，2026-09-01）：
+    `run()` 逾時後會跑一次**沒有 timeout 參數**的 `communicate()`（CPython 3.11
+    `subprocess.py:548-560`）。Windows 上若子程序留下繼承同一組 stdout/stderr pipe
+    handle 的常駐孫程序（Headroom repair 的 `Start-Process -Redirect*` 正是如此），
+    pipe 永遠等不到 EOF，那次 `communicate()` 無限阻塞——實測 codex 臂因此卡 20.9 小時，
+    `SLE_IDLE_TIMEOUT_S` / `SLE_<ARM>_TIMEOUT_S` 都沒開火（它們掛在模型啟動之後的
+    監看迴圈，preflight 卡住時迴圈根本還沒開始）。A/B：pipe 版 `timeout=3` 拖過 100s
+    未返回；本函式 3.03s 準時拋 `TimeoutExpired`。
+
+    改用 `tempfile.TemporaryFile()`：沒有 pipe 就沒有 EOF 要等，逾時後不需要 drain。
+    直接 `Popen` 而非 `run()` 是為了取得 `proc.pid` 供 phase receipt 記錄——上一次
+    調查只能靠外部程序表的 `CreationDate` 反推孤兒鏈，log 裡查不到任何 child PID。
+
+    **handle 繼承的殘留怎麼處理**：孫程序仍會繼承這兩個暫存檔的 handle。真正的根治在
+    route 端（`agent-cli-routing.ps1` 的 `Start-Process -RedirectStandard*` 讓 daemon 繼承
+    std handle），那不在本 repo。這裡改用具名暫存檔並在收尾主動 `unlink`：Windows 上
+    若還有人持有 handle，刪除會失敗——**於是原本不可見的洩漏變成 stderr 上的一行**。
+    不做 handle 追蹤（要靠 handle.exe / WMI），代價與收益不成比例：殘留是幾百 bytes 的
+    探針輸出、孫程序結束後 OS 自然回收，屬有界洩漏，不是本次要修的無界卡死。
+
+    契約與原本 `text=True` 對齊：`encoding` 未指定時用 `locale.getpreferredencoding(False)`
+    （＝`text=True` 無 encoding 時的行為）、`errors` 預設 `"strict"`，並做 universal-newlines
+    正規化（`\r\n`/`\r` → `\n`，同 `io.TextIOWrapper` 的 newline=None）。
+
+    Returns: `(returncode, stdout, stderr, pid)`。逾時時 kill 子程序後照拋 `TimeoutExpired`。
+    """
+    enc = encoding or locale.getpreferredencoding(False)
+    err_mode = errors or "strict"
+    # review C-1/M-3：兩個暫存檔都要在同一個 finally 的守備範圍內。原本 fe 的建立在 try 之外，
+    # 它一拋錯 fo 就永遠留在 %TEMP%。用 ExitStack 統一收尾，順序與例外路徑都不會漏。
+    fo = fe = None
+    try:
+        # review R2 X-1／R3 X-1a：專用目錄即所有權邊界；驗不過（None）就退回系統預設
+        # `%TEMP%`——那時 reaper 管不到，洩漏只會被印出來不會被回收，但不會誤刪別人的東西。
+        _cap_dir = _capture_dir()
+        if _cap_dir is None:
+            print(f"[CAPTURE-DIR] {_CAPTURE_DIR_NAME} 不可信（非目錄或為連結），"
+                  f"本次退回系統預設暫存目錄，殘留不會被自動回收", file=sys.stderr, flush=True)
+        fo = tempfile.NamedTemporaryFile(dir=_cap_dir, prefix=_CAPTURE_PREFIX, suffix=".out", delete=False)
+        fe = tempfile.NamedTemporaryFile(dir=_cap_dir, prefix=_CAPTURE_PREFIX, suffix=".err", delete=False)
+        _CAPTURE_TEMPFILES.update({fo.name, fe.name})  # watchdog 開火時（os._exit 跳過 finally）的清理清單
+        proc = subprocess.Popen(
+            command, cwd=(str(cwd) if cwd is not None else None),
+            stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, shell=shell,
+        )
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()  # 只等自己的 handle，暫存檔不需要 drain
+            raise
+        fo.seek(0); fe.seek(0)
+
+        def _dec(raw: bytes) -> str:
+            return raw.decode(enc, err_mode).replace("\r\n", "\n").replace("\r", "\n")
+
+        return rc, _dec(fo.read()), _dec(fe.read()), proc.pid
+    finally:
+        for f in (fo, fe):
+            if f is None:
+                continue
+            _cleanup_capture_tempfile(f.name, close=f)
+
+
+@contextlib.contextmanager
+def _preflight_watchdog(cwd: Path, arm: str, limit_s: float, phase: str = "preflight"):
+    """看門狗：preflight 區塊超過 `limit_s` 未離開就寫 log 並強制結束整個 process。
+
+    `_run_capture` 只能保證「`Popen` 已返回之後」有界；`CreateProcess` 本身卡住時
+    `wait(timeout)` 根本還沒開始計時。這一層是那個縫隙的唯一覆蓋。
+
+    用 daemon thread + `os._exit`：`os._exit` 是 syscall，不經直譯器，主執行緒卡在
+    不可中斷的 Win32 wait 也攔不住。不用獨立 process，因為那會引入「看門狗自己變孤兒」
+    ——正是我們在修的病。**必須先 `_log` 再 `_exit`**，不能靜默消失。
+
+    limit 用固定值而非「距上次輸出」：preflight 是一次性探針、本來就不產串流輸出，
+    沒有「上次輸出」可比；串流階段的 idle 判定由 `_wait_idle` 負責。
+
+    # ponytail: daemon thread + os._exit；若日後發現 thread 排程也被餓死，再上獨立 process
+    """
+    done = threading.Event()
+
+    def _watch() -> None:
+        if done.wait(limit_s):
+            return
+        # review C-1：`os._exit` 跳過所有 finally，所以清理與 final receipt 都得在這裡自己做完。
+        leftovers = sorted(_CAPTURE_TEMPFILES)
+        for name in leftovers:
+            _cleanup_capture_tempfile(name)
+        try:
+            _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+                       "status": "watchdog_fired", "phase": phase, "limit_s": limit_s,
+                       "exit": EXIT_PAUSE, "tempfiles_at_fire": leftovers,
+                       "tempfiles_still_held": sorted(_CAPTURE_TEMPFILES),
+                       "reason": f"{phase} 超過上限仍未返回，強制結束避免無限等待"})
+            print(f"[ARM-UNAVAILABLE: {arm}] {phase} 卡死（>{limit_s}s 未返回），已強制結束。"
+                  f"不重試、不換臂——見 log 的 {phase}_start／{phase}_done receipt。",
+                  file=sys.stderr, flush=True)
+        finally:
+            os._exit(EXIT_PAUSE)
+
+    t = threading.Thread(target=_watch, name=f"preflight-watchdog-{arm}", daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        done.set()
+
+
 def _repair_headroom(arm: str, cwd: Path, result: _ArmResult) -> bool:
     """Repair one marked Headroom port through the tracked PowerShell SSOT."""
     route = _route_ssot_path()
@@ -706,21 +914,32 @@ def _repair_headroom(arm: str, cwd: Path, result: _ArmResult) -> bool:
         result.phase = "PAUSE"
         result.recovery = {"action": "repair", "status": "PAUSE", "reason": "pwsh_not_found", "arm": arm, "port": port}
         return False
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+               "status": "repair_start", "port": port})
+    started = time.time()
     try:
-        proc = subprocess.run(command, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", timeout=30)
+        with _preflight_watchdog(cwd, arm, 60, phase="repair"):  # 30s 本層 timeout + 30s 收尾緩衝
+            rc, out, err, pid = _run_capture(command, 30, cwd=cwd, encoding="utf-8", errors="strict")
     except Exception as exc:  # noqa: BLE001
         result.phase = "PAUSE"
         result.recovery = {"action": "repair", "status": "PAUSE", "reason": type(exc).__name__, "arm": arm, "port": port}
+        _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+                   "status": "repair_failed", "port": port, "reason": type(exc).__name__,
+                   "elapsed_s": round(time.time() - started, 2)})
         return False
-    evidence = (proc.stdout or proc.stderr or "").strip()[:2000]
-    ok = proc.returncode == 0
+    evidence = (out or err or "").strip()[:2000]
+    ok = rc == 0
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+               "status": "repair_done", "port": port, "child_pid": pid, "exit": rc,
+               "elapsed_s": round(time.time() - started, 2)})
     result.recovery = {
         "action": "repair",
         "status": "ok" if ok else "PAUSE",
         "arm": arm,
         "port": port,
         "route_ssot": str(route),
-        "exit": proc.returncode,
+        "exit": rc,
+        "child_pid": pid,
         "evidence": evidence,
     }
     if not ok:
@@ -741,29 +960,36 @@ def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool =
         result.phase = "PAUSE"
         result.recovery = {"action": "preflight", "status": "PAUSE", "reason": "pwsh_not_found", "arm": arm, "port": port}
         return False
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+               "status": "preflight_start", "port": port, "allow_repair": allow_repair})
+    started = time.time()
+    with _preflight_watchdog(cwd, arm, HEADROOM_PREFLIGHT_TIMEOUT_S + 30):
+        try:
+            rc, out, _err, pid = _run_capture(
+                command, HEADROOM_PREFLIGHT_TIMEOUT_S, cwd=cwd,
+                encoding="utf-8", errors="strict",
+            )
+        except Exception as exc:  # noqa: BLE001
+            result.phase = "PAUSE"
+            result.recovery = {"action": "preflight", "status": "PAUSE", "reason": type(exc).__name__, "arm": arm, "port": port}
+            _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+                       "status": "preflight_failed", "port": port, "reason": type(exc).__name__,
+                       "elapsed_s": round(time.time() - started, 2)})
+            return False
     try:
-        proc = subprocess.run(
-            command,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=HEADROOM_PREFLIGHT_TIMEOUT_S,
-        )
-    except Exception as exc:  # noqa: BLE001
-        result.phase = "PAUSE"
-        result.recovery = {"action": "preflight", "status": "PAUSE", "reason": type(exc).__name__, "arm": arm, "port": port}
-        return False
-    try:
-        evidence = json.loads((proc.stdout or "").strip() or "{}")
+        evidence = json.loads((out or "").strip() or "{}")
     except json.JSONDecodeError:
         evidence = {"status": "PAUSE", "reason": "invalid_probe_output"}
-    healthy = proc.returncode == 0 and evidence.get("status") == "ok"
+    healthy = rc == 0 and evidence.get("status") == "ok"
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+               "status": "preflight_done", "port": port, "child_pid": pid, "exit": rc,
+               "healthy": healthy, "elapsed_s": round(time.time() - started, 2)})
     result.recovery = {
         "action": "preflight",
         "arm": arm,
         "port": port,
         "route_ssot": str(route),
+        "child_pid": pid,
         "evidence": evidence,
     }
     if healthy:
@@ -838,11 +1064,11 @@ def _run_health_probe(arm: str) -> str:
         return ""
     try:
         argv = _split_probe_cmd(HEALTH_PROBE_CMD)  # round 1 review M-3：MUST NOT shell=True
-        proc = subprocess.run(
-            argv, shell=False, capture_output=True, text=True, timeout=HEALTH_PROBE_TIMEOUT_S,
-        )
-        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
-        block = f"[HEALTH-PROBE: {arm}] exit={proc.returncode}\n{output}"
+        # fix-council-preflight-hang：不傳 encoding/errors，保持原本 `text=True` 無 encoding
+        # 的系統預設行為（此處與 preflight 的 utf-8 strict 契約本來就不同，不要順手統一）。
+        rc, out, err, _pid = _run_capture(argv, HEALTH_PROBE_TIMEOUT_S, shell=False)
+        output = ((out or "") + (err or "")).strip()
+        block = f"[HEALTH-PROBE: {arm}] exit={rc}\n{output}"
     except subprocess.TimeoutExpired:
         block = f"[HEALTH-PROBE: {arm}] 逾時（>{HEALTH_PROBE_TIMEOUT_S}s）"
     except Exception as exc:  # noqa: BLE001 — 探針故障不得掩蓋原本的臂失敗
@@ -908,6 +1134,11 @@ def _run_codex_json(
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close(); live_err.close()
         raise _ArmUnavailable(f"codex Popen 失敗（{exc}）") from exc
+
+    # review M-1：lifecycle spec 要求正常輪次留 dispatch_start，且帶得到模型程序 PID。
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "codex",
+               "status": "dispatch_start", "phase": "dispatch", "pid": proc.pid,
+               "model": model or "(default)", "effort": effort or "(default)"})
 
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
@@ -1138,6 +1369,10 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
         live_out.close()
         live_err.close()
         raise _ArmUnavailable(f"agy Popen 失敗（{exc}）") from exc
+
+    # review M-1：同 codex 臂，正常輪次也要留 dispatch_start ＋ 模型程序 PID。
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "gemini",
+               "status": "dispatch_start", "phase": "dispatch", "pid": proc.pid})
 
     assert proc.stdout is not None and proc.stderr is not None
     stdout_lines: list[str] = []
@@ -1871,6 +2106,8 @@ def _self_check() -> int:
     # 修每條受影響的 case 更不容易漏。
     global SLE_CODEX_TIMEOUT_S, HEALTH_PROBE_CMD
     global _resolve_trusted_binary, _known_binary_candidates, _claude_env
+    global _run_capture  # fix-council-preflight-hang：preflight/repair 改走 _run_capture
+    global _CAPTURE_DIR_NAME  # 70b③(ii) 要暫時指到一個不可信的路徑測 fail-closed
     _orig_codex_timeout_env = SLE_CODEX_TIMEOUT_S
     SLE_CODEX_TIMEOUT_S = 0
 
@@ -1955,6 +2192,7 @@ def _self_check() -> int:
             self.stdout = _gemini_io.StringIO("".join(json.dumps(e) + "\n" for e in events))
             self.stderr = _gemini_io.StringIO("")
             self.returncode = None
+            self.pid = 424242  # fix-council-preflight-hang：dispatch_start receipt 要讀 proc.pid
 
         def wait(self, timeout=None):
             self.returncode = 0
@@ -2004,6 +2242,7 @@ def _self_check() -> int:
                 self.stdout = _gemini_io.StringIO("".join(json.dumps(e) + "\n" for e in events))
                 self.stderr = _gemini_io.StringIO("")
                 self.returncode = None
+                self.pid = 424243  # dispatch_start receipt 要讀 proc.pid
 
             def wait(self, timeout=None):
                 self.returncode = 0
@@ -3239,22 +3478,24 @@ def _self_check() -> int:
 
     # 5.17：add-codex-model-ladder task 5.17 — Headroom preflight/repair 覆蓋（原本零覆蓋）。
     # `_preflight_arm`／`_repair_headroom` 已存在於模組內（見上方函式定義，非本 case 新增），
-    # 用 monkeypatch `subprocess.run` 驗證（不起真 PowerShell）：
-    _orig_subprocess_run_5_17 = subprocess.run
+    # 用 monkeypatch `_run_capture` 驗證（不起真 PowerShell）。fix-council-preflight-hang：
+    # 原本 patch 的是 `subprocess.run`，preflight/repair 改走 `_run_capture` 後必須跟著換
+    # 目標，否則這四格會因為「沒人呼叫 subprocess.run」而假綠、實際零覆蓋。
+    _orig_run_capture_5_17 = _run_capture
 
     # ① ROUTE_SSOT 未設定 → main() 會把 enforce_recovery 設為 False（`bool(ROUTE_SSOT)`），
-    # run_arm 完全不碰 preflight／subprocess.run，派工行為不受影響。
+    # run_arm 完全不碰 preflight／_run_capture，派工行為不受影響。
     _calls_5_17a = [0]
 
     def _counting_run_5_17a(*a, **kw):
         _calls_5_17a[0] += 1
-        raise AssertionError("5.17①：不該呼叫 subprocess.run")
+        raise AssertionError("5.17①：不該呼叫 _run_capture")
 
     def _fake_ok_5_17a(prompt, cwd, timeout, result, model="", effort="", **kw):
         result.exit = 0
         result.verdict_text = "未設 ROUTE_SSOT 時派工正常成功、內容長度足夠測試測試測試測試" * 2
 
-    subprocess.run = _counting_run_5_17a
+    _run_capture = _counting_run_5_17a
     MODEL_LADDER = []
     ROUTE_SSOT = ""
     _run_codex_json = _fake_ok_5_17a
@@ -3263,9 +3504,9 @@ def _self_check() -> int:
             COMMAND = "review"
             rc = run_arm("codex", "p", Path(td), 10, enforce_recovery=bool(ROUTE_SSOT))
             assert rc == EXIT_OK, f"5.17①：未設 ROUTE_SSOT 時派工應正常成功，got {rc}"
-            assert _calls_5_17a[0] == 0, f"5.17①：未設 ROUTE_SSOT 完全不該呼叫 subprocess.run，got {_calls_5_17a[0]} 次"
+            assert _calls_5_17a[0] == 0, f"5.17①：未設 ROUTE_SSOT 完全不該呼叫 _run_capture，got {_calls_5_17a[0]} 次"
     finally:
-        subprocess.run = _orig_subprocess_run_5_17
+        _run_capture = _orig_run_capture_5_17
         MODEL_LADDER = _orig_ladder
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
@@ -3278,21 +3519,15 @@ def _self_check() -> int:
         # ② 預檢回報健康 → 不再呼叫修復（只有一次 subprocess.run 呼叫、且不含 Repair）
         _calls_5_17b: list[str] = []
 
-        def _run_5_17b(cmd, **kw):
+        def _run_5_17b(cmd, *a, **kw):
             _calls_5_17b.append(" ".join(cmd))
-
-            class _P:
-                returncode = 0
-                stdout = json.dumps({"status": "ok"})
-                stderr = ""
-
-            return _P()
+            return 0, json.dumps({"status": "ok"}), "", 4242
 
         def _fake_ok_after_preflight_5_17(prompt, cwd, timeout, result, model="", effort="", **kw):
             result.exit = 0
             result.verdict_text = "健康預檢後正常派工、內容長度足夠通過長度閘門測試測試測試測試" * 2
 
-        subprocess.run = _run_5_17b
+        _run_capture = _run_5_17b
         ROUTE_SSOT = str(_fake_route_5_17)
         MODEL_LADDER = []
         _run_codex_json = _fake_ok_after_preflight_5_17
@@ -3304,7 +3539,7 @@ def _self_check() -> int:
                 assert not any("Repair" in c for c in _calls_5_17b), "5.17②：健康時不應再呼叫修復"
                 assert len(_calls_5_17b) == 1, f"5.17②：只該呼叫一次 preflight probe，got {len(_calls_5_17b)}"
         finally:
-            subprocess.run = _orig_subprocess_run_5_17
+            _run_capture = _orig_run_capture_5_17
             MODEL_LADDER = _orig_ladder
             _run_codex_json = _orig_run_codex_json5
             COMMAND = _orig_command5
@@ -3313,21 +3548,16 @@ def _self_check() -> int:
         # 且修復呼叫次數恰好 1 次（不可無限重試）。
         _calls_5_17c: list[str] = []
 
-        def _run_5_17c(cmd, **kw):
+        def _run_5_17c(cmd, *a, **kw):
             joined = " ".join(cmd)
             _calls_5_17c.append(joined)
-
-            class _P:
-                returncode = 0
-                stdout = json.dumps({"status": "ok"}) if "Repair" in joined else json.dumps({"status": "not_ok"})
-                stderr = ""
-
-            return _P()
+            status = {"status": "ok"} if "Repair" in joined else {"status": "not_ok"}
+            return 0, json.dumps(status), "", 4243
 
         def _fake_should_not_dispatch_5_17(prompt, cwd, timeout, result, model="", effort="", **kw):
             raise AssertionError("5.17③：preflight 失敗不該派工")
 
-        subprocess.run = _run_5_17c
+        _run_capture = _run_5_17c
         ROUTE_SSOT = str(_fake_route_5_17)
         MODEL_LADDER = []
         _run_codex_json = _fake_should_not_dispatch_5_17
@@ -3340,7 +3570,7 @@ def _self_check() -> int:
                 assert len(repair_calls) == 1, \
                     f"5.17③：修復呼叫次數應恰好 1 次（不可無限重試），got {len(repair_calls)}"
         finally:
-            subprocess.run = _orig_subprocess_run_5_17
+            _run_capture = _orig_run_capture_5_17
             MODEL_LADDER = _orig_ladder
             _run_codex_json = _orig_run_codex_json5
             COMMAND = _orig_command5
@@ -3362,21 +3592,15 @@ def _self_check() -> int:
     # 任何 SSOT 兩個進入點以外的命令（沒有自行終止行程的路徑）。
     _calls_5_17d: list[list[str]] = []
 
-    def _run_5_17d(cmd, **kw):
+    def _run_5_17d(cmd, *a, **kw):
         _calls_5_17d.append(list(cmd))
-
-        class _P:
-            returncode = 0
-            # 探針與修復都回報 PAUSE：port 被非預期行程持有／有活躍 session。
-            stdout = json.dumps({"status": "PAUSE", "reason": "owner_marker_or_active_session"})
-            stderr = ""
-
-        return _P()
+        # 探針與修復都回報 PAUSE：port 被非預期行程持有／有活躍 session。
+        return 0, json.dumps({"status": "PAUSE", "reason": "owner_marker_or_active_session"}), "", 4244
 
     def _fake_no_dispatch_5_17d(prompt, cwd, timeout, result, model="", effort="", **kw):
         raise AssertionError("5.17④：preflight 判定 PAUSE 時不該派工")
 
-    subprocess.run = _run_5_17d
+    _run_capture = _run_5_17d
     ROUTE_SSOT = str(_fake_route_5_17)
     MODEL_LADDER = []
     _run_codex_json = _fake_no_dispatch_5_17d
@@ -3394,7 +3618,7 @@ def _self_check() -> int:
                 tok in c for c in joined for tok in ("Stop-Process", "taskkill", "kill")
             ), f"5.17④：council.py 自身 MUST NOT 發出終止行程的命令，got {joined}"
     finally:
-        subprocess.run = _orig_subprocess_run_5_17
+        _run_capture = _orig_run_capture_5_17
         ROUTE_SSOT = _orig_route_ssot
         MODEL_LADDER = _orig_ladder
         _run_codex_json = _orig_run_codex_json5
@@ -3574,11 +3798,16 @@ def _self_check() -> int:
                 time.sleep(0.01)
             assert ready.exists(), "62：owned lease 測試 root 未進入 ready"
             gate.write_text("go", encoding="ascii")
-            _deadline = time.monotonic() + 3
-            while not child_pid_file.exists() and time.monotonic() < _deadline:
+            # 等「有內容」而非只等「檔案存在」：write_text 先建檔再寫，機器忙時中間那一瞬
+            # 讀到的是空字串、int() 會 ValueError（本輪加的 70b① fixture 放大了這個 race）。
+            _deadline = time.monotonic() + 5
+            while time.monotonic() < _deadline:
+                if child_pid_file.exists() and child_pid_file.read_text(encoding="ascii").strip():
+                    break
                 time.sleep(0.01)
-            assert child_pid_file.exists(), "62：owned lease 測試 child 未建立"
-            child_pid = int(child_pid_file.read_text(encoding="ascii"))
+            _pid_text = child_pid_file.read_text(encoding="ascii").strip() if child_pid_file.exists() else ""
+            assert _pid_text, "62：owned lease 測試 child 未建立（或 pid 檔未寫入）"
+            child_pid = int(_pid_text)
             _, _, cleanup_ok = lease.terminate_and_collect()
             assert cleanup_ok, "62：timeout cleanup 應收回 owned root/tree"
             _deadline = time.monotonic() + 2
@@ -3614,9 +3843,12 @@ def _self_check() -> int:
             "deadline = time.monotonic() + 3\n"
             "while not ready.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
             "gate.write_text('go', encoding='ascii')\n"
-            "deadline = time.monotonic() + 3\n"
-            "while not child_pid_file.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
-            "(state / 'pids').write_text(f'{lease.proc.pid},{child_pid_file.read_text(encoding=\"ascii\")}', encoding='ascii')\n"
+            "deadline = time.monotonic() + 5\n"
+            # 同 case 62：等內容不只等存在，否則忙碌時會把空字串寫進 pids
+            "while time.monotonic() < deadline:\n"
+            "    if child_pid_file.exists() and child_pid_file.read_text(encoding='ascii').strip(): break\n"
+            "    time.sleep(0.01)\n"
+            "(state / 'pids').write_text(f'{lease.proc.pid},{child_pid_file.read_text(encoding=\"ascii\").strip()}', encoding='ascii')\n"
             "while True: time.sleep(1)\n"
         )
         wrapper = subprocess.Popen(
@@ -3624,11 +3856,19 @@ def _self_check() -> int:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
+            # 同 case 62：等「兩個 pid 都寫進去」而非只等檔案存在（review R2 (4)：
+            # 原本只檢查 exists，忙碌時會拿到半寫入的內容再炸在 int()）。
             _deadline = time.monotonic() + 6
-            while not (state / "pids").exists() and time.monotonic() < _deadline:
+            _pids_txt = ""
+            while time.monotonic() < _deadline:
+                if (state / "pids").exists():
+                    _pids_txt = (state / "pids").read_text(encoding="ascii").strip()
+                    if _pids_txt.count(",") == 1 and all(v.strip() for v in _pids_txt.split(",")):
+                        break
                 time.sleep(0.02)
-            assert (state / "pids").exists(), "63：outer wrapper 未建立 lifecycle fixture"
-            root_pid, child_pid = [int(v) for v in (state / "pids").read_text(encoding="ascii").split(",")]
+            assert _pids_txt.count(",") == 1 and all(v.strip() for v in _pids_txt.split(",")), \
+                f"63：outer wrapper 未建立 lifecycle fixture（pids 內容={_pids_txt!r}）"
+            root_pid, child_pid = [int(v) for v in _pids_txt.split(",")]
             wrapper.kill()
             wrapper.wait(timeout=5)
             _deadline = time.monotonic() + 3
@@ -3760,9 +4000,11 @@ def _self_check() -> int:
     finally:
         _resolve_trusted_binary = _orig_resolver_70
     _orig_resolver_70b = _resolve_trusted_binary
-    _orig_subprocess_run_70 = subprocess.run
+    # fix-council-preflight-hang：spawn-guard 的 patch 目標跟著 preflight 換成 `_run_capture`，
+    # 否則這道保護會靜默失效（preflight 已不再直接呼叫 `subprocess.run`）。
+    _orig_run_capture_70 = _run_capture
     _resolve_trusted_binary = lambda name, env_path=None: None if name == "pwsh" else _orig_resolver_70b(name, env_path)
-    subprocess.run = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("70：pwsh 缺失時不應 spawn"))
+    _run_capture = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("70：pwsh 缺失時不應 spawn"))
     _orig_route_ssot_70 = ROUTE_SSOT
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -3774,8 +4016,191 @@ def _self_check() -> int:
             assert r_70.recovery.get("reason") == "pwsh_not_found", "70：應記錄 pwsh_not_found"
     finally:
         ROUTE_SSOT = _orig_route_ssot_70
-        subprocess.run = _orig_subprocess_run_70
+        _run_capture = _orig_run_capture_70
         _resolve_trusted_binary = _orig_resolver_70b
+
+    # 70b：fix-council-preflight-hang — `_run_capture` 的核心保證。
+    #
+    # ⚠️ review M-2 修正：**第一版的 fixture 是假綠**。當時只跑 `time.sleep(30)`，沒有孫程序
+    # 繼承 stdout/stderr handle，舊的 `subprocess.run(capture_output=True, timeout=2)` 實測也
+    # 只要 2.09s 就返回——那格根本測不到迴歸。真正的觸發條件是「子程序留下**繼承同一組 pipe
+    # handle 的常駐孫程序**」，所以 fixture 必須自己 spawn 一個孫程序（Popen 預設繼承父的
+    # stdout/stderr）。本格因此分兩步：先用對照組證明 fixture 真的能卡住舊實作，再驗新實作有界。
+    with tempfile.TemporaryDirectory() as _td_70b:
+        _fx_70b = Path(_td_70b) / "hang_fixture.py"
+        _fx_70b.write_text(
+            "import subprocess, sys, time\n"
+            # 孫程序繼承父的 stdout/stderr handle：pipe 因此等不到 EOF
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(25)'])\n"
+            "time.sleep(20)\n",
+            encoding="utf-8",
+        )
+        _old_70b = Path(_td_70b) / "old_impl.py"
+        _old_70b.write_text(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, r'{_fx_70b}'], capture_output=True, timeout=2)\n",
+            encoding="utf-8",
+        )
+
+        # ①-a 對照組：舊實作在此 fixture 下**必須**卡住。若它 8 秒內就返回，代表 fixture 沒有
+        #      命中觸發條件，這格等於沒測到東西——直接把測試判失敗，不要靜靜地假綠。
+        _ctl_70b = subprocess.Popen(
+            [sys.executable, str(_old_70b)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        )
+        try:
+            _ctl_70b.wait(timeout=8)
+            raise AssertionError(
+                "70b①-a：fixture 失效——舊 subprocess.run(capture_output,timeout=2) 竟在 8s 內返回，"
+                "代表沒造出繼承 handle 的孫程序，本格測不到迴歸"
+            )
+        except subprocess.TimeoutExpired:
+            _ctl_70b.kill(); _ctl_70b.wait()  # fixture 有效（舊實作確實卡住）
+
+        # ①-b 實驗組：同一個 fixture，新實作必須在設定秒數附近返回。
+        _t0_70b = time.monotonic()
+        try:
+            _run_capture([sys.executable, str(_fx_70b)], timeout=2)
+            raise AssertionError("70b①-b：逾時應拋 TimeoutExpired")
+        except subprocess.TimeoutExpired:
+            pass
+        _elapsed_70b = time.monotonic() - _t0_70b
+        assert _elapsed_70b < 8, \
+            f"70b①-b：逾時應在秒級返回（無界 drain 的迴歸），got {_elapsed_70b:.1f}s"
+
+    # ② 契約：回傳 4-tuple、pid 有值、universal-newlines 正規化（`\r\n` → `\n`）。
+
+    _rc_70b, _out_70b, _err_70b, _pid_70b = _run_capture(
+        # buffer.write：走 binary 避開 Windows text mode 把 `\n` 再轉成 `\r\n`（否則測的是
+        # 子程序的換行行為、不是 `_run_capture` 的正規化）。
+        [sys.executable, "-c", r"import sys; sys.stdout.buffer.write(b'a\r\nb\rc'); sys.stderr.buffer.write(b'e')"],
+        timeout=30, encoding="utf-8", errors="strict",
+    )
+    assert (_rc_70b, _out_70b, _err_70b) == (0, "a\nb\nc", "e"), \
+        f"70b②：contract 應為 (rc, 正規化 stdout, stderr)，got {(_rc_70b, _out_70b, _err_70b)!r}"
+    assert isinstance(_pid_70b, int) and _pid_70b > 0, f"70b②：pid 應可供 receipt 記錄，got {_pid_70b!r}"
+
+    # 70b③：Patch E 的兩段式處置。
+    #
+    # ⚠️ review M-3 修正：**第一版斷言「不該留下暫存檔」是錯的**。70b① 的 fixture 造出繼承
+    # handle 的孫程序後，`unlink` 必定失敗、`%TEMP%` 一定留下 `sle-cap-*`——這正是我們在追的
+    # 洩漏本身。所以正確的斷言不是「沒有殘留」，而是：
+    #   (i) 洩漏當下**被印成一行**（可見化，不是靜默）
+    #   (ii) 下次啟動時**真的被回收**（不累積）
+    # 前者靠 `_cleanup_capture_tempfile` 的 `[CAPTURE-LEAK]`，後者靠 `_reap_stale_capture_tempfiles`。
+    _capdir_70b = _capture_dir()
+    assert _capdir_70b is not None, "70b③：正常環境下專用暫存目錄應通過驗證"
+    _leaked_70b = sorted(_capdir_70b.iterdir())
+    assert _leaked_70b, \
+        "70b③：70b① 的 fixture 應造出至少一個刪不掉的暫存檔，否則代表 fixture 沒命中繼承條件"
+
+    # (i) review R2：洩漏必須**印得出來**，不能只是靜靜地留檔。直接餵一個「刪不掉」的
+    #     情境給 `_cleanup_capture_tempfile`（開著自己的 handle 就刪不掉），驗 marker 出現。
+    _io_70b = _gemini_io.StringIO()
+    _held_70b = tempfile.NamedTemporaryFile(dir=_capdir_70b, prefix="sle-cap-", suffix=".held", delete=False)
+    try:
+        _orig_stderr_70b = sys.stderr
+        sys.stderr = _io_70b
+        try:
+            _ok_70b = _cleanup_capture_tempfile(_held_70b.name)  # 不傳 close：handle 仍開著
+        finally:
+            sys.stderr = _orig_stderr_70b
+        assert _ok_70b is False and "[CAPTURE-LEAK]" in _io_70b.getvalue(), \
+            f"70b③(i)：刪不掉時必須印出 [CAPTURE-LEAK]，got ok={_ok_70b} out={_io_70b.getvalue()[:120]!r}"
+    finally:
+        _held_70b.close()
+        try:
+            os.unlink(_held_70b.name)
+        except OSError:
+            pass
+    _leaked_70b = sorted(_capdir_70b.iterdir())
+
+    # (i-b) review R2 X-1：reaper 的邊界是專用目錄，**不是檔名前綴**。目錄外同名檔不得被碰。
+    _decoy_70b = Path(tempfile.gettempdir()) / "sle-cap-not-ours.out"
+    _decoy_70b.write_text("someone else's file", encoding="utf-8")
+
+    # (ii) 孫程序此時多半已結束（fixture 的 sleep(25) 未必到期，所以只斷言「有回收動作、
+    #      且回收後不會比原本更多」；真正的不累積保證是每次啟動都跑一次）。
+    _reaped_70b = _reap_stale_capture_tempfiles()
+    _after_70b = sorted(_capdir_70b.iterdir())
+    assert len(_after_70b) <= len(_leaked_70b), \
+        f"70b③：回收後不該變多，before={len(_leaked_70b)} after={len(_after_70b)}"
+    assert _reaped_70b == len(_leaked_70b) - len(_after_70b), \
+        f"70b③：回收計數應與實際減少數一致，reaped={_reaped_70b} delta={len(_leaked_70b) - len(_after_70b)}"
+    try:
+        assert _decoy_70b.exists(), \
+            "70b③(i-b)：reaper 只該碰專用目錄，目錄外的同名檔 MUST NOT 被刪（ownership 邊界）"
+    finally:
+        _decoy_70b.unlink(missing_ok=True)
+
+    # 70b③(i-c)：review R3 X-1a — 目錄「裡面」也要有邊界。前綴不符的檔案、以及子目錄，
+    # reaper MUST NOT 碰（`mkdir(exist_ok=True)` 可能撿到早就存在、裡面有別人東西的目錄）。
+    _intruder_70b = _capdir_70b / "not-ours.txt"
+    _intruder_70b.write_text("someone else put this here", encoding="utf-8")
+    _subdir_70b = _capdir_70b / f"{_CAPTURE_PREFIX}subdir"
+    _subdir_70b.mkdir(exist_ok=True)
+    try:
+        _reap_stale_capture_tempfiles()
+        assert _intruder_70b.exists(), "70b③(i-c)：前綴不符的檔案 MUST NOT 被回收"
+        assert _subdir_70b.is_dir(), "70b③(i-c)：即使前綴相符，子目錄也 MUST NOT 被回收"
+    finally:
+        _intruder_70b.unlink(missing_ok=True)
+        _subdir_70b.rmdir()
+
+    # 70b③(ii)：fail-closed — 專用目錄驗不過時，reaper MUST NOT 刪任何東西。
+    _orig_capname_70b = _CAPTURE_DIR_NAME
+    _CAPTURE_DIR_NAME = "sle-council-capture-selfcheck-notadir"
+    _fakefile_70b = Path(tempfile.gettempdir()) / _CAPTURE_DIR_NAME
+    _fakefile_70b.write_text("我是檔案不是目錄", encoding="utf-8")  # mkdir 會 FileExistsError
+    try:
+        assert _capture_dir() is None, "70b③(ii)：同名的是檔案而非目錄時應 fail-closed 回 None"
+        assert _reap_stale_capture_tempfiles() == 0, "70b③(ii)：目錄不可信時 reaper 不得刪任何東西"
+        assert _fakefile_70b.exists(), "70b③(ii)：fail-closed 時 MUST NOT 動到那個同名檔"
+    finally:
+        _CAPTURE_DIR_NAME = _orig_capname_70b
+        _fakefile_70b.unlink(missing_ok=True)
+
+    # 70c：watchdog 在區塊正常結束時 MUST NOT 開火（否則每輪 preflight 都會被誤殺）。
+    with tempfile.TemporaryDirectory() as _td_70c:
+        with _preflight_watchdog(Path(_td_70c), "codex", 0.3):
+            pass
+        time.sleep(0.6)  # 超過 limit：若 done.set() 沒生效，這裡整個 process 已被 _exit
+        assert not (Path(_td_70c) / ".rsx" / "run" / "council" / "log.codex.jsonl").exists(), \
+            "70c：正常結束不該留下 watchdog 開火紀錄"
+
+    # 70d：review C-1/M-2 — watchdog **真的會開火**，而且開火時留下完整證據。
+    # 70c 只驗「不誤殺」，不驗「該殺時有殺」。這格在**隔離子程序**裡跑（watchdog 會 os._exit，
+    # 在本程序內測會把 self-check 一起帶走），斷言三件事：exit code = EXIT_PAUSE、
+    # receipt 帶得到 phase、暫存檔清單有被記錄下來。
+    with tempfile.TemporaryDirectory() as _td_70d:
+        _wd_70d = Path(_td_70d) / "watchdog_probe.py"
+        _wd_70d.write_text(
+            "import importlib.util, sys, time\n"
+            "from pathlib import Path\n"
+            f"spec = importlib.util.spec_from_file_location('c', r'{Path(__file__).resolve()}')\n"
+            "m = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(m)\n"
+            "with m._preflight_watchdog(Path(sys.argv[1]), 'codex', 0.5, phase='preflight'):\n"
+            "    time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        _p_70d = subprocess.run(
+            [sys.executable, str(_wd_70d), _td_70d],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert _p_70d.returncode == EXIT_PAUSE, \
+            f"70d：watchdog 開火應以 EXIT_PAUSE({EXIT_PAUSE}) 結束，got {_p_70d.returncode}"
+        assert "[ARM-UNAVAILABLE" in _p_70d.stderr, \
+            f"70d：開火應印出 ARM-UNAVAILABLE，got stderr={_p_70d.stderr[:200]!r}"
+        _wdlog_70d = Path(_td_70d) / ".rsx" / "run" / "council" / "log.codex.jsonl"
+        assert _wdlog_70d.exists(), "70d：開火前必須先寫 receipt（os._exit 不能靜默消失）"
+        _recs_70d = [json.loads(x) for x in _wdlog_70d.read_text(encoding="utf-8").splitlines() if x.strip()]
+        _fired_70d = [r for r in _recs_70d if r.get("status") == "watchdog_fired"]
+        assert len(_fired_70d) == 1, f"70d：應恰有一筆 watchdog_fired，got {len(_fired_70d)}"
+        assert _fired_70d[0].get("phase") == "preflight", \
+            f"70d：receipt 必須帶 phase 才能定位卡點，got {_fired_70d[0].get('phase')!r}"
+        assert _fired_70d[0].get("exit") == EXIT_PAUSE and "tempfiles_at_fire" in _fired_70d[0], \
+            f"70d：receipt 應含 exit 與暫存檔清單，got {sorted(_fired_70d[0])}"
 
     _orig_is_file_71 = Path.is_file
     Path.is_file = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("71：sanitizer 不得 I/O"))
@@ -3895,6 +4320,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_UNAVAILABLE
+    _reap_stale_capture_tempfiles()  # review M-3：回收前幾輪因 handle 被持有而刪不掉的暫存檔
     ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）")
     ap.add_argument("--arm", choices=["codex", "gemini", "claude"])
     ap.add_argument("--prompt-file")
