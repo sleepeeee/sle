@@ -46,7 +46,8 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        `phase` 判準，見 `_should_advance_rung`。
 
 ## Codex 臂模型降級階梯
-自動階梯固定為 `gpt-5.6-luna:high → gpt-5.6-terra:high`。命中可換級失敗類別（exit
+自動階梯固定為 `gpt-5.6-luna:max → gpt-5.6-terra:max`（`max` = luna 支援的最高 reasoning
+effort）。命中可換級失敗類別（exit
 3／4／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）才嘗試 Terra；兩級共用
 同一總時間預算。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
@@ -69,7 +70,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
                                  pin 生效時／階梯某級未寫 effort 時的回退值；例 xhigh
 - SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
 - SLE_CODEX_TIMEOUT_S=0          Codex 臂 hard timeout override；0＝沿用 caller --timeout
-- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/high → Terra/high
+- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/max → Terra/max
 - SLE_CODEX_MIN_RUNG_S=60        階梯剩餘預算低於此值時不開新級，直接結束並標示預算不足
 - SLE_HEADROOM_ROUTE_SSOT=""     Headroom route 的 PowerShell SSOT 絕對路徑；設定時
                                  `run_arm` 在階梯迴圈外執行一次 preflight（`_preflight_arm`／
@@ -173,12 +174,16 @@ SLE_CODEX_TIMEOUT_S = _safe_env_int("SLE_CODEX_TIMEOUT_S", 0)
 ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 
 
-# 第一級的 `("", "")` 是刻意的「不指定」：`_codex_argv` 對空 model/effort 不傳 `--model`
-# 與 `--config model_reasoning_effort`，該級直接沿用 `~/.codex/config.toml` 當下的模型與
-# reasoning effort。理由是 SLE 這層硬編模型會跟使用者切站後的 config.toml 脫節，而那正是
-# 2026-08-06「假熔斷」事故的形狀（殘留覆寫打到已下線模型、症狀偽裝成站方問題）。第二級保留
-# 具名 Terra 當備援——第一級真的失敗時仍有一個獨立席位，不會因為單一渠道掛掉就整臂消失。
-DEFAULT_MODEL_LADDER = [("", ""), ("gpt-5.6-terra", "high")]
+# 兩級都具名、都用該模型支援的最高 reasoning effort（`max`）：使用者 2026-09-19 明確要求
+# 「透過 SLE 呼叫的 Codex 一律 Luna、思考程度最大」。`max` 是 luna 支援清單裡的最高級
+# （`~/.codex/models_cache.json`：luna 支援 low/medium/high/xhigh/max，沒有 `ultra`）。
+# 此設定只作用於 SLE 呼叫的 codex 臂，MUST NOT 改寫使用者 `~/.codex/config.toml`——
+# 互動式 Codex 仍用使用者自己選的模型。
+# 第二級保留具名 Terra 當備援：第一級真的失敗時仍有一個獨立席位，不會因單一渠道掛掉就整臂
+# 消失。2026-08-06「假熔斷」事故的根因是「寫死單一模型且沒有備援」，不是「有模型偏好」；
+# 備援仍在，故不複製該失敗模式。翻案條件：luna 渠道再次整個掛掉且症狀偽裝成站方問題時，
+# 第一個要懷疑的就是這個 pin。
+DEFAULT_MODEL_LADDER = [("gpt-5.6-luna", "max"), ("gpt-5.6-terra", "max")]
 
 
 def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
@@ -186,7 +191,7 @@ def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
     if raw.strip():
         print(
             "[LADDER-DEPRECATED] SLE_CODEX_MODEL_LADDER 已退役；"
-            "自動階梯固定為「第一級沿用 ~/.codex/config.toml → 第二級 gpt-5.6-terra:high」。"
+            "自動階梯固定為「gpt-5.6-luna:max → gpt-5.6-terra:max」。"
             "如需單一模型驗證，請明確設定 SLE_CODEX_MODEL。",
             file=sys.stderr,
         )
@@ -3098,8 +3103,9 @@ def _self_check() -> int:
     # pin 生效的那一分支。真正的機器原始值留到本節結尾才還原。
     SLE_CODEX_MODEL = ""
 
-    # 40. 自動階梯只允許「沿用 config.toml → Terra/high」；舊 env 不得改變它。
-    assert _parse_model_ladder("") == DEFAULT_MODEL_LADDER, "自動階梯必須是 沿用 config.toml → Terra/high"
+    # 40. 舊 env 不得改變自動路由。（原本還有一條 `_parse_model_ladder("") == DEFAULT_MODEL_LADDER`，
+    # 2026-09-19 review 指出它是拿常數跟自己比、DEFAULT 改成什麼都會綠，反而讓人以為階梯值被驗過了；
+    # 階梯字面值由下面第 48 條負責、實際派工由 48b 負責，這裡只留真正在驗「舊值被忽略」的那條。）
     assert _parse_model_ladder("legacy:model") == DEFAULT_MODEL_LADDER, "舊 ladder 不得改變自動模型路由"
 
     # 41. _codex_argv 優先序（design D5，tasks 5.15）：pin 生效忽略傳入階梯 model/effort；
@@ -3278,19 +3284,46 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
-    # 48. 自動路由紅線：唯一內建階梯為「沿用 config.toml → Terra/high」，manifest 不得塞模型名。
+    # 48. 自動路由紅線：唯一內建階梯為「Luna/max → Terra/max」，manifest 不得塞模型名。
     _model_name_pattern = re.compile(r"gpt-5\.6-(luna|terra|sol)\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
     _module_level_src = _council_text[:_self_check_start]
-    assert DEFAULT_MODEL_LADDER == [("", ""), ("gpt-5.6-terra", "high")], \
-        "5.22：自動階梯必須固定 沿用 config.toml → Terra/high"
-    # 第一級為空＝該級不傳 --model / --config model_reasoning_effort，沿用 ~/.codex/config.toml。
-    assert _codex_argv("codex", model="", effort="").count("--model") == 0, \
-        "5.22：階梯第一級 MUST NOT 指定模型（沿用 config.toml）"
+    assert DEFAULT_MODEL_LADDER == [("gpt-5.6-luna", "max"), ("gpt-5.6-terra", "max")], \
+        "5.22：自動階梯必須固定 Luna/max → Terra/max"
+    # 兩級都具名：SLE 呼叫的 codex 臂不再沿用 ~/.codex/config.toml 的模型與 effort。
+    assert _codex_argv("codex", model="gpt-5.6-luna", effort="max").count("--model") == 1, \
+        "5.22：階梯第一級 SHALL 顯式指定 Luna"
     assert "gpt-5.6-sol" not in _module_level_src, \
         "5.22：council.py 自動路由不得含 Sol"
+
+    # 48b. 行為測試（review M-3）：上面幾條只比對常數，擋不住「run_arm 忘了把第一級傳下去」
+    # 這種回歸——那正是 2026-08-22～09-19 之間實際發生過的事。這條**不覆寫 MODEL_LADDER**，
+    # 用真正的預設值跑一次 run_arm，斷言第一級確實派出 Luna/max。
+    _seen_48b: list[tuple[str, str]] = []
+
+    def _fake_48b(prompt, cwd, timeout, result, model="", effort="", **kw):
+        _seen_48b.append((model, effort))
+        result.exit = 0
+        result.verdict_text = "預設階梯第一級行為測試、內容長度足夠通過長度閘門測試測試" * 2
+
+    _orig_ladder_48b = MODEL_LADDER
+    _orig_run_48b = _run_codex_json
+    _orig_command_48b = COMMAND
+    MODEL_LADDER = list(DEFAULT_MODEL_LADDER)
+    _run_codex_json = _fake_48b
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            COMMAND = "review"
+            rc = run_arm("codex", "p", Path(td), 1200)
+            assert rc == EXIT_OK, f"48b：預設階梯第一級成功應 EXIT_OK，got {rc}"
+            assert _seen_48b == [("gpt-5.6-luna", "max")], \
+                f"48b：未 pin 時 run_arm 第一級 SHALL 派出 Luna/max，got {_seen_48b}"
+    finally:
+        MODEL_LADDER = _orig_ladder_48b
+        _run_codex_json = _orig_run_48b
+        COMMAND = _orig_command_48b
     for _manifest_rel in (
         ".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
         "gemini-extension.json", "plugin.json",

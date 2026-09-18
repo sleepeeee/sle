@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.23",
+  "version": "0.8.24",
   "description": "v0.8.22：research-goal 重寫為列問題不列步驟——goal 正文以判別問題清單為單位、不排階段不指定方法，科研五問（可偽證假設／第一性原理約束／可觀測量與對照／探索性 vs 確認性／不確定度）＋兩個實質不同視角＋每題 muse 與結論前 review＋建卡後 drift-hunt 與卡片 review；砍掉票根七欄與 r 累計等流程會計、保留防造假，併回 goal-contract.md 成單檔。v0.8.21：修復 council 臂 preflight 卡死（實測 20.9 小時零輸出、既有兩道 timeout 都沒開火）——capture 改走暫存檔避開 Windows 逾時後的無界 pipe drain、preflight／repair 前後留含 child PID 的 phase receipt、watchdog 覆蓋子程序建立階段並轉可見 PAUSE，不重試不換臂。v0.8.20：research-goal 預設討論後交付可貼入新Claude對話的 /goal 指令，完成條件先行、4000字元驗長，區分提示詞設計與研究執行授權。v0.8.19：research-goal 強化研究途中 RAG／圖譜重查，保留當前輸入版本、來源新鮮度與決策影響票根。"
 }
