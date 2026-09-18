@@ -34,9 +34,19 @@ Reviewed: no | yes                 # Status 首次變為 concluded/promoted 時�
 ```markdown
 ---
 id: EXP-<NN>                      # 全域流水號；主代理串行分配（掃 experiments/ 現有卡含 status: running 者，取最大號 +1）
+parent: ""                        # 血緣：上一輪 decision: promote 的 EXP id；根卡／baseline 與 ad-hoc 單張卡留空
+                                   # 同 parent ＝同一個決策的互斥選項（兄弟、同一輪）；某輪出現 promote 贏家後，
+                                   # 下一輪 SHALL 掛在那張贏家底下，MUST NOT 跳過它指回更早的根卡
+                                   # 消融／網格／平行比對本來就是一整排同 parent 的兄弟，不必也 MUST NOT 硬掛成父子
 change: <openspec change name>    # ad-hoc 呼叫填 "ad-hoc"；升級為正式 change 後此欄 MUST NOT 改（歷史誠實）
 status: pending                   # pending | running | done | failed | aborted | interrupted
                                    # 狀態機：pending→running→done|failed|aborted；running→interrupted→（恢復）running
+decision: ""                      # 收卡（status 轉 done／failed／aborted 任一）時填終態三選一：promote | refill | stop
+                                   # promote=這張勝出、成為下一輪的 parent
+                                   # refill=答到了但沒明顯贏家、開同 parent 的下一張兄弟卡
+                                   # stop=達標、觸發 stop_rule、放棄（aborted），或沒有後續延續意圖（隨手單張實驗屬此）
+                                   # 「這次 run 什麼都沒答到」不是終態決策：走 status: interrupted 修好重跑，
+                                   # 每次修復重跑 SHALL 在觀察欄記一行（第幾次、為什麼沒答到），連兩次沒答到 SHALL 停下問 user
 mode: exploratory                 # exploratory | confirmatory —— 深度分級（六問全過或僅①②）見 skills/exp/SKILL.md 設計站
 gpu_hours: 0.0
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
@@ -98,8 +108,10 @@ notes: ""
 ## 規則
 
 1. **狀態機與永不刪**：`pending → running → done|failed|aborted`；`running → interrupted →（恢復）running`。放棄的實驗改 `status: aborted`，**MUST NOT 刪檔**。
-2. **一實驗一資料夾**：`experiments/EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；`results/` 為重產物（checkpoint／曲線／env.txt）SHALL gitignore，卡本體進 git 可追溯。
-3. **n 分級與 Finding 門檻**：n<3 標 `tentative`、`supports_findings` SHALL 為空、MUST NOT 在對話中當確認性結論陳述；exploratory 結果 MUST NOT 升格為確認性主張。
-4. **repro 零人工**：四欄由 AI 跑實驗當下代填；`data_version` 依資料量級選對 hash 策略（見欄位註解），MUST NOT 事後補。
-5. **prereg 時序誠實**：confirmatory 卡 SHALL 先 commit（開卡＋prereg）再跑，使 prereg 與結果分屬不同 commit（時序證據）；完整跑前檢查步驟見 `skills/exp/SKILL.md` 第 3 步。
-6. **完整慣例在 skill**：設計站六問 → 開卡 → 跑（含背景生命週期）→ 收卡的完整流程與三紅線，見 `${CLAUDE_PLUGIN_ROOT}/skills/exp/SKILL.md`；本檔只定 schema。
+2. **已回答的卡凍結**（永不刪的另一半：永不刪管不准消失、凍結管不准竄改）：卡被 run 回答後（`status` 轉 `done`／`failed`／`aborted`），`prereg` 三欄、`config.yaml`、結果欄（`runs`／結果表／觀察）**MUST NOT 再改**；要試新變體 SHALL 開 child 卡（`parent` 指向被凍結那張）。被回答**前**（`pending`／`running`／`interrupted`）可自由改，含資源重評後改參數沿用同卡續跑。例外（metadata 回寫、非結果改寫）：`integrated_in` 的 ship 幂等回寫、`supports_findings`／`next` 引用回填、純錯字訂正。
+3. **變體落點（差異必須留得住）**：卡與卡的差異 SHALL 全部可從卡本身重建——落在進 git 的 `config.yaml`／程式碼，或**原樣抄進卡的「設定」段的完整執行指令**（argparse 型專案用 `--lr 3e-4` 這種顯式參數傳超參是可以的）。MUST NOT 用環境變數前綴（`LR=3e-4 python train.py`）或任何沒被抄進卡的臨時參數——那些值不在 `repro.code_commit`、不在 `config.yaml`、也不在卡上，這張卡就重現不了、跟兄弟卡也不能比。換 entrypoint／框架／資料管線這種結構性改動＝換一條實驗線，開新根卡。
+4. **一實驗一資料夾**：`experiments/EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；`results/` 為重產物（checkpoint／曲線／env.txt）SHALL gitignore，卡本體進 git 可追溯。
+5. **n 分級與 Finding 門檻**：n<3 標 `tentative`、`supports_findings` SHALL 為空、MUST NOT 在對話中當確認性結論陳述；exploratory 結果 MUST NOT 升格為確認性主張。
+6. **repro 零人工**：四欄由 AI 跑實驗當下代填；`data_version` 依資料量級選對 hash 策略（見欄位註解），MUST NOT 事後補。
+7. **prereg 時序誠實**：confirmatory 卡 SHALL 先 commit（開卡＋prereg）再跑，使 prereg 與結果分屬不同 commit（時序證據）；完整跑前檢查步驟見 `skills/exp/SKILL.md` 第 3 步。
+8. **完整慣例在 skill**：設計站六問 → 開卡 → 跑（含背景生命週期）→ 收卡的完整流程與三紅線，見 `${CLAUDE_PLUGIN_ROOT}/skills/exp/SKILL.md`；本檔只定 schema。

@@ -15,6 +15,7 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 - **卡片＝交付物**：整理文獻＝讀全文建卡、**到卡片為止**；產出全文 md（含圖資產）是管線的一部分，是否灌進 chunk-RAG 由專案的 profile 契約決定（2026-08-09 使用者已知情拍板，取代舊「❌ 禁整批 PDF 灌全文 chunk-RAG」紅線）。
 - **分層取細節**：之後要卡片以下的細節 → 卡片搜尋 → 讀候選 PDF（秒級）→ 單篇 PaddleOCR-VL 轉檔＋cache → 跨論文 chunk Q&A 是例外非預設。
 - **禁直接餵 PDF 進對話**（G2）：主代理只讀卡的常駐層。
+- **識別碼誠實**：卡片、run log 與對話裡出現的 DOI／arXiv id／標題 SHALL 來自工具實際回傳（`aero search`／`aero download`／`lit_openalex.py`）或 `.rsx/literature/` 既有卡，MUST NOT 憑記憶或推測重建；查不到就寫查不到，MUST NOT 補一個格式正確、看起來合理的 id——那種假 id 比沒有 id 更難被抓到。與下方「SEARCH_FAILED 判定」互補：那條管查不到時不准當成文獻不存在，這條管查不到時不准自己生一個。
 
 ## 管線（八步）
 
@@ -55,7 +56,7 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
   ```
   C:/aeroscholar-cli/.venv/Scripts/aero.exe download "<doi>" --auto-browser -o "<cwd>/.rsx/literature/pdfs"
   ```
-  （DOI 與輸出路徑**必加引號**——DOI 可含 `&` 等 shell 字元、cwd 可含空格。）
+  （DOI 與輸出路徑**必加引號**——DOI 可含 `&` 等 shell 字元、cwd 可含空格。**無 DOI 的候選**傳它原本有的識別碼即可——arXiv id 或原始 URL——MUST NOT 為了套進這個指令範例而組裝一個假 DOI，見開頭「識別碼誠實」紅線。）
   **`--auto-browser` 必帶**（完整 chain httpx→CDP→Playwright；預設只走 httpx、出版商反爬 403 幾乎全滅——2026-07-02 dogfood 實測 MDPI OA 都 403、加旗標後 CDP Fetch 攔截成功）。CDP 需 debug Chrome :9222——先 `curl -s http://localhost:9222/json/version`，不通照全域瀏覽器路由規則自行啟動 debug Chrome（`chrome.exe --remote-debugging-port=9222 --user-data-dir="D:\ChromeDebug" ...`）。
   單篇 **90s 超時**（Bash timeout 前綴；完整 chain 比純 httpx 慢、60s 偶爾不夠）；超時／失敗計 paywall 或 extract-failed。
 - **下載熔斷**：連續 3 篇失敗／超時 → 停剩餘下載（此時多半斷網）、剩餘候選有摘要走 abstract-only／無摘要計 failed、run log 標下載熔斷點。

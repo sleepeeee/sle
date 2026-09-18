@@ -94,7 +94,7 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」。普通完成摘要不入 Finding，那會變成 RAG 噪音。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`。
 - **推翻原假設或方向轉向**：Finding 標 `status: disproved`、被取代的 ADR 標 `status: superseded`。誠實記，不藏。
 - **ADR / REF 兜底**：架構級決策 plan 階段沒記、或實作中才學到的可重用知識，在這裡補（照 `templates/adr.md`、`templates/ref.md`）。
-- **實驗彙整**（`experiments/` 存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出三項——死路清單（failed/aborted，或 done 但無 Finding/next 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要表（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`，之後的 ship 才不會重複彙整。結果落既有載體（對話總結＋log.md＋達門檻的 Finding），不另建彙整檔，也不改 EXP 卡的結果欄。
+- **實驗彙整**（`experiments/` 存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出三項——死路清單（failed/aborted，或 done 但無 Finding/next 引用**且沒有任何卡以它為 `parent`**——有子卡或 `decision: promote` 就不是死路，MUST NOT 因為贏家卡自己的 `next` 沒回填就把它列進去）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要表（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`，之後的 ship 才不會重複彙整。結果落既有載體（對話總結＋log.md＋達門檻的 Finding），不另建彙整檔，也不改 EXP 卡的結果欄。
 - ID 接該專案 `.rsx` 既有流水（max+1），填模板必要欄即可，不回填雙向 crossref。
 - 沒有符合門檻的發現就不寫檔，留誠實的 commit message 與一句話即可。
 - **BACKLOG parking**：冒出「值得做但現在不做」的 follow-up → 記 `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。

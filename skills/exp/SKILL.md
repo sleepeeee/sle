@@ -41,10 +41,15 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 - **編號**：主代理**串行分配**——掃 `experiments/` 現有卡（含 `status: running` 者）取最大號 +1；背景 run 進行中 MUST NOT 並行開第二張卡搶號。
 - 建 `experiments/EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；照 `${CLAUDE_PLUGIN_ROOT}/templates/exp.md` 填必要欄。
+- **血緣 `parent:`**：這張卡延續哪張卡的結論就填那張的 id；該實驗線的第一張（通常 `baseline: true`）與 ad-hoc 單張隨手實驗留空。判準一句——說得出「這張建立在那張的結論之上」→ 那張就是 `parent`；說不出、兩張只是同一個問題的不同答案 → 兩張**同 `parent`**、彼此是兄弟。
+- **有贏家就往下接**：一輪＝同 `parent` 的那幾張（同一個決策的互斥選項）。某一輪已經出現 `decision: promote` 的贏家後，下一輪 SHALL 掛在那張贏家底下，**MUST NOT 跳過它、把 `parent` 指回更早的根卡**——那等於白跑上一輪。若一輪跑完真的沒有贏家可 promote，SHALL 在卡的觀察欄寫明為什麼（都沒過門檻／彼此無差異），MUST NOT 靠一直開兄弟卡把這件事拖著。
+  **一輪可以很寬**：消融實驗、超參數網格、多模型平行比對，本來就是同一個決策下的一整排兄弟，全部同 `parent` 完全正確，**MUST NOT 為了讓樹看起來有深度而硬把互不相依的實驗掛成父子**——假血緣比扁平更糟。
 - `change:` 欄語意：change 內執行填 change name；ad-hoc 填 `"ad-hoc"`——**升級為正式 change 後此欄 MUST NOT 改**（歷史誠實：它就是 ad-hoc 時期跑的；不移檔，與永不刪原則一致，見下「升級路徑」）。
 - confirmatory 缺 prereg 任一欄 → 依第 1 步規則自動降級 exploratory、卡 `mode` 同步改。
 
 ## 3. 跑
+
+> **變體落點（開跑前先確認）**：卡與卡的差異 SHALL 全部可以只看卡就重建——落在進 git 的 `config.yaml`／程式碼，或**把完整執行指令原樣抄進卡的「設定」段**（argparse 型專案用 `python train.py --lr 3e-4` 這種顯式參數傳超參，是可以的，抄進去就行）。MUST NOT 用環境變數前綴（`LR=3e-4 python train.py`）或任何沒被抄進卡的臨時參數——那個值不在 `repro.code_commit`、不在 `config.yaml`、也不在卡上，這張卡重現不了、跟兄弟卡也不能比，等於架空 repro 四欄。至於換 entrypoint、換框架、換資料管線這種結構性改動，那是換了一條實驗線：開新的根卡（`parent` 留空）、目的段寫明與舊線的關係，MUST NOT 在既有樹中途悄悄換掉。
 
 ### ① 跑前 commit 檢查（confirmatory 卡 SHALL 最先做——放在本步驟開頭顯眼位置，防埋在中間被注意力漏掉）
 
@@ -84,6 +89,14 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - **誠實記錄**：失敗與異常照寫觀察欄；訓練失敗走 **debug 5 步**（dataset→比值→collapse→物理對齊→prior work），MUST NOT 直覺調參。
 - **三層驗證**（E5）：引用新公式或量化 claim → 第一手來源 → ≥2 獨立交叉 → 主動列反例證偽。
 - **G2 上下文紀律**：主代理讀卡本體結論，MUST NOT 讀 `results/` 原始大檔；日後要稽核曲線／checkpoint 細節 → checkout 對應 `repro.code_commit` 重跑，卡本身只記統計摘要。
+- **截斷不是不存在**：只讀尾段正是上一條的要求，所以「那段裡沒看到」MUST NOT 當成「沒發生」的證據。要在卡上寫「全程無 OOM／無 NaN／未 collapse」這類否定斷言，SHALL 先對整檔針對性搜尋（如 `grep -c "OOM\|NaN" results/train.log`）並在觀察欄記下查了什麼、命中幾筆；沒查就照實寫「尾段未見、未全檔查證」。
+- **先問這次答到了沒**：跑掛、指標根本沒記到、變體其實沒生效 → 這次 run **什麼都沒答到**，不是收卡：卡標 `status: interrupted`、在觀察欄**追加一行帶序號的記錄**（`repair #1：<為什麼沒答到>`），修好重跑。判斷「這是第幾次」SHALL 先讀觀察欄既有的 `repair #` 行、不靠記憶（跨 session、跨天的背景訓練很常見）；**同一張卡累到 `repair #2` 還是沒答到，SHALL 停下把兩次失敗攤給 user 裁定**，MUST NOT 自行發動第三次。
+  沒答到的 run **仍然 SHALL 記進 `runs`** 並標「無效：<原因>」——runs 全記紅線不因「這次不算數」而豁免，MUST NOT 用「變體沒生效」當理由把不利的 run 從清單裡拿掉。
+- **決策三選一（填 `decision` 欄）**：`status` 轉 `done`／`failed`／`aborted` 任一都 SHALL 填 `decision`（放棄的卡填 `stop`——**MUST NOT 靠標 `aborted` 跳過決策與上面的修復上限**），三選一——
+  - `promote`：這張明顯勝出 → 它成為下一輪的 `parent`（下一輪的新卡 `parent` 填它）。
+  - `refill`：答到了但沒有明顯贏家 → 開同 `parent` 的下一張兄弟卡，試這個決策的另一個選項。
+  - `stop`：達到 `prereg.success_threshold`、觸發 `stop_rule`、同一輪連三次沒進展，或這張卡本來就沒有後續延續意圖（隨手單張實驗屬此）→ 停，結論收進 Finding。
+- **卡凍結**：`status` 轉 `done`／`failed`／`aborted` 後，`prereg`／`config.yaml`／結果欄 MUST NOT 再改——要試新變體 SHALL 開 child 卡（`parent` 指向它）。被回答**前**（含 `interrupted` 續跑、E10 重評後改參數）不受此限；`integrated_in` 回寫、引用回填、錯字訂正屬 metadata 例外。
 - 收卡後 **commit 該卡**（更新落 git；`results/` 本身 gitignore、不進）。
 
 ## 三紅線（SHALL、純紀律 A——零機械驗證器，`/sle:review` 抽查兜底）
