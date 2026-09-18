@@ -29,7 +29,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 .codex-plugin/   plugin.json                        Codex manifest；hooks 指向 hooks/claude-codex-hooks.json
 gemini-extension.json + stage_gemini_extension.py  Gemini 專用 staging
 plugin.json + hooks.json                            AGY manifest 與 hook
-skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/autopilot/research-goal/SKILL.md + about/SKILL.md
+skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/autopilot/research-goal/SKILL.md + about/SKILL.md
                                                     既有三階段、審查/工具/託管與研究情境協調入口；about 為跨切設計參考
                  research-goal/references/goal-contract.md  長goal契約、科學證據及雙臂focus
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）

@@ -72,6 +72,9 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 ### ④ 背景生命週期（通知驅動收卡，非阻塞乾等）
 
+> **log 要印什麼才算證據**：`results/train.log` 是這張卡日後唯一可稽的現場。**發出訓練指令時**（不是改別人的訓練腳本）SHALL 順手包一層：開頭 echo 一次執行身分——哪張 EXP 卡、`repro.code_commit`、本次 seed、與 baseline 的關鍵參數差異；結尾 echo 一行可 grep 的結構化最終指標（例如 `RESULT primary_metric=0.8123 seed=3 epochs=40`）；預估超過十分鐘的訓練另 SHALL 有週期性軌跡行（每 N step 一行），不能只有最後一個數字。
+> **這是啟動時的包裝慣例，不是收卡的放行條件。** 用現成開源腳本、log 只有 `Validation mAP: 0.85` 這種自由格式時：照樣從 log 讀出結果填進 `runs`（**runs 全記紅線優先**，MUST NOT 因為格式不合就少記一筆，更 MUST NOT 叫使用者把跑了幾小時的訓練重跑一次），只在觀察欄照實寫一行「本次無結構化結果行，結果由人工判讀尾段」當作這張卡的已知弱點。下一張卡再把包裝補上。
+
 - **短實驗**（≤10 分鐘級）：當前回合同步等待完成即可。
 - **長訓練**：背景 Bash 發出（訓練指令 SHALL 重導向 `> results/train.log 2>&1`——防完成時大量 stdout 灌爆對話）→ **task_id 記入卡 frontmatter**（多實驗並行時對應完成通知用）→ 卡標 `status: running` → **結束當前回合、釋放控制權**（不阻塞乾等——工具等待有 10 分鐘級上限，且阻塞期間 user 無法互動；`TaskOutput(block=true)` 只適合 review 那種分鐘級場景，訓練場景硬等會撐不住）。
 - **完成通知**＝執行環境的背景任務完成通知（Claude Code harness 內建、任務結束自動送達，非新機制）；通知到達 SHALL 讀 `results/` 實際產物（結構化結果＋log 尾段，MUST NOT 全文讀入大 log）**才**收卡。**MUST NOT 發出即視為成功、MUST NOT 未讀 results/ 就填結果。**
