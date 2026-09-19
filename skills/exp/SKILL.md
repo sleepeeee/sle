@@ -42,6 +42,8 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 > **換別的檢定就 SHALL 自己算那個檢定的下限**，MUST NOT 把這張表當成「所有檢定在小 n 都不能用」——有母數檢定換來的是分布假設，那些假設在 n=3 同樣無法檢驗，該質疑的是假設而不是搬錯一張表。
 > 驗證指令（表上的數字都出自這一行，換檢定就改這一行自己重算）：`python -c "from scipy.stats import wilcoxon; import numpy as np; print([wilcoxon(np.arange(1.,n+1.), alternative='two-sided', method='exact').pvalue for n in range(3,7)])"`
 
+> **問④再加一件事：同一輪同時檢定多個 metric 或多組設定時的多重比較校正。** `mode: confirmatory` 的卡若在同一輪對多個 metric 或多組設定各跑一次顯著性檢定（例如 5 個下游任務各測一次），SHALL 明寫用了什麼多重比較校正（Bonferroni、Benjamini-Hochberg FDR 等）或說明為何不需要（例如只有一個預先鎖定的 primary metric、其餘為 exploratory 陳述）。MUST NOT 讓「多個檢定裡剛好有一個 p<0.05」被直接寫成「確認顯著」——那是假陽性率隨檢定數上升的必然結果，不是訊號。
+
 > **問⑤ 先問一句：算 n 的時候，一個獨立單位是什麼？** SHALL 明寫獨立單位（晶圓／批次／樣本／小圖）。**處理施加在哪個層級，獨立複製就在哪個層級**——一片晶圓切出的 500 個小圖，若前處理是施加在整片晶圓上，n 是 1 不是 500。拿 500 去算顯著性會得到憑空長出來的信心（假複製）。
 > 這跟既有的「切分策略申報」是**兩個不同的錯**：那條管洩漏（同一片同時進 train 與 test），本條管**假 n**（把非獨立的重複量測當成獨立樣本）。**MUST NOT 以「已申報 by-wafer 切分」代替本問**——切分對了，n 照樣可能算錯一個數量級。
 
@@ -113,6 +115,8 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - **截斷不是不存在**：只讀尾段正是上一條的要求，所以「那段裡沒看到」MUST NOT 當成「沒發生」的證據。要在卡上寫「全程無 OOM／無 NaN／未 collapse」這類否定斷言，SHALL 先對整檔針對性搜尋（如 `grep -c "OOM\|NaN" results/train.log`）並在觀察欄記下查了什麼、命中幾筆；沒查就照實寫「尾段未見、未全檔查證」。
 - **先問這次答到了沒**：跑掛、指標根本沒記到、變體其實沒生效 → 這次 run **什麼都沒答到**，不是收卡：卡標 `status: interrupted`、在觀察欄**追加一行帶序號的記錄**（`repair #1：<為什麼沒答到>`），修好重跑。判斷「這是第幾次」SHALL 先讀觀察欄既有的 `repair #` 行、不靠記憶（跨 session、跨天的背景訓練很常見）；**同一張卡累到 `repair #2` 還是沒答到，SHALL 停下把兩次失敗攤給 user 裁定**，MUST NOT 自行發動第三次。
   沒答到的 run **仍然 SHALL 記進 `runs`** 並標「無效：<原因>」——runs 全記紅線不因「這次不算數」而豁免，MUST NOT 用「變體沒生效」當理由把不利的 run 從清單裡拿掉。
+- **保留測試集與假設鎖定**：`mode: confirmatory` 涉及調參或搜尋（反覆調超參數、架構變體、prompt 措辭去提升某個 metric）時，SHALL 區分 **dev 評估**（過程中可反覆查看、用來決定下一步）與**保留測試評估**（只在最終合併/宣告勝出時用一次，MUST NOT 在調參過程中被查看或當搜尋訊號）。dev 表現好、保留測試沒過關，不是「還沒調好」，是訊號被搜尋過程利用（過擬合到 dev）——SHALL 誠實記錄這個落差，MUST NOT 隱藏或重跑保留測試直到過關。
+  這不新增任何超越既有機制的重跑許可：「指標卡住不動」若導致 run 完全沒答到（跑掛、沒記到、變體沒生效），走上面的 `repair #N`；run 本身有效但指標不支持假設或不如預期，不適用 `repair`，SHALL 依下面的三選一正常收卡，要試下一個設定 SHALL 開新卡走 `parent` 血緣，MUST NOT 把「指標卡住、想換個設定」當「無效 run」對已回答的卡發動 `repair`（違反下面的卡凍結）。執行者 MUST NOT 在同一張卡的觀察欄事後把假設改寫成一個更容易成立的說法、藉此宣稱原假設驗證通過；假設不成立時 MUST NOT 填 `promote`——依後續意圖填 `stop`（終止這條線或另起新線）或 `refill`（同一輪嘗試替代假設），真的要驗證一個實質不同的假設 SHALL 開新卡並以 `parent` 記錄血緣。
 - **決策三選一（填 `decision` 欄）**：`status` 轉 `done`／`failed`／`aborted` 任一都 SHALL 填 `decision`（放棄的卡填 `stop`——**MUST NOT 靠標 `aborted` 跳過決策與上面的修復上限**），三選一——
   - `promote`：這張明顯勝出 → 它成為下一輪的 `parent`（下一輪的新卡 `parent` 填它）。
   - `refill`：答到了但沒有明顯贏家 → 開同 `parent` 的下一張兄弟卡，試這個決策的另一個選項。

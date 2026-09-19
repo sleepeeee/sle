@@ -22,6 +22,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:autopilot` | 離場託管（**僅使用者顯式呼叫、僅 Claude Code**） | 使用者要去睡覺／離開，但手上的 change 還沒做完時喊。接管 `plan` 續跑與 `ship`（**不接 `explore`**——待辦來自 `tasks.md`，方向仍由使用者拍板）；原本要問使用者的岔路改呼叫 `council.py` 取兩個異質臂的**顧問**意見後主代理自己拍板並記錄採納方／證據／異議。卡住時同一項目連 3 輪無實質改善才降級（換路徑 → 換項目 → 全部窮盡才停手）。**權限止於改工作樹檔案**：不 commit、不寫 git index、不 archive、不 push；`ship` 只跑到第 4 步 `openspec validate`。收尾給「做了什麼／卡在哪／替你做過哪些決定／改了哪些檔／未存檔」。**沒有防謊報機制**——早上靠 diff 對帳，不是讀它的敘述 |
 | `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：八條鐵則**依場景分級**（發表圖全嚴；簡報與診斷圖放寬尺寸／輸出格式／圖上標題三條，但數字有出處、說明 seed 數、軸標單位、禁彩虹色階、字體一致五條不放寬）、三個落點（實驗圖進 `experiments/EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
 | `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 收尾 |
+| `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與既有 FAIL→PAUSE（兩次門檻）、`/sle:exp` debug 5 步分工，不重疊。不落檔、不參與 ship 收尾 |
 
 ## 結構
 
@@ -30,7 +31,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 .codex-plugin/   plugin.json                        Codex manifest；hooks 指向 hooks/claude-codex-hooks.json
 gemini-extension.json + stage_gemini_extension.py  Gemini 專用 staging
 plugin.json + hooks.json                            AGY manifest 與 hook
-skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/autopilot/research-goal/SKILL.md + about/SKILL.md
+skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/debug/autopilot/research-goal/SKILL.md + about/SKILL.md
                                                     既有三階段、審查/工具/託管與研究情境協調入口；about 為跨切設計參考
                  research-goal/references/goal-contract.md  長goal契約、科學證據及雙臂focus
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）

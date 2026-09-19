@@ -23,6 +23,15 @@ rsx 把工作流複雜化 100 倍——schema／gate／checkbox／ledger／enum�
 
 **時間分配理想：80% 想清楚 / 探索邊界 / 建計劃，20% 做。**
 
+## 房規：打不通就留空值，不冒充過關
+
+任何檢查、探測、審查或評分機制遇到自己打不通（工具不可用、逾時、無法判定）時，SHALL 誠實記錄為未知／未查證，MUST NOT 用預設值或樂觀假設冒充已過關。這條不是新規則，是把 SLE 裡已經散落在好幾個地方的同一個原則明文命名，供之後新寫 skill 對照：
+
+- `arm-failure-diagnosis` 的健康探針——`council.py` 拿到探針輸出後**原樣攤出**，MUST NOT 解析、MUST NOT 依內容自動修復，探針本身失敗時也只是註記說明，MUST NOT 反過來遮蔽被診斷的問題。
+- `/sle:exp` 收卡——查不到某現象（如 OOM）就寫「未查證」，MUST NOT 寫成「已確認不存在」；`ddof` 等變異定義沒寫清楚就是沒寫清楚，不能用「數字看起來差不多」放過。
+
+翻案條件：這條被證明形同虛設（大家照樣冒充過關卻沒人發現）時，才考慮加機械檢查頂上。
+
 ## 流程哲學：review 阻擋、drift-hunt 提供資訊
 
 | 工具 | 在幹嘛 | 在流程裡的地位 |
@@ -55,6 +64,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 | `/sle:exp` | 陪一個實驗走完一生：設計站六問 → 開卡 → 跑 → 收卡 | 專案根 `experiments/` |
 | `/sle:fig` | 把結果畫成圖、或把圖放進報告／知識卡之前的八條鐵則、落點與 caption 寫法 | 圖（PDF＋SVG）＋產生它的腳本，落 `experiments/EXP-NN_<slug>/figures/` 或 `.rsx/knowledge/figures/<slug>/` |
 | `/sle:autopilot` | 使用者離場時接管 `plan` 續跑與 `ship`（**不接 `explore`**）；岔路改呼叫 `council.py` 取兩個異質臂的顧問意見後主代理拍板。**僅使用者顯式呼叫、僅 Claude Code** | 只改工作樹檔案，不 commit／archive／push；收尾報告列做了什麼／卡點／決策／改動檔 |
+| `/sle:debug` | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構 | 不落檔；值得記的教訓照一般門檻寫 Finding/REF |
 
 muse 跟 review 用同一套 council 基建但姿態相反：review 批判、出 verdict、擋放行；muse 補角度、不下判斷。muse 的輸出不自動寫進任何決策資產——外部模型講的「某個面向」可能是憑印象捏造的，要使用者過濾過才算數。
 
