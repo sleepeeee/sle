@@ -31,7 +31,7 @@ argument-hint: '<這張圖要說什麼（一句話的主張）>'
 2. **輸出向量——但點多到會卡就不要。** 圖表（軸、線、文字）SHALL 輸出 PDF（給文件用）＋ SVG（給預覽／markdown 用）；點陣化的圖表是缺陷，一放大就糊。PNG 只給真的是點陣的內容：照片、樣本影像網格、像素級熱圖。**例外（照實記，不是偷懶）**：資料點多到向量檔會大到卡住編輯器或瀏覽器（晶圓上數萬顆 die 的散佈圖、點雲）時，SHALL 改輸出高解析 PNG（≥300 dpi）並在 caption 或腳本註解寫明為何用點陣。**簡報例外**：PowerPoint 對 PDF 支援差，投影片用圖出 PNG（≥300 dpi）即可。
 3. **每個數字都來自實際跑出來的結果。** 只能取自 EXP 卡的 `runs`／`results/` 或既有知識卡裡有出處的數字。**MUST NOT 畫憑印象、憑合理推測、或四捨五入後就忘了原值的數字**，也 MUST NOT 把合成的示範資料留在會交付的腳本裡。這條是既有 `runs 全記` 紅線在圖上的延伸。
 4. **發表圖不要 `ax.set_title`。** 有 caption 的地方，標題是 caption 的工作，圖上再放一次是重複又吃垂直空間；多圖組合用 (a)(b) panel 標號指名。**簡報例外**：投影片與診斷圖**沒有 caption 這個位置**，這時 title SHALL 存在——台下三秒內要知道這張在講什麼，靠的就是它。
-5. **畫出不確定度，或明說沒有。** 一個 seed 是軼事不是結果。SHALL 畫跨 seed 的區間（mean ± std 或 95% CI）並在 caption 寫明 seed 數；只有一次 run 就照實寫「單一 seed」，MUST NOT 用畫法暗示跑了很多次。對應 EXP 卡的 confidence 分級（n<3 → tentative）。
+5. **畫出不確定度，或明說沒有。** 一個 seed 是軼事不是結果。SHALL 畫跨 seed 的區間（mean ± std 或 95% CI）並在 caption 寫明 seed 數；只有一次 run 就照實寫「單一 seed」，MUST NOT 用畫法暗示跑了很多次。對應 EXP 卡的 confidence 分級（n<3 → tentative）。畫 std 時**用哪個 `ddof` SHALL 與卡上記的一致**（預設 `ddof=1`），並在 caption 寫明——`numpy.std` 預設是 `ddof=0`，直接畫會跟卡上的數字對不起來。
 6. **軸要標單位。** 「Loss」是標籤；「step」沒說是 optimizer step 還是 token 數就不是。
 7. **色盲與灰階安全。** MUST NOT 用 `jet`／`rainbow`／`hsv`——它們會在資料裡憑空造出結構。順序型資料用 `viridis`／`cividis`，發散型用 `RdBu`，分類用色盲安全的離散色盤，並且讓線條同時靠**線型或標記**區分，不是只靠顏色。
 8. **同一份產出裡所有圖用同一套無襯線字。** 刻度字會印到 5-8pt，無襯線比較耐。整份文件的圖要一致，包含流程圖。

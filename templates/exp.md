@@ -64,6 +64,7 @@ repro:                            # 跑實驗時 AI 順手擷取代填，人零�
   env_lock: results/env.txt       # pip freeze + CUDA 版本；指標路徑，不內嵌內容
 runs: []                          # 每 run 一項：{seed, primary_metric 值, 其他 metrics}；SHALL 全記（長度 ≥ seeds 長度，禁挑 seed）
                                    # confidence 依 n：n<3 → tentative｜3≤n<5 → low｜n≥5 → standard（DRL 類從嚴 n≥10）
+                                   # 報 std 時註明 ddof（0=母體／1=樣本），同一份產出全程用同一個；混用在小 n 下系統性偏差且不報錯
 next: ""                          # optional：後續 EXP id 或建議文字；死路彙整的豁免信號
 created: <YYYY-MM-DD>
 ---
@@ -76,7 +77,7 @@ created: <YYYY-MM-DD>
 <只寫差異；全 config 在同資料夾 config.yaml>
 
 ## 結果（關鍵數字表）
-<mean±std（n≥3）+ confidence 標籤；引用 prereg 外指標必標 exploratory>
+<mean±std（n≥3）+ confidence 標籤，**std 要註明 ddof=0 或 1**；引用 prereg 外指標必標 exploratory；n≤5 做成對比較時另列兩組原始點列與逐 seed 差值>
 
 ## 觀察（誠實記錄，含失敗）
 <失敗與異常照寫；訓練失敗走 debug 5 步：dataset→比值→collapse→物理對齊→prior work，禁直覺調參>

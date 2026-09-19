@@ -107,7 +107,7 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 
   不要 Read 整個 log.md 再拼接寫回——log.md 大的時候會踩到工具截斷，尾部歷史被靜默抹掉。
 
-- **版本化分發產物**：專案含 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身有四份宿主 manifest（`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`），version 須同時 bump 到同一版號，缺一份該宿主就載到舊版；description 各宿主自行維護，不必逐字同步。沒 bump 的話分發快取不會更新，改動不會生效。
+- **版本化分發產物**：專案含 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身有四份宿主 manifest（`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`），version 須同時 bump 到同一版號，缺一份該宿主就載到舊版。**description 也 SHALL 四份同步**（外加 `.claude-plugin/marketplace.json`）——它是各宿主唯一對外可見的變更說明，不同步就會對外宣告這一版其實沒有的東西（2026-09-19 實測踩過：規則刪掉了，五份 description 還在宣告它存在，兩席審查同時抓到）。**description 內容 SHALL 與最終實作核對過**，不能只驗五份彼此相同。沒 bump 的話分發快取不會更新，改動不會生效。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 
 ## 7. 兜底索引

@@ -31,6 +31,20 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 ① 要回答什麼（一句、可偽證形式）② 變因（改什麼／量什麼／固定什麼）③ 對照（跟誰比——基線落點）④ n（幾個 seed；n<3 只能當線索）⑤ 混淆（切分／洩漏）⑥ 可行性（可偵測性＋資源預算）。
 
+> **問④ 先問一句：這個 n 撐得起你要用的判準嗎？** 要用任何檢定宣稱顯著之前，SHALL 先算**那個檢定在這個 n 下的最小可能 p 值**。這個下限**依檢定而定、不能互相套用**：無母數的成對 Wilcoxon signed-rank 只用差值的符號與秩，n 太小時排列數就不夠，最小可能 p 有硬下限；而有母數的成對 t 檢定吃差值的大小，效應夠大時 n=3 也能到 p≈3e-5（實測差值 `[10.0, 10.1, 10.2]`）。所以下面這張表**只適用於成對 Wilcoxon**：
+>
+> | n | 3 | 4 | 5 | 6 |
+> |---|---|---|---|---|
+> | 雙尾最小可能 p | 0.25 | 0.125 | 0.0625 | 0.03125 |
+>
+> 所以**用成對 Wilcoxon 時，n≤5 MUST NOT 以雙尾 p 值宣稱顯著**——那不是「沒達到」，是數學上不可能達到，跑完再發現等於白燒 GPU。改報**兩組各自的原始點列**（候選 `[88.2, 89.1, 86.5]`、baseline `[87.0, 87.5, 85.0]`）**加上逐 seed 的成對差值**（`Δ = [+1.2, +1.6, +1.5]`）——只給一組 `runs` 不算數，成對比較的資訊在差值裡。MUST NOT 只報 mean±std（n=3 的 std 本身極不穩定）。要用 p 值宣稱就把 n 提到 6 以上，或換一個不靠 α=0.05 的判準。
+> **配對憑什麼成立**：逐 seed 差值 SHALL 以**相同的 seed 值**互相對應——候選卡與 baseline 卡的 `repro.seeds` SHALL 是同一組值（其餘隨機性由此被控制住）。**兩卡 seeds 不同就 MUST NOT 稱為「成對」**，只能各自報原始點列、不宣稱配對關係。按陣列順序硬湊出來的 Δ 表沒有統計意義。
+> **換別的檢定就 SHALL 自己算那個檢定的下限**，MUST NOT 把這張表當成「所有檢定在小 n 都不能用」——有母數檢定換來的是分布假設，那些假設在 n=3 同樣無法檢驗，該質疑的是假設而不是搬錯一張表。
+> 驗證指令（表上的數字都出自這一行，換檢定就改這一行自己重算）：`python -c "from scipy.stats import wilcoxon; import numpy as np; print([wilcoxon(np.arange(1.,n+1.), alternative='two-sided', method='exact').pvalue for n in range(3,7)])"`
+
+> **問⑤ 先問一句：算 n 的時候，一個獨立單位是什麼？** SHALL 明寫獨立單位（晶圓／批次／樣本／小圖）。**處理施加在哪個層級，獨立複製就在哪個層級**——一片晶圓切出的 500 個小圖，若前處理是施加在整片晶圓上，n 是 1 不是 500。拿 500 去算顯著性會得到憑空長出來的信心（假複製）。
+> 這跟既有的「切分策略申報」是**兩個不同的錯**：那條管洩漏（同一片同時進 train 與 test），本條管**假 n**（把非獨立的重複量測當成獨立樣本）。**MUST NOT 以「已申報 by-wafer 切分」代替本問**——切分對了，n 照樣可能算錯一個數量級。
+
 - **`mode: exploratory`**：①② 必過即可開跑，③-⑥ 有想到就填、不強制。
 - **`mode: confirmatory`**：六問全過才開卡；缺任一 → **明示降級** exploratory（對話中告知缺哪欄、補齊可升格——非 silent 降、亦非強制中斷詢問）。
 - prereg 三欄（`primary_metric` / `success_threshold` / `stop_rule`）＝問①③的設計結論落檔，不是與設計脫節的額外填表義務。
@@ -64,6 +78,7 @@ git rev-parse HEAD                                  # → repro.code_commit
 # data_version：合成 = hash(生成參數+seed)；真實 <1GB = 逐檔 sha256 聚合；≥1GB = 檔名+size manifest hash
 pip freeze > results/env.txt                         # → repro.env_lock；另補一行 CUDA 版本：有 nvidia-smi 則 `nvidia-smi --query-gpu=driver_version,cuda_version --format=csv,noheader`，無 GPU（CPU-only 實驗）則記 "N/A"
 # seeds：本次計畫要跑的 seed 清單，先寫入卡 repro.seeds
+# 這張卡之後要跟 baseline 做成對比較 → SHALL 直接沿用 baseline 卡的 repro.seeds 原值（同一組 seed 才配得起來）
 ```
 
 ### ③ 可偵測性 / 資源前置檢查（E10）
@@ -88,7 +103,8 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 ## 4. 收卡
 
 - **runs 全記紅線（禁挑 seed）**：卡 SHALL 記錄全部 run（`runs` 長度 ≥ `repro.seeds` 長度）；MUST NOT 只記結果好看的子集。
-- **結果報告**：mean±std ＋ confidence 標籤（n<3 → `tentative`；3≤n<5 → `low`；n≥5 → `standard`；DRL 類從嚴 n≥10）。
+- **結果報告**：mean±std ＋ confidence 標籤（n<3 → `tentative`；3≤n<5 → `low`；n≥5 → `standard`；DRL 類從嚴 n≥10）。寫下 std 之前先確認用的是哪個 `ddof`，見下一條。
+- **變異定義要一致、而且寫出來**：同一份產出（同一張卡、同一份報告、同一篇論文的同一張表）裡所有標準差 SHALL 用**同一個 `ddof`**，並在卡上註明用的是哪一個。母體標準差（`ddof=0`，`numpy.std` 的預設）與樣本標準差（`ddof=1`）在小 n 下差距很大，混用會系統性偏差、而且**不會有任何報錯**。科學報告預設用**樣本標準差（`ddof=1`）**——它才是變異的無偏估計；特別注意 `numpy.std` 預設是 `ddof=0`、`pandas.std` 預設是 `ddof=1`，同一份分析混用兩個函式就會混到兩種定義。這條的實測案例（同一篇論文的手算與表格混用、n=5 低估變異約 10-13%）記在本次 change 的 ADR，不在此重述。
 - **誠實記錄**：失敗與異常照寫觀察欄；訓練失敗走 **debug 5 步**（dataset→比值→collapse→物理對齊→prior work），MUST NOT 直覺調參。
 - **三層驗證**（E5）：引用新公式或量化 claim → 第一手來源 → ≥2 獨立交叉 → 主動列反例證偽。
 - **G2 上下文紀律**：主代理讀卡本體結論，MUST NOT 讀 `results/` 原始大檔；日後要稽核曲線／checkpoint 細節 → checkout 對應 `repro.code_commit` 重跑，卡本身只記統計摘要。
@@ -108,7 +124,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 2. **prereg 先行**：`mode: confirmatory` SHALL 開卡時填齊三欄（防事後補標準）；時序證據見第 3 步①「跑前 commit 檢查」。
 3. **baseline 強制**：新 `primary_metric` 的**第一個非-baseline 的**（此「非-baseline 的」限定防自我阻擋遞迴——`baseline: true` 的卡自身不受此檢查）confirmatory EXP 前 SHALL 存在 `baseline: true` 且 `status: done` 的同 metric EXP（至少 trivial 基線：majority-class 或 random；建議另含一個傳統方法）；無 baseline 的效果宣稱 SHALL 標明「未與基線比較」。
 
-抽查物證＝卡 frontmatter 保留 seeds/runs 原始值；`/sle:review` 具體查法見 `review.md`。**翻案條件**：dogfood 或日常實證 AI 漏記／作弊 → 加回機械單卡自驗（否決過的 B-2 方案，30-50 行）。
+抽查物證＝卡 frontmatter 保留 seeds/runs 原始值，**加上卡本體註明的 `ddof`**（在卡文，不在 frontmatter）；`/sle:review` 具體查法見 `skills/review/SKILL.md` 與 `sle-exp` spec 的「review 實驗抽查」段。**翻案條件**：dogfood 或日常實證 AI 漏記／作弊 → 加回機械單卡自驗（否決過的 B-2 方案，30-50 行）。
 
 ## 升級路徑（ad-hoc → 正式 change）
 
