@@ -45,6 +45,8 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 > **問⑤ 先問一句：算 n 的時候，一個獨立單位是什麼？** SHALL 明寫獨立單位（晶圓／批次／樣本／小圖）。**處理施加在哪個層級，獨立複製就在哪個層級**——一片晶圓切出的 500 個小圖，若前處理是施加在整片晶圓上，n 是 1 不是 500。拿 500 去算顯著性會得到憑空長出來的信心（假複製）。
 > 這跟既有的「切分策略申報」是**兩個不同的錯**：那條管洩漏（同一片同時進 train 與 test），本條管**假 n**（把非獨立的重複量測當成獨立樣本）。**MUST NOT 以「已申報 by-wafer 切分」代替本問**——切分對了，n 照樣可能算錯一個數量級。
 
+> **問③ 分清基線與負控制**：基線（baseline）答的是「效能贏過誰」；負控制答的是「怎麼排除不是目標機制造成的訊號」，兩者是不同問題。`mode: confirmatory` 的卡若涉及機制或因果宣稱，SHALL 額外明確負控制設計——走過與處理組相同的流程、只在目標機制那一步刻意不啟動；MUST NOT 把既有的 `baseline: true` 卡直接當成已經做過負控制。
+
 - **`mode: exploratory`**：①② 必過即可開跑，③-⑥ 有想到就填、不強制。
 - **`mode: confirmatory`**：六問全過才開卡；缺任一 → **明示降級** exploratory（對話中告知缺哪欄、補齊可升格——非 silent 降、亦非強制中斷詢問）。
 - prereg 三欄（`primary_metric` / `success_threshold` / `stop_rule`）＝問①③的設計結論落檔，不是與設計脫節的額外填表義務。
@@ -134,3 +136,4 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 - 卡 ＋ `config.yaml` ＋（如有）`results/` 落 `experiments/EXP-NN_<slug>/`；卡本體 commit 入 git（`results/` gitignore）。
 - `/sle:ship` 收尾會掃 `experiments/` 做死路彙整＋升級評估＋比較摘要表（見 `ship.md`）；`change: ad-hoc` 的卡由之後任一 change 的 ship 順手蓋棺一次（`integrated_in` 幂等標記）。
+- **收卡後提示下一步**：結果需要畫成圖或放進報告／知識卡時，SHALL 指向 `/sle:fig`；不需要視覺化的卡收完即結束，不強迫接續。

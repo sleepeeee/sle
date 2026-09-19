@@ -147,3 +147,4 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 - 卡片＋run log 落 `.rsx/literature/`（含 `figures/<cid>/` 與 `manifest.json`）；有 `scripts/rag_profiles.py` 契約的專案可查詢：`python scripts/rag_profiles.py query <profile> "<問題>"`；無此契約的專案索引已於步驟 8 略過，改以卡片搜尋／grep 取代。
 - 總結＋對帳數字攤給 user。之後同主題細節 → 先卡片搜尋再按需讀 PDF（L3），不重跑本 command。
+- **提示下一步**：文獻支持的假設要驗證時，SHALL 指向 `/sle:exp`；多主題文獻要匯總判斷方向時，SHALL 指向 `/sle:research-goal`。純入庫、暫無後續判斷需求的呼叫不強迫接續。
