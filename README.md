@@ -11,7 +11,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | skill | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
-| `/sle:research-goal` | 研究情境協調 | 從研究交接完整盤點RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案；**預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字，只有使用者明示在本對話執行才接既有plan／ship**。Claude 的 condition 正文長度≤4000字元（不含 `/goal` 前綴），且完成條件先行；正文的SLE／科學／雙臂／RAG／卡片要求由接收者執行。每研究子階段muse＋review、單層最多五輪、透明有限補位；分層理論與實驗、合格負結果、知識卡／本機提交／歸檔及索引各自留證。不是autopilot；只讀或只要提示詞時不啟動執行。各研究階段、假設/方法或結果更新、分支切換與結論/交接前，持續查RAG內容與圖譜關係，並記錄本輪決策影響。 |
+| `/sle:research-goal` | 研究情境協調（生成者） | 從研究交接完整盤點 RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案；**預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字，只有使用者明示在本對話執行才接 plan／ship**。goal 正文只放問題、什麼答案算數、不准碰什麼，外加逐字帶入的 `sle:rigor` 核心段與研究專屬固定句；condition 全文 ≤4000 字元且完成條件先行，交付前只做生成者自檢。接收者以「題」為單位執行：每題 muse、任何主張被採用前 review、每題最多五輪不重置、持續查 RAG 與圖譜、積極建卡，細則在 `/sle:research-run`。不是 autopilot；只讀或只要提示詞時不啟動執行。 |
 | `/sle:explore` | 想清楚 | 六動作全跑、無快速通道：意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → `/sle:muse` 召異質視角 → 定案。出口列出這次實際查了什麼、問了什麼（對話為主、高閾值 offer REF）|
 | `/sle:plan` | 定計劃 | 先用 `opsx:propose` 建立／接續相符的 OpenSpec change（不得跳過）→ 每輪 `drift-hunt`（只提供資訊）→ 對抗式 `review`（唯一阻擋點）；全席 `PROCEED` 可提前結束，最多五輪（**autopilot 期間輪數上限不適用**）。第五輪（autopilot 期間改為達降級門檻時）只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後自動接 `/sle:ship`；高風險或方向不明則 `PAUSE`，不逐輪詢問使用者。|
 | `/sle:ship` | 做+收尾 | 七步序列建立在 OpenSpec 生命週期上：`opsx:apply`（debug 根因順序 / FAIL→PAUSE，含 `/sle:exp` 路由、預設派便宜模型 executor）→ `/sle:review` 審實作 → `/sle:drift-hunt` 掃漂移 → `openspec validate --strict` → `opsx:sync`/`archive` → 產出捕捉（含實驗彙整、manifest 版本核對）→ commit → RAG 索引（**autopilot 期間只跑到第 4 步 `validate` 為止，不 sync／archive／commit／索引**）|
@@ -23,6 +23,8 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：八條鐵則**依場景分級**（發表圖全嚴；簡報與診斷圖放寬尺寸／輸出格式／圖上標題三條，但數字有出處、說明 seed 數、軸標單位、禁彩虹色階、字體一致五條不放寬）、三個落點（實驗圖進 `experiments/EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
 | `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 收尾 |
 | `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與既有 FAIL→PAUSE（兩次門檻）、`/sle:exp` debug 5 步分工，不重疊。不落檔、不參與 ship 收尾 |
+| `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的防錨定與證據紀律正本：至少兩個競爭解釋、兩個視角、三個退一步時點、找方法（先借鑑專業做法再設計）、通用五問、分析習慣（先看原始資料、正控制、敏感度、效應量、事前驗屍）、證據與誠實。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
+| `/sle:research-run` | 研究執行流程記帳（被 goal 載入） | 研究 goal 接收者與 execute 模式的流程細則：SLE 路由（改程式走 plan／ship、實驗走 exp、文獻 lit、除錯 debug、出圖 fig、卡住找 muse）、審查輪次與分帳、卡點證據、RAG／圖譜票根、積極沉澱、結果區塊與總表 |
 
 ## 結構
 
@@ -31,9 +33,8 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 .codex-plugin/   plugin.json                        Codex manifest；hooks 指向 hooks/claude-codex-hooks.json
 gemini-extension.json + stage_gemini_extension.py  Gemini 專用 staging
 plugin.json + hooks.json                            AGY manifest 與 hook
-skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/debug/autopilot/research-goal/SKILL.md + about/SKILL.md
+skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/debug/autopilot/research-goal/research-run/rigor/SKILL.md + about/SKILL.md
                                                     既有三階段、審查/工具/託管與研究情境協調入口；about 為跨切設計參考
-                 research-goal/references/goal-contract.md  長goal契約、科學證據及雙臂focus
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）
                  about/references/{council,rsx-exchange}.md  council 基建與 .rsx 交換契約細節
 scripts/         sle_init.py sle_upgrade.py council.py prepend_log.py lit_openalex.py
@@ -52,7 +53,7 @@ README.md  CLAUDE.md                                （無 SOP.md——跨切內
 
 ## 安裝
 
-研究交接可呼叫 `/sle:research-goal <交接內容或檔案>`。預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字；只有使用者明示在本對話執行才接plan／ship。Claude 的 condition 正文長度≤4000字元（不含 `/goal` 前綴），且完成條件先行；正文的SLE／科學／雙臂／RAG／卡片要求由接收者執行。原生 `/goal` 由宿主實際能力決定，不支援時明示使用Markdown契約。完整說明見 [research-goal](skills/research-goal/SKILL.md)。技能是提示層契約，不是新增的機械閘門或自動復活服務。
+研究交接可呼叫 `/sle:research-goal <交接內容或檔案>`。預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字；只有使用者明示在本對話執行才接 plan／ship。Claude 的 condition 正文長度 ≤4000 字元（不含 `/goal` 前綴），且完成條件先行。分工：[research-goal](skills/research-goal/SKILL.md) 生成 goal，[rigor](skills/rigor/SKILL.md) 是思考素養正本（核心段逐字進 goal），[research-run](skills/research-run/SKILL.md) 是接收者的流程記帳（每題 muse 與 review、SLE 路由、票根、沉澱）。原生 `/goal` 由宿主實際能力決定，不支援時明示使用 Markdown 契約。技能是提示層契約，不是新增的機械閘門或自動復活服務。
 
 ```bash
 /plugin marketplace add C:/sle

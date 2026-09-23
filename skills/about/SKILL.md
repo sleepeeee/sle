@@ -49,11 +49,13 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 
 ## 研究情境協調入口
 
-[`/sle:research-goal`](../research-goal/SKILL.md) 將研究交接轉為完整goal與預核分支；**預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字，只有使用者明示在本對話執行才接既有explore→plan→ship**，不是新的runner或autopilot。Claude 的 condition 正文長度≤4000字元（不含 `/goal` 前綴），且完成條件先行；正文的SLE／科學／雙臂／RAG／卡片要求由接收者執行。每次先完整盤點本地/外部證據、雙臂思考、白話三方案及推薦，**等待使用者核准方向、範圍與分支**才執行；只讀/只要提示詞的指示優先。各研究階段、假設/方法或結果更新、分支切換與結論/交接前，持續查RAG內容與圖譜關係，並記錄本輪決策影響。
+[`/sle:research-goal`](../research-goal/SKILL.md) 是研究的**生成者**：先完整盤點本地／外部證據、雙臂思考、白話三方案及推薦，**等待使用者核准方向、範圍與分支**，再交付一段可貼入新 Claude 對話的單一 `/goal` 文字；只有使用者明示在本對話執行才接既有 explore→plan→ship，不是新的 runner 或 autopilot。goal 正文只放要回答的問題、什麼答案算數、不准碰什麼，外加兩段逐字帶入的固定部分（`sle:rigor` 核心段＋研究專屬固定句，合計 ≤2000）；condition 全文 ≤4000 字元（不含 `/goal` 前綴）且完成條件先行。交付前只做生成者自檢四項，不對最終文字跑開放式對抗審查。只讀／只要提示詞的指示優先。
 
-每個研究子階段均用muse與review，plan既有同版同scope票根可復用；科研結果還需科學focus與實讀證據，code-only審查不能代替。此入口採有限五輪及resume剩餘預算、透明補位，詳見skill；不改其他caller規則。分層理論、觀測映射、對照與不確定度形成EXP設計，事後探索不得冒充事前確認。假設未成立、工具故障、流程完成與索引健康分開記。
+研究以「題」為單位：接收者每題至少跑一次 muse，任何主張（含會被後續依賴的中間主張）被採用前過 review，科研結果還需科學 focus 與實讀證據，code-only 審查不能代替。每題最多五輪、拆題改名或 resume 都不重置，研究預算與 plan 自身輪次分帳。每題開工或恢復、假設／方法或結果更新、分支切換與結論／寫卡前，持續查 RAG 內容與圖譜關係並記錄對決策的影響。改程式走 plan／ship、實驗走 `/sle:exp`。假設未成立、工具故障、流程完成與索引健康分開記。這些流程細則由 [`/sle:research-run`](../research-run/SKILL.md) 承載。
 
 只有明示在本對話執行時，核准goal正文才沿plan放入OpenSpec design.md、步驟放tasks.md；預設交付的單一 `/goal` 文字不在此處執行。status/log及EXP保留過程與恢復點，具價值成果在一般ship按既有模板形成ADR/REF/Finding等。本機精確scope提交與完成後歸檔，不自動push。所有操作仍受宿主權限與專案更嚴格的asset/RAG/資料規則限制。
+
+[`/sle:rigor`](../rigor/SKILL.md) 與 [`/sle:research-run`](../research-run/SKILL.md) 是**被載入的技能**，不列入下方工具型 skill 表：rigor 是跨情境的思考素養正本（防錨定、找方法、五問、分析習慣、證據與誠實），由 explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入，只改變那一刻怎麼想，不改任何流程或輪次；research-run 是研究 goal 接收者與 execute 模式的流程記帳（SLE 路由、審查輪次、票根、沉澱、總表）。
 
 ## 工具型 skill（不參與 ship 收尾）
 
@@ -80,7 +82,7 @@ muse 跟 review 用同一套 council 基建但姿態相反：review 批判、出
 | LIT 卡 + RUN log | `/sle:lit` | 批量入庫是該 skill 本職，非 offer 制 |
 | EXP 卡 | `/sle:exp` | 開實驗就開卡，過程層永不刪 |
 | 圖與產生它的腳本 | `/sle:fig` | 要畫圖才產；不是 offer 制，但也不自動產——有東西要畫才畫 |
-| 研究goal契約與核准分支 | 預設 `/sle:research-goal` 只交付單一 `/goal`；明示本對話執行時 → `/sle:plan` | design/tasks為執行依據，status/log保存階段與分支；知識卡仍沿各自門檻與一般ship捕捉 |
+| 研究goal契約與核准分支 | 預設 `/sle:research-goal` 只交付單一 `/goal`；明示本對話執行時 → `/sle:plan` | 接收者執行期即積極沉澱：結論、失敗經驗與附證據的卡點都建卡或更新舊卡（依 `sle:research-run`），status/log 保存題目進度與分支 |
 
 各資產的 schema 與寫法在 explore / plan / ship / lit 各自檔內，刻意各描述一遍。
 
