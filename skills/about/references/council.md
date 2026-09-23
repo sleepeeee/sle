@@ -57,7 +57,7 @@ env | grep ^SLE_ | sort
 ### 兩個最有用的欄位
 
 - **`turn_failed_reason`**：臂被判失敗時優先記錄**上游回報的實際錯誤訊息**（codex 讀 `error.message`、gemini 讀 `result.error`），不是空泛的 status 列舉值。出現在失敗時的 stderr 與結構化 log，**排障第一手線索**。
-- **`LADDER-SUMMARY`**：stderr 的逐級摘要（model／effort／死法／耗時）。兩級都具名（Luna/max → Terra/max），摘要直接看得到打的是哪個模型。兩級死法相同 ⇒ 路由或站方問題；第二級通過 ⇒ 是 luna 的單一渠道問題。**被時間預算截斷的級（`budget_exhausted`）不列入這個比對**，它根本沒跑。
+- **`LADDER-SUMMARY`**：stderr 的逐級摘要（model／effort／死法／耗時）。兩級都具名（gpt-6-luna/max → Terra/max），摘要直接看得到打的是哪個模型。兩級死法相同 ⇒ 路由或站方問題；第二級通過 ⇒ 是 luna 的單一渠道問題。**被時間預算截斷的級（`budget_exhausted`）不列入這個比對**，它根本沒跑。
 
 ## 路徑解析
 
@@ -80,9 +80,9 @@ env | grep ^SLE_ | sort
   要把外部 session trace、精確 PID／parent PID 與 process tree 當成額外 evidence，不能宣稱 council log
   已完整涵蓋整個 process tree。
 
-- **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；未設定時走下面的自動階梯（Luna/max → Terra/max），不讀使用者的 `~/.codex/config.toml`。
-- **codex 臂模型降級階梯**：自動路由固定「第一級 Luna/max →
-  第二級 Terra/max」（`max` = luna 支援清單裡的最高 reasoning effort，2026-09-19 起；在此之前第一級是沿用 `~/.codex/config.toml`）；命中「換級失敗類別」（exit
+- **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；未設定時走下面的自動階梯（gpt-6-luna/max → Terra/max），不讀使用者的 `~/.codex/config.toml`。
+- **codex 臂模型降級階梯**：自動路由固定「第一級 gpt-6-luna/max →
+  第二級 Terra/max」（`max` = luna 支援清單裡的最高 reasoning effort，2026-09-19 起、2026-09-23 第一級改為 gpt-6-luna；在此之前第一級是沿用 `~/.codex/config.toml`）；命中「換級失敗類別」（exit
   3／4／6／7 一律換級；exit 5 只在 verdict 為空時換；exit 8 只在 `phase != "PAUSE"` 時換——分界
   是「這一級有沒有產出答案」，不是 exit code 本身）才改用 Terra。兩級共用呼叫端傳入的總上限，
   剩餘低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）不開新級，並明確記錄預算不足。`SLE_CODEX_MODEL`
@@ -90,7 +90,7 @@ env | grep ^SLE_ | sort
   後忽略，不能靜默改用 Sol 或其他模型。
 - **gemini 臂**：`agy --output-format stream-json` 走 Python stdlib `subprocess.Popen`，不依賴 `pywinpty`；JSONL events 提供即時 liveness，最終 `result.response` 作 verdict。同時做 prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。臂被判定失敗（`turn.failed`／`result.status` 命中失敗值）時，`turn_failed_reason` 會優先記錄上游回報的實際錯誤訊息（codex 讀 `error.message`、gemini 讀 `result.error`），不是只記一個空泛的 status 列舉值——這個欄位會出現在失敗時的 stderr 輸出與結構化 log，是排障第一手線索。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
-- **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳；`SLE_CODEX_TIMEOUT_S=0` 預設沿用 caller `--timeout`。階梯兩級都自帶 model 與 effort（Luna/max → Terra/max，2026-09-19 起），所以未 pin 時 `SLE_CODEX_REASONING_EFFORT` **不會生效**——「該級自帶 effort 優先」的優先序使然。要當次調低強度只能同時設 `SLE_CODEX_MODEL`（pin），代價是停用階梯、失去 Terra 備援。
+- **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳；`SLE_CODEX_TIMEOUT_S=0` 預設沿用 caller `--timeout`。階梯兩級都自帶 model 與 effort（gpt-6-luna/max → Terra/max，2026-09-19 起），所以未 pin 時 `SLE_CODEX_REASONING_EFFORT` **不會生效**——「該級自帶 effort 優先」的優先序使然。要當次調低強度只能同時設 `SLE_CODEX_MODEL`（pin），代價是停用階梯、失去 Terra 備援。
 - **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。
 - **structured trace**：`.rsx/run/council/traces/<ts>-<arm>.log`，含 token usage。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
 - **per-arm log**：`.rsx/run/council/log.<arm>.jsonl`，避免雙臂並行寫入 race。`council.py --merge-log` 原生合併寫主 `.rsx/run/council/log.jsonl`（固定枚舉 codex/gemini/claude、排除 muse 行、以 ts 去重），不要主代理手動讀寫合併。

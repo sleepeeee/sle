@@ -123,7 +123,7 @@ gemini extensions link $stage
 | `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
 | `SLE_CODEX_TIMEOUT_S` | `0` | Codex 臂 hard timeout 覆寫；0 代表沿用 caller `--timeout`。慢模型可拉高，避免超時後誤降級 |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-5.6-luna:max` → `gpt-5.6-terra:max`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級共用一個整臂總預算——`SLE_CODEX_TIMEOUT_S` 有設定時以它為總預算，否則沿用呼叫端 `--timeout` |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-6-luna:max` → `gpt-5.6-terra:max`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級共用一個整臂總預算——`SLE_CODEX_TIMEOUT_S` 有設定時以它為總預算，否則沿用呼叫端 `--timeout` |
 | `SLE_CODEX_MIN_RUNG_S` | `60` | 階梯剩餘預算低於此值時不開新級，直接結束並標示「因預算不足跳過」（不偽裝成全敗） |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 

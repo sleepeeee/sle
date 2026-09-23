@@ -46,7 +46,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。若使用者明確把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 Luna/max → 第二級 Terra/max（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——兩級共用一個硬上限；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時提早結束而非硬撐開新的一級。
+不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。若使用者明確把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 gpt-6-luna/max → 第二級 Terra/max（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——兩級共用一個硬上限；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時提早結束而非硬撐開新的一級。
 
 **監看**：兩臂唯一的 mid-run 觀察窗口是 live log，不是 council.py 的 stdout。muse 顯式傳 `--command muse`，所以檔名帶前綴：
 
