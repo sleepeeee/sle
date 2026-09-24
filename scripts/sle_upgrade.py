@@ -287,7 +287,7 @@ def _update_existing_claude_awareness(root: Path, ver: str) -> None:
 
     重用既有 _BEGIN_RE / _END_RE / _classify FSM。
     """
-    from sle_init import phase, _classify, _awareness_block, _BEGIN_RE, _END_RE  # late import
+    from sle_init import phase, _classify, _awareness_block, _experiments_dir, _BEGIN_RE, _END_RE  # late import
 
     claude = root / "CLAUDE.md"
     if not claude.exists():
@@ -306,7 +306,7 @@ def _update_existing_claude_awareness(root: Path, ver: str) -> None:
         phase(f"  WARN: CLAUDE.md sle:awareness marker 殘缺(Case {state})；directive 未更新、請手動修")
         return
     # state == "B"：合法 awareness block，替換成新版指 status.md
-    block = _awareness_block(ver)
+    block = _awareness_block(ver, _experiments_dir(root))
     pattern = re.compile(r"\n?" + _BEGIN_RE.pattern + r".*?" + _END_RE.pattern + r"\n?", re.DOTALL)
     updated = pattern.sub("\n" + block.strip("\n") + "\n", text, count=1)
     if updated != text:

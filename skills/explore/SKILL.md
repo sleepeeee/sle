@@ -52,7 +52,7 @@ description: sle 的想清楚階段，六動作全跑、沒有快速通道：ops
    - 再 grep `.rsx/knowledge/` 補關鍵字。grep 只做關鍵字匹配，不等於語義搜尋。
    - 專案有 `.rsx/literature/` → 補一輪 `mcall vec query --source-type literature "<語義查詢>"`（換 ≥2 種措辭）。LIT 卡在獨立 collection，只查 `rsx_ref` 永遠看不到它們。
    - `mcall` 不在或 doctor FAIL → 純 grep，並標明只做了關鍵字匹配。
-   - 專案有 `experiments/` → grep 一輪既有 EXP 卡（標題／`primary_metric`），命中就列出供使用者判斷是否相關。
+   - 專案有實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`）→ grep 一輪既有 EXP 卡（標題／`primary_metric`），命中就列出供使用者判斷是否相關。
 
 4. **站在巨人肩膀**（事實類）：每次都要向外查，找現成方案與 prior art，執行協定見 [references/scout-pool.md](references/scout-pool.md)。範圍窄的題目可以由主代理自己查，但「自己查」指的是實際發出搜尋，不是跳過這一步。不要在主 context 裡 inline 跑一堆 WebSearch 把原始雜訊拉進來。
 

@@ -79,6 +79,6 @@ AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子
 | openspec change artifacts | proposal / tasks / spec | 是 |
 | `.rsx/run/` | council log 與 trace、live log、index 鎖與 log | 否（ignored） |
 | `.rsx/` findings / decisions / knowledge / literature | Finding、ADR、REF、LIT 卡 + RUN log | 是（`literature/pdfs/` 除外） |
-| 專案根 `experiments/` | EXP 卡 + config.yaml | 是（`results/` 除外） |
+| 實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`） | EXP 卡 + config.yaml | 是（`results/` 除外） |
 | `.rsx/notes/log.md` | 工作日誌歸檔 | 是（不入 RAG，grep 可達） |
 | git commit | 每階段收尾 | — |

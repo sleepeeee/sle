@@ -63,8 +63,8 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 |---|---|---|
 | `/sle:muse` | 借異質模型換角度：早喊拆問題挑假設、晚喊補替代路徑與盲區。explore 第 5 動作固定跑一次，其餘時候手動喊 | 不落檔；真洞經驗證後才依當下寫卡規則寫 REF |
 | `/sle:lit` | 多主題批量文獻深探：搜尋 → recall-first 過濾 → 主代理序列下載驗檔 → PaddleOCR-VL 轉檔（md＋圖）→ 子代理並行建三層卡 + graph fragment → RAG 索引 | `.rsx/literature/` LIT 卡 + RUN log + `figures/<cid>/manifest.json` + 圖檔 + `.rsx/run/graph-fragments/<cid>.json` |
-| `/sle:exp` | 陪一個實驗走完一生：設計站六問 → 開卡 → 跑 → 收卡 | 專案根 `experiments/` |
-| `/sle:fig` | 把結果畫成圖、或把圖放進報告／知識卡之前的八條鐵則、落點與 caption 寫法 | 圖（PDF＋SVG）＋產生它的腳本，落 `experiments/EXP-NN_<slug>/figures/` 或 `.rsx/knowledge/figures/<slug>/` |
+| `/sle:exp` | 陪一個實驗走完一生：設計站六問 → 開卡 → 跑 → 收卡 | 實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`） |
+| `/sle:fig` | 把結果畫成圖、或把圖放進報告／知識卡之前的八條鐵則、落點與 caption 寫法 | 圖（PDF＋SVG）＋產生它的腳本，落實驗目錄的 `EXP-NN_<slug>/figures/` 或 `.rsx/knowledge/figures/<slug>/` |
 | `/sle:autopilot` | 使用者離場時接管 `plan` 續跑與 `ship`（**不接 `explore`**）；岔路改呼叫 `council.py` 取兩個異質臂的顧問意見後主代理拍板。**僅使用者顯式呼叫、僅 Claude Code** | 只改工作樹檔案，不 commit／archive／push；收尾報告列做了什麼／卡點／決策／改動檔 |
 | `/sle:debug` | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構 | 不落檔；值得記的教訓照一般門檻寫 Finding/REF |
 

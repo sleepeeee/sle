@@ -20,8 +20,8 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:muse` | 發想（explore 第 5 動作固定跑，也可獨立喊） | 召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非阻擋**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
 | `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 收尾（序列 IO/並行認知） |
 | `/sle:autopilot` | 離場託管（**僅使用者顯式呼叫、僅 Claude Code**） | 使用者要去睡覺／離開，但手上的 change 還沒做完時喊。接管 `plan` 續跑與 `ship`（**不接 `explore`**——待辦來自 `tasks.md`，方向仍由使用者拍板）；原本要問使用者的岔路改呼叫 `council.py` 取兩個異質臂的**顧問**意見後主代理自己拍板並記錄採納方／證據／異議。卡住時同一項目連 3 輪無實質改善才降級（換路徑 → 換項目 → 全部窮盡才停手）。**權限止於改工作樹檔案**：不 commit、不寫 git index、不 archive、不 push；`ship` 只跑到第 4 步 `openspec validate`。收尾給「做了什麼／卡在哪／替你做過哪些決定／改了哪些檔／未存檔」。**沒有防謊報機制**——早上靠 diff 對帳，不是讀它的敘述 |
-| `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：八條鐵則**依場景分級**（發表圖全嚴；簡報與診斷圖放寬尺寸／輸出格式／圖上標題三條，但數字有出處、說明 seed 數、軸標單位、禁彩虹色階、字體一致五條不放寬）、三個落點（實驗圖進 `experiments/EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
-| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 收尾 |
+| `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：八條鐵則**依場景分級**（發表圖全嚴；簡報與診斷圖放寬尺寸／輸出格式／圖上標題三條，但數字有出處、說明 seed 數、軸標單位、禁彩虹色階、字體一致五條不放寬）、三個落點（實驗圖進實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——的 `EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
+| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落實驗目錄。不參與 ship 收尾 |
 | `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與既有 FAIL→PAUSE（兩次門檻）、`/sle:exp` debug 5 步分工，不重疊。不落檔、不參與 ship 收尾 |
 | `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的防錨定與證據紀律正本：至少兩個競爭解釋、兩個視角、三個退一步時點、找方法（先借鑑專業做法再設計）、通用五問、分析習慣（先看原始資料、正控制、敏感度、效應量、事前驗屍）、證據與誠實。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
 | `/sle:research-run` | 研究執行流程記帳（被 goal 載入） | 研究 goal 接收者與 execute 模式的流程細則：SLE 路由（改程式走 plan／ship、實驗走 exp、文獻 lit、除錯 debug、出圖 fig、卡住找 muse）、審查輪次與分帳、卡點證據、RAG／圖譜票根、積極沉澱、結果區塊與總表 |
@@ -46,10 +46,10 @@ hooks/           post_tool_use_index.py _run_index.py
 prompts/         adversarial_review.md drift_hunt.md muse.md lit_ingest.md  council.py 餵四個 caller 的 prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder；autopilot 沿用 review prompt 與 --command review，已知限制＝trace 身分與一般 review 混用）+ lit 建卡子代理 prompt（2 placeholder、Sonnet）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md lit.md exp.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板 + 三層 LIT 文獻卡模板 + EXP 卡+config.yaml 合一模板
-README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about；experiments/ 與 .rsx/ 根目錄白名單由 drift-hunt 契約掃描）
+README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about；實驗目錄與 .rsx/ 根目錄白名單由 drift-hunt 契約掃描）
 ```
 
-`/sle:init` 會建立/保留 `AGENTS.md`，並讓 `CLAUDE.md` 匯入 `@AGENTS.md`；兩個宿主因此共用同一份專案規則。它也會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。`experiments/` 根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單由 drift-hunt 契約掃描。
+`/sle:init` 會建立/保留 `AGENTS.md`，並讓 `CLAUDE.md` 匯入 `@AGENTS.md`；兩個宿主因此共用同一份專案規則。它也會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。實驗目錄根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單由 drift-hunt 契約掃描。
 
 ## 安裝
 

@@ -61,7 +61,7 @@ fig.savefig(out.with_suffix(".pdf")); fig.savefig(out.with_suffix(".svg"))
 
 | 這張圖是給 | 放哪 |
 |---|---|
-| 某個實驗 | `experiments/EXP-NN_<slug>/figures/`（進 git；**MUST NOT 放進 `results/`**——那整個資料夾 gitignore，圖會消失） |
+| 某個實驗 | 實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`）的 `EXP-NN_<slug>/figures/`（進 git；**MUST NOT 放進 `results/`**——那整個資料夾 gitignore，圖會消失） |
 | 知識卡引用 | **放在引用它的那張卡所在目錄底下的 `figures/<slug>/`**：REF 卡在 `.rsx/knowledge/` → 圖進 `.rsx/knowledge/figures/<slug>/`；Finding 卡在 `.rsx/findings/` → 圖進 `.rsx/findings/figures/<slug>/`。這樣卡內一律寫 `![...](figures/<slug>/x.svg)` 就會通。**MUST NOT 把所有圖集中到 `knowledge/figures/` 再從 Finding 卡用那個相對路徑指過去——那會 404** |
 | 使用者要的正式報告／簡報文件 | 走該專案既有的報告資料夾慣例（全域規則：開夾就套腳手架、勿平鋪）。SLE 不指定位置，但**這八條鐵則照樣適用** |
 

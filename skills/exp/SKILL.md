@@ -11,14 +11,14 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 > **EXP 卡 = 過程層**：可多、可失敗、**永不刪**——放棄的實驗改 `status: aborted`，不刪檔。
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
 
-> 前提：專案已 `/sle:init`（`experiments/` 落專案根、`/sle:exp` 開第一張卡時 lazy 建，非 init 預建）。schema SSOT = `${CLAUDE_PLUGIN_ROOT}/templates/exp.md`。
+> 前提：專案已 `/sle:init`（實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——`/sle:exp` 開第一張卡時 lazy 建，非 init 預建）。schema SSOT = `${CLAUDE_PLUGIN_ROOT}/templates/exp.md`。
 > 哲學：ponytail + karpathy。誠實紅線走純紀律 A（零機械驗證器）、靠 SHALL 句 ＋ `/sle:review` 抽查兜底。繁中溝通、識別符英文。
 
-## 0. `experiments/` 根目錄與資產分流
+## 0. 實驗目錄根目錄與資產分流
 
 根目錄白名單固定為四類：`EXP-NN_<slug>/`、`probe-<slug>/`（`<slug>` 非空）、`shared/`、`README.md`；另豁免 `.gitkeep`／`.gitignore` 等版本控制工具鏈檔案。白名單只約束根目錄，`probe-<slug>/` 與 `shared/` 內部不掃描結構。
 
-`experiments/shared/` 收容跨多個 EXP 或 probe 共用的執行程式碼（harness、runner、proxy 等）與資料（fixture、schema、設定檔）。先保持扁平，不預先切 `tools/`／`patches/`／`fixtures/` 子資料夾；量體確實需要時再分。
+實驗目錄的 `shared/` 收容跨多個 EXP 或 probe 共用的執行程式碼（harness、runner、proxy 等）與資料（fixture、schema、設定檔）。先保持扁平，不預先切 `tools/`／`patches/`／`fixtures/` 子資料夾；量體確實需要時再分。
 
 若判斷是 `probe-<slug>/` 批次探針，跳過下方六問設計站與 prereg 三欄，直接建立 README：第一行 `Trigger: ...`，第二行 `Status: active`。探針內部可自由保存過程檔；同名 slug 不可重開，須以新 slug 開新一批。Status 升級值中的 `<NN>` 是占位符，MUST 替換為實際 EXP 編號（如 `promoted-to-EXP-01`），不可留字面 `<NN>`。
 
@@ -59,8 +59,8 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 ## 2. 開卡
 
-- **編號**：主代理**串行分配**——掃 `experiments/` 現有卡（含 `status: running` 者）取最大號 +1；背景 run 進行中 MUST NOT 並行開第二張卡搶號。
-- 建 `experiments/EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；照 `${CLAUDE_PLUGIN_ROOT}/templates/exp.md` 填必要欄。
+- **編號**：主代理**串行分配**——掃實驗目錄現有卡（含 `status: running` 者）取最大號 +1；背景 run 進行中 MUST NOT 並行開第二張卡搶號。
+- 建實驗目錄下的 `EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；照 `${CLAUDE_PLUGIN_ROOT}/templates/exp.md` 填必要欄。
 - **血緣 `parent:`**：這張卡延續哪張卡的結論就填那張的 id；該實驗線的第一張（通常 `baseline: true`）與 ad-hoc 單張隨手實驗留空。判準一句——說得出「這張建立在那張的結論之上」→ 那張就是 `parent`；說不出、兩張只是同一個問題的不同答案 → 兩張**同 `parent`**、彼此是兄弟。
 - **有贏家就往下接**：一輪＝同 `parent` 的那幾張（同一個決策的互斥選項）。某一輪已經出現 `decision: promote` 的贏家後，下一輪 SHALL 掛在那張贏家底下，**MUST NOT 跳過它、把 `parent` 指回更早的根卡**——那等於白跑上一輪。若一輪跑完真的沒有贏家可 promote，SHALL 在卡的觀察欄寫明為什麼（都沒過門檻／彼此無差異），MUST NOT 靠一直開兄弟卡把這件事拖著。
   **一輪可以很寬**：消融實驗、超參數網格、多模型平行比對，本來就是同一個決策下的一整排兄弟，全部同 `parent` 完全正確，**MUST NOT 為了讓樹看起來有深度而硬把互不相依的實驗掛成父子**——假血緣比扁平更糟。
@@ -100,7 +100,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - **長訓練**：背景 Bash 發出（訓練指令 SHALL 重導向 `> results/train.log 2>&1`——防完成時大量 stdout 灌爆對話）→ **task_id 記入卡 frontmatter**（多實驗並行時對應完成通知用）→ 卡標 `status: running` → **結束當前回合、釋放控制權**（不阻塞乾等——工具等待有 10 分鐘級上限，且阻塞期間 user 無法互動；`TaskOutput(block=true)` 只適合 review 那種分鐘級場景，訓練場景硬等會撐不住）。
 - **完成通知**＝執行環境的背景任務完成通知（Claude Code harness 內建、任務結束自動送達，非新機制）；通知到達 SHALL 讀 `results/` 實際產物（結構化結果＋log 尾段，MUST NOT 全文讀入大 log）**才**收卡。**MUST NOT 發出即視為成功、MUST NOT 未讀 results/ 就填結果。**
 - OOM／中斷 → `status: interrupted`（checkpoint 續跑）；放棄 → `aborted`。
-- **session 中斷恢復**：新 session 見 `status: running` 卡而對應背景任務已不在 → 讀 `results/` 現況判定（有完整產物 → 收卡；無或半套 → 標 `interrupted` 待裁定，`results/` 檔案 mtime 陳舊度作輔助判據）；MUST NOT 讓 running 卡永久懸置——觸發時機＝下次任何 sle 流程接觸 `experiments/` 時順手處理（無 daemon、不設自動時限）。
+- **session 中斷恢復**：新 session 見 `status: running` 卡而對應背景任務已不在 → 讀 `results/` 現況判定（有完整產物 → 收卡；無或半套 → 標 `interrupted` 待裁定，`results/` 檔案 mtime 陳舊度作輔助判據）；MUST NOT 讓 running 卡永久懸置——觸發時機＝下次任何 sle 流程接觸實驗目錄時順手處理（無 daemon、不設自動時限）。
 
 ### ⑤ FAIL→PAUSE 沿用（`ship.md` 既有機制，禁 fake green）
 
@@ -140,6 +140,6 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 ## 出口
 
-- 卡 ＋ `config.yaml` ＋（如有）`results/` 落 `experiments/EXP-NN_<slug>/`；卡本體 commit 入 git（`results/` gitignore）。
-- `/sle:ship` 收尾會掃 `experiments/` 做死路彙整＋升級評估＋比較摘要表（見 `ship.md`）；`change: ad-hoc` 的卡由之後任一 change 的 ship 順手蓋棺一次（`integrated_in` 幂等標記）。
+- 卡 ＋ `config.yaml` ＋（如有）`results/` 落實驗目錄的 `EXP-NN_<slug>/`；卡本體 commit 入 git（`results/` gitignore）。
+- `/sle:ship` 收尾會掃實驗目錄做死路彙整＋升級評估＋比較摘要表（見 `ship.md`）；`change: ad-hoc` 的卡由之後任一 change 的 ship 順手蓋棺一次（`integrated_in` 幂等標記）。
 - **收卡後提示下一步**：結果需要畫成圖或放進報告／知識卡時，SHALL 指向 `/sle:fig`；不需要視覺化的卡收完即結束，不強迫接續。

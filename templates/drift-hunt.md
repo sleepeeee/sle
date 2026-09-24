@@ -29,8 +29,8 @@ new_true_count: 0                    # 驗證表 outcome=new-true 的列數（�
 | file | line | old_ref | why（≥15 字，含建議去處） | type | scope |
 |---|---|---|---|---|---|
 | <path/to/file> | <行號 或 區段> | <舊引用字面 或 問題描述> | <為何這是漂移、scope 歸因、建議搬去哪> | literal \| contract | current-change \| unrelated \| unknown |
-| experiments/notes.txt | 1 | 根目錄散落資產 | `experiments/` 白名單違規；本次 change 新產生，建議移入 `experiments/shared/` | contract | current-change |
-| experiments/harness.py | 12 | 根目錄散落共用腳本 | `experiments/` 白名單違規；共用腳本應搬入 `experiments/shared/` | contract | current-change |
+| experiments/notes.txt | 1 | 根目錄散落資產 | 實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`）白名單違規；本次 change 新產生，建議移入其 `shared/` | contract | current-change |
+| experiments/harness.py | 12 | 根目錄散落共用腳本 | 實驗目錄白名單違規；共用腳本應搬入其 `shared/` | contract | current-change |
 
 > **type 兩值定義**：
 > - `literal`：字面引用過時——舊路徑、檔名、函式名、token 寫死、**grep 抓得到**。例：把 `skills/explore/SKILL.md` 改名 `think/SKILL.md`，但 `README.md` 結構圖還寫 `explore`。

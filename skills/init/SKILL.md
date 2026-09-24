@@ -36,7 +36,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
 AGENTS.md   # Codex 原生共同規則入口（既有檔保留）
 CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
-.gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / .rsx/run/ / experiments/*/results/ 已 ignore（migration 備份 / runtime state / 實驗重產物）
+.gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / .rsx/run/ / experiments/*/results/ 已 ignore（migration 備份 / runtime state / 實驗重產物；init 當下 sle.lock 未設 experiments_dir，故落預設 experiments/，設定後 `/sle:init` 重跑會依 experiments_dir 改補對應路徑）
 ```
 
 > **既有 sle v0 專案升級**：對既有 `latest.md` 的專案重跑 `/sle:init`、`ensure_upgrade_structure()` 會 atomic migration 自動拆成 `status.md` + `log.md` + timestamped `latest.md.bak-YYYYMMDD-HHMMSS`；awareness block 完好時同步更新 project CLAUDE.md awareness directive，殘缺（無 block／marker 損毀）時維持 WARN fail-loud＋手動修復指引、不自動補寫。失敗 fail-loud 印手動指令。
