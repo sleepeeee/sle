@@ -40,4 +40,4 @@ argument-hint: '<卡住的問題是什麼（一句話描述症狀）>'
 ## 出口
 
 - 一句話：根因是什麼、怎麼修、有沒有觸發懷疑架構的訊號。
-- 值得記的教訓（失敗根因、驗證缺口）照一般門檻寫進 `.rsx/knowledge/` 的 Finding/REF，不是每次除錯都要建卡。
+- 值得記的教訓（失敗根因、驗證缺口）照 explore「知識錨定」的門檻當下寫卡——REF 進 `.rsx/knowledge/`、Finding 進 `.rsx/findings/` 並標 `status: tentative`，不是每次除錯都要建卡。

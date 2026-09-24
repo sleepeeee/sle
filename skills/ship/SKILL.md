@@ -29,7 +29,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 ## 1. 實作
 
-`opsx:apply` 照 `tasks.md` 做。debug 卡住時按順序查根因，不憑感覺調參：重現 → 最小化 → 看中間輸出 → 對齊 prior work / 文件 → 回 `.rsx/knowledge/` 既有 REF。
+`opsx:apply` 照 `tasks.md` 做。實作中冒出可跨 change 重用的發現，當下照 explore「知識錨定」的門檻與卡型寫卡，不等第 6 步（autopilot 期間不落檔，改記進收尾報告）。debug 卡住時按順序查根因，不憑感覺調參：重現 → 最小化 → 看中間輸出 → 對齊 prior work / 文件 → 回 `.rsx/knowledge/` 既有 REF。
 
 plan 若在第五輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一般 task 完成並驗收。那不是豁免第 2 步的實作 review。
 
@@ -91,6 +91,7 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 > （只改工作樹檔案、不寫 git index、不 commit）——該記的東西全部進收尾報告，不落檔。
 > 見 `skills/autopilot/SKILL.md`。
 
+- **判定過程中寫的卡**：列出本次 change 從 explore 到現在當下寫的 REF／Finding，逐張判定——`status: tentative` 的 Finding 依實測改為 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了就標 `status: deprecated`。已判定的卡照原狀保留，不重寫內容。
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」。普通完成摘要不入 Finding，那會變成 RAG 噪音。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`。
 - **推翻原假設或方向轉向**：Finding 標 `status: disproved`、被取代的 ADR 標 `status: superseded`。誠實記，不藏。
 - **ADR / REF 兜底**：架構級決策 plan 階段沒記、或實作中才學到的可重用知識，在這裡補（照 `templates/adr.md`、`templates/ref.md`）。

@@ -26,7 +26,7 @@ description: sle 的想清楚階段，六動作全跑、沒有快速通道：ops
 
 用 Skill 工具直接 invoke `opsx:explore`，把使用者的話原樣帶進去當思考起點。它是專門的思考夥伴姿態：好奇不預設結論、開多條線讓使用者選、跟著有價值的線走。
 
-這階段只思考，不實作、不產 change 儀式檔（proposal/tasks），但可以在使用者同意下錨定知識（見下方 REF offer）。
+這階段只思考，不實作、不產 change 儀式檔（proposal/tasks），但遇到達門檻的知識要當下寫卡（見下方「知識錨定」）。
 
 對話告一段落或方向已浮出後，接著走下面六動作，把 opsx 的思考收斂成 sle 的出口。`opsx:explore` 不可用時自己採用同樣姿態繼續，不擋流程。
 
@@ -105,23 +105,33 @@ description: sle 的想清楚階段，六動作全跑、沒有快速通道：ops
 
 ## Milestone 錨定（offer 制、高閾值）
 
+與上方「知識錨定」不同，milestone 仍然先問：它會改寫 MISSION 段、影響之後所有 change 的方向，而 REF／Finding 可以隨時判定撤回。
+
 探索收尾若浮出 milestone 級大方向（跨多 change、幾週生命週期，不是單一 change 內的 task）→ offer 使用者寫入 `.rsx/notes/status.md` 的 MISSION 段（目標 / 為什麼 / 完成判準 / 開始於）。
 
 使用者說要 → 覆寫 MISSION 段（ship 收尾不動 MISSION，只有這裡的手動 offer 會覆寫）。說不要或暫不寫 → 不寫也不重複問。Milestone 結束由使用者顯式喊「milestone X 完成」清空，或由新的 explore 定下新 milestone 取代。
 
 純單一 change scope、無跨 change 戰略意涵的，不要 offer——offer 疲勞會讓真正該問的那次被忽略。
 
-## 知識錨定（offer 制、高閾值）
+## 知識錨定（當下寫、高閾值）
 
-只有「值得跨 change 重用、且非顯而易見」的知識才 offer 建 REF：
+探索過程中遇到「值得跨 change 重用、且非顯而易見」的知識，**達門檻就當下寫卡**，不等收尾、也不先問——寫完用一句話告訴使用者寫了哪張、為什麼；使用者說不要就移到回收筒。等到收尾才回想，或等使用者有空回答，中途一斷就沒了。
+
+門檻不變，只有這些值得寫：
 
 - 第三方 API 的隱藏限制或 gotcha
 - 手調出來的複雜配置鏈（環境變數、CLI 參數串）
 - 跨多模組才解掉的深層認知
+- 失敗根因、驗證缺口、設計債、可重現缺陷
 
-純導讀、邏輯確認、查得到的常識不 offer。**反例邊界**：若「30 天後重讀不能直接避免重踩」，或沒有明確的 reproduction / command / source，就不建。
+純導讀、邏輯確認、查得到的常識不寫。**反例邊界**：若「30 天後重讀不能直接避免重踩」，或沒有明確的 reproduction / command / source，就不寫。
 
-使用者同意 → 照 `${CLAUDE_PLUGIN_ROOT}/templates/ref.md` 寫 `.rsx/knowledge/REF-NNN`，frontmatter 標來源（`source: user-provided | inferred | external-unverified`），避免把模糊記憶寫成知識庫裡的事實。不回填雙向 crossref、不跑 gate。
+卡型與確定程度用既有欄位：
+
+- 工具／API／設定的限制與做法 → 照 `${CLAUDE_PLUGIN_ROOT}/templates/ref.md` 寫 `.rsx/knowledge/REF-NNN`，frontmatter 的 `source:` 標確定程度——`official-docs`（查過官方並附 URL）、`experiment`（實測重現過）、`external-unverified`（外部來源、未親自驗證）、`inferred`（只是推論）。
+- 失敗根因、驗證缺口這類發現 → 照 `templates/finding.md` 寫 `.rsx/findings/F-NNN`，標 `status: tentative`，等 ship 判定。
+
+不回填雙向 crossref、不跑 gate。自己剛寫的卡是線索不是證據，之後引用前回原始來源核對。
 
 ## 可偽證
 
@@ -129,7 +139,7 @@ description: sle 的想清楚階段，六動作全跑、沒有快速通道：ops
 
 ## 出口
 
-- 方案拍板。對話為主、可選知識錨定，不產 change 儀式檔。
+- 方案拍板。對話為主，達門檻的知識已當下寫卡（列在下表），不產 change 儀式檔。
 - 把定案濃縮成一句話 what（要做什麼 + 選定方案），交給 `/sle:plan`。
 - **列出這次實際做了什麼**，每項一行：
 
@@ -140,6 +150,7 @@ description: sle 的想清楚階段，六動作全跑、沒有快速通道：ops
   | 異質視角 | muse 兩臂各提出什麼、哪些採納、哪些不採納及原因 |
   | 決策題 | 問了什麼、使用者選了什麼 |
   | 降級 | 哪個工具不可用、因此少查了哪一層 |
+  | 寫了哪些卡 | 本次當下寫的 REF／Finding：ID、`source:` 或 `status:`、一句話為什麼 |
 
   這份清單的用途是讓「有沒有真的做」變成使用者可以核對的事實，而不是你的自我宣稱。某一列是空的，就代表那個動作沒做——那要有工具故障當理由。
 

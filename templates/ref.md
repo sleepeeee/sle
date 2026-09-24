@@ -2,6 +2,7 @@
 id: REF-NNN
 title: <繁中標題>
 status: active             # active | superseded | deprecated
+source: <official-docs | experiment | inferred | external-unverified>   # 確定程度；official-docs 須附 URL，inferred 在 ship 判定時驗證或改 deprecated
 references_to: []
 referenced_by: []
 ---

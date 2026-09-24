@@ -76,7 +76,7 @@ prompt 約束非 adversary-proof）。
   （`grep`/Read）；未經驗證 MUST NOT 進決策資產。
 
 不寫入任何決策資產（runtime trace 仍留 `.rsx/run/council/`、可 `SLE_COUNCIL_TRACE=0` 關）；
-真的浮出的洞見，走既有 `.rsx/knowledge/` REF offer 流程。
+真的浮出的洞見，經 Read／grep／外部驗證後，依 explore「知識錨定」的當下寫卡規則寫 `.rsx/knowledge/` REF（`source:` 標確定程度）。
 
 ## 出口
 

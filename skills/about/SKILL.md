@@ -53,7 +53,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 
 研究以「題」為單位：接收者每題至少跑一次 muse，任何主張（含會被後續依賴的中間主張）被採用前過 review，科研結果還需科學 focus 與實讀證據，code-only 審查不能代替。每題最多五輪、拆題改名或 resume 都不重置，研究預算與 plan 自身輪次分帳。每題開工或恢復、假設／方法或結果更新、分支切換與結論／寫卡前，持續查 RAG 內容與圖譜關係並記錄對決策的影響。改程式走 plan／ship、實驗走 `/sle:exp`。假設未成立、工具故障、流程完成與索引健康分開記。這些流程細則由 [`/sle:research-run`](../research-run/SKILL.md) 承載。
 
-只有明示在本對話執行時，核准goal正文才沿plan放入OpenSpec design.md、步驟放tasks.md；預設交付的單一 `/goal` 文字不在此處執行。status/log及EXP保留過程與恢復點，具價值成果在一般ship按既有模板形成ADR/REF/Finding等。本機精確scope提交與完成後歸檔，不自動push。所有操作仍受宿主權限與專案更嚴格的asset/RAG/資料規則限制。
+只有明示在本對話執行時，核准goal正文才沿plan放入OpenSpec design.md、步驟放tasks.md；預設交付的單一 `/goal` 文字不在此處執行。status/log及EXP保留過程與恢復點，具價值的 REF／Finding 在過程中達門檻就當下寫（見產出時機地圖），ship 收尾判定並補寫漏掉的，ADR 照既有模板。本機精確scope提交與完成後歸檔，不自動push。所有操作仍受宿主權限與專案更嚴格的asset/RAG/資料規則限制。
 
 [`/sle:rigor`](../rigor/SKILL.md) 與 [`/sle:research-run`](../research-run/SKILL.md) 是**被載入的技能**，不列入下方工具型 skill 表：rigor 是跨情境的思考素養正本（防錨定、找方法、五問、分析習慣、證據與誠實），由 explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入，只改變那一刻怎麼想，不改任何流程或輪次；research-run 是研究 goal 接收者與 execute 模式的流程記帳（SLE 路由、審查輪次、票根、沉澱、總表）。
 
@@ -61,7 +61,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 
 | skill | 幹嘛 | 產出 |
 |---|---|---|
-| `/sle:muse` | 借異質模型換角度：早喊拆問題挑假設、晚喊補替代路徑與盲區。explore 第 5 動作固定跑一次，其餘時候手動喊 | 不落檔；真洞才走 REF offer |
+| `/sle:muse` | 借異質模型換角度：早喊拆問題挑假設、晚喊補替代路徑與盲區。explore 第 5 動作固定跑一次，其餘時候手動喊 | 不落檔；真洞經驗證後才依當下寫卡規則寫 REF |
 | `/sle:lit` | 多主題批量文獻深探：搜尋 → recall-first 過濾 → 主代理序列下載驗檔 → PaddleOCR-VL 轉檔（md＋圖）→ 子代理並行建三層卡 + graph fragment → RAG 索引 | `.rsx/literature/` LIT 卡 + RUN log + `figures/<cid>/manifest.json` + 圖檔 + `.rsx/run/graph-fragments/<cid>.json` |
 | `/sle:exp` | 陪一個實驗走完一生：設計站六問 → 開卡 → 跑 → 收卡 | 專案根 `experiments/` |
 | `/sle:fig` | 把結果畫成圖、或把圖放進報告／知識卡之前的八條鐵則、落點與 caption 寫法 | 圖（PDF＋SVG）＋產生它的腳本，落 `experiments/EXP-NN_<slug>/figures/` 或 `.rsx/knowledge/figures/<slug>/` |
@@ -76,9 +76,9 @@ muse 跟 review 用同一套 council 基建但姿態相反：review 批判、出
 
 | 資產 | 誕生於 | 機制 |
 |---|---|---|
-| REF | `/sle:explore` | offer 制、高閾值 |
+| REF | explore／plan／ship 任一階段 | 達門檻當下寫、`source:` 標確定程度（official-docs／experiment／inferred），ship 判定 |
 | ADR | `/sle:plan` 架構級拍板當下（ship 兜底） | 判斷觸發 |
-| Finding | `/sle:ship` 實測冒出 | 有門檻 |
+| Finding | explore／plan／ship 任一階段 | 有門檻；當下寫 `status: tentative`，ship 第 6 步判定 confirmed／disproved |
 | LIT 卡 + RUN log | `/sle:lit` | 批量入庫是該 skill 本職，非 offer 制 |
 | EXP 卡 | `/sle:exp` | 開實驗就開卡，過程層永不刪 |
 | 圖與產生它的腳本 | `/sle:fig` | 要畫圖才產；不是 offer 制，但也不自動產——有東西要畫才畫 |
