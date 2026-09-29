@@ -18,7 +18,7 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 
 > **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
 >
-> 下方 step 3 code block 的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`--arm claude … --timeout 180`——claude json 非串流、180s 短兜底、無 live log；muse 既有的 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse` 照帶，claude 臂本就不套早夭、`--early-fail-s 0` 無害對齊），`gemini` 位不變。
+> 下方 step 3 code block 的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`--arm claude …`，參數與 codex 位相同：`--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse` 照帶，claude 臂本就不套早夭、`--early-fail-s 0` 無害對齊；live log 是 `live.muse.claude.log`），`gemini` 位不變。
 
 ## 1. 主代理濃縮 → 兩個 placeholder
 
@@ -46,7 +46,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不再顯式傳 `--timeout`，落回 council.py argparse 的 1200 秒預設——閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600）才是有效閘門，硬上限只當防跑飛的最後一道。若使用者明確把 Codex 臂固定到慢模型，可用 `SLE_CODEX_TIMEOUT_S` 只拉高 Codex 臂硬上限，不影響 gemini/claude。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 gpt-6-luna/max → 第二級 Terra/max（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——兩級共用一個硬上限；剩餘預算低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）時提早結束而非硬撐開新的一級。
+不傳 `--timeout`：三臂**沒有總時長上限**（2026-09-29 起），有輸出就一直跑到做完；唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600 秒沒有新輸出才中止，exit 7）。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 gpt-6-luna/max → 第二級 Terra/max（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——第一級閒置或失敗就一定進第二級，兩級不共用時間預算。
 
 **監看**：兩臂唯一的 mid-run 觀察窗口是 live log，不是 council.py 的 stdout。muse 顯式傳 `--command muse`，所以檔名帶前綴：
 
@@ -55,7 +55,7 @@ tail -f "<cwd>/.rsx/run/council/live.muse.codex.log"
 tail -f "<cwd>/.rsx/run/council/live.muse.gemini.log"
 ```
 
-上面兩個背景 council 指令 **MUST NOT 接 `| tail -N`**——`tail` 要吃完全部輸入才吐，會讓被監看的輸出檔全程 0 bytes、看起來像掛了。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛。** Codex 開車時的 claude 臂非串流、無 live log，只有 180 秒 `--timeout` 兜底。派工前跑 `env | grep ^SLE_ | sort` 確認有沒有覆寫在改行為（`SLE_CODEX_TIMEOUT_S` 非 0 會取代呼叫端的 `--timeout`，不會警告）。
+上面兩個背景 council 指令 **MUST NOT 接 `| tail -N`**——`tail` 要吃完全部輸入才吐，會讓被監看的輸出檔全程 0 bytes、看起來像掛了。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛**，讓它跑、不要外層包固定秒數的 `timeout`。Codex 開車時的 claude 臂看 `live.muse.claude.log`。派工前跑 `env | grep ^SLE_ | sort` 確認有沒有覆寫在改行為（時間相關只有 `SLE_IDLE_TIMEOUT_S` 生效；`SLE_CODEX_TIMEOUT_S` 已退役）。
 
 `TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
 

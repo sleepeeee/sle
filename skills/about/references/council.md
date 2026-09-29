@@ -26,7 +26,7 @@ tail -f "<cwd>/.rsx/run/council/live.<arm>.log"
 
 1. **背景指令 MUST NOT 接 `| tail -N`。** `tail` 要吃完全部輸入才吐，於是被監看的任務輸出檔全程 0 bytes，看起來像「掛了」，而 live log 正在逐行累積。（2026-08-28 實測踩過，並據此寫下一個錯誤的根因。）
 2. **council.py 的 stdout 不是觀察窗口**——verdict 要等臂結束才會出來。判斷「還活著嗎」看 live log 的 mtime 有沒有前進，不看輸出檔大小。
-3. **claude 臂沒有 live log**（非串流 json），也不套閒置 watchdog，中途無法觀察。這是臂性質差異，不是故障。
+3. **沒有總時長上限（2026-09-29 起，三臂都一樣）。** live log 還在長就讓它跑，不要外層包固定秒數的 `timeout`、也不要看跑很久就手動停——那會把還在產出的臂切掉。唯一的時間型截斷是閒置 watchdog：距最後一次新輸出超過 `SLE_IDLE_TIMEOUT_S`（預設 600 秒）council 會自己中止（exit 7，`[ARM-IDLE: <arm>]`）。claude 臂也改成串流，同樣有 live log。
 
 live log 檔名固定、每次 run 以 `"w"` truncate（同一 command 的階梯第二級起才 append），**下一次 run 會蓋掉失敗現場**。事後驗屍改看 `.rsx/run/council/traces/<ts>-<command>-<arm>.log`（JSONL，逐行 `json.loads`）。
 
@@ -36,7 +36,7 @@ live log 檔名固定、每次 run 以 `"w"` truncate（同一 command 的階梯
 env | grep ^SLE_ | sort
 ```
 
-`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。最容易誤判的是 `SLE_CODEX_TIMEOUT_S`：非 0 時**取代**呼叫端傳的 `--timeout`（不是取大者、也不會警告），此時再怎麼加 `--timeout` 都沒有用。plugin 預設是 `0`＝沿用 caller，看到非 0 就是部署環境的本機覆寫，要先確認那個值還成立。
+`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。時間相關只剩一個會生效：`SLE_IDLE_TIMEOUT_S`（預設 600；設 0＝完全不截斷）。`--timeout`、`SLE_CODEX_TIMEOUT_S`、`SLE_CODEX_MIN_RUNG_S` 已退役（2026-09-29）：仍接受、不生效，傳了或設了會印一行 `[TIMEOUT-DEPRECATED]`——看到這行就是還有地方殘留舊設定，順手清掉。
 
 ### 失敗分診表
 
@@ -46,10 +46,10 @@ env | grep ^SLE_ | sort
 |---|---|---|---|
 | 1 | 輸出檔 0 bytes，但 live log 還在長 | 沒掛。監看看錯檔案，或背景指令接了 `\| tail -N` | 改 `tail -f` live log；拿掉管線 |
 | 2 | 輸出檔 0 bytes ＋ traceback 有 `FileNotFoundError` | 呼叫端路徑錯（Bash 工作目錄跨呼叫延續，相對路徑會漂） | `--prompt-file`／`--cwd` 一律絕對路徑 |
-| 3 | `LADDER-SUMMARY` 是 rung1 `timeout` ＋ rung2 `budget_exhausted`（`elapsed_s: 0.0`） | **時間**預算被第一級吃光，第二級連派工都沒有。與 API 額度／token 費用／站方限流**無關**（限流有獨立的 exit 6） | 拆小任務；查 `SLE_CODEX_TIMEOUT_S` 是否鎖住總預算 |
+| 3 | 舊 log 出現 exit 4、`[ARM-TIMEOUT]`、rung2 `budget_exhausted`、`[LADDER-BUDGET]` | 2026-09-29 以前的總時長上限：第一級吃光時間預算，第二級連派工都沒有（F116）。與 API 額度／站方限流**無關** | 新版已移除，不會再出現；還看到就是跑到舊版 plugin 快取，更新 plugin |
 | 4 | exit 3，但 `log.<arm>.jsonl` 最後一筆 `chars` 是大數字 | 有產出、只是傳輸失敗 | 去 trace 撈 `event=="result"` 的 `result.response` 再判斷，不要當它沒回 |
-| 5 | exit 7 | 早夭（60 秒 0 event）**或**啟動後閒置超過 `SLE_IDLE_TIMEOUT_S`（預設 600 秒），兩者同碼 | 看 live log 最後一次輸出時間分辨；確係啟動慢用 `--early-fail-s 0` |
-| 6 | 完全無輸出、無 `LADDER-SUMMARY`、掛數小時 | spawn 前卡死（binary resolver／PATH 掃描），council.py 自己的 timeout 保護不到那個階段 | 呼叫端外層自包 `timeout`；不要靠 `--timeout` |
+| 5 | exit 7 | 早夭（60 秒 0 event）**或**啟動後閒置超過 `SLE_IDLE_TIMEOUT_S`（預設 600 秒），兩者同碼；三臂都適用 | 看 live log 最後一次輸出時間分辨；確係啟動慢用 `--early-fail-s 0`；確係臂在跑長時間不出聲的工具，當次調大 `SLE_IDLE_TIMEOUT_S` |
+| 6 | 完全無輸出、連 live log 都沒建立、掛很久 | spawn 前卡死（binary resolver／Headroom preflight），閒置 watchdog 還沒開始計時 | 超過 `SLE_IDLE_TIMEOUT_S` 仍沒有 live log，就停掉該背景任務走降級；不要外層包固定秒數的 `timeout`（會切掉正常在產出的臂） |
 | 7 | 大面積 403/503、多席位同時掛 | 上游渠道熔斷，不是本機設定壞掉 | 照階梯退到第二級；同因連敗 ≥3 次直接換臂並在回報揭露獨立性偏差 |
 | 8 | 症狀像站方熔斷，但只有 codex 臂中招 | 設定檔殘留 `SLE_CODEX_MODEL` pin 打到已下線模型（pin 一設就停用階梯，沒有備援） | 查各層設定清掉殘留；`SLE_CODEX_MODEL` MUST NOT 常駐 |
 | 9 | exit 8／`phase=PAUSE`／`status=orphan_reap_failed` | 不是可安全補位的普通 CLI failure | 回 `PAUSE` ＋ evidence，同次 invocation 不派替代臂、不換級 |
@@ -57,7 +57,7 @@ env | grep ^SLE_ | sort
 ### 兩個最有用的欄位
 
 - **`turn_failed_reason`**：臂被判失敗時優先記錄**上游回報的實際錯誤訊息**（codex 讀 `error.message`、gemini 讀 `result.error`），不是空泛的 status 列舉值。出現在失敗時的 stderr 與結構化 log，**排障第一手線索**。
-- **`LADDER-SUMMARY`**：stderr 的逐級摘要（model／effort／死法／耗時）。兩級都具名（gpt-6-luna/max → Terra/max），摘要直接看得到打的是哪個模型。兩級死法相同 ⇒ 路由或站方問題；第二級通過 ⇒ 是 luna 的單一渠道問題。**被時間預算截斷的級（`budget_exhausted`）不列入這個比對**，它根本沒跑。
+- **`LADDER-SUMMARY`**：stderr 的逐級摘要（model／effort／死法／耗時）。兩級都具名（gpt-6-luna/max → Terra/max），摘要直接看得到打的是哪個模型。兩級死法相同 ⇒ 路由或站方問題；第二級通過 ⇒ 是 luna 的單一渠道問題。每級附 `elapsed`，第一級閒置中止後第二級一定會跑。
 
 ## 路徑解析
 
@@ -80,21 +80,21 @@ env | grep ^SLE_ | sort
   要把外部 session trace、精確 PID／parent PID 與 process tree 當成額外 evidence，不能宣稱 council log
   已完整涵蓋整個 process tree。
 
-- **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；未設定時走下面的自動階梯（gpt-6-luna/max → Terra/max），不讀使用者的 `~/.codex/config.toml`。
+- **codex 臂**：`--json` JSONL 串流（`thread.started` 0.5 秒即時 liveness）+ Popen 兩條並行 reader thread（防 stderr deadlock）+ 60 秒報告卡 + 60 秒 0 event 早夭（exit 7）+ **閒置 watchdog**（`SLE_IDLE_TIMEOUT_S`，預設 600 秒，距最後一次新輸出超過此值即中止、同碼 exit 7；設 0 關閉）+ rate-limit 重試一次（exit 6）。**沒有總時長上限**：有輸出就一直跑到做完。 可選 `SLE_CODEX_MODEL` / `SLE_CODEX_REASONING_EFFORT` / `SLE_CODEX_PROFILE` 只覆寫 Codex 臂；未設定時走下面的自動階梯（gpt-6-luna/max → Terra/max），不讀使用者的 `~/.codex/config.toml`。
 - **codex 臂模型降級階梯**：自動路由固定「第一級 gpt-6-luna/max →
   第二級 Terra/max」（`max` = luna 支援清單裡的最高 reasoning effort，2026-09-19 起、2026-09-23 第一級改為 gpt-6-luna；在此之前第一級是沿用 `~/.codex/config.toml`）；命中「換級失敗類別」（exit
-  3／4／6／7 一律換級；exit 5 只在 verdict 為空時換；exit 8 只在 `phase != "PAUSE"` 時換——分界
-  是「這一級有沒有產出答案」，不是 exit code 本身）才改用 Terra。兩級共用呼叫端傳入的總上限，
-  剩餘低於 `SLE_CODEX_MIN_RUNG_S`（預設 60 秒）不開新級，並明確記錄預算不足。`SLE_CODEX_MODEL`
+  3／6／7 一律換級；exit 5 只在 verdict 為空時換；exit 8 只在 `phase != "PAUSE"` 時換——分界
+  是「這一級有沒有產出答案」，不是 exit code 本身）就一定改用 Terra。兩級**不共用時間預算**
+  （2026-09-29 起）：舊設計讓第一級可吃光整臂預算，「第一級跑太久」正好保證第二級永遠跑不到（F116）。`SLE_CODEX_MODEL`
   （pin）非空時停用自動階梯，只跑使用者指定的單一模型；舊 `SLE_CODEX_MODEL_LADDER` 值會被提示
   後忽略，不能靜默改用 Sol 或其他模型。
-- **gemini 臂**：`agy --output-format stream-json` 走 Python stdlib `subprocess.Popen`，不依賴 `pywinpty`；JSONL events 提供即時 liveness，最終 `result.response` 作 verdict。同時做 prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。臂被判定失敗（`turn.failed`／`result.status` 命中失敗值）時，`turn_failed_reason` 會優先記錄上游回報的實際錯誤訊息（codex 讀 `error.message`、gemini 讀 `result.error`），不是只記一個空泛的 status 列舉值——這個欄位會出現在失敗時的 stderr 輸出與結構化 log，是排障第一手線索。
+- **gemini 臂**：`agy --output-format stream-json` 走 Python stdlib `subprocess.Popen`，不依賴 `pywinpty`；JSONL events 提供即時 liveness，最終 `result.response` 作 verdict。同時做 prompt 長度預檢，超過 16k 字元先降級而不是讓它炸在半路。這個門檻的成因是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制，不是模型讀不下——codex 與 claude 兩臂走 stdin 就沒有這條限制。同樣套用閒置 watchdog（機制與 codex 臂一致）。不傳 `--print-timeout`：agy 預設 0＝等到 turn 結束，傳了就是 agy 自己的總時長上限。臂被判定失敗（`turn.failed`／`result.status` 命中失敗值）時，`turn_failed_reason` 會優先記錄上游回報的實際錯誤訊息（codex 讀 `error.message`、gemini 讀 `result.error`），不是只記一個空泛的 status 列舉值——這個欄位會出現在失敗時的 stderr 輸出與結構化 log，是排障第一手線索。
 - **prompt 上限**：`SLE_PROMPT_LIMIT=8000`，優先序 CLI `--prompt-limit` > env > 預設 8000，超過回 exit 3。
-- **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳；`SLE_CODEX_TIMEOUT_S=0` 預設沿用 caller `--timeout`。階梯兩級都自帶 model 與 effort（gpt-6-luna/max → Terra/max，2026-09-19 起），所以未 pin 時 `SLE_CODEX_REASONING_EFFORT` **不會生效**——「該級自帶 effort 優先」的優先序使然。要當次調低強度只能同時設 `SLE_CODEX_MODEL`（pin），代價是停用階梯、失去 Terra 備援。
-- **live tee**：`.rsx/run/council/live.<arm>.log`，mid-run 可 `tail -f`。
+- **Codex 臂覆寫**：`SLE_CODEX_MODEL=""`、`SLE_CODEX_REASONING_EFFORT=""`、`SLE_CODEX_PROFILE=""` 預設皆不傳。階梯兩級都自帶 model 與 effort（gpt-6-luna/max → Terra/max，2026-09-19 起），所以未 pin 時 `SLE_CODEX_REASONING_EFFORT` **不會生效**——「該級自帶 effort 優先」的優先序使然。要當次調低強度只能同時設 `SLE_CODEX_MODEL`（pin），代價是停用階梯、失去 Terra 備援。
+- **live tee**：`.rsx/run/council/live.<arm>.log`（三臂都有），mid-run 可 `tail -f`。
 - **structured trace**：`.rsx/run/council/traces/<ts>-<arm>.log`，含 token usage。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
 - **per-arm log**：`.rsx/run/council/log.<arm>.jsonl`，避免雙臂並行寫入 race。`council.py --merge-log` 原生合併寫主 `.rsx/run/council/log.jsonl`（固定枚舉 codex/gemini/claude、排除 muse 行、以 ts 去重），不要主代理手動讀寫合併。
-- **Claude owned lifecycle**：Claude root 與其 descendants 由 Windows Job Object（`KILL_ON_JOB_CLOSE`）或 POSIX process group 擁有；正常結束與 timeout 都先收回 owned scope，再由父程序 bounded reap。timeout 若已收回，log/trace `status=orphan_reaped`、exit 4；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，禁止沿同一次 invocation fallback。binary resolver 必須在建立 lease 前完成；若 resolver／Headroom preflight 卡住，lease 尚未存在，不能假裝 owned lifecycle 已接管。不得用未限定 PID 的 `taskkill`、`Stop-Process` 或 `kill` 代替 ownership。
+- **Claude owned lifecycle**：Claude root 與其 descendants 由 Windows Job Object（`KILL_ON_JOB_CLOSE`）或 POSIX process group 擁有；正常結束與閒置中止都先收回 owned scope，再由父程序 bounded reap。閒置中止若已收回，exit 7、`status=silent`、`recovery.cleanup=reaped`；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，禁止沿同一次 invocation fallback。binary resolver 必須在建立 lease 前完成；若 resolver／Headroom preflight 卡住，lease 尚未存在，不能假裝 owned lifecycle 已接管。不得用未限定 PID 的 `taskkill`、`Stop-Process` 或 `kill` 代替 ownership。
 
 所有 runtime state 落 `.rsx/run/`，該目錄 ignored。
 
@@ -110,10 +110,10 @@ env | grep ^SLE_ | sort
 |---|---|
 | 0 | ok |
 | 3 | CLI 不可用（含超過 prompt 上限、輸出整體命中已知錯誤哨兵） |
-| 4 | timeout；Claude 的 owned tree 已收回時會在 log/trace 標 `status=orphan_reaped` |
+| 4 | 已停用：2026-09-29 移除總時長上限後不再產生（舊 log 的 4＝當時的總時長逾時），碼位保留不重用 |
 | 5 | weak（輸出過短） |
 | 6 | rate-limit |
-| 7 | silent-arm（無 event 早夭，**或啟動後跑到一半停止產出**——閒置超過 `SLE_IDLE_TIMEOUT_S` 同樣映射到這一碼，對呼叫端而言兩者是同一種「臂沒東西出來」的狀況） |
+| 7 | silent-arm（無 event 早夭，**或啟動後跑到一半停止產出**——閒置超過 `SLE_IDLE_TIMEOUT_S` 同樣映射到這一碼，對呼叫端而言兩者是同一種「臂沒東西出來」的狀況）。三臂都適用，也是唯一的時間型截斷 |
 | 8 | PAUSE（`EXIT_PAUSE`）。除既有的 Headroom／dispatcher PAUSE 外，owned process tree 無法證明已收回時標 `status=orphan_reap_failed`、`phase=PAUSE`；這三類都禁止同一次 invocation 換級或 fallback。 |
 
 council.py 本身是 dumb dispatcher：只負責「能不能跑這個臂」，不偵測主駕駛。防自審的路由判斷全住在 skill 層。
@@ -155,10 +155,10 @@ PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`�
 
 ## claude 臂
 
-`--arm claude` = headless `claude -p --output-format json --no-session-persistence`，只在 Codex 開車時被召，與 codex/gemini CLI 臂對稱。
+`--arm claude` = headless `claude -p --output-format stream-json --verbose --no-session-persistence`，只在 Codex 開車時被召，與 codex/gemini CLI 臂對稱。
 
-- json 非串流，不套 60 秒早夭（等效 `--early-fail-s 0`），靠 skill 傳短 `--timeout 180` 兜底，沒有 mid-run live log；也不套閒置 watchdog（`SLE_IDLE_TIMEOUT_S` 只對串流臂 codex／gemini 生效，claude 臂非串流無 mid-run 輸出可供判斷）。`subprocess.run(timeout=...)` 不足以處理子孫程序，因此實作必須使用 owned process lease：Windows Job Object／POSIX process group；timeout 先收回 lease，再分類 `orphan_reaped` 或 `orphan_reap_failed`。
-- **muse 下的臂間不對稱（刻意，非疏漏）**：muse 呼叫已刪掉 codex／gemini 位的顯式 `--timeout 300`，這兩臂落回 1200 秒預設、由閒置 600 秒保護；claude 臂仍是 180 秒硬上限、不套 idle。差異來自臂性質——claude 臂是非串流 json，本來就沒有 mid-run 輸出可判斷閒置。
+- stream-json 串流（`-p` 下必須搭 `--verbose`），事件即時 tee 到 `live.[<command>.]claude.log`，與另兩臂共用閒置 watchdog：有輸出就不截斷，閒置超過 `SLE_IDLE_TIMEOUT_S` 才中止（exit 7）。verdict 取最後一行 result envelope。維持不套 60 秒早夭（等效 `--early-fail-s 0`）。2026-09-29 以前是非串流 json＋`--timeout 180` 硬上限，已移除。
+- `subprocess.run(timeout=...)` 不足以處理子孫程序，因此實作使用 owned process lease：Windows Job Object／POSIX process group；閒置中止先收回 lease，收得回＝exit 7（`recovery.cleanup=reaped`），收不回＝`orphan_reap_failed`／PAUSE。
 - `_claude_env` 剝掉全部 `ANTHROPIC_*`：防路由回主駕駛自己的後端變成自審，也防殘留 proxy token 覆蓋 OAuth 打官方 401。
 - **已知限制**：claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex/gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
@@ -172,7 +172,7 @@ PAUSE。preflight／repair 判定失敗時回 `EXIT_PAUSE`（`phase == "PAUSE"`�
 
 `/sle:muse` 是 council.py 的發想型 caller，不是審查、不走 file-path mode——`CURRENT_THINKING` 直接帶 context 餵進去。
 
-呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`，放寬三個 review 專用機制。council.py 對 `command==muse` 有輸出保全分支：timeout 或非 0 退出碼但 **verdict 本身非空**時不降級（stdout 有雜訊但 verdict 為空不算保全對象，仍判失敗）。`exit == 0`（`--min-chars 0` 使長度閘門形同關閉）但 verdict 完全為空時同樣不算成功，轉判 weak 並依模型降級階梯換級——空答案不能因為 rc 乾淨就被當成產出。
+呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`，放寬三個 review 專用機制。council.py 對 `command==muse` 有輸出保全分支：非 0 退出碼但 **verdict 本身非空**時不降級（閒置中止 exit 7 不保全）（stdout 有雜訊但 verdict 為空不算保全對象，仍判失敗）。`exit == 0`（`--min-chars 0` 使長度閘門形同關閉）但 verdict 完全為空時同樣不算成功，轉判 weak 並依模型降級階梯換級——空答案不能因為 rc 乾淨就被當成產出。
 
 ## autopilot 的 caller 身分（已知限制）
 

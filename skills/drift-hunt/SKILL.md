@@ -13,13 +13,13 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 1. 讀取 `{{REVIEW_INPUT}}` 列出的絕對路徑與 `SCAN_ROOTS`（絕對路徑根目錄＋用途），再建立 drift-hunt prompt；缺 `SCAN_ROOTS` 不得派發。
 2. 依 `council-arm-routing` 使用可用掃描臂。外部臂失敗時照降級階梯補位：一臂掛派一個 subagent（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回；若拿到 `[HEALTH-PROBE]` 診斷先依風險分級分流。完整階梯、九條失敗分診表與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
    - 例外：`status=orphan_reap_failed`、`exit=8`、`phase=PAUSE` 且 recovery cleanup failed 時，立即回 `status: PAUSE`、`pause_reason: required-review-seats-unavailable` 與 root PID／trace evidence；同次 invocation 不派替代臂，不把空輸出當成零漂移。
-3. **監看與分診**：派工前跑 `env | grep ^SLE_ | sort`（`SLE_CODEX_TIMEOUT_S` 非 0 會取代你傳的 `--timeout`，不會警告）。`--prompt-file`／`--cwd` 一律絕對路徑。外部臂唯一的 mid-run 觀察窗口是 live log：
+3. **監看與分診**：派工前跑 `env | grep ^SLE_ | sort`（時間相關只有 `SLE_IDLE_TIMEOUT_S` 生效；三臂沒有總時長上限，`--timeout`／`SLE_CODEX_TIMEOUT_S` 已退役）。`--prompt-file`／`--cwd` 一律絕對路徑。外部臂唯一的 mid-run 觀察窗口是 live log：
 
    ```bash
    tail -f "<cwd>/.rsx/run/council/live.<arm>.log"
    ```
 
-   背景指令 **MUST NOT 接 `| tail -N`**（`tail` 吃完全部輸入才吐，輸出檔會全程 0 bytes、被誤判成掛掉）。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛。** 檔名是 `live.[<command>.]<arm>.log`，`--command` 預設 `review` 時不帶前綴；不確定看哪個就 `ls -t <cwd>/.rsx/run/council/live.*.log | head -3`。live log 每次 run 會被覆寫，事後驗屍改看 `.rsx/run/council/traces/`。逾時或 exit 非 0 時先讀 [九條失敗分診表](../about/references/council.md) 再決定重試或補位。
+   背景指令 **MUST NOT 接 `| tail -N`**（`tail` 吃完全部輸入才吐，輸出檔會全程 0 bytes、被誤判成掛掉）。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛**，讓它跑、不要外層包固定秒數的 `timeout`。檔名是 `live.[<command>.]<arm>.log`，`--command` 預設 `review` 時不帶前綴；不確定看哪個就 `ls -t <cwd>/.rsx/run/council/live.*.log | head -3`。live log 每次 run 會被覆寫，事後驗屍改看 `.rsx/run/council/traces/`。exit 非 0 時先讀 [九條失敗分診表](../about/references/council.md) 再決定重試或補位。
 4. 每條 finding 記 `file / line / old_ref / why / type / scope`；`type` 為 `literal` 或 `contract`，`scope` 為 `current-change`、`unrelated` 或 `unknown`。
 5. 主代理核實 finding 後，依既有模板落檔 `.rsx/drift-hunts/<change>.md`；同 change 重跑使用新檔名 `<change>-N.md`（N 從 2 起算，例：`<change>-2.md`、`<change>-3.md`），不得覆寫或 append 歷史報告。
 6. 回傳固定 block：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`；`orphan_reap_failed` 不得填 `replaces_arm` 或產生成功 verdict。
