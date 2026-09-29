@@ -55,7 +55,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        `phase` 判準，見 `_should_advance_rung`。
 
 ## Codex 臂模型降級階梯
-自動階梯固定為 `gpt-6-luna:max → gpt-5.6-terra:max`（`max` = gpt-6-luna 支援的最高 reasoning
+自動階梯固定為 `gpt-6-luna:xhigh → gpt-5.6-terra:xhigh`（`max` = gpt-6-luna 支援的最高 reasoning
 effort）。第一級命中可換級失敗類別（exit
 3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試 Terra——沒有時間預算，
 不會因「第一級跑太久」而跳過第二級。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
@@ -78,7 +78,7 @@ effort）。第一級命中可換級失敗類別（exit
 - SLE_CODEX_REASONING_EFFORT=""  Codex 臂 model_reasoning_effort override（未走階梯時）；
                                  pin 生效時／階梯某級未寫 effort 時的回退值；例 xhigh
 - SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
-- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/max → Terra/max
+- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/xhigh → Terra/xhigh
 - SLE_CODEX_TIMEOUT_S／SLE_CODEX_MIN_RUNG_S  已退役（2026-09-29，總時長上限與階梯預算一起移除）；
                                  設了會印 `[TIMEOUT-DEPRECATED]` 提示後忽略
 - SLE_HEADROOM_ROUTE_SSOT=""     Headroom route 的 PowerShell SSOT 絕對路徑；設定時
@@ -181,8 +181,8 @@ SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
 ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 
 
-# 兩級都具名、都用該模型支援的最高 reasoning effort（`max`）：使用者 2026-09-19 明確要求
-# 「透過 SLE 呼叫的 Codex 一律 Luna、思考程度最大」。`max` 是 luna 支援清單裡的最高級
+# 兩級都具名、都用 `xhigh`（次高；2026-09-30 使用者從原本的 `max` 改成次高）：使用者 2026-09-19 明確要求
+# 「透過 SLE 呼叫的 Codex 一律 Luna、思考程度最大」。`max` 曾是 luna 支援清單裡的最高級
 # （`~/.codex/models_cache.json`：luna 支援 low/medium/high/xhigh/max，沒有 `ultra`）。
 # 2026-09-23 使用者再指定第一級改用 `gpt-6-luna`（同樣支援到 `max`、沒有 `ultra`）。
 # 此設定只作用於 SLE 呼叫的 codex 臂，MUST NOT 改寫使用者 `~/.codex/config.toml`——
@@ -191,7 +191,7 @@ ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 # 消失。2026-08-06「假熔斷」事故的根因是「寫死單一模型且沒有備援」，不是「有模型偏好」；
 # 備援仍在，故不複製該失敗模式。翻案條件：luna 渠道再次整個掛掉且症狀偽裝成站方問題時，
 # 第一個要懷疑的就是這個 pin。
-DEFAULT_MODEL_LADDER = [("gpt-6-luna", "max"), ("gpt-5.6-terra", "max")]
+DEFAULT_MODEL_LADDER = [("gpt-6-luna", "xhigh"), ("gpt-5.6-terra", "xhigh")]
 
 
 def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
@@ -199,7 +199,7 @@ def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
     if raw.strip():
         print(
             "[LADDER-DEPRECATED] SLE_CODEX_MODEL_LADDER 已退役；"
-            "自動階梯固定為「gpt-6-luna:max → gpt-5.6-terra:max」。"
+            "自動階梯固定為「gpt-6-luna:xhigh → gpt-5.6-terra:xhigh」。"
             "如需單一模型驗證，請明確設定 SLE_CODEX_MODEL。",
             file=sys.stderr,
         )
@@ -3072,23 +3072,23 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
-    # 48. 自動路由紅線：唯一內建階梯為「Luna/max → Terra/max」，manifest 不得塞模型名。
+    # 48. 自動路由紅線：唯一內建階梯為「Luna/xhigh → Terra/xhigh」，manifest 不得塞模型名。
     _model_name_pattern = re.compile(r"gpt-(5\.6|6)-(luna|terra|sol)\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
     _module_level_src = _council_text[:_self_check_start]
-    assert DEFAULT_MODEL_LADDER == [("gpt-6-luna", "max"), ("gpt-5.6-terra", "max")], \
-        "5.22：自動階梯必須固定 Luna/max → Terra/max"
+    assert DEFAULT_MODEL_LADDER == [("gpt-6-luna", "xhigh"), ("gpt-5.6-terra", "xhigh")], \
+        "5.22：自動階梯必須固定 Luna/xhigh → Terra/xhigh"
     # 兩級都具名：SLE 呼叫的 codex 臂不再沿用 ~/.codex/config.toml 的模型與 effort。
-    assert _codex_argv("codex", model="gpt-6-luna", effort="max").count("--model") == 1, \
+    assert _codex_argv("codex", model="gpt-6-luna", effort="xhigh").count("--model") == 1, \
         "5.22：階梯第一級 SHALL 顯式指定 Luna"
     assert "gpt-5.6-sol" not in _module_level_src, \
         "5.22：council.py 自動路由不得含 Sol"
 
     # 48b. 行為測試（review M-3）：上面幾條只比對常數，擋不住「run_arm 忘了把第一級傳下去」
     # 這種回歸——那正是 2026-08-22～09-19 之間實際發生過的事。這條**不覆寫 MODEL_LADDER**，
-    # 用真正的預設值跑一次 run_arm，斷言第一級確實派出 Luna/max。
+    # 用真正的預設值跑一次 run_arm，斷言第一級確實派出 Luna/xhigh。
     _seen_48b: list[tuple[str, str]] = []
 
     def _fake_48b(prompt, cwd, result, model="", effort="", **kw):
@@ -3106,8 +3106,8 @@ def _self_check() -> int:
             COMMAND = "review"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"48b：預設階梯第一級成功應 EXIT_OK，got {rc}"
-            assert _seen_48b == [("gpt-6-luna", "max")], \
-                f"48b：未 pin 時 run_arm 第一級 SHALL 派出 Luna/max，got {_seen_48b}"
+            assert _seen_48b == [("gpt-6-luna", "xhigh")], \
+                f"48b：未 pin 時 run_arm 第一級 SHALL 派出 Luna/xhigh，got {_seen_48b}"
     finally:
         MODEL_LADDER = _orig_ladder_48b
         _run_codex_json = _orig_run_48b

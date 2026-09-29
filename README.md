@@ -123,7 +123,7 @@ gemini extensions link $stage
 | `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用自動 Luna→Terra 階梯、只跑該模型一次。它是使用者明確驗證特定模型時的例外，**僅供臨時使用、MUST NOT 常駐** |
 | `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-6-luna:max` → `gpt-5.6-terra:max`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-6-luna:xhigh` → `gpt-5.6-terra:xhigh`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
 | `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 

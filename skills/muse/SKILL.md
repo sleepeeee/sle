@@ -46,7 +46,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不傳 `--timeout`：三臂**沒有總時長上限**（2026-09-29 起），有輸出就一直跑到做完；唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600 秒沒有新輸出才中止，exit 7）。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 gpt-6-luna/max → 第二級 Terra/max（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——第一級閒置或失敗就一定進第二級，兩級不共用時間預算。
+不傳 `--timeout`：三臂**沒有總時長上限**（2026-09-29 起），有輸出就一直跑到做完；唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600 秒沒有新輸出才中止，exit 7）。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 gpt-6-luna/xhigh → 第二級 Terra/xhigh（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——第一級閒置或失敗就一定進第二級，兩級不共用時間預算。
 
 **監看**：兩臂唯一的 mid-run 觀察窗口是 live log，不是 council.py 的 stdout。muse 顯式傳 `--command muse`，所以檔名帶前綴：
 
