@@ -5,11 +5,11 @@ description: 定方向、修計畫、找根因、設計實驗或做研究時載�
 
 # sle / rigor — 思考素養
 
-其他技能在最容易鑽牛角尖的時刻載入本技能：explore 攤方案前、plan 修正計畫前、debug 寫下根因假設與第二次修復失敗時、exp 過設計站時、研究 goal 開工與每題開工。它只改變這一刻怎麼想，不改任何技能的流程、輪次或審查關卡，也不產生檔案。
+在最容易鑽牛角尖的時刻載入：explore 攤方案前、plan 修正計畫前、debug 寫下根因假設與第二次修復失敗時、exp 過設計站時、研究 goal 開工與每題開工。它只改變這一刻怎麼想，不改任何技能的流程、輪次或審查關卡，也不產生檔案。
 
-依情境把「解釋」讀成：方案（explore）、設計（plan）、根因（debug）、假設（exp、研究）。情境技能有更細的規則時（exp 設計站、debug 四階段與三次門檻），以情境技能為準。
+依情境把「解釋」讀成：方案（explore）、設計（plan）、根因（debug）、假設（exp、研究）。情境技能有更細的規則時（exp 設計站、debug 的三次門檻），以情境技能為準。找方法：文獻用 `/sle:lit`，現成做法用 explore 的「巨人肩膀」動作。
 
-找方法：文獻用 `/sle:lit`，現成做法用 explore 的「巨人肩膀」動作。出處：Chamberlin 1890（多重工作假設）、Platt 1964（strong inference）、Pólya 1945（先找相關的已解問題）、Furnas 1987（詞彙落差）、Tukey 1977（EDA）、Steegen 2016（multiverse 敏感度）、Klein & Roodman 2005（盲分析）、Klein 2007（pre-mortem）、Beel 2025（AI 研究代理的新穎性檢查因關鍵字單薄而誤判）。
+出處：Chamberlin 1890（多重工作假設）、Platt 1964（strong inference）、Pólya 1945（先找相關的已解問題）、Furnas 1987（詞彙落差）、Tukey 1977（EDA）、Steegen 2016（multiverse 敏感度）、Klein & Roodman 2005（盲分析）、Klein 2007（pre-mortem）、Beel 2025（AI 研究代理的新穎性檢查因關鍵字單薄而誤判）。
 
 ## 核心
 

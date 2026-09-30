@@ -59,7 +59,7 @@ created: <YYYY-MM-DD>
 <mean±std（n≥3）+ confidence 標籤，**std 要註明 ddof=0 或 1**；引用 prereg 外指標必標 exploratory；n≤5 做成對比較時另列兩組原始點列與逐 seed 差值>
 
 ## 觀察（誠實記錄，含失敗）
-<失敗與異常照寫；訓練失敗走 debug 5 步：dataset→比值→collapse→物理對齊→prior work，禁直覺調參>
+<失敗與異常照寫；訓練失敗照 `/sle:debug` 查根因，禁直覺調參>
 
 ## 下一步（建議，可空）
 ```
