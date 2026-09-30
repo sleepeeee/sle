@@ -12,7 +12,7 @@
 
 ## 跑起來之後怎麼看、掛了怎麼分診
 
-這節是**操作 runbook**，不是設計說明。`review`／`drift-hunt`／`muse`／`autopilot` 的 SKILL.md 只內嵌最小操作段（監看指令＋三條紀律），完整分診表只有這一份，改行為或新增失敗模式時只改這裡。
+這節是**操作 runbook**，不是設計說明。`review`／`drift-hunt`／`muse`／`autopilot` 的 SKILL.md 只放最小的監看提醒，完整分診表只有這一份，改行為或新增失敗模式時只改這裡。
 
 ### 監看：唯一的 mid-run 觀察窗口是 live log
 
