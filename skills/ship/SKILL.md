@@ -1,13 +1,13 @@
 ---
 name: ship
-description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引（autopilot 期間只跑到驗證為止）。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
+description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引（autopilot 期間只跑到第 4 步，有閘門時含閘門處理）。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
 ---
 
 # sle / ship — 做 + 收尾
 
-前提：`/sle:plan` 已完成並交接，使用者不需再次確認。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先跑 `/sle:init`。
+前提：`/sle:plan` 已完成並交接，使用者不需再次確認（例外：有正式開跑閘門時，第 4 步後要使用者點頭才開跑）。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先跑 `/sle:init`。
 
-> **autopilot 期間只跑第 1–4 步**（第 4 步 `openspec validate` 通過即停手產出收尾報告）——下方七步表的第 5、6、7 步各自帶就地警語，MUST NOT 執行。細則見 `skills/autopilot/SKILL.md`。
+> **autopilot 期間只跑第 1–4 步**（第 4 步 `openspec validate` 通過後，有閘門時含閘門處理，即停手產出收尾報告）——下方七步表的第 5、6、7 步各自帶就地警語，MUST NOT 執行。細則見 `skills/autopilot/SKILL.md`。
 
 七步順序建立在 OpenSpec 的生命週期上。順序調換的後果是具體的：spec delta 會套用在還沒被審過的實作上，或是沒過 `validate` 的 change 被歸檔進 archive。
 
@@ -16,7 +16,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 1 | **實作** — `opsx:apply` 照 `tasks.md` 做 | 測試過；同一測試連兩次失敗且假設可能錯 → PAUSE |
 | 2 | **審實作** — `/sle:review` | 所有要求席位 `PROCEED` |
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
-| 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖） |
+| 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 兩者皆執行 |
 | 6 | **產出捕捉 + commit** | Finding/ADR/REF、status.md、log.md 寫完再 commit |
 | 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
@@ -35,7 +35,7 @@ plan 若在第三輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一�
 
 **FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參 loop，列「假設 vs 實測」衝突表，派子代理從理論／參考實作／替代策略多角度驗證，整合後才改 spec 或實作。無限試下去只會把錯誤假設埋得更深。
 
-**autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 生效期間 FAIL→PAUSE 改為「記錄後再試」而非終止，且**整個 ship 只跑到第 4 步 `openspec validate` 為止**——MUST NOT 進第 5 步 `opsx:sync`／`archive`，MUST NOT 執行下方第 2 步的 `git add -N` 或任何 index 寫入。細則見 `skills/autopilot/SKILL.md`。
+**autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 生效期間 FAIL→PAUSE 改為「記錄後再試」而非終止，且**整個 ship 只跑到第 4 步 `openspec validate` 為止（有閘門時含閘門處理）**——MUST NOT 進第 5 步 `opsx:sync`／`archive`，MUST NOT 執行下方第 2 步的 `git add -N` 或任何 index 寫入；閘門的 `PAUSE` 不適用「記錄後再試」（見第 4 步後閘門段）。細則見 `skills/autopilot/SKILL.md`。
 
 **實作派便宜模型 executor**：本步預設 `Agent(subagent_type="executor")` 照 `tasks.md` 執行——`executor` 角色已固定 `model: sonnet`，顯式帶 `subagent_type` 名稱才會吃到這個綁定，不要落到沒綁模型的 `general-purpose` 而默默繼承主代理當下的模型。主代理給 tasks、驗收 diff、把關測試。四種情況收回主代理自己做：
 
@@ -49,6 +49,8 @@ plan 若在第三輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一�
 **多檔同步先列清單**：改動涉及多檔一致（版本號、描述、README、模板等）→ 動手前先列完整清單，change 內追加成 task、ad-hoc 則在對話列出。邊做邊補一定會漏掉最後一兩個檔。
 
 **含訓練 / 評估 / 數值實驗的 task** → 走 `/sle:exp` 慣例（設計站 → 開卡 → 跑 → 收卡）。
+
+**本步不花錢，不執行閘門與閘門後 task**：正式開跑閘門 task 與標「閘門後」的 task 在本步一律不做（executor 派工與 `/sle:exp` 路徑同）；只做建置與先導，閘門留到第 4 步之後。開跑腳本的入口檢查（讀先導判定值、不合格拒跑）屬建置，本步寫好並拿不合格判定檔實測一次拒跑（不會真的送出）；先導跑完後由主代理把起跑單六題與先導原文填進 change 目錄的起跑單檔。
 
 ## 2. 審實作
 
@@ -80,15 +82,23 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 
 `openspec validate <change> --strict` 通過。openspec 不在或未配置 → 人工合規對齊，不讓 ship 死鎖。
 
+**正式開跑閘門**（change 有閘門 task 才做；起跑單（正本 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時用 `/sle:exp` 可偵測性段的備援））：本步通過後、第 5 步之前——
+
+- 把起跑單（含先導原始結論行）連同第 2 步殘留的 finding 給使用者看。使用者明確回覆同意才開跑，原話記入起跑單檔；沉默與概括授權不算，沒點頭 → `PAUSE`，MUST NOT 進第 5 步。
+- 點頭後先記下工作編號、排中途檢查，才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task，再進第 5 步。
+- 恢復時先查起跑單已記的工作編號，MUST NOT 重送已送出的計算。
+- 先導不合格 → `PAUSE`，MUST NOT 為過關重跑先導或改判準（程式崩潰沒產出判定屬一般除錯；先導判出不合格之後的任何重跑，都要使用者同意）。
+- autopilot 期間只在使用者啟動時簽好的條件式起跑單範圍內開跑，否則停在閘門；閘門停等不適用「記錄後再試」，細則見 `skills/autopilot/SKILL.md`。
+
 ## 5. 歸檔
 
 `opsx:sync`（套 spec delta）→ `opsx:archive`。
 
-**autopilot 期間 MUST NOT 進入本步**——第 4 步 `openspec validate` 通過即停手、產出收尾報告（見 `skills/autopilot/SKILL.md`）。
+**autopilot 期間 MUST NOT 進入本步**——第 4 步 `openspec validate` 通過後（有閘門時含閘門處理）即停手、產出收尾報告（見 `skills/autopilot/SKILL.md`）。
 
 ## 6. 產出捕捉 + commit
 
-> **autopilot 期間 MUST NOT 進入本步。** 第 4 步 `openspec validate` 通過即停手、產出收尾報告。
+> **autopilot 期間 MUST NOT 進入本步。** 第 4 步 `openspec validate` 通過後（有閘門時含閘門處理）即停手、產出收尾報告。
 > 本步的 `git add` / `git commit` 與 Finding／log 落檔都超出 autopilot 的權限邊界
 > （只改工作樹檔案、不寫 git index、不 commit）——該記的東西全部進收尾報告，不落檔。
 > 見 `skills/autopilot/SKILL.md`。
@@ -115,7 +125,7 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 
 ## 7. 兜底索引
 
-> **autopilot 期間 MUST NOT 進入本步**（同第 5、6 步：第 4 步通過即停手）。
+> **autopilot 期間 MUST NOT 進入本步**（同第 5、6 步：第 4 步通過後，有閘門時含閘門處理，即停手）。
 
 `hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做增量索引；本步確保這次 ship 的所有卡（含批次回填 `integrated_in`）都進索引。
 

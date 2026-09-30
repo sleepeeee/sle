@@ -1,10 +1,10 @@
 ---
 name: autopilot
 disable-model-invocation: true
-description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設成帶判準的目標依序推進，岔路改問異質雙臂，只改檔不存檔。
+description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設成帶判準的目標依序推進，岔路改問異質雙臂，只改檔不存檔；花錢計算只在出發前簽好的條件式起跑單內開跑。
 ---
 
-# sle / autopilot — 離場託管（只改檔，不存檔）
+# sle / autopilot — 離場託管（只改檔，不存檔；花錢計算只在條件式起跑單內）
 
 使用者要離開電腦、但手上的 change 還沒做完時用。它接管剩下的流程，原本要問使用者的岔路改去問另外兩個模型，主代理自己拍板。
 
@@ -27,6 +27,10 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 - 核心方案還沒經使用者拍板（需要 `/sle:explore` 定案的，等他回來）
 - 不在 Claude Code
 
+### 條件式起跑單（待辦含正式開跑閘門時）
+
+待辦範圍含「正式開跑閘門」task 時，啟動確認要請使用者一併簽**條件式起跑單**，四欄全填才算：哪幾件工作／花費上限／停損條件／先導三區判準（明顯過／明顯不過／中間）。四欄與待辦清單在**同一則訊息**攤出；使用者回覆的原話記入起跑單並寫進「交接補充」，agent MUST NOT 自行寫入簽核。先導跑完時把 `git status --short` 與 `git diff --stat` 記進起跑單，當作「沒改過」的比對基準（基準是先導跑完當下的快照：之前的改動不算，之後任何改動都算）。未簽或缺欄 → 該閘門停在那裡，照常推進其他目標。起跑單（正本 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時用 `/sle:exp` 可偵測性段的備援）。
+
 ### 目標的三欄（缺一不可）
 
 | 欄 | 寫什麼 |
@@ -47,7 +51,7 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 待辦來自 `tasks.md`；explore 階段那個檔還不存在，方向本來就是要使用者拍板的。中途發現需要 explore 定案 → 停手，寫進收尾報告等他回來。
 
-`plan` 的席位補位與 `ship` 的實作派工（`subagent_type` 為 `verifier` / `executor`）維持原行為，autopilot 不覆寫——「同一 session」指的是不開新對話、不用定時器接棒，不是禁止派子代理。
+`plan` 的席位補位與 `ship` 的實作派工（`subagent_type` 為 `verifier` / `executor`）維持原行為，autopilot 不覆寫——「同一 session」指的是不開新對話、不用定時器接棒，不是禁止派子代理；為起跑單中途檢查排叫醒（見 §4）不在此限。
 
 ## 3. 卡住時去問 Codex / Gemini
 
@@ -85,15 +89,17 @@ tail -f "<目標專案>/.rsx/run/council/live.codex.log"
 
 > **強度**：這些觸發條件沒有任何計數器在背後跑，是靠自律遵守的，**不是可機械判斷的**。失敗次數與根因判定要寫進收尾報告，不要只留在對話裡。文件裡 MUST NOT 把這個機制講成「三個模型把關」——最終決定權始終在主代理。
 
-## 4. 權限：只改工作樹檔案
+## 4. 權限：只改工作樹檔案；花錢計算只在條件式起跑單內
 
 MUST NOT `git commit`、`git push`、`openspec archive`，也 MUST NOT 執行**任何寫 git index 的命令**（含 `git add`、`git add -N`、`git stage`）。
 
-**`ship` 的截止點是第 4 步 `openspec validate` 之後**，不是 commit 之前——既有 ship 在 commit 前就有 §2 的 `git add -N` 與 §5 的 archive 兩個被禁止的副作用。所以 autopilot 期間 ship 只跑：
+**`ship` 的截止點是第 4 步（有閘門時含閘門處理）**，不是 commit 之前——既有 ship 在 commit 前就有 §2 的 `git add -N` 與 §5 的 archive 兩個被禁止的副作用。所以 autopilot 期間 ship 只跑：
 
-§1 `opsx:apply` → §2 實作 review → §3 drift-hunt 驗掃 → §4 `openspec validate --strict` → **停**
+§1 `opsx:apply` → §2 實作 review → §3 drift-hunt 驗掃 → §4 `openspec validate --strict` →（有正式開跑閘門時）閘門處理 → **停**
 
 §2 要讓審查臂看到新增的檔案，用**絕對路徑清單**傳給它們（file-path mode 本來就這樣用），不要靠 `git add -N` 讓它進 diff。
+
+**唯一的花錢例外：第 4 步後的閘門處理，只在出發前簽好的條件式起跑單範圍內執行**；除此之外 MUST NOT 觸發任何花錢或長跑計算。起跑單（正本 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時用 `/sle:exp` 可偵測性段的備援）。離場期間，只有先導的原始結論行落在「明顯過」、且先導之後沒改過（開跑前再跑一次 `git status --short` 與 `git diff --stat`，和先導跑完時記下的比，有新改動即失效；改了就依 plan 重跑先導、以新結果為準，但先導判出中間或不合格後不在此列）才可開跑；開跑時先記工作編號，並排跨 session 仍有效的中途檢查（`CronCreate` 的 `durable: true` 或監控腳本）。其餘情況（中間、明顯不過、任何改動、未簽或缺欄）一律停在閘門。雙臂是顧問，不是核准者。
 
 **MUST NOT 在 `tasks.md` 打勾。** 它不宣稱完成，只記錄做了什麼；完成與否由使用者早上看 diff 判定。
 
@@ -119,6 +125,8 @@ MUST NOT `git commit`、`git push`、`openspec archive`，也 MUST NOT 執行**�
 
 `plan` 的「最多三輪」與態 1、`ship` 第 2 步的「最多兩輪」與 FAIL→PAUSE，在 autopilot 期間都解讀為「記錄後再試」，不是終止。
 
+**閘門停等不屬 FAIL→PAUSE，不適用「記錄後再試」**：先導判出中間或不合格後，MUST NOT 重跑先導、也 MUST NOT 為過關改程式或門檻（先導因程式崩潰而沒產出判定時，照一般除錯處理）。停在閘門是該目標的終態「待使用者裁定」，不計入降級階梯、不阻擋推進其他目標；「閘門後」task 一律留給使用者；先導在第 1 步就不合格也停在閘門。
+
 **每次換階段或換目標之前，先重讀 `status.md` 的交接補充，逐字核對下一個目標的三欄，以磁碟內容為準。** 對話被自動壓縮之後，記憶裡的紅線、死路、判準都可能已經走樣——尤其判準，憑印象跑出來的驗收等於沒驗收。
 
 ## 6. 收尾報告
@@ -131,9 +139,11 @@ MUST NOT `git commit`、`git push`、`openspec archive`，也 MUST NOT 執行**�
 4. **被改動的檔案路徑，逐一列出**
 5. 未存檔說明——沒有 commit、沒有 archive、沒有 push
 
+有開跑或停在閘門時，另追加：起跑單路徑、工作編號、排程（或監控腳本）、花費上限、停損條件；停在閘門時再附先導原始結論行。
+
 ## 已知限制（分發時一併讀）
 
 - **僅 Claude Code**：`disable-model-invocation` 在 Codex／Gemini 宿主是否被尊重未經驗證，故用 `CLAUDECODE` 檢查 fail-closed。其他宿主的支援需各自完成 user-only smoke test。
 - **沒有防謊報機制**：它不宣稱完成、不打勾、不存檔，所以早上要靠 diff 對帳而不是讀它的敘述。完成憑證與獨立驗收是後續 change 的範圍。
 - **session 死了就停在半路**：沒有自動復活。
-- **交接補充會在你自己跑完 `ship` 之後被清空**：`ship` 第 6 步整段覆寫 status.md 的 TACTICAL 段。autopilot 停在第 4 步、不會清掉它，但你早上接手把 ship 跑完時它就沒了——收尾報告的內容要自己留一份，別只依賴交接補充。
+- **交接補充會在你自己跑完 `ship` 之後被清空**：`ship` 第 6 步整段覆寫 status.md 的 TACTICAL 段。autopilot 停在第 4 步（有閘門時含閘門處理）、不會清掉它，但你早上接手把 ship 跑完時它就沒了——收尾報告的內容要自己留一份，別只依賴交接補充。

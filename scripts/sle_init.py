@@ -340,7 +340,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 | explore | `/sle:explore` |
 | plan | `/sle:plan` |
 | ship | `/sle:ship` |
-| 離場託管 | `/sle:autopilot`（**僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不存檔**） |
+| 離場託管 | `/sle:autopilot`（**僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不存檔，花錢計算只在出發前簽好的條件式起跑單內**） |
 
 ## 離場託管
 
@@ -348,7 +348,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 **autopilot 生效期間的改道範圍（刻意寫窄）**：只有 `plan` 與 `ship` 的既定停點（plan 態 1／三輪上限、ship 第 2 步兩輪上限與 FAIL→PAUSE）改為呼叫 `council.py` 取兩個異質臂的顧問意見後、由主代理拍板並記錄採納方／證據／另一方異議。
 **下列情況 MUST NOT 改道，SHALL 照常停手等使用者**：需要 `/sle:explore` 定案方向；要改變使用者已拍板的核心目標、明確不做項或權限邊界；顧問建議推翻使用者紅線。
 **改道之外，另有五條「主動去問顧問」的結構化觸發條件**（同根因連敗、改動範圍膨脹、不可逆或高影響動作、既有契約與工作樹矛盾、看起來要動使用者拍板的邊界）——完整清單與不觸發條件以 `skills/autopilot/SKILL.md` 為準，本檔不重述以免漂移。
-權限止於改工作樹檔案——不 commit、不寫 git index、不 archive、不 push。
+權限止於改工作樹檔案——不 commit、不寫 git index、不 archive、不 push；唯一例外是出發前簽好的條件式起跑單範圍內的花錢計算。
 
 ## 發想
 
@@ -446,7 +446,7 @@ def write_agents_md(root: Path, project_name: str) -> None:
         "## SLE 工作流程\n\n"
         "本專案唯一研發流程是 SLE：`/sle:init` → `/sle:explore` → `/sle:plan` → `/sle:ship`；"
         "獨立守門使用 `/sle:review`、`/sle:drift-hunt`；使用者離場時可顯式呼叫 `/sle:autopilot` "
-        "託管 plan／ship（僅 Claude Code、只改工作樹檔案、不 commit／archive）。"
+        "託管 plan／ship（僅 Claude Code、只改工作樹檔案、不 commit／archive；花錢計算只在出發前簽好的條件式起跑單內）。"
         "`.rsx/` 是 SLE 狀態與知識資料目錄，"
         "不是另一套工作流程入口。\n\n"
         "新對話先讀 `AGENTS.md`，再視需要讀 `.rsx/notes/status.md` 與 `BACKLOG.md`；"

@@ -20,6 +20,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 - 實驗 → `/sle:exp` 開卡，照它的設計站、跑前鎖判準與收卡紀律；只在對話裡跑一次不算研究證據。
 - 文獻入庫 `/sle:lit`、原因不明的故障 `/sle:debug`、出圖 `/sle:fig`。
 - 卡住或要換方向 → `/sle:muse` 取異質視角；放行一律靠 `/sle:review`。
+- 花錢、超過 1 小時、跨夜或一次開多台的計算：起跑單（正本 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時用 `/sle:exp` 可偵測性段的備援）。goal 接收模式遇到不開跑，以「需使用者拍板」卡點回報並附先導原始結論行；execute 模式照 plan→ship 閘門。
 
 ## 審查與輪次
 

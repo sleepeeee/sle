@@ -5,7 +5,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 # sle / plan
 
-前提：`/sle:explore` 已確認目標與方案。使用者輸入一次後就會離席，所以這個 skill 要自己把計畫、審查與 ship 交接走完。
+前提：`/sle:explore` 已確認目標與方案。使用者輸入一次後就會離席，所以這個 skill 要自己把計畫、審查與 ship 交接走完（例外：有正式開跑閘門時，ship 會停在閘門等使用者點頭）。
 
 三輪是收斂預算，不是品質保證。可逆、可驗收的低風險殘項自己吸收掉；把已知的高風險或方向不明的問題靜默帶進實作，使用者會在 ship 之後才發現，那時修復成本高得多。
 
@@ -22,6 +22,11 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 補齊 `proposal.md`、`tasks.md`、必要的 `design.md` 與最小 spec delta。長度配合內容需要，不補湊章節或重複摘要。
    - 目標 repo、opsx 或既有 artifacts 無法可靠讀取時，回傳 `PAUSE` 與 evidence。
    - 可讀但這次沒實測的假設，在 proposal 明寫「未驗證」。review 是審查，不能代替實測。
+   - **花錢或長跑計算的正式開跑閘門**：計畫含觸發起跑單的計算（預計超過 1 小時、跨夜、花錢、或一次開多台／同時放多件長工作）時，依起跑單（正本 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時用 `/sle:exp` 可偵測性段的備援）把 `tasks.md` 拆成「建置＋先導」與「正式開跑閘門」兩類 task：
+     - 先導壓在觸發門檻以下（本機、< 1 小時、不花錢），跑到判定程式吐出結論並貼原始結論行；壓不下來 → `PAUSE` 問使用者。先導之後改過程式或設定就重跑先導。
+     - 入口檢查屬建置 task（第 1 步做、不花錢）：專案所有正式啟動方式都先讀先導的判定值（不是 exit code），不合格就拒跑，並貼一次拒跑實測。閘門 task 只剩點頭後送出。
+     - 依賴正式計算結果的 task（收結果、分析）標「閘門後」。起跑單檔放 change 目錄，先導跑完後由主代理填好六題與先導原文。
+     - 出口告知使用者「本 change 的 ship 會停在閘門等你點頭」。
 
 3. **自動審查迴圈**
    - 每輪固定順序：`/sle:drift-hunt` → `/sle:review`。**一輪需同時具備兩個產物才成立**：一份 drift-hunt 報告落檔路徑、一組 review verdict（每席位一個）；缺任一者不計入輪數，也不得依其修正計畫檔。動手修正計畫檔（Edit/Write）**之前**，先在回應內填一行：`Round N: drift-hunt=<報告路徑>, review=<各席位 verdict>`。
@@ -48,7 +53,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 5. **完成 plan**
    - 架構級決策（多決策／不可逆／跨模組）才照 plugin 的 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN-<topic>.md`；ID 接既有流水，填必要欄即可。
    - 列出本輪 review 的 log/trace 路徑與結果。
-   - 全席 `PROCEED` 或低風險分流成立時，直接呼叫 `/sle:ship`。停在「建議你下一步跑 ship」等於把已經離席的使用者卡住。
+   - 全席 `PROCEED` 或低風險分流成立時，直接呼叫 `/sle:ship`。停在「建議你下一步跑 ship」等於把已經離席的使用者卡住。有正式開跑閘門時，呼叫前先告知使用者「ship 會停在閘門等你點頭」。
 
 ## 審查席位
 

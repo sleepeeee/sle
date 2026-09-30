@@ -18,7 +18,7 @@
 
 ## 唯一工作流程與改動邊界
 
-本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不 commit／archive），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
+本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不 commit／archive，花錢計算只在出發前簽好的條件式起跑單內），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
 修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**，五份檔案一起改：`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根 `plugin.json`（四份帶 `version` 欄位）與 `.claude-plugin/marketplace.json`（無 `version` 欄位，但 description 掛著版本字串，不同步會誤導 `codex plugin list`）。「四份彼此一致」不等於做完——**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當 cache key（`~/.codex/plugins/cache/sle/sle/<version>/`），版本號沒動就判定「已是最新」直接跳過，內容改了也永遠拉不到。2026-08-28 的 F117（`89d9e89`，把雙臂監看與分診內嵌進四個 caller skill）只改 skill 內容沒 bump，Codex 與 AGY 一路停在 8/23 的 `26f8b9b`，隔天才發現。
 
