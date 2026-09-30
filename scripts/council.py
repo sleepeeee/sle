@@ -66,7 +66,7 @@ effort）。第一級命中可換級失敗類別（exit
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
 - SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
 - SLE_GEMINI_MODEL=""           agy 模型 pin；非空時顯式傳入 --model，避開預設模型初始化失敗
-- SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、muse 傳 0 關閉）
+- SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、--command muse 自動關閉）
 - SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7），三臂都適用；這是唯一的
                              時間型截斷。設 0 關閉＝完全不截斷、一直等到臂自己結束
 - SLE_HEALTH_PROBE_CMD=""    臂失敗（exit ≥ 3）時執行的健康探針指令；預設未設＝完全不執行、
@@ -89,7 +89,7 @@ effort）。第一級命中可換級失敗類別（exit
 
 ## --command（caller identity；muse 由 add-muse-command 加）
 `review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
-`muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`——
+`--command muse` 時自動等同 `--prompt-limit 0 --min-chars 0 --early-fail-s 0`（呼叫端顯式傳值仍優先）——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
 weak verdict）對它不適配（時間上只剩 idle watchdog 一道閘門）。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
 `log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 `--merge-log`（見下）
@@ -107,8 +107,7 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
 ## 用法
     python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR]
     python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
-    python council.py --arm codex  --prompt-file MUSE.md --prompt-limit 0 --min-chars 0 \
-        --early-fail-s 0 --command muse
+    python council.py --arm codex  --prompt-file MUSE.md --command muse
     python council.py --merge-log [--cwd DIR]
     python council.py --self-check
 
@@ -2448,16 +2447,19 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             pf = Path(td) / "p.md"
-            pf.write_text("dummy muse prompt", encoding="utf-8")
-            sys.argv = [
-                "council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td,
-                "--prompt-limit", "0", "--min-chars", "0", "--early-fail-s", "0", "--command", "muse",
-            ]
-            rc = main()
-            assert rc == EXIT_OK, f"main() CLI 全鏈路 muse 呼叫應 EXIT_OK，got {rc}"
-            assert seen["min_chars"] == 0, "main() 的 --min-chars 0 真的傳到 run_arm 呼叫時刻的全域值"
-            assert seen["early_fail"] == 0, "main() 的 --early-fail-s 0 真的傳到 run_arm 呼叫時刻的全域值"
-            assert seen["command"] == "muse", "main() 的 --command muse 真的傳到 run_arm 呼叫時刻的全域值"
+            # 超過 8000 字預設上限：只傳 --command muse 也不該被 prompt gate 擋
+            pf.write_text("dummy muse prompt " + "x" * 9000, encoding="utf-8")
+            explicit = ["--prompt-limit", "0", "--min-chars", "0", "--early-fail-s", "0"]
+            for label, extra in (("顯式傳三旗標", explicit), ("只傳 --command muse", [])):
+                seen.clear()
+                MIN_VERDICT_CHARS, EARLY_FAIL_S = _orig_min_chars2, _orig_early_fail2
+                sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td,
+                            *extra, "--command", "muse"]
+                rc = main()
+                assert rc == EXIT_OK, f"{label}：main() CLI 全鏈路 muse 呼叫應 EXIT_OK，got {rc}"
+                assert seen["min_chars"] == 0, f"{label}：run_arm 呼叫時 MIN_VERDICT_CHARS 應為 0"
+                assert seen["early_fail"] == 0, f"{label}：run_arm 呼叫時 EARLY_FAIL_S 應為 0"
+                assert seen["command"] == "muse", f"{label}：--command muse 應傳到 run_arm"
     finally:
         sys.argv = _orig_argv
         _run_one = _orig_run_one3
@@ -4237,9 +4239,9 @@ def main() -> int:
     ap.add_argument("--prompt-limit", type=int, default=None,
                     help="prompt-file 字元數上限（CLI > env SLE_PROMPT_LIMIT > 8000）；switch-review-to-file-path-mode v2 加")
     ap.add_argument("--min-chars", type=int, default=None,
-                    help="覆寫 MIN_VERDICT_CHARS（default 50）；muse 傳 0 免 weak verdict 降級。add-muse-command 加")
+                    help="覆寫 MIN_VERDICT_CHARS（default 50）；--command muse 時自動為 0。add-muse-command 加")
     ap.add_argument("--early-fail-s", type=int, default=None,
-                    help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；muse 傳 0 關 60s 早夭"
+                    help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；--command muse 時自動為 0"
                          "（muse 會呼叫工具深挖、期間無 stdout）。add-muse-command 加")
     ap.add_argument("--command", default="review",
                     help="caller identity：review（預設，向後相容）/ drift_hunt / muse。"
@@ -4258,6 +4260,10 @@ def main() -> int:
         ap.error("--arm 與 --prompt-file 必填")
     global COMMAND, EARLY_FAIL_S, MIN_VERDICT_CHARS, ROUTE_SSOT
     COMMAND = a.command
+    if COMMAND == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
+        a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
+        a.min_chars = 0 if a.min_chars is None else a.min_chars
+        a.early_fail_s = 0 if a.early_fail_s is None else a.early_fail_s
     if a.route_ssot is not None:
         ROUTE_SSOT = a.route_ssot
     if a.early_fail_s is not None:

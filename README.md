@@ -115,7 +115,7 @@ gemini extensions link $stage
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
 | `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。例：`gemini-3.7-flash-high` |
-| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`/sle:muse` 傳 `--prompt-limit 0` 關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
+| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>` |
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
@@ -128,12 +128,12 @@ gemini extensions link $stage
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 
 CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（非審查），
-`/sle:muse` 顯式傳 `--min-chars 0`（免 weak verdict 降級）+ `--early-fail-s 0`（muse 會呼叫工具深挖、
-期間無 stdout、免 60s 早夭誤殺）+ `--command muse`（live/trace 檔名帶前綴、log rec 帶 `command` 欄位供
-`/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行）。`--command` 預設 `review`（向後相容，
+`/sle:muse` 只要傳 `--command muse`，council.py 就自動等同 `--prompt-limit 0`＋`--min-chars 0`（免 weak verdict 降級）＋`--early-fail-s 0`（muse 會呼叫工具深挖、
+期間無 stdout、免 60s 早夭誤殺）；`--command muse` 也讓 live/trace 檔名帶前綴、log rec 帶 `command` 欄位，供
+`/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行。`--command` 預設 `review`（向後相容，
 不影響既有 live/trace 檔名）。
 
-Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；exit 4 已停用（2026-09-29 移除總時長上限後不再產生）。Claude 臂閒置中止若 owned tree 已收回，exit 7、`recovery.cleanup=reaped`；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，同次 invocation 不換級。其餘 `8`＝`EXIT_PAUSE`，`phase` 欄位區分 Headroom preflight/repair 或 controller 自身例外判定的「換模型也沒用」；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫。silent-arm（exit 7）現涵蓋兩種情況：從頭無產出的早夭，以及啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出——對呼叫端而言都是「臂沒東西出來」。自動階梯啟用時（未設 `SLE_CODEX_MODEL` pin），codex 臂在階梯耗盡後才視為該臂最終失敗；健康探針同步改為階梯耗盡後執行一次（而非每次臂失敗都跑），失敗時若設定了 `SLE_HEALTH_PROBE_CMD`，stderr 會多一個 `[HEALTH-PROBE: <arm>]` 診斷區塊供分流判斷。完整分類的唯一參考版在 `skills/about/references/council.md`。
+Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；exit 4 已停用（2026-09-29 移除總時長上限後不再產生）。Claude 臂閒置中止若 owned tree 已收回，exit 7、`recovery.cleanup=reaped`；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，同次 invocation 不換級。其餘 `8`＝`EXIT_PAUSE`，`phase` 欄位區分 Headroom preflight/repair 或 controller 自身例外判定的「換模型也沒用」；muse 呼叫（`--command muse`）自動對 weak/silent-arm 判斷免疫。silent-arm（exit 7）現涵蓋兩種情況：從頭無產出的早夭，以及啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出——對呼叫端而言都是「臂沒東西出來」。自動階梯啟用時（未設 `SLE_CODEX_MODEL` pin），codex 臂在階梯耗盡後才視為該臂最終失敗；健康探針同步改為階梯耗盡後執行一次（而非每次臂失敗都跑），失敗時若設定了 `SLE_HEALTH_PROBE_CMD`，stderr 會多一個 `[HEALTH-PROBE: <arm>]` 診斷區塊供分流判斷。完整分類的唯一參考版在 `skills/about/references/council.md`。
 
 Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、不進 git——避免並行 append 的 merge conflict、git diff 雜訊與假稽核。
 

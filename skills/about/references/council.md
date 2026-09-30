@@ -96,7 +96,7 @@ env | grep ^SLE_ | sort
 
 `council-arm-routing` spec 是路由的唯一 SSOT，review / drift-hunt / muse / autopilot 四個 skill 都以「依 council-arm-routing」引用它。
 
-主駕駛偵測 = `CLAUDECODE` env 三態：有 = Claude Code 開車、無且確認 Codex = Codex 開車、都無法確認則 fail loud 要求顯式 `--arm`。
+主駕駛偵測 = `CLAUDECODE` env 三態（只認這個確切變數；不要用 `CLAUDE_CODE_*` 前綴判斷，Codex 環境也帶這些變數，會誤判成同源而自審）：有 = Claude Code 開車、無且確認 Codex = Codex 開車、都無法確認則 fail loud 要求顯式 `--arm`。
 
 | exit code | 意義 |
 |---|---|
@@ -158,7 +158,7 @@ codex／claude 臂的 Headroom port 健康；不健康且可修時呼叫 `Invoke
 
 `/sle:muse` 是 council.py 的發想型 caller，不是審查、不走 file-path mode——`CURRENT_THINKING` 直接帶 context 餵進去。
 
-呼叫顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`，放寬三個 review 專用機制。council.py 對 `command==muse` 有輸出保全分支：非 0 退出碼但 **verdict 本身非空**時不降級（閒置中止 exit 7 不保全）（stdout 有雜訊但 verdict 為空不算保全對象，仍判失敗）。`exit == 0`（`--min-chars 0` 使長度閘門形同關閉）但 verdict 完全為空時同樣不算成功，轉判 weak 並依模型降級階梯換級——空答案不能因為 rc 乾淨就被當成產出。
+呼叫時傳 `--command muse`，council.py 就自動放寬三個 review 專用機制（等同 `--prompt-limit 0 --min-chars 0 --early-fail-s 0`，顯式傳值仍優先）。council.py 對 `command==muse` 有輸出保全分支：非 0 退出碼但 **verdict 本身非空**時不降級（閒置中止 exit 7 不保全）（stdout 有雜訊但 verdict 為空不算保全對象，仍判失敗）。`exit == 0`（`--min-chars 0` 使長度閘門形同關閉）但 verdict 完全為空時同樣不算成功，轉判 weak 並依模型降級階梯換級——空答案不能因為 rc 乾淨就被當成產出。
 
 ## autopilot 的 caller 身分（已知限制）
 
