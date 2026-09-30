@@ -23,7 +23,7 @@
 
 **刻意不產出** srsx 的內部機械：`_STANDARDS*`、`config.yaml`、`standards_hash`、`init_magnet`、`AGENTS.md`。
 
-**用 `sle.lock` 而非 `rsx.lock`**：srsx 因此視這個專案「未初始化」，裝了 srsx 之後 `rsx init` 會乾淨認養（補上機械、保留 sle 資產），而不是把它誤判成壞掉的 rsx 專案。
+**用 `sle.lock` 而非 `rsx.lock`**：srsx 視它「未初始化」，`rsx init` 會乾淨認養（補上機械、保留 sle 資產）。
 
 ## notes 三檔結構
 
@@ -41,11 +41,7 @@ sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔：
 
 ## 與 SRSX 的已知分歧
 
-SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔。SRSX 端工具（`packs/common/checks/notes_checks.py:check_latest_sync`、`context_checks.py`、`packs/rsx/scripts/rotate_zone_b.py`）不認 `status.md` / `log.md`。
-
-後果：裝了 SRSX 的使用者在 sle 專案內跑 SRSX 工作流（例如 `rsx:archive` 觸發 `maintain_checks`）會中斷。要在 sle 專案用 SRSX 工具，需要 SRSX 端先對齊。
-
-這份文件不對 SRSX 的行為做承諾——分歧怎麼收（SRSX 端跟著拆、加識別、或兩者皆做）由使用者決定。
+SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的工具（`notes_checks.py:check_latest_sync`、`context_checks.py`、`rotate_zone_b.py`）不認 `status.md` / `log.md`。裝了 SRSX 的使用者在 sle 專案內跑 SRSX 工作流（例如 `rsx:archive`）會中斷；要用得先由 SRSX 端對齊，怎麼收由使用者決定。
 
 ## Handoff 流程（換視窗交接）
 

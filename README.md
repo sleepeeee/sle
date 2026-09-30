@@ -4,7 +4,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 砍掉繁重儀式——**異質模型對抗審查**（`review`，唯一阻擋點）配上**漂移掃描**（`drift-hunt`，只提供資訊），其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
 知識卡寫入即自動向量索引（`post_tool_use_index.py`，引擎選配——不裝一切照常、grep 兜底）。
 
-設計理念 / 流程哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
+設計理念與中心思想 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
 ## 技能入口（plugin skill，手動＋模型雙觸發；**`autopilot` 例外＝僅使用者顯式呼叫、僅 Claude Code**）
 
@@ -20,9 +20,9 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:muse` | 發想（explore 第 5 動作固定跑，也可獨立喊） | 召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非阻擋**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
 | `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 收尾（序列 IO/並行認知） |
 | `/sle:autopilot` | 離場託管（**僅使用者顯式呼叫、僅 Claude Code**） | 使用者要去睡覺／離開，但手上的 change 還沒做完時喊。接管 `plan` 續跑與 `ship`（**不接 `explore`**——待辦來自 `tasks.md`，方向仍由使用者拍板）；原本要問使用者的岔路改呼叫 `council.py` 取兩個異質臂的**顧問**意見後主代理自己拍板並記錄採納方／證據／異議。卡住時同一項目連 3 輪無實質改善才降級（換路徑 → 換項目 → 全部窮盡才停手）。**權限止於改工作樹檔案**：不 commit、不寫 git index、不 archive、不 push；`ship` 只跑到第 4 步 `openspec validate`（有閘門時含閘門處理）；**花錢計算只在你出發前簽好的條件式起跑單內開跑**，先導不是明顯過、或簽核後改過程式就停在閘門等你。收尾給「做了什麼／卡在哪／替你做過哪些決定／改了哪些檔／未存檔」。**沒有防謊報機制**——早上靠 diff 對帳，不是讀它的敘述 |
-| `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：八條鐵則**依場景分級**（發表圖全嚴；簡報與診斷圖放寬尺寸／輸出格式／圖上標題三條，但數字有出處、說明 seed 數、軸標單位、禁彩虹色階、字體一致五條不放寬）、三個落點（實驗圖進實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——的 `EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
-| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落實驗目錄。不參與 ship 收尾 |
-| `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與既有 FAIL→PAUSE（兩次門檻）、`/sle:exp` debug 5 步分工，不重疊。不落檔、不參與 ship 收尾 |
+| `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：五條中心思想（數字追得到出處、畫不確定度或明說單一 seed、圖與腳本同住、caption 先講結論、不誤導）；尺寸、輸出格式、圖上標題這類排版慣例依場景放寬、三個落點（實驗圖進實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——的 `EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
+| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。runs 全記、prereg 先行、baseline 對照靠紀律，`/sle:review` 抽查兜底。產物落實驗目錄。不參與 ship 收尾 |
+| `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與 ship 的 FAIL→PAUSE、exp 的失敗處理分工，不重疊。不落檔、不參與 ship 收尾 |
 | `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的防錨定與證據紀律正本：至少兩個競爭解釋、兩個視角、三個退一步時點、找方法（先借鑑專業做法再設計）、通用五問、分析習慣（先看原始資料、正控制、敏感度、效應量、事前驗屍）、證據與誠實。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
 | `/sle:research-run` | 研究執行流程記帳（被 goal 載入） | 研究 goal 接收者與 execute 模式的流程細則：SLE 路由（改程式走 plan／ship、實驗走 exp、文獻 lit、除錯 debug、出圖 fig、卡住找 muse）、審查輪次與分帳、卡點證據、RAG／圖譜票根、積極沉澱、結果區塊與總表 |
 

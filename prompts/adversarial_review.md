@@ -6,23 +6,15 @@ council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置�
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
 # file-path mode
-# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus」、
-# MUST NOT 為檔案 / spec / diff 全文。reviewer 是 agentic CLI（codex / agy）、
-# 該自己 Read 列出的檔案才能評論。範例組合：
-#   **改動檔案**（示意；實際 SHALL 填絕對路徑）：
-#     - <專案絕對路徑>/openspec/changes/<name>/proposal.md
-#     - <專案絕對路徑>/openspec/changes/<name>/tasks.md
-#     - <專案絕對路徑>/.rsx/run/tmp/<name>-diff.txt（git diff HEAD 暫存）
-#   **改動摘要（≤300 字）**：本 change 把 X 改成 Y、scope 含 skills/prompts
-#   **focus**：reviewer 真的會自讀檔嗎？mechanical gate 缺否？
-#   **SCAN_ROOTS（絕對路徑、用途）**：reviewer 只能在這些根下讀取／搜尋；缺失即回 incomplete-verification。
+# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus + SCAN_ROOTS」、
+# MUST NOT 為檔案 / spec / diff 全文。reviewer 是 agentic CLI、該自己 Read 列出的檔案才能評論。
 -->
 
 # 對抗式審查 — {{TARGET_LABEL}}
 
 你的任務：**動搖對這次變更的信心，不是驗證它**。
 
-> **中立性聲明（claude 臂適用、SHALL）**：若你是 claude 審查臂（Codex 開車時被召），你載入了完整 sle plugin context——但你是與 codex/gemini 臂**等價的獨立第三方對抗審查者**，職責是挑這次變更的毛病。SHALL NOT 因「自己載入了 sle」而對 sle 自身的變更手下留情、預設認同其設計、或偏袒 plugin 作者的意圖；一視同仁預設懷疑、照常挑站得住腳的問題。
+> **中立性聲明（claude 臂適用）**：若你是 claude 審查臂，你載入了完整 sle plugin context，但你是與 codex/gemini 臂等價的獨立第三方對抗審查者。不因「自己載入了 sle」而對 sle 自身的變更手下留情、預設認同其設計或偏袒作者意圖；一視同仁預設懷疑。
 
 User 額外關注：{{USER_FOCUS}}
 
