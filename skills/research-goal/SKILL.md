@@ -18,7 +18,7 @@ description: 要把一輪研究交給新對話執行時用——先討論定案�
 ## 模式
 
 - **預設 prompt-only**：只討論、查證、產出提示詞。不開 change、不跑 plan/ship、不做實驗或設備操作。「選方案 1／好」是內容核准，不是授權在這個對話執行研究。
-- **execute**：使用者明說「現在在這個對話執行研究」，且方向、範圍、分支都已核准，才進入。先用 Skill 載入 `sle:rigor` 與 `sle:research-run`——五輪、票根、沉澱同樣適用，研究題輪次與 plan 輪次依 research-run 分帳——再交 `/sle:plan` 建或續 change、`/sle:ship` 收尾；不 push、不吸入旁人的工作樹變更。
+- **execute**：使用者明說「現在在這個對話執行研究」，且方向、範圍、分支都已核准，才進入。先用 Skill 載入 `sle:rigor` 與 `sle:research-run`——三輪、票根、沉澱同樣適用，研究題輪次與 plan 輪次依 research-run 分帳——再交 `/sle:plan` 建或續 change、`/sle:ship` 收尾；不 push、不吸入旁人的工作樹變更。
 - 生成者的 prompt-only 限制**不套給接收者**——接收者的授權範圍照正文寫的算。
 
 ## 一、盤點

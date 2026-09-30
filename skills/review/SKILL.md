@@ -37,7 +37,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 
 ## 被 plan 或 ship 呼叫時
 
-只負責回傳這一輪的結果。輪次計算、要不要重審某席位、第五輪風險分流與是否接 ship，全由 caller 判斷——那些規則寫在 [../plan/SKILL.md](../plan/SKILL.md) 一份就夠，兩邊各寫一份遲早會漂移成兩套。
+只負責回傳這一輪的結果。輪次計算、要不要重審某席位、第三輪風險分流與是否接 ship，全由 caller 判斷——plan 的規則寫在 [../plan/SKILL.md](../plan/SKILL.md)、ship 第 2 步的兩輪上限寫在 [../ship/SKILL.md](../ship/SKILL.md)，各一份就夠，兩邊各寫一份遲早會漂移成兩套。
 
 review 本身不逐輪詢問使用者。
 

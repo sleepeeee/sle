@@ -1,13 +1,13 @@
 ---
 name: plan
-description: 把 explore 定案的方向變成可執行的 OpenSpec change：用 opsx:propose 建立或接續 change，跑 drift-hunt 與 review 自動收斂最多五輪，可驗收的低風險殘項寫進 tasks 後直接交給 ship。使用者說要定計劃、寫 proposal、開新 change，或 /sle:explore 剛結束需要往下推進時使用。
+description: 把 explore 定案的方向變成可執行的 OpenSpec change：用 opsx:propose 建立或接續 change，跑 drift-hunt 與 review 自動收斂最多三輪，可驗收的低風險殘項寫進 tasks 後直接交給 ship。使用者說要定計劃、寫 proposal、開新 change，或 /sle:explore 剛結束需要往下推進時使用。
 ---
 
 # sle / plan
 
 前提：`/sle:explore` 已確認目標與方案。使用者輸入一次後就會離席，所以這個 skill 要自己把計畫、審查與 ship 交接走完。
 
-五輪是收斂預算，不是品質保證。可逆、可驗收的低風險殘項自己吸收掉；把已知的高風險或方向不明的問題靜默帶進實作，使用者會在 ship 之後才發現，那時修復成本高得多。
+三輪是收斂預算，不是品質保證。可逆、可驗收的低風險殘項自己吸收掉；把已知的高風險或方向不明的問題靜默帶進實作，使用者會在 ship 之後才發現，那時修復成本高得多。
 
 ## 流程
 
@@ -35,10 +35,10 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 審查輪之間若冒出**工具或世界的事實**（別的 change 也會踩到，例如某個 CLI 的隱藏限制），當下照 explore「知識錨定」的門檻與卡型寫卡，並列進該輪處置摘要；只關乎這份計畫措辭的 finding 留在 design，不寫卡。
    - 「只重審尚未通過的席位」是**輪內的席位選擇**，省的是已通過席位的重複付費，不是略過 drift-hunt 的理由。修正若動到已通過席位審過的決策、範圍或驗收條件，把變更摘要與相關路徑送回該席位做 delta review。
    - 若修正方式是**整檔重寫**（Write 取代逐點 Edit），SHALL 逐條核對前面各輪 drift-hunt/review 的處置清單是否仍在檔內。
-   - 所有要求席位 `PROCEED` 可提前結束。最多五輪，第一輪計入；只計本次 invocation 實跑的輪數，重新呼叫從 1 起算，不讀歷史 log 回推。
-   - **autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 生效期間**五輪上限不適用**，改由 autopilot 的降級階梯控制（同一項目連 3 輪無實質改善才換路徑）；態 1 的「升級使用者裁決」改為記錄後再試。細則見 `skills/autopilot/SKILL.md`。
+   - 所有要求席位 `PROCEED` 可提前結束。最多三輪，第一輪計入；只計本次 invocation 實跑的輪數，重新呼叫從 1 起算，不讀歷史 log 回推。
+   - **autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 生效期間**三輪上限不適用**，改由 autopilot 的降級階梯控制（同一項目連 3 輪無實質改善才換路徑）；態 1 的「升級使用者裁決」改為記錄後再試。細則見 `skills/autopilot/SKILL.md`。
 
-4. **第五輪風險分流**（autopilot 期間輪數上限不適用，本節改為「達降級門檻時的風險分流」——判準相同，只是觸發點由第五輪換成 autopilot 的降級階梯；細則見 `skills/autopilot/SKILL.md`）
+4. **第三輪風險分流**（autopilot 期間輪數上限不適用，本節改為「達降級門檻時的風險分流」——判準相同，只是觸發點由第三輪換成 autopilot 的降級階梯；細則見 `skills/autopilot/SKILL.md`）
    - **寫進 `tasks.md` 後接 `/sle:ship`**：只剩 `CONDITIONAL` 的 Minor finding，且每項都具體、局部、可逆、能寫成明確 task 與驗收條件。寫入時記下來源席位、finding、修正方式與驗收條件。
    - **回傳 `PAUSE`**，列出 evidence、已嘗試的修正與需要的決策：
      - 任一 `FAIL`、Critical/Major finding，或席位自己回 `PAUSE`
@@ -54,13 +54,13 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 通常使用主代理以外的兩個 agent：Claude、Codex、Gemini/AGY 依主駕駛路由選擇。
 
-外部 agent 失敗時照降級階梯補位：一臂掛 → 派一個 subagent 執行同一席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`；權限等同外部 agent，結果就是該席位結果）；兩臂都掛 → 同規格派兩個 subagent 補兩個席位，不縮成單一視角；subagent 機制本身也叫不起來 → 先修執行環境，修好後補回席位再繼續，不能把沒審過的計畫當成審過。執行故障修復不計入五輪，下一次 invocation 重新嘗試原 agent。拿到 `[HEALTH-PROBE]` 診斷先依風險分級分流再判斷要不要補位。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
+外部 agent 失敗時照降級階梯補位：一臂掛 → 派一個 subagent 執行同一席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`；權限等同外部 agent，結果就是該席位結果）；兩臂都掛 → 同規格派兩個 subagent 補兩個席位，不縮成單一視角；subagent 機制本身也叫不起來 → 先修執行環境，修好後補回席位再繼續，不能把沒審過的計畫當成審過。執行故障修復不計入三輪，下一次 invocation 重新嘗試原 agent。拿到 `[HEALTH-PROBE]` 診斷先依風險分級分流再判斷要不要補位。完整階梯與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
 
 已 `PROCEED` 的席位在同一 invocation 後續輪次預設不再呼叫，避免為純文字修正重複付費。
 
 ## 自動修正邊界
 
-主代理可補漏掉的 task、spec delta、受影響檔案與驗收條件，但使用者已拍板的核心目標、核心方案與明確不做項不能改——那是他離席前唯一給定的東西。第五輪（autopilot 期間為達降級門檻時）帶入 ship 的殘項只能是低風險、可驗收工作；它不豁免 ship 對實作的完整 review。
+主代理可補漏掉的 task、spec delta、受影響檔案與驗收條件，但使用者已拍板的核心目標、核心方案與明確不做項不能改——那是他離席前唯一給定的東西。第三輪（autopilot 期間為達降級門檻時）帶入 ship 的殘項只能是低風險、可驗收工作；它不豁免 ship 對實作的完整 review。
 
 主代理環境或 subagent 機制本身故障時，先修復執行環境再補回該席位，這類修復不算 review 輪。一般審查 finding 自己修掉，不要逐輪回頭問使用者。
 
@@ -70,4 +70,4 @@ runtime state 與 council trace 放目標專案 `.rsx/run/`；change artifacts �
 
 ## 出口
 
-回報：change 名、計畫檔、每輪 drift-hunt/review 結果、最後輪數、第五輪分流結果；若已接續 `/sle:ship`，列出帶入的 residual tasks，若 `PAUSE` 則列出阻塞證據與所需決策。
+回報：change 名、計畫檔、每輪 drift-hunt/review 結果、最後輪數、第三輪分流結果；若已接續 `/sle:ship`，列出帶入的 residual tasks，若 `PAUSE` 則列出阻塞證據與所需決策。

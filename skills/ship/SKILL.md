@@ -31,7 +31,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 `opsx:apply` 照 `tasks.md` 做。實作中冒出可跨 change 重用的發現，當下照 explore「知識錨定」的門檻與卡型寫卡，不等第 6 步（autopilot 期間不落檔，改記進收尾報告）。debug 卡住時按順序查根因，不憑感覺調參：重現 → 最小化 → 看中間輸出 → 對齊 prior work / 文件 → 回 `.rsx/knowledge/` 既有 REF。
 
-plan 若在第五輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一般 task 完成並驗收。那不是豁免第 2 步的實作 review。
+plan 若在第三輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一般 task 完成並驗收。那不是豁免第 2 步的實作 review。
 
 **FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參 loop，列「假設 vs 實測」衝突表，派子代理從理論／參考實作／替代策略多角度驗證，整合後才改 spec 或實作。無限試下去只會把錯誤假設埋得更深。
 
@@ -64,7 +64,9 @@ git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
 
 `REVIEW_INPUT` 列改動檔絕對路徑 + 上面的 diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。
 
-review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），先修執行環境再重跑；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席。席位有非 `PROCEED` 的 finding 就修，修完重審該席位。
+review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），先修執行環境再重跑，這不算審查輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席。
+
+**最多兩輪**：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位＝第二輪（第一輪計入，只計本次 invocation 實跑的輪數）。兩輪內全席 `PROCEED`、或兩輪用完，都不再詢問使用者，往下走到歸檔。兩輪用完仍有 finding 時，歸檔前先分流，判準同 plan 第 4 步：只剩具體、局部、可逆的 Minor `CONDITIONAL` → 記進第 6 步的 log／commit 訊息後繼續；任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用 → `PAUSE`，列證據與所需決策。autopilot 期間本上限不適用，改由 autopilot 的降級階梯控制。
 
 ## 3. 漂移掃描
 

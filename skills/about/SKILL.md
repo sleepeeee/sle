@@ -51,7 +51,7 @@ council.py 的呼叫參數、各臂差異、exit code 與背景索引 hook → �
 
 [`/sle:research-goal`](../research-goal/SKILL.md) 是研究的**生成者**：先完整盤點本地／外部證據、雙臂思考、白話三方案及推薦，**等待使用者核准方向、範圍與分支**，再交付一段可貼入新 Claude 對話的單一 `/goal` 文字；只有使用者明示在本對話執行才接既有 explore→plan→ship，不是新的 runner 或 autopilot。goal 正文只放要回答的問題、什麼答案算數、不准碰什麼，外加兩段逐字帶入的固定部分（`sle:rigor` 核心段＋研究專屬固定句，合計 ≤2000）；condition 全文 ≤4000 字元（不含 `/goal` 前綴）且完成條件先行。交付前只做生成者自檢四項，不對最終文字跑開放式對抗審查。只讀／只要提示詞的指示優先。
 
-研究以「題」為單位：接收者每題至少跑一次 muse，任何主張（含會被後續依賴的中間主張）被採用前過 review，科研結果還需科學 focus 與實讀證據，code-only 審查不能代替。每題最多五輪、拆題改名或 resume 都不重置，研究預算與 plan 自身輪次分帳。每題開工或恢復、假設／方法或結果更新、分支切換與結論／寫卡前，持續查 RAG 內容與圖譜關係並記錄對決策的影響。改程式走 plan／ship、實驗走 `/sle:exp`。假設未成立、工具故障、流程完成與索引健康分開記。這些流程細則由 [`/sle:research-run`](../research-run/SKILL.md) 承載。
+研究以「題」為單位：接收者每題至少跑一次 muse，任何主張（含會被後續依賴的中間主張）被採用前過 review，科研結果還需科學 focus 與實讀證據，code-only 審查不能代替。每題最多三輪、拆題改名或 resume 都不重置，研究預算與 plan 自身輪次分帳。每題開工或恢復、假設／方法或結果更新、分支切換與結論／寫卡前，持續查 RAG 內容與圖譜關係並記錄對決策的影響。改程式走 plan／ship、實驗走 `/sle:exp`。假設未成立、工具故障、流程完成與索引健康分開記。這些流程細則由 [`/sle:research-run`](../research-run/SKILL.md) 承載。
 
 只有明示在本對話執行時，核准goal正文才沿plan放入OpenSpec design.md、步驟放tasks.md；預設交付的單一 `/goal` 文字不在此處執行。status/log及EXP保留過程與恢復點，具價值的 REF／Finding 在過程中達門檻就當下寫（見產出時機地圖），ship 收尾判定並補寫漏掉的，ADR 照既有模板。本機精確scope提交與完成後歸檔，不自動push。所有操作仍受宿主權限與專案更嚴格的asset/RAG/資料規則限制。
 

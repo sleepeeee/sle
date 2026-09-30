@@ -345,7 +345,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 ## 離場託管
 
 `/sle:autopilot`：使用者要去睡覺／離開、手上 change 還沒做完時**由他自己喊**（MUST NOT 由模型主動取用）。接管 `plan` 續跑與 `ship`，**不接 `explore`**（待辦來自 `tasks.md`，方向仍由使用者拍板）。
-**autopilot 生效期間的改道範圍（刻意寫窄）**：只有 `plan` 與 `ship` 的既定停點（plan 態 1／五輪上限、ship 的 FAIL→PAUSE）改為呼叫 `council.py` 取兩個異質臂的顧問意見後、由主代理拍板並記錄採納方／證據／另一方異議。
+**autopilot 生效期間的改道範圍（刻意寫窄）**：只有 `plan` 與 `ship` 的既定停點（plan 態 1／三輪上限、ship 第 2 步兩輪上限與 FAIL→PAUSE）改為呼叫 `council.py` 取兩個異質臂的顧問意見後、由主代理拍板並記錄採納方／證據／另一方異議。
 **下列情況 MUST NOT 改道，SHALL 照常停手等使用者**：需要 `/sle:explore` 定案方向；要改變使用者已拍板的核心目標、明確不做項或權限邊界；顧問建議推翻使用者紅線。
 **改道之外，另有五條「主動去問顧問」的結構化觸發條件**（同根因連敗、改動範圍膨脹、不可逆或高影響動作、既有契約與工作樹矛盾、看起來要動使用者拍板的邊界）——完整清單與不觸發條件以 `skills/autopilot/SKILL.md` 為準，本檔不重述以免漂移。
 權限止於改工作樹檔案——不 commit、不寫 git index、不 archive、不 push。
