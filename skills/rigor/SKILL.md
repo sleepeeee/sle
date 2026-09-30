@@ -9,7 +9,7 @@ description: 定方向、修計畫、找根因、設計實驗或做研究時載�
 
 依情境把「解釋」讀成：方案（explore）、設計（plan）、根因（debug）、假設（exp、研究）。情境技能有更細的規則時（exp 設計站、debug 四階段與三次門檻），以情境技能為準。
 
-去哪裡找方法：文獻用 `/sle:lit`，現成工具與做法用 explore 的「巨人肩膀」動作派 scout 或網路搜尋。本技能各條的出處，想深挖時可查：Chamberlin 1890（多重工作假設）、Platt 1964（strong inference）、Pólya 1945（先找相關的已解問題）、Furnas 1987（詞彙落差）、Tukey 1977（EDA）、Steegen 2016（multiverse 敏感度）、Klein & Roodman 2005（盲分析）、Klein 2007（pre-mortem）、Beel 2025（AI 研究代理的新穎性檢查因關鍵字單薄而誤判）。
+找方法：文獻用 `/sle:lit`，現成做法用 explore 的「巨人肩膀」動作。出處：Chamberlin 1890（多重工作假設）、Platt 1964（strong inference）、Pólya 1945（先找相關的已解問題）、Furnas 1987（詞彙落差）、Tukey 1977（EDA）、Steegen 2016（multiverse 敏感度）、Klein & Roodman 2005（盲分析）、Klein 2007（pre-mortem）、Beel 2025（AI 研究代理的新穎性檢查因關鍵字單薄而誤判）。
 
 ## 核心
 
@@ -21,7 +21,7 @@ description: 定方向、修計畫、找根因、設計實驗或做研究時載�
 
 找方法（先借鑑，再設計）：
 - 先替問題命名類型，用多組同義詞與相鄰領域用語搜尋；搜不到不等於沒人做過。
-- 自己設計前先問「專業的人會怎麼做」：找綜述、教科書、領域公認做法與報告規範，以及已經被解過的相關問題。
+- 設計前先問「專業的人會怎麼做」：找綜述、教科書、公認做法與報告規範、已被解過的相關問題。
 - 延伸前先重現一個已知結果或 baseline，確認自己的流程沒壞。
 - 記下方法從哪來、為何適用、為何不用更標準的做法。
 

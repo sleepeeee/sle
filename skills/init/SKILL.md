@@ -11,7 +11,7 @@ description: user 想在專案啟用 SLE 時可主動建議 — 初始化 .rsx/ 
 
 ## 一步
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
 跑自包含腳本（純 stdlib、零 srsx import、模板內聯）：
 
@@ -36,12 +36,10 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
 AGENTS.md   # Codex 原生共同規則入口（既有檔保留）
 CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
-.gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / .rsx/run/ / experiments/*/results/ 已 ignore（migration 備份 / runtime state / 實驗重產物；init 當下 sle.lock 未設 experiments_dir，故落預設 experiments/，設定後 `/sle:init` 重跑會依 experiments_dir 改補對應路徑）
+.gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* / `.rsx/run/` 等已 ignore
 ```
 
-> **既有 sle v0 專案升級**：對既有 `latest.md` 的專案重跑 `/sle:init`、`ensure_upgrade_structure()` 會 atomic migration 自動拆成 `status.md` + `log.md` + timestamped `latest.md.bak-YYYYMMDD-HHMMSS`；awareness block 完好時同步更新 project CLAUDE.md awareness directive，殘缺（無 block／marker 損毀）時維持 WARN fail-loud＋手動修復指引、不自動補寫。失敗 fail-loud 印手動指令。
->
-> **log.md 由 ship 觸發**：本檔由 `/sle:ship` 第 6 步用 `scripts/prepend_log.py` 寫入新段、init 預先建空 log.md 含 header。
+> 舊 `latest.md` 專案重跑會自動 migration；失敗時照印出的手動指令處理。
 
 `AGENTS.md` 是 Codex 的原生入口：不存在時建立、既有時保留。`CLAUDE.md` 匯入它，讓兩個
 宿主共用同一份專案規則。`.rsx/` 僅保留 SLE 的狀態與知識資產；不提供第二套工作流程。

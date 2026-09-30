@@ -9,8 +9,6 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 > **autopilot 期間只跑第 1–4 步**（第 4 步 `openspec validate` 通過後，有閘門時含閘門處理，即停手產出收尾報告）——下方七步表的第 5、6、7 步各自帶就地警語，MUST NOT 執行。細則見 `skills/autopilot/SKILL.md`。
 
-七步順序建立在 OpenSpec 的生命週期上。順序調換的後果是具體的：spec delta 會套用在還沒被審過的實作上，或是沒過 `validate` 的 change 被歸檔進 archive。
-
 | # | 步驟 | 完成條件 |
 |---|---|---|
 | 1 | **實作** — `opsx:apply` 照 `tasks.md` 做 | 測試過；同一測試連兩次失敗且假設可能錯 → PAUSE |
@@ -21,11 +19,9 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 6 | **產出捕捉 + commit** | Finding/ADR/REF、status.md、log.md 寫完再 commit |
 | 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
 
-> 上表第 5、6、7 步在 **autopilot 期間 MUST NOT 執行**（見各步就地警語）。
-
 第 2、3 步是讓別的模型來看這次的 diff。跳過它們，這份改動就沒有任何外部視角看過——自己讀自己剛寫的程式碼，抓不到自己當初想錯的那個點。若真判斷某步不適用，明說是哪步、為什麼，讓使用者決定，不要默默略過。
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層；先組出絕對路徑再執行，不要把含未替換變數的命令丟進 shell。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
 ## 1. 實作
 
@@ -33,9 +29,9 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 plan 若在第三輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一般 task 完成並驗收。那不是豁免第 2 步的實作 review。
 
-**FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參 loop，列「假設 vs 實測」衝突表，派子代理從理論／參考實作／替代策略多角度驗證，整合後才改 spec 或實作。無限試下去只會把錯誤假設埋得更深。
+**FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參 loop，列「假設 vs 實測」衝突表，派子代理從理論／參考實作／替代策略多角度驗證，整合後才改 spec 或實作。
 
-**autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 生效期間 FAIL→PAUSE 改為「記錄後再試」而非終止，且**整個 ship 只跑到第 4 步 `openspec validate` 為止（有閘門時含閘門處理）**——MUST NOT 進第 5 步 `opsx:sync`／`archive`，MUST NOT 執行下方第 2 步的 `git add -N` 或任何 index 寫入；閘門的 `PAUSE` 不適用「記錄後再試」（見第 4 步後閘門段）。細則見 `skills/autopilot/SKILL.md`。
+**autopilot 分流**：非 autopilot 期間本節行為不變。autopilot 期間 FAIL→PAUSE 改為「記錄後再試」（閘門的 `PAUSE` 不適用）；整個 ship 只跑到第 4 步（有閘門時含閘門處理），MUST NOT 進第 5 步，MUST NOT 執行 `git add -N` 或任何 index 寫入。細則見 `skills/autopilot/SKILL.md`。
 
 **實作派便宜模型 executor**：本步預設 `Agent(subagent_type="executor")` 照 `tasks.md` 執行——`executor` 角色已固定 `model: sonnet`，顯式帶 `subagent_type` 名稱才會吃到這個綁定，不要落到沒綁模型的 `general-purpose` 而默默繼承主代理當下的模型。主代理給 tasks、驗收 diff、把關測試。四種情況收回主代理自己做：
 
@@ -46,7 +42,7 @@ plan 若在第三輪把低風險 `CONDITIONAL` 殘項寫進 `tasks.md`，照一�
 
 子代理在獨立 context 工作、主代理無法中途攔截，所以派發 prompt 要寫明退回條件，特別是「測試失敗即停、回報而非自行多輪試錯」。第 2 步之後一律主代理執行。
 
-**多檔同步先列清單**：改動涉及多檔一致（版本號、描述、README、模板等）→ 動手前先列完整清單，change 內追加成 task、ad-hoc 則在對話列出。邊做邊補一定會漏掉最後一兩個檔。
+**多檔同步先列清單**：改動涉及多檔一致（版本號、描述、README、模板等）→ 動手前先列完整清單，change 內追加成 task、ad-hoc 則在對話列出。
 
 **含訓練 / 評估 / 數值實驗的 task** → 走 `/sle:exp` 慣例（設計站 → 開卡 → 跑 → 收卡）。
 
@@ -94,14 +90,11 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 
 `opsx:sync`（套 spec delta）→ `opsx:archive`。
 
-**autopilot 期間 MUST NOT 進入本步**——第 4 步 `openspec validate` 通過後（有閘門時含閘門處理）即停手、產出收尾報告（見 `skills/autopilot/SKILL.md`）。
+> autopilot 期間 MUST NOT 進入本步（第 4 步通過、有閘門時含閘門處理後即停手，見 `skills/autopilot/SKILL.md`）。
 
 ## 6. 產出捕捉 + commit
 
-> **autopilot 期間 MUST NOT 進入本步。** 第 4 步 `openspec validate` 通過後（有閘門時含閘門處理）即停手、產出收尾報告。
-> 本步的 `git add` / `git commit` 與 Finding／log 落檔都超出 autopilot 的權限邊界
-> （只改工作樹檔案、不寫 git index、不 commit）——該記的東西全部進收尾報告，不落檔。
-> 見 `skills/autopilot/SKILL.md`。
+> autopilot 期間 MUST NOT 進入本步（第 4 步通過、有閘門時含閘門處理後即停手，見 `skills/autopilot/SKILL.md`）；該記的東西進收尾報告，不落檔、不 commit。
 
 - **判定過程中寫的卡**：列出本次 change 從 explore 到現在當下寫的 REF／Finding，逐張判定——`status: tentative` 的 Finding 依實測改為 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了就標 `status: deprecated`。已判定的卡照原狀保留，不重寫內容。
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」。普通完成摘要不入 Finding，那會變成 RAG 噪音。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`。
@@ -120,12 +113,12 @@ review 回 `PAUSE` 代表審查沒有真的執行（環境或席位故障），�
 
   不要 Read 整個 log.md 再拼接寫回——log.md 大的時候會踩到工具截斷，尾部歷史被靜默抹掉。
 
-- **版本化分發產物**：專案含 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身有四份宿主 manifest（`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`），version 須同時 bump 到同一版號，缺一份該宿主就載到舊版。**description 也 SHALL 四份同步**（外加 `.claude-plugin/marketplace.json`）——它是各宿主唯一對外可見的變更說明，不同步就會對外宣告這一版其實沒有的東西（2026-09-19 實測踩過：規則刪掉了，五份 description 還在宣告它存在，兩席審查同時抓到）。**description 內容 SHALL 與最終實作核對過**，不能只驗五份彼此相同。沒 bump 的話分發快取不會更新，改動不會生效。
+- **版本化分發產物**：專案含 `plugin.json` / `package.json` / `pyproject.toml` / `Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身有四份宿主 manifest（`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`），version 須同時 bump 到同一版號，缺一份該宿主就載到舊版。**description 也 SHALL 四份同步**（外加 `.claude-plugin/marketplace.json`）——它是各宿主唯一對外可見的變更說明，不同步就會對外宣告這一版其實沒有的東西。**description 內容 SHALL 與最終實作核對過**，不能只驗五份彼此相同。沒 bump 的話分發快取不會更新，改動不會生效。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
 
 ## 7. 兜底索引
 
-> **autopilot 期間 MUST NOT 進入本步**（同第 5、6 步：第 4 步通過後，有閘門時含閘門處理，即停手）。
+> autopilot 期間 MUST NOT 進入本步（第 4 步通過、有閘門時含閘門處理後即停手，見 `skills/autopilot/SKILL.md`）。
 
 `hooks/post_tool_use_index.py` 已在知識卡寫入當下背景做增量索引；本步確保這次 ship 的所有卡（含批次回填 `integrated_in`）都進索引。
 

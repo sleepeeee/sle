@@ -12,11 +12,11 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 > **僅支援 Claude Code。** 動手前先確認環境變數 `CLAUDECODE` 是否為 `1`；不是就停下來說明，MUST NOT 改任何檔案。MUST NOT 用 `CLAUDE_CODE_*` 前綴匹配代替——Codex 環境本身也帶那個前綴的變數，會誤判。
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`），本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
 ## 1. 啟動（使用者還在場時做完）
 
-1. **宿主檢查**：`CLAUDECODE != "1"` → 停。
+1. **宿主檢查**：同上方 `CLAUDECODE` 檢查，不通過 → 停。
 2. **把待辦逐項設成目標，攤給使用者確認**：從當前 change 的 `tasks.md` 撈未完成項，**一項待辦寫成一個目標**（順序照 `tasks.md`，MUST NOT 重排、合併或自己增列）。攤出目標清單，等他直接回覆「開始」才動手。離場前的一般對話不算確認。
 3. **寫交接補充**（`.rsx/notes/status.md` 的「交接補充」子段，不另建檔）：change 絕對路徑 / **目標清單三欄全文** / 使用者這次的紅線與偏好 / 已經否決過的死路 / 權限邊界。保留既有 4 個 marker 各出現一次且順序不變，MUST NOT 動 MISSION 段。內容要自足——引用的問題、結論、待辦、警告寫全文，不要用「有 N 個問題」這種代稱。
 4. **告知已知限制**：終端機開著不等於 session 活著——睡眠、斷網、配額用完、CLI 子程序崩潰都會讓它停在半路，**沒有自動復活能力**。
@@ -40,8 +40,6 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 | **邊界** | 這項明確不做什麼（沿用使用者的不做項與紅線） |
 
 判準 MUST NOT 是「看起來對」「品質提升」這類無法核對的敘述——使用者不在場，模糊判準等於沒有判準。**寫不出機械判準的項目標「判準待定」並在啟動前一併攤給使用者**，讓他當場補或當場劃掉；MUST NOT 自己編一個判準，也 MUST NOT 靜靜把它留到報告裡才講。
-
-> **目標是驗收錨點，不是完成宣告。** 判準達成只代表「證據到齊」，仍照 §4 不在 `tasks.md` 打勾、不宣稱完成——完成與否由使用者早上看 diff 判定。
 
 **目標清單一旦經使用者確認就凍結。** 執行期間發現需要新增目標、改判準或動邊界 → 照 §3 記下來，維持原清單，等他回來裁；MUST NOT 自己改目標讓它變得達得到。
 
@@ -72,15 +70,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review
 ```
 
-prompt 開頭加一行 `autopilot acceptance` 之外的識別字串沒有機械效力——`--command` 目前沿用 `review`，**已知限制是 autopilot 的諮詢與一般 review 在 log／trace 混在同一個 caller identity**（live log 也因此都叫 `live.<arm>.log`，不帶前綴）。
-
-**監看**：使用者離場期間更沒有人會發現臂卡住，所以一定要看 live log——那是唯一的 mid-run 窗口，council.py 的 stdout 要等臂結束才有東西：
-
-```bash
-tail -f "<目標專案>/.rsx/run/council/live.codex.log"
-```
-
-上面兩個背景指令 **MUST NOT 接 `| tail -N`**（`tail` 吃完全部輸入才吐，被監看的輸出檔會全程 0 bytes、看起來像掛了）。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛。** 逾時或 exit 非 0 時先讀 [完整九條失敗分診表](../about/references/council.md) 再決定重試或補位；離場期間照錯的型態處置會空燒整段無人看管的時間。
+**監看**：跑的期間以 `<目標專案>/.rsx/run/council/live.<arm>.log` 當進度窗口；log 暫時不長不代表掛了，不得提早 `TaskStop`；結束用 `TaskOutput(block=true)` 收結果。細節與失敗分診見 [council.md](../about/references/council.md)。
 
 **兩臂是顧問，不綁定。** 它們的作用是多給候選與反例，不是審查閘門。主代理自己拍板，並記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議是什麼。
 
@@ -93,25 +83,25 @@ tail -f "<目標專案>/.rsx/run/council/live.codex.log"
 
 MUST NOT `git commit`、`git push`、`openspec archive`，也 MUST NOT 執行**任何寫 git index 的命令**（含 `git add`、`git add -N`、`git stage`）。
 
-**`ship` 的截止點是第 4 步（有閘門時含閘門處理）**，不是 commit 之前——既有 ship 在 commit 前就有 §2 的 `git add -N` 與 §5 的 archive 兩個被禁止的副作用。所以 autopilot 期間 ship 只跑：
+**`ship` 的截止點是第 4 步（有閘門時含閘門處理）**，autopilot 期間 ship 只跑：
 
 §1 `opsx:apply` → §2 實作 review → §3 drift-hunt 驗掃 → §4 `openspec validate --strict` →（有正式開跑閘門時）閘門處理 → **停**
 
-§2 要讓審查臂看到新增的檔案，用**絕對路徑清單**傳給它們（file-path mode 本來就這樣用），不要靠 `git add -N` 讓它進 diff。
+§2 用**絕對路徑清單**傳新增檔案給審查臂，不靠 `git add -N`。
 
 **唯一的花錢例外：第 4 步後的閘門處理，只在出發前簽好的條件式起跑單範圍內執行**；除此之外 MUST NOT 觸發任何花錢或長跑計算。起跑單（正本 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時用 `/sle:exp` 可偵測性段的備援）。離場期間，只有先導的原始結論行落在「明顯過」、且先導之後沒改過（開跑前再跑一次 `git status --short` 與 `git diff --stat`，和先導跑完時記下的比，有新改動即失效；改了就依 plan 重跑先導、以新結果為準，但先導判出中間或不合格後不在此列）才可開跑；開跑時先記工作編號，並排跨 session 仍有效的中途檢查（`CronCreate` 的 `durable: true` 或監控腳本）。其餘情況（中間、明顯不過、任何改動、未簽或缺欄）一律停在閘門。雙臂是顧問，不是核准者。
 
 **MUST NOT 在 `tasks.md` 打勾。** 它不宣稱完成，只記錄做了什麼；完成與否由使用者早上看 diff 判定。
 
-> **這條邊界的實際強度**：本 change 不建 hook、不建 gate、不改 `council.py` 執行邏輯——所以上面每一條 MUST NOT 都是**提示詞層的自律**，沒有任何機制會在執行前攔下 `git add` 或 `opsx:archive`。`skills/ship/SKILL.md` 第 2／5／6／7 步各自帶了就地警語（減少「照順序讀下去就做了」的機率），但那仍然是文字。MUST NOT 把它描述成「擋住了」——真正的機械閘門屬後續 change 的範圍。早上請看 `git status`：**應該是全部未 staged、未 commit**；若不是，就是這條紀律被穿透了，請落一張 Finding。
+> 收尾時檢查 `git status`：改動應全部未 staged、未 commit。
 
 ## 5. 卡住不停手，但沒事可試就停
 
-**一次推一個目標，照 §1 清單順序**。前一個目標未達判準也未窮盡路徑之前，MUST NOT 跳去做下一個——跳著做會讓「連續 3 輪」的計數永遠湊不滿，等於沒有降級門檻。
+**一次推一個目標，照 §1 清單順序**。前一個目標未達判準也未窮盡路徑之前，MUST NOT 跳去做下一個。
 
 **降級門檻只有一個：同一目標連續 3 個完整輪次無實質改善。** 門檻之前在同一路徑正常重試，不要一卡住就換路徑（每條路只試一次等於沒試）。
 
-> 計數單位是**目標**不是根因——以根因計數時每輪冒出的往往是不同根因、計數每輪歸零、門檻永遠達不到。
+> 計數單位是**目標**不是根因。
 
 「無實質改善」沿用 `ADR-21`，並**以該目標的判準為尺**：要有問題消除或 failure scenario 實質緩解的新證據；單純改個 severity、挪個證據定位、調一下範圍措辭不算。判準達成 → 記下核對證據，換下一個目標。
 
@@ -143,7 +133,5 @@ MUST NOT `git commit`、`git push`、`openspec archive`，也 MUST NOT 執行**�
 
 ## 已知限制（分發時一併讀）
 
-- **僅 Claude Code**：`disable-model-invocation` 在 Codex／Gemini 宿主是否被尊重未經驗證，故用 `CLAUDECODE` 檢查 fail-closed。其他宿主的支援需各自完成 user-only smoke test。
-- **沒有防謊報機制**：它不宣稱完成、不打勾、不存檔，所以早上要靠 diff 對帳而不是讀它的敘述。完成憑證與獨立驗收是後續 change 的範圍。
-- **session 死了就停在半路**：沒有自動復活。
+- **沒有防謊報機制**：早上要靠 diff 對帳而不是讀它的敘述。
 - **交接補充會在你自己跑完 `ship` 之後被清空**：`ship` 第 6 步整段覆寫 status.md 的 TACTICAL 段。autopilot 停在第 4 步（有閘門時含閘門處理）、不會清掉它，但你早上接手把 ship 跑完時它就沒了——收尾報告的內容要自己留一份，別只依賴交接補充。

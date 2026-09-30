@@ -12,17 +12,17 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 ## 開頭紅線（L2/L3，防範疇漂移）
 
-- **卡片＝交付物**：整理文獻＝讀全文建卡、**到卡片為止**；產出全文 md（含圖資產）是管線的一部分，是否灌進 chunk-RAG 由專案的 profile 契約決定（2026-08-09 使用者已知情拍板，取代舊「❌ 禁整批 PDF 灌全文 chunk-RAG」紅線）。
+- **卡片＝交付物**：整理文獻＝讀全文建卡、**到卡片為止**；產出全文 md（含圖資產）是管線的一部分，是否灌進 chunk-RAG 由專案的 profile 契約決定。
 - **分層取細節**：之後要卡片以下的細節 → 卡片搜尋 → 讀候選 PDF（秒級）→ 單篇 PaddleOCR-VL 轉檔＋cache → 跨論文 chunk Q&A 是例外非預設。
 - **禁直接餵 PDF 進對話**（G2）：主代理只讀卡的常駐層。
-- **識別碼誠實**：卡片、run log 與對話裡出現的 DOI／arXiv id／標題 SHALL 來自工具實際回傳（`aero search`／`aero download`／`lit_openalex.py`）或 `.rsx/literature/` 既有卡，MUST NOT 憑記憶或推測重建；查不到就寫查不到，MUST NOT 補一個格式正確、看起來合理的 id——那種假 id 比沒有 id 更難被抓到。與下方「SEARCH_FAILED 判定」互補：那條管查不到時不准當成文獻不存在，這條管查不到時不准自己生一個。
+- **識別碼誠實**：識別碼只能來自工具回傳或既有卡，查不到就寫查不到，不准自己組。
 
 ## 管線（八步）
 
 ### 1. 主題 → 搜尋（誠實留痕）
 
 - 解析 args 主題（多個可）；無 args → 從對話脈絡收斂主題、跟 user 確認一句。
-- 每主題跑 aero search、**至少兩種措辭**（L6 防同義詞漏召回；主題詞組卡單一學科視角時可模擬 2-3 個領域 persona 各提 1 問合併去重——L13 選配）：
+- 每主題跑 aero search、**至少兩種措辭**（L6 防同義詞漏召回）：
   ```
   C:/aeroscholar-cli/.venv/Scripts/aero.exe search "<措辭>" --limit 10 --full --format json
   ```
@@ -33,7 +33,7 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 ### 2. 缺摘要補值（走 helper、防轉義地獄）
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
 - 收集 `abstract` 為空的候選 DOI，一行批次補值（**每個 DOI 必加引號**——DOI 可含 `<>()&` 等 shell 特殊字元）：
   ```
@@ -56,23 +56,23 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
   ```
   C:/aeroscholar-cli/.venv/Scripts/aero.exe download "<doi>" --auto-browser -o "<cwd>/.rsx/literature/pdfs"
   ```
-  （DOI 與輸出路徑**必加引號**——DOI 可含 `&` 等 shell 字元、cwd 可含空格。**無 DOI 的候選**傳它原本有的識別碼即可——arXiv id 或原始 URL——MUST NOT 為了套進這個指令範例而組裝一個假 DOI，見開頭「識別碼誠實」紅線。）
-  **`--auto-browser` 必帶**（完整 chain httpx→CDP→Playwright；預設只走 httpx、出版商反爬 403 幾乎全滅——2026-07-02 dogfood 實測 MDPI OA 都 403、加旗標後 CDP Fetch 攔截成功）。CDP 需 debug Chrome :9222——先 `curl -s http://localhost:9222/json/version`，不通照全域瀏覽器路由規則自行啟動 debug Chrome（`chrome.exe --remote-debugging-port=9222 --user-data-dir="D:\ChromeDebug" ...`）。
+  （DOI 與輸出路徑**必加引號**——DOI 可含 `&` 等 shell 字元、cwd 可含空格。**無 DOI 的候選**傳它原本有的識別碼即可——arXiv id 或原始 URL。）
+  **`--auto-browser` 必帶**（完整 chain httpx→CDP→Playwright）。CDP 需 debug Chrome :9222——先 `curl -s http://localhost:9222/json/version`，不通照全域瀏覽器路由規則自行啟動 debug Chrome（`chrome.exe --remote-debugging-port=9222 --user-data-dir="D:\ChromeDebug" ...`）。
   單篇 **90s 超時**（Bash timeout 前綴；完整 chain 比純 httpx 慢、60s 偶爾不夠）；超時／失敗計 paywall 或 extract-failed。
 - **下載熔斷**：連續 3 篇失敗／超時 → 停剩餘下載（此時多半斷網）、剩餘候選有摘要走 abstract-only／無摘要計 failed、run log 標下載熔斷點。
-- **PDF 驗檔**（G1、用 aero venv 的 pypdf——本機無 fitz、2026-07-02 dogfood 實測）：下載成功後驗頁數與文字（placeholder 與 lit_ingest.md 一致用 `<pdf_path>`）：
+- **PDF 驗檔**（G1、用 aero venv 的 pypdf）：下載成功後驗頁數與文字（placeholder 與 lit_ingest.md 一致用 `<pdf_path>`）：
   ```
   C:/aeroscholar-cli/.venv/Scripts/python.exe -c "import sys; sys.stdout.reconfigure(encoding='utf-8'); from pypdf import PdfReader; r=PdfReader(r'<pdf_path>'); has_text=any(len(p.extract_text() or '')>100 for p in r.pages[:3]); print(len(r.pages), has_text)"
   ```
-  （`reconfigure(encoding='utf-8')` 必帶——Windows cp950 對學術符號會炸 UnicodeEncodeError 假降級。has_text 驗**前 3 頁 any** 而非只驗首頁——IEEE/Springer 全文常見純圖形封面頁、只驗首頁會把完好 PDF 假降級。）
+  （`reconfigure(encoding='utf-8')` 必帶；has_text 驗**前 3 頁 any**。）
   壞檔分流——HTML 錯誤頁 → 重下 1 次、掃描檔（有頁無字）→ 標記待 OCR、驗壞 → abstract-only 續走（fail-open 不中斷管線）。
 - **card_path 唯一化**：此階段主代理按模板規則 1 算好每篇 card_path（含撞名尾碼避讓）——**雙重去重**：對照磁碟既有檔 + **當輪已分配集合**（同批兩篇 slug 相同時磁碟檢查抓不到、必須記住本輪已發出的名字）；子代理不自行決定檔名。
 - 下載失敗／壞檔篇：**主代理直接照 `${CLAUDE_PLUGIN_ROOT}/templates/lit.md` 建 abstract-only 卡**（首行 WARNING＋三級紀律），不派子代理（省 token）。
-- 首跑 lazy mkdir（一次建齊）：`mkdir -p <cwd>/.rsx/literature/pdfs <cwd>/.rsx/run/tmp`——**run/tmp 必建**（v0.7.0 init 不預建 ignored 目錄；轉檔／建卡過程的暫存產物會 FileNotFoundError 全滅假降級）。
+- 首跑先 `mkdir -p <cwd>/.rsx/literature/pdfs <cwd>/.rsx/run/tmp`。
 
 ### 5. 全文轉檔（PaddleOCR-VL）
 
-- 引擎：PaddleOCR-VL 1.6（venv `C:/aeroscholar-cli/.venv-paddleocr/`），取代舊「圖表才單篇 MinerU＋cache」敘述——現在全文轉檔＋圖資產抽取是主線步驟，非例外。
+- 引擎：PaddleOCR-VL 1.6（venv `C:/aeroscholar-cli/.venv-paddleocr/`），全文轉檔＋圖資產抽取是主線步驟。
 - 有 `scripts/rag_profiles.py` 契約的專案：呼叫該專案既有的轉檔腳本，例如：
   ```
   <PaddleOCR-VL venv python> .rsx/scripts/convert_pdf_to_fulltext.py <cid>
@@ -82,27 +82,11 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 - 落點：`.rsx/literature/pdfs-md/<cid>.md` ＋ `.rsx/literature/figures/<cid>/fig-<NNN>.png` ＋ 同目錄 `manifest.json`（欄位：`cid`/`pdf_sha256`/`engine`/`engine_backend`/`engine_options`/`extracted_at`/`derived_caption_accuracy`/`figures[]`/`filtered_out[]`；`figures[]` 每筆含 `file`/`asset_sha256`/`page`/`bbox`/`label`/`caption`/`caption_source`）。
 - 轉檔完成後**回填卡片 frontmatter** `fulltext_md:` 與 `figures:`（schema 見 `templates/lit.md`）——只落檔不回填 = 未完成。
 
-管線總覽：
-
-```
-下載 PDF ─┬─→ 驗檔（既有）
-          └─→ PaddleOCR-VL 轉檔 ─→ md + figures/<cid>/ + manifest.json
-                              ↓
-                     原子安裝：md 與圖同一工作單元落地
-                              ↓
-                     回填 fulltext_md: 與 figures:
-                              ↓
-                     建卡代理人讀 md + 開圖 ─→ 卡片 + graph fragment
-                              ↓
-                     rag_profiles.py index（三個 profile）
-```
-
 ### 6. 並行建卡（Sonnet 子代理、≤3 分批）
 
 - 每篇一個 **Sonnet** 子代理（內容性工作不下放 haiku）、**同訊息並行、≤3 一批**、批間序列。
 - Prompt = Read `${CLAUDE_PLUGIN_ROOT}/prompts/lit_ingest.md` 替換 `{{DISPATCH_JSON}}`（D9 格式：`{doi, title, abstract, fulltext_md, figures, card_path, topics}`）＋`{{TOPICS_CONTEXT}}`。
-- **回報對帳**（D9）：逐篇收結構化回報（派發數 = 回報數、無靜默消失篇）；`failed` 篇**以原 dispatch（含 abstract）重派 1 次**——但 `reason: card_path-exists` 例外：SHALL 先重算撞名尾碼換新 card_path 再重派（原路徑重派必再炸、白燒 token）→ 再失敗：有摘要 → 主代理直建 abstract-only 卡（計降級）、無任何內容 → 計 failed 類 E。
-- **graph fragment 存在性檢查（fail-closed）**：每篇收報後檢查 `.rsx/run/graph-fragments/<cid>.json` 是否存在；缺 → 對該篇重派 1 次（同原 dispatch）；重派後仍缺 → 記為 `fragment-missing` 降級，寫進 run log 與 `.rsx/notes/BACKLOG.md` 待補，MUST NOT 無限重試、MUST NOT 因此卡住整批其他篇。
+- **回報對帳**（D9）：逐篇收結構化回報（派發數 = 回報數、無靜默消失篇）；失敗篇（`failed`，或收報後缺 `.rsx/run/graph-fragments/<cid>.json`）重派 1 次；仍失敗就降級並記進 run log。`reason: card_path-exists` 例外：SHALL 先重算撞名尾碼換新 card_path 再重派。降級：有摘要 → 主代理直建 abstract-only 卡（計降級）、無任何內容 → 計 failed 類 E；缺 fragment → 記 `fragment-missing`，同時寫進 `.rsx/notes/BACKLOG.md` 待補，MUST NOT 無限重試、MUST NOT 卡住整批其他篇。
 
 ### 7. 收帳（回填 ＋ run log）
 
@@ -138,7 +122,6 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
     python scripts/rag_profiles.py index project
     ```
   - 專案沒有 `scripts/rag_profiles.py` → 產出 md 與圖資產但不索引，run log 記一行「本專案無 RAG profile 契約，已略過索引」；MUST NOT 回退呼叫 `mcall vec index --source-type literature`（那會把資產寫進與專案契約無關的 collection）。
-  - 舊有 `mcall vec index --source-type literature` 指令僅為無 `rag_profiles.py` 契約專案的歷史行為說明，非本 skill 現行預設路徑。
 - 輪末清暫存：轉檔與建卡過程若留有一次性暫存檔（非 `.rsx/literature/` 卡片目錄、非 `pdfs-md/`／`figures/` 正式產物），落 `.rsx/run/tmp/` 者清除（回收筒）。
 - **主代理讀新卡的常駐層**（G2：不讀全文）→ 回對話總結：各主題讀到什麼、對 user 問題的意義、卡片清單。
 - **有方向補搜**（L10）：總結時發現證據缺口（強假設沒反例／弱證據 <2 篇直接支持）→ 定向補搜一輪（回步驟 1、單主題），非空泛「再查查」。

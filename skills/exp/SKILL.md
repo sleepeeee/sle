@@ -9,10 +9,9 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 > **工具型 skill**：獨立可呼叫、**不參與 ship 收尾守門**（同 muse/lit）。
 > **兩用法一個入口**：change 內（`/sle:ship` 執行 task 含訓練/評估/數值實驗時以此慣例執行）＋ ad-hoc 獨立呼叫（探索性小實驗、不開 change、`change: ad-hoc`）。
 > **EXP 卡 = 過程層**：可多、可失敗、**永不刪**——放棄的實驗改 `status: aborted`，不刪檔。
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
 > 前提：專案已 `/sle:init`（實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——`/sle:exp` 開第一張卡時 lazy 建，非 init 預建）。schema SSOT = `${CLAUDE_PLUGIN_ROOT}/templates/exp.md`。
-> 哲學：ponytail + karpathy。誠實紅線走純紀律 A（零機械驗證器）、靠 SHALL 句 ＋ `/sle:review` 抽查兜底。繁中溝通、識別符英文。
 
 ## 0. 實驗目錄根目錄與資產分流
 
@@ -33,23 +32,21 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 ① 要回答什麼（一句、可偽證形式）② 變因（改什麼／量什麼／固定什麼）③ 對照（跟誰比——基線落點）④ n（幾個 seed；n<3 只能當線索）⑤ 混淆（切分／洩漏）⑥ 可行性（可偵測性＋資源預算）。
 
-> **問④ 先問一句：這個 n 撐得起你要用的判準嗎？** 要用任何檢定宣稱顯著之前，SHALL 先算**那個檢定在這個 n 下的最小可能 p 值**。這個下限**依檢定而定、不能互相套用**：無母數的成對 Wilcoxon signed-rank 只用差值的符號與秩，n 太小時排列數就不夠，最小可能 p 有硬下限；而有母數的成對 t 檢定吃差值的大小，效應夠大時 n=3 也能到 p≈3e-5（實測差值 `[10.0, 10.1, 10.2]`）。所以下面這張表**只適用於成對 Wilcoxon**：
+> **問④ 先問一句：這個 n 撐得起你要用的判準嗎？** 宣稱顯著之前，SHALL 先算**該檢定在此 n 下的最小可能 p 值**。下表**只適用於成對 Wilcoxon**：
 >
 > | n | 3 | 4 | 5 | 6 |
 > |---|---|---|---|---|
 > | 雙尾最小可能 p | 0.25 | 0.125 | 0.0625 | 0.03125 |
 >
-> 所以**用成對 Wilcoxon 時，n≤5 MUST NOT 以雙尾 p 值宣稱顯著**——那不是「沒達到」，是數學上不可能達到，跑完再發現等於白燒 GPU。改報**兩組各自的原始點列**（候選 `[88.2, 89.1, 86.5]`、baseline `[87.0, 87.5, 85.0]`）**加上逐 seed 的成對差值**（`Δ = [+1.2, +1.6, +1.5]`）——只給一組 `runs` 不算數，成對比較的資訊在差值裡。MUST NOT 只報 mean±std（n=3 的 std 本身極不穩定）。要用 p 值宣稱就把 n 提到 6 以上，或換一個不靠 α=0.05 的判準。
-> **配對憑什麼成立**：逐 seed 差值 SHALL 以**相同的 seed 值**互相對應——候選卡與 baseline 卡的 `repro.seeds` SHALL 是同一組值（其餘隨機性由此被控制住）。**兩卡 seeds 不同就 MUST NOT 稱為「成對」**，只能各自報原始點列、不宣稱配對關係。按陣列順序硬湊出來的 Δ 表沒有統計意義。
-> **換別的檢定就 SHALL 自己算那個檢定的下限**，MUST NOT 把這張表當成「所有檢定在小 n 都不能用」——有母數檢定換來的是分布假設，那些假設在 n=3 同樣無法檢驗，該質疑的是假設而不是搬錯一張表。
+> 用成對 Wilcoxon 時，**n≤5 MUST NOT 以雙尾 p 值宣稱顯著**，改報**兩組各自的原始點列加逐 seed 成對差值**，MUST NOT 只報 mean±std。兩卡 `repro.seeds` 是同一組值才稱成對，否則只報各自原始點列。
+> 換別的檢定 SHALL 自己算那個檢定的下限。
 > 驗證指令（表上的數字都出自這一行，換檢定就改這一行自己重算）：`python -c "from scipy.stats import wilcoxon; import numpy as np; print([wilcoxon(np.arange(1.,n+1.), alternative='two-sided', method='exact').pvalue for n in range(3,7)])"`
 
-> **問④再加一件事：同一輪同時檢定多個 metric 或多組設定時的多重比較校正。** `mode: confirmatory` 的卡若在同一輪對多個 metric 或多組設定各跑一次顯著性檢定（例如 5 個下游任務各測一次），SHALL 明寫用了什麼多重比較校正（Bonferroni、Benjamini-Hochberg FDR 等）或說明為何不需要（例如只有一個預先鎖定的 primary metric、其餘為 exploratory 陳述）。MUST NOT 讓「多個檢定裡剛好有一個 p<0.05」被直接寫成「確認顯著」——那是假陽性率隨檢定數上升的必然結果，不是訊號。
+> **問④再加一件事：** `mode: confirmatory` 的卡同一輪檢定多個 metric 或設定時，SHALL 明寫用哪種多重比較校正，或說明為何不需要。MUST NOT 把「剛好一個 p<0.05」寫成確認顯著。
 
-> **問⑤ 先問一句：算 n 的時候，一個獨立單位是什麼？** SHALL 明寫獨立單位（晶圓／批次／樣本／小圖）。**處理施加在哪個層級，獨立複製就在哪個層級**——一片晶圓切出的 500 個小圖，若前處理是施加在整片晶圓上，n 是 1 不是 500。拿 500 去算顯著性會得到憑空長出來的信心（假複製）。
-> 這跟既有的「切分策略申報」是**兩個不同的錯**：那條管洩漏（同一片同時進 train 與 test），本條管**假 n**（把非獨立的重複量測當成獨立樣本）。**MUST NOT 以「已申報 by-wafer 切分」代替本問**——切分對了，n 照樣可能算錯一個數量級。
+> **問⑤ 先問一句：一個獨立單位是什麼？** SHALL 明寫獨立單位（處理施加在哪層，獨立複製就在哪層）。MUST NOT 以「已申報切分」代替本問。
 
-> **問③ 分清基線與負控制**：基線（baseline）答的是「效能贏過誰」；負控制答的是「怎麼排除不是目標機制造成的訊號」，兩者是不同問題。`mode: confirmatory` 的卡若涉及機制或因果宣稱，SHALL 額外明確負控制設計——走過與處理組相同的流程、只在目標機制那一步刻意不啟動；MUST NOT 把既有的 `baseline: true` 卡直接當成已經做過負控制。
+> **問③ 分清基線與負控制**：涉及機制或因果宣稱的 `mode: confirmatory` 卡，SHALL 設負控制（走相同流程、只在目標機制那一步刻意不啟動）；MUST NOT 把 `baseline: true` 卡當成負控制。
 
 - **`mode: exploratory`**：①② 必過即可開跑，③-⑥ 有想到就填、不強制。
 - **`mode: confirmatory`**：六問全過才開卡；缺任一 → **明示降級** exploratory（對話中告知缺哪欄、補齊可升格——非 silent 降、亦非強制中斷詢問）。
@@ -63,19 +60,19 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 - 建實驗目錄下的 `EXP-NN_<slug>/`（`EXP-NN.md` + `config.yaml` + `results/`）；照 `${CLAUDE_PLUGIN_ROOT}/templates/exp.md` 填必要欄。
 - **血緣 `parent:`**：這張卡延續哪張卡的結論就填那張的 id；該實驗線的第一張（通常 `baseline: true`）與 ad-hoc 單張隨手實驗留空。判準一句——說得出「這張建立在那張的結論之上」→ 那張就是 `parent`；說不出、兩張只是同一個問題的不同答案 → 兩張**同 `parent`**、彼此是兄弟。
 - **有贏家就往下接**：一輪＝同 `parent` 的那幾張（同一個決策的互斥選項）。某一輪已經出現 `decision: promote` 的贏家後，下一輪 SHALL 掛在那張贏家底下，**MUST NOT 跳過它、把 `parent` 指回更早的根卡**——那等於白跑上一輪。若一輪跑完真的沒有贏家可 promote，SHALL 在卡的觀察欄寫明為什麼（都沒過門檻／彼此無差異），MUST NOT 靠一直開兄弟卡把這件事拖著。
-  **一輪可以很寬**：消融實驗、超參數網格、多模型平行比對，本來就是同一個決策下的一整排兄弟，全部同 `parent` 完全正確，**MUST NOT 為了讓樹看起來有深度而硬把互不相依的實驗掛成父子**——假血緣比扁平更糟。
+  **一輪可以很寬**：同一個決策下的一整排兄弟全部同 `parent`，**MUST NOT 為了讓樹看起來有深度而硬把互不相依的實驗掛成父子**。
 - `change:` 欄語意：change 內執行填 change name；ad-hoc 填 `"ad-hoc"`——**升級為正式 change 後此欄 MUST NOT 改**（歷史誠實：它就是 ad-hoc 時期跑的；不移檔，與永不刪原則一致，見下「升級路徑」）。
 - confirmatory 缺 prereg 任一欄 → 依第 1 步規則自動降級 exploratory、卡 `mode` 同步改。
 
 ## 3. 跑
 
-> **變體落點（開跑前先確認）**：卡與卡的差異 SHALL 全部可以只看卡就重建——落在進 git 的 `config.yaml`／程式碼，或**把完整執行指令原樣抄進卡的「設定」段**（argparse 型專案用 `python train.py --lr 3e-4` 這種顯式參數傳超參，是可以的，抄進去就行）。MUST NOT 用環境變數前綴（`LR=3e-4 python train.py`）或任何沒被抄進卡的臨時參數——那個值不在 `repro.code_commit`、不在 `config.yaml`、也不在卡上，這張卡重現不了、跟兄弟卡也不能比，等於架空 repro 四欄。至於換 entrypoint、換框架、換資料管線這種結構性改動，那是換了一條實驗線：開新的根卡（`parent` 留空）、目的段寫明與舊線的關係，MUST NOT 在既有樹中途悄悄換掉。
+> **變體落點（開跑前先確認）**：卡與卡的差異 SHALL 全部可以只看卡就重建——落在進 git 的 `config.yaml`／程式碼，或**把完整執行指令原樣抄進卡的「設定」段**。MUST NOT 用環境變數前綴（`LR=3e-4 python train.py`）或任何沒被抄進卡的臨時參數。至於換 entrypoint、換框架、換資料管線這種結構性改動，那是換了一條實驗線：開新的根卡（`parent` 留空）、目的段寫明與舊線的關係，MUST NOT 在既有樹中途悄悄換掉。
 
 ### ① 跑前 commit 檢查（confirmatory 卡 SHALL 最先做——放在本步驟開頭顯眼位置，防埋在中間被注意力漏掉）
 
 `mode: confirmatory` 的卡：`git status` 該卡目錄，未 clean → 先 `git add <卡目錄> && git commit -m "exp: EXP-NN 開卡＋prereg" -- <卡目錄>`（**commit SHALL 以路徑限定範圍**、防誤把 user 已 staged 的其他檔一併提交）再啟動實驗。exploratory 卡無此要求。
 
-> 此檢查機械與紀律都只能驗「卡與結果分屬不同 commit」，驗不了「先填後跑」本身是否被繞（開卡＋結果一起 commit 時時序證據即失效）——此限制明寫在此，不假裝防禦完美。`/sle:review` 抽查配套查法：`git log --follow <卡>` 核對 commit 序。
+> 限制：此檢查只能驗「卡與結果分屬不同 commit」，驗不了「先填後跑」本身，不宣稱機械全防；`/sle:review` 抽查用 `git log --follow <卡>` 核對 commit 序。
 
 ### ② repro 四欄自動擷取（AI 跑實驗當下順手做，人零成本；零新腳本，四條現成指令）
 
@@ -103,7 +100,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 ### ④ 背景生命週期（通知驅動收卡，非阻塞乾等）
 
 > **log 要印什麼才算證據**：`results/train.log` 是這張卡日後唯一可稽的現場。**發出訓練指令時**（不是改別人的訓練腳本）SHALL 順手包一層：開頭 echo 一次執行身分——哪張 EXP 卡、`repro.code_commit`、本次 seed、與 baseline 的關鍵參數差異；結尾 echo 一行可 grep 的結構化最終指標（例如 `RESULT primary_metric=0.8123 seed=3 epochs=40`）；預估超過十分鐘的訓練另 SHALL 有週期性軌跡行（每 N step 一行），不能只有最後一個數字。
-> **這是啟動時的包裝慣例，不是收卡的放行條件。** 用現成開源腳本、log 只有 `Validation mAP: 0.85` 這種自由格式時：照樣從 log 讀出結果填進 `runs`（**runs 全記紅線優先**，MUST NOT 因為格式不合就少記一筆，更 MUST NOT 叫使用者把跑了幾小時的訓練重跑一次），只在觀察欄照實寫一行「本次無結構化結果行，結果由人工判讀尾段」當作這張卡的已知弱點。下一張卡再把包裝補上。
+> 無結構化結果行時照樣從 log 讀出結果、記全 runs，不叫使用者重跑，觀察欄註明「本次無結構化結果行」。
 
 - **短實驗**（≤10 分鐘級）：當前回合同步等待完成即可。
 - **長訓練**：背景 Bash 發出（訓練指令 SHALL 重導向 `> results/train.log 2>&1`——防完成時大量 stdout 灌爆對話）→ **task_id 記入卡 frontmatter**（多實驗並行時對應完成通知用）→ 卡標 `status: running` → **結束當前回合、釋放控制權**（不阻塞乾等——工具等待有 10 分鐘級上限，且阻塞期間 user 無法互動；`TaskOutput(block=true)` 只適合 review 那種分鐘級場景，訓練場景硬等會撐不住）。
@@ -120,11 +117,11 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 - **runs 全記紅線（禁挑 seed）**：卡 SHALL 記錄全部 run（`runs` 長度 ≥ `repro.seeds` 長度）；MUST NOT 只記結果好看的子集。
 - **結果報告**：mean±std ＋ confidence 標籤（n<3 → `tentative`；3≤n<5 → `low`；n≥5 → `standard`；DRL 類從嚴 n≥10）。寫下 std 之前先確認用的是哪個 `ddof`，見下一條。
-- **變異定義要一致、而且寫出來**：同一份產出（同一張卡、同一份報告、同一篇論文的同一張表）裡所有標準差 SHALL 用**同一個 `ddof`**，並在卡上註明用的是哪一個。母體標準差（`ddof=0`，`numpy.std` 的預設）與樣本標準差（`ddof=1`）在小 n 下差距很大，混用會系統性偏差、而且**不會有任何報錯**。科學報告預設用**樣本標準差（`ddof=1`）**——它才是變異的無偏估計；特別注意 `numpy.std` 預設是 `ddof=0`、`pandas.std` 預設是 `ddof=1`，同一份分析混用兩個函式就會混到兩種定義。這條的實測案例（同一篇論文的手算與表格混用、n=5 低估變異約 10-13%）記在本次 change 的 ADR，不在此重述。
+- **變異定義要一致、而且寫出來**：同一份產出的所有標準差 SHALL 用**同一個 `ddof`** 並在卡上註明，預設 `ddof=1`（`numpy.std` 預設是 0、`pandas.std` 預設是 1）。
 - **誠實記錄**：失敗與異常照寫觀察欄；訓練失敗走 **debug 5 步**（dataset→比值→collapse→物理對齊→prior work），MUST NOT 直覺調參。
 - **三層驗證**（E5）：引用新公式或量化 claim → 第一手來源 → ≥2 獨立交叉 → 主動列反例證偽。
 - **G2 上下文紀律**：主代理讀卡本體結論，MUST NOT 讀 `results/` 原始大檔；日後要稽核曲線／checkpoint 細節 → checkout 對應 `repro.code_commit` 重跑，卡本身只記統計摘要。
-- **截斷不是不存在**：只讀尾段正是上一條的要求，所以「那段裡沒看到」MUST NOT 當成「沒發生」的證據。要在卡上寫「全程無 OOM／無 NaN／未 collapse」這類否定斷言，SHALL 先對整檔針對性搜尋（如 `grep -c "OOM\|NaN" results/train.log`）並在觀察欄記下查了什麼、命中幾筆；沒查就照實寫「尾段未見、未全檔查證」。
+- **截斷不是不存在**：要在卡上寫「全程無 OOM／無 NaN／未 collapse」這類否定斷言，SHALL 先對整檔針對性搜尋（如 `grep -c "OOM\|NaN" results/train.log`）並在觀察欄記下查了什麼、命中幾筆；沒查就照實寫「尾段未見、未全檔查證」。
 - **先問這次答到了沒**：跑掛、指標根本沒記到、變體其實沒生效 → 這次 run **什麼都沒答到**，不是收卡：卡標 `status: interrupted`、在觀察欄**追加一行帶序號的記錄**（`repair #1：<為什麼沒答到>`），修好重跑。判斷「這是第幾次」SHALL 先讀觀察欄既有的 `repair #` 行、不靠記憶（跨 session、跨天的背景訓練很常見）；**同一張卡累到 `repair #2` 還是沒答到，SHALL 停下把兩次失敗攤給 user 裁定**，MUST NOT 自行發動第三次。
   沒答到的 run **仍然 SHALL 記進 `runs`** 並標「無效：<原因>」——runs 全記紅線不因「這次不算數」而豁免，MUST NOT 用「變體沒生效」當理由把不利的 run 從清單裡拿掉。
 - **保留測試集與假設鎖定**：`mode: confirmatory` 涉及調參或搜尋（反覆調超參數、架構變體、prompt 措辭去提升某個 metric）時，SHALL 區分 **dev 評估**（過程中可反覆查看、用來決定下一步）與**保留測試評估**（只在最終合併/宣告勝出時用一次，MUST NOT 在調參過程中被查看或當搜尋訊號）。dev 表現好、保留測試沒過關，不是「還沒調好」，是訊號被搜尋過程利用（過擬合到 dev）——SHALL 誠實記錄這個落差，MUST NOT 隱藏或重跑保留測試直到過關。
@@ -138,11 +135,11 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 ## 三紅線（SHALL、純紀律 A——零機械驗證器，`/sle:review` 抽查兜底）
 
-1. **runs 全記**：記錄 runs 數 SHALL ≥ 用過 seeds 數（禁挑 seed）。
-2. **prereg 先行**：`mode: confirmatory` SHALL 開卡時填齊三欄（防事後補標準）；時序證據見第 3 步①「跑前 commit 檢查」。
+1. **runs 全記**：見第 4 步。
+2. **prereg 先行**：見第 3 步①。
 3. **baseline 強制**：新 `primary_metric` 的**第一個非-baseline 的**（此「非-baseline 的」限定防自我阻擋遞迴——`baseline: true` 的卡自身不受此檢查）confirmatory EXP 前 SHALL 存在 `baseline: true` 且 `status: done` 的同 metric EXP（至少 trivial 基線：majority-class 或 random；建議另含一個傳統方法）；無 baseline 的效果宣稱 SHALL 標明「未與基線比較」。
 
-抽查物證＝卡 frontmatter 保留 seeds/runs 原始值，**加上卡本體註明的 `ddof`**（在卡文，不在 frontmatter）；`/sle:review` 具體查法見 `skills/review/SKILL.md` 與 `sle-exp` spec 的「review 實驗抽查」段。**翻案條件**：dogfood 或日常實證 AI 漏記／作弊 → 加回機械單卡自驗（否決過的 B-2 方案，30-50 行）。
+抽查物證＝卡 frontmatter 保留 seeds/runs 原始值，**加上卡本體註明的 `ddof`**（在卡文，不在 frontmatter）；`/sle:review` 具體查法見 `skills/review/SKILL.md` 與 `sle-exp` spec 的「review 實驗抽查」段。
 
 ## 升級路徑（ad-hoc → 正式 change）
 

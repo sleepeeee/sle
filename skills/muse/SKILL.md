@@ -16,7 +16,7 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 
 召臂前 SHALL 先偵測主駕駛、據此決定臂集合，**MUST NOT 召與主駕駛同源的臂**（防自審）——臂集合與降級補位依 `council-arm-routing` spec（單一 SSOT，此處不重述臂集合字串）。
 
-> **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴鬆散匹配判「Claude 開車」（Codex 環境本身也帶 `CLAUDE_CODE_*` 變數、前綴匹配會誤判、Codex 側實測確認）。
+> **偵測用確切變數 `CLAUDECODE`**（Claude Code 設 `=1`、Codex 環境無此變數）——MUST NOT 用 `CLAUDE_CODE_*` 前綴匹配（Codex 環境也帶這些變數，會誤判）。
 >
 > 下方 step 3 code block 的臂名 `codex`/`gemini` 為 **Claude 開車預設寫法**；**Codex 開車時 `codex` 位一律換成 claude 臂**（`--arm claude …`，參數與 codex 位相同：`--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse` 照帶，claude 臂本就不套早夭、`--early-fail-s 0` 無害對齊；live log 是 `live.muse.claude.log`），`gemini` 位不變。
 
@@ -27,8 +27,8 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
   晚喊完整保留方案核心特徵），不加 mode 標籤（守 `prompts/muse.md` 極簡定案）。
   可帶**相關檔案絕對路徑**供雙臂參考錨定（對話提及過的路徑 / `git status` 未 commit 的檔，上限約 5 個，
   非強制自讀）。
-- **長度**：`CURRENT_THINKING` 先濃縮過再帶入。整份 prompt 上限 14000 字元，比 council.py 對 gemini 臂的 16000 預檢再留一段餘裕；那個預檢不是模型讀不下，是 gemini 臂把整份 prompt 當命令列參數傳、撞作業系統的命令列長度限制。
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換，如 Codex 環境）：plugin 根 = 本 SKILL.md 所在目錄的上上層（`<plugin根>/skills/<name>/SKILL.md`）；本機安裝下即 `C:/sle`（分發到他機時以實際安裝根為準）。MUST NOT 把含未替換變數的命令原樣丟進 shell——先組出絕對路徑再執行。
+- **長度**：`CURRENT_THINKING` 先濃縮過再帶入。整份 prompt 上限 14000 字元（council.py 對 gemini 臂的預檢是 16000）。
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
 - 替換進 `${CLAUDE_PLUGIN_ROOT}/prompts/muse.md`，寫入 `<cwd>/.rsx/run/tmp/muse-prompt.md`。寫出後量一次字元數；超過 14000 就把 `CURRENT_THINKING` 再濃縮、重寫此檔，再往下走。
 
@@ -46,7 +46,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse
 ```
 
-不傳 `--timeout`：三臂**沒有總時長上限**（2026-09-29 起），有輸出就一直跑到做完；唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`，預設 600 秒沒有新輸出才中止，exit 7）。未 pin 時 Codex 臂按兩級階梯自動重試——第一級 gpt-6-luna/xhigh → 第二級 Terra/xhigh（`council.py` 的 `DEFAULT_MODEL_LADDER`，2026-09-19 起；2026-08-22～09-19 之間第一級是沿用 `~/.codex/config.toml`、log 記成 `model=(default)`）——第一級閒置或失敗就一定進第二級，兩級不共用時間預算。
+不傳 `--timeout`：沒有總時長上限；閒置 600 秒無輸出才中止（`SLE_IDLE_TIMEOUT_S`，exit 7）。未 pin 時 Codex 臂按兩級階梯自動重試：gpt-6-luna/xhigh → Terra/xhigh（`council.py` 的 `DEFAULT_MODEL_LADDER`），第一級閒置或失敗就進第二級，兩級不共用時間預算。
 
 **監看**：兩臂唯一的 mid-run 觀察窗口是 live log，不是 council.py 的 stdout。muse 顯式傳 `--command muse`，所以檔名帶前綴：
 
@@ -55,13 +55,11 @@ tail -f "<cwd>/.rsx/run/council/live.muse.codex.log"
 tail -f "<cwd>/.rsx/run/council/live.muse.gemini.log"
 ```
 
-上面兩個背景 council 指令 **MUST NOT 接 `| tail -N`**——`tail` 要吃完全部輸入才吐，會讓被監看的輸出檔全程 0 bytes、看起來像掛了。**輸出檔 0 bytes 而 live log 還在長 ＝ 沒掛**，讓它跑、不要外層包固定秒數的 `timeout`。Codex 開車時的 claude 臂看 `live.muse.claude.log`。派工前跑 `env | grep ^SLE_ | sort` 確認有沒有覆寫在改行為（時間相關只有 `SLE_IDLE_TIMEOUT_S` 生效；`SLE_CODEX_TIMEOUT_S` 已退役）。
-
-`TaskOutput(block=true)` 收尾等兩臂完成（同 review/drift-hunt 紀律）。
+以 live log 當進度窗口；log 暫時不長不代表掛了，不得提早 TaskStop；結束用 `TaskOutput(block=true)` 收結果。Codex 開車時的 claude 臂看 `live.muse.claude.log`。細節與失敗分診見 [../about/references/council.md](../about/references/council.md)。派工前跑 `env | grep ^SLE_ | sort` 確認有沒有覆寫在改行為。
 
 - 拿發想成果：讀 `TaskOutput` stdout 為主；顯示層截斷時讀 `.rsx/run/council/log.<arm>.jsonl`
   最新一筆（`command=="muse"`）的 `trace_path` 是穩健 fallback。
-- 任一臂 exit ≥ 3 → 照降級階梯維持席位數量：一臂掛派一個補位 subagent 補該席位（優先 `Agent(subagent_type="verifier")`，該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`——一律顯式帶 `model`，不依賴預設繼承主代理當下的模型；**權限與職責等同外部臂，結果就是該席位的結果，不標記為次等**）、兩臂都掛派兩個獨立補位 subagent，不縮成單一視角；Codex 開車沒有 subagent 構造，雙 CLI 均失效即 fail-safe `PAUSE`、不假裝雙視角。完整階梯、九條失敗分診表與健康探針分流準則見 [../about/references/council.md](../about/references/council.md)。
+- 任一臂 exit ≥ 3 → 照 [../about/references/council.md](../about/references/council.md) 的降級階梯補位：Claude 開車時派 subagent 補位（一律顯式帶 `model`）；Codex 開車時雙 CLI 均失效即 `PAUSE`；不假裝有雙視角。
 
 呼叫後再跑一次 `git status --porcelain=v1`（排除 `.rsx/run/`），與呼叫前快照比對：出現新增/修改路徑
 → **fail loud 列出路徑、不蒸餾輸出**（gemini 臂 `--dangerously-skip-permissions` 物理能改檔，
@@ -75,7 +73,7 @@ prompt 約束非 adversary-proof）。
 - **fact-claim**（含 idea 依賴的具體事實假設）：獨立「待驗證」段列出，每條附建議驗證命令
   （`grep`/Read）；未經驗證 MUST NOT 進決策資產。
 
-不寫入任何決策資產（runtime trace 仍留 `.rsx/run/council/`、可 `SLE_COUNCIL_TRACE=0` 關）；
+不寫入任何決策資產；
 真的浮出的洞見，經 Read／grep／外部驗證後，依 explore「知識錨定」的當下寫卡規則寫 `.rsx/knowledge/` REF（`source:` 標確定程度）。
 
 ## 出口
