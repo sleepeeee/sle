@@ -28,6 +28,20 @@ from pathlib import Path
 
 CONTRACT = "sle-rsx-exchange-v0.1"  # cap-latest-md-zone-b：notes 拆檔（status+log+BACKLOG）
 
+_EXPERIMENTS_DIR_RE = re.compile(r'^experiments_dir:\s*"?([^"\n]+?)"?\s*$', re.MULTILINE)
+
+
+def _experiments_dir(root: Path) -> str:
+    """讀 `.rsx/sle.lock` 的 `experiments_dir`（relocate-experiments-into-rsx D7）；
+    未設定或解析失敗一律回退 `"experiments"`（改版前唯一行為），不拋例外。"""
+    lock = root / ".rsx" / "sle.lock"
+    try:
+        text = lock.read_text(encoding="utf-8")
+    except OSError:
+        return "experiments"
+    m = _EXPERIMENTS_DIR_RE.search(text)
+    return m.group(1).strip() if m else "experiments"
+
 
 def _sle_version() -> str:
     """從 Claude 宿主 manifest 讀真實版本，避免 generator 版本與 plugin 漂移。
@@ -248,8 +262,10 @@ sle plugin（`/sle:init`）。本 REF 為初始化歷史錨點，後續 ADR/Find
 """
 
 
-def _gitignore() -> str:
-    return """# sle baseline gitignore
+def _gitignore(exp_dir: str = "experiments") -> str:
+    # 未設定（預設 experiments）時輸出與改版前逐字相同；有設定才附註路徑來源。
+    gi_note = "" if exp_dir == "experiments" else "；路徑依 .rsx/sle.lock 的 experiments_dir"
+    return f"""# sle baseline gitignore
 # .rsx/ 為知識資產，必 commit；其他常見產物已 ignore。
 
 __pycache__/
@@ -277,8 +293,8 @@ data/
 # sle lit 全文 PDF 快取（/sle:lit 下載、輪後保留；不進 repo）
 .rsx/literature/pdfs/
 
-# sle exp 實驗重產物（checkpoint/曲線/env.txt；/sle:exp 產、卡本體進 git、results/ 不進）
-experiments/*/results/
+# sle exp 實驗重產物（checkpoint/曲線/env.txt；/sle:exp 產、卡本體進 git、results/ 不進{gi_note}）
+{exp_dir}/*/results/
 
 # 歷史 bak（v0.6.0 `.sle/` 純工作 + v0.7.0 retire bak、手動清理）
 .sle/
@@ -299,7 +315,15 @@ HANDOFF_SELF_SUFFICIENCY = (
 )
 
 
-def _awareness_block(ver: str) -> str:
+def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
+    # 未設定（預設 experiments）時輸出與改版前逐字相同；有設定才加 experiments_dir 說明。
+    if exp_dir == "experiments":
+        exp_where = "專案根\n`experiments/`"
+        exp_card = "專案根 `experiments/`"
+    else:
+        exp_where = (f"實驗目錄\n（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`；"
+                     f"本專案：`{exp_dir}/`）。\n`{exp_dir}/`")
+        exp_card = f"實驗目錄 `{exp_dir}/`"
     begin = f"<!-- sle:awareness:begin v={ver} -->"
     inner = f"""
 @AGENTS.md
@@ -316,15 +340,15 @@ def _awareness_block(ver: str) -> str:
 | explore | `/sle:explore` |
 | plan | `/sle:plan` |
 | ship | `/sle:ship` |
-| 離場託管 | `/sle:autopilot`（**僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不存檔**） |
+| 離場託管 | `/sle:autopilot`（**僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不存檔，花錢計算只在出發前簽好的條件式起跑單內**） |
 
 ## 離場託管
 
 `/sle:autopilot`：使用者要去睡覺／離開、手上 change 還沒做完時**由他自己喊**（MUST NOT 由模型主動取用）。接管 `plan` 續跑與 `ship`，**不接 `explore`**（待辦來自 `tasks.md`，方向仍由使用者拍板）。
-**autopilot 生效期間的改道範圍（刻意寫窄）**：只有 `plan` 與 `ship` 的既定停點（plan 態 1／五輪上限、ship 的 FAIL→PAUSE）改為呼叫 `council.py` 取兩個異質臂的顧問意見後、由主代理拍板並記錄採納方／證據／另一方異議。
+**autopilot 生效期間的改道範圍（刻意寫窄）**：只有 `plan` 與 `ship` 的既定停點（plan 態 1／三輪上限、ship 第 2 步兩輪上限與 FAIL→PAUSE）改為呼叫 `council.py` 取兩個異質臂的顧問意見後、由主代理拍板並記錄採納方／證據／另一方異議。
 **下列情況 MUST NOT 改道，SHALL 照常停手等使用者**：需要 `/sle:explore` 定案方向；要改變使用者已拍板的核心目標、明確不做項或權限邊界；顧問建議推翻使用者紅線。
 **改道之外，另有五條「主動去問顧問」的結構化觸發條件**（同根因連敗、改動範圍膨脹、不可逆或高影響動作、既有契約與工作樹矛盾、看起來要動使用者拍板的邊界）——完整清單與不觸發條件以 `skills/autopilot/SKILL.md` 為準，本檔不重述以免漂移。
-權限止於改工作樹檔案——不 commit、不寫 git index、不 archive、不 push。
+權限止於改工作樹檔案——不 commit、不寫 git index、不 archive、不 push；唯一例外是出發前簽好的條件式起跑單範圍內的花錢計算。
 
 ## 發想
 
@@ -339,15 +363,14 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 ## 實驗記錄（ad-hoc、非階段）
 
 `/sle:exp <想跑什麼>`：陪一個實驗走完一生——設計站六問（mode 分級）→ 開卡 → 跑（含背景長訓練生命週期）→
-收卡。change 內（ship 執行含訓練/評估/數值實驗的 task）與 ad-hoc 獨立呼叫共用一個入口。產物落專案根
-`experiments/` 根目錄只允許 `EXP-NN_<slug>/`、`probe-<slug>/`、`shared/`、`README.md`；probe 需 Trigger/Status，confirmatory 三特徵升級正式 EXP，`Reviewed: yes` 且被本 change 觸及仍須重掃。工具型 skill、
+收卡。change 內（ship 執行含訓練/評估/數值實驗的 task）與 ad-hoc 獨立呼叫共用一個入口。產物落{exp_where} 根目錄只允許 `EXP-NN_<slug>/`、`probe-<slug>/`、`shared/`、`README.md`；probe 需 Trigger/Status，confirmatory 三特徵升級正式 EXP，`Reviewed: yes` 且被本 change 觸及仍須重掃。工具型 skill、
 不參與 ship 收尾守門；EXP 卡過程層、永不刪。
 
 ## SLE 知識資產（`.rsx/`）
 
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
 - LIT 文獻卡 + RUN log → `.rsx/literature/`（`/sle:lit` 產；PDF 快取在其 `pdfs/`、gitignore）
-- EXP 實驗卡 → 專案根 `experiments/`（`/sle:exp` 產；`results/` 重產物 gitignore、卡本體進 git）
+- EXP 實驗卡 → {exp_card}（`/sle:exp` 產；`results/` 重產物 gitignore、卡本體進 git）
 - 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log.md`（不主動載、grep）
 - 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
   `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
@@ -409,7 +432,7 @@ def _write_awareness(claude: Path, block: str, project_name: str | None) -> None
 
 
 def write_claude_md(root: Path, project_name: str, ver: str) -> None:
-    _write_awareness(root / "CLAUDE.md", _awareness_block(ver), project_name)
+    _write_awareness(root / "CLAUDE.md", _awareness_block(ver, _experiments_dir(root)), project_name)
 
 
 def write_agents_md(root: Path, project_name: str) -> None:
@@ -423,7 +446,7 @@ def write_agents_md(root: Path, project_name: str) -> None:
         "## SLE 工作流程\n\n"
         "本專案唯一研發流程是 SLE：`/sle:init` → `/sle:explore` → `/sle:plan` → `/sle:ship`；"
         "獨立守門使用 `/sle:review`、`/sle:drift-hunt`；使用者離場時可顯式呼叫 `/sle:autopilot` "
-        "託管 plan／ship（僅 Claude Code、只改工作樹檔案、不 commit／archive）。"
+        "託管 plan／ship（僅 Claude Code、只改工作樹檔案、不 commit／archive；花錢計算只在出發前簽好的條件式起跑單內）。"
         "`.rsx/` 是 SLE 狀態與知識資料目錄，"
         "不是另一套工作流程入口。\n\n"
         "新對話先讀 `AGENTS.md`，再視需要讀 `.rsx/notes/status.md` 與 `BACKLOG.md`；"
@@ -474,16 +497,18 @@ def update_gitignore(root: Path, skip: bool) -> None:
         phase("  - 跳過 .gitignore（--skip-gitignore）")
         return
     gi = root / ".gitignore"
+    exp_dir = _experiments_dir(root)
     needs = [
         (".rsx/notes/latest.md.bak-*", "# sle notes migration bak（手動清理）"),
         (".rsx/run/", "# sle v0.7.0 functional state（全 ignored；ADR-08 supersede ADR-07）"),
         (".rsx/literature/pdfs/", "# sle lit 全文 PDF 快取（/sle:lit 下載、輪後保留；不進 repo）"),
-        ("experiments/*/results/", "# sle exp 實驗重產物（checkpoint/曲線/env.txt；/sle:exp 產、卡本體進 git、results/ 不進）"),
+        (f"{exp_dir}/*/results/", "# sle exp 實驗重產物（checkpoint/曲線/env.txt；/sle:exp 產、卡本體進 git、results/ 不進"
+         + ("" if exp_dir == "experiments" else "；路徑依 .rsx/sle.lock 的 experiments_dir") + "）"),
         (".sle/", "# 歷史：v0.6.0 純工作目錄（v0.7.0 已 retire；bak 仍 ignore）"),
         (".sle.bak-*/", "# sle retire bak（v0.6.0 + v0.7.0 migration；手動清理）"),
     ]
     if not gi.exists():
-        gi.write_text(_gitignore(), encoding="utf-8")
+        gi.write_text(_gitignore(exp_dir), encoding="utf-8")
         phase("  + .gitignore（基礎範本；.rsx/run/ + .sle/ + bak 已 ignore）")
         return
     text = gi.read_text(encoding="utf-8")
@@ -881,6 +906,36 @@ def _self_check() -> int:
         output = buf.getvalue()
         assert "WARN: CLAUDE.md 無 sle:awareness block" in output, "K-2: state A 應 WARN"
         assert "<!-- sle:awareness:begin" in output, "K-2: 應印範例引導手動加入"
+
+    # 6) relocate-experiments-into-rsx D7：未設定 experiments_dir 時行為與改版前完全相同
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        create_structure(root, "selfcheck", "0.0.0-test", skip_gitignore=False)
+        assert _experiments_dir(root) == "experiments", "未設定 experiments_dir 時應回退 'experiments'"
+        gi_text = (root / ".gitignore").read_text(encoding="utf-8")
+        assert "experiments/*/results/" in gi_text, ".gitignore 應含改版前的 experiments/*/results/ 條目"
+        assert ".rsx/experiments" not in gi_text, ".gitignore 不該冒出未設定過的 .rsx/experiments 路徑"
+        claude_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "`experiments/` 根目錄只允許" in claude_text, "awareness 應維持改版前的 experiments/ 措辭"
+        assert ".rsx/experiments" not in claude_text, "awareness 不該冒出未設定過的 .rsx/experiments 路徑"
+
+    # 7) relocate-experiments-into-rsx D7：設定 experiments_dir 後讀到該值並反映到 .gitignore / CLAUDE.md
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        create_structure(root, "selfcheck", "0.0.0-test", skip_gitignore=True)
+        lock = root / ".rsx" / "sle.lock"
+        lock_text = lock.read_text(encoding="utf-8") + 'experiments_dir: ".rsx/experiments"\n'
+        lock.write_text(lock_text, encoding="utf-8")
+        assert _experiments_dir(root) == ".rsx/experiments", "設定後應讀到 .rsx/experiments"
+        update_gitignore(root, skip=False)
+        gi_text = (root / ".gitignore").read_text(encoding="utf-8")
+        assert ".rsx/experiments/*/results/" in gi_text, ".gitignore 應依 experiments_dir 換成 .rsx/experiments/*/results/"
+        assert "\nexperiments/*/results/" not in gi_text, ".gitignore 不該再補舊路徑 experiments/*/results/"
+        write_claude_md(root, "selfcheck", "0.0.0-test")
+        claude_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
+        assert "`.rsx/experiments/` 根目錄只允許" in claude_text, "awareness 應反映設定後的 .rsx/experiments/"
 
     print("sle_init.py self-check OK")
     return 0

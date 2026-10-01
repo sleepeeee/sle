@@ -20,8 +20,17 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
   forward-compat reasoning / thinking 等）。token usage 從 `turn.completed.usage` 取；
   `turn.failed`（取代 turn.completed 的官方失敗信號）標 `result.turn_failed`，歸入
   `_has_known_failure_marker`，分類鏈視同錯誤哨兵 → EXIT_UNAVAILABLE。
-- gemini：`agy --output-format stream-json -p <prompt> --print-timeout` via stdlib
+- gemini：`agy --output-format stream-json -p <prompt>` via stdlib
   `subprocess.Popen`。JSONL events 即時 tee 到 live log、`result.response` 作 verdict。
+  不傳 `--print-timeout`（agy 預設 0＝等到做完），否則 agy 自己會在固定秒數砍掉還在產出的臂。
+- claude：`claude -p --output-format stream-json --verbose` 吃 stdin，事件即時 tee 到 live log，
+  最後一行 result envelope 作 verdict；owned process lease 保證中止時連子孫一起收回。
+
+## 時間型截斷（2026-09-29 起只剩一種）
+三臂都**沒有總時長上限**：只要 live log／stdout 事件在長，就一直跑到做完。唯一的時間型截斷是
+閒置看門狗——距最後一次新輸出超過 `SLE_IDLE_TIMEOUT_S` 才判定卡死（exit 7，`[ARM-IDLE: <arm>]`）；
+外加 codex／gemini 的啟動早夭（`--early-fail-s`，60 秒內 0 事件）。`--timeout` 與
+`SLE_CODEX_TIMEOUT_S`、`SLE_CODEX_MIN_RUNG_S` 已退役：仍接受但不生效，設了會印一行提示。
   **prompt 超 16000 字元預檢**：
   Windows CreateProcess UTF-16 wchar_t 32767 上限 + subprocess escape 1.5-2x 膨脹、
   留 buffer 後 16k 字元為穩定門檻；超過直接 raise _ArmUnavailable、不嘗試 spawn。
@@ -31,13 +40,13 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 - 3  = CLI/runtime 不可用（codex/agy missing、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵、codex 收到
        turn.failed 事件——provider 熔斷等後端路由失敗，rc 仍可能乾淨 0）
-- 4  = timeout（Claude timeout 後 owned tree 已收回時 status=orphan_reaped；muse 呼叫且已有 verdict
-        內容時改回 0，見下）
+- 4  = 已停用（原為總時長逾時；2026-09-29 移除總時長上限後不再產生，碼位保留不重用）
 - 5  = weak verdict（rc 0 但 verdict < MIN_VERDICT_CHARS；muse 傳 `--min-chars 0` 免疫）
 - 6  = rate-limit（retry 一次仍 match `rate.?limit|429|quota.?exceed`）
 - 7  = silent-arm（60s 0 event/chunk 提早 fail，或啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出；
        兩者同碼——對呼叫端而言「臂沒東西出來」是同一件事。muse 傳 `--early-fail-s 0` 只關早夭，
-       閒置 watchdog 另由 `SLE_IDLE_TIMEOUT_S` 控制、設 0 關閉）
+       閒置 watchdog 另由 `SLE_IDLE_TIMEOUT_S` 控制、設 0 關閉。三臂都適用；claude 臂閒置中止後
+       owned tree 已收回時 `recovery.cleanup=reaped`）
 - 8  = PAUSE。包含 owned tree 無法證明已收回的 `orphan_reap_failed`；其餘兩種來源、`phase` 欄位區分：
         `phase == "PAUSE"` 是 Headroom preflight／repair
        或 dispatcher 自身非預期例外判定的「換模型也沒用」；`phase != "PAUSE"`（多半停在
@@ -46,10 +55,10 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        `phase` 判準，見 `_should_advance_rung`。
 
 ## Codex 臂模型降級階梯
-自動階梯固定為 `gpt-6-luna:max → gpt-5.6-terra:max`（`max` = gpt-6-luna 支援的最高 reasoning
-effort）。命中可換級失敗類別（exit
-3／4／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）才嘗試 Terra；兩級共用
-同一總時間預算。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
+自動階梯固定為 `gpt-6-luna:xhigh → gpt-5.6-terra:xhigh`（`max` = gpt-6-luna 支援的最高 reasoning
+effort）。第一級命中可換級失敗類別（exit
+3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試 Terra——沒有時間預算，
+不會因「第一級跑太久」而跳過第二級。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
 ## env vars（README 有小表）
 - SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉（CLI `--early-fail-s` 優先覆寫）
@@ -57,9 +66,9 @@ effort）。命中可換級失敗類別（exit
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
 - SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
 - SLE_GEMINI_MODEL=""           agy 模型 pin；非空時顯式傳入 --model，避開預設模型初始化失敗
-- SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、muse 傳 0 關閉）
-- SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7）；設 0 關閉、退回單次阻塞等待；
-                             僅對串流臂（codex／gemini）生效，claude 臂非串流無 mid-run 輸出不套用
+- SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、--command muse 自動關閉）
+- SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7），三臂都適用；這是唯一的
+                             時間型截斷。設 0 關閉＝完全不截斷、一直等到臂自己結束
 - SLE_HEALTH_PROBE_CMD=""    臂失敗（exit ≥ 3）時執行的健康探針指令；預設未設＝完全不執行、
                              MUST NOT 假設任何機器特有工具；必須是可直接執行的指令，不能是 shell 函式或 alias
                              不支援帶空格的引號化參數值（如 --config="a b"）；整個路徑加引號可以。
@@ -69,9 +78,9 @@ effort）。命中可換級失敗類別（exit
 - SLE_CODEX_REASONING_EFFORT=""  Codex 臂 model_reasoning_effort override（未走階梯時）；
                                  pin 生效時／階梯某級未寫 effort 時的回退值；例 xhigh
 - SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
-- SLE_CODEX_TIMEOUT_S=0          Codex 臂 hard timeout override；0＝沿用 caller --timeout
-- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/max → Terra/max
-- SLE_CODEX_MIN_RUNG_S=60        階梯剩餘預算低於此值時不開新級，直接結束並標示預算不足
+- SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/xhigh → Terra/xhigh
+- SLE_CODEX_TIMEOUT_S／SLE_CODEX_MIN_RUNG_S  已退役（2026-09-29，總時長上限與階梯預算一起移除）；
+                                 設了會印 `[TIMEOUT-DEPRECATED]` 提示後忽略
 - SLE_HEADROOM_ROUTE_SSOT=""     Headroom route 的 PowerShell SSOT 絕對路徑；設定時
                                  `run_arm` 在階梯迴圈外執行一次 preflight（`_preflight_arm`／
                                  `_repair_headroom`）確認/修復 codex／claude 臂的 Headroom port
@@ -80,14 +89,13 @@ effort）。命中可換級失敗類別（exit
 
 ## --command（caller identity；muse 由 add-muse-command 加）
 `review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
-`muse` 呼叫 SHALL 顯式傳 `--prompt-limit 0 --min-chars 0 --early-fail-s 0 --command muse`——
+`--command muse` 時自動等同 `--prompt-limit 0 --min-chars 0 --early-fail-s 0`（呼叫端顯式傳值仍優先）——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
-weak verdict）對它不適配（硬上限落回 argparse 預設 1200，由 idle watchdog 當有效閘門，
-surface-arm-failure-diagnosis 改）。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
+weak verdict）對它不適配（時間上只剩 idle watchdog 一道閘門）。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
 `log.<arm>.jsonl` 每筆 rec 一律含 `command` 欄位（含 default review），供 `--merge-log`（見下）
 合併 per-arm log 時按 `command` 過濾、避免並行時誤併 muse 的行。
 muse 專屬輸出保全（run_arm 內 `if COMMAND == "muse"` 分支，不影響 review/drift 的 default 行為）：
-timeout 時若已讀到 verdict 內容 → exit 回 0（非 4）、非 0 退出碼但有輸出 → 不轉 weak。
+非 0 退出碼但有輸出 → 不轉 weak。閒置中止（exit 7）不保全。
 
 ## --merge-log（cut-prompt-duplication-and-grill-explore）
 把 per-arm log（`log.codex.jsonl`/`log.gemini.jsonl`/`log.claude.jsonl`）合併進 master
@@ -97,10 +105,9 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
 `--command`/`--change`——合併邏輯只看每筆記錄自帶的 `command` 欄位，不需要知道 caller 是誰。
 
 ## 用法
-    python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR] [--timeout 1200]
+    python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR]
     python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
-    python council.py --arm codex  --prompt-file MUSE.md --prompt-limit 0 --min-chars 0 \
-        --early-fail-s 0 --command muse
+    python council.py --arm codex  --prompt-file MUSE.md --command muse
     python council.py --merge-log [--cwd DIR]
     python council.py --self-check
 
@@ -133,7 +140,7 @@ TRACE_CAP_BYTES = 1024 * 1024
 
 EXIT_OK = 0
 EXIT_UNAVAILABLE = 3
-EXIT_TIMEOUT = 4
+# 4 已停用（原 EXIT_TIMEOUT）：總時長上限 2026-09-29 移除，碼位保留不重用，避免舊 log 被誤讀。
 EXIT_WEAK = 5
 EXIT_RATE_LIMIT = 6
 EXIT_SILENT = 7
@@ -158,10 +165,10 @@ COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
 GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
 SLE_GEMINI_MODEL = os.environ.get("SLE_GEMINI_MODEL", "").strip()
 # surface-arm-failure-diagnosis：距最後一次新輸出多久判定臂閒置卡死。600 秒依實測本機
-# `.rsx/run/council/log.*.jsonl`：成功結束（status: ok）的 codex 臂常態跑 500–880 秒，
-# 故 600 已避開正常工作區間、又明顯短於呼叫端 1200 硬上限。**逐事件間隔分布未被量測**
-# （現有 log 不記每個 event 的時間戳），單一工具呼叫是否可能靜默超過 600 秒仍未證偽
-# （design.md D2）。設 0 關閉、退回單次阻塞等待。
+# `.rsx/run/council/log.*.jsonl`：成功結束（status: ok）的 codex 臂常態跑 500–880 秒。
+# **逐事件間隔分布未被量測**（現有 log 不記每個 event 的時間戳），單一工具呼叫是否可能靜默
+# 超過 600 秒仍未證偽（design.md D2）。2026-09-29 起這是三臂**唯一**的時間型截斷：使用者要求
+# 「有輸出就不截斷、沒輸出又卡很久才截斷」，總時長上限整個拿掉。設 0 關閉＝完全不截斷。
 IDLE_TIMEOUT_S = _safe_env_int("SLE_IDLE_TIMEOUT_S", 600)
 # surface-arm-failure-diagnosis D3：臂失敗（exit >= 3）時可設定的健康探針。預設未設＝
 # 完全不執行——可分發 plugin MUST NOT 假設任何機器特有診斷工具存在。
@@ -170,12 +177,11 @@ HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 SLE_CODEX_MODEL = os.environ.get("SLE_CODEX_MODEL", "").strip()
 SLE_CODEX_REASONING_EFFORT = os.environ.get("SLE_CODEX_REASONING_EFFORT", "").strip()
 SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
-SLE_CODEX_TIMEOUT_S = _safe_env_int("SLE_CODEX_TIMEOUT_S", 0)
 ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 
 
-# 兩級都具名、都用該模型支援的最高 reasoning effort（`max`）：使用者 2026-09-19 明確要求
-# 「透過 SLE 呼叫的 Codex 一律 Luna、思考程度最大」。`max` 是 luna 支援清單裡的最高級
+# 兩級都具名、都用 `xhigh`（次高；2026-09-30 使用者從原本的 `max` 改成次高）：使用者 2026-09-19 明確要求
+# 「透過 SLE 呼叫的 Codex 一律 Luna、思考程度最大」。`max` 曾是 luna 支援清單裡的最高級
 # （`~/.codex/models_cache.json`：luna 支援 low/medium/high/xhigh/max，沒有 `ultra`）。
 # 2026-09-23 使用者再指定第一級改用 `gpt-6-luna`（同樣支援到 `max`、沒有 `ultra`）。
 # 此設定只作用於 SLE 呼叫的 codex 臂，MUST NOT 改寫使用者 `~/.codex/config.toml`——
@@ -184,7 +190,7 @@ ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
 # 消失。2026-08-06「假熔斷」事故的根因是「寫死單一模型且沒有備援」，不是「有模型偏好」；
 # 備援仍在，故不複製該失敗模式。翻案條件：luna 渠道再次整個掛掉且症狀偽裝成站方問題時，
 # 第一個要懷疑的就是這個 pin。
-DEFAULT_MODEL_LADDER = [("gpt-6-luna", "max"), ("gpt-5.6-terra", "max")]
+DEFAULT_MODEL_LADDER = [("gpt-6-luna", "xhigh"), ("gpt-5.6-terra", "xhigh")]
 
 
 def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
@@ -192,7 +198,7 @@ def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
     if raw.strip():
         print(
             "[LADDER-DEPRECATED] SLE_CODEX_MODEL_LADDER 已退役；"
-            "自動階梯固定為「gpt-6-luna:max → gpt-5.6-terra:max」。"
+            "自動階梯固定為「gpt-6-luna:xhigh → gpt-5.6-terra:xhigh」。"
             "如需單一模型驗證，請明確設定 SLE_CODEX_MODEL。",
             file=sys.stderr,
         )
@@ -201,9 +207,6 @@ def _parse_model_ladder(raw: str) -> list[tuple[str, str]]:
 
 _SLE_CODEX_MODEL_LADDER_RAW = os.environ.get("SLE_CODEX_MODEL_LADDER", "").strip()
 MODEL_LADDER = _parse_model_ladder(_SLE_CODEX_MODEL_LADDER_RAW)
-# design D4：三級共用呼叫端傳入的單次總上限，每級用剩餘時間；低於此值不開新級。
-# 60 而非更大的值——大門檻會在低 timeout 部署下靜默關掉階梯（見 design.md D4）。
-SLE_CODEX_MIN_RUNG_S = _safe_env_int("SLE_CODEX_MIN_RUNG_S", 60)
 # add-muse-command：caller identity，只有單一 process 跑單一 (arm, command)、故用 module
 # global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
 # main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
@@ -374,8 +377,8 @@ def _strip_terminal(raw: str) -> str:
 
 
 def _parse_claude_json(stdout: str) -> tuple[str, dict | None, bool]:
-    """claude -p --output-format json 的 verdict 解析（add-claude-arm、ADR-22）。
-    claude json 為單行完整物件；逐行從後往前找第一個 json.loads 成功的 dict。
+    """claude -p 的 verdict 解析（add-claude-arm、ADR-22）。stream-json 的最後一行 result
+    envelope 與舊 `--output-format json` 的單行物件同構；逐行從後往前找第一個 json.loads 成功的 dict。
     MUST NOT 用 rfind 或貪婪 regex——usage 是巢狀 {...}、rfind 誤抓內層、貪婪吞前綴雜訊。
     回 (verdict_text, token_usage, is_error)；全失敗 fail-safe 回 ("", None, True)。"""
     cleaned = _strip_terminal(stdout or "")
@@ -416,26 +419,12 @@ class _ArmUnavailable(Exception):
     """CLI / runtime / 預檢 fail → 主代理依降級鏈處理（drift-hunt 序列 / review 補 subagent）"""
 
 
-class _ArmTimeout(Exception):
-    """逾時；`lifecycle_status` 用來區分已收回與未能證明收回。"""
-
-    def __init__(self, lifecycle_status: str = "timeout") -> None:
-        super().__init__(lifecycle_status)
-        self.lifecycle_status = lifecycle_status
-
-
 class _ArmLifecycleFailure(Exception):
     """無法證明外部臂的 owned process scope 已清理，必須 PAUSE。"""
 
     def __init__(self, message: str, recovery: dict[str, object]) -> None:
         super().__init__(message)
         self.recovery = recovery
-
-
-def _as_text(value: object) -> str:
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value if isinstance(value, str) else ""
 
 
 class _ClaudeProcessLease:
@@ -592,8 +581,9 @@ class _ClaudeProcessLease:
             return self._close_job()
         return True
 
-    def terminate_and_collect(self) -> tuple[str, str, bool]:
-        """Kill only this lease, then boundedly reap stdout/stderr and root."""
+    def terminate_tree(self) -> bool:
+        """Kill only this lease, then boundedly reap the root. 不讀 pipe——stdout/stderr 由
+        呼叫端的 reader thread 在收，這裡再 communicate() 會跟它搶同一條 pipe、把輸出拆散。"""
         cleanup_ok = True
         if os.name == "nt":
             cleanup_ok = self._close_job()
@@ -604,25 +594,7 @@ class _ClaudeProcessLease:
                 pass
             except OSError:
                 cleanup_ok = False
-
-        stdout = stderr = ""
-        try:
-            stdout, stderr = self.proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired as exc:
-            stdout = _as_text(getattr(exc, "output", None))
-            stderr = _as_text(getattr(exc, "stderr", None))
-            root_reaped = self._kill_root(self.proc)
-            cleanup_ok = cleanup_ok and root_reaped
-            if root_reaped:
-                try:
-                    tail_out, tail_err = self.proc.communicate(timeout=5)
-                    stdout += _as_text(tail_out)
-                    stderr += _as_text(tail_err)
-                except subprocess.TimeoutExpired:
-                    cleanup_ok = False
-            else:
-                cleanup_ok = False
-        return _as_text(stdout), _as_text(stderr), cleanup_ok and self.proc.poll() is not None
+        return self._kill_root(self.proc) and cleanup_ok
 
 
 class _ArmResult:
@@ -664,9 +636,8 @@ def _is_error_sentinel(text: str) -> bool:
 
 def _has_known_failure_marker(result: "_ArmResult") -> bool:
     """單一共用述詞（design.md D2a）：`early_failed`／`idle_failed`／錯誤哨兵是「result
-    已帶有已知死亡標記」的封閉集合。**三處呼叫**——① try 區塊的分類鏈、② `except
-    _ArmTimeout` 的 muse 保全 guard（與①是不連通的控制流）、③ rate-limit 重試 guard
-    （防重試建新 result 抹掉旗標）。寫成一個述詞、三處呼叫，比各處自行列舉條件不會漂移。
+    已帶有已知死亡標記」的封閉集合。呼叫處是 rate-limit 重試 guard（防重試建新 result
+    抹掉旗標）；原本另一處 `except _ArmTimeout` 的 muse 保全 guard 已隨總時長上限一起移除。
     """
     return (
         result.early_failed
@@ -1007,35 +978,30 @@ def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool =
     return False
 
 
-def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: int, hard_timeout_s: float,
+def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: float,
                poll_interval_s: float = 1.0) -> str:
-    """兩臂共用 idle watchdog 輪詢迴圈（tasks 3.3）。回傳 `"done"` / `"idle"` / `"hard_timeout"`。
+    """三臂共用 idle watchdog 輪詢迴圈（tasks 3.3）。回傳 `"done"` / `"idle"`。
 
     - `is_done()`：非阻塞檢查行程是否已結束。
-    - `get_output_count()`：目前累積輸出的計數（codex `len(stdout_lines)`／gemini `len(chunks)`）。
-    - `native_wait(timeout_s)`：原生單次阻塞等待，行程於期限內結束回 True、否則回 False
-      （codex 包一層 `proc.wait` 吞 `TimeoutExpired`；gemini 直接是 `done.wait`）。
+    - `get_output_count()`：目前累積輸出的計數（各臂 `len(stdout_lines)`）。
+    - `native_wait(timeout_s)`：原生阻塞等待，行程於期限內結束回 True、否則回 False
+      （包一層 `proc.wait` 吞 `TimeoutExpired`；`None`＝等到結束）。
 
-    `idle_timeout_s <= 0` 時直接呼叫 `native_wait(hard_timeout_s)` 一次、完全不進輪詢迴圈——
-    這是「等價回退」的字面意思（round 1 review M-2：關閉狀態下還跑 `time.sleep` 輪詢是無謂
-    CPU 開銷，且行為 SHALL 與導入本要求之前的單次阻塞等待等價）。
+    沒有總時長上限（2026-09-29）：輸出計數有在長就一直等。`idle_timeout_s <= 0` 時直接
+    `native_wait(None)` 等到結束、完全不進輪詢迴圈（round 1 review M-2：關閉狀態下還跑
+    `time.sleep` 輪詢是無謂 CPU 開銷）。
     """
     if idle_timeout_s <= 0:
-        return "done" if native_wait(hard_timeout_s) else "hard_timeout"
+        native_wait(None)
+        return "done"
 
-    start = time.monotonic()
-    last_activity = start
+    last_activity = time.monotonic()
     last_count = get_output_count()
     while True:
-        elapsed = time.monotonic() - start
-        remaining_hard = hard_timeout_s - elapsed
-        if remaining_hard <= 0:
-            return "hard_timeout"
-        idle_elapsed = time.monotonic() - last_activity
-        remaining_idle = idle_timeout_s - idle_elapsed
+        remaining_idle = idle_timeout_s - (time.monotonic() - last_activity)
         if remaining_idle <= 0:
             return "idle"
-        wait_slice = max(0.05, min(poll_interval_s, remaining_hard, remaining_idle))
+        wait_slice = max(0.05, min(poll_interval_s, remaining_idle))
         if native_wait(wait_slice):
             return "done"
         if is_done():
@@ -1103,7 +1069,7 @@ def _setup_live_log(cwd: Path, arm: str, suffix: str = "", append: bool = False)
 
 # ---- codex 臂（--json mode）----
 def _run_codex_json(
-    prompt: str, cwd: Path, timeout: int, result: _ArmResult,
+    prompt: str, cwd: Path, result: _ArmResult,
     model: str = "", effort: str = "", append_live_log: bool = False,
 ) -> None:
     """Run `codex exec --json` + Popen 並行 reader、parse JSONL events、fill result。
@@ -1250,10 +1216,9 @@ def _run_codex_json(
         timer = threading.Timer(EARLY_FAIL_S, _report60s)
         timer.start()
 
-    # surface-arm-failure-diagnosis tasks 3.4：`proc.wait(timeout=timeout)` 改用共用
-    # idle watchdog helper（結束判定 `proc.poll()`、輸出計數 `len(stdout_lines)`）。
-    # 硬逾時分支既有行為（kill、join reader、填 result、raise _ArmTimeout）完全不動。
-    def _codex_native_wait(t: float) -> bool:
+    # surface-arm-failure-diagnosis tasks 3.4：共用 idle watchdog helper（結束判定
+    # `proc.poll()`、輸出計數 `len(stdout_lines)`）。沒有總時長上限：有輸出就一直等。
+    def _codex_native_wait(t: float | None) -> bool:
         try:
             proc.wait(timeout=t)
             return True
@@ -1265,24 +1230,7 @@ def _run_codex_json(
         get_output_count=lambda: len(stdout_lines),
         native_wait=_codex_native_wait,
         idle_timeout_s=IDLE_TIMEOUT_S,
-        hard_timeout_s=timeout,
     )
-
-    if outcome == "hard_timeout":
-        proc.kill()
-        if timer:
-            timer.cancel()
-        # join reader threads to drain remaining buffer
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        live_out.close(); live_err.close()
-        # add-muse-command：timeout 前已讀到的內容填入 result，讓 run_arm 對 muse 決定
-        # 是否保全（review/drift 仍照舊視為失敗、result 內容不影響其行為）
-        result.exit = EXIT_TIMEOUT
-        result.raw_stdout = "".join(list(stdout_lines))
-        result.raw_stderr = "".join(list(stderr_lines))
-        result.verdict_text = "".join(list(verdict_texts))
-        raise _ArmTimeout
 
     if outcome == "idle":
         # tasks 3.6：比照既有 EARLY_FAIL_S 的 _report60s 做法——設 flag + kill，讓原本
@@ -1324,22 +1272,20 @@ def _run_codex_json(
 
 
 # ---- gemini 臂（agy stream-json + stdlib subprocess）----
-def _gemini_argv(agy: str, prompt: str, cwd: Path, timeout: int) -> list[str]:
+def _gemini_argv(agy: str, prompt: str, cwd: Path) -> list[str]:
     argv = [agy, "--dangerously-skip-permissions", "--add-dir", str(cwd)]
     if SLE_GEMINI_MODEL:
         argv += ["--model", SLE_GEMINI_MODEL]
     for extra in SLE_GEMINI_EXTRA_DIRS:
         argv += ["--add-dir", extra]
-    argv += [
-        "--output-format", "stream-json",
-        "-p", prompt,
-        "--print-timeout", f"{max(timeout - 10, 30)}s",
-    ]
+    # 不傳 `--print-timeout`（agy 預設 0＝等到 turn 結束）：傳了就是 agy 自己的總時長上限，
+    # 會砍掉還在產出的臂；時間型截斷只交給 council 的閒置看門狗。
+    argv += ["--output-format", "stream-json", "-p", prompt]
     return argv
 
 
-def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
-    """Run agy stream-json via stdlib Popen，保留 live tee、早夭、idle 與 hard timeout。"""
+def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
+    """Run agy stream-json via stdlib Popen，保留 live tee、早夭與 idle watchdog。"""
     # prompt 長度預檢（字元數、近似 UTF-16 wchar）
     if GEMINI_PROMPT_LIMIT > 0 and len(prompt) > GEMINI_PROMPT_LIMIT:
         raise _ArmUnavailable(
@@ -1355,7 +1301,7 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
     # switch-review-to-file-path-mode（v2 codex C-2 + gemini C-3 + v3 C-2 採納、ship m-1 共識）：
     # (a) --dangerously-skip-permissions：file-path mode 下 agy 跨 root 讀檔可能彈 y/n 卡死
     # (b) --add-dir <cwd> + SLE_GEMINI_EXTRA_DIRS：workspace 顯式含 cwd + user 加額外 root
-    argv = _gemini_argv(agy, prompt, cwd, timeout)
+    argv = _gemini_argv(agy, prompt, cwd)
     live_out = _setup_live_log(cwd, "gemini")
     live_err = _setup_live_log(cwd, "gemini", ".err")
     gemini_env = os.environ.copy()
@@ -1468,7 +1414,7 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
         timer = threading.Timer(EARLY_FAIL_S, _report60s)
         timer.start()
 
-    def _native_wait(t: float) -> bool:
+    def _native_wait(t: float | None) -> bool:
         try:
             proc.wait(timeout=t)
             return True
@@ -1480,29 +1426,9 @@ def _run_gemini(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
         get_output_count=lambda: len(stdout_lines),
         native_wait=_native_wait,
         idle_timeout_s=IDLE_TIMEOUT_S,
-        hard_timeout_s=timeout,
     )
     if timer:
         timer.cancel()
-
-    if outcome == "hard_timeout":
-        try:
-            proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        live_out.close()
-        live_err.close()
-        result.exit = EXIT_TIMEOUT
-        result.raw_stdout = "".join(list(stdout_lines))
-        result.raw_stderr = "".join(list(stderr_lines))
-        result.verdict_text = _strip_terminal(
-            str(state["final_response"]) or "".join(list(partial_texts))
-        )
-        result.token_usage = state["token_usage"]
-        result.unknown_event_lines = int(state["unknown_lines"])
-        raise _ArmTimeout
 
     if outcome == "idle":
         result.idle_failed = True
@@ -1649,73 +1575,102 @@ def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: s
         return ""
 
 
-def _run_claude(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> None:
-    """claude 審查臂（add-claude-arm、ADR-22）。headless `claude -p --output-format json`。
-    因 json 非串流（stdout 完成才一次吐）**不套 60s 早夭**（套會誤殺 >60s 審查、同 muse --early-fail-s 0
-    先例）、無 live log；用 owned process lease + timeout 兜底。"""
+def _claude_argv(claude_bin: str) -> list[str]:
+    # stream-json 才有 mid-run 事件讓閒置看門狗判斷死活（舊 `json` 格式做完才一次吐）；
+    # `-p` 模式下 stream-json 必須搭 `--verbose`，否則 CLI 直接報錯退出（2026-09-29 實測）。
+    return [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+
+
+def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
+    """claude 審查臂（add-claude-arm、ADR-22）。headless `claude -p --output-format stream-json`，
+    事件即時 tee 到 live log，與 codex／gemini 共用閒置看門狗：有輸出就不截斷、閒置超過
+    `IDLE_TIMEOUT_S` 才中止（exit 7）。不套 60s 早夭（沿用既有決定）。owned process lease
+    保證中止或正常結束時都連子孫一起收回，收不回就 PAUSE。"""
     claude_env = _claude_env()
     claude_bin = _resolve_trusted_binary("claude", claude_env.get("PATH"))
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
-    argv = [claude_bin, "-p", "--output-format", "json", "--no-session-persistence"]
     try:
-        lease = _ClaudeProcessLease.start(argv, cwd, claude_env)
+        lease = _ClaudeProcessLease.start(_claude_argv(claude_bin), cwd, claude_env)
     except _ArmLifecycleFailure as exc:
         result.phase = "PAUSE"
         result.recovery = exc.recovery
         raise
+    proc = lease.proc
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
+    live_out = _setup_live_log(cwd, "claude")
+    live_err = _setup_live_log(cwd, "claude", ".err")
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    def _reader(stream, lines: list[str], live) -> None:
+        for line in stream:
+            lines.append(line)
+            try:
+                live.write(line); live.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_lines, live_out), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_lines, live_err), daemon=True)
+    t_out.start()
+    t_err.start()
+    # 同 codex impl-review C-1：reader 先啟動才寫 stdin。寫不進去（子程序已先退出）比照
+    # communicate() 忽略，交給下面的結束碼／輸出分類。
     try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    def _native_wait(t: float | None) -> bool:
         try:
-            stdout, stderr = lease.proc.communicate(prompt, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            stdout, stderr, cleanup_ok = lease.terminate_and_collect()
-            result.raw_stdout = stdout
-            result.raw_stderr = stderr
-            result.recovery = {
-                "owner": "claude",
-                "scope": lease.scope,
-                "root_pid": lease.proc.pid,
-                "cleanup": "reaped" if cleanup_ok else "failed",
-            }
-            if not cleanup_ok:
-                result.phase = "PAUSE"
-                raise _ArmLifecycleFailure(
-                    "claude timeout 後無法證明 owned process tree 已收回",
-                    result.recovery,
-                ) from exc
-            raise _ArmTimeout("orphan_reaped") from exc
-        if not lease.close():
-            result.phase = "PAUSE"
-            result.recovery = {
-                "owner": "claude",
-                "scope": lease.scope,
-                "root_pid": lease.proc.pid,
-                "cleanup": "failed",
-                "reason": "owned scope close failed",
-            }
-            raise _ArmLifecycleFailure("claude owned process scope close 失敗", result.recovery)
-        result.recovery = {
-            "owner": "claude",
-            "scope": lease.scope,
-            "root_pid": lease.proc.pid,
-            "cleanup": "reaped",
-        }
-        proc_stdout = _as_text(stdout)
-        proc_stderr = _as_text(stderr)
-    except subprocess.TimeoutExpired as exc:
-        # `communicate` timeout is translated above after owned cleanup; this
-        # guard is only defensive if a future lease implementation changes it.
-        raise _ArmTimeout from exc
-    result.raw_stdout = proc_stdout
-    result.raw_stderr = proc_stderr
-    verdict_text, token_usage, is_error = _parse_claude_json(proc_stdout)
+            proc.wait(timeout=t)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+    outcome = _wait_idle(
+        is_done=lambda: proc.poll() is not None,
+        get_output_count=lambda: len(stdout_lines),
+        native_wait=_native_wait,
+        idle_timeout_s=IDLE_TIMEOUT_S,
+    )
+    if outcome == "idle":
+        result.idle_failed = True
+        print(f"[ARM-IDLE: claude] 閒置超過 {IDLE_TIMEOUT_S}s 沒有新輸出、中止", file=sys.stderr)
+        cleanup_ok = lease.terminate_tree()
+    else:
+        cleanup_ok = lease.close()
+    # owned scope 收回後子孫都已結束，pipe 才等得到 EOF；join 有上限防 POSIX 殘留 handle。
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    live_out.close()
+    live_err.close()
+    result.raw_stdout = "".join(stdout_lines)
+    result.raw_stderr = "".join(stderr_lines)
+    result.recovery = {
+        "owner": "claude",
+        "scope": lease.scope,
+        "root_pid": proc.pid,
+        "cleanup": "reaped" if cleanup_ok else "failed",
+    }
+    if not cleanup_ok:
+        result.phase = "PAUSE"
+        result.recovery["reason"] = "idle terminate failed" if result.idle_failed else "owned scope close failed"
+        raise _ArmLifecycleFailure("claude 無法證明 owned process tree 已收回", result.recovery)
+    if result.idle_failed:
+        result.exit = proc.returncode if proc.returncode is not None else -1
+        return
+    proc_stderr = result.raw_stderr
+    verdict_text, token_usage, is_error = _parse_claude_json(result.raw_stdout)
     # is_error 或 CLI 非 0 退出 → EXIT_UNAVAILABLE（spec：is_error SHALL 映 3）。走 _ArmUnavailable
     # 既有 except 慣例（不用 `result.exit=3; return`——那會落 run_arm 非 0 分支、因 stdout 非空被重分類為
     # weak(5)、且漏 proc.returncode 檢查讓「非 0 退出但 stdout 有 JSON 無 is_error」誤判 ok。review 兩臂 M-1）。
-    if is_error or lease.proc.returncode != 0:
+    if is_error or proc.returncode != 0:
         raise _ArmUnavailable(
-            verdict_text or proc_stderr.strip() or f"claude exit={lease.proc.returncode}"
+            verdict_text or proc_stderr.strip() or f"claude exit={proc.returncode}"
         )
     result.verdict_text = verdict_text
     result.token_usage = token_usage
@@ -1724,7 +1679,7 @@ def _run_claude(prompt: str, cwd: Path, timeout: int, result: _ArmResult) -> Non
 
 # ---- 主 dispatch ----
 def _run_one(
-    arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult,
+    arm: str, prompt: str, cwd: Path, result: _ArmResult,
     model: str = "", effort: str = "", append_live_log: bool = False,
 ) -> None:
     # argv/PTY dispatch is already a possible request boundary for non-Codex arms.
@@ -1732,16 +1687,11 @@ def _run_one(
         result.phase = "IN_FLIGHT"
         result.in_flight = True
     if arm == "codex":
-        # add-codex-model-ladder ship review C-1 修法：這裡 MUST NOT 再用 `SLE_CODEX_TIMEOUT_S`
-        # 覆寫傳入的 `timeout`。階梯導入後，傳進來的是**本級可用的剩餘預算**（`run_arm` 已在
-        # 迴圈外把 `SLE_CODEX_TIMEOUT_S` 併入整臂總預算並逐級扣減）；在這裡再覆寫一次，等於
-        # 每一級與每次級內重試都重新拿到全量上限，三級可跑到總預算的三倍，
-        # 「三級共用一個預算」的保證會完全失效（實測：呼叫端給 600，三級各拿到 1800）。
-        _run_codex_json(prompt, cwd, timeout, result, model=model, effort=effort, append_live_log=append_live_log)
+        _run_codex_json(prompt, cwd, result, model=model, effort=effort, append_live_log=append_live_log)
     elif arm == "gemini":
-        _run_gemini(prompt, cwd, timeout, result)
+        _run_gemini(prompt, cwd, result)
     elif arm == "claude":
-        _run_claude(prompt, cwd, timeout, result)
+        _run_claude(prompt, cwd, result)
     else:
         raise _ArmUnavailable(f"未知 arm {arm}")
 
@@ -1759,7 +1709,7 @@ def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
     """add-codex-model-ladder design D3：換級判定不是看 exit code 本身，是看「這一級
     有沒有產出答案」。換級與健康探針豁免共用同一個 `phase` 判準（design D3 末段），
     不各自寫一份。"""
-    if exit_code in (EXIT_UNAVAILABLE, EXIT_TIMEOUT, EXIT_RATE_LIMIT, EXIT_SILENT):
+    if exit_code in (EXIT_UNAVAILABLE, EXIT_RATE_LIMIT, EXIT_SILENT):
         return True
     if exit_code == EXIT_WEAK:
         # weak 且完全沒有答案（verdict 空）與 silent 同義、換級；weak 但確實答了（只是短）
@@ -1773,24 +1723,21 @@ def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
 
 
 def _run_rung(
-    arm: str, prompt: str, cwd: Path, rung_timeout: float,
-    model: str, effort: str, dispatch_state: dict[str, int], ladder_active: bool = False,
+    arm: str, prompt: str, cwd: Path,
+    model: str, effort: str, dispatch_state: dict[str, int],
 ) -> tuple[_ArmResult, int, str]:
     """add-codex-model-ladder design D2：執行單一級的派工與分類，內部吸收
-    `_ArmTimeout` 與 `_ArmUnavailable`，不再往上拋；回傳 `(result, exit_code, status)`。
+    `_ArmUnavailable` 等例外，不再往上拋；回傳 `(result, exit_code, status)`。
     `dispatch_state["n"]` 是本次 `run_arm` 呼叫內累計的實際派工次數（跨級與級內
     rate-limit 重試共用同一個計數器）——第一次派工用 `"w"` truncate live log、
     之後每次派工（無論是換級還是同級重試）都 append + 分級標記（design D10）。
-    `ladder_active` 為 False（未設定階梯／非 codex 臂／pin 生效）時 rate-limit 重試
-    MUST 逐字等價階梯導入前的行為——直接重試、沿用原始 `rung_timeout`，不套用 tasks 2.5
-    的剩餘預算守衛（那道守衛是「三級共用總預算」場景才有意義；未走階梯時呼叫端傳入的
-    `timeout` 本身就是唯一預算，沒有下一級要保留，逐字等價見 tasks 5.1）。"""
+    沒有時間預算（2026-09-29）：rate-limit 重試一律照做，不因「剩餘時間不足」略過。"""
     t0 = time.monotonic()
     result = _ArmResult()
     retry_count = 0
     status = "unknown"
     # ship review C-2（兩個審查席位獨立發現、其中一席附可執行重現）：級內 rate-limit 重試的
-    # except 分支已經定案分類（unavailable／timeout／pause），但控制流會繼續往下走進通用分類
+    # except 分支已經定案分類（unavailable／pause），但控制流會繼續往下走進通用分類
     # 鏈；重試用的是全新的 `_ArmResult()`，stdout 與 verdict 都是空的，於是命中「無輸出 →
     # transport_fail」把已定案的 exit 覆寫成 3。最嚴重的是 `EXIT_PAUSE`(8) 被蓋成 3——
     # `_should_advance_rung` 對 3 判定換級，於是 design D3 明文要求「不換級」的 dispatcher
@@ -1800,7 +1747,7 @@ def _run_rung(
     try:
         is_first_dispatch = dispatch_state["n"] == 0
         dispatch_state["n"] += 1
-        _run_one(arm, prompt, cwd, rung_timeout, result, model=model, effort=effort, append_live_log=not is_first_dispatch)
+        _run_one(arm, prompt, cwd, result, model=model, effort=effort, append_live_log=not is_first_dispatch)
 
         # rate-limit 偵測 → retry 1 次（既有同模型單次重試）。已帶已知死亡標記（早夭／
         # 閒置／哨兵／turn.failed）的 result 不進 retry。design D2a：MUST NOT 用
@@ -1808,52 +1755,34 @@ def _run_rung(
         # 這個守衛恆假，會讓 rate-limit 重試永遠不會發生（本 change 修復的三個死碼之一）。
         if result.exit != 0 and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
             if RATE_LIMIT_RETRY_S > 0:
-                # tasks 2.5：重試必須用扣除已耗時間與 sleep 之後的剩餘預算，不能沿用該級
-                # 初次派工時的 timeout——否則單一級的累積耗時會突破分配給它的剩餘上限。
-                # 只在階梯真的啟用時套用；未啟用時維持階梯導入前的無條件重試。
-                elapsed = time.monotonic() - t0
-                remaining = rung_timeout - elapsed - RATE_LIMIT_RETRY_S
-                if ladder_active and remaining < SLE_CODEX_MIN_RUNG_S:
-                    print(
-                        f"[RATE-LIMIT: {arm}] 剩餘預算 {remaining:.1f}s 不足以重試"
-                        f"（SLE_CODEX_MIN_RUNG_S={SLE_CODEX_MIN_RUNG_S}s），略過重試",
-                        file=sys.stderr,
-                    )
-                    result.exit = EXIT_RATE_LIMIT
-                else:
-                    retry_timeout = remaining if ladder_active else rung_timeout
-                    print(
-                        f"[RATE-LIMIT: {arm}] 偵測到 rate-limit pattern、sleep {RATE_LIMIT_RETRY_S}s retry 1 次",
-                        file=sys.stderr,
-                    )
-                    time.sleep(RATE_LIMIT_RETRY_S)
-                    retry_count = 1
-                    # fresh result for retry
-                    result = _ArmResult()
-                    dispatch_state["n"] += 1
-                    try:
-                        _run_one(arm, prompt, cwd, retry_timeout, result, model=model, effort=effort, append_live_log=True)
-                        if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
-                            result.exit = EXIT_RATE_LIMIT
-                    except _ArmLifecycleFailure as exc:
-                        print(f"[RETRY-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
-                        result.phase = "PAUSE"
-                        result.recovery = exc.recovery
-                        result.exit = EXIT_PAUSE
-                        retry_terminal_status = "orphan_reap_failed"
-                    except _ArmUnavailable as exc:
-                        print(f"[RETRY-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
-                        result.exit = EXIT_UNAVAILABLE
-                        retry_terminal_status = "unavailable"
-                    except _ArmTimeout as exc:
-                        print(f"[RETRY-TIMEOUT: {arm}] status={exc.lifecycle_status}", file=sys.stderr)
-                        result.exit = EXIT_TIMEOUT
-                        retry_terminal_status = exc.lifecycle_status
-                    except Exception as exc:  # noqa: BLE001 — dispatcher 自身 bug，換模型會撞同段程式碼
-                        result.phase = "PAUSE"
-                        result.recovery = {"reason": type(exc).__name__, "in_flight": result.in_flight}
-                        result.exit = EXIT_PAUSE
-                        retry_terminal_status = "pause"
+                print(
+                    f"[RATE-LIMIT: {arm}] 偵測到 rate-limit pattern、sleep {RATE_LIMIT_RETRY_S}s retry 1 次",
+                    file=sys.stderr,
+                )
+                time.sleep(RATE_LIMIT_RETRY_S)
+                retry_count = 1
+                # fresh result for retry
+                result = _ArmResult()
+                dispatch_state["n"] += 1
+                try:
+                    _run_one(arm, prompt, cwd, result, model=model, effort=effort, append_live_log=True)
+                    if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
+                        result.exit = EXIT_RATE_LIMIT
+                except _ArmLifecycleFailure as exc:
+                    print(f"[RETRY-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
+                    result.phase = "PAUSE"
+                    result.recovery = exc.recovery
+                    result.exit = EXIT_PAUSE
+                    retry_terminal_status = "orphan_reap_failed"
+                except _ArmUnavailable as exc:
+                    print(f"[RETRY-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
+                    result.exit = EXIT_UNAVAILABLE
+                    retry_terminal_status = "unavailable"
+                except Exception as exc:  # noqa: BLE001 — dispatcher 自身 bug，換模型會撞同段程式碼
+                    result.phase = "PAUSE"
+                    result.recovery = {"reason": type(exc).__name__, "in_flight": result.in_flight}
+                    result.exit = EXIT_PAUSE
+                    retry_terminal_status = "pause"
             else:
                 result.exit = EXIT_RATE_LIMIT
 
@@ -1952,24 +1881,6 @@ def _run_rung(
             result.exit = EXIT_UNAVAILABLE
             status = "unavailable"
         result.elapsed_s = time.monotonic() - t0
-    except _ArmTimeout as exc:
-        # add-muse-command：muse 且已讀到內容 → 保全（timeout 前 _run_* 已把部分內容填進 result）。
-        # surface-arm-failure-diagnosis 2.4／design.md D2a：這條路徑（_run_one 直接拋
-        # _ArmTimeout）跟 try 區塊內的分類鏈是兩條彼此不連通的控制流。design D2a：MUST NOT
-        # 用 `not result.in_flight` 當前置條件——恆假、會讓這條保全永不執行（本 change
-        # 修復的三個死碼之一）；只保留 `not _has_known_failure_marker(result)` 防已知死亡
-        # 標記被這條 muse 保全轉成成功。
-        if COMMAND == "muse" and result.verdict_text.strip() and not _has_known_failure_marker(result):
-            status = "ok_partial"
-            result.exit = EXIT_OK
-        else:
-            print(
-                f"[ARM-TIMEOUT: {arm}] {rung_timeout:.0f}s status={exc.lifecycle_status}",
-                file=sys.stderr,
-            )
-            result.exit = EXIT_TIMEOUT
-            status = exc.lifecycle_status
-        result.elapsed_s = time.monotonic() - t0
     except Exception as exc:  # noqa: BLE001 — unknown controller/runtime failure，換模型會撞同段程式碼、不換級
         result.phase = "PAUSE"
         result.recovery = {"reason": type(exc).__name__, "in_flight": result.in_flight}
@@ -1980,7 +1891,7 @@ def _run_rung(
     return result, result.exit, status
 
 
-def run_arm(arm: str, prompt: str, cwd: Path, timeout: int, enforce_recovery: bool = False) -> int:
+def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) -> int:
     """design D2：Headroom preflight（迴圈外、只跑一次）→ 解析階梯 → 迴圈呼叫
     `_run_rung` → 依 exit_code 決定續下一級或結束 → 收尾（健康探針、log）。非 codex
     臂與未設定階梯時只跑一級，控制流與階梯導入前逐字等價。"""
@@ -2004,14 +1915,9 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int, enforce_recovery: bo
             print(f"[ARM-UNAVAILABLE: {arm}] required Headroom preflight/repair failed", file=sys.stderr)
             return EXIT_PAUSE
 
-    # ship review C-1：整臂總預算在迴圈外算一次。`SLE_CODEX_TIMEOUT_S` 是「codex 臂的硬上限」
-    # 覆寫，語意上覆寫的是**整臂**、不是每一級——放在 `_run_one` 內會讓每級重新拿到全量上限。
-    total_budget = float(
-        SLE_CODEX_TIMEOUT_S if (arm == "codex" and SLE_CODEX_TIMEOUT_S > 0) else timeout
-    )
-
+    # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
+    # 讓第一級可吃光整臂預算，「第一級跑太久」正好是保證第二級永遠跑不到的那種失敗（F116）。
     ladder_rungs = _ladder_rungs_for(arm)
-    ladder_active = bool(ladder_rungs)
     rungs = ladder_rungs or [("", "")]
     dispatch_state = {"n": 0}
     rung_records: list[dict] = []
@@ -2020,29 +1926,12 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int, enforce_recovery: bo
     status = "unknown"
 
     for idx, (model, effort) in enumerate(rungs):
-        remaining = total_budget - (time.monotonic() - t0)
-        # tasks 2.4：第一級一律開跑（呼叫端傳入的 timeout 本身就是預算，不因這道守衛
-        # 卡死第一級）；第二級起剩餘不足 SLE_CODEX_MIN_RUNG_S 就不開新級。
-        if idx > 0 and remaining < SLE_CODEX_MIN_RUNG_S:
-            print(
-                f"[LADDER-BUDGET: {arm}] 剩餘預算 {remaining:.1f}s < SLE_CODEX_MIN_RUNG_S="
-                f"{SLE_CODEX_MIN_RUNG_S}s，因預算不足跳過第 {idx + 1} 級起共 {len(rungs) - idx} 級",
-                file=sys.stderr,
-            )
-            for skip_idx in range(idx, len(rungs)):
-                skip_model, skip_effort = rungs[skip_idx]
-                rung_records.append({
-                    "rung": skip_idx + 1, "model": skip_model, "effort": skip_effort,
-                    "status": "budget_exhausted", "exit": None, "elapsed_s": 0.0,
-                    "stderr_head": "", "turn_failed_reason": "", "truncated": True,
-                })
-            break
-        result, exit_code, status = _run_rung(arm, prompt, cwd, max(remaining, 1.0), model, effort, dispatch_state, ladder_active=ladder_active)
+        result, exit_code, status = _run_rung(arm, prompt, cwd, model, effort, dispatch_state)
         rung_records.append({
             "rung": idx + 1, "model": model, "effort": effort,
             "status": status, "exit": exit_code, "elapsed_s": round(result.elapsed_s, 1),
             "stderr_head": _strip_terminal(result.raw_stderr or "")[:500],
-            "turn_failed_reason": result.turn_failed_reason, "truncated": False,
+            "turn_failed_reason": result.turn_failed_reason,
         })
         if idx == len(rungs) - 1 or not _should_advance_rung(exit_code, result):
             break
@@ -2061,17 +1950,16 @@ def run_arm(arm: str, prompt: str, cwd: Path, timeout: int, enforce_recovery: bo
 
     trace_path = _write_trace(cwd, arm, prompt, result, status)
 
-    # design D4：多級時印一份可讀摘要，判讀「各級死法是否相同」時排除被預算截斷的級數。
+    # design D4：多級時印一份可讀摘要，判讀「各級死法是否相同」。
     if len(rung_records) > 1:
-        executed = [r for r in rung_records if not r["truncated"]]
-        shapes = {(r["status"], r["exit"]) for r in executed}
+        shapes = {(r["status"], r["exit"]) for r in rung_records}
         same_shape_note = (
             "  各級死法相同（可能為路由或站方問題，非單一模型渠道問題）"
-            if len(executed) > 1 and len(shapes) == 1 else ""
+            if len(shapes) == 1 else ""
         )
         summary_lines = [
             f"  rung{r['rung']} model={r['model'] or '(default)'} effort={r['effort'] or '(default)'} "
-            f"status={r['status']} exit={r['exit']}" + ("  [budget-truncated]" if r["truncated"] else "")
+            f"status={r['status']} exit={r['exit']} elapsed={r['elapsed_s']}s"
             for r in rung_records
         ]
         print(
@@ -2105,17 +1993,11 @@ def _self_check() -> int:
     """Inline tests，不調 real codex/agy。"""
     import tempfile
 
-    # ship review C-1 修法後的環境隔離：`SLE_CODEX_TIMEOUT_S` 在模組載入時直接讀自 shell
-    # env（本機部署常駐 1800），C-1 把它併入 `run_arm` 迴圈的預算計算後，任何沒有顯式重設
-    # 它的 case（例如 5.5 預算截斷測試傳入小 timeout）都會被這個機器層的真實值污染、budget
-    # guard 永遠不觸發。單一入口重設為 0（沿用 caller timeout）、函式結尾整體還原，比逐一
-    # 修每條受影響的 case 更不容易漏。
-    global SLE_CODEX_TIMEOUT_S, HEALTH_PROBE_CMD
+    global HEALTH_PROBE_CMD
     global _resolve_trusted_binary, _known_binary_candidates, _claude_env
+    global _codex_argv, _claude_argv, IDLE_TIMEOUT_S  # 79-83 用真子程序假臂時要暫時改寫
     global _run_capture  # fix-council-preflight-hang：preflight/repair 改走 _run_capture
     global _CAPTURE_DIR_NAME  # 70b③(ii) 要暫時指到一個不可信的路徑測 fail-closed
-    _orig_codex_timeout_env = SLE_CODEX_TIMEOUT_S
-    SLE_CODEX_TIMEOUT_S = 0
 
     # task 5.13 monkeypatch `_run_gemini` 較晚才需要，但 `_run_gemini` 在 case 6 已被
     # 呼叫（唯讀）——`global` 宣告 MUST 在函式內任何使用之前，故提前在此宣告一次。
@@ -2163,18 +2045,20 @@ def _self_check() -> int:
 
     # 5. 未知 arm → unavailable
     with tempfile.TemporaryDirectory() as td:
-        assert run_arm("nonexistent-arm", "x", Path(td), 1) == EXIT_UNAVAILABLE, "unknown arm"
+        assert run_arm("nonexistent-arm", "x", Path(td)) == EXIT_UNAVAILABLE, "unknown arm"
 
     # 6. gemini model pin 與 prompt 長度預檢
     global SLE_GEMINI_MODEL
     _orig_gemini_model = SLE_GEMINI_MODEL
     SLE_GEMINI_MODEL = "gemini-test-model"
     try:
-        _argv = _gemini_argv("agy", "prompt", Path("workspace"), 40)
+        _argv = _gemini_argv("agy", "prompt", Path("workspace"))
         assert _argv.count("--model") == 1 and _argv[_argv.index("--model") + 1] == SLE_GEMINI_MODEL, \
             "SLE_GEMINI_MODEL 非空時必須顯式傳給 agy"
         assert _argv[_argv.index("--output-format") + 1] == "stream-json", \
             "Gemini 臂必須走 agy 原生 stream-json，不能再依賴 pywinpty"
+        assert "--print-timeout" not in _argv, \
+            "Gemini 臂不得傳 --print-timeout（那是 agy 自己的總時長上限，會砍掉還在產出的臂）"
     finally:
         SLE_GEMINI_MODEL = _orig_gemini_model
 
@@ -2221,7 +2105,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
-            _run_gemini("prompt", Path(td), 10, r)
+            _run_gemini("prompt", Path(td), r)
             assert r.exit == 0 and r.verdict_text == "GEMINI_STDLIB_OK", \
                 f"Gemini stdlib stream-json 應成功解析 verdict，實際 exit={r.exit} verdict={r.verdict_text!r}"
             assert r.token_usage == {"total_tokens": 2}, "Gemini result usage 應保留"
@@ -2234,7 +2118,7 @@ def _self_check() -> int:
         # 直接呼 _run_gemini 拿 _ArmUnavailable
         try:
             r = _ArmResult()
-            _run_gemini(long_prompt, Path(td), 10, r)
+            _run_gemini(long_prompt, Path(td), r)
             print("  WARN: 預檢沒擋住 25k prompt（agy 可能不裝、後續 spawn 才掛）", file=sys.stderr)
         except _ArmUnavailable as exc:
             assert "太長" in str(exc), f"預檢訊息應含「太長」、實際 {exc}"
@@ -2269,7 +2153,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
-            _run_gemini("prompt", Path(td), 10, r)
+            _run_gemini("prompt", Path(td), r)
             assert r.turn_failed is True, "2.1：CANCELED + dict error 應標記 turn_failed"
             assert r.turn_failed_reason == ("e" * 600)[:500], \
                 f"2.1：turn_failed_reason 應截斷至 500 字元，got len={len(r.turn_failed_reason)}"
@@ -2285,7 +2169,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
-            _run_gemini("prompt", Path(td), 10, r)
+            _run_gemini("prompt", Path(td), r)
             assert r.turn_failed_reason == ("x" * 501)[:500], \
                 "2.2：純字串 error 應截斷至 500 字元"
             assert len(r.turn_failed_reason) == 500, \
@@ -2303,7 +2187,7 @@ def _self_check() -> int:
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
-                _run_gemini("prompt", Path(td), 10, r)
+                _run_gemini("prompt", Path(td), r)
                 assert r.turn_failed_reason == "actual", \
                     f"2.2b：error={_padded_error!r} 應 strip 頭尾空白後得到 'actual'，got {r.turn_failed_reason!r}"
         finally:
@@ -2318,7 +2202,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
-            _run_gemini("prompt", Path(td), 10, r)
+            _run_gemini("prompt", Path(td), r)
             assert r.turn_failed_reason == "ERROR", \
                 f"2.3：error 欄位缺失應 fallback 為 status，got {r.turn_failed_reason!r}"
     finally:
@@ -2334,7 +2218,7 @@ def _self_check() -> int:
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
-                _run_gemini("prompt", Path(td), 10, r)
+                _run_gemini("prompt", Path(td), r)
                 assert r.turn_failed_reason == "ERROR", \
                     f"2.4：error={_bad_error!r} 應 fallback 為 status，got {r.turn_failed_reason!r}"
         finally:
@@ -2350,7 +2234,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             r = _ArmResult()
-            _run_gemini("prompt", Path(td), 10, r)
+            _run_gemini("prompt", Path(td), r)
             assert r.turn_failed_reason == "actual result error", \
                 f"2.5：應只取 result.error、不受 step_update.tool_info.error 干擾，got {r.turn_failed_reason!r}"
     finally:
@@ -2366,7 +2250,7 @@ def _self_check() -> int:
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = _ArmResult()
-                _run_gemini("prompt", Path(td), 10, r)
+                _run_gemini("prompt", Path(td), r)
                 assert r.turn_failed is False, \
                     f"2.6：status={_dead_status!r} 已從判定集合移除、turn_failed 應維持 False，got {r.turn_failed}"
         finally:
@@ -2391,7 +2275,7 @@ def _self_check() -> int:
         with tempfile.TemporaryDirectory() as td:
             _stderr_buf = _gemini_io.StringIO()
             with contextlib.redirect_stderr(_stderr_buf):
-                rc = run_arm("gemini", "p", Path(td), 10)
+                rc = run_arm("gemini", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"2.7：CANCELED+error 應 EXIT_UNAVAILABLE，got {rc}"
             assert "exit status 1536" in _stderr_buf.getvalue(), \
                 "2.7：stderr 應含 turn_failed_reason 內容"
@@ -2442,7 +2326,7 @@ def _self_check() -> int:
     _orig_sleep = time.sleep
     call_count = [0]
 
-    def _fake_run_one(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult, **_kw) -> None:
+    def _fake_run_one(arm: str, prompt: str, cwd: Path, result: _ArmResult, **_kw) -> None:
         call_count[0] += 1
         result.exit = 1
         result.raw_stdout = ""
@@ -2453,7 +2337,7 @@ def _self_check() -> int:
     time.sleep = lambda _s: None  # type: ignore[assignment]
     try:
         with tempfile.TemporaryDirectory() as td:
-            rc = run_arm("codex", "fake prompt", Path(td), 120)
+            rc = run_arm("codex", "fake prompt", Path(td))
             assert rc == EXIT_RATE_LIMIT, f"rate-limit retry path: expected {EXIT_RATE_LIMIT}, got {rc}"
             assert call_count[0] == 4, f"expected Luna/Terra each initial + retry, got {call_count[0]}"
             # 驗 log rec 有 retry_count=1
@@ -2508,7 +2392,7 @@ def _self_check() -> int:
     # 11. add-muse-command：muse 非 0 exit + 有輸出 → 保全為 EXIT_OK（review/drift 仍走 weak）
     _orig_run_one2 = _run_one
 
-    def _fake_nonzero_with_output(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult, **_kw) -> None:
+    def _fake_nonzero_with_output(arm: str, prompt: str, cwd: Path, result: _ArmResult, **_kw) -> None:
         result.exit = 1
         result.raw_stdout = "some partial idea output"
         result.raw_stderr = ""
@@ -2518,11 +2402,11 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
-            rc = run_arm("codex", "fake prompt", Path(td), 10)
+            rc = run_arm("codex", "fake prompt", Path(td))
             assert rc == EXIT_OK, f"muse 非 0 exit + 有輸出應保全為 EXIT_OK，got {rc}"
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "fake prompt", Path(td), 10)
+            rc = run_arm("codex", "fake prompt", Path(td))
             assert rc == EXIT_WEAK, f"review（預設）行為不變、非 0 exit + 有輸出仍應 EXIT_WEAK，got {rc}"
     finally:
         _run_one = _orig_run_one2
@@ -2551,7 +2435,7 @@ def _self_check() -> int:
     _orig_run_one3 = _run_one
     seen: dict = {}
 
-    def _fake_run_one2(arm: str, prompt: str, cwd: Path, timeout: int, result: _ArmResult, **_kw) -> None:
+    def _fake_run_one2(arm: str, prompt: str, cwd: Path, result: _ArmResult, **_kw) -> None:
         seen["min_chars"] = MIN_VERDICT_CHARS
         seen["early_fail"] = EARLY_FAIL_S
         seen["command"] = COMMAND
@@ -2563,16 +2447,19 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             pf = Path(td) / "p.md"
-            pf.write_text("dummy muse prompt", encoding="utf-8")
-            sys.argv = [
-                "council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td,
-                "--prompt-limit", "0", "--min-chars", "0", "--early-fail-s", "0", "--command", "muse",
-            ]
-            rc = main()
-            assert rc == EXIT_OK, f"main() CLI 全鏈路 muse 呼叫應 EXIT_OK，got {rc}"
-            assert seen["min_chars"] == 0, "main() 的 --min-chars 0 真的傳到 run_arm 呼叫時刻的全域值"
-            assert seen["early_fail"] == 0, "main() 的 --early-fail-s 0 真的傳到 run_arm 呼叫時刻的全域值"
-            assert seen["command"] == "muse", "main() 的 --command muse 真的傳到 run_arm 呼叫時刻的全域值"
+            # 超過 8000 字預設上限：只傳 --command muse 也不該被 prompt gate 擋
+            pf.write_text("dummy muse prompt " + "x" * 9000, encoding="utf-8")
+            explicit = ["--prompt-limit", "0", "--min-chars", "0", "--early-fail-s", "0"]
+            for label, extra in (("顯式傳三旗標", explicit), ("只傳 --command muse", [])):
+                seen.clear()
+                MIN_VERDICT_CHARS, EARLY_FAIL_S = _orig_min_chars2, _orig_early_fail2
+                sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td,
+                            *extra, "--command", "muse"]
+                rc = main()
+                assert rc == EXIT_OK, f"{label}：main() CLI 全鏈路 muse 呼叫應 EXIT_OK，got {rc}"
+                assert seen["min_chars"] == 0, f"{label}：run_arm 呼叫時 MIN_VERDICT_CHARS 應為 0"
+                assert seen["early_fail"] == 0, f"{label}：run_arm 呼叫時 EARLY_FAIL_S 應為 0"
+                assert seen["command"] == "muse", f"{label}：--command muse 應傳到 run_arm"
     finally:
         sys.argv = _orig_argv
         _run_one = _orig_run_one3
@@ -2602,15 +2489,12 @@ def _self_check() -> int:
             os.environ["ANTHROPIC_BASE_URL"] = _orig_base
 
     # 15. Codex 臂可用 env 顯式覆寫 model/profile/reasoning；未設時回歸既有 argv。
-    # `SLE_CODEX_TIMEOUT_S` 已在函式最前面宣告過 global（CPython 不允許同名重複宣告
-    # global，即使兩處都合法，第二次會是 SyntaxError：assigned to before global declaration）。
+    # （原本另驗 SLE_CODEX_TIMEOUT_S 覆寫總預算；該變數 2026-09-29 退役，改由 79 驗「不生效＋提示」。）
     global SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT, SLE_CODEX_PROFILE, _run_codex_json
-    global MODEL_LADDER  # ship review C-1：case 15 改在 run_arm 層驗總預算，需暫時清空階梯
+    global MODEL_LADDER  # 後面階梯相關 case 要暫時改寫
     _orig_codex_model = SLE_CODEX_MODEL
     _orig_codex_effort = SLE_CODEX_REASONING_EFFORT
     _orig_codex_profile = SLE_CODEX_PROFILE
-    _orig_codex_timeout = SLE_CODEX_TIMEOUT_S
-    _orig_run_codex_json = _run_codex_json
     try:
         SLE_CODEX_MODEL = "gpt-5.6-luna"
         SLE_CODEX_REASONING_EFFORT = "xhigh"
@@ -2628,61 +2512,10 @@ def _self_check() -> int:
             "codex", "exec", "--config", 'approval_policy="never"',
             "--json", "--skip-git-repo-check", "-",
         ], "codex argv default MUST carry the anti-shim-bug --config anchor（見 §30）"
-
-        seen_timeout: dict[str, int] = {}
-
-        def _fake_codex(prompt: str, cwd: Path, timeout: int, result: _ArmResult, **_kw) -> None:
-            seen_timeout["timeout"] = timeout
-            result.exit = EXIT_OK
-            result.verdict_text = "codex timeout override self-check verdict"
-
-        # ship review C-1 後：`SLE_CODEX_TIMEOUT_S` 覆寫的是**整臂總預算**，套用點在 `run_arm`
-        # 的迴圈外，不再在 `_run_one` 內。斷言因此改在 `run_arm` 這一層——`_run_one` 只忠實
-        # 使用傳進來的值（那是本級的剩餘預算）。若把覆寫留在 `_run_one`，每一級與每次級內重試
-        # 都會重新拿到全量上限，三級可跑到總預算的三倍（實測：呼叫端給 600、三級各拿 1800）。
-        _run_codex_json = _fake_codex
-        _orig_ladder_15 = MODEL_LADDER
-        _orig_cmd_15 = COMMAND
-        try:
-            MODEL_LADDER = []          # 單級，隔離階梯遞減的影響、只驗總預算來源
-            COMMAND = "review"
-            SLE_CODEX_TIMEOUT_S = 777
-            with tempfile.TemporaryDirectory() as td15:
-                run_arm("codex", "p", Path(td15), 1200)
-            assert 770 <= seen_timeout["timeout"] <= 777, \
-                f"SLE_CODEX_TIMEOUT_S MUST override only codex arm total budget，got {seen_timeout['timeout']}"
-            SLE_CODEX_TIMEOUT_S = 0
-            with tempfile.TemporaryDirectory() as td15:
-                run_arm("codex", "p", Path(td15), 1200)
-            assert 1193 <= seen_timeout["timeout"] <= 1200, \
-                f"codex timeout default MUST preserve caller timeout，got {seen_timeout['timeout']}"
-            # 反向：非 codex 臂不受 SLE_CODEX_TIMEOUT_S 影響（沿用既有契約）
-            SLE_CODEX_TIMEOUT_S = 777
-            seen_gem: dict[str, float] = {}
-
-            def _fake_gem(prompt, cwd, timeout, result):
-                seen_gem["timeout"] = timeout
-                result.exit = EXIT_OK
-                result.verdict_text = "gemini timeout self-check verdict 內容夠長夠長夠長夠長"
-
-            _orig_run_gemini_15 = _run_gemini
-            _run_gemini = _fake_gem
-            try:
-                with tempfile.TemporaryDirectory() as td15:
-                    run_arm("gemini", "p", Path(td15), 1200)
-                assert 1193 <= seen_gem["timeout"] <= 1200, \
-                    f"SLE_CODEX_TIMEOUT_S MUST NOT 影響 gemini 臂，got {seen_gem['timeout']}"
-            finally:
-                _run_gemini = _orig_run_gemini_15
-        finally:
-            MODEL_LADDER = _orig_ladder_15
-            COMMAND = _orig_cmd_15
     finally:
         SLE_CODEX_MODEL = _orig_codex_model
         SLE_CODEX_REASONING_EFFORT = _orig_codex_effort
         SLE_CODEX_PROFILE = _orig_codex_profile
-        SLE_CODEX_TIMEOUT_S = _orig_codex_timeout
-        _run_codex_json = _orig_run_codex_json
 
     # 16-20. claude 臂 _parse_claude_json（add-claude-arm、ADR-22）。只驗 pure-parse——
     # claude 臂整合層（spawn/auth/plugin/早夭）未經自動化覆蓋、需真呼 claude、留 ship 實測。
@@ -2749,7 +2582,7 @@ def _self_check() -> int:
 
     # 22. ① exit != 0 + 哨兵字串 + COMMAND="muse" → 期望 EXIT_UNAVAILABLE
     #     （對應唯一實測案例：muse 的輸出保全分支 MUST NOT 繞過哨兵）
-    def _fake_sentinel_nonzero(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_sentinel_nonzero(arm, prompt, cwd, result, **_kw):
         result.exit = 1
         result.raw_stdout = SENTINEL
         result.raw_stderr = ""
@@ -2759,14 +2592,14 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"哨兵 22①：exit!=0+muse 應 EXIT_UNAVAILABLE，got {rc}"
     finally:
         _run_one = _orig_run_one4
         COMMAND = _orig_command3
 
     # 23. ② exit 0 + 哨兵字串 + MIN_VERDICT_CHARS=0 → 期望 EXIT_UNAVAILABLE（不受 --min-chars 影響）
-    def _fake_sentinel_zero(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_sentinel_zero(arm, prompt, cwd, result, **_kw):
         result.exit = 0
         result.raw_stdout = SENTINEL
         result.raw_stderr = ""
@@ -2778,32 +2611,16 @@ def _self_check() -> int:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
             MIN_VERDICT_CHARS = 0
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"哨兵 23②：exit 0+min-chars 0 仍應 EXIT_UNAVAILABLE，got {rc}"
     finally:
         _run_one = _orig_run_one4
         COMMAND = _orig_command3
         MIN_VERDICT_CHARS = _orig_min_chars3
 
-    # 24. ③ _ArmTimeout + COMMAND="muse" + verdict_text 為哨兵字串 → 期望非 EXIT_OK
-    #     （對應 2.4／round 2 C-1：except _ArmTimeout 的 muse 保全分支也要守哨兵）
-    def _fake_sentinel_timeout(arm, prompt, cwd, timeout, result, **_kw):
-        result.verdict_text = SENTINEL
-        result.raw_stdout = SENTINEL
-        raise _ArmTimeout
-
-    _run_one = _fake_sentinel_timeout
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
-            assert rc != EXIT_OK, f"哨兵 24③：_ArmTimeout+muse+哨兵內容 MUST NOT EXIT_OK，got {rc}"
-    finally:
-        _run_one = _orig_run_one4
-        COMMAND = _orig_command3
-
+    # 24. （原 ③ _ArmTimeout+muse+哨兵：總時長上限 2026-09-29 移除後沒有 _ArmTimeout，整條刪除）
     # 25. ④ 正文包含（非整體等於）哨兵字串的合法長 verdict → 期望維持 EXIT_OK（防子字串誤殺）
-    def _fake_sentinel_substring(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_sentinel_substring(arm, prompt, cwd, result, **_kw):
         result.exit = 0
         text = ("這是一份合法的審查意見，前一輪臂失敗時吐了：" + SENTINEL +
                 "，本輪已排除該根因並補充以下具體證據與建議" * 3)
@@ -2814,7 +2631,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"哨兵 25④：正文含哨兵子字串的合法長 verdict 不應被誤殺，got {rc}"
     finally:
         _run_one = _orig_run_one4
@@ -2822,25 +2639,20 @@ def _self_check() -> int:
 
     # ---- surface-arm-failure-diagnosis: 3. idle watchdog（tasks 3.9，八條）----
 
-    # 26. ① IDLE_TIMEOUT_S<=0 時直接呼叫原生單次阻塞等待、不進輪詢迴圈（回歸等價）
-    _native_calls = [0]
+    # 26. ① IDLE_TIMEOUT_S<=0 時直接呼叫一次「等到結束」的原生阻塞等待（timeout=None）、
+    #     不進輪詢迴圈；沒有總時長上限可以回 hard_timeout。
+    _native_calls: list[object] = []
 
     def _native_wait_count(t):
-        _native_calls[0] += 1
+        _native_calls.append(t)
         return True
 
     outcome = _wait_idle(
         is_done=lambda: True, get_output_count=lambda: 0,
-        native_wait=_native_wait_count, idle_timeout_s=0, hard_timeout_s=5,
+        native_wait=_native_wait_count, idle_timeout_s=0,
     )
-    assert outcome == "done" and _native_calls[0] == 1, \
-        f"idle 26①：idle_timeout_s<=0 應只呼叫一次原生阻塞等待，got outcome={outcome} calls={_native_calls[0]}"
-
-    outcome2 = _wait_idle(
-        is_done=lambda: False, get_output_count=lambda: 0,
-        native_wait=lambda t: False, idle_timeout_s=0, hard_timeout_s=5,
-    )
-    assert outcome2 == "hard_timeout", f"idle 26①：native_wait 逾時應回 hard_timeout，got {outcome2}"
+    assert outcome == "done" and _native_calls == [None], \
+        f"idle 26①：idle_timeout_s<=0 應只呼叫一次 native_wait(None)，got outcome={outcome} calls={_native_calls}"
 
     # 27. ② 輸出計數持續長大（模擬長工作）不被 idle 砍、直到自然完成
     _poll_state = {"n": 0}
@@ -2852,7 +2664,7 @@ def _self_check() -> int:
 
     outcome = _wait_idle(
         is_done=lambda: False, get_output_count=lambda: _poll_state["n"],
-        native_wait=_native_wait_grow, idle_timeout_s=1, hard_timeout_s=100,
+        native_wait=_native_wait_grow, idle_timeout_s=1,
         poll_interval_s=0.02,
     )
     assert outcome == "done", f"idle 27②：持續有新輸出不應被 idle 砍，got {outcome}"
@@ -2864,14 +2676,14 @@ def _self_check() -> int:
 
     outcome = _wait_idle(
         is_done=lambda: False, get_output_count=lambda: 3,
-        native_wait=_native_wait_stall, idle_timeout_s=0.15, hard_timeout_s=100,
+        native_wait=_native_wait_stall, idle_timeout_s=0.15,
         poll_interval_s=0.02,
     )
     assert outcome == "idle", f"idle 28③：計數停止成長超過閾值應回 idle，got {outcome}"
 
     # 29. ④ COMMAND="muse" + 有部分輸出 + idle_failed=True → 期望 EXIT_SILENT，MUST NOT EXIT_OK
     #     （本節最重要的一條：idle 中止不可被 muse 保全轉成成功）
-    def _fake_idle_partial(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_idle_partial(arm, prompt, cwd, result, **_kw):
         result.exit = -9
         result.raw_stdout = "部分輸出，中途被閒置中止"
         result.verdict_text = "部分輸出，中途被閒置中止"
@@ -2881,7 +2693,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_SILENT, f"idle 29④：idle_failed+muse+部分輸出應 EXIT_SILENT，got {rc}"
     finally:
         _run_one = _orig_run_one4
@@ -2890,7 +2702,7 @@ def _self_check() -> int:
     # 30. ⑤ idle_failed=True + 輸出含 rate-limit 字樣 → 不觸發重試、直接 EXIT_SILENT
     _call_count30 = [0]
 
-    def _fake_idle_ratelimit(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_idle_ratelimit(arm, prompt, cwd, result, **_kw):
         _call_count30[0] += 1
         result.exit = 1
         result.raw_stdout = "Rate limit exceeded for org-xxx"
@@ -2899,21 +2711,26 @@ def _self_check() -> int:
         result.idle_failed = True
 
     _run_one = _fake_idle_ratelimit
+    # 單級隔離：只驗「級內不重試」。原本靠傳 timeout=10（< 舊 MIN_RUNG 60 秒）讓預算守衛
+    # 偷偷擋掉第二級才恰好 1 次；2026-09-29 拿掉預算後第二級照跑，要明確隔離。
+    _orig_ladder30 = MODEL_LADDER
+    MODEL_LADDER = []
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_SILENT, f"idle 30⑤：idle_failed 命中 rate-limit 樣式仍應 EXIT_SILENT，got {rc}"
             assert _call_count30[0] == 1, f"idle 30⑤：MUST NOT 觸發 rate-limit 重試，got {_call_count30[0]} 次呼叫"
     finally:
         _run_one = _orig_run_one4
         COMMAND = _orig_command3
+        MODEL_LADDER = _orig_ladder30
 
     # 31. ⑥ idle_failed=True 時 stdout 不含半截 verdict（內容仍留 trace/log，只是不印 stdout）
     import contextlib
     import io as _io
 
-    def _fake_idle_stdout(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_idle_stdout(arm, prompt, cwd, result, **_kw):
         result.exit = -9
         result.raw_stdout = "半截內容不該出現在 stdout"
         result.verdict_text = "半截內容不該出現在 stdout"
@@ -2925,63 +2742,31 @@ def _self_check() -> int:
             COMMAND = "review"
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
-                run_arm("codex", "p", Path(td), 10)
+                run_arm("codex", "p", Path(td))
             assert "半截內容不該出現在 stdout" not in buf.getvalue(), \
                 "idle 31⑥：idle_failed 時 MUST NOT 把半截 verdict 印到 stdout"
     finally:
         _run_one = _orig_run_one4
         COMMAND = _orig_command3
 
-    # 32. ⑦ _ArmTimeout + COMMAND="muse" + early_failed=True + 有部分輸出 → 期望非 EXIT_OK
-    def _fake_early_timeout(arm, prompt, cwd, timeout, result, **_kw):
-        result.early_failed = True
-        result.verdict_text = "早夭前的部分內容"
-        result.raw_stdout = "早夭前的部分內容"
-        raise _ArmTimeout
-
-    _run_one = _fake_early_timeout
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
-            assert rc != EXIT_OK, f"idle 32⑦：_ArmTimeout+muse+early_failed+部分輸出 MUST NOT EXIT_OK，got {rc}"
-    finally:
-        _run_one = _orig_run_one4
-        COMMAND = _orig_command3
-
-    # 33. ⑧ _ArmTimeout + COMMAND="muse" + idle_failed=True + 有部分輸出 → 期望非 EXIT_OK
-    #     （對應 D2 描述的「idle-kill 沒殺死 gemini → 撐到硬上限 → 進 except」場景）
-    def _fake_idle_timeout(arm, prompt, cwd, timeout, result, **_kw):
-        result.idle_failed = True
-        result.verdict_text = "閒置中止前的部分內容"
-        result.raw_stdout = "閒置中止前的部分內容"
-        raise _ArmTimeout
-
-    _run_one = _fake_idle_timeout
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
-            assert rc != EXIT_OK, f"idle 33⑧：_ArmTimeout+muse+idle_failed+部分輸出 MUST NOT EXIT_OK，got {rc}"
-    finally:
-        _run_one = _orig_run_one4
-        COMMAND = _orig_command3
+    # 32-33.（原 ⑦⑧ 驗 _ArmTimeout+muse 保全不得吃掉早夭／閒置旗標；_ArmTimeout 已隨總時長
+    #     上限移除，閒置中止改由 29④ 覆蓋）
 
     # ---- surface-arm-failure-diagnosis: 4. 健康探針攤出（tasks 4.6，三條）----
-    # HEALTH_PROBE_CMD 已在函式開頭與 SLE_CODEX_TIMEOUT_S 一起宣告 global（case 2.7 也用到），
+    # HEALTH_PROBE_CMD 已在函式開頭宣告 global（case 2.7 也用到），
     # 此處不可重複宣告（Python 對同一函式內重複 global 同名變數會拋
     # SyntaxError: used prior to global declaration）。
     _orig_health_cmd = HEALTH_PROBE_CMD
 
     # 34. ① 未設 SLE_HEALTH_PROBE_CMD 時失敗路徑行為與現行完全一致（health_probe 空、exit 不變）
-    def _fake_unavailable(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_unavailable(arm, prompt, cwd, result, **_kw):
         raise _ArmUnavailable("模擬 CLI 不可用")
 
     _run_one = _fake_unavailable
     try:
         with tempfile.TemporaryDirectory() as td:
             HEALTH_PROBE_CMD = ""
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"probe 34①：未設探針時 exit 應維持 EXIT_UNAVAILABLE，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
@@ -2995,7 +2780,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"probe 35②：探針失敗 MUST NOT 影響臂的 exit code，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
@@ -3017,7 +2802,7 @@ def _self_check() -> int:
     # 37. codex turn.failed（provider 熔斷等）：exit 0 + verdict 空 + MIN_VERDICT_CHARS=0 +
     #     COMMAND="muse" 仍應 EXIT_UNAVAILABLE，MUST NOT 被 muse 的 min-chars 豁免誤判成功
     #     （今天實測案例：Headroom 路由 provider 全部熔斷，codex 回 turn.failed、rc 仍 0）
-    def _fake_turn_failed(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_turn_failed(arm, prompt, cwd, result, **_kw):
         result.exit = 0
         result.raw_stdout = '{"type":"turn.failed","error":{"message":"所有供應商已熔斷"}}\n'
         result.verdict_text = ""
@@ -3030,7 +2815,7 @@ def _self_check() -> int:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
             MIN_VERDICT_CHARS = 0
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"turn.failed 37：provider 熔斷應 EXIT_UNAVAILABLE，got {rc}"
     finally:
         _run_one = _orig_run_one4
@@ -3041,7 +2826,7 @@ def _self_check() -> int:
     #     本身連不上導致 codex 連線被拒、非零退出但沒有 turn.failed／哨兵／早夭／閒置）
     #     → 分類鏈落到 in_flight+exit!=0 的 PAUSE fallback，MUST 仍觸發健康探針；
     #     只有 Headroom preflight/repair 機制自己判定的 PAUSE（phase=="PAUSE"）才該跳過
-    def _fake_unclassified_inflight(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_unclassified_inflight(arm, prompt, cwd, result, **_kw):
         # tasks 2.0c：分類鏈重排後不再依 in_flight 二分，這裡不再手動設該旗標——
         # 真正代表這個情境的是「有 stdout 雜訊但無 verdict」本身。
         result.exit = 1
@@ -3053,7 +2838,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_PAUSE, f"probe 38：未分類 in-flight 失敗應仍是 EXIT_PAUSE，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
@@ -3065,7 +2850,7 @@ def _self_check() -> int:
 
     # 39. 反向對照：Headroom preflight/repair 機制本身判定的 PAUSE（phase 明確設為
     #     "PAUSE"）維持原行為——不觸發探針，探針查的是同一層基礎設施、重跑是白工
-    def _fake_preflight_pause(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_preflight_pause(arm, prompt, cwd, result, **_kw):
         # 對照真實路徑（_preflight_arm 失敗）：phase 先設 PAUSE，再拋 _ArmUnavailable，
         # 不落分類鏈——直接命中 except _ArmUnavailable 的 phase=="PAUSE" 分支。
         result.phase = "PAUSE"
@@ -3076,7 +2861,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_PAUSE, f"probe 39：Headroom preflight PAUSE 應維持 EXIT_PAUSE，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
@@ -3089,9 +2874,8 @@ def _self_check() -> int:
     # ---- add-codex-model-ladder ----
     # 注意：`_run_codex_json` 已在 case 15（上方）宣告過 global，此處不可重複宣告
     # （Python: 同一函式內對同名再次 `global` 若其間已有使用會是 SyntaxError）。
-    global SLE_CODEX_MIN_RUNG_S, _preflight_arm, _run_health_probe, ROUTE_SSOT
+    global _preflight_arm, _run_health_probe, ROUTE_SSOT
     _orig_ladder = MODEL_LADDER
-    _orig_min_rung = SLE_CODEX_MIN_RUNG_S
     _orig_run_codex_json5 = _run_codex_json
     _orig_preflight_fn = _preflight_arm
     _orig_probe_fn = _run_health_probe
@@ -3145,7 +2929,7 @@ def _self_check() -> int:
     assert _should_advance_rung(EXIT_PAUSE, r_pause_infra) is False, "D3：phase==PAUSE（基建自判）不換級"
     r_pause_unclassified = _ArmResult(); r_pause_unclassified.phase = "IN_FLIGHT"
     assert _should_advance_rung(EXIT_PAUSE, r_pause_unclassified) is True, "D3：phase!=PAUSE 的未分類 fallback 換級"
-    for _code in (EXIT_UNAVAILABLE, EXIT_TIMEOUT, EXIT_RATE_LIMIT, EXIT_SILENT):
+    for _code in (EXIT_UNAVAILABLE, EXIT_RATE_LIMIT, EXIT_SILENT):
         assert _should_advance_rung(_code, _ArmResult()) is True, f"D3：exit={_code} 應換級"
     assert _should_advance_rung(EXIT_OK, _ArmResult()) is False, "D3：exit 0 成功不換級"
 
@@ -3153,7 +2937,7 @@ def _self_check() -> int:
     # 逐級證據矩陣（tasks 5.21）含兩級的 model。
     _call_log43: list[str] = []
 
-    def _fake_ladder_switch(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_ladder_switch(prompt, cwd, result, model="", effort="", **kw):
         _call_log43.append(model)
         if model == "model-a":
             result.exit = 1
@@ -3168,7 +2952,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 1200)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.2：第一級失敗換到第二級成功應整體 EXIT_OK，got {rc}"
             assert _call_log43 == ["model-a", "model-b"], f"5.2：應依序打 model-a 再 model-b，got {_call_log43}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
@@ -3184,7 +2968,7 @@ def _self_check() -> int:
     # 44. pin 生效時停用階梯（design D5，tasks 5.4）：只呼叫一次
     _seen_models44: list[str] = []
 
-    def _fake_pin_check(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_pin_check(prompt, cwd, result, model="", effort="", **kw):
         _seen_models44.append(model)
         result.exit = 0
         result.verdict_text = "pin 生效時只應派工一次、內容長度足夠通過門檻測試測試測試" * 2
@@ -3195,7 +2979,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 1200)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.4：pin 生效時應正常成功，got {rc}"
             assert len(_seen_models44) == 1, f"5.4：pin 生效時只應呼叫一次（停用階梯），got {len(_seen_models44)}"
     finally:
@@ -3204,28 +2988,33 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
-    # 45. 預算守衛（design D4，tasks 5.5）：剩餘時間低於 SLE_CODEX_MIN_RUNG_S 時不開新級，
-    # 且被截斷的級數帶標記、status 不等同全敗。
-    def _fake_budget(prompt, cwd, timeout, result, model="", effort="", **kw):
-        time.sleep(1.5)
+    # 45. 階梯沒有時間預算（2026-09-29 翻轉原 tasks 5.5 的預算守衛）：前面的級跑再久，
+    # 失敗後下一級都一定開跑，不會出現 budget_exhausted／LADDER-BUDGET 跳級。
+    _calls45: list[str] = []
+
+    def _fake_slow_fail45(prompt, cwd, result, model="", effort="", **kw):
+        _calls45.append(model)
+        time.sleep(0.3)
         result.exit = 1
         result.raw_stdout = ""
         result.verdict_text = ""
 
-    SLE_CODEX_MIN_RUNG_S = 2
     MODEL_LADDER = [("model-a", "high"), ("model-b", "medium"), ("model-c", "low")]
-    _run_codex_json = _fake_budget
+    _run_codex_json = _fake_slow_fail45
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 4)
+            _err45 = _gemini_io.StringIO()
+            with contextlib.redirect_stderr(_err45):
+                rc = run_arm("codex", "p", Path(td))
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
-            truncated = [r for r in rec_last["rungs"] if r["truncated"]]
-            assert truncated, "5.5：應有被預算截斷的級數記錄"
-            assert rc != EXIT_OK, "5.5：本案例所有已執行的級都失敗，不應是 EXIT_OK"
+            assert _calls45 == ["model-a", "model-b", "model-c"], f"45：每一級都應開跑，got {_calls45}"
+            assert all(r["status"] != "budget_exhausted" for r in rec_last["rungs"]), \
+                f"45：不應再有 budget_exhausted，got {rec_last['rungs']}"
+            assert "LADDER-BUDGET" not in _err45.getvalue(), "45：不應再印 LADDER-BUDGET"
+            assert rc == EXIT_UNAVAILABLE, f"45：三級都 transport 失敗應 exit 3，got {rc}"
     finally:
-        SLE_CODEX_MIN_RUNG_S = _orig_min_rung
         MODEL_LADDER = _orig_ladder
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
@@ -3237,7 +3026,7 @@ def _self_check() -> int:
         _probe_calls46[0] += 1
         return "[HEALTH-PROBE:test]"
 
-    def _fake_always_fail46(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_always_fail46(prompt, cwd, result, model="", effort="", **kw):
         result.exit = 1
         result.raw_stdout = ""
         result.verdict_text = ""
@@ -3248,7 +3037,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            run_arm("codex", "p", Path(td), 1200)
+            run_arm("codex", "p", Path(td))
             assert _probe_calls46[0] == 1, f"5.6：探針只應在階梯耗盡後跑一次，got {_probe_calls46[0]}"
     finally:
         _run_health_probe = _orig_probe_fn
@@ -3264,7 +3053,7 @@ def _self_check() -> int:
         result.phase = "READY"
         return True
 
-    def _fake_fail_all47(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_fail_all47(prompt, cwd, result, model="", effort="", **kw):
         result.exit = 1
         result.raw_stdout = ""
         result.verdict_text = ""
@@ -3276,7 +3065,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            run_arm("codex", "p", Path(td), 1200, enforce_recovery=True)
+            run_arm("codex", "p", Path(td), enforce_recovery=True)
             assert _preflight_calls47[0] == 1, f"5.19：preflight 應只呼叫一次（迴圈外），got {_preflight_calls47[0]}"
     finally:
         _preflight_arm = _orig_preflight_fn
@@ -3285,26 +3074,26 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
         COMMAND = _orig_command5
 
-    # 48. 自動路由紅線：唯一內建階梯為「Luna/max → Terra/max」，manifest 不得塞模型名。
+    # 48. 自動路由紅線：唯一內建階梯為「Luna/xhigh → Terra/xhigh」，manifest 不得塞模型名。
     _model_name_pattern = re.compile(r"gpt-(5\.6|6)-(luna|terra|sol)\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
     _module_level_src = _council_text[:_self_check_start]
-    assert DEFAULT_MODEL_LADDER == [("gpt-6-luna", "max"), ("gpt-5.6-terra", "max")], \
-        "5.22：自動階梯必須固定 Luna/max → Terra/max"
+    assert DEFAULT_MODEL_LADDER == [("gpt-6-luna", "xhigh"), ("gpt-5.6-terra", "xhigh")], \
+        "5.22：自動階梯必須固定 Luna/xhigh → Terra/xhigh"
     # 兩級都具名：SLE 呼叫的 codex 臂不再沿用 ~/.codex/config.toml 的模型與 effort。
-    assert _codex_argv("codex", model="gpt-6-luna", effort="max").count("--model") == 1, \
+    assert _codex_argv("codex", model="gpt-6-luna", effort="xhigh").count("--model") == 1, \
         "5.22：階梯第一級 SHALL 顯式指定 Luna"
     assert "gpt-5.6-sol" not in _module_level_src, \
         "5.22：council.py 自動路由不得含 Sol"
 
     # 48b. 行為測試（review M-3）：上面幾條只比對常數，擋不住「run_arm 忘了把第一級傳下去」
     # 這種回歸——那正是 2026-08-22～09-19 之間實際發生過的事。這條**不覆寫 MODEL_LADDER**，
-    # 用真正的預設值跑一次 run_arm，斷言第一級確實派出 Luna/max。
+    # 用真正的預設值跑一次 run_arm，斷言第一級確實派出 Luna/xhigh。
     _seen_48b: list[tuple[str, str]] = []
 
-    def _fake_48b(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_48b(prompt, cwd, result, model="", effort="", **kw):
         _seen_48b.append((model, effort))
         result.exit = 0
         result.verdict_text = "預設階梯第一級行為測試、內容長度足夠通過長度閘門測試測試" * 2
@@ -3317,10 +3106,10 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 1200)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"48b：預設階梯第一級成功應 EXIT_OK，got {rc}"
-            assert _seen_48b == [("gpt-6-luna", "max")], \
-                f"48b：未 pin 時 run_arm 第一級 SHALL 派出 Luna/max，got {_seen_48b}"
+            assert _seen_48b == [("gpt-6-luna", "xhigh")], \
+                f"48b：未 pin 時 run_arm 第一級 SHALL 派出 Luna/xhigh，got {_seen_48b}"
     finally:
         MODEL_LADDER = _orig_ladder_48b
         _run_codex_json = _orig_run_48b
@@ -3338,24 +3127,9 @@ def _self_check() -> int:
     # 改 fake 更底層的 _run_codex_json，讓真正的 _run_one（含設 in_flight 那段）被執行到。
     MODEL_LADDER = []  # 這四條驗證分類鏈本身、非階梯，確保只跑一級
 
-    # 49. muse 逾時且已有非空 verdict → 保全成功（修復前實跑為 exit 4）
-    def _fake_49(prompt, cwd, timeout, result, model="", effort="", **kw):
-        result.exit = EXIT_TIMEOUT
-        result.raw_stdout = "部分輸出"
-        result.verdict_text = "muse 逾時前已經產出的足夠長度內容、應被保全成功而非判死" * 2
-        raise _ArmTimeout
-
-    _run_codex_json = _fake_49
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
-            assert rc == EXIT_OK, f"5.12①：muse 逾時+已有 verdict 應保全 EXIT_OK，got {rc}"
-    finally:
-        COMMAND = _orig_command5
-
+    # 49.（原 muse 逾時保全：總時長上限 2026-09-29 移除後不再有逾時，整條刪除）
     # 50. 非零退出且 verdict 非空、非 muse → weak，而非 PAUSE
-    def _fake_50(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_50(prompt, cwd, result, model="", effort="", **kw):
         result.exit = 1
         result.raw_stdout = "有雜訊但仍有 verdict"
         result.verdict_text = "非零退出但確實有內容的 verdict、應歸類 weak 而非未分類 PAUSE" * 2
@@ -3364,7 +3138,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_WEAK, f"5.12②：非零退出+verdict非空+非muse 應 weak，got {rc}"
     finally:
         COMMAND = _orig_command5
@@ -3372,7 +3146,7 @@ def _self_check() -> int:
     # 51. 連續 rate-limit → dispatch 發生 2 次且回 exit 6（修復前實跑為 1 次、exit 8）
     _call51 = [0]
 
-    def _fake_51(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_51(prompt, cwd, result, model="", effort="", **kw):
         _call51[0] += 1
         result.exit = 1
         result.raw_stdout = ""
@@ -3385,7 +3159,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_RATE_LIMIT, f"5.12③：連續 rate-limit 應 exit=6，got {rc}"
             assert _call51[0] == 2, f"5.12③：應 dispatch 2 次（原始+重試），got {_call51[0]}"
     finally:
@@ -3393,7 +3167,7 @@ def _self_check() -> int:
         COMMAND = _orig_command5
 
     # 52. 非零退出、原始 stdout 為空或只有空白、無 turn.failed 與哨兵、verdict 空 → transport_fail
-    def _fake_52(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_52(prompt, cwd, result, model="", effort="", **kw):
         result.exit = 1
         result.raw_stdout = "   \n\t "
         result.raw_stderr = "connection reset"
@@ -3403,7 +3177,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"5.12④：無 stdout 無 verdict 非零退出應 transport_fail(3)，got {rc}"
     finally:
         COMMAND = _orig_command5
@@ -3419,7 +3193,7 @@ def _self_check() -> int:
     # COMMAND="muse" 時 MUST NOT 被判為 ok_partial，應仍回 EXIT_UNAVAILABLE。哨兵／
     # turn.failed 是工具自己講明已失敗，分類鏈在 muse 保全分支之前就攔下（見 case 37：
     # 那一條是 verdict 空、本案改驗 verdict 非空同樣不可被 muse 保全繞過）。
-    def _fake_5_6c(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_5_6c(prompt, cwd, result, model="", effort="", **kw):
         result.exit = 0
         result.raw_stdout = "有部分輸出但 turn.failed"
         result.verdict_text = "turn.failed 但仍有非空 verdict、不該被 muse 保全繞過判成功" * 2
@@ -3431,7 +3205,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"5.6c：turn_failed+非空 verdict+muse 應 EXIT_UNAVAILABLE，got {rc}"
     finally:
         COMMAND = _orig_command5
@@ -3439,12 +3213,11 @@ def _self_check() -> int:
         _run_codex_json = _orig_run_codex_json5
 
     # 5.13：add-codex-model-ladder task 5.13 — 跨臂回歸：`_run_rung` 抽取後 gemini／claude
-    # 臂行為不變（這兩臂不套用 model ladder，仍走既有單級路徑）。(a) 正常成功 → EXIT_OK；
-    # (b) 逾時但 muse 已有非空 verdict → 保全成功，證明抽取沒有把 codex 專屬的階梯邏輯
-    # 意外滲入其他臂。`_run_gemini` 已在函式開頭宣告過 global。
+    # 臂行為不變（這兩臂不套用 model ladder，仍走既有單級路徑）：正常成功 → EXIT_OK。
+    # （原 (b) 逾時+muse 保全已隨總時長上限移除。）`_run_gemini` 已在函式開頭宣告過 global。
     _orig_run_gemini5_13 = _run_gemini
 
-    def _fake_gemini_ok_5_13(prompt, cwd, timeout, result, **kw):
+    def _fake_gemini_ok_5_13(prompt, cwd, result, **kw):
         result.exit = 0
         result.verdict_text = "gemini 臂單級成功、內容長度足夠通過長度閘門測試測試測試" * 2
 
@@ -3452,24 +3225,8 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("gemini", "p", Path(td), 10)
+            rc = run_arm("gemini", "p", Path(td))
             assert rc == EXIT_OK, f"5.13(a)：gemini 臂正常成功應 EXIT_OK，got {rc}"
-    finally:
-        _run_gemini = _orig_run_gemini5_13
-        COMMAND = _orig_command5
-
-    def _fake_gemini_timeout_partial_5_13(prompt, cwd, timeout, result, **kw):
-        text = "gemini 逾時前已產出、muse 應保全成功的內容長度足夠測試測試測試" * 2
-        result.raw_stdout = text
-        result.verdict_text = text
-        raise _ArmTimeout
-
-    _run_gemini = _fake_gemini_timeout_partial_5_13
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            COMMAND = "muse"
-            rc = run_arm("gemini", "p", Path(td), 10)
-            assert rc == EXIT_OK, f"5.13(b)：gemini 逾時+muse+已有 verdict 應保全 EXIT_OK，got {rc}"
     finally:
         _run_gemini = _orig_run_gemini5_13
         COMMAND = _orig_command5
@@ -3479,7 +3236,7 @@ def _self_check() -> int:
     # 恰好 3（第一級初次 + 級內重試 + 第二級）且 log rec 確實含兩級證據。
     _call_count_5_14 = [0]
 
-    def _fake_5_14(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_5_14(prompt, cwd, result, model="", effort="", **kw):
         _call_count_5_14[0] += 1
         if _call_count_5_14[0] <= 2:
             result.exit = 1
@@ -3497,7 +3254,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 1200)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.14：級內重試後換級成功應 EXIT_OK，got {rc}"
             assert _call_count_5_14[0] == 3, \
                 f"5.14：應恰好 3 次派工（第一級初次+級內重試+第二級），got {_call_count_5_14[0]}"
@@ -3525,7 +3282,7 @@ def _self_check() -> int:
         _calls_5_17a[0] += 1
         raise AssertionError("5.17①：不該呼叫 _run_capture")
 
-    def _fake_ok_5_17a(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_ok_5_17a(prompt, cwd, result, model="", effort="", **kw):
         result.exit = 0
         result.verdict_text = "未設 ROUTE_SSOT 時派工正常成功、內容長度足夠測試測試測試測試" * 2
 
@@ -3536,7 +3293,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10, enforce_recovery=bool(ROUTE_SSOT))
+            rc = run_arm("codex", "p", Path(td), enforce_recovery=bool(ROUTE_SSOT))
             assert rc == EXIT_OK, f"5.17①：未設 ROUTE_SSOT 時派工應正常成功，got {rc}"
             assert _calls_5_17a[0] == 0, f"5.17①：未設 ROUTE_SSOT 完全不該呼叫 _run_capture，got {_calls_5_17a[0]} 次"
     finally:
@@ -3557,7 +3314,7 @@ def _self_check() -> int:
             _calls_5_17b.append(" ".join(cmd))
             return 0, json.dumps({"status": "ok"}), "", 4242
 
-        def _fake_ok_after_preflight_5_17(prompt, cwd, timeout, result, model="", effort="", **kw):
+        def _fake_ok_after_preflight_5_17(prompt, cwd, result, model="", effort="", **kw):
             result.exit = 0
             result.verdict_text = "健康預檢後正常派工、內容長度足夠通過長度閘門測試測試測試測試" * 2
 
@@ -3568,7 +3325,7 @@ def _self_check() -> int:
         try:
             with tempfile.TemporaryDirectory() as td:
                 COMMAND = "review"
-                rc = run_arm("codex", "p", Path(td), 10, enforce_recovery=True)
+                rc = run_arm("codex", "p", Path(td), enforce_recovery=True)
                 assert rc == EXIT_OK, f"5.17②：健康預檢後應正常派工成功，got {rc}"
                 assert not any("Repair" in c for c in _calls_5_17b), "5.17②：健康時不應再呼叫修復"
                 assert len(_calls_5_17b) == 1, f"5.17②：只該呼叫一次 preflight probe，got {len(_calls_5_17b)}"
@@ -3588,7 +3345,7 @@ def _self_check() -> int:
             status = {"status": "ok"} if "Repair" in joined else {"status": "not_ok"}
             return 0, json.dumps(status), "", 4243
 
-        def _fake_should_not_dispatch_5_17(prompt, cwd, timeout, result, model="", effort="", **kw):
+        def _fake_should_not_dispatch_5_17(prompt, cwd, result, model="", effort="", **kw):
             raise AssertionError("5.17③：preflight 失敗不該派工")
 
         _run_capture = _run_5_17c
@@ -3598,7 +3355,7 @@ def _self_check() -> int:
         try:
             with tempfile.TemporaryDirectory() as td:
                 COMMAND = "review"
-                rc = run_arm("codex", "p", Path(td), 10, enforce_recovery=True)
+                rc = run_arm("codex", "p", Path(td), enforce_recovery=True)
                 assert rc == EXIT_PAUSE, f"5.17③：修復後重驗仍不健康應回 EXIT_PAUSE，got {rc}"
                 repair_calls = [c for c in _calls_5_17c if "Repair" in c]
                 assert len(repair_calls) == 1, \
@@ -3631,7 +3388,7 @@ def _self_check() -> int:
         # 探針與修復都回報 PAUSE：port 被非預期行程持有／有活躍 session。
         return 0, json.dumps({"status": "PAUSE", "reason": "owner_marker_or_active_session"}), "", 4244
 
-    def _fake_no_dispatch_5_17d(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_no_dispatch_5_17d(prompt, cwd, result, model="", effort="", **kw):
         raise AssertionError("5.17④：preflight 判定 PAUSE 時不該派工")
 
     _run_capture = _run_5_17d
@@ -3641,7 +3398,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10, enforce_recovery=True)
+            rc = run_arm("codex", "p", Path(td), enforce_recovery=True)
             assert rc == EXIT_PAUSE, f"5.17④：port 被佔用時應回 EXIT_PAUSE，got {rc}"
             joined = [" ".join(c) for c in _calls_5_17d]
             assert all(
@@ -3663,7 +3420,7 @@ def _self_check() -> int:
     # MUST NOT 設 phase="PAUSE"（那是「換模型也沒用」的語意，stdin 寫不進去恰好相反、
     # 最該換下一級試）。① 單級：轉換後應是 EXIT_UNAVAILABLE、phase 不可為 PAUSE。
     # ② 兩級：應換到下一級並在下一級成功。
-    def _fake_5_19b_single(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_5_19b_single(prompt, cwd, result, model="", effort="", **kw):
         raise _ArmUnavailable("codex stdin write 失敗（BrokenPipeError）")
 
     MODEL_LADDER = []
@@ -3671,7 +3428,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 10)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"5.19b①：BrokenPipeError 應轉成 EXIT_UNAVAILABLE，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
@@ -3684,7 +3441,7 @@ def _self_check() -> int:
 
     _call_log_5_19b: list[str] = []
 
-    def _fake_5_19b_switch(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_5_19b_switch(prompt, cwd, result, model="", effort="", **kw):
         _call_log_5_19b.append(model)
         if model == "modelA":
             raise _ArmUnavailable("codex stdin write 失敗（BrokenPipeError）")
@@ -3696,7 +3453,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 1200)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.19b②：BrokenPipeError 換級後成功應 EXIT_OK，got {rc}"
             assert _call_log_5_19b == ["modelA", "modelB"], \
                 f"5.19b②：應依序打 modelA 再 modelB，got {_call_log_5_19b}"
@@ -3709,7 +3466,7 @@ def _self_check() -> int:
     # `.rsx/run/council/live.codex.log` 應同時含第一級與第二級輸出、第二級不可覆蓋
     # 第一級，且切級處有一行含 model/effort 的分級標記（`_setup_live_log(..., append=True)`
     # + 663-591 行標記寫法；此處在 fake 內原樣重現該段行為，讓 self-check 不需真跑 codex CLI）。
-    def _fake_5_20(prompt, cwd, timeout, result, model="", effort="", append_live_log=False, **kw):
+    def _fake_5_20(prompt, cwd, result, model="", effort="", append_live_log=False, **kw):
         live_out = _setup_live_log(cwd, "codex", append=append_live_log)
         if append_live_log:
             live_out.write(f"\n===== rung switch: model={model or '(default)'} effort={effort or '(default)'} =====\n")
@@ -3730,7 +3487,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 1200)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.20：兩級跑完成功應 EXIT_OK，got {rc}"
             live_text = (Path(td) / ".rsx" / "run" / "council" / "live.codex.log").read_text(encoding="utf-8")
             assert "RUNG1-OUTPUT-MARKER" in live_text, "5.20：live log 應保留第一級輸出"
@@ -3749,7 +3506,7 @@ def _self_check() -> int:
     # exit=3 而誤觸發換級（delta review Minor-1：此前 60 case 全綠但無一條覆蓋這條路徑）。
     _calls_61 = [0]
 
-    def _fake_61(prompt, cwd, timeout, result, model="", effort="", **kw):
+    def _fake_61(prompt, cwd, result, model="", effort="", **kw):
         _calls_61[0] += 1
         if _calls_61[0] == 1:
             result.exit = 1
@@ -3766,7 +3523,7 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), 600)
+            rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_PAUSE, f"61：重試自身例外應維持 EXIT_PAUSE，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
@@ -3790,17 +3547,19 @@ def _self_check() -> int:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
             kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
             kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             kernel32.CloseHandle.restype = ctypes.c_int
-            handle = kernel32.OpenProcess(0x1000, False, _pid)
+            # SYNCHRONIZE：等程序物件 signaled（handle 含工作目錄都已放掉）才算死。只看
+            # GetExitCodeProcess 會在結束碼已設、handle 還沒放完的空窗判死，收尾刪暫存目錄時
+            # 撞 WinError 32（2026-09-29 實測）。
+            handle = kernel32.OpenProcess(0x00100000, False, _pid)
             if not handle:
                 return False
-            code = ctypes.c_uint32()
-            ok = bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code)))
+            still_running = kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
             kernel32.CloseHandle(handle)
-            return ok and code.value == 259  # STILL_ACTIVE
+            return still_running
         try:
             os.kill(_pid, 0)
             return True
@@ -3842,15 +3601,15 @@ def _self_check() -> int:
             _pid_text = child_pid_file.read_text(encoding="ascii").strip() if child_pid_file.exists() else ""
             assert _pid_text, "62：owned lease 測試 child 未建立（或 pid 檔未寫入）"
             child_pid = int(_pid_text)
-            _, _, cleanup_ok = lease.terminate_and_collect()
-            assert cleanup_ok, "62：timeout cleanup 應收回 owned root/tree"
+            cleanup_ok = lease.terminate_tree()
+            assert cleanup_ok, "62：閒置中止 cleanup 應收回 owned root/tree"
             _deadline = time.monotonic() + 2
             while _pid_alive(child_pid) and time.monotonic() < _deadline:
                 time.sleep(0.01)
-            assert not _pid_alive(child_pid), "62：owned child 不得在 timeout 後存活"
+            assert not _pid_alive(child_pid), "62：owned child 不得在中止後存活"
         finally:
             if lease.proc.poll() is None:
-                lease.terminate_and_collect()
+                lease.terminate_tree()
 
     # 63. outer-runner termination：wrapper 被精確終止後，Job Object handle close
     # 必須仍收回 Claude root/tree；不使用 broad process kill。
@@ -3920,32 +3679,36 @@ def _self_check() -> int:
     _orig_command_lifecycle = COMMAND
     _orig_ladder_lifecycle = MODEL_LADDER
 
-    def _fake_reaped_timeout(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_reaped_idle(arm, prompt, cwd, result, **_kw):
+        # claude 臂閒置中止且 owned tree 已收回：有半截內容、又是 muse，也不得被保全成成功。
         result.recovery = {"owner": "claude", "scope": "windows_job_object", "cleanup": "reaped"}
-        raise _ArmTimeout("orphan_reaped")
+        result.idle_failed = True
+        result.exit = -9
+        result.raw_stdout = result.verdict_text = "閒置中止前的半截內容"
 
-    def _fake_orphan_reap_failed(arm, prompt, cwd, timeout, result, **_kw):
+    def _fake_orphan_reap_failed(arm, prompt, cwd, result, **_kw):
         raise _ArmLifecycleFailure(
             "模擬 owned cleanup failure",
             {"owner": "claude", "scope": "windows_job_object", "cleanup": "failed"},
         )
 
-    _run_one = _fake_reaped_timeout
+    _run_one = _fake_reaped_idle
     try:
         with tempfile.TemporaryDirectory() as td:
             COMMAND = "muse"
             MODEL_LADDER = []
-            rc = run_arm("claude", "p", Path(td), 10)
-            assert rc == EXIT_TIMEOUT, f"64：orphan_reaped 應仍是 timeout，got {rc}"
+            rc = run_arm("claude", "p", Path(td))
+            assert rc == EXIT_SILENT, f"64：claude 閒置中止應 exit 7，got {rc}"
             rec = json.loads((Path(td) / ".rsx" / "run" / "council" / "log.claude.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
-            assert rec["status"] == "orphan_reaped", f"64：應保留 lifecycle status，got {rec['status']!r}"
+            assert rec["status"] == "silent", f"64：status 應為 silent，got {rec['status']!r}"
+            assert rec["recovery"].get("cleanup") == "reaped", f"64：應保留 recovery.cleanup，got {rec['recovery']!r}"
     finally:
         _run_one = _fake_orphan_reap_failed
         try:
             with tempfile.TemporaryDirectory() as td:
                 COMMAND = "review"
                 MODEL_LADDER = []
-                rc = run_arm("claude", "p", Path(td), 10)
+                rc = run_arm("claude", "p", Path(td))
                 assert rc == EXIT_PAUSE, f"65：orphan_reap_failed 應 PAUSE，got {rc}"
                 rec = json.loads((Path(td) / ".rsx" / "run" / "council" / "log.claude.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
                 assert rec["status"] == "orphan_reap_failed", f"65：status 應明確，got {rec['status']!r}"
@@ -4275,11 +4038,14 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             try:
-                _run_claude("p", Path(td), 1, _ArmResult())
+                _run_claude("p", Path(td), _ArmResult())
             except _ArmLifecycleFailure:
                 pass
         assert calls_74["name"] == "claude" and calls_74["path"] == "SENTINEL", "74：Claude resolver 接線錯誤"
         assert calls_74["argv"][0] == "FAKE_CLAUDE" and calls_74["env"] is sentinel_env_74, "74：Claude lease 接線錯誤"
+        _argv74 = calls_74["argv"]
+        assert _argv74[_argv74.index("--output-format") + 1] == "stream-json" and "--verbose" in _argv74, \
+            f"74：claude 臂須走 stream-json＋--verbose 才有 mid-run 事件給閒置看門狗，got {_argv74}"
     finally:
         _claude_env = _orig_claude_env_74
         _resolve_trusted_binary = _orig_resolver_74
@@ -4300,11 +4066,11 @@ def _self_check() -> int:
     try:
         with tempfile.TemporaryDirectory() as td:
             try:
-                _run_codex_json("p", Path(td), 1, _ArmResult())
+                _run_codex_json("p", Path(td), _ArmResult())
             except _ArmUnavailable:
                 pass
             try:
-                _run_gemini("p", Path(td), 1, _ArmResult())
+                _run_gemini("p", Path(td), _ArmResult())
             except _ArmUnavailable:
                 pass
         assert [c[0] for c in captured_75["calls"]] == ["codex", "agy"], "75：四臂 resolver 呼叫名稱錯誤"
@@ -4341,9 +4107,118 @@ def _self_check() -> int:
             assert child_78.returncode == EXIT_UNAVAILABLE, f"78：{args_78} 應快速回 EXIT_UNAVAILABLE"
             assert COUNCIL_NESTED_ENV in child_78.stderr and "nested council invocation blocked" in child_78.stderr, "78：nested guard 訊息缺失"
 
+    # 79-83. 沒有總時長上限（2026-09-29）：用真的子程序當假臂，走完整的 pipe → reader →
+    # 閒置看門狗 → 分類鏈。假臂讀完 stdin 後，silent 模式整段不出聲；其餘模式每 0.2 秒吐一個
+    # 事件、持續 secs 秒，最後吐 codex 的 item.completed 或 claude 的 result envelope。
+    _fake_arm_src = (
+        "import json, sys, time\n"
+        "kind, secs = sys.argv[1], float(sys.argv[2])\n"
+        "sys.stdin.read()\n"
+        "if kind == 'silent':\n"
+        "    time.sleep(secs); sys.exit(0)\n"
+        "end = time.monotonic() + secs\n"
+        "while time.monotonic() < end:\n"
+        "    print(json.dumps({'type': 'item.started'}), flush=True); time.sleep(0.2)\n"
+        "text = 'FAKE-ARM-VERDICT ' * 10\n"
+        "if kind == 'codex':\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text, 'usage': {}}), flush=True)\n"
+    )
+    _arm_plan: dict[str, tuple[str, str]] = {}
+    _saved_79 = (IDLE_TIMEOUT_S, EARLY_FAIL_S, MIN_VERDICT_CHARS, COMMAND, ROUTE_SSOT, MODEL_LADDER,
+                 SLE_CODEX_MODEL, HEALTH_PROBE_CMD, _resolve_trusted_binary, _codex_argv, _claude_argv, sys.argv)
+    IDLE_TIMEOUT_S = 1
+    EARLY_FAIL_S = 0          # 隔離早夭，只驗閒置看門狗
+    COMMAND = "review"
+    ROUTE_SSOT = ""           # 不跑真的 Headroom preflight
+    HEALTH_PROBE_CMD = ""     # 不跑真的健康探針
+    SLE_CODEX_MODEL = ""
+    _resolve_trusted_binary = lambda name, env_path=None: sys.executable
+    _codex_argv = lambda exe, model="", effort="": [exe, "-c", _fake_arm_src, *_arm_plan[model]]
+    _claude_argv = lambda exe: [exe, "-c", _fake_arm_src, *_arm_plan["claude"]]
 
-    SLE_CODEX_TIMEOUT_S = _orig_codex_timeout_env
-    print("council.py self-check OK (87 cases passed)")
+    def _last_rec(td_: str, arm_: str) -> dict:
+        _p = Path(td_) / ".rsx" / "run" / "council" / f"log.{arm_}.jsonl"
+        return json.loads(_p.read_text(encoding="utf-8").strip().splitlines()[-1])
+
+    try:
+        # 79. 有輸出就不截斷：假 codex 臂持續吐事件 3 秒（> 閒置門檻 1 秒），呼叫端還傳了舊的
+        #     `--timeout 1`——應跑到做完 exit 0，並明講 --timeout 已不生效。
+        MODEL_LADDER = []
+        _arm_plan[""] = ("codex", "3")
+        with tempfile.TemporaryDirectory() as td:
+            _pf = Path(td) / "prompt.md"
+            _pf.write_text("p", encoding="utf-8")
+            sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--timeout", "1"]
+            _err, _out = _gemini_io.StringIO(), _gemini_io.StringIO()
+            _t0 = time.monotonic()
+            with contextlib.redirect_stderr(_err), contextlib.redirect_stdout(_out):
+                rc = main()
+            _took = time.monotonic() - _t0
+            assert rc == EXIT_OK, f"79：持續有輸出應跑完 exit 0，got {rc}；stderr={_err.getvalue()[-500:]!r}"
+            assert _took >= 2.5, f"79：應跑滿假臂的 3 秒，實際 {_took:.1f}s（被提早截斷？）"
+            assert "FAKE-ARM-VERDICT" in _out.getvalue(), "79：verdict 應印到 stdout"
+            assert "[TIMEOUT-DEPRECATED]" in _err.getvalue() and "--timeout 1" in _err.getvalue(), \
+                "79：傳了 --timeout 應明講已不生效"
+            assert "[ARM-IDLE" not in _err.getvalue(), "79：持續有輸出不應觸發閒置看門狗"
+
+        # 80. 啟動後完全沒輸出 → 閒置門檻後 exit 7、印 [ARM-IDLE: codex]。
+        _arm_plan[""] = ("silent", "30")
+        with tempfile.TemporaryDirectory() as td:
+            _err = _gemini_io.StringIO()
+            _t0 = time.monotonic()
+            with contextlib.redirect_stderr(_err):
+                rc = run_arm("codex", "p", Path(td))
+            _took = time.monotonic() - _t0
+            assert rc == EXIT_SILENT, f"80：完全無輸出應 exit 7，got {rc}"
+            assert "[ARM-IDLE: codex]" in _err.getvalue(), "80：應印 [ARM-IDLE: codex]"
+            assert 0.9 <= _took < 10, f"80：應在閒置門檻（1s）後不久中止，實際 {_took:.1f}s"
+
+        # 81. 階梯第一級閒置 → 一定進第二級（不再有「預算不足跳過」）。
+        MODEL_LADDER = [("model-a", "max"), ("model-b", "max")]
+        _arm_plan["model-a"] = ("silent", "30")
+        _arm_plan["model-b"] = ("codex", "0.5")
+        with tempfile.TemporaryDirectory() as td:
+            _err = _gemini_io.StringIO()
+            with contextlib.redirect_stderr(_err), contextlib.redirect_stdout(_gemini_io.StringIO()):
+                rc = run_arm("codex", "p", Path(td))
+            _rungs = _last_rec(td, "codex")["rungs"]
+            assert rc == EXIT_OK, f"81：第二級成功應整體 exit 0，got {rc}"
+            assert [(r["model"], r["status"], r["exit"]) for r in _rungs] == [
+                ("model-a", "silent", EXIT_SILENT), ("model-b", "ok", EXIT_OK),
+            ], f"81：第一級閒置後應進第二級並成功，got {_rungs}"
+            assert "LADDER-BUDGET" not in _err.getvalue(), "81：不應再有預算不足跳級"
+        MODEL_LADDER = []
+
+        # 82. claude 臂串流：持續吐事件 1.5 秒（> 閒置門檻）後吐 result envelope → exit 0，
+        #     事件同步 tee 到 live log。走真的 owned process lease。
+        _arm_plan["claude"] = ("claude", "1.5")
+        with tempfile.TemporaryDirectory() as td:
+            with contextlib.redirect_stderr(_gemini_io.StringIO()), contextlib.redirect_stdout(_gemini_io.StringIO()):
+                rc = run_arm("claude", "p", Path(td))
+            _rec = _last_rec(td, "claude")
+            assert rc == EXIT_OK, f"82：claude 串流臂持續有輸出應 exit 0，got {rc}；rec={_rec}"
+            assert _rec["recovery"].get("cleanup") == "reaped", f"82：正常結束也要收回 owned scope，got {_rec['recovery']}"
+            _live = (Path(td) / ".rsx" / "run" / "council" / "live.claude.log").read_text(encoding="utf-8")
+            assert "item.started" in _live and '"type": "result"' in _live, "82：claude 事件應即時 tee 到 live log"
+
+        # 83. claude 臂完全沒輸出 → 閒置中止 exit 7，owned tree 已收回（root 不得存活）。
+        _arm_plan["claude"] = ("silent", "30")
+        with tempfile.TemporaryDirectory() as td:
+            _err = _gemini_io.StringIO()
+            with contextlib.redirect_stderr(_err):
+                rc = run_arm("claude", "p", Path(td))
+            _rec = _last_rec(td, "claude")
+            assert rc == EXIT_SILENT, f"83：claude 完全無輸出應 exit 7，got {rc}"
+            assert "[ARM-IDLE: claude]" in _err.getvalue(), "83：應印 [ARM-IDLE: claude]"
+            assert _rec["recovery"].get("cleanup") == "reaped", f"83：閒置中止後應收回 owned tree，got {_rec['recovery']}"
+            assert not _pid_alive(int(_rec["recovery"]["root_pid"])), "83：閒置中止後 claude root 不得存活"
+    finally:
+        (IDLE_TIMEOUT_S, EARLY_FAIL_S, MIN_VERDICT_CHARS, COMMAND, ROUTE_SSOT, MODEL_LADDER,
+         SLE_CODEX_MODEL, HEALTH_PROBE_CMD, _resolve_trusted_binary, _codex_argv, _claude_argv, sys.argv) = _saved_79
+
+    print("council.py self-check OK (88 cases passed)")
     return EXIT_OK
 
 
@@ -4359,13 +4234,14 @@ def main() -> int:
     ap.add_argument("--arm", choices=["codex", "gemini", "claude"])
     ap.add_argument("--prompt-file")
     ap.add_argument("--cwd", default=".")
-    ap.add_argument("--timeout", type=int, default=1200)
+    ap.add_argument("--timeout", type=int, default=None,
+                    help="已退役（2026-09-29）：不再有總時長上限，傳了只印提示；時間型截斷只剩 SLE_IDLE_TIMEOUT_S")
     ap.add_argument("--prompt-limit", type=int, default=None,
                     help="prompt-file 字元數上限（CLI > env SLE_PROMPT_LIMIT > 8000）；switch-review-to-file-path-mode v2 加")
     ap.add_argument("--min-chars", type=int, default=None,
-                    help="覆寫 MIN_VERDICT_CHARS（default 50）；muse 傳 0 免 weak verdict 降級。add-muse-command 加")
+                    help="覆寫 MIN_VERDICT_CHARS（default 50）；--command muse 時自動為 0。add-muse-command 加")
     ap.add_argument("--early-fail-s", type=int, default=None,
-                    help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；muse 傳 0 關 60s 早夭"
+                    help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；--command muse 時自動為 0"
                          "（muse 會呼叫工具深挖、期間無 stdout）。add-muse-command 加")
     ap.add_argument("--command", default="review",
                     help="caller identity：review（預設，向後相容）/ drift_hunt / muse。"
@@ -4384,6 +4260,10 @@ def main() -> int:
         ap.error("--arm 與 --prompt-file 必填")
     global COMMAND, EARLY_FAIL_S, MIN_VERDICT_CHARS, ROUTE_SSOT
     COMMAND = a.command
+    if COMMAND == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
+        a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
+        a.min_chars = 0 if a.min_chars is None else a.min_chars
+        a.early_fail_s = 0 if a.early_fail_s is None else a.early_fail_s
     if a.route_ssot is not None:
         ROUTE_SSOT = a.route_ssot
     if a.early_fail_s is not None:
@@ -4401,7 +4281,20 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_UNAVAILABLE
-    return run_arm(a.arm, prompt, Path(a.cwd).resolve(), a.timeout, enforce_recovery=bool(ROUTE_SSOT))
+    # 舊的總時長旋鈕仍接受（既有呼叫端照傳不會炸），但要明講它們不生效——F116 的教訓是
+    # 「呼叫端以為自己控制著時間、其實沒有」。
+    retired = [f"--timeout {a.timeout}"] if a.timeout else []
+    retired += [
+        f"{k}={os.environ[k].strip()}" for k in ("SLE_CODEX_TIMEOUT_S", "SLE_CODEX_MIN_RUNG_S")
+        if os.environ.get(k, "").strip() not in ("", "0")
+    ]
+    if retired:
+        print(
+            f"[TIMEOUT-DEPRECATED] {'、'.join(retired)} 已不生效：臂有輸出就不截斷，"
+            f"唯一的時間型截斷是閒置 {IDLE_TIMEOUT_S}s（SLE_IDLE_TIMEOUT_S）",
+            file=sys.stderr,
+        )
+    return run_arm(a.arm, prompt, Path(a.cwd).resolve(), enforce_recovery=bool(ROUTE_SSOT))
 
 
 if __name__ == "__main__":

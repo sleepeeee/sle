@@ -4,26 +4,26 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 砍掉繁重儀式——**異質模型對抗審查**（`review`，唯一阻擋點）配上**漂移掃描**（`drift-hunt`，只提供資訊），其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
 知識卡寫入即自動向量索引（`post_tool_use_index.py`，引擎選配——不裝一切照常、grep 兜底）。
 
-設計理念 / 流程哲學 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
+設計理念與中心思想 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
 ## 技能入口（plugin skill，手動＋模型雙觸發；**`autopilot` 例外＝僅使用者顯式呼叫、僅 Claude Code**）
 
 | skill | 階段 | 做什麼 |
 |---|---|---|
 | `/sle:init` | 初始化 | 自帶 `.rsx/` 初始化（無 srsx 依賴）。**新專案先跑這個。** |
-| `/sle:research-goal` | 研究情境協調（生成者） | 從研究交接完整盤點 RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案；**預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字，只有使用者明示在本對話執行才接 plan／ship**。goal 正文只放問題、什麼答案算數、不准碰什麼，外加逐字帶入的 `sle:rigor` 核心段與研究專屬固定句；condition 全文 ≤4000 字元且完成條件先行，交付前只做生成者自檢。接收者以「題」為單位執行：每題 muse、任何主張被採用前 review、每題最多五輪不重置、持續查 RAG 與圖譜、積極建卡，細則在 `/sle:research-run`。不是 autopilot；只讀或只要提示詞時不啟動執行。 |
-| `/sle:explore` | 想清楚 | 六動作全跑、無快速通道：意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → `/sle:muse` 召異質視角 → 定案。出口列出這次實際查了什麼、問了什麼（對話為主、高閾值 offer REF）|
-| `/sle:plan` | 定計劃 | 先用 `opsx:propose` 建立／接續相符的 OpenSpec change（不得跳過）→ 每輪 `drift-hunt`（只提供資訊）→ 對抗式 `review`（唯一阻擋點）；全席 `PROCEED` 可提前結束，最多五輪（**autopilot 期間輪數上限不適用**）。第五輪（autopilot 期間改為達降級門檻時）只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後自動接 `/sle:ship`；高風險或方向不明則 `PAUSE`，不逐輪詢問使用者。|
-| `/sle:ship` | 做+收尾 | 七步序列建立在 OpenSpec 生命週期上：`opsx:apply`（debug 根因順序 / FAIL→PAUSE，含 `/sle:exp` 路由、預設派便宜模型 executor）→ `/sle:review` 審實作 → `/sle:drift-hunt` 掃漂移 → `openspec validate --strict` → `opsx:sync`/`archive` → 產出捕捉（含實驗彙整、manifest 版本核對）→ commit → RAG 索引（**autopilot 期間只跑到第 4 步 `validate` 為止，不 sync／archive／commit／索引**）|
+| `/sle:research-goal` | 研究情境協調（生成者） | 從研究交接完整盤點 RAG／圖譜／實驗／外部證據，白話總結＋雙臂比較三方案；**預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字，只有使用者明示在本對話執行才接 plan／ship**。goal 正文只放問題、什麼答案算數、不准碰什麼，外加逐字帶入的 `sle:rigor` 核心段與研究專屬固定句；condition 全文 ≤4000 字元且完成條件先行，交付前只做生成者自檢。接收者以「題」為單位執行：每題 muse、任何主張被採用前 review、每題最多三輪不重置、持續查 RAG 與圖譜、積極建卡，細則在 `/sle:research-run`。不是 autopilot；只讀或只要提示詞時不啟動執行。 |
+| `/sle:explore` | 想清楚 | 六動作全跑、無快速通道：意圖逆推 → why-now → 盤本地知識(RAG→grep) → **scout pool router**（tech / lit-light / community / video）找現成 → `/sle:muse` 召異質視角 → 定案。出口列出這次實際查了什麼、問了什麼（對話為主；達門檻的知識當下寫卡）|
+| `/sle:plan` | 定計劃 | 先用 `opsx:propose` 建立／接續相符的 OpenSpec change（不得跳過）→ 每輪 `drift-hunt`（只提供資訊）→ 對抗式 `review`（唯一阻擋點）；全席 `PROCEED` 可提前結束，最多三輪（**autopilot 期間輪數上限不適用**）。第三輪（autopilot 期間改為達降級門檻時）只把可驗收的 Minor `CONDITIONAL` 殘項寫入 tasks 後自動接 `/sle:ship`；高風險或方向不明則 `PAUSE`，不逐輪詢問使用者。|
+| `/sle:ship` | 做+收尾 | 七步序列建立在 OpenSpec 生命週期上：`opsx:apply`（debug 根因順序 / FAIL→PAUSE，含 `/sle:exp` 路由、預設派便宜模型 executor）→ `/sle:review` 審實作（最多兩輪，用完直接往下歸檔，仍有 FAIL／Critical／Major／高風險項才 `PAUSE`；autopilot 期間不適用）→ `/sle:drift-hunt` 掃漂移 → `openspec validate --strict` → `opsx:sync`/`archive` → 產出捕捉（含實驗彙整、manifest 版本核對）→ commit → RAG 索引（**autopilot 期間只跑到第 4 步 `validate` 為止（有閘門時含閘門處理），不 sync／archive／commit／索引**）。觸發起跑單的花錢／長跑計算不在第 1 步開跑：第 4 步後把起跑單（含先導原文）給你看，**你點頭才正式開跑**，沉默不算|
 | `/sle:drift-hunt` | 影響掃描（獨立） | 派 agent 掃連帶影響、只列不改、落檔 `.rsx/drift-hunts/<id>.md`；plan 內不阻擋流程。|
 | `/sle:review` | 審查（獨立、唯一阻擋點） | 異質模型對抗審查（臂集合依主駕駛防自審路由）；外部臂本次 invocation 失敗時由等權 subagent 補位。預設 `--arm auto = both`；衝突攤牌、不機械整合 |
 | `/sle:muse` | 發想（explore 第 5 動作固定跑，也可獨立喊） | 召異質雙臂當發想夥伴補角度（臂集合依主駕駛路由；早喊深挖問題 / 晚喊檢查方案）。**非阻擋**——不出 verdict、不擋流程；產出當線索、分 idea/fact-claim，user 過濾 |
 | `/sle:lit` | 研究工具（獨立、純手動） | 多主題批量文獻深探：aero 搜尋 → recall-first 過濾 → 主代理序列下載+驗檔 → 並行 Sonnet 子代理建三層 LIT 卡 → literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡+RUN log）。不參與 ship 收尾（序列 IO/並行認知） |
-| `/sle:autopilot` | 離場託管（**僅使用者顯式呼叫、僅 Claude Code**） | 使用者要去睡覺／離開，但手上的 change 還沒做完時喊。接管 `plan` 續跑與 `ship`（**不接 `explore`**——待辦來自 `tasks.md`，方向仍由使用者拍板）；原本要問使用者的岔路改呼叫 `council.py` 取兩個異質臂的**顧問**意見後主代理自己拍板並記錄採納方／證據／異議。卡住時同一項目連 3 輪無實質改善才降級（換路徑 → 換項目 → 全部窮盡才停手）。**權限止於改工作樹檔案**：不 commit、不寫 git index、不 archive、不 push；`ship` 只跑到第 4 步 `openspec validate`。收尾給「做了什麼／卡在哪／替你做過哪些決定／改了哪些檔／未存檔」。**沒有防謊報機制**——早上靠 diff 對帳，不是讀它的敘述 |
-| `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：八條鐵則**依場景分級**（發表圖全嚴；簡報與診斷圖放寬尺寸／輸出格式／圖上標題三條，但數字有出處、說明 seed 數、軸標單位、禁彩虹色階、字體一致五條不放寬）、三個落點（實驗圖進 `experiments/EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
-| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。三紅線走純紀律 A、`/sle:review` 抽查兜底。產物落專案根 `experiments/`。不參與 ship 收尾 |
-| `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與既有 FAIL→PAUSE（兩次門檻）、`/sle:exp` debug 5 步分工，不重疊。不落檔、不參與 ship 收尾 |
-| `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的防錨定與證據紀律正本：至少兩個競爭解釋、兩個視角、三個退一步時點、找方法（先借鑑專業做法再設計）、通用五問、分析習慣（先看原始資料、正控制、敏感度、效應量、事前驗屍）、證據與誠實。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
+| `/sle:autopilot` | 離場託管（**僅使用者顯式呼叫、僅 Claude Code**） | 使用者要去睡覺／離開，但手上的 change 還沒做完時喊。接管 `plan` 續跑與 `ship`（**不接 `explore`**——待辦來自 `tasks.md`，方向仍由使用者拍板）；原本要問使用者的岔路改呼叫 `council.py` 取兩個異質臂的**顧問**意見後主代理自己拍板並記錄採納方／證據／異議。卡住時同一項目連 3 輪無實質改善才降級（換路徑 → 換項目 → 全部窮盡才停手）。**權限止於改工作樹檔案**：不 commit、不寫 git index、不 archive、不 push；`ship` 只跑到第 4 步 `openspec validate`（有閘門時含閘門處理）；**花錢計算只在你出發前簽好的條件式起跑單內開跑**，先導不是明顯過、或簽核後改過程式就停在閘門等你。收尾給「做了什麼／卡在哪／替你做過哪些決定／改了哪些檔／未存檔」。**沒有防謊報機制**——早上靠 diff 對帳，不是讀它的敘述 |
+| `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：五條中心思想（數字追得到出處、畫不確定度或明說單一 seed、圖與腳本同住、caption 先講結論、不誤導）；尺寸、輸出格式、圖上標題這類排版慣例依場景放寬、三個落點（實驗圖進實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——的 `EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
+| `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。runs 全記、prereg 先行、baseline 對照靠紀律，`/sle:review` 抽查兜底。產物落實驗目錄。不參與 ship 收尾 |
+| `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與 ship 的 FAIL→PAUSE、exp 的失敗處理分工，不重疊。不落檔、不參與 ship 收尾 |
+| `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的科研思考循環正本：先定義問題（主張要到哪一層：觀察→相關→預測→因果→機制）、攤開問題空間（挑視角、畫量測鏈）、至少兩個競爭解釋與其關係、先用已知排除、挑最能區分的檢驗、攻擊自己、結論只到證據允許的那一層，加上證據與誠實；視角清單與量測鏈、因果結構、尺度、異常、模型與現實、分析習慣等展開在 `references/lenses.md`。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
 | `/sle:research-run` | 研究執行流程記帳（被 goal 載入） | 研究 goal 接收者與 execute 模式的流程細則：SLE 路由（改程式走 plan／ship、實驗走 exp、文獻 lit、除錯 debug、出圖 fig、卡住找 muse）、審查輪次與分帳、卡點證據、RAG／圖譜票根、積極沉澱、結果區塊與總表 |
 
 ## 結構
@@ -46,10 +46,10 @@ hooks/           post_tool_use_index.py _run_index.py
 prompts/         adversarial_review.md drift_hunt.md muse.md lit_ingest.md  council.py 餵四個 caller 的 prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder；autopilot 沿用 review prompt 與 --command review，已知限制＝trace 身分與一般 review 混用）+ lit 建卡子代理 prompt（2 placeholder、Sonnet）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md lit.md exp.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板 + 三層 LIT 文獻卡模板 + EXP 卡+config.yaml 合一模板
-README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about；experiments/ 與 .rsx/ 根目錄白名單由 drift-hunt 契約掃描）
+README.md  CLAUDE.md                                （無 SOP.md——跨切內容收進 /sle:about；實驗目錄與 .rsx/ 根目錄白名單由 drift-hunt 契約掃描）
 ```
 
-`/sle:init` 會建立/保留 `AGENTS.md`，並讓 `CLAUDE.md` 匯入 `@AGENTS.md`；兩個宿主因此共用同一份專案規則。它也會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。`experiments/` 根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單由 drift-hunt 契約掃描。
+`/sle:init` 會建立/保留 `AGENTS.md`，並讓 `CLAUDE.md` 匯入 `@AGENTS.md`；兩個宿主因此共用同一份專案規則。它也會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。實驗目錄根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單由 drift-hunt 契約掃描。
 
 ## 安裝
 
@@ -96,7 +96,7 @@ gemini extensions link $stage
   獨立 repo 就緒後補安裝連結。`~/.local/bin/mcall` 只是 mcall 解析的 fallback 路徑之一，
   不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
   另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
-- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。Claude 臂用 owned process lifecycle；timeout 若收回成功標 `orphan_reaped`，無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
+- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。三臂都沒有總時長上限，唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）。Claude 臂走 stream-json 串流並用 owned process lifecycle；閒置中止時無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
 - **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂本次 invocation 首次失敗時由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`REVIEW_INPUT` 必須列 `SCAN_ROOTS` 絕對路徑根目錄與用途；審查臂不得 `find /` 或從磁碟根遞迴掃描，缺根目錄就回 `incomplete-verification`／`PAUSE`。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
 - **`/sle:explore` 第 4 步 scout pool**：
@@ -115,26 +115,25 @@ gemini extensions link $stage
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
 | `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。例：`gemini-3.7-flash-high` |
-| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`/sle:muse` 傳 `--prompt-limit 0` 關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
+| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>` |
-| `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；設 0 關閉、退回單次阻塞等待。**僅對串流臂（codex／gemini）生效**——claude 臂是非串流 json、無 mid-run 輸出可判斷，不套用 |
+| `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
 | `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用自動 Luna→Terra 階梯、只跑該模型一次。它是使用者明確驗證特定模型時的例外，**僅供臨時使用、MUST NOT 常駐** |
 | `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_TIMEOUT_S` | `0` | Codex 臂 hard timeout 覆寫；0 代表沿用 caller `--timeout`。慢模型可拉高，避免超時後誤降級 |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-6-luna:max` → `gpt-5.6-terra:max`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級共用一個整臂總預算——`SLE_CODEX_TIMEOUT_S` 有設定時以它為總預算，否則沿用呼叫端 `--timeout` |
-| `SLE_CODEX_MIN_RUNG_S` | `60` | 階梯剩餘預算低於此值時不開新級，直接結束並標示「因預算不足跳過」（不偽裝成全敗） |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-6-luna:xhigh` → `gpt-5.6-terra:xhigh`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
+| `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 
 CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（非審查），
-`/sle:muse` 顯式傳 `--min-chars 0`（免 weak verdict 降級）+ `--early-fail-s 0`（muse 會呼叫工具深挖、
-期間無 stdout、免 60s 早夭誤殺）+ `--command muse`（live/trace 檔名帶前綴、log rec 帶 `command` 欄位供
-`/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行）。`--command` 預設 `review`（向後相容，
+`/sle:muse` 只要傳 `--command muse`，council.py 就自動等同 `--prompt-limit 0`＋`--min-chars 0`（免 weak verdict 降級）＋`--early-fail-s 0`（muse 會呼叫工具深挖、
+期間無 stdout、免 60s 早夭誤殺）；`--command muse` 也讓 live/trace 檔名帶前綴、log rec 帶 `command` 欄位，供
+`/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行。`--command` 預設 `review`（向後相容，
 不影響既有 live/trace 檔名）。
 
-Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；Claude timeout 若 owned tree 已收回，log/trace `status=orphan_reaped`、exit 4；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，同次 invocation 不換級。其餘 `8`＝`EXIT_PAUSE`，`phase` 欄位區分 Headroom preflight/repair 或 controller 自身例外判定的「換模型也沒用」；muse 呼叫用 `--min-chars 0`/`--early-fail-s 0` 對 weak/silent-arm 判斷免疫，timeout 已讀到內容時改回 0。silent-arm（exit 7）現涵蓋兩種情況：從頭無產出的早夭，以及啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出——對呼叫端而言都是「臂沒東西出來」。自動階梯啟用時（未設 `SLE_CODEX_MODEL` pin），codex 臂在階梯耗盡後才視為該臂最終失敗；健康探針同步改為階梯耗盡後執行一次（而非每次臂失敗都跑），失敗時若設定了 `SLE_HEALTH_PROBE_CMD`，stderr 會多一個 `[HEALTH-PROBE: <arm>]` 診斷區塊供分流判斷。完整分類的唯一參考版在 `skills/about/references/council.md`。
+Exit codes（council.py → 主代理降級判斷）：exit ≥ 3 = 該臂失敗、走降級鏈；exit 4 已停用（2026-09-29 移除總時長上限後不再產生）。Claude 臂閒置中止若 owned tree 已收回，exit 7、`recovery.cleanup=reaped`；若無法證明收回，`status=orphan_reap_failed`、`phase=PAUSE`、exit 8，同次 invocation 不換級。其餘 `8`＝`EXIT_PAUSE`，`phase` 欄位區分 Headroom preflight/repair 或 controller 自身例外判定的「換模型也沒用」；muse 呼叫（`--command muse`）自動對 weak/silent-arm 判斷免疫。silent-arm（exit 7）現涵蓋兩種情況：從頭無產出的早夭，以及啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出——對呼叫端而言都是「臂沒東西出來」。自動階梯啟用時（未設 `SLE_CODEX_MODEL` pin），codex 臂在階梯耗盡後才視為該臂最終失敗；健康探針同步改為階梯耗盡後執行一次（而非每次臂失敗都跑），失敗時若設定了 `SLE_HEALTH_PROBE_CMD`，stderr 會多一個 `[HEALTH-PROBE: <arm>]` 診斷區塊供分流判斷。完整分類的唯一參考版在 `skills/about/references/council.md`。
 
 Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`、不進 git——避免並行 append 的 merge conflict、git diff 雜訊與假稽核。
 
