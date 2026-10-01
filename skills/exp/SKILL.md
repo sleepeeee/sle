@@ -39,7 +39,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 - **`mode: exploratory`**：①② 必答即可開跑，其餘有想到就填。
 - **`mode: confirmatory`**：六問全答才開卡；缺任一項就明示降級成 exploratory（對話中說缺哪欄，補齊可升格），不默默降、也不強制中斷詢問。
-- prereg 三欄（`primary_metric`、`success_threshold`、`stop_rule`）是問①③的結論落檔；`primary_metric` 要與同資料夾 `config.yaml` 一致。
+- prereg 三欄（`primary_metric`、`success_threshold`、`stop_rule`）是問①③的結論落檔；`primary_metric` 要與同資料夾 `config.yaml` 一致。`success_threshold` 也寫明哪種結果算推翻、哪種算無定論；怎樣都會成功的設計沒有機會失敗，不能標 confirmatory。
 - 問③基線：新 `primary_metric` 的第一張非 baseline 確認性卡之前，要有同 metric 且 `baseline: true`、`status: done` 的卡（至少 majority-class 或 random 這種基本對照）；沒有就標明「未與基線比較」。涉及機制或因果宣稱的確認性卡另設負控制（走相同流程、只在目標機制那步不啟動），baseline 不算負控制。
 - 問④ n：宣稱顯著之前，先算該檢定在此 n 下的最小可能 p 值；成對 Wilcoxon 在 n≤5 不得宣稱雙尾顯著，改報兩組原始點列與逐 seed 成對差值（表與驗證指令在 stats.md）。
 - 問④ 多重比較：同一輪檢定多個 metric 或設定，要寫明用哪種校正或為何不需要；「剛好一個 p<0.05」不算確認。
@@ -88,7 +88,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - 短實驗（約 10 分鐘內）在當前回合同步等完。長訓練用背景 Bash 發出，指令重導向 `> results/train.log 2>&1`，卡標 `status: running`，然後結束當前回合、釋放控制權，不阻塞乾等。
 - 完成通知到達後，讀 `results/` 實際產物（結構化結果加 log 尾段，不全文讀入大 log）才收卡。MUST NOT 發出即視為成功、MUST NOT 沒讀 `results/` 就填結果。
 - 觸發起跑單的長跑：釋放控制權前先排叫醒（`CronCreate`，跨 session 用 `durable: true`）或指定監控腳本，記在卡觀察欄；每次檢查照起跑單第 5 題，碰到停損就停下找使用者。雲端或遠端計算改記工作編號，恢復時用它查狀態，MUST NOT 重送。
-- **沒答到不算收卡。** 跑掛、指標沒記到、變體其實沒生效，這次什麼都沒答到：卡維持 `running`，`runs` 記一筆「無效：原因」，修好重跑；反覆修不好就停下把失敗攤給使用者。
+- **沒答到不算收卡。** 跑掛、指標沒記到、實際跑的不是卡上那個實驗（變體沒生效、只跑子集、換了資料），這次什麼都沒答到：卡維持 `running`，`runs` 記一筆「無效：原因」，修好重跑；反覆修不好就停下把失敗攤給使用者。
 - session 中斷後，新 session 見 `status: running` 卡而背景任務已不在，讀 `results/` 判定：有完整產物就收卡，沒答到就照上一條處理。下次任何 sle 流程接觸實驗目錄時順手做，不設自動時限。
 - 同一測試連兩次失敗、假設可能本身就錯時，停掉調參、列「假設 vs 實測」衝突表；MUST NOT 改測試或判準讓結果變綠。
 
