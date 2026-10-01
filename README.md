@@ -23,7 +23,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 | `/sle:fig` | 研究工具（獨立、非守門） | 要把結果畫成圖或放進報告前先讀：五條中心思想（數字追得到出處、畫不確定度或明說單一 seed、圖與腳本同住、caption 先講結論、不誤導）；尺寸、輸出格式、圖上標題這類排版慣例依場景放寬、三個落點（實驗圖進實驗目錄——`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`——的 `EXP-NN_<slug>/figures/`、知識卡的圖跟著卡走、正式報告走專案既有慣例）、腳本與圖同置、caption 先講結論。零腳本、不附樣式模組 |
 | `/sle:exp` | 研究工具（change 內外皆可、非守門） | 陪一個實驗走完一生：正式 EXP 走設計站六問(mode 分級) → 開卡 → 跑 → 收卡；批次探針 `probe-<slug>/` 只需 Trigger/Status、跳過 prereg，需 confirmatory 結論時升級正式 EXP。根目錄白名單限 EXP/probe/shared/README；`concluded`/`promoted` 需 `Reviewed`，三入口抽查整個 probe，已 `Reviewed: yes` 且被本 change 觸及仍須重掃。runs 全記、prereg 先行、baseline 對照靠紀律，`/sle:review` 抽查兜底。產物落實驗目錄。不參與 ship 收尾 |
 | `/sle:debug` | 研究工具（change 內外皆可、非守門） | 原因不明或重複出現的 bug 結構化排解：重現 → 最小化 → 看中間輸出 → 對照文件，根因未確認不准提修法；連續三次修復失敗轉懷疑架構。與 ship 的 FAIL→PAUSE、exp 的失敗處理分工，不重疊。不落檔、不參與 ship 收尾 |
-| `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的防錨定與證據紀律正本：至少兩個競爭解釋、兩個視角、三個退一步時點、找方法（先借鑑專業做法再設計）、通用五問、分析習慣（先看原始資料、正控制、敏感度、效應量、事前驗屍）、證據與誠實。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
+| `/sle:rigor` | 思考素養（被其他技能載入） | 跨情境的科研思考循環正本：先定義問題（主張要到哪一層：觀察→相關→預測→因果→機制）、攤開問題空間（挑視角、畫量測鏈）、至少兩個競爭解釋與其關係、先用已知排除、挑最能區分的檢驗、攻擊自己、結論只到證據允許的那一層，加上證據與誠實；視角清單與量測鏈、因果結構、尺度、異常、模型與現實、分析習慣等展開在 `references/lenses.md`。explore 攤方案前、plan 修正計畫前、debug 寫根因假設與第二次修復失敗時、exp 過設計站時與研究 goal 載入；核心段逐字進研究 goal。不改任何流程或輪次 |
 | `/sle:research-run` | 研究執行流程記帳（被 goal 載入） | 研究 goal 接收者與 execute 模式的流程細則：SLE 路由（改程式走 plan／ship、實驗走 exp、文獻 lit、除錯 debug、出圖 fig、卡住找 muse）、審查輪次與分帳、卡點證據、RAG／圖譜票根、積極沉澱、結果區塊與總表 |
 
 ## 結構
