@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.44",
-  "description": "v0.8.44：借 BootLoops（Schwartz〈Claude-shaped science〉）的方法論，主軸是少白做。plan 審查改為同一 change 累計最多三輪、重開不歸零，三輪用完仍沒過就把一次補丁能解的先補、其餘寫成 tasks 的「已知風險」照計畫往下，研究結果只開 exploratory；只有權限或秘密、資料破壞、不可逆、對外契約、金錢或外部系統副作用、資安漏洞、缺使用者資訊才停下問使用者；ship 不因 plan 已列的同一風險停下，實際改動升級為安全類仍停。rigor 引用回原始來源定位、核對條件；lenses 加判定門檻先用虛無資料跑一次、正控制期望值不得來自被測程式；lit 卡數據附位置與成立條件、全文卡推論標推測；drift-hunt contract 類涵蓋已更正或撤回的結論；exp 起跑單備援補進度看結果檔與超過 1 小時寫更省做法。"
+  "version": "0.8.45",
+  "description": "v0.8.45：about 新增外部參考〈Claude-shaped science〉：逐條對回原文標出二手轉述的加工、列出它支持與挑戰 SLE 設計之處（重心是讓 Agent 像科學家想 vs 換題目配合模型、只有使用者出題一個方向、專家是重新定題不是蓋章、機器可驗證在有雜訊的題目只部分成立），以及待使用者拍板的三項；不改任何技能行為。"
 }
