@@ -23,7 +23,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 ## 0. 實驗目錄與探針
 
-實驗目錄根只允許四類：`EXP-NN_<slug>/`、`probe-<slug>/`（`<slug>` 非空）、`shared/`、`README.md`；另豁免 `.gitkeep`／`.gitignore` 等版本控制檔。只管根目錄，`probe-<slug>/` 與 `shared/` 內部不掃描結構。`shared/` 放跨多個 EXP 或 probe 共用的執行程式與資料（harness、fixture、設定檔），先保持扁平。
+實驗目錄根只允許四類：`EXP-NN_<slug>/`、`probe-<slug>/`（`<slug>` 非空）、`shared/`、`README.md`；另豁免 `.gitkeep`／`.gitignore` 等版本控制檔。只管根目錄，`probe-<slug>/` 與 `shared/` 內部不掃描結構。`shared/` 放跨多個 EXP 或 probe 共用的執行程式與資料（harness、fixture、設定檔），先保持扁平。同一功能（建模型、量測、判定）要寫第二份前（開卡時先查 `shared/` 與 parent 卡有沒有），先把第一份複製進 `shared/`、用一個答案已知的案例測過（期望值不能來自被測程式；找不到這種案例就在卡上寫明未測），新實驗改用它；之後改 `shared/` 的程式就重跑那個案例。已收卡的實驗資料夾不動，舊結果靠卡上的 `repro.code_commit` 重現。
 
 **`probe-<slug>/` 批次探針**：連續試探、敘事型除錯用的輕量容器，跳過設計站與 prereg，直接建 README（格式見範本）：第一行 `Trigger: ...`、第二行 `Status: active`。內部可自由放過程檔；同名 slug 不重開，新一批用新 slug。
 
@@ -57,7 +57,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 **變體落點**：卡與卡的差異要只看卡就能重建——落在進 git 的 `config.yaml`／程式碼，或把完整執行指令原樣抄進卡的「設定」段。MUST NOT 用環境變數前綴（`LR=3e-4 python train.py`）或沒抄進卡的臨時參數。換 entrypoint、框架、資料管線這種結構性改動是另一條實驗線，開新卡並在目的段寫明與舊線的關係。
 
-**跑前 commit（確認型最先做）**：`git status` 該卡目錄，未 clean 就先 `git add <卡目錄> && git commit -m "exp: EXP-NN 開卡＋prereg" -- <卡目錄>`（commit 以路徑限定範圍，避免連帶提交使用者已 staged 的其他檔），再開跑。探索型不必。這只能驗「卡與結果分屬不同 commit」，驗不了先填後跑本身；`/sle:review` 用 `git log --follow <卡>` 核對 commit 序。
+**跑前 commit（確認型最先做）**：`git status` 該卡目錄與用到的 `shared/` 檔，未 clean 就先 `git add <卡目錄> <用到的 shared 檔> && git commit -m "exp: EXP-NN 開卡＋prereg" -- <卡目錄> <用到的 shared 檔>`（commit 以路徑限定範圍，避免連帶提交使用者已 staged 的其他檔），再開跑。探索型不必。這只能驗「卡與結果分屬不同 commit」，驗不了先填後跑本身；`/sle:review` 用 `git log --follow <卡>` 核對 commit 序。
 
 **repro 四欄（跑的當下順手擷取）**：
 ```bash
