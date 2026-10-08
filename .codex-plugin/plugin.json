@@ -1,7 +1,7 @@
 {
   "name": "sle",
   "version": "0.8.46",
-  "description": "v0.8.46：借〈Claude-shaped science〉的兩件事。exp：同一功能的程式要寫第二份前，先把第一份複製進 shared/、用答案已知的案例測過（期望值不能來自被測程式），開跑前連同用到的 shared 檔一起 commit，改它就重跑那個案例，已收卡的實驗資料夾不動。research-goal：使用者沒指定題目或明說要 AI 提題時，由 AI 從專案已驗證的工具與結果反推候選題（算得出、能核對、能回答已記下的未決疑問），不按有不有趣排序，選題與改題由使用者決定。about 外部參考同步更新採用狀態。",
+  "description": "v0.8.46：借〈Claude-shaped science〉的兩件事。exp：同一功能的程式要寫第二份前，先把第一份複製進 shared/、用答案已知的案例測過（期望值不能來自被測程式），開跑前連同用到的 shared 檔一起 commit，改它就重跑那個案例，已收卡的實驗資料夾不動。research-goal：使用者沒指定題目或明說要 AI 提題時，由 AI 從專案已驗證的工具與結果反推候選題（算得出、能核對、能回答已記下的未決疑問），不按有不有趣排序，選題與改題由使用者決定。about 新增外部參考〈Claude-shaped science〉對照。本版併入同號 0.8.45 的 research-goal 工作時間上限（不含硬體計算）。",
   "skills": "./skills/",
   "hooks": "./hooks/claude-codex-hooks.json"
 }
