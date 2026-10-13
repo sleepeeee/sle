@@ -895,8 +895,10 @@ def _repair_headroom(arm: str, cwd: Path, result: _ArmResult) -> bool:
                "status": "repair_start", "port": port})
     started = time.time()
     try:
-        with _preflight_watchdog(cwd, arm, 60, phase="repair"):  # 30s 本層 timeout + 30s 收尾緩衝
-            rc, out, err, pid = _run_capture(command, 30, cwd=cwd, encoding="utf-8", errors="strict")
+        # 90s：pwsh 啟動＋探針約 8s、proxy 冷啟動實測約 25s（route 端等健康上限 60s）、複檢約 5s。
+        # 舊值 30s 在 2026-10-13 差 0.7s 誤判失敗。
+        with _preflight_watchdog(cwd, arm, 120, phase="repair"):  # 90s 本層 timeout + 30s 收尾緩衝
+            rc, out, err, pid = _run_capture(command, 90, cwd=cwd, encoding="utf-8", errors="strict")
     except Exception as exc:  # noqa: BLE001
         result.phase = "PAUSE"
         result.recovery = {"action": "repair", "status": "PAUSE", "reason": type(exc).__name__, "arm": arm, "port": port}
@@ -960,7 +962,7 @@ def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool =
     healthy = rc == 0 and evidence.get("status") == "ok"
     _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
                "status": "preflight_done", "port": port, "child_pid": pid, "exit": rc,
-               "healthy": healthy, "elapsed_s": round(time.time() - started, 2)})
+               "healthy": healthy, "evidence": evidence, "elapsed_s": round(time.time() - started, 2)})
     result.recovery = {
         "action": "preflight",
         "arm": arm,
@@ -972,10 +974,43 @@ def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool =
     if healthy:
         result.phase = "READY"
         return True
-    if allow_repair and _repair_headroom(arm, cwd, result):
-        result.phase = "RECHECK"
-        return _preflight_arm(arm, cwd, result, allow_repair=False)
+    if not allow_repair:
+        result.phase = "PAUSE"
+        return False
+    # 修復「失敗」也要複檢：2026-10-13 修復在逾時前 0.7s 已把 proxy 拉起（marker 已寫），
+    # 卻因 pwsh 被砍判 PAUSE。複檢只在 proxy 真的健康（health 200＋marker＋owner 是 headroom）才放行，
+    # required mode 仍 fail-loud。
+    before = result.recovery
+    _repair_headroom(arm, cwd, result)
+    repair = result.recovery
+    result.phase = "RECHECK"
+    if _preflight_arm(arm, cwd, result, allow_repair=False):
+        return True
+    result.recovery = {**result.recovery, "before": before.get("evidence"), "repair": repair}
     return False
+
+
+def _preflight_pause_message(arm: str, rec: dict | None) -> str:
+    """exit 8 的 stderr：哪一步失敗、證據、下一步指令（給接手的 agent 照做）。"""
+    rec = rec or {}
+    port = rec.get("port") or _headroom_port(arm)
+    repair = rec.get("repair") or {}
+    evidence = rec.get("evidence")
+    try:  # repair 的 evidence 是 route 端 Invoke-HeadroomPortRepair 回的 JSON 字串，reason 在裡面
+        repair_reason = json.loads(repair.get("evidence") or "{}").get("reason")
+    except (json.JSONDecodeError, AttributeError):
+        repair_reason = None
+    reason = (rec.get("reason") or repair.get("reason") or repair_reason
+              or (evidence or {}).get("status", "unknown"))
+    step = "repair" if repair else rec.get("action", "preflight")
+    route = rec.get("route_ssot") or ROUTE_SSOT or "<SLE_HEADROOM_ROUTE_SSOT>"
+    detail = json.dumps({"before": rec.get("before"), "repair": repair.get("evidence") or repair.get("reason"),
+                         "recheck": evidence}, ensure_ascii=False)[:600]
+    return (f"[ARM-UNAVAILABLE: {arm}] Headroom {port} 自動修復＋複檢後仍不健康（失敗步驟={step}，原因={reason}）\n"
+            f"  證據：{detail}\n"
+            f"  下一步：pwsh -NoProfile -Command \". '{route}'; Invoke-HeadroomPortRepair -Port {port} | ConvertTo-Json -Depth 4\"\n"
+            f"    回 status=ok → 原指令原樣重跑；回 PAUSE 且 reason=owner_marker_or_active_session → port 被非 headroom 程序"
+            f"或進行中的 cc/gg session 佔用，先確認佔用者，不要強殺、不要換臂。")
 
 
 def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: float,
@@ -1912,7 +1947,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
                 "rungs": [],
             }
             _log(cwd, rec)
-            print(f"[ARM-UNAVAILABLE: {arm}] required Headroom preflight/repair failed", file=sys.stderr)
+            print(_preflight_pause_message(arm, preflight_result.recovery), file=sys.stderr)
             return EXIT_PAUSE
 
     # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
@@ -3816,6 +3851,34 @@ def _self_check() -> int:
         _run_capture = _orig_run_capture_70
         _resolve_trusted_binary = _orig_resolver_70b
 
+    # 70a：2026-10-13 — 修復逾時（pwsh 被砍）但 proxy 已起來，複檢健康就放行；仍不健康則 PAUSE，
+    # 且 stderr 訊息要點名失敗步驟與下一步指令。
+    _orig_resolver_70a, _orig_run_capture_70a, _orig_route_ssot_70a = _resolve_trusted_binary, _run_capture, ROUTE_SSOT
+    _resolve_trusted_binary = lambda name, env_path=None: "FAKE_PWSH" if name == "pwsh" else _orig_resolver_70a(name, env_path)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            route_70a = Path(td) / "route.ps1"
+            route_70a.write_text("# test", encoding="utf-8")
+            ROUTE_SSOT = str(route_70a)
+            for recheck_ok in (True, False):
+                probes = iter(['{"status":"repairable","listener":false}',
+                               '{"status":"ok"}' if recheck_ok else '{"status":"repairable","listener":false}'])
+
+                def _fake_cap_70a(command, *_a, **_k):
+                    if "Invoke-HeadroomPortRepair" in command[-1]:
+                        raise subprocess.TimeoutExpired(command, 90)
+                    return 0, next(probes), "", 1
+                _run_capture = _fake_cap_70a
+                r_70a = _ArmResult()
+                got = _preflight_arm("codex", Path(td), r_70a)
+                assert got is recheck_ok, f"70a：recheck_ok={recheck_ok} 應回 {recheck_ok}"
+                if not recheck_ok:
+                    assert r_70a.phase == "PAUSE", "70a：複檢仍壞應 PAUSE"
+                    msg = _preflight_pause_message("codex", r_70a.recovery)
+                    assert "失敗步驟=repair" in msg and "TimeoutExpired" in msg and "Invoke-HeadroomPortRepair -Port 18788" in msg, msg
+    finally:
+        ROUTE_SSOT, _run_capture, _resolve_trusted_binary = _orig_route_ssot_70a, _orig_run_capture_70a, _orig_resolver_70a
+
     # 70b：fix-council-preflight-hang — `_run_capture` 的核心保證。
     #
     # ⚠️ review M-2 修正：**第一版的 fixture 是假綠**。當時只跑 `time.sleep(30)`，沒有孫程序
@@ -4218,7 +4281,7 @@ def _self_check() -> int:
         (IDLE_TIMEOUT_S, EARLY_FAIL_S, MIN_VERDICT_CHARS, COMMAND, ROUTE_SSOT, MODEL_LADDER,
          SLE_CODEX_MODEL, HEALTH_PROBE_CMD, _resolve_trusted_binary, _codex_argv, _claude_argv, sys.argv) = _saved_79
 
-    print("council.py self-check OK (88 cases passed)")
+    print("council.py self-check OK (89 cases passed)")
     return EXIT_OK
 
 
