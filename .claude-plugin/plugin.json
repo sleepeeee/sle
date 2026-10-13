@@ -1,6 +1,6 @@
 {
   "name": "sle",
-  "version": "0.8.47",
+  "version": "0.8.48",
   "description": "v0.8.47：council 的 Headroom 修復不再因逾時誤判失敗——修復上限 30s→90s，修復失敗後一律再複檢一次（proxy 真的健康才放行，required mode 仍 fail-loud）；exit 8 的訊息改為點名失敗步驟、證據與下一步指令，log 的 preflight_done 帶探針證據。",
   "hooks": "./hooks/claude-codex-hooks.json",
   "author": {

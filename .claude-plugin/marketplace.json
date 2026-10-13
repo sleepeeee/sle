@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.47：council 的 Headroom 修復不再因逾時誤判失敗——修復上限 30s→90s，修復失敗後一律再複檢一次（proxy 真的健康才放行，required mode 仍 fail-loud）；exit 8 的訊息改為點名失敗步驟、證據與下一步指令，log 的 preflight_done 帶探針證據。",
+  "description": "v0.8.48：research-goal 的工作時間改成目標（超過不停、改求快）、硬體計算不設時數上限但要先簽條件式起跑單、交付附建議對話名稱；接收者執行中不問使用者，岔路改問雙臂；exp 先導前加速度體檢（實際速度對比純計算速度與硬體用量，GPU 使用率長期 <70% 先修）。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.47：council 的 Headroom 修復不再因逾時誤判失敗——修復上限 30s→90s，修復失敗後一律再複檢一次（proxy 真的健康才放行，required mode 仍 fail-loud）；exit 8 的訊息改為點名失敗步驟、證據與下一步指令，log 的 preflight_done 帶探針證據。",
+      "description": "v0.8.48：research-goal 的工作時間改成目標（超過不停、改求快）、硬體計算不設時數上限但要先簽條件式起跑單、交付附建議對話名稱；接收者執行中不問使用者，岔路改問雙臂；exp 先導前加速度體檢（實際速度對比純計算速度與硬體用量，GPU 使用率長期 <70% 先修）。",
       "source": "./",
       "category": "productivity"
     }
