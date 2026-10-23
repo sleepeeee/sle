@@ -114,7 +114,7 @@ gemini extensions link $stage
 | `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
-| `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。例：`gemini-3.7-flash-high` |
+| `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。例：`gemini-3.8-flash-high`（用 `agy models` 查目前可用代號；固定的代號下架會直接報錯） |
 | `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>` |
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
