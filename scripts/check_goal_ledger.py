@@ -16,7 +16,7 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
 - 最後一筆是 PASS 的 final-check（全新子代理終驗報告），而且晚於所有 review 與 drift-hunt；終驗後交付檔不得再改；
 - 席位＝臂（codex／gemini／claude），臂掛掉時登記過的子代理補位算那個臂。
 分類靠 council 記的 `command`（只認 muse、drift_hunt／drift-hunt、review）與 `questions`
-（prompt 最後一個「本輪題號：」行）；review 要有 verdict 行與「已讀證據」段、drift-hunt 要有「已讀證據」段（該段要有「檔名:行號」引用才算）；
+（prompt 最後一個「本輪題號：」行）；review 要有 verdict 行與「已讀證據」段、drift-hunt 要有「已讀證據」段（該段要有「檔名:行號」引用才算；段標題要以「已讀證據」開頭，判準由本檔的 evidence_ok() 一個來源，council.py 也呼它）；
 補位只抵同席位、同命令、題號對得上、且那筆失敗真的已經結束之後登記的（失敗的 ts 是臂開始時間）。
 
 限制：只證明「派過、回來了、格式對、相對凍結與終驗的順序對」；不證明主代理讀了、結果何時算出、
@@ -60,17 +60,27 @@ def _final_verdict(text: str) -> bool:
     vals = {m.group(1).upper() for m in (FINAL_LINE_RE.match(x) for x in text.splitlines()) if m}
     return vals == {"PASS"}
 FALLBACK_WINDOW = timedelta(hours=3)  # 補位要對得上同席位在這段時間內的失敗紀錄
-EVIDENCE_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[*\s]*已讀證據[*\s]*[：:]?\s*$")
+EVIDENCE_HEADING_RE = re.compile(r"^\s*[#*>\-\s]*已讀證據")
 EVIDENCE_CITE_RE = re.compile(r"[\w.\-\\/]+\.[A-Za-z]{1,6}\s*[:：]\s*\d+")
+EVIDENCE_SECTION_END_RE = re.compile(r"^\s*(?:#{1,6}\s+\S|[-=]{3,}\s*$)")
 
 
-def _evidence_ok(text: str) -> bool:
-    """已讀證據段＝有那一行標題，且底下至少一條「檔名:行號」引用。
-    只查「已讀證據」四個字會被自簽報告騙過（寫一句「本報告不含已讀證據」也算過關）。"""
+def evidence_ok(text: str) -> bool:
+    """已讀證據段＝有一行以「已讀證據」開頭的標題，且該段（到下一個標題為止）至少一條「檔名:行號」引用。
+    標題錨在行首才擋得住自簽報告（「本報告不含已讀證據」這種句子不算），但後綴要留活口——
+    本專案範本 `prompts/adversarial_review.md` 要的就是 `## 已讀證據（防偷懶）`，
+    `prompts/drift_hunt.md` 要的是行內式 `已讀證據：a.py:12`，擋掉它們等於擋掉自己人。
+    引用只在本段數：別段出現的 `b.py:3` 不能借來過關。
+    council.py 的 `_ledger_fields` 也呼這份，兩邊一套判準。"""
     lines = text.splitlines()
     for i, x in enumerate(lines):
-        if EVIDENCE_HEADING_RE.match(x):
-            return bool(EVIDENCE_CITE_RE.search("\n".join(lines[i + 1:])))
+        if not EVIDENCE_HEADING_RE.match(x):
+            continue
+        for y in lines[i:]:
+            if EVIDENCE_CITE_RE.search(y):
+                return True
+            if y is not x and EVIDENCE_SECTION_END_RE.match(y):
+                break
     return False
 
 
@@ -252,6 +262,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     if not starts:
         return False, "LEDGER FAIL 沒有 start 紀錄"
     start, q = _ts(starts[0]["ts"]), int(starts[0]["questions"])
+    if q < 1:  # CLI 已擋 0，這裡補住舊帳本：零題數會讓逐題的 muse/review 檢查全部真空過關
+        return False, f"LEDGER FAIL start 登記的題數是 {q}（小於 1 時逐題檢查全部真空通過，等同沒審）"
     recs, cnt = _collect(cwd, start, [r for r in led if r["event"] == "fallback"])
     muse, rev, drift = (recs.get(k, []) for k in ("muse", "review", "drift"))
     bad: list[str] = []
@@ -357,7 +369,7 @@ def _self_check() -> int:
         _append(run, {"event": "freeze", "ts": at(2), "label": label, "files": {str(gold.resolve()): _sha(gold)}})
         if fc_h is not None:
             _append(run, {"event": "final-check", "ts": at(fc_h), "report": str(rep.resolve()), "report_sha": _sha(rep),
-                          "passed": _final_verdict(report), "has_evidence": _evidence_ok(report), "unmentioned": [],
+                          "passed": _final_verdict(report), "has_evidence": evidence_ok(report), "unmentioned": [],
                           "files": {str(final.resolve()): _sha(final)}})
         for arm, cmd, st, h, el, qs, *extra in rows:
             rec = {"ts": at(h), "arm": arm, "status": st, "elapsed_s": el, "command": cmd, "questions": qs,
@@ -554,14 +566,28 @@ def _self_check() -> int:
             (run / "dispositions.md").write_text("- codex R1 M-1：採納\n", encoding="utf-8")
             assert main(["final-check", "--run", str(run), "--report", str(rep), "--final", str(gd)]) == 0
         assert not _ledger(run)[-1]["has_evidence"], "報告裡出現「已讀證據」四個字就算讀過證據"
-        assert not _evidence_ok("## 已讀證據\n- 我讀過全部檔案了\n"), "有標題行但沒有任何 檔名:行號 引用"
-        assert _evidence_ok("## 已讀證據\n- result.md:12\n")
+        assert not evidence_ok("## 已讀證據\n- 我讀過全部檔案了\n"), "有標題行但沒有任何 檔名:行號 引用"
+        assert evidence_ok("## 已讀證據\n- result.md:12\n")
     with tempfile.TemporaryDirectory() as d:
         # 16) --questions 是操作者自己填的：0 會把逐題檢查整個跳過 → 拒絕
         with quiet, contextlib.redirect_stderr(io.StringIO()):
             for bad_q in ("0", "-3", "100"):
                 assert main(["start", "--run", str(Path(d) / f"r{bad_q.lstrip('-')}"), "--questions", bad_q]) == 2, bad_q
             assert main(["start", "--run", str(Path(d) / "rok"), "--questions", "4"]) == 0
+    # 17) 證據判準要認得範本要求的寫法（誤擋自己人），又不能讓別段的引用借來過關
+    assert evidence_ok("## 已讀證據（防偷懶）\n- scripts/council.py:162\n"), "範本標題帶後綴被誤擋"
+    assert evidence_ok("已讀證據：scripts/council.py:162、skills/review/SKILL.md:14\n"), "drift 範本的行內式被誤擋"
+    assert evidence_ok("**已讀證據**：以下是我讀過的\nscripts/council.py:162\n"), "粗體標題＋說明句被誤擋"
+    assert not evidence_ok("## 已讀證據\n- 全部讀完了\n\n## 其他\n- scripts/council.py:162\n"), "別段的引用借來過關"
+    assert not evidence_ok("以下說明已讀證據：\n- scripts/council.py:162\n"), "標題沒錨在行首＝句子裡提四個字也算"
+    with tempfile.TemporaryDirectory() as d:
+        # 18) 舊帳本（CLI 守門加入前開跑的）題數 0：逐題檢查全部真空過關 → 也要擋
+        run = Path(d) / "run"
+        run.mkdir()
+        (run / "ledger.jsonl").write_text(
+            json.dumps({"event": "start", "ts": at(0), "questions": 0}) + "\n", encoding="utf-8")
+        ok, line = check(run, Path(d))
+        assert not ok and "題數是 0" in line, line
     print("check_goal_ledger.py self-check OK")
     return 0
 
@@ -631,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
         files = [disp] + [p for p in dict.fromkeys(files) if p != disp]
         text = a.report.read_text(encoding="utf-8", errors="replace")
         rec = {"event": "final-check", "ts": _now(), "report": str(a.report.resolve()), "report_sha": _sha(a.report),
-               "passed": _final_verdict(text), "has_evidence": _evidence_ok(text),
+               "passed": _final_verdict(text), "has_evidence": evidence_ok(text),
                "unmentioned": [p.name for p in files if p.name not in text],
                "files": {str(p): _sha(p) for p in files}}
         _append(a.run, rec)
@@ -650,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         m = VERDICT_RE.search(text)
         rec = {"event": "fallback", "ts": _now(), "kind": KINDS[a.kind], "seat": a.seat, "file": str(a.file.resolve()),
                "sha": _sha(a.file), "questions": sorted(_qnums(a.label)), "has_verdict": bool(m),
-               "verdict": m.group(1).upper() if m else None, "has_evidence": _evidence_ok(text)}
+               "verdict": m.group(1).upper() if m else None, "has_evidence": evidence_ok(text)}
         _append(a.run, rec)
         print(f"fallback {a.kind}（補 {a.seat}）已記；verdict={rec['verdict']} 已讀證據={rec['has_evidence']}")
         return 0

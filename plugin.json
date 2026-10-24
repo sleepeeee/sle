@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.52",
-  "description": "v0.8.52：修掉 v0.8.50 雙臂審查抓出的六條缺陷——終驗改比「完成」時間（早派晚回也擋）、補位要題號對得上且等那筆失敗真的結束、已讀證據段要有「檔名:行號」引用、start 拒絕 --questions 0、SCAN_ROOTS 冒號後的 Tab 不再誤判成控制字元、整段缺失會出聲警告（不誤傷 muse 與 autopilot）。每條補一個會紅的 self-check 案例。"
+  "version": "0.8.53",
+  "description": "v0.8.53：修掉 v0.8.52 驗收席位反駁的四處——已讀證據改認範本的真實寫法（`## 已讀證據（防偷懶）` 與行內式都算，只在句子裡提這四個字仍擋、引用要落在該段內）、council 臂與帳本共用同一份證據判準、舊帳本登記 0 題也擋、SCAN_ROOTS 標籤留著但路徑被截掉會出聲且連字號 --command drift-hunt 也照警告（自組 prompt 可忽略該警告）。每條補一個會紅的 self-check 案例。"
 }

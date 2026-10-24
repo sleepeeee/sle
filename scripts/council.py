@@ -157,9 +157,10 @@ def _ledger_fields(prompt: str, verdict_text: str) -> dict:
     """check_goal_ledger.py 審查帳用：prompt 最後一個「本輪題號：」行的題號、輸出的 verdict 原值與有無「已讀證據」段。"""
     heads = QUESTIONS_LINE_RE.findall(prompt)
     m = VERDICT_LINE_RE.search(verdict_text)
+    from check_goal_ledger import evidence_ok  # 延遲匯入：判準只住一處，兩邊不會各改各的
     return {"questions": _ledger_qnums(heads[-1]) if heads else [],
             "has_verdict": bool(m), "verdict": m.group(1).upper() if m else None,
-            "has_evidence": "已讀證據" in verdict_text}
+            "has_evidence": evidence_ok(verdict_text)}
 
 
 SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>*\-]*\**SCAN_ROOTS\**\s*[：:=]\s*(.*)$")
@@ -200,8 +201,20 @@ def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
 
 
 def _scan_roots_declared(prompt: str) -> bool:
-    """prompt 有沒有 SCAN_ROOTS 那行。模板被截斷時整段會一起消失，那時守門等於沒跑——不能靜默當通過。"""
-    return bool(re.search(r"^[-*?>\s]*\**SCAN_ROOTS", prompt, re.M))
+    """prompt 有沒有 SCAN_ROOTS 那行**且抓得到至少一條絕對路徑**（連緊接的條列行一起看，取值方式照 _scan_roots_problems）。
+    模板被截斷有兩種形態：整段消失、或標籤留著而下面的路徑清單被截掉。兩種守門都等於沒跑——不能靜默當通過。"""
+    lines = prompt.splitlines()
+    for i, line in enumerate(lines):
+        if not re.match(r"^[-*?>\s]*\**SCAN_ROOTS", line.rstrip("\r")):
+            continue
+        region = [line]
+        for nxt in lines[i + 1:]:
+            if not re.match(r"^\s*[-*]\s", nxt):
+                break
+            region.append(nxt)
+        if ABS_PATH_RE.search(" ".join(region)):
+            return True
+    return False
 
 EXIT_OK = 0
 EXIT_UNAVAILABLE = 3
@@ -4413,7 +4426,7 @@ def _self_check() -> int:
          SLE_CODEX_MODEL, HEALTH_PROBE_CMD, _resolve_trusted_binary, _codex_argv, _claude_argv, sys.argv) = _saved_79
 
     # 90. check_goal_ledger 審查帳欄位：只認「本輪題號：」行（背景提到的題號不算）、全形數字轉半形、兩臂 verdict 寫法
-    _f = _ledger_fields("背景提到題 9\n本輪題號：題１ 題3\n", "- **Verdict**：**CONDITIONAL**\n## 已讀證據\n")
+    _f = _ledger_fields("背景提到題 9\n本輪題號：題１ 題3\n", "- **Verdict**：**CONDITIONAL**\n## 已讀證據\n- a.py:1\n")
     assert _f == {"questions": [1, 3], "has_verdict": True, "verdict": "CONDITIONAL", "has_evidence": True}, f"90：{_f}"
     _f = _ledger_fields("題 2 的背景", "Verdict 未定")
     assert _f == {"questions": [], "has_verdict": False, "verdict": None, "has_evidence": False}, f"90：{_f}"
@@ -4445,7 +4458,17 @@ def _self_check() -> int:
     assert _scan_roots_declared("SCAN_ROOTS:\tC:/x\n") and _scan_roots_declared("- **SCAN_ROOTS**：C:/x"), "92：有這行要認得出"
     assert not _scan_roots_declared("請審查以下變更：\n沒有資源邊界\n"), "92：整段缺失要能被查出來"
 
-    print("council.py self-check OK (92 cases passed)")
+    # 93. 「標籤留著、下面的路徑清單被截掉」是最常見的截斷形態，不能靜默當通過；證據判準與 ledger 共用同一份
+    assert not _scan_roots_declared("SCAN_ROOTS：\n背景任務如下\n"), "93：有標籤但一條路徑也沒有，仍算整段缺失"
+    assert not _scan_roots_declared("- **SCAN_ROOTS**：（見下）\n這行被截斷了\n"), "93：粗體標籤＋無條列路徑"
+    assert _scan_roots_declared("- SCAN_ROOTS：\n  - C:/sle/scripts\n"), "93：路徑寫在緊接的條列行也要算"
+    assert not _ledger_fields("本輪題號：題1\n", "Verdict：**PROCEED**\n本報告不含已讀證據\n")["has_evidence"], \
+        "93：arm 端自簽報告（只在句子裡提四個字）不能算讀過證據"
+    assert _ledger_fields("本輪題號：題1\n",
+                          "Verdict：**PROCEED**\n## 已讀證據（防偷懶）\n- scripts/council.py:162\n")["has_evidence"], \
+        "93：範本 adversarial_review.md 要求的標題寫法被誤擋"
+
+    print("council.py self-check OK (93 cases passed)")
     return EXIT_OK
 
 
@@ -4507,9 +4530,10 @@ def main() -> int:
     if missing_roots:
         print(f"[SCAN-ROOTS-WARN: {a.arm}] SCAN_ROOTS 這些路徑找不到 {missing_roots}；照樣派發，"
               f"主代理確認是解析誤差還是真的寫錯", file=sys.stderr)
-    if a.command in ("review", "drift_hunt") and not _scan_roots_declared(prompt):
-        # 只警告不擋：muse 範本本來就沒有這行，autopilot 的臨時提問也是自組 prompt（擋了會誤傷）
-        print(f"[SCAN-ROOTS-MISSING: {a.arm}] prompt 裡找不到 SCAN_ROOTS 行，照樣派發。"
+    if a.command.replace("-", "_") in ("review", "drift_hunt") and not _scan_roots_declared(prompt):
+        # 只警告不擋：muse 範本本來就沒有這行，autopilot 的臨時提問也是自組 prompt（擋了會誤傷）。
+        # 比底線前先歸一：check_goal_ledger.py 的 KINDS 同時認 drift_hunt 與 drift-hunt，只比底線會讓連字號永遠不警告
+        print(f"[SCAN-ROOTS-MISSING: {a.arm}] prompt 裡沒有 SCAN_ROOTS 行、或有那行卻抓不到任何絕對路徑，照樣派發。"
               f"若這是範本產出的審查 prompt，代表範本被截斷，先修 prompt 再派；自組提問可忽略", file=sys.stderr)
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
