@@ -20,7 +20,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 tail -f "<cwd>/.rsx/run/council/live.<arm>.log"
 ```
 
-檔名規則 `live.[<command>.]<arm>.log`：`--command review`（預設值，也是 drift-hunt 與 autopilot 實際傳的值）不帶前綴 → `live.codex.log`；`--command muse` → `live.muse.codex.log`。三臂（codex／gemini／claude）都有。
+檔名規則 `live.[<command>.]<arm>.log`：`--command review`（預設值，也是 drift-hunt 與 autopilot 實際傳的值）不帶前綴 → `live.codex.log`；`--command muse` → `live.muse.codex.log`。三臂（codex／gemini／claude）都有。例外：研究 goal 接收模式的 drift-hunt 帶 `--command drift_hunt`（`check_goal_ledger.py` 靠它分類），live 檔是 `live.drift_hunt.<arm>.log`。
 
 紀律（每一條都曾造成誤判）：
 
@@ -118,6 +118,7 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 - `live.[<command>.]<arm>.log`：mid-run 即時輸出。
 - `traces/<ts>-<command>-<arm>.log`：結構化 JSONL（逐行 `json.loads`），含 token usage，事後驗屍用。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
-- `log.<arm>.jsonl`：每臂一檔，避免雙臂並行寫入 race；`council.py --merge-log` 合併成 `log.jsonl`，不要手動讀寫合併。
+- `log.<arm>.jsonl`：每臂一檔，避免雙臂並行寫入 race；`council.py --merge-log` 合併成 `log.jsonl`，不要手動讀寫合併。每筆另記 `questions`（prompt 最後一個「本輪題號：」行）、`has_verdict`／`verdict`（輸出的 verdict 原值）、`has_evidence`（有無「已讀證據」段），給研究 goal 的 `check_goal_ledger.py` 用。
+- 派臂前檢查 prompt 的 `SCAN_ROOTS：` 行（含緊接的條列行）：有控制字元（反斜線在字串裡被吃成 `\f`、`\r`、`\t`）→ 印 `[SCAN-ROOTS-BROKEN: <arm>]`、exit PAUSE、不派臂、不寫 log，改正斜線重派，不是臂故障、不補位；列的絕對路徑找不到 → 只印 `[SCAN-ROOTS-WARN: <arm>]`，照樣派。2026-10-24 以原始位元組掃過去 1103 份含 SCAN_ROOTS 的真實 prompt：擋下 5 份，都是真的被吃掉（含 10/17 事故），沒有誤擋。抓不到的：`\n` 被吃成換行（路徑斷成兩行）、`\260` 變成 `°`（只會 WARN）。
 
 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝SKILL.md 所在目錄的上上層（本機即 `C:/sle`），先組出絕對路徑再執行。

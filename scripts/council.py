@@ -131,12 +131,70 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
 # ---- Constants ----
 MIN_VERDICT_CHARS = 50
 TRACE_CAP_BYTES = 1024 * 1024
+# 審查輸出的 verdict 行；兩臂寫法不同（`Verdict：**X**`、`**Verdict**：**X**`），中間容忍 8 個符號
+VERDICT_LINE_RE = re.compile(r"Verdict\W{0,8}(PROCEED|CONDITIONAL|FAIL)", re.I)
+QUESTIONS_LINE_RE = re.compile(r"^[\s#>*\-]*\**本輪題號\**\s*[：:](.*)$", re.M)
+LEDGER_QNUM_RE = re.compile(r"題\s*([0-9]+)(?:\s*[-–~至到]\s*([0-9]+))?|第\s*([0-9]+)\s*題")
+
+
+def _ledger_qnums(text: str) -> list[int]:
+    """「題 N」「題 N–M」「第 N 題」；全形先轉半形。check_goal_ledger.py 有同義的一份。"""
+    out: set[int] = set()
+    for a, b, c in LEDGER_QNUM_RE.findall(unicodedata.normalize("NFKC", text)):
+        lo = int(a or c)
+        out.update(range(lo, min(int(b) if b else lo, lo + 50) + 1))
+    return sorted(out)
+
+
+def _ledger_fields(prompt: str, verdict_text: str) -> dict:
+    """check_goal_ledger.py 審查帳用：prompt 最後一個「本輪題號：」行的題號、輸出的 verdict 原值與有無「已讀證據」段。"""
+    heads = QUESTIONS_LINE_RE.findall(prompt)
+    m = VERDICT_LINE_RE.search(verdict_text)
+    return {"questions": _ledger_qnums(heads[-1]) if heads else [],
+            "has_verdict": bool(m), "verdict": m.group(1).upper() if m else None,
+            "has_evidence": "已讀證據" in verdict_text}
+
+
+SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>*\-]*\**SCAN_ROOTS\**\s*[：:=]\s*(.*)$")
+ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s；;，,、。：（）()「」『』【】\[\]<>`'\"’”]+")
+
+
+def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
+    """prompt 裡 `SCAN_ROOTS：` 那行（與緊接的條列行）→ (控制字元, 不存在的路徑)。
+    控制字元＝反斜線在字串裡被吃掉的痕跡（`\\f`、`\\r`、`\\t`…，2026-10-17 事故），擋派發；
+    路徑不存在只警告：真實 prompt 的路徑常帶標點、空格、萬用字元，解析不保證準。"""
+    ctrl: list[str] = []
+    missing: list[str] = []
+    lines = re.split(r"\n", prompt)
+    for i, line in enumerate(lines):
+        m = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
+        if not m:
+            continue
+        chunk = [line]
+        for nxt in lines[i + 1:]:
+            if not re.match(r"^\s*[-*]\s", nxt):
+                break
+            chunk.append(nxt)
+        for c in chunk:
+            # Tab 只在夾在路徑字元中間時算（`\tests` 被吃成 TAB）；條列縮排、bullet 後的 Tab 不算
+            body = re.sub(r"^[\s\-*]+", "", c.rstrip("\r"))
+            bad = sorted({repr(ch) for ch in body if ord(ch) < 32 and ch != "\t"}
+                         | ({"'\\t'"} if re.search(r"[^\s]\t[A-Za-z0-9_]", body) else set()))
+            if bad:
+                ctrl.append(f"{c.strip()[:80]!r} 含 {'、'.join(bad)}")
+        for p in ABS_PATH_RE.findall(" ".join(chunk)):
+            p = p.rstrip(".\\/:")
+            base = Path(p.split("*")[0]).parent if "*" in p else Path(p)
+            if not base.exists():
+                missing.append(p)
+    return ctrl, missing
 
 EXIT_OK = 0
 EXIT_UNAVAILABLE = 3
@@ -2018,6 +2076,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "phase": result.phase,
         "recovery": result.recovery,
         "rungs": rung_records,
+        **_ledger_fields(prompt, result.verdict_text),  # check_goal_ledger.py 審查帳
     }
     _log(cwd, rec)
     return exit_code
@@ -4281,7 +4340,34 @@ def _self_check() -> int:
         (IDLE_TIMEOUT_S, EARLY_FAIL_S, MIN_VERDICT_CHARS, COMMAND, ROUTE_SSOT, MODEL_LADDER,
          SLE_CODEX_MODEL, HEALTH_PROBE_CMD, _resolve_trusted_binary, _codex_argv, _claude_argv, sys.argv) = _saved_79
 
-    print("council.py self-check OK (89 cases passed)")
+    # 90. check_goal_ledger 審查帳欄位：只認「本輪題號：」行（背景提到的題號不算）、全形數字轉半形、兩臂 verdict 寫法
+    _f = _ledger_fields("背景提到題 9\n本輪題號：題１ 題3\n", "- **Verdict**：**CONDITIONAL**\n## 已讀證據\n")
+    assert _f == {"questions": [1, 3], "has_verdict": True, "verdict": "CONDITIONAL", "has_evidence": True}, f"90：{_f}"
+    _f = _ledger_fields("題 2 的背景", "Verdict 未定")
+    assert _f == {"questions": [], "has_verdict": False, "verdict": None, "has_evidence": False}, f"90：{_f}"
+    for _p, _want in (("- **本輪題號**：題1–3\n", [1, 2, 3]), ("> 本輪題號：題1（第2輪，EXP-157 v2.3）\n", [1]),
+                      ("本輪題號：題9\n引用舊 prompt\n## 本輪題號：第2題\n", [2])):
+        assert _ledger_fields(_p, "")["questions"] == _want, f"90：{_p!r}"
+
+    # 91. SCAN_ROOTS：反斜線被吃成控制字元（\f \r \t）→ 擋；路徑不存在只警告；說明文字裡的 `C:\`、中文標點、
+    #     萬用字元段、網址都不誤報
+    with tempfile.TemporaryDirectory() as td:
+        _ok = Path(td).as_posix()
+        (Path(td) / "graph").mkdir()
+        _p = (f"`SCAN_ROOTS` 是硬性資源邊界，禁止 `find C:\\`\nSCAN_ROOTS：{_ok}（程式）；{_ok}/graph。只讀：不要改；"
+              f"{_ok}/graph/F236_*.md；https://example.com/x；{_ok}/no_such_dir（文件）\n說明行 D:/not/listed\n")
+        _c, _m = _scan_roots_problems(_p)
+        assert _c == [] and len(_m) == 1 and _m[0].endswith("no_such_dir"), f"91：{_c} {_m}"
+        for _eaten in ("\f", "\r", "\t", "\x0b"):
+            _c, _ = _scan_roots_problems(f"SCAN_ROOTS：C:/x{_eaten}indings\n- {_ok}\n")
+            assert len(_c) == 1, f"91：{_eaten!r} 應被擋"
+        assert _scan_roots_problems(f"SCAN_ROOTS: {_ok}\r\n") == ([], []), "91：CRLF 行尾與存在的根不該被擋"
+        assert _scan_roots_problems(f"SCAN_ROOTS：\n-\t{_ok}\n\t- {_ok}\n") == ([], []), "91：條列縮排的 Tab 不該被擋"
+        _pf = Path(td) / "p.md"  # 走真實派發路徑的讀法：檔案裡的裸 \r 不能被換行吞掉
+        _pf.write_bytes(f"SCAN_ROOTS：C:/x/.rsx\run\n".encode("utf-8"))
+        assert len(_scan_roots_problems(_pf.read_bytes().decode("utf-8", "replace"))[0]) == 1, "91：檔案裡的裸 \\r 應被擋"
+
+    print("council.py self-check OK (91 cases passed)")
     return EXIT_OK
 
 
@@ -4334,6 +4420,15 @@ def main() -> int:
     if a.min_chars is not None:
         MIN_VERDICT_CHARS = a.min_chars
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
+    # 用原始位元組檢查：read_text 會把裸 `\r`（`\run` 被吃掉）轉成換行，就看不到了
+    ctrl_roots, missing_roots = _scan_roots_problems(Path(a.prompt_file).read_bytes().decode("utf-8", "replace"))
+    if ctrl_roots:
+        print(f"[SCAN-ROOTS-BROKEN: {a.arm}] 不派臂：SCAN_ROOTS 含控制字元 {ctrl_roots}；"
+              f"反斜線在字串裡被吃掉了，改用正斜線絕對路徑後重派（不算輪、不是臂故障、不補位）", file=sys.stderr)
+        return EXIT_PAUSE
+    if missing_roots:
+        print(f"[SCAN-ROOTS-WARN: {a.arm}] SCAN_ROOTS 這些路徑找不到 {missing_roots}；照樣派發，"
+              f"主代理確認是解析誤差還是真的寫錯", file=sys.stderr)
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
     if limit > 0 and len(prompt) > limit:

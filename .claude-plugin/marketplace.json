@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.48：research-goal 的工作時間改成目標（超過不停、改求快）、硬體計算不設時數上限但要先簽條件式起跑單、交付附建議對話名稱；接收者執行中不問使用者，岔路改問雙臂；exp 先導前加速度體檢（實際速度對比純計算速度與硬體用量，GPU 使用率長期 <70% 先修）。",
+  "description": "v0.8.50：研究 goal 收尾改成「結論審（雙臂≤2 輪）→收尾 drift-hunt→全新子代理終驗（對照逐條回覆表、核對數字、找沒審過的新宣稱）→鎖交付檔」，取代第三關雙臂審卡；check_goal_ledger 加 final-check、凍結後至少一次結論審、verdict 原值統計；council 記 verdict 原值、SCAN_ROOTS 路徑不存在就不派臂；沒有判定標準的題凍結題目計畫檔；研究 goal 不能用 claude -p。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.48：research-goal 的工作時間改成目標（超過不停、改求快）、硬體計算不設時數上限但要先簽條件式起跑單、交付附建議對話名稱；接收者執行中不問使用者，岔路改問雙臂；exp 先導前加速度體檢（實際速度對比純計算速度與硬體用量，GPU 使用率長期 <70% 先修）。",
+      "description": "v0.8.50：研究 goal 收尾改成「結論審（雙臂≤2 輪）→收尾 drift-hunt→全新子代理終驗（對照逐條回覆表、核對數字、找沒審過的新宣稱）→鎖交付檔」，取代第三關雙臂審卡；check_goal_ledger 加 final-check、凍結後至少一次結論審、verdict 原值統計；council 記 verdict 原值、SCAN_ROOTS 路徑不存在就不派臂；沒有判定標準的題凍結題目計畫檔；研究 goal 不能用 claude -p。",
       "source": "./",
       "category": "productivity"
     }
