@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.51",
-  "description": "v0.8.51：claude 審查臂可改吃官方 API 儲值額度——設 SLE_CLAUDE_ARM_API_KEY 即注入 ANTHROPIC_API_KEY、拋開 Headroom shim（PATH 與已知候選兩處都摘掉，改用 ~/.local/bin/claude.exe）、跳過 claude 的 preflight 與修復，log 記一筆 billing=api_key 當錢包證據；未設該變數時行為逐字不變。"
+  "version": "0.8.52",
+  "description": "v0.8.52：修掉 v0.8.50 雙臂審查抓出的六條缺陷——終驗改比「完成」時間（早派晚回也擋）、補位要題號對得上且等那筆失敗真的結束、已讀證據段要有「檔名:行號」引用、start 拒絕 --questions 0、SCAN_ROOTS 冒號後的 Tab 不再誤判成控制字元、整段缺失會出聲警告（不誤傷 muse 與 autopilot）。每條補一個會紅的 self-check 案例。"
 }

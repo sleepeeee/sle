@@ -16,7 +16,8 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
 - 最後一筆是 PASS 的 final-check（全新子代理終驗報告），而且晚於所有 review 與 drift-hunt；終驗後交付檔不得再改；
 - 席位＝臂（codex／gemini／claude），臂掛掉時登記過的子代理補位算那個臂。
 分類靠 council 記的 `command`（只認 muse、drift_hunt／drift-hunt、review）與 `questions`
-（prompt 最後一個「本輪題號：」行）；review 要有 verdict 行與「已讀證據」段、drift-hunt 要有「已讀證據」段。
+（prompt 最後一個「本輪題號：」行）；review 要有 verdict 行與「已讀證據」段、drift-hunt 要有「已讀證據」段（該段要有「檔名:行號」引用才算）；
+補位只抵同席位、同命令、題號對得上、且那筆失敗真的已經結束之後登記的（失敗的 ts 是臂開始時間）。
 
 限制：只證明「派過、回來了、格式對、相對凍結與終驗的順序對」；不證明主代理讀了、結果何時算出、
 卡片何時寫完，也不偵測凍結資料夾之後新增的檔。log、本帳、補位檔與終驗報告都是接收者寫得到的檔，
@@ -59,6 +60,18 @@ def _final_verdict(text: str) -> bool:
     vals = {m.group(1).upper() for m in (FINAL_LINE_RE.match(x) for x in text.splitlines()) if m}
     return vals == {"PASS"}
 FALLBACK_WINDOW = timedelta(hours=3)  # 補位要對得上同席位在這段時間內的失敗紀錄
+EVIDENCE_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s*)?[*\s]*已讀證據[*\s]*[：:]?\s*$")
+EVIDENCE_CITE_RE = re.compile(r"[\w.\-\\/]+\.[A-Za-z]{1,6}\s*[:：]\s*\d+")
+
+
+def _evidence_ok(text: str) -> bool:
+    """已讀證據段＝有那一行標題，且底下至少一條「檔名:行號」引用。
+    只查「已讀證據」四個字會被自簽報告騙過（寫一句「本報告不含已讀證據」也算過關）。"""
+    lines = text.splitlines()
+    for i, x in enumerate(lines):
+        if EVIDENCE_HEADING_RE.match(x):
+            return bool(EVIDENCE_CITE_RE.search("\n".join(lines[i + 1:])))
+    return False
 
 
 def _qnums(text: str) -> set[int]:
@@ -147,7 +160,7 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict]) -> tuple[dict, C
     """回傳 ({kind: [(派發, 完成, 席位, 題號集合, verdict)]}, 計數)，只收 since 之後。"""
     recs: dict = {}
     cnt: Counter = Counter()
-    fails: list[tuple[datetime, str, str]] = []  # (時間, 臂, kind)
+    fails: list[tuple[datetime, datetime, str, str, set[int]]] = []  # (開始, 完成, 臂, kind, 題號)
     for arm in ARMS:
         p = cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl"
         if not p.exists():
@@ -163,18 +176,18 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict]) -> tuple[dict, C
                 if kind is None:
                     cnt["其他command"] += 1
                     continue
+                qs = {int(q) for q in r.get("questions") or []}
+                done = t + timedelta(seconds=float(r.get("elapsed_s") or 0))
                 if status in FAILED:
                     cnt["臂失敗"] += 1
-                    fails.append((t, arm, kind))
+                    fails.append((t, done, arm, kind, qs))
                     continue
-                done = t + timedelta(seconds=float(r.get("elapsed_s") or 0))
-                qs = {int(q) for q in r.get("questions") or []}
             except (ValueError, KeyError, TypeError, AttributeError):
                 cnt["log 壞行"] += 1
                 continue
             if not _valid(kind, r):  # 格式不合也算該席位失敗，可以補位
                 cnt["格式不合"] += 1
-                fails.append((t, arm, kind))
+                fails.append((t, done, arm, kind, qs))
                 continue
             if kind != "drift" and not qs:
                 cnt["未標題號"] += 1
@@ -183,14 +196,19 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict]) -> tuple[dict, C
         t, p = _ts(f["ts"]), Path(f["file"])
         if t < since:
             continue
-        hit = next((j for j, (ft, a, k) in enumerate(fails)
-                    if a == f["seat"] and k == f["kind"] and t - FALLBACK_WINDOW <= ft <= t), None)
+        qs = {int(q) for q in f["questions"]}
+        hit = next((j for j, (ft, fdone, a, k, fqs) in enumerate(fails)
+                    if a == f["seat"] and k == f["kind"] and t - FALLBACK_WINDOW <= ft <= t
+                    # 失敗紀錄的 ts 是臂「開始」時間：臂還沒跑完就登記補位，等於搶在失敗之前作弊
+                    and fdone <= t
+                    # 雙方都有題號時必須對得上，否則題 1 的補位可以拿去抵題 2 的失敗
+                    and not (fqs and qs and fqs.isdisjoint(qs))), None)
         if hit is None or not (p.is_file() and _sha(p) == f["sha"] and _valid(f["kind"], f)):
             cnt["補位無效"] += 1
             continue
         fails.pop(hit)
         cnt["補位"] += 1
-        recs.setdefault(f["kind"], []).append((t, t, f["seat"], {int(q) for q in f["questions"]}, f.get("verdict")))
+        recs.setdefault(f["kind"], []).append((t, t, f["seat"], qs, f.get("verdict")))
     return recs, cnt
 
 
@@ -299,8 +317,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
             p = Path(path)
             if not p.is_file() or _sha(p) != h:
                 bad.append(f"終驗後又改過：{p.name}")
-        if any(r[0] > fct for r in rev + drift):
-            bad.append("終驗之後又派了 review 或 drift-hunt（要重跑終驗再登記）")
+        if any(r[1] > fct for r in rev + drift):  # 比完成時間：早派但結果晚於終驗，終驗也沒看過它
+            bad.append("終驗之後才完成 review 或 drift-hunt（晚派、或早派晚回都算，要重跑終驗再登記）")
     vc = Counter((("凍結前" if fmap and any(qq in fmap and r[1] <= fmap[qq] for qq in r[3]) else "凍結後"),
                   (r[4] or "?")[0]) for r in rev)
     verdicts = "／".join(f"{w} " + " ".join(f"{k}{vc[(w, k)]}" for k in ("P", "C", "F", "?")) for w in ("凍結前", "凍結後"))
@@ -339,7 +357,7 @@ def _self_check() -> int:
         _append(run, {"event": "freeze", "ts": at(2), "label": label, "files": {str(gold.resolve()): _sha(gold)}})
         if fc_h is not None:
             _append(run, {"event": "final-check", "ts": at(fc_h), "report": str(rep.resolve()), "report_sha": _sha(rep),
-                          "passed": _final_verdict(report), "has_evidence": "已讀證據" in report, "unmentioned": [],
+                          "passed": _final_verdict(report), "has_evidence": _evidence_ok(report), "unmentioned": [],
                           "files": {str(final.resolve()): _sha(final)}})
         for arm, cmd, st, h, el, qs, *extra in rows:
             rec = {"ts": at(h), "arm": arm, "status": st, "elapsed_s": el, "command": cmd, "questions": qs,
@@ -486,7 +504,7 @@ def _self_check() -> int:
         run2, cwd2, _, _ = scene(Path(d) / "b", rows2)
         (cwd2 / "final-check.md").write_text("終驗：PASS（改過）", encoding="utf-8")
         ok, line = check(run2, cwd2)
-        assert not ok and "終驗之後又派了 review" in line and "終驗報告登記後被改或不見" in line, line
+        assert not ok and "終驗之後才完成 review" in line and "終驗報告登記後被改或不見" in line, line
         rep3 = cwd2 / "final-check-2.md"
         rep3.write_text("終驗：PASS\n## 已讀證據\n- result.md:1\n", encoding="utf-8")
         _append(run2, {"event": "final-check", "ts": at(7.5), "report": str(rep3.resolve()), "report_sha": _sha(rep3),
@@ -498,6 +516,52 @@ def _self_check() -> int:
                        "passed": True, "has_evidence": True, "unmentioned": [],
                        "files": {str((cwd2 / "result.md").resolve()): _sha(cwd2 / "result.md")}})
         assert check(run2, cwd2)[0], check(run2, cwd2)[1]
+    with tempfile.TemporaryDirectory() as d:
+        # 12) 早派晚回：review 在終驗前派出、終驗之後才回來 → 終驗沒看過它，FAIL（只看派發時間會放過）
+        run, cwd, _, _ = scene(Path(d), good + both("review", 6.6, [1]))
+        ok, line = check(run, cwd)
+        assert not ok and "終驗之後才完成 review" in line, line
+    with tempfile.TemporaryDirectory() as d:
+        # 13) 補位要對得上題號：gemini 只在題2 失敗，補位宣稱題1 不能抵、宣稱題2 才算
+        for claim, want in (([1], False), ([2], True)):
+            sub = Path(d) / str(claim)
+            run, cwd, _, _ = scene(sub, [("gemini", "review", "rate_limit", 4.95, 60, [2])], fc_h=None)
+            fb = sub / "fb.md"
+            fb.write_text("## 已讀證據\n- a.py:1\n- Verdict：**PROCEED**\n", encoding="utf-8")
+            _append(run, {"event": "fallback", "ts": at(5.2), "kind": "review", "seat": "gemini", "file": str(fb),
+                          "sha": _sha(fb), "questions": claim, "has_verdict": True, "has_evidence": True,
+                          "verdict": "PROCEED"})
+            _, cnt = _collect(cwd, _ts(at(0)), [r for r in _ledger(run) if r["event"] == "fallback"])
+            assert (cnt["補位"] == 1) is want and (cnt["補位無效"] == 1) is not want, (claim, cnt)
+    with tempfile.TemporaryDirectory() as d:
+        # 14) 補位要登記在臂真的失敗之後：失敗的 ts 是臂開始時間（耗時 1 小時），跑完前就登記 → 無效
+        run, cwd, _, _ = scene(Path(d), [("gemini", "review", "rate_limit", 4.9, 3600, [1])], fc_h=None)
+        fb = Path(d) / "fb2.md"
+        fb.write_text("## 已讀證據\n- a.py:1\n- Verdict：**PROCEED**\n", encoding="utf-8")
+        _append(run, {"event": "fallback", "ts": at(5.0), "kind": "review", "seat": "gemini", "file": str(fb),
+                      "sha": _sha(fb), "questions": [1], "has_verdict": True, "has_evidence": True,
+                      "verdict": "PROCEED"})
+        _, cnt = _collect(cwd, _ts(at(0)), [r for r in _ledger(run) if r["event"] == "fallback"])
+        assert cnt["補位"] == 0 and cnt["補位無效"] == 1, cnt
+    with tempfile.TemporaryDirectory() as d:
+        # 15) 終驗報告自簽：只有「已讀證據」四個字、沒有標題行與「檔名:行號」→ 不認定讀過證據
+        run, gd, rep = Path(d) / "run", Path(d) / "gold.json", Path(d) / "fc.md"
+        gd.write_text("{}", encoding="utf-8")
+        rep.write_text("終驗：PASS\n本報告不含已讀證據，我保證都讀完了\n", encoding="utf-8")
+        with quiet, contextlib.redirect_stderr(io.StringIO()):
+            assert main(["start", "--run", str(run), "--questions", "1"]) == 0
+            assert main(["freeze", "--run", str(run), "--label", "題1", str(gd)]) == 0
+            (run / "dispositions.md").write_text("- codex R1 M-1：採納\n", encoding="utf-8")
+            assert main(["final-check", "--run", str(run), "--report", str(rep), "--final", str(gd)]) == 0
+        assert not _ledger(run)[-1]["has_evidence"], "報告裡出現「已讀證據」四個字就算讀過證據"
+        assert not _evidence_ok("## 已讀證據\n- 我讀過全部檔案了\n"), "有標題行但沒有任何 檔名:行號 引用"
+        assert _evidence_ok("## 已讀證據\n- result.md:12\n")
+    with tempfile.TemporaryDirectory() as d:
+        # 16) --questions 是操作者自己填的：0 會把逐題檢查整個跳過 → 拒絕
+        with quiet, contextlib.redirect_stderr(io.StringIO()):
+            for bad_q in ("0", "-3", "100"):
+                assert main(["start", "--run", str(Path(d) / f"r{bad_q.lstrip('-')}"), "--questions", bad_q]) == 2, bad_q
+            assert main(["start", "--run", str(Path(d) / "rok"), "--questions", "4"]) == 0
     print("check_goal_ledger.py self-check OK")
     return 0
 
@@ -540,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     if a.cmd == "start":
+        if not 1 <= a.questions <= 99:  # 填 0 會把逐題的 muse/review 檢查整個跳過（實跑確認過）
+            print(f"ERROR: --questions 要填 1–99 的整數（現在 {a.questions}）", file=sys.stderr)
+            return 2
         if old:  # 壓縮或恢復後重跑不重設起點
             print(f"已有起點 {old[0]['ts']}（題數 {old[0]['questions']}），不重設")
             return 0
@@ -564,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
         files = [disp] + [p for p in dict.fromkeys(files) if p != disp]
         text = a.report.read_text(encoding="utf-8", errors="replace")
         rec = {"event": "final-check", "ts": _now(), "report": str(a.report.resolve()), "report_sha": _sha(a.report),
-               "passed": _final_verdict(text), "has_evidence": "已讀證據" in text,
+               "passed": _final_verdict(text), "has_evidence": _evidence_ok(text),
                "unmentioned": [p.name for p in files if p.name not in text],
                "files": {str(p): _sha(p) for p in files}}
         _append(a.run, rec)
@@ -583,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
         m = VERDICT_RE.search(text)
         rec = {"event": "fallback", "ts": _now(), "kind": KINDS[a.kind], "seat": a.seat, "file": str(a.file.resolve()),
                "sha": _sha(a.file), "questions": sorted(_qnums(a.label)), "has_verdict": bool(m),
-               "verdict": m.group(1).upper() if m else None, "has_evidence": "已讀證據" in text}
+               "verdict": m.group(1).upper() if m else None, "has_evidence": _evidence_ok(text)}
         _append(a.run, rec)
         print(f"fallback {a.kind}（補 {a.seat}）已記；verdict={rec['verdict']} 已讀證據={rec['has_evidence']}")
         return 0

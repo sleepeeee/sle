@@ -185,6 +185,8 @@ def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
         for c in chunk:
             # Tab 只在夾在路徑字元中間時算（`\tests` 被吃成 TAB）；條列縮排、bullet 後的 Tab 不算
             body = re.sub(r"^[\s\-*]+", "", c.rstrip("\r"))
+            # 「SCAN_ROOTS：」標籤與路徑之間的 Tab 也是排版（`:` 接 `C` 會被上一條誤判成被吃掉的 \t）
+            body = re.sub(r"^\**SCAN_ROOTS\**\s*[：:=][ \t]+", "", body, count=1, flags=re.I)
             bad = sorted({repr(ch) for ch in body if ord(ch) < 32 and ch != "\t"}
                          | ({"'\\t'"} if re.search(r"[^\s]\t[A-Za-z0-9_]", body) else set()))
             if bad:
@@ -195,6 +197,11 @@ def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
             if not base.exists():
                 missing.append(p)
     return ctrl, missing
+
+
+def _scan_roots_declared(prompt: str) -> bool:
+    """prompt 有沒有 SCAN_ROOTS 那行。模板被截斷時整段會一起消失，那時守門等於沒跑——不能靜默當通過。"""
+    return bool(re.search(r"^[-*?>\s]*\**SCAN_ROOTS", prompt, re.M))
 
 EXIT_OK = 0
 EXIT_UNAVAILABLE = 3
@@ -4432,7 +4439,13 @@ def _self_check() -> int:
         _pf.write_bytes(f"SCAN_ROOTS：C:/x/.rsx\run\n".encode("utf-8"))
         assert len(_scan_roots_problems(_pf.read_bytes().decode("utf-8", "replace"))[0]) == 1, "91：檔案裡的裸 \\r 應被擋"
 
-    print("council.py self-check OK (91 cases passed)")
+    # 92. 「SCAN_ROOTS：」後的 Tab 是排版不是控制字元（誤擋修復）；整段缺失要能被查出來（不能靜默當通過）
+    assert _scan_roots_problems("SCAN_ROOTS:\tC:/x\n")[0] == [], "92：冒號後的 Tab 不該誤判成被吃掉的 \\t"
+    assert len(_scan_roots_problems("SCAN_ROOTS：C:/x\ty\n")[0]) == 1, "92：路徑中間的 Tab 仍要擋"
+    assert _scan_roots_declared("SCAN_ROOTS:\tC:/x\n") and _scan_roots_declared("- **SCAN_ROOTS**：C:/x"), "92：有這行要認得出"
+    assert not _scan_roots_declared("請審查以下變更：\n沒有資源邊界\n"), "92：整段缺失要能被查出來"
+
+    print("council.py self-check OK (92 cases passed)")
     return EXIT_OK
 
 
@@ -4494,6 +4507,10 @@ def main() -> int:
     if missing_roots:
         print(f"[SCAN-ROOTS-WARN: {a.arm}] SCAN_ROOTS 這些路徑找不到 {missing_roots}；照樣派發，"
               f"主代理確認是解析誤差還是真的寫錯", file=sys.stderr)
+    if a.command in ("review", "drift_hunt") and not _scan_roots_declared(prompt):
+        # 只警告不擋：muse 範本本來就沒有這行，autopilot 的臨時提問也是自組 prompt（擋了會誤傷）
+        print(f"[SCAN-ROOTS-MISSING: {a.arm}] prompt 裡找不到 SCAN_ROOTS 行，照樣派發。"
+              f"若這是範本產出的審查 prompt，代表範本被截斷，先修 prompt 再派；自組提問可忽略", file=sys.stderr)
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
     if limit > 0 and len(prompt) > limit:
