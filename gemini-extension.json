@@ -1,5 +1,5 @@
 {
   "name": "sle",
-  "version": "0.8.53",
-  "description": "v0.8.53：修掉 v0.8.52 驗收席位反駁的四處——已讀證據改認範本的真實寫法（`## 已讀證據（防偷懶）` 與行內式都算，只在句子裡提這四個字仍擋、引用要落在該段內）、council 臂與帳本共用同一份證據判準、舊帳本登記 0 題也擋、SCAN_ROOTS 標籤留著但路徑被截掉會出聲且連字號 --command drift-hunt 也照警告（自組 prompt 可忽略該警告）。每條補一個會紅的 self-check 案例。"
+  "version": "0.8.54",
+  "description": "v0.8.54：外部臂掛了不再直接換人——先對該臂補跑一次真 CLI（只一次、不計輪次）才准派 subagent 補位；同時修掉根因：桌面 app 的 session 會把自己的 CLAUDE_CODE_* 傳給被叫起來的 claude 臂，子 claude 因此死等宿主憑證、明明幾十秒前才登入成功卻報 Not logged in，現在 _claude_env() 連同 CLAUDECODE 一起把那 8 個變數剝掉（訂閱與 api-key 兩條路都剝），並補一個會紅的 self-check 案例（漏剝任何一個都紅）。"
 }

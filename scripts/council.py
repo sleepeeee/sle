@@ -370,6 +370,14 @@ def _claude_arm_path(env: dict[str, str]) -> str:
     return os.pathsep.join(p for p in path.split(os.pathsep) if p and p.lower() != shim)
 
 
+CLAUDE_ARM_HOST_ENV = (  # 桌面 app（Code tab）的 session 會把這組變數傳給被 spawn 的 claude，
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET")
+# 子 claude 因此去等宿主憑證、既不讀 ~/.claude/.credentials.json 也不認 API key，一律報 Not logged in
+# （實測 2026-10-25：user 幾十秒前才登入成功）。留著它們，補位前那一次真 CLI 重試必然再敗同一次。
+
+
 def _claude_env() -> dict[str, str]:
     """claude 審查臂 env（add-claude-arm、ADR-22）。剝**全** ANTHROPIC_* 對稱 _codex_env——
     BASE_URL 防路由回 driver 後端=又自審、AUTH_TOKEN/API_KEY 防殘留 proxy token 依 SDK 認證
@@ -380,7 +388,8 @@ def _claude_env() -> dict[str, str]:
     for key in list(env):
         if key.startswith("ANTHROPIC_"):
             env.pop(key, None)
-    env.pop("CLAUDECODE", None)  # 防 headless claude 臂繼承 driver 的 CLAUDECODE 誤認自己在開車（review m-1）
+    for key in ("CLAUDECODE", *CLAUDE_ARM_HOST_ENV):  # CLAUDECODE 防臂誤認自己在開車（review m-1）；其餘防宿主憑證接管
+        env.pop(key, None)
     api_key = _claude_arm_api_key()
     if api_key:
         env["ANTHROPIC_API_KEY"] = api_key
@@ -2727,6 +2736,37 @@ def _self_check() -> int:
         else:
             os.environ[CLAUDE_ARM_API_KEY_ENV] = _saved_ak
 
+    # 20c. 桌面 app 注入的宿主 env 不得傳給 claude 臂，否則子 claude 等宿主憑證、報 Not logged in，
+    #      主代理就跳去派 subagent 補位（實測 2026-10-25：user 幾十秒前才登入成功）。訂閱與 api-key 兩條路都要剝。
+    _saved_host = {k: os.environ.get(k) for k in CLAUDE_ARM_HOST_ENV}
+    try:
+        for _k in CLAUDE_ARM_HOST_ENV:
+            os.environ[_k] = "host-injected"
+        # 清單要罩住實測那 8 個：只斷言「元兇在清單上」抓不到別人從 tuple 裡刪掉一個（實測漏刪即 GREEN）
+        assert set(CLAUDE_ARM_HOST_ENV) == {
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_HOST_AUTH_ENV_VAR", "CLAUDE_CODE_HOST_SESSION_ID",
+            "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET"}, "20c：剝除清單與實測元兇不符"
+        _ce_sub = _claude_env()
+        assert not any(k in _ce_sub for k in CLAUDE_ARM_HOST_ENV), "20c：訂閱模式把宿主 env 傳下去了（臂會假稱未登入）"
+        _saved_ak2 = os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+        try:
+            os.environ[CLAUDE_ARM_API_KEY_ENV] = "sk-ant-test"
+            _ce_key = _claude_env()
+            assert _ce_key.get("ANTHROPIC_API_KEY") == "sk-ant-test", "20c：api-key 模式仍要注入 key"
+            assert not any(k in _ce_key for k in CLAUDE_ARM_HOST_ENV), "20c：api-key 模式也要剝宿主 env"
+        finally:
+            if _saved_ak2 is None:
+                os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+            else:
+                os.environ[CLAUDE_ARM_API_KEY_ENV] = _saved_ak2
+    finally:
+        for k, v in _saved_host.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     # 21. --merge-log（cut-prompt-duplication-and-grill-explore）：固定枚舉、排除 muse、ts 去重、缺檔不 crash
     with tempfile.TemporaryDirectory() as td:
         council_dir = Path(td) / ".rsx" / "run" / "council"
@@ -4468,7 +4508,7 @@ def _self_check() -> int:
                           "Verdict：**PROCEED**\n## 已讀證據（防偷懶）\n- scripts/council.py:162\n")["has_evidence"], \
         "93：範本 adversarial_review.md 要求的標題寫法被誤擋"
 
-    print("council.py self-check OK (93 cases passed)")
+    print("council.py self-check OK (94 cases passed)")
     return EXIT_OK
 
 
