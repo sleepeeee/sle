@@ -66,7 +66,9 @@ env | grep ^SLE_ | sort
 
 **主駕駛偵測**：看 `CLAUDECODE` env 三態——有 ＝ Claude Code 開車（召 codex＋gemini）；無且確認是 Codex ＝ Codex 開車（召 claude＋gemini）；都無法確認則 fail loud，要求顯式 `--arm`。**只認 `CLAUDECODE` 這個確切變數，不用 `CLAUDE_CODE_*` 前綴判斷**，Codex 環境也帶那些變數，會誤判成同源而自審。
 
-codex 臂未 pin 模型時走自動降級階梯（gpt-6-luna → Terra，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 exit 3，不會遞迴佔席位。
+codex 臂未 pin 模型時走自動降級階梯（gpt-6-luna → Terra，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
+
+**claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃 Anthropic API 儲值額度：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（改用 `~/.local/bin/claude.exe`）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。未設該變數時，claude 臂行為與從前逐字相同。外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 exit 3，不會遞迴佔席位。
 
 | exit code | 意義 |
 |---|---|

@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.50：研究 goal 收尾改成「結論審（雙臂≤2 輪）→收尾 drift-hunt→全新子代理終驗（對照逐條回覆表、核對數字、找沒審過的新宣稱）→鎖交付檔」，取代第三關雙臂審卡；check_goal_ledger 加 final-check、凍結後至少一次結論審、verdict 原值統計；council 記 verdict 原值、SCAN_ROOTS 路徑不存在就不派臂；沒有判定標準的題凍結題目計畫檔；研究 goal 不能用 claude -p。",
+  "description": "v0.8.51：claude 審查臂可改吃官方 API 儲值額度——設 SLE_CLAUDE_ARM_API_KEY 即注入 ANTHROPIC_API_KEY、拋開 Headroom shim（PATH 與已知候選兩處都摘掉，改用 ~/.local/bin/claude.exe）、跳過 claude 的 preflight 與修復，log 記一筆 billing=api_key 當錢包證據；未設該變數時行為逐字不變。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.50：研究 goal 收尾改成「結論審（雙臂≤2 輪）→收尾 drift-hunt→全新子代理終驗（對照逐條回覆表、核對數字、找沒審過的新宣稱）→鎖交付檔」，取代第三關雙臂審卡；check_goal_ledger 加 final-check、凍結後至少一次結論審、verdict 原值統計；council 記 verdict 原值、SCAN_ROOTS 路徑不存在就不派臂；沒有判定標準的題凍結題目計畫檔；研究 goal 不能用 claude -p。",
+      "description": "v0.8.51：claude 審查臂可改吃官方 API 儲值額度——設 SLE_CLAUDE_ARM_API_KEY 即注入 ANTHROPIC_API_KEY、拋開 Headroom shim（PATH 與已知候選兩處都摘掉，改用 ~/.local/bin/claude.exe）、跳過 claude 的 preflight 與修復，log 記一筆 billing=api_key 當錢包證據；未設該變數時行為逐字不變。",
       "source": "./",
       "category": "productivity"
     }

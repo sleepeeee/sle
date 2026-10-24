@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.50",
-  "description": "v0.8.47：council 的 Headroom 修復不再因逾時誤判失敗——修復上限 30s→90s，修復失敗後一律再複檢一次（proxy 真的健康才放行，required mode 仍 fail-loud）；exit 8 的訊息改為點名失敗步驟、證據與下一步指令，log 的 preflight_done 帶探針證據。"
+  "version": "0.8.51",
+  "description": "v0.8.51：claude 審查臂可改吃官方 API 儲值額度——設 SLE_CLAUDE_ARM_API_KEY 即注入 ANTHROPIC_API_KEY、拋開 Headroom shim（PATH 與已知候選兩處都摘掉，改用 ~/.local/bin/claude.exe）、跳過 claude 的 preflight 與修復，log 記一筆 billing=api_key 當錢包證據；未設該變數時行為逐字不變。"
 }

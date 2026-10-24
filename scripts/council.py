@@ -327,15 +327,45 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
     return argv
 
 
+CLAUDE_ARM_API_KEY_ENV = "SLE_CLAUDE_ARM_API_KEY"
+
+
+def _claude_arm_api_key() -> str:
+    """顯式 pin 的官方 API key。設了＝叫 claude 臂吃 Anthropic API 儲值額度，不走訂閱 OAuth／Headroom。
+    只認這一個專屬變數、不直接放行 `ANTHROPIC_API_KEY`：後者在本機可能是 driver 自己的 proxy 憑證，
+    放行等於讓審查臂回到駕駛的後端=自審（ADR-22 剝 ANTHROPIC_* 的理由照舊成立）。"""
+    return (os.environ.get(CLAUDE_ARM_API_KEY_ENV) or "").strip()
+
+
+def _claude_arm_path(env: dict[str, str]) -> str:
+    """claude 臂要用的 PATH。api-key 模式把 shim 目錄摘掉：shim 會用 `--settings` 把端點蓋回
+    Headroom，proxy 有起來就照樣扣訂閱額度，key 帶了也白帶（假綠）。未設 key 時 PATH 原樣。"""
+    path = env.get("PATH") or ""
+    if not _claude_arm_api_key():
+        return path
+    home = _safe_home()
+    if home is None:
+        return path
+    shim = str(Path(home) / ".local" / "shims").lower()
+    return os.pathsep.join(p for p in path.split(os.pathsep) if p and p.lower() != shim)
+
+
 def _claude_env() -> dict[str, str]:
     """claude 審查臂 env（add-claude-arm、ADR-22）。剝**全** ANTHROPIC_* 對稱 _codex_env——
     BASE_URL 防路由回 driver 後端=又自審、AUTH_TOKEN/API_KEY 防殘留 proxy token 依 SDK 認證
-    優先序覆蓋 OAuth 打官方得 401；claude 臂純依 shim/headroom Claude profile 或 ~/.claude.json OAuth。"""
+    優先序覆蓋 OAuth 打官方得 401；claude 臂純依 shim/headroom Claude profile 或 ~/.claude.json OAuth。
+    例外：設了 `SLE_CLAUDE_ARM_API_KEY` 時改用該 key 直打官方（計費落在 API 儲值額度），
+    此時不置頂 shim、不設 required mode——那條路根本沒有 Headroom 可繞。"""
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("ANTHROPIC_"):
             env.pop(key, None)
     env.pop("CLAUDECODE", None)  # 防 headless claude 臂繼承 driver 的 CLAUDECODE 誤認自己在開車（review m-1）
+    api_key = _claude_arm_api_key()
+    if api_key:
+        env["ANTHROPIC_API_KEY"] = api_key
+        env[COUNCIL_NESTED_ENV] = "1"
+        return env
     home = _safe_home()
     if home is not None:
         shim_dir = Path(home) / ".local" / "shims"
@@ -369,6 +399,8 @@ def _safe_home() -> str | None:
 def _known_binary_candidates(name: str) -> list[Path]:
     """Return known local install candidates before any PATH scan."""
     if name in ("codex", "claude"):
+        if name == "claude" and _claude_arm_api_key():
+            return []  # api-key 模式不能要 shim：它用 --settings 把端點蓋回 Headroom，key 帶了照扣訂閱（假綠）。讓它落回 PATH 上的真 CLI。
         home = _safe_home()
         if home is None:
             return []
@@ -719,6 +751,8 @@ def _headroom_port(arm: str) -> int:
 
 
 def _arm_uses_headroom(arm: str) -> bool:
+    if arm == "claude" and _claude_arm_api_key():
+        return False  # api-key 模式直打官方，18787 那條 Headroom 路由與它無關，探針/修復一律跳過
     return _headroom_port(arm) > 0
 
 
@@ -1680,6 +1714,9 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     `IDLE_TIMEOUT_S` 才中止（exit 7）。不套 60s 早夭（沿用既有決定）。owned process lease
     保證中止或正常結束時都連子孫一起收回，收不回就 PAUSE。"""
     claude_env = _claude_env()
+    claude_env["PATH"] = _claude_arm_path(claude_env)
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude", "status": "billing_mode",
+               "billing": "api_key" if _claude_arm_api_key() else "shim_oauth"})
     claude_bin = _resolve_trusted_binary("claude", claude_env.get("PATH"))
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
@@ -2641,6 +2678,34 @@ def _self_check() -> int:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+    # 20b. claude 臂 api-key 模式（設 SLE_CLAUDE_ARM_API_KEY 時計費落官方 API 儲值額度，不走訂閱 OAuth／Headroom）
+    _saved_ak = os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+    try:
+        os.environ[CLAUDE_ARM_API_KEY_ENV] = "  sk-ant-test  "
+        _ce_ak = _claude_env()
+        assert _ce_ak["ANTHROPIC_API_KEY"] == "sk-ant-test", "20b：去空白後注入 ANTHROPIC_API_KEY"
+        _ce_ak["PATH"] = str(Path.home() / ".local" / "shims") + os.pathsep + "C:/real/cli"
+        assert _claude_arm_path(_ce_ak) == "C:/real/cli", "20b：api-key 模式把 shim 從 PATH 摘掉（否則仍扣訂閱）"
+        assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce_ak, "20b：api-key 模式不設 required mode（無 Headroom 可繞）"
+        assert _ce_ak.get(COUNCIL_NESTED_ENV) == "1", "20b：api-key 模式仍要帶巢狀防遞迴旗標"
+        assert _arm_uses_headroom("claude") is False, "20b：api-key 模式跳過 claude 的 Headroom preflight"
+        assert _arm_uses_headroom("codex") is True, "20b：api-key 模式不影響 codex 臂"
+        # 實測踩過的坑：只摘 PATH 裡的 shim 沒用，_known_binary_candidates 寫死 shim 會先贏 → 還是扣訂閱
+        assert _known_binary_candidates("claude") == [], "20b：api-key 模式不得把 shim 當 claude 的已知候選"
+        assert any("shims" in str(p).lower() for p in _known_binary_candidates("codex")), \
+            "20b：api-key 模式只影響 claude，codex 照舊用 shim 走 Headroom"
+        os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+        assert _arm_uses_headroom("claude") is True, "20b：未設 api-key 時 claude 仍走 Headroom"
+        assert "ANTHROPIC_API_KEY" not in _claude_env(), "20b：未設 api-key 不得憑空注入 key"
+        assert _claude_arm_path(_ce_ak) == _ce_ak["PATH"], "20b：未設 api-key 時 PATH 原樣（shim 照走）"
+        assert any("shims" in str(p).lower() for p in _known_binary_candidates("claude")), \
+            "20b：未設 api-key 時 shim 仍是 claude 的首選（訂閱模式不得被改到）"
+    finally:
+        if _saved_ak is None:
+            os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+        else:
+            os.environ[CLAUDE_ARM_API_KEY_ENV] = _saved_ak
 
     # 21. --merge-log（cut-prompt-duplication-and-grill-explore）：固定枚舉、排除 muse、ts 去重、缺檔不 crash
     with tempfile.TemporaryDirectory() as td:
