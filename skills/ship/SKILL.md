@@ -24,7 +24,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 兩者皆執行 |
-| 6 | **產出捕捉 + commit** | Finding/ADR/REF、status.md、log.md 寫完再 commit |
+| 6 | **產出捕捉 + commit** | Finding/ADR/REF、status.md、log.md 寫完再 commit；commit 已在 main 且已推上遠端 |
 | 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
 
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
@@ -93,6 +93,14 @@ git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
 
 - **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身的五份檔案同步規則見 `C:/sle/AGENTS.md`（沒 bump 等於沒發布，description 要與最終實作核對過）。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
+- **commit 落點**（commit 後必跑，結果要進出口那一句）：在剛 commit 的那個 repo 跑
+
+  ```bash
+  git merge-base --is-ancestor HEAD main && echo "在 main" || echo "不在 main：分發版還沒拿到這次改動"
+  git rev-list --count origin/main..HEAD   # 0 = 已推上遠端
+  ```
+
+  兩行都合格才算「已發布」，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。在 desktop app 開的 worktree 分支上 ship 時，第一行多半不合格——先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge。查無本地 `main` 或 `origin/main` → 換 `origin/HEAD` 並在出口那行註明用的是哪一個。
 
 ## 7. 兜底索引
 
@@ -108,4 +116,4 @@ exit 3 = 撞上 hook 背景索引，等 60–90 秒重試一次；exit 0／1 = �
 
 ## 出口
 
-一句話：做了什麼、結果、有沒踩坑、留了哪些追溯；再加一句 retro（哪裡做不好、下次怎麼改）。
+一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（在不在 main、有沒有推上遠端，照第 6 步的實際輸出寫）；再加一句 retro（哪裡做不好、下次怎麼改）。

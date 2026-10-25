@@ -1,7 +1,7 @@
 {
   "name": "sle",
-  "version": "0.8.56",
-  "description": "v0.8.56：claude 臂的 spawn／憑證來源／plugin 載入三項補上可執行證據——`council.py --live-arm --cwd <cwd>` 用派工時同一支 _run_claude 真呼一次，拿 CLI 自報的 init 事件對帳（設了 key 就必須自報 ANTHROPIC_API_KEY、model 必須含 pin 的家族、plugins 必須是 list），任一不對就 exit 3。會花錢（實測單次 US$0.216），離線 --self-check 永不呼叫它，由 self-check 20h 守門。",
+  "version": "0.8.57",
+  "description": "v0.8.57：ship 第 6 步 commit 後補上「commit 落點」檢查——`git merge-base --is-ancestor HEAD main` 要通過、`git rev-list --count origin/main..HEAD` 要為 0，兩行都合格才算已發布，實際輸出要寫進出口那一句；在 desktop app 的 worktree 分支上 ship 時要走 app 的同步／合併流程再重驗，不以「commit 成功」當「已發布」（F-042：spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。",
   "skills": "./skills/",
   "hooks": "./hooks/claude-codex-hooks.json"
 }
