@@ -414,8 +414,10 @@ def _claude_arm_api_key() -> str:
 
 
 def _claude_arm_path(env: dict[str, str]) -> str:
-    """claude 臂要用的 PATH。api-key 模式把 shim 目錄摘掉：shim 會用 `--settings` 把端點蓋回
-    Headroom，proxy 有起來就照樣扣訂閱額度，key 帶了也白帶（假綠）。未設 key 時 PATH 原樣。"""
+    """claude 臂要用的 PATH。api-key 模式把 shim 目錄摘掉——理由**不是**「不摘 key 就不吃效」：
+    實測 2026-10-25 shim 留在 PATH 時 key 照樣吃效（假鑰被官方退回、真鑰成功 $0.0062，走
+    shim→18787→官方）。摘它是為了不讓臂的成敗依賴 Headroom proxy 活不活——proxy 沒起來時 shim
+    直接 exit 1，那次審查就在測 proxy 而不是測審查。未設 key 時 PATH 原樣。"""
     path = env.get("PATH") or ""
     if not _claude_arm_api_key():
         return path
@@ -491,7 +493,7 @@ def _known_binary_candidates(name: str) -> list[Path]:
     """Return known local install candidates before any PATH scan."""
     if name in ("codex", "claude"):
         if name == "claude" and _claude_arm_api_key():
-            return []  # api-key 模式不能要 shim：它用 --settings 把端點蓋回 Headroom，key 帶了照扣訂閱（假綠）。讓它落回 PATH 上的真 CLI。
+            return []  # api-key 模式不要 shim 當候選：摘 shim 的真正理由見 `_claude_arm_path` docstring（不是「不摘 key 就不吃效」）。讓它落回 PATH 上的真 CLI。
         home = _safe_home()
         if home is None:
             return []
