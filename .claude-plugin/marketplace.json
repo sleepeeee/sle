@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.60：ship 第 6 步的 commit 落點改綁「遠端的」分發分支，治 F-042 的換皮假綠——舊的 @{u}..HEAD 綁的是目前分支的 upstream，在 worktree 分支上施工再推同名遠端分支時它報 0、遠端 main 卻仍是舊的（雙臂審查兩席各自實測重現，@{u} 未加引號在 PowerShell 還會先噴 ParserError）。改成 git merge-base --is-ancestor HEAD origin/main 直接看 exit code（0 過／1 未拿到／128 無該 ref），分發分支名靠 git symbolic-ref refs/remotes/origin/HEAD 取實名、main 與 master 都取不到就 fail loud，純本地 repo 靠 git remote get-url origin（空輸出 exit 2）辨別。第四行不加 && echo || echo 糖衣：尾部有 || 時 exit 恆為 0，且 &&／|| 在 Windows PowerShell 5.1 會整行 ParserError。另外歸檔改成 archive 前先驗落點、出口區分「已推上分發分支」與「已發布」（後者要對四宿主快取 hash）。四行檢查在 Git Bash、pwsh 7、Windows PowerShell 5.1 三個 shell 對 C:/sle 與假綠暫存 repo 都實跑過。",
+  "description": "v0.8.61：修 council 讀取邊界守門的假綠——_scan_roots_declared 與 _scan_roots_problems 各持一份標籤正則、前綴都不認得 # 開頭的 markdown 標題，主 session 手組的「## SCAN_ROOTS（只能在這些根目錄下…）」被判定為未宣告，只印 [SCAN-ROOTS-MISSING] 警告照樣派發，整輪審查的讀取邊界等於沒有機器約束（2026-10-25 雙臂審查實測）。修法是把兩份正則收成一份 SCAN_ROOTS_LINE_RE：前綴加 # 與 *、分隔符改為可省（標題寫法用（）不用：），宣告判定與控制字元／路徑檢查從此認同一種寫法。self-check 補 4 條斷言：標題寫法算已宣告、標題＋無分隔符算已宣告、標題寫法也要跑控制字元檢查、標題寫法無路徑仍算缺失。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.60：ship 第 6 步的 commit 落點改綁「遠端的」分發分支，治 F-042 的換皮假綠——舊的 @{u}..HEAD 綁的是目前分支的 upstream，在 worktree 分支上施工再推同名遠端分支時它報 0、遠端 main 卻仍是舊的（雙臂審查兩席各自實測重現，@{u} 未加引號在 PowerShell 還會先噴 ParserError）。改成 git merge-base --is-ancestor HEAD origin/main 直接看 exit code（0 過／1 未拿到／128 無該 ref），分發分支名靠 git symbolic-ref refs/remotes/origin/HEAD 取實名、main 與 master 都取不到就 fail loud，純本地 repo 靠 git remote get-url origin（空輸出 exit 2）辨別。第四行不加 && echo || echo 糖衣：尾部有 || 時 exit 恆為 0，且 &&／|| 在 Windows PowerShell 5.1 會整行 ParserError。另外歸檔改成 archive 前先驗落點、出口區分「已推上分發分支」與「已發布」（後者要對四宿主快取 hash）。四行檢查在 Git Bash、pwsh 7、Windows PowerShell 5.1 三個 shell 對 C:/sle 與假綠暫存 repo 都實跑過。",
+      "description": "v0.8.61：修 council 讀取邊界守門的假綠——_scan_roots_declared 與 _scan_roots_problems 各持一份標籤正則、前綴都不認得 # 開頭的 markdown 標題，主 session 手組的「## SCAN_ROOTS（只能在這些根目錄下…）」被判定為未宣告，只印 [SCAN-ROOTS-MISSING] 警告照樣派發，整輪審查的讀取邊界等於沒有機器約束（2026-10-25 雙臂審查實測）。修法是把兩份正則收成一份 SCAN_ROOTS_LINE_RE：前綴加 # 與 *、分隔符改為可省（標題寫法用（）不用：），宣告判定與控制字元／路徑檢查從此認同一種寫法。self-check 補 4 條斷言：標題寫法算已宣告、標題＋無分隔符算已宣告、標題寫法也要跑控制字元檢查、標題寫法無路徑仍算缺失。",
       "source": "./",
       "category": "productivity"
     }

@@ -169,7 +169,9 @@ def _ledger_fields(prompt: str, verdict_text: str) -> dict:
             "has_evidence": evidence_ok(verdict_text)}
 
 
-SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>*\-]*\**SCAN_ROOTS\**\s*[：:=]\s*(.*)$")
+# 前綴含 `#`：手組 prompt 常寫成 markdown 標題 `## SCAN_ROOTS（...）`（2026-10-25 事故，兩關一起靜默）。
+# 分隔符可省：標題寫法用 `（）` 而非 `：` 接說明。宣告與檢查必須認同一種寫法，故兩關共用這一份。
+SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>#*\-]*\**SCAN_ROOTS\**\s*[：:=]?\s*(.*)$")
 ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s；;，,、。：（）()「」『』【】\[\]<>`'\"’”]+")
 
 
@@ -211,7 +213,7 @@ def _scan_roots_declared(prompt: str) -> bool:
     模板被截斷有兩種形態：整段消失、或標籤留著而下面的路徑清單被截掉。兩種守門都等於沒跑——不能靜默當通過。"""
     lines = prompt.splitlines()
     for i, line in enumerate(lines):
-        if not re.match(r"^[-*?>\s]*\**SCAN_ROOTS", line.rstrip("\r")):
+        if not SCAN_ROOTS_LINE_RE.match(line.rstrip("\r")):
             continue
         region = [line]
         for nxt in lines[i + 1:]:
@@ -4707,6 +4709,15 @@ def _self_check() -> int:
     assert not _scan_roots_declared("SCAN_ROOTS：\n背景任務如下\n"), "93：有標籤但一條路徑也沒有，仍算整段缺失"
     assert not _scan_roots_declared("- **SCAN_ROOTS**：（見下）\n這行被截斷了\n"), "93：粗體標籤＋無條列路徑"
     assert _scan_roots_declared("- SCAN_ROOTS：\n  - C:/sle/scripts\n"), "93：路徑寫在緊接的條列行也要算"
+    # 2026-10-25 事故：正則前綴不認 `#`，主 session 手組的 `## SCAN_ROOTS（...）` 判定為未宣告，
+    # 只印警告照樣派發——邊界檢查整輪靜默沒跑。標題寫法兩關都要認。
+    assert _scan_roots_declared("## SCAN_ROOTS（只能在這些根目錄下讀取）\n- C:/sle/scripts\n"), \
+        "93：markdown 標題寫法要算已宣告"
+    assert _scan_roots_declared("### **SCAN_ROOTS** 讀取範圍\n- C:/sle/scripts\n"), \
+        "93：標題＋無 `：` 分隔符也要算已宣告"
+    assert len(_scan_roots_problems("## SCAN_ROOTS（讀取範圍）\n- C:/x\ty\n")[0]) == 1, \
+        "93：標題寫法也要跑控制字元檢查"
+    assert not _scan_roots_declared("## SCAN_ROOTS（讀取範圍）\n被截斷了\n"), "93：標題寫法無路徑仍算缺失"
     assert not _ledger_fields("本輪題號：題1\n", "Verdict：**PROCEED**\n本報告不含已讀證據\n")["has_evidence"], \
         "93：arm 端自簽報告（只在句子裡提四個字）不能算讀過證據"
     assert _ledger_fields("本輪題號：題1\n",
