@@ -43,6 +43,8 @@ python hooks/test_post_tool_use_index.py
 
 只有改動 pointer/routing 才追加 `python scripts/pointer_check.py`；它需要外部 `agent-reach`。self-check 只涵蓋被測分支，不代表每個宿主載入或外部服務 runtime 都已通過。
 
+只有動到 claude 臂的 spawn／憑證／plugin 載入才追加（**會花錢，實測單次約 US$0.22**，離線 self-check 不含它）：`python scripts/council.py --live-arm --cwd C:/sle_speace`。`--cwd` 照上方鐵則指 `C:/sle_speace`，指到本體一樣會生出 `C:/sle/.rsx/run/`。
+
 ## 資料、秘密與工作樹
 
 - 不提交 plugin cache、`.env`、token、hook log、`.rsx/run/` 或其他生成物；Gemini 的 source 不可直接 link，必須依 `hooks/README.md` 的 staging 邊界驗證。

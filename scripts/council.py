@@ -1908,6 +1908,57 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     result.exit = 0
 
 
+LIVE_ARM_PROBE_PROMPT = "不要使用任何工具，也不要讀檔。只回覆這五個字：PROBE-OK"
+
+
+def _live_arm_probe(cwd: Path) -> int:
+    """`--live-arm`：真呼一次 claude 臂，補離線 self-check stub 掉的三件事——能不能 spawn、
+    憑證來源對不對、plugin 層有沒有載起來。走的是派工時同一支 `_run_claude`，測的就是真路。
+    **花錢**：單次約 US$0.43，扣訂閱附的 Claude Platform API 促銷額度；離線 self-check 永不呼叫本函式。"""
+    result = _ArmResult()
+    try:
+        _run_claude(LIVE_ARM_PROBE_PROMPT, cwd, result)
+    except _ArmLifecycleFailure as exc:
+        print(f"[LIVE-ARM][FAIL] spawn／收回失敗：{exc}", file=sys.stderr)
+        return EXIT_PAUSE
+    except _ArmUnavailable as exc:
+        print(f"[LIVE-ARM][FAIL] 臂起不來：{exc}", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    init = _claude_init_event(result.raw_stdout)
+    if not init:
+        print("[LIVE-ARM][FAIL] 沒有 init 事件——CLI 沒正常起來，spawn 層就是壞的", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    src = str(init.get("apiKeySource") or "")
+    model = str(init.get("model") or "")
+    plugins = init.get("plugins")
+    problems = []
+    if _claude_arm_api_key() and src != "ANTHROPIC_API_KEY":
+        problems.append(f"設了 key 但 CLI 自報 apiKeySource={src or '（無）'}——很可能還在扣訂閱 OAuth")
+    if CLAUDE_ARM_MODEL not in model:
+        problems.append(f"宣告席位 {CLAUDE_ARM_MODEL} 但 CLI 自報 model={model or '（無）'}——pin 沒生效")
+    if not isinstance(plugins, list):
+        problems.append(f"plugins 欄位是 {type(plugins).__name__} 不是 list——plugin 層沒載起來")
+    names = [str(p.get("name")) for p in plugins if isinstance(p, dict)] if isinstance(plugins, list) else []
+    cost = (result.token_usage or {}).get("total_cost_usd")
+    if cost is None:  # total_cost_usd 落在 result 事件頂層、不在 usage 裡
+        for _line in result.raw_stdout.splitlines():
+            if '"total_cost_usd"' in _line:
+                try:
+                    cost = json.loads(_line.strip()).get("total_cost_usd")
+                except (ValueError, TypeError):
+                    pass
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude", "status": "live_arm_probe",
+               "api_key_source": src, "model": model, "plugin_count": len(names),
+               "sle_plugin": "sle" in names, "claude_code_version": str(init.get("claude_code_version") or ""),
+               "cost_usd": cost, "problems": problems or None})
+    print(f"[LIVE-ARM] spawn OK｜apiKeySource={src or '（無）'}｜model={model or '（無）'}｜"
+          f"plugins={len(names)}（含 sle：{'是' if 'sle' in names else '否'}）｜"
+          f"claude {init.get('claude_code_version')}｜cost_usd={cost}")
+    for _p in problems:
+        print(f"[LIVE-ARM][FAIL] {_p}", file=sys.stderr)
+    return EXIT_OK if not problems else EXIT_UNAVAILABLE
+
+
 # ---- 主 dispatch ----
 def _run_one(
     arm: str, prompt: str, cwd: Path, result: _ArmResult,
@@ -2751,7 +2802,7 @@ def _self_check() -> int:
 
     # 16-20g. claude 臂（add-claude-arm、ADR-22）。pure-parse 之外，20b–20g 已覆蓋 env 剝除、
     # argv pin、錢包兩條路、key 讀序與真註冊表來回、init 自報解讀；仍未自動化的是 spawn／auth／
-    # plugin 載入——那三項要真呼 claude，留每次派工的 live log 與 arm_selfreport 當證據。
+    # plugin 載入——那三項由 `--live-arm` 探針補（見 20h）：要顯式開關、會花錢，離線 self-check 不跑。
     _v, _u, _e = _parse_claude_json('{"result":"審查通過","usage":{"input_tokens":5},"is_error":false}')
     assert _v == "審查通過" and _u == {"input_tokens": 5} and _e is False, "claude parse: 正常含巢狀 usage"
     _v, _u, _e = _parse_claude_json('{"result":"Not logged in","is_error":true}')
@@ -3444,6 +3495,22 @@ def _self_check() -> int:
         "5.22：階梯第一級 SHALL 顯式指定 Luna"
     assert "gpt-5.6-sol" not in _module_level_src, \
         "5.22：council.py 自動路由不得含 Sol"
+
+    # 20h. claude 臂的 spawn／auth／plugin 三項由 --live-arm 探針覆蓋（花錢、需顯式開關，不自動跑）。
+    # 離線這幾條只驗「探針在、旗標有宣告、旗標有接到分派、只有那一條路進得去」；
+    # 真證據要人顯式喊 --live-arm。needle 一律串接：本檔到處含這些字串，直接寫會把自己算進去
+    # （2026-10-25 突變測試實測：不串接時「探針被刪掉」與「旗標被摘掉」兩種破壞都照綠）。
+    _probe_def = "def _live_arm_probe" + "(cwd: Path) -> int:"
+    _probe_call = "_live_arm_probe" + "("
+    _flag_decl = 'ap.add_argument("' + '--live-arm"'
+    assert _probe_def in _council_text, "20h：--live-arm 探針函式不見了"
+    assert _flag_decl in _council_text, "20h：--live-arm 沒在 argparse 宣告，探針變成死碼"
+    assert "if a.live_" + "arm:" in _council_text, "20h：旗標沒接到分派，喊了也不會跑"
+    assert _council_text.count(_probe_call) == 2, \
+        f"20h：探針應只有 def 與分派兩處，got {_council_text.count(_probe_call)} 處"
+    _sc_only = _council_text[_self_check_start:_council_text.index("def main(")]  # self-check 本體，不含 main
+    assert _probe_call not in _sc_only, \
+        "20h：self-check 裡出現了探針呼叫——離線跑 --self-check 會偷偷花錢"
 
     # 48b. 行為測試（review M-3）：上面幾條只比對常數，擋不住「run_arm 忘了把第一級傳下去」
     # 這種回歸——那正是 2026-08-22～09-19 之間實際發生過的事。這條**不覆寫 MODEL_LADDER**，
@@ -4676,12 +4743,17 @@ def main() -> int:
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--live-arm", action="store_true",
+                    help="真呼一次 claude 臂探針（**會花錢**，單次約 US$0.43，扣訂閱附的 Platform API 促銷額度）："
+                         "驗 spawn／憑證來源／plugin 載入——離線 self-check stub 掉、驗不到的那三項。需 --cwd。")
     ap.add_argument("--merge-log", action="store_true",
                     help="把 per-arm log 合併進 master log.jsonl（程式碼原生實作，只需 --cwd）。"
                          "cut-prompt-duplication-and-grill-explore 加")
     a = ap.parse_args()
     if a.self_check:
         return _self_check()
+    if a.live_arm:
+        return _live_arm_probe(Path(a.cwd).resolve())
     if a.merge_log:
         return _merge_log(Path(a.cwd).resolve())
     if not a.arm or not a.prompt_file:
