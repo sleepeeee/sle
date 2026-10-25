@@ -23,8 +23,10 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 - gemini：`agy --output-format stream-json -p <prompt>` via stdlib
   `subprocess.Popen`。JSONL events 即時 tee 到 live log、`result.response` 作 verdict。
   不傳 `--print-timeout`（agy 預設 0＝等到做完），否則 agy 自己會在固定秒數砍掉還在產出的臂。
-- claude：`claude -p --output-format stream-json --verbose` 吃 stdin，事件即時 tee 到 live log，
+- claude：`claude -p --output-format stream-json --verbose --no-session-persistence
+  --model sonnet --effort xhigh` 吃 stdin，事件即時 tee 到 live log，
   最後一行 result envelope 作 verdict；owned process lease 保證中止時連子孫一起收回。
+  模型與 effort 由 `CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT` 釘死，不吃駕駛 ~/.claude/settings.json。
 
 ## 時間型截斷（2026-09-29 起只剩一種）
 三臂都**沒有總時長上限**：只要 live log／stdout 事件在長，就一直跑到做完。唯一的時間型截斷是
@@ -81,6 +83,10 @@ effort）。第一級命中可換級失敗類別（exit
 - SLE_CODEX_MODEL_LADDER=""      已退役；非空值會被忽略並提示。自動階梯固定 Luna/xhigh → Terra/xhigh
 - SLE_CODEX_TIMEOUT_S／SLE_CODEX_MIN_RUNG_S  已退役（2026-09-29，總時長上限與階梯預算一起移除）；
                                  設了會印 `[TIMEOUT-DEPRECATED]` 提示後忽略
+- SLE_CLAUDE_ARM_API_KEY=""      claude 臂改吃訂閱附的 Claude Platform API 額度（見 `_claude_arm_api_key`）：
+                                 設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 的
+                                 Headroom 預檢。env 查無會回查 User 層註冊表（桌面 app 繼承不到 User 層 env）；
+                                 設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth（argv 不變，只差錢包與 PATH）
 - SLE_HEADROOM_ROUTE_SSOT=""     Headroom route 的 PowerShell SSOT 絕對路徑；設定時
                                  `run_arm` 在階梯迴圈外執行一次 preflight（`_preflight_arm`／
                                  `_repair_headroom`）確認/修復 codex／claude 臂的 Headroom port
@@ -350,11 +356,30 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
 CLAUDE_ARM_API_KEY_ENV = "SLE_CLAUDE_ARM_API_KEY"
 
 
+def _claude_arm_key_from_registry() -> str:
+    """os.environ 查無 key 時補讀 User 層註冊表（HKCU\\Environment）。
+    實測 2026-10-25：桌面 app（Code tab）在金鑰建立前就開著了，User 層環境變數進不到它、也進不到它之後
+    開的每個 session；只讀 os.environ 就會判定「沒設 key」、照扣訂閱額度並留下 billing=shim_oauth＝假綠。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return str(winreg.QueryValueEx(key, CLAUDE_ARM_API_KEY_ENV)[0] or "")
+    except OSError:  # 查無該值／無權限／非 Windows：視為沒設，走訂閱那條
+        return ""
+
+
 def _claude_arm_api_key() -> str:
-    """顯式 pin 的官方 API key。設了＝叫 claude 臂吃 Anthropic API 儲值額度，不走訂閱 OAuth／Headroom。
+    """顯式 pin 的官方 API key。設了＝叫 claude 臂吃訂閱附的 Claude Platform API 額度（Max 5x 每月 $100 促銷額度，
+    2026-10-25 實測從該額度扣、非訂閱 OAuth），不走訂閱 OAuth／Headroom。
+    讀序：process env → User 層註冊表；**設成空字串是明言關掉**，此時不回查註冊表（不必重開 app 就能切回訂閱）。
     只認這一個專屬變數、不直接放行 `ANTHROPIC_API_KEY`：後者在本機可能是 driver 自己的 proxy 憑證，
     放行等於讓審查臂回到駕駛的後端=自審（ADR-22 剝 ANTHROPIC_* 的理由照舊成立）。"""
-    return (os.environ.get(CLAUDE_ARM_API_KEY_ENV) or "").strip()
+    # 正規化只放在這個唯一消費點：兩個來源（env／註冊表）都收斂到這裡，stub 掉來源也漏不掉
+    if CLAUDE_ARM_API_KEY_ENV in os.environ:
+        return (os.environ.get(CLAUDE_ARM_API_KEY_ENV) or "").strip()
+    return _claude_arm_key_from_registry().strip()
 
 
 def _claude_arm_path(env: dict[str, str]) -> str:
@@ -382,13 +407,19 @@ def _claude_env() -> dict[str, str]:
     """claude 審查臂 env（add-claude-arm、ADR-22）。剝**全** ANTHROPIC_* 對稱 _codex_env——
     BASE_URL 防路由回 driver 後端=又自審、AUTH_TOKEN/API_KEY 防殘留 proxy token 依 SDK 認證
     優先序覆蓋 OAuth 打官方得 401；claude 臂純依 shim/headroom Claude profile 或 ~/.claude.json OAuth。
-    例外：設了 `SLE_CLAUDE_ARM_API_KEY` 時改用該 key 直打官方（計費落在 API 儲值額度），
-    此時不置頂 shim、不設 required mode——那條路根本沒有 Headroom 可繞。"""
+    例外：設了 `SLE_CLAUDE_ARM_API_KEY`（env 或 User 層註冊表，見 `_claude_arm_api_key`）時改用該 key
+    直打官方，計費落在訂閱附的 Claude Platform API 額度（非另行儲值）——實測 2026-10-25 於桌面 app 內 spawn：
+    $100 促銷額度 100.00→99.56、
+    `total_cost_usd` 0.4315，官方 FAQ「桌面 app 發起的也算 Claude Code 用量、even with `-p` 吃不到額度」
+    在帶 key 時不成立。此時不置頂 shim、不設 required mode——那條路根本沒有 Headroom 可繞。"""
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("ANTHROPIC_"):
             env.pop(key, None)
-    for key in ("CLAUDECODE", *CLAUDE_ARM_HOST_ENV):  # CLAUDECODE 防臂誤認自己在開車（review m-1）；其餘防宿主憑證接管
+    # CLAUDECODE 防臂誤認自己在開車（review m-1）；其餘防宿主憑證接管。
+    # CLAUDE_CODE_EFFORT_LEVEL 官方優先於 `--effort`：不剝的話駕駛 shell profile 設一個 low
+    # 就把席位靜默降級，而 log 查不出來（review 2026-10-25 #1）。
+    for key in ("CLAUDECODE", "CLAUDE_CODE_EFFORT_LEVEL", *CLAUDE_ARM_HOST_ENV):
         env.pop(key, None)
     api_key = _claude_arm_api_key()
     if api_key:
@@ -1731,10 +1762,35 @@ def _write_trace(cwd: Path, arm: str, prompt: str, result: _ArmResult, status: s
         return ""
 
 
+CLAUDE_ARM_MODEL = "sonnet"   # 別拿掉：不 pin 就吃 ~/.claude/settings.json 的 model（本機是 opus）——
+# 席位該花多少與跑什麼模型，不能跟著駕駛自己的偏好漂移。用別名而非型號：CLI 永遠解析成該家族最新版。
+CLAUDE_ARM_EFFORT = "xhigh"   # 合法值 low/medium/high/xhigh/max（實測 --effort 亂填會被忽略並用預設）。
+# 審查席要的是想得深，不是省 token；要降先降這格。
+
+
 def _claude_argv(claude_bin: str) -> list[str]:
     # stream-json 才有 mid-run 事件讓閒置看門狗判斷死活（舊 `json` 格式做完才一次吐）；
     # `-p` 模式下 stream-json 必須搭 `--verbose`，否則 CLI 直接報錯退出（2026-09-29 實測）。
-    return [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+    return [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+            "--model", CLAUDE_ARM_MODEL, "--effort", CLAUDE_ARM_EFFORT]
+
+
+def _claude_init_event(raw: str) -> dict:
+    """取 stream-json 第一條 init 事件——CLI 在裡面自報 `apiKeySource` 與 `model`。
+
+    這是**唯一**能反駁「council 自稱在用 key／在用 pin 的模型」的證據來源：
+    `status=billing_mode` 那筆是 spawn 前用我們自己的狀態算的，PATH 過濾壞了照樣寫 api_key。"""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict) and obj.get("subtype") == "init":
+            return obj
+    return {}
 
 
 def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
@@ -1809,6 +1865,22 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     live_err.close()
     result.raw_stdout = "".join(stdout_lines)
     result.raw_stderr = "".join(stderr_lines)
+    # 拿 CLI 的自報對帳我們自己的宣稱（上面那筆 billing_mode 是 spawn 前自己算的，不是證據）：
+    # 宣告用 key 就必須看到 apiKeySource=ANTHROPIC_API_KEY；宣告 sonnet 席位，model 就要含這個家族名
+    _init = _claude_init_event(result.raw_stdout)
+    if _init:
+        _src = str(_init.get("apiKeySource") or "")
+        _model = str(_init.get("model") or "")
+        _bad = []
+        if _claude_arm_api_key() and _src != "ANTHROPIC_API_KEY":
+            _bad.append(f"宣告用 key 但 CLI 自報 apiKeySource={_src or '（無）'}——很可能還在扣訂閱 OAuth")
+        if CLAUDE_ARM_MODEL not in _model:
+            _bad.append(f"宣告席位 {CLAUDE_ARM_MODEL} 但 CLI 自報 model={_model or '（無）'}——pin 沒生效")
+        _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude",
+                   "status": "arm_selfreport", "api_key_source": _src, "model": _model,
+                   "mismatch": _bad or None})
+        for _m in _bad:
+            print(f"[ARM-SELFREPORT-MISMATCH: claude] {_m}", file=sys.stderr)
     result.recovery = {
         "owner": "claude",
         "scope": lease.scope,
@@ -2677,8 +2749,9 @@ def _self_check() -> int:
         SLE_CODEX_REASONING_EFFORT = _orig_codex_effort
         SLE_CODEX_PROFILE = _orig_codex_profile
 
-    # 16-20. claude 臂 _parse_claude_json（add-claude-arm、ADR-22）。只驗 pure-parse——
-    # claude 臂整合層（spawn/auth/plugin/早夭）未經自動化覆蓋、需真呼 claude、留 ship 實測。
+    # 16-20g. claude 臂（add-claude-arm、ADR-22）。pure-parse 之外，20b–20g 已覆蓋 env 剝除、
+    # argv pin、錢包兩條路、key 讀序與真註冊表來回、init 自報解讀；仍未自動化的是 spawn／auth／
+    # plugin 載入——那三項要真呼 claude，留每次派工的 live log 與 arm_selfreport 當證據。
     _v, _u, _e = _parse_claude_json('{"result":"審查通過","usage":{"input_tokens":5},"is_error":false}')
     assert _v == "審查通過" and _u == {"input_tokens": 5} and _e is False, "claude parse: 正常含巢狀 usage"
     _v, _u, _e = _parse_claude_json('{"result":"Not logged in","is_error":true}')
@@ -2690,6 +2763,15 @@ def _self_check() -> int:
     # envelope 守衛（gemini C-1）：尾部非-result-envelope JSON 行（如 shim 洩漏）不得劫走 verdict
     _v, _u, _e = _parse_claude_json('{"result":"真 verdict","is_error":false}\n{"debug":"trailing noise"}')
     assert _v == "真 verdict" and _e is False, "claude parse: 尾部非-envelope JSON 被跳過、取真 result"
+
+    # ── claude 臂這組（20／20b／20d／20e／20c）一律以「未設 key 的訂閱機」為基準 ──
+    # 本機可能真的有 key，而且可能有兩份：User 層註冊表一份、app 重開後 process env 一份。
+    # 進這組前不先剝掉／釘死，「訂閱那條」的斷言就會被實值污染：實測 2026-10-25 帶 env key 時案例 20 直接紅，
+    # 而 20c 聲稱的訂閱模式其實一路走 api-key 路徑（假綠）。紅了整個 self-check 就退出，
+    # 來不及還原也只是讓這個即將結束的行程環境髒掉，不值得為它多套兩層 try/finally。
+    _saved_ak = os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+    _registry_reader = _claude_arm_key_from_registry
+    globals()["_claude_arm_key_from_registry"] = lambda: ""
 
     # 20. claude 臂 _claude_env 剝除（review m-1）：ANTHROPIC_* 全剝 + CLAUDECODE 剝 + shim 置頂。
     _saved = {k: os.environ.get(k) for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE")}
@@ -2708,33 +2790,54 @@ def _self_check() -> int:
             else:
                 os.environ[k] = v
 
-    # 20b. claude 臂 api-key 模式（設 SLE_CLAUDE_ARM_API_KEY 時計費落官方 API 儲值額度，不走訂閱 OAuth／Headroom）
-    _saved_ak = os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+    # 20b. claude 臂 api-key 模式（設 SLE_CLAUDE_ARM_API_KEY 時計費落訂閱附的 Platform API 額度，不走訂閱 OAuth／Headroom）
+    os.environ[CLAUDE_ARM_API_KEY_ENV] = "  sk-ant-test  "
+    _ce_ak = _claude_env()
+    assert _ce_ak["ANTHROPIC_API_KEY"] == "sk-ant-test", "20b：去空白後注入 ANTHROPIC_API_KEY"
+    _ce_ak["PATH"] = str(Path.home() / ".local" / "shims") + os.pathsep + "C:/real/cli"
+    assert _claude_arm_path(_ce_ak) == "C:/real/cli", "20b：api-key 模式把 shim 從 PATH 摘掉（否則仍扣訂閱）"
+    assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce_ak, "20b：api-key 模式不設 required mode（無 Headroom 可繞）"
+    assert _ce_ak.get(COUNCIL_NESTED_ENV) == "1", "20b：api-key 模式仍要帶巢狀防遞迴旗標"
+    assert _arm_uses_headroom("claude") is False, "20b：api-key 模式跳過 claude 的 Headroom preflight"
+    assert _arm_uses_headroom("codex") is True, "20b：api-key 模式不影響 codex 臂"
+    # 實測踩過的坑：只摘 PATH 裡的 shim 沒用，_known_binary_candidates 寫死 shim 會先贏 → 還是扣訂閱
+    assert _known_binary_candidates("claude") == [], "20b：api-key 模式不得把 shim 當 claude 的已知候選"
+    assert any("shims" in str(p).lower() for p in _known_binary_candidates("codex")), \
+        "20b：api-key 模式只影響 claude，codex 照舊用 shim 走 Headroom"
+    os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+    # 未設 key 的四條走外層的訂閱基準（註冊表已釘成空字串），不再自己疊一層 try/finally
+    assert _arm_uses_headroom("claude") is True, "20b：未設 api-key 時 claude 仍走 Headroom"
+    assert "ANTHROPIC_API_KEY" not in _claude_env(), "20b：未設 api-key 不得憑空注入 key"
+    assert _claude_arm_path(_ce_ak) == _ce_ak["PATH"], "20b：未設 api-key 時 PATH 原樣（shim 照走）"
+    assert any("shims" in str(p).lower() for p in _known_binary_candidates("claude")), \
+        "20b：未設 api-key 時 shim 仍是 claude 的首選（訂閱模式不得被改到）"
+    # 20d. 桌面 app 的 session 繼承不到 User 層環境變數（實測 2026-10-25 billing=shim_oauth 假綠），
+    #      所以 env 查無時要回查註冊表；但 env 設成空字串是使用者明言關掉，不得回查
+    globals()["_claude_arm_key_from_registry"] = lambda: " sk-ant-from-registry "
+    assert _claude_arm_api_key() == "sk-ant-from-registry", "20d：env 缺時讀 User 層註冊表並去空白"
+    assert _claude_env().get("ANTHROPIC_API_KEY") == "sk-ant-from-registry", \
+        "20d：只有註冊表有 key 時也要注入（桌面 app 才是常態情境）"
+    # 字面空字串與純空白都要測：只測「   」的話，把實作改成 `if v: return v.strip()` 這種變異版
+    # 照樣綠，但使用者拿 `""` 關掉時會漏去讀註冊表、照扣 API 額度（review 2026-10-25 #2 實測）
+    for _blank in ("", "   "):
+        os.environ[CLAUDE_ARM_API_KEY_ENV] = _blank
+        assert _claude_arm_api_key() == "", f"20d：env={_blank!r} 是明言關掉，不得回查註冊表"
+        assert "ANTHROPIC_API_KEY" not in _claude_env(), f"20d：env={_blank!r} 關掉時不得注入註冊表的 key"
+    os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
+    globals()["_claude_arm_key_from_registry"] = lambda: ""  # 還給後面的 20c 當訂閱基準
+
+    # 20e. 席位用的模型與思考深度由 council 決定，不跟著駕駛 ~/.claude/settings.json 漂移（本機預設 opus）
+    _av = _claude_argv("claude")
+    assert _av[_av.index("--model") + 1] == CLAUDE_ARM_MODEL, "20e：claude 臂要 pin 模型別名"
+    assert _av[_av.index("--effort") + 1] == CLAUDE_ARM_EFFORT, "20e：claude 臂要 pin 思考深度"
+    assert CLAUDE_ARM_EFFORT in ("low", "medium", "high", "xhigh", "max"), "20e：effort 要是 CLI 認得的值"
+    # argv 帶了 --effort 不等於生效：官方讓 CLAUDE_CODE_EFFORT_LEVEL 贏過旗標，得從 env 剝掉
+    os.environ["CLAUDE_CODE_EFFORT_LEVEL"] = "low"
     try:
-        os.environ[CLAUDE_ARM_API_KEY_ENV] = "  sk-ant-test  "
-        _ce_ak = _claude_env()
-        assert _ce_ak["ANTHROPIC_API_KEY"] == "sk-ant-test", "20b：去空白後注入 ANTHROPIC_API_KEY"
-        _ce_ak["PATH"] = str(Path.home() / ".local" / "shims") + os.pathsep + "C:/real/cli"
-        assert _claude_arm_path(_ce_ak) == "C:/real/cli", "20b：api-key 模式把 shim 從 PATH 摘掉（否則仍扣訂閱）"
-        assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce_ak, "20b：api-key 模式不設 required mode（無 Headroom 可繞）"
-        assert _ce_ak.get(COUNCIL_NESTED_ENV) == "1", "20b：api-key 模式仍要帶巢狀防遞迴旗標"
-        assert _arm_uses_headroom("claude") is False, "20b：api-key 模式跳過 claude 的 Headroom preflight"
-        assert _arm_uses_headroom("codex") is True, "20b：api-key 模式不影響 codex 臂"
-        # 實測踩過的坑：只摘 PATH 裡的 shim 沒用，_known_binary_candidates 寫死 shim 會先贏 → 還是扣訂閱
-        assert _known_binary_candidates("claude") == [], "20b：api-key 模式不得把 shim 當 claude 的已知候選"
-        assert any("shims" in str(p).lower() for p in _known_binary_candidates("codex")), \
-            "20b：api-key 模式只影響 claude，codex 照舊用 shim 走 Headroom"
-        os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
-        assert _arm_uses_headroom("claude") is True, "20b：未設 api-key 時 claude 仍走 Headroom"
-        assert "ANTHROPIC_API_KEY" not in _claude_env(), "20b：未設 api-key 不得憑空注入 key"
-        assert _claude_arm_path(_ce_ak) == _ce_ak["PATH"], "20b：未設 api-key 時 PATH 原樣（shim 照走）"
-        assert any("shims" in str(p).lower() for p in _known_binary_candidates("claude")), \
-            "20b：未設 api-key 時 shim 仍是 claude 的首選（訂閱模式不得被改到）"
+        assert "CLAUDE_CODE_EFFORT_LEVEL" not in _claude_env(), \
+            "20e：沒剝 CLAUDE_CODE_EFFORT_LEVEL——駕駛 shell profile 設一個 low 就靜默降級席位"
     finally:
-        if _saved_ak is None:
-            os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
-        else:
-            os.environ[CLAUDE_ARM_API_KEY_ENV] = _saved_ak
+        os.environ.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
 
     # 20c. 桌面 app 注入的宿主 env 不得傳給 claude 臂，否則子 claude 等宿主憑證、報 Not logged in，
     #      主代理就跳去派 subagent 補位（實測 2026-10-25：user 幾十秒前才登入成功）。訂閱與 api-key 兩條路都要剝。
@@ -2749,23 +2852,58 @@ def _self_check() -> int:
             "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_MESSAGING_SOCKET"}, "20c：剝除清單與實測元兇不符"
         _ce_sub = _claude_env()
         assert not any(k in _ce_sub for k in CLAUDE_ARM_HOST_ENV), "20c：訂閱模式把宿主 env 傳下去了（臂會假稱未登入）"
-        _saved_ak2 = os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
-        try:
-            os.environ[CLAUDE_ARM_API_KEY_ENV] = "sk-ant-test"
-            _ce_key = _claude_env()
-            assert _ce_key.get("ANTHROPIC_API_KEY") == "sk-ant-test", "20c：api-key 模式仍要注入 key"
-            assert not any(k in _ce_key for k in CLAUDE_ARM_HOST_ENV), "20c：api-key 模式也要剝宿主 env"
-        finally:
-            if _saved_ak2 is None:
-                os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)
-            else:
-                os.environ[CLAUDE_ARM_API_KEY_ENV] = _saved_ak2
+        os.environ[CLAUDE_ARM_API_KEY_ENV] = "sk-ant-test"
+        _ce_key = _claude_env()
+        assert _ce_key.get("ANTHROPIC_API_KEY") == "sk-ant-test", "20c：api-key 模式仍要注入 key"
+        assert not any(k in _ce_key for k in CLAUDE_ARM_HOST_ENV), "20c：api-key 模式也要剝宿主 env"
+        os.environ.pop(CLAUDE_ARM_API_KEY_ENV, None)  # 回到外層的未設 key 基準
     finally:
         for k, v in _saved_host.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+    globals()["_claude_arm_key_from_registry"] = _registry_reader
+    if _saved_ak is not None:
+        os.environ[CLAUDE_ARM_API_KEY_ENV] = _saved_ak
+    # 20f. 真讀一次 User 層註冊表：上面全部 stub 掉 reader，所以機碼名／值名打錯、winreg 用錯 API，
+    #      九十多條照樣綠（實測過改壞也不會紅）。這條用真 winreg 走一輪，Windows 以外跳過。
+    if os.name == "nt":
+        import winreg
+        _probe_name = "SLE_CLAUDE_ARM_KEY_SELFCHECK_PROBE"
+        _saved_env_name = globals()["CLAUDE_ARM_API_KEY_ENV"]
+        globals()["CLAUDE_ARM_API_KEY_ENV"] = _probe_name  # 讓 reader 改讀探針值名
+        _hk = winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE)
+        try:
+            try:  # 上一輪被殺在 finally 之前會殘留，先清掉再寫（self-check 要能重複跑）
+                winreg.DeleteValue(_hk, _probe_name)
+            except FileNotFoundError:
+                pass
+            winreg.SetValueEx(_hk, _probe_name, 0, winreg.REG_SZ, "sk-ant-selfcheck")
+            assert _claude_arm_key_from_registry() == "sk-ant-selfcheck", \
+                "20f：讀不到剛寫進 HKCU\\Environment 的探針值（機碼名或值名錯了）"
+        finally:
+            # DeleteValue 第一參數是開好的把手、第二才是值名；誤傳 "Environment\\值名" 會 WinError 2、
+            # 被 except 吞掉就變成「刪乾淨了」的假綠（實測踩過，探針值留在 HKCU\\Environment）
+            try:
+                winreg.DeleteValue(_hk, _probe_name)
+            except FileNotFoundError:  # 寫入就失敗時值根本不存在，別蓋掉真正的錯
+                pass
+            _hk.Close()
+            # 還原名之前先確認刪乾淨：還原後 reader 讀的是本機真正的 key，斷言會在正常機器上紅
+            assert _claude_arm_key_from_registry() == "", "20f：探針值刪不掉，會污染下一次的 self-check"
+            globals()["CLAUDE_ARM_API_KEY_ENV"] = _saved_env_name
+
+    # 20g. CLI 自報的 init 事件是「錢包與席位有沒有生效」的唯一外部證據（review 2026-10-25 #3）：
+    #      billing_mode 那筆是 spawn 前自己算的，PATH 過濾壞掉照樣寫 api_key
+    _ie = _claude_init_event(
+        '{"type":"system","subtype":"init","apiKeySource":"ANTHROPIC_API_KEY","model":"claude-sonnet-5-5"}\n'
+        '{"type":"assistant","message":{}}\n')
+    assert _ie.get("apiKeySource") == "ANTHROPIC_API_KEY" and _ie.get("model") == "claude-sonnet-5-5", \
+        "20g：要從 event 流裡讀到 init 自報"
+    assert _claude_init_event("not json\n{}\n[]\n") == {}, "20g：沒有 init 事件時回空 dict，不 crash"
+    assert _claude_init_event("") == {}, "20g：空輸出回空 dict"
 
     # 21. --merge-log（cut-prompt-duplication-and-grill-explore）：固定枚舉、排除 muse、ts 去重、缺檔不 crash
     with tempfile.TemporaryDirectory() as td:

@@ -68,7 +68,23 @@ env | grep ^SLE_ | sort
 
 codex 臂未 pin 模型時走自動降級階梯（gpt-6-luna → Terra，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
-**claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃 Anthropic API 儲值額度：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（改用 `~/.local/bin/claude.exe`）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。未設該變數時，claude 臂行為與從前逐字相同。外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 exit 3，不會遞迴佔席位。
+**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
+
+**claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度（Max 5x 每月 US$100 促銷額度，2026-10-25 實測）：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
+
+**key 讀哪裡**：先看 process env，查無再讀 User 層註冊表 `HKCU\Environment`（`_claude_arm_key_from_registry`）。這一步是必需的：桌面 app（Code tab）在金鑰建立前就開著了，User 層環境變數進不到它、也進不到它之後開的每個 session，只讀 env 會判 `billing=shim_oauth` 照扣訂閱＝假綠。想暫時切回訂閱：把該變數設成**空字串**（明言關掉，此時不回查註冊表），不必重開 app。注意 cmd 的 `set X=` 是「刪除」而非設空字串，會落到註冊表——要關就在 PowerShell 用 `$env:X=""` 或乾脆把註冊表那條值刪掉。
+
+**錢包怎麼驗**：log 那筆 `billing=api_key` 只證明 council 自認在用 key（它是 spawn 前用自己的狀態算的，PATH 過濾壞了照樣寫 api_key）。第二筆 `status=arm_selfreport` 才是 CLI 自己的說法（init 事件裡的 `apiKeySource` 與 `model`）：宣告用 key 卻自報 `none`、或自報的 model 不含 pin 的家族名，stderr 會打 `[ARM-SELFREPORT-MISMATCH: claude]`。兩筆都不等於錢包真相——真正扣到哪個錢包要看 `platform.claude.com/settings/billing` 的餘額變化。`settings/usage` 那頁遲幾小時才更新（實測跑完仍顯示 0），不要用它判定。實測 2026-10-25（桌面 app 內走正式臂路徑跑一句話）：促銷額度 US$100.00 → 99.56、`total_cost_usd` 0.4315，Console 把該筆記在金鑰名下 → **官方 FAQ 那句「桌面 app 發起的 Runs 也算 Claude Code 用量、even with `-p` 吃不到 API 額度」在帶 key 時不成立**。
+
+**一輪真審查落在 US$0.8–1.1，與回合數關係不大**（實測 2026-10-25 同機同設定，`sonnet`＋`xhigh`，trace 在 `<cwd>/.rsx/run/council/traces/`）：
+
+| 臂的工作量 | 回合 | `total_cost_usd` | 耗時 | thinking token |
+|---|---|---|---|---|
+| 一句話探針（讀 2 個檔） | 3 | US$0.29 | 11s | 0 |
+| 真審查（讀完 council.py 全檔＋跑實驗） | 32 | US$1.00 | 621s | 25,407 |
+| 飄移掃描（掃兩 repo 十幾個檔） | 51 | US$1.09 | 228s | 11,225 |
+
+32 輪 $1.00 與 51 輪 $1.09 只差 9%，所以**不是按回合數計價**：用實測單價反推的構成是輸出（含 thinking）佔 27–57%、快取重讀只佔 6–31%，主因是固定啟動成本＋輸出量。這個拆解沒有逐項計價的對照實驗，只能當方向參考。**簽起跑單時用「一輪真審查 ≈US$1、三輪 ≈US$3」估**，別拿單輪探針那筆 $0.3 當基準（輸出只有 10 token 的極端值）。`xhigh` 的 thinking token 已含在上述數字內。**想省錢先自行量**：把 `CLAUDE_ARM_EFFORT` 暫時改成 `medium` 跑一輪同範圍的審查再決定——目前沒有任何不同 effort 的實測，「降 effort 比較省」是推論、不是事實。外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 exit 3，不會遞迴佔席位。
 
 | exit code | 意義 |
 |---|---|

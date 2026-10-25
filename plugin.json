@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.54",
-  "description": "v0.8.54：外部臂掛了不再直接換人——先對該臂補跑一次真 CLI（只一次、不計輪次）才准派 subagent 補位；同時修掉根因：桌面 app 的 session 會把自己的 CLAUDE_CODE_* 傳給被叫起來的 claude 臂，子 claude 因此死等宿主憑證、明明幾十秒前才登入成功卻報 Not logged in，現在 _claude_env() 連同 CLAUDECODE 一起把那 8 個變數剝掉（訂閱與 api-key 兩條路都剝），並補一個會紅的 self-check 案例（漏剝任何一個都紅）。"
+  "version": "0.8.55",
+  "description": "v0.8.55：claude 臂的錢包與席位規格補齊——process env 查無 key 時再讀 User 層註冊表（桌面 app 繼承不到 User 層 env，以前會判成訂閱照扣＝假綠）；模型與思考深度由 council pin（--model sonnet --effort xhigh），不再跟著駕駛 ~/.claude/settings.json 的 opus 漂移；計費實測結論（帶 key 真扣 $100 促銷額度、一輪真審查 ≈US$1）寫進 council.md。"
 }
