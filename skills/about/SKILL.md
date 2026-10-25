@@ -14,7 +14,7 @@ SLE 要解決的事：讓 AI 寫東西之前先想清楚、寫完有人從不同
 1. **保留靈魂、砍掉儀式。** 留：釐清需求、找現成方案、異質模型對抗審查、漂移掃描、可追溯（產出兼容 `.rsx`）。砍：分流、checkbox 階段、機械 gate、ledger、回填（例外見第 4 點：研究 goal 的審查帳只讀既有 council log）。時間分配的理想是 80% 想清楚／探索邊界／建計劃，20% 做。
 2. **review 擋、drift-hunt 不擋。** `/sle:review` 讓異質模型各持反方挑毛病（plan 審計劃、ship 審實作、也可獨立叫），是唯一阻擋點；`/sle:drift-hunt` 只讀、列出連帶影響，主代理核實後落檔 `.rsx/drift-hunts/<id>.md`，給資訊不擋路。
 3. **審查席位不能是自己。** 同一個模型審自己剛寫的東西，會原封不動複製自己的盲點。臂依主駕駛路由：Claude Code 開車召 codex ‖ gemini，Codex 開車召 claude ‖ gemini。外部臂失敗時維持席位數量，降級階梯見 [council.md](references/council.md)。
-4. **只有一道機械關卡。** `openspec validate --strict`（archive 前；openspec 不在則人工對齊，不死鎖）。另有一個提示層停點：花錢／長跑計算要等使用者看過起跑單點頭才開跑。其餘靠技能契約與既有 log／trace 回溯，不新增 workflow runner 或狀態機；研究 goal 的 `scripts/check_goal_ledger.py` 只讀既有 council log 印 PASS／FAIL、不擋任何流程，由 /goal 完成條件判讀。
+4. **只有一道機械關卡。** `openspec validate --strict`（archive 前；openspec 不在則人工對齊，不死鎖）。另有一個提示層停點：只有要燒使用者雲端點數的計算（目前＝Google Colab，定義見 `~/.agent-rules/shared/costly-run-preflight.md`）要等使用者看過起跑單點頭才開跑。其餘靠技能契約與既有 log／trace 回溯，不新增 workflow runner 或狀態機；研究 goal 的 `scripts/check_goal_ledger.py` 只讀既有 council log 印 PASS／FAIL、不擋任何流程，由 /goal 完成條件判讀。
 5. **打不通就留空值，不冒充過關。** 檢查、探測、審查遇到工具不可用、逾時或無法判定時，SHALL 記為未知／未查證，MUST NOT 用預設值或樂觀假設冒充已過關。
 6. **知識當下寫、依確定程度標記。** 達門檻就在發現的當下寫卡，不等收尾；Finding 先寫 `tentative`，由 ship 判定。各資產的 schema 與寫法在 explore／plan／ship／lit 各自檔內。
 

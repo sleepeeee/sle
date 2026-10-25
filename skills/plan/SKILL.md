@@ -25,11 +25,11 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 2. **補齊 artifacts**：`proposal.md`、`tasks.md`、必要的 `design.md` 與最小 spec delta，長度配合內容，不湊章節。目標 repo、opsx 或既有 artifacts 讀不了，回 `PAUSE` 附 evidence。
 
-   **花錢或長跑計算**（預計超過 1 小時、跨夜、花錢、或一次開多台／多件長工作；起跑單正本 `~/.agent-rules/shared/costly-run-preflight.md`，不存在時用 `/sle:exp` 可偵測性段的備援）：把 `tasks.md` 拆成「建置＋先導」與「正式開跑閘門」兩類。
-   - 先導壓在觸發門檻以下（本機、< 1 小時、不花錢），跑到判定程式吐出結論並貼原始結論行；壓不下來 → `PAUSE`；先導後改過程式或設定就重跑。
+   **昂貴計算**（觸發條件唯一定義在 `~/.agent-rules/shared/costly-run-preflight.md`，本檔不複製門檻；該檔不存在時用 `/sle:exp` 可偵測性段的備援）：把 `tasks.md` 拆成「建置＋先導」與「正式開跑閘門」兩類。
+   - 先導照該檔的兩階設計跑：極小階只看 crash／NaN／OOM／判定程式直接吐 FAIL，過了才進統計階；跑到判定程式吐出結論並貼原始結論行；壓不下來 → `PAUSE`；修過程式或設定就重跑對應階。
    - 入口檢查屬建置 task：專案所有正式啟動方式先讀先導的判定值（不是 exit code），不合格就拒跑，並貼一次拒跑實測。閘門 task 只剩點頭後送出。
-   - 依賴正式結果的 task（收結果、分析）標「閘門後」；起跑單檔放 change 目錄，先導跑完後由主代理填好六題與先導原文。
-   - 交接 ship 前告知使用者「ship 會停在閘門等你點頭」。
+   - 依賴正式結果的 task（收結果、分析）標「閘門後」；起跑單檔放 change 目錄，先導跑完後由主代理填好六題與先導原文。只有該檔判定為要簽的那種計算（燒使用者雲端點數）才等使用者點頭；免簽的那種把先導原文寫進 log 即放行。
+   - 交接 ship 前，只有 change 裡有要簽的那種計算時，才告知使用者「ship 會停在閘門等你點頭」；免簽的那種不打斷他。
 
 3. **審查迴圈**（同一 change 累計最多三輪，全席 `PROCEED` 可提前結束）
    - 每輪先 `/sle:drift-hunt`、再 `/sle:review`，focus 是挑計畫毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。`REVIEW_INPUT` 列 `SCAN_ROOTS`、`proposal.md`、`tasks.md`、`design.md`（若有）、全部 spec delta、本輪 drift-hunt 報告路徑，與已完成輪次清單。

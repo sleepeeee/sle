@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.61",
-  "description": "v0.8.61：修 council 讀取邊界守門的假綠——_scan_roots_declared 與 _scan_roots_problems 各持一份標籤正則、前綴都不認得 # 開頭的 markdown 標題，主 session 手組的「## SCAN_ROOTS（只能在這些根目錄下…）」被判定為未宣告，只印 [SCAN-ROOTS-MISSING] 警告照樣派發，整輪審查的讀取邊界等於沒有機器約束（2026-10-25 雙臂審查實測）。修法是把兩份正則收成一份 SCAN_ROOTS_LINE_RE：前綴加 # 與 *、分隔符改為可省（標題寫法用（）不用：），宣告判定與控制字元／路徑檢查從此認同一種寫法。self-check 補 4 條斷言：標題寫法算已宣告、標題＋無分隔符算已宣告、標題寫法也要跑控制字元檢查、標題寫法無路徑仍算缺失。"
+  "version": "0.8.63",
+  "description": "v0.8.63：起跑單觸發條件放寬（2026-10-25 使用者拍定，觸發唯一定義在 agent-rules 的 costly-run-preflight.md，各入口只放一行指向不再複述門檻）：只有要燒使用者 Google Colab 點數的計算才寫六題起跑單給他簽、點頭才開；本機、學校共享伺服器、自己的第二台電腦免簽也不打斷使用者，但預估超過 1 小時的仍要 agent 自己做先導自證並寫 log，預估需用先導速率算出 wall、累計 GPU 分鐘與台數，不憑感覺；先導改兩階（極小階只看 crash／NaN／OOM／判定程式直接吐 FAIL，過了才進統計階）；開跑後的停點（碰停損、先導不過、規則擋掉合理結果、小樣本落中間）一律呼叫異質雙臂裁決並附原始輸出原文，不自行請示使用者；先導不合格時修計算自由，動到門檻／判定程式／負對照才算改考卷（標記＋呼雙臂），同一問題修 3 次仍不過才停；新增「這單本身會爛」段——恒綠條目由 council 判候刪、中斷後該節整節重跑不准接續打勾。本體改動：plan、ship、exp、about、research-run、research-goal 六個 skill 的起跑單觸發條件複述收成指向正本，閘門只在要簽的那種計算時才停等使用者。"
 }
