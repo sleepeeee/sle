@@ -53,7 +53,7 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 不要問：既有測試就能唯一判定的、低風險可逆的內部命名、同一題已問過。
 
-`council.py` 沒有 `--arm both`，呼叫兩次單臂；監看與故障分診照 [council.md](../about/references/council.md)：
+`council.py` 沒有 `--arm both`，呼叫兩次單臂；監看與故障分診照 [council.md](../about/references/council.md)。這兩條走 `--command review`，所以 `autopilot-ask.md` **SHALL 列 `SCAN_ROOTS`**（絕對路徑根目錄、每行以路徑開頭），否則 `council.py` 直接 exit PAUSE 不派臂（那是閘門，不是臂故障、不補位）：
 
 ```
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review

@@ -13,7 +13,7 @@ drift-hunt 的 prompt 範本：主代理填三個空格後，交給掃描臂（c
 - **先讀再說。** 列出的檔案要用工具實際讀過才列漂移，不靠摘要腦補。
 - **每個引用都要指得到真東西。** 路徑、檔名、函式、指令要真的存在、內容對得上；專案有 `.rsx/literature/` 時，引用的論文要有對應的 `LIT-*.md`；引用的實驗編號要在實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，沒設就是 `experiments/`）有對應的卡。
 - **檔案要放在該放的地方。** 實驗目錄根只放 `EXP-NN_<slug>/`、`probe-<slug>/`、`shared/`、`README.md`；`.rsx/` 根只放 `knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`literature/`、`sle.lock`。AI 產出的檔案散落在外也算漂移；使用者自己的檔案不管。
-- **只在 `SCAN_ROOTS` 底下找。** 不要從磁碟根目錄開始搜；範圍不夠判斷就回報 `incomplete-verification`（沒掃完）和原因，空結果不等於零漂移。
+- **只在 `SCAN_ROOTS` 底下找，而且唯讀。** 不要從磁碟根目錄開始搜；範圍不夠判斷就回報 `incomplete-verification`（沒掃完）和原因，空結果不等於零漂移。禁止在 `SCAN_ROOTS` 內 `git commit`／`push`／`checkout`／`reset`／`stash` 或建檔改檔；要建 repo、clone、跑實驗，先在 `%TEMP%` 下開一個一次性目錄做（2026-10-25 有掃描臂在真 repo 的 main 上建 commit 並推到 GitHub）。
 - **plan 階段不重複報待辦。** 若上面的改動標明是 plan 階段，tasks 已明確寫到（同一檔、同一內容）、只是還沒做的，不算漂移，略過時引用 task 編號；對不上就照樣列。
 - 要符合 ponytail 理念。
 

@@ -173,6 +173,36 @@ def _ledger_fields(prompt: str, verdict_text: str) -> dict:
 # 分隔符可省：標題寫法用 `（）` 而非 `：` 接說明。宣告與檢查必須認同一種寫法，故兩關共用這一份。
 SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>#*\-]*\**SCAN_ROOTS\**\s*[：:=]?\s*(.*)$")
 ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s；;，,、。：（）()「」『』【】\[\]<>`'\"’”]+")
+BULLET_LINE_RE = re.compile(r"^\s*[-*]\s")
+
+
+FENCE_LINE_RE = re.compile(r"^\s*(?:```|~~~)")
+
+
+def _unfenced(lines: list[str]) -> list[str]:
+    """把 code fence 內部的行抹成空行（保留索引）。範例區塊裡寫的 `## SCAN_ROOTS` ＋假路徑不是宣告
+    （2026-10-25 雙臂實測：只有範例的 prompt 也算已宣告，真的漏宣告時閘門被範例壓掉）。"""
+    out, open_fence = [], False
+    for ln in lines:
+        if FENCE_LINE_RE.match(ln):
+            open_fence = not open_fence
+            out.append("")
+            continue
+        out.append("" if open_fence else ln)
+    return out
+
+
+def _scan_roots_chunk(lines: list[str], i: int) -> list[str]:
+    """標籤行之後緊接的條列行。跳過空行、遇非條列行才停（2026-10-25 雙臂實測：原本遇空行就 break，
+    `## SCAN_ROOTS` 後照 markdown 習慣留一個空行，整段條列就逃過控制字元檢查、也算沒宣告）。"""
+    chunk: list[str] = []
+    for nxt in lines[i + 1:]:
+        if not nxt.strip():
+            continue
+        if not BULLET_LINE_RE.match(nxt):
+            break
+        chunk.append(nxt)
+    return chunk
 
 
 def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
@@ -181,19 +211,17 @@ def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
     路徑不存在只警告：真實 prompt 的路徑常帶標點、空格、萬用字元，解析不保證準。"""
     ctrl: list[str] = []
     missing: list[str] = []
-    lines = re.split(r"\n", prompt)
+    lines = _unfenced(re.split(r"\n", prompt))
     for i, line in enumerate(lines):
         m = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
         if not m:
             continue
-        chunk = [line]
-        for nxt in lines[i + 1:]:
-            if not re.match(r"^\s*[-*]\s", nxt):
-                break
-            chunk.append(nxt)
+        chunk = [line] + _scan_roots_chunk(lines, i)
         for c in chunk:
             # Tab 只在夾在路徑字元中間時算（`\tests` 被吃成 TAB）；條列縮排、bullet 後的 Tab 不算
-            body = re.sub(r"^[\s\-*]+", "", c.rstrip("\r"))
+            # 前綴要跟 SCAN_ROOTS_LINE_RE 同一套字元組，否則 `## SCAN_ROOTS:\tC:/x` 的 `## ` 留下，
+            # 下一行就清不掉冒號後的排版 Tab，把排版誤判成被吃掉的 \t（2026-10-25 雙臂實測）
+            body = re.sub(r"^[\s>#*\-]+", "", c.rstrip("\r"))
             # 「SCAN_ROOTS：」標籤與路徑之間的 Tab 也是排版（`:` 接 `C` 會被上一條誤判成被吃掉的 \t）
             body = re.sub(r"^\**SCAN_ROOTS\**\s*[：:=][ \t]+", "", body, count=1, flags=re.I)
             bad = sorted({repr(ch) for ch in body if ord(ch) < 32 and ch != "\t"}
@@ -211,17 +239,18 @@ def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
 def _scan_roots_declared(prompt: str) -> bool:
     """prompt 有沒有 SCAN_ROOTS 那行**且抓得到至少一條絕對路徑**（連緊接的條列行一起看，取值方式照 _scan_roots_problems）。
     模板被截斷有兩種形態：整段消失、或標籤留著而下面的路徑清單被截掉。兩種守門都等於沒跑——不能靜默當通過。"""
-    lines = prompt.splitlines()
+    lines = _unfenced(prompt.splitlines())
     for i, line in enumerate(lines):
-        if not SCAN_ROOTS_LINE_RE.match(line.rstrip("\r")):
+        m = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
+        if not m:
             continue
-        region = [line]
-        for nxt in lines[i + 1:]:
-            if not re.match(r"^\s*[-*]\s", nxt):
-                break
-            region.append(nxt)
-        if ABS_PATH_RE.search(" ".join(region)):
+        if ABS_PATH_RE.match(m.group(1).lstrip()):
             return True
+        # 條列行要**以絕對路徑開頭**才算宣告。只看「下面有沒有出現路徑」會把說明句當宣告
+        # （`## SCAN_ROOTS 規範與禁止路徑` ＋ `- 嚴禁越界讀取 C:/Windows`），真的漏宣告時警告就被吞掉
+        for c in _scan_roots_chunk(lines, i):
+            if re.match(r"^[A-Za-z]:[\\/]", re.sub(r"^[\s>#*\-`]+", "", c.rstrip("\r"))):
+                return True
     return False
 
 EXIT_OK = 0
@@ -351,7 +380,7 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
         # ——不改變實際行為，純粹避開 shim 的插入 bug。MUST NOT 拿掉，也 MUST NOT 改回
         # 「兩者皆無不傳 --config」。
         argv += ["--config", 'approval_policy="never"']
-    argv += ["--json", "--skip-git-repo-check", "-"]
+    argv += ["--sandbox", "read-only", "--json", "--skip-git-repo-check", "-"]
     return argv
 
 
@@ -1462,7 +1491,7 @@ def _run_codex_json(
 
 # ---- gemini 臂（agy stream-json + stdlib subprocess）----
 def _gemini_argv(agy: str, prompt: str, cwd: Path) -> list[str]:
-    argv = [agy, "--dangerously-skip-permissions", "--add-dir", str(cwd)]
+    argv = [agy, "--mode", "plan", "--add-dir", str(cwd)]
     if SLE_GEMINI_MODEL:
         argv += ["--model", SLE_GEMINI_MODEL]
     for extra in SLE_GEMINI_EXTRA_DIRS:
@@ -1487,9 +1516,8 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
     if agy is None:
         raise _ArmUnavailable("agy CLI 不在 PATH")
 
-    # switch-review-to-file-path-mode（v2 codex C-2 + gemini C-3 + v3 C-2 採納、ship m-1 共識）：
-    # (a) --dangerously-skip-permissions：file-path mode 下 agy 跨 root 讀檔可能彈 y/n 卡死
-    # (b) --add-dir <cwd> + SLE_GEMINI_EXTRA_DIRS：workspace 顯式含 cwd + user 加額外 root
+    # review／drift-hunt／muse 全部只讀：agy 以 plan mode 限制工具，跨 root 透過 --add-dir 提供讀取範圍。
+    # 不用 --dangerously-skip-permissions，避免掃描臂能改動 source repo 或執行 git 寫入。
     argv = _gemini_argv(agy, prompt, cwd)
     live_out = _setup_live_log(cwd, "gemini")
     live_err = _setup_live_log(cwd, "gemini", ".err")
@@ -1774,6 +1802,7 @@ def _claude_argv(claude_bin: str) -> list[str]:
     # stream-json 才有 mid-run 事件讓閒置看門狗判斷死活（舊 `json` 格式做完才一次吐）；
     # `-p` 模式下 stream-json 必須搭 `--verbose`，否則 CLI 直接報錯退出（2026-09-29 實測）。
     return [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+            "--permission-mode", "plan",
             "--model", CLAUDE_ARM_MODEL, "--effort", CLAUDE_ARM_EFFORT]
 
 
@@ -2338,6 +2367,10 @@ def _self_check() -> int:
     SLE_GEMINI_MODEL = "gemini-test-model"
     try:
         _argv = _gemini_argv("agy", "prompt", Path("workspace"))
+        assert _argv[_argv.index("--mode") + 1] == "plan", \
+            "Gemini review arms MUST start in read-only plan mode"
+        assert "--dangerously-skip-permissions" not in _argv, \
+            "Gemini review arms MUST NOT auto-approve tool permissions"
         assert _argv.count("--model") == 1 and _argv[_argv.index("--model") + 1] == SLE_GEMINI_MODEL, \
             "SLE_GEMINI_MODEL 非空時必須顯式傳給 agy"
         assert _argv[_argv.index("--output-format") + 1] == "stream-json", \
@@ -2786,7 +2819,8 @@ def _self_check() -> int:
         SLE_CODEX_PROFILE = "luna-council"
         argv = _codex_argv("codex")
         assert argv[:2] == ["codex", "exec"], "codex argv MUST start with codex exec"
-        assert argv[-3:] == ["--json", "--skip-git-repo-check", "-"], "codex argv MUST preserve json/stdin mode"
+        assert argv[-5:] == ["--sandbox", "read-only", "--json", "--skip-git-repo-check", "-"], \
+            "codex review arms MUST enforce read-only sandbox and preserve json/stdin mode"
         assert argv[2:4] == ["--profile", "luna-council"], "codex argv MUST pass profile before model/config"
         assert "--model" in argv and argv[argv.index("--model") + 1] == "gpt-5.6-luna", "codex argv MUST pass SLE_CODEX_MODEL"
         assert "--config" in argv and 'model_reasoning_effort="xhigh"' in argv, "codex argv MUST pass SLE_CODEX_REASONING_EFFORT"
@@ -2795,8 +2829,8 @@ def _self_check() -> int:
         SLE_CODEX_PROFILE = ""
         assert _codex_argv("codex") == [
             "codex", "exec", "--config", 'approval_policy="never"',
-            "--json", "--skip-git-repo-check", "-",
-        ], "codex argv default MUST carry the anti-shim-bug --config anchor（見 §30）"
+            "--sandbox", "read-only", "--json", "--skip-git-repo-check", "-",
+        ], "codex argv default MUST carry readonly sandbox and anti-shim-bug --config anchor（見 §30）"
     finally:
         SLE_CODEX_MODEL = _orig_codex_model
         SLE_CODEX_REASONING_EFFORT = _orig_codex_effort
@@ -2881,6 +2915,8 @@ def _self_check() -> int:
 
     # 20e. 席位用的模型與思考深度由 council 決定，不跟著駕駛 ~/.claude/settings.json 漂移（本機預設 opus）
     _av = _claude_argv("claude")
+    assert _av[_av.index("--permission-mode") + 1] == "plan", \
+        "20e：claude review arms MUST start in read-only plan mode"
     assert _av[_av.index("--model") + 1] == CLAUDE_ARM_MODEL, "20e：claude 臂要 pin 模型別名"
     assert _av[_av.index("--effort") + 1] == CLAUDE_ARM_EFFORT, "20e：claude 臂要 pin 思考深度"
     assert CLAUDE_ARM_EFFORT in ("low", "medium", "high", "xhigh", "max"), "20e：effort 要是 CLI 認得的值"
@@ -4603,7 +4639,8 @@ def _self_check() -> int:
         _arm_plan[""] = ("codex", "3")
         with tempfile.TemporaryDirectory() as td:
             _pf = Path(td) / "prompt.md"
-            _pf.write_text("p", encoding="utf-8")
+            # 邊界宣告是派發閘門（review 沒宣告直接 EXIT_PAUSE），這測的是閒置看門狗，先給合法 prompt
+            _pf.write_text("SCAN_ROOTS：\n- C:/sle/scripts\n", encoding="utf-8")
             sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--timeout", "1"]
             _err, _out = _gemini_io.StringIO(), _gemini_io.StringIO()
             _t0 = time.monotonic()
@@ -4724,7 +4761,33 @@ def _self_check() -> int:
                           "Verdict：**PROCEED**\n## 已讀證據（防偷懶）\n- scripts/council.py:162\n")["has_evidence"], \
         "93：範本 adversarial_review.md 要求的標題寫法被誤擋"
 
-    print("council.py self-check OK (94 cases passed)")
+    # 94. 2026-10-25 雙臂覆核實測到的三條：空行斷裂、標題帶 Tab、說明句冒充宣告
+    assert _scan_roots_declared("## SCAN_ROOTS（讀取範圍）\n\n- C:/sle/scripts\n"), \
+        "94：標題與條列之間照 markdown 習慣留空行，仍要算已宣告（原本 break 掉→假缺失）"
+    assert len(_scan_roots_problems("## SCAN_ROOTS\n\n- C:/x\ty\n")[0]) == 1, \
+        "94：空行之後的條列帶控制字元，不能漏檢（原本漏檢→假綠）"
+    assert _scan_roots_problems("## SCAN_ROOTS:\tC:/x\n")[0] == [], \
+        "94：標題帶 `## ` 前綴時冒號後的排版 Tab 不該誤判成被吃掉的 \\t（誤判會 EXIT_PAUSE 擋派發）"
+    assert not _scan_roots_declared("## SCAN_ROOTS 規範與禁止路徑\n- 嚴禁越界讀取 C:/Windows\n"), \
+        "94：說明句開頭＋條列內出現路徑，不是宣告（誤認會讓真的缺失靜默通過）"
+
+    # 96. 標籤行的說明文字不能冒充 root；單行路徑宣告仍須接受
+    assert not _scan_roots_declared("## SCAN_ROOTS (forbidden example C:/Windows)\n"), \
+        "96：標題括號內的示例路徑不是 SCAN_ROOTS 宣告"
+    assert not _scan_roots_declared("SCAN_ROOTS: no root list; e.g. C:/Windows is forbidden\n"), \
+        "96：標籤行說明文字中的路徑不是 root 宣告"
+    assert _scan_roots_declared("SCAN_ROOTS: C:/sle/scripts - plugin source\n"), \
+        "96：行內有效 root 宣告仍應接受"
+
+    # 95. code fence 裡的範例不是宣告（2026-10-25 雙臂實測：只有範例也算已宣告）
+    assert not _scan_roots_declared("範例長這樣：\n```markdown\n## SCAN_ROOTS\n- C:/sle/scripts\n```\n照着寫就好\n"), \
+        "95：整段 SCAN_ROOTS 只在圍欄範例裡，不是宣告"
+    assert _scan_roots_declared("SCAN_ROOTS：\n- C:/sle/scripts\n\n範例：\n```\n## SCAN_ROOTS\n- C:/fake\n```\n"), \
+        "95：真宣告在圍欄外，仍要算已宣告（圍欄不能把真的也抹掉）"
+    assert _scan_roots_problems("```\nSCAN_ROOTS：\n- C:/x\ty\n```\n") == ([], []), \
+        "95：圍欄內範例帶控制字元，不該擋派發（那是範例不是真邊界）"
+
+    print("council.py self-check OK")
     return EXIT_OK
 
 
@@ -4792,10 +4855,14 @@ def main() -> int:
         print(f"[SCAN-ROOTS-WARN: {a.arm}] SCAN_ROOTS 這些路徑找不到 {missing_roots}；照樣派發，"
               f"主代理確認是解析誤差還是真的寫錯", file=sys.stderr)
     if a.command.replace("-", "_") in ("review", "drift_hunt") and not _scan_roots_declared(prompt):
-        # 只警告不擋：muse 範本本來就沒有這行，autopilot 的臨時提問也是自組 prompt（擋了會誤傷）。
         # 比底線前先歸一：check_goal_ledger.py 的 KINDS 同時認 drift_hunt 與 drift-hunt，只比底線會讓連字號永遠不警告
-        print(f"[SCAN-ROOTS-MISSING: {a.arm}] prompt 裡沒有 SCAN_ROOTS 行、或有那行卻抓不到任何絕對路徑，照樣派發。"
-              f"若這是範本產出的審查 prompt，代表範本被截斷，先修 prompt 再派；自組提問可忽略", file=sys.stderr)
+        # 擋下來而不是只警告：review/drift-hunt 的 SKILL.md 白紙黑字寫「沒有 SCAN_ROOTS 不得派發」，
+        # 只警告等於閘門是裝飾（2026-10-25 codex 臂 C-1）。muse 不在此列（它本來不需要邊界）；
+        # autopilot 的自組提問走 --command review，所以要照 skills/autopilot/SKILL.md 一起列 SCAN_ROOTS。
+        print(f"[SCAN-ROOTS-MISSING: {a.arm}] 不派臂：prompt 裡沒有 SCAN_ROOTS 行、或有那行卻抓不到任何絕對路徑。"
+              f"範本產出的審查 prompt 出現這行代表範本被截斷，先補齊絕對路徑根目錄再派（不算輪、不是臂故障、不補位）",
+              file=sys.stderr)
+        return EXIT_PAUSE
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
     if limit > 0 and len(prompt) > limit:
