@@ -49,4 +49,4 @@ python hooks/test_post_tool_use_index.py
 
 - 不提交 plugin cache、`.env`、token、hook log、`.rsx/run/` 或其他生成物；Gemini 的 source 不可直接 link，必須依 `hooks/README.md` 的 staging 邊界驗證。
 - 開始前查看 `git status --short`，保留他人 dirty-tree 變更；完成前重讀修改檔並執行 `git diff --check`。
-- 收尾另外掃一次頂層 `ls -a`：`.rsx/`、`.claude/`、`.agents/`、`.codex/`、`__pycache__/` 都已被 ignore，**`git status` 乾淨不代表工作樹乾淨**——這幾個目錄只有肉眼掃頂層才看得到，發現就 `trash` 掉。
+- 收尾另外掃一次頂層 `ls -a`：`.rsx/`、`.claude/`、`.agents/`、`.codex/`、`__pycache__/` 都已被 ignore，**`git status` 乾淨不代表工作樹乾淨**——這幾個目錄只有肉眼掃頂層才看得到，發現就 `trash` 掉。**`trash` 前一律先跑 `git worktree list`**：`C:/sle/.claude/worktrees/` 底下掛著活動 worktree（`git branch -vv` 帶 `+` 前綴的分支就是）時，整個 `.claude/` 要留著，刪了會連那個 session 的工作一起毀掉（2026-10-25 實測）。
