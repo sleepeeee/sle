@@ -2884,7 +2884,7 @@ def _self_check() -> int:
     _ce_ak = _claude_env()
     assert _ce_ak["ANTHROPIC_API_KEY"] == "sk-ant-test", "20b：去空白後注入 ANTHROPIC_API_KEY"
     _ce_ak["PATH"] = str(Path.home() / ".local" / "shims") + os.pathsep + "C:/real/cli"
-    assert _claude_arm_path(_ce_ak) == "C:/real/cli", "20b：api-key 模式把 shim 從 PATH 摘掉（否則仍扣訂閱）"
+    assert _claude_arm_path(_ce_ak) == "C:/real/cli", "20b：api-key 模式把 shim 從 PATH 摘掉（否則臂的成敗卡在 Headroom proxy 活不活；key 本身照樣吃效，理由見 _claude_arm_path docstring）"
     assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce_ak, "20b：api-key 模式不設 required mode（無 Headroom 可繞）"
     assert _ce_ak.get(COUNCIL_NESTED_ENV) == "1", "20b：api-key 模式仍要帶巢狀防遞迴旗標"
     assert _arm_uses_headroom("claude") is False, "20b：api-key 模式跳過 claude 的 Headroom preflight"
