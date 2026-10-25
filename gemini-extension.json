@@ -1,5 +1,5 @@
 {
   "name": "sle",
-  "version": "0.8.57",
-  "description": "v0.8.57：ship 第 6 步 commit 後補上「commit 落點」檢查——`git merge-base --is-ancestor HEAD main` 要通過、`git rev-list --count origin/main..HEAD` 要為 0，兩行都合格才算已發布，實際輸出要寫進出口那一句；在 desktop app 的 worktree 分支上 ship 時要走 app 的同步／合併流程再重驗，不以「commit 成功」當「已發布」（F-042：spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。"
+  "version": "0.8.58",
+  "description": "v0.8.58：ship 第 6 步的 commit 落點檢查補上降級規則——第二行改用 @{u}..HEAD；repo 沒有遠端或分支沒設 upstream（純本地的治理 repo 就是這樣）時如實寫「本 repo 無遠端，只驗在不在 main」，這不算失敗、也不拿別的 repo 的數字頂替；查無本地 main 時第一行換 origin/HEAD 並註明。實測過 C:/sle（有遠端，回報 0）與 C:/sle_speace（無遠端，回報 no upstream）兩邊。"
 }

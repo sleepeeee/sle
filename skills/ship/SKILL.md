@@ -97,10 +97,11 @@ git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
 
   ```bash
   git merge-base --is-ancestor HEAD main && echo "在 main" || echo "不在 main：分發版還沒拿到這次改動"
-  git rev-list --count origin/main..HEAD   # 0 = 已推上遠端
+  git rev-list --count @{u}..HEAD   # 0 = 已推上遠端
   ```
 
-  兩行都合格才算「已發布」，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。在 desktop app 開的 worktree 分支上 ship 時，第一行多半不合格——先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge。查無本地 `main` 或 `origin/main` → 換 `origin/HEAD` 並在出口那行註明用的是哪一個。
+  兩行都合格才算「已發布」，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。在 desktop app 開的 worktree 分支上 ship 時，第一行多半不合格——先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge。
+  降級要照實寫、不當通過：查無本地 `main` → 第一行換 `origin/HEAD` 並註明用的是哪一個；該 repo 沒有遠端或分支沒設 upstream（純本地的治理 repo 就是這樣）→ 第二行會回報 no upstream，出口那行寫「本 repo 無遠端，只驗在不在 main」，**這不算失敗、也不要拿別的 repo 的數字頂替**。本 repo 沒有自動推送這回事（`.git/hooks/` 沒有 post-commit），第二行非 0 就得自己 `git push`。
 
 ## 7. 兜底索引
 
