@@ -75,6 +75,8 @@ git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
 
 `opsx:sync`（套 spec delta）→ `opsx:archive`。（autopilot 期間不做。）
 
+歸檔前先 commit、再跑第 6 步的「commit 落點」檢查；不合格就不要歸檔。順序反了就會重演 F-042：spec 已標 Done、分發版卻停在舊內容，而失敗只表現在最後一行輸出上，沒有人擋得住。
+
 ## 6. 產出捕捉 + commit
 
 （autopilot 期間不做；該記的進收尾報告，不落檔、不 commit。）
@@ -93,21 +95,25 @@ git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
 
 - **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身的五份檔案同步規則見 `C:/sle/AGENTS.md`（沒 bump 等於沒發布，description 要與最終實作核對過）。
 - commit：`git add -A && git commit -m "sle ship: <change>"`。
-- **commit 落點**（commit 後必跑，結果要進出口那一句）：在剛 commit 的那個 repo 跑
+- **commit 落點**（commit 後必跑，結果要進出口那一句）：在剛 commit 的那個 repo 跑。先取分發分支的**實名**，再拿它去驗——不要寫死 `main`（本機預設可能叫 `master`）：
 
   ```bash
-  git merge-base --is-ancestor HEAD main && echo "在 main" || echo "不在 main：分發版還沒拿到這次改動"
-  git remote                        # 這列有輸出 = 本 repo 有遠端
-  git rev-list --count @{u}..HEAD   # 0 = 已推上遠端
+  git remote get-url origin                          # 空白輸出＋exit 2 = 純本地 repo，走下面「無遠端」那條
+  git symbolic-ref --short refs/remotes/origin/HEAD  # 例：origin/main → 分發分支就是 main
+  git rev-parse --verify origin/main                 # 印出 SHA = 本機知道遠端分支在哪（main 換成第二行取到的實名）
+  git merge-base --is-ancestor HEAD origin/main      # exit 0 = 遠端分發分支已拿到這次改動（同上換實名）
   ```
 
-  第一行要通過；有遠端時第三行要回報 0。都合格才算「已發布」，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。在 desktop app 開的 worktree 分支上 ship 時，第一行多半不合格——先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge；重驗仍不過就 fail loud，出口那行**不要寫「已發布」**。
-  第三行的兩隻 fatal 訊息逐字相同，靠 `git remote` 那列的輸出行分辨，不靠錯誤訊息本身（以下 exit 值為實測）：
-  - `git remote` 有輸出、第三行噴 `no upstream configured`（exit 128）＝這個分支從沒推過，**不是通過** → `git push -u origin HEAD` 後重取數字。把這種情況寫成「本 repo 無遠端」是不實聲明，會讓「commit 在 main 但沒推上遠端」放行。
-  - `git remote` 是空的（純本地的治理 repo 就是這樣）→ 第三行必然噴同一隻 fatal，**這不算失敗**；出口照實寫「本 repo 無遠端，只驗在不在 main」，不要拿別的 repo 的數字頂替。
-  - 噴 `HEAD does not point to a branch`（detached，exit 128）→ 先回到分支上再驗，上面兩條降級句都不適用。
+  第四行 **exit 0 才算過**，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。exit 1 = 遠端還沒拿到（未合併或未推）；exit 128 = 那支 ref 不存在，走下面的降級條。第四行不要加 `&& echo ... || echo ...` 之類糖衣：尾部有 `||` 時 exit 恆為 0，判讀就廢了，而且 `&&`／`||` 在 Windows PowerShell 5.1 會直接 ParserError、整行不執行（ pwsh 7 與 Git Bash 才支援）。
+  它問的是「這次 commit 有沒有在**遠端那支** main 裡」，不是「我這個分支有沒有推上遠端」，所以一律綁 `origin/<分發分支>`，**不要用 `@{u}`**：`@{u}` 綁的是目前分支的 upstream，在 worktree 分支上施工再推同名遠端分支時它報 0，而遠端 main 仍是舊的（兩席審查各自實測重現）；`@{u}` 未加引號在 PowerShell 還會先被當成 hash literal 噴 ParserError，Codex／AGY 宿主預設就是 PowerShell。
+  拿不到綠燈的幾種狀況（exit 值與 fatal 訊息為實測）：
+  - 第一行空白輸出、exit 2（`error: No such remote 'origin'`）＝純本地 repo（治理 repo `C:/sle_speace` 就是這樣），後面三行必然全噴 fatal，**這不算失敗**；只驗在不在本機 main，出口照實寫「本 repo 無遠端」，不要拿別的 repo 的數字頂替。
+  - **有** origin，但第二行噴 `fatal: ref ... is not a symbolic ref`（exit 128）→ 依次改試 `origin/main`、`origin/master` 取實名；兩個都取不到就 fail loud，出口寫「取不到分發分支」，不憑印象猜一個名字。
+  - 有 origin 卻在第三行噴 `fatal: Needed a single revision`（exit 128）＝這分支从没推過或从没 fetch，**不是通過**；把上一條的「本 repo 無遠端」用在這裡就是不實聲明。
+  - 在 desktop app 的 worktree 分支上 ship 時第四行多半 exit 1 → 先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge；重驗仍不過就 fail loud。detached HEAD 不影響這個檢查（`--is-ancestor` 比的是 commit，不是分支名）。
 
-  查無本地 `main` → 第一行換 `origin/HEAD` 並註明用的是哪一個。本 repo 沒有自動推送這回事（`.git/hooks/` 沒有 post-commit），第三行非 0 就得自己 `git push`。
+  要推的時候用 `git push origin HEAD:<分發分支>`（`git push -u origin HEAD` 只會推目前分支的同名遠端分支，不會更新遠端 main）。本 repo 沒有自動推送這回事（`.git/hooks/` 沒有 post-commit）。
+  這三行只證明 source 已進遠端的分發分支，**不等於「已發布」**：plugin 發布要看 `C:/sle/AGENTS.md` 的四宿主快取 hash 比對，沒做那段就不要在出口寫「已發布」。
 
 ## 7. 兜底索引
 
@@ -123,4 +129,6 @@ exit 3 = 撞上 hook 背景索引，等 60–90 秒重試一次；exit 0／1 = �
 
 ## 出口
 
-一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（在不在 main、有沒有推上遠端，照第 6 步的實際輸出寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
+一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（照第 6 步的實際輸出寫：分發分支是哪一支、有沒有拿到這次改動、有沒有推上遠端；「已發布」只在比過四宿主快取 hash 之後才准寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
+
+autopilot 期間第 5、6 步都不做，這一格照實寫「未 commit、未歸檔（autopilot），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。
