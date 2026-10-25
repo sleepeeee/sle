@@ -1,5 +1,5 @@
 {
   "name": "sle",
-  "version": "0.8.58",
-  "description": "v0.8.58：ship 第 6 步的 commit 落點檢查補上降級規則——第二行改用 @{u}..HEAD；repo 沒有遠端或分支沒設 upstream（純本地的治理 repo 就是這樣）時如實寫「本 repo 無遠端，只驗在不在 main」，這不算失敗、也不拿別的 repo 的數字頂替；查無本地 main 時第一行換 origin/HEAD 並註明。實測過 C:/sle（有遠端，回報 0）與 C:/sle_speace（無遠端，回報 no upstream）兩邊。"
+  "version": "0.8.59",
+  "description": "v0.8.59：ship 第 6 步的 commit 落點檢查分辨三種 non-green——檢查多跑一列 git remote 當判讀依據（no upstream 與 detached 兩隻 fatal 逐字相同，不能靠錯誤訊息分辨）：有遠端但噴 no upstream＝這分支從沒推過、要 push -u 重驗，寫成「本 repo 無遠端」是不實聲明；git remote 空才走無遠端降級；detached HEAD 先回分支再驗；重驗不過要 fail loud、出口不寫已發布。四種狀態在掛了 origin 的暫存 clone 與 C:/sle、C:/sle_speace 都實測過（exit 0 與 128）。"
 }

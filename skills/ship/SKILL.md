@@ -97,11 +97,17 @@ git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
 
   ```bash
   git merge-base --is-ancestor HEAD main && echo "在 main" || echo "不在 main：分發版還沒拿到這次改動"
+  git remote                        # 這列有輸出 = 本 repo 有遠端
   git rev-list --count @{u}..HEAD   # 0 = 已推上遠端
   ```
 
-  兩行都合格才算「已發布」，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。在 desktop app 開的 worktree 分支上 ship 時，第一行多半不合格——先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge。
-  降級要照實寫、不當通過：查無本地 `main` → 第一行換 `origin/HEAD` 並註明用的是哪一個；該 repo 沒有遠端或分支沒設 upstream（純本地的治理 repo 就是這樣）→ 第二行會回報 no upstream，出口那行寫「本 repo 無遠端，只驗在不在 main」，**這不算失敗、也不要拿別的 repo 的數字頂替**。本 repo 沒有自動推送這回事（`.git/hooks/` 沒有 post-commit），第二行非 0 就得自己 `git push`。
+  第一行要通過；有遠端時第三行要回報 0。都合格才算「已發布」，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。在 desktop app 開的 worktree 分支上 ship 時，第一行多半不合格——先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge；重驗仍不過就 fail loud，出口那行**不要寫「已發布」**。
+  第三行的兩隻 fatal 訊息逐字相同，靠 `git remote` 那列的輸出行分辨，不靠錯誤訊息本身（以下 exit 值為實測）：
+  - `git remote` 有輸出、第三行噴 `no upstream configured`（exit 128）＝這個分支從沒推過，**不是通過** → `git push -u origin HEAD` 後重取數字。把這種情況寫成「本 repo 無遠端」是不實聲明，會讓「commit 在 main 但沒推上遠端」放行。
+  - `git remote` 是空的（純本地的治理 repo 就是這樣）→ 第三行必然噴同一隻 fatal，**這不算失敗**；出口照實寫「本 repo 無遠端，只驗在不在 main」，不要拿別的 repo 的數字頂替。
+  - 噴 `HEAD does not point to a branch`（detached，exit 128）→ 先回到分支上再驗，上面兩條降級句都不適用。
+
+  查無本地 `main` → 第一行換 `origin/HEAD` 並註明用的是哪一個。本 repo 沒有自動推送這回事（`.git/hooks/` 沒有 post-commit），第三行非 0 就得自己 `git push`。
 
 ## 7. 兜底索引
 
