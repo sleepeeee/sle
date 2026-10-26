@@ -23,9 +23,7 @@
 
 修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**，五份檔案一起改：`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根 `plugin.json`（四份帶 `version` 欄位）與 `.claude-plugin/marketplace.json`（無 `version` 欄位，但 description 掛著版本字串，不同步會誤導 `codex plugin list`）。「四份彼此一致」不等於做完——**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當 cache key（`~/.codex/plugins/cache/sle/sle/<version>/`），版本號沒動就判定「已是最新」直接跳過，內容改了也永遠拉不到。2026-08-28 的 F117（`89d9e89`，把雙臂監看與分診內嵌進四個 caller skill）只改 skill 內容沒 bump，Codex 與 AGY 一路停在 8/23 的 `26f8b9b`，隔天才發現。
 
-發布後的驗收不是看版本號、是比檔案 hash——`md5sum C:/sle/skills/<改過的>/SKILL.md` 對上該宿主 cache 裡的同一支。四宿主部署方式不同：Claude 走 directory marketplace（`C:\sle`），跑 `claude plugin marketplace update sle` 再 `claude plugin update sle@sle` 建新版本快取（已開的 session 要重啟才換）；Gemini CLI 連的是 `%LOCALAPPDATA%\sle\gemini\<version>` 的 staging 副本、不是本體（2026-10-24 發現一直停在 0.8.10）：照 `hooks/README.md` staging 後，先把舊的 `~/.gemini/extensions/sle` 移走，再 `gemini extensions link <stage> --consent`；Codex 跑 `codex plugin add sle@sle`；AGY 先 `trash ~/.gemini/config/plugins/sle` 再 `python scripts/stage_gemini_extension.py C:/Users/a2519/.gemini/config/plugins/sle`（staging 腳本要求 destination 不存在）。
-
-hook schema 依宿主分流：Claude/Codex 使用 `hooks/claude-codex-hooks.json`，Gemini 先由 `scripts/stage_gemini_extension.py` staging，AGY 使用根 `hooks.json`；不要直接改 plugin cache 或把不同宿主 schema 混用。
+要真的發布到四宿主時讀 `RELEASE.md`（比 hash、各宿主快取與 staging、hook schema 分流都在那邊；本檔只留必須常駐的邊界）。
 
 ## 可跑的 self-check
 
