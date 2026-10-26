@@ -5,7 +5,7 @@
 - `C:\sle` 是可分發 plugin 的 source SSOT：`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/` 與四宿主 manifest 都在此維護。
 - `C:\sle_speace` 才是 SLE dogfood 的規格、變更與研究資料 SSOT；不要把 spec/change 或目標專案的 runtime 產物寫回本 repo。
 - 本 repo **不應該存在 `.rsx/`**。它一旦出現，代表某次呼叫把治理/執行期狀態寫錯地方了（見下方 `--cwd` 鐵則），應直接 `trash C:/sle/.rsx` 清掉，而不是留著或提交。`.gitignore` 只保證它不進 git，不代表它可以存在。
-- 同理，`.claude/`、`.agents/`、`.codex/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體（**清之前照下方收尾鐵則先查 `git worktree list`**，有活動 worktree 就整個留著）；本體只維護 `.claude-plugin/`、`.codex-plugin/`、`gemini-extension.json`、根 `plugin.json` 四份 manifest。
+- 同理，`.claude/`、`.agents/`、`.codex/`、`.playwright-mcp/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體（**清之前照下方收尾鐵則先查 `git worktree list`**，有活動 worktree 就整個留著）；本體只維護 `.claude-plugin/`、`.codex-plugin/`、`gemini-extension.json`、根 `plugin.json` 四份 manifest。
 
 ## dogfood 呼叫 council.py 的 `--cwd` 鐵則
 

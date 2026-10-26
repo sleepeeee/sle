@@ -347,7 +347,6 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
 def _self_check() -> int:
     import contextlib
     import io
-    import os
     import tempfile
 
     t0 = datetime.now(timezone.utc) - timedelta(hours=10)

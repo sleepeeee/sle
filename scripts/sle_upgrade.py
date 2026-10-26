@@ -104,7 +104,6 @@ def _split_latest_md(text: str, date: str) -> tuple[str, str]:
     # 抽所有 Zone B 段（## 或 ### 開頭 + YYYY-MM-DD）
     segments = []
     for m in _ZONE_B_HEAD.finditer(text):
-        start = m.start()
         # 找下一段的開始
         next_m = _ZONE_B_HEAD.search(text, m.end())
         end = next_m.start() if next_m else len(text)

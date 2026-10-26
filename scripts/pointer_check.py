@@ -6,13 +6,13 @@
 只驗 3 件最小可驗事：
   1. upstream `~/.claude/skills/agent-reach/SKILL.md` 檔案存在
   2. YAML frontmatter `name: agent-reach`（防 file 還在但內容已被替換）
-  3. `agent-reach doctor --json` exit 0 + JSON 可解析（驗 CLI 還活著）
+  3. `agent-reach doctor` exit 0 + JSON 可解析（驗 CLI 還活著）
 
 exit codes:
   0  全通過、pointer 對齊 + upstream 健康
   1  upstream SKILL.md 檔案不存在（agent-reach 沒裝 / 安裝損壞）
   2  YAML frontmatter `name` 不是 `agent-reach`（檔案被替換 / 格式漂移）
-  3  `agent-reach doctor --json` rc 非 0 或 JSON 解析失敗（CLI 壞或介面改）
+  3  `agent-reach doctor` rc 非 0 或 JSON 解析失敗（CLI 壞或介面改）
 
 使用：`python C:/sle/scripts/pointer_check.py`（或從任何 cwd）
 
@@ -41,8 +41,8 @@ def _check_file_exists() -> int:
     if not UPSTREAM_SKILL.exists():
         print(f"[FAIL] upstream SKILL.md 不存在：{UPSTREAM_SKILL}", file=sys.stderr)
         print("  → agent-reach 沒裝 / 安裝損壞", file=sys.stderr)
-        print(f"  修法：pipx install git+https://github.com/Panniantong/agent-reach.git"
-              f" && agent-reach install --env=auto", file=sys.stderr)
+        print("  修法：pipx install git+https://github.com/Panniantong/agent-reach.git"
+              " && agent-reach install --env=auto", file=sys.stderr)
         return 1
     return 0
 
@@ -92,7 +92,7 @@ def _check_doctor_runs() -> int:
     cli = shutil.which("agent-reach") or "agent-reach"
     try:
         result = subprocess.run(
-            [cli, "doctor", "--json"],
+            [cli, "doctor"],
             env=env, creationflags=_no_window,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=120,
@@ -103,16 +103,16 @@ def _check_doctor_runs() -> int:
               file=sys.stderr)
         return 3
     except subprocess.TimeoutExpired:
-        print("[FAIL] `agent-reach doctor --json` 120s timeout", file=sys.stderr)
+        print("[FAIL] `agent-reach doctor` 120s timeout", file=sys.stderr)
         print("  → upstream 健康檢查 stall、可能 cookie/網路問題；先手動跑 doctor 看細節",
               file=sys.stderr)
         return 3
     except Exception as exc:
-        print(f"[FAIL] `agent-reach doctor --json` 執行異常：{exc}", file=sys.stderr)
+        print(f"[FAIL] `agent-reach doctor` 執行異常：{exc}", file=sys.stderr)
         return 3
 
     if result.returncode != 0:
-        print(f"[FAIL] `agent-reach doctor --json` rc={result.returncode}",
+        print(f"[FAIL] `agent-reach doctor` rc={result.returncode}",
               file=sys.stderr)
         if result.stderr:
             head = result.stderr[:500]
@@ -121,12 +121,12 @@ def _check_doctor_runs() -> int:
 
     # 驗 JSON 可解析（doctor --json 可能格式漂移）
     if not result.stdout.strip():
-        print("[FAIL] `agent-reach doctor --json` stdout 空", file=sys.stderr)
+        print("[FAIL] `agent-reach doctor` stdout 空", file=sys.stderr)
         return 3
     try:
         json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        print(f"[FAIL] `agent-reach doctor --json` 輸出非 JSON：{exc}",
+        print(f"[FAIL] `agent-reach doctor` 輸出非 JSON：{exc}",
               file=sys.stderr)
         head = result.stdout[:300]
         print(f"  stdout 前 300 字：{head}", file=sys.stderr)
@@ -151,7 +151,7 @@ def main() -> int:
     print("[OK] pointer 對齊 + upstream agent-reach 健康")
     print(f"  - upstream SKILL.md: {UPSTREAM_SKILL}")
     print("  - frontmatter name=agent-reach ✓")
-    print("  - doctor --json exit 0 + JSON 解析成功 ✓")
+    print("  - doctor exit 0 + JSON 解析成功 ✓")
     return 0
 
 

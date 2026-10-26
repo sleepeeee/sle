@@ -3831,6 +3831,10 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         preflight_result = _ArmResult()
         if not _preflight_arm(arm, cwd, preflight_result):
             elapsed_s = time.monotonic() - t0
+            # 與函式末尾那份 rec 刻意不同欄：PAUSE 行 MUST NOT 帶 `**_ledger_fields`。
+            # check_goal_ledger.py 在過濾 FAILED（含 pause）**之前**就讀 `questions`
+            # （check_goal_ledger.py:189），補上審查帳欄位會讓 pause 行帶出真實題號、
+            # 改到「臂失敗」的計數判讀。雨份 rec 不是漂移，是兩條不同的帳。
             rec = {
                 "ts": ts, "arm": arm, "status": "pause",
                 "exit": EXIT_PAUSE, "elapsed_s": round(elapsed_s, 1),
@@ -6720,7 +6724,7 @@ def _self_check() -> int:
         assert _scan_roots_problems(f"SCAN_ROOTS: {_ok}\r\n") == ([], []), "91：CRLF 行尾與存在的根不該被擋"
         assert _scan_roots_problems(f"SCAN_ROOTS：\n-\t{_ok}\n\t- {_ok}\n") == ([], []), "91：條列縮排的 Tab 不該被擋"
         _pf = Path(td) / "p.md"  # 走真實派發路徑的讀法：檔案裡的裸 \r 不能被換行吞掉
-        _pf.write_bytes(f"SCAN_ROOTS：C:/x/.rsx\run\n".encode("utf-8"))
+        _pf.write_bytes("SCAN_ROOTS：C:/x/.rsx\run\n".encode("utf-8"))
         assert len(_scan_roots_problems(_pf.read_bytes().decode("utf-8", "replace"))[0]) == 1, "91：檔案裡的裸 \\r 應被擋"
 
     # 92. 「SCAN_ROOTS：」後的 Tab 是排版不是控制字元（誤擋修復）；整段缺失要能被查出來（不能靜默當通過）

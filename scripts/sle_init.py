@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -112,22 +111,6 @@ def detect_project_name(root: Path, override: str | None) -> str:
             pass
     safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", root.name.strip()).strip("-")
     return safe or "untitled-project"
-
-
-def make_asker(no_input: bool):
-    machine = no_input or not sys.stdin.isatty()
-
-    def ask(question: str, default: bool) -> bool:
-        if machine:
-            return default
-        suffix = "(Y/n)" if default else "(y/N)"
-        try:
-            reply = input(f"[sle-init] {question} {suffix} ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            return default
-        return default if reply == "" else reply in ("y", "yes")
-
-    return ask
 
 
 # ───── 內聯模板（契約 v0.1：notes 三檔拆檔）─────────────────────────
