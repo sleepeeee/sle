@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""council.py — sle 雙臂對抗審查（harden v2）。
+r"""council.py — sle 雙臂對抗審查（harden v2）。
 
 兩個原則同時補：**觀察**（codex --json streaming + live tee + 60s 報告卡 + structured
 trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭 + rate-limit
@@ -20,8 +20,8 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
   forward-compat reasoning / thinking 等）。token usage 從 `turn.completed.usage` 取；
   `turn.failed`（取代 turn.completed 的官方失敗信號）標 `result.turn_failed`，歸入
   `_has_known_failure_marker`，分類鏈視同錯誤哨兵 → EXIT_UNAVAILABLE。
-- gemini：`agy --output-format stream-json -p <prompt>` via stdlib
-  `subprocess.Popen`。JSONL events 即時 tee 到 live log、`result.response` 作 verdict。
+  - gemini：唯讀 caller **不複製檔案**，直接在呼叫端的真實 workspace 執行，`--add-dir` 逐個給 `SCAN_ROOTS` 宣告的根目錄（先過 `_check_scan_root` 守門），搭配 `--mode plan --sandbox` 與 per-run 隔離 profile（2026-10-26 user 決定：席位直接讀，不要複製一份）。其他 caller 沿用 `--dangerously-skip-permissions` 與原 workspace。
+  `agy --output-format stream-json -p <prompt>` via stdlib `subprocess.Popen`。JSONL events 即時 tee 到 live log、`result.response` 作 verdict。
   不傳 `--print-timeout`（agy 預設 0＝等到做完），否則 agy 自己會在固定秒數砍掉還在產出的臂。
 - claude：`claude -p --output-format stream-json --verbose --no-session-persistence
   --model sonnet --effort xhigh` 吃 stdin，事件即時 tee 到 live log，
@@ -94,7 +94,7 @@ effort）。第一級命中可換級失敗類別（exit
                                  也不觸發健康探針）；未設定時完全不執行、行為與階梯導入前相同
 
 ## --command（caller identity；muse 由 add-muse-command 加）
-`review` / `drift_hunt`（預設 `review`，向後相容，不影響既有 live/trace 檔名）/ `muse`。
+`review` / `drift_hunt`（接受 `drift-hunt` 別名；預設 `review`，向後相容）/ `muse`。
 `--command muse` 時自動等同 `--prompt-limit 0 --min-chars 0 --early-fail-s 0`（呼叫端顯式傳值仍優先）——
 muse 是發想（會呼叫工具深挖、輸出可能精煉），三個 review 專用機制（8000 字 prompt gate / 60s 早夭 /
 weak verdict）對它不適配（時間上只剩 idle watchdog 一道閘門）。`--command` != `review` 時 live/trace 檔名帶 command 前綴防並行覆蓋；
@@ -138,6 +138,8 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections.abc import Callable, Iterator
+from typing import BinaryIO
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -172,8 +174,22 @@ def _ledger_fields(prompt: str, verdict_text: str) -> dict:
 # 前綴含 `#`：手組 prompt 常寫成 markdown 標題 `## SCAN_ROOTS（...）`（2026-10-25 事故，兩關一起靜默）。
 # 分隔符可省：標題寫法用 `（）` 而非 `：` 接說明。宣告與檢查必須認同一種寫法，故兩關共用這一份。
 SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>#*\-]*\**SCAN_ROOTS\**\s*[：:=]?\s*(.*)$")
-ABS_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/][^\s；;，,、。：（）()「」『』【】\[\]<>`'\"’”]+")
+ABS_PATH_START_RE = re.compile(r"(?<![A-Za-z0-9_./:])([A-Za-z]:[\\/]|/)(?!/)")
 BULLET_LINE_RE = re.compile(r"^\s*[-*]\s")
+SCAN_ROOT_DESCRIPTION_RE = re.compile(r"\s+(?:—|–|\|)\s+|[。]")
+SCAN_ROOT_LEFT_BOUNDARY = r"(?<![\w./\\:-])"
+SCAN_ROOT_BOUNDARY = r"(?=$|[\\/]|[^\w./\\-]|[.](?=$|[\s,;，、。:：)）\]】}'\"’”`?!*|]))"
+MAX_SNAPSHOT_ENTRIES = 50000
+MAX_SNAPSHOT_BYTES = 1024 * 1024 * 1024
+SENSITIVE_SCAN_DIRS = frozenset({
+    ".git", ".ssh", ".aws", ".azure", ".kube", ".gnupg", ".config", ".gemini", ".claude", ".codex",
+    ".agents", ".docker", ".venv", "venv", "node_modules", "__pycache__", "appdata", "user data",
+    ".mozilla", "opera software", "chromedebug-data",
+})
+SENSITIVE_SCAN_FILES = frozenset({
+    ".npmrc", ".netrc", ".pypirc", ".pgpass", ".git-credentials", "credentials", "credentials.json", "secrets.json",
+    "cookies", "login data", "web data", "local state",
+})
 
 
 FENCE_LINE_RE = re.compile(r"^\s*(?:```|~~~)")
@@ -228,30 +244,1122 @@ def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
                          | ({"'\\t'"} if re.search(r"[^\s]\t[A-Za-z0-9_]", body) else set()))
             if bad:
                 ctrl.append(f"{c.strip()[:80]!r} 含 {'、'.join(bad)}")
-        for p in ABS_PATH_RE.findall(" ".join(chunk)):
-            p = p.rstrip(".\\/:")
-            base = Path(p.split("*")[0]).parent if "*" in p else Path(p)
-            if not base.exists():
-                missing.append(p)
+        try:
+            roots = _declared_scan_roots("\n".join(chunk))
+        except _ArmUnavailable:
+            roots = []
+        for root in roots:
+            probe = Path(str(root).split("*", 1)[0]).parent if "*" in str(root) else root
+            if not probe.exists():
+                missing.append(str(root))
     return ctrl, missing
+
+
+def _declared_scan_roots(prompt: str) -> list[Path]:
+    """Parse declared roots, including quoted paths that contain spaces."""
+    roots: list[Path] = []
+    lines = _unfenced(re.split(r"\n", prompt))
+    for i, line in enumerate(lines):
+        match = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
+        if not match:
+            continue
+        candidates = [match.group(1)] + _scan_roots_chunk(lines, i)
+        for candidate in candidates:
+            body = re.sub(r"^[\s>#*\-]+", "", candidate.rstrip("\r"))
+            body = re.sub(r"^\**SCAN_ROOTS\**\s*[：:=][ \t]*", "", body, count=1, flags=re.I)
+            segments: list[str] = []
+            start_index = 0
+            quote = ""
+            in_description = False
+            for index, char in enumerate(body):
+                if quote:
+                    if char == quote:
+                        quote = ""
+                elif char in "`'\"":
+                    quote = char
+                elif char in ";；":
+                    if not in_description:
+                        segments.append(body[start_index:index])
+                    start_index = index + 1
+                    in_description = False
+                elif not in_description and char in ",，、":
+                    segments.append(body[start_index:index])
+                    start_index = index + 1
+                elif not in_description:
+                    description = SCAN_ROOT_DESCRIPTION_RE.match(body, index)
+                    if description:
+                        segments.append(body[start_index:index])
+                        start_index = description.end()
+                        in_description = True
+            if not in_description:
+                segments.append(body[start_index:])
+            for segment in segments:
+                segment = segment.lstrip()
+                quote = segment[0] if segment and segment[0] in "`'\"" else ""
+                path_start = 1 if quote else 0
+                start = ABS_PATH_START_RE.match(segment, path_start)
+                if not start:
+                    continue
+                if quote:
+                    close = segment.find(quote, start.start() + len(start.group(1)))
+                    if close < 0:
+                        raise _ArmUnavailable("council seat has an unclosed quoted SCAN_ROOTS path")
+                    raw = segment[start.start():close]
+                else:
+                    description = SCAN_ROOT_DESCRIPTION_RE.search(segment, start.start())
+                    raw = segment[start.start():description.start() if description else len(segment)].strip()
+                if re.search(r"(?:^|[\\/])(?:\.|\.\.)(?:[\\/]|$)", raw):
+                    raise _ArmUnavailable(f"council seat refuses dot-segment SCAN_ROOTS path: {raw}")
+                root = Path(raw)
+                if not root.is_absolute():
+                    continue
+                if root not in roots:
+                    roots.append(root)
+    return roots
+
+
+def _is_reparse_entry(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise _ArmUnavailable(f"council seat could not inspect {path}: {exc}") from exc
+    attrs = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+class _SecureDirectory:
+    def __init__(self, path: Path, handle: int, close_handle: Callable[[int], None],
+                 create_child: Callable[[int, str], int], create_file: Callable[[int, str], BinaryIO],
+                 create_temporary_file: Callable[[int], BinaryIO],
+                 open_child: Callable[[int, str], int] | None = None):
+        self.path = path
+        self.handle = handle
+        self._close_handle = close_handle
+        self._create_child = create_child
+        self._create_file = create_file
+        self._create_temporary_file = create_temporary_file
+        self._open_child = open_child
+
+    @contextlib.contextmanager
+    def child(self, name: str) -> Iterator["_SecureDirectory"]:
+        if name in {"", ".", ".."} or "/" in name or "\\" in name:
+            raise _ArmUnavailable(f"Gemini read-only snapshot refuses an unsafe destination name: {name!r}")
+        handle = self._create_child(self.handle, name)
+        child = _SecureDirectory(self.path / name, handle, self._close_handle,
+                                  self._create_child, self._create_file, self._create_temporary_file,
+                                  self._open_child)
+        try:
+            yield child
+        finally:
+            self._close_handle(handle)
+
+    @contextlib.contextmanager
+    def ensure_child(self, name: str) -> Iterator["_SecureDirectory"]:
+        if name in {"", ".", ".."} or "/" in name or "\\" in name:
+            raise _ArmUnavailable(f"Gemini read-only snapshot refuses an unsafe destination name: {name!r}")
+        if self._open_child is None:
+            raise _ArmUnavailable("Secure directory cannot reopen a child relative to its pinned handle")
+        try:
+            handle = self._open_child(self.handle, name)
+        except FileNotFoundError:
+            try:
+                handle = self._create_child(self.handle, name)
+            except FileExistsError:
+                try:
+                    handle = self._open_child(self.handle, name)
+                except OSError as exc:
+                    raise _ArmUnavailable(f"Secure private temp child open failed for {self.path / name}: {exc}") from exc
+            except _ArmUnavailable:
+                raise
+            except OSError as exc:
+                raise _ArmUnavailable(f"Secure private temp child creation failed for {self.path / name}: {exc}") from exc
+        except _ArmUnavailable:
+            raise
+        except OSError as exc:
+            raise _ArmUnavailable(f"Secure private temp child open failed for {self.path / name}: {exc}") from exc
+        child = _SecureDirectory(self.path / name, handle, self._close_handle,
+                                 self._create_child, self._create_file, self._create_temporary_file,
+                                 self._open_child)
+        try:
+            yield child
+        finally:
+            self._close_handle(handle)
+
+    def create_file(self, name: str) -> BinaryIO:
+        if name in {"", ".", ".."} or "/" in name or "\\" in name:
+            raise _ArmUnavailable(f"Gemini read-only snapshot refuses an unsafe destination name: {name!r}")
+        return self._create_file(self.handle, name)
+
+    def create_temporary_file(self) -> BinaryIO:
+        return self._create_temporary_file(self.handle)
+
+
+@contextlib.contextmanager
+def _secure_directory(path: Path, *, read_control: bool = False,
+                      creation_security_descriptor: int | None = None) -> Iterator[_SecureDirectory]:
+    """Open/create a directory tree without following reparse points or path-switched parents."""
+    if not path.is_absolute() or any(part in {".", ".."} for part in path.parts[1:]):
+        raise _ArmUnavailable(f"Secure directory path must be absolute and normalized: {path}")
+
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll")
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create_file.restype = wintypes.HANDLE
+        get_info = kernel32.GetFileInformationByHandleEx
+        get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+
+        class _FileAttributeTagInfo(ctypes.Structure):
+            _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+        class _UnicodeString(ctypes.Structure):
+            _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
+                        ("Buffer", wintypes.LPWSTR)]
+
+        class _ObjectAttributes(ctypes.Structure):
+            _fields_ = [("Length", wintypes.ULONG), ("RootDirectory", wintypes.HANDLE),
+                        ("ObjectName", ctypes.POINTER(_UnicodeString)), ("Attributes", wintypes.ULONG),
+                        ("SecurityDescriptor", wintypes.LPVOID), ("SecurityQualityOfService", wintypes.LPVOID)]
+
+        class _IoStatusBlockValue(ctypes.Union):
+            _fields_ = [("Status", wintypes.LONG), ("Pointer", wintypes.LPVOID)]
+
+        class _IoStatusBlock(ctypes.Structure):
+            _fields_ = [("Value", _IoStatusBlockValue), ("Information", ctypes.c_size_t)]
+
+        nt_create_file = ntdll.NtCreateFile
+        nt_create_file.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.ULONG,
+                                   ctypes.POINTER(_ObjectAttributes), ctypes.POINTER(_IoStatusBlock),
+                                   ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG, wintypes.ULONG,
+                                   wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+        nt_create_file.restype = wintypes.LONG
+        status_to_error = ntdll.RtlNtStatusToDosError
+        status_to_error.argtypes = [wintypes.LONG]
+        status_to_error.restype = wintypes.ULONG
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        file_read_attributes = 0x0080
+        file_list_directory = 0x0001
+        file_add_file = 0x0002
+        file_add_subdirectory = 0x0004
+        directory_access = file_read_attributes | file_list_directory | file_add_file | file_add_subdirectory | 0x00100000
+        if read_control:
+            directory_access |= 0x00020000
+
+        def close(handle: int) -> None:
+            if not close_handle(handle):
+                raise OSError(ctypes.get_last_error(), "CloseHandle failed")
+
+        def inspect_directory(handle: int, entry: Path) -> None:
+            info = _FileAttributeTagInfo()
+            if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                raise OSError(ctypes.get_last_error(), f"GetFileInformationByHandleEx failed for {entry}")
+            if info.FileAttributes & 0x400:
+                raise _ArmUnavailable(f"Gemini read-only snapshot refuses a reparse-point destination: {entry}")
+            if not info.FileAttributes & 0x10:
+                raise _ArmUnavailable(f"Gemini read-only snapshot destination is not a directory: {entry}")
+
+        def open_directory(entry: Path, access: int) -> int:
+            handle = create_file(str(entry), access, 0x1 | 0x2, None, 3,
+                                 0x02000000 | 0x00200000, None)
+            if handle is None or handle == invalid_handle:
+                raise OSError(ctypes.get_last_error(), f"CreateFileW failed for {entry}")
+            try:
+                inspect_directory(int(handle), entry)
+                return int(handle)
+            except BaseException:
+                close(int(handle))
+                raise
+
+        def create_relative(parent: int, name: str, access: int, share: int,
+                            disposition: int, attributes: int, options: int,
+                            security_descriptor: int | None = None) -> int:
+            name_buffer = ctypes.c_wchar_p(name)
+            unicode_name = _UnicodeString(len(name.encode("utf-16-le")),
+                                          len(name.encode("utf-16-le")) + 2, name_buffer)
+            object_attributes = _ObjectAttributes(
+                ctypes.sizeof(_ObjectAttributes), wintypes.HANDLE(parent), ctypes.pointer(unicode_name),
+                0x40, ctypes.c_void_p(security_descriptor) if security_descriptor is not None else None, None,
+            )
+            io_status = _IoStatusBlock()
+            handle = wintypes.HANDLE()
+            status = nt_create_file(ctypes.byref(handle), access, ctypes.byref(object_attributes),
+                                    ctypes.byref(io_status), None, attributes, share, disposition,
+                                    options, None, 0)
+            if status < 0:
+                error = status_to_error(status)
+                if disposition == 2 and error == 183:
+                    raise FileExistsError(error, f"NtCreateFile failed for existing child {name}")
+                raise OSError(error, f"NtCreateFile failed for child {name}")
+            if handle.value is None or handle.value == invalid_handle:
+                raise OSError("NtCreateFile returned an invalid handle")
+            return int(handle.value)
+
+        handles: list[int] = []
+        try:
+            anchor = Path(path.anchor)
+            current = anchor
+            handles.append(open_directory(anchor, file_read_attributes | file_list_directory))
+            for part in path.parts[1:]:
+                current = current / part
+                try:
+                    child_handle = open_directory(current, file_read_attributes | file_list_directory)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in {2, 3} and exc.errno not in {2, 3}:
+                        raise
+                    parent_write = open_directory(current.parent,
+                                                  file_read_attributes | file_list_directory | file_add_subdirectory)
+                    try:
+                        child_handle = create_relative(
+                            parent_write, part, directory_access, 0x1 | 0x2, 3, 0x10,
+                            0x1 | 0x00200000 | 0x20,
+                            creation_security_descriptor if current == path else None,
+                        )
+                        inspect_directory(child_handle, current)
+                    finally:
+                        close(parent_write)
+                handles.append(child_handle)
+
+            final_handle = open_directory(path, directory_access)
+            handles.append(final_handle)
+
+            def make_child(parent: int, name: str) -> int:
+                handle = create_relative(parent, name, directory_access, 0x1 | 0x2, 2, 0x10,
+                                         0x1 | 0x00200000 | 0x20)
+                try:
+                    inspect_directory(handle, path / name)
+                    return handle
+                except BaseException:
+                    close(handle)
+                    raise
+
+            def open_child(parent: int, name: str) -> int:
+                handle = create_relative(parent, name, directory_access, 0x1 | 0x2, 1, 0x10,
+                                         0x1 | 0x00200000 | 0x20)
+                try:
+                    inspect_directory(handle, path / name)
+                    return handle
+                except BaseException:
+                    close(handle)
+                    raise
+
+            def make_file(parent: int, name: str) -> BinaryIO:
+                handle = create_relative(parent, name, 0x40000000 | 0x00100000, 0x1, 2, 0x80,
+                                         0x40 | 0x00200000 | 0x20)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+                except BaseException:
+                    close(handle)
+                    raise
+                return os.fdopen(fd, "wb")
+
+            def make_temporary_file(parent: int) -> BinaryIO:
+                name = f"sle-capture-{os.urandom(16).hex()}.tmp"
+                handle = create_relative(
+                    parent, name, 0xC0110000, 0, 2, 0x100,  # share=0 blocks competing read/write/delete opens
+                    0x40 | 0x00200000 | 0x20 | 0x1000,
+                )
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+                except BaseException:
+                    close(handle)
+                    raise
+                return os.fdopen(fd, "w+b")
+
+        except _ArmUnavailable:
+            for handle in reversed(handles):
+                close(handle)
+            raise
+        except OSError as exc:
+            for handle in reversed(handles):
+                close(handle)
+            raise _ArmUnavailable(f"Secure Windows directory operation failed for {path}: {exc}") from exc
+        try:
+            yield _SecureDirectory(path, final_handle, close, make_child, make_file, make_temporary_file, open_child)
+        finally:
+            for handle in reversed(handles):
+                close(handle)
+        return
+
+    if (not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd
+            or os.mkdir not in os.supports_dir_fd or os.unlink not in os.supports_dir_fd):
+        raise _ArmUnavailable("Secure directory creation has no handle-relative no-follow support on this platform")
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    handles: list[int] = []
+    try:
+        current_fd = os.open(path.anchor or "/", flags)
+        handles.append(current_fd)
+        current = Path(path.anchor or "/")
+        for part in path.parts[1:]:
+            current = current / part
+            try:
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+            if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
+                os.close(next_fd)
+                raise _ArmUnavailable(f"Secure destination is not a directory: {current}")
+            handles.append(next_fd)
+            current_fd = next_fd
+
+        def close(fd: int) -> None:
+            os.close(fd)
+
+        def make_child(parent_fd: int, name: str) -> int:
+            os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            fd = os.open(name, flags, dir_fd=parent_fd)
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise _ArmUnavailable(f"Secure destination child is not a directory: {path / name}")
+            return fd
+
+        def open_child(parent_fd: int, name: str) -> int:
+            fd = os.open(name, flags, dir_fd=parent_fd)
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise _ArmUnavailable(f"Secure destination child is not a directory: {path / name}")
+            return fd
+
+        def make_file(parent_fd: int, name: str) -> BinaryIO:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=parent_fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise _ArmUnavailable(f"Secure destination file is not regular: {path / name}")
+            return os.fdopen(fd, "wb")
+
+        def make_temporary_file(parent_fd: int) -> BinaryIO:
+            name = f".sle-capture-{os.urandom(16).hex()}"
+            try:
+                fd = os.open(
+                    name,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                raise _ArmUnavailable(f"Secure capture tempfile creation failed: {exc}") from exc
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise _ArmUnavailable("Secure capture tempfile is not a regular file")
+                os.unlink(name, dir_fd=parent_fd)
+            except BaseException:
+                os.close(fd)
+                try:
+                    os.unlink(name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise
+            return os.fdopen(fd, "w+b")
+
+    except _ArmUnavailable:
+        for fd in reversed(handles):
+            os.close(fd)
+        raise
+    except OSError as exc:
+        for fd in reversed(handles):
+            os.close(fd)
+        raise _ArmUnavailable(f"Secure directory operation failed for {path}: {exc}") from exc
+    try:
+        yield _SecureDirectory(path, current_fd, close, make_child, make_file, make_temporary_file, open_child)
+    finally:
+        for handle in reversed(handles):
+            os.close(handle)
+
+
+def _reserve_snapshot_bytes(current: int, amount: int, entry: Path) -> int:
+    if amount < 0 or current + amount > MAX_SNAPSHOT_BYTES:
+        raise _ArmUnavailable(
+            f"Gemini read-only snapshot exceeds limits ({MAX_SNAPSHOT_ENTRIES} entries, "
+            f"{MAX_SNAPSHOT_BYTES} bytes) while copying {entry}"
+        )
+    return current + amount
+
+
+def _copy_snapshot_stream(source_file: BinaryIO, target_file: BinaryIO, entry: Path,
+                          account_bytes: Callable[[Path, int], None]) -> None:
+    """Reserve the bytes actually read before writing them to the snapshot."""
+    while block := source_file.read(1024 * 1024):
+        account_bytes(entry, len(block))
+        written = target_file.write(block)
+        if written != len(block):
+            raise _ArmUnavailable(f"Gemini read-only snapshot short write: {entry}")
+
+
+def _copy_gemini_root(source: Path, destination: Path, account_entry: Callable[[Path], None],
+                      account_bytes: Callable[[Path, int], None],
+                      account_omission: Callable[[str], None] | None = None) -> None:
+    """Copy without following links; hold directory handles while reading each namespace."""
+    excluded_dirs = SENSITIVE_SCAN_DIRS | {".git", ".agents", "__pycache__", ".venv", "venv", "node_modules"}
+    excluded_suffixes = {".pem", ".key", ".p12", ".pfx", ".p7b", ".p7c", ".crt", ".jks", ".kdbx", ".tfstate"}
+
+    def exclusion_reason(name: str, relative: tuple[str, ...] = ()) -> str | None:
+        lowered = name.casefold()
+        if lowered in excluded_dirs or (lowered == "run" and (
+            (relative and relative[-1].casefold() == ".rsx")
+            or (not relative and source.name.casefold() == ".rsx")
+        )):
+            return "excluded directory"
+        if (lowered.startswith(".env") or lowered in SENSITIVE_SCAN_FILES
+                or lowered.startswith("id_")
+                or Path(name).suffix.casefold() in excluded_suffixes
+                or lowered.endswith(".tfstate.backup")):
+            return "excluded sensitive file"
+        return None
+
+    def record_omission(reason: str) -> None:
+        if account_omission is not None:
+            account_omission(reason)
+
+    def fingerprint(info: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    try:
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            create_file = kernel32.CreateFileW
+            create_file.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            create_file.restype = wintypes.HANDLE
+            get_info = kernel32.GetFileInformationByHandleEx
+            get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            get_info.restype = wintypes.BOOL
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+            duplicate_handle = kernel32.DuplicateHandle
+            duplicate_handle.argtypes = [
+                wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.HANDLE),
+                wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+            ]
+            duplicate_handle.restype = wintypes.BOOL
+            get_current_process = kernel32.GetCurrentProcess
+            get_current_process.restype = wintypes.HANDLE
+
+            class _FileAttributeTagInfo(ctypes.Structure):
+                _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+            invalid_handle = ctypes.c_void_p(-1).value
+
+            def close(handle: int) -> None:
+                if not close_handle(handle):
+                    raise OSError(ctypes.get_last_error(), "CloseHandle failed")
+
+            def fingerprint_handle(handle: int) -> tuple[int, int, int, int, int]:
+                process = get_current_process()
+                duplicate = wintypes.HANDLE()
+                if not duplicate_handle(process, wintypes.HANDLE(handle), process, ctypes.byref(duplicate),
+                                        0, False, 0x2):
+                    raise OSError(ctypes.get_last_error(), "DuplicateHandle failed during snapshot verification")
+                fd = msvcrt.open_osfhandle(int(duplicate.value), os.O_RDONLY | os.O_BINARY)
+                try:
+                    return fingerprint(os.fstat(fd))
+                finally:
+                    os.close(fd)
+
+            def open_entry(path: Path) -> tuple[int, int]:
+                handle = create_file(
+                    str(path),
+                    0x80000000 | 0x80,
+                    0x1,  # Existing writers cause sharing violation; rename/delete remains denied.
+                    None,
+                    3,
+                    0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                    None,
+                )
+                if handle is None or handle == invalid_handle:
+                    raise OSError(ctypes.get_last_error(), f"CreateFileW failed for {path}")
+                info = _FileAttributeTagInfo()
+                if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    error = ctypes.get_last_error()
+                    close(handle)
+                    raise OSError(error, f"GetFileInformationByHandleEx failed for {path}")
+                return int(handle), int(info.FileAttributes)
+
+            held: list[int] = []
+            try:
+                current = Path(source.anchor)
+                components = [current]
+                for part in source.parts[1:]:
+                    current = current / part
+                    components.append(current)
+                for component in components:
+                    handle, attributes = open_entry(component)
+                    if attributes & 0x400:
+                        close(handle)
+                        raise _ArmUnavailable(f"Gemini read-only snapshot refuses a reparse-point path: {component}")
+                    if not attributes & 0x10:
+                        close(handle)
+                        raise _ArmUnavailable(f"Gemini read-only snapshot path is not a directory: {component}")
+                    held.append(handle)
+
+                expected_tree: dict[
+                    tuple[str, ...],
+                    tuple[
+                        tuple[int, int, int, int, int],
+                        dict[str, tuple[str, tuple[int, int, int, int, int] | None]],
+                    ],
+                ] = {}
+
+                def copy_directory(path: Path, target: _SecureDirectory, directory_handle: int,
+                                   relative: tuple[str, ...] = ()) -> None:
+                    directory_fingerprint = fingerprint_handle(directory_handle)
+                    children: dict[str, tuple[str, tuple[int, int, int, int, int] | None]] = {}
+                    with os.scandir(path) as entries:
+                        for entry in entries:
+                            child = Path(entry.path)
+                            account_entry(child)
+                            reason = exclusion_reason(entry.name, relative)
+                            if reason:
+                                children[entry.name] = ("omitted", None)
+                                record_omission(reason)
+                                continue
+                            handle, attributes = open_entry(child)
+                            if attributes & 0x400:
+                                children[entry.name] = ("omitted", None)
+                                record_omission("reparse point")
+                                close(handle)
+                                continue
+                            if attributes & 0x10:
+                                children[entry.name] = ("directory", fingerprint_handle(handle))
+                                try:
+                                    with target.child(entry.name) as target_child:
+                                        copy_directory(child, target_child, handle, relative + (entry.name,))
+                                finally:
+                                    close(handle)
+                                continue
+                            try:
+                                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+                                handle = 0
+                                with os.fdopen(fd, "rb") as source_file:
+                                    before = os.fstat(source_file.fileno())
+                                    if not stat.S_ISREG(before.st_mode):
+                                        raise _ArmUnavailable(f"Gemini read-only snapshot refuses a special file: {child}")
+                                    children[entry.name] = ("file", fingerprint(before))
+                                    with target.create_file(entry.name) as target_file:
+                                        _copy_snapshot_stream(source_file, target_file, child, account_bytes)
+                                    if fingerprint(before) != fingerprint(os.fstat(source_file.fileno())):
+                                        raise _ArmUnavailable(f"Gemini read-only snapshot source changed while copying: {child}")
+                            finally:
+                                if handle:
+                                    close(handle)
+
+                    expected_tree[relative] = (directory_fingerprint, children)
+                    if fingerprint_handle(directory_handle) != directory_fingerprint:
+                        raise _ArmUnavailable(
+                            f"Gemini read-only snapshot source directory changed while copying: {path}"
+                        )
+
+                def verify_directory(path: Path, directory_handle: int, relative: tuple[str, ...]) -> None:
+                    expected_fingerprint, expected_children = expected_tree[relative]
+                    if fingerprint_handle(directory_handle) != expected_fingerprint:
+                        raise _ArmUnavailable(f"Gemini read-only snapshot source tree changed after copying: {path}")
+                    found: dict[str, tuple[str, tuple[int, int, int, int, int] | None]] = {}
+                    with os.scandir(path) as entries:
+                        for entry in entries:
+                            child = Path(entry.path)
+                            reason = exclusion_reason(entry.name, relative)
+                            if reason:
+                                found[entry.name] = ("omitted", None)
+                                continue
+                            handle, attributes = open_entry(child)
+                            try:
+                                if attributes & 0x400:
+                                    kind = "omitted"
+                                elif attributes & 0x10:
+                                    kind = "directory"
+                                else:
+                                    kind = "file"
+                                found[entry.name] = (
+                                    kind, None if kind == "omitted" else fingerprint_handle(handle),
+                                )
+                            finally:
+                                close(handle)
+                    if found != expected_children:
+                        raise _ArmUnavailable(f"Gemini read-only snapshot source tree changed after copying: {path}")
+                    for name, (kind, _expected_child_fingerprint) in expected_children.items():
+                        if kind != "directory":
+                            continue
+                        child = path / name
+                        handle, attributes = open_entry(child)
+                        try:
+                            if attributes & 0x400 or not attributes & 0x10:
+                                raise _ArmUnavailable(
+                                    f"Gemini read-only snapshot source tree changed after copying: {child}"
+                                )
+                            verify_directory(child, handle, relative + (name,))
+                        finally:
+                            close(handle)
+                    if fingerprint_handle(directory_handle) != expected_fingerprint:
+                        raise _ArmUnavailable(f"Gemini read-only snapshot source tree changed after copying: {path}")
+
+                with _secure_directory(destination) as destination_root:
+                    copy_directory(source, destination_root, held[-1])
+                verify_directory(source, held[-1], ())
+            finally:
+                for handle in reversed(held):
+                    close(handle)
+            return
+
+        if (
+            not hasattr(os, "O_NOFOLLOW")
+            or os.open not in os.supports_dir_fd
+            or os.stat not in os.supports_dir_fd
+            or os.scandir not in os.supports_fd
+        ):
+            raise _ArmUnavailable("Gemini read-only snapshot has no safe no-follow directory traversal on this platform")
+
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+        root_fd = os.open(source.anchor or "/", directory_flags)
+        try:
+            for component in source.parts[1:]:
+                next_fd = os.open(component, directory_flags, dir_fd=root_fd)
+                info = os.fstat(next_fd)
+                if not stat.S_ISDIR(info.st_mode):
+                    os.close(next_fd)
+                    raise _ArmUnavailable(f"Gemini read-only snapshot path is not a directory: {source}")
+                os.close(root_fd)
+                root_fd = next_fd
+            root_device = os.fstat(root_fd).st_dev
+
+            expected_tree: dict[
+                tuple[str, ...],
+                tuple[
+                    tuple[int, int, int, int, int],
+                    dict[str, tuple[str, tuple[int, int, int, int, int] | None]],
+                ],
+            ] = {}
+
+            def copy_directory(directory_fd: int, path: Path, target: _SecureDirectory,
+                               relative: tuple[str, ...] = ()) -> None:
+                directory_fingerprint = fingerprint(os.fstat(directory_fd))
+                children: dict[str, tuple[str, tuple[int, int, int, int, int] | None]] = {}
+                with os.scandir(directory_fd) as entries:
+                    for entry in entries:
+                        child = path / entry.name
+                        account_entry(child)
+                        reason = exclusion_reason(entry.name, relative)
+                        if reason:
+                            children[entry.name] = ("omitted", None)
+                            record_omission(reason)
+                            continue
+                        before_path = os.stat(entry.name, dir_fd=directory_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(before_path.st_mode):
+                            children[entry.name] = ("omitted", None)
+                            record_omission("reparse point")
+                            continue
+                        child_fd = os.open(
+                            entry.name,
+                            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            before = os.fstat(child_fd)
+                            if (before.st_dev, before.st_ino, stat.S_IFMT(before.st_mode)) != (
+                                before_path.st_dev, before_path.st_ino, stat.S_IFMT(before_path.st_mode)
+                            ):
+                                raise _ArmUnavailable(f"Gemini read-only snapshot source changed while opening: {path / entry.name}")
+                            if before.st_dev != root_device:
+                                raise _ArmUnavailable(f"Gemini read-only snapshot refuses a mounted filesystem: {path / entry.name}")
+                            if stat.S_ISDIR(before.st_mode):
+                                children[entry.name] = ("directory", fingerprint(before))
+                                with target.child(entry.name) as target_child:
+                                    copy_directory(child_fd, child, target_child, relative + (entry.name,))
+                                os.close(child_fd)
+                                child_fd = -1
+                            elif stat.S_ISREG(before.st_mode):
+                                children[entry.name] = ("file", fingerprint(before))
+                                with os.fdopen(child_fd, "rb") as source_file:
+                                    child_fd = -1
+                                    with target.create_file(entry.name) as target_file:
+                                        _copy_snapshot_stream(source_file, target_file, child, account_bytes)
+                                    if fingerprint(before) != fingerprint(os.fstat(source_file.fileno())):
+                                        raise _ArmUnavailable(f"Gemini read-only snapshot source changed while copying: {child}")
+                            else:
+                                raise _ArmUnavailable(f"Gemini read-only snapshot refuses a special file: {child}")
+                        finally:
+                            if child_fd >= 0:
+                                os.close(child_fd)
+                expected_tree[relative] = (directory_fingerprint, children)
+                if fingerprint(os.fstat(directory_fd)) != directory_fingerprint:
+                    raise _ArmUnavailable(f"Gemini read-only snapshot source directory changed while copying: {path}")
+
+            def verify_directory(directory_fd: int, path: Path, relative: tuple[str, ...]) -> None:
+                expected_fingerprint, expected_children = expected_tree[relative]
+                if fingerprint(os.fstat(directory_fd)) != expected_fingerprint:
+                    raise _ArmUnavailable(f"Gemini read-only snapshot source tree changed after copying: {path}")
+                found: dict[str, tuple[str, tuple[int, int, int, int, int] | None]] = {}
+                with os.scandir(directory_fd) as entries:
+                    for entry in entries:
+                        reason = exclusion_reason(entry.name, relative)
+                        if reason:
+                            found[entry.name] = ("omitted", None)
+                            continue
+                        info = os.stat(entry.name, dir_fd=directory_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(info.st_mode):
+                            found[entry.name] = ("omitted", None)
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            kind = "directory"
+                        elif stat.S_ISREG(info.st_mode):
+                            kind = "file"
+                        else:
+                            raise _ArmUnavailable(
+                                f"Gemini read-only snapshot refuses a special file added after copying: {path / entry.name}"
+                            )
+                        found[entry.name] = (kind, fingerprint(info))
+                if found != expected_children:
+                    raise _ArmUnavailable(f"Gemini read-only snapshot source tree changed after copying: {path}")
+                for name, (kind, expected_child_fingerprint) in expected_children.items():
+                    if kind == "omitted":
+                        continue
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                    if kind == "directory":
+                        flags |= getattr(os, "O_DIRECTORY", 0)
+                    child_fd = os.open(name, flags, dir_fd=directory_fd)
+                    try:
+                        child_fingerprint = fingerprint(os.fstat(child_fd))
+                        if child_fingerprint != expected_child_fingerprint:
+                            raise _ArmUnavailable(
+                                f"Gemini read-only snapshot source tree changed after copying: {path / name}"
+                            )
+                        if kind == "directory":
+                            verify_directory(child_fd, path / name, relative + (name,))
+                    finally:
+                        os.close(child_fd)
+                if fingerprint(os.fstat(directory_fd)) != expected_fingerprint:
+                    raise _ArmUnavailable(f"Gemini read-only snapshot source tree changed after copying: {path}")
+
+            with _secure_directory(destination) as destination_root:
+                copy_directory(root_fd, source, destination_root)
+            verify_directory(root_fd, source, ())
+        finally:
+            os.close(root_fd)
+    except _ArmUnavailable:
+        raise
+    except OSError as exc:
+        raise _ArmUnavailable(f"Gemini read-only snapshot copy failed for {source}: {exc}") from exc
+
+
+def _path_overlaps(first: Path, second: Path) -> bool:
+    try:
+        common = os.path.commonpath([os.path.normcase(str(first)), os.path.normcase(str(second))])
+        return common in {os.path.normcase(str(first)), os.path.normcase(str(second))}
+    except ValueError:
+        return False
+
+
+_SNAPSHOT_FORBIDDEN_RUN_SUBDIRS = frozenset({"council", "tmp"})
+
+
+def _worktree_container_at(parts: tuple[str, ...], index: int) -> bool:
+    """`<repo>/.claude/worktrees/<branch>` 那個 `.claude` 段——Claude Code 自己的工作樹容器，不是秘密。
+
+    家目錄正下方的 `~/.claude/worktrees/` **不算**：它跟 `.credentials.json` 同層相鄰，放行它等於把
+    家目錄的 agent 憑證容器送進席位可讀範圍（2026-10-26 四席：codex 審查 Critical C-1）。
+    """
+    if parts[index].casefold() != ".claude":
+        return False
+    if index + 1 >= len(parts) or parts[index + 1].casefold() != "worktrees":
+        return False
+    if index + 2 >= len(parts):
+        return False  # `worktrees` 後面要有分支名：容器根本身涵蓋**所有**分支，不算是正當工作區（2026-10-26 codex Major 1）
+    home = _safe_home()
+    if not home:
+        return False  # 查不到家目錄就 fail closed：寧可擋
+    parent = str(Path(*parts[:index])) if index else ""
+    return os.path.normcase(parent) != os.path.normcase(str(Path(home).resolve()))
+
+
+def _is_sensitive_scan_path(path: Path) -> bool:
+    """敏感路徑**唯一**的一條檢查：任何路徑段命中 `SENSITIVE_SCAN_DIRS` 就擋，只放行兩種正當形狀——
+      1. 暫存區裡的 `AppData`／`User Data` 段：`%TEMP%` 本來就住在 `~\\AppData\\Local\\Temp` 底下，
+         路徑「經過」AppData 不等於該目錄是秘密（自檢的暫存執行目錄靠這條）；
+      2. `<repo>/.claude/worktrees/<branch>`：Claude Code 自己的工作樹容器，見 `_worktree_container_at`。
+
+    以前 `--cwd` 另走一條「較窄的」檢查，結果 worktree 席位只放行一半：cwd 過關、同一條路徑宣告成
+    SCAN_ROOTS 又被這條擋掉，整席照樣 exit 3（2026-10-26 gemini 飄移席 blocker D-1）。兩條已合併成
+    這一條，要收緊或放寬都只改這裡——分成兩條必然再次漂移。
+
+    收緊的代價（改這裡前要想到）：`--cwd` 或掃描根指到 `.venv`／`node_modules`／`.config`／`.docker`
+    深處也會被擋（codex 飄移席）。它們本來就不該是工作區；真要把依賴目錄當工作區，先想清楚要席位讀什麼。
+    """
+    parts = path.parts
+    folded = tuple(part.casefold() for part in parts)
+    if not (frozenset(folded) & SENSITIVE_SCAN_DIRS):
+        return False
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    in_temp = path == temp_root or path.is_relative_to(temp_root)
+    for index, name in enumerate(folded):
+        if name not in SENSITIVE_SCAN_DIRS:
+            continue
+        if in_temp and name in ("appdata", "user data"):
+            continue
+        if _worktree_container_at(parts, index):
+            continue
+        return True
+    return False
+
+
+def _check_scan_root(root: Path, snapshot_root: Path | None = None) -> Path:
+    """守門：這條根目錄能不能給唯讀席位讀。三臂（codex／gemini／claude）與 `--merge-log`、
+    `--live-arm` 都經 `_checked_cwd_arg` 走這裡驗 cwd；宣告的 SCAN_ROOTS 由 `_run_gemini` 驗。
+    席位就地讀真實目錄（2026-10-26 起不複製），派發單把敏感路徑寫進 SCAN_ROOTS 就真的會送出去，
+    所以這道宣告階段的檢查是**唯一在派發前就攔下來**的關卡（席位那邊的 deny 只擋它點名的路徑，
+    見 `_GEMINI_DENY_SUBDIRS` 上方的對照）。
+    `snapshot_root` 只有已退役的複製器路徑會給（給了就順帶檢查重疊）。"""
+    if os.name == "nt" and _is_unsupported_windows_scan_root(root):
+        raise _ArmUnavailable(f"council seat refuses an unsupported UNC/device root: {root}")
+    if not root.is_absolute() or len(root.parts) < 2:
+        raise _ArmUnavailable(f"council seat refuses a drive root or non-absolute root: {root}")
+    for candidate in (root, *root.parents):
+        if _is_reparse_entry(candidate):
+            raise _ArmUnavailable(f"council seat refuses a reparse-point path: {candidate}")
+    if not root.is_dir():
+        raise _ArmUnavailable(f"council seat root is not a directory: {root}")
+    try:
+        resolved = root.resolve(strict=True)
+        snapshot = snapshot_root.resolve(strict=True) if snapshot_root is not None else None
+    except OSError as exc:
+        raise _ArmUnavailable(f"council seat path resolution failed: {exc}") from exc
+    # `.rsx/run` 是 SLE 自己的執行期目錄，不能整包給席位讀；但「整包」不等於「全部子目錄」：
+    # 呼叫端自己放的東西（研究證據 `.rsx/run/<goal>/evidence` 是 research-run 釘死的慣例）
+    # 宣告成 SCAN_ROOTS 就是要給席位讀。只有裝考題與答案的兩個子目錄堅持不放：
+    # council（prompt／各席 verdict／log／trace）、tmp（暫存 prompt 檔）。
+    folded_parts = tuple(part.casefold() for part in resolved.parts)
+    for _i in range(len(folded_parts) - 1):
+        if folded_parts[_i:_i + 2] != (".rsx", "run"):
+            continue
+        inside = folded_parts[_i + 2:]
+        if inside and inside[0] not in _SNAPSHOT_FORBIDDEN_RUN_SUBDIRS:
+            break
+        label = f".rsx/run/{inside[0]}" if inside else ".rsx/run"
+        raise _ArmUnavailable(f"council seat refuses a root inside {label}: {root}")
+    home = _safe_home()
+    if not home:
+        # 查不到家目錄就**不放行**：家目錄根本身不含敏感段，跳過這條等於把
+        # `C:/Users/name` 整個當工作區送給席位（2026-10-26 codex Major 2）。
+        raise _ArmUnavailable("council seat refuses to dispatch: the user home directory cannot be resolved")
+    home_path = Path(home).resolve()
+    if resolved == home_path or resolved in home_path.parents:
+        raise _ArmUnavailable("council seat refuses a user-home root or its ancestor")
+    # `--cwd` 與宣告的掃描根走**同一條**敏感度判斷（見 `_is_sensitive_scan_path`）：
+    # 分兩條會讓 worktree 席位只放行一半，整席照樣 exit 3（飄移席 blocker D-1）。
+    if _is_sensitive_scan_path(resolved):
+        raise _ArmUnavailable(f"council seat refuses a sensitive root: {root}")
+    if snapshot is not None and _path_overlaps(resolved, snapshot):
+        raise _ArmUnavailable(f"Gemini read-only snapshot root overlaps its temporary destination: {root}")
+    return resolved
+
+
+def _checked_cwd_arg(raw: str) -> Path:
+    """`--cwd` 唯一的解析入口：派臂、合併 log、live-arm 探針三條路都過同一道守門。
+
+    以前只有 gemini 臂在 `_run_gemini` 內驗 cwd，codex／claude 兩臂與兩個工具旗標
+    都直接把呼叫端給的路徑拿去用（2026-10-26 gemini NEW-2.1／2.2／2.3）。守門寫在
+    呼叫端等於每條新分支都要記得再寫一次，集中在這裡才補不完。
+    """
+    return _check_scan_root(Path(raw).resolve())
+
+
+def _is_unsupported_windows_scan_root(root: Path | str) -> bool:
+    raw = str(root).replace("/", "\\")
+    return raw.startswith(("\\\\", "\\??\\"))
+
+
+def _rewrite_snapshot_prompt_paths(
+    prompt: str,
+    replacements: dict[str, str],
+    *,
+    case_insensitive: bool,
+) -> str:
+    if not replacements:
+        return prompt
+
+    def normalize(path: str) -> str:
+        return path.casefold() if case_insensitive else path
+
+    normalized: dict[str, str] = {}
+    for path, destination in replacements.items():
+        key = normalize(path)
+        if key in normalized and normalized[key] != destination:
+            raise _ArmUnavailable("Gemini read-only snapshot has ambiguous root path mappings")
+        normalized[key] = destination
+
+    pattern = re.compile(
+        SCAN_ROOT_LEFT_BOUNDARY + "(?:" + "|".join(
+            re.escape(path) for path in sorted(replacements, key=len, reverse=True)
+        ) + ")" + SCAN_ROOT_BOUNDARY,
+        re.I if case_insensitive else 0,
+    )
+    tokens = {key: f"\x00SLE_SNAPSHOT_ROOT_{index}\x00" for index, key in enumerate(normalized)}
+    if any(token in prompt for token in tokens.values()):
+        raise _ArmUnavailable("Gemini read-only snapshot prompt contains an internal path marker")
+    intermediate = pattern.sub(lambda match: tokens[normalize(match.group(0))], prompt)
+    if pattern.search(intermediate):
+        raise _ArmUnavailable("Gemini read-only snapshot left an original SCAN_ROOTS path in the prompt")
+    for key, token in tokens.items():
+        intermediate = intermediate.replace(token, normalized[key])
+    return intermediate
+
+
+def _snapshot_gemini_roots(
+    prompt: str,
+    snapshot_root: Path,
+    *,
+    omissions: dict[str, int] | None = None,
+    path_mapping: dict[str, str] | None = None,
+) -> str:
+    """Copy declared roots, rewrite paths and report any safety-filter omissions.
+
+    注意（2026-10-26）：唯讀席位已改成直接讀真實目錄，**runtime 不再走這條複製路**
+    （呼叫端只留 self-check 在測它）。要重用前先確認真的有人叫，別把它當成邊界還在。
+    """
+    command = COMMAND.replace("-", "_")
+    roots = _declared_scan_roots(prompt)
+    if command in {"review", "drift_hunt"} and not roots:
+        raise _ArmUnavailable("Gemini read-only snapshot has no parseable SCAN_ROOTS")
+
+    if not snapshot_root.is_dir():
+        raise _ArmUnavailable("Gemini read-only snapshot destination is not a directory")
+    resolved = [_check_scan_root(root, snapshot_root) for root in roots]
+
+    minimal_roots: list[Path] = []
+    for root in sorted(resolved, key=lambda p: len(p.parts)):
+        nested = False
+        for parent in minimal_roots:
+            try:
+                nested = os.path.commonpath([os.path.normcase(str(root)), os.path.normcase(str(parent))]) == os.path.normcase(str(parent))
+            except ValueError:
+                nested = False
+            if nested:
+                break
+        if not nested:
+            minimal_roots.append(root)
+
+    snapshot_entries = 0
+    snapshot_bytes = 0
+    omitted: dict[str, int] = {}
+
+    def _account_snapshot_entry(entry: Path) -> None:
+        nonlocal snapshot_entries
+        snapshot_entries += 1
+        if snapshot_entries > MAX_SNAPSHOT_ENTRIES:
+            raise _ArmUnavailable(
+                f"Gemini read-only snapshot exceeds limits ({MAX_SNAPSHOT_ENTRIES} entries, "
+                f"{MAX_SNAPSHOT_BYTES} bytes)"
+            )
+
+    def _account_snapshot_bytes(entry: Path, amount: int) -> None:
+        nonlocal snapshot_bytes
+        snapshot_bytes = _reserve_snapshot_bytes(snapshot_bytes, amount, entry)
+
+    def _account_snapshot_omission(reason: str) -> None:
+        omitted[reason] = omitted.get(reason, 0) + 1
+
+    destinations: list[tuple[Path, Path]] = []
+    for root in minimal_roots:
+        if root.drive:
+            destination = snapshot_root / root.drive.rstrip(":").upper() / Path(*root.parts[1:])
+        else:
+            destination = snapshot_root / "posix" / Path(*root.parts[1:])
+        _copy_gemini_root(
+            root, destination, _account_snapshot_entry, _account_snapshot_bytes, _account_snapshot_omission,
+        )
+        destinations.append((root, destination))
+
+    for root in resolved:
+        if any(root == copied for copied, _ in destinations):
+            continue
+        for parent, destination in destinations:
+            try:
+                if os.path.commonpath([os.path.normcase(str(root)), os.path.normcase(str(parent))]) == os.path.normcase(str(parent)):
+                    destinations.append((root, destination / root.relative_to(parent)))
+                    break
+            except ValueError:
+                continue
+
+    for root in resolved:
+        destination = next((target for copied, target in destinations if copied == root), None)
+        if destination is None or not destination.is_dir():
+            raise _ArmUnavailable(f"Gemini read-only snapshot omitted an explicitly declared root: {root}")
+
+    if omissions is not None:
+        omissions.update(omitted)
+    if path_mapping is not None:
+        path_mapping.update({destination.as_posix(): source.as_posix() for source, destination in destinations})
+
+    replacements: dict[str, str] = {}
+    for source, destination in destinations:
+        originals = [root for root in roots if root.resolve() == source]
+        for original in [source, *originals]:
+            for variant in (str(original).rstrip("\\/"), original.as_posix().rstrip("/")):
+                replacements[variant] = destination.as_posix()
+    rewritten = _rewrite_snapshot_prompt_paths(
+        prompt, replacements, case_insensitive=os.name == "nt",
+    )
+
+    if omitted:
+        summary = ", ".join(f"{reason}: {count}" for reason, count in sorted(omitted.items()))
+        rewritten += (
+            "\n\nSNAPSHOT_COVERAGE: INCOMPLETE — safety filters omitted entries (" + summary + "). "
+            "State this limitation in the verdict and do not claim a complete scan.\n"
+        )
+    return rewritten
+
+
+def _remap_snapshot_paths(text: str, path_mapping: dict[str, str]) -> str:
+    """Replace temporary snapshot root prefixes in a verdict with their source roots."""
+    for snapshot, source in sorted(path_mapping.items(), key=lambda pair: len(pair[0]), reverse=True):
+        variants = {snapshot, snapshot.replace("/", "\\"), snapshot.replace("\\", "/")}
+        for variant in sorted(variants, key=len, reverse=True):
+            pattern = re.compile(
+                SCAN_ROOT_LEFT_BOUNDARY + re.escape(variant) + SCAN_ROOT_BOUNDARY,
+                re.I if os.name == "nt" else 0,
+            )
+            text = pattern.sub(lambda _match, replacement=source: replacement, text)
+    return text
 
 
 def _scan_roots_declared(prompt: str) -> bool:
     """prompt 有沒有 SCAN_ROOTS 那行**且抓得到至少一條絕對路徑**（連緊接的條列行一起看，取值方式照 _scan_roots_problems）。
     模板被截斷有兩種形態：整段消失、或標籤留著而下面的路徑清單被截掉。兩種守門都等於沒跑——不能靜默當通過。"""
-    lines = _unfenced(prompt.splitlines())
-    for i, line in enumerate(lines):
-        m = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
-        if not m:
-            continue
-        if ABS_PATH_RE.match(m.group(1).lstrip()):
-            return True
-        # 條列行要**以絕對路徑開頭**才算宣告。只看「下面有沒有出現路徑」會把說明句當宣告
-        # （`## SCAN_ROOTS 規範與禁止路徑` ＋ `- 嚴禁越界讀取 C:/Windows`），真的漏宣告時警告就被吞掉
-        for c in _scan_roots_chunk(lines, i):
-            if re.match(r"^[A-Za-z]:[\\/]", re.sub(r"^[\s>#*\-`]+", "", c.rstrip("\r"))):
-                return True
-    return False
+    try:
+        return bool(_declared_scan_roots(prompt))
+    except _ArmUnavailable:
+        return False
+
+
+def _validated_scan_roots(prompt: str) -> list[Path]:
+    """唯讀席位實際要讀的根目錄：解析 SCAN_ROOTS 後逐條過 `_check_scan_root`。
+    席位直接讀這些真實目錄（不複製），所以這裡拒掉的就是真的讀不到——敏感目錄、
+    家目錄、`.rsx/run` 底下裝考題與暫存 prompt 的 council／tmp 都在這擋。"""
+    roots = _declared_scan_roots(prompt)
+    if COMMAND.replace("-", "_") in {"review", "drift_hunt"} and not roots:
+        raise _ArmUnavailable("council seat has no parseable SCAN_ROOTS")
+    return [_check_scan_root(root) for root in roots]
+
 
 EXIT_OK = 0
 EXIT_UNAVAILABLE = 3
@@ -326,10 +1434,28 @@ MODEL_LADDER = _parse_model_ladder(_SLE_CODEX_MODEL_LADDER_RAW)
 # global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
 # main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
 COMMAND = "review"
+COUNCIL_COMMANDS = frozenset({"review", "drift_hunt", "muse"})
+WRITABLE_COMMANDS = frozenset({"ship"})
+
+
+def _is_readonly_command(command: str | None = None) -> bool:
+    normalized = (COMMAND if command is None else command).strip().casefold().replace("-", "_")
+    return normalized not in WRITABLE_COMMANDS
+
+
+def _normalize_command(command: str) -> str:
+    normalized = command.strip().casefold().replace("-", "_")
+    if normalized not in COUNCIL_COMMANDS:
+        raise argparse.ArgumentTypeError(f"unsupported council command: {command}")
+    return normalized
+
+
 COUNCIL_NESTED_ENV = "SLE_COUNCIL_NESTED"
 # switch-review-to-file-path-mode：file-path mode 後 prompt 該 ≤ 8000、兩臂共用機械 gate
 SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
-# 跨 root 場景：user 用 env 加額外 workspace dir（agy --add-dir 多次）
+# 跨 root 場景：user 用 env 加額外 workspace dir（agy --add-dir 多次）。
+# **只有可寫入的 agy caller（ship 那條）吃它**；唯讀席位（review／drift-hunt／muse）一律忽略，
+# 只印一行 `[EXTRA-DIRS-IGNORED: gemini]`——唯讀的讀取範圍只認派發單裡的 `SCAN_ROOTS：`。
 SLE_GEMINI_EXTRA_DIRS = [d.strip() for d in os.environ.get("SLE_GEMINI_EXTRA_DIRS", "").split(os.pathsep) if d.strip()]
 
 _RATE_LIMIT_RE = re.compile(r"rate.?limit|429|quota.?exceed", re.I)
@@ -380,7 +1506,9 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
         # ——不改變實際行為，純粹避開 shim 的插入 bug。MUST NOT 拿掉，也 MUST NOT 改回
         # 「兩者皆無不傳 --config」。
         argv += ["--config", 'approval_policy="never"']
-    argv += ["--sandbox", "read-only", "--json", "--skip-git-repo-check", "-"]
+    if _is_readonly_command():
+        argv += ["--sandbox", "read-only"]
+    argv += ["--json", "--skip-git-repo-check", "-"]
     return argv
 
 
@@ -797,6 +1925,7 @@ class _ArmResult:
         self.unknown_event_lines = 0
         self.turn_failed = False
         self.turn_failed_reason = ""
+        self.tool_errors: list[str] = []
         self.phase = "PRE_FLIGHT"
         self.recovery: dict[str, object] = {}
         self.in_flight = False
@@ -858,94 +1987,331 @@ def _route_command(route: Path, function_name: str, port: int) -> list[str] | No
     return [pwsh, "-NoProfile", "-NonInteractive", "-Command", command]
 
 
-# review C-1：watchdog 走 `os._exit`，會跳過 `_run_capture` 的 finally。這份清單讓 watchdog
-# 在結束前仍能盡力清掉暫存檔（best-effort，刪不掉就印 `[CAPTURE-LEAK]` 留證據）。
-_CAPTURE_TEMPFILES: set[str] = set()
-
-# review R2 X-1：**檔名前綴不是所有權證明**。原本 reaper 直接 glob `%TEMP%/sle-cap-*`，
-# 任何別的程式（或舊版本）留下同名檔都會被刪。改成只在自己建的專用子目錄裡活動——
-# 目錄即邊界，reaper 永遠碰不到目錄外的東西。
 _CAPTURE_DIR_NAME = "sle-council-capture"
-_CAPTURE_PREFIX = "sle-cap-"
 
 
-def _capture_dir() -> Path | None:
-    """回傳可信的專用暫存目錄；驗不過就回 None（**fail-closed**）。
+def _validate_posix_capture_directory(owner: int, mode: int, expected_owner: int, path: Path) -> None:
+    if owner != expected_owner:
+        raise _ArmUnavailable(f"POSIX capture directory is not owned by the current user: {path}")
+    if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
+        raise _ArmUnavailable(f"POSIX private temp directory must be mode 0700: {path}")
 
-    review R3 X-1a：「我建的目錄」不等於「這個目錄是我的」——`mkdir(exist_ok=True)` 遇到
-    早就存在的同名 reparse point（symlink／junction）會安靜地成功，之後 reaper 就在**別人的
-    目錄**裡刪東西。所以建完必須驗：是真目錄、且不是 reparse point。
 
-    Windows 的 junction 用 `Path.is_symlink()` 驗不出來（那是 3.13 才有的 `is_junction`），
-    改查 `st_file_attributes` 的 `FILE_ATTRIBUTE_REPARSE_POINT` 位元。
-    驗不過就回 None，呼叫端退回系統預設 `%TEMP%`——寧可洩漏可見，也不要在可疑目錄裡刪檔。
-    """
-    d = Path(tempfile.gettempdir()) / _CAPTURE_DIR_NAME
+def _private_temp_root(*, windows_sid: str | None = None) -> Path:
+    """Return the canonical OS temp root with a private namespace for this council."""
     try:
-        d.mkdir(parents=True, exist_ok=True)
-        st = os.lstat(d)
-    except OSError:
-        return None
-    if not stat.S_ISDIR(st.st_mode):
-        return None
-    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        return None  # symlink／junction：不是我們建的，不碰
-    return d
+        temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
+    except OSError as exc:
+        raise _ArmUnavailable(f"Could not canonicalize OS temp root: {exc}") from exc
+    if os.name == "nt":
+        if windows_sid is None:
+            with _windows_private_temp_security() as (_user_sid, _descriptor, windows_sid):
+                return temp_root / "claude" / f"sle-council-{windows_sid}"
+        return temp_root / "claude" / f"sle-council-{windows_sid}"
+    if not hasattr(os, "geteuid"):
+        raise _ArmUnavailable("POSIX private temp root cannot verify the current user")
+    return temp_root / "claude" / f"sle-council-{os.geteuid()}"
 
 
-def _cleanup_capture_tempfile(name: str, close=None) -> bool:
-    """關檔並刪除一個 capture 暫存檔；刪不掉就把洩漏印成一行（不拋例外）。回傳有沒有刪掉。"""
+@contextlib.contextmanager
+def _windows_security_descriptor(sddl: str) -> Iterator[int]:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(wintypes.DWORD)]
+    convert.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    descriptor = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(descriptor), None):
+        raise _ArmUnavailable(f"Could not create Windows private-temp security descriptor: {ctypes.get_last_error()}")
     try:
-        if close is not None:
-            close.close()
-        os.unlink(name)
-        _CAPTURE_TEMPFILES.discard(name)
-        return True
-    except FileNotFoundError:
-        # 已經不在了（例如另一個 council 的 reaper 先刪掉）——目的達成，不是洩漏，別誤報
-        _CAPTURE_TEMPFILES.discard(name)
-        return True
-    except OSError as exc:  # 刪不掉 == 還有人持有 handle（就是我們在追的那個洩漏）
-        print(f"[CAPTURE-LEAK] 暫存檔刪除失敗，可能仍被孫程序持有：{name}（{exc}）",
-              file=sys.stderr, flush=True)
-        return False
+        yield int(descriptor.value)
+    finally:
+        if local_free(descriptor):
+            raise _ArmUnavailable("Could not release Windows private-temp security descriptor")
 
 
-def _reap_stale_capture_tempfiles() -> int:
-    """回收前幾輪留下、當時刪不掉的 capture 暫存檔。回傳回收數量。
+@contextlib.contextmanager
+def _windows_private_temp_security() -> Iterator[tuple[int, int, str]]:
+    import ctypes
+    from ctypes import wintypes
 
-    review M-3：`_cleanup_capture_tempfile` 只能把洩漏「變可見」——孫程序活著時
-    `unlink` 必定失敗（實測：fixture 造出繼承 handle 的孫程序後就會留下殘留）。
-    真正讓它不累積的是這一步：**下次啟動時再刪一次**，那時持有 handle 的孫程序多半
-    已經結束。刪不掉就跳過（代表還在用），下一輪再試。
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_current_process = kernel32.GetCurrentProcess
+    get_current_process.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    open_process_token = advapi32.OpenProcessToken
+    open_process_token.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    open_process_token.restype = wintypes.BOOL
+    get_token_information = advapi32.GetTokenInformation
+    get_token_information.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                     ctypes.POINTER(wintypes.DWORD)]
+    get_token_information.restype = wintypes.BOOL
+    convert_sid = advapi32.ConvertSidToStringSidW
+    convert_sid.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    convert_sid.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
 
-    review R2 X-1／R3 X-1a：所有權要三個條件同時成立才算數——
-    (1) 在**驗證過**的專用目錄裡（`_capture_dir()` 已排除 reparse point，驗不過回 None 就整個不做），
-    (2) 檔名是我們的前綴，
-    (3) 是普通檔案（不是子目錄／連結）。
-    只滿足其中一項都不刪。目錄外的東西不管叫什麼名字都碰不到。
-
-    併發安全靠 Windows 的 handle 鎖：別的 council 正在用的檔案 `unlink` 會拿到
-    WinError 32，直接跳過，下一輪再試。
-    """
-    d = _capture_dir()
-    if d is None:
-        return 0  # fail-closed：目錄不可信就什麼都不刪
-    reaped = 0
+    token = wintypes.HANDLE()
+    if not open_process_token(get_current_process(), 0x0008, ctypes.byref(token)):
+        raise _ArmUnavailable(f"Could not open current Windows token: {ctypes.get_last_error()}")
     try:
-        for p in d.iterdir():
-            if not p.name.startswith(_CAPTURE_PREFIX):
-                continue  # 目錄裡有別人的東西也不碰
+        required = wintypes.DWORD()
+        get_token_information(token, 1, None, 0, ctypes.byref(required))
+        if not required.value:
+            raise _ArmUnavailable(f"Could not size current Windows token information: {ctypes.get_last_error()}")
+        token_info = ctypes.create_string_buffer(required.value)
+        if not get_token_information(token, 1, token_info, required.value, ctypes.byref(required)):
+            raise _ArmUnavailable(f"Could not read current Windows token information: {ctypes.get_last_error()}")
+
+        class _TokenUser(ctypes.Structure):
+            _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+        user = ctypes.cast(token_info, ctypes.POINTER(_TokenUser)).contents
+        if not user.Sid:
+            raise _ArmUnavailable("Current Windows token has no user SID")
+        sid_text = wintypes.LPWSTR()
+        if not convert_sid(user.Sid, ctypes.byref(sid_text)):
+            raise _ArmUnavailable(f"Could not format current Windows SID: {ctypes.get_last_error()}")
+        try:
+            current_sid = sid_text.value
+            if not current_sid:
+                raise _ArmUnavailable("Could not format current Windows SID")
+            with _windows_security_descriptor(f"D:P(A;OICI;FA;;;{sid_text.value})") as descriptor:
+                yield int(user.Sid), descriptor, current_sid
+        finally:
+            if local_free(ctypes.cast(sid_text, ctypes.c_void_p)):
+                raise _ArmUnavailable("Could not release current Windows SID string")
+    finally:
+        if not close_handle(token):
+            raise _ArmUnavailable(f"Could not close current Windows token: {ctypes.get_last_error()}")
+
+
+def _validate_windows_private_temp_acl(handle: int, user_sid: int, *, require_protected: bool,
+                                      is_directory: bool = True) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_security_info = advapi32.GetSecurityInfo
+    get_security_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+                                  ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+                                  ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+                                  ctypes.POINTER(ctypes.c_void_p)]
+    get_security_info.restype = wintypes.DWORD
+    get_control = advapi32.GetSecurityDescriptorControl
+    get_control.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    get_control.restype = wintypes.BOOL
+    get_dacl = advapi32.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p),
+                         ctypes.POINTER(wintypes.BOOL)]
+    get_dacl.restype = wintypes.BOOL
+    equal_sid = advapi32.EqualSid
+    equal_sid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    equal_sid.restype = wintypes.BOOL
+    is_valid_sid = advapi32.IsValidSid
+    is_valid_sid.argtypes = [ctypes.c_void_p]
+    is_valid_sid.restype = wintypes.BOOL
+    get_acl_info = advapi32.GetAclInformation
+
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    security_descriptor = ctypes.c_void_p()
+    error = get_security_info(handle, 1, 0x1 | 0x4, ctypes.byref(owner), None,
+                              ctypes.byref(dacl), None, ctypes.byref(security_descriptor))
+    if error:
+        raise _ArmUnavailable(f"Could not inspect Windows private-temp ACL: {error}")
+    try:
+        if not owner or not equal_sid(owner, user_sid):
+            raise _ArmUnavailable("Windows private-temp directory is not owned by the current user")
+        control = wintypes.WORD()
+        revision = wintypes.DWORD()
+        if not get_control(security_descriptor, ctypes.byref(control), ctypes.byref(revision)):
+            raise _ArmUnavailable(f"Could not inspect Windows private-temp ACL control: {ctypes.get_last_error()}")
+        if require_protected and not control.value & 0x1000:
+            raise _ArmUnavailable("Windows private-temp root DACL is not protected from inheritance")
+
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        if not get_dacl(security_descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+            raise _ArmUnavailable(f"Could not read Windows private-temp DACL: {ctypes.get_last_error()}")
+        if not present.value or not dacl:
+            raise _ArmUnavailable("Windows private-temp DACL is absent or NULL")
+
+        class _AclSizeInformation(ctypes.Structure):
+            _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD),
+                        ("AclBytesFree", wintypes.DWORD)]
+
+        acl_info = _AclSizeInformation()
+        get_acl_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+        get_acl_info.restype = wintypes.BOOL
+        if not get_acl_info(dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2):
+            raise _ArmUnavailable(f"Could not inspect Windows private-temp DACL entries: {ctypes.get_last_error()}")
+        if acl_info.AceCount != 1:
+            raise _ArmUnavailable("Windows private-temp DACL has unexpected principals or entries")
+
+        ace_pointer = ctypes.c_void_p()
+        get_ace = advapi32.GetAce
+        get_ace.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        get_ace.restype = wintypes.BOOL
+        if not get_ace(dacl, 0, ctypes.byref(ace_pointer)):
+            raise _ArmUnavailable(f"Could not read Windows private-temp DACL entry: {ctypes.get_last_error()}")
+
+        class _AceHeader(ctypes.Structure):
+            _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte),
+                        ("AceSize", wintypes.WORD)]
+
+        ace = ctypes.cast(ace_pointer, ctypes.POINTER(_AceHeader)).contents
+        if ace.AceType != 0 or ace.AceSize < 16:
+            raise _ArmUnavailable("Windows private-temp DACL contains a non-simple allow entry")
+        ace_address = ctypes.cast(ace_pointer, ctypes.c_void_p).value
+        assert ace_address is not None
+        access_mask = ctypes.c_uint32.from_address(ace_address + 4).value
+        ace_sid = ctypes.c_void_p(ace_address + 8)
+        if not is_valid_sid(ace_sid) or not equal_sid(ace_sid, user_sid):
+            raise _ArmUnavailable("Windows private-temp DACL does not grant only the current user")
+        if access_mask != 0x001F01FF:
+            raise _ArmUnavailable("Windows private-temp DACL does not grant the expected full-access mask")
+        if is_directory:
+            if ace.AceFlags not in {0x03, 0x13}:
+                raise _ArmUnavailable("Windows private-temp directory ACL does not safely inherit to descendants")
+        elif ace.AceFlags not in {0x00, 0x10}:
+            raise _ArmUnavailable("Windows private-temp file ACL has unexpected inheritance flags")
+    finally:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        local_free = kernel32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free.restype = ctypes.c_void_p
+        if local_free(security_descriptor):
+            raise _ArmUnavailable("Could not release Windows private-temp ACL descriptor")
+
+
+def _verify_windows_private_temp_acl() -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    original_gettempdir = tempfile.gettempdir
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="council-private-acl-selfcheck-") as fixture:
+            fixture_path = Path(fixture)
+            tempfile.gettempdir = lambda: str(fixture_path)  # type: ignore[assignment]
+            with _windows_private_temp_security() as (user_sid, _descriptor, sid_text):
+                with _private_temp_subdirectory("safe") as directory:
+                    with directory.ensure_child("nested") as nested:
+                        _orig_open_child = directory._open_child
+                        open_calls = 0
+
+                        def _race_open_child(parent: int, name: str) -> int:
+                            nonlocal open_calls
+                            open_calls += 1
+                            if open_calls == 1:
+                                raise FileNotFoundError(name)
+                            assert _orig_open_child is not None
+                            return _orig_open_child(parent, name)
+
+                        race_directory = _SecureDirectory(
+                            directory.path, directory.handle, directory._close_handle,
+                            directory._create_child, directory._create_file, directory._create_temporary_file,
+                            _race_open_child,
+                        )
+                        with race_directory.ensure_child("nested"):
+                            pass
+                        _validate_windows_private_temp_acl(nested.handle, user_sid, require_protected=False)
+                        file_path = nested.path / "probe.bin"
+                        with nested.create_file(file_path.name) as stream:
+                            stream.write(b"private snapshot")
+                        file_handle = create_file(str(file_path), 0x00020000, 0x1 | 0x2 | 0x4, None,
+                                                  3, 0x00200000, None)
+                        if file_handle is None or file_handle == invalid_handle:
+                            raise AssertionError("Windows ACL self-check could not reopen its test file")
+                        try:
+                            _validate_windows_private_temp_acl(int(file_handle), user_sid,
+                                                              require_protected=False, is_directory=False)
+                        finally:
+                            if not close_handle(file_handle):
+                                raise AssertionError("Windows ACL self-check could not close its test file")
+                with _secure_directory(_private_temp_root(), read_control=True) as private_root:
+                    _validate_windows_private_temp_acl(private_root.handle, user_sid, require_protected=True)
+                assert _private_temp_root(windows_sid=sid_text).name == f"sle-council-{sid_text}", \
+                    "Windows private temp root must be namespaced by the current SID"
+                assert _private_temp_root(windows_sid=sid_text).parent.name == "claude", \
+                    "Windows private temp root must stay under the scheduled temp cleanup root"
+
+        tempfile.gettempdir = original_gettempdir  # type: ignore[assignment]
+        with tempfile.TemporaryDirectory(prefix="council-private-acl-reject-") as fixture:
+            fixture_path = Path(fixture)
+            tempfile.gettempdir = lambda: str(fixture_path)  # type: ignore[assignment]
+            with _windows_private_temp_security() as (_user_sid, _descriptor, sid_text):
+                broad_root = fixture_path / "claude" / f"sle-council-{sid_text}"
+            with _windows_security_descriptor("D:P(A;OICI;FA;;;WD)") as broad_descriptor:
+                with _secure_directory(broad_root, read_control=True,
+                                       creation_security_descriptor=broad_descriptor):
+                    pass
             try:
-                if not stat.S_ISREG(os.lstat(p).st_mode):
-                    continue  # 只刪普通檔案
-                p.unlink()
-                reaped += 1
-            except OSError:
-                pass  # 還有人持有 handle，留給下一輪
-    except OSError:
-        pass
-    return reaped
+                with _private_temp_subdirectory("must-not-be-created"):
+                    raise AssertionError("broad Windows private-temp DACL must fail closed")
+            except _ArmUnavailable:
+                pass
+            assert list(broad_root.iterdir()) == [], "broad temp root was rejected only after creating a child"
+    finally:
+        tempfile.gettempdir = original_gettempdir  # type: ignore[assignment]
+
+
+@contextlib.contextmanager
+def _private_temp_subdirectory(name: str) -> Iterator[_SecureDirectory]:
+    if name in {"", ".", ".."} or "/" in name or "\\" in name:
+        raise _ArmUnavailable(f"Unsafe private temp directory name: {name!r}")
+    if os.name == "nt":
+        with _windows_private_temp_security() as (user_sid, security_descriptor, sid_text):
+            base = _private_temp_root(windows_sid=sid_text)
+            with _secure_directory(base, read_control=True,
+                                  creation_security_descriptor=security_descriptor) as base_directory:
+                _validate_windows_private_temp_acl(base_directory.handle, user_sid, require_protected=False)
+                with base_directory.ensure_child(name) as directory:
+                    _validate_windows_private_temp_acl(directory.handle, user_sid, require_protected=False)
+                    yield directory
+        return
+
+    base = _private_temp_root()
+    expected_owner = os.geteuid()
+    with _secure_directory(base) as base_directory:
+        base_info = os.fstat(base_directory.handle)
+        _validate_posix_capture_directory(base_info.st_uid, base_info.st_mode, expected_owner, base)
+        with base_directory.ensure_child(name) as directory:
+            directory_info = os.fstat(directory.handle)
+            _validate_posix_capture_directory(
+                directory_info.st_uid, directory_info.st_mode, expected_owner, directory.path,
+            )
+            yield directory
+
+
+@contextlib.contextmanager
+def _capture_dir() -> Iterator[_SecureDirectory]:
+    """驗證並固定專用 capture 目錄；路徑不可信時拋錯，不回退到系統暫存目錄。"""
+    with _private_temp_subdirectory(_CAPTURE_DIR_NAME) as directory:
+        yield directory
 
 
 def _run_capture(command, timeout: float, cwd: Path | None = None,
@@ -962,16 +2328,13 @@ def _run_capture(command, timeout: float, cwd: Path | None = None,
     監看迴圈，preflight 卡住時迴圈根本還沒開始）。A/B：pipe 版 `timeout=3` 拖過 100s
     未返回；本函式 3.03s 準時拋 `TimeoutExpired`。
 
-    改用 `tempfile.TemporaryFile()`：沒有 pipe 就沒有 EOF 要等，逾時後不需要 drain。
+    Capture 以 pinned directory handle 建立暫存檔：Windows 使用具名 delete-on-close 檔案，
+    POSIX 建立後立即 unlink 成匿名檔案。沒有 pipe 就沒有 EOF 要等，逾時後不需要 drain。
     直接 `Popen` 而非 `run()` 是為了取得 `proc.pid` 供 phase receipt 記錄——上一次
     調查只能靠外部程序表的 `CreationDate` 反推孤兒鏈，log 裡查不到任何 child PID。
 
-    **handle 繼承的殘留怎麼處理**：孫程序仍會繼承這兩個暫存檔的 handle。真正的根治在
-    route 端（`agent-cli-routing.ps1` 的 `Start-Process -RedirectStandard*` 讓 daemon 繼承
-    std handle），那不在本 repo。這裡改用具名暫存檔並在收尾主動 `unlink`：Windows 上
-    若還有人持有 handle，刪除會失敗——**於是原本不可見的洩漏變成 stderr 上的一行**。
-    不做 handle 追蹤（要靠 handle.exe / WMI），代價與收益不成比例：殘留是幾百 bytes 的
-    探針輸出、孫程序結束後 OS 自然回收，屬有界洩漏，不是本次要修的無界卡死。
+    **handle 繼承的殘留怎麼處理**：Windows capture 使用專用目錄中的 delete-on-close 暫存檔，
+    最後一個繼承 handle 關閉時由 OS 移除；POSIX 建檔後立即 unlink。兩者都不做 path-based 清理。
 
     契約與原本 `text=True` 對齊：`encoding` 未指定時用 `locale.getpreferredencoding(False)`
     （＝`text=True` 無 encoding 時的行為）、`errors` 預設 `"strict"`，並做 universal-newlines
@@ -981,40 +2344,24 @@ def _run_capture(command, timeout: float, cwd: Path | None = None,
     """
     enc = encoding or locale.getpreferredencoding(False)
     err_mode = errors or "strict"
-    # review C-1/M-3：兩個暫存檔都要在同一個 finally 的守備範圍內。原本 fe 的建立在 try 之外，
-    # 它一拋錯 fo 就永遠留在 %TEMP%。用 ExitStack 統一收尾，順序與例外路徑都不會漏。
-    fo = fe = None
-    try:
-        # review R2 X-1／R3 X-1a：專用目錄即所有權邊界；驗不過（None）就退回系統預設
-        # `%TEMP%`——那時 reaper 管不到，洩漏只會被印出來不會被回收，但不會誤刪別人的東西。
-        _cap_dir = _capture_dir()
-        if _cap_dir is None:
-            print(f"[CAPTURE-DIR] {_CAPTURE_DIR_NAME} 不可信（非目錄或為連結），"
-                  f"本次退回系統預設暫存目錄，殘留不會被自動回收", file=sys.stderr, flush=True)
-        fo = tempfile.NamedTemporaryFile(dir=_cap_dir, prefix=_CAPTURE_PREFIX, suffix=".out", delete=False)
-        fe = tempfile.NamedTemporaryFile(dir=_cap_dir, prefix=_CAPTURE_PREFIX, suffix=".err", delete=False)
-        _CAPTURE_TEMPFILES.update({fo.name, fe.name})  # watchdog 開火時（os._exit 跳過 finally）的清理清單
-        proc = subprocess.Popen(
-            command, cwd=(str(cwd) if cwd is not None else None),
-            stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, shell=shell,
-        )
-        try:
-            rc = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()  # 只等自己的 handle，暫存檔不需要 drain
-            raise
-        fo.seek(0); fe.seek(0)
+    with _capture_dir() as cap_dir:
+        with cap_dir.create_temporary_file() as fo, cap_dir.create_temporary_file() as fe:
+            proc = subprocess.Popen(
+                command, cwd=(str(cwd) if cwd is not None else None),
+                stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, shell=shell,
+            )
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            fo.seek(0); fe.seek(0)
 
-        def _dec(raw: bytes) -> str:
-            return raw.decode(enc, err_mode).replace("\r\n", "\n").replace("\r", "\n")
+            def _dec(raw: bytes) -> str:
+                return raw.decode(enc, err_mode).replace("\r\n", "\n").replace("\r", "\n")
 
-        return rc, _dec(fo.read()), _dec(fe.read()), proc.pid
-    finally:
-        for f in (fo, fe):
-            if f is None:
-                continue
-            _cleanup_capture_tempfile(f.name, close=f)
+            return rc, _dec(fo.read()), _dec(fe.read()), proc.pid
 
 
 @contextlib.contextmanager
@@ -1038,15 +2385,11 @@ def _preflight_watchdog(cwd: Path, arm: str, limit_s: float, phase: str = "prefl
     def _watch() -> None:
         if done.wait(limit_s):
             return
-        # review C-1：`os._exit` 跳過所有 finally，所以清理與 final receipt 都得在這裡自己做完。
-        leftovers = sorted(_CAPTURE_TEMPFILES)
-        for name in leftovers:
-            _cleanup_capture_tempfile(name)
+        # capture tempfile 是 delete-on-close；程序退出時由 OS 關閉本程序的 handles。
         try:
             _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
                        "status": "watchdog_fired", "phase": phase, "limit_s": limit_s,
-                       "exit": EXIT_PAUSE, "tempfiles_at_fire": leftovers,
-                       "tempfiles_still_held": sorted(_CAPTURE_TEMPFILES),
+                       "exit": EXIT_PAUSE, "capture_tempfiles": "delete-on-close",
                        "reason": f"{phase} 超過上限仍未返回，強制結束避免無限等待"})
             print(f"[ARM-UNAVAILABLE: {arm}] {phase} 卡死（>{limit_s}s 未返回），已強制結束。"
                   f"不重試、不換臂——見 log 的 {phase}_start／{phase}_done receipt。",
@@ -1232,14 +2575,15 @@ def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: float,
             last_activity = time.monotonic()
 
 
-def _split_probe_cmd(cmd: str) -> list[str]:
+def _split_probe_cmd(cmd: str, *, posix: bool | None = None) -> list[str]:
     """`shlex.split(cmd, posix=(os.name != "nt"))`——Windows 上 `posix=` 這個參數不可省，
     預設 posix=True 會把路徑的反斜線當跳脫字元吃掉（round 2 review M-1）。但 Windows 用
     的 `posix=False` 非 posix 模式不會剝掉引號本身，含空格路徑加引號時 token 會帶著字面
     引號字元、當成 argv 執行必找不到檔案；逐 token 去掉一層對稱包覆的引號修正（tasks 4.6③）。
     """
-    tokens = shlex.split(cmd, posix=(os.name != "nt"))
-    if os.name == "nt":
+    posix_mode = os.name != "nt" if posix is None else posix
+    tokens = shlex.split(cmd, posix=posix_mode)
+    if not posix_mode:
         tokens = [
             t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
             for t in tokens
@@ -1492,24 +2836,251 @@ def _run_codex_json(
 
 
 # ---- gemini 臂（agy stream-json + stdlib subprocess）----
-def _gemini_argv(agy: str, prompt: str, cwd: Path) -> list[str]:
-    argv = [agy, "--mode", "plan", "--add-dir", str(cwd)]
+def _gemini_argv(
+    agy: str, prompt: str, cwd: Path, read_roots: "list[Path] | tuple[Path, ...]" = (),
+) -> list[str]:
+    argv = [agy]
+    if _is_readonly_command():
+        argv += ["--mode", "plan", "--sandbox"]
+        # 席位直接讀真實目錄：SCAN_ROOTS 逐個當 workspace 根給它（呼叫端是唯讀 caller，
+        # SLE_GEMINI_EXTRA_DIRS 不進這條路——要跨根就把該根寫進 SCAN_ROOTS 走同一道守門）。
+        # 不吭聲的話呼叫端會以為偷偷越界成功了（實測過這種假綠），所以照 TIMEOUT-DEPRECATED
+        # 的先例印一行點名。
+        if SLE_GEMINI_EXTRA_DIRS:
+            print(
+                "[EXTRA-DIRS-IGNORED: gemini] 唯讀席位不吃 SLE_GEMINI_EXTRA_DIRS="
+                f"{'、'.join(SLE_GEMINI_EXTRA_DIRS)}；要跨根就把該根寫進派發單的 SCAN_ROOTS"
+                "（這不計審查輪次，也不是臂故障）",
+                file=sys.stderr,
+            )
+        workspace_dirs: list[str] = [str(cwd), *(str(root) for root in read_roots)]
+    else:
+        argv += ["--dangerously-skip-permissions"]
+        workspace_dirs = [str(cwd), *SLE_GEMINI_EXTRA_DIRS]
+    for _dir in workspace_dirs:
+        argv += ["--add-dir", _dir]
     if SLE_GEMINI_MODEL:
         argv += ["--model", SLE_GEMINI_MODEL]
-    for extra in SLE_GEMINI_EXTRA_DIRS:
-        argv += ["--add-dir", extra]
     # 不傳 `--print-timeout`（agy 預設 0＝等到 turn 結束）：傳了就是 agy 自己的總時長上限，
     # 會砍掉還在產出的臂；時間型截斷只交給 council 的閒置看門狗。
     argv += ["--output-format", "stream-json", "-p", prompt]
     return argv
 
 
+def _gemini_tool_key(tool_name: object) -> str:
+    """agy 的工具名正規化（大寫/連字號/空格都可能是同一工具的別寫法）。"""
+    return str(tool_name or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+# 席位只有「讀不到該讀的東西」才算失敗：被擋讀取 → 報告不可信，fail closed。
+# 名單來自 traces/ 實際出現過的讀取類工具名（view_file 4692、read_file 1040、
+# grep_search 490、find_by_name 234、list_dir 176 次呼叫）。
+# 寫入/命令/MCP/讀網址的 deny 是 `_gemini_readonly_settings` 自己設的規則，
+# 被擋是設計不是故障（agy 照 plan mode 一定想寫自己的 brain 目錄）。
+_GEMINI_READ_TOOLS = frozenset({
+    "read_file", "view_file", "grep_search", "find_by_name", "list_dir",
+})
+# ponytail: 名单外的工具名（manage_task/invoke_subagent/schedule…）被 deny 一律不判死。
+# 若agy 改版後用新名字拒讀取，帳本 tool_errors 會留痕，把新名字補進上面那個集合即可。
+# agy 有時只回報 display_name（`ReadFile`），正規化後是 `readfile`，對不上 `read_file`；
+# 比對時一併拿掉底線，read_file / ReadFile / read-file 才落到同一個 key。
+_GEMINI_READ_TOOLS_COMPACT = frozenset(t.replace("_", "") for t in _GEMINI_READ_TOOLS)
+# 「讀被擋」有兩種訊號來源：result.denied_actions，以及 step_update 自報。後者只認
+# 明確的權限／沙盒拒絕——「file does not exist」是 agent 探路失敗，不是被擋，不該判死。
+_GEMINI_DENY_MARKERS = ("denied", "permission", "not allowed", "sandbox", "blocked")
+
+
+def _is_gemini_read_tool(tool_name: object) -> bool:
+    return _gemini_tool_key(tool_name).replace("_", "") in _GEMINI_READ_TOOLS_COMPACT
+
+# 每個工作區都要順手擋掉的敏感子路徑：**只放會藏憑證、正常審查永遠不需要讀的目錄**。
+# 刻意不從 `SENSITIVE_SCAN_DIRS` 衍生——那條的語意是「這種路徑不能宣告成掃描根」，
+# 不是「席位在專案裡不該讀這個子目錄」；綁同一份會同時出兩個反方向的錯（2026-10-26 二審雙臂各抓一條）：
+#   - 漏：`venv`／`node_modules`／`__pycache__` 沒有點開頭，被 `startswith(".")` 整個濾掉。
+#     這三個**刻意不擋**：不是秘密，而且是席位判讀依賴的第三方程式碼；真要擋的是 `.env` 這種。
+#   - 誤擋：`.config`／`.docker` 放在倉庫根是正規設定目錄（.NET、工具鏈設定），但被擋下一次讀
+#     就讓整席判致命失敗（見 `_run_gemini` 事件解析裡的 `turn_failed`），等於自己把席位打死。
+# agy 的三道機制要分開講（2026-10-26 實測＋雙臂 drift 各抓一條）：
+#   - `permissions.allow` 是唯一的**授權**機制——沒點名的根讀不到；但它**不畫界**，
+#     `--add-dir` 與 `trustedWorkspaces` 都不擋工作區外的讀取（實測 plan+sandbox 下照讀）。
+#   - `permissions.deny` 是**真的會擋**它點名的路徑，而且被擋的是「讀取」時席位直接
+#     `turn_failed` → exit 3（見 `_run_gemini`）。所以這層不是 best-effort：它是唯一能
+#     實際拒絕某條讀取的機制，也正是因此，誤擋一個正常目錄的代價是整席報廢。
+#   - 真正的「不讓敏感目錄進席位」的關卡仍是宣告階段的 `_check_scan_root`：它在派發前
+#     就把根目錄擋掉，不依賴席位自己守紀律。
+# 2026-10-26 三審再砍掉 `.agents`／`.claude`／`.codex`／`.gemini`（codex Major M-2、gemini Major M-1、
+# 飄移席 D-1 同條）：這些目錄**只有在家目錄**才裝憑證，而本清單的條目只在工作區**之下**生成
+# （見 `_gemini_deny_paths`），從來涵蓋不到 `~/.claude/.credentials.json` 那一份——留著的實際效果是
+# 「保護不到東西，卻把照 prompt 去讀專案 agent 設定的席位當場打死」（命中 deny 即 turn_failed → exit 3），
+# 也就是任何有專案級 agent 設定的專案，gemini 席位全面不可用。
+# `.rsx/run/tmp` 與 `.rsx/run/council` 續留：那裡放考題與各席暫存 prompt，讓席位讀到就破壞獨立性；
+# 代價是 `/sle:ship` 的 diff 暫存檔不能寫在 tmp（改寫 `.rsx/run/review/`，見 skills/ship/SKILL.md）。
+_GEMINI_DENY_SUBDIRS = (
+    ".aws",
+    ".azure",
+    ".env",
+    ".git",
+    ".gnupg",
+    ".kube",
+    ".rsx/run/council",
+    ".rsx/run/tmp",
+    ".ssh",
+)
+# 自檢用的第二份清單。它**不是**獨立地板——它同是被測的源碼常數，兩份一起改樣這條照樣綠；
+# 真正的獨立地板是 self-check 第 6 節寫死的 `_CREDENTIAL_DENY_NAMES`（2026-10-26 四席 codex
+# Critical C-2 與變異實測抓出的差別）。本清單的用途是生成 97 節的預期值與反向計數基準，
+# 與 `_GEMINI_DENY_SUBDIRS` 的相等比較在 97 節，與地板的長度＋集合比較在第 6 節。
+_MANDATORY_DENY_SUBDIRS = (
+    ".aws",
+    ".azure",
+    ".env",
+    ".git",
+    ".gnupg",
+    ".kube",
+    ".rsx/run/council",
+    ".rsx/run/tmp",
+    ".ssh",
+)
+
+
+def _gemini_deny_paths(*workspaces: Path) -> list[str]:
+    """把每個工作區底下的敏感子路徑轉成 agy 的 deny 條目（目錄本身、一層、任意深度各一條）。"""
+    out: list[str] = []
+    for workspace in workspaces:
+        base = workspace.as_posix().rstrip("/")
+        for sub in _GEMINI_DENY_SUBDIRS:
+            out.append(f"read_file({base}/{sub})")
+            out.append(f"read_file({base}/{sub}/*)")
+            # `**` 的 glob 語意未實測，純加分：agy 不認它就匹配不到東西，不會誤擋正常路徑。
+            out.append(f"read_file({base}/{sub}/**)")
+    return out
+
+
+def _gemini_readonly_settings(workspace_cwd: Path, read_roots: list[Path]) -> dict[str, object]:
+    """Build restrictive settings at the actual per-run Antigravity CLI profile path."""
+    deny = ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
+    if os.name == "nt":
+        system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+        if system_root:
+            deny.append(f"read_file({Path(system_root).as_posix()})")
+    # cwd 也要逐條放進 allow：`--add-dir` 帶 cwd 不等於放行（agy 只認 allow 裡的 read_file 條目）。
+    # 少這條的實測後果：muse 本來就不宣告 SCAN_ROOTS → allow 是空清單，席位第一次讀取就被
+    # headless 自動拒 → turn_failed → exit 3；review／drift-hunt 則死在席位用相對路徑讀自己所在目錄。
+    # 同一次把 cwd 底下的 run/council 與 run/tmp deny 掉，免得放行 cwd 順把上一輪考題開放出去。
+    allow_paths = list(dict.fromkeys(
+        [workspace_cwd.as_posix(), *[root.as_posix() for root in read_roots]]
+    ))
+    settings: dict[str, object] = {
+        "agentMode": "plan",
+        "enableTerminalSandbox": True,
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": False,
+        "trustedWorkspaces": [str(workspace_cwd), *(str(root) for root in read_roots)],
+        "permissions": {
+            "allow": [f"read_file({path})" for path in allow_paths],
+            "deny": [*deny, *_gemini_deny_paths(workspace_cwd, *read_roots)],
+        },
+    }
+    return settings
+
+
+def _gemini_readonly_env(profile_root: Path, temp_root: Path) -> dict[str, str]:
+    """Use a per-run home/config/temp while retaining OS keyring authentication."""
+    allowed = {
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "OS", "USERNAME",
+        "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT",
+    }
+    env = {key: value for key, value in os.environ.items() if key in allowed}
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        value = os.environ.get(key, "")
+        if value and "@" not in value:
+            env[key] = value
+    env["HOME"] = str(profile_root)
+    env["TEMP"] = str(temp_root)
+    env["TMP"] = str(temp_root)
+    if os.name == "nt":
+        env["USERPROFILE"] = str(profile_root)
+        env["HOMEDRIVE"] = profile_root.drive
+        env["HOMEPATH"] = str(profile_root)[len(profile_root.drive):]
+        env["APPDATA"] = str(profile_root / "AppData" / "Roaming")
+        env["LOCALAPPDATA"] = str(profile_root / "AppData" / "Local")
+    else:
+        env["TMPDIR"] = str(temp_root)
+    env[COUNCIL_NESTED_ENV] = "1"
+    return env
+
+
 def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
-    """Run agy stream-json via stdlib Popen，保留 live tee、早夭與 idle watchdog。"""
+    """Run agy in the caller's workspace. 唯讀 caller 只多一個 per-run 隔離的 CLI profile，
+    檔案照讀真實目錄（2026-10-26 user 決定不複製快照；讀取範圍靠 SCAN_ROOTS 守門＋plan mode）."""
+    if not _is_readonly_command():
+        _run_gemini_workspace(prompt, cwd, cwd, result)
+        return
+
+    try:
+        read_roots = _validated_scan_roots(prompt)
+        # cwd 會直接進 permissions.allow／trustedWorkspaces／--add-dir，所以它跟宣告根走同一道
+        # 守門，否則把 `--cwd` 指到家目錄或 `~/.ssh` 就繞過整條 SCAN_ROOTS 檢查了。
+        # 暫存目錄不會被誤擋：`_is_sensitive_scan_path` 對落在 temp root 下的 appdata 有放行。
+        workspace = _check_scan_root(cwd)
+    except _ArmUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 守門本身出錯也要 fail closed
+        raise _ArmUnavailable(f"Gemini read-only SCAN_ROOTS guard unavailable: {exc}") from exc
+
+    try:
+        with _private_temp_subdirectory("council-readonly") as temp_root:
+            run_temp = tempfile.TemporaryDirectory(
+                prefix=f"{COMMAND.replace('-', '_')}-", dir=temp_root.path,
+            )
+            try:
+                run_root = Path(run_temp.name)
+                profile_root = run_root / "profile"
+                profile_root.mkdir()
+                temp_profile_tmp = run_root / "temp"
+                temp_profile_tmp.mkdir()
+                settings_path = profile_root / ".gemini" / "antigravity-cli" / "settings.json"
+                settings_path.parent.mkdir(parents=True)
+                settings_path.write_text(
+                    json.dumps(_gemini_readonly_settings(workspace, read_roots)), encoding="utf-8",
+                )
+                gemini_env = _gemini_readonly_env(profile_root, temp_profile_tmp)
+                _run_gemini_workspace(prompt, cwd, workspace, result, env=gemini_env, read_roots=read_roots)
+            finally:
+                try:
+                    run_temp.cleanup()
+                except Exception as cleanup_exc:  # noqa: BLE001 — report residual temp but preserve the arm result
+                    warning = {
+                        "ts": datetime.now(timezone.utc).isoformat(), "arm": "gemini",
+                        "status": "cleanup_warning", "path": run_temp.name,
+                        "reason": f"Gemini temporary profile cleanup failed: {cleanup_exc}",
+                    }
+                    try:
+                        _log(cwd, warning)
+                    except Exception as log_exc:  # noqa: BLE001 — stderr is the last visible fallback
+                        sys.stderr.write(f"WARNING: {warning['reason']} (log failed: {log_exc})\n")
+                        sys.stderr.flush()
+    except _ArmUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 — profile setup/cleanup failures must fail closed
+        raise _ArmUnavailable(f"Gemini read-only profile unavailable: {exc}") from exc
+
+
+def _run_gemini_workspace(
+    prompt: str,
+    cwd: Path,
+    workspace_cwd: Path,
+    result: _ArmResult,
+    env: dict[str, str] | None = None,
+    read_roots: "list[Path] | tuple[Path, ...]" = (),
+) -> None:
+    """Run agy stream-json in a prepared workspace while keeping council logs under cwd."""
+    workspace_prompt = prompt
+
     # prompt 長度預檢（字元數、近似 UTF-16 wchar）
-    if GEMINI_PROMPT_LIMIT > 0 and len(prompt) > GEMINI_PROMPT_LIMIT:
+    if GEMINI_PROMPT_LIMIT > 0 and len(workspace_prompt) > GEMINI_PROMPT_LIMIT:
         raise _ArmUnavailable(
-            f"prompt 太長（{len(prompt)} 字元 > {GEMINI_PROMPT_LIMIT} 字元限制）、"
+            f"prompt 太長（{len(workspace_prompt)} 字元 > {GEMINI_PROMPT_LIMIT} 字元限制）、"
             f"agy 命令列吃 argv + Windows ARG_MAX 32767 wchar_t + subprocess escape 1.5-2x "
             f"膨脹 → spawn 必 fail；降級補位 subagent"
         )
@@ -1518,12 +3089,11 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
     if agy is None:
         raise _ArmUnavailable("agy CLI 不在 PATH")
 
-    # review／drift-hunt／muse 全部只讀：agy 以 plan mode 限制工具，跨 root 透過 --add-dir 提供讀取範圍。
-    # 不用 --dangerously-skip-permissions，避免掃描臂能改動 source repo 或執行 git 寫入。
-    argv = _gemini_argv(agy, prompt, cwd)
+    # Read-only runs receive the isolated profile prepared by _run_gemini.
+    argv = _gemini_argv(agy, workspace_prompt, workspace_cwd, read_roots)
     live_out = _setup_live_log(cwd, "gemini")
     live_err = _setup_live_log(cwd, "gemini", ".err")
-    gemini_env = os.environ.copy()
+    gemini_env = env.copy() if env is not None else os.environ.copy()
     gemini_env[COUNCIL_NESTED_ENV] = "1"
     try:
         proc = subprocess.Popen(
@@ -1533,7 +3103,7 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
             text=True,
             encoding="utf-8",
             errors="replace",
-            cwd=str(cwd),
+            cwd=str(workspace_cwd),
             env=gemini_env,
         )
     except Exception as exc:  # noqa: BLE001 — spawn fail
@@ -1548,7 +3118,6 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
     assert proc.stdout is not None and proc.stderr is not None
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
-    partial_texts: list[str] = []
     state = {"final_response": "", "token_usage": None, "unknown_lines": 0}
 
     def _stdout_reader() -> None:
@@ -1566,7 +3135,6 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
                 evt = json.loads(stripped)
             except json.JSONDecodeError:
                 state["unknown_lines"] += 1
-                partial_texts.append(line)
                 continue
             if not isinstance(evt, dict):
                 state["unknown_lines"] += 1
@@ -1574,9 +3142,33 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
             event = evt.get("event")
             payload = evt.get(event) if isinstance(event, str) else None
             if event == "step_update" and isinstance(payload, dict):
-                delta = payload.get("text_delta")
-                if isinstance(delta, str):
-                    partial_texts.append(delta)
+                tool_info = payload.get("tool_info")
+                tool_error = tool_info.get("error") if isinstance(tool_info, dict) else None
+                step_state = str(payload.get("state") or "").upper()
+                if tool_error or step_state in {"ERROR", "CANCELED"}:
+                    # 中途某一次工具呼叫失敗 **只記錄、不判死**。會自己試錯的 agent 探路
+                    # 失敗是常態：掃全 traces 得到 199 次工具錯誤，其中 read 檔不存在 30、
+                    # 被自家 deny 規則擋 13、provider 5xx 自己重試撐過去 2… 都與
+                    # 「status=SUCCESS 且 1500 字以上的完整報告」同時出現。舊行為把旗標
+                    # 黏住，讓 agy 正常退 0、燒 14 萬 token 寫完的報告在分類鏈被丟掉
+                    # （帳本 59 筆 transport_fail 有 38 筆 phase=POST_FLIGHT_VERIFY）。
+                    message = tool_error.get("message") if isinstance(tool_error, dict) else tool_error
+                    reason = (
+                        message.strip()[:200]
+                        if isinstance(message, str) and message.strip()
+                        else step_state or "tool_error"
+                    )
+                    _ti = tool_info if isinstance(tool_info, dict) else {}
+                    name = payload.get("tool_name") or _ti.get("name") or _ti.get("display_name")
+                    result.tool_errors.append(
+                        f"{_gemini_tool_key(name) or 'unknown'}: {reason}"[:300]
+                    )
+                    # 只有 step_update 自報「讀被擋」（沒有 denied_actions）這條路：放過就會
+                    # 收進「席位沒看到該讀的檔、卻交出一份長報告」的假成功。
+                    if _is_gemini_read_tool(name) and any(
+                            m in reason.lower() for m in _GEMINI_DENY_MARKERS):
+                        result.turn_failed = True
+                        result.turn_failed_reason = f"Gemini denied read tool: {reason}"[:500]
             elif event == "result" and isinstance(payload, dict):
                 response = payload.get("response")
                 if isinstance(response, str):
@@ -1584,6 +3176,20 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
                 usage = payload.get("usage")
                 if isinstance(usage, dict):
                     state["token_usage"] = usage
+                denied_actions = payload.get("denied_actions")
+                if denied_actions:
+                    names = [
+                        str(action.get("action") or action.get("display_name") or "unknown")
+                        for action in denied_actions if isinstance(action, dict)
+                    ] if isinstance(denied_actions, list) else [str(denied_actions)]
+                    keys = [_gemini_tool_key(n) for n in names]
+                    result.tool_errors.extend(f"denied: {k or 'unknown'}" for k in keys)
+                    # 只有被擋「讀」才致命：席位看不到該看的東西，報告不可信。
+                    # 被設計規則擋下的寫檔/命令/MCP/讀網址不影響文字答案的品質。
+                    unreadable = [k for k in keys if _is_gemini_read_tool(k)]
+                    if unreadable:
+                        result.turn_failed = True
+                        result.turn_failed_reason = f"Gemini denied tool actions: {', '.join(unreadable)}"[:500]
                 status = str(payload.get("status") or "").upper()
                 if status in {"ERROR", "CANCELED"}:
                     result.turn_failed = True
@@ -1673,9 +3279,7 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
     result.exit = rc
     result.raw_stdout = "".join(list(stdout_lines))
     result.raw_stderr = "".join(list(stderr_lines))
-    result.verdict_text = _strip_terminal(
-        str(state["final_response"]) or "".join(list(partial_texts))
-    )
+    result.verdict_text = _strip_terminal(str(state["final_response"]))
     result.token_usage = state["token_usage"]
     result.unknown_event_lines = int(state["unknown_lines"])
 
@@ -1803,9 +3407,11 @@ CLAUDE_ARM_EFFORT = "xhigh"   # 合法值 low/medium/high/xhigh/max（實測 --e
 def _claude_argv(claude_bin: str) -> list[str]:
     # stream-json 才有 mid-run 事件讓閒置看門狗判斷死活（舊 `json` 格式做完才一次吐）；
     # `-p` 模式下 stream-json 必須搭 `--verbose`，否則 CLI 直接報錯退出（2026-09-29 實測）。
-    return [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
-            "--permission-mode", "plan",
-            "--model", CLAUDE_ARM_MODEL, "--effort", CLAUDE_ARM_EFFORT]
+    argv = [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+    if _is_readonly_command():
+        argv += ["--permission-mode", "plan"]
+    argv += ["--model", CLAUDE_ARM_MODEL, "--effort", CLAUDE_ARM_EFFORT]
+    return argv
 
 
 def _claude_init_event(raw: str) -> dict:
@@ -2092,6 +3698,9 @@ def _run_rung(
                 except _ArmUnavailable as exc:
                     print(f"[RETRY-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
                     result.exit = EXIT_UNAVAILABLE
+                    # 不寫進帳本就查不出是 60 多個 raise 點裡的哪一個（stderr 只活在當下）
+                    # 已存的原因更精準（來自解析器）就别被這層通用訊息頂掉
+                    result.turn_failed_reason = result.turn_failed_reason or str(exc)[:500]
                     retry_terminal_status = "unavailable"
                 except Exception as exc:  # noqa: BLE001 — dispatcher 自身 bug，換模型會撞同段程式碼
                     result.phase = "PAUSE"
@@ -2174,7 +3783,8 @@ def _run_rung(
         if result.exit in (EXIT_UNAVAILABLE, EXIT_SILENT, EXIT_RATE_LIMIT):
             # codex impl-review m-1 修法：strip terminal codes 防 ANSI/OSC 汙染主代理可讀性
             head = _strip_terminal(result.raw_stderr or "")[:500]
-            turn_failed_note = f" turn_failed_reason={result.turn_failed_reason!r}" if result.turn_failed else ""
+            # 看原因有沒有、不看旗標：被守門擋那條路只填原因不設旗標（旗標的語意是「turn 自己掛」）
+            turn_failed_note = f" turn_failed_reason={result.turn_failed_reason!r}" if result.turn_failed_reason else ""
             print(
                 f"[ARM-{status.upper()}: {arm}] exit={result.exit} stderr_head={head!r}{turn_failed_note}",
                 file=sys.stderr,
@@ -2189,6 +3799,10 @@ def _run_rung(
         result.elapsed_s = time.monotonic() - t0
     except _ArmUnavailable as exc:
         print(f"[ARM-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
+        # 同上：被守門擋掉的席位（例：SCAN_ROOTS 指進 .rsx/run）事後要能在帳本查出原因，
+        # 否則 18 筆 status=unavailable、elapsed_s=0.0 那族永遠是一團迷雾。
+        # 同上：已存原因優先，通用訊息只補空缺。
+        result.turn_failed_reason = result.turn_failed_reason or str(exc)[:500]
         if result.phase == "PAUSE" or result.exit == EXIT_PAUSE:
             result.exit = EXIT_PAUSE
             status = "pause"
@@ -2223,6 +3837,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
                 "chars": 0, "retry_count": 0, "stderr_head": "", "trace_path": "",
                 "token_usage": None, "report60s_chars": None, "unknown_event_lines": 0,
                 "turn_failed_reason": "", "health_probe": "",
+                "tool_error_count": 0, "tool_errors": [],
                 "phase": preflight_result.phase, "recovery": preflight_result.recovery,
                 "rungs": [],
             }
@@ -2294,6 +3909,9 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "report60s_chars": result.report60s_chars,
         "unknown_event_lines": result.unknown_event_lines,
         "turn_failed_reason": result.turn_failed_reason,
+        # 觀測用，不影響 exit：中途工具錯誤不判死之後，要靠這兩欄看出席位一路撞了什麼
+        "tool_error_count": len(result.tool_errors),
+        "tool_errors": result.tool_errors[:5],
         "health_probe": health_probe,
         "phase": result.phase,
         "recovery": result.recovery,
@@ -2310,10 +3928,11 @@ def _self_check() -> int:
     import tempfile
 
     global HEALTH_PROBE_CMD
-    global _resolve_trusted_binary, _known_binary_candidates, _claude_env
+    global _resolve_trusted_binary, _known_binary_candidates, _claude_env, _is_reparse_entry
     global _codex_argv, _claude_argv, IDLE_TIMEOUT_S  # 79-83 用真子程序假臂時要暫時改寫
     global _run_capture  # fix-council-preflight-hang：preflight/repair 改走 _run_capture
-    global _CAPTURE_DIR_NAME  # 70b③(ii) 要暫時指到一個不可信的路徑測 fail-closed
+    global _capture_dir
+    global _log
 
     # task 5.13 monkeypatch `_run_gemini` 較晚才需要，但 `_run_gemini` 在 case 6 已被
     # 呼叫（唯讀）——`global` 宣告 MUST 在函式內任何使用之前，故提前在此宣告一次。
@@ -2364,13 +3983,25 @@ def _self_check() -> int:
         assert run_arm("nonexistent-arm", "x", Path(td)) == EXIT_UNAVAILABLE, "unknown arm"
 
     # 6. gemini model pin 與 prompt 長度預檢
-    global SLE_GEMINI_MODEL
+    global SLE_GEMINI_MODEL, SLE_GEMINI_EXTRA_DIRS, COMMAND
     _orig_gemini_model = SLE_GEMINI_MODEL
+    _orig_gemini_command = COMMAND
+    _orig_gemini_extra_dirs = SLE_GEMINI_EXTRA_DIRS
     SLE_GEMINI_MODEL = "gemini-test-model"
+    SLE_GEMINI_EXTRA_DIRS = ["C:/must-not-reach-readonly-gemini"]
     try:
-        _argv = _gemini_argv("agy", "prompt", Path("workspace"))
+        COMMAND = "review"
+        _declared_96 = [Path("C:/declared/root"), Path("D:/declared/second")]
+        _argv = _gemini_argv("agy", "prompt", Path("workspace"), _declared_96)
         assert _argv[_argv.index("--mode") + 1] == "plan", \
             "Gemini review arms MUST start in read-only plan mode"
+        assert "--sandbox" in _argv, "Gemini read-only arms MUST enable terminal sandboxing"
+        _readonly_add_dirs = [_argv[i + 1] for i, arg in enumerate(_argv[:-1]) if arg == "--add-dir"]
+        assert _readonly_add_dirs == [str(Path("workspace")), *(str(p) for p in _declared_96)], \
+            "Gemini read-only arms MUST read the declared SCAN_ROOTS in place（不複製快照），" \
+            "且不拿 cwd 之外的東西進 workspace"
+        assert "C:/must-not-reach-readonly-gemini" not in _argv, \
+            "唯讀席位不得拿到 SLE_GEMINI_EXTRA_DIRS——要跨根就寫進 SCAN_ROOTS 走同一道守門"
         assert "--dangerously-skip-permissions" not in _argv, \
             "Gemini review arms MUST NOT auto-approve tool permissions"
         assert _argv.count("--model") == 1 and _argv[_argv.index("--model") + 1] == SLE_GEMINI_MODEL, \
@@ -2379,8 +4010,82 @@ def _self_check() -> int:
             "Gemini 臂必須走 agy 原生 stream-json，不能再依賴 pywinpty"
         assert "--print-timeout" not in _argv, \
             "Gemini 臂不得傳 --print-timeout（那是 agy 自己的總時長上限，會砍掉還在產出的臂）"
+        for _readonly_command in ("drift_hunt", "drift-hunt", "muse"):
+            COMMAND = _readonly_command
+            _readonly_argv = _gemini_argv("agy", "prompt", Path("workspace"))
+            assert _readonly_argv[_readonly_argv.index("--mode") + 1] == "plan", \
+                f"{_readonly_command} Gemini arm MUST start in read-only plan mode"
+            assert "--sandbox" in _readonly_argv, \
+                f"{_readonly_command} Gemini arm MUST enable terminal sandboxing"
+            assert "--dangerously-skip-permissions" not in _readonly_argv, \
+                f"{_readonly_command} Gemini arm MUST NOT auto-approve tool permissions"
+        COMMAND = "ship"
+        _writable_gemini_argv = _gemini_argv("agy", "prompt", Path("workspace"))
+        assert "--dangerously-skip-permissions" in _writable_gemini_argv and "--mode" not in _writable_gemini_argv, \
+            "writable Gemini callers MUST preserve prior permission behavior"
+        assert "C:/must-not-reach-readonly-gemini" in _writable_gemini_argv, \
+            "writable Gemini callers MUST preserve configured extra workspace dirs"
+        # `permissions.allow` 決定席位被**授權**讀哪些根（`--add-dir` 既不給也不擋）；
+        # `permissions.deny` 才是能實際拒絕某條讀取的那層。allow 漏掉 cwd
+        # 就是 2026-10-26「gemini 席位幾乎每次都掛」的根因，所以這裡把三件事釘死：
+        # cwd 在 allow、敏感子路徑在 deny、muse（不宣告 SCAN_ROOTS）也不會拿到空 allow。
+        _settings = _gemini_readonly_settings(Path("C:/work/repo"), _declared_96)
+        _perms = _settings["permissions"]  # type: ignore[index]
+        assert _perms["allow"] == [  # type: ignore[index]
+            "read_file(C:/work/repo)", "read_file(C:/declared/root)", "read_file(D:/declared/second)"
+        ], "席位 allow 必須包含 cwd 與逐條宣告根——缺 cwd 時席位連讀自己所在目錄都被自動拒"
+        # 預期值用 `_MANDATORY_DENY_SUBDIRS`，不能用被測的 `_GEMINI_DENY_SUBDIRS`。注意它**不是**獨立地板：
+        # 它同是被測的源碼清單，兩份一起改樣時這條照樣綠，真正的獨立地板是下方的 `_CREDENTIAL_DENY_NAMES`。
+        for _ws in ("C:/work/repo", "C:/declared/root", "D:/declared/second"):
+            for _sub in _MANDATORY_DENY_SUBDIRS:
+                assert f"read_file({_ws}/{_sub})" in _perms["deny"], \
+                    f"每個工作區的敏感子目錄都要有 deny 條目（{_ws}/{_sub}）"  # type: ignore[index]
+                assert f"read_file({_ws}/{_sub}/*)" in _perms["deny"], \
+                    f"deny 也要蓋到該子目錄的一層內容（{_ws}/{_sub}/*）"  # type: ignore[index]
+                assert f"read_file({_ws}/{_sub}/**)" in _perms["deny"], \
+                    f"deny 也要蓋到更深一層（{_ws}/{_sub}/**），否則 x/{_sub}/y 繞得過去"  # type: ignore[index]
+            # 反向計數：上面只比「地板有的實際一定要有」，測不到「實際多出一項」。有人往
+            # `_GEMINI_DENY_SUBDIRS` 加項卻忘了同步地板清單時，子集斷言永遠綠（2026-10-26 codex
+            # 三審 M-1、gemini 三審 D-2 各抓到一次）。多擋不是保守：命中 deny 即 turn_failed →
+            # 整席 exit 3。兩份同步改（真的要多擋一個目錄）時這裡照樣綠。
+            _ws_secret_deny = [
+                _d for _d in _perms["deny"] if _d.startswith(f"read_file({_ws}/")  # type: ignore[index]
+            ]
+            assert len(_ws_secret_deny) == 3 * len(_MANDATORY_DENY_SUBDIRS), (
+                f"工作區 {_ws} 生成的敏感子目錄 deny 有 {len(_ws_secret_deny)} 條，不等於地板清單 "
+                f"{len(_MANDATORY_DENY_SUBDIRS)} 項 ×3；兩份清單被單邊改動了")
+        # 2026-10-26 四席 codex 審查 Critical C-2 說「只比長度」抓不到把 `.ssh` 換成重複的 `.aws`。
+        # 當時補的三條（內部不重複、兩份同組）仍然是**從那兩份被測清單推導**出來的，同一天變異測試
+        # 實證照樣漏：兩份都把 `.ssh` 改名成 `.cargo` 時，長度仍 9、各自不重複、彼此仍同組 →
+        # self-check 全綠，而 `.ssh` 的 deny 憑空消失。地板必須獨立於被測物：這九個名字在這裡寫死一次，
+        # 要改擋哪些目錄就得連這條一起改才會綠。`frozenset` 會把重複值折疊，光比集合抓不到
+        # 「兩份清單各塞一個重複的 `.aws`」（2026-10-26 gemini M-1a、codex Minor 1），所以再比一次
+        # **長度**：這樣縮小、加項、重複、換名四種破壞都由這條抓，而且不像逐位元組比 tuple
+        # 那樣把「無害地改順序」也判紅。
+        # 這條的天花板（誠實寫，2026-10-26 codex Major 3）：地板與檢查同在本檔，同一個人把
+        # `_CREDENTIAL_DENY_NAMES` 一起改掉、或把整個比較迴圈刪掉，self-check 照樣全綠。
+        # 它擋的是無意與單邊改動，擋不了同檔協同修改——那是 code review 的活，不再疊新機制。
+        _CREDENTIAL_DENY_NAMES = (
+            ".aws", ".azure", ".env", ".git", ".gnupg", ".kube",
+            ".rsx/run/council", ".rsx/run/tmp", ".ssh",
+        )
+        for _deny_label, _deny_got in (("實際", _GEMINI_DENY_SUBDIRS), ("地板", _MANDATORY_DENY_SUBDIRS)):
+            assert len(_deny_got) == len(_CREDENTIAL_DENY_NAMES), (
+                f"{_deny_label} deny 清單有 {len(_deny_got)} 項，地板寫死 {len(_CREDENTIAL_DENY_NAMES)} 項；"
+                f"集合比對會折疊重複值，長度不同代表有人塞了重複項或多／少了目錄")
+            assert frozenset(_deny_got) == frozenset(_CREDENTIAL_DENY_NAMES), (
+                f"{_deny_label} deny 清單與 self-check 寫死的憑證目錄清單不是同一組，差異在："
+                f"{set(_deny_got) ^ set(_CREDENTIAL_DENY_NAMES)}")
+        assert "write_file(*)" in _perms["deny"] and "command(*)" in _perms["deny"], \
+            "放行 cwd 之後，寫檔與命令的 deny 必須原樣存在"  # type: ignore[index]
+        _muse_perms = _gemini_readonly_settings(Path("C:/work/repo"), [])["permissions"]  # type: ignore[index]
+        assert _muse_perms["allow"] == ["read_file(C:/work/repo)"], \
+            "muse 不宣告 SCAN_ROOTS → read_roots 是空清單，此時席位仍必須能讀自己的 cwd" \
+            "（空 allow＝席位第一次讀取就報廢，exit 3）"  # type: ignore[index]
     finally:
         SLE_GEMINI_MODEL = _orig_gemini_model
+        SLE_GEMINI_EXTRA_DIRS = _orig_gemini_extra_dirs
+        COMMAND = _orig_gemini_command
 
     # 6b. 無 pywinpty 的 stdlib Popen 路徑仍可解析 Gemini result event。
     import io as _gemini_io
@@ -2414,6 +4119,8 @@ def _self_check() -> int:
         def kill(self):
             self.returncode = -9
 
+    _orig_gemini_stream_command = COMMAND
+    COMMAND = "ship"  # stream/parser tests use the original writable-path fake process
     _orig_gemini_popen = subprocess.Popen
     _orig_gemini_which = shutil.which
     def _fake_gemini_which(name, path=None):
@@ -2465,6 +4172,47 @@ def _self_check() -> int:
                 self.returncode = -9
         return _P
 
+    _orig_gemini_error_command = COMMAND
+    COMMAND = "ship"
+    try:
+        subprocess.Popen = _fake_gemini_events([
+            {"event": "step_update", "step_update": {"text_delta": "partial text " * 20}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
+        ])
+        shutil.which = _fake_gemini_which
+        with tempfile.TemporaryDirectory() as td:
+            rc = run_arm("gemini", "prompt", Path(td))
+            assert rc == EXIT_WEAK, \
+                f"Gemini 空的 final response 不得用長串流片段冒充成功，got {rc}"
+
+        subprocess.Popen = _fake_gemini_events([
+            {
+                "event": "step_update",
+                "step_update": {
+                    "state": "ERROR",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"error": {"type": "TOOL_ERROR", "message": "permission denied"}},
+                },
+            },
+            {
+                "event": "result",
+                "result": {
+                    "status": "SUCCESS",
+                    "response": "A complete-looking answer that must not pass after a denied read." * 3,
+                    "denied_actions": [{"action": "read_file", "display_name": "ReadFile"}],
+                },
+            },
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            rc = run_arm("gemini", "prompt", Path(td))
+            assert rc == EXIT_UNAVAILABLE, \
+                f"Gemini sandbox 拒絕讀取時，即使 final response 非空也必須 fail closed，got {rc}"
+    finally:
+        COMMAND = _orig_gemini_error_command
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
     # 2.1: CANCELED + dict error 超過 500 字元 → 截斷至 500
     subprocess.Popen = _fake_gemini_events([
         {"event": "result", "result": {"status": "CANCELED", "error": {"message": "e" * 600}, "response": ""}},
@@ -2477,6 +4225,79 @@ def _self_check() -> int:
             assert r.turn_failed is True, "2.1：CANCELED + dict error 應標記 turn_failed"
             assert r.turn_failed_reason == ("e" * 600)[:500], \
                 f"2.1：turn_failed_reason 應截斷至 500 字元，got len={len(r.turn_failed_reason)}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.1c: 讀只 profile 故意 deny 掉 write_file → agy 寫自己 brain 的 plan 檔必被拒、
+    # 回一條 write_file 的工具錯誤。這是設計上必然發生的，不該把整套 turn 判死（否則
+    # 完整答案被丟、muse 保全被短路、上層誤判席位掛掉去降級）。對照：被擋「讀」仍要
+    # fail closed（見上方 read_file + denied_actions → EXIT_UNAVAILABLE 測試）。
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "step_update", "step_update": {
+            "state": "ERROR", "step_type": "tool", "tool_name": "write_file",
+            "tool_info": {"error": {"type": "TOOL_ERROR", "message":
+                'permission check failed for write_file "brain/browser_architecture_plan.md": '
+                'Permission denied for write_file'}}}},
+        {"event": "result", "result": {
+            "status": "SUCCESS",
+            "response": "A complete answer delivered even though the agent's own plan "
+                        "write was denied by the read-only sandbox. " * 3}},
+    ])
+    shutil.which = _fake_gemini_which
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), r)
+            assert r.turn_failed is False, \
+                "2.1c：被唯讀沙盒設計擋下的 write_file 不該標記 turn_failed"
+            assert r.turn_failed_reason == "", \
+                f"2.1c：write_file 拒絕不該留下 turn_failed_reason，got {r.turn_failed_reason!r}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.1d: 讀取被擋**只有** step_update 自報、result 沒有 denied_actions（2026-10-26 codex 席位
+    # 點名的漏判形狀）：放過就會收進「席位沒看到該讀的檔、卻交出一份長報告」的假成功。
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "step_update", "step_update": {
+            "state": "ERROR", "step_type": "tool", "tool_name": "read_file",
+            "tool_info": {"error": {"type": "TOOL_ERROR", "message":
+                'permission check failed for read_file "C:/etc/secret": user denied permission'}}}},
+        {"event": "result", "result": {
+            "status": "SUCCESS",
+            "response": "A confident long review written without ever reading the file. " * 3}},
+    ])
+    shutil.which = _fake_gemini_which
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), r)
+            assert r.turn_failed is True, \
+                "2.1d：只有 step_update 自報讀取被拒也要標記 turn_failed"
+            assert "denied read tool" in r.turn_failed_reason, \
+                f"2.1d：原因要點名是被擋的讀取，got {r.turn_failed_reason!r}"
+            assert len(r.tool_errors) == 1, \
+                f"2.1d：工具錯誤要進 tool_errors 供帳本觀測，got {r.tool_errors!r}"
+    finally:
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
+    # 2.1e: denied_actions 只給 display_name（agy 有時不給 action 欄）→ 別名不能繞過拒讀判斷。
+    # `_gemini_tool_key` 把 ReadFile 正規化成 readfile，靠比對時一併去掉底線才落到 read_file。
+    subprocess.Popen = _fake_gemini_events([
+        {"event": "result", "result": {
+            "status": "SUCCESS",
+            "denied_actions": [{"display_name": "ReadFile"}],
+            "response": "A confident long review written without ever reading the file. " * 3}},
+    ])
+    shutil.which = _fake_gemini_which
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            r = _ArmResult()
+            _run_gemini("prompt", Path(td), r)
+            assert r.turn_failed is True, \
+                "2.1e：只有 display_name=ReadFile 的拒讀記錄也要標記 turn_failed"
     finally:
         subprocess.Popen = _orig_gemini_popen
         shutil.which = _orig_gemini_which
@@ -2608,6 +4429,7 @@ def _self_check() -> int:
         subprocess.Popen = _orig_gemini_popen
         shutil.which = _orig_gemini_which
         HEALTH_PROBE_CMD = _orig_health_probe_cmd_27
+        COMMAND = _orig_gemini_stream_command
 
     # 7. case A: stderr-only flood 200KB（防 Popen stderr deadlock、E-2 修法）
     with tempfile.TemporaryDirectory() as td:
@@ -2681,7 +4503,6 @@ def _self_check() -> int:
         assert (Path(td) / ".rsx" / "run" / "council" / "live.codex.err.log").exists(), "codex stderr 落 .rsx/run/council/"
 
     # 10. add-muse-command：--command 覆寫 live/trace 檔名、default 不變
-    global COMMAND
     _orig_command = COMMAND
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -2815,7 +4636,9 @@ def _self_check() -> int:
     _orig_codex_model = SLE_CODEX_MODEL
     _orig_codex_effort = SLE_CODEX_REASONING_EFFORT
     _orig_codex_profile = SLE_CODEX_PROFILE
+    _orig_codex_command = COMMAND
     try:
+        COMMAND = "review"
         SLE_CODEX_MODEL = "gpt-5.6-luna"
         SLE_CODEX_REASONING_EFFORT = "xhigh"
         SLE_CODEX_PROFILE = "luna-council"
@@ -2833,10 +4656,20 @@ def _self_check() -> int:
             "codex", "exec", "--config", 'approval_policy="never"',
             "--sandbox", "read-only", "--json", "--skip-git-repo-check", "-",
         ], "codex argv default MUST carry readonly sandbox and anti-shim-bug --config anchor（見 §30）"
+        for _readonly_command in ("drift_hunt", "drift-hunt", "muse"):
+            COMMAND = _readonly_command
+            _readonly_codex_argv = _codex_argv("codex")
+            assert _readonly_codex_argv[_readonly_codex_argv.index("--sandbox") + 1] == "read-only", \
+                f"{_readonly_command} Codex arm MUST use the read-only sandbox"
+        COMMAND = "ship"
+        _writable_codex_argv = _codex_argv("codex")
+        assert "--sandbox" not in _writable_codex_argv, \
+            "writable Codex callers MUST preserve prior sandbox behavior"
     finally:
         SLE_CODEX_MODEL = _orig_codex_model
         SLE_CODEX_REASONING_EFFORT = _orig_codex_effort
         SLE_CODEX_PROFILE = _orig_codex_profile
+        COMMAND = _orig_codex_command
 
     # 16-20g. claude 臂（add-claude-arm、ADR-22）。pure-parse 之外，20b–20g 已覆蓋 env 剝除、
     # argv pin、錢包兩條路、key 讀序與真註冊表來回、init 自報解讀；仍未自動化的是 spawn／auth／
@@ -2916,9 +4749,23 @@ def _self_check() -> int:
     globals()["_claude_arm_key_from_registry"] = lambda: ""  # 還給後面的 20c 當訂閱基準
 
     # 20e. 席位用的模型與思考深度由 council 決定，不跟著駕駛 ~/.claude/settings.json 漂移（本機預設 opus）
-    _av = _claude_argv("claude")
-    assert _av[_av.index("--permission-mode") + 1] == "plan", \
-        "20e：claude review arms MUST start in read-only plan mode"
+    _orig_claude_command = COMMAND
+    try:
+        COMMAND = "review"
+        _av = _claude_argv("claude")
+        assert _av[_av.index("--permission-mode") + 1] == "plan", \
+            "20e：claude review arms MUST start in read-only plan mode"
+        COMMAND = "ship"
+        _writable_claude_argv = _claude_argv("claude")
+        assert "--permission-mode" not in _writable_claude_argv, \
+            "writable Claude callers MUST preserve prior permission behavior"
+        for _readonly_command in ("drift_hunt", "drift-hunt", "muse"):
+            COMMAND = _readonly_command
+            _readonly_claude_argv = _claude_argv("claude")
+            assert _readonly_claude_argv[_readonly_claude_argv.index("--permission-mode") + 1] == "plan", \
+                f"{_readonly_command} Claude arm MUST start in read-only plan mode"
+    finally:
+        COMMAND = _orig_claude_command
     assert _av[_av.index("--model") + 1] == CLAUDE_ARM_MODEL, "20e：claude 臂要 pin 模型別名"
     assert _av[_av.index("--effort") + 1] == CLAUDE_ARM_EFFORT, "20e：claude 臂要 pin 思考深度"
     assert CLAUDE_ARM_EFFORT in ("low", "medium", "high", "xhigh", "max"), "20e：effort 要是 CLI 認得的值"
@@ -3239,11 +5086,12 @@ def _self_check() -> int:
 
     # 36. ③ 含空格與引號的 Windows 路徑經 _split_probe_cmd（posix=False + 去引號）能正確拆成可執行 argv
     _quoted_cmd = '"C:\\Program Files\\python.exe" x.py --json'
-    _argv = _split_probe_cmd(_quoted_cmd)
+    # Explicit Windows parsing lets the rest of the self-check run on POSIX too.
+    _argv = _split_probe_cmd(_quoted_cmd, posix=False)
     assert _argv == ["C:\\Program Files\\python.exe", "x.py", "--json"], \
         f"probe 36③：含空格引號路徑應拆成不帶引號的可執行 argv，got {_argv}"
     # 反向確認：不帶引號的路徑（無空格）在 posix=False 下反斜線不被吃掉
-    _unquoted_argv = _split_probe_cmd(r"python D:\Dbug\tests\gg-route-health.py --json")
+    _unquoted_argv = _split_probe_cmd(r"python D:\Dbug\tests\gg-route-health.py --json", posix=False)
     assert _unquoted_argv == ["python", "D:\\Dbug\\tests\\gg-route-health.py", "--json"], \
         f"probe 36③（回歸）：不帶引號路徑反斜線不應被吃掉，got {_unquoted_argv}"
 
@@ -4347,12 +6195,17 @@ def _self_check() -> int:
             _ctl_70b.kill(); _ctl_70b.wait()  # fixture 有效（舊實作確實卡住）
 
         # ①-b 實驗組：同一個 fixture，新實作必須在設定秒數附近返回。
+        _capture_temp_70b = Path(tempfile.gettempdir())
+        _orig_gettempdir_capture_70b = tempfile.gettempdir
+        tempfile.gettempdir = lambda: str(_capture_temp_70b)  # type: ignore[assignment]
         _t0_70b = time.monotonic()
         try:
             _run_capture([sys.executable, str(_fx_70b)], timeout=2)
             raise AssertionError("70b①-b：逾時應拋 TimeoutExpired")
         except subprocess.TimeoutExpired:
             pass
+        finally:
+            tempfile.gettempdir = _orig_gettempdir_capture_70b  # type: ignore[assignment]
         _elapsed_70b = time.monotonic() - _t0_70b
         assert _elapsed_70b < 8, \
             f"70b①-b：逾時應在秒級返回（無界 drain 的迴歸），got {_elapsed_70b:.1f}s"
@@ -4368,86 +6221,215 @@ def _self_check() -> int:
     assert (_rc_70b, _out_70b, _err_70b) == (0, "a\nb\nc", "e"), \
         f"70b②：contract 應為 (rc, 正規化 stdout, stderr)，got {(_rc_70b, _out_70b, _err_70b)!r}"
     assert isinstance(_pid_70b, int) and _pid_70b > 0, f"70b②：pid 應可供 receipt 記錄，got {_pid_70b!r}"
+    if os.name == "nt":
+        with _capture_dir() as _exclusive_capture_dir_70b:
+            _capture_names_before_70b = set(_exclusive_capture_dir_70b.path.glob("sle-capture-*.tmp"))
+            _exclusive_file_70b = _exclusive_capture_dir_70b.create_temporary_file()
+            _exclusive_names_70b = list(
+                set(_exclusive_capture_dir_70b.path.glob("sle-capture-*.tmp")) - _capture_names_before_70b
+            )
+            assert len(_exclusive_names_70b) == 1, "70b：Windows capture 必須建立一個具名 delete-on-close 檔案"
+            _exclusive_path_70b = _exclusive_names_70b[0]
+            for _open_flags_70b in (os.O_RDONLY, os.O_WRONLY | os.O_APPEND):
+                try:
+                    _competing_fd_70b = os.open(_exclusive_path_70b, _open_flags_70b)
+                except OSError:
+                    pass
+                else:
+                    os.close(_competing_fd_70b)
+                    raise AssertionError("70b：Windows capture 開啟時必須拒絕其他程序 read/write open")
+            try:
+                os.unlink(_exclusive_path_70b)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("70b：Windows capture 開啟時必須拒絕其他程序 delete")
+            _exclusive_file_70b.close()
+        assert not _exclusive_path_70b.exists(), "70b：Windows capture handle 關閉後 delete-on-close 必須移除檔案"
 
-    # 70b③：Patch E 的兩段式處置。
-    #
-    # ⚠️ review M-3 修正：**第一版斷言「不該留下暫存檔」是錯的**。70b① 的 fixture 造出繼承
-    # handle 的孫程序後，`unlink` 必定失敗、`%TEMP%` 一定留下 `sle-cap-*`——這正是我們在追的
-    # 洩漏本身。所以正確的斷言不是「沒有殘留」，而是：
-    #   (i) 洩漏當下**被印成一行**（可見化，不是靜默）
-    #   (ii) 下次啟動時**真的被回收**（不累積）
-    # 前者靠 `_cleanup_capture_tempfile` 的 `[CAPTURE-LEAK]`，後者靠 `_reap_stale_capture_tempfiles`。
-    _capdir_70b = _capture_dir()
-    assert _capdir_70b is not None, "70b③：正常環境下專用暫存目錄應通過驗證"
-    _leaked_70b = sorted(_capdir_70b.iterdir())
-    assert _leaked_70b, \
-        "70b③：70b① 的 fixture 應造出至少一個刪不掉的暫存檔，否則代表 fixture 沒命中繼承條件"
+    _orig_popen_error_70b = subprocess.Popen
 
-    # (i) review R2：洩漏必須**印得出來**，不能只是靜靜地留檔。直接餵一個「刪不掉」的
-    #     情境給 `_cleanup_capture_tempfile`（開著自己的 handle 就刪不掉），驗 marker 出現。
-    _io_70b = _gemini_io.StringIO()
-    _held_70b = tempfile.NamedTemporaryFile(dir=_capdir_70b, prefix="sle-cap-", suffix=".held", delete=False)
+    def _raise_capture_popen_error_70b(*_args, **_kwargs):
+        raise OSError("capture spawn fixture")
+
+    subprocess.Popen = _raise_capture_popen_error_70b  # type: ignore[assignment]
     try:
-        _orig_stderr_70b = sys.stderr
-        sys.stderr = _io_70b
         try:
-            _ok_70b = _cleanup_capture_tempfile(_held_70b.name)  # 不傳 close：handle 仍開著
+            _run_capture([sys.executable, "-c", "pass"], timeout=2)
+            raise AssertionError("70b：Popen OSError 必須向 caller 傳遞")
+        except _ArmUnavailable as _capture_error_70b:
+            raise AssertionError(f"70b：Popen OSError 不得包裝成 setup failure：{_capture_error_70b}")
+        except OSError as _capture_error_70b:
+            assert "capture spawn fixture" in str(_capture_error_70b), \
+                f"70b：Popen OSError 訊息需原樣保留：{_capture_error_70b}"
+    finally:
+        subprocess.Popen = _orig_popen_error_70b  # type: ignore[assignment]
+
+    # 70b: an untrusted capture root must fail before subprocess launch.
+    _capture_parent_70b = _private_temp_root()
+    _capture_parent_70b.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _orig_gettempdir_70b = tempfile.gettempdir
+    _orig_popen_70b = subprocess.Popen
+    with tempfile.TemporaryDirectory(prefix="council-capture-selfcheck-", dir=_capture_parent_70b) as _capture_fixture_str_70b:
+        _capture_fixture_70b = Path(_capture_fixture_str_70b)
+        tempfile.gettempdir = lambda: str(_capture_fixture_70b)  # type: ignore[assignment]
+        _bad_capture_entry_70b = _private_temp_root()
+        _bad_capture_entry_70b.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _bad_capture_entry_70b.write_text("not a directory", encoding="utf-8")
+        _spawn_attempt_70b: dict[str, bool] = {}
+        subprocess.Popen = lambda *_a, **_k: (_spawn_attempt_70b.update({"called": True}) or (_ for _ in ()).throw(AssertionError("untrusted capture root must not spawn")))  # type: ignore[assignment]
+        try:
+            try:
+                _run_capture([sys.executable, "-c", "pass"], timeout=2)
+                raise AssertionError("untrusted capture root must fail closed")
+            except _ArmUnavailable as _bad_capture_exc_70b:
+                assert "not a directory" in str(_bad_capture_exc_70b).lower(), \
+                    f"untrusted capture root error should identify directory setup: {_bad_capture_exc_70b}"
+            assert not _spawn_attempt_70b.get("called", False), "untrusted capture root must not start a child"
+            assert _bad_capture_entry_70b.is_file(), "fail-closed capture must not modify the untrusted entry"
         finally:
-            sys.stderr = _orig_stderr_70b
-        assert _ok_70b is False and "[CAPTURE-LEAK]" in _io_70b.getvalue(), \
-            f"70b③(i)：刪不掉時必須印出 [CAPTURE-LEAK]，got ok={_ok_70b} out={_io_70b.getvalue()[:120]!r}"
-    finally:
-        _held_70b.close()
-        try:
-            os.unlink(_held_70b.name)
-        except OSError:
-            pass
-    _leaked_70b = sorted(_capdir_70b.iterdir())
+            tempfile.gettempdir = _orig_gettempdir_70b  # type: ignore[assignment]
+            subprocess.Popen = _orig_popen_70b  # type: ignore[assignment]
 
-    # (i-b) review R2 X-1：reaper 的邊界是專用目錄，**不是檔名前綴**。目錄外同名檔不得被碰。
-    _decoy_70b = Path(tempfile.gettempdir()) / "sle-cap-not-ours.out"
-    _decoy_70b.write_text("someone else's file", encoding="utf-8")
+    # POSIX capture guards: Windows runs the validator/handle dispatch as a simulation;
+    # a native POSIX self-check also swaps the verified path to a symlink during capture.
+    if os.name == "nt":
+        _sim_uid_70b = 1001
+        for _owner_70b, _mode_70b in (
+            (_sim_uid_70b + 1, stat.S_IFDIR | 0o700),
+            (_sim_uid_70b, stat.S_IFDIR | 0o720),
+        ):
+            _orig_capture_dir_70b = _capture_dir
+            _orig_popen_posix_70b = subprocess.Popen
+            _spawned_posix_70b: dict[str, bool] = {}
 
-    # (ii) 孫程序此時多半已結束（fixture 的 sleep(25) 未必到期，所以只斷言「有回收動作、
-    #      且回收後不會比原本更多」；真正的不累積保證是每次啟動都跑一次）。
-    _reaped_70b = _reap_stale_capture_tempfiles()
-    _after_70b = sorted(_capdir_70b.iterdir())
-    assert len(_after_70b) <= len(_leaked_70b), \
-        f"70b③：回收後不該變多，before={len(_leaked_70b)} after={len(_after_70b)}"
-    assert _reaped_70b == len(_leaked_70b) - len(_after_70b), \
-        f"70b③：回收計數應與實際減少數一致，reaped={_reaped_70b} delta={len(_leaked_70b) - len(_after_70b)}"
-    try:
-        assert _decoy_70b.exists(), \
-            "70b③(i-b)：reaper 只該碰專用目錄，目錄外的同名檔 MUST NOT 被刪（ownership 邊界）"
-    finally:
-        _decoy_70b.unlink(missing_ok=True)
+            @contextlib.contextmanager
+            def _reject_posix_capture_70b() -> Iterator[_SecureDirectory]:
+                _validate_posix_capture_directory(
+                    _owner_70b, _mode_70b, _sim_uid_70b, Path("simulated-posix-capture"),
+                )
+                yield None  # type: ignore[misc]
 
-    # 70b③(i-c)：review R3 X-1a — 目錄「裡面」也要有邊界。前綴不符的檔案、以及子目錄，
-    # reaper MUST NOT 碰（`mkdir(exist_ok=True)` 可能撿到早就存在、裡面有別人東西的目錄）。
-    _intruder_70b = _capdir_70b / "not-ours.txt"
-    _intruder_70b.write_text("someone else put this here", encoding="utf-8")
-    _subdir_70b = _capdir_70b / f"{_CAPTURE_PREFIX}subdir"
-    _subdir_70b.mkdir(exist_ok=True)
-    try:
-        _reap_stale_capture_tempfiles()
-        assert _intruder_70b.exists(), "70b③(i-c)：前綴不符的檔案 MUST NOT 被回收"
-        assert _subdir_70b.is_dir(), "70b③(i-c)：即使前綴相符，子目錄也 MUST NOT 被回收"
-    finally:
-        _intruder_70b.unlink(missing_ok=True)
-        _subdir_70b.rmdir()
+            def _unexpected_popen_posix_70b(*_a, **_k):
+                _spawned_posix_70b["called"] = True
+                raise AssertionError("invalid POSIX root must not spawn")
 
-    # 70b③(ii)：fail-closed — 專用目錄驗不過時，reaper MUST NOT 刪任何東西。
-    _orig_capname_70b = _CAPTURE_DIR_NAME
-    _CAPTURE_DIR_NAME = "sle-council-capture-selfcheck-notadir"
-    _fakefile_70b = Path(tempfile.gettempdir()) / _CAPTURE_DIR_NAME
-    _fakefile_70b.write_text("我是檔案不是目錄", encoding="utf-8")  # mkdir 會 FileExistsError
-    try:
-        assert _capture_dir() is None, "70b③(ii)：同名的是檔案而非目錄時應 fail-closed 回 None"
-        assert _reap_stale_capture_tempfiles() == 0, "70b③(ii)：目錄不可信時 reaper 不得刪任何東西"
-        assert _fakefile_70b.exists(), "70b③(ii)：fail-closed 時 MUST NOT 動到那個同名檔"
-    finally:
-        _CAPTURE_DIR_NAME = _orig_capname_70b
-        _fakefile_70b.unlink(missing_ok=True)
+            _capture_dir = _reject_posix_capture_70b
+            subprocess.Popen = _unexpected_popen_posix_70b  # type: ignore[assignment]
+            try:
+                try:
+                    _run_capture([sys.executable, "-c", "pass"], timeout=2)
+                    raise AssertionError("simulated invalid POSIX owner/mode must fail closed")
+                except _ArmUnavailable:
+                    pass
+                assert not _spawned_posix_70b.get("called", False), "invalid POSIX owner/mode must not start Popen"
+            finally:
+                _capture_dir = _orig_capture_dir_70b
+                subprocess.Popen = _orig_popen_posix_70b  # type: ignore[assignment]
+
+        _handle_dispatch_70b: list[int] = []
+        _simulated_directory_70b = _SecureDirectory(
+            Path("verified-capture-path"), 731, lambda _fd: None,
+            lambda *_a: 0, lambda *_a: _gemini_io.BytesIO(),
+            lambda fd: (_handle_dispatch_70b.append(fd) or _gemini_io.BytesIO()),
+        )
+        _simulated_directory_70b.path = Path("replacement-symlink-target")
+        _simulated_directory_70b.create_temporary_file().close()
+        assert _handle_dispatch_70b == [731], "Windows simulation: temp creation must use the pinned handle, not .path"
+        _verify_windows_private_temp_acl()
+    else:
+        _orig_gettempdir_posix_70b = tempfile.gettempdir
+        _orig_popen_posix_70b = subprocess.Popen
+        with tempfile.TemporaryDirectory() as _posix_fixture_70b:
+            _mode_base_70b = Path(_posix_fixture_70b).resolve() / "claude" / f"sle-council-{os.geteuid()}"
+            _mode_base_70b.parent.mkdir(mode=0o700)
+            _mode_base_70b.mkdir(mode=0o700)
+            _mode_root_70b = _mode_base_70b / _CAPTURE_DIR_NAME
+            _mode_root_70b.mkdir(mode=0o777)
+            os.chmod(_mode_root_70b, 0o777)
+            _spawned_posix_70b: dict[str, bool] = {}
+
+            def _unexpected_mode_popen_70b(*_a, **_k):
+                _spawned_posix_70b["called"] = True
+                raise AssertionError("invalid POSIX root must not spawn")
+
+            tempfile.gettempdir = lambda: _posix_fixture_70b  # type: ignore[assignment]
+            subprocess.Popen = _unexpected_mode_popen_70b  # type: ignore[assignment]
+            try:
+                try:
+                    _run_capture([sys.executable, "-c", "pass"], timeout=2)
+                    raise AssertionError("POSIX group/world-writable capture root must fail closed")
+                except _ArmUnavailable:
+                    pass
+                assert not _spawned_posix_70b.get("called", False), "untrusted POSIX mode must not start Popen"
+                try:
+                    _validate_posix_capture_directory(
+                        os.geteuid() + 1, stat.S_IFDIR | 0o700, os.geteuid(), _mode_root_70b,
+                    )
+                    raise AssertionError("POSIX capture validator accepted a mismatched owner")
+                except _ArmUnavailable:
+                    pass
+            finally:
+                tempfile.gettempdir = _orig_gettempdir_posix_70b  # type: ignore[assignment]
+                subprocess.Popen = _orig_popen_posix_70b  # type: ignore[assignment]
+
+            _race_root_70b = Path(_posix_fixture_70b) / "race-root"
+            _race_root_70b.mkdir(mode=0o700)
+            _race_base_70b = _race_root_70b / "claude" / f"sle-council-{os.geteuid()}"
+            _race_base_70b.parent.mkdir(mode=0o700)
+            _race_base_70b.mkdir(mode=0o700)
+            _race_alt_70b = _race_base_70b / "alternate"
+            _race_alt_70b.mkdir(mode=0o700)
+            _orig_gettempdir_race_70b = tempfile.gettempdir
+            _orig_capture_dir_race_70b = _capture_dir
+            _orig_tempfile_create_race_70b = tempfile.TemporaryFile
+            _real_open_race_70b, _real_unlink_race_70b = os.open, os.unlink
+            _open_dirfds_race_70b: list[int | None] = []
+            _unlink_dirfds_race_70b: list[int | None] = []
+            tempfile.gettempdir = lambda: str(_race_root_70b)  # type: ignore[assignment]
+
+            @contextlib.contextmanager
+            def _swap_capture_path_70b() -> Iterator[_SecureDirectory]:
+                with _orig_capture_dir_race_70b() as _pinned_70b:
+                    _moved_70b = _pinned_70b.path.with_name(_pinned_70b.path.name + "-moved")
+                    os.rename(_pinned_70b.path, _moved_70b)
+                    os.symlink(_race_alt_70b, _pinned_70b.path)
+
+                    def _tracked_open_70b(file: str, flags: int, *args, **kwargs) -> int:
+                        if file.startswith(".sle-capture-"):
+                            _open_dirfds_race_70b.append(kwargs.get("dir_fd"))
+                        return _real_open_race_70b(file, flags, *args, **kwargs)
+
+                    def _tracked_unlink_70b(file: str, *args, **kwargs) -> None:
+                        if file.startswith(".sle-capture-"):
+                            _unlink_dirfds_race_70b.append(kwargs.get("dir_fd"))
+                        _real_unlink_race_70b(file, *args, **kwargs)
+
+                    os.open = _tracked_open_70b  # type: ignore[assignment]
+                    os.unlink = _tracked_unlink_70b  # type: ignore[assignment]
+                    tempfile.TemporaryFile = lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("capture must not reopen its path"))  # type: ignore[assignment]
+                    try:
+                        yield _pinned_70b
+                        assert _open_dirfds_race_70b == [_pinned_70b.handle, _pinned_70b.handle], \
+                            f"POSIX capture openat must use pinned dir_fd: {_open_dirfds_race_70b}"
+                        assert _unlink_dirfds_race_70b == [_pinned_70b.handle, _pinned_70b.handle], \
+                            f"POSIX capture unlinkat must use the same dir_fd: {_unlink_dirfds_race_70b}"
+                    finally:
+                        os.open, os.unlink = _real_open_race_70b, _real_unlink_race_70b
+                        tempfile.TemporaryFile = _orig_tempfile_create_race_70b  # type: ignore[assignment]
+                        os.unlink(_pinned_70b.path)
+                        os.rename(_moved_70b, _pinned_70b.path)
+
+            _capture_dir = _swap_capture_path_70b
+            try:
+                _race_result_70b = _run_capture(
+                    [sys.executable, "-c", "print('dirfd-capture-ok')"], timeout=10, encoding="utf-8",
+                )
+                assert _race_result_70b[1] == "dirfd-capture-ok\n", "POSIX capture must preserve output after symlink swap"
+                assert list(_race_alt_70b.iterdir()) == [], "POSIX capture output must not land in the symlink target"
+            finally:
+                _capture_dir = _orig_capture_dir_race_70b
+                tempfile.gettempdir = _orig_gettempdir_race_70b  # type: ignore[assignment]
 
     # 70c：watchdog 在區塊正常結束時 MUST NOT 開火（否則每輪 preflight 都會被誤殺）。
     with tempfile.TemporaryDirectory() as _td_70c:
@@ -4488,8 +6470,8 @@ def _self_check() -> int:
         assert len(_fired_70d) == 1, f"70d：應恰有一筆 watchdog_fired，got {len(_fired_70d)}"
         assert _fired_70d[0].get("phase") == "preflight", \
             f"70d：receipt 必須帶 phase 才能定位卡點，got {_fired_70d[0].get('phase')!r}"
-        assert _fired_70d[0].get("exit") == EXIT_PAUSE and "tempfiles_at_fire" in _fired_70d[0], \
-            f"70d：receipt 應含 exit 與暫存檔清單，got {sorted(_fired_70d[0])}"
+        assert _fired_70d[0].get("exit") == EXIT_PAUSE and _fired_70d[0].get("capture_tempfiles") == "delete-on-close", \
+            f"70d：receipt 應記錄 capture 的 OS 清理策略，got {sorted(_fired_70d[0])}"
 
     _orig_is_file_71 = Path.is_file
     Path.is_file = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("71：sanitizer 不得 I/O"))
@@ -4545,6 +6527,8 @@ def _self_check() -> int:
 
     _orig_resolver_75 = _resolve_trusted_binary
     _orig_popen_75 = subprocess.Popen
+    _orig_command_75 = COMMAND
+    COMMAND = "ship"
     captured_75: dict[str, object] = {}
     def _fake_resolver_75(name, env_path=None):
         captured_75.setdefault("calls", []).append((name, env_path))
@@ -4570,6 +6554,7 @@ def _self_check() -> int:
     finally:
         _resolve_trusted_binary = _orig_resolver_75
         subprocess.Popen = _orig_popen_75
+        COMMAND = _orig_command_75
 
     # 76-77：home 防護也必須覆蓋兩個外部 env builder，且不得污染 parent env。
     _orig_home_76 = Path.home
@@ -4725,8 +6710,8 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         _ok = Path(td).as_posix()
         (Path(td) / "graph").mkdir()
-        _p = (f"`SCAN_ROOTS` 是硬性資源邊界，禁止 `find C:\\`\nSCAN_ROOTS：{_ok}（程式）；{_ok}/graph。只讀：不要改；"
-              f"{_ok}/graph/F236_*.md；https://example.com/x；{_ok}/no_such_dir（文件）\n說明行 D:/not/listed\n")
+        _p = (f"`SCAN_ROOTS` 是硬性資源邊界，禁止 `find C:\\`\nSCAN_ROOTS：{_ok} — 程式；{_ok}/graph。只讀：不要改；"
+              f"{_ok}/graph/F236_*.md；https://example.com/x；{_ok}/no_such_dir — 文件\n說明行 D:/not/listed\n")
         _c, _m = _scan_roots_problems(_p)
         assert _c == [] and len(_m) == 1 and _m[0].endswith("no_such_dir"), f"91：{_c} {_m}"
         for _eaten in ("\f", "\r", "\t", "\x0b"):
@@ -4778,8 +6763,660 @@ def _self_check() -> int:
         "96：標題括號內的示例路徑不是 SCAN_ROOTS 宣告"
     assert not _scan_roots_declared("SCAN_ROOTS: no root list; e.g. C:/Windows is forbidden\n"), \
         "96：標籤行說明文字中的路徑不是 root 宣告"
-    assert _scan_roots_declared("SCAN_ROOTS: C:/sle/scripts - plugin source\n"), \
+    assert _scan_roots_declared("SCAN_ROOTS: C:/sle/scripts — plugin source\n"), \
         "96：行內有效 root 宣告仍應接受"
+    assert _declared_scan_roots("SCAN_ROOTS: C:/source — source, C:/Windows is forbidden\n") == [Path("C:/source")], \
+        "96：root 後的說明文字不能把其中的絕對路徑升格為另一個 root"
+    assert _declared_scan_roots("SCAN_ROOTS: C:/first, D:/second — sources; E:/third\n") == [
+        Path("C:/first"), Path("D:/second"), Path("E:/third")
+    ], "96：說明前可用逗號分根，說明後只用分號開始下一根"
+    assert _declared_scan_roots("SCAN_ROOTS: `C:/source tree`; 'D:/second root' — evidence\n") == [
+        Path("C:/source tree"), Path("D:/second root")
+    ], "96：明確以分號分隔的多個引號 root 必須保留，說明段的路徑不得加入"
+    assert _declared_scan_roots("SCAN_ROOTS: C:/Program Files (x86)/Tool — source; D:/second root — data\n") == [
+        Path("C:/Program Files (x86)/Tool"), Path("D:/second root")
+    ], "96：括號是路徑字元，多根清單要先按分號切開再讀說明"
+    assert _declared_scan_roots("SCAN_ROOTS: C:/my - proj/src\n") == [Path("C:/my - proj/src")], \
+        "96：空格連字號路徑不得被截成更大的父目錄"
+    if os.name == "nt":
+        assert not _scan_roots_declared("## SCAN_ROOTS\n- /sle:review 範圍\n"), \
+            "96：Windows 上缺少磁碟代號的說明路徑不能當成 SCAN_ROOTS"
+        for _unsupported_root_96 in (r"\\server\share", r"\\?\C:\device", r"\\.\C:\device"):
+            try:
+                _check_scan_root(Path(_unsupported_root_96), Path.cwd())
+                raise AssertionError(f"96：UNC/device SCAN_ROOTS 必須拒絕：{_unsupported_root_96}")
+            except _ArmUnavailable as _unsupported_exc_96:
+                assert "unsupported UNC/device root" in str(_unsupported_exc_96), \
+                    f"96：UNC/device 拒絕訊息不明確：{_unsupported_exc_96}"
+
+    # 97. Gemini 唯讀席位的 workspace／allow 只覆蓋宣告的 SCAN_ROOTS＋cwd，Plan 升 YOLO 也不會寫回原始根目錄。
+    #     下方「快照／複製」那幾段測的是已退役的複製器（runtime 不再呼叫，只有這裡還在測）。
+    _orig_snapshot_command = COMMAND
+    try:
+        COMMAND = "review"
+        _approved_temp_97 = _private_temp_root()
+        _approved_temp_97.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=_approved_temp_97) as _snapshot_td:
+            _snapshot_source = Path(_snapshot_td) / "source tree"
+            (_snapshot_source / "nested").mkdir(parents=True)
+            (_snapshot_source / "deploy").mkdir()
+            (_snapshot_source / ".git").mkdir()
+            (_snapshot_source / "evidence.md").write_text("source copy", encoding="utf-8")
+            (_snapshot_source / "nested" / "detail.md").write_text("nested copy", encoding="utf-8")
+            (_snapshot_source / ".rsx" / "run").mkdir(parents=True)
+            (_snapshot_source / ".rsx" / "notes.md").write_text("ordinary RSX note", encoding="utf-8")
+            (_snapshot_source / ".rsx" / "run" / "log.gemini.jsonl").write_text(
+                "sibling council output", encoding="utf-8",
+            )
+            (_snapshot_source / ".env").write_text("secret must not copy", encoding="utf-8")
+            (_snapshot_source / "id_ed25519").write_text("private key must not copy", encoding="utf-8")
+            (_snapshot_source / "deploy" / "id_ecdsa").write_text("private key must not copy", encoding="utf-8")
+            (_snapshot_source / "private.pem").write_text("private cert must not copy", encoding="utf-8")
+            (_snapshot_source / "keystore.jks").write_text("private keystore must not copy", encoding="utf-8")
+            (_snapshot_source / "database.kdbx").write_text("private vault must not copy", encoding="utf-8")
+            (_snapshot_source / ".git-credentials").write_text("credential must not copy", encoding="utf-8")
+            (_snapshot_source / "terraform.tfstate").write_text("state secret must not copy", encoding="utf-8")
+            (_snapshot_source / "identity.txt").write_text("ordinary text", encoding="utf-8")
+            _snapshot_target = Path(_snapshot_td) / "snapshot"
+            _snapshot_target.mkdir()
+            if os.name == "nt":
+                _outside_junction = Path(_snapshot_td) / "junction outside"
+                _outside_junction.mkdir()
+                _junction_entry = _snapshot_target / "redirect"
+                _mkjunction = subprocess.run(
+                    ["cmd.exe", "/c", "mklink", "/J", str(_junction_entry), str(_outside_junction)],
+                    capture_output=True, text=True,
+                )
+                assert _mkjunction.returncode == 0, f"97：junction fixture 建立失敗：{_mkjunction.stderr}"
+                try:
+                    try:
+                        _copy_gemini_root(
+                            _snapshot_source, _junction_entry / "escaped", lambda *_args: None, lambda *_args: None,
+                        )
+                        raise AssertionError("97：目的地 junction 必須拒絕，不能複製到外部")
+                    except _ArmUnavailable as _junction_exc:
+                        assert "reparse-point destination" in str(_junction_exc), \
+                            f"97：目的地 reparse 拒絕訊息不明確：{_junction_exc}"
+                    assert not (_outside_junction / "escaped" / "evidence.md").exists(), \
+                        "97：junction 目的地拒絕後外部目錄不得收到複製檔"
+                finally:
+                    os.rmdir(_junction_entry)
+                _source_outside = Path(_snapshot_td) / "source junction outside"
+                _source_outside.mkdir()
+                (_source_outside / "must-not-copy.txt").write_text("outside", encoding="utf-8")
+                _source_junction = _snapshot_source / "source-junction"
+                _mk_source_junction = subprocess.run(
+                    ["cmd.exe", "/c", "mklink", "/J", str(_source_junction), str(_source_outside)],
+                    capture_output=True, text=True,
+                )
+                assert _mk_source_junction.returncode == 0, \
+                    f"97：source junction fixture 建立失敗：{_mk_source_junction.stderr}"
+                try:
+                    with tempfile.TemporaryDirectory(
+                        prefix="source-junction-snapshot-", dir=_approved_temp_97,
+                    ) as _source_junction_snapshot_dir:
+                        _source_junction_snapshot = Path(_source_junction_snapshot_dir) / "snapshot"
+                        _copy_gemini_root(
+                            _snapshot_source, _source_junction_snapshot,
+                            lambda *_args: None, lambda *_args: None,
+                        )
+                        assert not (_source_junction_snapshot / "source-junction").exists(), \
+                            "97：來源 reparse/junction 必須略過，不能把外部目錄帶入快照"
+                finally:
+                    os.rmdir(_source_junction)
+            else:
+                _source_outside = Path(_snapshot_td) / "source symlink outside"
+                _source_outside.mkdir()
+                (_source_outside / "must-not-copy.txt").write_text("outside", encoding="utf-8")
+                _source_symlink = _snapshot_source / "source-symlink"
+                _source_symlink.symlink_to(_source_outside, target_is_directory=True)
+                _source_symlink_snapshot = Path(_snapshot_td) / "source-symlink-snapshot"
+                _copy_gemini_root(
+                    _snapshot_source, _source_symlink_snapshot, lambda *_args: None, lambda *_args: None,
+                )
+                assert not (_source_symlink_snapshot / "source-symlink").exists(), \
+                    "97：來源 symlink 必須略過，不能把外部目錄帶入快照"
+            _snapshot_prompt = (
+                "## SCAN_ROOTS\n"
+                f"- `{_snapshot_source.as_posix()}` — source, example path: {(_snapshot_source / 'nested').as_posix()}\n"
+                f"讀取 ({_snapshot_source.as_posix()}/evidence.md),\n"
+            )
+            _snapshot_omissions: dict[str, int] = {}
+            _snapshot_paths: dict[str, str] = {}
+            _mapped_snapshot_prompt = _snapshot_gemini_roots(
+                _snapshot_prompt, _snapshot_target, omissions=_snapshot_omissions, path_mapping=_snapshot_paths,
+            )
+            _snapshot_drive = _snapshot_source.drive.rstrip(":").upper() if _snapshot_source.drive else "posix"
+            _snapshot_copy = _snapshot_target / _snapshot_drive / Path(*_snapshot_source.parts[1:])
+            assert _declared_scan_roots(_mapped_snapshot_prompt) == [_snapshot_copy], \
+                "97：原始 root 必須映射到正確快照；POSIX 快照尾段可含原始路徑字串"
+            assert _remap_snapshot_paths(f"cite {_snapshot_copy.as_posix()}/evidence.md", _snapshot_paths) == \
+                f"cite {_snapshot_source.as_posix()}/evidence.md", "97：verdict citations 必須映回正式 root"
+            _path_text_97 = "root /src; sibling /app/src/main.py; case /Src/x; prefix /src-old; cite /src."
+            assert _rewrite_snapshot_prompt_paths(
+                _path_text_97, {"/src": "/snapshot/posix/src"}, case_insensitive=False,
+            ) == "root /snapshot/posix/src; sibling /app/src/main.py; case /Src/x; prefix /src-old; cite /snapshot/posix/src.", \
+                "97：POSIX root rewrite must be case-sensitive and respect both path boundaries"
+            assert _rewrite_snapshot_prompt_paths(
+                "read C:/Straße/main.py", {"C:/Straße": "D:/snapshot/Straße"}, case_insensitive=True,
+            ) == "read D:/snapshot/Straße/main.py", "97：Windows path rewrite must preserve Unicode casefold source spelling"
+            assert _remap_snapshot_paths(
+                f"cite {_snapshot_copy.as_posix()}. and /app{_snapshot_copy.as_posix()}/file",
+                _snapshot_paths,
+            ) == f"cite {_snapshot_source.as_posix()}. and /app{_snapshot_copy.as_posix()}/file", \
+                "97：verdict mapping must accept sentence punctuation without rewriting embedded path prefixes"
+            assert _snapshot_omissions and "SNAPSHOT_COVERAGE: INCOMPLETE" in _mapped_snapshot_prompt, \
+                "97：略過的安全排除項目必須標記 coverage 不完整"
+            assert (_snapshot_copy / "evidence.md").read_text(encoding="utf-8") == "source copy", \
+                "97：快照需含宣告根目錄內的檔案"
+            assert (_snapshot_copy / "nested" / "detail.md").exists(), "97：巢狀 SCAN_ROOTS 應映射到同一快照"
+            assert (_snapshot_copy / ".rsx" / "notes.md").is_file(), "97：一般 .rsx 備註仍可複製"
+            assert not (_snapshot_copy / ".rsx" / "run").exists(), "97：.rsx/run log 與 prompt 不得複製"
+            assert _declared_scan_roots(_snapshot_prompt) == [_snapshot_source], \
+                "97：root 清單的用途說明中即使出現另一個絕對路徑也不能當作 root"
+            assert not any((_snapshot_copy / name).exists() for name in (
+                ".git", ".env", "id_ed25519", "deploy/id_ecdsa", "private.pem", "keystore.jks",
+                "database.kdbx", ".git-credentials", "terraform.tfstate",
+            )), \
+                "97：快照不得帶入 git metadata、env 或私鑰"
+            assert (_snapshot_copy / "identity.txt").is_file(), "97：安全檔案名稱過濾不得攔截一般 id 前綴文字檔"
+            _omitted_mutation_root = Path(_snapshot_td) / "omitted-mutation-root"
+            (_omitted_mutation_root / ".git").mkdir(parents=True)
+            (_omitted_mutation_root / "included.txt").write_text("included", encoding="utf-8")
+            _omitted_mutation_destination = Path(_snapshot_td) / "omitted-mutation-snapshot"
+            _omitted_mutation_destination.mkdir()
+            _orig_secure_directory_97 = globals()["_secure_directory"]
+
+            @contextlib.contextmanager
+            def _mutate_omitted_tree_after_copy(
+                path: Path, *, read_control: bool = False,
+                creation_security_descriptor: int | None = None,
+            ) -> Iterator[_SecureDirectory]:
+                with _orig_secure_directory_97(
+                    path, read_control=read_control,
+                    creation_security_descriptor=creation_security_descriptor,
+                ) as _directory:
+                    yield _directory
+                    if Path(path) == _omitted_mutation_destination:
+                        (_omitted_mutation_root / ".git" / "index.lock").write_text(
+                            "ignored content changed after copy", encoding="utf-8",
+                        )
+
+            globals()["_secure_directory"] = _mutate_omitted_tree_after_copy
+            try:
+                _copy_gemini_root(
+                    _omitted_mutation_root, _omitted_mutation_destination,
+                    lambda *_args: None, lambda *_args: None,
+                )
+            finally:
+                globals()["_secure_directory"] = _orig_secure_directory_97
+            assert (_omitted_mutation_root / ".git" / "index.lock").is_file() and \
+                not (_omitted_mutation_destination / ".git").exists(), \
+                "97：排除目錄內容在複製後改變不得使快照失敗或被複製"
+            (_snapshot_copy / "evidence.md").write_text("snapshot edit", encoding="utf-8")
+            assert (_snapshot_source / "evidence.md").read_text(encoding="utf-8") == "source copy", \
+                "97：快照寫入不得改動原始檔"
+        assert _is_readonly_command("drift-hunt") and _is_readonly_command("drift_hunt"), \
+            "97：drift-hunt 兩種拼法都必須走唯讀分支"
+        assert not _is_readonly_command("ship") and _is_readonly_command("typo"), \
+            "97：只有明確內部可寫 caller 可寫，未知名稱必須 fail closed"
+        assert _normalize_command("DRIFT-HUNT") == "drift_hunt", "97：命令大小寫與連字號要正規化"
+        try:
+            _normalize_command("typo")
+            raise AssertionError("97：未知 CLI command 必須拒絕")
+        except argparse.ArgumentTypeError:
+            pass
+
+        with tempfile.TemporaryDirectory() as _security_td:
+            _appdata_temp = Path(tempfile.gettempdir()).resolve()
+            assert not _is_sensitive_scan_path(_appdata_temp), "97：AppData 內的精確暫存根必須可用"
+            assert not _is_sensitive_scan_path(_appdata_temp / "council-readonly"), \
+                "97：AppData 暫存根的子目錄必須可用"
+            for _appdata_ancestor in _appdata_temp.parents:
+                if "appdata" in {part.casefold() for part in _appdata_ancestor.parts}:
+                    assert _is_sensitive_scan_path(_appdata_ancestor), \
+                        "97：AppData 暫存根的祖先仍屬敏感路徑"
+            _unsafe_root = Path(_security_td) / ".ssh"
+            _unsafe_root.mkdir()
+            try:
+                _validated_scan_roots(f"SCAN_ROOTS: {_unsafe_root}\n")
+                raise AssertionError("97：敏感 root 必須拒絕（席位直接讀，拒掉才是真的讀不到）")
+            except _ArmUnavailable:
+                pass
+            _rsx_run_root = Path(_security_td) / "repo" / ".RSX" / "RUN"
+            _rsx_run_root.mkdir(parents=True)
+            (_rsx_run_root / "log.gemini.jsonl").write_text("sibling log", encoding="utf-8")
+            try:
+                _validated_scan_roots(f"SCAN_ROOTS: {_rsx_run_root}\n")
+                raise AssertionError("97：直接宣告 .rsx/run root 必須拒絕")
+            except _ArmUnavailable as _rsx_run_exc:
+                assert "root inside .rsx/run" in str(_rsx_run_exc), \
+                    f"97：.rsx/run 根拒絕訊息不明確：{_rsx_run_exc}"
+            # 縮窄：`.rsx/run` 下只有裝考題與答案的 council／tmp 拒絕（research-run 把研究證據
+            # 釘在 `.rsx/run/<goal>/evidence`，整包擋掉等於 gemini 席位在研究案全面不可用）。
+            _run_base = Path(_security_td) / "repo2" / ".rsx" / "run"
+            (_run_base / "p-wallet" / "evidence").mkdir(parents=True)
+            (_run_base / "p-wallet" / "evidence" / "ev.txt").write_text("evidence", encoding="utf-8")
+            for _blocked in ("council", "tmp"):
+                (_run_base / _blocked).mkdir()
+                (_run_base / _blocked / "secret.txt").write_text("exam", encoding="utf-8")
+            _allowed = _validated_scan_roots(f"SCAN_ROOTS: {_run_base / 'p-wallet' / 'evidence'}\n")
+            assert [str(p) for p in _allowed] == [str((_run_base / "p-wallet" / "evidence").resolve())], \
+                "97：.rsx/run 下呼叫端自己的證據子目錄必須能當 SCAN_ROOTS（研究案 gemini 席位靠這條活）"
+            for _blocked in ("council", "tmp"):
+                try:
+                    _validated_scan_roots(f"SCAN_ROOTS: {_run_base / _blocked}\n")
+                    raise AssertionError(f"97：.rsx/run/{_blocked} 必須拒絕（考題與答案不得給席位讀）")
+                except _ArmUnavailable as _blocked_exc:
+                    assert f".rsx/run/{_blocked}" in str(_blocked_exc), \
+                        f"97：.rsx/run/{_blocked} 拒絕訊息未點位子目錄：{_blocked_exc}"
+            _size_root = Path(_security_td) / "size-root"
+            _size_root.mkdir()
+            (_size_root / "one.txt").write_text("1", encoding="utf-8")
+            (_size_root / "two.txt").write_text("2", encoding="utf-8")
+            _size_snapshot = Path(_security_td) / "size-snapshot"
+            _size_snapshot.mkdir()
+            _max_snapshot_entries = globals()["MAX_SNAPSHOT_ENTRIES"]
+            try:
+                globals()["MAX_SNAPSHOT_ENTRIES"] = 1
+                _snapshot_gemini_roots(f"SCAN_ROOTS: {_size_root}\n", _size_snapshot)
+                raise AssertionError("97：超過快照 entry 數上限必須拒絕")
+            except _ArmUnavailable as _size_exc:
+                assert "exceeds limits (1 entries" in str(_size_exc), f"97：entry 數拒絕訊息不明確：{_size_exc}"
+            finally:
+                globals()["MAX_SNAPSHOT_ENTRIES"] = _max_snapshot_entries
+
+            _empty_root = Path(_security_td) / "empty-entry-root"
+            (_empty_root / "only-empty-directory").mkdir(parents=True)
+            _empty_snapshot = Path(_security_td) / "empty-entry-snapshot"
+            _empty_snapshot.mkdir()
+            _entry_limit = globals()["MAX_SNAPSHOT_ENTRIES"]
+            try:
+                globals()["MAX_SNAPSHOT_ENTRIES"] = 0
+                _snapshot_gemini_roots(f"SCAN_ROOTS: {_empty_root}\n", _empty_snapshot)
+                raise AssertionError("97：單一空目錄也必須計入 snapshot entry 上限")
+            except _ArmUnavailable as _empty_exc:
+                assert "exceeds limits (0 entries" in str(_empty_exc), \
+                    f"97：空目錄 entry 拒絕訊息不明確：{_empty_exc}"
+            finally:
+                globals()["MAX_SNAPSHOT_ENTRIES"] = _entry_limit
+
+            _growth_limit = globals()["MAX_SNAPSHOT_BYTES"]
+            _growth_bytes = 0
+            _growth_writer = _gemini_io.BytesIO()
+
+            class _GrowingSnapshotReader:
+                def __init__(self) -> None:
+                    self.blocks = iter((b"1234", b"56", b""))
+
+                def read(self, _size: int = -1) -> bytes:
+                    return next(self.blocks)
+
+            def _reserve_growth_bytes(entry: Path, amount: int) -> None:
+                nonlocal _growth_bytes
+                _growth_bytes = _reserve_snapshot_bytes(_growth_bytes, amount, entry)
+
+            try:
+                globals()["MAX_SNAPSHOT_BYTES"] = 5
+                try:
+                    _copy_snapshot_stream(
+                        _GrowingSnapshotReader(), _growth_writer, Path("growing-file.bin"), _reserve_growth_bytes,
+                    )
+                    raise AssertionError("97：成長中的檔案超過 byte budget 必須在寫入前拒絕")
+                except _ArmUnavailable as _growth_exc:
+                    assert "5 bytes" in str(_growth_exc), f"97：byte budget 拒絕訊息不明確：{_growth_exc}"
+                assert _growth_writer.getvalue() == b"1234" and len(_growth_writer.getvalue()) <= 5, \
+                    "97：超額 block 不得寫入目的地"
+            finally:
+                globals()["MAX_SNAPSHOT_BYTES"] = _growth_limit
+
+            if os.name != "nt":
+                _mutation_root = Path(_security_td) / "mutation-root"
+                (_mutation_root / "nested").mkdir(parents=True)
+                (_mutation_root / "nested" / "seed.txt").write_text("seed", encoding="utf-8")
+                _mutation_destination = Path(_security_td) / "mutation-snapshot"
+                _orig_child_mutation = _SecureDirectory.child
+
+                @contextlib.contextmanager
+                def _mutate_after_subtree_copy(
+                    _directory: _SecureDirectory, name: str,
+                ) -> Iterator[_SecureDirectory]:
+                    with _orig_child_mutation(_directory, name) as _child_directory:
+                        yield _child_directory
+                    if _directory.path == _mutation_destination and name == "nested":
+                        (_mutation_root / "nested" / "late.txt").write_text("late", encoding="utf-8")
+
+                _SecureDirectory.child = _mutate_after_subtree_copy  # type: ignore[assignment]
+                try:
+                    try:
+                        _copy_gemini_root(
+                            _mutation_root, _mutation_destination, lambda *_args: None, lambda *_args: None,
+                        )
+                        raise AssertionError("97：已複製子樹新增檔案必須拒絕快照")
+                    except _ArmUnavailable as _mutation_exc:
+                        assert "source tree changed after copying" in str(_mutation_exc), \
+                            f"97：late-entry 拒絕訊息不明確：{_mutation_exc}"
+                    assert not (_mutation_destination / "nested" / "late.txt").exists(), \
+                        "97：late-entry 不得進入快照"
+                finally:
+                    _SecureDirectory.child = _orig_child_mutation  # type: ignore[assignment]
+            if os.name == "nt":
+                _mutation_root = Path(_security_td) / "windows-mutation-root"
+                (_mutation_root / "nested").mkdir(parents=True)
+                (_mutation_root / "nested" / "seed.txt").write_text("seed", encoding="utf-8")
+                _mutation_destination = Path(_security_td) / "windows-mutation-snapshot"
+                _mutation_destination.mkdir()
+                _orig_child_mutation = _SecureDirectory.child
+
+                @contextlib.contextmanager
+                def _mutate_windows_after_subtree_copy(
+                    _directory: _SecureDirectory, name: str,
+                ) -> Iterator[_SecureDirectory]:
+                    with _orig_child_mutation(_directory, name) as _child_directory:
+                        yield _child_directory
+                    if _directory.path == _mutation_destination and name == "nested":
+                        (_mutation_root / "nested" / "seed.txt").write_text("edit", encoding="utf-8")
+                        (_mutation_root / "nested" / "late.txt").write_text("late", encoding="utf-8")
+
+                _SecureDirectory.child = _mutate_windows_after_subtree_copy  # type: ignore[assignment]
+                try:
+                    try:
+                        _copy_gemini_root(
+                            _mutation_root, _mutation_destination, lambda *_args: None, lambda *_args: None,
+                        )
+                        raise AssertionError("97：Windows copy 後檔案變更與新增 entry 必須拒絕快照")
+                    except _ArmUnavailable as _mutation_exc:
+                        assert "source tree changed after copying" in str(_mutation_exc), \
+                            f"97：Windows post-copy tree verification 訊息不明確：{_mutation_exc}"
+                    assert (_mutation_root / "nested" / "seed.txt").read_text(encoding="utf-8") == "edit" and \
+                        (_mutation_root / "nested" / "late.txt").is_file(), \
+                        "97：Windows mutation fixture 必須真的改過既有檔並新增檔案"
+                    assert (_mutation_destination / "nested" / "seed.txt").read_text(encoding="utf-8") == "seed" and \
+                        not (_mutation_destination / "nested" / "late.txt").exists(), \
+                        "97：Windows 拒絕前不得把來源變更混入快照"
+                finally:
+                    _SecureDirectory.child = _orig_child_mutation  # type: ignore[assignment]
+
+                _write_root = Path(_security_td) / "active-writer-root"
+                _write_root.mkdir()
+                _active_writer = _write_root / "locked.txt"
+                _active_writer.write_text("writer fixture", encoding="utf-8")
+                _write_snapshot = Path(_security_td) / "active-writer-snapshot"
+                _write_snapshot.mkdir()
+                with _active_writer.open("ab") as _writer_handle:
+                    try:
+                        _copy_gemini_root(
+                            _write_root, _write_snapshot / "copy", lambda *_args: None, lambda *_args: None,
+                        )
+                        raise AssertionError("97：來源檔已有寫入者時必須 fail-closed")
+                    except _ArmUnavailable:
+                        pass
+                    assert not (_write_snapshot / "copy" / "locked.txt").exists(), \
+                        "97：來源寫入衝突時不得產生不一致快照"
+            _overlap_source = Path(_security_td) / "overlap"
+            _overlap_source.mkdir()
+            _overlap_snapshot = _overlap_source / "snapshot"
+            _overlap_snapshot.mkdir()
+            try:
+                _snapshot_gemini_roots(f"SCAN_ROOTS: {_overlap_source}\n", _overlap_snapshot)
+                raise AssertionError("97：source 與 snapshot 重疊必須拒絕")
+            except _ArmUnavailable:
+                pass
+            try:
+                _declared_scan_roots("SCAN_ROOTS: C:/source/../private\n")
+                raise AssertionError("97：dot-segment root 必須拒絕")
+            except _ArmUnavailable:
+                pass
+            _home = Path(_safe_home()) if _safe_home() else None
+            if _home is not None:
+                for _broad_root in (_home, _home.parent):
+                    try:
+                        _validated_scan_roots(f"SCAN_ROOTS: {_broad_root}\n")
+                        raise AssertionError("97：user home 與其 ancestor 必須拒絕")
+                    except _ArmUnavailable:
+                        pass
+            try:
+                _is_reparse_entry(Path(_security_td) / "missing-entry")
+                raise AssertionError("97：lstat 失敗必須 fail closed，不能靜默當成 reparse")
+            except _ArmUnavailable:
+                pass
+            _reparse_root = Path(_security_td) / "reparse-child"
+            _reparse_root.mkdir()
+            _orig_is_reparse_entry = _is_reparse_entry
+            try:
+                _is_reparse_entry = lambda path: Path(path) == _reparse_root.parent  # type: ignore[assignment]
+                _validated_scan_roots(f"SCAN_ROOTS: {_reparse_root}\n")
+                raise AssertionError("97：reparse-point ancestor 必須拒絕")
+            except _ArmUnavailable:
+                pass
+            finally:
+                _is_reparse_entry = _orig_is_reparse_entry
+
+        _orig_snapshot_resolver = _resolve_trusted_binary
+        _orig_snapshot_popen = subprocess.Popen
+        _env_keys = ("SANDBOX_MOUNTS", "SANDBOX_FLAGS", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+        _saved_env = {key: os.environ.get(key) for key in _env_keys}
+        _snapshot_spawn: dict[str, object] = {}
+
+        def _capture_readonly_gemini(argv, **kwargs):
+            _snapshot_spawn["argv"] = argv
+            _snapshot_spawn["cwd"] = kwargs.get("cwd")
+            _snapshot_spawn["env"] = kwargs.get("env")
+            _snapshot_spawn["prompt"] = argv[-1]
+            _snapshot_spawn["settings_path"] = Path(kwargs["env"]["HOME"]) / ".gemini" / "antigravity-cli" / "settings.json"
+            _snapshot_spawn["settings"] = json.loads(Path(_snapshot_spawn["settings_path"]).read_text(encoding="utf-8"))
+            _snapshot_spawn["spawn_cwd"] = kwargs["cwd"]
+            return _FakeGeminiProcess(argv, **kwargs)
+
+        _resolve_trusted_binary = lambda name, env_path=None: "agy"  # type: ignore[assignment]
+        subprocess.Popen = _capture_readonly_gemini  # type: ignore[assignment]
+        COMMAND = "drift-hunt"
+        _orig_gettempdir = tempfile.gettempdir
+        try:
+            with tempfile.TemporaryDirectory() as _runtime_td:
+                tempfile.gettempdir = lambda: _runtime_td  # type: ignore[assignment]
+                _runtime_root = Path(_runtime_td) / "runtime source"
+                _runtime_root.mkdir()
+                _runtime_second = Path(_runtime_td) / "second source"
+                _runtime_second.mkdir()
+                (_runtime_root / "read.md").write_text("snapshot runtime", encoding="utf-8")
+                (_runtime_second / "read.md").write_text("second root", encoding="utf-8")
+                _runtime_cwd = Path(_runtime_td) / "runner"
+                _runtime_cwd.mkdir()
+                _runtime_prompt = (
+                    "SCAN_ROOTS: "
+                    f"`{_runtime_root.as_posix()}`; `{_runtime_second.as_posix()}` — evidence\n"
+                    f"讀取 ({_runtime_root.as_posix()}/read.md), and `{_runtime_second.as_posix()}/read.md`.\n"
+                )
+                os.environ["SANDBOX_MOUNTS"] = "C:/Users"
+                os.environ["SANDBOX_FLAGS"] = "--privileged"
+                os.environ["ANTHROPIC_API_KEY"] = "test-only"
+                os.environ["OPENAI_API_KEY"] = "test-only"
+                _runtime_result = _ArmResult()
+                _orig_tempdir_factory_97 = tempfile.TemporaryDirectory
+                _orig_log_cleanup_97 = _log
+                _cleanup_records_97: list[dict] = []
+
+                class _FailingCleanupTempDirectory97:
+                    def __init__(self, *args, **kwargs):
+                        self._inner = _orig_tempdir_factory_97(*args, **kwargs)
+                        self.name = self._inner.name
+
+                    def cleanup(self) -> None:
+                        self._inner.cleanup()
+                        raise OSError("self-check cleanup warning")
+
+                def _record_cleanup_warning_97(_cwd: Path, record: dict) -> None:
+                    _cleanup_records_97.append(record)
+                    _orig_log_cleanup_97(_cwd, record)
+
+                tempfile.TemporaryDirectory = _FailingCleanupTempDirectory97  # type: ignore[assignment]
+                _log = _record_cleanup_warning_97
+                try:
+                    _run_gemini(_runtime_prompt, _runtime_cwd, _runtime_result)
+                finally:
+                    tempfile.TemporaryDirectory = _orig_tempdir_factory_97  # type: ignore[assignment]
+                    _log = _orig_log_cleanup_97
+                _runtime_argv = _snapshot_spawn["argv"]
+                _runtime_add_dirs = [_runtime_argv[i + 1] for i, arg in enumerate(_runtime_argv[:-1]) if arg == "--add-dir"]
+                assert Path(_snapshot_spawn["spawn_cwd"]) == _runtime_cwd, \
+                    "97：唯讀席位必須在呼叫端真實 workspace 執行（2026-10-26 起不複製快照）"
+                _runtime_roots = _validated_scan_roots(_runtime_prompt)
+                assert _runtime_add_dirs == [str(_runtime_cwd), *(str(root) for root in _runtime_roots)], \
+                    "97：--add-dir 必須是真實 workspace 加上逐條 SCAN_ROOTS，不能多給別的根"
+                _runtime_prompt_arg = _runtime_argv[-1]
+                assert _runtime_prompt_arg == _runtime_prompt, \
+                    "97：席位直接讀真實目錄，SCAN_ROOTS 路徑不得被改寫"
+                assert _declared_scan_roots(_runtime_prompt_arg) == _declared_scan_roots(_runtime_prompt), \
+                    "97：派發給席位的根目錄清單必須與呼叫端宣告的一致"
+                assert not any(key in _snapshot_spawn["settings"] for key in ("modelProvider", "model", "gcp")), \
+                    "97：隔離 profile 不得讀取或複製使用者全域 agy 選擇"
+                assert _snapshot_spawn["settings"]["agentMode"] == "plan" and \
+                    _snapshot_spawn["settings"]["enableTerminalSandbox"] is True and \
+                    _snapshot_spawn["settings"]["toolPermission"] == "request-review" and \
+                    _snapshot_spawn["settings"]["allowNonWorkspaceAccess"] is False, \
+                    "97：必須在 Antigravity CLI 真正讀取的 profile 設定唯讀模式與 sandbox"
+                assert _snapshot_spawn["settings"]["permissions"]["allow"] == [
+                    f"read_file({_runtime_cwd.as_posix()})",
+                    *(f"read_file({root.as_posix()})" for root in _runtime_roots)
+                ], "97：agy 只能明確讀取 cwd 與過完守門的 SCAN_ROOTS" \
+                    "（allow 漏掉 cwd 時席位連讀自己所在目錄都會被自動拒 → 整輪 exit 3）"
+                assert _snapshot_spawn["settings"]["trustedWorkspaces"] == [
+                    str(_runtime_cwd), *(str(root) for root in _runtime_roots)
+                ], "97：workspace 信任清單必須與 --add-dir 一致"
+                _expected_deny = [
+                    "write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"
+                ]
+                if os.name == "nt":
+                    _system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+                    if _system_root:
+                        _expected_deny.append(f"read_file({Path(_system_root).as_posix()})")
+                # 放行 cwd 之後，每個工作區底下的敏感子目錄（含裝考題與暫存 prompt 的 run/council、
+                # run/tmp）都要有 deny 條目。預期值用**獨立寫死**的 `_MANDATORY_DENY_SUBDIRS` 逐條拼，
+                # 不叫被測的 `_gemini_deny_paths` 自己產生——那樣有人把清單縮小（例如漏掉 .codex）
+                # 這條永遠綠（2026-10-26 雙臂同一輪各自抓到）。比子集而非相等：多擋是保守，少擋才是漏洞。
+                _expected_deny += [
+                    f"read_file({ws.as_posix().rstrip('/')}/{_sub}{_sep}{_tail})"
+                    for ws in (_runtime_cwd, *_runtime_roots)
+                    for _sub in _MANDATORY_DENY_SUBDIRS
+                    for _sep, _tail in (("", ""), ("/", "*"), ("/", "**"))
+                ]
+                # 比**相等**而不是子集：子集只測「地板有的實際一定要有」，測不到實際多出或憑空換掉一項
+                # （2026-10-26 四席 gemini 審查 Minor m-1）。命中 deny 即 turn_failed → 整席 exit 3，
+                # 所以「多擋一個目錄」不是保守，是把席位打死，必須變紅。
+                assert set(_expected_deny) == set(_snapshot_spawn["settings"]["permissions"]["deny"]), (
+                    "97：agy 的 deny 必須**恰好**是「不能讀 Windows 系統檔與各工作區的敏感子目錄、"
+                    "不能寫檔／執行命令／呼叫 MCP／操作網頁」這一組，多出或缺少一項都是改動了邊界。差異在："
+                    f"{set(_expected_deny) ^ set(_snapshot_spawn['settings']['permissions']['deny'])}")
+                # `--cwd` 與掃描根的負向／正向路徑。把 `_run_gemini` 那行的守門呼叫刪掉，self-check
+                # 必須變紅（codex 二審 Major、gemini 二審飄移席 blocker）。此時 `subprocess.Popen`
+                # 已是擷取用的假裝裝器，所以這幾段都不會真開 agy。
+                # 下面三條是純函式測，不用在 home 底下真的建目錄（自檢不准在 user 家目錄留東西）。
+                assert _is_sensitive_scan_path(Path.home() / ".claude" / "projects"), \
+                    "97：家目錄**直接**子目錄裡的敏感目錄（~/.claude/projects）要擋"
+                assert not _is_sensitive_scan_path(Path.home() / "repo" / ".claude" / "worktrees" / "br"), \
+                    "97：家目錄**底下深處**的專案容器（~/repo/.claude/worktrees/br）要放行，" \
+                    "否則放在家目錄裡的 repo 開工作樹就派不出 gemini 席位"
+                # 2026-10-26 四席 codex 審查 Critical C-1：`~/.claude/worktrees` 跟 `.credentials.json`
+                # 同層相鄰，不准因為後面接了 `worktrees` 就放它當工作區或掃描根。
+                assert _is_sensitive_scan_path(Path.home() / ".claude" / "worktrees" / "br"), \
+                    "97：家目錄正下方的 ~/.claude/worktrees 要擋——它緊鄰家目錄的 agent 憑證"
+                # 2026-10-26 codex 五審 Major 1：舊版只要求 `.claude` 後面接 `worktrees`，沒要求後面
+                # 還有分支名，於是 `<repo>/.claude/worktrees` **容器根本身**也放行——它涵蓋所有分支的
+                # 工作樹，等於一次把別人分支的未 commit 工作送進席位。
+                assert _is_sensitive_scan_path(Path("D:/repo/.claude/worktrees")), \
+                    "97：worktree 容器根（沒有分支名）要擋——放行它等於放行全部分支的工作樹"
+                # 2026-10-26 三審 codex Critical C-1（gemini Major M-2、飄移席同條）：舊版只擋「末段是
+                # 敏感目錄」與「敏感目錄的父層正好是家目錄」，這三條深層形狀全部放行。放行的 cwd 會進
+                # permissions.allow 與 trustedWorkspaces，deny 又只在 workspace 之下生成 → 憑證目錄自己
+                # 進可讀範圍。斷言要在這裡釘死，不然下次有人「順手放寬」就又開了。
+                for _deep_secret in (
+                    Path("D:/backup/.ssh/keys"),
+                    Path.home() / "Desktop" / ".aws" / "profiles",
+                    Path.home() / "repo" / ".git" / "objects",
+                ):
+                    assert _is_sensitive_scan_path(_deep_secret), (
+                        f"97：深層秘密目錄（{_deep_secret}）當 `--cwd` 或掃描根都必須擋，任意深度都要擋")
+                for _bad_cwd in (Path.home(), Path.home() / ".ssh", Path.home() / ".claude" / "projects"):
+                    try:
+                        _run_gemini(_runtime_prompt, _bad_cwd, _ArmResult())
+                    except _ArmUnavailable:
+                        continue
+                    raise AssertionError(
+                        f"97：`--cwd` 指向 {_bad_cwd} 必須被擋下，否則把 --cwd 指到家目錄就繞過"
+                        "整條 SCAN_ROOTS 守門了"
+                    )
+                # 2026-10-26 gemini 五審 NEW-2.1／2.2／2.3：以前只有 gemini 臂在 `_run_gemini` 內驗 cwd，
+                # `--arm codex`／`--arm claude` 與 `--merge-log`／`--live-arm` 都照原樣拿呼叫端的路徑去用。
+                # 守門移到 `main()` 的 `_checked_cwd_arg` 後，負向路徑要在那一個點就變紅——不然三臂
+                # 「只在其中一臂有守門」這件事又會無聲地回來。
+                (_runtime_td_path := Path(_runtime_td) / "repo").mkdir(parents=True, exist_ok=True)
+                for _bad_arg_cwd in (str(Path.home()), str(Path.home() / ".ssh")):
+                    try:
+                        _checked_cwd_arg(_bad_arg_cwd)
+                    except _ArmUnavailable:
+                        continue
+                    raise AssertionError(
+                        f"97：中央 `--cwd` 守門必須擋下 {_bad_arg_cwd}——它管三臂與兩個工具旗標，"
+                        "漏了等於 codex／claude 臂與 --merge-log／--live-arm 裸奔")
+                assert _checked_cwd_arg(str(Path(_runtime_td) / "repo")) == (
+                    Path(_runtime_td) / "repo").resolve(), \
+                    "97：正常專案根要照常放行，中央守門不准把合法 cwd 一起擋掉"
+                _worktree_cwd = Path(_runtime_td) / "repo" / ".claude" / "worktrees" / "br"
+                _worktree_cwd.mkdir(parents=True, exist_ok=True)
+                try:
+                    _run_gemini(_runtime_prompt, _worktree_cwd, _ArmResult())
+                except _ArmUnavailable as _exc:
+                    raise AssertionError(
+                        f"97：`--cwd` 指到工作樹（{_worktree_cwd}）必須放行——Claude Code 的活動工作樹"
+                        f"就放在 <repo>/.claude/worktrees/ 底下，擋掉等於在 worktree 跑的 session"
+                        f"派不出 gemini 席位：{_exc}"
+                    ) from _exc
+                assert Path(_snapshot_spawn["spawn_cwd"]) == _worktree_cwd.resolve(), \
+                    "97：放行的 `--cwd` 要真的進到 spawn 的工作區，不能被中途換掉"
+                # 2026-10-26 四席 gemini 飄移席 blocker D-1：上一輪把 `--cwd` 放寬、掃描根那條留嚴格，
+                # 同一條 worktree 路徑當 cwd 能過、宣告成 SCAN_ROOTS 卻被擋 → 呼叫端一律要宣告掃描根
+                # （`skills/review/SKILL.md`、`skills/drift-hunt/SKILL.md`），整席照樣 exit 3，放寬等於沒放。
+                # 兩邊現在共用同一條檢查，這條斷言反過來釘「掃描根也必須放行」，誰再把兩條拆開就變紅。
+                try:
+                    _check_scan_root(_worktree_cwd)
+                except _ArmUnavailable as _exc:
+                    raise AssertionError(
+                        f"97：工作樹（{_worktree_cwd}）宣告成掃描根必須放行——`--cwd` 過、掃描根不過"
+                        f"就是兩條檢查又分岔了，在 worktree 跑的 session 還是派不出席位：{_exc}"
+                    ) from _exc
+                if os.name == "nt":
+                    assert Path(_snapshot_spawn["env"]["USERPROFILE"]) == Path(_snapshot_spawn["env"]["HOME"]), \
+                        "97：Windows settings home 必須導向每次執行的暫存 profile"
+                assert Path(_snapshot_spawn["settings_path"]).is_relative_to(Path(_snapshot_spawn["env"]["HOME"])), \
+                    "97：設定檔必須位於 Antigravity 實際 profile 路徑"
+                _runtime_temp = Path(_snapshot_spawn["env"]["TEMP"])
+                assert _runtime_temp.name == "temp" and \
+                    _runtime_temp.is_relative_to(_private_temp_root() / "council-readonly"), \
+                    "97：子行程暫存與隔離 profile 必須留在本次可回收的 run 目錄"
+                assert not any(key in _snapshot_spawn["env"] for key in (
+                    "GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_SANDBOX", "GEMINI_CLI_HOME", "GOOGLE_API_KEY"
+                )), "97：不得誤用 Gemini CLI 設定鍵或繼承無效的 sandbox override"
+                assert not any(key in _snapshot_spawn["env"] for key in _env_keys), \
+                    "97：不應繼承自訂 mount、sandbox flags 或其他模型金鑰"
+                assert _runtime_result.exit == 0, "97：隔離 profile 下的 Gemini stream smoke 必須完成"
+                assert _runtime_result.verdict_text == "GEMINI_STDLIB_OK", \
+                    "97：cleanup failure 不得抹除已完成的 Gemini verdict"
+                assert any(record.get("status") == "cleanup_warning" for record in _cleanup_records_97), \
+                    "97：cleanup failure 必須留下可見 warning 記錄"
+                assert not _runtime_temp.parent.exists() and not Path(_snapshot_spawn["settings_path"]).exists(), \
+                    "97：Gemini 執行結束後暫存 run 目錄（隔離 profile＋settings）必須清除"
+        finally:
+            tempfile.gettempdir = _orig_gettempdir  # type: ignore[assignment]
+            for key, value in _saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            _resolve_trusted_binary = _orig_snapshot_resolver
+            subprocess.Popen = _orig_snapshot_popen
+    finally:
+        COMMAND = _orig_snapshot_command
 
     # 95. code fence 裡的範例不是宣告（2026-10-25 雙臂實測：只有範例也算已宣告）
     assert not _scan_roots_declared("範例長這樣：\n```markdown\n## SCAN_ROOTS\n- C:/sle/scripts\n```\n照着寫就好\n"), \
@@ -4800,7 +7437,6 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_UNAVAILABLE
-    _reap_stale_capture_tempfiles()  # review M-3：回收前幾輪因 handle 被持有而刪不掉的暫存檔
     ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）")
     ap.add_argument("--arm", choices=["codex", "gemini", "claude"])
     ap.add_argument("--prompt-file")
@@ -4814,8 +7450,8 @@ def main() -> int:
     ap.add_argument("--early-fail-s", type=int, default=None,
                     help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；--command muse 時自動為 0"
                          "（muse 會呼叫工具深挖、期間無 stdout）。add-muse-command 加")
-    ap.add_argument("--command", default="review",
-                    help="caller identity：review（預設，向後相容）/ drift_hunt / muse。"
+    ap.add_argument("--command", type=_normalize_command, choices=sorted(COUNCIL_COMMANDS), default="review",
+                    help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
@@ -4828,10 +7464,15 @@ def main() -> int:
     a = ap.parse_args()
     if a.self_check:
         return _self_check()
+    try:
+        cwd = _checked_cwd_arg(a.cwd)
+    except _ArmUnavailable as exc:
+        print(f"[CWD-REFUSED] --cwd 被守門擋下：{exc}（不算輪、不是臂故障、不補位）", file=sys.stderr)
+        return EXIT_UNAVAILABLE
     if a.live_arm:
-        return _live_arm_probe(Path(a.cwd).resolve())
+        return _live_arm_probe(cwd)
     if a.merge_log:
-        return _merge_log(Path(a.cwd).resolve())
+        return _merge_log(cwd)
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
     global COMMAND, EARLY_FAIL_S, MIN_VERDICT_CHARS, ROUTE_SSOT
@@ -4856,7 +7497,7 @@ def main() -> int:
     if missing_roots:
         print(f"[SCAN-ROOTS-WARN: {a.arm}] SCAN_ROOTS 這些路徑找不到 {missing_roots}；照樣派發，"
               f"主代理確認是解析誤差還是真的寫錯", file=sys.stderr)
-    if a.command.replace("-", "_") in ("review", "drift_hunt") and not _scan_roots_declared(prompt):
+    if a.command in ("review", "drift_hunt") and not _scan_roots_declared(prompt):
         # 比底線前先歸一：check_goal_ledger.py 的 KINDS 同時認 drift_hunt 與 drift-hunt，只比底線會讓連字號永遠不警告
         # 擋下來而不是只警告：review/drift-hunt 的 SKILL.md 白紙黑字寫「沒有 SCAN_ROOTS 不得派發」，
         # 只警告等於閘門是裝飾（2026-10-25 codex 臂 C-1）。muse 不在此列（它本來不需要邊界）；
@@ -4888,7 +7529,7 @@ def main() -> int:
             f"唯一的時間型截斷是閒置 {IDLE_TIMEOUT_S}s（SLE_IDLE_TIMEOUT_S）",
             file=sys.stderr,
         )
-    return run_arm(a.arm, prompt, Path(a.cwd).resolve(), enforce_recovery=bool(ROUTE_SSOT))
+    return run_arm(a.arm, prompt, cwd, enforce_recovery=bool(ROUTE_SSOT))
 
 
 if __name__ == "__main__":

@@ -55,8 +55,9 @@ env | grep ^SLE_ | sort
 | 8 | 症狀像站方熔斷，但只有 codex 臂中招 | 設定檔殘留 `SLE_CODEX_MODEL` pin 打到已下線模型（pin 一設就停用階梯，沒有備援） | 查各層設定清掉殘留 |
 | 9 | exit 8／`phase=PAUSE`／`status=orphan_reap_failed` | 不是可安全補位的普通 CLI failure；Headroom 類的 exit 8 代表 council 已自動修復＋複檢過一次仍不健康 | 回 `PAUSE` ＋ evidence，同次 invocation 不派替代臂、不換級；照 stderr「下一步」那行的指令修，回 `status=ok` 後原指令原樣重跑 |
 
-### 兩個最有用的欄位
+### 三個最有用的欄位
 
+- **`tool_errors`／`tool_error_count`**：gemini 席位**中途**的工具錯誤只記進這兩個欄位，不再讓整席位失敗；只有「最終 `result` 自己是錯誤」或「讀取類工具被拒」（`read_file`／`view_file`／`grep_search`／`find_by_name`／`list_dir`，含 `display_name` 別名如 `ReadFile`）才判 exit 3。`tool_error_count` 很大但 `status=ok` 是正常現象，不是故障。
 - **`turn_failed_reason`**：臂被判失敗時優先記錄上游回報的實際錯誤訊息（codex 讀 `error.message`、gemini 讀 `result.error`），不是空泛的 status 列舉值。出現在失敗時的 stderr 與結構化 log，排障第一手線索。
 - **`LADDER-SUMMARY`**：stderr 的逐級摘要（model／effort／死法／耗時）。兩級死法相同 ⇒ 路由或站方問題；第二級通過 ⇒ 是第一級模型的單一渠道問題。
 
@@ -124,9 +125,25 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 ## file-path mode 的掃描邊界
 
-`review` 與 `drift-hunt` 採 file-path mode：`REVIEW_INPUT` 是路徑清單＋摘要＋focus，審查者自己讀檔，不貼全文進 prompt。它 SHALL 明列 `SCAN_ROOTS`：本次需要讀取的**絕對路徑根目錄**與每個根的用途。審查臂只能在這些根下讀取或搜尋；根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`／`PAUSE`，不得把「全機掃描」當補救。
+`review` 與 `drift-hunt` 採 file-path mode：`REVIEW_INPUT` 是路徑清單＋摘要＋focus，審查者自己讀檔，不貼全文進 prompt。它 SHALL 明列 `SCAN_ROOTS`：本次需要讀取的**絕對路徑根目錄**與每個根的用途；多根建議以分號分隔，逗號只在說明文字開始前分根，說明開始後的逗號視為說明內容。說明用 em dash、en dash 或 `|`，路徑本身含空格、括號或空格連字號時可保留原樣。審查臂只能在這些根下讀取或搜尋；根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`／`PAUSE`，不得把「全機掃描」當補救。
 
-禁止 `find /`、`find C:\`、`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。這是安全與資源邊界；需要更多範圍時由主代理擴充 `SCAN_ROOTS` 後重新派發。
+### 唯讀 caller 的執行模式
+
+`review`、`drift_hunt`（接受 `drift-hunt`）與 `muse` 是唯一有效的 council caller。CLI 會先正規化命令並拒絕未知值，避免拼錯後落入可寫分支。三種 caller 的 Codex 使用 `--sandbox read-only`，Claude Code 使用 `--permission-mode plan`；`plan`、`autopilot` 與 `ship` 是主代理工作流程，不是 council 的 caller。`autopilot` 目前以 `--command review` 呼叫 council，因此該次呼叫走 review 唯讀分支。新增或調整 argv 時，必須同步更新 `council.py --self-check`。
+
+Gemini 唯讀席位**就地讀真實目錄**（2026-10-26 起不再複製快照）：`SCAN_ROOTS` 逐條成為 agy 的 workspace 根（`--add-dir`），席位同時被放行讀它自己的執行目錄（`--cwd`）。順序要講清楚：`permissions.allow` 只認逐條 `read_file(根)`，`--add-dir` **不擋也不放讀取**，所以 cwd 沒進 allow 時席位連「看看自己在哪」都會被自動拒 → 整輪 exit 3（2026-10-26 實測，是當時 gemini 席位幾乎每次都掛的主因）。
+
+席位跑在每次執行獨立的 Antigravity CLI profile：子行程的 `HOME`／`USERPROFILE`／`APPDATA`／`LOCALAPPDATA`／`TEMP` 指向本次 run 的私有暫存根（Windows `%TEMP%\claude\sle-council-<SID>\council-readonly\<command>-<random>\`；POSIX `<canonical-temp>/claude/sle-council-<uid>/council-readonly/<command>-<random>/`），不讀也不複製使用者全域 agy settings。Windows private root 用 protected DACL 並以 owner／pinned handle 驗證，POSIX 驗 owner 與 0700 mode——這隔離其他帳號，**不隔離同一帳號的程序、SYSTEM 或管理員**。設定走 `agentMode: plan`＋`enableTerminalSandbox`＋`toolPermission: request-review`＋`allowNonWorkspaceAccess: false`，deny 寫檔／命令／MCP／讀網址，並對每個工作區順手 deny 一批**會藏憑證的子目錄**：`.ssh`／`.aws`／`.azure`／`.kube`／`.gnupg`／`.git`／`.env`，加上裝考題與暫存 prompt 的 `.rsx/run/council`、`.rsx/run/tmp`；每個目錄發三條（目錄本身、一層子內容、任意深度）。**2026-10-26 三審把 `.claude`／`.codex`／`.agents`／`.gemini` 從這條拿掉**：deny 條目只在工作區**之下**生成，從來涵蓋不到 `~/.claude/.credentials.json`，留著只是把「照派發單讀專案自己的 agent 設定檔」的席位打死（該讀的讀不到＝整席 exit 3）——保護不到任何東西、反而把席位打死，是賠本。`.rsx/run/council`／`.rsx/run/tmp` 繼續擋：那邊放考題與各席暫存 prompt，洩漏會破壞席位獨立性；因此 `/sle:ship` 的 diff 暫存檔改放 `.rsx/run/review/`（見 `skills/ship/SKILL.md`，實測照舊寫 `run/tmp` 會讓席位一讀就 exit 3）。這條清單**是明確寫死的，不從 `_check_scan_root` 用的 `SENSITIVE_SCAN_DIRS` 衍生**——兩條語意本來就不同：那條問「這種路徑能不能宣告成掃描根」，這條問「席位在專案裡不該讀哪個子目錄」。綁同一份會同時出兩個反方向的錯（2026-10-26 雙臂各抓一條）：`venv`／`node_modules`／`__pycache__` 沒點開頭會被濾掉（這三個**刻意不擋**：不是秘密、而且是席位判讀依賴的第三方碼），`.config`／`.docker` 這種放倉庫根也正常的設定目錄卻被誤擋——而**被擋一次讀取就讓整席 exit 3**，誤擋等於自己把席位打死（這條清單的準繩是「會藏憑證、審查永遠不需要讀」，不是「看起來像系統目錄」）。自檢對這兩份源碼清單另持一份**寫死的獨立地板** `_CREDENTIAL_DENY_NAMES`（九個名字），用**長度＋集合**雙重比對盯住縮小、加項、重複、換名四種破壞：只比集合會把重複值折疊（兩份各塞一個重複的 `.aws` 照樣綠），只比長度又抓不到 `.ssh` 被換成 `.cargo`（2026-10-26 五審 gemini M-1a、codex Minor 1 各抓到一半）。`_MANDATORY_DENY_SUBDIRS` **不是**獨立地板，它同是被測的源碼清單，只用來生成 97 節的預期值與**反向計數**基準（盯單邊加項）。地板與檢查同在本檔，所以它擋的是無意與單邊改動，**擋不了同一個人把地板一起改掉**——那是 code review 的活（codex 五審 Major 3，明確接受這個天花板，不再疊新機制）。
+
+敏感路徑**只有一條**檢查（`_is_sensitive_scan_path`）：任何路徑段命中 `SENSITIVE_SCAN_DIRS` 就擋，`--cwd` 與宣告的 `SCAN_ROOTS` **共用這一條**。只放行兩種正當形狀：①暫存區裡的 `AppData`／`User Data` 段（`%TEMP%` 本來就住在 `~\AppData\Local\Temp` 底下，路徑「經過」AppData 不等於那個目錄是秘密）；②`<repo>/.claude/worktrees/<branch>`——Claude Code 的活動工作樹就放在那裡，**且 `worktrees` 後面一定要有分支名**：容器根本身涵蓋全部分支的工作樹，放行它等於一次把別人分支的未 commit 工作送進席位（codex 五審 Major 1）。家目錄**正下方**的 `~/.claude/worktrees/` 不在放行之內：它跟 `.credentials.json` 同層相鄰，放它等於把家目錄的 agent 憑證容器送進席位可讀範圍（四席 codex 審查 Critical C-1）。以前 `--cwd` 另走一條「較窄的」檢查，同一條 worktree 路徑當 `--cwd` 過關、宣告成掃描根卻被擋，而呼叫端一律要宣告掃描根 → 整席照樣 exit 3，放寬放了假的（gemini 飄移席 blocker D-1）；分成兩條必然再次漂移，所以合併成一條。**合併的代價（明確接受，不是原則）**：`--cwd` 或掃描根指到 `.venv`／`node_modules`／`.config`／`.docker` 這種深處也會被擋，整席 exit 3。`.venv`／`node_modules` 當工作區確實罕見；`.config`／`.docker` 卻可能是正當專案目錄，這是這條清單目前最可能誤傷的地方——命中時是呼叫端要換根，不是席位壞了。要放行某一類根，改 `SENSITIVE_SCAN_DIRS` 之前先想清楚要席位讀什麼。查不到使用者家目錄時**不放行**（直接拒絕派發，不跳過家目錄那條檢查）——家目錄根本身不含敏感段，跳過等於把整個 `C:\Users\name` 當工作區送出去（codex 五審 Major 2）。
+
+**誠實邊界**（agy 的三道機制要分開講，2026-10-26 實測＋雙臂飄移席各抓一條）：`permissions.allow` 是唯一的**授權**機制——沒點名的根讀不到，但它**不畫界**（實測工作區外的檔案在 plan＋sandbox 下照讀，`--add-dir` 與 `trustedWorkspaces` 都不擋）；`permissions.deny` **真的會擋**它點名的路徑，而且被擋的是讀取時席位直接 `turn_failed` → exit 3，所以它不是 best-effort，誤擋的代價就是整席報廢。agy 本身不提供「只准讀這些根」的邊界，因此真正把敏感目錄擋在席位之外的是**宣告階段**——派發單把敏感路徑寫進 `SCAN_ROOTS` 就真的會送出去，所以 `_check_scan_root` 那道拒絕（磁碟根、非絕對路徑、reparse point、使用者家目錄與其祖先、敏感段、`.rsx/run/council`、`.rsx/run/tmp`）是唯一在派發前攔下來的關卡，不可因為「有 deny」就放鬆。三臂（codex／gemini／claude）與 `--merge-log`／`--live-arm` 的 `--cwd` 都從 `main()` 的 `_checked_cwd_arg` 過這道守門（2026-10-26 五審 NEW-2.1：以前只有 gemini 臂有，另外兩臂與兩個工具旗標裸奔），被擋時印 `[CWD-REFUSED]` 並以 exit 3 收尾——那是呼叫端參數錯，不算輪、不是臂故障、不補位。唯讀席位不吃 `SLE_GEMINI_EXTRA_DIRS`（有設就印一行 `[EXTRA-DIRS-IGNORED: gemini]`），要跨根就把該根寫進 `SCAN_ROOTS` 走同一道守門。`muse` 本來就不宣告 `SCAN_ROOTS`，靠 cwd 那條放行才讀得到東西。席位讀的是**即時檔**：派發後到回收前不要改動 `SCAN_ROOTS` 內的檔案，否則審過的與交出去的不是同一份。Gemini 只用最終 `result.response` 作 verdict，空白 final 不得用串流片段補成成功。上述禁寫檔／禁命令是 caller 自己設的規則，所以席位被擋下 `write_file`（agy 照 plan mode 一定想寫自己 brain 目錄的 plan 檔）是**預期行為**，不判該席失敗；只有被擋**讀取**（該讀的檔讀不到）才讓整席 exit 3。
+
+本次 run 的隔離 profile、per-run settings 與子行程的暫存目錄都位於上述私有暫存根的子目錄；正常結束時清理本次 run。Windows 殘留留在 `%TEMP%\claude`，由既有暫存排程按保留期限回收；POSIX 殘留依作業系統 temp 清理機制處理。暫存根驗證失敗就停止，不啟動子程序、不退回一般 `%TEMP%`。清理錯誤只記警告並保留已取得的 Gemini verdict，不把成功結果改判 unavailable。不要把這些輸出寫進 repo。
+
+禁止 `find /`、`find C:\`、`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。這是**讀取紀律與資源上限，不是隔離牆**（席位技術上仍可讀到範圍外的檔，見上方誠實邊界）；需要更多範圍時由主代理擴充 `SCAN_ROOTS` 後重新派發。
+
+
 
 ## muse 的例外參數
 
@@ -134,11 +151,13 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 ## log 與 trace 位置
 
-全部在 `<cwd>/.rsx/run/council/`（`.rsx/run/` 是 ignored）：
+council 自己的產物全部在 `<cwd>/.rsx/run/council/`（`.rsx/run/` 是 ignored）：
 
 - `live.[<command>.]<arm>.log`：mid-run 即時輸出。
 - `traces/<ts>-<command>-<arm>.log`：結構化 JSONL（逐行 `json.loads`），含 token usage，事後驗屍用。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
-- `log.<arm>.jsonl`：每臂一檔，避免雙臂並行寫入 race；`council.py --merge-log` 合併成 `log.jsonl`，不要手動讀寫合併。每筆另記 `questions`（prompt 最後一個「本輪題號：」行）、`has_verdict`／`verdict`（輸出的 verdict 原值）、`has_evidence`（有無「已讀證據」段），給研究 goal 的 `check_goal_ledger.py` 用。
+- `log.<arm>.jsonl`：每臂一檔，避免雙臂並行寫入 race；`council.py --merge-log` 合併成 `log.jsonl`，不要手動讀寫合併。每筆另記 `questions`（prompt 最後一個「本輪題號：」行）、`has_verdict`／`verdict`（輸出的 verdict 原值）、`has_evidence`（有無「已讀證據」段）、`tool_error_count`／`tool_errors`（gemini 席位中途的工具錯誤明細，只觀測不判死）、`turn_failed_reason`（判死原因，空字串代表不是 turn 自己掛），給研究 goal 的 `check_goal_ledger.py` 與事後驗屍用。
 - 派臂前檢查 prompt 的 `SCAN_ROOTS` 標籤行（`## SCAN_ROOTS`、`> SCAN_ROOTS：`、裸行都認；含緊接的條列行，**標題與條列之間留空行也算同一段**）：有控制字元（反斜線在字串裡被吃成 `\f`、`\r`、`\t`）→ 印 `[SCAN-ROOTS-BROKEN: <arm>]`、exit PAUSE、不派臂、不寫 log，改正斜線重派，不是臂故障、不補位；列的絕對路徑找不到 → 只印 `[SCAN-ROOTS-WARN: <arm>]`，照樣派；`review`／`drift-hunt` 完全沒有宣告（無標籤行，或有那行卻抓不到任何以絕對路徑開頭的條列）→ 印 `[SCAN-ROOTS-MISSING: <arm>]`、exit PAUSE、**不派臂**（`skills/review/SKILL.md` 白紙黑字寫「沒有 SCAN_ROOTS 不得派發」，2026-10-25 前只警告照樣派＝閘門是裝飾）。`muse` 不受 MISSING 限制（它本來不需要邊界）。條列行要**以絕對路徑開頭**才算宣告，說明句（`- 嚴禁越界讀取 C:/Windows`）不算。2026-10-24 以原始位元組掃過去 1103 份含 SCAN_ROOTS 的真實 prompt：擋下 5 份，都是真的被吃掉（含 10/17 事故），沒有誤擋。抓不到的：`\n` 被吃成換行（路徑斷成兩行）、`\260` 變成 `°`（只會 WARN）。
+
+同屬 `.rsx/run/` 但**不是 council 寫的**兩個目錄：`run/tmp/` 放考題與各席暫存 prompt（席位對它這條是 deny，讀到就破壞獨立性）、`run/review/` 放 `/sle:ship` 的 diff 暫存檔（席位照 prompt 要讀它，所以**不能**放 `run/tmp`，見 `skills/ship/SKILL.md`）。
 
 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝SKILL.md 所在目錄的上上層（本機即 `C:/sle`），先組出絕對路徑再執行。

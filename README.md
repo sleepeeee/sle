@@ -116,7 +116,7 @@ gemini extensions link $stage
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
 | `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。例：`gemini-3.8-flash-high`（用 `agy models` 查目前可用代號；固定的代號下架會直接報錯） |
 | `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
-| `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>` |
+| `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>`。**只有可寫入的 agy 分支吃它**，而該分支（`WRITABLE_COMMANDS = {"ship"}`）目前不在 CLI `--command` 的 choices（只有 review／drift_hunt／muse）裡 → 現行没有任何 caller 拿得到它，留作保留介面。唯讀席位（review／drift-hunt／muse）一律忽略並印 `[EXTRA-DIRS-IGNORED: gemini]`，讀取範圍由派發單裡的 `SCAN_ROOTS：` 管——那是**讀取紀律、不是隔離牆**（agy 的 `permissions.allow` 只授權、不畫界；`permissions.deny` 真的會擋它點名的路徑，被擋的讀取直接讓席位 exit 3。見 `skills/about/references/council.md` 的誠實邊界） |
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
@@ -144,7 +144,8 @@ Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`�
 | `.rsx/run/council/log.jsonl` | master log（`council.py --merge-log` 原生合併，非主代理手動整合） |
 | `.rsx/run/council/traces/<ts>-<arm>.log`（muse：`<ts>-muse-<arm>.log`） | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
 | `.rsx/run/council/live.<arm>.log` + `live.codex.err.log`（muse：`live.muse.<arm>.log`） | mid-run live tee（`tail -f` 看進度） |
-| `.rsx/run/tmp/*` | git diff 暫存、review/ship/drift-hunt prompt 暫存 |
+| `.rsx/run/tmp/*` | 各臂 prompt 暫存（考題區，在 gemini 席位 deny 清單內） |
+| `.rsx/run/review/*` | `/sle:ship` 的 `git diff HEAD` 暫存檔（**不能放 `run/tmp`**：那邊被 deny，席位一讀就整席 exit 3） |
 
 ## 與 rsx 的關係
 

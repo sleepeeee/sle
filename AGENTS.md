@@ -13,7 +13,8 @@
 
 - `--cwd` **一律指 `C:/sle_speace`**，絕不指 `C:/sle`。council.py 的 `log`/`live`/`traces`/`tmp` 落點綁定 `--cwd`，指到本體就會生出 `C:/sle/.rsx/run/`。
 - 這不只是弄髒目錄：審查臂拿到的 `git diff HEAD` 也在 `--cwd` 底下跑，指錯 repo 等於整輪審查看的是錯的變更、結論不可信。
-- 要讓審查臂讀到本體的源碼檔案，靠 prompt 內列**絕對路徑**（file-path mode 本來就這樣用），不要為此改 `--cwd`；gemini/agy 臂需跨 root 時用 `SLE_GEMINI_EXTRA_DIRS=C:/sle`。
+- 要讓審查臂讀到本體的源碼檔案，靠 prompt 內列**絕對路徑**（file-path mode 本來就這樣用），不要為此改 `--cwd`。
+- gemini/agy 臂要跨 root，**兩種 caller 分開講**：**唯讀席位**（`review`／`drift-hunt`／`muse`）只吃派發單裡逐條宣告的 `SCAN_ROOTS：`（全形冒號；`muse` 慣例上不宣告根目錄，此時席位只讀得到 `--cwd`，要它讀本體就得照樣寫進 `SCAN_ROOTS`），要跨根就把該根寫進 `SCAN_ROOTS` 走同一道守門——`SLE_GEMINI_EXTRA_DIRS` 在唯讀分支**根本不進 argv**，照它做會得到「以為跨到了、其實席位讀不到」的假綠。**只有可寫入的 agy caller**（走 `--dangerously-skip-permissions` 那條，不是審查路徑）才吃 `SLE_GEMINI_EXTRA_DIRS=C:/sle`。
 - 這條已在 2026-07-02、2026-08-06、2026-08-09 各漏一次，是本 repo 最常踩的坑；已決定不在 council.py 加程式守門，只能靠呼叫前自己確認。
 
 ## 唯一工作流程與改動邊界

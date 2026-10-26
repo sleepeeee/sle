@@ -22,7 +22,7 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
-aero 入口 `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（本機安裝；不存在就明說「需安裝 aeroscholar-cli」，不猜替代路徑）。首跑先 `mkdir -p <cwd>/.rsx/literature/pdfs <cwd>/.rsx/run/tmp`。
+aero 入口 `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（本機安裝；不存在就明說「需安裝 aeroscholar-cli」，不猜替代路徑）。首跑先 `mkdir -p <cwd>/.rsx/literature/pdfs`。
 
 ### 1. 搜尋
 - 解析 args 主題（可多個）；沒有 args 就從對話收斂主題、跟使用者確認一句。

@@ -47,8 +47,8 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 ```bash
 git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間不做，改用絕對路徑清單傳給審查臂）
-mkdir -p <cwd>/.rsx/run/tmp            # init 不預建 ignored 目錄
-git diff HEAD > <cwd>/.rsx/run/tmp/<change>-diff.txt
+mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
+git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區，在 gemini 席位 deny 清單內，席位一讀就整席 exit 3
 ```
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
