@@ -9,34 +9,88 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
+# 分發包不得夾帶的本機殘留（SLE-143）：這些目錄只被 .gitignore 擋住，不會自己從源碼
+# 目錄消失，照單全收就會把 session 排程與 worktree 快照一起部署到宿主上。
+# ignore_patterns 比的是路徑段的完整名稱，所以 ".claude" 不會連 ".claude-plugin"
+# 一起擋掉（後者是必要的 manifest 目錄）；self_check 用假源碼把這條鎖住。
+PACKAGE_IGNORES = (
+    ".git",
+    "__pycache__",
+    "*.pyc",
+    ".claude",
+    ".vscode",
+    ".codex",
+    ".agents",
+    ".playwright-mcp",
+    ".rsx",
+)
 
-def stage(destination: Path) -> Path:
+
+def stage(destination: Path, source: Path | None = None) -> Path:
+    source = (PLUGIN_ROOT if source is None else source).resolve()
     destination = destination.resolve()
     if destination == PLUGIN_ROOT or PLUGIN_ROOT in destination.parents:
         raise ValueError("destination must be outside the plugin source")
     if destination.exists():
         raise FileExistsError(destination)
     shutil.copytree(
-        PLUGIN_ROOT,
+        source,
         destination,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
+        ignore=shutil.ignore_patterns(*PACKAGE_IGNORES),
     )
     shutil.copy2(
-        PLUGIN_ROOT / "hooks" / "gemini-hooks.json",
+        source / "hooks" / "gemini-hooks.json",
         destination / "hooks" / "hooks.json",
     )
     return destination
 
 
+JUNK_DIRS = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx", "__pycache__")
+
+
 def self_check() -> None:
     with tempfile.TemporaryDirectory() as raw_temp:
-        destination = Path(raw_temp) / "sle-gemini"
+        temp = Path(raw_temp)
+        destination = temp / "sle-gemini"
         staged = stage(destination)
         assert (staged / "gemini-extension.json").is_file()
         assert (staged / "skills" / "explore" / "SKILL.md").is_file()
         assert (staged / "hooks" / "hooks.json").read_bytes() == (
             PLUGIN_ROOT / "hooks" / "gemini-hooks.json"
         ).read_bytes()
+        # 真源碼這一輪確實存在 .claude/ 與 .vscode/，所以這幾條不是空轉；
+        # 但源碼一旦被清乾淨它們就會變成恆真，所以下面另用假源碼做非空轉的檢查。
+        for junk in JUNK_DIRS:
+            assert not (staged / junk).exists(), f"分發包夾帶了本機殘留 {junk}（SLE-143）"
+        assert not list(staged.rglob("*.pyc")), "不該帶編譯產物 .pyc"
+
+        fake_src = temp / "fake-src"
+        for keep in (".claude-plugin", ".codex-plugin", "hooks", "scripts", "skills"):
+            (fake_src / keep).mkdir(parents=True)
+        (fake_src / ".claude-plugin" / "plugin.json").write_text(
+            '{"version": "0.0.0-test"}', encoding="utf-8"
+        )
+        (fake_src / ".codex-plugin" / "plugin.json").write_text(
+            '{"version": "0.0.0-test"}', encoding="utf-8"
+        )
+        (fake_src / "hooks" / "gemini-hooks.json").write_text('{"hooks": {}}', encoding="utf-8")
+        for junk in JUNK_DIRS:
+            (fake_src / junk).mkdir()
+            (fake_src / junk / "leftover.txt").write_text("session residue", encoding="utf-8")
+        fake_staged = stage(temp / "fake-staged", source=fake_src)
+        assert (fake_staged / ".claude-plugin" / "plugin.json").is_file(), (
+            ".claude-plugin 是必要 manifest 目錄，不能被 .claude 的 ignore 誤擋"
+        )
+        assert (fake_staged / ".codex-plugin" / "plugin.json").is_file(), (
+            ".codex-plugin 與 .codex 只差一個後綴，同理不能被誤擋"
+        )
+        assert (fake_staged / "hooks" / "hooks.json").read_bytes() == (
+            fake_src / "hooks" / "gemini-hooks.json"
+        ).read_bytes()
+        for junk in JUNK_DIRS:
+            assert not (fake_staged / junk).exists(), (
+                f"假源碼放了 {junk} 卻被帶進分發包，ignore 清單失效（SLE-143）"
+            )
 
 
 def main() -> int:
