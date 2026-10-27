@@ -3930,6 +3930,36 @@ def _self_check() -> int:
     assert _scan_roots_problems("```\nSCAN_ROOTS：\n- C:/x\ty\n```\n") == ([], []), \
         "95：圍欄內範例帶控制字元，不該擋派發（那是範例不是真邊界）"
 
+    # 98. SLE-142：非階梯的單級路徑也要在 log 的 rungs 裡記得出席位身分。2026-10-27
+    #     冒煙實測 gemini 席 rungs 是 `model=""`、`effort=""`，而席位自報的名字不可信
+    #     （同測 codex 自報 GPT-6、log 實為 gpt-6-luna）→「這一輪是誰審的」查不到。
+    #     這裡測的是解析器本身；`run_arm` 寫 log 那段由 5.21／5.14 的 rungs 斷言覆蓋。
+    _g98 = council_arms.SLE_GEMINI_MODEL
+    _p98 = council_arms.SLE_CODEX_MODEL
+    try:
+        council_arms.SLE_GEMINI_MODEL = "gemini-pin-x"
+        _r98 = council_arms._ladder_rungs_for("gemini")
+        assert _r98 == [("gemini-pin-x", "")], f"98a：gemini pin 時 rungs 要帶 pin 值，got {_r98}"
+        council_arms.SLE_GEMINI_MODEL = ""
+        _r98 = council_arms._ladder_rungs_for("gemini")
+        assert len(_r98) == 1 and _r98[0][0] and "unknown" in _r98[0][0], \
+            f"98b：未 pin 的 gemini 要記顯式標記、不能是空字串，got {_r98}"
+        _r98 = council_arms._ladder_rungs_for("claude")
+        assert _r98 == [(council_arms.CLAUDE_ARM_MODEL, council_arms.CLAUDE_ARM_EFFORT)] and all(_r98[0]), \
+            f"98c：claude 單級要帶 pin 的 model 與 effort，got {_r98}"
+        council_arms.SLE_CODEX_MODEL = "some-pinned-model"
+        _r98 = council_arms._ladder_rungs_for("codex")
+        assert _r98 == [("some-pinned-model", council_arms.SLE_CODEX_REASONING_EFFORT)], \
+            f"98d：codex pin 時 rungs 要帶 pin 值（與 _codex_argv 的回退逐字等價），got {_r98}"
+        council_arms.SLE_CODEX_MODEL = ""
+        assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, \
+            "98e：未 pin 的 codex 仍走 MODEL_LADDER，別被這輪改動改成單級"
+        assert council_arms._ladder_rungs_for("bogus-arm") == [], \
+            "98f：未知 arm 照舊回空 list（由 _dispatch_arm 判死），不能憑空造一個席位"
+    finally:
+        council_arms.SLE_GEMINI_MODEL = _g98
+        council_arms.SLE_CODEX_MODEL = _p98
+
     print("council.py self-check OK")
     return EXIT_OK
 

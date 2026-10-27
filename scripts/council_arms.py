@@ -2017,10 +2017,22 @@ def _run_one(
 def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
     """add-codex-model-ladder design D1／D5：階梯只對 codex 臂生效；`SLE_CODEX_MODEL`
     （pin）非空時停用階梯（單獨測某個模型時不該被階梯靜默切走）。回傳空 list 代表
-    「這次只跑一級、不走階梯」，由呼叫端統一處理成單級迴圈（逐字等價既有行為）。"""
-    if arm != "codex" or SLE_CODEX_MODEL:
-        return []
-    return MODEL_LADDER
+    「這次只跑一級、不走階梯」，由呼叫端統一處理成單級迴圈（逐字等價既有行為）。
+
+    0.8.86（SLE-142）：單級路徑也要把「這一輪實際用的是誰」記進 log。原本回傳空 list
+    時 `run_arm` 記成 `model=""`、`effort=""`，事後查不到席位身分（2026-10-27 實測
+    gemini 席 rungs `model=""`，而席位自報的模型名不可信）。這裡只改 log 的 rung 記錄：
+    gemini／claude 的 argv 由 `_run_gemini`／`_run_claude` 自己組、不吃這兩個值；codex
+    pin 那條與 `_codex_argv` 的 `SLE_CODEX_MODEL or model`、「pin 時 effort 只用全域」
+    兩條回退逐字等價。未 pin 的 gemini 由 agy 自己挑模型、本機不可知，記成顯式標記而
+    不是空字串，免得跟「漏記」混為一談。"""
+    if arm == "codex":
+        return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)] if SLE_CODEX_MODEL else MODEL_LADDER
+    if arm == "claude":
+        return [(CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT)]
+    if arm == "gemini":
+        return [(SLE_GEMINI_MODEL or "(unknown:agy-default)", "")]
+    return []
 
 
 def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
