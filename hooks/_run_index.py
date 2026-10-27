@@ -25,7 +25,7 @@ import uuid as _uuid
 from pathlib import Path
 
 _LOCK_STALE_SECS = 600
-_STANDALONE_RETRY_SLEEP_SECS = 60
+_STANDALONE_RETRY_ATTEMPTS = 60  # 輪詢**次數**（每輪固定 sleep 1 秒），不是 sleep 秒數
 _RSX_REF_SCAN_SUBDIRS = ("knowledge", "decisions", "findings", "drift-hunts")
 _RAG_PROFILES = ("literature_cards", "literature_fulltext", "project")
 
@@ -122,6 +122,23 @@ def _lock_age(lock_path: Path) -> float | None:
         return None
 
 
+def _reclaim_if_stale(lock_path: Path, my_uuid: str) -> bool:
+    """鎖已 stale（持有者 crash 殘留）就搶回來，取得回 True。
+
+    兩段呼叫端（進場立刻試、輪詢耗盡後再試）本來各寫一份同樣的六行，2026-10-27
+    refactor-python-side 7.2 收掉重複。unlink 失敗不檔路：已被別人清掉或權限刪不掉，
+    都照樣再試一次 O_EXCL，讓它的語意自己判定成败。
+    """
+    age = _lock_age(lock_path)
+    if age is None or age < _LOCK_STALE_SECS:
+        return False
+    try:
+        lock_path.unlink()
+    except OSError:  # 含 FileNotFoundError（已被清掉）與權限類，兩種都照樣往下試
+        pass
+    return _try_acquire(lock_path, my_uuid)
+
+
 def acquire_lock(lock_path: Path, my_uuid: str, standalone: bool) -> int:
     """回 -1（已取得鎖）或應直接回傳的 exit code（0=hook 讓位、3=standalone 撞鎖未跑）。"""
     if _try_acquire(lock_path, my_uuid):
@@ -130,32 +147,16 @@ def acquire_lock(lock_path: Path, my_uuid: str, standalone: bool) -> int:
         # 背景模式：鎖存在即讓，不論新舊、不重試（design D4：徹底不搶 stale 最簡單）
         return 0
     # standalone：先看是否已 stale（crash 殘留）
-    age = _lock_age(lock_path)
-    if age is not None and age >= _LOCK_STALE_SECS:
-        try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass  # 已被清掉（原持有者剛釋放／race）——視同可取得，照樣往下試 acquire
-        except OSError:
-            pass  # 刪不掉（如權限問題）——仍照樣往下試 acquire，讓 O_EXCL 語意自然判定
-        if _try_acquire(lock_path, my_uuid):
-            return -1
+    if _reclaim_if_stale(lock_path, my_uuid):
+        return -1
     # fresh：輪詢等待（非單次傻睡 60s——背景索引通常秒級完成，單次長 sleep 會讓 ship
     # 前景無謂卡滿整段時間；每秒探一次，背景一釋放就立刻取得，最多等滿一輪）
-    for _ in range(_STANDALONE_RETRY_SLEEP_SECS):
+    for _ in range(_STANDALONE_RETRY_ATTEMPTS):
         time.sleep(1)
         if _try_acquire(lock_path, my_uuid):
             return -1
-    age2 = _lock_age(lock_path)
-    if age2 is not None and age2 >= _LOCK_STALE_SECS:
-        try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-        if _try_acquire(lock_path, my_uuid):
-            return -1
+    if _reclaim_if_stale(lock_path, my_uuid):
+        return -1
     return 3
 
 
@@ -219,9 +220,11 @@ def main() -> int:
         sys.stderr.write(f"[sle-auto-index] 無法建立 {lock_path.parent}，略過本次索引: {e!r}\n")
         return 0
     my_uuid = str(_uuid.uuid4())
-    acquired_or_exit = acquire_lock(lock_path, my_uuid, standalone)
-    if acquired_or_exit != -1:
-        return acquired_or_exit
+    # 只有 -1 是「已取得鎖」；0（背景讓位）與 3（撞鎖沒跑）都是直接回傳的 exit code，
+    # 所以判定只能比對 -1，用 bool() 會把 3 當成成功。
+    lock_or_exit_code = acquire_lock(lock_path, my_uuid, standalone)
+    if lock_or_exit_code != -1:
+        return lock_or_exit_code
 
     # 取鎖成功後才開 log（取鎖前開檔會在並行時 Windows PermissionError／POSIX 截斷對方 log）
     try:

@@ -232,6 +232,22 @@ def _self_check() -> int:
             lock_path.write_text("OTHER-UUID", encoding="utf-8")  # fresh、全程未被釋放
             rc = helper_mod.acquire_lock(lock_path, "MY-UUID", standalone=True)
             check("7a_standalone_fresh_retry_exit3", rc == 3)
+
+        # 7b. 鎖在輪詢期間才變 stale（持有者跑一半 crash）→ 輪詢耗盡後第二道搶回要成功。
+        #     7a 只證明「兩次都判非 stale → exit 3」，第二道搶回的**成功路徑**在 7a 沒被走過；
+        #     把 _reclaim_if_stale 改成直接 return False，7a 照樣綠，只有本條會紅。
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "index.lock"
+            lock_path.write_text("CRASHED-UUID", encoding="utf-8")
+            ages = iter([0.0, 9999.0])  # 第 1 次（進場）fresh、第 2 次（輪詢後）stale
+            orig_age = helper_mod._lock_age
+            helper_mod._lock_age = lambda _p: next(ages)
+            try:
+                rc = helper_mod.acquire_lock(lock_path, "MY-UUID", standalone=True)
+            finally:
+                helper_mod._lock_age = orig_age
+            check("7b_standalone_steals_lock_that_aged_out", rc == -1)
+            check("7c_aged_lock_content_replaced", lock_path.read_text(encoding="utf-8") == "MY-UUID")
     finally:
         helper_mod.time.sleep = orig_sleep
 

@@ -1,6 +1,10 @@
 # 審查臂操作手冊：council.py 怎麼叫、怎麼看、壞了怎麼辦
 
 review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemini／claude）時，監看、故障分診、降級補位都只看這一份；各技能只留一句指過來。改行為或新增失敗模式時只改這裡。council.py 的內部實作看程式檔頭 docstring，不在此重抄。
+0.8.85 起程式碼分三檔：`scripts/council.py` 是薄入口與 self-check；三臂的協作函式
+（`_claude_argv`／`_claude_env`／`_run_claude`，以及 codex／gemini 兩臂的對應函式、退出碼與
+`SCAN_ROOTS` 解析）住在 `scripts/council_arms.py`；掃描根目錄與私有暫存目錄的守門、
+以及 claude 臂 API key 的取得（`_claude_arm_key_from_registry`）住在 `scripts/council_shared.py`。
 
 ## 目錄
 
@@ -37,7 +41,7 @@ live log 檔名固定、每次 run 會被蓋掉，**下一次 run 會蓋掉失�
 env | grep ^SLE_ | sort
 ```
 
-`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。時間相關只剩 `SLE_IDLE_TIMEOUT_S`（預設 600；設 0＝完全不截斷）。`--timeout`、`SLE_CODEX_TIMEOUT_S`、`SLE_CODEX_MIN_RUNG_S` 仍接受但不生效，傳了或設了會印一行 `[TIMEOUT-DEPRECATED]`，看到就清掉。`SLE_CODEX_MODEL`（pin 單一模型）會停用自動階梯，MUST NOT 常駐。
+`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。時間相關只剩 `SLE_IDLE_TIMEOUT_S`（預設 600；設 0＝完全不截斷）。`--timeout`、`SLE_CODEX_TIMEOUT_S`、`SLE_CODEX_MIN_RUNG_S` 仍接受但不生效，傳非零的 `--timeout`、或把環境變數設成非空且非 `0` 才印一行 `[TIMEOUT-DEPRECATED]`（傳 `0`、設 `0` 或空值都不印，別以為設 0 就收到警告）；看到提示就清掉。`SLE_CODEX_MODEL`（pin 單一模型）會停用自動階梯，MUST NOT 常駐。
 
 ### 九條失敗分診表
 
@@ -113,6 +117,20 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 4. **Codex 開車時沒有 subagent 構造** → 這是環境限制不是故障，沒得修。雙 CLI 均失效就 fail-safe `PAUSE`，不假裝自審。
 
 補位只在本次 invocation 有效，下一次重新嘗試原本的外部臂，不保存失效狀態。補位過的席位要在回報中標明「由 subagent 補位」，**補位不冒充外部臂**，讓使用者知道這一輪獨立性的來源。
+
+## Headroom route SSOT 與 `--route-ssot`
+
+Headroom 是本機的路由層（把臂送出去的請求轉到對應 port）。council 派工前要先問它「這個 port 健康嗎」，不健康就請它修、修完複檢。問與修都要靠一支 PowerShell SSOT 腳本，`--route-ssot <絕對路徑>` 與環境變數 `SLE_HEADROOM_ROUTE_SSOT` 是同一件事的兩個入口，**CLI 直接覆寫 env**（`council.py` 的 `if a.route_ssot is not None:` 把值寫進 `council_shared.ROUTE_SSOT`）。
+
+三種狀態的語意不同，不要混（判定点在 `council_arms.py` 的 `_preflight_arm` 與 `_repair_headroom`）：
+
+| 狀態 | 行為 |
+|---|---|
+| 兩者都沒設 | 完全不進 preflight／repair，也不報錯——`main()` 傳的是 `enforce_recovery=bool(ROUTE_SSOT)`，False 就整個跳過 |
+| 設了，但給相對路徑或該檔不存在 | `_route_ssot_path()` 回 None → `phase=PAUSE`、`reason=route_ssot_missing_or_invalid`、exit 8。**不是靜默忽略**，同次 invocation 不換級、不補位。（主 spec 舊文曾把這種值也算成「不執行預檢」，與實作相反；0.8.85 `refactor-python-side` 已把該 Scenario 改成與此表一致，並由 self-check 案例 5.17⑤ 固化。沿革見 change 目錄 `spec-drift-route-ssot-invalid.md`） |
+| 設了且有效 | preflight 呼叫 `Get-HeadroomPortStatus <port>`；不健康時叫 `Invoke-HeadroomPortRepair <port>` 再複檢一次，仍不健康 → 一樣 exit 8 |
+
+port 對照：claude `18787`、codex `18788`（`_headroom_port`）。preflight 與 repair 都要找得到 `pwsh`，找不到是 `reason=pwsh_not_found`。claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時整條 Headroom 路徑跳過——api-key 直打官方，沒有本地路由可繞。看到 Headroom 類的 exit 8 時照 stderr「下一步」那行修，修好原指令原樣重跑，同次 invocation 內不要派替代臂或換模型（換了也沒用，卡點不在模型）。
 
 ## 拿到健康探針證據後怎麼分流
 

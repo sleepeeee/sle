@@ -37,8 +37,11 @@ skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/deb
                                                     既有三階段、審查/工具/託管與研究情境協調入口；about 為跨切設計參考
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）
                  about/references/{council,rsx-exchange,claude-shaped-science}.md  council 基建、.rsx 交換契約細節、外部科研 harness 對照
-scripts/         sle_init.py sle_upgrade.py council.py prepend_log.py lit_openalex.py check_goal_ledger.py
-                                                    .rsx 初始化（sle_init）+ migration helpers（sle_upgrade、late import 子模組）+ 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse/autopilot 四個 caller、主駕駛防自審路由住 skill 層）+ log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
+scripts/         sle_init.py sle_upgrade.py council.py council_shared.py council_arms.py prepend_log.py lit_openalex.py check_goal_ledger.py
+                                                    .rsx 初始化（sle_init）+ 契約合規檢查與 awareness 同步（sle_upgrade，靠 late import 取 sle_init 的符式；0.8.85 起不再自動遷移舊 notes 單檔）
+                                                    + 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse/autopilot 四個 caller、主駕駛防自審路由住 skill 層；
+                                                    掃描根與私有暫存目錄守門住 council_shared，三臂 argv／env、退出碼與 SCAN_ROOTS 解析住 council_arms，council.py 只剩薄入口與 self-check）
+                                                    + log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
 hooks/           post_tool_use_index.py _run_index.py
                  test_post_tool_use_index.py README.md hooks.json
                                                     Hook manifest 依宿主分流；source 的 hooks/hooks.json 刻意為空，避免不同事件 schema 互撞。
@@ -66,12 +69,15 @@ README.md  CLAUDE.md                                （無 SOP.md——跨切內
 ## 更新（改了 plugin 後）
 
 directory-source plugin 會把內容**複製**到 cache、跑的是 cache 那份，且各宿主 manifest 的 `version`
-是更新開關——**光改檔不 bump version，cache 不會更新**。sle 有四份宿主 manifest（`.claude-plugin/plugin.json`、
-`.codex-plugin/plugin.json`、`gemini-extension.json`、根目錄 `plugin.json`），version 要一起 bump 到同一版號，
-漏一份該宿主就繼續跑舊版。改完跑：
+是更新開關——**光改檔不 bump version，cache 不會更新**。要動的一共**五份檔、六處**：四份有 `version` 欄的
+宿主 manifest（`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、
+根目錄 `plugin.json`）version 要一起 bump 到同一版號，漏一份該宿主就繼續跑舊版；
+另外 `.claude-plugin/marketplace.json` 沒有 `version` 欄（所以它不是第五份 version 來源），
+但它的**頂層 `description` 與 `plugins[0].description` 兩欄**都掛著版本字串，
+不同步會讓 `codex plugin list` 講出錯的版號。改完跑：
 
 ```bash
-# 四份宿主 manifest 的 version 都 bump 好 → 再：
+# 四份 manifest 的 version ＋ marketplace 的兩個 description 欄（頂層與 plugins[0]）都同步好 → 再：
 /plugin update sle@sle && /reload-plugins
 # 或最確實：
 /plugin uninstall sle@sle && /plugin install sle@sle   # 然後完全重啟
@@ -123,10 +129,10 @@ gemini extensions link $stage
 | `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用自動 Luna→Terra 階梯、只跑該模型一次。它是使用者明確驗證特定模型時的例外，**僅供臨時使用、MUST NOT 常駐** |
 | `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 不再接受自訂自動階梯；自動路由固定「`gpt-6-luna:xhigh` → `gpt-5.6-terra:xhigh`」。舊值會明確提示後忽略。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由固定「`gpt-6-luna:xhigh` → `gpt-5.6-terra:xhigh`」。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
 | `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_CLAUDE_ARM_API_KEY` | `""`（未設） | claude 臂改吃**訂閱附的 Claude Platform API 額度**：設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 臂的 Headroom 預檢（codex 臂不受影響）。process env 查無會回查 User 層註冊表（桌面 app 的 session 繼承不到 User 層 env，只設 env 會判成未設＝照扣訂閱）；設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth。席位用的模型與思考深度不吃這裡，由 council pin（見 `skills/about/references/council.md`） |
-| `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
+| `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑；CLI `--route-ssot <絕對路徑>` 直接覆寫本變數。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 
 CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（非審查），
 `/sle:muse` 只要傳 `--command muse`，council.py 就自動等同 `--prompt-limit 0`＋`--min-chars 0`（免 weak verdict 降級）＋`--early-fail-s 0`（muse 會呼叫工具深挖、
