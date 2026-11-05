@@ -27,87 +27,98 @@ HEADER = "# sle 工作日誌（最新在最上、按需 grep、不主動載入�
 
 
 def prepend(log_path: Path, new_content: str) -> None:
-    """把 new_content prepend 到 log_path 開頭；不存在則建檔 + header。
-
-    K-1 修法（ship review gemini C-1）：既有 log.md 首行不是標準 header 時、
-    不切首行（防把日誌段標題誤當 header 切掉、之後寫回會把段標題釘最頂、
-    內容割裂在新段之後）；改為「不認 header 就視為純 body、補新 header 在最上」。
-    """
-    new_content = new_content.rstrip() + "\n"
-
-    if not log_path.exists():
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text(HEADER + "\n" + new_content + "\n", encoding="utf-8")
-        return
-
-    text = log_path.read_text(encoding="utf-8")
-    # 嚴格匹配 header（首行精確匹配 HEADER trim、否則視為純 body 補 header）
-    header_strip = HEADER.rstrip("\n")
-    if text.startswith(header_strip):
-        # 標準 header → 切首段
-        first_nl = text.find("\n")
-        header_line = text[:first_nl] if first_nl > -1 else text
-        body = text[first_nl + 1 :] if first_nl > -1 else ""
-        log_path.write_text(
-            header_line + "\n\n" + new_content + "\n" + body.lstrip("\n"),
-            encoding="utf-8",
-        )
-    else:
-        # 非標準 → 補 header、原文整段視為 body（不切首行、防 corrupt）
-        log_path.write_text(
-            HEADER + "\n" + new_content + "\n" + text.lstrip("\n"),
-            encoding="utf-8",
-        )
+    """在標準 header 後插入新段，原正文 bytes 完整保留；非標準首段不切掉。"""
+    original = log_path.read_bytes() if log_path.exists() else b""
+    original.decode("utf-8")  # 無效 UTF-8 必須在寫入前報錯，不能修壞原檔。
+    first_line, separator, body = original.partition(b"\n")
+    newline = b"\r\n" if separator and first_line.endswith(b"\r") else b"\n"
+    header = HEADER.rstrip("\n").encode("utf-8")
+    if first_line.removesuffix(b"\r") != header:
+        body = original  # 非標準 header：原首段也屬於歷史，不可切掉。
+    entry = new_content.rstrip().replace("\r\n", "\n").replace("\r", "\n")
+    entry_bytes = entry.encode("utf-8").replace(b"\n", newline)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_bytes(header + newline * 2 + entry_bytes + newline * 2 + body)
 
 
 def _self_check() -> int:
+    import io
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
         log = Path(td) / "log.md"
+        header = HEADER.rstrip("\n").encode("utf-8")
 
-        # 1) 不存在自動建 + header
-        prepend(log, "## 2026-06-29 test-1\n- a")
-        text = log.read_text(encoding="utf-8")
-        assert HEADER in text, "header 缺失"
-        assert "## 2026-06-29 test-1" in text, "新段缺失"
-
-        # 2) 既有檔 prepend 不丟尾
-        prepend(log, "## 2026-06-29 test-2\n- b")
-        text = log.read_text(encoding="utf-8")
-        assert "## 2026-06-29 test-2" in text, "新段缺失"
-        assert "## 2026-06-29 test-1" in text, "舊段被丟"
-        # 順序：test-2 在 test-1 之前
-        assert text.find("test-2") < text.find("test-1"), "順序錯：新應在上"
-
-        # 3) 多次 prepend 全保留
-        for i in range(3, 6):
+        # 新檔固定 LF，中文與多次插入的原始歷史均保留。
+        prepend(log, "## 2026-06-29 test-1\n- 中文內容")
+        assert log.read_bytes() == header + "\n\n## 2026-06-29 test-1\n- 中文內容\n\n".encode("utf-8")
+        for i in range(2, 6):
+            before = log.read_bytes()
             prepend(log, f"## 2026-06-29 test-{i}\n- entry")
-        text = log.read_text(encoding="utf-8")
-        for i in range(1, 6):
-            assert f"test-{i}" in text, f"test-{i} 不見了"
+            expected = header + f"\n\n## 2026-06-29 test-{i}\n- entry\n\n".encode("utf-8") + before.partition(b"\n")[2]
+            assert log.read_bytes() == expected, "多次 prepend 遺失或改寫原正文"
 
-        # 4) 空 input 由 main 攔（rc=2、不寫檔）— K-9 修：真實覆蓋 CLI contract
-        import io
+        # LF／CRLF／混合正文：只依 header 行結尾格式化新增段落。
+        entry = "## 新段落🙂\r\n- 第一行\r- 第二行\n"
+        for name, newline, body in (
+            ("lf", b"\n", "\n## 舊段落\n- 保留尾部\n".encode("utf-8")),
+            ("crlf", b"\r\n", "\r\n## 舊段落\r\n- 保留尾部\r\n".encode("utf-8")),
+            ("mixed", b"\r\n", "\n## 舊段落\r\n- 混合\n- 單獨CR\r尾部".encode("utf-8")),
+        ):
+            fixture = Path(td) / f"{name}.md"
+            fixture.write_bytes(header + newline + body)
+            prepend(fixture, entry)
+            normalized = "## 新段落🙂\n- 第一行\n- 第二行".encode("utf-8").replace(b"\n", newline)
+            assert fixture.read_bytes() == header + newline * 2 + normalized + newline * 2 + body, name
+
+        # 非標準首行完整保留；標準 header 的文字前綴不算精確匹配。
+        for name, body in (
+            ("nonstandard", b"## first-section\r\n- some content\n"),
+            ("header-prefix", header + b" extra\n- old content\n"),
+        ):
+            fixture = Path(td) / f"{name}.md"
+            fixture.write_bytes(body)
+            prepend(fixture, "## new-section\n- new content")
+            newline = b"\r\n" if body.partition(b"\n")[0].endswith(b"\r") else b"\n"
+            expected_entry = b"## new-section" + newline + b"- new content"
+            assert fixture.read_bytes() == header + newline * 2 + expected_entry + newline * 2 + body, name
+
+        # 超過 LLM 讀取上限的正文，連末尾無換行標記也必須逐 byte 保留。
+        large_body = ("\n" + "歷史記錄\r\n" * 4205 + "尾部哨兵🙂").encode("utf-8")
+        large = Path(td) / "large.md"
+        large.write_bytes(header + b"\n" + large_body)
+        prepend(large, "## newest")
+        assert large.read_bytes() == header + b"\n\n## newest\n\n" + large_body
+
+        # 無效 UTF-8 不得覆寫原檔。
+        invalid = Path(td) / "invalid.md"
+        invalid_bytes = header + b"\n\xff\xfe\n"
+        invalid.write_bytes(invalid_bytes)
+        before_mtime = invalid.stat().st_mtime_ns
+        try:
+            prepend(invalid, "## newest")
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise AssertionError("無效 UTF-8 應拒絕寫入")
+        assert invalid.read_bytes() == invalid_bytes
+        assert invalid.stat().st_mtime_ns == before_mtime
+
+        # 空 stdin 由真正 main 入口拒絕；既有檔不寫、新檔不建立。
         original_stdin = sys.stdin
         try:
-            sys.stdin = io.StringIO("")  # 空 stdin
-            rc = main([str(log)])
-            assert rc == 2, f"空 stdin 應 rc=2、實得 {rc}"
+            for target in (log, Path(td) / "missing.md"):
+                before = target.read_bytes() if target.exists() else None
+                before_mtime = target.stat().st_mtime_ns if target.exists() else None
+                for empty in ("", " \n\t"):
+                    sys.stdin = io.StringIO(empty)
+                    assert main([str(target)]) == 2, "空 stdin 應 rc=2"
+                    assert (target.read_bytes() if target.exists() else None) == before
+                    assert (target.stat().st_mtime_ns if target.exists() else None) == before_mtime
         finally:
             sys.stdin = original_stdin
 
-        # 5) 非標準 header log.md：K-1 修法保護
-        bad_log = Path(td) / "bad_log.md"
-        bad_log.write_text("## 2026-06-29 first-section\n- some content\n", encoding="utf-8")
-        prepend(bad_log, "## 2026-06-29 new-section\n- new content")
-        text = bad_log.read_text(encoding="utf-8")
-        assert text.startswith(HEADER.rstrip()), "K-1: 非標準 header 應自動補 standard header"
-        assert "## 2026-06-29 new-section" in text, "K-1: 新段失蹤"
-        assert "## 2026-06-29 first-section" in text, "K-1: 舊段被切爛"
-        assert "first-section\n- some content" in text, "K-1: 舊段內容跟標題被割裂"
-
-    print("prepend_log.py self-check OK")
+    print("prepend_log.py self-check OK（原始 bytes／換行／大檔／UTF-8／空輸入）")
     return 0
 
 

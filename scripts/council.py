@@ -141,7 +141,6 @@ import council_shared
 from council_shared import (
     _SecureDirectory,
     _secure_directory,
-    _is_sensitive_scan_path,
     _check_scan_root,
     _claude_arm_api_key,
     _usable_base_dir,
@@ -437,34 +436,11 @@ SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
 
 
 
-# 每個工作區都要順手擋掉的敏感子路徑：**只放會藏憑證、正常審查永遠不需要讀的目錄**。
-# 刻意不從 `SENSITIVE_SCAN_DIRS` 衍生——那條的語意是「這種路徑不能宣告成掃描根」，
-# 不是「席位在專案裡不該讀這個子目錄」；綁同一份會同時出兩個反方向的錯（2026-10-26 二審雙臂各抓一條）：
-#   - 漏：`venv`／`node_modules`／`__pycache__` 沒有點開頭，被 `startswith(".")` 整個濾掉。
-#     這三個**刻意不擋**：不是秘密，而且是席位判讀依賴的第三方程式碼；真要擋的是 `.env` 這種。
-#   - 誤擋：`.config`／`.docker` 放在倉庫根是正規設定目錄（.NET、工具鏈設定），但被擋下一次讀
-#     就讓整席判致命失敗（見 `_run_gemini` 事件解析裡的 `turn_failed`），等於自己把席位打死。
-# agy 的三道機制要分開講（2026-10-26 實測＋雙臂 drift 各抓一條）：
-#   - `permissions.allow` 是唯一的**授權**機制——沒點名的根讀不到；但它**不畫界**，
-#     `--add-dir` 與 `trustedWorkspaces` 都不擋工作區外的讀取（實測 plan+sandbox 下照讀）。
-#   - `permissions.deny` 是**真的會擋**它點名的路徑，而且被擋的是「讀取」時席位直接
-#     `turn_failed` → exit 3（見 `_run_gemini`）。所以這層不是 best-effort：它是唯一能
-#     實際拒絕某條讀取的機制，也正是因此，誤擋一個正常目錄的代價是整席報廢。
-#   - 真正的「不讓敏感目錄進席位」的關卡仍是宣告階段的 `_check_scan_root`：它在派發前
-# 自檢用的第二份清單。它**不是**獨立地板——它同是被測的源碼常數，兩份一起改樣這條照樣綠；
-# 真正的獨立地板是 self-check 第 6 節寫死的 `_CREDENTIAL_DENY_NAMES`（2026-10-26 四席 codex
-# Critical C-2 與變異實測抓出的差別）。本清單的用途是生成 97 節的預期值與反向計數基準，
-# 與 `_GEMINI_DENY_SUBDIRS` 的相等比較在 97 節，與地板的長度＋集合比較在第 6 節。
+# 自檢用的第二份清單（2026-11-02 起只剩 council／tmp 兩個「考題與 verdict」目錄，不再擋憑證目錄）。
+# 它同是被測的源碼常數，真正的獨立地板是 self-check 第 6 節寫死的 `_CREDENTIAL_DENY_NAMES`。
 _MANDATORY_DENY_SUBDIRS = (
-    ".aws",
-    ".azure",
-    ".env",
-    ".git",
-    ".gnupg",
-    ".kube",
     ".rsx/run/council",
     ".rsx/run/tmp",
-    ".ssh",
 )
 
 
@@ -661,9 +637,7 @@ def _self_check() -> int:
         # cwd 在 allow、敏感子路徑在 deny、muse（不宣告 SCAN_ROOTS）也不會拿到空 allow。
         _settings = _gemini_readonly_settings(Path("C:/work/repo"), _declared_96)
         _perms = _settings["permissions"]  # type: ignore[index]
-        assert _perms["allow"] == [  # type: ignore[index]
-            "read_file(C:/work/repo)", "read_file(C:/declared/root)", "read_file(D:/declared/second)"
-        ], "席位 allow 必須包含 cwd 與逐條宣告根——缺 cwd 時席位連讀自己所在目錄都被自動拒"
+        assert _perms["allow"] == ["read_file(*)"],             "席位 allow 必須是 read_file(*)——清單外的讀取 agy 無人可答覆，會整輪作廢（2026-11-02 根因）"  # type: ignore[index]
         # 預期值用 `_MANDATORY_DENY_SUBDIRS`，不能用被測的 `_GEMINI_DENY_SUBDIRS`。注意它**不是**獨立地板：
         # 它同是被測的源碼清單，兩份一起改樣時這條照樣綠，真正的獨立地板是下方的 `_CREDENTIAL_DENY_NAMES`。
         for _ws in ("C:/work/repo", "C:/declared/root", "D:/declared/second"):
@@ -695,10 +669,7 @@ def _self_check() -> int:
         # 這條的天花板（誠實寫，2026-10-26 codex Major 3）：地板與檢查同在本檔，同一個人把
         # `_CREDENTIAL_DENY_NAMES` 一起改掉、或把整個比較迴圈刪掉，self-check 照樣全綠。
         # 它擋的是無意與單邊改動，擋不了同檔協同修改——那是 code review 的活，不再疊新機制。
-        _CREDENTIAL_DENY_NAMES = (
-            ".aws", ".azure", ".env", ".git", ".gnupg", ".kube",
-            ".rsx/run/council", ".rsx/run/tmp", ".ssh",
-        )
+        _CREDENTIAL_DENY_NAMES = (".rsx/run/council", ".rsx/run/tmp")
         for _deny_label, _deny_got in (("實際", _GEMINI_DENY_SUBDIRS), ("地板", _MANDATORY_DENY_SUBDIRS)):
             assert len(_deny_got) == len(_CREDENTIAL_DENY_NAMES), (
                 f"{_deny_label} deny 清單有 {len(_deny_got)} 項，地板寫死 {len(_CREDENTIAL_DENY_NAMES)} 項；"
@@ -709,9 +680,7 @@ def _self_check() -> int:
         assert "write_file(*)" in _perms["deny"] and "command(*)" in _perms["deny"], \
             "放行 cwd 之後，寫檔與命令的 deny 必須原樣存在"  # type: ignore[index]
         _muse_perms = _gemini_readonly_settings(Path("C:/work/repo"), [])["permissions"]  # type: ignore[index]
-        assert _muse_perms["allow"] == ["read_file(C:/work/repo)"], \
-            "muse 不宣告 SCAN_ROOTS → read_roots 是空清單，此時席位仍必須能讀自己的 cwd" \
-            "（空 allow＝席位第一次讀取就報廢，exit 3）"  # type: ignore[index]
+        assert _muse_perms["allow"] == ["read_file(*)"],             "muse 不宣告 SCAN_ROOTS，allow 仍必須是 read_file(*)"  # type: ignore[index]
     finally:
         council_arms.SLE_GEMINI_MODEL = _orig_gemini_model
         council_arms.SLE_GEMINI_EXTRA_DIRS = _orig_gemini_extra_dirs
@@ -3622,21 +3591,6 @@ def _self_check() -> int:
             pass
 
         with tempfile.TemporaryDirectory() as _security_td:
-            _appdata_temp = Path(tempfile.gettempdir()).resolve()
-            assert not _is_sensitive_scan_path(_appdata_temp), "97：AppData 內的精確暫存根必須可用"
-            assert not _is_sensitive_scan_path(_appdata_temp / "council-readonly"), \
-                "97：AppData 暫存根的子目錄必須可用"
-            for _appdata_ancestor in _appdata_temp.parents:
-                if "appdata" in {part.casefold() for part in _appdata_ancestor.parts}:
-                    assert _is_sensitive_scan_path(_appdata_ancestor), \
-                        "97：AppData 暫存根的祖先仍屬敏感路徑"
-            _unsafe_root = Path(_security_td) / ".ssh"
-            _unsafe_root.mkdir()
-            try:
-                _validated_scan_roots(f"SCAN_ROOTS: {_unsafe_root}\n")
-                raise AssertionError("97：敏感 root 必須拒絕（席位直接讀，拒掉才是真的讀不到）")
-            except _ArmUnavailable:
-                pass
             _rsx_run_root = Path(_security_td) / "repo" / ".RSX" / "RUN"
             _rsx_run_root.mkdir(parents=True)
             (_rsx_run_root / "log.gemini.jsonl").write_text("sibling log", encoding="utf-8")
@@ -3671,14 +3625,6 @@ def _self_check() -> int:
                 raise AssertionError("97：dot-segment root 必須拒絕")
             except _ArmUnavailable:
                 pass
-            _home = Path(_safe_home()) if _safe_home() else None
-            if _home is not None:
-                for _broad_root in (_home, _home.parent):
-                    try:
-                        _validated_scan_roots(f"SCAN_ROOTS: {_broad_root}\n")
-                        raise AssertionError("97：user home 與其 ancestor 必須拒絕")
-                    except _ArmUnavailable:
-                        pass
             try:
                 council_shared._is_reparse_entry(Path(_security_td) / "missing-entry")
                 raise AssertionError("97：lstat 失敗必須 fail closed，不能靜默當成 reparse")
@@ -3778,23 +3724,15 @@ def _self_check() -> int:
                 assert _seat_spawn["settings"]["agentMode"] == "plan" and \
                     _seat_spawn["settings"]["enableTerminalSandbox"] is True and \
                     _seat_spawn["settings"]["toolPermission"] == "request-review" and \
-                    _seat_spawn["settings"]["allowNonWorkspaceAccess"] is False, \
+                    _seat_spawn["settings"]["allowNonWorkspaceAccess"] is True, \
                     "97：必須在 Antigravity CLI 真正讀取的 profile 設定唯讀模式與 sandbox"
-                assert _seat_spawn["settings"]["permissions"]["allow"] == [
-                    f"read_file({_runtime_cwd.as_posix()})",
-                    *(f"read_file({root.as_posix()})" for root in _runtime_roots)
-                ], "97：agy 只能明確讀取 cwd 與過完守門的 SCAN_ROOTS" \
-                    "（allow 漏掉 cwd 時席位連讀自己所在目錄都會被自動拒 → 整輪 exit 3）"
+                assert _seat_spawn["settings"]["permissions"]["allow"] == ["read_file(*)"],                     "97：agy 讀取一律放行；收窄成清單會讓清單外的讀取整輪作廢 → exit 3"
                 assert _seat_spawn["settings"]["trustedWorkspaces"] == [
                     str(_runtime_cwd), *(str(root) for root in _runtime_roots)
                 ], "97：workspace 信任清單必須與 --add-dir 一致"
                 _expected_deny = [
                     "write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"
                 ]
-                if os.name == "nt":
-                    _system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
-                    if _system_root:
-                        _expected_deny.append(f"read_file({Path(_system_root).as_posix()})")
                 # 放行 cwd 之後，每個工作區底下的敏感子目錄（含裝考題與暫存 prompt 的 run/council、
                 # run/tmp）都要有 deny 條目。預期值用**獨立寫死**的 `_MANDATORY_DENY_SUBDIRS` 逐條拼，
                 # 不叫被測的 `_gemini_deny_paths` 自己產生——那樣有人把清單縮小（例如漏掉 .codex）
@@ -3809,60 +3747,13 @@ def _self_check() -> int:
                 # （2026-10-26 四席 gemini 審查 Minor m-1）。命中 deny 即 turn_failed → 整席 exit 3，
                 # 所以「多擋一個目錄」不是保守，是把席位打死，必須變紅。
                 assert set(_expected_deny) == set(_seat_spawn["settings"]["permissions"]["deny"]), (
-                    "97：agy 的 deny 必須**恰好**是「不能讀 Windows 系統檔與各工作區的敏感子目錄、"
+                    "97：agy 的 deny 必須**恰好**是「不能讀各工作區的 run/council 與 run/tmp、"
                     "不能寫檔／執行命令／呼叫 MCP／操作網頁」這一組，多出或缺少一項都是改動了邊界。差異在："
                     f"{set(_expected_deny) ^ set(_seat_spawn['settings']['permissions']['deny'])}")
                 # `--cwd` 與掃描根的負向／正向路徑。把 `_run_gemini` 那行的守門呼叫刪掉，self-check
                 # 必須變紅（codex 二審 Major、gemini 二審飄移席 blocker）。此時 `subprocess.Popen`
                 # 已是擷取用的假裝裝器，所以這幾段都不會真開 agy。
-                # 下面三條是純函式測，不用在 home 底下真的建目錄（自檢不准在 user 家目錄留東西）。
-                assert _is_sensitive_scan_path(Path.home() / ".claude" / "projects"), \
-                    "97：家目錄**直接**子目錄裡的敏感目錄（~/.claude/projects）要擋"
-                assert not _is_sensitive_scan_path(Path.home() / "repo" / ".claude" / "worktrees" / "br"), \
-                    "97：家目錄**底下深處**的專案容器（~/repo/.claude/worktrees/br）要放行，" \
-                    "否則放在家目錄裡的 repo 開工作樹就派不出 gemini 席位"
-                # 2026-10-26 四席 codex 審查 Critical C-1：`~/.claude/worktrees` 跟 `.credentials.json`
-                # 同層相鄰，不准因為後面接了 `worktrees` 就放它當工作區或掃描根。
-                assert _is_sensitive_scan_path(Path.home() / ".claude" / "worktrees" / "br"), \
-                    "97：家目錄正下方的 ~/.claude/worktrees 要擋——它緊鄰家目錄的 agent 憑證"
-                # 2026-10-26 codex 五審 Major 1：舊版只要求 `.claude` 後面接 `worktrees`，沒要求後面
-                # 還有分支名，於是 `<repo>/.claude/worktrees` **容器根本身**也放行——它涵蓋所有分支的
-                # 工作樹，等於一次把別人分支的未 commit 工作送進席位。
-                assert _is_sensitive_scan_path(Path("D:/repo/.claude/worktrees")), \
-                    "97：worktree 容器根（沒有分支名）要擋——放行它等於放行全部分支的工作樹"
-                # 2026-10-26 三審 codex Critical C-1（gemini Major M-2、飄移席同條）：舊版只擋「末段是
-                # 敏感目錄」與「敏感目錄的父層正好是家目錄」，這三條深層形狀全部放行。放行的 cwd 會進
-                # permissions.allow 與 trustedWorkspaces，deny 又只在 workspace 之下生成 → 憑證目錄自己
-                # 進可讀範圍。斷言要在這裡釘死，不然下次有人「順手放寬」就又開了。
-                for _deep_secret in (
-                    Path("D:/backup/.ssh/keys"),
-                    Path.home() / "Desktop" / ".aws" / "profiles",
-                    Path.home() / "repo" / ".git" / "objects",
-                ):
-                    assert _is_sensitive_scan_path(_deep_secret), (
-                        f"97：深層秘密目錄（{_deep_secret}）當 `--cwd` 或掃描根都必須擋，任意深度都要擋")
-                for _bad_cwd in (Path.home(), Path.home() / ".ssh", Path.home() / ".claude" / "projects"):
-                    try:
-                        council_arms._run_gemini(_runtime_prompt, _bad_cwd, _ArmResult())
-                    except _ArmUnavailable:
-                        continue
-                    raise AssertionError(
-                        f"97：`--cwd` 指向 {_bad_cwd} 必須被擋下，否則把 --cwd 指到家目錄就繞過"
-                        "整條 SCAN_ROOTS 守門了"
-                    )
-                # 2026-10-26 gemini 五審 NEW-2.1／2.2／2.3：以前只有 gemini 臂在 `_run_gemini` 內驗 cwd，
-                # `--arm codex`／`--arm claude` 與 `--merge-log`／`--live-arm` 都照原樣拿呼叫端的路徑去用。
-                # 守門移到 `main()` 的 `_checked_cwd_arg` 後，負向路徑要在那一個點就變紅——不然三臂
-                # 「只在其中一臂有守門」這件事又會無聲地回來。
                 (_runtime_td_path := Path(_runtime_td) / "repo").mkdir(parents=True, exist_ok=True)
-                for _bad_arg_cwd in (str(Path.home()), str(Path.home() / ".ssh")):
-                    try:
-                        _checked_cwd_arg(_bad_arg_cwd)
-                    except _ArmUnavailable:
-                        continue
-                    raise AssertionError(
-                        f"97：中央 `--cwd` 守門必須擋下 {_bad_arg_cwd}——它管三臂與兩個工具旗標，"
-                        "漏了等於 codex／claude 臂與 --merge-log／--live-arm 裸奔")
                 assert _checked_cwd_arg(str(Path(_runtime_td) / "repo")) == (
                     Path(_runtime_td) / "repo").resolve(), \
                     "97：正常專案根要照常放行，中央守門不准把合法 cwd 一起擋掉"

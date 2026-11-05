@@ -1371,24 +1371,13 @@ def _is_gemini_read_tool(tool_name: object) -> bool:
     return _gemini_tool_key(tool_name).replace("_", "") in _GEMINI_READ_TOOLS_COMPACT
 
 
-#     就把根目錄擋掉，不依賴席位自己守紀律。
-# 2026-10-26 三審再砍掉 `.agents`／`.claude`／`.codex`／`.gemini`（codex Major M-2、gemini Major M-1、
-# 飄移席 D-1 同條）：這些目錄**只有在家目錄**才裝憑證，而本清單的條目只在工作區**之下**生成
-# （見 `_gemini_deny_paths`），從來涵蓋不到 `~/.claude/.credentials.json` 那一份——留著的實際效果是
-# 「保護不到東西，卻把照 prompt 去讀專案 agent 設定的席位當場打死」（命中 deny 即 turn_failed → exit 3），
-# 也就是任何有專案級 agent 設定的專案，gemini 席位全面不可用。
-# `.rsx/run/tmp` 與 `.rsx/run/council` 續留：那裡放考題與各席暫存 prompt，讓席位讀到就破壞獨立性；
-# 代價是 `/sle:ship` 的 diff 暫存檔不能寫在 tmp（改寫 `.rsx/run/review/`，見 skills/ship/SKILL.md）。
+# 2026-11-02 user 決定不做讀取隔離：席位可讀任何路徑（allow 是 `read_file(*)`）。原因是 agy 對
+# 「不在 allow 內」的讀取會想問使用者、headless 無人可答而自動拒，整輪作廢零輸出（exit 3）。
+# 只留 `.rsx/run/council|tmp` 的明確 deny——那裡放考題與各席 verdict，讀到會破壞審查獨立性；
+# 明確 deny 是可存活的工具錯誤，council 仍會判 turn_failed fail closed。
 _GEMINI_DENY_SUBDIRS = (
-    ".aws",
-    ".azure",
-    ".env",
-    ".git",
-    ".gnupg",
-    ".kube",
     ".rsx/run/council",
     ".rsx/run/tmp",
-    ".ssh",
 )
 
 
@@ -1408,25 +1397,15 @@ def _gemini_deny_paths(*workspaces: Path) -> list[str]:
 def _gemini_readonly_settings(workspace_cwd: Path, read_roots: list[Path]) -> dict[str, object]:
     """Build restrictive settings at the actual per-run Antigravity CLI profile path."""
     deny = ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-    if os.name == "nt":
-        system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
-        if system_root:
-            deny.append(f"read_file({Path(system_root).as_posix()})")
-    # cwd 也要逐條放進 allow：`--add-dir` 帶 cwd 不等於放行（agy 只認 allow 裡的 read_file 條目）。
-    # 少這條的實測後果：muse 本來就不宣告 SCAN_ROOTS → allow 是空清單，席位第一次讀取就被
-    # headless 自動拒 → turn_failed → exit 3；review／drift-hunt 則死在席位用相對路徑讀自己所在目錄。
-    # 同一次把 cwd 底下的 run/council 與 run/tmp deny 掉，免得放行 cwd 順把上一輪考題開放出去。
-    allow_paths = list(dict.fromkeys(
-        [workspace_cwd.as_posix(), *[root.as_posix() for root in read_roots]]
-    ))
+    # 讀取一律放行；allow 不能收窄成清單（見 `_GEMINI_DENY_SUBDIRS` 上方），deny 不能加 `read_file(*)`（deny 優先）。
     settings: dict[str, object] = {
         "agentMode": "plan",
         "enableTerminalSandbox": True,
         "toolPermission": "request-review",
-        "allowNonWorkspaceAccess": False,
+        "allowNonWorkspaceAccess": True,
         "trustedWorkspaces": [str(workspace_cwd), *(str(root) for root in read_roots)],
         "permissions": {
-            "allow": [f"read_file({path})" for path in allow_paths],
+            "allow": ["read_file(*)"],
             "deny": [*deny, *_gemini_deny_paths(workspace_cwd, *read_roots)],
         },
     }
@@ -1461,16 +1440,14 @@ def _gemini_readonly_env(profile_root: Path, temp_root: Path) -> dict[str, str]:
 
 def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
     """Run agy in the caller's workspace. 唯讀 caller 只多一個 per-run 隔離的 CLI profile，
-    檔案照讀真實目錄（2026-10-26 user 決定不複製快照；讀取範圍靠 SCAN_ROOTS 守門＋plan mode）."""
+    檔案照讀真實目錄（2026-10-26 不複製快照；2026-11-02 起不限讀取範圍，只剩 plan mode＋寫入／命令 deny）."""
     if not _is_readonly_command():
         _run_gemini_workspace(prompt, cwd, cwd, result)
         return
 
     try:
         read_roots = _validated_scan_roots(prompt)
-        # cwd 會直接進 permissions.allow／trustedWorkspaces／--add-dir，所以它跟宣告根走同一道
-        # 守門，否則把 `--cwd` 指到家目錄或 `~/.ssh` 就繞過整條 SCAN_ROOTS 檢查了。
-        # 暫存目錄不會被誤擋：`_is_sensitive_scan_path` 對落在 temp root 下的 appdata 有放行。
+        # cwd 進 trustedWorkspaces／--add-dir，跟宣告根走同一道（結構＋council/tmp）守門。
         workspace = _check_scan_root(cwd)
     except _ArmUnavailable:
         raise

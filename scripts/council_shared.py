@@ -28,13 +28,6 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
-SENSITIVE_SCAN_DIRS = frozenset({
-    ".git", ".ssh", ".aws", ".azure", ".kube", ".gnupg", ".config", ".gemini", ".claude", ".codex",
-    ".agents", ".docker", ".venv", "venv", "node_modules", "__pycache__", "appdata", "user data",
-    ".mozilla", "opera software", "chromedebug-data",
-})
-
-
 def _is_reparse_entry(path: Path) -> bool:
     try:
         info = path.lstat()
@@ -412,61 +405,12 @@ def _path_overlaps(first: Path, second: Path) -> bool:
 _FORBIDDEN_RUN_SUBDIRS = frozenset({"council", "tmp"})
 
 
-def _worktree_container_at(parts: tuple[str, ...], index: int) -> bool:
-    """`<repo>/.claude/worktrees/<branch>` 那個 `.claude` 段——Claude Code 自己的工作樹容器，不是秘密。
-
-    家目錄正下方的 `~/.claude/worktrees/` **不算**：它跟 `.credentials.json` 同層相鄰，放行它等於把
-    家目錄的 agent 憑證容器送進席位可讀範圍（2026-10-26 四席：codex 審查 Critical C-1）。
-    """
-    if parts[index].casefold() != ".claude":
-        return False
-    if index + 1 >= len(parts) or parts[index + 1].casefold() != "worktrees":
-        return False
-    if index + 2 >= len(parts):
-        return False  # `worktrees` 後面要有分支名：容器根本身涵蓋**所有**分支，不算是正當工作區（2026-10-26 codex Major 1）
-    home = _safe_home()
-    if not home:
-        return False  # 查不到家目錄就 fail closed：寧可擋
-    parent = str(Path(*parts[:index])) if index else ""
-    return os.path.normcase(parent) != os.path.normcase(str(Path(home).resolve()))
-
-
-def _is_sensitive_scan_path(path: Path) -> bool:
-    """敏感路徑**唯一**的一條檢查：任何路徑段命中 `SENSITIVE_SCAN_DIRS` 就擋，只放行兩種正當形狀——
-      1. 暫存區裡的 `AppData`／`User Data` 段：`%TEMP%` 本來就住在 `~\\AppData\\Local\\Temp` 底下，
-         路徑「經過」AppData 不等於該目錄是秘密（自檢的暫存執行目錄靠這條）；
-      2. `<repo>/.claude/worktrees/<branch>`：Claude Code 自己的工作樹容器，見 `_worktree_container_at`。
-
-    以前 `--cwd` 另走一條「較窄的」檢查，結果 worktree 席位只放行一半：cwd 過關、同一條路徑宣告成
-    SCAN_ROOTS 又被這條擋掉，整席照樣 exit 3（2026-10-26 gemini 飄移席 blocker D-1）。兩條已合併成
-    這一條，要收緊或放寬都只改這裡——分成兩條必然再次漂移。
-
-    收緊的代價（改這裡前要想到）：`--cwd` 或掃描根指到 `.venv`／`node_modules`／`.config`／`.docker`
-    深處也會被擋（codex 飄移席）。它們本來就不該是工作區；真要把依賴目錄當工作區，先想清楚要席位讀什麼。
-    """
-    parts = path.parts
-    folded = tuple(part.casefold() for part in parts)
-    if not (frozenset(folded) & SENSITIVE_SCAN_DIRS):
-        return False
-    temp_root = Path(tempfile.gettempdir()).resolve()
-    in_temp = path == temp_root or path.is_relative_to(temp_root)
-    for index, name in enumerate(folded):
-        if name not in SENSITIVE_SCAN_DIRS:
-            continue
-        if in_temp and name in ("appdata", "user data"):
-            continue
-        if _worktree_container_at(parts, index):
-            continue
-        return True
-    return False
-
-
 def _check_scan_root(root: Path, snapshot_root: Path | None = None) -> Path:
-    """守門：這條根目錄能不能給唯讀席位讀。三臂（codex／gemini／claude）與 `--merge-log`、
-    `--live-arm` 都經 `_checked_cwd_arg` 走這裡驗 cwd；宣告的 SCAN_ROOTS 由 `_run_gemini` 驗。
-    席位就地讀真實目錄（2026-10-26 起不複製），派發單把敏感路徑寫進 SCAN_ROOTS 就真的會送出去，
-    所以這道宣告階段的檢查是**唯一在派發前就攔下來**的關卡（席位那邊的 deny 只擋它點名的路徑，
-    見 `_GEMINI_DENY_SUBDIRS` 上方的對照）。
+    """守門：這條根目錄的**結構**能不能給唯讀席位用（UNC／磁碟根／連結點／非目錄）。三臂與
+    `--merge-log`、`--live-arm` 都經 `_checked_cwd_arg` 走這裡驗 cwd；宣告的 SCAN_ROOTS 由 `_run_gemini` 驗。
+    2026-11-02 起不再擋敏感目錄名（`.claude`、`.ssh`…）與家目錄：user 決定席位直接讀、不做隱私隔離
+    （agy 對清單外的讀取無人可答覆，會整輪作廢，白名單反而是 exit 3 的根因）。只留
+    `.rsx/run/council|tmp`——那裡是各席的考題與 verdict，讀到會破壞審查獨立性。
     `snapshot_root` 是複製快照時代留下的參數，**目前沒有任何生產路徑會給它**（複製快照的機制已整個
     拔除，席位一律就地讀真實目錄）：五個呼叫端只有 self-check 第 96 例順手傳了 `Path.cwd()`，
     而那條在更前面就因 UNC 被擋掉，所以下方的重疊檢查（`_path_overlaps`）**現況走不到、也沒有任何
@@ -499,18 +443,6 @@ def _check_scan_root(root: Path, snapshot_root: Path | None = None) -> Path:
             break
         label = f".rsx/run/{inside[0]}" if inside else ".rsx/run"
         raise _ArmUnavailable(f"council seat refuses a root inside {label}: {root}")
-    home = _safe_home()
-    if not home:
-        # 查不到家目錄就**不放行**：家目錄根本身不含敏感段，跳過這條等於把
-        # `C:/Users/name` 整個當工作區送給席位（2026-10-26 codex Major 2）。
-        raise _ArmUnavailable("council seat refuses to dispatch: the user home directory cannot be resolved")
-    home_path = Path(home).resolve()
-    if resolved == home_path or resolved in home_path.parents:
-        raise _ArmUnavailable("council seat refuses a user-home root or its ancestor")
-    # `--cwd` 與宣告的掃描根走**同一條**敏感度判斷（見 `_is_sensitive_scan_path`）：
-    # 分兩條會讓 worktree 席位只放行一半，整席照樣 exit 3（飄移席 blocker D-1）。
-    if _is_sensitive_scan_path(resolved):
-        raise _ArmUnavailable(f"council seat refuses a sensitive root: {root}")
     if snapshot is not None and _path_overlaps(resolved, snapshot):
         raise _ArmUnavailable(f"council seat root overlaps the arm temporary directory: {root}")
     return resolved
