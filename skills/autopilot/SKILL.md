@@ -60,6 +60,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review
 ```
 
+兩條都可依題目難度加 `--tier easy|normal|hard`（兩臂同值，準則見 council.md；不帶＝normal）。
+
 採納與否記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議。兩臂都叫不起來就照降級階梯補位，補位也不行就記「本次無外部視角」自己決定，MUST NOT 寫成「已取得雙模型確認」。顧問建議改動使用者拍板的目標、不做項或權限邊界 → 記下來，維持原拍板。這些觸發條件沒有計數器，靠自律；失敗次數與根因判定要寫進收尾報告。
 
 ## 4. 權限

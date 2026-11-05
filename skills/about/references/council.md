@@ -74,7 +74,13 @@ env | grep ^SLE_ | sort
 
 codex 臂未 pin 模型時走自動降級階梯（gpt-6-luna → Terra，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
-**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
+**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard` 時換成 `TIERS` 表的值（見上段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
+
+**難度分級 `--tier easy|normal|hard`（主代理呼叫每一臂時自己判斷、三臂帶同一個值）**：不帶＝`normal`＝分級前的行為。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）。
+- `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回——claude 用 `opus/max`、gemini 用最強模型。codex 本來就最高級，不變。
+- `easy`：單檔小改、文件或文案、機械式重構、純確認事實——全臂降到 `medium`，省額度。
+- 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
+- 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` 仍優先於 tier。gemini 的思考程度是模型名後綴（`agy models` 可查），所以不另傳 `--effort`。
 
 **claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度（Max 5x 每月 US$100 促銷額度，2026-10-25 實測）：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
 

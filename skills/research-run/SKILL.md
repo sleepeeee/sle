@@ -32,7 +32,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
    - 一臂掛掉（額度用完、逾時、格式不合）**一定要**照 council.md 派子代理補位並登記，不能只剩單臂就往下。
    - 卡點題也要過第二關：把卡點與失敗證據送一輪雙臂 review，審卡點理由與兩條替代路線夠不夠。
 3. **審查帳用工具蓋章。** council.py 每次呼叫都會寫 `<cwd>/.rsx/run/council/log.<arm>.jsonl`；`check_goal_ledger.py` 只讀這份 log 與自己的凍結紀錄，接收者自己寫的字不算。它靠 council 記的欄位分類與驗格式：
-   - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。
+   - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。每個臂依題目難度可加 `--tier easy|normal|hard`（準則見 council.md；不帶＝normal）。
    - muse／review 的 prompt **第一行就寫** `本輪題號：題1 題3`，自成一行，不要包在句子或標題裡（2026-10-24 試跑：混在其他文字裡被判沒標，muse 白跑一次）（可寫 `題1–3`，題號跟標頭同一行），只列本輪審的題；背景段提到的題號不算，沒這行就記「未標題號」。
    - 逐題、逐席位檢查（派發先後、平行派發都不影響）：每題要有自己的 `freeze`（標籤寫題號；一份標準管多題就全列）；凍結前該題要有兩個席位審完的 muse 與 review；凍結後該題要有兩個席位都到的結論 review 至少一次；第一次凍結前要有兩個席位審完的 drift-hunt，每題凍結後的 review 兩席位都派出後，要再有兩個席位的收尾 drift-hunt；最後一筆終驗要是 PASS、晚於所有 review 與 drift-hunt，終驗後交付檔不得再改。
    - 席位＝臂；一臂掛掉時登記過的補位算那個臂。

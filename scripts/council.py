@@ -3851,6 +3851,37 @@ def _self_check() -> int:
         council_arms.SLE_GEMINI_MODEL = _g98
         council_arms.SLE_CODEX_MODEL = _p98
 
+    # 99：--tier 難度分級。normal 必須與分級前逐字相同；easy／hard 換模型與 effort；env 仍優先。
+    _t99, _g99, _c99, _e99 = (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
+                              council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT)
+    try:
+        council_arms.SLE_GEMINI_MODEL = council_arms.SLE_CODEX_MODEL = council_arms.SLE_CODEX_REASONING_EFFORT = ""
+        council_arms.TIER = "normal"
+        assert "--model" not in council_arms._gemini_argv("agy", "p", Path(".")), "99a：normal 的 gemini 不得帶 --model"
+        _av = council_arms._claude_argv("claude")
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "99b：normal 的 claude 要等於分級前"
+        assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, "99c：normal 的 codex 階梯不變"
+        council_arms.TIER = "easy"
+        _av = council_arms._claude_argv("claude")
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "99d：easy 的 claude"
+        assert all(e == "medium" for _, e in council_arms._ladder_rungs_for("codex")), "99e：easy 的 codex effort 全 medium"
+        assert [m for m, _ in council_arms._ladder_rungs_for("codex")] == [m for m, _ in council_arms.MODEL_LADDER], "99f：階梯順序不變"
+        _ag = council_arms._gemini_argv("agy", "p", Path("."))
+        assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-medium", "99g：easy 的 gemini 模型"
+        council_arms.TIER = "hard"
+        _av = council_arms._claude_argv("claude")
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "max"), "99h：hard 的 claude"
+        _ag = council_arms._gemini_argv("agy", "p", Path("."))
+        assert _ag[_ag.index("--model") + 1] == "gemini-4-argon-high", "99i：hard 的 gemini 模型"
+        council_arms.SLE_GEMINI_MODEL = "gemini-pin-x"
+        _ag = council_arms._gemini_argv("agy", "p", Path("."))
+        assert _ag[_ag.index("--model") + 1] == "gemini-pin-x", "99j：SLE_GEMINI_MODEL 優先於 tier"
+        council_arms.SLE_CODEX_MODEL = "pin-m"
+        assert council_arms._ladder_rungs_for("codex") == [("pin-m", "")], "99k：codex pin 優先於 tier"
+    finally:
+        (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
+         council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT) = _t99, _g99, _c99, _e99
+
     print("council.py self-check OK")
     return EXIT_OK
 
@@ -3879,6 +3910,9 @@ def main() -> int:
     ap.add_argument("--command", type=_normalize_command, choices=sorted(COUNCIL_COMMANDS), default="review",
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
+    ap.add_argument("--tier", choices=["easy", "normal", "hard"], default="normal",
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最聰明模型與最高思考程度；"
+                         "不帶＝normal＝分級前的行為。準則見 skills/about/references/council.md")
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("--live-arm", action="store_true",
@@ -3902,6 +3936,7 @@ def main() -> int:
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
     council_arms.COMMAND = a.command
+    council_arms.TIER = a.tier
     if a.command == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
         a.min_chars = 0 if a.min_chars is None else a.min_chars

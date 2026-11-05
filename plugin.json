@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.88",
-  "description": "v0.8.88：修 SLE-143，分發包不再夾帶本機殘留。stage_gemini_extension.py 新增 PACKAGE_IGNORES 共用清單（.git、__pycache__、*.pyc、.claude、.vscode、.codex、.agents、.playwright-mcp、.rsx），Gemini staging 與 AGY 兩條路徑共用同一份；之前只擋 .git 與 __pycache__，結果四宿主副本各帶走本體 .claude/ 的 66 檔 688 KB（含 scheduled_tasks.json 與活動 worktree 快照）。self-check 改用假源碼做非空轉檢查：種入七種殘留目錄斷言不得進包，並種入 .claude-plugin 與 .codex-plugin 斷言不被前綴誤擋（ignore 比的是路徑段完整名稱，所以 .claude 不會擋掉 .claude-plugin）。四支突變全部 exit 1（拔 .claude、改成 .claude* 前綴、拔 .codex、ignore 清空）。治理側 verify_93_hosts.py 加宿主頂層檢查：自己管的 Gemini staging 與 AGY 髒了就 exit 1，Claude 與 Codex 的快取由該宿主 CLI 自己複製、只能回報，根因是源碼目錄仍有 .claude/，要全清得先把 app 的 worktree 位置移出 repo。該目錄未進 git、不在 GitHub 上，屬本機污染非外洩。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。"
+  "version": "0.8.89",
+  "description": "v0.8.89：雙臂依題目難度選模型與思考程度。council.py 新增 --tier easy|normal|hard（不帶＝normal＝與舊行為逐字相同），由呼叫端主代理判斷題目難度、兩臂帶同值；council_arms.py 新增 TIERS 對照表：claude easy=sonnet/medium、hard=opus/max，codex easy 全級 medium（階梯順序不變），gemini easy=gemini-3.8-flash-medium、hard=gemini-4-argon-high（思考程度是模型名後綴，不另傳 --effort）。SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／SLE_GEMINI_MODEL 仍優先於 tier。self-check 新增第 99 段（normal 等於舊行為、easy／hard 換模型與 effort、env 優先）。判斷準則寫在 about/references/council.md，review／drift-hunt／muse 各加一行指向。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。"
 }

@@ -288,6 +288,28 @@ MODEL_LADDER = list(DEFAULT_MODEL_LADDER)
 COMMAND = "review"
 
 
+# 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
+# 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／SLE_GEMINI_MODEL）仍優先於本表。
+# 模型名只放這裡（四份 manifest 不得含具體模型名）。gemini 的思考程度是模型名後綴（agy models），
+# 故不另傳 --effort。codex 只調 effort、不動階梯順序；codex_effort=None＝沿用階梯自帶值。
+# ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
+TIER = "normal"
+TIERS = {
+    "easy":   {"claude": ("sonnet", "medium"), "codex_effort": "medium", "gemini": "gemini-3.8-flash-medium"},
+    "normal": {"claude": ("sonnet", "xhigh"),  "codex_effort": None,     "gemini": ""},
+    "hard":   {"claude": ("opus", "max"),      "codex_effort": None,     "gemini": "gemini-4-argon-high"},
+}
+
+
+def _claude_pin() -> tuple[str, str]:
+    # normal 回常數本身（self-check 與 live probe 仍引用 CLAUDE_ARM_*）
+    return (CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT) if TIER == "normal" else TIERS[TIER]["claude"]
+
+
+def _gemini_model() -> str:
+    return SLE_GEMINI_MODEL or TIERS[TIER]["gemini"]
+
+
 WRITABLE_COMMANDS = frozenset({"ship"})
 
 
@@ -1332,8 +1354,8 @@ def _gemini_argv(
         workspace_dirs = [str(cwd), *SLE_GEMINI_EXTRA_DIRS]
     for _dir in workspace_dirs:
         argv += ["--add-dir", _dir]
-    if SLE_GEMINI_MODEL:
-        argv += ["--model", SLE_GEMINI_MODEL]
+    if _gemini_model():
+        argv += ["--model", _gemini_model()]
     # 不傳 `--print-timeout`（agy 預設 0＝等到 turn 結束）：傳了就是 agy 自己的總時長上限，
     # 會砍掉還在產出的臂；時間型截斷只交給 council 的閒置看門狗。
     argv += ["--output-format", "stream-json", "-p", prompt]
@@ -1785,7 +1807,8 @@ def _claude_argv(claude_bin: str) -> list[str]:
     argv = [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
     if _is_readonly_command():
         argv += ["--permission-mode", "plan"]
-    argv += ["--model", CLAUDE_ARM_MODEL, "--effort", CLAUDE_ARM_EFFORT]
+    _m, _e = _claude_pin()
+    argv += ["--model", _m, "--effort", _e]
     return argv
 
 
@@ -1888,8 +1911,8 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
         _bad = []
         if _claude_arm_api_key() and _src != "ANTHROPIC_API_KEY":
             _bad.append(f"宣告用 key 但 CLI 自報 apiKeySource={_src or '（無）'}——很可能還在扣訂閱 OAuth")
-        if CLAUDE_ARM_MODEL not in _model:
-            _bad.append(f"宣告席位 {CLAUDE_ARM_MODEL} 但 CLI 自報 model={_model or '（無）'}——pin 沒生效")
+        if _claude_pin()[0] not in _model:
+            _bad.append(f"宣告席位 {_claude_pin()[0]} 但 CLI 自報 model={_model or '（無）'}——pin 沒生效")
         _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude",
                    "status": "arm_selfreport", "api_key_source": _src, "model": _model,
                    "mismatch": _bad or None})
@@ -2004,11 +2027,14 @@ def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
     兩條回退逐字等價。未 pin 的 gemini 由 agy 自己挑模型、本機不可知，記成顯式標記而
     不是空字串，免得跟「漏記」混為一談。"""
     if arm == "codex":
-        return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)] if SLE_CODEX_MODEL else MODEL_LADDER
+        if SLE_CODEX_MODEL:
+            return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)]
+        eff = TIERS[TIER]["codex_effort"]
+        return [(m, eff or e) for m, e in MODEL_LADDER]
     if arm == "claude":
-        return [(CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT)]
+        return [_claude_pin()]
     if arm == "gemini":
-        return [(SLE_GEMINI_MODEL or "(unknown:agy-default)", "")]
+        return [(_gemini_model() or "(unknown:agy-default)", "")]
     return []
 
 
