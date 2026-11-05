@@ -74,13 +74,31 @@ env | grep ^SLE_ | sort
 
 codex 臂未 pin 模型時走自動降級階梯（gpt-6-luna → Terra，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
-**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard` 時換成 `TIERS` 表的值（見上段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
+**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `TIERS` 表的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
 
-**難度分級 `--tier easy|normal|hard`（主代理呼叫每一臂時自己判斷、三臂帶同一個值）**：不帶＝`normal`＝分級前的行為。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）。
+**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶＝`normal`＝分級前的行為。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）。
 - `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回——claude 用 `opus/max`、gemini 用最強模型。codex 本來就最高級，不變。
 - `easy`：單檔小改、文件或文案、機械式重構、純確認事實——全臂降到 `medium`，省額度。
 - 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
-- 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` 仍優先於 tier。gemini 的思考程度是模型名後綴（`agy models` 可查），所以不另傳 `--effort`。
+- 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。**`SLE_GEMINI_MODEL` 非空會讓 gemini 的分級整個失效**（實測 2026-11-06：它釘 `gemini-3.8-flash-high`，那組額度剛好用完），不要常駐。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。
+
+**依剩餘額度選模型（派臂前先跑一次）**：
+
+```bash
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
+```
+
+唯讀、不花額度、約 1–3 秒，印 JSON。每臂（agy 是每個額度群組）一筆 `remaining`（0–1）與 `suggest`：
+- `by-difficulty`（剩餘 ≥30%）：照上面的難度選 `--tier easy|normal|hard`。
+- `saver`（剩餘 <30%）：帶 `--tier saver`＝新一代便宜模型＋最高思考（codex `luna/max`、claude `sonnet/xhigh`、gemini `gemini-3.8-flash-high`）。**題目是 `easy` 就維持 `easy`，不因 <30% 升成 `saver`**（`saver` 的 effort 比 `easy` 高）。claude 的 `saver` 與 `normal` 相同，只對 `hard` 題省錢（opus→sonnet）。**gemini 臂別直接帶 `--tier saver`**：它預設指到 `gemini-3.8-*`，那組若已 exhausted 就直接撞牆，改用 `--model` 指派還有額度的群組。
+- `exhausted`（≈0%）：這一組別用，換同臂別的群組（見下）。
+- `unknown`（查不到，claude 目前一律如此）：照難度，不當成沒額度。claude 臂的額度主代理可用 `get_usage` 工具自己查。
+
+來源與限制：codex 讀本機最新 session 的快照，取 primary／secondary 兩個視窗較緊的，視窗的 `resets_at` 已過就視為已重置（附 `age_s`，是上次用 codex 時的值，過舊就當參考）；agy 用 `agy -p "/quota" --output-format json`（在 **Git Bash 手打要加 `MSYS_NO_PATHCONV=1`**，否則 `/quota` 被改成 `C:/Program Files/Git/quota` 當一般文字送給模型）。
+
+**agy 的額度分三個互相獨立的群組**：Gemini Models（`gemini-3.8-*`）／Gemini 4 Argon（`gemini-4-argon-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組。主代理看 `--quota` 的群組表，**自己挑還有額度的群組的模型**，用 `--model <代號>` 帶出去（代號用 `agy models` 查，後綴就是思考程度，取 `high`）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」，Claude 開車時它不算獨立視角，不得當作異質席位放行依據。
+
+**撞額度牆時的處置（取代舊的「直接派子代理」；一般失敗仍走下面的降級階梯）**：臂回 429／`quota reached`／`credits balance too low`／`usage_limit`（可能是 exit 6，也可能落在 exit 3，看訊息文字不看 exit 碼）→ **不要原樣重跑同一支指令**，先 `--quota`，換同臂別的額度群組／別的模型用 `--model` 重派；該臂**所有**允許的群組都 ≈0% 才走補位子代理，且回報標明是補位。codex 未 pin 時 `run_arm` 內部已自動跑完 Luna、Terra 兩級才失敗，且兩級共用同一個帳號額度，所以 codex 撞牆沒有可換的同臂模型，直接補位。不要一撞牆就降級成子代理。
 
 **claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度（Max 5x 每月 US$100 促銷額度，2026-10-25 實測）：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
 
@@ -118,7 +136,7 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 使用者顯式指定單臂（例如 `--arm codex`）時不走本階梯：那臂壞了就回 `PAUSE`（`pause_reason: required-review-seats-unavailable`）並說明，建議改用 `--arm auto`。
 
-1. **一臂失敗** → 主代理**先對該臂補跑一次真 CLI**（同一支指令原樣重跑），再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才派一個 subagent 補做同一席位：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
+1. **一臂失敗** → （若是額度牆，先照上面「撞額度牆時的處置」換同臂別的額度群組，不原樣重跑。）其他失敗：主代理**先對該臂補跑一次真 CLI**（同一支指令原樣重跑），再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才派一個 subagent 補做同一席位：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
 2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才同規格派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 3. **subagent 機制本身也失敗** → 先查是什麼原因叫不起來、修好執行環境，再補回席位，回到原任務。這類修復不計入 review 輪次，也不是任務結束的理由，不能因為工具壞掉就把沒審過的東西當成審過。
 4. **Codex 開車時沒有 subagent 構造** → 這是環境限制不是故障，沒得修。雙 CLI 均失效就 fail-safe `PAUSE`，不假裝自審。

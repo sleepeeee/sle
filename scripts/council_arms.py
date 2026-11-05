@@ -289,21 +289,130 @@ COMMAND = "review"
 
 
 # 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
-# 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／SLE_GEMINI_MODEL）仍優先於本表。
-# 模型名只放這裡（四份 manifest 不得含具體模型名）。gemini 的思考程度是模型名後綴（agy models），
-# 故不另傳 --effort。codex 只調 effort、不動階梯順序；codex_effort=None＝沿用階梯自帶值。
+# 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／
+# SLE_GEMINI_MODEL）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
+# gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort。codex 只調 effort、不動階梯順序；
+# codex_effort=None＝沿用階梯自帶值；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
 TIER = "normal"
 TIERS = {
     "easy":   {"claude": ("sonnet", "medium"), "codex_effort": "medium", "gemini": "gemini-3.8-flash-medium"},
-    "normal": {"claude": ("sonnet", "xhigh"),  "codex_effort": None,     "gemini": ""},
+    "normal": {"claude": None,                 "codex_effort": None,     "gemini": ""},
     "hard":   {"claude": ("opus", "max"),      "codex_effort": None,     "gemini": "gemini-4-argon-high"},
+    # saver：該臂剩餘額度 <30% 時用「新一代但便宜」的模型、思考開到最高（`--quota` 的 suggest 欄會建議）。
+    # claude 的 saver 與 normal 相同（使用者 2026-11-06 定案 sonnet/xhigh）：它只對 hard 題省錢（opus→sonnet）。
+    # gemini 的 saver 只是預設候選：該群組若已 exhausted，主代理要改用 `--model` 指派還有額度的群組。
+    "saver":  {"claude": ("sonnet", "xhigh"),  "codex_effort": "max",    "gemini": "gemini-3.8-flash-high"},
 }
+
+# 主 agent 查完 `--quota` 後可用 `--model`／`--effort` 明指。claude 走這兩個全域；codex 的 effort 走
+# CODEX_CLI_EFFORT（`_ladder_rungs_for` 用它蓋過階梯自帶值）、模型由 main() 設 SLE_CODEX_MODEL（等同 pin）；
+# gemini 由 main() 設 SLE_GEMINI_MODEL。
+CLAUDE_OVERRIDE_MODEL = ""
+CLAUDE_OVERRIDE_EFFORT = ""
+CODEX_CLI_EFFORT = ""
 
 
 def _claude_pin() -> tuple[str, str]:
-    # normal 回常數本身（self-check 與 live probe 仍引用 CLAUDE_ARM_*）
-    return (CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT) if TIER == "normal" else TIERS[TIER]["claude"]
+    m, e = TIERS[TIER]["claude"] or (CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT)
+    return (CLAUDE_OVERRIDE_MODEL or m, CLAUDE_OVERRIDE_EFFORT or e)
+
+
+# --quota：查各臂剩餘額度（唯讀、不花額度）。剩餘 <30% 建議 saver，否則依題目難度。
+QUOTA_SAVER_BELOW = 0.30
+_AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
+    "Gemini Models": "gemini-3.8-*", "Gemini 4 Argon": "gemini-4-argon-*",
+    # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
+    # 用了 claude 家族＝同源，報告要註明（Claude 開車時不再是獨立視角）。
+    "Claude and GPT models": "claude-*（不含 gpt-oss；同源，報告要註明）",
+}
+
+
+def _is_num(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _quota_codex() -> dict:
+    """讀 ~/.codex/sessions 最新 rollout 內最後一筆 rate_limits；是「上次用 codex 時」的快照，附 age_s。
+    primary／secondary 兩個視窗取剩餘較少的；視窗的 resets_at 已過＝該視窗已重置，視為滿額（不留死鎖）。"""
+    try:
+        now = time.time()
+        files = sorted(Path(_safe_home() or ".").glob(".codex/sessions/*/*/*/rollout-*.jsonl"),
+                       key=lambda p: p.stat().st_mtime)
+        for f in reversed(files[-5:]):
+            try:
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for ln in reversed(lines):
+                if '"rate_limits"' not in ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                payload = obj.get("payload") if isinstance(obj, dict) else None
+                rl = payload.get("rate_limits") if isinstance(payload, dict) else None
+                if not isinstance(rl, dict):
+                    continue
+                wins = []
+                for key in ("primary", "secondary"):
+                    w = rl.get(key)
+                    if isinstance(w, dict) and _is_num(w.get("used_percent")):
+                        reset = w.get("resets_at")
+                        rem = 1.0 if _is_num(reset) and reset <= now else max(0.0, min(1.0, 1 - w["used_percent"] / 100))
+                        wins.append((rem, key, w))
+                if wins:
+                    rem, key, w = min(wins, key=lambda t: t[0])
+                    return {"remaining": round(rem, 4), "window": key, "window_minutes": w.get("window_minutes"),
+                            "resets_at_epoch": w.get("resets_at"), "age_s": int(now - f.stat().st_mtime),
+                            "source": "codex-rollout-snapshot"}
+    except Exception as exc:  # noqa: BLE001 — 查額度不能讓呼叫端拿到 traceback
+        return {"remaining": None, "note": f"讀 codex 快照失敗：{exc}"}
+    return {"remaining": None, "note": "找不到 rate_limits 快照（先用過一次 codex 才有）"}
+
+
+def _quota_agy() -> dict:
+    """`agy -p "/quota" --output-format json`：不啟動 agent turn、不花額度。群組額度互相獨立。"""
+    agy = _resolve_trusted_binary("agy")
+    if not agy:
+        return {"remaining": None, "note": "找不到 agy"}
+    env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    try:
+        cp = subprocess.run([agy, "-p", "/quota", "--output-format", "json", "--log-file", os.devnull],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=30, env=env)
+        data = json.loads(cp.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return {"remaining": None, "note": f"agy /quota 失敗：{exc}"}
+    cmd = data.get("command") if isinstance(data, dict) else None
+    groups = ((cmd or {}).get("data") or {}).get("groups") if isinstance(cmd, dict) else None
+    if not isinstance(groups, list) or not groups:  # 沒被當成指令攔截（Git Bash 手打請加 MSYS_NO_PATHCONV=1）
+        why = (data.get("error") or data.get("response") or "") if isinstance(data, dict) else ""
+        return {"remaining": None, "note": "agy 沒回額度資料：" + str(why)[:200]}
+    out = []
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        name = str(g.get("name") or "?")
+        buckets = [b for b in (g.get("buckets") or []) if isinstance(b, dict) and not b.get("disabled")]
+        fracs = [b["remaining_fraction"] for b in buckets if _is_num(b.get("remaining_fraction"))]
+        rem = min(fracs) if fracs else None  # 週限與 5 小時限取較緊的
+        out.append({"group": name, "models": _AGY_GROUP_MODELS.get(name, "?"),
+                    "remaining": None if rem is None else round(rem, 4),
+                    "resets": {str(b.get("window")): b.get("reset_time") for b in buckets}})
+    return {"groups": out}
+
+
+def quota_report() -> dict:
+    rep = {"codex": _quota_codex(), "gemini": _quota_agy(),
+           "claude": {"remaining": None, "note": "腳本查不到；主 agent 用 get_usage 工具，或視為不明（不明＝照難度）"}}
+    for arm in rep.values():
+        for item in arm.get("groups", [arm]):
+            r = item.get("remaining")
+            item["suggest"] = ("unknown" if r is None else "exhausted" if r <= 0.01
+                               else "saver" if r < QUOTA_SAVER_BELOW else "by-difficulty")
+    return rep
 
 
 def _gemini_model() -> str:
@@ -1971,8 +2080,8 @@ def _live_arm_probe(cwd: Path) -> int:
     problems = []
     if _claude_arm_api_key() and src != "ANTHROPIC_API_KEY":
         problems.append(f"設了 key 但 CLI 自報 apiKeySource={src or '（無）'}——很可能還在扣訂閱 OAuth")
-    if CLAUDE_ARM_MODEL not in model:
-        problems.append(f"宣告席位 {CLAUDE_ARM_MODEL} 但 CLI 自報 model={model or '（無）'}——pin 沒生效")
+    if _claude_pin()[0] not in model:
+        problems.append(f"宣告席位 {_claude_pin()[0]} 但 CLI 自報 model={model or '（無）'}——pin 沒生效")
     if not isinstance(plugins, list):
         problems.append(f"plugins 欄位是 {type(plugins).__name__} 不是 list——plugin 層沒載起來")
     names = [str(p.get("name")) for p in plugins if isinstance(p, dict)] if isinstance(plugins, list) else []
@@ -2029,7 +2138,10 @@ def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
     if arm == "codex":
         if SLE_CODEX_MODEL:
             return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)]
-        eff = TIERS[TIER]["codex_effort"]
+        tier_eff = TIERS[TIER]["codex_effort"]
+        # --effort ＞（tier 有指定 effort 時）環境變數 ＞ tier ＞ 階梯自帶值；normal／hard 沒指定 effort，
+        # 環境變數維持「階梯自帶值優先」的舊行為（self-check 41）。
+        eff = CODEX_CLI_EFFORT or (SLE_CODEX_REASONING_EFFORT if tier_eff else "") or tier_eff
         return [(m, eff or e) for m, e in MODEL_LADDER]
     if arm == "claude":
         return [_claude_pin()]

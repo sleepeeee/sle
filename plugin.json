@@ -1,6 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "sle",
-  "version": "0.8.89",
-  "description": "v0.8.89：雙臂依題目難度選模型與思考程度。council.py 新增 --tier easy|normal|hard（不帶＝normal＝與舊行為逐字相同），由呼叫端主代理判斷題目難度、兩臂帶同值；council_arms.py 新增 TIERS 對照表：claude easy=sonnet/medium、hard=opus/max，codex easy 全級 medium（階梯順序不變），gemini easy=gemini-3.8-flash-medium、hard=gemini-4-argon-high（思考程度是模型名後綴，不另傳 --effort）。SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／SLE_GEMINI_MODEL 仍優先於 tier。self-check 新增第 99 段（normal 等於舊行為、easy／hard 換模型與 effort、env 優先）。判斷準則寫在 about/references/council.md，review／drift-hunt／muse 各加一行指向。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。"
+  "version": "0.8.90",
+  "description": "v0.8.90：雙臂依剩餘額度與題目難度選模型。council.py 新增 --quota（唯讀查各臂剩餘額度與建議：codex 讀本機快照並取較緊視窗、agy 用 /quota、claude 不明）、--tier saver（剩餘 <30% 用新一代便宜模型加最高思考）、--model／--effort（主代理明指，優先於環境變數與 tier）；0.8.89 的 --tier easy|normal|hard 保留。gemini 席位其他額度群組用完時可換 claude 家族、不可用 gpt（換了要標明同源）。撞額度牆改為先換同臂別的額度群組，整臂用完才派補位子代理。修 0.8.89 漂移：--effort 對 codex 在 normal／hard 也生效、--live-arm 吃 tier、manifest 不再寫具體模型名且 self-check 掃全五份。優先序與額度群組規則見 skills/about/references/council.md。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。"
 }

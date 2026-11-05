@@ -29,6 +29,6 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
    python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse
    ```
 
-   依題目難度可加 `--tier easy|normal|hard`（兩臂同值，準則見 [council.md](../about/references/council.md)；不帶＝normal）。
+   派臂前先 `--quota`；剩餘 <30% 帶 `--tier saver`（easy 題維持 easy），其餘依題目難度加 `--tier easy|normal|hard`（準則見 [council.md](../about/references/council.md)；不帶＝normal）。
    `--command muse` 讓 council.py 自動放寬審查專用的檢查；進度看 `live.muse.<arm>.log`。結果讀背景任務的輸出，被截斷時讀 `.rsx/run/council/log.<arm>.jsonl` 最新一筆 `command=="muse"` 的 `trace_path`。
 5. 把兩臂的角度分成「想法」與「待驗證的事實」攤給使用者，最後一句標明視角完整度。

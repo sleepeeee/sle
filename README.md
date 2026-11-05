@@ -102,8 +102,8 @@ gemini extensions link $stage
   獨立 repo 就緒後補安裝連結。`~/.local/bin/mcall` 只是 mcall 解析的 fallback 路徑之一，
   不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
   另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
-- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。三臂都沒有總時長上限，唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）。Claude 臂走 stream-json 串流並用 owned process lifecycle；閒置中止時無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
-- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂本次 invocation 首次失敗時由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`REVIEW_INPUT` 必須列 `SCAN_ROOTS` 絕對路徑根目錄與用途；審查臂不得 `find /` 或從磁碟根遞迴掃描，缺根目錄就回 `incomplete-verification`／`PAUSE`。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
+- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛先處置（額度牆先換同臂別的額度群組，其他失敗補跑一次真 CLI）、仍失敗才派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。三臂都沒有總時長上限，唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）。Claude 臂走 stream-json 串流並用 owned process lifecycle；閒置中止時無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
+- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂失敗時依 `council.md` 處置（額度牆先換同臂別的額度群組，其他失敗先補跑一次真 CLI），仍失敗才由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`REVIEW_INPUT` 必須列 `SCAN_ROOTS` 絕對路徑根目錄與用途；審查臂不得 `find /` 或從磁碟根遞迴掃描，缺根目錄就回 `incomplete-verification`／`PAUSE`。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
 - **`/sle:explore` 第 4 步 scout pool**：
   - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
@@ -120,7 +120,7 @@ gemini extensions link $stage
 | `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
-| `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。例：`gemini-3.8-flash-high`（用 `agy models` 查目前可用代號；固定的代號下架會直接報錯） |
+| `SLE_GEMINI_MODEL` | `""` | agy 模型 pin；非空時顯式傳入 `--model`，用於預設模型初始化失敗時。**非空時會蓋過 `--tier` 的 gemini 模型，gemini 的分級就失效**（要分級請清掉它）。例：`gemini-3.8-flash-high`（用 `agy models` 查目前可用代號；固定的代號下架會直接報錯） |
 | `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>`。**只有可寫入的 agy 分支吃它**，而該分支（`WRITABLE_COMMANDS = {"ship"}`）目前不在 CLI `--command` 的 choices（只有 review／drift_hunt／muse）裡 → 現行没有任何 caller 拿得到它，留作保留介面。唯讀席位（review／drift-hunt／muse）一律忽略並印 `[EXTRA-DIRS-IGNORED: gemini]`，讀取範圍由派發單裡的 `SCAN_ROOTS：` 管——那是**讀取紀律、不是隔離牆**（agy 的 `permissions.allow` 只授權、不畫界；`permissions.deny` 真的會擋它點名的路徑，被擋的讀取直接讓席位 exit 3。見 `skills/about/references/council.md` 的誠實邊界） |
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
@@ -129,12 +129,12 @@ gemini extensions link $stage
 | `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用自動 Luna→Terra 階梯、只跑該模型一次。它是使用者明確驗證特定模型時的例外，**僅供臨時使用、MUST NOT 常駐** |
 | `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由固定「`gpt-6-luna:xhigh` → `gpt-5.6-terra:xhigh`」。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由在 `--tier normal`（預設）固定「`gpt-6-luna:xhigh` → `gpt-5.6-terra:xhigh`」，`--tier easy` 兩級改 `medium`，`--tier saver` 兩級改 `max`。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
 | `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_CLAUDE_ARM_API_KEY` | `""`（未設） | claude 臂改吃**訂閱附的 Claude Platform API 額度**：設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 臂的 Headroom 預檢（codex 臂不受影響）。process env 查無會回查 User 層註冊表（桌面 app 的 session 繼承不到 User 層 env，只設 env 會判成未設＝照扣訂閱）；設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth。席位用的模型與思考深度不吃這裡，由 council pin（見 `skills/about/references/council.md`） |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑；CLI `--route-ssot <絕對路徑>` 直接覆寫本變數。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 
-CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`）：muse 是發想（非審查），
+CLI 覆寫（`--command`/`--min-chars`/`--early-fail-s`/`--tier`/`--model`/`--effort`；`--quota` 唯讀列各臂剩餘額度）：muse 是發想（非審查），
 `/sle:muse` 只要傳 `--command muse`，council.py 就自動等同 `--prompt-limit 0`＋`--min-chars 0`（免 weak verdict 降級）＋`--early-fail-s 0`（muse 會呼叫工具深挖、
 期間無 stdout、免 60s 早夭誤殺）；`--command muse` 也讓 live/trace 檔名帶前綴、log rec 帶 `command` 欄位，供
 `/sle:review`/`/sle:drift-hunt` 合併時過濾掉並行跑的 muse 行。`--command` 預設 `review`（向後相容，

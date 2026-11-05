@@ -26,7 +26,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 - claude：`claude -p --output-format stream-json --verbose --no-session-persistence
   --model sonnet --effort xhigh` 吃 stdin，事件即時 tee 到 live log，
   最後一行 result envelope 作 verdict；owned process lease 保證中止時連子孫一起收回。
-  模型與 effort 由 `CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT` 釘死，不吃駕駛 ~/.claude/settings.json。
+  模型與 effort 釘死（預設 `CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`，`--tier easy|hard|saver` 或 `--model`／`--effort` 換成 `TIERS` 表或明指的值），不吃駕駛 ~/.claude/settings.json。
 
 ## 時間型截斷（2026-09-29 起只剩一種）
 三臂都**沒有總時長上限**：只要 live log／stdout 事件在長，就一直跑到做完。唯一的時間型截斷是
@@ -116,6 +116,9 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
     python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
     python council.py --arm codex  --prompt-file MUSE.md --command muse
     python council.py --merge-log [--cwd DIR]
+    python council.py --quota                      # 唯讀列各臂剩餘額度與 suggest（不花額度）
+    python council.py --arm codex --prompt-file PROMPT.md --tier {easy,normal,hard,saver}
+    python council.py --arm gemini --prompt-file PROMPT.md --model <agy 代號>   # 明指，優先於環境變數與 tier
     python council.py --self-check
 
 主代理在 skills/{review,drift-hunt,muse,autopilot}/SKILL.md 內派發（autopilot 為決策諮詢、沿用 --command review，已知限制＝trace 身分與一般 review 混用）；雙臂並行用 background Bash + TaskOutput
@@ -1964,7 +1967,7 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command5
 
     # 48. 自動路由紅線：唯一內建階梯為「Luna/xhigh → Terra/xhigh」，manifest 不得塞模型名。
-    _model_name_pattern = re.compile(r"gpt-(5\.6|6)-(luna|terra|sol)\b")
+    _model_name_pattern = re.compile(r"gpt-(5\.6|6)-(luna|terra|sol)\b|gemini-[0-9]|argon\b|\bopus\b|\bsonnet\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
@@ -2041,7 +2044,7 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command_48b
     for _manifest_rel in (
         ".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
-        "gemini-extension.json", "plugin.json",
+        "gemini-extension.json", "plugin.json", ".claude-plugin/marketplace.json",
     ):
         _manifest_path = _repo_root / _manifest_rel
         if _manifest_path.exists():
@@ -3878,12 +3881,133 @@ def _self_check() -> int:
         assert _ag[_ag.index("--model") + 1] == "gemini-pin-x", "99j：SLE_GEMINI_MODEL 優先於 tier"
         council_arms.SLE_CODEX_MODEL = "pin-m"
         assert council_arms._ladder_rungs_for("codex") == [("pin-m", "")], "99k：codex pin 優先於 tier"
+        council_arms.SLE_CODEX_MODEL = ""
+        council_arms.TIER = "easy"
+        council_arms.SLE_CODEX_REASONING_EFFORT = "low"
+        assert all(e == "low" for _, e in council_arms._ladder_rungs_for("codex")), "99l：環境變數 effort 優先於 easy tier"
     finally:
         (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
          council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT) = _t99, _g99, _c99, _e99
 
+    # 100：--quota 的建議判定、saver tier、--model／--effort 明指。
+    _qc, _qa = council_arms._quota_codex, council_arms._quota_agy
+    _t100, _g100, _co, _ce = (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
+                              council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT)
+    try:
+        council_arms._quota_codex = lambda: {"remaining": 0.2}
+        council_arms._quota_agy = lambda: {"groups": [{"remaining": 0.0}, {"remaining": 0.29}, {"remaining": 0.3}, {"remaining": None}]}
+        _rep = council_arms.quota_report()
+        assert _rep["codex"]["suggest"] == "saver", "100a：<30% 建議 saver"
+        assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "saver", "by-difficulty", "unknown"], "100b：agy 各群組獨立判定"
+        assert _rep["claude"]["suggest"] == "unknown", "100c：claude 查不到＝unknown（照難度）"
+        council_arms.SLE_GEMINI_MODEL = ""
+        council_arms.TIER = "saver"
+        assert council_arms._ladder_rungs_for("codex")[0][1] == "max", "100d：saver 的 codex effort＝max、模型不變"
+        _av = council_arms._claude_argv("claude")
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "100e：saver 的 claude"
+        council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT = "opus", "high"
+        _av = council_arms._claude_argv("claude")
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "high"), "100f：--model/--effort 明指優先於 tier"
+    finally:
+        council_arms._quota_codex, council_arms._quota_agy = _qc, _qa
+        (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
+         council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT) = _t100, _g100, _co, _ce
+
+    # 101：--quota 真函式吃壞輸入不崩、codex 取緊視窗與過期視窗；--model／--effort 明指接線（不 stub 解析本體）。
+    import tempfile
+    import types as _types
+    _sh, _rb, _run, _cl = (council_arms._safe_home, council_arms._resolve_trusted_binary,
+                           council_arms.subprocess.run, council_arms.CODEX_CLI_EFFORT)
+    _env101 = (council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.SLE_GEMINI_MODEL,
+               council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT, council_arms.TIER)
+    try:
+        with tempfile.TemporaryDirectory() as _td:
+            _day = Path(_td) / ".codex" / "sessions" / "2026" / "11" / "06"
+            _day.mkdir(parents=True)
+            _now = time.time()
+
+            def _rollout(*rls: object) -> None:
+                _lines = ['not json "rate_limits"', json.dumps({"payload": None, "x": '"rate_limits"'})]
+                _lines += [json.dumps({"payload": {"rate_limits": r}}) for r in rls]
+                (_day / "rollout-a.jsonl").write_text("\n".join(_lines), encoding="utf-8")
+
+            council_arms._safe_home = lambda: _td
+            _rollout({"primary": {"used_percent": 40, "resets_at": _now + 999},
+                      "secondary": {"used_percent": 90, "resets_at": _now + 999}})
+            _q = council_arms._quota_codex()
+            assert _q["remaining"] == 0.1 and _q["window"] == "secondary", f"101a：兩視窗取較緊的，got {_q}"
+            _rollout({"primary": {"used_percent": 40, "resets_at": _now + 999},
+                      "secondary": {"used_percent": 100, "resets_at": _now - 10}})
+            assert council_arms._quota_codex()["remaining"] == 0.6, "101b：resets_at 已過的視窗視為重置、不留死鎖"
+            _rollout({"primary": {"used_percent": "40"}}, {"primary": None})
+            assert council_arms._quota_codex()["remaining"] is None, "101c：型別壞的快照＝unknown、不崩"
+
+        council_arms._resolve_trusted_binary = lambda name, env_path=None: "agy"
+
+        def _fake_agy(out: str):
+            council_arms.subprocess.run = lambda *a_, **k_: _types.SimpleNamespace(stdout=out)
+
+        for _bad in ("[]", "null", '{"command":null}', '{"command":{"data":{"groups":"x"}}}', "oops"):
+            _fake_agy(_bad)
+            assert council_arms._quota_agy()["remaining"] is None, f"101d：壞輸出 {_bad!r} 要回 unknown"
+        _fake_agy(json.dumps({"command": {"data": {"groups": [
+            {"name": "A", "buckets": [{"remaining_fraction": "x"}, {"remaining_fraction": 0.5, "window": "weekly"},
+                                      {"remaining_fraction": 0.1, "window": "5h", "disabled": True}]},
+            {"buckets": None}, "zz"]}}}))
+        _g = council_arms._quota_agy()["groups"]
+        assert _g[0]["remaining"] == 0.5 and _g[1]["remaining"] is None, f"101e：disabled 不算、缺欄位不崩，got {_g}"
+    finally:
+        council_arms._safe_home, council_arms._resolve_trusted_binary = _sh, _rb
+        council_arms.subprocess.run, council_arms.CODEX_CLI_EFFORT = _run, _cl
+    try:
+        _ca = council_arms
+        _ns = lambda **k: _types.SimpleNamespace(**{"arm": "codex", "model": "", "effort": "", "tier": "normal", **k})  # noqa: E731
+        _ca.SLE_CODEX_MODEL = _ca.SLE_CODEX_REASONING_EFFORT = _ca.SLE_GEMINI_MODEL = ""
+        _ca.TIER = "normal"
+        assert _apply_cli_pin(_ns(effort="low")) is None
+        assert all(e == "low" for _, e in _ca._ladder_rungs_for("codex")), "101f：--effort 在 normal 也要蓋過階梯自帶值"
+        _ca.CODEX_CLI_EFFORT = _ca.SLE_CODEX_REASONING_EFFORT = ""
+        assert _apply_cli_pin(_ns(model="m-x")) is None
+        assert _ca._ladder_rungs_for("codex") == [("m-x", "xhigh")] and _ca.SLE_CODEX_REASONING_EFFORT == "xhigh", \
+            "101g：只給 --model 要補 effort（不可退回 ~/.codex/config.toml）"
+        assert "gpt" in (_apply_cli_pin(_ns(arm="gemini", model="gpt-oss-120b-medium")) or ""), "101h：gemini 席位擋 gpt"
+        assert _apply_cli_pin(_ns(arm="gemini", model="claude-sonnet-5-5-high")) is None and _ca.SLE_GEMINI_MODEL == "claude-sonnet-5-5-high", "101i：gemini 席位可用 claude 家族"
+        assert _apply_cli_pin(_ns(arm=None, model="opus", effort="high")) is None and _ca._claude_pin() == ("opus", "high"), "101j：--live-arm（無 --arm）走 claude 覆寫"
+    finally:
+        (council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.SLE_GEMINI_MODEL,
+         council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT, council_arms.TIER) = _env101
+        council_arms.CODEX_CLI_EFFORT = _cl
+
     print("council.py self-check OK")
     return EXIT_OK
+
+
+def _apply_cli_pin(a: argparse.Namespace) -> str | None:
+    """`--model`／`--effort` 明指：優先於環境變數與 tier。回傳非空字串＝拒絕（理由）。
+    codex：模型走既有 pin 通道（SLE_CODEX_MODEL）；pin 時 `_codex_argv` 只讀 SLE_CODEX_REASONING_EFFORT，
+    所以沒給 effort 時補 環境變數 ＞ tier ＞ 階梯第一級，避免退回使用者 ~/.codex/config.toml 的 effort。
+    gemini：使用者 2026-11-06 定案可用 claude 家族、不可用 gpt（agy 的 Claude and GPT 群組共用額度）。"""
+    if not (a.model or a.effort):
+        return None
+    arm = a.arm or "claude"  # --live-arm 沒帶 --arm：探針跑的是 claude 臂
+    if arm == "codex":
+        ca = council_arms
+        ca.CODEX_CLI_EFFORT = a.effort
+        if a.model:
+            ca.SLE_CODEX_MODEL = a.model
+            ca.SLE_CODEX_REASONING_EFFORT = (a.effort or ca.SLE_CODEX_REASONING_EFFORT
+                                             or ca.TIERS[a.tier]["codex_effort"] or ca.DEFAULT_MODEL_LADDER[0][1])
+        elif a.effort:
+            ca.SLE_CODEX_REASONING_EFFORT = a.effort
+    elif arm == "gemini":
+        if a.model.strip().lower().startswith("gpt"):
+            return f"gemini 席位不可用 gpt 系列模型（--model {a.model}）"
+        council_arms.SLE_GEMINI_MODEL = a.model or council_arms.SLE_GEMINI_MODEL
+        if a.effort:
+            print("[EFFORT-IGNORED: gemini] agy 的思考程度是模型名後綴，--effort 不生效", file=sys.stderr)
+    else:
+        council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT = a.model, a.effort
+    return None
 
 
 def main() -> int:
@@ -3910,9 +4034,12 @@ def main() -> int:
     ap.add_argument("--command", type=_normalize_command, choices=sorted(COUNCIL_COMMANDS), default="review",
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
-    ap.add_argument("--tier", choices=["easy", "normal", "hard"], default="normal",
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最聰明模型與最高思考程度；"
-                         "不帶＝normal＝分級前的行為。準則見 skills/about/references/council.md")
+    ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default="normal",
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最聰明模型與最高思考程度；saver＝該臂剩餘額度 <30% "
+                         "時用新一代便宜模型＋最高思考；不帶＝normal＝分級前的行為。準則見 skills/about/references/council.md")
+    ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
+    ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
+    ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("--live-arm", action="store_true",
@@ -3924,6 +4051,14 @@ def main() -> int:
     a = ap.parse_args()
     if a.self_check:
         return _self_check()
+    if a.quota:
+        print(json.dumps(council_arms.quota_report(), ensure_ascii=False, indent=2))
+        return EXIT_OK
+    council_arms.TIER = a.tier  # 必須早於 --live-arm 早退，否則探針永遠只跑 normal
+    bad_pin = _apply_cli_pin(a)
+    if bad_pin:
+        print(f"[PIN-REFUSED] {bad_pin}（不派臂、不算輪、不是臂故障）", file=sys.stderr)
+        return EXIT_UNAVAILABLE
     try:
         cwd = _checked_cwd_arg(a.cwd)
     except _ArmUnavailable as exc:
@@ -3936,7 +4071,6 @@ def main() -> int:
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
     council_arms.COMMAND = a.command
-    council_arms.TIER = a.tier
     if a.command == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
         a.min_chars = 0 if a.min_chars is None else a.min_chars

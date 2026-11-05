@@ -29,10 +29,10 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
    - **終驗**（第三關最後一步）：收尾 drift-hunt 處置完後，派一個沒寫過結論的全新 context 子代理（優先 `verifier`），給它逐條回覆表、交付檔（結果檔與本次新建或更新的卡）與原始輸出路徑，要它：①逐條確認採納的 finding 真的照寫的改了；②逐條拿交付檔裡的數字對原始輸出；③列出外部臂沒審過的新宣稱。報告要有單獨一整行 `終驗：PASS` 或 `終驗：FAIL`（不寫「PASS→FAIL」之類）、「已讀證據」段，且要提到每個交付檔；存檔後用 `final-check` 登記（逐條回覆表自動列入交付檔，`<run>` 底下其他檔不要列）。FAIL 就修完重驗；有沒審過的新宣稱，把那段送雙臂 delta review 再終驗，這輪不佔第二關上限，也不用再補收尾 drift-hunt（除非又改了別的文件）。登記 PASS 後交付檔不再改，之後的發現寫進不列入交付檔的 `<run>/known-risks.md`。理由：回溯 11 次 goal，最後一輪處置後的修改 11/11 沒人再審；10/17 審了 3 輪後，約 85 個主張裡仍有 15 個數字對不上，是逐條核對抓到的。
    - 上限用完仍有問題就不再開輪：寫進已知風險，該題標 exploratory。gemini 幾乎每輪都報 Critical，「零 Critical」不能當停止條件；收斂由主代理逐條判「新的、成立的、會改結論的」。
    - muse 只給角度不放行，席位與挑戰內容記進 run/work log；岔路與卡住時叫的 muse 不計入上限。
-   - 一臂掛掉（額度用完、逾時、格式不合）**一定要**照 council.md 派子代理補位並登記，不能只剩單臂就往下。
+   - 一臂掛掉**一定要**照 council.md 處置並登記，不能只剩單臂就往下：額度牆先 `--quota` 換同臂別的額度群組重派，整臂用完才派子代理補位；逾時、格式不合等其他失敗走降級階梯（補跑一次真 CLI，仍失敗才補位）。
    - 卡點題也要過第二關：把卡點與失敗證據送一輪雙臂 review，審卡點理由與兩條替代路線夠不夠。
 3. **審查帳用工具蓋章。** council.py 每次呼叫都會寫 `<cwd>/.rsx/run/council/log.<arm>.jsonl`；`check_goal_ledger.py` 只讀這份 log 與自己的凍結紀錄，接收者自己寫的字不算。它靠 council 記的欄位分類與驗格式：
-   - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。每個臂依題目難度可加 `--tier easy|normal|hard`（準則見 council.md；不帶＝normal）。
+   - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。每個臂派前先 `--quota`，剩餘 <30% 加 `--tier saver`（easy 題維持 easy），其餘依題目難度加 `--tier easy|normal|hard`（準則見 council.md；不帶＝normal）。
    - muse／review 的 prompt **第一行就寫** `本輪題號：題1 題3`，自成一行，不要包在句子或標題裡（2026-10-24 試跑：混在其他文字裡被判沒標，muse 白跑一次）（可寫 `題1–3`，題號跟標頭同一行），只列本輪審的題；背景段提到的題號不算，沒這行就記「未標題號」。
    - 逐題、逐席位檢查（派發先後、平行派發都不影響）：每題要有自己的 `freeze`（標籤寫題號；一份標準管多題就全列）；凍結前該題要有兩個席位審完的 muse 與 review；凍結後該題要有兩個席位都到的結論 review 至少一次；第一次凍結前要有兩個席位審完的 drift-hunt，每題凍結後的 review 兩席位都派出後，要再有兩個席位的收尾 drift-hunt；最後一筆終驗要是 PASS、晚於所有 review 與 drift-hunt，終驗後交付檔不得再改。
    - 席位＝臂；一臂掛掉時登記過的補位算那個臂。

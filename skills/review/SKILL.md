@@ -11,12 +11,12 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 ## 中心思想
 
 1. **不自審**：審查臂必須是主代理以外的兩個不同來源（依 `council-arm-routing` 選）。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫；`council.py` 本身沒有 `--arm both`，兩者同名不同義。
-1b. **依難度選模型**：呼叫每個單臂都帶 `--tier easy|normal|hard`（兩臂同值），準則見 [council.md](../about/references/council.md)；不帶＝`normal`。
+1b. **依額度與難度選模型**：派臂前先跑 `council.py --quota`；剩餘 <30% 的臂帶 `--tier saver`（easy 題維持 easy），其餘依題目難度帶 `--tier easy|normal|hard`；某臂額度群組用完就用 `--model` 換別組模型。準則見 [council.md](../about/references/council.md)；不帶＝`normal`。
 2. **讓審查者自己讀檔**：給絕對路徑清單、改動摘要與 focus，不貼全文；每席回 `PROCEED`／`CONDITIONAL`／`FAIL`，附 Critical／Major／Minor、`file:line` 與已讀證據。
 3. **任何席位的嚴重疑慮未解就不放行**：單臂 Critical 也擋（plan 累計三輪用完的例外照 plan「收斂時的風險分流」）；`COMPLETED` 只代表流程跑完，放行要看 `verdicts` 每一席。
 4. **兩臂意見不同，把分歧攤給使用者**：不取平均、不挑比較寬鬆的那席。被 plan／ship 呼叫時，把分歧與整合判斷寫進回傳結果，由呼叫方決定怎麼處理。
 5. **使用者顯式指定單臂而那臂壞了，直接報錯**：回 `status: PAUSE`、`pause_reason: required-review-seats-unavailable`，附該臂的 exit 與錯誤訊息，建議改用 `--arm auto`；不自動降級、不換人，指定就是信任那一臂。
-6. **補位不冒充**：`auto`／`both` 時外部臂掛了，**先照 council.md 的階梯對該臂補跑一次真 CLI**（只一次、不計輪次；真 CLI 才是原本那個獨立席位），仍失敗才派 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`），回報中標明是補位；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
+6. **補位不冒充**：`auto`／`both` 時外部臂掛了：**若是額度牆，不原樣重跑**，先 `--quota` 換同臂別的額度群組／模型重派（gemini 席位可換 `claude-*`、不可換 `gpt-*`，換了要標明同源），**該臂所有群組都用完**才派 subagent；其他失敗**先照 council.md 的階梯對該臂補跑一次真 CLI**（只一次、不計輪次；真 CLI 才是原本那個獨立席位） 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`），回報中標明是補位；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
 
 ## 怎麼做
 
