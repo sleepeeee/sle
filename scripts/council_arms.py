@@ -292,13 +292,13 @@ COMMAND = "review"
 # 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／
 # SLE_GEMINI_MODEL）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
 # gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort。codex 只調 effort、不動階梯順序；
-# codex_effort=None＝沿用階梯自帶值；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
+# codex_effort=None＝沿用階梯自帶值（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
 TIER = "normal"
 TIERS = {
     "easy":   {"claude": ("sonnet", "medium"), "codex_effort": "medium", "gemini": "gemini-3.8-flash-medium"},
     "normal": {"claude": None,                 "codex_effort": None,     "gemini": ""},
-    "hard":   {"claude": ("opus", "max"),      "codex_effort": None,     "gemini": "gemini-4-argon-high"},
+    "hard":   {"claude": ("opus", "max"),      "codex_effort": "max",    "gemini": "gemini-4-argon-high"},
     # saver：該臂剩餘額度 <30% 時用「新一代但便宜」的模型、思考開到最高（`--quota` 的 suggest 欄會建議）。
     # claude 的 saver 與 normal 相同（使用者 2026-11-06 定案 sonnet/xhigh）：它只對 hard 題省錢（opus→sonnet）。
     # gemini 的 saver 只是預設候選：該群組若已 exhausted，主代理要改用 `--model` 指派還有額度的群組。

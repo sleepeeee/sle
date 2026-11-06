@@ -77,7 +77,7 @@ codex 臂未 pin 模型時走自動降級階梯（gpt-6-luna → Terra，第一�
 **claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `TIERS` 表的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
 
 **難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶＝`normal`＝分級前的行為。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）。
-- `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回——claude 用 `opus/max`、gemini 用最強模型。codex 本來就最高級，不變。
+- `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回——claude 用 `opus/max`、gemini 用 `gemini-4-argon-high`、codex 維持 luna 但思考開到 `max`（normal 是 `xhigh`）。
 - `easy`：單檔小改、文件或文案、機械式重構、純確認事實——全臂降到 `medium`，省額度。
 - 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
 - 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。**`SLE_GEMINI_MODEL` 非空會讓 gemini 的分級整個失效**（實測 2026-11-06：它釘 `gemini-3.8-flash-high`，那組額度剛好用完），不要常駐。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。

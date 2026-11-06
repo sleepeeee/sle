@@ -1,7 +1,7 @@
 {
   "name": "sle",
-  "version": "0.8.91",
-  "description": "v0.8.91：gemini 臂自動換額度群組。council.py 對 --arm gemini 派出前先查 /quota 跳過已用完的群組，撞額度牆時自動換下一個模型（首選、依 tier 的後備、claude 家族殿後，不含 gpt），不再只靠主代理讀文字規則；SLE_GEMINI_AUTO_SWITCH=0 可關。修 gemini rung 模型殘留全域變數。review／drift-hunt／muse 的 skill 內嵌難度判斷準則（hard／easy／normal／saver）。承 0.8.90：--quota、--tier saver、--model／--effort；撞牆先換同臂群組，整臂用完才派補位子代理。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。",
+  "version": "0.8.92",
+  "description": "v0.8.92：--tier hard 時 codex 思考程度開到 max（原本與 normal 相同）。承 0.8.91：gemini 臂自動換額度群組。council.py 對 --arm gemini 派出前先查 /quota 跳過已用完的群組，撞額度牆時自動換下一個模型（首選、依 tier 的後備、claude 家族殿後，不含 gpt），不再只靠主代理讀文字規則；SLE_GEMINI_AUTO_SWITCH=0 可關。修 gemini rung 模型殘留全域變數。review／drift-hunt／muse 的 skill 內嵌難度判斷準則（hard／easy／normal／saver）。承 0.8.90：--quota、--tier saver、--model／--effort；撞牆先換同臂群組，整臂用完才派補位子代理。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。",
   "skills": "./skills/",
   "hooks": "./hooks/claude-codex-hooks.json"
 }

@@ -3873,6 +3873,7 @@ def _self_check() -> int:
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-medium", "99g：easy 的 gemini 模型"
         council_arms.TIER = "hard"
+        assert all(e == "max" for _, e in council_arms._ladder_rungs_for("codex")), "99h2：hard 的 codex effort＝max（比 normal 的 xhigh 更用力）"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "max"), "99h：hard 的 claude"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
