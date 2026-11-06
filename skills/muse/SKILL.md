@@ -25,8 +25,8 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
    > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
    ```
-   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse
-   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse
+   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse --tier <tier>
+   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse --tier <tier>
    ```
 
    派臂前**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度 <30% 且不是 easy → `saver`。gemini 臂撞額度牆時 `council.py` 會自動換下一個額度群組的模型（不含 gpt），不必手動，也不要因此改派子代理。先 `--quota`；剩餘 <30% 帶 `--tier saver`（easy 題維持 easy），其餘依題目難度加 `--tier easy|normal|hard`（準則見 [council.md](../about/references/council.md)；不帶＝normal）。

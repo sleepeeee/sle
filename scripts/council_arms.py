@@ -294,15 +294,15 @@ COMMAND = "review"
 # 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
 # 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／
 # SLE_GEMINI_MODEL）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
-# gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort。codex 只調 effort、不動階梯順序；
+# gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；agy 預設模型是上一代 3.8 Flash，所以 tier 一律明指最新一代（argon）。
 # codex_ladder=None＝用 MODEL_LADDER（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
 TIER = "normal"
 _LADDER_CHEAP = [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")]   # easy／saver：便宜模型開滿思考
 _LADDER_HARD = [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")]  # hard：Sol 主力，備援 Terra
 TIERS = {
-    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-medium"},
-    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": ""},
+    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-4-argon-low"},
+    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": "gemini-4-argon-medium"},
     "hard":   {"claude": ("opus", "max"),      "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-argon-high"},
     # saver：該臂剩餘額度 <30% 時用「新一代但便宜」的模型、思考開到最高（`--quota` 的 suggest 欄會建議）。
     # claude 的 saver 與 normal 相同（使用者 2026-11-06 定案 sonnet/xhigh）：它只對 hard 題省錢（opus→sonnet）。
@@ -400,7 +400,8 @@ def _quota_agy() -> dict:
         if not isinstance(g, dict):
             continue
         name = str(g.get("name") or "?")
-        buckets = [b for b in (g.get("buckets") or []) if isinstance(b, dict) and not b.get("disabled")]
+        raw_buckets = g.get("buckets")
+        buckets = [b for b in (raw_buckets if isinstance(raw_buckets, list) else []) if isinstance(b, dict) and not b.get("disabled")]
         fracs = [b["remaining_fraction"] for b in buckets if _is_num(b.get("remaining_fraction"))]
         rem = min(fracs) if fracs else None  # 週限與 5 小時限取較緊的
         out.append({"group": name, "models": _AGY_GROUP_MODELS.get(name, "?"),
@@ -423,7 +424,7 @@ def quota_report() -> dict:
 GEMINI_RUNG: str | None = None  # run_arm 逐級設定本級模型（None＝沒走階梯，退回 pin／tier）
 GEMINI_AUTO_SWITCH = os.environ.get("SLE_GEMINI_AUTO_SWITCH", "1") != "0"  # 設 0 關閉自動換額度群組
 _AGY_DEFAULT_MARK = "(unknown:agy-default)"
-_QUOTA_WALL_RE = re.compile(r"quota|credits?\s+balance|RESOURCE_EXHAUSTED|429", re.I)
+_QUOTA_WALL_RE = re.compile(r"quota|credits?\s+balance|RESOURCE_EXHAUSTED|\b429\b|rate.?limit|usage.?limit|too many requests", re.I)
 
 
 def _gemini_base() -> str:
@@ -441,31 +442,141 @@ def _agy_group(model: str) -> str:
     return "Gemini 4 Argon" if "argon" in m else "Claude and GPT models" if m.startswith(("claude", "gpt")) else "Gemini Models"
 
 
+_GEMINI_SUFFIX = {"easy": "low", "normal": "medium", "hard": "high", "saver": "high"}  # 思考程度是模型名後綴
+
+
 def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """gemini 臂自動換額度群組（agy 各群組額度互相獨立）：首選（--model／環境變數／tier／agy 預設）之後，
-    依 tier 補同臂別組的模型當後備，並先用 `/quota` 跳過已 exhausted 的群組；撞額度牆時 run_arm 會換下一級。
+    """gemini 臂自動換額度群組（agy 各群組額度互相獨立）：首選（--model／環境變數／tier）之後，依 tier 補別組的
+    模型當後備，並先用 `/quota` 跳過已用完（remaining<=1%）的群組；撞額度牆時 run_arm 會換下一級。
     不含 gpt（使用者 2026-11-06 定案）；claude 家族殿後（同源，報告要註明）。這段寫成程式而不是只寫在文件，
     因為 2026-11-07 實測 agent 跑了 --quota 卻沒帶 --model、撞牆直接派子代理（文字規則不可靠）。
+    注意：`_quota_agy()` 的群組只有 remaining，沒有 suggest（suggest 是 quota_report 事後加的）——
+    2026-11-07 drift 抓到這裡原本讀 suggest＝死碼，而 self-check 的假資料自己帶了 suggest 所以沒紅。
     ponytail: 後備清單手維護，新模型上線要手改；查不到額度時不過濾（寧可多試一級）。"""
     if not GEMINI_AUTO_SWITCH:
         return rungs
-    suffix = "medium" if TIER == "easy" else "high"
-    pool = [f"gemini-4-argon-{suffix}", f"gemini-3.8-flash-{suffix}", "claude-opus-5-5-high" if TIER == "hard" else f"claude-sonnet-5-5-{suffix}"]
-    if TIER != "hard":
-        pool[0], pool[1] = pool[1], pool[0]  # 非 hard：便宜的 flash 先、argon 次之
+    sfx = _GEMINI_SUFFIX[TIER]
+    argon, flash = f"gemini-4-argon-{sfx}", f"gemini-3.8-flash-{sfx}"
+    claude_m = "claude-opus-5-5-high" if TIER == "hard" else f"claude-sonnet-5-5-{sfx}"
+    pool = [flash, argon, claude_m] if TIER == "saver" else [argon, flash, claude_m]  # saver：先用另一組額度
     cands: list[str] = []
     for m in [rungs[0][0] if rungs else ""] + pool:
-        if m and m != _AGY_DEFAULT_MARK and m.lower().startswith("gpt"):
+        if m.lower().startswith("gpt"):
             continue
         if m not in cands:
             cands.append(m)
     groups = _quota_agy().get("groups")
     if isinstance(groups, list):
-        dead = {g.get("group") for g in groups if isinstance(g, dict) and g.get("suggest") == "exhausted"}
-        alive = [m for m in cands if _agy_group(m) not in dead]
+        dead = {g.get("group") for g in groups if isinstance(g, dict) and _is_num(g.get("remaining")) and g["remaining"] <= 0.01}
+        alive = [m for m in cands if _agy_group("" if m == _AGY_DEFAULT_MARK else m) not in dead]
         if alive:
             cands = alive
     return [(m or _AGY_DEFAULT_MARK, "") for m in cands]
+
+
+# ---- 模型世代檢查（--quota 與派臂時印出）：程式寫死的模型名會過期，這裡用本機實際清單對照。
+_MODEL_RE = re.compile(r"^(?P<vendor>[a-z]+)-(?:(?P<fam1>[a-z]+)-(?P<v1>\d+(?:-\d+)*)|(?P<v2>\d+(?:\.\d+)*)-(?P<fam2>[a-z]+))"
+                       r"(?:-(?:low|medium|high|xhigh|max))?$")
+
+
+def _parse_model(m: str):
+    x = _MODEL_RE.match(m.lower())
+    if not x:
+        return None
+    return x["vendor"], x["fam1"] or x["fam2"], tuple(int(n) for n in re.split(r"[.-]", x["v1"] or x["v2"]))
+
+
+def _available_models() -> dict[str, list[str]]:
+    """本機實際可用的模型代號：codex 讀 ~/.codex/models_cache.json（visibility=list），agy 跑 `agy models`。"""
+    out: dict[str, list[str]] = {"codex": [], "gemini": []}
+    try:
+        d = json.loads((Path(_safe_home() or ".") / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
+        out["codex"] = [m["slug"] for m in d.get("models", []) if isinstance(m, dict) and m.get("visibility") == "list" and m.get("slug")]
+    except (OSError, ValueError):
+        pass
+    agy = _resolve_trusted_binary("agy")
+    if agy:
+        try:
+            cp = subprocess.run([agy, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=20, env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+            out["gemini"] = [ln.split()[0] for ln in cp.stdout.splitlines() if ln.strip() and not ln.startswith("Fetching")]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return out
+
+
+def models_check(used: list[str], available: list[str]) -> list[dict]:
+    """對每個要用的模型：同廠牌同系列有更高版本＝stale（該換）；同廠牌有更新一代但不同系列＝older-generation（提醒）。"""
+    parsed = [(a_, _parse_model(a_)) for a_ in available]
+    parsed = [(n, p_) for n, p_ in parsed if p_]
+    res = []
+    for m in used:
+        pm = _parse_model(m)
+        if not pm or not parsed:
+            continue
+        vendor, fam, ver = pm
+        same = sorted({n.rsplit("-", 1)[0] if n.rsplit("-", 1)[-1] in ("low", "medium", "high", "xhigh", "max") else n
+                       for n, p_ in parsed if p_[0] == vendor and p_[1] == fam and p_[2] > ver})
+        newest = max((p_[2] for n, p_ in parsed if p_[0] == vendor), default=ver)
+        if same:
+            res.append({"model": m, "status": "stale", "newer": same})
+        elif newest > ver:
+            gen = sorted({n.rsplit("-", 1)[0] if n.rsplit("-", 1)[-1] in ("low", "medium", "high", "xhigh", "max") else n
+                          for n, p_ in parsed if p_[0] == vendor and p_[2] == newest})
+            res.append({"model": m, "status": "older-generation", "newest_generation": gen})
+    return res
+
+
+def models_report() -> dict:
+    """`--quota` 附帶：目前寫死在程式裡的模型，逐一對照本機實際清單（stale／older-generation 才列出）。"""
+    av = _available_models()
+    codex = list(dict.fromkeys([m for m, _ in DEFAULT_MODEL_LADDER] + [m for t in TIERS.values() for m, _ in (t["codex_ladder"] or [])]))
+    gem = list(dict.fromkeys([t["gemini"] for t in TIERS.values() if t["gemini"]]))
+    return {"codex": models_check(codex, av["codex"]), "gemini": models_check(gem, av["gemini"]),
+            "note": "空陣列＝全部是同廠牌最新一代；stale＝同系列有更新版（請更新 TIERS）；older-generation＝同廠牌有更新一代"}
+
+
+def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
+    """派臂前在 stderr 印計畫：難度、模型階梯、剩餘額度、過期模型。目的是讓主代理「看得到」而不是靠它記得先跑 --quota
+    （2026-11-07 drift：一般派臂沒有任何額度與難度提示）。全程 best-effort，任何例外都吞掉不擋派臂。"""
+    try:
+        if tier_defaulted:
+            print(f"[TIER-DEFAULTED] 沒帶 --tier，用 normal。請先判斷題目難度再派：設計取捨／跨多檔／安全／被打回過→hard；"
+                  f"單檔小改／文件／純確認事實→easy；其餘 normal；額度 <30% 且非 easy→saver", file=sys.stderr)
+        if arm == "codex":
+            rungs = _ladder_rungs_for("codex")
+        elif arm == "gemini":
+            rungs = _gemini_expand(_ladder_rungs_for("gemini"))
+        else:
+            rungs = [_claude_pin()]
+        print(f"[PLAN: {arm} tier={TIER}] " + " → ".join(f"{m or _AGY_DEFAULT_MARK}" + (f"/{e}" if e else "") for m, e in rungs), file=sys.stderr)
+        low = []
+        if arm == "codex":
+            q = _quota_codex()
+            r = q.get("remaining")
+            print(f"[QUOTA: codex] " + ("不明" if r is None else f"剩餘 {r:.0%}（快照 {q.get('age_s', '?')}s 前）"), file=sys.stderr)
+            if r is not None and r < QUOTA_SAVER_BELOW:
+                low.append(f"codex {r:.0%}")
+        elif arm == "gemini":
+            for g in _quota_agy().get("groups", []):
+                r = g.get("remaining")
+                used = any(_agy_group("" if m == _AGY_DEFAULT_MARK else m) == g.get("group") for m, _ in rungs)
+                if used:
+                    print(f"[QUOTA: agy/{g.get('group')}] " + ("不明" if r is None else f"剩餘 {r:.0%}"), file=sys.stderr)
+                    if r is not None and r < QUOTA_SAVER_BELOW:
+                        low.append(f"agy/{g.get('group')} {r:.0%}")
+        else:
+            print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
+        if low and TIER not in ("saver", "easy"):
+            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 30%：建議改 --tier saver（目前 tier={TIER} 仍照用）", file=sys.stderr)
+        av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
+        for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av):
+            if item["status"] == "stale":
+                print(f"[MODEL-STALE] {item['model']} 已有更新版 {item['newer']}，請更新 TIERS／階梯", file=sys.stderr)
+            else:
+                print(f"[MODEL-OLDGEN] {item['model']} 不是同廠牌最新一代（最新一代：{item['newest_generation']}）", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 — 提示失敗不能擋派臂
+        print(f"[ANNOUNCE-FAILED] {exc}", file=sys.stderr)
 
 
 WRITABLE_COMMANDS = frozenset({"ship"})
@@ -1512,6 +1623,8 @@ def _gemini_argv(
         workspace_dirs = [str(cwd), *SLE_GEMINI_EXTRA_DIRS]
     for _dir in workspace_dirs:
         argv += ["--add-dir", _dir]
+    if _gemini_model().lower().startswith("gpt"):
+        raise _ArmUnavailable(f"gemini 席位不可用 gpt 系列模型（{_gemini_model()}）")
     if _gemini_model():
         argv += ["--model", _gemini_model()]
     # 不傳 `--print-timeout`（agy 預設 0＝等到 turn 結束）：傳了就是 agy 自己的總時長上限，
@@ -2248,7 +2361,9 @@ def _run_rung(
         # 閒置／哨兵／turn.failed）的 result 不進 retry。design D2a：MUST NOT 用
         # `not result.in_flight` 當前置條件——`_run_one` 派工前一律把 in_flight 設真，
         # 這個守衛恆假，會讓 rate-limit 重試永遠不會發生（本 change 修復的三個死碼之一）。
-        if result.exit != 0 and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
+        # gemini 額度牆（Resets in 23h…）等多久都一樣：不做同模型重試，直接交給 run_arm 換額度群組。
+        gemini_wall = arm == "gemini" and bool(_QUOTA_WALL_RE.search((result.raw_stderr or "") + (result.turn_failed_reason or "")))
+        if result.exit != 0 and not gemini_wall and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
             if RATE_LIMIT_RETRY_S > 0:
                 print(
                     f"[RATE-LIMIT: {arm}] 偵測到 rate-limit pattern、sleep {RATE_LIMIT_RETRY_S}s retry 1 次",
@@ -2443,13 +2558,21 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
             "stderr_head": _strip_terminal(result.raw_stderr or "")[:500],
             "turn_failed_reason": result.turn_failed_reason,
         })
-        if idx == len(rungs) - 1 or not _should_advance_rung(exit_code, result):
+        if idx == len(rungs) - 1:
             break
-        if arm == "gemini":  # gemini 只在撞額度牆時換級（其他失敗換模型也一樣會死）
-            wall_text = " ".join([result.raw_stderr or "", result.raw_stdout or "", result.turn_failed_reason or ""])
-            if not _QUOTA_WALL_RE.search(wall_text):
+        if arm == "gemini":
+            # gemini 只在撞額度牆時換級（其他失敗換模型也一樣會死）。不看分類結果：額度牆夾著部分答案時
+            # review／drift_hunt 會被判 weak、muse 會被判成功，若先看分類就永遠換不了級（drift 實測）。
+            wall_text = " ".join([result.raw_stderr or "", (result.raw_stdout or "")[-500:], result.turn_failed_reason or ""])
+            if result.exit == 0 or not _QUOTA_WALL_RE.search(wall_text):
                 break
+            dead_group = _agy_group("" if model == _AGY_DEFAULT_MARK else model)
+            rungs[idx + 1:] = [r for r in rungs[idx + 1:] if _agy_group("" if r[0] == _AGY_DEFAULT_MARK else r[0]) != dead_group]
+            if idx == len(rungs) - 1:
+                break  # 後備全在同一個已撞牆的群組
             print(f"[QUOTA-SWITCH: gemini] {model or _AGY_DEFAULT_MARK} 撞額度牆，換 {rungs[idx + 1][0]}", file=sys.stderr)
+        elif not _should_advance_rung(exit_code, result):
+            break
 
     assert result is not None  # rungs 至少一級，迴圈至少執行一次
     global GEMINI_RUNG

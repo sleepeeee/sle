@@ -1,5 +1,5 @@
 {
   "name": "sle",
-  "version": "0.8.93",
-  "description": "v0.8.93：codex 臂依難度換模型（使用者定案）：easy／saver 用便宜模型開滿思考、normal 與 hard 各用更強的模型，備援一律是另一個模型；取代 9/19 的一律 Luna。承 0.8.91：gemini 臂自動換額度群組。council.py 對 --arm gemini 派出前先查 /quota 跳過已用完的群組，撞額度牆時自動換下一個模型（首選、依 tier 的後備、claude 家族殿後，不含 gpt），不再只靠主代理讀文字規則；SLE_GEMINI_AUTO_SWITCH=0 可關。修 gemini rung 模型殘留全域變數。review／drift-hunt／muse 的 skill 內嵌難度判斷準則（hard／easy／normal／saver）。承 0.8.90：--quota、--tier saver、--model／--effort；撞牆先換同臂群組，整臂用完才派補位子代理。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。"
+  "version": "0.8.94",
+  "description": "v0.8.94：讓難度、額度、最新模型在派臂時『看得到、擋得住』。council.py 派臂前在 stderr 主動印出 tier（沒帶 --tier 會提醒）、實際模型階梯、剩餘額度與低額度建議、過時／非最新一代模型警告，不再靠 agent 記得先跑 --quota；--quota 附模型世代檢查。修 gemini 自動換額度群組的真實缺陷：預濾用完群組原本讀不存在的欄位（死碼）、額度牆比對式的字界符被寫成退格字元、同群組後備白撞、額度牆夾部分答案時不換級、gpt 禁令可被環境變數繞過。gemini 一律明指最新一代模型。autopilot／research-run／exp／ship／muse 補難度判斷準則與 --tier。承 0.8.93：codex 依難度換模型。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。"
 }

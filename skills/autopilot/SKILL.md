@@ -56,11 +56,11 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 `council.py` 沒有 `--arm both`，呼叫兩次單臂；監看與故障分診照 [council.md](../about/references/council.md)。這兩條走 `--command review`，所以 `autopilot-ask.md` **SHALL 列 `SCAN_ROOTS`**（絕對路徑根目錄、每行以路徑開頭），否則 `council.py` 直接 exit PAUSE 不派臂（那是閘門，不是臂故障、不補位）：
 
 ```
-python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review
-python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier>
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier>
 ```
 
-兩條派臂前先 `council.py --quota`，剩餘 <30% 的臂加 `--tier saver`（easy 題維持 easy），其餘依題目難度加 `--tier easy|normal|hard`（準則見 council.md；不帶＝normal）。
+兩條**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度 <30% 且不是 easy → `saver`。派臂前先 `council.py --quota`。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組，不必改派子代理。）
 
 採納與否記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議。兩臂都叫不起來就照降級階梯補位，補位也不行就記「本次無外部視角」自己決定，MUST NOT 寫成「已取得雙模型確認」。顧問建議改動使用者拍板的目標、不做項或權限邊界 → 記下來，維持原拍板。這些觸發條件沒有計數器，靠自律；失敗次數與根因判定要寫進收尾報告。
 

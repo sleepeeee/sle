@@ -76,11 +76,20 @@ codex 臂未 pin 模型時走自動降級階梯（依 `--tier`：normal＝Terra(
 
 **claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort xhigh`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `TIERS` 表的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
 
-**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶＝`normal`＝分級前的行為。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）。
+**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶會在 stderr 印 `[TIER-DEFAULTED]` 提醒、再用 `normal`。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）：
+
+| tier | codex | claude | gemini（agy，思考程度是模型名後綴） |
+|---|---|---|---|
+| easy | luna/max → terra/high | sonnet/medium | argon-low |
+| normal | terra/high → luna/max | sonnet/xhigh | argon-medium |
+| hard | sol/xhigh → terra/high | opus/max | argon-high |
+| saver | luna/max → terra/high | sonnet/xhigh | flash-high（另一組額度，上一代） |
+
+gemini 一律明指最新一代 argon（agy 不帶 `--model` 的預設是上一代 3.8 Flash）；`saver` 刻意改用 flash 是為了吃另一組額度。
 - `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回——claude 用 `opus/max`、gemini 用 `gemini-4-argon-high`、codex 用 `gpt-6.1-sol/xhigh`（備援 Terra/high）。easy 用 `luna/max`（便宜模型開滿思考）、normal 用 `terra/high`。
-- `easy`：單檔小改、文件或文案、機械式重構、純確認事實——全臂降到 `medium`，省額度。
+- `easy`：單檔小改、文件或文案、機械式重構、純確認事實——各臂降到較低思考（claude/gemini 較低、codex 用便宜的 luna 但開滿 `max`），省額度。
 - 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
-- 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。**`SLE_GEMINI_MODEL` 非空會讓 gemini 的分級整個失效**（實測 2026-11-06：它釘 `gemini-3.8-flash-high`，那組額度剛好用完），不要常駐。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。
+- 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。`SLE_GEMINI_MODEL` 非空會把 gemini 的**首選**釘死（分級失效），但撞額度牆時仍會換到後備群組（實測 2026-11-07：它釘 `gemini-3.8-flash-high`，那組額度用完，自動換成 `argon-high`）；仍不建議常駐，因為它會讓你一直用上一代模型。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。
 
 **依剩餘額度選模型（派臂前先跑一次）**：
 
@@ -90,7 +99,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 唯讀、不花額度、約 1–3 秒，印 JSON。每臂（agy 是每個額度群組）一筆 `remaining`（0–1）與 `suggest`：
 - `by-difficulty`（剩餘 ≥30%）：照上面的難度選 `--tier easy|normal|hard`。
-- `saver`（剩餘 <30%）：帶 `--tier saver`＝新一代便宜模型＋最高思考（codex `luna/max`、claude `sonnet/xhigh`、gemini `gemini-3.8-flash-high`）。**題目是 `easy` 就維持 `easy`，不因 <30% 升成 `saver`**（`saver` 的 effort 比 `easy` 高）。claude 的 `saver` 與 `normal` 相同，只對 `hard` 題省錢（opus→sonnet）。**gemini 臂別直接帶 `--tier saver`**：它預設指到 `gemini-3.8-*`，那組若已 exhausted 就直接撞牆，改用 `--model` 指派還有額度的群組。
+- `saver`（剩餘 <30%）：帶 `--tier saver`＝新一代便宜模型＋最高思考（codex `luna/max`、claude `sonnet/xhigh`、gemini `gemini-3.8-flash-high`）。**題目是 `easy` 就維持 `easy`，不因 <30% 升成 `saver`**。claude 的 `saver` 與 `normal` 相同，只對 `hard` 題省錢（opus→sonnet）。gemini 的 `saver` 用 flash（上一代、另一組額度）；該組若已 exhausted，`council.py` 會自動跳過並換下一組。
 - `exhausted`（≈0%）：這一組別用，換同臂別的群組（見下）。
 - `unknown`（查不到，claude 目前一律如此）：照難度，不當成沒額度。claude 臂的額度主代理可用 `get_usage` 工具自己查。
 
@@ -98,9 +107,11 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 **agy 的額度分三個互相獨立的群組**：Gemini Models（`gemini-3.8-*`）／Gemini 4 Argon（`gemini-4-argon-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組。主代理看 `--quota` 的群組表，**自己挑還有額度的群組的模型**，用 `--model <代號>` 帶出去（代號用 `agy models` 查，後綴就是思考程度，取 `high`）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」，Claude 開車時它不算獨立視角，不得當作異質席位放行依據。
 
-**gemini 臂自動換額度群組（2026-11-07 起寫在程式裡）**：`council.py --arm gemini` 派出前自動 `/quota`，跳過已 exhausted 的群組，撞額度牆時自動換下一個模型（順序：首選 → 依 tier 的後備 → claude 家族殿後，不含 gpt），stderr 會印 `[QUOTA-SWITCH: gemini]`；`SLE_GEMINI_AUTO_SWITCH=0` 可關。起因：實測 agent 跑了 `--quota` 卻沒帶 `--model`、撞牆直接派子代理，文字規則不可靠。codex／claude 臂沒有自動換（codex 兩級共用同一個額度），仍照下段處置。
+**派臂時 `council.py` 會在 stderr 主動印出（不必記得先跑 `--quota`）**：`[TIER-DEFAULTED]`（你沒帶 `--tier`，附判斷準則）、`[PLAN: <arm> tier=…]`（這次實際會用的模型階梯）、`[QUOTA: …]`（該臂剩餘額度）、`[QUOTA-LOW]`（<30% 且 tier 不是 saver／easy 時，建議改 saver）、`[MODEL-STALE]`（同系列有更新版模型，請更新 `TIERS`）、`[MODEL-OLDGEN]`（同廠牌有更新一代，例如 flash 3.8 對 argon 4；用在 saver 是刻意的）。`--quota` 的 `models` 欄一次列出所有寫死模型的世代檢查（對照 `agy models` 與 `~/.codex/models_cache.json`）。**看到這些行就照做：`[TIER-DEFAULTED]` 要補判斷難度重派，`[MODEL-STALE]` 要回報給使用者。**
 
-**撞額度牆時的處置（取代舊的「直接派子代理」；一般失敗仍走下面的降級階梯）**：臂回 429／`quota reached`／`credits balance too low`／`usage_limit`（可能是 exit 6，也可能落在 exit 3，看訊息文字不看 exit 碼）→ **不要原樣重跑同一支指令**，先 `--quota`，換同臂別的額度群組／別的模型用 `--model` 重派；該臂**所有**允許的群組都 ≈0% 才走補位子代理，且回報標明是補位。codex 未 pin 時 `run_arm` 內部已自動跑完 Luna、Terra 兩級才失敗，且兩級共用同一個帳號額度，所以 codex 撞牆沒有可換的同臂模型，直接補位。不要一撞牆就降級成子代理。
+**gemini 臂自動換額度群組（2026-11-07 起寫在程式裡）**：`council.py --arm gemini` 派出前自動 `/quota`，跳過剩餘 ≤1% 的群組，撞額度牆（訊息含 `quota`／`429`／`rate limit`／`usage_limit`／`credits balance`／`RESOURCE_EXHAUSTED`）時自動換下一個**不同額度群組**的模型（順序：首選 → 依 tier 的後備 → claude 家族殿後，不含 gpt；`--model gpt-*` 或環境變數 pin gpt 一律拒絕），stderr 會印 `[QUOTA-SWITCH: gemini]`；`SLE_GEMINI_AUTO_SWITCH=0` 可關（gpt 禁令不受影響）。起因：實測 agent 跑了 `--quota` 卻沒帶 `--model`、撞牆直接派子代理，文字規則不可靠。codex／claude 臂沒有自動換（codex 兩級共用同一個額度），仍照下段處置。
+
+**撞額度牆時的處置（取代舊的「直接派子代理」；一般失敗仍走下面的降級階梯）**：臂回 429／`quota reached`／`credits balance too low`／`usage_limit`（可能是 exit 6，也可能落在 exit 3，看訊息文字不看 exit 碼）→ **不要原樣重跑同一支指令**，先 `--quota`，換同臂別的額度群組／別的模型用 `--model` 重派；該臂**所有**允許的群組都 ≈0% 才走補位子代理，且回報標明是補位。codex 未 pin 時 `run_arm` 內部已自動跑完該 tier 的兩級才失敗，且兩級共用同一個帳號額度，所以 codex 撞牆沒有可換的同臂模型，直接補位。不要一撞牆就降級成子代理。
 
 **claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度（Max 5x 每月 US$100 促銷額度，2026-10-25 實測）：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
 
