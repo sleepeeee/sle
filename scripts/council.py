@@ -58,8 +58,9 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        `phase` 判準，見 `_should_advance_rung`。
 
 ## Codex 臂模型降級階梯
-自動階梯固定為 `gpt-6-luna:xhigh → gpt-5.6-terra:xhigh`（`max` = gpt-6-luna 支援的最高 reasoning
-effort）。第一級命中可換級失敗類別（exit
+自動階梯依 `--tier` 分級（對照表在 council_arms.py 的 `DEFAULT_MODEL_LADDER`／`TIERS`；2026-11-07 起）：
+normal `gpt-6.1-terra:high → gpt-6-luna:max`、easy／saver `gpt-6-luna:max → gpt-6.1-terra:high`、
+hard `gpt-6.1-sol:xhigh → gpt-6.1-terra:high`。第一級命中可換級失敗類別（exit
 3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試 Terra——沒有時間預算，
 不會因「第一級跑太久」而跳過第二級。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
@@ -1967,8 +1968,8 @@ def _self_check() -> int:
         council_arms._run_codex_json = _orig_run_codex_json5
         council_arms.COMMAND = _orig_command5
 
-    # 48. 自動路由紅線：唯一內建階梯為「Luna/xhigh → Terra/xhigh」，manifest 不得塞模型名。
-    _model_name_pattern = re.compile(r"gpt-(5\.6|6)-(luna|terra|sol)\b|gemini-[0-9]|argon\b|\bopus\b|\bsonnet\b")
+    # 48. 自動路由紅線：內建階梯依 tier 固定（normal＝Terra(6.1)/high → Luna/max），manifest 不得塞模型名。
+    _model_name_pattern = re.compile(r"gpt-(5\.6|6(\.1)?)-(luna|terra|sol)\b|gemini-[0-9]|argon\b|\bopus\b|\bsonnet\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
@@ -1979,17 +1980,17 @@ def _self_check() -> int:
     # design D3a 第三段：常數也可能落在共用模組（ROUTE_SSOT 那類），只掃入口＋arms 會留一個
     # 沒人看的落點。council_shared.py 目前不含模型名（實測 grep 0 命中），掃它是免費的。
     _shared_text = (_repo_root / "scripts" / "council_shared.py").read_text(encoding="utf-8")
-    assert DEFAULT_MODEL_LADDER == [("gpt-6-luna", "xhigh"), ("gpt-5.6-terra", "xhigh")], \
-        "5.22：自動階梯必須固定 Luna/xhigh → Terra/xhigh"
+    assert DEFAULT_MODEL_LADDER == [("gpt-6.1-terra", "high"), ("gpt-6-luna", "max")], \
+        "5.22：normal 自動階梯必須固定 Terra(6.1)/high → Luna/max（使用者 2026-11-07 定案）"
     # 兩級都具名：SLE 呼叫的 codex 臂不再沿用 ~/.codex/config.toml 的模型與 effort。
     assert council_arms._codex_argv("codex", model="gpt-6-luna", effort="xhigh").count("--model") == 1, \
-        "5.22：階梯第一級 SHALL 顯式指定 Luna"
+        "5.22：階梯 SHALL 顯式指定模型"
     # 三段都要掃（design D3a）：入口只取檔頭（self-check 區本身就含 "gpt-5.6-sol" 這個字串，
     # 掃全檔會自己咬自己），另外兩檔掃全文。
     assert ("gpt-5.6-sol" not in _module_level_src
             and "gpt-5.6-sol" not in _arms_text
             and "gpt-5.6-sol" not in _shared_text), \
-        "5.22：自動路由（入口檔頭、council_arms.py、council_shared.py）不得含 Sol"
+        "5.22：自動路由（入口檔頭、council_arms.py、council_shared.py）不得含舊一代 Sol（2026-11-07 起 hard 允許 6.1 代 Sol）"
 
     # 20h. claude 臂的 spawn／auth／plugin 三項由 --live-arm 探針覆蓋（花錢、需顯式開關，不自動跑）。
     # 離線這幾條只驗「探針在、旗標有宣告、旗標有接到分派、只有那一條路進得去」；
@@ -2037,7 +2038,7 @@ def _self_check() -> int:
             council_arms.COMMAND = "review"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"48b：預設階梯第一級成功應 EXIT_OK，got {rc}"
-            assert _seen_48b == [("gpt-6-luna", "xhigh")], \
+            assert _seen_48b == [("gpt-6.1-terra", "high")], \
                 f"48b：未 pin 時 run_arm 第一級 SHALL 派出 Luna/xhigh，got {_seen_48b}"
     finally:
         council_arms.MODEL_LADDER = _orig_ladder_48b
@@ -3868,12 +3869,11 @@ def _self_check() -> int:
         council_arms.TIER = "easy"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "99d：easy 的 claude"
-        assert all(e == "medium" for _, e in council_arms._ladder_rungs_for("codex")), "99e：easy 的 codex effort 全 medium"
-        assert [m for m, _ in council_arms._ladder_rungs_for("codex")] == [m for m, _ in council_arms.MODEL_LADDER], "99f：階梯順序不變"
+        assert council_arms._ladder_rungs_for("codex") == [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")], "99e：easy 的 codex＝Luna/max → Terra/high"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-medium", "99g：easy 的 gemini 模型"
         council_arms.TIER = "hard"
-        assert all(e == "max" for _, e in council_arms._ladder_rungs_for("codex")), "99h2：hard 的 codex effort＝max（比 normal 的 xhigh 更用力）"
+        assert council_arms._ladder_rungs_for("codex") == [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/xhigh → Terra/high"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "max"), "99h：hard 的 claude"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
@@ -3886,7 +3886,7 @@ def _self_check() -> int:
         council_arms.SLE_CODEX_MODEL = ""
         council_arms.TIER = "easy"
         council_arms.SLE_CODEX_REASONING_EFFORT = "low"
-        assert all(e == "low" for _, e in council_arms._ladder_rungs_for("codex")), "99l：環境變數 effort 優先於 easy tier"
+        assert all(e == "low" for _, e in council_arms._ladder_rungs_for("codex")), "99l：環境變數 effort 優先於 easy tier（模型不變）"
     finally:
         (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
          council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT) = _t99, _g99, _c99, _e99
@@ -3904,7 +3904,7 @@ def _self_check() -> int:
         assert _rep["claude"]["suggest"] == "unknown", "100c：claude 查不到＝unknown（照難度）"
         council_arms.SLE_GEMINI_MODEL = ""
         council_arms.TIER = "saver"
-        assert council_arms._ladder_rungs_for("codex")[0][1] == "max", "100d：saver 的 codex effort＝max、模型不變"
+        assert council_arms._ladder_rungs_for("codex")[0] == ("gpt-6-luna", "max"), "100d：saver 的 codex＝Luna/max"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "100e：saver 的 claude"
         council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT = "opus", "high"
@@ -3970,7 +3970,7 @@ def _self_check() -> int:
         assert all(e == "low" for _, e in _ca._ladder_rungs_for("codex")), "101f：--effort 在 normal 也要蓋過階梯自帶值"
         _ca.CODEX_CLI_EFFORT = _ca.SLE_CODEX_REASONING_EFFORT = ""
         assert _apply_cli_pin(_ns(model="m-x")) is None
-        assert _ca._ladder_rungs_for("codex") == [("m-x", "xhigh")] and _ca.SLE_CODEX_REASONING_EFFORT == "xhigh", \
+        assert _ca._ladder_rungs_for("codex") == [("m-x", "high")] and _ca.SLE_CODEX_REASONING_EFFORT == "high", \
             "101g：只給 --model 要補 effort（不可退回 ~/.codex/config.toml）"
         assert "gpt" in (_apply_cli_pin(_ns(arm="gemini", model="gpt-oss-120b-medium")) or ""), "101h：gemini 席位擋 gpt"
         assert _apply_cli_pin(_ns(arm="gemini", model="claude-sonnet-5-5-high")) is None and _ca.SLE_GEMINI_MODEL == "claude-sonnet-5-5-high", "101i：gemini 席位可用 claude 家族"
@@ -4042,7 +4042,7 @@ def _apply_cli_pin(a: argparse.Namespace) -> str | None:
         if a.model:
             ca.SLE_CODEX_MODEL = a.model
             ca.SLE_CODEX_REASONING_EFFORT = (a.effort or ca.SLE_CODEX_REASONING_EFFORT
-                                             or ca.TIERS[a.tier]["codex_effort"] or ca.DEFAULT_MODEL_LADDER[0][1])
+                                             or (ca.TIERS[a.tier]["codex_ladder"] or ca.DEFAULT_MODEL_LADDER)[0][1])
         elif a.effort:
             ca.SLE_CODEX_REASONING_EFFORT = a.effort
     elif arm == "gemini":

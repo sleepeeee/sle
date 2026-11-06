@@ -274,7 +274,10 @@ SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
 # 消失。2026-08-06「假熔斷」事故的根因是「寫死單一模型且沒有備援」，不是「有模型偏好」；
 # 備援仍在，故不複製該失敗模式。翻案條件：luna 渠道再次整個掛掉且症狀偽裝成站方問題時，
 # 第一個要懷疑的就是這個 pin。
-DEFAULT_MODEL_LADDER = [("gpt-6-luna", "xhigh"), ("gpt-5.6-terra", "xhigh")]
+# 2026-11-07 使用者定案改成依難度分級（取代 9/19「一律 Luna」與 9/30 的 luna/xhigh）：normal＝Terra(6.1)/high，
+# 第二級備援 Luna/max；easy／saver 與 hard 的階梯在 TIERS["codex_ladder"]。備援一律是另一個模型，不因單一渠道
+# 掛掉就整臂消失（2026-08-06 假熔斷教訓）。Sol 只給 hard（使用者明指）；舊一代 Sol 仍禁用（self-check 48）。
+DEFAULT_MODEL_LADDER = [("gpt-6.1-terra", "high"), ("gpt-6-luna", "max")]
 
 
 # 舊 env `SLE_CODEX_MODEL_LADDER` 於 0.8.85（refactor-python-side）整條退役：不再讀取、
@@ -292,17 +295,19 @@ COMMAND = "review"
 # 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／
 # SLE_GEMINI_MODEL）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
 # gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort。codex 只調 effort、不動階梯順序；
-# codex_effort=None＝沿用階梯自帶值（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
+# codex_ladder=None＝用 MODEL_LADDER（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
 TIER = "normal"
+_LADDER_CHEAP = [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")]   # easy／saver：便宜模型開滿思考
+_LADDER_HARD = [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")]  # hard：Sol 主力，備援 Terra
 TIERS = {
-    "easy":   {"claude": ("sonnet", "medium"), "codex_effort": "medium", "gemini": "gemini-3.8-flash-medium"},
-    "normal": {"claude": None,                 "codex_effort": None,     "gemini": ""},
-    "hard":   {"claude": ("opus", "max"),      "codex_effort": "max",    "gemini": "gemini-4-argon-high"},
+    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-medium"},
+    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": ""},
+    "hard":   {"claude": ("opus", "max"),      "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-argon-high"},
     # saver：該臂剩餘額度 <30% 時用「新一代但便宜」的模型、思考開到最高（`--quota` 的 suggest 欄會建議）。
     # claude 的 saver 與 normal 相同（使用者 2026-11-06 定案 sonnet/xhigh）：它只對 hard 題省錢（opus→sonnet）。
     # gemini 的 saver 只是預設候選：該群組若已 exhausted，主代理要改用 `--model` 指派還有額度的群組。
-    "saver":  {"claude": ("sonnet", "xhigh"),  "codex_effort": "max",    "gemini": "gemini-3.8-flash-high"},
+    "saver":  {"claude": ("sonnet", "xhigh"),  "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
 }
 
 # 主 agent 查完 `--quota` 後可用 `--model`／`--effort` 明指。claude 走這兩個全域；codex 的 effort 走
@@ -2184,11 +2189,10 @@ def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
     if arm == "codex":
         if SLE_CODEX_MODEL:
             return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)]
-        tier_eff = TIERS[TIER]["codex_effort"]
-        # --effort ＞（tier 有指定 effort 時）環境變數 ＞ tier ＞ 階梯自帶值；normal／hard 沒指定 effort，
-        # 環境變數維持「階梯自帶值優先」的舊行為（self-check 41）。
-        eff = CODEX_CLI_EFFORT or (SLE_CODEX_REASONING_EFFORT if tier_eff else "") or tier_eff
-        return [(m, eff or e) for m, e in MODEL_LADDER]
+        tier_ladder = TIERS[TIER]["codex_ladder"]
+        # --effort ＞（非 normal 時）環境變數 ＞ 該級自帶 effort；normal 維持「階梯自帶值優先於環境變數」的舊行為（self-check 41）。
+        eff = CODEX_CLI_EFFORT or (SLE_CODEX_REASONING_EFFORT if tier_ladder else "")
+        return [(m, eff or e) for m, e in (tier_ladder or MODEL_LADDER)]
     if arm == "claude":
         return [_claude_pin()]
     if arm == "gemini":
