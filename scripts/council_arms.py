@@ -415,8 +415,52 @@ def quota_report() -> dict:
     return rep
 
 
-def _gemini_model() -> str:
+GEMINI_RUNG: str | None = None  # run_arm 逐級設定本級模型（None＝沒走階梯，退回 pin／tier）
+GEMINI_AUTO_SWITCH = os.environ.get("SLE_GEMINI_AUTO_SWITCH", "1") != "0"  # 設 0 關閉自動換額度群組
+_AGY_DEFAULT_MARK = "(unknown:agy-default)"
+_QUOTA_WALL_RE = re.compile(r"quota|credits?\s+balance|RESOURCE_EXHAUSTED|429", re.I)
+
+
+def _gemini_base() -> str:
     return SLE_GEMINI_MODEL or TIERS[TIER]["gemini"]
+
+
+def _gemini_model() -> str:
+    if GEMINI_RUNG is not None:
+        return "" if GEMINI_RUNG == _AGY_DEFAULT_MARK else GEMINI_RUNG
+    return _gemini_base()
+
+
+def _agy_group(model: str) -> str:
+    m = model.lower()
+    return "Gemini 4 Argon" if "argon" in m else "Claude and GPT models" if m.startswith(("claude", "gpt")) else "Gemini Models"
+
+
+def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """gemini 臂自動換額度群組（agy 各群組額度互相獨立）：首選（--model／環境變數／tier／agy 預設）之後，
+    依 tier 補同臂別組的模型當後備，並先用 `/quota` 跳過已 exhausted 的群組；撞額度牆時 run_arm 會換下一級。
+    不含 gpt（使用者 2026-11-06 定案）；claude 家族殿後（同源，報告要註明）。這段寫成程式而不是只寫在文件，
+    因為 2026-11-07 實測 agent 跑了 --quota 卻沒帶 --model、撞牆直接派子代理（文字規則不可靠）。
+    ponytail: 後備清單手維護，新模型上線要手改；查不到額度時不過濾（寧可多試一級）。"""
+    if not GEMINI_AUTO_SWITCH:
+        return rungs
+    suffix = "medium" if TIER == "easy" else "high"
+    pool = [f"gemini-4-argon-{suffix}", f"gemini-3.8-flash-{suffix}", "claude-opus-5-5-high" if TIER == "hard" else f"claude-sonnet-5-5-{suffix}"]
+    if TIER != "hard":
+        pool[0], pool[1] = pool[1], pool[0]  # 非 hard：便宜的 flash 先、argon 次之
+    cands: list[str] = []
+    for m in [rungs[0][0] if rungs else ""] + pool:
+        if m and m != _AGY_DEFAULT_MARK and m.lower().startswith("gpt"):
+            continue
+        if m not in cands:
+            cands.append(m)
+    groups = _quota_agy().get("groups")
+    if isinstance(groups, list):
+        dead = {g.get("group") for g in groups if isinstance(g, dict) and g.get("suggest") == "exhausted"}
+        alive = [m for m in cands if _agy_group(m) not in dead]
+        if alive:
+            cands = alive
+    return [(m or _AGY_DEFAULT_MARK, "") for m in cands]
 
 
 WRITABLE_COMMANDS = frozenset({"ship"})
@@ -2116,6 +2160,8 @@ def _run_one(
     if arm == "codex":
         _run_codex_json(prompt, cwd, result, model=model, effort=effort, append_live_log=append_live_log)
     elif arm == "gemini":
+        global GEMINI_RUNG
+        GEMINI_RUNG = model or None  # 空＝沿用 pin／tier（單級舊路徑）
         _run_gemini(prompt, cwd, result)
     elif arm == "claude":
         _run_claude(prompt, cwd, result)
@@ -2146,7 +2192,7 @@ def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
     if arm == "claude":
         return [_claude_pin()]
     if arm == "gemini":
-        return [(_gemini_model() or "(unknown:agy-default)", "")]
+        return [(_gemini_base() or _AGY_DEFAULT_MARK, "")]
     return []
 
 
@@ -2376,6 +2422,8 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
     # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
     # 讓第一級可吃光整臂預算，「第一級跑太久」正好是保證第二級永遠跑不到的那種失敗（F116）。
     ladder_rungs = _ladder_rungs_for(arm)
+    if arm == "gemini":
+        ladder_rungs = _gemini_expand(ladder_rungs)
     rungs = ladder_rungs or [("", "")]
     dispatch_state = {"n": 0}
     rung_records: list[dict] = []
@@ -2393,8 +2441,15 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         })
         if idx == len(rungs) - 1 or not _should_advance_rung(exit_code, result):
             break
+        if arm == "gemini":  # gemini 只在撞額度牆時換級（其他失敗換模型也一樣會死）
+            wall_text = " ".join([result.raw_stderr or "", result.raw_stdout or "", result.turn_failed_reason or ""])
+            if not _QUOTA_WALL_RE.search(wall_text):
+                break
+            print(f"[QUOTA-SWITCH: gemini] {model or _AGY_DEFAULT_MARK} 撞額度牆，換 {rungs[idx + 1][0]}", file=sys.stderr)
 
     assert result is not None  # rungs 至少一級，迴圈至少執行一次
+    global GEMINI_RUNG
+    GEMINI_RUNG = None  # 不讓本次的 rung 模型殘留到下一次呼叫
 
     elapsed_s = time.monotonic() - t0
 

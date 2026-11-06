@@ -543,6 +543,7 @@ def _merge_log(cwd: Path) -> int:
 def _self_check() -> int:
     """Inline tests，不調 real codex/agy。"""
     import tempfile
+    council_arms.GEMINI_AUTO_SWITCH = False  # 既有 fake 測試假設 gemini 單級；第 102 段才顯式開啟
 
 
     # task 5.13 monkeypatch `_run_gemini` 較晚才需要，但 `_run_gemini` 在 case 6 已被
@@ -3977,6 +3978,50 @@ def _self_check() -> int:
         (council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.SLE_GEMINI_MODEL,
          council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT, council_arms.TIER) = _env101
         council_arms.CODEX_CLI_EFFORT = _cl
+
+    # 102：gemini 臂自動換額度群組（2026-11-07 實測 agent 跑了 --quota 卻沒帶 --model、撞牆直接派子代理）。
+    _ca2 = council_arms
+    _sv102 = (_ca2.GEMINI_AUTO_SWITCH, _ca2._quota_agy, _ca2._run_gemini, _ca2.SLE_GEMINI_MODEL, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG)
+    _seen102: list[str] = []
+    _plans102: list[str] = []  # 每次呼叫的行為：quota／boom／ok
+
+    def _fake_gemini_102(prompt, cwd, result, **kw):
+        _seen102.append(_ca2._gemini_model())
+        what = _plans102.pop(0)
+        if what == "ok":
+            result.exit = 0
+            result.verdict_text = "gemini 臂換群組後成功、內容長度足夠通過長度閘門測試測試測試" * 2
+        else:
+            result.exit = 3
+            result.raw_stderr = "error: Individual quota reached. Resets in 23h" if what == "quota" else "boom"
+
+    def _quota102(dead: str):
+        return lambda: {"groups": [{"group": g, "remaining": 0.0 if g == dead else 0.9,
+                                    "suggest": "exhausted" if g == dead else "by-difficulty"}
+                                   for g in ("Gemini Models", "Gemini 4 Argon", "Claude and GPT models")]}
+    try:
+        _ca2.GEMINI_AUTO_SWITCH = True
+        _ca2.SLE_GEMINI_MODEL = ""
+        _ca2.TIER = "normal"
+        _ca2.COMMAND = "review"
+        _ca2._run_gemini = _fake_gemini_102
+        _ca2._quota_agy = _quota102("Gemini Models")
+        _exp = _ca2._gemini_expand([("(unknown:agy-default)", "")])
+        assert [m for m, _ in _exp] == ["gemini-4-argon-high", "claude-sonnet-5-5-high"], f"102a：exhausted 群組要被跳過，got {_exp}"
+        _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
+        assert not any(m.startswith("gpt") for m, _ in _ca2._gemini_expand([("gpt-oss-120b-medium", "")])), "102b：後備清單不得含 gpt"
+        _ca2.SLE_GEMINI_MODEL = ""
+        _ca2.TIER = "hard"
+        _ca2._quota_agy = _quota102("none")
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-high", "")])] == ["gemini-4-argon-high", "gemini-3.8-flash-high", "claude-opus-5-5-high"], "102c：hard 的後備順序"
+        _ca2.TIER = "normal"
+        with tempfile.TemporaryDirectory() as td:
+            _seen102.clear(); _plans102[:] = ["quota", "ok"]
+            assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[:2] == ["", "gemini-3.8-flash-high"], f"102d：撞牆要換下一組模型，got {_seen102}"
+            _seen102.clear(); _plans102[:] = ["boom", "ok"]
+            assert run_arm("gemini", "p", Path(td)) != EXIT_OK and len(_seen102) == 1, f"102e：非額度失敗不換模型，got {_seen102}"
+    finally:
+        (_ca2.GEMINI_AUTO_SWITCH, _ca2._quota_agy, _ca2._run_gemini, _ca2.SLE_GEMINI_MODEL, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG) = _sv102
 
     print("council.py self-check OK")
     return EXIT_OK

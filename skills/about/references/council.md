@@ -98,6 +98,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 **agy 的額度分三個互相獨立的群組**：Gemini Models（`gemini-3.8-*`）／Gemini 4 Argon（`gemini-4-argon-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組。主代理看 `--quota` 的群組表，**自己挑還有額度的群組的模型**，用 `--model <代號>` 帶出去（代號用 `agy models` 查，後綴就是思考程度，取 `high`）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」，Claude 開車時它不算獨立視角，不得當作異質席位放行依據。
 
+**gemini 臂自動換額度群組（2026-11-07 起寫在程式裡）**：`council.py --arm gemini` 派出前自動 `/quota`，跳過已 exhausted 的群組，撞額度牆時自動換下一個模型（順序：首選 → 依 tier 的後備 → claude 家族殿後，不含 gpt），stderr 會印 `[QUOTA-SWITCH: gemini]`；`SLE_GEMINI_AUTO_SWITCH=0` 可關。起因：實測 agent 跑了 `--quota` 卻沒帶 `--model`、撞牆直接派子代理，文字規則不可靠。codex／claude 臂沒有自動換（codex 兩級共用同一個額度），仍照下段處置。
+
 **撞額度牆時的處置（取代舊的「直接派子代理」；一般失敗仍走下面的降級階梯）**：臂回 429／`quota reached`／`credits balance too low`／`usage_limit`（可能是 exit 6，也可能落在 exit 3，看訊息文字不看 exit 碼）→ **不要原樣重跑同一支指令**，先 `--quota`，換同臂別的額度群組／別的模型用 `--model` 重派；該臂**所有**允許的群組都 ≈0% 才走補位子代理，且回報標明是補位。codex 未 pin 時 `run_arm` 內部已自動跑完 Luna、Terra 兩級才失敗，且兩級共用同一個帳號額度，所以 codex 撞牆沒有可換的同臂模型，直接補位。不要一撞牆就降級成子代理。
 
 **claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度（Max 5x 每月 US$100 促銷額度，2026-10-25 實測）：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
