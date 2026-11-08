@@ -1,14 +1,14 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "sle",
-  "description": "v0.8.94：讓難度、額度、最新模型在派臂時『看得到、擋得住』。council.py 派臂前在 stderr 主動印出 tier（沒帶 --tier 會提醒）、實際模型階梯、剩餘額度與低額度建議、過時／非最新一代模型警告，不再靠 agent 記得先跑 --quota；--quota 附模型世代檢查。修 gemini 自動換額度群組的真實缺陷：預濾用完群組原本讀不存在的欄位（死碼）、額度牆比對式的字界符被寫成退格字元、同群組後備白撞、額度牆夾部分答案時不換級、gpt 禁令可被環境變數繞過。gemini 一律明指最新一代模型。autopilot／research-run／exp／ship／muse 補難度判斷準則與 --tier。承 0.8.93：codex 依難度換模型。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。",
+  "description": "v0.8.95：goal 審查帳只判機器自己觀察得到的事。check_goal_ledger 刪除對自然語言的全部格式判定（已讀證據段與三個 regex、Verdict 行、「終驗：PASS」單行、「未標題號／格式不合」計數與補位抵免），只留四類旁證：派發與回程、凍結檔 sha256、終驗報告 sha256 與登記時間、終驗後交付檔不得再改；終驗改成只登記不判定，報告好不好由人讀、主代理每席抽 1 條宣稱自己 grep 回原文、終驗用全新 context 子代理。席位從逐題改成逐關、per-command 各計兩席（muse／review／drift 不得互相抵銷），優先兩個不同來源，臂壞了由主代理派子代理補位並在報告標明同源；帳本逐行列出每次 freeze／final-check 與每席實際跑的模型名（log 未記型號就印「模型未知」，不猜）。council 側同步刪掉從 prompt 刮題號與 verdict 的死碼，並修 F-051：--merge-log／--live-arm 與 --arm／--prompt-file 同給時原本搶在派發前 return、臂從未派出卻 exit 0，現走同一條守門 fail-loud；--tier 的 help 含裸 % 導致 --help 崩潰已修（寫成 %% 才過 argparse）；fallback --kind 接受 drift_hunt 與文件一致。ship 的 diff 暫存檔固定放 .rsx/run/review（run/tmp 在 gemini 席位 deny 清單內）。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。",
   "owner": {
     "name": "sleepeeee"
   },
   "plugins": [
     {
       "name": "sle",
-      "description": "v0.8.94：讓難度、額度、最新模型在派臂時『看得到、擋得住』。council.py 派臂前在 stderr 主動印出 tier（沒帶 --tier 會提醒）、實際模型階梯、剩餘額度與低額度建議、過時／非最新一代模型警告，不再靠 agent 記得先跑 --quota；--quota 附模型世代檢查。修 gemini 自動換額度群組的真實缺陷：預濾用完群組原本讀不存在的欄位（死碼）、額度牆比對式的字界符被寫成退格字元、同群組後備白撞、額度牆夾部分答案時不換級、gpt 禁令可被環境變數繞過。gemini 一律明指最新一代模型。autopilot／research-run／exp／ship／muse 補難度判斷準則與 --tier。承 0.8.93：codex 依難度換模型。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。",
+      "description": "v0.8.95：goal 審查帳只判機器自己觀察得到的事。check_goal_ledger 刪除對自然語言的全部格式判定（已讀證據段與三個 regex、Verdict 行、「終驗：PASS」單行、「未標題號／格式不合」計數與補位抵免），只留四類旁證：派發與回程、凍結檔 sha256、終驗報告 sha256 與登記時間、終驗後交付檔不得再改；終驗改成只登記不判定，報告好不好由人讀、主代理每席抽 1 條宣稱自己 grep 回原文、終驗用全新 context 子代理。席位從逐題改成逐關、per-command 各計兩席（muse／review／drift 不得互相抵銷），優先兩個不同來源，臂壞了由主代理派子代理補位並在報告標明同源；帳本逐行列出每次 freeze／final-check 與每席實際跑的模型名（log 未記型號就印「模型未知」，不猜）。council 側同步刪掉從 prompt 刮題號與 verdict 的死碼，並修 F-051：--merge-log／--live-arm 與 --arm／--prompt-file 同給時原本搶在派發前 return、臂從未派出卻 exit 0，現走同一條守門 fail-loud；--tier 的 help 含裸 % 導致 --help 崩潰已修（寫成 %% 才過 argparse）；fallback --kind 接受 drift_hunt 與文件一致。ship 的 diff 暫存檔固定放 .rsx/run/review（run/tmp 在 gemini 席位 deny 清單內）。council 呼叫 --cwd 一律 C:/sle_speace、唯讀席位只吃 SCAN_ROOTS 的鐵則不變。",
       "source": "./",
       "category": "productivity"
     }

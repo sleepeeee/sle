@@ -188,7 +188,6 @@ from council_arms import (
     _GEMINI_DENY_SUBDIRS,
     _arm_uses_headroom,
     _is_readonly_command,
-    _ledger_fields,
     _preflight_pause_message,
     _setup_live_log,
     _should_advance_rung,
@@ -3473,15 +3472,6 @@ def _self_check() -> int:
         (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
          council_arms.SLE_CODEX_MODEL, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv) = _saved_79
 
-    # 90. check_goal_ledger 審查帳欄位：只認「本輪題號：」行（背景提到的題號不算）、全形數字轉半形、兩臂 verdict 寫法
-    _f = _ledger_fields("背景提到題 9\n本輪題號：題１ 題3\n", "- **Verdict**：**CONDITIONAL**\n## 已讀證據\n- a.py:1\n")
-    assert _f == {"questions": [1, 3], "has_verdict": True, "verdict": "CONDITIONAL", "has_evidence": True}, f"90：{_f}"
-    _f = _ledger_fields("題 2 的背景", "Verdict 未定")
-    assert _f == {"questions": [], "has_verdict": False, "verdict": None, "has_evidence": False}, f"90：{_f}"
-    for _p, _want in (("- **本輪題號**：題1–3\n", [1, 2, 3]), ("> 本輪題號：題1（第2輪，EXP-157 v2.3）\n", [1]),
-                      ("本輪題號：題9\n引用舊 prompt\n## 本輪題號：第2題\n", [2])):
-        assert _ledger_fields(_p, "")["questions"] == _want, f"90：{_p!r}"
-
     # 91. SCAN_ROOTS：反斜線被吃成控制字元（\f \r \t）→ 擋；路徑不存在只警告；說明文字裡的 `C:\`、中文標點、
     #     萬用字元段、網址都不誤報
     with tempfile.TemporaryDirectory() as td:
@@ -3506,7 +3496,7 @@ def _self_check() -> int:
     assert _prompt_has_usable_scan_roots("SCAN_ROOTS:\tC:/x\n") and _prompt_has_usable_scan_roots("- **SCAN_ROOTS**：C:/x"), "92：有這行要認得出"
     assert not _prompt_has_usable_scan_roots("請審查以下變更：\n沒有資源邊界\n"), "92：整段缺失要能被查出來"
 
-    # 93. 「標籤留著、下面的路徑清單被截掉」是最常見的截斷形態，不能靜默當通過；證據判準與 ledger 共用同一份
+    # 93. 「標籤留著、下面的路徑清單被截掉」是最常見的截斷形態，不能靜默當通過（宣告不完整在派發前就擋，見 _validated_scan_roots）
     assert not _prompt_has_usable_scan_roots("SCAN_ROOTS：\n背景任務如下\n"), "93：有標籤但一條路徑也沒有，仍算整段缺失"
     assert not _prompt_has_usable_scan_roots("- **SCAN_ROOTS**：（見下）\n這行被截斷了\n"), "93：粗體標籤＋無條列路徑"
     assert _prompt_has_usable_scan_roots("- SCAN_ROOTS：\n  - C:/sle/scripts\n"), "93：路徑寫在緊接的條列行也要算"
@@ -3519,12 +3509,6 @@ def _self_check() -> int:
     assert len(_scan_roots_problems("## SCAN_ROOTS（讀取範圍）\n- C:/x\ty\n")[0]) == 1, \
         "93：標題寫法也要跑控制字元檢查"
     assert not _prompt_has_usable_scan_roots("## SCAN_ROOTS（讀取範圍）\n被截斷了\n"), "93：標題寫法無路徑仍算缺失"
-    assert not _ledger_fields("本輪題號：題1\n", "Verdict：**PROCEED**\n本報告不含已讀證據\n")["has_evidence"], \
-        "93：arm 端自簽報告（只在句子裡提四個字）不能算讀過證據"
-    assert _ledger_fields("本輪題號：題1\n",
-                          "Verdict：**PROCEED**\n## 已讀證據（防偷懶）\n- scripts/council.py:162\n")["has_evidence"], \
-        "93：範本 adversarial_review.md 要求的標題寫法被誤擋"
-
     # 94. 2026-10-25 雙臂覆核實測到的三條：空行斷裂、標題帶 Tab、說明句冒充宣告
     assert _prompt_has_usable_scan_roots("## SCAN_ROOTS（讀取範圍）\n\n- C:/sle/scripts\n"), \
         "94：標題與條列之間照 markdown 習慣留空行，仍要算已宣告（原本 break 掉→假缺失）"
@@ -4082,6 +4066,35 @@ def _self_check() -> int:
         council_arms._quota_codex, council_arms._available_models = _ann
         council_arms.TIER = "normal"
 
+    # 105. F-051：`--merge-log`／`--live-arm` 搶在派發之前 return。與 `--arm`／`--prompt-file` 同給時
+    #      必須 fail-loud（舊行為是靜默只做合併並 exit 0，臂從未被派）；兩個旗標走同一條守門，
+    #      所以兩條都要測到——只測第一個等於沒修第二份。正向對照證明獨立動作單獨給時照樣跑得通。
+    with tempfile.TemporaryDirectory() as td:
+        _pf_105 = Path(td) / "p.md"
+        _pf_105.write_text("SCAN_ROOTS：C:/sle/scripts\n- council.py:1\n", encoding="utf-8")
+        _argv_105, _probe_105 = sys.argv, globals()["_live_arm_probe"]
+        _hits_105 = []
+        try:
+            for _flag in ("--merge-log", "--live-arm"):
+                sys.argv = ["council.py", _flag, "--cwd", td, "--arm", "codex", "--prompt-file", str(_pf_105)]
+                _err_105 = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(_err_105):
+                    _rc_105 = main()
+                assert _rc_105 == EXIT_UNAVAILABLE, f"105：{_flag} 與 --arm／--prompt-file 同給應 exit {EXIT_UNAVAILABLE}，got {_rc_105}"
+                _msg_105 = _err_105.getvalue()
+                assert _flag in _msg_105 and "--arm" in _msg_105, f"105：{_flag} 的拒絕理由要點名衝突的旗標，got {_msg_105}"
+            # 探針用 stub：本條只驗「守門沒誤擋獨立動作」這條路由，不驗探針本身對不對（那會花錢，屬 20h）
+            globals()["_live_arm_probe"] = lambda cwd: _hits_105.append("probe") or EXIT_OK
+            sys.argv = ["council.py", "--live-arm", "--cwd", td]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                assert main() == EXIT_OK and _hits_105 == ["probe"], "105：只給 --live-arm 時仍要走到探針"
+            sys.argv = ["council.py", "--merge-log", "--cwd", td]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                assert main() == EXIT_OK, "105：只給 --merge-log 時仍要正常合併"
+        finally:
+            sys.argv = _argv_105
+            globals()["_live_arm_probe"] = _probe_105
+
     print("council.py self-check OK")
     return EXIT_OK
 
@@ -4139,7 +4152,7 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；saver＝該臂剩餘額度 <30% "
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；saver＝該臂剩餘額度 <30%% "
                          "時用新一代便宜模型＋最高思考；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
@@ -4171,6 +4184,16 @@ def main() -> int:
         cwd = _checked_cwd_arg(a.cwd)
     except _ArmUnavailable as exc:
         print(f"[CWD-REFUSED] --cwd 被守門擋下：{exc}（不算輪、不是臂故障、不補位）", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    # `--live-arm`／`--merge-log` 是獨立動作，它的 `return` 排在派發之前：與 `--arm`／`--prompt-file`
+    # 同給時會靜默只做自己那件事就 exit 0，臂從未被派出（F-051）。兩個旗標共用同一條守門——同一缺陷
+    # 有第二份時只堵第一個等於沒修。
+    # ponytail: 只蓋這兩個旗標；`--quota`／`--self-check` 是同形的早退，但它們是文件寫明的唯讀報告模式、
+    #           不是派發替代品。要擴大就把清單加長，別再各寫一條 if。
+    _solo_flag = next((f for f, on in (("--live-arm", a.live_arm), ("--merge-log", a.merge_log)) if on), None)
+    if _solo_flag and (a.arm or a.prompt_file):
+        print(f"[FLAG-CONFLICT] {_solo_flag} 是獨立動作，不能與 --arm／--prompt-file 同給：它搶在派發之前 return，"
+              f"臂從未派出卻 exit 0（F-051）。拆成兩次呼叫。", file=sys.stderr)
         return EXIT_UNAVAILABLE
     if a.live_arm:
         return _live_arm_probe(cwd)

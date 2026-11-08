@@ -25,7 +25,6 @@ import sys
 import tempfile
 import threading
 import time
-import unicodedata
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,35 +43,6 @@ MIN_VERDICT_CHARS = 50
 
 
 TRACE_CAP_BYTES = 1024 * 1024
-
-
-# 審查輸出的 verdict 行；兩臂寫法不同（`Verdict：**X**`、`**Verdict**：**X**`），中間容忍 8 個符號
-VERDICT_LINE_RE = re.compile(r"Verdict\W{0,8}(PROCEED|CONDITIONAL|FAIL)", re.I)
-
-
-QUESTIONS_LINE_RE = re.compile(r"^[\s#>*\-]*\**本輪題號\**\s*[：:](.*)$", re.M)
-
-
-LEDGER_QNUM_RE = re.compile(r"題\s*([0-9]+)(?:\s*[-–~至到]\s*([0-9]+))?|第\s*([0-9]+)\s*題")
-
-
-def _ledger_qnums(text: str) -> list[int]:
-    """「題 N」「題 N–M」「第 N 題」；全形先轉半形。check_goal_ledger.py 有同義的一份。"""
-    out: set[int] = set()
-    for a, b, c in LEDGER_QNUM_RE.findall(unicodedata.normalize("NFKC", text)):
-        lo = int(a or c)
-        out.update(range(lo, min(int(b) if b else lo, lo + 50) + 1))
-    return sorted(out)
-
-
-def _ledger_fields(prompt: str, verdict_text: str) -> dict:
-    """check_goal_ledger.py 審查帳用：prompt 最後一個「本輪題號：」行的題號、輸出的 verdict 原值與有無「已讀證據」段。"""
-    heads = QUESTIONS_LINE_RE.findall(prompt)
-    m = VERDICT_LINE_RE.search(verdict_text)
-    from check_goal_ledger import evidence_ok  # 延遲匯入：判準只住一處，兩邊不會各改各的
-    return {"questions": _ledger_qnums(heads[-1]) if heads else [],
-            "has_verdict": bool(m), "verdict": m.group(1).upper() if m else None,
-            "has_evidence": evidence_ok(verdict_text)}
 
 
 # 前綴含 `#`：手組 prompt 常寫成 markdown 標題 `## SCAN_ROOTS（...）`（2026-10-25 事故，兩關一起靜默）。
@@ -1666,7 +1636,7 @@ def _is_gemini_read_tool(tool_name: object) -> bool:
 
 # 2026-11-02 user 決定不做讀取隔離：席位可讀任何路徑（allow 是 `read_file(*)`）。原因是 agy 對
 # 「不在 allow 內」的讀取會想問使用者、headless 無人可答而自動拒，整輪作廢零輸出（exit 3）。
-# 只留 `.rsx/run/council|tmp` 的明確 deny——那裡放考題與各席 verdict，讀到會破壞審查獨立性；
+# 只留 `.rsx/run/council|tmp` 的明確 deny——那裡放考題暫存與派發旁證（log／trace），讀到會破壞審查獨立性；
 # 明確 deny 是可存活的工具錯誤，council 仍會判 turn_failed fail closed。
 _GEMINI_DENY_SUBDIRS = (
     ".rsx/run/council",
@@ -2520,10 +2490,9 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         preflight_result = _ArmResult()
         if not _preflight_arm(arm, cwd, preflight_result):
             elapsed_s = time.monotonic() - t0
-            # 與函式末尾那份 rec 刻意不同欄：PAUSE 行 MUST NOT 帶 `**_ledger_fields`。
-            # check_goal_ledger.py 在過濾 FAILED（含 pause）**之前**就讀 `questions`
-            # （check_goal_ledger.py:189），補上審查帳欄位會讓 pause 行帶出真實題號、
-            # 改到「臂失敗」的計數判讀。雨份 rec 不是漂移，是兩條不同的帳。
+            # 與函式末尾那份 rec 刻意不同欄：PAUSE 行只記派發失敗的旁證（status／exit／額度／訊息），
+            # 不帶成功路徑才有的欄位（rungs、tool_errors、turn_failed_reason 等）。
+            # 兩份 rec 不是漂移，是兩條不同的帳。
             rec = {
                 "ts": ts, "arm": arm, "status": "pause",
                 "exit": EXIT_PAUSE, "elapsed_s": round(elapsed_s, 1),
@@ -2626,7 +2595,6 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "phase": result.phase,
         "recovery": result.recovery,
         "rungs": rung_records,
-        **_ledger_fields(prompt, result.verdict_text),  # check_goal_ledger.py 審查帳
     }
     _log(cwd, rec)
     return exit_code

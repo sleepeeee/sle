@@ -41,6 +41,8 @@ prompt 內摘要僅供導航 / 對焦、絕非完整內容。
 
 ## 輸出（繁體中文、Markdown）
 
+每個 Critical / Major SHALL 至少引用 1 個非 prompt 檔案的具體行號。
+
 ```
 ## Critical（必修，下一階段前不准放行）
 - **C-1：<標題>**
@@ -57,12 +59,7 @@ prompt 內摘要僅供導航 / 對焦、絕非完整內容。
 
 ## 整體
 - 評分：X/10
-- Verdict：**PROCEED** (≥7) / **CONDITIONAL** (5–6) / **FAIL** (<5)
 - 一句話理由：<ship / no-ship 判斷而非中性 recap>
-
-## 已讀證據（防偷懶）
-列 2-5 個你實際 Read 過的 `file:line`（非 prompt 內列出的、是你工具讀的）；
-每個 Critical / Major SHALL 至少引用 1 個非 prompt 檔案的具體行號。
 ```
 
 ---
