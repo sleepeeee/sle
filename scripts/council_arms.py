@@ -264,19 +264,19 @@ COMMAND = "review"
 # 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
 # 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／
 # SLE_GEMINI_MODEL）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
-# gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；agy 預設模型是上一代 3.8 Flash，所以 tier 一律明指最新一代（argon）。
+# gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；tier 一律明指模型。
 # codex_ladder=None＝用 MODEL_LADDER（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
 TIER = "normal"
 _LADDER_CHEAP = [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")]   # easy／saver：便宜模型開滿思考
 _LADDER_HARD = [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")]  # hard：Sol 主力，備援 Terra
 TIERS = {
-    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-4-argon-low"},
-    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": "gemini-4-argon-medium"},
+    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
+    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": "gemini-4-hydrogen-high"},
     "hard":   {"claude": ("opus", "max"),      "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-argon-high"},
-    # saver：該臂剩餘額度 <30% 時用「新一代但便宜」的模型、思考開到最高（`--quota` 的 suggest 欄會建議）。
+    # 非 Gemini 臂低於 30% 時建議 saver；Gemini 各池低額僅提醒，仍依題目難度選模型。
     # claude 的 saver 與 normal 相同（使用者 2026-11-06 定案 sonnet/xhigh）：它只對 hard 題省錢（opus→sonnet）。
-    # gemini 的 saver 只是預設候選：該群組若已 exhausted，主代理要改用 `--model` 指派還有額度的群組。
+    # Gemini 的 saver 保留相容入口；自動切換開啟時，額度耗盡或撞牆會依階梯切到其他池。
     "saver":  {"claude": ("sonnet", "xhigh"),  "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
 }
 
@@ -293,10 +293,10 @@ def _claude_pin() -> tuple[str, str]:
     return (CLAUDE_OVERRIDE_MODEL or m, CLAUDE_OVERRIDE_EFFORT or e)
 
 
-# --quota：查各臂剩餘額度（唯讀、不花額度）。剩餘 <30% 建議 saver，否則依題目難度。
+# --quota：Gemini 各池低額只提醒，其餘臂低於 30% 建議 saver。
 QUOTA_SAVER_BELOW = 0.30
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
-    "Gemini Models": "gemini-3.8-*", "Gemini 4 Argon": "gemini-4-argon-*",
+    "Gemini Models": "gemini-*（argon 除外）", "Gemini 4 Argon": "gemini-4-argon-*",
     # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
     # 用了 claude 家族＝同源，報告要註明（Claude 開車時不再是獨立視角）。
     "Claude and GPT models": "claude-*（不含 gpt-oss；同源，報告要註明）",
@@ -383,18 +383,26 @@ def _quota_agy() -> dict:
 def quota_report() -> dict:
     rep = {"codex": _quota_codex(), "gemini": _quota_agy(),
            "claude": {"remaining": None, "note": "腳本查不到；主 agent 用 get_usage 工具，或視為不明（不明＝照難度）"}}
-    for arm in rep.values():
+    for name, arm in rep.items():
         for item in arm.get("groups", [arm]):
             r = item.get("remaining")
             item["suggest"] = ("unknown" if r is None else "exhausted" if r <= 0.01
-                               else "saver" if r < QUOTA_SAVER_BELOW else "by-difficulty")
+                               else "saver" if name != "gemini" and r < QUOTA_SAVER_BELOW else "by-difficulty")
     return rep
 
 
 GEMINI_RUNG: str | None = None  # run_arm 逐級設定本級模型（None＝沒走階梯，退回 pin／tier）
+GEMINI_LIVE_APPEND = False  # 第二級起 append live log 並寫切級標記（與 codex 同，驗屍看得到第一級現場）
 GEMINI_AUTO_SWITCH = os.environ.get("SLE_GEMINI_AUTO_SWITCH", "1") != "0"  # 設 0 關閉自動換額度群組
 _AGY_DEFAULT_MARK = "(unknown:agy-default)"
-_QUOTA_WALL_RE = re.compile(r"quota|credits?\s+balance|RESOURCE_EXHAUSTED|\b429\b|rate.?limit|usage.?limit|too many requests", re.I)
+_QUOTA_WALL_RE = re.compile(
+    r"\bquota\b\s*(?:is\s+|has\s+been\s+)?(?:exceeded|reached|exhausted|depleted|limit)"
+    r"|\b(?:insufficient|out\s+of)\s+quota\b|\bRESOURCE_EXHAUSTED\b"
+    r"|\b(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+(?:too\s+many\s+requests|resource_exhausted)\b"
+    r"|\brate[\s_-]*limit(?:ed|\s+exceeded|\s+reached)?\b|\busage[\s_-]*limit\b"
+    r"|\btoo\s+many\s+requests\b|\bcredits?\s+balance\s+(?:is\s+)?(?:too\s+low|exhausted|insufficient)\b",
+    re.I,
+)
 
 
 def _gemini_base() -> str:
@@ -408,11 +416,24 @@ def _gemini_model() -> str:
 
 
 def _agy_group(model: str) -> str:
-    m = model.lower()
-    return "Gemini 4 Argon" if "argon" in m else "Claude and GPT models" if m.startswith(("claude", "gpt")) else "Gemini Models"
+    m = model.lower().strip()
+    if m.startswith("gemini-"):
+        return "Gemini 4 Argon" if "argon" in m else "Gemini Models"
+    return "Claude and GPT models" if m.startswith(("claude-", "gpt-")) else "unknown"
 
 
-_GEMINI_SUFFIX = {"easy": "low", "normal": "medium", "hard": "high", "saver": "high"}  # 思考程度是模型名後綴
+def _group_is(group_name: object, model_group: str) -> bool:
+    """agy 回報的群組名 vs 本程式推斷的群組：用關鍵字比對，服務端改標籤（大小寫、加後綴）時不至於全部失靈。
+    ponytail: 服務端若更換群組名稱而無法辨識，則不預濾，撞牆後再換級。"""
+    g = str(group_name or "").lower()
+    if model_group == "Gemini 4 Argon":
+        return "argon" in g
+    if model_group == "Claude and GPT models":
+        return "claude" in g or "gpt" in g
+    if model_group == "unknown":
+        return False
+    # 不能把未辨識的獨立 Gemini 群組視為 Gemini Models，否則新群組用完時會誤跳過 Hydrogen。
+    return model_group == "Gemini Models" and bool(re.search(r"\bgemini\s+models\b", g))
 
 
 def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -425,22 +446,21 @@ def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     ponytail: 後備清單手維護，新模型上線要手改；查不到額度時不過濾（寧可多試一級）。"""
     if not GEMINI_AUTO_SWITCH:
         return rungs
-    sfx = _GEMINI_SUFFIX[TIER]
-    argon, flash = f"gemini-4-argon-{sfx}", f"gemini-3.8-flash-{sfx}"
-    claude_m = "claude-opus-5-5-high" if TIER == "hard" else f"claude-sonnet-5-5-{sfx}"
-    pool = [flash, argon, claude_m] if TIER == "saver" else [argon, flash, claude_m]  # saver：先用另一組額度
+    argon, hydrogen = "gemini-4-argon-high", "gemini-4-hydrogen-high"
+    claude_m = "claude-opus-5-5-high" if TIER == "hard" else "claude-sonnet-5-5-high"
+    pool = [hydrogen, argon, claude_m] if TIER == "hard" else [argon, hydrogen, claude_m]
     cands: list[str] = []
     for m in [rungs[0][0] if rungs else ""] + pool:
         if m.lower().startswith("gpt"):
             continue
-        if m not in cands:
+        group = _agy_group(m)
+        if m not in cands and (group == "unknown" or all(_agy_group(c) != group for c in cands)):
             cands.append(m)
     groups = _quota_agy().get("groups")
     if isinstance(groups, list):
-        dead = {g.get("group") for g in groups if isinstance(g, dict) and _is_num(g.get("remaining")) and g["remaining"] <= 0.01}
-        alive = [m for m in cands if _agy_group("" if m == _AGY_DEFAULT_MARK else m) not in dead]
-        if alive:
-            cands = alive
+        dead = [g.get("group") for g in groups if isinstance(g, dict) and _is_num(g.get("remaining")) and g["remaining"] <= 0.01]
+        alive = [m for m in cands if not any(_group_is(d, _agy_group("" if m == _AGY_DEFAULT_MARK else m)) for d in dead)]
+        cands = alive
     return [(m or _AGY_DEFAULT_MARK, "") for m in cands]
 
 
@@ -511,8 +531,8 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
     （2026-11-07 drift：一般派臂沒有任何額度與難度提示）。全程 best-effort，任何例外都吞掉不擋派臂。"""
     try:
         if tier_defaulted:
-            print(f"[TIER-DEFAULTED] 沒帶 --tier，用 normal。請先判斷題目難度再派：設計取捨／跨多檔／安全／被打回過→hard；"
-                  f"單檔小改／文件／純確認事實→easy；其餘 normal；額度 <30% 且非 easy→saver", file=sys.stderr)
+            print("[TIER-DEFAULTED] 沒帶 --tier，用 normal。設計取捨／跨多檔／安全／被打回過→hard；"
+                  "單檔小改／文件／純確認事實→easy；其餘 normal；Gemini 低額只提醒", file=sys.stderr)
         if arm == "codex":
             rungs = _ladder_rungs_for("codex")
         elif arm == "gemini":
@@ -530,15 +550,16 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
         elif arm == "gemini":
             for g in _quota_agy().get("groups", []):
                 r = g.get("remaining")
-                used = any(_agy_group("" if m == _AGY_DEFAULT_MARK else m) == g.get("group") for m, _ in rungs)
+                used = any(_group_is(g.get("group"), _agy_group("" if m == _AGY_DEFAULT_MARK else m)) for m, _ in rungs)
                 if used:
                     print(f"[QUOTA: agy/{g.get('group')}] " + ("不明" if r is None else f"剩餘 {r:.0%}"), file=sys.stderr)
                     if r is not None and r < QUOTA_SAVER_BELOW:
                         low.append(f"agy/{g.get('group')} {r:.0%}")
         else:
             print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
-        if low and TIER not in ("saver", "easy"):
-            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 30%：建議改 --tier saver（目前 tier={TIER} 仍照用）", file=sys.stderr)
+        if low and (arm == "gemini" or TIER not in ("saver", "easy")):
+            advice = "僅提醒，仍依難度選模型" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
+            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 30%：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av):
             if item["status"] == "stale":
@@ -979,10 +1000,41 @@ class _ArmResult:
         self.unknown_event_lines = 0
         self.turn_failed = False
         self.turn_failed_reason = ""
+        self.read_denied = False
         self.tool_errors: list[str] = []
         self.phase = "PRE_FLIGHT"
         self.recovery: dict[str, object] = {}
         self.in_flight = False
+
+
+def _gemini_quota_wall(result: _ArmResult) -> bool:
+    """只讀失敗診斷與結構化錯誤，不把審查正文引用 quota 當成額度牆。"""
+    # 未回收的程序樹必須先處理；不得因錯誤文字含 quota 而換池續派。
+    if result.exit == EXIT_PAUSE or result.early_failed or result.idle_failed:
+        return False
+    if result.read_denied or (result.turn_failed_reason or "").startswith("Gemini denied "):
+        return False
+    failed = result.exit != 0 or result.turn_failed
+    if failed and _QUOTA_WALL_RE.search((result.raw_stderr or "") + " " + (result.turn_failed_reason or "")):
+        return True
+    for line in (result.raw_stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            if failed and _QUOTA_WALL_RE.search(line):
+                return True
+            continue
+        if not isinstance(event, dict):
+            continue
+        payload = event.get(event.get("event"))
+        if event.get("event") == "error" and _QUOTA_WALL_RE.search(str(event.get("error") or "")):
+            return True
+        if not isinstance(payload, dict):
+            continue
+        if event.get("event") == "result" and str(payload.get("status") or "").upper() in {"ERROR", "CANCELED"}:
+            if _QUOTA_WALL_RE.search(str(payload.get("error") or "")):
+                return True
+    return False
 
 
 # 只收實測觀察並留有證據的樣式（tasks 1.1：字元碼逐字核對過
@@ -1780,8 +1832,15 @@ def _run_gemini_workspace(
 
     # Read-only runs receive the isolated profile prepared by _run_gemini.
     argv = _gemini_argv(agy, workspace_prompt, workspace_cwd, read_roots)
-    live_out = _setup_live_log(cwd, "gemini")
-    live_err = _setup_live_log(cwd, "gemini", ".err")
+    live_out = _setup_live_log(cwd, "gemini", append=GEMINI_LIVE_APPEND)
+    live_err = _setup_live_log(cwd, "gemini", ".err", append=GEMINI_LIVE_APPEND)
+    if GEMINI_LIVE_APPEND:
+        marker = f"\n===== rung switch: model={_gemini_model() or '(agy default)'} =====\n"
+        for lf in (live_out, live_err):
+            try:
+                lf.write(marker); lf.flush()
+            except Exception:  # noqa: BLE001
+                pass
     gemini_env = env.copy() if env is not None else os.environ.copy()
     gemini_env[COUNCIL_NESTED_ENV] = "1"
     try:
@@ -1857,7 +1916,13 @@ def _run_gemini_workspace(
                     if _is_gemini_read_tool(name) and any(
                             m in reason.lower() for m in _GEMINI_DENY_MARKERS):
                         result.turn_failed = True
+                        result.read_denied = True
                         result.turn_failed_reason = f"Gemini denied read tool: {reason}"[:500]
+            elif event == "error" and isinstance(payload, (dict, str)):
+                result.turn_failed = True
+                msg = payload.get("message") if isinstance(payload, dict) else payload
+                if not result.read_denied:
+                    result.turn_failed_reason = msg.strip()[:500] if isinstance(msg, str) and msg.strip() else "ERROR"
             elif event == "result" and isinstance(payload, dict):
                 response = payload.get("response")
                 if isinstance(response, str):
@@ -1878,15 +1943,17 @@ def _run_gemini_workspace(
                     unreadable = [k for k in keys if _is_gemini_read_tool(k)]
                     if unreadable:
                         result.turn_failed = True
+                        result.read_denied = True
                         result.turn_failed_reason = f"Gemini denied tool actions: {', '.join(unreadable)}"[:500]
                 status = str(payload.get("status") or "").upper()
                 if status in {"ERROR", "CANCELED"}:
                     result.turn_failed = True
                     err = payload.get("error")
                     msg = err.get("message") if isinstance(err, dict) else err
-                    result.turn_failed_reason = (
-                        msg.strip()[:500] if isinstance(msg, str) and msg.strip() else status
-                    )
+                    if not result.read_denied:
+                        result.turn_failed_reason = (
+                            msg.strip()[:500] if isinstance(msg, str) and msg.strip() else status
+                        )
 
     def _stderr_reader() -> None:
         for line in proc.stderr:
@@ -2248,8 +2315,9 @@ def _run_one(
     if arm == "codex":
         _run_codex_json(prompt, cwd, result, model=model, effort=effort, append_live_log=append_live_log)
     elif arm == "gemini":
-        global GEMINI_RUNG
+        global GEMINI_RUNG, GEMINI_LIVE_APPEND
         GEMINI_RUNG = model or None  # 空＝沿用 pin／tier（單級舊路徑）
+        GEMINI_LIVE_APPEND = append_live_log
         _run_gemini(prompt, cwd, result)
     elif arm == "claude":
         _run_claude(prompt, cwd, result)
@@ -2258,7 +2326,7 @@ def _run_one(
 
 
 def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
-    """add-codex-model-ladder design D1／D5：階梯只對 codex 臂生效；`SLE_CODEX_MODEL`
+    """add-codex-model-ladder design D1／D5：codex 臂走依 tier 的兩級階梯（gemini 的多級在 `_gemini_expand`，claude 單級）；`SLE_CODEX_MODEL`
     （pin）非空時停用階梯（單獨測某個模型時不該被階梯靜默切走）。回傳空 list 代表
     「這次只跑一級、不走階梯」，由呼叫端統一處理成單級迴圈（逐字等價既有行為）。
 
@@ -2332,8 +2400,8 @@ def _run_rung(
         # `not result.in_flight` 當前置條件——`_run_one` 派工前一律把 in_flight 設真，
         # 這個守衛恆假，會讓 rate-limit 重試永遠不會發生（本 change 修復的三個死碼之一）。
         # gemini 額度牆（Resets in 23h…）等多久都一樣：不做同模型重試，直接交給 run_arm 換額度群組。
-        gemini_wall = arm == "gemini" and bool(_QUOTA_WALL_RE.search((result.raw_stderr or "") + (result.turn_failed_reason or "")))
-        if result.exit != 0 and not gemini_wall and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
+        gemini_wall = arm == "gemini" and _gemini_quota_wall(result)
+        if arm != "gemini" and result.exit not in (0, EXIT_PAUSE) and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
             if RATE_LIMIT_RETRY_S > 0:
                 print(
                     f"[RATE-LIMIT: {arm}] 偵測到 rate-limit pattern、sleep {RATE_LIMIT_RETRY_S}s retry 1 次",
@@ -2394,9 +2462,14 @@ def _run_rung(
             # 級內重試自己拋例外時，分類已在 except 分支定案，MUST NOT 再讓通用分類鏈
             # 對這個空 result 重新歸類（見上方 `retry_terminal_status` 宣告處的說明）。
             status = retry_terminal_status
+        elif result.exit == EXIT_PAUSE:
+            status = "pause"
         elif result.early_failed or result.idle_failed:
             result.exit = EXIT_SILENT
             status = "silent"
+        elif gemini_wall:
+            result.exit = EXIT_RATE_LIMIT
+            status = "rate_limit"
         elif result.turn_failed or _is_error_sentinel(result.verdict_text):
             result.exit = EXIT_UNAVAILABLE
             status = "transport_fail"
@@ -2435,7 +2508,7 @@ def _run_rung(
 
         # 印 verdict。tasks 3.11：閒置中止時不把半截內容印到 stdout——呼叫端拿到失敗
         # exit code 卻同時收到看似完整的破碎內容容易誤判；內容仍留在 trace 與 log。
-        if result.verdict_text and not result.idle_failed:
+        if arm != "gemini" and result.verdict_text and not result.idle_failed:
             print(result.verdict_text)
 
         # transport-fail / silent / rate-limit：印 stderr_head 給主代理看根因
@@ -2481,8 +2554,8 @@ def _run_rung(
 
 def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) -> int:
     """design D2：Headroom preflight（迴圈外、只跑一次）→ 解析階梯 → 迴圈呼叫
-    `_run_rung` → 依 exit_code 決定續下一級或結束 → 收尾（健康探針、log）。非 codex
-    臂與未設定階梯時只跑一級，控制流與階梯導入前逐字等價。"""
+    `_run_rung` → 依 exit_code 決定續下一級或結束 → 收尾（健康探針、log）。codex 依失敗
+    類別換級；gemini 只在額度牆換級（見 `_gemini_expand`）；claude 與 pin 生效時只跑一級。"""
     ts = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
 
@@ -2510,14 +2583,24 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
     # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
     # 讓第一級可吃光整臂預算，「第一級跑太久」正好是保證第二級永遠跑不到的那種失敗（F116）。
     ladder_rungs = _ladder_rungs_for(arm)
+    if arm == "gemini" and SLE_GEMINI_MODEL.lower().startswith("gpt"):
+        print("[ARM-UNAVAILABLE: gemini] 不允許 GPT 模型", file=sys.stderr)
+        return EXIT_UNAVAILABLE
     if arm == "gemini":
         ladder_rungs = _gemini_expand(ladder_rungs)
-    rungs = ladder_rungs or [("", "")]
+    rungs = ladder_rungs if arm == "gemini" else ladder_rungs or [("", "")]
     dispatch_state = {"n": 0}
     rung_records: list[dict] = []
     result: _ArmResult | None = None
     exit_code = EXIT_PAUSE
     status = "unknown"
+
+    if not rungs:
+        result = _ArmResult()
+        result.exit = exit_code = EXIT_RATE_LIMIT
+        result.turn_failed_reason = "所有可用的 Gemini 額度群組已耗盡"
+        status = "rate_limit"
+        print(f"[QUOTA-EXHAUSTED: gemini] {result.turn_failed_reason}", file=sys.stderr)
 
     for idx, (model, effort) in enumerate(rungs):
         result, exit_code, status = _run_rung(arm, prompt, cwd, model, effort, dispatch_state)
@@ -2532,20 +2615,25 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         if arm == "gemini":
             # gemini 只在撞額度牆時換級（其他失敗換模型也一樣會死）。不看分類結果：額度牆夾著部分答案時
             # review／drift_hunt 會被判 weak、muse 會被判成功，若先看分類就永遠換不了級（drift 實測）。
-            wall_text = " ".join([result.raw_stderr or "", (result.raw_stdout or "")[-500:], result.turn_failed_reason or ""])
-            if result.exit == 0 or not _QUOTA_WALL_RE.search(wall_text):
+            if not _gemini_quota_wall(result):
                 break
             dead_group = _agy_group("" if model == _AGY_DEFAULT_MARK else model)
-            rungs[idx + 1:] = [r for r in rungs[idx + 1:] if _agy_group("" if r[0] == _AGY_DEFAULT_MARK else r[0]) != dead_group]
+            if dead_group != "unknown":
+                rungs[idx + 1:] = [r for r in rungs[idx + 1:] if _agy_group("" if r[0] == _AGY_DEFAULT_MARK else r[0]) != dead_group]
             if idx == len(rungs) - 1:
                 break  # 後備全在同一個已撞牆的群組
             print(f"[QUOTA-SWITCH: gemini] {model or _AGY_DEFAULT_MARK} 撞額度牆，換 {rungs[idx + 1][0]}", file=sys.stderr)
         elif not _should_advance_rung(exit_code, result):
             break
 
-    assert result is not None  # rungs 至少一級，迴圈至少執行一次
-    global GEMINI_RUNG
+    assert result is not None
+    if (arm == "gemini" and result.verdict_text and not result.idle_failed
+            and not result.turn_failed and not result.read_denied
+            and not _is_error_sentinel(result.verdict_text) and not _gemini_quota_wall(result)):
+        print(result.verdict_text)
+    global GEMINI_RUNG, GEMINI_LIVE_APPEND
     GEMINI_RUNG = None  # 不讓本次的 rung 模型殘留到下一次呼叫
+    GEMINI_LIVE_APPEND = False
 
     elapsed_s = time.monotonic() - t0
 

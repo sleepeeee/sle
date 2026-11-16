@@ -3,7 +3,7 @@
 ## 目錄
 
 - init 產出什麼
-- notes 三檔結構
+- notes 結構與預算（含讀取規則）
 - 與 SRSX 的已知分歧
 - Handoff 流程
 - `.rsx/` 根目錄白名單
@@ -14,7 +14,7 @@
 `/sle:init` 產出 `.rsx/` 最小骨架：
 
 - `{knowledge,decisions,findings,notes,drift-hunts}/` + 資產 schema
-- `notes/{status,log,BACKLOG}.md`
+- `notes/{status,log,BACKLOG}.md` + 空的 `notes/backlog/`（待辦明細的去處；`notes/archive/` 不預建，由驗證器溢出時才建）
 - REF-001
 - 專案 CLAUDE.md 的 `sle:awareness` 區塊
 - `.rsx/sle.lock`（`contract: sle-rsx-exchange-v0.1` / `generator: sle@ver`）
@@ -25,23 +25,30 @@
 
 **用 `sle.lock` 而非 `rsx.lock`**：srsx 視它「未初始化」，`rsx init` 會乾淨認養（補上機械、保留 sle 資產）。
 
-## notes 三檔結構
+## notes 結構與預算
 
-sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔：
+sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一個明細目錄與一個溢出去處：
 
-| 檔 | 在幹嘛 | 載入策略 | 寫入時機 |
-|---|---|---|---|
-| `status.md` | 當前狀態（大方向 + 戰術 + 交接補充），新視窗讀完就懂 | AI 主動載入 | ship 收尾覆寫 TACTICAL 段；使用者喊換視窗時即時更新 |
-| `log.md` | 工作日誌段，prepend、最新在最上、append-only | 不主動載入、按需 grep | ship 收尾 prepend 一段 |
-| `BACKLOG.md` | 待辦追蹤 SSOT（5 區，srsx 相容） | 按需讀 | ship parking + 使用者自己編 |
+| 檔 | 在幹嘛 | 載入策略 | 寫入時機 | 預算與溢出出口 |
+|---|---|---|---|---|
+| `status.md` | 當前狀態（大方向 + 戰術 + 交接補充），新視窗讀完就懂 | AI 主動載入（目標 ≤2KB，它是每個新對話都要付的開場稅） | ship 收尾覆寫 TACTICAL 段；使用者喊換視窗時即時更新 | TACTICAL 整段 ≤2,000 bytes、只准三個 `###` 小節（結構不符判紅）；每節以一行非空正文為目標，空白行不計，舊內容超過一行目前僅提示、不擋寫回：人工確認原文能從 `log*.md` 或 `findings/` 找回後再濃縮並保留連結。MISSION 逾 4,000 bytes 只提示不擋（只有 explore 與使用者能縮它，ship MUST NOT 動）。超長內容落 `findings/`，這裡只留一句話＋連結 |
+| `log*.md` | 工作日誌段，prepend、最新在最上、append-only；跨月自動分檔 | 不主動載入；要查歷史就 `grep` **所有月檔**，MUST NOT 整檔讀 | ship 收尾 prepend 一段 | 單檔 >200,000 bytes 且至少兩段時切 `-pN`；單段或無段落超量則保留並提示人工拆段；跨月 rotate 出 `log-YYYY-MM.md`；活區逾 12 個月檔群整群移 `notes/archive/`（搬不刪，按檔名日期序、不按 mtime） |
+| `BACKLOG.md` | 待辦追蹤 SSOT（5 區，srsx 相容），角色是**索引** | 按需讀；`/sle:plan` 開場必讀，所以一格必須短 | ship parking + 使用者自己編 | 待辦三區 >30 列＝黃牌（照常寫回，把最舊 10 列攤給使用者看）；單格 >200 bytes＝紅牌，出口是拆明細檔、不是叫執行者刪內容；`Done`／`Closed-candidate` >30 列時，無明細關聯的列可自動搬 `log*.md` 並留佔位列；有明細或引用時保留原列與檔案、輸出 SKIP 等人工確認，不保證自動收斂；不同資料列的 ID 映射到同一明細檔、其他列引用同一檔，或目標明細已存在而歸屬無法確認時保留並提示，避免混寫 |
+| `notes/backlog/<ID>.md` | 一條待辦的全文明細 | **一次只開一個**，要明細才開 | 從 BACKLOG 那一格溢出 | 單檔 >30,000 bytes 且索引引用明確時，在 `notes/archive/backlog/` 建立逐 byte 相同的獨立快照並更新索引；原路徑保留作外部連結相容入口。活檔仍受整檔 Read guard 保護；引用不明或快照權限無法驗證時保留原狀並輸出 SKIP |
 
-`status.md` 內含 MISSION 與 TACTICAL 兩個 marker 區：ship 收尾不洗 MISSION、只覆寫 TACTICAL。
+`status.md` 內含 MISSION 與 TACTICAL 兩個 marker 區：ship 收尾不洗 MISSION、只覆寫 TACTICAL。覆寫前該內容要能在 `log*.md` 裡 grep 到，否則先補再刪（這是刪除安全閘，不是客套）。
 
-**職責分界**：歷史問 `log.md`、待辦問 `BACKLOG.md`，其他不要來 status 攬。
+**讀取規則（索引→明細）**：`BACKLOG.md` 主檔只放一行式索引，一格一句話；細節寫進 `notes/backlog/<來源 ID>.md`，原列留 `[<ID>.md](backlog/<ID>.md)`。超過 30,000 bytes 的明細會在 `archive/backlog/` 留完整獨立快照，索引改指快照，舊路徑保留相容外部連結；兩份內容獨立，修改舊路徑不會改動快照。查歷史一律 `grep -rn --include="log*.md" "<關鍵字>" .rsx/notes` 跨所有月檔——只查 `log.md` 會漏掉月檔，把做過的事重做一遍。
+
+**職責分界**：歷史問 `log*.md`、待辦問 `BACKLOG.md`（它的明細問 `notes/backlog/`），其他不要來 status 攬。
+
+**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前、`/sle:autopilot` 出發前三處。
 
 ## 與 SRSX 的已知分歧
 
-SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的工具（`notes_checks.py:check_latest_sync`、`context_checks.py`、`rotate_zone_b.py`）不認 `status.md` / `log.md`。裝了 SRSX 的使用者在 sle 專案內跑 SRSX 工作流（例如 `rsx:archive`）會中斷；要用得先由 SRSX 端對齊，怎麼收由使用者決定。
+SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的工具（`notes_checks.py:check_latest_sync`、`context_checks.py`、`rotate_zone_b.py`）不認 `status.md` / `log*.md`。
+
+**月檔格式兩邊不同、相容性未驗證**：sle 的月檔是 `notes/log-YYYY-MM.md`（跟活檔同層、帶 `log-` 前綴，單檔逾量再切 `log-YYYY-MM-pN.md`，整群逾 12 群才移 `notes/archive/`），SRSX 的是 `notes/archive/YYYY-MM.md`（深一層、無前綴）。層級與檔名都不同——本契約**不是照 SRSX 的月檔格式做的**，也沒有讀過 SRSX 本體的 `rotate_zone_b.py` 確認兩邊能不能共存；把它寫成相容是沒驗證過的宣稱（design D-4）。裝了 SRSX 的使用者在 sle 專案內跑 SRSX 工作流（例如 `rsx:archive`）會中斷；要用得先由 SRSX 端對齊，怎麼收由使用者決定。
 
 ## Handoff 流程（換視窗交接）
 
@@ -50,7 +57,7 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 使用者喊「換視窗 / 寫交接 / 存狀態」等自然語觸發詞，或說「寫交接到 status」這個備援句（一律觸發 handoff，不做意圖判讀）→ 主代理：
 
 - 當下進度歸 TACTICAL 的「現在在做什麼」；本 session 結論、下一步、warning 歸「交接補充」
-- 已沉澱的長期結論歸 `.rsx/findings/` 或 `log.md`，不要一直堆在交接補充裡
+- 已沉澱的長期結論歸 `.rsx/findings/` 或 `log*.md`，不要一直堆在交接補充裡
 - 交接補充是交接內容的唯一入口，不另建 `.rsx/handoffs/` 或其他交接檔案
 - 不動 MISSION 段
 - 浮出 milestone 級目標／門檻／安全邊界時，先留在交接補充並提醒走 `/sle:explore` 的 milestone offer，handoff 本身仍不寫 MISSION
@@ -63,6 +70,12 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子目錄，不散落專案根，也不另創 `.rsx/` 子目錄。這條是 AI-only 規則：使用者個人檔案與專案既有工具／設定檔不在管轄範圍；產出者不明時只列非阻擋 warning。
 
+### `notes/` 內部白名單（本節是唯一正本）
+
+`notes/` 底下只准：`status.md`、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。其他一律紅牌，孤兒明細檔（`backlog/` 裡沒有索引列指向它的）也算。
+
+這一節是「規則早就存在、卻被 change 範圍的檢查器執行」問題的正本：規則在規格裡、執行者是 `scripts/sle_upgrade.py` 的佈局檢查，`prompts/drift_hunt.md` 與 `sle-state-locations` 規格都只放指針指回這裡。同義規則在兩個入口各寫一份，必然漂移成一邊真的、一邊假的。
+
 ## 追溯落點
 
 | 落點 | 內容 | 進 git？ |
@@ -71,5 +84,7 @@ AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子
 | `.rsx/run/` | council log 與 trace、live log、index 鎖與 log | 否（ignored） |
 | `.rsx/` findings / decisions / knowledge / literature | Finding、ADR、REF、LIT 卡 + RUN log | 是（`literature/pdfs/` 除外） |
 | 實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`） | EXP 卡 + config.yaml | 是（`results/` 除外） |
-| `.rsx/notes/log.md` | 工作日誌歸檔 | 是（不入 RAG，grep 可達） |
+| `.rsx/notes/log*.md`（活檔＋月檔）與 `.rsx/notes/archive/` | 工作日誌與被搬走的舊明細 | 是（不入 RAG，grep 可達；`archive/` 只有搬進去的份，無刪除） |
 | git commit | 每階段收尾 | — |
+
+notes 的自動搬移與日誌寫入要求可信資料目錄及單寫者；原子替換不保證兩個程序同時讀改寫時不互蓋。

@@ -128,12 +128,12 @@ def _status_md(date: str) -> str:
     return f"""# sle 狀態（status.md）
 
 > 新視窗讀完此檔即懂當前現況。MISSION 段 ship 不洗、TACTICAL 段 ship 整段覆寫。
-> 歷史問 `log.md`、待辦問 `BACKLOG.md`、其他不來此攬。
+> 歷史問 `log*.md`（含月檔，按需 grep、不整檔讀）、待辦問 `BACKLOG.md`、其他不來此攬。
 
 <!-- MISSION_START -->
 ## 大方向（milestone-scope、ship 不洗、由 explore 階段 offer 寫入）
 
-- **目標**：未設定 milestone；長期方向可用 `/sle:explore` 浮出後決定、或暫看 BACKLOG / log.md 推測
+- **目標**：未設定 milestone；長期方向可用 `/sle:explore` 浮出後決定、或暫看 BACKLOG / `grep .rsx/notes/log*.md` 推測
 - **為什麼**：—
 - **完成判準**：—
 - **開始於**：—
@@ -154,9 +154,9 @@ def _status_md(date: str) -> str:
 
 （無）
 
-### 交接補充（user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；內容依性質分流到此段、findings 或 log.md；ship 收尾自動清空。{HANDOFF_SELF_SUFFICIENCY}）
+### 交接補充
 
-（空）
+> （空）user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；內容依性質分流到此段、findings 或 `log*.md`；ship 收尾自動清空。{HANDOFF_SELF_SUFFICIENCY}
 <!-- TACTICAL_END -->
 """
 
@@ -168,7 +168,6 @@ def _log_md(date: str) -> str:
 
 - 已完成：`/sle:init` 建立 `.rsx/` 骨架（契約 sle-rsx-exchange-v0.1、notes 拆檔結構）
 - 卡關：無
-- 下次優先：`/sle:explore <主題>` 開始第一個 change
 """
 
 
@@ -179,6 +178,9 @@ def _backlog_md(date: str) -> str:
 > 建議 / follow-up 追蹤 SSOT。`/sle:ship` 收尾把衍生 follow-up parking 進 `48hr-followup`。
 > 格式鐵則（srsx render_advice_ledger.py 相容）：四/五區 head 用精確名
 > `Active` / `48hr-followup` / `Done` / `Closed-candidate` / `Blocked-on-user`；各區為 pipe table。
+> 各區欄數以該區表頭為準，MUST NOT 統一欄數或新增欄位。
+> 體積鐵則：每區 ≤30 列、單格 ≤200 bytes。超出的內容落 `backlog/<來源 ID>.md`，原列只留一句話＋連結，
+> 例：`| F-001 | 高 | 後點紀律落地 | 見 [F-001.md](backlog/F-001.md) |`。一次只開一個 `backlog/<ID>.md`。
 > 初始化於 {date}（sle init 空殼種子）。
 
 ## Active
@@ -241,7 +243,7 @@ OpenSpec 為底、砍掉 schema/gate/checkbox 儀式，靠異質模型對抗審�
 ## 內容
 
 - 知識資產（`.rsx/`）相容 rsx：REF/ADR/Finding 接該專案流水、能被 rsx RAG 掃到。
-- notes 拆檔（契約 v0.1）：`status.md` 當前狀態 + `log.md` 歷史日誌 + `BACKLOG.md` 待辦；歷史問 log、待辦問 BACKLOG、其他不來 status 攬。
+- notes 拆檔（契約 v0.1）：`status.md` 當前狀態 + `log*.md` 歷史日誌（按月分檔）+ `BACKLOG.md` 待辦（明細在 `backlog/<ID>.md`）；歷史問 log、待辦問 BACKLOG、其他不來 status 攬。
 - 過程精簡：無機械 gate、無雙向 crossref 回填；靠 LLM 判斷 + 雙臂審。
 
 ## 來源
@@ -301,6 +303,8 @@ _END_RE = re.compile(r"<!--\s*sle:awareness:end\s*-->")
 HANDOFF_SELF_SUFFICIENCY = (
     "交接內容 SHALL 自足：引用的問題／結論／待辦／警告寫全文，"
     "MUST NOT 只寫「有 N 個問題」「已分析完」這類需要前一場對話 context 才能解讀的代稱。"
+    "超長全文落 `.rsx/findings/` 或 `.rsx/notes/backlog/<ID>.md`，"
+    "此段只留一句話＋該檔連結（那一句話本身要能獨立看懂，不是代稱）。"
 )
 
 
@@ -320,7 +324,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 ## SLE 工作流程
 
 > 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/status.md` → `.rsx/notes/BACKLOG.md`。
-> （`.rsx/notes/log.md` 為歷史日誌、不主動載入、按需 grep。）
+> （`.rsx/notes/log*.md` 為歷史日誌、按月分檔、不主動載入、要查歷史就 grep 所有月檔，MUST NOT 整檔讀。）
 > SLE 設計/流程哲學/資料目錄契約/產出時機 → `/sle:about`（跨切設計參考）。
 
 | 階段 | 指令 |
@@ -360,8 +364,8 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
 - LIT 文獻卡 + RUN log → `.rsx/literature/`（`/sle:lit` 產；PDF 快取在其 `pdfs/`、gitignore）
 - EXP 實驗卡 → {exp_card}（`/sle:exp` 產；`results/` 重產物 gitignore、卡本體進 git）
-- 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log.md`（不主動載、grep）
-- 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
+- 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log*.md`（按月分檔、不主動載、要查就 grep）
+- 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區、每區 ≤30 列；明細在 `backlog/<ID>.md`）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
   `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
 
 ## 提問紀律（向使用者提問時）
@@ -442,7 +446,7 @@ def write_agents_md(root: Path, project_name: str) -> None:
         "`.rsx/` 是 SLE 狀態與知識資料目錄，"
         "不是另一套工作流程入口。\n\n"
         "新對話先讀 `AGENTS.md`，再視需要讀 `.rsx/notes/status.md` 與 `BACKLOG.md`；"
-        "歷史日誌 `log.md` 僅按需查閱。\n",
+        "歷史日誌 `.rsx/notes/log*.md`（按月分檔）僅按需 grep，MUST NOT 整檔讀。\n",
         encoding="utf-8",
     )
     phase("  + AGENTS.md")
@@ -567,9 +571,11 @@ from sle_upgrade import (
 # 偵測到 notes 單檔時唯一的提示句，ensure_upgrade_structure 與 create_structure 共用
 # （6.5 實測發現無 sle.lock 的舊專案走 create_structure，原本完全不會看到這句話）。
 _LEGACY_LATEST_HINT = (
-    "  ! 偵測到既有 notes 單檔：自動拆檔已於 0.8.85 退役，請手動建 .rsx/notes/status.md 與 log.md"
-    "（模板見 sle:init，或先備份再刪除該單檔後重跑 init 讓它種種子）。"
-    "注意 CLAUDE.md 的 awareness directive 已指向 status.md，這兩個檔不建，新對話就找不到狀態檔"
+    "  ! 偵測到既有 notes 單檔：自動拆檔已於 0.8.85 退役，請手動建 .rsx/notes/ 的 status.md 與 "
+    "log.md 兩檔（模板見 sle:init；不想手刻就走「先備份再刪除該單檔後重跑 init 讓它種種子」那條）。"
+    "BACKLOG.md 不用你刻：本腳本在下面的分支之外無條件補種五區表頭（自己刻很容易錯欄數）。"
+    "注意 CLAUDE.md 的 awareness directive 已指向 status.md，plan 也必讀 BACKLOG.md，"
+    "status.md 與 log.md 不建，新對話就找不到狀態檔"
 )
 # 0.8.85 連同拔掉的還有兩支自動搬遷（.sle/ 與 .rsx/council/ → .rsx/run/）。拔了之後對舊安裝者
 # 唯一的防護就是讓它看得見（2026-10-27 codex 審查臂第 2 輪 Major）。指令照 change 已知風險段原文。
@@ -613,12 +619,13 @@ def ensure_upgrade_structure(root: Path) -> None:
 
     # 0) 補建缺失目錄（v0.7.0：移除 guard/council、不建 run/——run 由 writer mkdir-safe 自舉；
     # functional-state-no-git、ADR-08）
-    for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
+    # archive/ 由 sle_upgrade --fix-notes 需要時才建，init MUST NOT 預建（預建＝承諾一個不會有的去處）
+    for sub in ("knowledge", "decisions", "findings", "notes", "notes/backlog", "drift-hunts"):
         d = rsx / sub
         if not d.exists():
             d.mkdir(parents=True, exist_ok=True)
             phase(f"  + .rsx/{sub}/ (升級補建)")
-        if sub in ("decisions", "findings", "drift-hunts"):
+        if sub in ("decisions", "findings", "drift-hunts", "notes/backlog"):
             gk = d / ".gitkeep"
             if not gk.exists():
                 gk.write_text("", encoding="utf-8")
@@ -636,7 +643,9 @@ def ensure_upgrade_structure(root: Path) -> None:
         and _log_md_valid(log)
     )
     if already_migrated:
-        phase("  - notes 三檔已就緒（notes 單檔不存在 + status 4-marker + log header 合規）、skip")
+        # 只報本分支真的驗過的两項；BACKLOG.md 由下面 1b 無條件補，不寫進這裡的「已就緒」
+        phase("  - notes 骨架已就緒（notes 單檔不存在 + status 4-marker + log header 合規）、skip；"
+              "BACKLOG.md 交下面 1b 無條件補種")
     elif latest.exists():
         # 0.8.85 起不再自動拆檔（refactor-python-side、plan 已知風險 R-1）：
         # 這種專案照原樣留著它的 notes 單檔，只補目錄／awareness／lock，不動 status.md 與 log.md。
@@ -645,6 +654,13 @@ def ensure_upgrade_structure(root: Path) -> None:
         # 既有專案無 notes 單檔也無 status（罕見：v0 init 後 notes 被刪）→ 補種子
         _write_if_absent(status, _status_md(date), ".rsx/notes/status.md")
         _write_if_absent(log, _log_md(date), ".rsx/notes/log.md")
+
+    # 1b) BACKLOG.md 缺檔一律補種子，**不受上面三分支限制**。
+    #     實測指紋：升級路徑原本只在 `not status.exists()` 那支補檔，status.md 與 log.md 都在、
+    #     唯獨 BACKLOG.md 被刪的專案走 `already_migrated` 分支 → 永不補 → `--check-notes`
+    #     永久紅「BACKLOG.md 不存在」、`--fix-notes` 回 []、照 :577 的手動指示也建不到五區表頭
+    #     ＝紅牌沒有出口（連「去跑 init」這條路都是假的）。_write_if_absent 冪等，照常跳過。
+    _write_if_absent(notes / "BACKLOG.md", _backlog_md(date), ".rsx/notes/BACKLOG.md")
 
     # 2b) 舊路徑遺留提示（與 create_structure:683 同一支，避免只掛一條路徑）
     _warn_legacy_paths(root)
@@ -662,9 +678,10 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
     rsx = root / ".rsx"
     phase("建立 .rsx/ 結構...")
     # v0.7.0：只建知識 + 工作流目錄；run/ 由 writer mkdir-safe 自舉（functional-state-no-git）
-    for sub in ("knowledge", "decisions", "findings", "notes", "drift-hunts"):
+    # archive/ 不預建：它是 --fix-notes 溢出時才出現的去處（同 ensure_upgrade_structure）
+    for sub in ("knowledge", "decisions", "findings", "notes", "notes/backlog", "drift-hunts"):
         (rsx / sub).mkdir(parents=True, exist_ok=True)
-    for sub in ("decisions", "findings", "drift-hunts"):
+    for sub in ("decisions", "findings", "drift-hunts", "notes/backlog"):
         gk = rsx / sub / ".gitkeep"
         if not gk.exists():
             gk.write_text("", encoding="utf-8")
@@ -754,6 +771,16 @@ def _self_check() -> int:
             assert (root / rel).exists(), f"契約檔缺失: {rel}"
         # latest.md MUST NOT 存在
         assert not (root / ".rsx" / "notes" / "latest.md").exists(), "新 init 不應建 latest.md"
+        # add-rsx-record-budget-and-lifecycle 7.2：建明細檔去處，但不預建溢出去處
+        assert (root / ".rsx" / "notes" / "backlog").is_dir(), "init 未建 .rsx/notes/backlog/"
+        assert (root / ".rsx" / "notes" / "backlog" / ".gitkeep").exists(), "backlog/ 缺 .gitkeep（空目錄進不了 git）"
+        assert not (root / ".rsx" / "notes" / "archive").exists(), "init MUST NOT 預建 notes/archive/"
+        # 7.1：種子自己要講得出預算與溢出出口，否則下一個 AI 只能自己發明一套
+        _bl = (root / ".rsx" / "notes" / "BACKLOG.md").read_text(encoding="utf-8")
+        for _k in ("backlog/<來源 ID>.md", "一次只開一個", "≤30 列", "≤200 bytes"):
+            assert _k in _bl, f"BACKLOG 種子缺規則句：{_k}"
+        assert "下次優先" not in (root / ".rsx" / "notes" / "log.md").read_text(encoding="utf-8"), \
+            "log 種子不得寫「下次優先」（待辦一律歸 BACKLOG）"
 
         # contract v0.1
         lock = (root / ".rsx" / "sle.lock").read_text(encoding="utf-8")
@@ -788,6 +815,9 @@ def _self_check() -> int:
         assert "（推薦）" in awareness_content, "awareness 缺提問紀律：推薦排第一標記"
         assert "視使用者背景調整" in awareness_content, "awareness 缺提問紀律：比喻視背景"
         assert "不要求先懂內部術語" in awareness_content, "awareness 缺提問紀律：禁術語前提"
+        # 7.5：開場必讀的兩份檔不得再寫裸 `log.md`——那會教 AI 去整檔讀一個會分月的檔
+        for _tag, _txt in (("awareness", awareness_content), ("AGENTS.md", agents)):
+            assert "log.md" not in _txt, f"{_tag} 仍含裸 log.md（該寫 log*.md）"
         assert "常規實作細節" in awareness_content and "預設最大自主權" in awareness_content, "awareness 缺提問紀律：適用邊界"
         assert "交接內容 SHALL 自足" in awareness_content, "awareness Handoff 段缺交接自足句"
 
@@ -972,7 +1002,13 @@ def _self_check() -> int:
         claude_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
         assert "`.rsx/experiments/` 根目錄只允許" in claude_text, "awareness 應反映設定後的 .rsx/experiments/"
 
-    print("sle_init.py self-check OK")
+    # notes 預算驗證器的自我測試掛在本檔入口（契約 D-10：不為測試另開第二個入口，
+    # AGENTS.md 的可跑清單就是這一條）。它驗的是寫入端預算，跟種子模板同命——
+    # 種子改了卻讓驗證器判紅，會當場在這裡紅掉，不會等到某個專案 init 才炸。
+    from sle_upgrade import self_check as _notes_self_check
+    _notes_self_check()
+
+    print("sle_init.py self-check OK（含 notes 預算驗證器）")
     return 0
 
 

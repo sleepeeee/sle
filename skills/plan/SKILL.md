@@ -18,8 +18,13 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 ## 怎麼做
 
+> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
+
 1. **接續或建立 change**
    - 讀 `.rsx/notes/status.md`、`BACKLOG.md`（若存在），提醒 `48hr-followup` 區逾期項。專案無 `.rsx/` 先 `/sle:init`。
+     `BACKLOG.md` 是索引：每區 ≤30 列、一格一句話，要看明細才開 `backlog/<來源 ID>.md`，**一次只開一個**（同時開多個會找不到哪個是現行版）。
+     要查歷史（做過沒有、上次怎麼卡的）SHALL `grep -rn --include="log*.md" "<關鍵字>" .rsx/notes` 跨所有月檔查，MUST NOT 整檔 `Read` 任何 `log*.md`；只查單檔 `log.md` 會漏掉月檔、把做過的事重做一遍。
+     開場 SHALL 跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`（只讀不改），紅牌照它的出口處理；若有 `AUTO` 項目，執行 `--fix-notes` 並重驗，避免 `Done`／明細封存只報不做。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替。**黃牌清單（待辦哪區逾 30 列、最舊 10 列）SHALL 原帖在使用者可見的輸出裡**——那條上限靠你把它攤出來才有效，默默跳過等於沒有。
    - 以 explore 定案的目標、status 與 proposal 比對 active changes：只接續目標相符且 `tasks.md` 未完成的 change，不覆寫既有內容；多個候選都相符就依 status、最近交接與 proposal 範圍選，證據仍判不了才 `PAUSE` 列出候選讓使用者決定。
    - 沒有相符者就 `opsx:propose`，固定走官方 CLI 三步：`openspec new change "<name>"` → `openspec status --change "<name>" --json` → 對每個 artifact 跑 `openspec instructions <artifact> --change "<name>" --json`。禁止照舊 change 目錄手刻新目錄或 `.openspec.yaml`；hook 擋下寫入就先跑上述 CLI。
 

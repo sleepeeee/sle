@@ -292,7 +292,23 @@ def _info(cwd: Path, since: datetime) -> str:
     return f"EXP 卡={len(exps)}（{show(exps)}） change={show(changes)}"
 
 
+def _resolve_run(run: Path, base: Path) -> Path:
+    """--run 依 --help 的承諾可只給 goal 名（``.rsx/run/<goal 名>/``）。
+    實測指紋（2026-11-10）：``--run p-wallet --cwd C:/sle_speace`` 從 C:/sle 跑，Path("p-wallet")
+    對**程序 cwd** 解析不到帳本，_ledger 回 []，check() 就報「沒有 start 紀錄」——
+    缺檔與「有帳本但沒記 start」兩種失敗共用一句話，而 check() 是擋刪除的那道閘，紅燈讀不出原因。
+    找不到就原樣回傳，讓呼叫端用實際路徑 fail loud，不自己猜一個目錄。"""
+    if (run / "ledger.jsonl").exists():
+        return run
+    alt = base / ".rsx" / "run" / run.name
+    return alt if (alt / "ledger.jsonl").exists() else run
+
+
 def check(run: Path, cwd: Path) -> tuple[bool, str]:
+    run = _resolve_run(run, cwd)
+    if not (run / "ledger.jsonl").exists():
+        return False, (f"LEDGER FAIL 帳本不存在：{run / 'ledger.jsonl'}"
+                       "（--run 可給 goal 名或帳本目錄；先確認這個 goal 真的跑過 start）")
     try:
         led = _ledger(run)
     except ValueError as e:
@@ -746,6 +762,19 @@ def _self_check() -> int:
         ok, line = check(run, Path(d))
         assert not ok and "沒有 start 紀錄" in line, line
     with tempfile.TemporaryDirectory() as d:
+        # 26b/26c 「--run 只給 goal 名」要解析得到、帳本缺失要與「沒記 start」分得開。
+        # 2026-11-10 實測：--run p-wallet --cwd <root> 從 C:/sle 跑 → 兩種失敗共用一句話，
+        # 而 check() 是 .rsx/reviews/ 刪除前那道閘，紅燈讀不出原因就等于把刪除鎖死或放行錯的東西。
+        cwd26 = Path(d) / "proj"
+        run26 = cwd26 / ".rsx" / "run" / "g"
+        run26.mkdir(parents=True)
+        (run26 / "ledger.jsonl").write_text(json.dumps({"event": "start", "ts": at(1), "questions": 1}) + "\n",
+                                            encoding="utf-8")
+        ok, line = check(Path("g"), cwd26)
+        assert "帳本不存在" not in line and "沒有 start" not in line, f"--run 只給 goal 名時沒解析到：{line}"
+        ok2, line2 = check(Path("nope"), cwd26)
+        assert not ok2 and "帳本不存在" in line2 and "沒有 start" not in line2, f"缺檔被說成沒記 start：{line2}"
+    with tempfile.TemporaryDirectory() as d:
         # 27) 寫入端端到端（真實時鐘）：start → 派臂 → freeze（目錄展開）→ 派臂 → final-check → check PASS
         cwd = Path(d) / "proj"
         (cwd / ".rsx" / "run" / "council").mkdir(parents=True)
@@ -1092,6 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     ns = ap.parse_args(argv)
+    # 寫入端也要同一套解析，否則從別的目錄打 ``--run <goal 名>`` 會在脚下生出野生的 ./<goal 名>/ledger.jsonl
+    ns.run = _resolve_run(ns.run, getattr(ns, "cwd", None) or Path.cwd())
 
     def _need_start() -> tuple[list[dict], int]:
         try:

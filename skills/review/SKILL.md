@@ -11,12 +11,12 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 ## 中心思想
 
 1. **不自審**：審查臂必須是主代理以外的兩個不同來源（依 `council-arm-routing` 選）。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫；`council.py` 本身沒有 `--arm both`，兩者同名不同義。
-1b. **依額度與難度選模型**：**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度 <30% 且不是 easy → `saver`。gemini 臂撞額度牆時 `council.py` 會自動換下一個額度群組的模型（不含 gpt），不必手動，也不要因此改派子代理。派臂前先跑 `council.py --quota`；剩餘 <30% 的臂帶 `--tier saver`（easy 題維持 easy），其餘依題目難度帶 `--tier easy|normal|hard`；某臂額度群組用完就用 `--model` 換別組模型。準則見 [council.md](../about/references/council.md)；不帶＝`normal`。
+1b. **依額度與難度選模型**：**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <30% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先跑 `council.py --quota`；gemini 自動換池的失敗處置見 [council.md](../about/references/council.md)，不可重派已嘗試且撞牆的群組；不帶 tier＝`normal`。
 2. **讓審查者自己讀檔**：給絕對路徑清單、改動摘要與 focus，不貼全文；每席附 Critical／Major／Minor 與可查證 `file:line`（每個 Critical／Major 至少一個）與「整體」評分。不要求席位覆誦固定標題或 `Verdict:` 行，報告體例自由，主代理與腳本都不得因體例差異判該席未產出；**三值由主代理照該席「整體」評分歸類**：≥7 `PROCEED`、5–6 `CONDITIONAL`、<5 `FAIL`（評分缺失時讀「一句話理由」自己判並在回報標明是推斷）。要查該席有沒有真讀檔，抽一條 finding 自己 `grep -n` 回原文。
 3. **任何席位的嚴重疑慮未解就不放行**：單臂 Critical 也擋（plan 累計三輪用完的例外照 plan「收斂時的風險分流」）；`COMPLETED` 只代表流程跑完，放行要看 `verdicts` 每一席。
 4. **兩臂意見不同，把分歧攤給使用者**：不取平均、不挑比較寬鬆的那席。被 plan／ship 呼叫時，把分歧與整合判斷寫進回傳結果，由呼叫方決定怎麼處理。
 5. **使用者顯式指定單臂而那臂壞了，直接報錯**：回 `status: PAUSE`、`pause_reason: required-review-seats-unavailable`，附該臂的 exit 與錯誤訊息，建議改用 `--arm auto`；不自動降級、不換人，指定就是信任那一臂。
-6. **補位不冒充**：`auto`／`both` 時外部臂掛了：**若是額度牆，不原樣重跑**，先 `--quota` 換同臂別的額度群組／模型重派（gemini 席位可換 `claude-*`、不可換 `gpt-*`，換了要標明同源），**該臂所有群組都用完**才派 subagent；其他失敗**先照 council.md 的階梯對該臂補跑一次真 CLI**（只一次、不計輪次；真 CLI 才是原本那個獨立席位） 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`），回報中標明是補位；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
+6. **補位不冒充**：`auto`／`both` 時外部臂掛了：**若是額度牆，不原樣重跑**。Gemini 預設已自動嘗試允許的其他池；只有自動切換關閉或有尚未嘗試的其他池時，查 `--quota` 並依 [council.md](../about/references/council.md) 處置，不重試已撞牆的池；無可用候選就補位。Gemini 用 agy 的 `claude-*` 須標明同源，不可用 `gpt-*`。Codex／Claude 沒有同臂自動換池，額度牆依手冊補位。其他失敗先照手冊對該臂補跑一次真 CLI，仍失敗才派 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）。回報中標明補位；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
 
 ## 怎麼做
 

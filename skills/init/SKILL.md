@@ -19,8 +19,8 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 - `--force`：覆寫既有 `.rsx/`（既有 status／log／BACKLOG／REF 仍 skip-if-exists 保護）。
 - `--project-name N`／`--skip-gitignore`／`--no-bootstrap`：見 `sle_init.py --help`；要逐項確認就拿掉 `--no-input`。
 - 舊 `latest.md`（notes 單檔）專案**不會再自動搬家**（0.8.85 起拔除自動遷移）。重跑只会印一行提醒，
-  兩檔要你自己建：`.rsx/notes/status.md` 需要四個 marker 各一次且照序（`MISSION_START`／`MISSION_END`／
-  `TACTICAL_START`／`TACTICAL_END`，不能放在 code fence 內），`.rsx/notes/log.md` 首行要寫
+  只有 `status.md` 與 `log.md` 兩檔要你自己建（`BACKLOG.md` 由 init 無條件補種，不用你刻五區表頭）：`.rsx/notes/status.md` 需要四個 marker 各一次且照序（`MISSION_START`／`MISSION_END`／
+  `TACTICAL_START`／`TACTICAL_END`，不能放在 code fence 內），`.rsx/notes/log*.md` 的活檔首行要寫
   `# sle 工作日誌`。不想手刻就把那份單檔備份後刪掉、重跑 init 讓它種標準檔。
   CLAUDE.md 的 awareness directive 已指向 `status.md`，所以這兩檔不建，新對話就找不到狀態檔。
 
@@ -31,8 +31,9 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 ├── knowledge/REF-001-why-sle.md          # 歷史錨點
 ├── decisions/  findings/  drift-hunts/   # 空，待 ADR／Finding／drift hunt
 ├── notes/status.md                       # 當前狀態（MISSION + TACTICAL marker），AI 主動載入
-├── notes/log.md                          # 工作日誌（prepend，不主動載入、按需 grep）
-├── notes/BACKLOG.md                      # 待辦 SSOT（5 區，srsx 相容）
+├── notes/log*.md                         # 工作日誌（prepend，不主動載入、按需 grep；從單檔起步，跨月自動 rotate 出 log-YYYY-MM.md 月檔）
+├── notes/BACKLOG.md                      # 待辦 SSOT（5 區、每區 ≤30 列，srsx 相容）
+├── notes/backlog/                        # 待辦明細（單格 >200 bytes 的內容落這裡，一次只開一個 <ID>.md）
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
 AGENTS.md   # Codex 原生共同規則入口（不存在時建立、既有保留）
 CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊

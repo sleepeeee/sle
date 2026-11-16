@@ -38,14 +38,14 @@ skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/deb
                  explore/references/scout-pool.md   scout pool 執行協定（SKILL.md 按需載入）
                  about/references/{council,rsx-exchange,claude-shaped-science}.md  council 基建、.rsx 交換契約細節、外部科研 harness 對照
 scripts/         sle_init.py sle_upgrade.py council.py council_shared.py council_arms.py prepend_log.py lit_openalex.py check_goal_ledger.py
-                                                    .rsx 初始化（sle_init）+ 契約合規檢查與 awareness 同步（sle_upgrade，靠 late import 取 sle_init 的符式；0.8.85 起不再自動遷移舊 notes 單檔）
+                                                    .rsx 初始化（sle_init）+ 契約合規檢查與 awareness 同步（sle_upgrade，靠 late import 取 sle_init 的符式；唯讀 `--check-notes`／明確 `--fix-notes`）
                                                     + 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse/autopilot 四個 caller、主駕駛防自審路由住 skill 層；
                                                     掃描根與私有暫存目錄守門住 council_shared，三臂 argv／env、退出碼與 SCAN_ROOTS 解析住 council_arms，council.py 只剩薄入口與 self-check）
-                                                    + log.md 安全 prepend + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
-hooks/           post_tool_use_index.py _run_index.py
-                 test_post_tool_use_index.py README.md hooks.json
+                                                    + log.md 安全 prepend 後自動執行三層輪替 + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
+hooks/           pre_tool_use_notes_guard.py post_tool_use_index.py _run_index.py
+                 test_pre_tool_use_notes_guard.py test_post_tool_use_index.py README.md hooks.json
                                                     Hook manifest 依宿主分流；source 的 hooks/hooks.json 刻意為空，避免不同事件 schema 互撞。
-                                                    PostToolUse auto-index hook（知識卡寫入即向量索引、12 group self-check）
+                                                    Claude Read notes guard + PostToolUse auto-index hook（知識卡寫入即向量索引、12 group self-check）
 prompts/         adversarial_review.md drift_hunt.md muse.md lit_ingest.md  council.py 餵四個 caller 的 prompt（review/drift-hunt 各 3 placeholder、muse 2 placeholder；autopilot 沿用 review prompt 與 --command review，已知限制＝trace 身分與一般 review 混用）+ lit 建卡子代理 prompt（2 placeholder、Sonnet）
 prompts/scouts/  tech.md lit-light.md community.md video.md  sle:explore stage 4 scout pool 模板（child-ctx 蒸餾）
 templates/       finding.md adr.md ref.md drift-hunt.md lit.md exp.md  .rsx 兼容的輕量追溯模板 + drift-hunt 落檔模板 + 三層 LIT 文獻卡模板 + EXP 卡+config.yaml 合一模板
@@ -102,8 +102,8 @@ gemini extensions link $stage
   獨立 repo 就緒後補安裝連結。`~/.local/bin/mcall` 只是 mcall 解析的 fallback 路徑之一，
   不是推薦安裝位置。**POSIX 平台的自動索引 detach/鎖行為尚未真機驗證**（本機僅 Windows）。
   另需 `python` 在 PATH（hooks 與 `council.py` 皆同前提）。
-- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛先處置（額度牆先換同臂別的額度群組，其他失敗補跑一次真 CLI）、仍失敗才派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。三臂都沒有總時長上限，唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）。Claude 臂走 stream-json 串流並用 owned process lifecycle；閒置中止時無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
-- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂失敗時依 `council.md` 處置（額度牆先換同臂別的額度群組，其他失敗先補跑一次真 CLI），仍失敗才由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`REVIEW_INPUT` 必須列 `SCAN_ROOTS` 絕對路徑根目錄與用途；審查臂不得 `find /` 或從磁碟根遞迴掃描，缺根目錄就回 `incomplete-verification`／`PAUSE`。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
+- **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛先處置（額度牆時 Gemini 自動換池，其他處置見 council.md；其他失敗補跑一次真 CLI）、仍失敗才派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。三臂都沒有總時長上限，唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）。Claude 臂走 stream-json 串流並用 owned process lifecycle；閒置中止時無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
+- **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂失敗時依 `council.md` 處置（額度牆時 Gemini 自動換池，其他處置見 council.md；其他失敗先補跑一次真 CLI），仍失敗才由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`REVIEW_INPUT` 必須列 `SCAN_ROOTS` 絕對路徑根目錄與用途；審查臂不得 `find /` 或從磁碟根遞迴掃描，缺根目錄就回 `incomplete-verification`／`PAUSE`。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
 - **`/sle:explore` 第 4 步 scout pool**：
   - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
@@ -127,9 +127,9 @@ gemini extensions link $stage
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
 | `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用自動階梯、只跑該模型一次。它是使用者明確驗證特定模型時的例外，**僅供臨時使用、MUST NOT 常駐** |
-| `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時作為某級未寫 effort 的回退值 |
+| `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時：`--tier normal` 作為某級未寫 effort 的回退值（階梯自帶 effort 優先），`--tier easy|hard|saver` 則環境變數優先於該級自帶 effort |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由依 `--tier` 分級（2026-11-07 起）：normal（預設）「`gpt-6.1-terra:high` → `gpt-6-luna:max`」、easy／saver「`gpt-6-luna:max` → `gpt-6.1-terra:high`」、hard「`gpt-6.1-sol:xhigh` → `gpt-6.1-terra:high`」。gemini 臂一律明指最新一代 argon（easy low／normal medium／hard high；saver 用另一組額度的 flash），撞額度牆自動換群組；派臂時 stderr 會印 `[TIER-DEFAULTED]`／`[PLAN]`／`[QUOTA]`／`[QUOTA-LOW]`／`[MODEL-STALE]`／`[MODEL-OLDGEN]`，`council.py --quota` 可手動查額度與模型世代。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由依 `--tier` 分級（2026-11-07 起）：normal（預設）「`gpt-6.1-terra:high` → `gpt-6-luna:max`」、easy／saver「`gpt-6-luna:max` → `gpt-6.1-terra:high`」、hard「`gpt-6.1-sol:xhigh` → `gpt-6.1-terra:high`」。gemini 臂依難度明指 easy flash-high／normal hydrogen-high／hard argon-high；Argon 額度獨立，其餘 Gemini 共用，低於 30% 僅提醒，耗盡或撞額度牆才換群組；派臂時 stderr 會印 `[TIER-DEFAULTED]`／`[PLAN]`／`[QUOTA]`／`[QUOTA-LOW]`／`[MODEL-STALE]`／`[MODEL-OLDGEN]`，`council.py --quota` 可手動查額度與模型世代。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
 | `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_CLAUDE_ARM_API_KEY` | `""`（未設） | claude 臂改吃**訂閱附的 Claude Platform API 額度**：設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 臂的 Headroom 預檢（codex 臂不受影響）。process env 查無會回查 User 層註冊表（桌面 app 的 session 繼承不到 User 層 env，只設 env 會判成未設＝照扣訂閱）；設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth。席位用的模型與思考深度不吃這裡，由 council pin（見 `skills/about/references/council.md`） |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑；CLI `--route-ssot <絕對路徑>` 直接覆寫本變數。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
@@ -151,7 +151,7 @@ Log / trace 位置：所有 runtime state 落 `.rsx/run/`、整個 `.gitignore`�
 | `.rsx/run/council/traces/<ts>-<arm>.log`（muse：`<ts>-muse-<arm>.log`） | structured trace（prompt head + stdout + stderr + token usage、size cap 1MB） |
 | `.rsx/run/council/live.<arm>.log` + `live.codex.err.log`（muse：`live.muse.<arm>.log`） | mid-run live tee（`tail -f` 看進度） |
 | `.rsx/run/tmp/*` | 各臂 prompt 暫存（考題區，在 gemini 席位 deny 清單內） |
-| `.rsx/run/review/*` | `/sle:ship` 的 `git diff HEAD` 暫存檔（**不能放 `run/tmp`**：那邊被 deny，席位一讀就整席 exit 3） |
+| `.rsx/run/review/*` | `/sle:ship` 的 `git diff HEAD` 與 `/sle:drift-hunt` 的完整機械清單暫存檔（**不能放 `run/tmp`**：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 `turn_failed` fail closed；把該目錄列進 `SCAN_ROOTS：` 或 `--cwd` 才是派發前就整席 `exit 3`） |
 
 ## 與 rsx 的關係
 

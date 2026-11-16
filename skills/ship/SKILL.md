@@ -24,7 +24,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 兩者皆執行 |
-| 6 | **產出捕捉 + commit** | Finding/ADR/REF、status.md、log.md 寫完再 commit；commit 已在 main 且已推上遠端 |
+| 6 | **產出捕捉 + commit** | 先跑 notes 驗證器，Finding/ADR/REF、status.md、`log*.md` 寫完再 commit；commit 已在 main 且已推上遠端 |
 | 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
 
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
@@ -48,7 +48,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 ```bash
 git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間不做，改用絕對路徑清單傳給審查臂）
 mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
-git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區，在 gemini 席位 deny 清單內，席位一讀就整席 exit 3
+git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 turn_failed fail closed（把它列進 SCAN_ROOTS：／--cwd 才是派發前就整席 exit 3）
 ```
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
@@ -68,7 +68,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 **正式開跑閘門**（change 有閘門 task 才做；起跑單正本 `~/.agent-rules/shared/costly-run-preflight.md`，不存在時用 `/sle:exp` 可偵測性段的備援）：本步通過後、第 5 步之前，
 - 這個閘門只在該檔判定為**要簽的那種計算**時存在：把起跑單（含先導原始結論行）連同第 2 步殘留的 finding 給使用者看，他明確回覆同意才開跑，原話記入起跑單檔；沉默與概括授權不算，沒點頭 → `PAUSE`，不進第 5 步。免簽的那種不打斷使用者：起跑單與先導原文寫進 log 即放行，直接進第 5 步。
 - 點頭後先記工作編號、排中途檢查才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task 再進第 5 步。恢復時先查起跑單已記的工作編號，不重送已送出的計算。
-- 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並呼叫異質雙臂裁決（**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度 <30% 且不是 easy → `saver`。派臂前先 `council.py --quota`。見 `skills/about/references/council.md`）。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
+- 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並呼叫異質雙臂裁決（**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <30% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。見 `skills/about/references/council.md`）。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
 - autopilot 期間只在出發前簽好的條件式起跑單範圍內開跑，否則停在閘門；閘門停等不適用「記錄後再試」。
 
 ## 5. 歸檔
@@ -81,13 +81,22 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 （autopilot 期間不做；該記的進收尾報告，不落檔、不 commit。）
 
+**覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：
+
+```bash
+python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>
+```
+
+紅牌不要你自己刪內容（那是資料遺失的開頭）：照它印出的出口跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --fix-notes <cwd>`；有 `AUTO` 項目也要跑此入口，完成 `Done`／明細封存，搬完重驗一次再寫回。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替。
+
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」，普通完成摘要不入 Finding。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`；推翻原假設標 `status: disproved`，被取代的 ADR 標 `superseded`。寫卡門檻與卡型以 explore「知識錨定」為準。
 - **過程中寫的卡收尾判定**：`status: tentative` 的 Finding 依實測改 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了標 `deprecated`。已判定的不重寫。
 - **ADR / REF 兜底**：plan 階段沒記的架構級決策、實作中才學到的可重用知識，在這裡補（`templates/adr.md`、`templates/ref.md`）。ID 接該專案 `.rsx` 既有流水（max+1），不回填雙向 crossref。沒有符合門檻的發現就不寫檔。
-- **實驗彙整**（實驗目錄存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出死路清單（`failed`／`aborted`，或 `done` 但沒有 Finding 或 `next` 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`。結果落對話總結＋log.md＋達門檻的 Finding，不另建檔、不改 EXP 卡的結果欄。
-- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列）。
-- **status.md**：切 MISSION 與 TACTICAL 段。四個 marker（`<!-- MISSION_START -->`／`<!-- MISSION_END -->`／`<!-- TACTICAL_START -->`／`<!-- TACTICAL_END -->`）必須各出現一次、順序固定、不在 code fence 內，任一不滿足就 fail loud 不寫回。MISSION 段原樣回寫（只有使用者這次定下或變更 milestone 才動），TACTICAL 段整段覆寫。內容要自足：引用的問題、結論、待辦、警告寫全文。
-- **log.md**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用腳本 prepend，不要 Read 整個 log.md 再拼接寫回（大檔會被工具截斷、尾部歷史被靜默抹掉）：
+- **實驗彙整**（實驗目錄存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出死路清單（`failed`／`aborted`，或 `done` 但沒有 Finding 或 `next` 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`。結果落對話總結＋`log*.md`（含月檔）＋達門檻的 Finding，不另建檔、不改 EXP 卡的結果欄。
+- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列；描述欄一句話 ≤200 bytes，寫不進一格代表它不是一列待辦、是要拆出去的明細 → 內容落 `notes/backlog/<來源 ID>.md`，原列留一句話＋`[<ID>.md](backlog/<ID>.md)`；該區 ≤30 列）。
+- **status.md**：切 MISSION 與 TACTICAL 段。四個 marker（`<!-- MISSION_START -->`／`<!-- MISSION_END -->`／`<!-- TACTICAL_START -->`／`<!-- TACTICAL_END -->`）必須各出現一次、順序固定、不在 code fence 內，任一不滿足就 fail loud 不寫回。MISSION 段原樣回寫（只有使用者這次定下或變更 milestone 才動），TACTICAL 段整段覆寫：整段 ≤2,000 bytes、只准三個 `###` 小節（現在在做什麼／進行中的 Changes／交接補充）、每節一行——多開一個 `###` 就是下次堆疊的開頭。內容要自足：引用的問題、結論、待辦、警告寫全文；超長全文落 `.rsx/findings/` 或 `notes/backlog/<ID>.md`，此處只留一句話＋連結。
+  **刪除是預期行為、不是資料遺失——前提是該內容能用 grep 在 `log*.md` 找到。** 所以覆寫前先逐條跑 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔，只查 `log.md` 會漏）；查得到的才刪，查不到的先補進 log 再刪，驗證不過就不要刪。
+- **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用腳本 prepend，不要 Read 整個 `log*.md`（含月檔）再拼接寫回（大檔會被工具截斷、尾部歷史被靜默抹掉）。跨月 rotate、單檔逾 200,000 bytes 切 `-pN`、逾 12 個月檔群移 `notes/archive/` 都由同一支腳本做（整群搬走、不刪），你不要自己搬：
 
   ```bash
   cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md

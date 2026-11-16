@@ -1033,6 +1033,93 @@ def _self_check() -> int:
         council_arms.HEALTH_PROBE_CMD = _orig_health_probe_cmd_27
         council_arms.COMMAND = _orig_gemini_stream_command
 
+    # 真 parser + run_arm：拒讀不得被後續 ERROR/CANCELED 掩蓋；exit 0 的明確 error 事件仍換池。
+    _parser_env = (council_arms._quota_agy, council_arms.SLE_GEMINI_MODEL, council_arms.TIER,
+                   council_arms.COMMAND, council_arms.GEMINI_AUTO_SWITCH, council_arms.HEALTH_PROBE_CMD,
+                   council_arms._run_gemini, council_arms.COUNCIL_TRACE)
+    try:
+        council_arms._quota_agy = lambda: {"groups": []}
+        council_arms.SLE_GEMINI_MODEL = ""
+        council_arms.TIER = "normal"
+        council_arms.COMMAND = "ship"
+        council_arms.GEMINI_AUTO_SWITCH = True
+        council_arms.HEALTH_PROBE_CMD = ""
+        shutil.which = _fake_gemini_which
+        assert council_arms._QUOTA_WALL_RE.search("quota exceeded"), "2.8：反例必須命中額度正則"
+        for _deny_source in ("step", "result"):
+            _events = []
+            if _deny_source == "step":
+                _events.append({"event": "step_update", "step_update": {"state": "ERROR", "tool_name": "read_file",
+                    "tool_info": {"error": {"message": "permission denied: quota exceeded"}}}})
+            _result = {"status": "ERROR" if _deny_source == "step" else "CANCELED", "error": "quota exceeded", "response": ""}
+            if _deny_source == "result":
+                _result["denied_actions"] = [{"action": "read_file"}]
+            _events.append({"event": "result", "result": _result})
+            _calls = []
+            def _deny_popen(*args, **kwargs):
+                _calls.append(1)
+                return _fake_gemini_events(_events)(*args, **kwargs)
+            subprocess.Popen = _deny_popen
+            with tempfile.TemporaryDirectory() as td:
+                assert run_arm("gemini", "prompt", Path(td)) == EXIT_UNAVAILABLE and len(_calls) == 1, \
+                    f"2.8：{_deny_source} 拒讀與 quota 錯誤並存不得換池"
+                _lines = (Path(td) / ".rsx" / "run" / "council" / "log.gemini.jsonl").read_text(encoding="utf-8").splitlines()
+                assert "Gemini denied " in json.loads(_lines[-1])["turn_failed_reason"], "2.8：拒讀原因不可被覆蓋"
+
+        _calls = []
+        def _error_then_success(*args, **kwargs):
+            _calls.append(1)
+            events = ([{"event": "error", "error": {"message": "quota exceeded"}}] if len(_calls) == 1 else
+                      [{"event": "result", "result": {"status": "SUCCESS", "response": "成功結果" * 30}}])
+            return _fake_gemini_events(events)(*args, **kwargs)
+        subprocess.Popen = _error_then_success
+        with tempfile.TemporaryDirectory() as td:
+            assert run_arm("gemini", "prompt", Path(td)) == EXIT_OK and len(_calls) == 2, \
+                "2.9：真正 parser 收到 exit 0 的 error 事件應換池"
+
+        # 真 parser 產生的不可信正文不印到 stdout，仍保留在 trace。
+        council_arms.COUNCIL_TRACE = True
+        for _event_case in ("denied", "result_error", "event_error"):
+            _response = "不可信結果" * 20
+            _events = []
+            if _event_case == "denied":
+                _events.append({"event": "step_update", "step_update": {"state": "ERROR", "tool_name": "read_file",
+                    "tool_info": {"error": {"message": "permission denied"}}}})
+            if _event_case == "event_error":
+                _events.append({"event": "error", "error": {"message": "provider failure"}})
+            _events.append({"event": "result", "result": {"status": "ERROR" if _event_case == "result_error" else "SUCCESS",
+                                                              "error": "provider failure" if _event_case == "result_error" else "",
+                                                              "response": _response}})
+            subprocess.Popen = _fake_gemini_events(_events)
+            with tempfile.TemporaryDirectory() as td:
+                _buf = _gemini_io.StringIO()
+                with contextlib.redirect_stdout(_buf):
+                    _rc = run_arm("gemini", "prompt", Path(td))
+                assert _rc == EXIT_UNAVAILABLE and _response not in _buf.getvalue(), f"2.10：{_event_case} 不可信正文不可輸出"
+                _lines = (Path(td) / ".rsx" / "run" / "council" / "log.gemini.jsonl").read_text(encoding="utf-8").splitlines()
+                _trace = Path(json.loads(_lines[-1])["trace_path"]).read_text(encoding="utf-8")
+                assert json.dumps(_response)[1:-1] in _trace, f"2.10：{_event_case} 失敗正文仍須保留在 trace"
+
+        # muse 非零退出但無結構化失敗時，沿用部分回答保全。
+        council_arms.COMMAND = "muse"
+        council_arms._run_gemini = lambda prompt, cwd, result: council_arms._run_gemini_workspace(prompt, cwd, cwd, result)
+        class _PartialProcess(_fake_gemini_events([{"event": "result", "result": {"status": "SUCCESS", "response": "合法部分回答"}}])):
+            def wait(self, timeout=None):
+                self.returncode = 1
+                return 1
+        subprocess.Popen = _PartialProcess
+        with tempfile.TemporaryDirectory() as td:
+            _buf = _gemini_io.StringIO()
+            with contextlib.redirect_stdout(_buf):
+                _rc = run_arm("gemini", "prompt", Path(td))
+            assert _rc == EXIT_OK and "合法部分回答" in _buf.getvalue(), "2.11：合法 muse partial 須繼續輸出"
+    finally:
+        (council_arms._quota_agy, council_arms.SLE_GEMINI_MODEL, council_arms.TIER,
+         council_arms.COMMAND, council_arms.GEMINI_AUTO_SWITCH, council_arms.HEALTH_PROBE_CMD,
+         council_arms._run_gemini, council_arms.COUNCIL_TRACE) = _parser_env
+        subprocess.Popen = _orig_gemini_popen
+        shutil.which = _orig_gemini_which
+
     # 7. case A: stderr-only flood 200KB（防 Popen stderr deadlock、E-2 修法）
     with tempfile.TemporaryDirectory() as td:
         flood = Path(td) / "flood.py"
@@ -3822,8 +3909,8 @@ def _self_check() -> int:
         assert _r98 == [("gemini-pin-x", "")], f"98a：gemini pin 時 rungs 要帶 pin 值，got {_r98}"
         council_arms.SLE_GEMINI_MODEL = ""
         _r98 = council_arms._ladder_rungs_for("gemini")
-        assert _r98 == [("gemini-4-argon-medium", "")], \
-            f"98b：未 pin 的 gemini 現在由 tier 明指最新一代（agy 預設是上一代 3.8 Flash），got {_r98}"
+        assert _r98 == [("gemini-4-hydrogen-high", "")], \
+            f"98b：未 pin 的 gemini 由 normal tier 指定 Hydrogen high，got {_r98}"
         _r98 = council_arms._ladder_rungs_for("claude")
         assert _r98 == [(council_arms.CLAUDE_ARM_MODEL, council_arms.CLAUDE_ARM_EFFORT)] and all(_r98[0]), \
             f"98c：claude 單級要帶 pin 的 model 與 effort，got {_r98}"
@@ -3847,7 +3934,7 @@ def _self_check() -> int:
         council_arms.SLE_GEMINI_MODEL = council_arms.SLE_CODEX_MODEL = council_arms.SLE_CODEX_REASONING_EFFORT = ""
         council_arms.TIER = "normal"
         _ag0 = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag0[_ag0.index("--model") + 1] == "gemini-4-argon-medium", "99a：normal 的 gemini 明指最新一代 argon-medium"
+        assert _ag0[_ag0.index("--model") + 1] == "gemini-4-hydrogen-high", "99a：normal 的 gemini 使用 hydrogen-high"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "99b：normal 的 claude 要等於分級前"
         assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, "99c：normal 的 codex 階梯不變"
@@ -3856,13 +3943,16 @@ def _self_check() -> int:
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "99d：easy 的 claude"
         assert council_arms._ladder_rungs_for("codex") == [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")], "99e：easy 的 codex＝Luna/max → Terra/high"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag[_ag.index("--model") + 1] == "gemini-4-argon-low", "99g：easy 的 gemini 模型"
+        assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-high", "99g：easy 的 gemini 模型"
         council_arms.TIER = "hard"
         assert council_arms._ladder_rungs_for("codex") == [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/xhigh → Terra/high"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "max"), "99h：hard 的 claude"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-4-argon-high", "99i：hard 的 gemini 模型"
+        council_arms.TIER = "saver"
+        _ag = council_arms._gemini_argv("agy", "p", Path("."))
+        assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-high", "99i2：saver 的 gemini 模型"
         council_arms.SLE_GEMINI_MODEL = "gemini-pin-x"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-pin-x", "99j：SLE_GEMINI_MODEL 優先於 tier"
@@ -3885,7 +3975,7 @@ def _self_check() -> int:
         council_arms._quota_agy = lambda: {"groups": [{"remaining": 0.0}, {"remaining": 0.29}, {"remaining": 0.3}, {"remaining": None}]}
         _rep = council_arms.quota_report()
         assert _rep["codex"]["suggest"] == "saver", "100a：<30% 建議 saver"
-        assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "saver", "by-difficulty", "unknown"], "100b：agy 各群組獨立判定"
+        assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "by-difficulty", "by-difficulty", "unknown"], "100b：agy 低額不建議 saver"
         assert _rep["claude"]["suggest"] == "unknown", "100c：claude 查不到＝unknown（照難度）"
         council_arms.SLE_GEMINI_MODEL = ""
         council_arms.TIER = "saver"
@@ -4001,8 +4091,10 @@ def _self_check() -> int:
         _ca2._run_gemini = _fake_gemini_102
         _ca2._resolve_trusted_binary = lambda name, env_path=None: "agy"
         _ca2.TIER = "normal"
+        _fake_run(_agy_json(dead="Gemini Models"))
+        assert _ca2._gemini_expand([("gemini-4-hydrogen-high", "")])[0][0] == "gemini-4-argon-high", "102：Hydrogen 與 Flash 共用額度"
         _fake_run(_agy_json(dead="Gemini 4 Argon"))
-        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-medium", "")])] == ["gemini-3.8-flash-medium", "claude-sonnet-5-5-medium"], "102a：用完的群組要被預先跳過（真 _quota_agy 解析）"
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-medium", "")])] == ["gemini-4-hydrogen-high", "claude-sonnet-5-5-high"], "102a：用完的群組要被預先跳過（真 _quota_agy 解析）"
         _fake_run(_agy_json(garbage=True))
         assert _ca2._quota_agy()["groups"][0]["remaining"] is None, "102b：壞形狀（buckets 非 list、群組非 dict）不崩"
         _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
@@ -4017,7 +4109,7 @@ def _self_check() -> int:
         _ca2.GEMINI_AUTO_SWITCH = True
         _ca2.SLE_GEMINI_MODEL = ""
         _ca2.TIER = "hard"
-        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-high", "")])] == ["gemini-4-argon-high", "gemini-3.8-flash-high", "claude-opus-5-5-high"], "102d：hard 的後備順序"
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-high", "")])] == ["gemini-4-argon-high", "gemini-4-hydrogen-high", "claude-opus-5-5-high"], "102d：hard 的後備順序"
         _ca2.TIER = "saver"
         assert [m for m, _ in _ca2._gemini_expand([("gemini-3.8-flash-high", "")])][:2] == ["gemini-3.8-flash-high", "gemini-4-argon-high"], "102e：saver 先用另一組額度"
         _ca2.TIER = "normal"
@@ -4032,9 +4124,94 @@ def _self_check() -> int:
             _ca2.SLE_GEMINI_MODEL = "gemini-3.8-flash-high"
             _seen102.clear(); _plans102[:] = [("quota reached", 3), ("", 0)]
             assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[1].startswith("gemini-4-argon"), f"102h：撞牆後跳到不同群組，got {_seen102}"
+            _ca2.SLE_GEMINI_MODEL = ""
+            _ca2._quota_agy = lambda: {"groups": [{"group": n, "remaining": 0.0} for n in
+                                                   ("Gemini Models", "Gemini 4 Argon", "Claude and GPT models")]}
+            _seen102.clear()
+            assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_RATE_LIMIT and not _seen102, "102i：全池耗盡不可派預設模型"
+            assert _ca2._agy_group("custom-provider") == "unknown" and _ca2._gemini_expand([("custom-provider", "")]) == [("custom-provider", "")], "102j：未知池不能推定耗盡"
+            _ca2._quota_agy = lambda: {"groups": [{"group": "Gemini 5 Ultra", "remaining": 0.0},
+                                                   {"group": "Gemini Models (weekly)", "remaining": 0.5}]}
+            assert _ca2._gemini_expand([("gemini-4-hydrogen-high", "")])[0][0] == "gemini-4-hydrogen-high", "102j2：未知 Gemini 群組用盡不可誤跳共用池"
+            assert _ca2._group_is("GEMINI MODELS (weekly)", "Gemini Models") and not _ca2._group_is("Gemini 5 Ultra", "Gemini Models"), "102j3：已知名稱大小寫與後綴可辨識，未知名稱 fail-open"
+            _ca2._quota_agy = lambda: {"groups": []}
+            _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
+            _seen102.clear()
+            assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_UNAVAILABLE and not _seen102, "102k：環境 pin GPT 直接拒絕"
+            _ca2.SLE_GEMINI_MODEL = ""
+            _qres = _ca2._ArmResult()
+            _qres.exit = 0
+            _qres.raw_stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "quota 429"}})
+            assert not _ca2._gemini_quota_wall(_qres), "102l：正常正文提 quota 不可誤判"
+            _qres.raw_stdout = json.dumps({"event": "result", "result": {"status": "ERROR", "error": {"message": "quota exceeded"}, "response": "partial"}})
+            assert _ca2._gemini_quota_wall(_qres), "102m：exit 0 的結構化錯誤仍須換池"
+            _ca2.COMMAND = "muse"
+            _seen102.clear()
+            def _fake_partial(_p, _cwd, res, **_kw):
+                _seen102.append(_ca2._gemini_model())
+                if len(_seen102) == 1:
+                    res.exit = 0
+                    res.raw_stdout = json.dumps({"event": "result", "result": {"status": "ERROR", "error": "quota exceeded", "response": "失敗殘文"}})
+                    res.verdict_text = "失敗殘文"
+                else:
+                    res.exit = 0
+                    res.verdict_text = "成功輸出內容足夠通過長度檢查" * 5
+            _ca2._run_gemini = _fake_partial
+            _out = _io.StringIO()
+            with contextlib.redirect_stdout(_out):
+                assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_OK
+            assert len(_seen102) == 2 and "失敗殘文" not in _out.getvalue() and "成功輸出" in _out.getvalue(), "102n：部分失敗不洩漏並換池"
+            for _pause_phase in ("PAUSE", "PRE_FLIGHT"):
+                _seen102.clear()
+                def _fake_pause(_p, _cwd, res, **_kw):
+                    _seen102.append(_ca2._gemini_model())
+                    res.exit = EXIT_PAUSE
+                    res.phase = _pause_phase
+                    res.raw_stderr = "quota exceeded"
+                _ca2._run_gemini = _fake_pause
+                assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_PAUSE and len(_seen102) == 1, f"102o：exit 8/{_pause_phase} 即使含 quota 也不能重試或換池"
+            _seen102.clear()
+            def _fake_error_event(_p, _cwd, res, **_kw):
+                _seen102.append(_ca2._gemini_model())
+                if len(_seen102) == 1:
+                    res.exit = 1
+                    res.raw_stdout = json.dumps({"event": "error", "error": {"message": "quota exceeded"}})
+                else:
+                    res.exit = 0
+                    res.verdict_text = "第二池成功結果" * 12
+            _ca2._run_gemini = _fake_error_event
+            assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_OK and len(_seen102) == 2 and _seen102[0] != _seen102[1], "102p：stdout 錯誤事件直接換池，不重試同模型"
+            _ca2.COMMAND = "review"
+            _seen102.clear()
+            def _fake_quoted_quota(_p, _cwd, res, **_kw):
+                _seen102.append(_ca2._gemini_model())
+                res.exit = 1
+                res.raw_stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "文件引用 quota exceeded、HTTP 429"}})
+                res.verdict_text = "文件引用 quota exceeded、HTTP 429"
+            _ca2._run_gemini = _fake_quoted_quota
+            _rc = _ca2.run_arm("gemini", "p", Path(td))
+            assert _rc != EXIT_RATE_LIMIT and len(_seen102) == 1, "102q：非零退出的正常正文引用 quota 不得重試或換池"
+            _seen102.clear()
+            def _fake_denied_quota(_p, _cwd, res, **_kw):
+                _seen102.append(_ca2._gemini_model())
+                res.exit = 1
+                res.turn_failed = True
+                res.turn_failed_reason = "Gemini denied read tool: permission denied: C:/gemini-quota-pool-routing"
+                res.raw_stderr = "permission denied C:/gemini-quota-pool-routing"
+            _ca2._run_gemini = _fake_denied_quota
+            assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_UNAVAILABLE and len(_seen102) == 1, "102r：拒讀 quota 路徑不可被視為額度牆"
+            _seen102.clear()
+            def _fake_idle_quota(_p, _cwd, res, **_kw):
+                _seen102.append(_ca2._gemini_model())
+                res.exit = 1
+                res.idle_failed = True
+                res.raw_stderr = "quota exceeded"
+            _ca2._run_gemini = _fake_idle_quota
+            assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_SILENT and len(_seen102) == 1, "102s：閒置失敗不可誤換池"
     finally:
         (_ca2.GEMINI_AUTO_SWITCH, _ca2._run_gemini, _ca2.SLE_GEMINI_MODEL, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG,
          _ca2._resolve_trusted_binary, _ca2.subprocess.run) = _sv102
+        _ca2._quota_agy = _qa
 
     # 103：模型世代檢查（同系列有更新版＝stale；同廠牌有更新一代＝older-generation）
     _mc = council_arms.models_check(["gpt-6-luna", "gpt-6.1-terra", "gemini-3.8-flash-high", "gemini-4-argon-high"],
@@ -4152,7 +4329,7 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；saver＝該臂剩餘額度 <30%% "
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <30%% 時建議 saver，Gemini 僅提醒；saver "
                          "時用新一代便宜模型＋最高思考；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
@@ -4160,7 +4337,7 @@ def main() -> int:
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("--live-arm", action="store_true",
-                    help="真呼一次 claude 臂探針（**會花錢**，單次約 US$0.43，扣訂閱附的 Platform API 促銷額度）："
+                    help="真呼一次 claude 臂探針（**會花錢**，費用依模型與使用量而變，扣訂閱附的 Platform API 促銷額度）："
                          "驗 spawn／憑證來源／plugin 載入——離線 self-check stub 掉、驗不到的那三項。需 --cwd。")
     ap.add_argument("--merge-log", action="store_true",
                     help="把 per-arm log 合併進 master log.jsonl（程式碼原生實作，只需 --cwd）。"

@@ -33,7 +33,7 @@ SLE 要解決的事：讓 AI 寫東西之前先想清楚、寫完有人從不同
 
 ## sle ↔ srsx 交換契約
 
-架構、功能、產出的「種類與相容性」一樣（非逐字相同）；過程可重設計。`/sle:init` 產出 `.rsx/` 最小骨架，刻意不產 srsx 內部機械，並用 `sle.lock` 而非 `rsx.lock`，這樣裝了 srsx 後 `rsx init` 會乾淨認養。`.rsx/` 是 SLE 資料目錄，不是可切換的工作流程。完整契約、notes 三檔、handoff 流程、`.rsx/` 根目錄白名單與追溯落點見 [references/rsx-exchange.md](references/rsx-exchange.md)。
+架構、功能、產出的「種類與相容性」一樣（非逐字相同）；過程可重設計。`/sle:init` 產出 `.rsx/` 最小骨架，刻意不產 srsx 內部機械，並用 `sle.lock` 而非 `rsx.lock`，這樣裝了 srsx 後 `rsx init` 會乾淨認養。`.rsx/` 是 SLE 資料目錄，不是可切換的工作流程。完整契約、notes 結構、handoff 流程、`.rsx/` 根目錄白名單與追溯落點見 [references/rsx-exchange.md](references/rsx-exchange.md)。
 
 ## 全域規範
 

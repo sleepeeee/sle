@@ -18,6 +18,7 @@ gemini extensions link $stage
 | Hook | matcher | 做什麼 |
 |---|---|---|
 | `post_tool_use_index.py` | `Edit\|Write\|MultiEdit`（PostToolUse） | 知識卡寫入即自動向量索引（best-effort 即時增量）——三重 guard（工具名 / 知識卡路徑 / sle 專案）皆滿足才 spawn `_run_index.py` 背景執行；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入 |
+| `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY／Gemini 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
 
 `post_tool_use_index.py` 的背景索引邏輯（鎖協定、collection 範圍、standalone 模式供
 `/sle:ship` 第 7 步前景呼叫）全在 `_run_index.py`；細節見該檔 docstring。
@@ -62,3 +63,33 @@ echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rs
 ```powershell
 py -3.11 C:/sle/hooks/test_openspec_scaffold_guard.py
 ```
+
+## notes 讀取安全網（`pre_tool_use_notes_guard.py`）
+
+給 AI 看的：`.rsx/notes/log*.md` 與 `backlog/<ID>.md` 是越寫越長的檔，整檔 `Read` 一個
+200KB 的月檔等於把整個 context 換成舊帳。本 hook 在 `Read` 之前擋掉「整檔讀逾 30KB」
+這一種讀法，並提示改用 `grep` 或 `offset`／`limit` 取段。它不擋 `Write`，也不管
+`status.md` 與 `BACKLOG.md`（那兩檔由寫入端預算封頂，讀取端再擋會把剛放行的檔讀死）。
+
+已知上限：只攔 `Read` 工具。`Bash` 的 `cat`／PowerShell 的 `Get-Content` 讀同一個檔它看不到——
+這是提示網，不是強制品管，真正的封頂在寫入端（`scripts/sle_upgrade.py`）。
+
+手動 self-check：
+
+```bash
+python C:/sle/hooks/test_pre_tool_use_notes_guard.py
+```
+
+### 宿主載入實測（誠實標，未測前不得宣稱多宿主）
+
+| 宿主 | manifest | 狀態 |
+|---|---|---|
+| Claude Code | `hooks/claude-codex-hooks.json`（plugin 通道） | 註冊完成；測試檔綠 |
+| Codex | 同上（`.codex-plugin/plugin.json` 的 `hooks` 欄指這份） | **尚未驗證觸發**——2026-11-17 以 0.8.98 隔離執行未見載入警告，但 Codex 回報沒有原生 `Read` 工具，沒有發生 `Read` 事件；不能推論 matcher 已生效或被忽略。0.8.99 尚未安裝 |
+| AGY | plugin 根目錄 `hooks.json`（本 guard 未列入） | 預設不含此 guard（刻意不加） |
+| Gemini CLI | 讀 `hooks/gemini-hooks.json`（另一份檔，本 guard 未列入） | 預設不含此 guard（刻意不加） |
+
+Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測試檔，確認宿主實際送出原生
+`Read` 整檔事件；只有事件被 guard 拒絕才算通過。指定 offset／limit 的部分讀取本來就放行，
+不能作為拒絕測試。沒有 `Read` 事件或沒有警告，均不足以證明 matcher 已載入或生效。
+若出現 hook 載入錯誤或警告，再依 tasks 6.5 處理。

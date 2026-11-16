@@ -24,7 +24,8 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 1. **宿主檢查**：`CLAUDECODE` 不通過 → 停。
 2. **待辦逐項設成目標，攤給使用者確認**：從當前 change 的 `tasks.md` 撈未完成項，一項一個目標，順序照 `tasks.md`，MUST NOT 重排、合併或自己增列。攤出清單，等他直接回覆「開始」才動手；離場前的一般對話不算確認。
-3. **寫交接補充**（`.rsx/notes/status.md` 的「交接補充」子段，不另建檔）：change 絕對路徑 / 目標清單三欄全文 / 使用者這次的紅線與偏好 / 已否決的死路 / 權限邊界。四個 marker 各出現一次且順序不變，MUST NOT 動 MISSION 段。內容要自足，引用的問題、結論、待辦、警告寫全文。
+3. **寫交接補充**（`.rsx/notes/status.md` 的「交接補充」子段，不另建檔）：change 絕對路徑 / 每項目標一句話結論＋寫著全文的檔案絕對路徑（`.rsx/findings/F-NNN-*.md`、`.rsx/notes/backlog/<ID>.md`、`log*.md` 的段標題）/ 使用者這次的紅線與偏好 / 已否決的死路 / 權限邊界。四個 marker 各出現一次且順序不變，MUST NOT 動 MISSION 段。內容要自足：那一句話本身要能獨立看懂（不是「有 N 個問題」那種代稱），全文留在該檔、不塞進 TACTICAL——超長交接內容的溢出出口見 `sle-workflow` 規格該條 Scenario（本檔不重抄規則）。
+   寫之前先跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <目標專案>`；非零 exit 或出現 `AUTO` 項目，就照它印的出口先跑 `--fix-notes` 並重驗，不要帶著未處理項出發。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替。
 4. **告知**：終端機開著不等於 session 活著，睡眠、斷網、配額用完、CLI 崩潰都會停在半路，沒有自動復活；早上要靠 diff 對帳，不靠它的敘述。
 
 **直接拒絕啟動**（不要自己補）：沒有 active change 或 `tasks.md` 不存在／全做完；核心方案還沒經使用者拍板（要 `/sle:explore` 定案的等他回來）；不在 Claude Code。
@@ -60,7 +61,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier>
 ```
 
-兩條**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度 <30% 且不是 easy → `saver`。派臂前先 `council.py --quota`。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組，不必改派子代理。）
+兩條**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <30% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組，不必改派子代理。）
 
 採納與否記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議。兩臂都叫不起來就照降級階梯補位，補位也不行就記「本次無外部視角」自己決定，MUST NOT 寫成「已取得雙模型確認」。顧問建議改動使用者拍板的目標、不做項或權限邊界 → 記下來，維持原拍板。這些觸發條件沒有計數器，靠自律；失敗次數與根因判定要寫進收尾報告。
 

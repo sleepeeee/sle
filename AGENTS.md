@@ -38,11 +38,14 @@ python scripts/check_goal_ledger.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python hooks/test_openspec_scaffold_guard.py
 python hooks/test_post_tool_use_index.py
+python hooks/test_pre_tool_use_notes_guard.py
 ```
+
+Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀檢查；只有輸出 `AUTO` 項目或紅牌需修復時，才執行明確變更入口 `--fix-notes <root>`，然後重跑唯讀檢查。一般 `prepend_log.py <log.md>` 寫入後會自動執行日誌三層輪替。
 
 只有改動 pointer/routing 才追加 `python scripts/pointer_check.py`；它需要外部 `agent-reach`。self-check 只涵蓋被測分支，不代表每個宿主載入或外部服務 runtime 都已通過。
 
-只有動到 claude 臂的 spawn／憑證／plugin 載入才追加（**會花錢，實測單次約 US$0.22**，離線 self-check 不含它）：`python scripts/council.py --live-arm --cwd C:/sle_speace`。`--cwd` 照上方鐵則指 `C:/sle_speace`，指到本體一樣會生出 `C:/sle/.rsx/run/`。
+只有動到 claude 臂的 spawn／憑證／plugin 載入才追加（**會花錢，2026-10-25 實測 `total_cost_usd=0.4315`、促銷額度實扣約 US$0.44**，離線 self-check 不含它）：`python scripts/council.py --live-arm --cwd C:/sle_speace`。`--cwd` 照上方鐵則指 `C:/sle_speace`，指到本體一樣會生出 `C:/sle/.rsx/run/`。
 
 ## 資料、秘密與工作樹
 
