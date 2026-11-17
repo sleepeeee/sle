@@ -24,7 +24,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
   `agy --output-format stream-json -p <prompt>` via stdlib `subprocess.Popen`。JSONL events 即時 tee 到 live log、`result.response` 作 verdict。
   不傳 `--print-timeout`（agy 預設 0＝等到做完），否則 agy 自己會在固定秒數砍掉還在產出的臂。
 - claude：`claude -p --output-format stream-json --verbose --no-session-persistence
-  --model sonnet --effort xhigh` 吃 stdin，事件即時 tee 到 live log，
+  --model sonnet --effort high` 吃 stdin，事件即時 tee 到 live log，
   最後一行 result envelope 作 verdict；owned process lease 保證中止時連子孫一起收回。
   模型與 effort 釘死（預設 `CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`，`--tier easy|hard|saver` 或 `--model`／`--effort` 換成 `TIERS` 表或明指的值），不吃駕駛 ~/.claude/settings.json。
 
@@ -60,7 +60,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 ## Codex 臂模型降級階梯
 自動階梯依 `--tier` 分級（對照表在 council_arms.py 的 `DEFAULT_MODEL_LADDER`／`TIERS`；2026-11-07 起）：
 normal `gpt-6.1-terra:high → gpt-6-luna:max`、easy／saver `gpt-6-luna:max → gpt-6.1-terra:high`、
-hard `gpt-6.1-sol:xhigh → gpt-6.1-terra:high`。第一級命中可換級失敗類別（exit
+hard `gpt-6.1-sol:high → gpt-6.1-terra:high`。第一級命中可換級失敗類別（exit
 3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試第二級——沒有時間預算，
 不會因「第一級跑太久」而跳過第二級。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
@@ -3936,7 +3936,7 @@ def _self_check() -> int:
         _ag0 = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag0[_ag0.index("--model") + 1] == "gemini-4-hydrogen-high", "99a：normal 的 gemini 使用 hydrogen-high"
         _av = council_arms._claude_argv("claude")
-        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "99b：normal 的 claude 要等於分級前"
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "high"), "99b：normal 的 claude 要等於分級前"
         assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, "99c：normal 的 codex 階梯不變"
         council_arms.TIER = "easy"
         _av = council_arms._claude_argv("claude")
@@ -3945,9 +3945,9 @@ def _self_check() -> int:
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-high", "99g：easy 的 gemini 模型"
         council_arms.TIER = "hard"
-        assert council_arms._ladder_rungs_for("codex") == [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/xhigh → Terra/high"
+        assert council_arms._ladder_rungs_for("codex") == [("gpt-6.1-sol", "high"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/high → Terra/high"
         _av = council_arms._claude_argv("claude")
-        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "max"), "99h：hard 的 claude"
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "99h：hard 的 claude"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-4-argon-high", "99i：hard 的 gemini 模型"
         council_arms.TIER = "saver"
@@ -3974,14 +3974,14 @@ def _self_check() -> int:
         council_arms._quota_codex = lambda: {"remaining": 0.2}
         council_arms._quota_agy = lambda: {"groups": [{"remaining": 0.0}, {"remaining": 0.29}, {"remaining": 0.3}, {"remaining": None}]}
         _rep = council_arms.quota_report()
-        assert _rep["codex"]["suggest"] == "saver", "100a：<30% 建議 saver"
+        assert _rep["codex"]["suggest"] == "saver", "100a：<50% 建議 saver"
         assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "by-difficulty", "by-difficulty", "unknown"], "100b：agy 低額不建議 saver"
         assert _rep["claude"]["suggest"] == "unknown", "100c：claude 查不到＝unknown（照難度）"
         council_arms.SLE_GEMINI_MODEL = ""
         council_arms.TIER = "saver"
         assert council_arms._ladder_rungs_for("codex")[0] == ("gpt-6-luna", "max"), "100d：saver 的 codex＝Luna/max"
         _av = council_arms._claude_argv("claude")
-        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "100e：saver 的 claude"
+        assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "100e：saver 的 claude"
         council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT = "opus", "high"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "high"), "100f：--model/--effort 明指優先於 tier"
@@ -4329,7 +4329,7 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <30%% 時建議 saver，Gemini 僅提醒；saver "
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <50%% 時建議 saver，Gemini 僅提醒；saver "
                          "時用新一代便宜模型＋最高思考；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")

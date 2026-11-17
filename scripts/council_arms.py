@@ -269,15 +269,15 @@ COMMAND = "review"
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
 TIER = "normal"
 _LADDER_CHEAP = [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")]   # easy／saver：便宜模型開滿思考
-_LADDER_HARD = [("gpt-6.1-sol", "xhigh"), ("gpt-6.1-terra", "high")]  # hard：Sol 主力，備援 Terra
+_LADDER_HARD = [("gpt-6.1-sol", "high"), ("gpt-6.1-terra", "high")]  # hard：Sol 主力，備援 Terra
 TIERS = {
     "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
     "normal": {"claude": None,                 "codex_ladder": None,         "gemini": "gemini-4-hydrogen-high"},
-    "hard":   {"claude": ("opus", "max"),      "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-argon-high"},
-    # 非 Gemini 臂低於 30% 時建議 saver；Gemini 各池低額僅提醒，仍依題目難度選模型。
-    # claude 的 saver 與 normal 相同（使用者 2026-11-06 定案 sonnet/xhigh）：它只對 hard 題省錢（opus→sonnet）。
+    "hard":   {"claude": ("sonnet", "xhigh"),     "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-argon-high"},
+    # 非 Gemini 臂低於 50% 時建議 saver；Gemini 各池低額僅提醒，仍依題目難度選模型。
+    # 2026-11-18 使用者定案：claude 四級都用 sonnet（easy/saver medium、normal high、hard xhigh）；codex hard 改 Sol/high。
     # Gemini 的 saver 保留相容入口；自動切換開啟時，額度耗盡或撞牆會依階梯切到其他池。
-    "saver":  {"claude": ("sonnet", "xhigh"),  "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
+    "saver":  {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
 }
 
 # 主 agent 查完 `--quota` 後可用 `--model`／`--effort` 明指。claude 走這兩個全域；codex 的 effort 走
@@ -293,8 +293,8 @@ def _claude_pin() -> tuple[str, str]:
     return (CLAUDE_OVERRIDE_MODEL or m, CLAUDE_OVERRIDE_EFFORT or e)
 
 
-# --quota：Gemini 各池低額只提醒，其餘臂低於 30% 建議 saver。
-QUOTA_SAVER_BELOW = 0.30
+# --quota：Gemini 各池低額只提醒，其餘臂低於 50% 建議 saver。
+QUOTA_SAVER_BELOW = 0.50
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
     "Gemini Models": "gemini-*（argon 除外）", "Gemini 4 Argon": "gemini-4-argon-*",
     # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
@@ -559,7 +559,7 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
             print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
         if low and (arm == "gemini" or TIER not in ("saver", "easy")):
             advice = "僅提醒，仍依難度選模型" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
-            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 30%：{advice}", file=sys.stderr)
+            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {QUOTA_SAVER_BELOW:.0%}：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av):
             if item["status"] == "stale":
@@ -2106,7 +2106,7 @@ CLAUDE_ARM_MODEL = "sonnet"   # 別拿掉：不 pin 就吃 ~/.claude/settings.js
 
 
 # 席位該花多少與跑什麼模型，不能跟著駕駛自己的偏好漂移。用別名而非型號：CLI 永遠解析成該家族最新版。
-CLAUDE_ARM_EFFORT = "xhigh"   # 合法值 low/medium/high/xhigh/max（實測 --effort 亂填會被忽略並用預設）。
+CLAUDE_ARM_EFFORT = "high"   # 合法值 low/medium/high/xhigh/max（實測 --effort 亂填會被忽略並用預設）。
 
 
 def _claude_argv(claude_bin: str) -> list[str]:
