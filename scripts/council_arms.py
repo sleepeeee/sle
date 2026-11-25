@@ -271,13 +271,15 @@ TIER = "normal"
 _LADDER_CHEAP = [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")]   # easy／saver：便宜模型開滿思考
 _LADDER_HARD = [("gpt-6.1-sol", "high"), ("gpt-6.1-terra", "high")]  # hard：Sol 主力，備援 Terra
 TIERS = {
-    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
-    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": "gemini-4-hydrogen-high"},
-    "hard":   {"claude": ("sonnet", "xhigh"),     "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-argon-high"},
+    "easy":   {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-4-hydrogen-high"},
+    "normal": {"claude": None,                 "codex_ladder": None,         "gemini": "gemini-4-hydrogen-xhigh"},
+    "hard":   {"claude": ("sonnet", "xhigh"),     "codex_ladder": _LADDER_HARD,  "gemini": "gemini-4-neon-high"},
     # 非 Gemini 臂低於 50% 時建議 saver；Gemini 各池低額僅提醒，仍依題目難度選模型。
     # 2026-11-18 使用者定案：claude 四級都用 sonnet（easy/saver medium、normal high、hard xhigh）；codex hard 改 Sol/high。
     # Gemini 的 saver 保留相容入口；自動切換開啟時，額度耗盡或撞牆會依階梯切到其他池。
-    "saver":  {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-3.8-flash-high"},
+    # 2026-11-26 使用者定案 gemini：easy／saver＝hydrogen-high、normal＝hydrogen-xhigh、hard＝neon-high。官方標 argon 與
+    # 3.8 flash 於 2026-11-30 下架；agy /quota 只剩 Gemini Models（所有 gemini-*）與 Claude and GPT models 兩池。
+    "saver":  {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-4-hydrogen-high"},
 }
 
 # 主 agent 查完 `--quota` 後可用 `--model`／`--effort` 明指。claude 走這兩個全域；codex 的 effort 走
@@ -296,7 +298,7 @@ def _claude_pin() -> tuple[str, str]:
 # --quota：Gemini 各池低額只提醒，其餘臂低於 50% 建議 saver。
 QUOTA_SAVER_BELOW = 0.50
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
-    "Gemini Models": "gemini-*（argon 除外）", "Gemini 4 Argon": "gemini-4-argon-*",
+    "Gemini Models": "gemini-*",
     # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
     # 用了 claude 家族＝同源，報告要註明（Claude 開車時不再是獨立視角）。
     "Claude and GPT models": "claude-*（不含 gpt-oss；同源，報告要註明）",
@@ -418,7 +420,7 @@ def _gemini_model() -> str:
 def _agy_group(model: str) -> str:
     m = model.lower().strip()
     if m.startswith("gemini-"):
-        return "Gemini 4 Argon" if "argon" in m else "Gemini Models"
+        return "Gemini Models"
     return "Claude and GPT models" if m.startswith(("claude-", "gpt-")) else "unknown"
 
 
@@ -426,8 +428,6 @@ def _group_is(group_name: object, model_group: str) -> bool:
     """agy 回報的群組名 vs 本程式推斷的群組：用關鍵字比對，服務端改標籤（大小寫、加後綴）時不至於全部失靈。
     ponytail: 服務端若更換群組名稱而無法辨識，則不預濾，撞牆後再換級。"""
     g = str(group_name or "").lower()
-    if model_group == "Gemini 4 Argon":
-        return "argon" in g
     if model_group == "Claude and GPT models":
         return "claude" in g or "gpt" in g
     if model_group == "unknown":
@@ -439,16 +439,15 @@ def _group_is(group_name: object, model_group: str) -> bool:
 def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """gemini 臂自動換額度群組（agy 各群組額度互相獨立）：首選（--model／環境變數／tier）之後，依 tier 補別組的
     模型當後備，並先用 `/quota` 跳過已用完（remaining<=1%）的群組；撞額度牆時 run_arm 會換下一級。
-    不含 gpt（使用者 2026-11-06 定案）；claude 家族殿後（同源，報告要註明）。這段寫成程式而不是只寫在文件，
+    不含 gpt（使用者 2026-11-06 定案）；所有 gemini-* 同屬 Gemini Models 一池（2026-11-26 `/quota` 實測只剩兩池），
+    同池換級沒有意義，所以後備固定只有 claude-sonnet（同源，報告要註明；Codex 開車時另一席也是 claude 臂＝雙席同源）。這段寫成程式而不是只寫在文件，
     因為 2026-11-07 實測 agent 跑了 --quota 卻沒帶 --model、撞牆直接派子代理（文字規則不可靠）。
     注意：`_quota_agy()` 的群組只有 remaining，沒有 suggest（suggest 是 quota_report 事後加的）——
     2026-11-07 drift 抓到這裡原本讀 suggest＝死碼，而 self-check 的假資料自己帶了 suggest 所以沒紅。
     ponytail: 後備清單手維護，新模型上線要手改；查不到額度時不過濾（寧可多試一級）。"""
     if not GEMINI_AUTO_SWITCH:
         return rungs
-    argon, hydrogen = "gemini-4-argon-high", "gemini-4-hydrogen-high"
-    claude_m = "claude-opus-5-5-high" if TIER == "hard" else "claude-sonnet-5-5-high"
-    pool = [hydrogen, argon, claude_m] if TIER == "hard" else [argon, hydrogen, claude_m]
+    pool = ["claude-sonnet-5-5-high"]
     cands: list[str] = []
     for m in [rungs[0][0] if rungs else ""] + pool:
         if m.lower().startswith("gpt"):
@@ -496,11 +495,15 @@ def _available_models() -> dict[str, list[str]]:
 
 
 def models_check(used: list[str], available: list[str]) -> list[dict]:
-    """對每個要用的模型：同廠牌同系列有更高版本＝stale（該換）；同廠牌有更新一代但不同系列＝older-generation（提醒）。"""
+    """對每個要用的模型：代號已不在清單＝unavailable（下架，tier 表要改）；同廠牌同系列有更高版本＝stale（該換）；
+    同廠牌有更新一代但不同系列＝older-generation（提醒）。"""
     parsed = [(a_, _parse_model(a_)) for a_ in available]
     parsed = [(n, p_) for n, p_ in parsed if p_]
     res = []
     for m in used:
+        if available and m not in available:  # 要在解析前判斷，否則解析不了的代號會被下面 continue 略過
+            res.append({"model": m, "status": "unavailable"})
+            continue
         pm = _parse_model(m)
         if not pm or not parsed:
             continue
@@ -521,9 +524,9 @@ def models_report() -> dict:
     """`--quota` 附帶：目前寫死在程式裡的模型，逐一對照本機實際清單（stale／older-generation 才列出）。"""
     av = _available_models()
     codex = list(dict.fromkeys([m for m, _ in DEFAULT_MODEL_LADDER] + [m for t in TIERS.values() for m, _ in (t["codex_ladder"] or [])]))
-    gem = list(dict.fromkeys([t["gemini"] for t in TIERS.values() if t["gemini"]]))
+    gem = list(dict.fromkeys([t["gemini"] for t in TIERS.values() if t["gemini"]] + ["claude-sonnet-5-5-high"]))
     return {"codex": models_check(codex, av["codex"]), "gemini": models_check(gem, av["gemini"]),
-            "note": "空陣列＝全部是同廠牌最新一代；stale＝同系列有更新版（請更新 TIERS）；older-generation＝同廠牌有更新一代"}
+            "note": "空陣列＝全部是同廠牌最新一代；unavailable＝代號已不在清單（請更新 TIERS）；stale＝同系列有更新版（請更新 TIERS）；older-generation＝同廠牌有更新一代"}
 
 
 def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
@@ -562,7 +565,9 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
             print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {QUOTA_SAVER_BELOW:.0%}：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av):
-            if item["status"] == "stale":
+            if item["status"] == "unavailable":
+                print(f"[MODEL-UNAVAILABLE] {item['model']} 已不在可用模型清單，請更新 TIERS／階梯", file=sys.stderr)
+            elif item["status"] == "stale":
                 print(f"[MODEL-STALE] {item['model']} 已有更新版 {item['newer']}，請更新 TIERS／階梯", file=sys.stderr)
             else:
                 print(f"[MODEL-OLDGEN] {item['model']} 不是同廠牌最新一代（最新一代：{item['newest_generation']}）", file=sys.stderr)
@@ -2345,8 +2350,8 @@ def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
     gemini 席 rungs `model=""`，而席位自報的模型名不可信）。這裡只改 log 的 rung 記錄：
     gemini／claude 的 argv 由 `_run_gemini`／`_run_claude` 自己組、不吃這兩個值；codex
     pin 那條與 `_codex_argv` 的 `SLE_CODEX_MODEL or model`、「pin 時 effort 只用全域」
-    兩條回退逐字等價。未 pin 的 gemini 由 agy 自己挑模型、本機不可知，記成顯式標記而
-    不是空字串，免得跟「漏記」混為一談。"""
+    兩條回退逐字等價。gemini 一律依 tier 明指模型（`_gemini_base()` 永不為空）；只有 tier 表被
+    清空等極端情況才會退回 agy 自己挑模型、本機不可知，那時記成顯式標記而不是空字串，免得跟「漏記」混為一談。"""
     if arm == "codex":
         if SLE_CODEX_MODEL:
             return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)]

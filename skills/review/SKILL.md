@@ -16,7 +16,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 3. **任何席位的嚴重疑慮未解就不放行**：單臂 Critical 也擋（plan 累計三輪用完的例外照 plan「收斂時的風險分流」）；`COMPLETED` 只代表流程跑完，放行要看 `verdicts` 每一席。
 4. **兩臂意見不同，把分歧攤給使用者**：不取平均、不挑比較寬鬆的那席。被 plan／ship 呼叫時，把分歧與整合判斷寫進回傳結果，由呼叫方決定怎麼處理。
 5. **使用者顯式指定單臂而那臂壞了，直接報錯**：回 `status: PAUSE`、`pause_reason: required-review-seats-unavailable`，附該臂的 exit 與錯誤訊息，建議改用 `--arm auto`；不自動降級、不換人，指定就是信任那一臂。
-6. **補位不冒充**：`auto`／`both` 時外部臂掛了：**若是額度牆，不原樣重跑**。Gemini 預設已自動嘗試允許的其他池；只有自動切換關閉或有尚未嘗試的其他池時，查 `--quota` 並依 [council.md](../about/references/council.md) 處置，不重試已撞牆的池；無可用候選就補位。Gemini 用 agy 的 `claude-*` 須標明同源，不可用 `gpt-*`。Codex／Claude 沒有同臂自動換池，額度牆依手冊補位。其他失敗先照手冊對該臂補跑一次真 CLI，仍失敗才派 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）。回報中標明補位；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
+6. **補位不冒充**：`auto`／`both` 時外部臂掛了：**若是額度牆，不原樣重跑**。Gemini 預設已自動嘗試允許的其他池；只有自動切換關閉或有尚未嘗試的其他池時，查 `--quota` 並依 [council.md](../about/references/council.md) 處置，不重試已撞牆的池；無可用候選就補位。Gemini 用 agy 的 `claude-*` 須標明同源（Claude 開車時與主駕駛同源；Codex 開車時另一席本為 claude 臂，雙席皆 Claude 家族，須標「雙席同源」、不宣稱異質雙臂），不可用 `gpt-*`。Codex／Claude 沒有同臂自動換池，額度牆依手冊補位。其他失敗先照手冊對該臂補跑一次真 CLI，仍失敗才派 subagent 補該席位（優先 `subagent_type="verifier"`，不可用則 `general-purpose` 並顯式帶 `model="sonnet"`）。回報中標明補位；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
 
 ## 怎麼做
 
@@ -33,4 +33,4 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 
 只回傳這一輪的結果；輪次與放行全由 caller 判斷（[../plan/SKILL.md](../plan/SKILL.md)、[../ship/SKILL.md](../ship/SKILL.md)），review 本身不逐輪問使用者。獨立呼叫時把嚴重疑慮攤給使用者。
 
-雙臂一致 `PROCEED` 時，主代理多自問一句：是不是兩臂共享同一個盲點（同一份 prompt 定錨、都沒讀同一個關鍵檔、都只做靜態推論沒人跑過）。站得住腳就正常放行並簡短記下；懷疑真有盲點，就在最終向使用者交接時把懷疑點攤出來，由使用者決定要不要補審。這是主代理的內部判斷，`status` 仍只有 `COMPLETED`／`PAUSE`。
+雙臂一致 `PROCEED` 時（或任一席因額度牆退到同源後備時），主代理多自問一句：是不是兩臂共享同一個盲點（同一份 prompt 定錨、都沒讀同一個關鍵檔、都只做靜態推論沒人跑過）。站得住腳就正常放行並簡短記下；懷疑真有盲點，就在最終向使用者交接時把懷疑點攤出來，由使用者決定要不要補審。這是主代理的內部判斷，`status` 仍只有 `COMPLETED`／`PAUSE`。

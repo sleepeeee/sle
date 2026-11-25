@@ -68,7 +68,10 @@ def scan(cwd: Path, since: datetime, command: str, arms, tag: str):
         for r in rows:  # 他線：有 dispatch_start、之後同對話同臂沒有終態
             who = r.get("session") or ""
             if r.get("status") == "dispatch_start" and tag and who and who != tag:
-                if not any(x.get("status") in DONE and (x.get("session") or "") == who and x["_t"] >= r["_t"] for x in rows):
+                # 終態紀錄的 ts 是臂「開始」時間（比 dispatch_start 還早幾秒），要用 ts＋elapsed＝完成時間比
+                if not any(x.get("status") in DONE and (x.get("session") or "") == who
+                           and x.get("command", "review") == r.get("command", "review")
+                           and x["_t"] + timedelta(seconds=float(x.get("elapsed_s") or 0)) >= r["_t"] for x in rows):
                     foreign.append(f"{arm}｜{r.get('command', '?')}｜對話 {who[:8]}｜自 {r['ts']}")
     return mine, foreign
 
@@ -128,6 +131,13 @@ def _self_check() -> int:
         mine, foreign = scan(cwd, since, "review", ("codex", "gemini"), "A")
         assert "codex" in mine and "gemini" not in mine, "他線的 gemini 不得算成我的"
         assert len(foreign) == 1 and "claude" in foreign[0], "他線在跑的臂要被抓到"
+        # 真實時序（2026-11-25 log）：preflight 先記 ts，dispatch_start 晚 3 秒，終態紀錄沿用 preflight 的 ts＋elapsed
+        t0 = now - timedelta(minutes=5)
+        for st, dt, el in (("dispatch_start", 3, None), ("ok", 0, 300)):
+            with (d / "log.codex.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": (t0 + timedelta(seconds=dt)).isoformat(), "arm": "codex", "status": st,
+                                    "command": "muse", "session": "C", "elapsed_s": el}) + chr(10))
+        assert not any("對話 C" in x for x in scan(cwd, since, "review", ("codex",), "A")[1]), "已完成的他線臂不得報成在跑"
         w("gemini", status="ok", session="A", elapsed_s=7)
         assert set(scan(cwd, since, "review", ("codex", "gemini"), "A")[0]) == {"codex", "gemini"}
         assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--timeout", "1"]) == 0

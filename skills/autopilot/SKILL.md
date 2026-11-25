@@ -61,7 +61,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier>
 ```
 
-兩條**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <50% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組，不必改派子代理。）
+兩條**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <50% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組（後備只剩 claude 家族＝同源席位，回報須標明），不必改派子代理。）
 
 採納與否記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議。兩臂都叫不起來就照降級階梯補位，補位也不行就記「本次無外部視角」自己決定，MUST NOT 寫成「已取得雙模型確認」。顧問建議改動使用者拍板的目標、不做項或權限邊界 → 記下來，維持原拍板。這些觸發條件沒有計數器，靠自律；失敗次數與根因判定要寫進收尾報告。
 

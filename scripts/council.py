@@ -69,7 +69,7 @@ hard `gpt-6.1-sol:high → gpt-6.1-terra:high`。第一級命中可換級失敗�
 - SLE_RATE_LIMIT_RETRY_S=30  rate-limit 偵測到 sleep 多久 retry；設 0 關 retry
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
 - SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
-- SLE_GEMINI_MODEL=""           agy 模型 pin；非空時顯式傳入 --model，避開預設模型初始化失敗
+- SLE_GEMINI_MODEL=""           agy 模型 pin（僅供臨時測試，MUST NOT 常駐）；非空時蓋過 --tier 的 gemini 首選（分級失效）；未設時依 --tier 明指模型，不交給服務端挑
 - SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、--command muse 自動關閉）
 - SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7），三臂都適用；這是唯一的
                              時間型截斷。設 0 關閉＝完全不截斷、一直等到臂自己結束
@@ -2055,7 +2055,7 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command5
 
     # 48. 自動路由紅線：內建階梯依 tier 固定（normal＝Terra(6.1)/high → Luna/max），manifest 不得塞模型名。
-    _model_name_pattern = re.compile(r"gpt-(5\.6|6(\.1)?)-(luna|terra|sol)\b|gemini-[0-9]|argon\b|\bopus\b|\bsonnet\b")
+    _model_name_pattern = re.compile(r"gpt-(5\.6|6(\.1)?)-(luna|terra|sol)\b|gemini-[0-9]|argon\b|hydrogen\b|neon\b|\bopus\b|\bsonnet\b")
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
@@ -3909,8 +3909,8 @@ def _self_check() -> int:
         assert _r98 == [("gemini-pin-x", "")], f"98a：gemini pin 時 rungs 要帶 pin 值，got {_r98}"
         council_arms.SLE_GEMINI_MODEL = ""
         _r98 = council_arms._ladder_rungs_for("gemini")
-        assert _r98 == [("gemini-4-hydrogen-high", "")], \
-            f"98b：未 pin 的 gemini 由 normal tier 指定 Hydrogen high，got {_r98}"
+        assert _r98 == [("gemini-4-hydrogen-xhigh", "")], \
+            f"98b：未 pin 的 gemini 由 normal tier 指定 Hydrogen xhigh，got {_r98}"
         _r98 = council_arms._ladder_rungs_for("claude")
         assert _r98 == [(council_arms.CLAUDE_ARM_MODEL, council_arms.CLAUDE_ARM_EFFORT)] and all(_r98[0]), \
             f"98c：claude 單級要帶 pin 的 model 與 effort，got {_r98}"
@@ -3934,7 +3934,7 @@ def _self_check() -> int:
         council_arms.SLE_GEMINI_MODEL = council_arms.SLE_CODEX_MODEL = council_arms.SLE_CODEX_REASONING_EFFORT = ""
         council_arms.TIER = "normal"
         _ag0 = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag0[_ag0.index("--model") + 1] == "gemini-4-hydrogen-high", "99a：normal 的 gemini 使用 hydrogen-high"
+        assert _ag0[_ag0.index("--model") + 1] == "gemini-4-hydrogen-xhigh", "99a：normal 的 gemini 使用 hydrogen-xhigh"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "high"), "99b：normal 的 claude 要等於分級前"
         assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, "99c：normal 的 codex 階梯不變"
@@ -3943,16 +3943,16 @@ def _self_check() -> int:
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "99d：easy 的 claude"
         assert council_arms._ladder_rungs_for("codex") == [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")], "99e：easy 的 codex＝Luna/max → Terra/high"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-high", "99g：easy 的 gemini 模型"
+        assert _ag[_ag.index("--model") + 1] == "gemini-4-hydrogen-high", "99g：easy 的 gemini 模型"
         council_arms.TIER = "hard"
         assert council_arms._ladder_rungs_for("codex") == [("gpt-6.1-sol", "high"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/high → Terra/high"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "99h：hard 的 claude"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag[_ag.index("--model") + 1] == "gemini-4-argon-high", "99i：hard 的 gemini 模型"
+        assert _ag[_ag.index("--model") + 1] == "gemini-4-neon-high", "99i：hard 的 gemini 模型"
         council_arms.TIER = "saver"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag[_ag.index("--model") + 1] == "gemini-3.8-flash-high", "99i2：saver 的 gemini 模型"
+        assert _ag[_ag.index("--model") + 1] == "gemini-4-hydrogen-high", "99i2：saver 的 gemini 模型"
         council_arms.SLE_GEMINI_MODEL = "gemini-pin-x"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-pin-x", "99j：SLE_GEMINI_MODEL 優先於 tier"
@@ -4067,7 +4067,7 @@ def _self_check() -> int:
         if garbage:
             return json.dumps({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": 7}, "zz", {"buckets": None}]}}})
         groups = []
-        for g in ("Gemini Models", "Gemini 4 Argon", "Claude and GPT models"):
+        for g in ("Gemini Models", "Claude and GPT models"):
             frac = 0.0 if g == dead else 0.9
             groups.append({"name": g, "buckets": [{"id": "w", "window": "weekly", "remaining_fraction": frac},
                                                   {"id": "h", "window": "5h", "remaining_fraction": 0.5, "disabled": True}]})
@@ -4092,9 +4092,9 @@ def _self_check() -> int:
         _ca2._resolve_trusted_binary = lambda name, env_path=None: "agy"
         _ca2.TIER = "normal"
         _fake_run(_agy_json(dead="Gemini Models"))
-        assert _ca2._gemini_expand([("gemini-4-hydrogen-high", "")])[0][0] == "gemini-4-argon-high", "102：Hydrogen 與 Flash 共用額度"
-        _fake_run(_agy_json(dead="Gemini 4 Argon"))
-        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-medium", "")])] == ["gemini-4-hydrogen-high", "claude-sonnet-5-5-high"], "102a：用完的群組要被預先跳過（真 _quota_agy 解析）"
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-hydrogen-xhigh", "")])] == ["claude-sonnet-5-5-high"], "102：Gemini Models 用完時所有 gemini-* 都被剔除，只剩 claude-sonnet"
+        _fake_run(_agy_json(dead="Claude and GPT models"))
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-hydrogen-xhigh", "")])] == ["gemini-4-hydrogen-xhigh"], "102a：用完的群組要被預先跳過（真 _quota_agy 解析）；Claude 池用完時不留後備"
         _fake_run(_agy_json(garbage=True))
         assert _ca2._quota_agy()["groups"][0]["remaining"] is None, "102b：壞形狀（buckets 非 list、群組非 dict）不崩"
         _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
@@ -4109,9 +4109,9 @@ def _self_check() -> int:
         _ca2.GEMINI_AUTO_SWITCH = True
         _ca2.SLE_GEMINI_MODEL = ""
         _ca2.TIER = "hard"
-        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-argon-high", "")])] == ["gemini-4-argon-high", "gemini-4-hydrogen-high", "claude-opus-5-5-high"], "102d：hard 的後備順序"
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-neon-high", "")])] == ["gemini-4-neon-high", "claude-sonnet-5-5-high"], "102d：hard 的後備只有 claude-sonnet（不含同池 gemini）"
         _ca2.TIER = "saver"
-        assert [m for m, _ in _ca2._gemini_expand([("gemini-3.8-flash-high", "")])][:2] == ["gemini-3.8-flash-high", "gemini-4-argon-high"], "102e：saver 先用另一組額度"
+        assert [m for m, _ in _ca2._gemini_expand([("gemini-4-hydrogen-high", "")])] == ["gemini-4-hydrogen-high", "claude-sonnet-5-5-high"], "102e：saver 同樣只退 claude-sonnet"
         _ca2.TIER = "normal"
         with tempfile.TemporaryDirectory() as td:
             _fake_run(_agy_json())
@@ -4120,13 +4120,22 @@ def _self_check() -> int:
                 assert run_arm("gemini", "p", Path(td)) == EXIT_OK and len(_seen102) == 2 and _seen102[0] != _seen102[1], f"102f：{_why} 要換下一組模型，got {_seen102}"
             _seen102.clear(); _plans102[:] = [("boom", 3), ("", 0)]
             assert run_arm("gemini", "p", Path(td)) != EXIT_OK and len(_seen102) == 1, f"102g：非額度失敗不換模型，got {_seen102}"
-            # 後備與已撞牆的是同一個群組時要跳過（flash-medium 撞牆 → 不再試同群組的其他 3.8 模型）
-            _ca2.SLE_GEMINI_MODEL = "gemini-3.8-flash-high"
+            # 撞牆後換到不同群組（neon 撞牆 → claude-sonnet；不再試同池的 hydrogen）
+            _ca2.SLE_GEMINI_MODEL = "gemini-4-neon-high"
             _seen102.clear(); _plans102[:] = [("quota reached", 3), ("", 0)]
-            assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[1].startswith("gemini-4-argon"), f"102h：撞牆後跳到不同群組，got {_seen102}"
+            assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[1].startswith("claude-sonnet"), f"102h：撞牆後跳到不同群組，got {_seen102}"
+            # 102h2（鑑別力）：塞多級同池候選，run_arm 的「執行期剔除同池」若被刪就會多派一次 hydrogen
+            _sx = _ca2._gemini_expand
+            _ca2._gemini_expand = lambda r_: [("gemini-4-neon-high", ""), ("gemini-4-hydrogen-high", ""), ("claude-sonnet-5-5-high", "")]
+            try:
+                _ca2.SLE_GEMINI_MODEL = ""
+                _seen102.clear(); _plans102[:] = [("quota reached", 3), ("", 0)]
+                assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[-1] == "claude-sonnet-5-5-high" and len(_seen102) == 2 and "gemini-4-hydrogen-high" not in _seen102, f"102h2：撞牆後須剔除同池 hydrogen 直接換 claude，got {_seen102}"
+            finally:
+                _ca2._gemini_expand = _sx
             _ca2.SLE_GEMINI_MODEL = ""
             _ca2._quota_agy = lambda: {"groups": [{"group": n, "remaining": 0.0} for n in
-                                                   ("Gemini Models", "Gemini 4 Argon", "Claude and GPT models")]}
+                                                   ("Gemini Models", "Claude and GPT models")]}
             _seen102.clear()
             assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_RATE_LIMIT and not _seen102, "102i：全池耗盡不可派預設模型"
             assert _ca2._agy_group("custom-provider") == "unknown" and _ca2._gemini_expand([("custom-provider", "")]) == [("custom-provider", "")], "102j：未知池不能推定耗盡"
@@ -4134,6 +4143,15 @@ def _self_check() -> int:
                                                    {"group": "Gemini Models (weekly)", "remaining": 0.5}]}
             assert _ca2._gemini_expand([("gemini-4-hydrogen-high", "")])[0][0] == "gemini-4-hydrogen-high", "102j2：未知 Gemini 群組用盡不可誤跳共用池"
             assert _ca2._group_is("GEMINI MODELS (weekly)", "Gemini Models") and not _ca2._group_is("Gemini 5 Ultra", "Gemini Models"), "102j3：已知名稱大小寫與後綴可辨識，未知名稱 fail-open"
+            # 102j4（鑑別力）：三個新表 gemini 模型都屬 Gemini Models 池；該池耗盡時 hard 首選 neon 被預先剔除、只剩 claude-sonnet
+            assert all(_ca2._agy_group(m_) == "Gemini Models" for m_ in ("gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-neon-high")), "102j4a：新表三個模型同池"
+            _ca2._quota_agy = lambda: {"groups": [{"group": "Gemini Models", "remaining": 0.0}, {"group": "Claude and GPT models", "remaining": 0.9}]}
+            _ca2.TIER = "hard"
+            assert [m for m, _ in _ca2._gemini_expand([("gemini-4-neon-high", "")])] == ["claude-sonnet-5-5-high"], "102j4b：Gemini 池耗盡，hard 首選被剔除"
+            # 102j5（鑑別力）：首選本身是 Claude 池時，同池去重不可再附 claude-sonnet
+            _ca2._quota_agy = lambda: {"groups": [{"group": "Gemini Models", "remaining": 0.9}, {"group": "Claude and GPT models", "remaining": 0.9}]}
+            assert _ca2._gemini_expand([("claude-opus-5-5-high", "")]) == [("claude-opus-5-5-high", "")], "102j5：同池去重"
+            _ca2.TIER = "normal"
             _ca2._quota_agy = lambda: {"groups": []}
             _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
             _seen102.clear()
@@ -4214,17 +4232,19 @@ def _self_check() -> int:
         _ca2._quota_agy = _qa
 
     # 103：模型世代檢查（同系列有更新版＝stale；同廠牌有更新一代＝older-generation）
-    _mc = council_arms.models_check(["gpt-6-luna", "gpt-6.1-terra", "gemini-3.8-flash-high", "gemini-4-argon-high"],
-                                    ["gpt-6.2-terra", "gpt-6.1-terra", "gpt-6-luna", "gemini-4-argon-high", "gemini-3.8-flash-high"])
+    _mc = council_arms.models_check(["gpt-6-luna", "gpt-6.1-terra", "gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-gone-high"],
+                                    ["gpt-6.2-terra", "gpt-6.1-terra", "gpt-6-luna", "gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-5-hydrogen-high"])
     _mcd = {x["model"]: x for x in _mc}
     assert _mcd["gpt-6.1-terra"]["status"] == "stale" and _mcd["gpt-6.1-terra"]["newer"] == ["gpt-6.2-terra"], "103a：同系列有更高版本＝stale"
-    assert _mcd["gemini-3.8-flash-high"]["status"] == "older-generation", "103b：同廠牌有更新一代（argon 4）＝older-generation"
-    assert "gemini-4-argon-high" not in _mcd, "103c：已是最新一代不報"
+    assert _mcd["gemini-4-neon-high"]["status"] == "older-generation", "103b：同廠牌有更新一代（假想 5 代）但不同系列＝older-generation（新表全是第 4 代，要放更新一代才測得到這支）"
+    assert _mcd["gemini-4-hydrogen-high"]["status"] == "stale", "103b2：同系列有更高版本＝stale"
+    assert _mcd["gemini-4-gone-high"]["status"] == "unavailable", "103c：代號已不在清單＝unavailable（tier 表引用的模型下架）"
+    assert council_arms.models_check(["gemini-4-gone-high"], []) == [], "103d：查不到清單時不誤報 unavailable"
 
     # 104：announce_dispatch 任何例外都不擋派臂；沒帶 --tier 要提醒
     import io
     import contextlib
-    _ann = (council_arms._quota_codex, council_arms._available_models)
+    _ann = (council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy)
     try:
         council_arms._quota_codex = lambda: {"remaining": 0.1, "age_s": 5}
         council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra", "gpt-6-luna"], "gemini": []}
@@ -4239,8 +4259,16 @@ def _self_check() -> int:
         with contextlib.redirect_stderr(_buf):
             council_arms.announce_dispatch("codex")
         assert "[ANNOUNCE-FAILED]" in _buf.getvalue(), "104b：提示失敗要吞掉不擋派臂"
+        # 104c：tier 表引用的 gemini 模型不在 agy 清單時要印 [MODEL-UNAVAILABLE]，不能被吞成 [ANNOUNCE-FAILED]
+        council_arms._quota_agy = lambda: {"groups": []}
+        council_arms._available_models = lambda: {"codex": [], "gemini": ["gemini-4-neon-high"]}
+        council_arms.TIER = "normal"
+        _buf = io.StringIO()
+        with contextlib.redirect_stderr(_buf):
+            council_arms.announce_dispatch("gemini")
+        assert "[MODEL-UNAVAILABLE] gemini-4-hydrogen-xhigh" in _buf.getvalue() and "[ANNOUNCE-FAILED]" not in _buf.getvalue(), f"104c：下架提示要印出，got {_buf.getvalue()}"
     finally:
-        council_arms._quota_codex, council_arms._available_models = _ann
+        council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy = _ann
         council_arms.TIER = "normal"
 
     # 105. F-051：`--merge-log`／`--live-arm` 搶在派發之前 return。與 `--arm`／`--prompt-file` 同給時
