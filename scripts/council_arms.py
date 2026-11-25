@@ -437,8 +437,8 @@ def _group_is(group_name: object, model_group: str) -> bool:
 
 
 def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """gemini 臂自動換額度群組（agy 各群組額度互相獨立）：首選（--model／環境變數／tier）之後，依 tier 補別組的
-    模型當後備，並先用 `/quota` 跳過已用完（remaining<=1%）的群組；撞額度牆時 run_arm 會換下一級。
+    """gemini 臂自動換額度群組（agy 各群組額度互相獨立）：首選（--model／環境變數／tier）之後，固定補一個不同群組的
+    claude-sonnet 當唯一後備，並先用 `/quota` 跳過已用完（remaining<=1%）的群組；撞額度牆時 run_arm 會換下一級。
     不含 gpt（使用者 2026-11-06 定案）；所有 gemini-* 同屬 Gemini Models 一池（2026-11-26 `/quota` 實測只剩兩池），
     同池換級沒有意義，所以後備固定只有 claude-sonnet（同源，報告要註明；Codex 開車時另一席也是 claude 臂＝雙席同源）。這段寫成程式而不是只寫在文件，
     因為 2026-11-07 實測 agent 跑了 --quota 卻沒帶 --model、撞牆直接派子代理（文字規則不可靠）。
@@ -480,7 +480,7 @@ def _available_models() -> dict[str, list[str]]:
     out: dict[str, list[str]] = {"codex": [], "gemini": []}
     try:
         d = json.loads((Path(_safe_home() or ".") / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
-        out["codex"] = [m["slug"] for m in d.get("models", []) if isinstance(m, dict) and m.get("visibility") == "list" and m.get("slug")]
+        out["codex"] = [m["slug"] for m in d.get("models", []) if isinstance(m, dict) and m.get("visibility") == "list" and m.get("slug")]  # 只含互動選單可見的：不等於「所有可呼叫」，所以 codex 不做 unavailable 判斷
     except (OSError, ValueError):
         pass
     agy = _resolve_trusted_binary("agy")
@@ -488,20 +488,25 @@ def _available_models() -> dict[str, list[str]]:
         try:
             cp = subprocess.run([agy, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=20, env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
-            out["gemini"] = [ln.split()[0] for ln in cp.stdout.splitlines() if ln.strip() and not ln.startswith("Fetching")]
+            # 只在 agy 正常結束時採信，且只收「代號<TAB>顯示名」那種行：失敗時的錯誤文字不能被當成模型清單，
+            # 否則 models_check 的 unavailable 會把整組 tier 模型誤報成下架（fail-safe 要保住：解析不到就當查不到）
+            if cp.returncode == 0:
+                out["gemini"] = [s for s in (ln.lstrip("\ufeff").split("\t", 1)[0].strip() for ln in cp.stdout.splitlines() if "\t" in ln)
+                                 if s and not any(ch.isspace() for ch in s)]
         except (OSError, subprocess.TimeoutExpired):
             pass
     return out
 
 
-def models_check(used: list[str], available: list[str]) -> list[dict]:
+def models_check(used: list[str], available: list[str], check_unavailable: bool = True) -> list[dict]:
     """對每個要用的模型：代號已不在清單＝unavailable（下架，tier 表要改）；同廠牌同系列有更高版本＝stale（該換）；
-    同廠牌有更新一代但不同系列＝older-generation（提醒）。"""
+    同廠牌有更新一代但不同系列＝older-generation（提醒）。check_unavailable=False 時不判 unavailable（codex 的清單只含
+    互動選單可見的模型，缺席不代表不能呼叫）。"""
     parsed = [(a_, _parse_model(a_)) for a_ in available]
     parsed = [(n, p_) for n, p_ in parsed if p_]
     res = []
     for m in used:
-        if available and m not in available:  # 要在解析前判斷，否則解析不了的代號會被下面 continue 略過
+        if check_unavailable and available and m not in available:  # 要在解析前判斷，否則解析不了的代號會被下面 continue 略過
             res.append({"model": m, "status": "unavailable"})
             continue
         pm = _parse_model(m)
@@ -521,12 +526,12 @@ def models_check(used: list[str], available: list[str]) -> list[dict]:
 
 
 def models_report() -> dict:
-    """`--quota` 附帶：目前寫死在程式裡的模型，逐一對照本機實際清單（stale／older-generation 才列出）。"""
+    """`--quota` 附帶：目前寫死在程式裡的模型，逐一對照本機實際清單（unavailable／stale／older-generation 才列出；codex 不判 unavailable）。"""
     av = _available_models()
     codex = list(dict.fromkeys([m for m, _ in DEFAULT_MODEL_LADDER] + [m for t in TIERS.values() for m, _ in (t["codex_ladder"] or [])]))
     gem = list(dict.fromkeys([t["gemini"] for t in TIERS.values() if t["gemini"]] + ["claude-sonnet-5-5-high"]))
-    return {"codex": models_check(codex, av["codex"]), "gemini": models_check(gem, av["gemini"]),
-            "note": "空陣列＝全部是同廠牌最新一代；unavailable＝代號已不在清單（請更新 TIERS）；stale＝同系列有更新版（請更新 TIERS）；older-generation＝同廠牌有更新一代"}
+    return {"codex": models_check(codex, av["codex"], check_unavailable=False), "gemini": models_check(gem, av["gemini"]),
+            "note": "空陣列＝沒發現問題，或模型清單查不到（agy 不在／查詢失敗／codex 快取不可讀時也是空，不代表已確認）；unavailable＝代號已不在清單（請更新 TIERS）；stale＝同系列有更新版（請更新 TIERS）；older-generation＝同廠牌有更新一代"}
 
 
 def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
@@ -564,7 +569,7 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
             advice = "僅提醒，仍依難度選模型" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
             print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {QUOTA_SAVER_BELOW:.0%}：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
-        for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av):
+        for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av, check_unavailable=(arm == "gemini")):
             if item["status"] == "unavailable":
                 print(f"[MODEL-UNAVAILABLE] {item['model']} 已不在可用模型清單，請更新 TIERS／階梯", file=sys.stderr)
             elif item["status"] == "stale":

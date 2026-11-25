@@ -2055,7 +2055,7 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command5
 
     # 48. 自動路由紅線：內建階梯依 tier 固定（normal＝Terra(6.1)/high → Luna/max），manifest 不得塞模型名。
-    _model_name_pattern = re.compile(r"gpt-(5\.6|6(\.1)?)-(luna|terra|sol)\b|gemini-[0-9]|argon\b|hydrogen\b|neon\b|\bopus\b|\bsonnet\b")
+    _model_name_pattern = re.compile(r"gpt-(5\.6|6(\.1)?)-(luna|terra|sol)\b|gemini-[0-9]|(?<![a-z])(?:argon|hydrogen|neon|flash|opus|sonnet)(?![a-z])", re.I)  # 用英文字母邊界：\b 遇到緊鄰的漢字會失效
     _repo_root = Path(__file__).resolve().parent.parent
     _council_text = (_repo_root / "scripts" / "council.py").read_text(encoding="utf-8")
     _self_check_start = _council_text.index("def _self_check")
@@ -4240,12 +4240,20 @@ def _self_check() -> int:
     assert _mcd["gemini-4-hydrogen-high"]["status"] == "stale", "103b2：同系列有更高版本＝stale"
     assert _mcd["gemini-4-gone-high"]["status"] == "unavailable", "103c：代號已不在清單＝unavailable（tier 表引用的模型下架）"
     assert council_arms.models_check(["gemini-4-gone-high"], []) == [], "103d：查不到清單時不誤報 unavailable"
+    assert council_arms._parse_model("gemini-legacy-preview") is None, "103e 前提：此代號解析不了"
+    assert council_arms.models_check(["gemini-legacy-preview"], ["gemini-4-neon-high"]) == [{"model": "gemini-legacy-preview", "status": "unavailable"}], \
+        "103e：解析不了的代號也要判 unavailable（unavailable 判斷必須在 `if not pm` 之前，挪到後面就紅）"
+    assert [x["status"] for x in council_arms.models_check(["gpt-6-luna"], ["gpt-6.1-terra"], check_unavailable=False)] == ["older-generation"], \
+        "103f：codex 清單只含選單可見的模型，缺席不可報 unavailable"
 
     # 104：announce_dispatch 任何例外都不擋派臂；沒帶 --tier 要提醒
     import io
     import contextlib
-    _ann = (council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy)
+    _ann = (council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy,
+            council_arms.SLE_GEMINI_MODEL, council_arms.SLE_CODEX_MODEL, council_arms.GEMINI_AUTO_SWITCH)
     try:
+        council_arms.SLE_GEMINI_MODEL = council_arms.SLE_CODEX_MODEL = ""  # 未重啟的視窗可能殘留舊 pin，不隔離會讓 104c 假紅
+        council_arms.GEMINI_AUTO_SWITCH = True
         council_arms._quota_codex = lambda: {"remaining": 0.1, "age_s": 5}
         council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra", "gpt-6-luna"], "gemini": []}
         council_arms.TIER = "normal"
@@ -4261,14 +4269,38 @@ def _self_check() -> int:
         assert "[ANNOUNCE-FAILED]" in _buf.getvalue(), "104b：提示失敗要吞掉不擋派臂"
         # 104c：tier 表引用的 gemini 模型不在 agy 清單時要印 [MODEL-UNAVAILABLE]，不能被吞成 [ANNOUNCE-FAILED]
         council_arms._quota_agy = lambda: {"groups": []}
-        council_arms._available_models = lambda: {"codex": [], "gemini": ["gemini-4-neon-high"]}
+        council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra"], "gemini": ["gemini-4-neon-high"]}
         council_arms.TIER = "normal"
         _buf = io.StringIO()
         with contextlib.redirect_stderr(_buf):
             council_arms.announce_dispatch("gemini")
         assert "[MODEL-UNAVAILABLE] gemini-4-hydrogen-xhigh" in _buf.getvalue() and "[ANNOUNCE-FAILED]" not in _buf.getvalue(), f"104c：下架提示要印出，got {_buf.getvalue()}"
+        # 104d：models_report 要把後備 claude-sonnet 併入檢查，note 要提 unavailable
+        _rep = council_arms.models_report()
+        assert any(x["model"] == "claude-sonnet-5-5-high" and x["status"] == "unavailable" for x in _rep["gemini"]) and "unavailable" in _rep["note"], f"104d：models_report，got {_rep}"
+        assert _rep["codex"] and all(x["status"] != "unavailable" for x in _rep["codex"]), f"104d2：models_report 的 codex 不判 unavailable（清單裡沒有 luna 也只能是 older-generation），got {_rep['codex']}"
+        # 104e：codex 臂的清單只含選單可見的模型，luna 缺席時不可印 [MODEL-UNAVAILABLE]
+        council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra"], "gemini": []}
+        council_arms._quota_codex = lambda: {"remaining": 0.9, "age_s": 5}
+        _buf = io.StringIO()
+        with contextlib.redirect_stderr(_buf):
+            council_arms.announce_dispatch("codex")
+        assert "[MODEL-UNAVAILABLE]" not in _buf.getvalue() and "[ANNOUNCE-FAILED]" not in _buf.getvalue() and "[MODEL-OLDGEN] gpt-6-luna" in _buf.getvalue(), \
+            f"104e：codex 不判 unavailable、也不可因例外被吞成 ANNOUNCE-FAILED（正常應印 OLDGEN），got {_buf.getvalue()}"
+        # 104f：agy models 失敗時（rc≠0）stdout 裡的錯誤文字不可當成模型清單；成功時只收「代號<TAB>顯示名」行
+        _sr, _rb = council_arms.subprocess.run, council_arms._resolve_trusted_binary
+        try:
+            council_arms._resolve_trusted_binary = lambda name, env_path=None: "agy"
+            council_arms.subprocess.run = lambda *a_, **k_: types.SimpleNamespace(stdout="Error: boom\ngemini-4-neon-high\tGemini 4 Neon (High)\n", stderr="", returncode=1)
+            assert _ann[1]()["gemini"] == [], "104f：agy models 失敗（rc≠0）時，即使輸出有長得像模型的行也不採信（fail-safe）"
+            council_arms.subprocess.run = lambda *a_, **k_: types.SimpleNamespace(
+                stdout="Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nnoise line without tab\n", stderr="", returncode=0)
+            assert _ann[1]()["gemini"] == ["gemini-4-neon-high"], "104f2：只收代號<TAB>顯示名的行"
+        finally:
+            council_arms.subprocess.run, council_arms._resolve_trusted_binary = _sr, _rb
     finally:
-        council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy = _ann
+        (council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy,
+         council_arms.SLE_GEMINI_MODEL, council_arms.SLE_CODEX_MODEL, council_arms.GEMINI_AUTO_SWITCH) = _ann
         council_arms.TIER = "normal"
 
     # 105. F-051：`--merge-log`／`--live-arm` 搶在派發之前 return。與 `--arm`／`--prompt-file` 同給時
@@ -4358,7 +4390,7 @@ def main() -> int:
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
                     help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <50%% 時建議 saver，Gemini 僅提醒；saver "
-                         "時用新一代便宜模型＋最高思考；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
+                         "時用較便宜的模型（codex 開滿思考；各臂實際模型見 council.md）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
