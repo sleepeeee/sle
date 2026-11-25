@@ -63,7 +63,7 @@ def scan(cwd: Path, since: datetime, command: str, arms, tag: str):
             who = r.get("session") or ""
             if tag and who and who != tag:
                 continue
-            if arm in arms and r.get("command", "review") == command and r.get("status") in DONE:
+            if arm in arms and r.get("command", "review").replace("-", "_") == command.replace("-", "_") and r.get("status") in DONE:
                 mine[arm] = r
         for r in rows:  # 他線：有 dispatch_start、之後同對話同臂沒有終態
             who = r.get("session") or ""
@@ -131,6 +131,8 @@ def _self_check() -> int:
         w("gemini", status="ok", session="A", elapsed_s=7)
         assert set(scan(cwd, since, "review", ("codex", "gemini"), "A")[0]) == {"codex", "gemini"}
         assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--timeout", "1"]) == 0
+        w("codex", status="ok", session="A", elapsed_s=1, command="drift_hunt")
+        assert "codex" in scan(cwd, since, "drift-hunt", ("codex",), "A")[0], "drift-hunt 與 drift_hunt 視為同一個 command"
         assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--command", "muse", "--timeout", "1", "--interval", "1"]) == 1
     print("wait_council self-check OK")
     return 0
