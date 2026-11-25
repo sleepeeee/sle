@@ -4408,6 +4408,11 @@ def main() -> int:
               f"範本產出的審查 prompt 出現這行代表範本被截斷，先補齊絕對路徑根目錄再派（不算輪、不是臂故障、不補位）",
               file=sys.stderr)
         return EXIT_PAUSE
+    leftover = sorted(set(re.findall(r"\{\{[A-Z][A-Z0-9_]{2,}\}\}", prompt)))
+    if leftover and os.environ.get("SLE_ALLOW_PLACEHOLDER") != "1":
+        print(f"[PLACEHOLDER-LEFT: {a.arm}] 不派臂：prompt 還有沒填的範本空格 {leftover}；填完再派"
+              f"（不算輪、不是臂故障、不補位；審查對象本身就含這種字串時設 SLE_ALLOW_PLACEHOLDER=1）", file=sys.stderr)
+        return EXIT_PAUSE
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
     if limit > 0 and len(prompt) > limit:

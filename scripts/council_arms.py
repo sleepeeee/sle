@@ -2046,6 +2046,15 @@ def _is_rate_limited(stdout: str, stderr: str) -> bool:
     return bool(_RATE_LIMIT_RE.search(tail))
 
 
+def session_tag() -> str:
+    """派發者所屬對話的標記：SLE_SESSION_TAG 優先，其次 Claude／Codex 自帶的 session id；都沒有就空字串（舊行為）。"""
+    for k in ("SLE_SESSION_TAG", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
 def _log(cwd: Path, rec: dict) -> None:
     """寫 per-arm jsonl 防雙臂並行 race；`--merge-log` 原生合併到 master `.rsx/run/council/log.jsonl`。
 
@@ -2059,6 +2068,7 @@ def _log(cwd: Path, rec: dict) -> None:
     d.mkdir(parents=True, exist_ok=True)
     arm = rec.get("arm", "unknown")
     rec.setdefault("command", COMMAND)
+    rec.setdefault("session", session_tag())  # 查帳靠它分辨「哪個對話派的」，不再只靠時間窗
     with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 

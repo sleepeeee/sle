@@ -152,7 +152,17 @@ def _append(run: Path, rec: dict) -> None:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def _collect(cwd: Path, since: datetime, fallbacks: list[dict]) -> tuple[dict, Counter, list[str]]:
+def _session_tag() -> str:
+    """與 council_arms.session_tag 同一套環境變數（本檔獨立可跑，不 import council）。"""
+    import os
+    for k in ("SLE_SESSION_TAG", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "") -> tuple[dict, Counter, list[str]]:
     """回傳 ({kind: [(派發, 完成, 席位, 模型, 各級明細)]}, 計數, 補位逐筆清單)，只收 since 之後。"""
     recs: dict = {}
     cnt: Counter = Counter()
@@ -169,6 +179,10 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict]) -> tuple[dict, C
                 kind = KINDS.get(r.get("command", "review"))
                 status = r.get("status")
                 if t < since or status not in OK | FAILED:
+                    continue
+                rs = r.get("session") or ""
+                if session and rs and rs != session:  # 別的對話派的 review：不算進本線（舊 log 無此欄＝照舊計入）
+                    cnt["他線略過"] += 1
                     continue
                 if kind is None:
                     cnt["其他command"] += 1
@@ -319,7 +333,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     if not starts:
         return False, "LEDGER FAIL 沒有 start 紀錄"
     start = _ts(starts[0]["ts"])
-    recs, cnt, fb_lines = _collect(cwd, start, [r for r in led if r["event"] == "fallback"])
+    recs, cnt, fb_lines = _collect(cwd, start, [r for r in led if r["event"] == "fallback"],
+                                   starts[0].get("session", ""))
     muse, rev, drift = (recs.get(k, []) for k in ("muse", "review", "drift"))
     bad: list[str] = []
     for f in freezes:  # 凍結檔 sha 比對（機器旁證）
@@ -422,7 +437,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         body.append("補位登記：" + "、".join(fb_lines))
     locked = "、".join(Path(p).name for p in f_last["files"]) if f_last else "無"
     body.append(f"參考（不判）：鎖定的交付檔={locked}；{_info(cwd, start)}；"
-                + " ".join(f"{k}={cnt[k]}" for k in ("補位", "補位無效", "其他command", "臂失敗", "log 壞行")))
+                + " ".join(f"{k}={cnt[k]}" for k in ("補位", "補位無效", "其他command", "臂失敗", "log 壞行", "他線略過")))
     for label, groups, keep in (("第一關", (("muse", muse), ("review", rev), ("drift", drift)), keep_pre),
                                 ("第二關", (("review", anchor_src),), lambda t, d: True),
                                 ("第三關", (("drift", drift),), keep_close)):
@@ -1102,6 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("start", help="開跑時記一筆起點（重複呼叫不會重設起點）")
     run_arg(p)
     p.add_argument("--questions", type=int, help="選填：本輪題數，只寫進帳檔給人讀，帳本不對它做任何判定")
+    p.add_argument("--session", help="選填：本 goal 的對話標記（預設取環境的 session id）；查帳只算這個標記派的席位")
     p = sub.add_parser("freeze", help="凍結判定標準（開跑前），記每個檔案的 sha256")
     run_arg(p)
     p.add_argument("--label", help="選填：人讀的備忘（例：預登記 v1）；帳本不解析內容、不做任何判定")
@@ -1120,6 +1136,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check", help="核帳：第一行 LEDGER PASS／FAIL，其後逐行印人能讀的清單")
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
+    p.add_argument("--save", action="store_true", help="把輸出另存成 <run>/check-NN.txt（自動編號、永不覆寫舊檔）")
     ns = ap.parse_args(argv)
     # 寫入端也要同一套解析，否則從別的目錄打 ``--run <goal 名>`` 會在脚下生出野生的 ./<goal 名>/ledger.jsonl
     ns.run = _resolve_run(ns.run, getattr(ns, "cwd", None) or Path.cwd())
@@ -1145,6 +1162,9 @@ def main(argv: list[str] | None = None) -> int:
             print("已開始，起點不變。")
             return 0
         rec = {"event": "start", "ts": _now()}
+        tag = ns.session or _session_tag()
+        if tag:
+            rec["session"] = tag  # 之後只認這個對話派的席位；跨對話接手時用 --session 指定
         if ns.questions is not None:
             rec["questions"] = ns.questions
         _append(ns.run, rec)
@@ -1229,6 +1249,12 @@ def main(argv: list[str] | None = None) -> int:
               f"（帳本不讀報告內容，判定交給人與終驗子代理）")
         return 0
     ok, report = check(ns.run, ns.cwd)
+    if ns.save:
+        n = 1
+        while (ns.run / f"check-{n:02d}.txt").exists():
+            n += 1
+        (ns.run / f"check-{n:02d}.txt").write_text(report + chr(10), encoding="utf-8")
+        print(f"[已存] {ns.run / f'check-{n:02d}.txt'}", file=sys.stderr)
     print(report)
     return 0 if ok else 1
 
