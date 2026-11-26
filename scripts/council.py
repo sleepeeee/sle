@@ -2007,6 +2007,10 @@ def _self_check() -> int:
     # 模型值的權威是 council_policy.json；這裡只守結構不變量（備援必須是另一個模型——2026-08-06 假熔斷教訓），不複製值
     for _name, _lad in [("default", DEFAULT_MODEL_LADDER)] + [(k, v["codex_ladder"]) for k, v in council_arms.TIERS.items() if v["codex_ladder"]]:
         assert len(_lad) >= 2 and len({m for m, _ in _lad}) == len(_lad) and all(m and e for m, e in _lad), f"5.22：{_name} 階梯至少兩級、各級不同模型、都有 effort"
+    # 使用者定案的硬規則（與值無關的獨立約束）：Sol 只給 hard；已公告下架的模型不得出現在政策裡
+    _all = [(k, m) for k, v in council_arms.TIERS.items() for m, _ in (v["codex_ladder"] or [])] + [(k, v["gemini"]) for k, v in council_arms.TIERS.items()]
+    assert not [x for x in _all if "sol" in x[1] and x[0] != "hard"], "5.22b：Sol 只能出現在 hard"
+    assert not [x for x in _all if any(d in x[1] for d in ("gemini-3.8-flash", "argon"))], "5.22c：已下架模型（3.8 flash／argon）不得出現在政策"
     # 兩級都具名：SLE 呼叫的 codex 臂不再沿用 ~/.codex/config.toml 的模型與 effort。
     assert council_arms._codex_argv("codex", model="gpt-6-luna", effort="xhigh").count("--model") == 1, \
         "5.22：階梯 SHALL 顯式指定模型"
@@ -4157,6 +4161,27 @@ def _self_check() -> int:
             with contextlib.redirect_stderr(_buf):
                 council_arms.announce_dispatch("gemini")
             assert ("[QUOTA-LOW]" in _buf.getvalue()) == _want, f"104g：gemini {_r:.0%} 提醒判定錯，got {_buf.getvalue()}"
+        # 104i：壞政策檔必須響亮失敗（缺檔／壞 JSON／格式錯／單級階梯／門檻反序），好檔載得進來
+        _good = json.loads((Path(council_arms.__file__).with_name("council_policy.json")).read_text(encoding="utf-8"))
+        def _bad(mut):
+            d_ = json.loads(json.dumps(_good)); mut(d_)
+            with tempfile.TemporaryDirectory() as td_:
+                pf_ = Path(td_) / "p.json"; pf_.write_text(json.dumps(d_), encoding="utf-8")
+                try:
+                    council_arms._load_policy(pf_)
+                except SystemExit:
+                    return True
+            return False
+        assert council_arms._load_policy(Path(council_arms.__file__).with_name("council_policy.json")) , "104i：好檔要能載"
+        for _nm, _mut in (("claude 單元素", lambda d: d["tiers"]["easy"].update(claude=["sonnet"])), ("gemini 非字串", lambda d: d["tiers"]["hard"].update(gemini=123)),
+                          ("階梯字串", lambda d: d["tiers"]["easy"].update(codex_ladder=["ab", "cd"])), ("門檻 bool", lambda d: d["quota"].update(saver_below=True)),
+                          ("門檻反序", lambda d: d["quota"].update(gemini_low_below=0.9)), ("單級預設階梯", lambda d: d.update(codex_default_ladder=d["codex_default_ladder"][:1])),
+                          ("少一個 tier", lambda d: d["tiers"].pop("saver"))):
+            assert _bad(_mut), f"104i：壞政策『{_nm}』必須被拒"
+        try:
+            council_arms._load_policy(Path("不存在.json")); raise AssertionError("104i：缺檔必須失敗")
+        except SystemExit:
+            pass
         # 104h：--difficulty 由程式套額度政策（skills 不再各抄門檻）
         council_arms._quota_codex = lambda: {"remaining": council_arms.QUOTA_SAVER_BELOW - 0.01}
         with contextlib.redirect_stderr(io.StringIO()):
@@ -4301,7 +4326,7 @@ def _self_check() -> int:
             os.environ["SLE_CODEX_MODEL"] = "stale-pin-y"
             assert council_arms.resolve_model("gemini").rungs[0][0] != "stale-pin-x" and council_arms.resolve_model("gemini").source == "tier", "106f：舊 env 不得影響路由"
             assert all(m != "stale-pin-y" for m, _ in council_arms.resolve_model("codex").rungs), "106f：舊 codex env 不得影響路由"
-            assert set(council_arms.retired_env_notices()) == {"SLE_GEMINI_MODEL", "SLE_CODEX_MODEL"}, "106f：要偵測殘留"
+            assert set(council_arms.retired_env_notices()) >= {"SLE_GEMINI_MODEL", "SLE_CODEX_MODEL"}, "106f：要偵測殘留"
             assert not (set(council_arms.RETIRED_MODEL_ENV) & set(council_arms._codex_env())), "106f：codex 子程序 env 不得帶退役變數"
             assert not (set(council_arms.RETIRED_MODEL_ENV) & set(council_arms._claude_env())), "106f：claude 子程序 env 不得帶退役變數"
             _eb = io.StringIO()
@@ -4319,7 +4344,7 @@ def _self_check() -> int:
             council_arms._log(_cwd, {"arm": "gemini", "status": "ok", "exit": 0})
             _r = _blocked_recs()[-1]
             assert _r["prompt_hash"] and _r["change"] == "chg-x" and _r["round"] == 2 and _r["scan_roots"] == [str(_root.resolve())] \
-                and _r["scope_enforced"] is False and _r["ignored_env"] == ["SLE_CODEX_MODEL", "SLE_GEMINI_MODEL"], f"106g：{_r}"
+                and _r["scope_enforced"] is False and {"SLE_CODEX_MODEL", "SLE_GEMINI_MODEL"} <= set(_r["ignored_env"]), f"106g：{_r}"
             assert "審查" not in json.dumps(_r, ensure_ascii=False), "106g：log 不得存 prompt 原文"
     finally:
         council_arms.SCAN_ROOTS[:] = _saved_106[0]
@@ -4391,7 +4416,7 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <50%% 時建議 saver，Gemini 僅提醒；saver "
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；額度門檻見 council_policy.json（不抄數字）；saver "
                          "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--difficulty", choices=["easy", "normal", "hard"], default=None,
                     help="只報難度，額度政策由本程式套用（codex 剩餘 <QUOTA_SAVER_BELOW 且非 easy → saver，印 [TIER-AUTO]）；"

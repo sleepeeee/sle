@@ -213,6 +213,8 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
         return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
     changed = [f for f in gz("diff", "--name-only", old, work, cwd=cwd) if DIST_RE.match(f)]
+    if no_pin_reason is not None and (not no_pin_reason.strip() or no_pin_reason.startswith("--")):
+        return 2, "--no-review-pin 需要一句理由（不能空白或是別的選項）"
     if changed and not pin and not no_pin_reason:  # 可分發檔變更必須有審查釘；旁路要明說理由
         return 2, "動了可分發檔卻沒給 --review-pin；要旁路請明寫 --no-review-pin <理由>"
     if pin:

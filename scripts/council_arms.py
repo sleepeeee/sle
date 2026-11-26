@@ -130,19 +130,27 @@ HEALTH_PROBE_CMD = os.environ.get("SLE_HEALTH_PROBE_CMD", "")
 HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 
 
-def _load_policy() -> dict:
+def _load_policy(path: Path | None = None) -> dict:
     """載入並驗證 council_policy.json；缺欄位或空模型名直接失敗，不帶著壞表派臂。"""
-    path = Path(__file__).with_name("council_policy.json")
-    d = json.loads(path.read_text(encoding="utf-8"))
+    path = path or Path(__file__).with_name("council_policy.json")
     try:
-        assert 0 < d["quota"]["gemini_low_below"] <= d["quota"]["saver_below"] <= 1, "quota 門檻需 0<gemini_low<=saver<=1"
-        assert len(d["claude_default"]) == 2 and all(d["claude_default"]) and d["gemini_fallback"], "claude_default／gemini_fallback 不可空"
-        assert all(len(r) == 2 and all(r) for r in d["codex_default_ladder"]) and d["codex_default_ladder"], "codex_default_ladder 每級需 [model, effort]"
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"[council] 讀不到或解析不了 {path.name}：{e}")
+    def pair(r):
+        return isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, str) and x.strip() for x in r)
+    def ladder(l):
+        return isinstance(l, list) and bool(l) and all(pair(r) for r in l)
+    try:
+        q = d["quota"]
+        assert all(isinstance(q[k], float) and not isinstance(q[k], bool) for k in ("saver_below", "gemini_low_below")) and 0 < q["gemini_low_below"] <= q["saver_below"] <= 1, "quota 門檻需為 0<gemini_low<=saver<=1 的小數"
+        assert pair(d["claude_default"]) and isinstance(d["gemini_fallback"], str) and d["gemini_fallback"].strip(), "claude_default／gemini_fallback 格式錯"
+        assert ladder(d["codex_default_ladder"]) and len(d["codex_default_ladder"]) >= 2, "codex_default_ladder 至少兩級、每級 [model, effort]"
         assert set(d["tiers"]) == {"easy", "normal", "hard", "saver"}, "tiers 必須剛好是 easy／normal／hard／saver"
-        for k, t in d["tiers"].items():
-            assert t["gemini"], f"{k}.gemini 不可空"
-            assert t["claude"] is None or all(t["claude"]), f"{k}.claude 不可空"
-            assert t["codex_ladder"] is None or (t["codex_ladder"] and all(len(r) == 2 and all(r) for r in t["codex_ladder"])), f"{k}.codex_ladder 格式錯"
+        for k, t_ in d["tiers"].items():
+            assert isinstance(t_["gemini"], str) and t_["gemini"].strip(), f"{k}.gemini 不可空"
+            assert t_["claude"] is None or pair(t_["claude"]), f"{k}.claude 須為 null 或 [model, effort]"
+            assert t_["codex_ladder"] is None or ladder(t_["codex_ladder"]), f"{k}.codex_ladder 須為 null 或 [[model, effort]…]"
     except (AssertionError, KeyError, TypeError) as e:
         raise SystemExit(f"[council] {path.name} 無效：{e!r}")
     return d
@@ -187,7 +195,7 @@ COMMAND = "review"
 
 
 # 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
-# 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（CLI_MODEL_CODEX／SLE_CODEX_REASONING_EFFORT／
+# 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（CLI_MODEL_CODEX／
 # CLI_MODEL_GEMINI）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
 # gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；tier 一律明指模型。
 # codex_ladder=None＝用 MODEL_LADDER（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
@@ -573,7 +581,7 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
     """add-codex-model-ladder tasks 1.2／design D5：`model`/`effort` 是呼叫端（`_run_rung`）
     為當前這一級解析好的值，未走階梯（非 codex 臂／未設定階梯／pin 生效）時呼叫端傳空字串，
     此函式仍逐字回退既有行為。優先序：`CLI_MODEL_CODEX`（pin）非空時忽略傳入的階梯 model、
-    只用 pin；effort 一律「傳入值優先、空則回退 `SLE_CODEX_REASONING_EFFORT`」——pin 生效時
+    只用 pin；effort 一律「傳入值優先」（`SLE_CODEX_REASONING_EFFORT` 已退役，恆為空）——pin 生效時
     呼叫端本就不會傳階梯 effort（階梯已停用），所以這條回退同時滿足 D5 表第一列「pin 生效時
     `SLE_CODEX_REASONING_EFFORT` 照既有行為使用」。"""
     argv = [exe, "exec"]

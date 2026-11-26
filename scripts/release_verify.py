@@ -30,7 +30,7 @@ HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-c
              "agy": "hooks.json", "gemini": "hooks/hooks.json"}
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(scripts/council[^/]*\.py|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json)")
+L3_RE = re.compile(r"^(scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json)")
 
 
 def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
@@ -189,7 +189,7 @@ class _Lock:
 def live_evidence_problems(ev: Path, host: str, commit: str) -> str:
     """證據檔必須是 JSON：host、commit 對得上現在的 HEAD，且 result=="pass"（失敗或過期的證據不能當成功）。"""
     try:
-        d = json.loads(ev.read_text(encoding="utf-8"))
+        d = json.loads(ev.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         return f"不是可解析的 JSON（{e}）"
     if not isinstance(d, dict):

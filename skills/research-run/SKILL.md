@@ -38,7 +38,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
    - 一臂掛掉**一定要**照 council.md 處置並登記，不能只剩單臂就往下：額度牆不原樣重跑：Gemini 預設已自動換池（現在後備只剩 claude 家族＝同源席位，回報須標明），依 council.md 檢查是否仍有未嘗試且可用的池，沒有就補位；Codex／Claude 沒有同臂自動換池，依 council.md 處置。其他失敗（CLI 起不來、無輸出、中途斷）走降級階梯（補跑一次真 CLI，仍失敗才補位）。
    - 已關閉的路線不必單獨送審；結論照常過第二關，審查者可順帶看已關閉路線欄的證據夠不夠。
 3. **審查帳用工具蓋章。** council.py 每次呼叫都會寫 `<cwd>/.rsx/run/council/log.<arm>.jsonl`；`check_goal_ledger.py` 只讀這份 log 與自己的凍結紀錄，接收者自己寫的字不算。它只判四類機器旁證——派發與回程、凍結檔的 sha256（凍結後改檔即不合格）、終驗報告的 sha256 與登記時間、終驗後交付檔不得再改——席位報告與終驗報告的文字一律不讀不判：
-   - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。每個臂都加 `--tier`。**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <50% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。（詳細見 council.md。）
+   - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。每個臂都加 `--difficulty easy|normal|hard`：先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節，`council.py` 自己套 saver）。
    - 逐關、逐席位檢查（派發先後、平行派發都不影響；**不逐題**，報告有沒有寫題號也不影響計數）：以本輪**第一次** `freeze` 登記的時間為界——第一關的 muse、review、drift-hunt 要有兩席在該次凍結前**完成**（派得再早，沒回來就處置不了）；第二關的結論 review 要有兩席派在該次凍結**之後**；收尾 drift-hunt 要有兩席派在第二關結論 review 兩席都完成後（第一次終驗前就湊齊兩席時，終驗後補派的 delta review 不推遲這個時點；終驗前只有一席，事後補的那席也算，收尾 drift-hunt 要在它之後重跑，否則該關判席位不足）；終驗要有登記、晚於所有 review 與 drift-hunt 的完成，終驗後交付檔不得再改。每一次 `freeze` 與 `final-check` 登記、每一關派了哪些席位、每席實際跑的模型名，都由帳本逐行列出，要查涵蓋範圍就看那份清單。
    - 席位＝臂；一臂掛掉時登記過的補位算那個臂。
    - 各席 verdict 以該席報告原文為準，結果區塊照原值寫，不自己改寫。
