@@ -219,7 +219,7 @@ def _claude_pin() -> tuple[str, str]:
     return (CLAUDE_OVERRIDE_MODEL or m, CLAUDE_OVERRIDE_EFFORT or e)
 
 
-# --quota：Gemini 各池低額只提醒，其餘臂低於 saver 門檻建議 saver（門檻在 council_policy.json）。
+# --quota：codex／Gemini 低於 saver 門檻建議 saver，Gemini 另在更低的提醒門檻多印警告（門檻在 council_policy.json）。
 QUOTA_SAVER_BELOW = _POLICY["quota"]["saver_below"]
 GEMINI_LOW_BELOW = _POLICY["quota"]["gemini_low_below"]
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
@@ -308,11 +308,15 @@ def _quota_agy() -> dict:
 
 
 def tier_for_difficulty(arm: str, difficulty: str) -> str:
-    """難度 → tier：額度門檻政策只在這裡套用，skills 只需報難度。claude 額度腳本查不到＝照難度；gemini 低額只提醒。"""
-    if arm == "codex" and difficulty != "easy":
-        r = _quota_codex().get("remaining")
+    """難度 → tier：額度門檻政策只在這裡套用，skills 只需報難度。claude 額度腳本查不到＝照難度。"""
+    if arm in ("codex", "gemini") and difficulty != "easy":
+        if arm == "codex":
+            r = _quota_codex().get("remaining")
+        else:  # gemini 看 Gemini 群組；claude 群組是備援，不當依據
+            rs = [g.get("remaining") for g in _quota_agy().get("groups", []) if _group_is(g.get("group"), "Gemini Models") and g.get("remaining") is not None]
+            r = min(rs) if rs else None
         if r is not None and r < QUOTA_SAVER_BELOW:
-            print(f"[TIER-AUTO] codex 剩餘 {r:.0%} < {QUOTA_SAVER_BELOW:.0%}，難度 {difficulty} → saver", file=sys.stderr)
+            print(f"[TIER-AUTO] {arm} 剩餘 {r:.0%} < {QUOTA_SAVER_BELOW:.0%}，難度 {difficulty} → saver", file=sys.stderr)
             return "saver"
     return difficulty
 
@@ -324,7 +328,7 @@ def quota_report() -> dict:
         for item in arm.get("groups", [arm]):
             r = item.get("remaining")
             item["suggest"] = ("unknown" if r is None else "exhausted" if r <= 0.01
-                               else "saver" if name != "gemini" and r < QUOTA_SAVER_BELOW else "by-difficulty")
+                               else "saver" if r < QUOTA_SAVER_BELOW else "by-difficulty")
     return rep
 
 
@@ -480,7 +484,7 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
     try:
         if tier_defaulted:
             print("[TIER-DEFAULTED] 沒帶 --tier，用 normal。設計取捨／跨多檔／安全／被打回過→hard；"
-                  "單檔小改／文件／純確認事實→easy；其餘 normal；Gemini 低額只提醒", file=sys.stderr)
+                  "單檔小改／文件／純確認事實→easy；其餘 normal；codex／Gemini 剩餘<saver 門檻且非 easy→saver", file=sys.stderr)
         decision = resolve_model(arm)
         rungs = decision.rungs
         print(f"[PLAN: {arm} tier={TIER} source={decision.source}] "
@@ -507,7 +511,7 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
         else:
             print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
         if low and (arm == "gemini" or TIER not in ("saver", "easy")):
-            advice = "僅提醒，仍依難度選模型" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
+            advice = "額度很低，非 easy 已自動 saver" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
             print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {(GEMINI_LOW_BELOW if arm == 'gemini' else QUOTA_SAVER_BELOW):.0%}：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av, check_unavailable=(arm == "gemini")):

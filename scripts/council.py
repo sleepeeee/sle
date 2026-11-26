@@ -3835,7 +3835,7 @@ def _self_check() -> int:
         council_arms._quota_agy = lambda: {"groups": [{"remaining": 0.0}, {"remaining": 0.29}, {"remaining": 0.3}, {"remaining": None}]}
         _rep = council_arms.quota_report()
         assert _rep["codex"]["suggest"] == "saver", "100a：<50% 建議 saver"
-        assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "by-difficulty", "by-difficulty", "unknown"], "100b：agy 低額不建議 saver"
+        assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "saver", "saver", "unknown"], "100b：agy <門檻建議 saver"
         assert _rep["claude"]["suggest"] == "unknown", "100c：claude 查不到＝unknown（照難度）"
         council_arms.CLI_MODEL_GEMINI = ""
         council_arms.TIER = "saver"
@@ -4186,7 +4186,11 @@ def _self_check() -> int:
         council_arms._quota_codex = lambda: {"remaining": council_arms.QUOTA_SAVER_BELOW - 0.01}
         with contextlib.redirect_stderr(io.StringIO()):
             assert [council_arms.tier_for_difficulty("codex", d) for d in ("easy", "normal", "hard")] == ["easy", "saver", "saver"], "104h：codex 40% 非 easy 轉 saver"
-            assert council_arms.tier_for_difficulty("gemini", "hard") == "hard" and council_arms.tier_for_difficulty("claude", "normal") == "normal", "104h2：gemini／claude 不自動 saver"
+            assert council_arms.tier_for_difficulty("claude", "normal") == "normal", "104h2：claude 不自動 saver"
+            council_arms._quota_agy = lambda: {"groups": [{"group": "Gemini Models", "remaining": council_arms.QUOTA_SAVER_BELOW - 0.01}, {"group": "Claude and GPT models", "remaining": 1.0}]}
+            assert [council_arms.tier_for_difficulty("gemini", d) for d in ("easy", "normal", "hard")] == ["easy", "saver", "saver"], "104h4：gemini 低於門檻非 easy 轉 saver"
+            council_arms._quota_agy = lambda: {"groups": [{"group": "Gemini Models", "remaining": 0.9}, {"group": "Claude and GPT models", "remaining": 0.0}]}
+            assert council_arms.tier_for_difficulty("gemini", "hard") == "hard", "104h5：只有 claude 群組低不影響 gemini"
         council_arms._quota_codex = lambda: {"remaining": None}
         assert council_arms.tier_for_difficulty("codex", "hard") == "hard", "104h3：額度不明照難度"
         # 104f：agy models 失敗時（rc≠0）stdout 裡的錯誤文字不可當成模型清單；成功時只收「代號<TAB>顯示名」行

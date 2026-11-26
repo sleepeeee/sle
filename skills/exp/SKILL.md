@@ -89,7 +89,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - **log 是這張卡日後唯一可稽的現場。** 發出訓練指令時（不是改別人的腳本）順手包一層：開頭印一次執行身分（哪張卡、`repro.code_commit`、本次 seed、與 baseline 的關鍵參數差異），結尾印一行可 grep 的最終指標（如 `RESULT primary_metric=0.8123 seed=3 epochs=40`），預估超過十分鐘的另加週期性軌跡行。沒有結構化結果行就照樣從 log 讀出結果、記全 runs，不要使用者重跑，觀察欄註明「本次無結構化結果行」。
 - 短實驗（約 10 分鐘內）在當前回合同步等完。長訓練用背景 Bash 發出，指令重導向 `> results/train.log 2>&1`，卡標 `status: running`，然後結束當前回合、釋放控制權，不阻塞乾等。
 - 完成通知到達後，讀 `results/` 實際產物（結構化結果加 log 尾段，不全文讀入大 log）才收卡。MUST NOT 發出即視為成功、MUST NOT 沒讀 `results/` 就填結果。
-- 觸發起跑單的長跑：釋放控制權前先排叫醒（`CronCreate`，跨 session 用 `durable: true`）或指定監控腳本，記在卡觀察欄；每次檢查照起跑單第 5 題，碰到停損就呼叫異質雙臂裁決（**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <50% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。見 `skills/about/references/council.md`）並附原始輸出原文，不自行請示使用者。雲端或遠端計算改記工作編號，恢復時用它查狀態，MUST NOT 重送。
+- 觸發起跑單的長跑：釋放控制權前先排叫醒（`CronCreate`，跨 session 用 `durable: true`）或指定監控腳本，記在卡觀察欄；每次檢查照起跑單第 5 題，碰到停損就呼叫異質雙臂裁決（**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／gemini／claude 剩餘額度 <50% 且不是 easy → `saver`。派臂前先 `council.py --quota`。見 `skills/about/references/council.md`）並附原始輸出原文，不自行請示使用者。雲端或遠端計算改記工作編號，恢復時用它查狀態，MUST NOT 重送。
 - **沒答到不算收卡。** 跑掛、指標沒記到、實際跑的不是卡上那個實驗（變體沒生效、只跑子集、換了資料），這次什麼都沒答到：卡維持 `running`，`runs` 記一筆「無效：原因」，修好重跑；反覆修不好就停下把失敗攤給使用者。
 - session 中斷後，新 session 見 `status: running` 卡而背景任務已不在，讀 `results/` 判定：有完整產物就收卡，沒答到就照上一條處理。下次任何 sle 流程接觸實驗目錄時順手做，不設自動時限。
 - 同一測試連兩次失敗、假設可能本身就錯時，停掉調參、列「假設 vs 實測」衝突表；MUST NOT 改測試或判準讓結果變綠。
