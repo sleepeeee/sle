@@ -160,7 +160,7 @@ _POLICY = _load_policy()
 CLI_MODEL_CODEX = ""
 
 
-SLE_CODEX_REASONING_EFFORT = ""  # 已退役（不讀環境變數）；僅留給自檢注入，正式路徑 effort 只來自 --effort 或 tier
+SLE_CODEX_REASONING_EFFORT = ""  # 已退役：不讀環境變數，恆為空（自檢可注入測 argv 組裝）；effort 只來自 --effort 或 tier
 
 
 SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()

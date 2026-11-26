@@ -1834,9 +1834,11 @@ def _self_check() -> int:
             result.exit = 1
             result.raw_stdout = ""
             result.verdict_text = ""
+            result.token_usage = None  # 失敗級常無 token：必須原樣記 None，不補 0
         else:
             result.exit = 0
             result.verdict_text = "第二級成功、內容長度足夠通過長度閘門測試測試測試測試測試" * 2
+            result.token_usage = {"input_tokens": 7, "output_tokens": 3}
 
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium")]
     council_arms._run_codex_json = _fake_ladder_switch
@@ -1851,6 +1853,7 @@ def _self_check() -> int:
             assert len(rec_last["rungs"]) == 2, f"5.21：log rec 應含兩級證據，got {len(rec_last['rungs'])}"
             assert rec_last["rungs"][0]["model"] == "model-a" and rec_last["rungs"][1]["model"] == "model-b", \
                 "5.21：逐級證據矩陣應依序記錄兩級的 model"
+            assert rec_last["rungs"][0]["token_usage"] is None and rec_last["rungs"][1]["token_usage"] == {"input_tokens": 7, "output_tokens": 3},                 "5.21b：每級 token_usage 逐級留痕（失敗級缺值保持 None、成功級有值）"
     finally:
         council_arms.MODEL_LADDER = _orig_ladder
         council_arms._run_codex_json = _orig_run_codex_json5
