@@ -4430,6 +4430,8 @@ def main() -> int:
         ap.error("--difficulty 與 --tier 擇一")
     if a.difficulty:
         a.tier = council_arms.tier_for_difficulty(a.arm, a.difficulty)
+    if not a.change and not council_arms.session_tag():  # 帳本無法歸屬的派發：提醒帶 --change（新帳本會直接略過它）
+        print("[UNATTRIBUTED] 這次派發沒有 --change，也沒有對話標記：審查帳（新帳本）會因無法歸屬而不算它。研究 goal 請帶 --change <帳本目錄名>", file=sys.stderr)
     tier_defaulted = a.tier is None
     a.tier = a.tier or "normal"
     council_arms.TIER = a.tier  # 必須早於 --live-arm 早退，否則探針永遠只跑 normal

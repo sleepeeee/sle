@@ -240,7 +240,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
-    nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; source={source}", new, cwd=cwd)
+    nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}", new, cwd=cwd)
     # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。留痕失敗也要照樣同步，否則工作樹停在舊樹、下次提交會還原這次整合
     sync_bad = bool(wt) and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
     msgs = []
@@ -257,7 +257,8 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
-    """pre-push：推 main 且範圍內動了可分發檔時，tip 必須有 land 留痕；不得繞過受控整合。
+    """pre-push：推 main 時，範圍內動了可分發檔的每一段都必須有 land 留痕（tip 的 base 往回接，直到遠端已有的祖先）。
+    只擋「忘了走 land／疊一個文件提交遮住前面的未審提交」這類誤操作；note 可手動補，惡意繞過靠遠端強制（見 RELEASE.md）。
     緊急旁路：SLE_ALLOW_UNLANDED_PUSH=<理由>（理由印出，不靜默）。"""
     errs = []
     for ln in lines:
@@ -265,14 +266,29 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
         if len(parts) != 4 or parts[2] != "refs/heads/main" or set(parts[1]) == {"0"}:
             continue
         local, remote = parts[1], parts[3]
-        base = EMPTY_TREE if set(remote) == {"0"} else remote  # 新遠端 main：和空樹比，整個歷史都算
-        r = git("diff", "--name-only", "-z", base, local, cwd=cwd)
-        if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
-            errs.append(f"無法比對推送範圍 {base[:7]}..{local[:7]}（{r.stderr.strip()[:80]}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
-            continue
-        files = [f for f in r.stdout.split("\0") if f and DIST_RE.match(f)]
-        if files and git("notes", "--ref=sle-land", "show", local, cwd=cwd).returncode != 0:
-            errs.append(f"推送 main 動了可分發檔（{files[0]} 等 {len(files)} 個），但 tip {local[:7]} 沒有 land 留痕；請走 `release.py land`")
+        new_remote = set(remote) == {"0"}
+        cur = local
+        for _ in range(100):  # 鏈長上限，防壞 note 造成迴圈
+            if not new_remote and git("merge-base", "--is-ancestor", cur, remote, cwd=cwd).returncode == 0:
+                break  # 這一段遠端已經有了
+            r = git("diff", "--name-only", "--no-renames", "-z", EMPTY_TREE if new_remote else remote, cur, cwd=cwd)  # --no-renames：改名搬檔要看見舊路徑
+            if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
+                errs.append(f"無法比對推送範圍 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]}（{r.stderr.strip()[:80]}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
+                break
+            files = [f for f in r.stdout.split("\0") if f and (DIST_RE.match(f) or f in VERSIONED or f in (MARKETPLACE, ".mcp.json"))]  # manifest 與 .mcp.json 也會被宿主載入
+            if not files:
+                break
+            note = git("notes", "--ref=sle-land", "show", cur, cwd=cwd)
+            if note.returncode != 0:
+                errs.append(f"推送 main 動了可分發檔（{files[0]} 等 {len(files)} 個），但 {cur[:7]} 沒有 land 留痕；請走 `release.py land`")
+                break
+            m = re.search(r"base=([0-9a-f]{40})", note.stdout)
+            if not m:
+                errs.append(f"{cur[:7]} 的 land 留痕沒有 base（舊版或手寫），無法確認前面的提交也經過 land；請重新 land")
+                break
+            cur = m.group(1)
+        else:  # 鏈長超過上限（含 note 互指成環）：fail closed
+            errs.append("land 留痕鏈超過 100 段或成環，無法確認；請重新 land")
     why = os.environ.get("SLE_ALLOW_UNLANDED_PUSH", "").strip()
     if errs and why:
         print(f"[release] 旁路推送守門：{why}", file=sys.stderr)
@@ -393,7 +409,8 @@ def land_self_check() -> None:
         tip = g("rev-parse", "main").stdout.strip()
         assert "bypass=selfcheck" in git("notes", "--ref=sle-land", "show", tip, cwd=main).stdout, "L10：land 要留痕（含旁路理由）"
         assert check_push([f"refs/heads/main {tip} refs/heads/main {g('rev-parse', 'main~1').stdout.strip()}"], main) == [], "L10b：經 land 的 tip 可推"
-        assert check_push([f"refs/heads/main {tip} refs/heads/main {'0' * 40}"], main) == [], "L10e：新遠端 main，tip 有留痕可推"
+        assert check_push([f"refs/heads/main {tip} refs/heads/main {'0' * 40}"], main), "L10e：新遠端 main 要整條歷史都經 land；此 repo 初始提交沒留痕，必須擋"
+        assert "base=" in git("notes", "--ref=sle-land", "show", tip, cwd=main).stdout, "L10e2：留痕要記 base，守門才能沿鏈往回接"
         wr = Path(tmp) / "wr"
         g("worktree", "add", "-q", "-b", "raw", str(wr))
         (wr / "skills" / "raw.md").write_text("r", encoding="utf-8")
@@ -481,6 +498,30 @@ def land_self_check() -> None:
         finally:
             lock.unlink()
         g("reset", "-q", "--hard", "HEAD")  # 清掉 L7 留下的髒工作樹
+        # L10j：先在 main 直接提交未審的 dist 檔 R，再疊一個只動文件的提交 D 並補「沒有 base 的」note——舊的只驗 tip 會放行
+        remote0 = g("rev-parse", "HEAD").stdout.strip()
+        (main / "skills" / "evil.md").write_text("e", encoding="utf-8"); g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "evil")
+        (main / "docs").mkdir(exist_ok=True); (main / "docs" / "d.md").write_text("d", encoding="utf-8"); g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "doc")
+        dtip = g("rev-parse", "HEAD").stdout.strip()
+        git("notes", "--ref=sle-land", "add", "-f", "-m", "pin=fake", dtip, cwd=main)
+        assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j：tip 有 note 但沒 base，不得遮住前面未 land 的 dist 提交"
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"pin=fake; base={g('rev-parse', 'HEAD~1').stdout.strip()}", dtip, cwd=main)
+        assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j2：base 接到的下一段（evil）沒有留痕，仍要擋"
+        # L10l：只改 manifest（不在 skills/scripts… 底下）也算動了可分發檔；note 互指成環要 fail closed
+        g("reset", "-q", "--hard", remote0)
+        (main / "plugin.json").write_text(json.dumps({**json.loads((main / "plugin.json").read_text(encoding="utf-8")), "description": "手改"}), encoding="utf-8")
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "manifest-only")
+        mtip = g("rev-parse", "HEAD").stdout.strip()
+        assert check_push([f"refs/heads/main {mtip} refs/heads/main {remote0}"], main), "L10l：只改 manifest 沒有留痕必須擋"
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"loop; base={mtip}", mtip, cwd=main)
+        assert check_push([f"refs/heads/main {mtip} refs/heads/main {remote0}"], main), "L10l2：留痕 base 指回自己（成環）必須 fail closed"
+        # L10k：把 skills/ 的檔改名搬到 docs/：--name-only 只會列新路徑，--no-renames 才看得到舊路徑被刪
+        g("reset", "-q", "--hard", remote0)
+        (main / "skills" / "mv.md").write_text("m", encoding="utf-8"); g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "addmv")
+        mv0 = g("rev-parse", "HEAD").stdout.strip()
+        (main / "docs").mkdir(exist_ok=True); g("mv", "skills/mv.md", "docs/mv.md"); g("commit", "-q", "--no-verify", "-m", "mv")
+        assert check_push([f"refs/heads/main {g('rev-parse', 'HEAD').stdout.strip()} refs/heads/main {mv0}"], main), "L10k：改名搬出 skills/ 也算動了可分發檔"
+        g("reset", "-q", "--hard", remote0)
         # L10i：CAS 成功後工作樹同步失敗（exit 4）時，留痕也必須已寫（否則 pre-push 擋、重跑 land 又說「無事可做」＝死路）
         g("worktree", "add", "-q", "-b", "sy", str(Path(tmp) / "ws"))
         (Path(tmp) / "ws" / "skills" / "sy.md").write_text("s", encoding="utf-8")
