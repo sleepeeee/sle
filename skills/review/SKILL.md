@@ -1,7 +1,7 @@
 ---
 name: review
 description: 對計畫或實作做異質對抗式審查；所有要求席位通過才可提前放行，供 plan 自動迴圈使用。
-argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
+argument-hint: '[--arm {auto|codex|gemini|claude|chatgpt|both}] [--prompt-limit N]'
 ---
 
 # sle / review
@@ -11,7 +11,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 ## 中心思想
 
 1. **不自審**：審查臂必須是主代理以外的兩個不同來源（依 `council-arm-routing` 選）。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫；`council.py` 本身沒有 `--arm both`，兩者同名不同義。
-1a. **第三席 ChatGPT（預設）**：`auto`／`both` 在上述兩席之外，預設再派網頁席位 ChatGPT（派發、`outcome`、補證、降級只在 [council.md](../about/references/council.md)「第三席」一節，這裡不重抄）。它與其他席同等效力：Critical 一樣擋放行；它失敗走降級階梯、補位標明、不冒充。`verdicts` 多一列 `chatgpt`。顯式指定單臂時不派第三席。
+1a. **第三席 ChatGPT（預設）**：`auto`／`both` 在上述兩席之外，預設再派網頁席位 ChatGPT（派發、`outcome`、補證、降級只在 [council.md](../about/references/council.md)「第三席」一節，這裡不重抄）。它與其他席同等效力：Critical 一樣擋放行；它失敗走降級階梯、補位標明、不冒充。`verdicts` 多一列 `chatgpt`。顯式指定單臂時不派第三席（`--arm chatgpt` 例外：只派第三席，做單席重審）。
 1b. **依額度與難度選模型**：先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節），帶 `--difficulty easy|normal|hard`；`council.py` 自己依額度套 saver，不必先跑 `--quota`、不必記門檻。gemini 自動換池的失敗處置見 [council.md](../about/references/council.md)，不可重派已嘗試且撞牆的群組；不帶 tier＝`normal`。
 2. **讓審查者自己讀檔**：給絕對路徑清單、改動摘要與 focus，不貼全文；每席附 Critical／Major／Minor 與可查證 `file:line`（每個 Critical／Major 至少一個）與「整體」評分。不要求席位覆誦固定標題或 `Verdict:` 行，報告體例自由，主代理與腳本都不得因體例差異判該席未產出；**三值由主代理照該席「整體」評分歸類**：≥7 `PROCEED`、5–6 `CONDITIONAL`、<5 `FAIL`（評分缺失時讀「一句話理由」自己判並在回報標明是推斷）。要查該席有沒有真讀檔，抽一條 finding 自己 `grep -n` 回原文。
 3. **任何席位的嚴重疑慮未解就不放行**：單臂 Critical 也擋（plan 累計三輪用完的例外照 plan「收斂時的風險分流」）；`COMPLETED` 只代表流程跑完，放行要看 `verdicts` 每一席。

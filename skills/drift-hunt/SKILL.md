@@ -1,7 +1,7 @@
 ---
 name: drift-hunt
 description: 掃描變更的連帶影響與漂移，只列不改；plan 與 ship 會呼叫它取得資訊，但它不擋路。
-argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
+argument-hint: '[--arm {auto|codex|gemini|claude|chatgpt|both}] [--prompt-limit N]'
 ---
 
 # sle / drift-hunt

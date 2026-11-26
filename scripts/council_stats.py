@@ -20,7 +20,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ARMS = ("codex", "gemini", "claude")
+from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
 EXECUTED = {"ok", "ok_partial", "weak", "timeout", "transport_fail", "unavailable", "silent", "rate_limit", "pause", "orphan_reap_failed"}
 FAILED = EXECUTED - {"ok", "ok_partial"}
 

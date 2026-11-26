@@ -6,7 +6,7 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 # sle / autopilot — 離場託管（只改檔，不存檔；花錢計算只在條件式起跑單內）
 
-使用者要離開電腦、手上的 change 還沒做完時用：AI 把剩下的計畫與施工做完，原本要問使用者的岔路改問另外兩個顧問模型，但由主代理拍板。只改工作樹檔案，不 commit、不 push、不 archive、不寫 git index。
+使用者要離開電腦、手上的 change 還沒做完時用：AI 把剩下的計畫與施工做完，原本要問使用者的岔路改問另外兩個顧問模型，但由主代理拍板。只改工作樹檔案，不 commit、不 push、不 archive、不寫 git index（所以不派第三席 ChatGPT：它只讀得到已推送的快照，不得為它替使用者 commit 或 push，見 council.md「第三席」）。
 
 ## 中心思想
 
