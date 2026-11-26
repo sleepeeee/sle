@@ -1,1 +1,1 @@
-pin=28e203017dfba54a; source=batch8-provenance
+bootstrap: 由尚未記 base 的 release.py 整合；pin=28e203017dfba54a; base=138becf2ca1f8c3ad7afa0a36d64d831c137f833; source=batch8-provenance
