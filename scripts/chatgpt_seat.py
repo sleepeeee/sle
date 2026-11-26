@@ -116,6 +116,14 @@ def _pid_alive(pid) -> bool:
     return True
 
 
+def _mark_bridge(pid, argv) -> None:
+    if _PIDFILE:
+        try:
+            _PIDFILE.write_text(json.dumps({"pid": pid, "t": time.time(), "argv": argv[:1]}), encoding="utf-8")
+        except OSError:
+            pass  # 診斷／守門用的標記，寫不進去不該擋住審查本身
+
+
 def _kill_tree(proc: subprocess.Popen) -> None:
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
@@ -139,13 +147,10 @@ def _bridge_run_inner(argv: list[str], cwd: str, timeout_s: int) -> dict:
     bridge_path = find_bridge()
     if bridge_path is None:
         return {"status": "error", "error": "bridge_not_found"}
+    _mark_bridge(None, argv)  # 啟動前先記：Popen 成功到 pid 落地之間被殺，下一次也看得到「可能有孤兒」
     proc = subprocess.Popen([sys.executable, str(bridge_path), *argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", start_new_session=sys.platform != "win32")
-    if _PIDFILE:
-        try:
-            _PIDFILE.write_text(json.dumps({"pid": proc.pid, "t": time.time(), "argv": argv[:1]}), encoding="utf-8")
-        except OSError:
-            pass
+    _mark_bridge(proc.pid, argv)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
@@ -455,7 +460,14 @@ def load_state(cwd: Path, did: str) -> dict:
     p = state_file(cwd, did)
     if not p.is_file():
         raise SeatError(f"找不到派發狀態：{p}")
-    st = json.loads(p.read_text(encoding="utf-8"))
+    for i in range(8):
+        try:
+            st = json.loads(p.read_text(encoding="utf-8"))
+            break
+        except PermissionError:
+            if i == 7:
+                raise
+            time.sleep(0.02 * (i + 1))
     for k, v in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
                  ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
                  ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None)):
@@ -829,12 +841,12 @@ def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
     if not (st["send_uncertain"] or st.get("pending")):
         return []
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]]
-    bodies = [_norm(Path(f).read_text(encoding="utf-8")) for f in files if f and Path(f).is_file()]
+    bodies = [Path(f).read_text(encoding="utf-8").replace("\r\n", "\n").strip() for f in files if f and Path(f).is_file()]
     out = []
     for h in humans:
-        t = _norm(str(h.get("text") or ""))
+        t = str(h.get("text") or "").replace("\r\n", "\n").strip()  # 不去掉內部空白：縮排不同的兩段文字不是同一則
         for b in bodies:
-            if len(b) >= 60 and t in (b, "@" + _norm(PLUGIN) + b, _norm(PLUGIN) + b):
+            if len(b) >= 60 and t in (b, f"@{PLUGIN} {b}", f"{PLUGIN} {b}"):
                 out.append(h["id"])
                 break
     return out
@@ -1146,7 +1158,10 @@ def _orphan_bridge(cwd: Path, did: str):
     p = state_file(cwd, did).with_suffix(".bridge")
     try:
         rec = json.loads(p.read_text(encoding="utf-8"))
-        if time.time() - float(rec.get("t", 0)) < 7200 and _pid_alive(rec.get("pid")):
+        age = time.time() - float(rec.get("t", 0))
+        if rec.get("pid") is None and age < 300:
+            return -1  # 啟動中就被殺、pid 沒落地：保守當成可能有孤兒，5 分鐘內擋著
+        if age < 7200 and _pid_alive(rec.get("pid")):
             return rec["pid"]
     except (OSError, ValueError, TypeError, AttributeError):
         pass
@@ -1182,12 +1197,13 @@ def _with_lock(fn):
             if not ok:
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
                         "holder_pid": _holder_pid(Path(a.cwd), a.dispatch_id)}, 3
+            pid = _orphan_bridge(Path(a.cwd), a.dispatch_id)
+            if pid and (fn is _supplement or getattr(a, "retry", False)):  # 會改遠端狀態的操作：上一個橋接行程還在跑就先別動
+                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "orphan_bridge_still_running", "holder_pid": pid,
+                        "note": "上次被強殺時橋接行程可能還活著（pid＝-1 表示啟動中就被殺、pid 沒落地），可能還會送出訊息；確認它結束再重跑"}, 3
+            if pid:  # 只讀的普通 collect 照跑，但不追蹤：否則新的橋接呼叫會覆蓋、結束後還會刪掉孤兒的標記，守門就失效
+                return fn(a)
             with _tracking_bridge(Path(a.cwd), a.dispatch_id):
-                if fn is _supplement or getattr(a, "retry", False):  # 會改遠端狀態的操作：上一個橋接行程還在跑就先別動
-                    pid = _orphan_bridge(Path(a.cwd), a.dispatch_id)
-                    if pid:
-                        return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "orphan_bridge_still_running",
-                                "holder_pid": pid, "note": "上次被強殺時橋接行程還活著，可能還會送出訊息；確認它結束（或確定要終止它）再重跑"}, 3
                 return fn(a)
     return run
 
@@ -2156,6 +2172,46 @@ def _self_check() -> int:
             orphan.wait()
             out, code = sup(did)
             assert out["outcome"] == "SENT" and not state_file(cwd, did).with_suffix(".bridge").exists(), out
+            # 3AD 啟動中被殺（pid 沒落地）：5 分鐘內保守擋 supplement；普通 collect 不追蹤、不覆蓋也不刪孤兒標記
+            did = started()
+            rd("r120", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(did)
+            mark = state_file(cwd, did).with_suffix(".bridge")
+            mark.write_text(json.dumps({"pid": None, "t": time.time()}), encoding="utf-8")
+            out, code = sup(did)
+            assert out["outcome"] == "BUSY" and out["holder_pid"] == -1, out
+            before_mark = mark.read_bytes()
+            script["read"] = {"status": "pending"}
+            assert col(did)[0]["outcome"] == "PENDING" and mark.read_bytes() == before_mark, "普通 collect 不得動孤兒標記"
+            old_mark = {"pid": None, "t": time.time() - 400}
+            mark.write_text(json.dumps(old_mark), encoding="utf-8")
+            assert _orphan_bridge(cwd, did) is None, "啟動中標記過了 5 分鐘不再擋"
+            # 3AE 真的走 _bridge_run：孤兒活著時，普通 collect 呼叫真橋接，孤兒標記仍在且內容不變
+            orphan2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            mark.write_text(json.dumps({"pid": orphan2.pid, "t": time.time()}), encoding="utf-8")
+            fb_dir = Path(td) / "fakebridge"
+            fb_dir.mkdir(exist_ok=True)
+            (fb_dir / "gpt_consult.py").write_text("import json\nprint(json.dumps({'status': 'pending'}))\n", encoding="utf-8")
+            os.environ["SLE_GPT_BRIDGE"] = str(fb_dir / "gpt_consult.py")
+            saved_bridge = bridge
+            bridge = _bridge_run
+            try:
+                before_mark = mark.read_bytes()
+                assert col(did)[0]["outcome"] == "PENDING" and mark.exists() and mark.read_bytes() == before_mark, "3AE 真橋接呼叫不得覆蓋或刪孤兒標記"
+            finally:
+                bridge = saved_bridge
+                os.environ.pop("SLE_GPT_BRIDGE", None)
+                orphan2.kill()
+                orphan2.wait()
+            # 3AF 縮排不同的兩段文字不是同一則（保留內部空白）
+            did = started()
+            own = Path(load_state(cwd, did)["request_file"]).read_text(encoding="utf-8")
+            st = load_state(cwd, did)
+            st["send_uncertain"] = True
+            save_state(cwd, st)
+            variant = own.replace("  ", "    ", 1) if "  " in own else own + " x"
+            assert own_message_ids(st, [{"id": "v1", "text": variant}]) == [], "3AF 不同內部空白＝不同訊息"
+            assert own_message_ids(st, [{"id": "v2", "text": own.replace("\n", "\r\n")}]) == ["v2"], "3AF 只有換行格式不同仍是同一則"
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
