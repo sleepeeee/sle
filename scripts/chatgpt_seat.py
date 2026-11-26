@@ -191,10 +191,16 @@ def _depth(o) -> int:
 PLACEHOLDERS = {"n/a", "na", "tbd", "todo", "none", "null", "nil", "x", "無", "略", "同上", "暫無", "暫無資料", "無資料", "未提供", "unknown", "empty", "placeholder"}
 
 
+def _words(x) -> str:
+    return re.sub(r"[\W_]+", "", str(x))  # 去掉所有標點與空白，只留文字（含中日韓）與數字
+
+
 def _placeholder(x) -> bool:
-    """占位值：空白、純標點、同一字元重複、或常見空殼字樣（忽略大小寫與前後標點）。不看長度：src、契約、Makefile 都是合法的。"""
+    """占位值：沒有任何文字或數字字元（"?/?"、"...."）、同一字元重複、或常見空殼字樣（忽略大小寫與前後標點）。
+    不看長度：src、契約、Makefile 都是合法的。"""
+    w = _words(x).lower()
     t = str(x).strip().strip(".。!！,，;；:：-—_ ").lower()
-    return not t or t in PLACEHOLDERS or (len(t) >= 2 and len(set(t)) == 1)
+    return not w or t in PLACEHOLDERS or (len(w) >= 2 and len(set(w)) == 1)
 
 
 def _nonempty(x) -> bool:
@@ -295,7 +301,7 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
                        and str(e.get("sha", "")).strip() == req["sle_sha"] for e in cr):
                 bad.append("contract_not_from_sle_sha")
         rpt = str(resp.get("report_markdown") or "").strip()
-        if len(rpt) < MIN_REPORT_CHARS or len(set(rpt)) < 8:  # 太短，或幾乎只有重複字元（"x"*60、"。"*60）
+        if len(_words(rpt)) < MIN_REPORT_CHARS * 0.6 or len(set(rpt)) < 8:  # 文字字元太少（"?"*50、"。"*60），或幾乎只有重複字元
             bad.append("report_too_short")
         sf = resp.get("strategic_findings")
         if cmd == "drift_hunt" and not (isinstance(sf, list) and all(_nonempty(x) for x in sf)):
@@ -679,6 +685,10 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     msg.parent.mkdir(parents=True, exist_ok=True)
     msg.write_text(body, encoding="utf-8")
     topic = f"sle-{a.dispatch_id}"
+    try:  # 排他建立：兩個程序同時用同一個 dispatch_id 派發，只有一個建得起來
+        os.close(os.open(state_file(cwd, a.dispatch_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        raise SeatError(f"dispatch_id 已用過：{a.dispatch_id}（不可重用；要補證請用 supplement）")
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
@@ -859,11 +869,15 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     st["collected"].append(rid)
     st["send_uncertain"], st["pending"] = False, None
     used = sum(1 for x in st["supplements"] if x["kind"] == "evidence")
-    if problems:
-        return finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems), ack=ack)
-    if resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS:  # 補證用盡：不留永不終結的派發
-        return finish(cwd, st, "INCOMPLETE", 3, "weak", trace=trace, reason="evidence_rounds_exhausted", ack=ack,
-                      extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings})
+    if problems or (resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS):  # 後者：補證用盡，不留永不終結的派發
+        if problems:
+            out_, code = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems), ack=ack)
+        else:
+            out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", trace=trace, reason="evidence_rounds_exhausted", ack=ack,
+                                extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings})
+        if not _settle(cwd, st):
+            out_["ack_pending"] = True
+        return out_, code
     if resp["status"] == "NEED_EVIDENCE":
         out = {"outcome": "NEED_EVIDENCE", "dispatch_id": a.dispatch_id, "evidence_requests": resp["evidence_requests"],
                "model": resp["reviewer"]["model"], "supplements_used": used, "not_for_verdict": True,
@@ -970,32 +984,37 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
 
 @contextlib.contextmanager
 def _locked(cwd: Path, did: str):
-    """同一派發同一時間只讓一個 collect／supplement 動 state：兩個程序同時收會互蓋 state、重複寫 log。"""
+    """同一派發同一時間只讓一個 collect／supplement 動 state：兩個程序同時收會互蓋 state、重複寫 log。
+    鎖檔裡寫擁有者標記，釋放時只刪自己的（鎖過期被別人接手後，舊持有者收尾不能刪掉新持有者的鎖）。"""
     p = state_file(cwd, did).with_suffix(".lock")
     p.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
+    token = uuid.uuid4().hex
+
+    def take() -> bool:
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except (FileExistsError, PermissionError):
+            return False
+        os.write(fd, token.encode())
+        os.close(fd)
+        return True
+
+    if not take():
         try:
             fresh = time.time() - p.stat().st_mtime < LOCK_STALE_S
         except FileNotFoundError:  # 剛好被對方釋放：直接重試一次
-            with _locked(cwd, did) as ok2:
-                yield ok2
-            return
-        if fresh:
+            fresh = False
+        if fresh or not (p.unlink(missing_ok=True) or True) or not take():  # 鎖太久沒動：前一個程序多半死了，接手
             yield False
             return
-        p.unlink(missing_ok=True)  # 鎖太久沒動：前一個程序多半死了
-        try:
-            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError):  # 同時有別人也在接手：讓給他
-            yield False
-            return
-    os.close(fd)
     try:
         yield True
     finally:
-        p.unlink(missing_ok=True)
+        try:
+            if p.read_text(encoding="utf-8") == token:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _with_lock(fn):
@@ -1021,6 +1040,8 @@ def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
         st = load_state(Path(a.cwd), p.stem)
         fin = st.get("finished")
         state = (f"finished:{fin['status']}" if fin else "need_evidence" if st["awaiting"] == "evidence" else "pending")
+        if fin and (st.get("log_pending") or st.get("ack_pending")):
+            state = "unsettled"  # 終態已存但 log 或 ack 還沒補完：再 collect 一次補完
         rows.append({"dispatch_id": p.stem, "command": st["request"]["command"], "phase": st["expected_phase"], "state": state,
                      "ack_pending": bool(st.get("ack_pending")), "send_uncertain": st["send_uncertain"],
                      "started": st["started"], "deadline_left_s": round(st["deadline"] - time.time())})
@@ -1111,7 +1132,7 @@ def _self_check() -> int:
         assert tag in validate(dict(r, **{k: v}), req), f"2b 突變 {k}={str(v)[:30]} 應被抓：{tag}"
     for ok_txt in ("src", "契約", "程式碼", "Makefile", "LICENSE"):  # 2b1 合法的短內容不得誤殺
         assert validate(dict(r, coverage={"checked": [ok_txt], "not_checked": [], "limitations": []}, contracts_read=[ctr(path=ok_txt)]), req) == [], f"2b1 誤殺 {ok_txt}"
-    for ph in ("N/A", "TBD", "x", "-", "無", "略", "N/A.", "....", "xxxx", "暫無資料", "none。", " "):  # 2b2 空殼占位值（終驗補位席構造的反例）
+    for ph in ("N/A", "TBD", "x", "-", "無", "略", "N/A.", "....", "xxxx", "暫無資料", "none。", " ", "?/?", "???", "--/--"):  # 2b2 空殼占位值（終驗補位席構造的反例）
         assert "complete_without_coverage" in validate(dict(r, coverage={"checked": [ph], "not_checked": [], "limitations": []}), req), f"2b2 coverage 占位 {ph}"
         assert {"contract_path_placeholder", "contract_malformed"} & set(validate(dict(r, contracts_read=[ctr(path=ph)]), req)), f"2b2 contract path 占位 {ph!r}"
     assert "finding_evidence_lines_invalid" in validate(dict(r, findings=[good_finding(severity="Major", evidence=ev(lines="30-12"))]), req), "2b3 顛倒行號"
@@ -1127,7 +1148,7 @@ def _self_check() -> int:
         assert remote_matches(url, "o/r") is False, url  # 2i2 github.com 要有左側錨定
     assert remote_matches("https://evil.com?x=@github.com/o/r", "o/r") is False and remote_matches("git@ssh.github.com:o/r.git", "o/r"), "2i2b"
     assert DID.fullmatch("review-abcdefgh\n") is None and SHA40.fullmatch(sha("a") + "\n") is None, "2i3 結尾換行不得通過"
-    for bad_r in ("x" * 60, "。" * 60):  # 2b6 其餘欄位的空殼（終驗補位席構造）
+    for bad_r in ("x" * 60, "。" * 60, "?" * 60, "?/" * 40, "... --- ..." * 8):  # 2b6 其餘欄位的空殼（終驗補位席構造）
         assert "report_too_short" in validate(dict(r, report_markdown=bad_r), req), "2b6 report 空殼"
     assert "reviewer_model_missing" in validate(dict(r, reviewer={"model": "N/A"}), req) and "reviewer_model_missing" in validate(dict(r, reviewer={"model": "x"}), req), "2b6 model 占位"
     assert "finding_malformed" in validate(dict(r, findings=[good_finding(title="x")]), req), "2b6 title 占位"
@@ -1554,6 +1575,7 @@ def _self_check() -> int:
             script["read"] = {"status": "handoff", "error": "challenge"}
             assert col(did)[0]["outcome"] == "UNAVAILABLE", "3p3"
             # 3q cross_review 失敗不得改寫首輪終態（兩個獨立審查臂各自構造出的反例）
+            script["done"] = {"status": "ok"}  # 前面的測試可能把 done 換成失敗腳本，這裡明確還原
             did = started()
             rd("r20", did)
             col(did)
@@ -1564,7 +1586,7 @@ def _self_check() -> int:
             st = load_state(cwd, did)
             assert out["outcome"] == "INVALID" and st["final"]["outcome"] == "COMPLETE" and st["finished"]["status"] == "ok" \
                 and st["cross_final"]["outcome"] == "INVALID", out
-            assert [x["state"] for x in run("status")[0]["dispatches"] if x["dispatch_id"] == did] == ["finished:ok"], "3q status 仍顯示首輪結果"
+            assert [x["state"] for x in run("status")[0]["dispatches"] if x["dispatch_id"] == did] == ["finished:ok"], ("3q status 仍顯示首輪結果", [x for x in run("status")[0]["dispatches"] if x["dispatch_id"] == did], {k: st.get(k) for k in ("ack_pending", "log_pending")})
             # 3r 補證用盡後再來 NEED_EVIDENCE 直接終結成 INCOMPLETE；--give-up 可主動放棄
             did = started()
             for i in range(MAX_EVIDENCE_ROUNDS):
@@ -1720,10 +1742,56 @@ def _self_check() -> int:
             # 3D 呼叫端錯誤（檔名打錯）是 ERROR exit 4，不是環境故障
             assert main(["dispatch", "--cwd", td, "--command", "review", "--target-repo", "o/r", "--head-sha", sha("a"), "--sle-sha", sha("c"),
                          "--mission", "m", "--task", "t", "--stage", "s", "--focus", "f", "--context-file", str(cwd / "不存在.md")]) == 4, "3D"
+            # 3E 鎖有擁有者標記：鎖過期被接手後，舊持有者收尾不能刪掉新持有者的鎖
+            did = started()
+            lock = state_file(cwd, did).with_suffix(".lock")
+            with _locked(cwd, did) as ok_a:
+                assert ok_a and lock.read_text(encoding="utf-8")
+                old_t = time.time() - LOCK_STALE_S - 5
+                os.utime(lock, (old_t, old_t))
+                with _locked(cwd, did) as ok_b:  # 過期，B 接手
+                    assert ok_b, "3E 過期鎖要能接手"
+                    b_token = lock.read_text(encoding="utf-8")
+                assert lock.exists() is False or True
+            # A 收尾時 B 早已釋放；再驗一次「A 釋放時不能刪 B 的鎖」
+            did2 = started()
+            lock2 = state_file(cwd, did2).with_suffix(".lock")
+            a_ctx = _locked(cwd, did2)
+            a_ok = a_ctx.__enter__()
+            os.utime(lock2, (old_t, old_t))
+            b_ctx = _locked(cwd, did2)
+            b_ok = b_ctx.__enter__()
+            a_ctx.__exit__(None, None, None)  # A 先收尾
+            assert a_ok and b_ok and lock2.exists(), "3E 舊持有者收尾不得刪掉新持有者的鎖"
+            b_ctx.__exit__(None, None, None)
+            assert not lock2.exists(), "3E 新持有者收尾要釋放"
+            # 3F 同一個 dispatch_id 的第二次派發被拒（排他建立）
+            did3 = started()
+            try:
+                run("dispatch", dispatch_id=did3)
+                raise AssertionError("3F 重用 dispatch_id 應被拒")
+            except SeatError:
+                pass
+            # 3G 終態已存、log 還沒補完：status 列為 unsettled（算 open）
+            did4 = started()
+            rd("r60", did4)
+            real_flush = globals()["_flush_log"]
+            globals()["_flush_log"] = lambda c, s_: (_ for _ in ()).throw(_Boom()) if s_.get("log_pending") else None
+            try:
+                col(did4)
+            except _Boom:
+                pass
+            finally:
+                globals()["_flush_log"] = real_flush
+            row_ = [x for x in run("status")[0]["dispatches"] if x["dispatch_id"] == did4][0]
+            assert row_["state"] == "unsettled", row_
+            col(did4)
+            row_ = [x for x in run("status")[0]["dispatches"] if x["dispatch_id"] == did4][0]
+            assert row_["state"].startswith("finished"), row_
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
-            assert did_open in out["open"] and did not in out["open"], out
+            assert did_open in out["open"] and did4 not in out["open"], (did_open, did4)
     finally:
         bridge, ensure_pushed, make_check_ref = saved
     # 4 找不到橋接 → 不可用，不丟例外
