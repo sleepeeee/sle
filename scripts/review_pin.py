@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release import DIST_RE, git, git_bytes, hash_blob  # noqa: E402
+from release import DIST_RE, git, git_bytes, gz, hash_blob  # noqa: E402
 
 
 def sha(b: bytes) -> str:
@@ -26,8 +26,8 @@ def sha(b: bytes) -> str:
 
 
 def _dirty(cwd: Path) -> list[str]:
-    tracked = git("diff", "--name-only", "HEAD", cwd=cwd).stdout.split()
-    return sorted(set(tracked + git("ls-files", "--others", "--exclude-standard", cwd=cwd).stdout.split()))
+    tracked = gz("diff", "--name-only", "HEAD", cwd=cwd)
+    return sorted(set(tracked + gz("ls-files", "--others", "--exclude-standard", cwd=cwd)))
 
 
 def pin(cwd: Path, scope: list[str] | None = None) -> dict:
@@ -54,7 +54,7 @@ def verify(pin_file: Path, cwd: Path, rev: str | None = None, since: str | None 
     pinned = pf["files"]
     if rev:  # 提交模式：以 pin.base..rev 的變更為準
         cur = {}
-        for rel in git("diff", "--name-only", since or pf["base"], rev, cwd=cwd).stdout.split():
+        for rel in gz("diff", "--name-only", since or pf["base"], rev, cwd=cwd):
             b = git_bytes("show", f"{rev}:{rel}", cwd=cwd)
             cur[rel] = sha(b) if b is not None else "<deleted>"
     else:

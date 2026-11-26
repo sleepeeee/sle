@@ -43,7 +43,7 @@ def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
 
 
 def source_files(cwd: Path, rev: str = "HEAD") -> list[str]:
-    names = R.git("ls-tree", "-r", "--name-only", rev, cwd=cwd).stdout.split()
+    names = R.gz("ls-tree", "-r", "--name-only", rev, cwd=cwd)
     return sorted(n for n in names if R.DIST_RE.match(n) or n in TOP_FILES)
 
 
@@ -91,7 +91,7 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
     if not root.is_dir():
         return {"status": "absent", "problems": [f"{root} 不存在"]}
     probs: list[str] = []
-    want = {n.split("/")[1] for n in R.git("ls-tree", "-r", "--name-only", rev, "--", "skills", cwd=cwd).stdout.split()
+    want = {n.split("/")[1] for n in R.gz("ls-tree", "-r", "--name-only", rev, "--", "skills", cwd=cwd)
             if n.endswith("/SKILL.md") and n.count("/") == 2}
     found = set()
     for sk in sorted((root / "skills").glob("*/SKILL.md")):
@@ -122,6 +122,21 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
                 stack += list(x.values())
             elif isinstance(x, list):
                 stack += x
+        known = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"}
+        ev: set[str] = set()
+        def walk(x, key=None):  # 收集「直接掛 command 的 hook 陣列」所屬的事件名
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    walk(v, k if k in known else key)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v, key)
+                if key and any(isinstance(v, dict) and (isinstance(v.get("command"), str) or any(isinstance(h, dict) and "command" in h for h in v.get("hooks", []))) for v in x):
+                    ev.add(key)
+        walk(cfg)
+        want_ev = {"gemini": {"BeforeTool"}}.get(host, {"PreToolUse"})
+        if cfg and not (ev & want_ev):
+            probs.append(f"{HOOK_FILE[host]} 沒有在 {sorted(want_ev)} 事件下註冊 command（找到事件：{sorted(ev)}）")
         if not cmds:
             probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
         for c in cmds:
@@ -144,6 +159,37 @@ def load_state() -> dict:
         return json.loads(STATE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+class _Lock:
+    """跨行程簡易鎖（O_EXCL 建檔；超過 60 秒視為死鎖移除）。持鎖期間重讀、合併、寫回，避免並行 verify 互蓋。"""
+    def __enter__(self):
+        self.p = STATE.with_suffix(".lock")
+        STATE.parent.mkdir(exist_ok=True)
+        for _ in range(100):
+            try:
+                os.close(os.open(self.p, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.p.stat().st_mtime > 60:
+                        self.p.unlink()
+                except OSError:
+                    pass
+                time.sleep(0.1)
+        raise SystemExit(f"[release] 拿不到狀態鎖 {self.p}")
+
+    def __exit__(self, *a):
+        self.p.unlink(missing_ok=True)
+
+
+def merge_state(version: str, commit: str, mutate) -> dict:
+    """在鎖內重讀最新狀態、套用 mutate(st)、原子寫回；回傳寫入的狀態。"""
+    with _Lock():
+        st = _fresh(load_state(), version, commit)
+        mutate(st)
+        save_state(st)
+    return st
 
 
 def save_state(st: dict) -> None:
@@ -171,11 +217,14 @@ def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home
             continue
         out[h] = {}
         if level in ("1", "all"):
-            out[h]["installed"] = st["installed"][h] = {**l1(h, roots[h], cwd, version), "at": time.strftime("%FT%T")}
+            out[h]["installed"] = {**l1(h, roots[h], cwd, version), "at": time.strftime("%FT%T")}
         if level in ("2", "all"):
-            out[h]["loaded"] = st["loaded"][h] = {**l2(h, roots[h], cwd), "at": time.strftime("%FT%T")}
-        if record:
-            save_state(st)  # 每個宿主做完就落盤：中途掛掉已完成的不丟
+            out[h]["loaded"] = {**l2(h, roots[h], cwd), "at": time.strftime("%FT%T")}
+        if record:  # 每個宿主做完就合併落盤：中途掛掉已完成的不丟，並行的別處結果不被蓋掉
+            def put(s, h=h, r=out[h]):
+                s["installed"].update({h: r["installed"]} if "installed" in r else {})
+                s["loaded"].update({h: r["loaded"]} if "loaded" in r else {})
+            st = merge_state(version, commit, put)
     return out
 
 
@@ -214,7 +263,7 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "l3":
         base = opt("--from", "HEAD~1")
-        files = R.git("diff", "--name-only", base, "HEAD", cwd=cwd).stdout.split()
+        files = R.gz("diff", "--name-only", base, "HEAD", cwd=cwd)
         need = l3_required(files)
         print(f"[release] L3 實呼：{'需要（' + ', '.join(need[:5]) + '）。花額度，須使用者授權後人工執行並用 record-live 登記' if need else '不需要，L1+L2 足夠'}")
         return 0
@@ -225,12 +274,14 @@ def main(argv: list[str]) -> int:
             return 2
         version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
         commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
-        st = _fresh(load_state(), version, commit)
-        st.setdefault("live", {})[rest[0]] = {"evidence": str(ev), "sha256": sha(ev.read_bytes()), "at": time.strftime("%FT%T")}
-        save_state(st)
+        rec = {"evidence": str(ev), "sha256": sha(ev.read_bytes()), "at": time.strftime("%FT%T")}
+        merge_state(version, commit, lambda s: s.setdefault("live", {}).update({rest[0]: rec}))
         return 0
     # verify
     level = opt("--level", "all")
+    if level not in ("1", "2", "all"):
+        print(f"[release] --level 只接受 1、2、all（得到 {level!r}）；L3 實呼不由 verify 執行", file=sys.stderr)
+        return 2
     hosts = [rest[i + 1] for i, a in enumerate(rest) if a == "--host" and i + 1 < len(rest)] or list(HOSTS)
     res = run_verify(cwd, level, hosts, "--retry-failed" in rest, home, local)
     bad = 0

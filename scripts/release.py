@@ -57,6 +57,11 @@ def hash_blob(cwd: Path, data: bytes) -> str:
     return r.stdout.decode().strip()
 
 
+def gz(*args: str, cwd: Path) -> list[str]:
+    """回傳 NUL 分隔的路徑清單（-z）：檔名含空白或非 ASCII 也不會被切壞。"""
+    return [x for x in git(args[0], "-z", *args[1:], cwd=cwd).stdout.split(chr(0)) if x]
+
+
 def git_bytes(*args: str, cwd: Path) -> bytes | None:
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
     return r.stdout if r.returncode == 0 else None
@@ -110,9 +115,9 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
             if d != describe(version):
                 out.append(f"{rel} 的 description 不是 release.py 生成的值（請跑 `python scripts/release.py bump`）")
                 break
-    diff = git("diff", "--cached" if staged else "HEAD", "--name-only", cwd=cwd).stdout.split()
+    diff = gz("diff", "--cached" if staged else "HEAD", "--name-only", cwd=cwd)
     if not staged:
-        diff += git("ls-files", "--others", "--exclude-standard", cwd=cwd).stdout.split()
+        diff += gz("ls-files", "--others", "--exclude-standard", cwd=cwd)
     changed = [f for f in diff if DIST_RE.match(f)]
     head_r = git("show", f"HEAD:{VERSIONED[0]}", cwd=cwd)
     if changed and head_r.returncode == 0:
@@ -124,7 +129,7 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
 
 
 def check_commit(rev: str, cwd: Path = ROOT) -> list[str]:
-    files = git("show", "--name-only", "--format=", rev, cwd=cwd).stdout.split()
+    files = gz("show", "--name-only", "--format=", rev, cwd=cwd)
     changed = [f for f in files if DIST_RE.match(f)]
     if not changed or git("rev-parse", "--verify", "-q", f"{rev}^", cwd=cwd).returncode != 0:
         return []
@@ -145,9 +150,11 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
     for rel in VERSIONED + (MARKETPLACE,):
         if any(d != describe(version) for d in descriptions(rel, read_json(rel, cwd, rev))):
             out.append(f"{rel} 的 description 不是 release.py 生成的值")
-    changed = [f for f in git("diff", "--name-only", base, rev, cwd=cwd).stdout.split() if DIST_RE.match(f)]
+    changed = [f for f in gz("diff", "--name-only", base, rev, cwd=cwd) if DIST_RE.match(f)]
     base_v = read_json(VERSIONED[0], cwd, base)["version"]
-    if changed and vtuple(version) <= vtuple(base_v):
+    if vtuple(version) < vtuple(base_v):
+        out.append(f"版號 {version} 低於 target 的 {base_v}（版號必須單調遞增，連只改文件的整合也一樣）")
+    elif changed and vtuple(version) == vtuple(base_v):
         out.append(f"改了可分發檔（{', '.join(changed[:5])}…）但版號 {version} 未高於 target 的 {base_v}")
     return out
 
@@ -211,7 +218,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         if not res["ok"]:
             return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
     base_v = read_json(VERSIONED[0], cwd, old)["version"]
-    changed = [f for f in git("diff", "--name-only", old, work, cwd=cwd).stdout.split() if DIST_RE.match(f)]
+    changed = [f for f in gz("diff", "--name-only", old, work, cwd=cwd) if DIST_RE.match(f)]
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
