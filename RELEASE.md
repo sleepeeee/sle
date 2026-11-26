@@ -17,3 +17,12 @@
 ## hook schema 分流
 
 Claude/Codex 使用 `hooks/claude-codex-hooks.json`，Gemini 先由 `scripts/stage_gemini_extension.py` staging，AGY 使用根 `hooks.json`；不要直接改 plugin cache 或把不同宿主 schema 混用。staging 的細部步驟見 `hooks/README.md`。
+
+## 並行工作與整合發布（release.py land／verify／status）
+
+版號的正式配置在整合階段，不在各 worktree：
+
+1. 工作 worktree 只管內容。想延後版號就設 `SLE_RELEASE_DEFER=1`（pre-commit 對「未升版」只警告）；不設則維持原本的擋法。pre-commit 可被 `--no-verify` 繞過，只是早期防錯。
+2. 整合：`python scripts/release.py land --source <分支或提交> [--review-pin <釘住檔>]`。條件：source 必須是 target（預設 `refs/heads/main`）的後代；動了可分發檔而版號沒高於 target 時，由 land 在 target 當下的舊值上 +1 並產生一個 release 提交；最後以 `git update-ref <ref> <new> <old>` 帶舊值寫入（別線先到就失敗、什麼都不寫，exit 3，先 rebase 再重跑）。target 若被某 worktree 檢出，會先把該 worktree 同步前進，有衝突變更就拒絕。
+3. 發布後驗證（免費）：`python scripts/release.py verify`（L1 四宿主逐檔 hash／版本／缺檔／殘留；L2 技能發現與 hook 註冊）。壞的宿主修好後 `verify --host <h>` 或 `--retry-failed` 只重跑它。`status` 看五段狀態；`l3` 判斷這次變更要不要實呼，實呼花額度、須使用者授權，做完用 `record-live` 登記證據，否則一律顯示「未驗證」。
+4. 審查對象：審查前 `python scripts/review_pin.py pin --out <檔> --scope <本線路徑…>`；提交前或 land 時 `verify`／`--review-pin` 比對，掃入未審路徑或審後內容變更都會擋，可分發檔的變更要求增量審查。

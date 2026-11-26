@@ -6,14 +6,24 @@
   python scripts/release.py check --staged    # 同上但讀 git index（pre-commit hook 用）
   python scripts/release.py check-commit REV  # 重播單一歷史提交：改了可分發檔卻沒升版 → exit 1
   python scripts/release.py install-hook      # 在本 repo 安裝 pre-commit：python scripts/release.py check --staged
-  python scripts/release.py --self-check      # 暫存 git repo 故障注入
+  python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE]
+                                              # 受控整合：fast-forward 檢查＋缺版時代配版號＋update-ref 帶舊值（compare-and-swap）
+  python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--home D] [--local D]
+                                              # L1 產物 hash／L2 本地載入（免費）；結果記入 .sle/release-state.json
+  python scripts/release.py status            # 已提交／遠端同步／已安裝／已載入／已實呼 五段狀態
+  python scripts/release.py l3 [--from REV]   # 這次變更要不要實呼（只判斷；實呼需使用者授權）
+  python scripts/release.py record-live HOST --evidence FILE   # 人工授權實呼後登記證據
+  python scripts/release.py --self-check      # 暫存 git repo 故障注入＋歷史事故重播
 
+版號正式配置在 `land`（受控整合入口）：工作 worktree 可只改內容不升版（SLE_RELEASE_DEFER=1 讓 pre-commit 只警告），
+land 在 target 當下的舊值上 +1 並以 update-ref 帶舊值寫入，別線先到就拒絕、不寫任何 ref。pre-commit 只是早期防錯（可被 --no-verify 繞過）。
 版號一律從 HEAD 讀再 +1，不沿用 plan 或實作時記下的號碼（2026-11-26 a2417ee／0.8.109 撞號實例）。
 變更內容記在 git log，不寫進 manifest description（以前六處各抄 2,011 字的累積更新紀錄）。
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +31,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 VERSIONED = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-extension.json", "plugin.json")
 MARKETPLACE = ".claude-plugin/marketplace.json"
 # 改這些路徑就是改了會分發給宿主的內容；宿主拿版號當快取鍵，沒升版就拉不到（F117）。
@@ -33,8 +44,14 @@ def describe(version: str) -> str:
     return f"v{version}：{SUMMARY}"
 
 
-def git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+def git(*args: str, cwd: Path, input: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+    e = {**os.environ, **env} if env else None
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", input=input, env=e)
+
+
+def git_bytes(*args: str, cwd: Path) -> bytes | None:
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    return r.stdout if r.returncode == 0 else None
 
 
 def read_json(rel: str, cwd: Path, rev: str | None) -> dict:
@@ -110,6 +127,95 @@ def check_commit(rev: str, cwd: Path = ROOT) -> list[str]:
     return [f"{rev[:7]} 改了 {len(changed)} 個可分發檔但版號停在 {now}"] if now == before else []
 
 
+def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
+    """對一個提交（不是工作樹）做 land 閘門檢查：四份版號一致、描述正確、base..rev 動了可分發檔就必須版號高於 base。"""
+    out: list[str] = []
+    versions = {rel: read_json(rel, cwd, rev)["version"] for rel in VERSIONED}
+    if len(set(versions.values())) != 1:
+        out.append(f"四份版號不一致：{versions}")
+    version = versions[VERSIONED[0]]
+    for rel in VERSIONED + (MARKETPLACE,):
+        if any(d != describe(version) for d in descriptions(rel, read_json(rel, cwd, rev))):
+            out.append(f"{rel} 的 description 不是 release.py 生成的值")
+    changed = [f for f in git("diff", "--name-only", base, rev, cwd=cwd).stdout.split() if DIST_RE.match(f)]
+    base_v = read_json(VERSIONED[0], cwd, base)["version"]
+    if changed and vtuple(version) <= vtuple(base_v):
+        out.append(f"改了可分發檔（{', '.join(changed[:5])}…）但版號 {version} 未高於 target 的 {base_v}")
+    return out
+
+
+def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
+    """在 parent 的樹上改寫版號檔、產生新提交；用暫存 index，不碰任何工作樹或 HEAD。"""
+    major, minor, patch = vtuple(base_version)
+    new = f"{major}.{minor}.{patch + 1}"
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        if git("read-tree", parent, cwd=cwd, env=env).returncode != 0:
+            raise SystemExit("[release] read-tree 失敗")
+        for rel in VERSIONED + (MARKETPLACE,):
+            data = read_json(rel, cwd, parent)
+            if rel in VERSIONED:
+                data["version"] = new
+            data["description"] = describe(new)
+            for plugin in data.get("plugins", []) if rel == MARKETPLACE else []:
+                plugin["description"] = describe(new)
+            oid = git("hash-object", "-w", "--stdin", cwd=cwd, input=json.dumps(data, indent=2, ensure_ascii=False) + "\n").stdout.strip()
+            git("update-index", "--cacheinfo", f"100644,{oid},{rel}", cwd=cwd, env=env)
+        tree = git("write-tree", cwd=cwd, env=env).stdout.strip()
+    r = git("commit-tree", tree, "-p", parent, "-m", f"release: {new}（整合階段配置版號）", cwd=cwd)
+    if r.returncode != 0:
+        raise SystemExit(f"[release] commit-tree 失敗：{r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def _checked_out_at(cwd: Path, target: str) -> Path | None:
+    cur = None
+    for line in git("worktree", "list", "--porcelain", cwd=cwd).stdout.splitlines():
+        if line.startswith("worktree "):
+            cur = Path(line[9:])
+        elif line == f"branch {target}":
+            return cur
+    return None
+
+
+def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main", pin: str | None = None,
+         _before_cas=None) -> tuple[int, str]:
+    """受控整合：回傳 (exit code, 訊息)。0 成功／無事可做；3 競爭（target 已前進，什麼都沒寫）；2 其他拒絕。"""
+    def rp(r: str) -> str:
+        return git("rev-parse", "--verify", "-q", r + "^{commit}", cwd=cwd).stdout.strip()
+    old, work = rp(target), rp(source)
+    if not old or not work:
+        return 2, f"解析不到 target={target} 或 source={source}"
+    if old == work:
+        return 0, "source 已是 target，無事可做"
+    if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
+        return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
+    if pin:
+        import review_pin
+        res = review_pin.verify(Path(pin), cwd, rev=work)
+        if not res["ok"]:
+            return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
+    base_v = read_json(VERSIONED[0], cwd, old)["version"]
+    changed = [f for f in git("diff", "--name-only", old, work, cwd=cwd).stdout.split() if DIST_RE.match(f)]
+    new = work
+    if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
+        new = _bump_commit(cwd, work, base_v)
+    errs = tree_problems(cwd, new, old)
+    if errs:
+        return 2, "整合閘門不過：" + "；".join(errs)
+    wt = _checked_out_at(cwd, target)
+    if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
+        return 2, f"{wt} 的工作樹或 index 有衝突變更，無法同步前進；先處理後重跑（ref 未動）"
+    if _before_cas:
+        _before_cas()
+    r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
+    if r.returncode != 0:
+        if wt:
+            git("read-tree", "-m", "-u", new, old, cwd=wt)
+        return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
+    return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
+
+
 HOOK = "#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec python scripts/release.py check --staged\n"
 
 
@@ -178,6 +284,91 @@ def self_check() -> None:
         g("commit", "-q", "--no-verify", "-m", "漏升版", "--", "skills/a.md")
         assert check_commit("HEAD", repo) and not check_commit("HEAD^", repo), "S8：check-commit 判別錯誤"
     print("[release] self-check OK（S1–S8）")
+    land_self_check()
+    print("[release] land／歷史重播 OK（L1–L7）")
+
+
+
+def _mkrepo(tmp: str, name: str = "main") -> Path:
+    repo = Path(tmp) / name
+    repo.mkdir()
+    g = lambda *a: git(*a, cwd=repo)  # noqa: E731
+    g("init", "-q", "-b", "main"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
+    for d in (".claude-plugin", ".codex-plugin", "skills"):
+        (repo / d).mkdir()
+    for rel in VERSIONED:
+        (repo / rel).write_text(json.dumps({"name": "sle", "version": "0.1.0", "description": describe("0.1.0")}), encoding="utf-8")
+    (repo / MARKETPLACE).write_text(json.dumps({"description": describe("0.1.0"), "plugins": [{"description": describe("0.1.0")}]}), encoding="utf-8")
+    (repo / "skills/a.md").write_text("a", encoding="utf-8")
+    g("add", "-A"); g("commit", "-q", "-m", "init")
+    return repo
+
+
+def land_self_check() -> None:
+    """歷史事故重播：0.8.109 撞號、89d9e89 沒升版、a2417ee 掃進他線；外加 CAS 競爭的故障注入。"""
+    def ver(repo: Path, rev: str = "main") -> str:
+        return read_json(VERSIONED[0], repo, rev)["version"]
+    with tempfile.TemporaryDirectory() as tmp:
+        main = _mkrepo(tmp)
+        g = lambda *a, c=main: git(*a, cwd=c)  # noqa: E731
+        wa, wb = Path(tmp) / "wa", Path(tmp) / "wb"
+        g("worktree", "add", "-q", "-b", "a", str(wa)); g("worktree", "add", "-q", "-b", "b", str(wb))
+        # L1 撞號（0.8.109）：兩個 worktree 從同一基線各自「HEAD+1」＝都寫 0.1.1（舊流程）
+        for w, f in ((wa, "x"), (wb, "y")):
+            (w / f"skills/{f}.md").write_text(f, encoding="utf-8")
+            bump(w)
+            g("add", "-A", c=w); g("commit", "-q", "--no-verify", "-m", f"{f} 0.1.1", c=w)
+        assert land(main, "a")[0] == 0 and ver(main) == "0.1.1"
+        code, msg = land(main, "b")
+        assert code == 3 and ver(main) == "0.1.1", f"L1：第二個撞號者必須被拒、target 不動：{msg}"
+        # L2 新流程：worker 不升版（延後），整合階段代配；rebase 後第二個拿到 0.1.2、不撞號
+        wc = Path(tmp) / "wc"
+        g("worktree", "add", "-q", "-b", "c", str(wc), "main")
+        (wc / "skills/c.md").write_text("c", encoding="utf-8")
+        g("add", "-A", c=wc); g("commit", "-q", "--no-verify", "-m", "c 不升版", c=wc)
+        code, msg = land(main, "c")
+        assert code == 0 and ver(main) == "0.1.2" and not tree_problems(main, "main", "main~1"), f"L2：整合階段應代配 0.1.2：{msg}"
+        # L3 沒升版（89d9e89）：--no-verify 繞過 pre-commit 的提交，在整合閘門仍被補版號
+        wd = Path(tmp) / "wd"
+        g("worktree", "add", "-q", "-b", "d", str(wd), "main")
+        (wd / "skills/a.md").write_text("改", encoding="utf-8")
+        g("commit", "-q", "--no-verify", "-am", "漏升版", c=wd)
+        assert check_commit("d", main), "L3：重播確認這個提交確實漏升版"
+        assert land(main, "d")[0] == 0 and ver(main) == "0.1.3", "L3：land 必須補上版號"
+        # L4 CAS 故障注入：驗完、寫 ref 的瞬間別線搶先 → 不寫、ref 維持別線的值
+        we = Path(tmp) / "we"
+        g("worktree", "add", "-q", "-b", "e", str(we), "main")
+        (we / "skills/e.md").write_text("e", encoding="utf-8")
+        g("add", "-A", c=we); g("commit", "-q", "--no-verify", "-m", "e", c=we)
+        stolen = {}
+        def steal() -> None:  # 在 CAS 前讓 main 前進一格
+            tree = g("rev-parse", "main^{tree}").stdout.strip()
+            stolen["oid"] = g("commit-tree", tree, "-p", "main", "-m", "別線搶先").stdout.strip()
+            g("update-ref", "refs/heads/main", stolen["oid"])
+        code, msg = land(main, "e", _before_cas=steal)
+        assert code == 3 and g("rev-parse", "main").stdout.strip() == stolen["oid"], f"L4：CAS 失敗必須不覆蓋別線：{msg}"
+        # L5 --no-verify 被繞過 pre-commit 不影響保障：upstream tip 若未升版就不會被 land 放行（tree_problems）
+        assert tree_problems(main, g("rev-parse", "d").stdout.strip(), g("rev-parse", "d~1").stdout.strip()), "L5：d 相對其父動了分發檔但版號未高於 → 閘門要擋"
+        # L6 a2417ee 掃進他線改動：pin 只含本線，commit 卻 add -A
+        import review_pin
+        (main / "scripts").mkdir(exist_ok=True)
+        (main / "scripts/other.py").write_text("他線", encoding="utf-8")  # 他線未提交改動
+        (main / "skills/a.md").write_text("本線", encoding="utf-8")
+        pf = Path(tmp) / "pin.json"
+        pf.write_text(json.dumps(review_pin.pin(main, scope=["skills"])), encoding="utf-8")
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "git add -A")
+        res = review_pin.verify(pf, main, rev="HEAD")
+        assert not res["ok"] and "scripts/other.py" in res["delta"], f"L6：掃入他線改動要被抓到：{res}"
+        # land --review-pin 同樣擋：把這個壞提交放在 g 分支上整合
+        g("branch", "g"); g("reset", "-q", "--hard", "HEAD~1")
+        code, msg = land(main, "g", pin=str(pf))
+        assert code == 2 and "審查證據" in msg and g("rev-parse", "main").stdout.strip() != g("rev-parse", "g").stdout.strip(), f"L6b：land 帶 pin 必須拒：{msg}"
+        # L7 target 被 worktree 檢出且有衝突的未提交變更 → 拒絕、ref 不動
+        (main / "skills/e.md").write_text("髒", encoding="utf-8")
+        (wd / "skills/e.md").write_text("e2", encoding="utf-8"); g("add", "-A", c=wd); g("commit", "-q", "--no-verify", "-m", "e2", c=wd)
+        before = g("rev-parse", "main").stdout.strip()
+        code, _ = land(main, "d")
+        assert before == g("rev-parse", "main").stdout.strip() and code in (2, 3), "L7：工作樹衝突時 ref 不得移動"
 
 
 def main(argv: list[str]) -> int:
@@ -193,9 +384,22 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "check":
         errs = problems(staged="--staged" in argv)
+        if os.environ.get("SLE_RELEASE_DEFER") == "1":  # 漸進遷移：版號改在 land 配置，pre-commit 只警告
+            warn = [e for e in errs if "未高於 HEAD" in e]
+            errs = [e for e in errs if e not in warn]
+            for e in warn:
+                print(f"[release] 警告（延後到 land 配置版號）：{e}", file=sys.stderr)
         for e in errs:
             print(f"[release] {e}", file=sys.stderr)
         return 1 if errs else 0
+    if cmd == "land":
+        opt = {a: argv[i + 1] for i, a in enumerate(argv) if a in ("--source", "--target", "--review-pin") and i + 1 < len(argv)}
+        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"), pin=opt.get("--review-pin"))
+        print(f"[release] {msg}", file=sys.stderr if code else sys.stdout)
+        return code
+    if cmd in ("verify", "status", "l3", "record-live"):
+        import release_verify
+        return release_verify.main(argv)
     if cmd == "check-commit" and len(argv) == 2:
         errs = check_commit(argv[1])
         for e in errs:

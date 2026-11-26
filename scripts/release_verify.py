@@ -1,0 +1,285 @@
+"""release.py 的 verify／status／l3／record-live 實作（L1 產物驗證、L2 本地載入驗證皆免費）。
+
+狀態分五段、分開記錄在 <git common dir>/sle-release-state.json（各 worktree 共用、不進版控）：
+  已提交（git，即時算）／遠端同步（本地 origin/main 是否含此提交，不連網）／
+  已安裝（L1，逐宿主）／已載入（L2，逐宿主）／已實呼（L3，只接受使用者授權後登記的證據）。
+部分宿主失敗不影響其他宿主的記錄；`verify --retry-failed` 只重跑尚未通過的宿主。
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import release as R
+
+# 放 git common dir：所有 worktree 共用一份（不受 .gitignore／清理 worktree 影響），不進版控
+STATE = Path(R.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=R.ROOT).stdout.strip() or R.ROOT / ".git") / "sle-release-state.json"
+HOSTS = ("claude", "codex", "agy", "gemini")
+TOP_FILES = R.VERSIONED + (R.MARKETPLACE, "hooks.json")
+# 該宿主安裝副本裡 hooks/hooks.json 內容 = 來源的哪個檔（stage_gemini_extension.py 的行為）
+OVERRIDES = {"agy": {"hooks/hooks.json": "hooks/gemini-hooks.json"}, "gemini": {"hooks/hooks.json": "hooks/gemini-hooks.json"}}
+HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
+             "agy": "hooks.json", "gemini": "hooks/hooks.json"}
+JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
+# 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
+L3_RE = re.compile(r"^(scripts/council[^/]*\.py|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json)")
+
+
+def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
+    return {
+        "claude": home / ".claude/plugins/cache/sle/sle" / version,
+        "codex": home / ".codex/plugins/cache/sle/sle" / version,
+        "agy": home / ".gemini/config/plugins/sle",
+        "gemini": local / "sle/gemini" / version,
+    }
+
+
+def source_files(cwd: Path, rev: str = "HEAD") -> list[str]:
+    names = R.git("ls-tree", "-r", "--name-only", rev, cwd=cwd).stdout.split()
+    return sorted(n for n in names if R.DIST_RE.match(n) or n in TOP_FILES)
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dict:
+    """逐檔 hash：缺檔、內容不同、版本不符、頂層夾帶本機殘留。換行差異另列（不算失敗）。"""
+    res = {"missing": [], "diff": [], "eol_only": [], "junk": [], "files": 0}
+    if not root.is_dir():
+        return {"status": "absent", **res, "detail": f"{root} 不存在"}
+    over = OVERRIDES.get(host, {})
+    for rel in source_files(cwd, rev):
+        src = R.git_bytes("show", f"{rev}:{over.get(rel, rel)}", cwd=cwd)
+        tgt = root / rel
+        res["files"] += 1
+        if src is None:
+            continue
+        if not tgt.is_file():
+            res["missing"].append(rel)
+            continue
+        got = tgt.read_bytes()
+        if got != src:
+            (res["eol_only"] if got.replace(b"\r\n", b"\n") == src.replace(b"\r\n", b"\n") else res["diff"]).append(rel)
+    res["junk"] = [j for j in JUNK_TOP if (root / j).exists()]
+    try:
+        inst_v = json.loads((root / R.VERSIONED[0]).read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError):
+        inst_v = None
+    res["installed_version"] = inst_v
+    ok = not (res["missing"] or res["diff"] or res["junk"]) and inst_v == version
+    return {"status": "ok" if ok else "fail", **res}
+
+
+def _script_refs(cmd: str) -> list[str]:
+    # python -c "...join(p,'hooks','x.py')..." 與 "…/hooks/x.py" 兩種寫法
+    refs = [f"hooks/{m}" for m in re.findall(r"'hooks'\s*,\s*'([\w.-]+\.py)'", cmd)]
+    return refs + re.findall(r"(hooks/[\w.-]+\.py)", cmd)
+
+
+def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
+    """本地載入驗證：技能可被發現（frontmatter 完整、名稱＝目錄名、數量同來源）、hook 設定可解析且引用的腳本存在並可編譯。"""
+    if not root.is_dir():
+        return {"status": "absent", "problems": [f"{root} 不存在"]}
+    probs: list[str] = []
+    want = {n.split("/")[1] for n in R.git("ls-tree", "-r", "--name-only", rev, "--", "skills", cwd=cwd).stdout.split()
+            if n.endswith("/SKILL.md") and n.count("/") == 2}
+    found = set()
+    for sk in sorted((root / "skills").glob("*/SKILL.md")):
+        m = re.match(r"---\r?\n(.*?)\r?\n---", sk.read_text(encoding="utf-8"), re.S)
+        fm = m.group(1) if m else ""
+        name = re.search(r"^name:\s*(.+)$", fm, re.M)
+        if not (name and re.search(r"^description:", fm, re.M)) or name.group(1).strip() != sk.parent.name:
+            probs.append(f"技能 {sk.parent.name} 的 frontmatter 缺 name/description 或 name 與目錄不符")
+        found.add(sk.parent.name)
+    if want - found:
+        probs.append(f"技能未被發現：{sorted(want - found)}")
+    hf = root / HOOK_FILE[host]
+    try:
+        cfg = json.loads(hf.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        probs.append(f"hook 設定 {HOOK_FILE[host]} 讀不到或不是 JSON：{e}")
+        cfg = None
+    if cfg is not None:
+        cmds: list[str] = []
+        stack = [cfg]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                if isinstance(x.get("command"), str):
+                    cmds.append(x["command"])
+                stack += list(x.values())
+            elif isinstance(x, list):
+                stack += x
+        if not cmds:
+            probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
+        for rel in sorted({r for c in cmds for r in _script_refs(c)}):
+            f = root / rel
+            if not f.is_file():
+                probs.append(f"hook 引用的 {rel} 在安裝副本裡不存在")
+                continue
+            try:
+                ast.parse(f.read_text(encoding="utf-8"))
+            except SyntaxError as e:
+                probs.append(f"hook 腳本 {rel} 語法錯：{e}")
+    return {"status": "ok" if not probs else "fail", "problems": probs, "skills": len(found)}
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st: dict) -> None:
+    STATE.parent.mkdir(exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=STATE.parent, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(st, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, STATE)  # 原子替換，中途失敗不留半截檔
+
+
+def _fresh(st: dict, version: str, commit: str) -> dict:
+    if st.get("version") != version or st.get("commit") != commit:
+        return {"version": version, "commit": commit, "installed": {}, "loaded": {}, "live": st.get("live", {}) if st.get("version") == version else {}}
+    return st
+
+
+def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home: Path, local: Path, record: bool = True) -> dict:
+    version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
+    commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+    st = _fresh(load_state(), version, commit)
+    roots = host_roots(version, home, local)
+    out: dict = {}
+    for h in hosts:
+        if retry_failed and st["installed"].get(h, {}).get("status") == "ok" and st["loaded"].get(h, {}).get("status") == "ok":
+            continue
+        out[h] = {}
+        if level in ("1", "all"):
+            out[h]["installed"] = st["installed"][h] = {**l1(h, roots[h], cwd, version), "at": time.strftime("%FT%T")}
+        if level in ("2", "all"):
+            out[h]["loaded"] = st["loaded"][h] = {**l2(h, roots[h], cwd), "at": time.strftime("%FT%T")}
+        if record:
+            save_state(st)  # 每個宿主做完就落盤：中途掛掉已完成的不丟
+    return out
+
+
+def l3_required(changed: list[str]) -> list[str]:
+    return [f for f in changed if L3_RE.match(f)]
+
+
+def status(cwd: Path) -> list[str]:
+    version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
+    commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+    st = _fresh(load_state(), version, commit)
+    dirty = bool(R.git("status", "--porcelain", "--untracked-files=no", cwd=cwd).stdout.strip())
+    pushed = R.git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main", cwd=cwd).returncode == 0
+    lines = [f"版本 {version}（{commit[:7]}）",
+             f"{'✓' if not dirty else '△'} 已提交{'' if not dirty else '（工作樹仍有未提交的追蹤檔變更）'}",
+             f"{'✓' if pushed else '○'} 遠端同步（依本地 origin/main，未連網）{'' if pushed else '：尚未推送'}"]
+    for key, label in (("installed", "已安裝（L1 hash）"), ("loaded", "已載入（L2）")):
+        for h in HOSTS:
+            r = st[key].get(h)
+            mark, note = ("○", "尚未驗證") if not r else (("✓", r["at"]) if r["status"] == "ok" else ("✗", f"{r['status']}（重跑 verify --host {h}）"))
+            lines.append(f"{mark} {label} {h}：{note}")
+    live = st.get("live", {})
+    lines.append("✓ 已實呼：" + ", ".join(live) if live else "○ 已實呼（L3）：未驗證（需使用者授權才做）")
+    return lines
+
+
+def main(argv: list[str]) -> int:
+    cwd, cmd, rest = R.ROOT, argv[0], argv[1:]
+
+    def opt(name: str, default=None):
+        return rest[rest.index(name) + 1] if name in rest and rest.index(name) + 1 < len(rest) else default
+    home = Path(opt("--home") or Path.home())
+    local = Path(opt("--local") or os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+    if cmd == "status":
+        print("\n".join(status(cwd)))
+        return 0
+    if cmd == "l3":
+        base = opt("--from", "HEAD~1")
+        files = R.git("diff", "--name-only", base, "HEAD", cwd=cwd).stdout.split()
+        need = l3_required(files)
+        print(f"[release] L3 實呼：{'需要（' + ', '.join(need[:5]) + '）。花額度，須使用者授權後人工執行並用 record-live 登記' if need else '不需要，L1+L2 足夠'}")
+        return 0
+    if cmd == "record-live":
+        ev = Path(opt("--evidence", ""))
+        if len(rest) < 1 or rest[0] not in HOSTS or not ev.is_file():
+            print("[release] 用法：record-live HOST --evidence FILE（證據檔必須存在）", file=sys.stderr)
+            return 2
+        version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
+        commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+        st = _fresh(load_state(), version, commit)
+        st.setdefault("live", {})[rest[0]] = {"evidence": str(ev), "sha256": sha(ev.read_bytes()), "at": time.strftime("%FT%T")}
+        save_state(st)
+        return 0
+    # verify
+    level = opt("--level", "all")
+    hosts = [rest[i + 1] for i, a in enumerate(rest) if a == "--host" and i + 1 < len(rest)] or list(HOSTS)
+    res = run_verify(cwd, level, hosts, "--retry-failed" in rest, home, local)
+    bad = 0
+    for h, r in res.items():
+        for k, v in r.items():
+            ok = v["status"] == "ok"
+            bad += not ok
+            detail = "" if ok else " " + json.dumps({a: b for a, b in v.items() if a not in ("status", "at", "files", "skills") and b}, ensure_ascii=False)
+            print(f"[release] {h} {k}: {v['status']}{detail}")
+    return 1 if bad else 0
+
+
+def self_check() -> None:
+    """故障注入：用 HEAD 的 git archive 偽造四宿主安裝副本，逐項破壞，確認 L1/L2 抓得到、部分失敗可只重試壞的。"""
+    import shutil
+    import subprocess
+    import tarfile
+    cwd = R.ROOT
+    version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
+    global STATE
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        STATE = t / "state" / "s.json"
+        subprocess.run(["git", "archive", "-o", str(t / "a.tar"), "HEAD"], cwd=cwd, check=True)
+        home, local = t / "home", t / "local"
+        for h, root in host_roots(version, home, local).items():
+            root.mkdir(parents=True)
+            with tarfile.open(t / "a.tar") as tf:
+                tf.extractall(root)
+            if h in OVERRIDES:  # 模擬 staging：hooks/hooks.json 換成 gemini 版
+                shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
+        run = lambda **k: run_verify(cwd, "all", list(HOSTS), k.get("retry", False), home, local)  # noqa: E731
+        r = run()
+        assert all(v["status"] == "ok" for h in r.values() for v in h.values()), f"V1 乾淨安裝應全過：{r}"
+        roots = host_roots(version, home, local)
+        (roots["codex"] / "scripts/council.py").write_text("# 被改\n", encoding="utf-8")        # diff
+        (roots["claude"] / "skills/ship/SKILL.md").unlink()                                       # 缺檔
+        (roots["agy"] / "hooks.json").write_text("{}", encoding="utf-8")                          # hook 沒註冊
+        (roots["gemini"] / ".rsx").mkdir()                                                        # 夾帶本機殘留
+        r = run()
+        assert "scripts/council.py" in r["codex"]["installed"]["diff"], "V2 內容被改要抓到"
+        assert "skills/ship/SKILL.md" in r["claude"]["installed"]["missing"] and r["claude"]["loaded"]["status"] == "fail", "V3 缺檔要抓到、技能未被發現"
+        assert r["agy"]["loaded"]["status"] == "fail", "V4 hook 沒註冊要抓到"
+        assert r["gemini"]["installed"]["junk"] == [".rsx"], "V5 夾帶殘留要抓到"
+        st = load_state()
+        assert st["installed"]["claude"]["status"] == "fail", "V6 狀態要落盤"
+        # V7 只修好 codex，retry-failed 只重跑壞的宿主（claude 仍壞）
+        (roots["codex"] / "scripts/council.py").write_bytes(R.git_bytes("show", "HEAD:scripts/council.py", cwd=cwd))
+        r = run(retry=True)
+        assert r["codex"]["installed"]["status"] == "ok" and "codex" in r, "V7 修好的宿主重跑後轉綠"
+        assert load_state()["installed"]["codex"]["status"] == "ok" and load_state()["installed"]["claude"]["status"] == "fail", "V7 其他宿主的記錄不被覆蓋"
+        # V8 L3 只對模型路由／council／hook 類變更要求實呼
+        assert l3_required(["skills/ship/SKILL.md", "scripts/council_arms.py"]) == ["scripts/council_arms.py"], "V8"
+        assert not any("已實呼：" in x and "✓" in x for x in status(cwd)), "V9 未登記實呼不得顯示成功"
+    print("[release_verify] self-check OK（V1–V9）")
+
+
+if __name__ == "__main__" and "--self-check" in sys.argv:
+    self_check()

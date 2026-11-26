@@ -37,6 +37,8 @@ python scripts/prepend_log.py --self-check
 python scripts/check_goal_ledger.py --self-check
 python scripts/wait_council.py --self-check
 python scripts/release.py --self-check
+python scripts/release_verify.py --self-check
+python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python hooks/test_openspec_scaffold_guard.py
 python hooks/test_post_tool_use_index.py
