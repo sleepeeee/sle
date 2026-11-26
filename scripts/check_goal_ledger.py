@@ -162,7 +162,7 @@ def _session_tag() -> str:
     return ""
 
 
-def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "") -> tuple[dict, Counter, list[str]]:
+def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "", goal: str = "") -> tuple[dict, Counter, list[str]]:
     """回傳 ({kind: [(派發, 完成, 席位, 模型, 各級明細)]}, 計數, 補位逐筆清單)，只收 since 之後。"""
     recs: dict = {}
     cnt: Counter = Counter()
@@ -180,8 +180,12 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
                 status = r.get("status")
                 if t < since or status not in OK | FAILED:
                     continue
+                rc = r.get("change") or ""
+                if goal and rc and rc != goal:  # 派發明指了別的 goal/change：確定性歸屬，優先於對話標記與時間窗
+                    cnt["他線略過"] += 1
+                    continue
                 rs = r.get("session") or ""
-                if session and rs and rs != session:  # 別的對話派的 review：不算進本線（舊 log 無此欄＝照舊計入）
+                if session and rs and rs != session and rc != goal:  # 別的對話派的 review：不算進本線（舊 log 無此欄＝照舊計入）
                     cnt["他線略過"] += 1
                     continue
                 if kind is None:
@@ -334,7 +338,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         return False, "LEDGER FAIL 沒有 start 紀錄"
     start = _ts(starts[0]["ts"])
     recs, cnt, fb_lines = _collect(cwd, start, [r for r in led if r["event"] == "fallback"],
-                                   starts[0].get("session", ""))
+                                   starts[0].get("session", ""), starts[0].get("goal", ""))
     muse, rev, drift = (recs.get(k, []) for k in ("muse", "review", "drift"))
     bad: list[str] = []
     for f in freezes:  # 凍結檔 sha 比對（機器旁證）
@@ -509,6 +513,20 @@ def _self_check() -> int:
                 f.write(json.dumps(rec) + "\n")
         return run, cwd, gold, final
 
+    # 變更歸屬：同一對話、同一時間窗，派發明指 --change 的 goal 才算本線；舊紀錄（無 change）照舊
+    with tempfile.TemporaryDirectory() as d:
+        mine = {"goal": "g", "session": "S1"}
+        def tagged(rows, change):
+            return [{**r, "change": change, "session": "S1"} for r in rows]
+        base = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5) + both("drift_hunt", 6)
+        run, cwd, _, _ = scene(Path(d) / "a", tagged(base, "g"), start_rec={"event": "start", "ts": at(0), **mine})
+        ok_, msg_ = check(run, cwd)
+        assert ok_, f"C1：本 goal 的席位（change 相符）要過：{msg_}"
+        run, cwd, _, _ = scene(Path(d) / "b", tagged(base, "別的goal"), start_rec={"event": "start", "ts": at(0), **mine})
+        ok_, msg_ = check(run, cwd)
+        assert not ok_ and "他線略過" in msg_, f"C2：同對話但 change 是別的 goal，不得算本線：{msg_}"
+        run, cwd, _, _ = scene(Path(d) / "c", [{**r, "session": "S1"} for r in base], start_rec={"event": "start", "ts": at(0), **mine})
+        assert check(run, cwd)[0], "C3：舊紀錄無 change 欄，照舊用對話標記歸屬"
     good = (both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3)
             + both("review", 5) + both("drift_hunt", 6))
     quiet = contextlib.redirect_stdout(io.StringIO())
@@ -1161,7 +1179,7 @@ def main(argv: list[str] | None = None) -> int:
         if any(r["event"] == "start" for r in led):
             print("已開始，起點不變。")
             return 0
-        rec = {"event": "start", "ts": _now()}
+        rec = {"event": "start", "ts": _now(), "goal": ns.run.name}  # goal 名＝派發時 --change 要帶的值
         tag = ns.session or _session_tag()
         if tag:
             rec["session"] = tag  # 之後只認這個對話派的席位；跨對話接手時用 --session 指定
