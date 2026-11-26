@@ -75,7 +75,10 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
     except (OSError, ValueError, KeyError):
         inst_v = None
     res["installed_version"] = inst_v
-    ok = not (res["missing"] or res["diff"] or res["junk"]) and inst_v == version
+    # claude／codex 的快取是宿主 CLI 整目錄複製來源（含本機殘留如 .vscode），我們管不到：只回報不算失敗（SLE-143）；
+    # agy／gemini 走 stage_gemini_extension.py，夾帶就是我們的錯。
+    owned_junk = res["junk"] if host in ("agy", "gemini") else []
+    ok = not (res["missing"] or res["diff"] or owned_junk) and inst_v == version
     return {"status": "ok" if ok else "fail", **res}
 
 
