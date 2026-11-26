@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 VERSIONED = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-extension.json", "plugin.json")
 MARKETPLACE = ".claude-plugin/marketplace.json"
 # 改這些路徑就是改了會分發給宿主的內容；宿主拿版號當快取鍵，沒升版就拉不到（F117）。
-DIST_RE = re.compile(r"^(skills|scripts|hooks|prompts|templates|commands|agents)/")
+DIST_RE = re.compile(r"^((skills|scripts|hooks|prompts|templates|commands|agents)/|hooks\.json$)")
 SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，異質雙臂審查（review）、連帶影響掃描（drift-hunt）、"
            "實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。")
 
@@ -47,6 +47,14 @@ def describe(version: str) -> str:
 def git(*args: str, cwd: Path, input: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
     e = {**os.environ, **env} if env else None
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", input=input, env=e)
+
+
+def hash_blob(cwd: Path, data: bytes) -> str:
+    """寫入 blob 一律走 bytes：text=True 的 stdin 在 Windows 會把 \n 轉成 \r\n。"""
+    r = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=cwd, input=data, capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit(f"[release] hash-object 失敗：{r.stderr.decode(errors='replace').strip()}")
+    return r.stdout.decode().strip()
 
 
 def git_bytes(*args: str, cwd: Path) -> bytes | None:
@@ -159,9 +167,12 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
             data["description"] = describe(new)
             for plugin in data.get("plugins", []) if rel == MARKETPLACE else []:
                 plugin["description"] = describe(new)
-            oid = git("hash-object", "-w", "--stdin", cwd=cwd, input=json.dumps(data, indent=2, ensure_ascii=False) + "\n").stdout.strip()
-            git("update-index", "--cacheinfo", f"100644,{oid},{rel}", cwd=cwd, env=env)
+            oid = hash_blob(cwd, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            if git("update-index", "--cacheinfo", f"100644,{oid},{rel}", cwd=cwd, env=env).returncode != 0:
+                raise SystemExit(f"[release] update-index 失敗：{rel}")
         tree = git("write-tree", cwd=cwd, env=env).stdout.strip()
+    if not tree:
+        raise SystemExit("[release] write-tree 失敗")
     r = git("commit-tree", tree, "-p", parent, "-m", f"release: {new}（整合階段配置版號）", cwd=cwd)
     if r.returncode != 0:
         raise SystemExit(f"[release] commit-tree 失敗：{r.stderr.strip()}")
@@ -183,6 +194,10 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     """受控整合：回傳 (exit code, 訊息)。0 成功／無事可做；3 競爭（target 已前進，什麼都沒寫）；2 其他拒絕。"""
     def rp(r: str) -> str:
         return git("rev-parse", "--verify", "-q", r + "^{commit}", cwd=cwd).stdout.strip()
+    full = git("rev-parse", "--symbolic-full-name", target, cwd=cwd).stdout.strip()
+    if not full.startswith("refs/heads/"):
+        return 2, f"target 必須是本地分支（得到 {full or target!r}）；寫 refs/heads/<名> 或分支名"
+    target = full  # 短名會讓 update-ref 寫出偽 ref
     old, work = rp(target), rp(source)
     if not old or not work:
         return 2, f"解析不到 target={target} 或 source={source}"
@@ -192,7 +207,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
     if pin:
         import review_pin
-        res = review_pin.verify(Path(pin), cwd, rev=work)
+        res = review_pin.verify(Path(pin), cwd, rev=work, since=old)  # old..work＝本分支相對 target 的淨變更，rebase 後仍成立
         if not res["ok"]:
             return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
     base_v = read_json(VERSIONED[0], cwd, old)["version"]
@@ -204,15 +219,16 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if errs:
         return 2, "整合閘門不過：" + "；".join(errs)
     wt = _checked_out_at(cwd, target)
-    if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
-        return 2, f"{wt} 的工作樹或 index 有衝突變更，無法同步前進；先處理後重跑（ref 未動）"
+    if wt and (not wt.is_dir() or git("read-tree", "-m", "-u", "-n", old, new, cwd=wt).returncode != 0):
+        return 2, f"{wt} 的工作樹或 index 有衝突變更（或目錄不存在），無法同步前進；先處理後重跑（ref 未動）"
     if _before_cas:
         _before_cas()
     r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
     if r.returncode != 0:
-        if wt:
-            git("read-tree", "-m", "-u", new, old, cwd=wt)
         return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
+    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說
+    if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
+        return 4, f"{target} 已前進到 {new[:7]}，但 {wt} 同步失敗，請手動 `git -C {wt} reset --keep {new[:7]}`"
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
 
 
@@ -285,7 +301,7 @@ def self_check() -> None:
         assert check_commit("HEAD", repo) and not check_commit("HEAD^", repo), "S8：check-commit 判別錯誤"
     print("[release] self-check OK（S1–S8）")
     land_self_check()
-    print("[release] land／歷史重播 OK（L1–L7）")
+    print("[release] land／歷史重播 OK（L1–L8）")
 
 
 
@@ -363,6 +379,19 @@ def land_self_check() -> None:
         g("branch", "g"); g("reset", "-q", "--hard", "HEAD~1")
         code, msg = land(main, "g", pin=str(pf))
         assert code == 2 and "審查證據" in msg and g("rev-parse", "main").stdout.strip() != g("rev-parse", "g").stdout.strip(), f"L6b：land 帶 pin 必須拒：{msg}"
+        # L8 審查回饋：短名 target 要正規化；exit 3 後 rebase 再帶 pin 重跑必須能過；CAS 失敗後 main 工作樹乾淨
+        import review_pin
+        wh = Path(tmp) / "wh"
+        g("worktree", "add", "-q", "-b", "h", str(wh), "main")
+        (wh / "skills/h.md").write_text("h", encoding="utf-8")
+        pfh = Path(tmp) / "pinh.json"
+        pfh.write_text(json.dumps(review_pin.pin(wh, scope=["skills"])), encoding="utf-8")
+        g("add", "-A", c=wh); g("commit", "-q", "--no-verify", "-m", "h", c=wh)
+        (main / "skills/z.md").write_text("z", encoding="utf-8"); g("add", "--", "skills/z.md"); g("commit", "-q", "--no-verify", "--only", "-m", "他線先到", "--", "skills/z.md")
+        assert land(main, "h", pin=str(pfh))[0] == 3, "L8a：他線先到要 exit 3"
+        g("rebase", "-q", "main", c=wh)
+        code, msg = land(main, "h", target="main", pin=str(pfh))
+        assert code == 0 and not g("status", "--porcelain", "--untracked-files=no").stdout.strip(), f"L8b：rebase 後帶 pin、短名 target 應成功且主工作樹乾淨：{msg}"
         # L7 target 被 worktree 檢出且有衝突的未提交變更 → 拒絕、ref 不動
         (main / "skills/e.md").write_text("髒", encoding="utf-8")
         (wd / "skills/e.md").write_text("e2", encoding="utf-8"); g("add", "-A", c=wd); g("commit", "-q", "--no-verify", "-m", "e2", c=wd)

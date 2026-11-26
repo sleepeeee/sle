@@ -19,6 +19,7 @@ from pathlib import Path
 
 import release as R
 
+# shortcut: 狀態檔讀改寫無鎖（並行 verify 可能互蓋，原子 replace 只保證不留半截檔）；真的並行用時加 msvcrt/fcntl 鎖。
 # 放 git common dir：所有 worktree 共用一份（不受 .gitignore／清理 worktree 影響），不進版控
 STATE = Path(R.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=R.ROOT).stdout.strip() or R.ROOT / ".git") / "sle-release-state.json"
 HOSTS = ("claude", "codex", "agy", "gemini")
@@ -80,8 +81,9 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
 
 def _script_refs(cmd: str) -> list[str]:
     # python -c "...join(p,'hooks','x.py')..." 與 "…/hooks/x.py" 兩種寫法
-    refs = [f"hooks/{m}" for m in re.findall(r"'hooks'\s*,\s*'([\w.-]+\.py)'", cmd)]
-    return refs + re.findall(r"(hooks/[\w.-]+\.py)", cmd)
+    cmd = cmd.replace("\\", "/")
+    refs = [f"hooks/{m}" for m in re.findall(r"""['"]hooks['"]\s*,\s*['"]([\w.-]+\.py)['"]""", cmd)]
+    return refs + re.findall(r"((?:hooks|scripts)/[\w.-]+\.py)", cmd)
 
 
 def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
@@ -101,6 +103,8 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
         found.add(sk.parent.name)
     if want - found:
         probs.append(f"技能未被發現：{sorted(want - found)}")
+    if found - want:
+        probs.append(f"安裝副本有來源已沒有的舊技能：{sorted(found - want)}")
     hf = root / HOOK_FILE[host]
     try:
         cfg = json.loads(hf.read_text(encoding="utf-8"))
@@ -120,6 +124,9 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
                 stack += x
         if not cmds:
             probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
+        for c in cmds:
+            if not _script_refs(c) and re.search(r"\.py", c):
+                probs.append(f"hook command 看得到 .py 卻抽不出腳本路徑（驗證空轉風險）：{c[:80]}")
         for rel in sorted({r for c in cmds for r in _script_refs(c)}):
             f = root / rel
             if not f.is_file():
@@ -149,7 +156,7 @@ def save_state(st: dict) -> None:
 
 def _fresh(st: dict, version: str, commit: str) -> dict:
     if st.get("version") != version or st.get("commit") != commit:
-        return {"version": version, "commit": commit, "installed": {}, "loaded": {}, "live": st.get("live", {}) if st.get("version") == version else {}}
+        return {"version": version, "commit": commit, "installed": {}, "loaded": {}, "live": {}}  # 實呼證據綁 commit：任何新提交都要重新實呼
     return st
 
 

@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release import DIST_RE, git, git_bytes  # noqa: E402
+from release import DIST_RE, git, git_bytes, hash_blob  # noqa: E402
 
 
 def sha(b: bytes) -> str:
@@ -40,7 +40,7 @@ def pin(cwd: Path, scope: list[str] | None = None) -> dict:
         p = cwd / rel
         if p.is_file():
             data = p.read_bytes()
-            oid = git("hash-object", "-w", "--stdin", cwd=cwd, input=data.decode("utf-8", "replace")).stdout.strip()
+            oid = hash_blob(cwd, data)
             files[rel] = {"sha256": sha(data), "blob": oid}
         else:
             files[rel] = {"sha256": "<deleted>", "blob": None}
@@ -48,12 +48,13 @@ def pin(cwd: Path, scope: list[str] | None = None) -> dict:
     return {"base": base, "files": files, "excluded": excluded, "snapshot": snap}
 
 
-def verify(pin_file: Path, cwd: Path, rev: str | None = None) -> dict:
+def verify(pin_file: Path, cwd: Path, rev: str | None = None, since: str | None = None) -> dict:
+    """since：比對起點（land 傳 target 當前值）；省略則用 pin 當時的 base。"""
     pf = json.loads(Path(pin_file).read_text(encoding="utf-8"))
     pinned = pf["files"]
     if rev:  # 提交模式：以 pin.base..rev 的變更為準
         cur = {}
-        for rel in git("diff", "--name-only", pf["base"], rev, cwd=cwd).stdout.split():
+        for rel in git("diff", "--name-only", since or pf["base"], rev, cwd=cwd).stdout.split():
             b = git_bytes("show", f"{rev}:{rel}", cwd=cwd)
             cur[rel] = sha(b) if b is not None else "<deleted>"
     else:
@@ -108,9 +109,13 @@ if __name__ == "__main__":
         self_check()
     elif a[:1] == ["pin"] and "--out" in a:
         out = Path(a[a.index("--out") + 1])
-        scope = a[a.index("--scope") + 1:] if "--scope" in a else None
-        if scope:
-            scope = [s for s in scope if s != "--out"]
+        scope = None
+        if "--scope" in a:
+            scope = []
+            for x in a[a.index("--scope") + 1:]:
+                if x.startswith("--"):
+                    break
+                scope.append(x.replace("\\", "/"))
         out.write_text(json.dumps(pin(Path.cwd(), scope), indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[review_pin] 已釘住 → {out}")
     elif a[:1] == ["verify"] and len(a) >= 2:
