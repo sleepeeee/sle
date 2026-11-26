@@ -841,17 +841,24 @@ def _settle(cwd: Path, st: dict) -> bool:
 
 
 def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
-    """送達未確認時，橋接沒記到我們自己送的訊息，會把它當成使用者插話。用整則內容相等認出（去掉空白後相等，
-    或只多了開頭的外掛提及文字）；使用者引用我方訊息再加自己的指令，長度對不上，不會被當成自己的訊息吞掉。"""
+    """送達未確認時，橋接沒記到我們自己送的訊息，會被當成使用者插話。ChatGPT 網頁回傳的文字會被改寫（開頭外掛 pill、
+    縮排、網址、編號跳脫），整則內容相等對不上；改認「開頭只有短短一段外掛提及、緊接我方標記行、且內含本次 dispatch_id」。
+    使用者自己寫的指令不會以我方標記開頭，引用我方訊息再加指令也過不了前綴長度。"""
     if not (st["send_uncertain"] or st.get("pending")):
         return []
+    did = st["request"]["dispatch_id"]
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]]
-    bodies = [Path(f).read_text(encoding="utf-8").replace("\r\n", "\n").strip() for f in files if f and Path(f).is_file()]
+    tails = ["".join(Path(f).read_text(encoding="utf-8").split())[-40:] for f in files if f and Path(f).is_file()]
     out = []
     for h in humans:
-        t = str(h.get("text") or "").replace("\r\n", "\n").strip()  # 不去掉內部空白：縮排不同的兩段文字不是同一則
-        for b in bodies:
-            if len(b) >= 60 and t in (b, f"@{PLUGIN} {b}", f"{PLUGIN} {b}"):
+        t = str(h.get("text") or "").replace("\r\n", "\n")
+        flat = "".join(t.split())
+        for mark in ("SLE_COUNCIL_REQUEST\n", "SLE_COUNCIL_SUPPLEMENT\n"):
+            k = t.find(mark)
+            # 結尾仍須是我方原文的結尾：使用者在後面加的指令會讓結尾對不上
+            pre = t[:k].strip()
+            pre_ok = not pre or (len(pre) <= 200 and "\n" not in pre and re.fullmatch(r"[@\[\]()$\w\s:/.\-]*", pre) and ("app://" in pre or "council" in pre.lower()))
+            if k != -1 and pre_ok and did in t[k:] and any(flat.endswith(x) for x in tails if x):
                 out.append(h["id"])
                 break
     return out
@@ -2212,15 +2219,19 @@ def _self_check() -> int:
                 os.environ.pop("SLE_GPT_BRIDGE", None)
                 orphan2.kill()
                 orphan2.wait()
-            # 3AF 縮排不同的兩段文字不是同一則（保留內部空白）
+            # 3AF 自身訊息辨識：被 ChatGPT 改寫過的格式（pill 前綴、縮排吃掉、網址改寫）仍認得；人類寫的、引用我方訊息再加指令的不吞
             did = started()
             own = Path(load_state(cwd, did)["request_file"]).read_text(encoding="utf-8")
             st = load_state(cwd, did)
             st["send_uncertain"] = True
             save_state(cwd, st)
-            variant = own.replace("  ", "    ", 1) if "  " in own else own + " x"
-            assert own_message_ids(st, [{"id": "v1", "text": variant}]) == [], "3AF 不同內部空白＝不同訊息"
-            assert own_message_ids(st, [{"id": "v2", "text": own.replace("\n", "\r\n")}]) == ["v2"], "3AF 只有換行格式不同仍是同一則"
+            pill = "[$sle-council-reviewer](app://plugins_x)  "
+            mangled = pill + "\n".join(ln.lstrip() for ln in own.splitlines())
+            assert own_message_ids(st, [{"id": "v1", "text": mangled}]) == ["v1"], "3AF 真實改寫格式要認得"
+            assert own_message_ids(st, [{"id": "v2", "text": own.replace("\n", "\r\n")}]) == ["v2"], "3AF 原文換行格式不同仍認得"
+            assert own_message_ids(st, [{"id": "v3", "text": "請停止審查，改看 focus。\n" + own}]) == [], "3AF 人類在前面加指令不是我方訊息"
+            assert own_message_ids(st, [{"id": "v5", "text": mangled + "\n\n另外請停止這次審查"}]) == [], "3AF 人類在後面加指令不是我方訊息"
+            assert own_message_ids(st, [{"id": "v4", "text": mangled.replace(did, "other-id")}]) == [], "3AF 別的 dispatch 的訊息不算"
             # 3AG 橋接 send 成功但綁定沒寫進去（binding_not_saved，帶 conv_url）：派發不判死；collect 發現 topic 未綁定後改用 --conv
             script["send"] = {"status": "error", "error": "binding_not_saved: 鎖逾時", "conv_url": "https://chatgpt.com/c/zz", "message_id": "m1"}
             out, code = run("dispatch")
