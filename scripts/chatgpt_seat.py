@@ -92,6 +92,30 @@ def find_bridge() -> Path | None:
     return None
 
 
+_PIDFILE: Path | None = None  # 目前持鎖的派發的橋接 pid 檔（由 _tracking_bridge 設定）
+
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 2**31:
+        return False
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, 0, pid)
+            if not h:
+                return ctypes.windll.kernel32.GetLastError() == 5
+            code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return (not ok) or code.value == 259  # STILL_ACTIVE
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True
+    return True
+
+
 def _kill_tree(proc: subprocess.Popen) -> None:
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
@@ -104,11 +128,24 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 
 def _bridge_run(argv: list[str], cwd: str, timeout_s: int) -> dict:
+    try:
+        return _bridge_run_inner(argv, cwd, timeout_s)
+    finally:
+        if _PIDFILE:
+            _PIDFILE.unlink(missing_ok=True)  # 正常結束或逾時（整棵樹已殺）都清；只有 SLE 自己被強殺才會留下
+
+
+def _bridge_run_inner(argv: list[str], cwd: str, timeout_s: int) -> dict:
     bridge_path = find_bridge()
     if bridge_path is None:
         return {"status": "error", "error": "bridge_not_found"}
     proc = subprocess.Popen([sys.executable, str(bridge_path), *argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", start_new_session=sys.platform != "win32")
+    if _PIDFILE:
+        try:
+            _PIDFILE.write_text(json.dumps({"pid": proc.pid, "t": time.time(), "argv": argv[:1]}), encoding="utf-8")
+        except OSError:
+            pass
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
@@ -701,7 +738,8 @@ def _attachments(a: argparse.Namespace) -> list[str]:
     return ["--attach", *files] if files else []
 
 
-def _dispatch(a: argparse.Namespace) -> tuple[dict, int]:
+def _prep(a: argparse.Namespace) -> dict:
+    """派發前的全部驗證與請求內容組裝；不建任何檔、不取鎖——失敗就什麼都沒留下。"""
     cwd = Path(a.cwd)
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
@@ -733,6 +771,12 @@ def _dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     attach = _attachments(a)
     if a.inventory_file:
         body += "\n\n" + _inv(a)
+    return {"req": req, "repo": repo, "warnings": warnings, "body": body, "attach": attach}
+
+
+def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
+    cwd = Path(a.cwd)
+    req, repo, warnings, body, attach = prep["req"], prep["repo"], prep["warnings"], prep["body"], prep["attach"]
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
@@ -790,7 +834,7 @@ def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
     for h in humans:
         t = _norm(str(h.get("text") or ""))
         for b in bodies:
-            if len(b) >= 60 and (t == b or (t.endswith(b) and len(t) - len(b) <= 40)):
+            if len(b) >= 60 and t in (b, "@" + _norm(PLUGIN) + b, _norm(PLUGIN) + b):
                 out.append(h["id"])
                 break
     return out
@@ -880,7 +924,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                     "read_errors": st["read_errors"]}, 0
     if s in ("handoff", "selector_missing", "gen_error", "error"):
         return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"bridge_{s}:{res.get('error', '')}")
-    if s != "ok" or not rid:
+    if s != "ok" or not isinstance(rid, str) or not rid:
         return finish(cwd, st, "INVALID", 3, "weak", reason=f"bridge_unexpected:{s}:{'no_reply_id' if s == 'ok' else ''}")
     humans = res.get("human_turns")
     good_h = lambda h: isinstance(h, dict) and isinstance(h.get("id"), str) and bool(h["id"])
@@ -1087,6 +1131,29 @@ def _locked(cwd: Path, did: str):
         os.close(fd)
 
 
+@contextlib.contextmanager
+def _tracking_bridge(cwd: Path, did: str):
+    global _PIDFILE
+    _PIDFILE = state_file(cwd, did).with_suffix(".bridge")
+    try:
+        yield
+    finally:
+        _PIDFILE = None
+
+
+def _orphan_bridge(cwd: Path, did: str):
+    """上次 SLE 被強殺時還在跑的橋接行程 pid（還活著才回；pid 檔超過 2 小時視為過期，避免 pid 被重用誤判）。"""
+    p = state_file(cwd, did).with_suffix(".bridge")
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if time.time() - float(rec.get("t", 0)) < 7200 and _pid_alive(rec.get("pid")):
+            return rec["pid"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    p.unlink(missing_ok=True)
+    return None
+
+
 def _holder_pid(cwd: Path, did: str):
     try:
         with open(state_file(cwd, did).with_suffix(".lock"), "rb") as f:
@@ -1115,30 +1182,25 @@ def _with_lock(fn):
             if not ok:
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
                         "holder_pid": _holder_pid(Path(a.cwd), a.dispatch_id)}, 3
-            return fn(a)
+            with _tracking_bridge(Path(a.cwd), a.dispatch_id):
+                if fn is _supplement or getattr(a, "retry", False):  # 會改遠端狀態的操作：上一個橋接行程還在跑就先別動
+                    pid = _orphan_bridge(Path(a.cwd), a.dispatch_id)
+                    if pid:
+                        return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "orphan_bridge_still_running",
+                                "holder_pid": pid, "note": "上次被強殺時橋接行程還活著，可能還會送出訊息；確認它結束（或確定要終止它）再重跑"}, 3
+                return fn(a)
     return run
 
 
 def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
+    prep = _prep(a)  # 先驗證：沒推送、參數錯、cwd 不對都在這裡就停，不碰檔案系統
     cwd = Path(a.cwd)
-    if not cwd.is_absolute():
-        raise SeatError("--cwd 必須是絕對路徑")
-    if cwd.resolve() == PLUGIN_ROOT or PLUGIN_ROOT in cwd.resolve().parents or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
-        raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")  # 先擋：鎖檔會建在 cwd 底下
-    a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
-    if not DID.fullmatch(a.dispatch_id):
-        raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
-    try:
-        with _locked(cwd, a.dispatch_id) as ok:
-            if not ok:
-                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
-                        "holder_pid": _holder_pid(cwd, a.dispatch_id)}, 3
-            return _dispatch(a)
-    except (SeatError, OSError):
-        if not state_file(cwd, a.dispatch_id).exists():  # 派發沒成立（沒推送、參數錯…）：鎖檔與空目錄都不留
-            state_file(cwd, a.dispatch_id).with_suffix(".lock").unlink(missing_ok=True)
-            _tidy(cwd)
-        raise
+    with _locked(cwd, a.dispatch_id) as ok:
+        if not ok:
+            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
+                    "holder_pid": _holder_pid(cwd, a.dispatch_id)}, 3
+        with _tracking_bridge(cwd, a.dispatch_id):
+            return _send(a, prep)
 
 
 cmd_collect = _with_lock(_collect)
@@ -2057,7 +2119,7 @@ def _self_check() -> int:
                     raise AssertionError("3Y 應被拒")
                 except SeatError:
                     pass
-                assert not (Path(ctd) / ".rsx").exists(), "3Y 失敗的 dispatch 不得留下 .rsx"
+                assert not (Path(ctd) / ".rsx").exists(), "3Y 失敗的 dispatch（驗證階段）不得碰檔案系統：沒有 .rsx、沒有鎖檔"
                 ensure_pushed = lambda repo_, s_, t_: None
             # 3Z BUSY 帶持有者 pid（診斷用）
             holder_code2 = ("import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
@@ -2069,6 +2131,31 @@ def _self_check() -> int:
             hp.kill()
             hp.wait()
             assert out_b["outcome"] == "BUSY" and out_b["holder_pid"] == hpid, (out_b, hpid)
+            # 3AA 自身訊息辨識：任何其他前綴（例如真人的「請停止此次審查」）都是真人插話，不被吞
+            script["send"] = {"status": "error", "error": "bridge_timeout"}
+            out, code = run("dispatch")
+            did = out["dispatch_id"]
+            own = Path(load_state(cwd, did)["request_file"]).read_text(encoding="utf-8")
+            rd("r110", did, humans=[{"id": "stop1", "text": "請停止此次審查" + own}])
+            out, code = col(did)
+            assert out["outcome"] == "HUMAN_INPUT" and [h["id"] for h in out["human_turns"]] == ["stop1"], "3AA 短前綴的真人指令要保留"
+            # 3AB 橋接 envelope：reply_id 不是字串不能進 ack
+            did = started()
+            script["read"] = {"status": "ok", "fresh": True, "reply_id": 7, "human_turns": [], "reply_text": reply(rq(did))}
+            out, code = col(did)
+            assert out["outcome"] == "INVALID" and "no_reply_id" in out["reason"] and not load_state(cwd, did)["ack_pending"], out
+            # 3AC 孤兒橋接行程守門：上次被強殺時橋接行程還活著，會改遠端狀態的操作先 BUSY；行程結束後才放行
+            did = started()
+            rd("r111", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(did)
+            orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            state_file(cwd, did).with_suffix(".bridge").write_text(json.dumps({"pid": orphan.pid, "t": time.time()}), encoding="utf-8")
+            out, code = sup(did)
+            assert out["outcome"] == "BUSY" and out["reason"] == "orphan_bridge_still_running" and out["holder_pid"] == orphan.pid and code == 3, out
+            orphan.kill()
+            orphan.wait()
+            out, code = sup(did)
+            assert out["outcome"] == "SENT" and not state_file(cwd, did).with_suffix(".bridge").exists(), out
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
