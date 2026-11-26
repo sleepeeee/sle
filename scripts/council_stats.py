@@ -21,7 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ARMS = ("codex", "gemini", "claude")
-EXECUTED = {"ok", "ok_partial", "weak", "timeout", "transport_fail", "unavailable", "silent", "rate_limit", "pause"}
+EXECUTED = {"ok", "ok_partial", "weak", "timeout", "transport_fail", "unavailable", "silent", "rate_limit", "pause", "orphan_reap_failed"}
 FAILED = EXECUTED - {"ok", "ok_partial"}
 
 
@@ -79,7 +79,8 @@ def summarize(recs: list[dict]) -> dict:
         c["n"] += 1
         c["failed"] += r.get("status") in FAILED
         c["elapsed_s"] += int(r.get("elapsed_s") or 0)
-        if isinstance(r.get("token_usage"), dict):
+        u = r.get("token_usage")
+        if isinstance(u, dict) and isinstance(u.get("input_tokens"), int) and isinstance(u.get("output_tokens"), int):
             c["with_token"] += 1
             c["input"] += _tok(r, "input_tokens")
             c["output"] += _tok(r, "output_tokens")
@@ -124,6 +125,9 @@ def self_check() -> None:
         assert s["calls"][("codex", "drift_hunt")]["failed"] == 1 and s["calls"][("codex", "drift_hunt")]["no_token"] == 1
         assert s["blocked"][("codex", "scan_roots_missing")] == 1 and s["other_records"] == 1
         assert s["duplicates"] == [{"arm": "codex", "prompt_hash": "aa", "times": 2}] and s["no_hash_calls"] == 1
+        assert is_call({"status": "orphan_reap_failed", "exit": 8}), "orphan_reap_failed 是真的執行過的失敗"
+        t = summarize([{"arm": "gemini", "status": "ok", "exit": 0, "token_usage": {"total_tokens": 2}}])["calls"][("gemini", "none")]
+        assert t["no_token"] == 1 and t["input"] == 0 and t["with_token"] == 0, "缺 input/output 欄不得算有 token"
         assert len(read_logs(Path(td), "2026-11-03")) == 3, "--since 過濾"
         assert [norm_command(x) for x in ("dh139", "p3rev2", "muse", "card138", None, "drift-hunt")] ==             ["drift_hunt", "review", "muse", "other", "none", "drift_hunt"]
     print("council_stats.py self-check OK")

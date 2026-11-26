@@ -57,8 +57,8 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 `council.py` 沒有 `--arm both`，呼叫兩次單臂；監看與故障分診照 [council.md](../about/references/council.md)。這兩條走 `--command review`，所以呼叫時 **SHALL 帶 `--scan-root <絕對目錄>`**（可重複），否則 `council.py` 直接 exit PAUSE 不派臂並寫 blocked log（那是閘門，不是臂故障、不補位）：
 
 ```
-python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier>
-python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier>
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier> --scan-root <絕對目錄>
+python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/autopilot-ask.md --cwd <目標專案> --command review --tier <tier> --scan-root <絕對目錄>
 ```
 
 兩條**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。codex／claude 剩餘額度 <50% 且不是 easy → `saver`；gemini 各池 <30% 僅提醒，仍依題目難度選模型。派臂前先 `council.py --quota`。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組（後備只剩 claude 家族＝同源席位，回報須標明），不必改派子代理。）

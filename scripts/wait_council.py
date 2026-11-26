@@ -63,6 +63,8 @@ def scan(cwd: Path, since: datetime, command: str, arms, tag: str):
             who = r.get("session") or ""
             if tag and who and who != tag:
                 continue
+            if arm in arms and r.get("status") == "dispatch_start" and r.get("command", "review").replace("-", "_") == command.replace("-", "_"):
+                mine.pop(arm, None)  # 同臂較新的派發開始：舊終態（例如先前被 blocked）不再代表本次
             if arm in arms and r.get("command", "review").replace("-", "_") == command.replace("-", "_") and r.get("status") in DONE:
                 mine[arm] = r
         for r in rows:  # 他線：有 dispatch_start、之後同對話同臂沒有終態
@@ -149,6 +151,8 @@ def _self_check() -> int:
         # 被擋下的派發（council 寫 status=blocked）是終態：晚於先前成功時以它為準，且 exit 非 0
         w("codex", status="blocked", session="A", elapsed_s=0, command="review", blocked_reason="scan_roots_missing", ago=0)
         assert scan(cwd, since, "review", ("codex",), "A")[0]["codex"]["status"] == "blocked", "先成功、後 blocked：以 blocked 為準"
+        w("codex", status="dispatch_start", session="A", ago=0)
+        assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0], "blocked 後重派（dispatch_start）仍在跑：不得回報舊 blocked"
         assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--arms", "codex", "--timeout", "1"]) == 1, "blocked 要 exit 1"
     print("wait_council self-check OK")
     return 0

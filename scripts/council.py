@@ -230,7 +230,9 @@ SENSITIVE_SCAN_FILES = frozenset({
 
 def _resolve_scan_root(raw: str) -> Path:
     """`--scan-root` 的解析入口：只過 `_check_scan_root` 的結構守門（含存在且為目錄）。"""
-    return _check_scan_root(Path(raw).resolve())  # 結構守門已擋「不存在／不是目錄」
+    if not Path(raw).is_absolute():  # 相對路徑會依 council 行程 cwd 而非 --cwd 解析，等於錯誤範圍
+        raise _ArmUnavailable(f"--scan-root 必須是絕對路徑：{raw}")
+    return _check_scan_root(Path(raw))  # 結構守門（先驗 reparse／相對路徑，再由它 resolve）已擋「不存在／不是目錄」
 
 
 def _checked_cwd_arg(raw: str) -> Path:
@@ -4247,7 +4249,7 @@ def _self_check() -> int:
             # c. muse 不必給根；review 給不存在／檔案／說明文字當根 → 參數錯 exit 3 且留痕
             _hits.clear()
             assert _main106("想一下", cmd="muse")[0] == EXIT_OK and _hits == ["ran"], "106c：muse 不需要 --scan-root"
-            for _bad in (str(_root / "status.md"), str(_root / "no_such"), "C:\\sle （唯一允許讀取的根目錄；說明文字）"):
+            for _bad in ("relative/dir", ".", str(_root / "status.md"), str(_root / "no_such"), "C:\\sle （唯一允許讀取的根目錄；說明文字）"):
                 _hits.clear()
                 _rc, _err = _main106("審查", "--scan-root", _bad)
                 assert _rc == EXIT_UNAVAILABLE and not _hits and "SCAN-ROOT-REFUSED" in _err, f"106c：{_bad!r} → {_rc} {_err}"
@@ -4271,6 +4273,9 @@ def _self_check() -> int:
             assert council_arms.isolation_of("claude", ["claude", "-p"])["write_restriction_requested"] is False, "106e：claude 缺 plan 要變紅"
             # f. 模型單一入口：來源／env 退役
             council_arms.TIER = "normal"
+            _q_106 = (council_arms._quota_agy, council_arms._available_models)  # 離線確定性：不真呼 agy
+            council_arms._quota_agy = lambda: {"groups": [{"group": "Gemini Models", "remaining": 0.9}]}
+            council_arms._available_models = lambda: {}
             os.environ["SLE_GEMINI_MODEL"] = "stale-pin-x"
             os.environ["SLE_CODEX_MODEL"] = "stale-pin-y"
             assert council_arms.resolve_model("gemini").rungs[0][0] != "stale-pin-x" and council_arms.resolve_model("gemini").source == "tier", "106f：舊 env 不得影響路由"
@@ -4303,6 +4308,8 @@ def _self_check() -> int:
         council_arms.announce_dispatch = _saved_106[4]
         council_arms.ISOLATION_SEEN.clear()
         council_arms.ISOLATION_SEEN.update(_saved_106[5])
+        if "_q_106" in locals():
+            council_arms._quota_agy, council_arms._available_models = _q_106
         for _k, _v in _env_106.items():
             os.environ.pop(_k, None) if _v is None else os.environ.__setitem__(_k, _v)
 
