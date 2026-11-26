@@ -17,7 +17,8 @@ council.py 不起子行程跑它；主代理經本檔（或共同入口 web_seat
   status     列出本 cwd 的派發與各自狀態（收尾前確認沒有已派未收的第三席）
   probe      橋接是否可用（web_seat.py list 用）
 outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPUT／UNAVAILABLE／DUPLICATE／ACK_PENDING
-退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝其餘（席位沒給出可用結果，需降級）。
+退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝席位沒給出可用結果（需降級）或需稍後重跑
+（RETRY_LATER、BUSY、ACK_PENDING）；4＝呼叫端參數或前置條件錯誤（ERROR，不是席位故障，不降級）。
 COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:review 的三值規則與呼叫方決定。
 
 時間語意（與 CLI 臂一致，研究帳本靠它）：每一列的 `ts` 是**派發時間**減去列序號的微秒（相異才不會被
@@ -26,6 +27,7 @@ COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:revie
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -46,14 +48,17 @@ ECHO = ("protocol", "dispatch_id", "command", "target_repo", "base_sha", "head_s
 REQUIRED = ECHO + ("status", "reviewer", "contracts_read", "coverage", "evidence_requests",
                    "report_markdown", "score", "verdict", "findings")
 SEVERITIES = ("critical", "major", "minor")
-SHA40 = re.compile(r"^[0-9a-f]{40}$")
-DID = re.compile(r"^[A-Za-z0-9_.-]{8,64}$")
+SHA40 = re.compile(r"[0-9a-f]{40}")
+DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
 FENCE = re.compile(r"```[a-zA-Z]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.S)
 LINE_TOKEN = r"[Ll]?\d+(?:\s*[-–]\s*[Ll]?\d+)?"
 LINES = re.compile(rf"^{LINE_TOKEN}(?:\s*[,、;]\s*{LINE_TOKEN})*$")
 DEFAULT_TIMEOUT_MIN = 90  # 每次派發或補證各自的「收集期限」；逾期仍 pending 記 unavailable，逾期才讀到的完整回程照收並標 late
 MAX_EVIDENCE_ROUNDS = 2  # 同一派發最多補證幾次
 MIN_REPORT_CHARS = 50
+LOCK_STALE_S = 1800  # collect／supplement 的鎖超過這麼久沒動就當前一個程序死了
+MAX_REPLY_CHARS = 2_000_000
+MAX_JSON_DEPTH = 30
 MAX_READ_ERRORS = 3  # 橋接連續讀取失敗幾次才判不可用（http 429／5xx、逾時等暫時性錯誤先重試）
 TRANSIENT = re.compile(r"^(http_(429|5\d\d)|bridge_timeout|bridge_no_json|ego 未產生結果)")
 BRIDGE_RELATIVE = "chatgpt-web-consult/scripts/gpt_consult.py"
@@ -116,10 +121,10 @@ def extract_response(text: str, did: str) -> tuple[dict | None, str]:
     兩個以上＝重複回程，一律不收。
     """
     mine, foreign = [], 0
-    for m in FENCE.finditer(text or ""):
+    for m in FENCE.finditer((text or "")[:MAX_REPLY_CHARS]):  # 上限也擋住 FENCE 對大量未閉合區塊的平方級掃描
         try:
             obj = json.loads(m.group(1))
-        except ValueError:
+        except (ValueError, RecursionError):  # 深層巢狀的 JSON 會丟 RecursionError，不能讓它崩掉整次收回
             continue
         if not isinstance(obj, dict) or obj.get("protocol") != PROTOCOL or "status" not in obj:
             continue
@@ -130,8 +135,30 @@ def extract_response(text: str, did: str) -> tuple[dict | None, str]:
     if len(mine) > 1:
         return None, "duplicate_response_blocks"
     if mine:
-        return mine[0], ""
+        return (mine[0], "") if _depth(mine[0]) <= MAX_JSON_DEPTH else (None, "response_too_deep")
     return None, "stale_dispatch_id" if foreign else "no_response_json"
+
+
+def _depth(o) -> int:
+    """JSON 巢狀深度（迭代算，不遞迴）。"""
+    deepest, stack = 0, [(o, 1)]
+    while stack:
+        x, d = stack.pop()
+        deepest = max(deepest, d)
+        if isinstance(x, dict):
+            stack.extend((v, d + 1) for v in x.values())
+        elif isinstance(x, list):
+            stack.extend((v, d + 1) for v in x)
+    return deepest
+
+
+PLACEHOLDERS = {"n/a", "na", "tbd", "todo", "none", "null", "nil", "x", "-", "—", "無", "略", "同上", "unknown", "empty", "..."}
+
+
+def _placeholder(x) -> bool:
+    """占位值：太短或是常見的空殼字樣。證明不了讀懂，但最粗的假資料要擋。"""
+    t = str(x).strip()
+    return len(t) < 4 or t.lower() in PLACEHOLDERS
 
 
 def allowed_pairs(req: dict) -> set[tuple[str, str]]:
@@ -156,9 +183,12 @@ def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref) -> lis
     if (repo.lower(), sha_) not in allowed:
         return [f"{tag}_unauthorized_pair"]
     out = []
+    if _placeholder(path) or ("." not in path.rsplit("/", 1)[-1] and "/" not in path):
+        return [f"{tag}_path_placeholder"]
     lines = e.get("lines")
     lines = str(lines) if isinstance(lines, int) and not isinstance(lines, bool) else lines
-    ok_lines = _str(lines) and bool(LINES.match(lines.strip()))
+    ok_lines = _str(lines) and bool(LINES.match(lines.strip())) and all(
+        int(a_) <= int(b_) for a_, b_ in re.findall(r"(\d+)\s*[-–]\s*[Ll]?(\d+)", lines))
     if need_lines and not ok_lines:
         out.append(f"{tag}_lines_invalid")
     if check_ref is not None:  # None＝無法查（不是本機有的倉庫），不當失敗
@@ -207,7 +237,7 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
     if status == "COMPLETE":
         cov = resp.get("coverage")
         if not (isinstance(cov, dict) and isinstance(cov.get("checked"), list) and cov["checked"]
-                and all(_str(x) for x in cov["checked"])
+                and all(_str(x) and not _placeholder(x) for x in cov["checked"])
                 and all(isinstance(cov.get(k), list) and all(_str(x) for x in cov[k]) for k in ("not_checked", "limitations"))):
             bad.append("complete_without_coverage")
         cr = resp.get("contracts_read")
@@ -238,16 +268,16 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
 def build_request(a: argparse.Namespace) -> dict:
     cmd = COMMANDS[a.command]
     for k in ("head_sha", "sle_sha"):
-        if not SHA40.match(getattr(a, k) or ""):
+        if not SHA40.fullmatch(getattr(a, k) or ""):
             raise SeatError(f"--{k.replace('_', '-')} 必須是完整 40 位小寫 SHA")
-    if a.base_sha and not SHA40.match(a.base_sha):
+    if a.base_sha and not SHA40.fullmatch(a.base_sha):
         raise SeatError("--base-sha 必須是完整 40 位小寫 SHA")
     if a.phase != "independent":
         raise SeatError("獨立派發一律從 independent 開始；cross_review 只能在首輪 COMPLETE 之後用 supplement 開")
     auth = []
     for item in a.authorized_repo or []:
         repo, _, sha_ = item.partition("@")
-        if not repo or not SHA40.match(sha_):
+        if not repo or not SHA40.fullmatch(sha_):
             raise SeatError(f"--authorized-repo 格式 owner/name@40位SHA：{item}")
         auth.append({"repo": repo, "sha": sha_})
     return {
@@ -299,7 +329,7 @@ def cdir(cwd: Path) -> Path:
 
 
 def state_file(cwd: Path, did: str) -> Path:
-    if not DID.match(did or ""):
+    if not DID.fullmatch(did or ""):
         raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
     return cdir(cwd) / "web" / f"{did}.json"
 
@@ -396,7 +426,11 @@ def write_trace(cwd: Path, st: dict, reply_text: str, resp: dict | None) -> str:
             {"event": "raw_reply", "text": reply_text, "sha256": hashlib.sha256(reply_text.encode("utf-8")).hexdigest()}]
     if resp is not None:
         rows.append({"event": "result", "result": {"response": resp.get("report_markdown", "")}, "response": resp})
-    p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    try:
+        body = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
+    except (RecursionError, ValueError):
+        body = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows[:2]) + "\n"
+    p.write_text(body, encoding="utf-8")
     return str(p)
 
 
@@ -485,7 +519,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def remote_matches(url: str, target: str) -> bool:
     """remote URL 是否指向 GitHub 的 <owner/name>（https 與 ssh 寫法都認，大小寫不分）。"""
-    m = re.search(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip(), re.I)
+    m = re.match(r"^(?:(?:https?|ssh|git)://)?(?:[^/@]+@)?github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip(), re.I)
     return bool(m) and f"{m.group(1)}/{m.group(2)}".lower() == target.lower()
 
 
@@ -500,7 +534,10 @@ def ensure_pushed(repo: Path, sha_: str, target: str) -> None:
     if not remotes:
         raise SeatError(f"{repo} 沒有指向 github.com/{target} 的 remote；網頁席位只讀得到該 GitHub 倉庫")
     name = remotes[0]
-    p = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--prune", name], capture_output=True, text=True, timeout=300)
+    try:
+        p = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--prune", name], capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise SeatError(f"fetch {name} 逾時，無法驗證 {sha_} 已推送")
     if p.returncode != 0:
         raise SeatError(f"fetch {name} 失敗，無法驗證 {sha_} 已推送：{p.stderr.strip()[-200:]}")
     heads = [b.strip() for b in _git(repo, "branch", "-r", "--contains", sha_).splitlines() if b.strip().startswith(name + "/")]
@@ -554,7 +591,7 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     if cwd.resolve() == PLUGIN_ROOT or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
         raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")
     a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
-    if not DID.match(a.dispatch_id):
+    if not DID.fullmatch(a.dispatch_id):
         raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
     if state_file(cwd, a.dispatch_id).exists():
         raise SeatError(f"dispatch_id 已用過：{a.dispatch_id}（不可重用；要補證請用 supplement）")
@@ -655,12 +692,12 @@ def replay(st: dict) -> tuple[dict, int]:
     return out, fin["code"]
 
 
-def cmd_collect(a: argparse.Namespace) -> tuple[dict, int]:
+def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
     _flush_log(cwd, st)  # 上次寫 log 前被中斷：補寫（以 ts 去重，冪等）
     ap = st.get("ack_pending")
-    if ap:  # 上次已落地、ack 沒完成就中斷：先補 ack，再把當時的結論補發給主代理
+    if ap and not a.give_up:  # 上次已落地、ack 沒完成就中斷：先補 ack，再把當時的結論補發給主代理
         if not _settle(cwd, st):
             return {"outcome": "ACK_PENDING", "dispatch_id": a.dispatch_id, "reason": "ack_failed"}, 3
         if st.get("last_need") and not st.get("finished"):
@@ -672,6 +709,8 @@ def cmd_collect(a: argparse.Namespace) -> tuple[dict, int]:
         # 橋接暫時性故障後重新嘗試收回：對話裡的回覆可能早就好了；重開後走正常收回流程（先前的 unavailable 列留著，之後的終態列會取代它）
         st.update(finished=None, final=None, awaiting="reply", read_errors=0, deadline=time.time() + 60 * DEFAULT_TIMEOUT_MIN)
         save_state(cwd, st)
+    elif fin and a.replay and st.get("final"):  # 上次 collect 在輸出前被中斷：結論已落地，重播給主代理
+        return replay(st)
     elif fin:
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}, 0
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
@@ -754,7 +793,7 @@ def cmd_collect(a: argparse.Namespace) -> tuple[dict, int]:
     return out_, code
 
 
-def cmd_supplement(a: argparse.Namespace) -> tuple[dict, int]:
+def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
     exp, fin = st["expected_phase"], st.get("finished")
@@ -818,15 +857,50 @@ def cmd_supplement(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": res.get("human_turns"),
                 "note": "補證前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement"}, 2
     reason = f"supplement_send_{res.get('status')}:{res.get('error', '')}"
+    if TRANSIENT.match(str(res.get("error", ""))):  # 暫時性錯誤（429／5xx／逾時）：什麼都沒送出，轉移已退回，稍後原樣重跑
+        return {"outcome": "RETRY_LATER", "dispatch_id": a.dispatch_id, "reason": reason, "phase": exp}, 3
     if kind == "cross_review":  # 辯論送不出去不推翻首輪結果，也不寫第二筆終態
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id, "reason": reason, "phase": "cross_review"}, 3
     return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=reason)
 
 
+@contextlib.contextmanager
+def _locked(cwd: Path, did: str):
+    """同一派發同一時間只讓一個 collect／supplement 動 state：兩個程序同時收會互蓋 state、重複寫 log。"""
+    p = state_file(cwd, did).with_suffix(".lock")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        if time.time() - p.stat().st_mtime < LOCK_STALE_S:
+            yield False
+            return
+        p.unlink(missing_ok=True)  # 鎖太久沒動：前一個程序多半死了
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    os.close(fd)
+    try:
+        yield True
+    finally:
+        p.unlink(missing_ok=True)
+
+
+def _with_lock(fn):
+    def run(a: argparse.Namespace) -> tuple[dict, int]:
+        with _locked(Path(a.cwd), a.dispatch_id) as ok:
+            if not ok:
+                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch"}, 3
+            return fn(a)
+    return run
+
+
+cmd_collect = _with_lock(_collect)
+cmd_supplement = _with_lock(_supplement)
+
+
 def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
     rows = []
     for p in sorted((cdir(Path(a.cwd)) / "web").glob("*.json")):
-        if p.name.endswith(".request.json"):
+        if p.name.endswith(".request.json") or p.name.endswith(".lock"):
             continue
         st = load_state(Path(a.cwd), p.stem)
         fin = st.get("finished")
@@ -870,7 +944,7 @@ def _self_check() -> int:
         r = {"protocol": PROTOCOL, "status": "COMPLETE",
              "reviewer": {"host": "chatgpt-web", "model": "GPT-X", "independence": "separate-conversation"},
              "contracts_read": [{"repo": "sleepeeee/sle", "sha": sha("c"), "path": "AGENTS.md"}],
-             "coverage": {"checked": ["a"], "not_checked": [], "limitations": []}, "evidence_requests": [],
+             "coverage": {"checked": ["讀過 AGENTS.md 與 council.md"], "not_checked": [], "limitations": []}, "evidence_requests": [],
              "report_markdown": "報告" * 30, "score": 8, "verdict": None, "findings": [good_finding()],
              "strategic_findings": []}
         r.update({k: req[k] for k in ECHO})
@@ -882,7 +956,7 @@ def _self_check() -> int:
                             sle_repo="sleepeeee/sle", sle_sha=sha("c"), mission="m", task="t", stage="s", change="ch",
                             round=1, focus="f", authorized_repo=None, phase="independent", prior_id=None,
                             context_file=None, timeout_min=None, repo_dir=None, cwd=None, inventory_file=None,
-                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None, sle_repo_dir=None, retry=False, give_up=False)
+                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None, sle_repo_dir=None, retry=False, give_up=False, replay=False)
     req = build_request(argparse.Namespace(**{**vars(ns), "dispatch_id": "review-test0001"}))
 
     # 1 解析：UI 範例區塊不算、唯一合法區塊被取出、重複與串錯對話被擋
@@ -895,7 +969,7 @@ def _self_check() -> int:
     assert validate(r, req) == [], f"2a 合格回程不應有問題：{validate(r, req)}"
     ev = lambda **k: dict(good_finding()["evidence"], **k)
     ctr = lambda **k: dict({"repo": "sleepeeee/sle", "sha": sha("c"), "path": "AGENTS.md"}, **k)
-    cov_ok = {"checked": ["a"], "not_checked": [], "limitations": []}
+    cov_ok = {"checked": ["讀過 AGENTS.md 與 council.md"], "not_checked": [], "limitations": []}
     for k, v, tag in (
             ("head_sha", sha("d"), "echo_mismatch:head_sha"), ("sle_sha", sha("d"), "echo_mismatch:sle_sha"),
             ("status", "DONE", "bad_status"), ("score", None, "review_score_invalid"), ("score", 11, "review_score_invalid"),
@@ -906,7 +980,7 @@ def _self_check() -> int:
             ("contracts_read", [ctr(repo="evil/x")], "contract_unauthorized_pair"),
             ("contracts_read", [ctr(repo="o/r", sha=sha("a"))], "contract_not_from_sle_sha"),
             ("coverage", {"checked": []}, "complete_without_coverage"), ("coverage", {"checked": [None]}, "complete_without_coverage"),
-            ("coverage", {"checked": ["a"], "not_checked": []}, "complete_without_coverage"),
+            ("coverage", {"checked": ["讀過 AGENTS.md 與 council.md"], "not_checked": []}, "complete_without_coverage"),
             ("coverage", "全部", "complete_without_coverage"), ("coverage", None, "complete_without_coverage"),
             ("findings", [good_finding(evidence=ev(repo="evil/x"))], "finding_evidence_unauthorized_pair"),
             ("findings", [good_finding(evidence=ev(sha=sha("e")))], "finding_evidence_unauthorized_pair"),
@@ -919,6 +993,18 @@ def _self_check() -> int:
             ("findings", [good_finding(severity="blocker")], "finding_severity_invalid"),
             ("findings", [good_finding(severity="Critical ")], "score_conflicts_critical")):
         assert tag in validate(dict(r, **{k: v}), req), f"2b 突變 {k}={str(v)[:30]} 應被抓：{tag}"
+    for ph in ("N/A", "TBD", "x", "-", "無", "略"):  # 2b2 空殼占位值（終驗補位席構造的反例）
+        assert "complete_without_coverage" in validate(dict(r, coverage={"checked": [ph], "not_checked": [], "limitations": []}), req), f"2b2 coverage 占位 {ph}"
+        assert "contract_path_placeholder" in validate(dict(r, contracts_read=[ctr(path=ph)]), req), f"2b2 contract path 占位 {ph}"
+    assert "finding_evidence_lines_invalid" in validate(dict(r, findings=[good_finding(severity="Major", evidence=ev(lines="30-12"))]), req), "2b3 顛倒行號"
+    deep = json.loads("[" * 40 + "1" + "]" * 40)  # 2b4 深層巢狀：解析階段不得崩潰、要記 INVALID
+    assert extract_response("```json\n" + "[" * 100000 + "]" * 100000 + "\n```", "review-test0001")[1] == "no_response_json", "2b4 超深 JSON"
+    assert extract_response("```json\n" + json.dumps(dict(json.loads(reply(req).split("```json")[2].split("```")[0]), x=deep)) + "\n```",
+                            "review-test0001")[1] == "response_too_deep", "2b4 合法但過深"
+    assert _depth({"a": [1, {"b": 2}]}) == 4
+    for url in ("https://evilgithub.com/o/r.git", "https://x.com/github.com/o/r"):
+        assert remote_matches(url, "o/r") is False, url  # 2i2 github.com 要有左側錨定
+    assert DID.fullmatch("review-abcdefgh\n") is None and SHA40.fullmatch(sha("a") + "\n") is None, "2i3 結尾換行不得通過"
     assert "need_evidence_without_requests" in validate(dict(r, status="NEED_EVIDENCE"), req), "2c"
     assert "missing:findings" in validate({k: v for k, v in r.items() if k != "findings"}, req), "2e 缺欄位"
     mreq = dict(req, command="muse")
@@ -1407,6 +1493,32 @@ def _self_check() -> int:
             out, code = col(did)
             assert out["recovered"] and out["outcome"] == "COMPLETE" and not load_state(cwd, did)["log_pending"], out
             assert sum(1 for r in rows() if r["dispatch_id"] == did and r["status"] == "ok") == 1, "3u 終態列只能有一筆"
+            # 3v 補證送出遇暫時性錯誤：轉移整個退回、派發不終結、可原樣重跑；不是暫時性錯誤才照舊終結
+            did = started()
+            rd("r26", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "x"}], score=None)
+            col(did)
+            script["send"] = {"status": "error", "error": "http_429"}
+            out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
+            st = load_state(cwd, did)
+            assert out["outcome"] == "RETRY_LATER" and code == 3 and not st["finished"] and not st["supplements"] and st["awaiting"] == "evidence", out
+            assert sup(did)[0]["outcome"] == "SENT", "3v 退回後原樣重跑要能送出"
+            # 3w 結論已落地但上次沒送到主代理（輸出前被中斷）：--replay 重播同一份結論
+            did = started()
+            rd("r27", did)
+            first, _ = col(did)
+            out, code = col(did, replay=True)
+            assert out["recovered"] and out["outcome"] == "COMPLETE" and out["score"] == first["score"] and code == 0, out
+            assert col(did)[0]["outcome"] == "DUPLICATE", "3w 沒帶 --replay 仍是 DUPLICATE"
+            # 3x 並行：鎖住時回 BUSY、不動 state；鎖過期則接手；跑完一定釋放
+            did = started()
+            lock = state_file(cwd, did).with_suffix(".lock")
+            lock.write_text("x", encoding="utf-8")
+            rd("r28", did)
+            out, code = col(did)
+            assert out["outcome"] == "BUSY" and code == 3 and not load_state(cwd, did)["collected"], out
+            old_t = time.time() - LOCK_STALE_S - 5
+            os.utime(lock, (old_t, old_t))
+            assert col(did)[0]["outcome"] == "COMPLETE" and not lock.exists(), "3x 過期鎖要接手、跑完要釋放"
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
@@ -1511,6 +1623,7 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--wait-min", type=int, default=8)
     c.add_argument("--ack-human", action="store_true")
     c.add_argument("--retry", action="store_true", help="橋接暫時性故障（unavailable）後重新嘗試收回")
+    c.add_argument("--replay", action="store_true", help="結論已落地但上次沒送到你手上（輸出前被中斷）：重播")
     c.add_argument("--give-up", action="store_true", help="不再等：把這次派發終結成 INCOMPLETE（走降級）")
     s = sub.add_parser("supplement")
     s.add_argument("--cwd", required=True)
@@ -1540,7 +1653,7 @@ def main(argv: list[str] | None = None) -> int:
         out, code = {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement,
                      "status": cmd_status, "probe": cmd_probe}[a.cmd](a)
     except (SeatError, OSError, ValueError) as exc:
-        out, code = {"outcome": "ERROR", "error": str(exc)}, 3
+        out, code = {"outcome": "ERROR", "error": str(exc)}, 4  # 呼叫端參數／前置條件錯誤，不是席位故障：不降級、修了重跑
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(out, ensure_ascii=False))
     return code

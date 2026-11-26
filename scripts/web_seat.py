@@ -10,7 +10,7 @@ r"""web_seat.py — council 網頁席位的共同入口。
   web_seat.py list                    列出登記的網頁席位、腳本是否存在、橋接是否可用（ready）
   web_seat.py <seat> <子指令> [參數…]  轉給 scripts/<seat>_seat.py（約定子指令 dispatch／collect／supplement／
                                       status／probe；輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
-退出碼：0／2／3 照席位腳本原樣轉出；入口自己的錯誤（席位未登記、腳本不存在）回 2。
+退出碼：照席位腳本原樣轉出（0／2／3／4，定義見 chatgpt_seat.py 檔頭）；入口自己的錯誤（席位未登記、腳本不存在）回 2。
 """
 from __future__ import annotations
 

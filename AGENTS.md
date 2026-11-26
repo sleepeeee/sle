@@ -32,6 +32,7 @@
 ```powershell
 python scripts/council.py --self-check
 python scripts/sle_init.py --self-check
+python scripts/chatgpt_seat.py --self-check
 python scripts/lit_openalex.py --selfcheck
 python scripts/prepend_log.py --self-check
 python scripts/check_goal_ledger.py --self-check
