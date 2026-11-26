@@ -820,8 +820,13 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
             "deadline_min": a.timeout_min or DEFAULT_TIMEOUT_MIN, "warnings": warnings}, 0
 
 
+def _ref(st: dict) -> list[str]:
+    """橋接用哪個把手指到這個對話：預設 topic；橋接當初沒能寫下綁定時（binding_not_saved）改用 conv_url。"""
+    return ["--conv", st["conv_url"]] if st.get("topic_unbound") and st.get("conv_url") else ["--topic", st["topic"]]
+
+
 def _ack(st: dict, rid: str | None, ids: list[str]) -> bool:
-    res = bridge(["done", "--topic", st["topic"], "--reply-id", rid or "", "--human-ids", *ids], st["bridge_cwd"], 120)
+    res = bridge(["done", *_ref(st), "--reply-id", rid or "", "--human-ids", *ids], st["bridge_cwd"], 120)
     return res.get("status") == "ok"
 
 
@@ -862,7 +867,7 @@ def replay(st: dict) -> tuple[dict, int]:
         if rep.get("saved") and Path(rep["saved"]).is_file():
             text = Path(rep["saved"]).read_text(encoding="utf-8")
         else:
-            res = bridge(["read", "--topic", st["topic"], "--wait-min", "0"], st["bridge_cwd"], 240)
+            res = bridge(["read", *_ref(st), "--wait-min", "0"], st["bridge_cwd"], 240)
             text = (res.get("reply_text") or "") if res.get("status") == "ok" else ""
         if hashlib.sha256(text.encode("utf-8", "replace")).hexdigest() == rep["sha256"]:
             resp, _ = extract_response(text, st["request"]["dispatch_id"])
@@ -915,7 +920,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
         return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="abandoned_by_caller")
     req = st["request"]
-    res = _clean(bridge(["read", "--topic", st["topic"], "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240))
+    res = _clean(bridge(["read", *_ref(st), "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240))
+    if res.get("status") == "error" and "未綁定" in str(res.get("error", "")) and st.get("conv_url") and not st.get("topic_unbound"):
+        st["topic_unbound"] = True  # 橋接當初沒能寫下 topic 綁定：改用 conv_url 讀（之後的 ack、補證也用它）
+        save_state(cwd, st)
+        res = _clean(bridge(["read", *_ref(st), "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240))
     s, rid = res.get("status"), res.get("reply_id")
     late = time.time() > st["deadline"]
     if s != "error" and st["read_errors"]:
@@ -1070,7 +1079,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     st.update(finished=None, expected_phase=phase, awaiting="reply", last_need=None, cross_used=st["cross_used"] or kind == "cross_review",
               deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
     save_state(cwd, st)
-    argv = ["send", "--topic", st["topic"], "--message", str(msg), *attach, "--mention", PLUGIN]
+    argv = ["send", *_ref(st), "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
     res = _clean(bridge(argv, st["bridge_cwd"], 660))
@@ -1200,7 +1209,7 @@ def _with_lock(fn):
             pid = _orphan_bridge(Path(a.cwd), a.dispatch_id)
             if pid and (fn is _supplement or getattr(a, "retry", False)):  # 會改遠端狀態的操作：上一個橋接行程還在跑就先別動
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "orphan_bridge_still_running", "holder_pid": pid,
-                        "note": "上次被強殺時橋接行程可能還活著（pid＝-1 表示啟動中就被殺、pid 沒落地），可能還會送出訊息；確認它結束再重跑"}, 3
+                        "note": "上次被強殺時橋接行程可能還活著（pid＝-1 表示啟動中就被殺、pid 沒落地），可能還會送出訊息；先確認該 pid 真的是橋接行程（命令列含 gpt_consult／ego-browser，pid 可能被別的程式重用），確定它已不存在就刪掉 <id>.bridge，再重跑"}, 3
             if pid:  # 只讀的普通 collect 照跑，但不追蹤：否則新的橋接呼叫會覆蓋、結束後還會刪掉孤兒的標記，守門就失效
                 return fn(a)
             with _tracking_bridge(Path(a.cwd), a.dispatch_id):
@@ -2212,6 +2221,29 @@ def _self_check() -> int:
             variant = own.replace("  ", "    ", 1) if "  " in own else own + " x"
             assert own_message_ids(st, [{"id": "v1", "text": variant}]) == [], "3AF 不同內部空白＝不同訊息"
             assert own_message_ids(st, [{"id": "v2", "text": own.replace("\n", "\r\n")}]) == ["v2"], "3AF 只有換行格式不同仍是同一則"
+            # 3AG 橋接 send 成功但綁定沒寫進去（binding_not_saved，帶 conv_url）：派發不判死；collect 發現 topic 未綁定後改用 --conv
+            script["send"] = {"status": "error", "error": "binding_not_saved: 鎖逾時", "conv_url": "https://chatgpt.com/c/zz", "message_id": "m1"}
+            out, code = run("dispatch")
+            assert out["outcome"] == "SENT" and out["send_unconfirmed"] and code == 0, out
+            did = out["dispatch_id"]
+            seen_calls = []
+            real_fake = bridge
+
+            def spy(argv, cwd_, timeout_):
+                seen_calls.append(list(argv))
+                if argv[0] == "read" and "--topic" in argv:
+                    return {"status": "error", "error": "topic 未綁定：" + argv[argv.index("--topic") + 1] + "，請用 --new 或 --conv"}
+                return real_fake(argv, cwd_, timeout_)
+
+            bridge = spy
+            try:
+                rd("r130", did)
+                out, code = col(did)
+            finally:
+                bridge = real_fake
+            assert out["outcome"] == "COMPLETE", out
+            assert load_state(cwd, did)["topic_unbound"] and any(c[0] == "read" and "--conv" in c for c in seen_calls), seen_calls
+            assert any(c[0] == "done" and "--conv" in c and "--topic" not in c for c in seen_calls), "ack 也要改用 --conv"
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
