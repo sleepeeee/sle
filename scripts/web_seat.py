@@ -38,11 +38,11 @@ def main(argv: list[str]) -> int:
         for seat in council_shared.WEB_SEATS:
             script, ready = _script(seat), False
             if script.is_file():
-                p = subprocess.run([sys.executable, str(script), "probe"], capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace", timeout=60)
-                try:
+                try:  # 一個席位的探測壞掉（崩潰、逾時、輸出不是 JSON）不能拖垮整份清單
+                    p = subprocess.run([sys.executable, str(script), "probe"], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=60)
                     ready = bool(json.loads(p.stdout.strip().splitlines()[-1]).get("ready"))
-                except (ValueError, IndexError):
+                except (ValueError, IndexError, OSError, subprocess.TimeoutExpired, AttributeError):
                     ready = False
             seats.append({"seat": seat, "script": script.is_file(), "ready": ready})
         print(json.dumps({"seats": seats}, ensure_ascii=False))

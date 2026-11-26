@@ -146,7 +146,7 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**何時派、何時不派**：第三席是預設追加的席位，**不是新增的必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。三種情況**不派**並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`，不 ready 的視同不可用（走降級，不是故障排除）。
+**何時派、何時不派**：第三席是預設追加的席位，**不是新增的必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。三種情況**不派**並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
@@ -166,15 +166,18 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 | `SENT` | 已送出（`send_unconfirmed` 表示送達未確認） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
 | `PENDING` | 還在想 | 再 `collect`，不重派 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
-| `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，仍缺就當 `INCOMPLETE` 走降級。一次把它要的證據備齊，補證額度很有限 |
+| `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
 | `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`（或 `supplement`）；使用者的話優先；只有真正由網頁使用者發的才算，我方自己送出但橋接沒記到的訊息會被認出並濾掉 |
 | `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 走降級；**不得**當通過，也不得把殘缺回程裡的 findings 當 verdict |
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
+| `RESULT_LOST`（exit 3） | 席位其實做完，但中斷後報告原文重建不了（`SLE_COUNCIL_TRACE=0` 且橋接已不回該則） | 當作第三席失敗，走降級或重派新對話；log 有終態紀錄但沒有可用結論 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計 |
 
-驗證與資料保存：只認 `dispatch_id` 相符、身分欄位回顯正確、引用都在授權的 (repo, SHA) 內且查得到的合格回程（逐條規則只在 council-web-v1.md；合格只證明有結構、引用查得到，不證明席位真的讀懂，抽查仍是主代理的事）；回覆原文、log、state **先落地才向橋接 ack**，ack 前被中斷時下次 `collect` 補 ack 並重播；`SLE_COUNCIL_TRACE=0` 時不留原文與 trace，只留 sha256（補 ack 時改重讀同一則並核對雜湊）。log 每列的 `ts` 與 CLI 臂同義＝派發時間（`ts + elapsed_s` ＝完成時間，研究帳本靠它），同派發各列的 `ts` 以微秒錯開避免被 `--merge-log` 去重吃掉；`started`／`finished_at` 另給明確時間。
+驗證與資料保存：只認 `dispatch_id` 相符、身分欄位回顯正確、引用都在授權的 (repo, SHA) 內且查得到（被審倉庫與本機有 git 的契約倉庫：path 必須是 blob、行號不得超過檔案行數；本機查不到的倉庫標為未驗證，不當成已核實）的合格回程（逐條規則只在 council-web-v1.md；合格只證明有結構、引用查得到，不證明席位真的讀懂，抽查仍是主代理的事）；回覆原文、終態、待 ack、待寫的 log 列**同一次存檔**，之後才寫 log、才向橋接 ack；任何一步被中斷，下次 `collect` 補寫 log、補 ack 並重播（log 以 `ts` 去重，所以補寫是冪等的）；`SLE_COUNCIL_TRACE=0` 時不留原文與 trace，只留 sha256（補 ack 時改重讀同一則並核對雜湊）。log 每列的 `ts` 與 CLI 臂同義＝派發時間（`ts + elapsed_s` ＝完成時間，研究帳本靠它），同派發各列的 `ts` 以微秒錯開避免被 `--merge-log` 去重吃掉；`started`／`finished_at` 另給明確時間。
 
-**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，且只能開一次、不可倒退：`supplement --phase cross_review --evidence-file <對方席位的結論>`。辯論的 log 列記成 `cross_review_ok`／`cross_review_failed`，不算成第二筆席位成功，也不會把首輪已完成的席位蓋成失敗；辯論送不出去只回 `UNAVAILABLE`，不推翻首輪結果。補證與辯論送出前若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`，讀過再帶 `--ack-human`；沒有明確送出就整個轉移退回、不計補證次數；送達未確認則視同已補證（次數、世代、期限都已轉移），直接 `collect` 對帳。補證回程必須回顯 `supplement_id`，不符判 `INVALID`。
+**暫時性橋接錯誤**：ChatGPT 後端回 `http_429`／5xx、橋接逾時這類暫時性錯誤，`collect` 先回 `PENDING`（連續 3 次才記 `unavailable`）；已記 `unavailable` 的派發，回覆其實可能早就好了，用 `collect --retry` 重新收回。
+
+**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，且只能開一次、不可倒退：`supplement --phase cross_review --evidence-file <對方席位的結論>`。辯論的 log 列記成 `cross_review_ok`／`cross_review_failed`，不算成第二筆席位成功；辯論的結果另存 `cross_final`，**首輪終態與 `status` 顯示都不被辯論失敗改寫**；辯論送不出去只回 `UNAVAILABLE`。補證與辯論送出前若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`，讀過再帶 `--ack-human`；沒有明確送出就整個轉移退回、不計補證次數；送達未確認則視同已補證（次數、世代、期限都已轉移），直接 `collect` 對帳。補證回程必須回顯 `supplement_id`，不符判 `INVALID`。
 
 **收尾前**：跑 `status`，已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
