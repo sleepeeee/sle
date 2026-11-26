@@ -185,7 +185,7 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
                     cnt["他線略過"] += 1
                     continue
                 rs = r.get("session") or ""
-                if session and rs and rs != session and rc != goal:  # 別的對話派的 review：不算進本線（舊 log 無此欄＝照舊計入）
+                if session and rs and rs != session and not (goal and rc == goal):  # 空字串不算相符：舊帳本（無 goal）仍走對話標記  # 別的對話派的 review：不算進本線（舊 log 無此欄＝照舊計入）
                     cnt["他線略過"] += 1
                     continue
                 if kind is None:
@@ -527,6 +527,10 @@ def _self_check() -> int:
         assert not ok_ and "他線略過" in msg_, f"C2：同對話但 change 是別的 goal，不得算本線：{msg_}"
         run, cwd, _, _ = scene(Path(d) / "c", [{**r, "session": "S1"} for r in base], start_rec={"event": "start", "ts": at(0), **mine})
         assert check(run, cwd)[0], "C3：舊紀錄無 change 欄，照舊用對話標記歸屬"
+        # C4：舊帳本（start 無 goal）＋他線舊紀錄（session 不符、無 change）仍須略過，不得因空字串相等而混入
+        run, cwd, _, _ = scene(Path(d) / "d", [{**r, "session": "S2"} for r in base], start_rec={"event": "start", "ts": at(0), "session": "S1"})
+        ok_, msg_ = check(run, cwd)
+        assert not ok_ and "他線略過" in msg_, f"C4：舊帳本不得讓他線席位混入：{msg_}"
     good = (both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3)
             + both("review", 5) + both("drift_hunt", 6))
     quiet = contextlib.redirect_stdout(io.StringIO())
@@ -1135,7 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("start", help="開跑時記一筆起點（重複呼叫不會重設起點）")
     run_arg(p)
     p.add_argument("--questions", type=int, help="選填：本輪題數，只寫進帳檔給人讀，帳本不對它做任何判定")
-    p.add_argument("--session", help="選填：本 goal 的對話標記（預設取環境的 session id）；查帳只算這個標記派的席位")
+    p.add_argument("--session", help="選填：本 goal 的對話標記（預設取環境的 session id）；派發沒帶 --change 時，查帳只算這個標記派的席位")
     p = sub.add_parser("freeze", help="凍結判定標準（開跑前），記每個檔案的 sha256")
     run_arg(p)
     p.add_argument("--label", help="選填：人讀的備忘（例：預登記 v1）；帳本不解析內容、不做任何判定")

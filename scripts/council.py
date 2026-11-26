@@ -4396,7 +4396,7 @@ def main() -> int:
                     help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；額度門檻見 council_policy.json（不抄數字）；saver "
                          "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--difficulty", choices=["easy", "normal", "hard"], default=None,
-                    help="只報難度，額度政策由本程式套用（codex 剩餘 <QUOTA_SAVER_BELOW 且非 easy → saver，印 [TIER-AUTO]）；"
+                    help="只報難度，額度政策由本程式套用（codex／gemini 剩餘低於 saver 門檻且非 easy → saver，印 [TIER-AUTO]；claude 查不到額度＝照難度）；"
                          "與 --tier 擇一，--tier 是明指、不再自動調整")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")

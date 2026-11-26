@@ -511,7 +511,7 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
         else:
             print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
         if low and (arm == "gemini" or TIER not in ("saver", "easy")):
-            advice = "額度很低，非 easy 已自動 saver" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
+            advice = "低額度提醒（用 --difficulty 派的非 easy 題，低於 saver 門檻已自動 saver）" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
             print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {(GEMINI_LOW_BELOW if arm == 'gemini' else QUOTA_SAVER_BELOW):.0%}：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av, check_unavailable=(arm == "gemini")):

@@ -95,7 +95,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 唯讀、不花額度、約 1–3 秒，印 JSON。每臂（agy 是每個額度群組）一筆 `remaining`（0–1）與 `suggest`：
 - `by-difficulty`：照上面的難度選 `--tier easy|normal|hard`。Gemini 池低於 saver 門檻時此建議變 `saver`。
-- `saver`（codex／claude 剩餘低於 saver 門檻）：帶 `--tier saver`（各臂實際值見 `--quota` 的 `tiers`）。**題目是 `easy` 就維持 `easy`**。claude 四級都是 sonnet，saver 只把思考降到 medium。Gemini 不因低額度選 `saver`。
+- `saver`（codex／gemini 剩餘低於 saver 門檻；claude 額度腳本查不到，要省時自己判斷）：帶 `--tier saver`（各臂實際值見 `--quota` 的 `tiers`）。**題目是 `easy` 就維持 `easy`**。claude 四級都是 sonnet，saver 只把思考降到 medium。Gemini 的 Gemini Models 池低於 saver 門檻時，用 `--difficulty` 派的非 easy 題由程式自動轉 saver（Claude and GPT models 池低不算）。
 - `exhausted`（≈0%）：這一組別用，換同臂別的群組（見下）。
 - `unknown`（查不到，claude 目前一律如此）：照難度，不當成沒額度。claude 臂的額度主代理可用 `get_usage` 工具自己查。
 
