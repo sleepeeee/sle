@@ -238,14 +238,14 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
     if r.returncode != 0:
         return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
-    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說
-    if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
-        return 4, f"{target} 已前進到 {new[:7]}，但 {wt} 同步失敗，請手動 `git -C {wt} reset --keep {new[:7]}`"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; source={source}", new, cwd=cwd)
     if nr.returncode != 0:  # 不可靜默：沒留痕的 tip 之後會被 pre-push 擋，使用者要知道為什麼
         return 4, f"{target} 已前進到 {new[:7]}，但 land 留痕寫入失敗（{nr.stderr.strip()}）；請手動 `git notes --ref=sle-land add -m \"<理由>\" {new[:7]}`"
+    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說
+    if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
+        return 4, f"{target} 已前進到 {new[:7]}，但 {wt} 同步失敗，請手動 `git -C {wt} reset --keep {new[:7]}`"
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
 
 
@@ -264,7 +264,7 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
         base = EMPTY_TREE if set(remote) == {"0"} else remote  # 新遠端 main：和空樹比，整個歷史都算
         r = git("diff", "--name-only", "-z", base, local, cwd=cwd)
         if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
-            errs.append(f"無法比對推送範圍 {base[:7]}..{local[:7]}（{r.stderr.strip()[:80]}）；先 fetch 後再推")
+            errs.append(f"無法比對推送範圍 {base[:7]}..{local[:7]}（{r.stderr.strip()[:80]}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
             continue
         files = [f for f in r.stdout.split("\0") if f and DIST_RE.match(f)]
         if files and git("notes", "--ref=sle-land", "show", local, cwd=cwd).returncode != 0:
@@ -475,6 +475,14 @@ def land_self_check() -> None:
             assert land(main, "lk", no_pin_reason="selfcheck")[0] == 4, "L10h：留痕寫失敗必須回非 0"
         finally:
             lock.unlink()
+        g("reset", "-q", "--hard", "HEAD")  # 清掉 L7 留下的髒工作樹
+        # L10i：CAS 成功後工作樹同步失敗（exit 4）時，留痕也必須已寫（否則 pre-push 擋、重跑 land 又說「無事可做」＝死路）
+        g("worktree", "add", "-q", "-b", "sy", str(Path(tmp) / "ws"))
+        (Path(tmp) / "ws" / "skills" / "sy.md").write_text("s", encoding="utf-8")
+        g("add", "-A", c=Path(tmp) / "ws"); g("commit", "-q", "--no-verify", "-m", "sy", c=Path(tmp) / "ws")
+        code, _ = land(main, "sy", no_pin_reason="selfcheck", _before_cas=lambda: (main / "skills" / "sy.md").write_text("髒", encoding="utf-8"))
+        assert code == 4 and git("notes", "--ref=sle-land", "show", g("rev-parse", "main").stdout.strip(), cwd=main).returncode == 0, "L10i：同步失敗的 exit 4 也要有留痕"
+        (main / "skills" / "sy.md").unlink(missing_ok=True); g("reset", "-q", "--hard", "HEAD")
         # L10f：直接在 main 提交 dist 檔（工作樹＝tip）再推到「新遠端」：舊的 --root 寫法此時 diff 為空而放行
         (main / "skills" / "direct.md").write_text("d", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "direct")
