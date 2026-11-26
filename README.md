@@ -127,7 +127,6 @@ gemini extensions link $stage
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
 | `SLE_CODEX_MODEL` | 已退役 | 同上；單模型驗證改用 `--model` |
-| `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時：`--tier normal` 作為某級未寫 effort 的回退值（階梯自帶 effort 優先），`--tier easy|hard|saver` 則環境變數優先於該級自帶 effort |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
 | `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由依 `--tier` 分級（2026-11-07 起）：normal（預設）「`gpt-6.1-terra:high` → `gpt-6-luna:max`」、easy／saver「`gpt-6-luna:max` → `gpt-6.1-terra:high`」、hard「`gpt-6.1-sol:high` → `gpt-6.1-terra:high`」。gemini 臂依難度明指 easy／saver hydrogen-high、normal hydrogen-xhigh、hard neon-high；所有 `gemini-*` 同屬 Gemini Models 一池，低於 30% 僅提醒，耗盡或撞額度牆只退 `claude-sonnet-5-5-high`（同源席位）；派臂時 stderr 會印 `[TIER-DEFAULTED]`／`[PLAN]`／`[QUOTA]`／`[QUOTA-LOW]`／`[MODEL-STALE]`／`[MODEL-OLDGEN]`／`[MODEL-UNAVAILABLE]`，`council.py --quota` 可手動查額度與模型世代。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |
 | `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |

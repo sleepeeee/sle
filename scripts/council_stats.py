@@ -86,6 +86,14 @@ def summarize(recs: list[dict]) -> dict:
             c["output"] += _tok(r, "output_tokens")
         else:
             c["no_token"] += 1
+        for rg in r.get("rungs") or []:  # 備援各級嘗試也算成本：頂層 token_usage 只含最後一級
+            c["rungs"] += 1
+            ru = rg.get("token_usage")
+            if isinstance(ru, dict) and isinstance(ru.get("input_tokens"), int) and isinstance(ru.get("output_tokens"), int):
+                c["rung_input"] += ru["input_tokens"]
+                c["rung_output"] += ru["output_tokens"]
+            else:
+                c["rung_no_token"] += 1
         h = r.get("prompt_hash")
         if h:
             seen[(r["arm"], h)] += 1
@@ -98,7 +106,7 @@ def summarize(recs: list[dict]) -> dict:
 def render(s: dict) -> str:
     L = ["| arm | command | calls | failed | with_token | no_token | input_tok | output_tok | wall_s |", "|---|---|---|---|---|---|---|---|---|"]
     for (arm, cmd), c in sorted(s["calls"].items()):
-        L.append(f"| {arm} | {cmd} | {c['n']} | {c['failed']} | {c['with_token']} | {c['no_token']} | {c['input']} | {c['output']} | {c['elapsed_s']} |")
+        L.append(f"| {arm} | {cmd} | {c['n']} | {c['failed']} | {c['with_token']} | {c['no_token']} | {c['input']} | {c['output']} | {c['elapsed_s']} |" + (f"（備援各級 {c['rungs']} 次，input {c['rung_input']}／output {c['rung_output']}，缺 token {c['rung_no_token']}）" if c["rungs"] else ""))
     L.append(f"\n過程紀錄（不算呼叫）：{s['other_records']}；沒有 prompt_hash 的呼叫：{s['no_hash_calls']}（舊 log，無法判重複）")
     L.append("被擋派發：" + ("、".join(f"{a}/{r}×{n}" for (a, r), n in sorted(s["blocked"].items())) or "無（新欄位上線前不留痕）"))
     L.append("重複派發（同 arm＋prompt_hash）：" + ("、".join(f"{d['arm']}:{d['prompt_hash']}×{d['times']}" for d in s["duplicates"]) or "無"))
@@ -125,6 +133,9 @@ def self_check() -> None:
         assert s["calls"][("codex", "drift_hunt")]["failed"] == 1 and s["calls"][("codex", "drift_hunt")]["no_token"] == 1
         assert s["blocked"][("codex", "scan_roots_missing")] == 1 and s["other_records"] == 1
         assert s["duplicates"] == [{"arm": "codex", "prompt_hash": "aa", "times": 2}] and s["no_hash_calls"] == 1
+        rr = summarize([{"arm": "codex", "status": "ok", "exit": 0, "token_usage": {"input_tokens": 9, "output_tokens": 1},
+                         "rungs": [{"token_usage": None}, {"token_usage": {"input_tokens": 9, "output_tokens": 1}}]}])["calls"][("codex", "none")]
+        assert rr["rungs"] == 2 and rr["rung_no_token"] == 1 and rr["rung_input"] == 9, "各級備援 token 要逐級計、缺值標未知"
         assert is_call({"status": "orphan_reap_failed", "exit": 8}), "orphan_reap_failed 是真的執行過的失敗"
         t = summarize([{"arm": "gemini", "status": "ok", "exit": 0, "token_usage": {"total_tokens": 2}}])["calls"][("gemini", "none")]
         assert t["no_token"] == 1 and t["input"] == 0 and t["with_token"] == 0, "缺 input/output 欄不得算有 token"

@@ -79,8 +79,7 @@ hard `gpt-6.1-sol:high → gpt-6.1-terra:high`。第一級命中可換級失敗�
 - SLE_HEALTH_PROBE_TIMEOUT_S=10  健康探針執行逾時
 - CLI_MODEL_CODEX=""             Codex 臂單一模型 pin；非空時停用自動階梯，只跑
                                  該模型一次，僅供單獨驗證特定模型時臨時使用、MUST NOT 常駐
-- SLE_CODEX_REASONING_EFFORT=""  Codex 臂 model_reasoning_effort override（未走階梯時）；
-                                 pin 生效時／階梯某級未寫 effort 時的回退值；例 xhigh
+- SLE_CODEX_REASONING_EFFORT     已退役（不讀；殘留會印 [ENV-IGNORED]）。要改 effort 用 --effort
 - SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
 - CLI_MODEL_CODEX_LADDER         已退役（0.8.85）；不再讀取，設了無效也不提示。自動階梯依 `--tier` 分級（見上節）
 - SLE_CODEX_TIMEOUT_S／SLE_CODEX_MIN_RUNG_S  已退役（2026-09-29，總時長上限與階梯預算一起移除）；
@@ -4151,6 +4150,13 @@ def _self_check() -> int:
             with contextlib.redirect_stderr(_buf):
                 council_arms.announce_dispatch("gemini")
             assert ("[QUOTA-LOW]" in _buf.getvalue()) == _want, f"104g：gemini {_r:.0%} 提醒判定錯，got {_buf.getvalue()}"
+        # 104h：--difficulty 由程式套額度政策（skills 不再各抄門檻）
+        council_arms._quota_codex = lambda: {"remaining": 0.4}
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert [council_arms.tier_for_difficulty("codex", d) for d in ("easy", "normal", "hard")] == ["easy", "saver", "saver"], "104h：codex 40% 非 easy 轉 saver"
+            assert council_arms.tier_for_difficulty("gemini", "hard") == "hard" and council_arms.tier_for_difficulty("claude", "normal") == "normal", "104h2：gemini／claude 不自動 saver"
+        council_arms._quota_codex = lambda: {"remaining": None}
+        assert council_arms.tier_for_difficulty("codex", "hard") == "hard", "104h3：額度不明照難度"
         # 104f：agy models 失敗時（rc≠0）stdout 裡的錯誤文字不可當成模型清單；成功時只收「代號<TAB>顯示名」行
         _sr, _rb = council_arms.subprocess.run, council_arms._resolve_trusted_binary
         try:
@@ -4379,6 +4385,9 @@ def main() -> int:
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
                     help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <50%% 時建議 saver，Gemini 僅提醒；saver "
                          "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
+    ap.add_argument("--difficulty", choices=["easy", "normal", "hard"], default=None,
+                    help="只報難度，額度政策由本程式套用（codex 剩餘 <QUOTA_SAVER_BELOW 且非 easy → saver，印 [TIER-AUTO]）；"
+                         "與 --tier 擇一，--tier 是明指、不再自動調整")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
     ap.add_argument("--scan-root", action="append", default=[], metavar="ABS_DIR",
@@ -4404,6 +4413,10 @@ def main() -> int:
         _rep["tiers"] = council_arms.tiers_report()
         print(json.dumps(_rep, ensure_ascii=False, indent=2))
         return EXIT_OK
+    if a.difficulty and a.tier:
+        ap.error("--difficulty 與 --tier 擇一")
+    if a.difficulty:
+        a.tier = council_arms.tier_for_difficulty(a.arm, a.difficulty)
     tier_defaulted = a.tier is None
     a.tier = a.tier or "normal"
     council_arms.TIER = a.tier  # 必須早於 --live-arm 早退，否則探針永遠只跑 normal

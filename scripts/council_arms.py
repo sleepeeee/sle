@@ -106,7 +106,7 @@ GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
 # 模型只由 `--model`（main() 寫入）／TIERS 決定。舊環境變數 SLE_GEMINI_MODEL／SLE_CODEX_MODEL 已退役：
 # 不讀、只診斷（`retired_env_notices`），並從臂子程序 env 剝除。
 CLI_MODEL_GEMINI = ""
-RETIRED_MODEL_ENV = ("SLE_GEMINI_MODEL", "SLE_CODEX_MODEL")
+RETIRED_MODEL_ENV = ("SLE_GEMINI_MODEL", "SLE_CODEX_MODEL", "SLE_CODEX_REASONING_EFFORT")  # 殘留的舊視窗環境變數會蓋掉 tier 的 effort，一律退役；改用 --effort
 
 
 def retired_env_notices() -> dict[str, str]:
@@ -133,7 +133,7 @@ HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 CLI_MODEL_CODEX = ""
 
 
-SLE_CODEX_REASONING_EFFORT = os.environ.get("SLE_CODEX_REASONING_EFFORT", "").strip()
+SLE_CODEX_REASONING_EFFORT = ""  # 已退役（不讀環境變數）；僅留給自檢注入，正式路徑 effort 只來自 --effort 或 tier
 
 
 SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
@@ -287,6 +287,16 @@ def _quota_agy() -> dict:
                     "remaining": None if rem is None else round(rem, 4),
                     "resets": {str(b.get("window")): b.get("reset_time") for b in buckets}})
     return {"groups": out}
+
+
+def tier_for_difficulty(arm: str, difficulty: str) -> str:
+    """難度 → tier：額度門檻政策只在這裡套用，skills 只需報難度。claude 額度腳本查不到＝照難度；gemini 低額只提醒。"""
+    if arm == "codex" and difficulty != "easy":
+        r = _quota_codex().get("remaining")
+        if r is not None and r < QUOTA_SAVER_BELOW:
+            print(f"[TIER-AUTO] codex 剩餘 {r:.0%} < {QUOTA_SAVER_BELOW:.0%}，難度 {difficulty} → saver", file=sys.stderr)
+            return "saver"
+    return difficulty
 
 
 def quota_report() -> dict:
@@ -2594,6 +2604,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         rung_records.append({
             "rung": idx + 1, "model": model, "effort": effort,
             "status": status, "exit": exit_code, "elapsed_s": round(result.elapsed_s, 1),
+            "token_usage": result.token_usage,  # 每級各自留痕；缺值保持 None（不補 0），總成本才算得出各級嘗試
             "stderr_head": _strip_terminal(result.raw_stderr or "")[:500],
             "turn_failed_reason": result.turn_failed_reason,
         })

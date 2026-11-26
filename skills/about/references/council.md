@@ -76,13 +76,15 @@ codex 臂未 pin 模型時走自動降級階梯（依 `--tier`：normal＝Terra(
 
 **claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort high`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `TIERS` 表的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
 
+**選難度（帶 `--difficulty easy|normal|hard`）**：只報題目難度；額度政策由 `council.py` 套用（codex 剩餘 <50% 且非 easy → saver，印 `[TIER-AUTO]`；Gemini 低額只提醒；claude 額度腳本查不到＝照難度，要省時自己改帶 `--tier saver`）。門檻只在 `council_arms.QUOTA_SAVER_BELOW`／`GEMINI_LOW_BELOW`，skills 不再各抄一份。下面的 `--tier` 是明指模式（不自動調整）。
+
 **難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶會在 stderr 印 `[TIER-DEFAULTED]` 提醒、再用 `normal`。各 tier 實際派哪個模型**只寫在 `council_arms.py` 的 `TIERS`**；要看就跑 `council.py --quota`，輸出的 `tiers` 欄由 `TIERS` 直接算出（本文件刻意不抄模型名：2026-11-26 一次換模型要同步約 20 處）。原則：hard 用最強模型與較高思考，easy／saver 用便宜模型（codex 開滿思考），claude 四級同模型、只調思考程度。
 
 gemini 依題目難度明指模型。所有 `gemini-*` 共用 Gemini Models 一池；Gemini 池低於 30% 只提醒，仍依難度選首選，池耗盡或撞額度牆才換池，而同池的 gemini 不互為後備，唯一後備是 `GEMINI_FALLBACK`（claude 家族，同源席位）。
 - `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回。
 - `easy`：單檔小改、文件或文案、機械式重構、純確認事實，省額度。
 - 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
-- 優先序（單一函式 `resolve_model()`，`[PLAN]` 行顯示來源 `--model`／`tier`／`fallback` 與 fallback 原因）：`--model`／`--effort`（主代理明指）＞ tier 表。環境變數 `SLE_GEMINI_MODEL`／`SLE_CODEX_MODEL` **已退役**：不影響路由，偵測到印 `[ENV-IGNORED]`、log 記 `ignored_env`、不傳給臂子程序；請從 shell／settings／使用者環境變數移除。`SLE_CODEX_REASONING_EFFORT` 仍有效。
+- 優先序（單一函式 `resolve_model()`，`[PLAN]` 行顯示來源 `--model`／`tier`／`fallback` 與 fallback 原因）：`--model`／`--effort`（主代理明指）＞ tier 表。環境變數 `SLE_GEMINI_MODEL`／`SLE_CODEX_MODEL` **已退役**：不影響路由，偵測到印 `[ENV-IGNORED]`、log 記 `ignored_env`、不傳給臂子程序；請從 shell／settings／使用者環境變數移除。`SLE_CODEX_REASONING_EFFORT` 同樣已退役（要改 effort 用 `--effort`）。
 
 **依剩餘額度選模型（派臂前先跑一次）**：
 
