@@ -4144,6 +4144,13 @@ def _self_check() -> int:
             council_arms.announce_dispatch("codex")
         assert "[MODEL-UNAVAILABLE]" not in _buf.getvalue() and "[ANNOUNCE-FAILED]" not in _buf.getvalue() and "[MODEL-OLDGEN] gpt-6-luna" in _buf.getvalue(), \
             f"104e：codex 不判 unavailable、也不可因例外被吞成 ANNOUNCE-FAILED（正常應印 OLDGEN），got {_buf.getvalue()}"
+        # 104g：Gemini 池 40% 不提醒（門檻 30%），20% 才提醒；codex 40% 仍建議 saver（門檻 50%）
+        for _r, _want in ((0.4, False), (0.2, True)):
+            council_arms._quota_agy = lambda r_=_r: {"groups": [{"group": "Gemini Models", "remaining": r_}]}
+            _buf = io.StringIO()
+            with contextlib.redirect_stderr(_buf):
+                council_arms.announce_dispatch("gemini")
+            assert ("[QUOTA-LOW]" in _buf.getvalue()) == _want, f"104g：gemini {_r:.0%} 提醒判定錯，got {_buf.getvalue()}"
         # 104f：agy models 失敗時（rc≠0）stdout 裡的錯誤文字不可當成模型清單；成功時只收「代號<TAB>顯示名」行
         _sr, _rb = council_arms.subprocess.run, council_arms._resolve_trusted_binary
         try:

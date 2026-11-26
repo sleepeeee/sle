@@ -203,6 +203,7 @@ def _claude_pin() -> tuple[str, str]:
 
 # --quota：Gemini 各池低額只提醒，其餘臂低於 50% 建議 saver。
 QUOTA_SAVER_BELOW = 0.50
+GEMINI_LOW_BELOW = 0.30  # Gemini 池只提醒的門檻；文件（council.md／review／muse）寫 30%，單一來源在這
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
     "Gemini Models": "gemini-*",
     # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
@@ -473,13 +474,13 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
                 used = any(_group_is(g.get("group"), _agy_group("" if m == _AGY_DEFAULT_MARK else m)) for m, _ in rungs)
                 if used:
                     print(f"[QUOTA: agy/{g.get('group')}] " + ("不明" if r is None else f"剩餘 {r:.0%}"), file=sys.stderr)
-                    if r is not None and r < QUOTA_SAVER_BELOW:
+                    if r is not None and r < GEMINI_LOW_BELOW:
                         low.append(f"agy/{g.get('group')} {r:.0%}")
         else:
             print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
         if low and (arm == "gemini" or TIER not in ("saver", "easy")):
             advice = "僅提醒，仍依難度選模型" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
-            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {QUOTA_SAVER_BELOW:.0%}：{advice}", file=sys.stderr)
+            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {(GEMINI_LOW_BELOW if arm == 'gemini' else QUOTA_SAVER_BELOW):.0%}：{advice}", file=sys.stderr)
         av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av, check_unavailable=(arm == "gemini")):
             if item["status"] == "unavailable":
