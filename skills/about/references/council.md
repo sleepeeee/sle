@@ -14,6 +14,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 - 拿到健康探針證據後怎麼分流
 - file-path mode 的掃描邊界
 - muse 的例外參數
+- 環境變數與 CLI 覆寫
 - log 與 trace 位置
 
 ## 第一節：跑起來之後怎麼看、掛了怎麼分診
@@ -199,6 +200,32 @@ Gemini 唯讀席位**就地讀真實目錄**，且**不限制讀取範圍**（20
 ## muse 的例外參數
 
 `/sle:muse` 是發想型 caller，不走 file-path mode，`CURRENT_THINKING` 直接帶 context 餵進去。呼叫時傳 `--command muse`，council.py 自動放寬 review 專用的三個機制（等同 `--prompt-limit 0 --min-chars 0 --early-fail-s 0`，顯式傳值仍優先）。另有輸出保全：非 0 退出碼但 verdict 非空時不降級（閒置中止的 exit 7 不保全）；`exit == 0` 但 verdict 完全為空仍判 weak 並換級。muse 的 live log 是 `live.muse.<arm>.log`。
+
+## 環境變數與 CLI 覆寫
+
+可選 env vars（設 0 通常為「關閉」逃生口）：
+
+| Env | 預設 | 說明 |
+|---|---|---|
+| `SLE_EARLY_FAIL_S` | `60` | 60s 0 event/chunk 就提早 fail（exit 7 silent-arm）；設 0 只關掉「從頭無產出」的早夭判定，**閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）仍會攔截啟動後卡住的臂**，不是完全等到 timeout |
+| `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
+| `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
+| `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
+| `SLE_GEMINI_MODEL` | 已退役 | 不再讀取、不影響路由；偵測到印 `[ENV-IGNORED]`，並從臂子程序 env 剝除。模型由 `--model`／`--tier` 決定 |
+| `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
+| `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>`。**只有可寫入的 agy 分支吃它**，而該分支（`WRITABLE_COMMANDS = {"ship"}`）目前不在 CLI `--command` 的 choices（只有 review／drift_hunt／muse）裡 → 現行没有任何 caller 拿得到它，留作保留介面。唯讀席位（review／drift-hunt／muse）一律忽略並印 `[EXTRA-DIRS-IGNORED: gemini]`，讀取範圍由派發單裡的 `SCAN_ROOTS：` 管——那是**讀取紀律、不是隔離牆**（agy 的 `permissions.allow` 只授權、不畫界；`permissions.deny` 真的會擋它點名的路徑，被擋的讀取直接讓席位 exit 3。見 `skills/about/references/council.md` 的誠實邊界） |
+| `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
+| `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
+| `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
+| `SLE_CODEX_MODEL` | 已退役 | 同上；單模型驗證改用 `--model` |
+| `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
+| `SLE_CODEX_REASONING_EFFORT` | 已退役 | 不讀；殘留會印 `[ENV-IGNORED]` 並從臂子程序 env 剝除。要改 effort 用 `--effort`，各 tier 的值在 `council_policy.json`。 |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示。模型、思考強度、額度門檻、備援的唯一權威是 `scripts/council_policy.json`；實際生效值用 `council.py --quota` 的 `tiers` 看，這裡不抄值（抄了就會漂移）。 |
+| `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
+| `SLE_CLAUDE_ARM_API_KEY` | `""`（未設） | claude 臂改吃**訂閱附的 Claude Platform API 額度**：設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 臂的 Headroom 預檢（codex 臂不受影響）。process env 查無會回查 User 層註冊表（桌面 app 的 session 繼承不到 User 層 env，只設 env 會判成未設＝照扣訂閱）；設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth。席位用的模型與思考深度不吃這裡，由 council pin（見 `skills/about/references/council.md`） |
+| `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑；CLI `--route-ssot <絕對路徑>` 直接覆寫本變數。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
+
+CLI 覆寫：`--command`／`--min-chars`／`--early-fail-s`／`--tier`／`--difficulty`／`--model`／`--effort`；`--quota` 唯讀列各臂剩餘額度與生效的 `tiers`。
 
 ## log 與 trace 位置
 

@@ -63,35 +63,8 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試第二級——沒有時間預算，
 不會因「第一級跑太久」而跳過第二級。`CLI_MODEL_CODEX` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
-## env vars（README 有小表）
-- SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉（CLI `--early-fail-s` 優先覆寫）
-- SLE_RATE_LIMIT_RETRY_S=30  rate-limit 偵測到 sleep 多久 retry；設 0 關 retry
-- SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
-- SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
-- CLI_MODEL_GEMINI=""           agy 模型 pin（僅供臨時測試，MUST NOT 常駐）；非空時蓋過 --tier 的 gemini 首選（分級失效）；未設時依 --tier 明指模型，不交給服務端挑
-- SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、--command muse 自動關閉）
-- SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7），三臂都適用；這是唯一的
-                             時間型截斷。設 0 關閉＝完全不截斷、一直等到臂自己結束
-- SLE_HEALTH_PROBE_CMD=""    臂失敗（exit ≥ 3）時執行的健康探針指令；預設未設＝完全不執行、
-                             MUST NOT 假設任何機器特有工具；必須是可直接執行的指令，不能是 shell 函式或 alias
-                             不支援帶空格的引號化參數值（如 --config="a b"）；整個路徑加引號可以。
-- SLE_HEALTH_PROBE_TIMEOUT_S=10  健康探針執行逾時
-- CLI_MODEL_CODEX=""             Codex 臂單一模型 pin；非空時停用自動階梯，只跑
-                                 該模型一次，僅供單獨驗證特定模型時臨時使用、MUST NOT 常駐
-- SLE_CODEX_REASONING_EFFORT     已退役（不讀；殘留會印 [ENV-IGNORED]）。要改 effort 用 --effort
-- SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
-- CLI_MODEL_CODEX_LADDER         已退役（0.8.85）；不再讀取，設了無效也不提示。自動階梯依 `--tier` 分級（見上節）
-- SLE_CODEX_TIMEOUT_S／SLE_CODEX_MIN_RUNG_S  已退役（2026-09-29，總時長上限與階梯預算一起移除）；
-                                 設成非空且非 `0` 才印 `[TIMEOUT-DEPRECATED]` 後忽略（設 `0` 或空值不印）
-- SLE_CLAUDE_ARM_API_KEY=""      claude 臂改吃訂閱附的 Claude Platform API 額度（見 `_claude_arm_api_key`）：
-                                 設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 的
-                                 Headroom 預檢。env 查無會回查 User 層註冊表（桌面 app 繼承不到 User 層 env）；
-                                 設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth（argv 不變，只差錢包與 PATH）
-- SLE_HEADROOM_ROUTE_SSOT=""     Headroom route 的 PowerShell SSOT 絕對路徑；設定時
-                                 `run_arm` 在階梯迴圈外執行一次 preflight（`_preflight_arm`／
-                                 `_repair_headroom`）確認/修復 codex／claude 臂的 Headroom port
-                                 健康，判定失敗回 EXIT_PAUSE（`phase == "PAUSE"`，不觸發階梯換級
-                                 也不觸發健康探針）；未設定時完全不執行、行為與階梯導入前相同
+## env vars
+見 skills/about/references/council.md「環境變數與 CLI 覆寫」（唯一正本；此處不抄）。
 
 ## --command（caller identity；muse 由 add-muse-command 加）
 `review` / `drift_hunt`（接受 `drift-hunt` 別名；預設 `review`，向後相容）/ `muse`。
