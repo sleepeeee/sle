@@ -28,6 +28,9 @@ TOP_FILES = R.VERSIONED + (R.MARKETPLACE, "hooks.json")
 OVERRIDES = {"agy": {"hooks/hooks.json": "hooks/gemini-hooks.json"}, "gemini": {"hooks/hooks.json": "hooks/gemini-hooks.json"}}
 HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
              "agy": "hooks.json", "gemini": "hooks/hooks.json"}
+SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".js", ".mjs", ".toml", ".yaml", ".yml")
+SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node_modules", ".git")
+LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
 L3_RE = re.compile(r"^(scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json)")
@@ -53,7 +56,7 @@ def sha(b: bytes) -> str:
 
 def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dict:
     """逐檔 hash：缺檔、內容不同、版本不符、頂層夾帶本機殘留。換行差異另列（不算失敗）。"""
-    res = {"missing": [], "diff": [], "eol_only": [], "junk": [], "files": 0}
+    res = {"missing": [], "diff": [], "eol_only": [], "junk": [], "extra": [], "files": 0}
     if not root.is_dir():
         return {"status": "absent", **res, "detail": f"{root} 不存在"}
     over = OVERRIDES.get(host, {})
@@ -70,6 +73,15 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
         if got != src:
             (res["eol_only"] if got.replace(b"\r\n", b"\n") == src.replace(b"\r\n", b"\n") else res["diff"]).append(rel)
     res["junk"] = [j for j in JUNK_TOP if (root / j).exists()]
+    # 供應鏈溯源：宿主副本裡有「來源 commit 沒有」的原始碼檔＝未發布程式正在被載入（directory-source 整目錄複製工作樹會夾帶未追蹤檔）
+    tracked = set(R.gz("ls-tree", "-r", "--name-only", rev, cwd=cwd))
+    for top in ("skills", "scripts", "hooks", "prompts", "templates", "commands", "agents"):
+        base = root / top
+        if base.is_dir():
+            for f in base.rglob("*"):
+                rel = f.relative_to(root).as_posix()
+                if f.is_file() and f.suffix in SRC_EXT and not any(d in rel.split("/") for d in SKIP_DIRS) and rel not in tracked:
+                    res["extra"].append(rel)
     try:
         inst_v = json.loads((root / R.VERSIONED[0]).read_text(encoding="utf-8"))["version"]
     except (OSError, ValueError, KeyError):
@@ -78,7 +90,7 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
     # claude／codex 的快取是宿主 CLI 整目錄複製來源（含本機殘留如 .vscode），我們管不到：只回報不算失敗（SLE-143）；
     # agy／gemini 走 stage_gemini_extension.py，夾帶就是我們的錯。
     owned_junk = res["junk"] if host in ("agy", "gemini") else []
-    ok = not (res["missing"] or res["diff"] or owned_junk) and inst_v == version
+    ok = not (res["missing"] or res["diff"] or res["extra"] or owned_junk) and inst_v == version
     return {"status": "ok" if ok else "fail", **res}
 
 
@@ -195,6 +207,8 @@ def live_evidence_problems(ev: Path, host: str, commit: str) -> str:
     if not isinstance(d, dict):
         return "JSON 頂層必須是物件"
     errs = []
+    if d.get("scope") not in LIVE_SCOPES:
+        errs.append(f"scope={d.get('scope')!r}（須為 {'／'.join(LIVE_SCOPES)} 之一：council 路由實呼≠宿主內載入≠宿主內工作流）")
     if d.get("host") != host:
         errs.append(f"host={d.get('host')!r}≠{host}")
     if d.get("commit") != commit:
@@ -268,7 +282,12 @@ def status(cwd: Path) -> list[str]:
             mark, note = ("○", "尚未驗證") if not r else (("✓", r["at"]) if r["status"] == "ok" else ("✗", f"{r['status']}（重跑 verify --host {h}）"))
             lines.append(f"{mark} {label} {h}：{note}")
     live = st.get("live", {})
-    lines.append("✓ 已實呼：" + ", ".join(live) if live else "○ 已實呼（L3）：未驗證（需使用者授權才做）")
+    if live:
+        lines.append("✓ 已實呼：" + ", ".join(f"{h}[{v.get('scope') or 'scope 未知（舊證據，不得當成宿主內實呼）'}]" for h, v in live.items()))
+        if not any(v.get("scope") in ("host-skill-load", "host-workflow") for v in live.values()):
+            lines.append("○ 宿主內實呼（plugin 載入後在宿主裡實際跑）：未驗證——上面只證明 council 路由與政策載入")
+    else:
+        lines.append("○ 已實呼（L3）：未驗證（需使用者授權才做）")
     return lines
 
 
@@ -291,7 +310,7 @@ def main(argv: list[str]) -> int:
     if cmd == "record-live":
         ev = Path(opt("--evidence", ""))
         if len(rest) < 1 or rest[0] not in HOSTS or not ev.is_file():
-            print("[release] 用法：record-live HOST --evidence FILE（JSON：host、commit＝HEAD、result=pass）", file=sys.stderr)
+            print("[release] 用法：record-live HOST --evidence FILE（JSON：host、commit＝HEAD、result=pass、scope∈council-route／host-skill-load／host-workflow）", file=sys.stderr)
             return 2
         version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
         commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
@@ -299,7 +318,8 @@ def main(argv: list[str]) -> int:
         if bad:
             print(f"[release] 實呼證據不合格，拒登記：{bad}", file=sys.stderr)
             return 2
-        rec = {"evidence": str(ev), "sha256": sha(ev.read_bytes()), "at": time.strftime("%FT%T")}
+        scope = json.loads(ev.read_text(encoding="utf-8-sig"))["scope"]  # live_evidence_problems 已驗過
+        rec = {"evidence": str(ev), "sha256": sha(ev.read_bytes()), "at": time.strftime("%FT%T"), "scope": scope}
         merge_state(version, commit, lambda s: s.setdefault("live", {}).update({rest[0]: rec}))
         return 0
     # verify
@@ -331,10 +351,12 @@ def self_check() -> None:
         t = Path(tmp)
         c0 = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
         for name, body, want_bad in (
-            ("ok", {"host": "codex", "commit": c0, "result": "pass"}, False),
-            ("fail", {"host": "codex", "commit": c0, "result": "fail"}, True),
-            ("stale", {"host": "codex", "commit": "0" * 40, "result": "pass"}, True),
-            ("wronghost", {"host": "agy", "commit": c0, "result": "pass"}, True),
+            ("ok", {"host": "codex", "commit": c0, "result": "pass", "scope": "council-route"}, False),
+            ("noscope", {"host": "codex", "commit": c0, "result": "pass"}, True),
+            ("badscope", {"host": "codex", "commit": c0, "result": "pass", "scope": "all-good"}, True),
+            ("fail", {"host": "codex", "commit": c0, "result": "fail", "scope": "council-route"}, True),
+            ("stale", {"host": "codex", "commit": "0" * 40, "result": "pass", "scope": "council-route"}, True),
+            ("wronghost", {"host": "agy", "commit": c0, "result": "pass", "scope": "council-route"}, True),
         ):
             f = t / f"ev-{name}.json"; f.write_text(json.dumps(body), encoding="utf-8")
             assert bool(live_evidence_problems(f, "codex", c0)) == want_bad, f"R1 實呼證據 {name} 判定錯"
@@ -357,11 +379,14 @@ def self_check() -> None:
         (roots["claude"] / "skills/ship/SKILL.md").unlink()                                       # 缺檔
         (roots["agy"] / "hooks.json").write_text("{}", encoding="utf-8")                          # hook 沒註冊
         (roots["gemini"] / ".rsx").mkdir()                                                        # 夾帶本機殘留
+        (roots["claude"] / "scripts/rogue.py").write_text("print(1)", encoding="utf-8")   # 未追蹤的原始碼被複製進宿主
+        (roots["claude"] / "scripts/.ruff_cache").mkdir(); (roots["claude"] / "scripts/.ruff_cache/x.json").write_text("{}", encoding="utf-8")  # 快取殘留不算
         r = run()
         assert "scripts/council.py" in r["codex"]["installed"]["diff"], "V2 內容被改要抓到"
         assert "skills/ship/SKILL.md" in r["claude"]["installed"]["missing"] and r["claude"]["loaded"]["status"] == "fail", "V3 缺檔要抓到、技能未被發現"
         assert r["agy"]["loaded"]["status"] == "fail", "V4 hook 沒註冊要抓到"
         assert r["gemini"]["installed"]["junk"] == [".rsx"], "V5 夾帶殘留要抓到"
+        assert r["claude"]["installed"]["extra"] == ["scripts/rogue.py"] and r["claude"]["installed"]["status"] == "fail", f"V5b 未發布原始碼進宿主要失敗（快取目錄不算）：{r['claude']['installed']}"
         st = load_state()
         assert st["installed"]["claude"]["status"] == "fail", "V6 狀態要落盤"
         # V7 只修好 codex，retry-failed 只重跑壞的宿主（claude 仍壞）
@@ -372,7 +397,11 @@ def self_check() -> None:
         # V8 L3 只對模型路由／council／hook 類變更要求實呼
         assert l3_required(["skills/ship/SKILL.md", "scripts/council_arms.py"]) == ["scripts/council_arms.py"], "V8"
         assert not any("已實呼：" in x and "✓" in x for x in status(cwd)), "V9 未登記實呼不得顯示成功"
-    print("[release_verify] self-check OK（V1–V9）")
+        # V10 舊證據（state 裡沒有 scope）不得被當成宿主內實呼；有 scope 時逐宿主顯示
+        merge_state(version, R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip(), lambda s: s.setdefault("live", {}).update({"codex": {"evidence": "x", "sha256": "y", "at": "z"}}))
+        ln = " ".join(status(cwd))
+        assert "scope 未知" in ln and "宿主內實呼" in ln and "未驗證" in ln, f"V10 舊證據要標 scope 未知、且提示宿主內實呼未驗證：{ln}"
+    print("[release_verify] self-check OK（V1–V10）")
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:

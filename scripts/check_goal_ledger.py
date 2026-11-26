@@ -185,6 +185,9 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
                     cnt["他線略過"] += 1
                     continue
                 rs = r.get("session") or ""
+                if goal and not rc and not rs:  # 新帳本（start 有 goal）：派發既沒 change 也沒對話標記＝無法確定歸屬，安全拒絕（舊帳本無 goal，行為不變）
+                    cnt["未歸屬略過"] += 1
+                    continue
                 if session and rs and rs != session and not (goal and rc == goal):  # 空字串不算相符：舊帳本（無 goal）仍走對話標記  # 別的對話派的 review：不算進本線（舊 log 無此欄＝照舊計入）
                     cnt["他線略過"] += 1
                     continue
@@ -441,7 +444,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         body.append("補位登記：" + "、".join(fb_lines))
     locked = "、".join(Path(p).name for p in f_last["files"]) if f_last else "無"
     body.append(f"參考（不判）：鎖定的交付檔={locked}；{_info(cwd, start)}；"
-                + " ".join(f"{k}={cnt[k]}" for k in ("補位", "補位無效", "其他command", "臂失敗", "log 壞行", "他線略過")))
+                + " ".join(f"{k}={cnt[k]}" for k in ("補位", "補位無效", "其他command", "臂失敗", "log 壞行", "他線略過", "未歸屬略過")))
     for label, groups, keep in (("第一關", (("muse", muse), ("review", rev), ("drift", drift)), keep_pre),
                                 ("第二關", (("review", anchor_src),), lambda t, d: True),
                                 ("第三關", (("drift", drift),), keep_close)):
@@ -527,6 +530,12 @@ def _self_check() -> int:
         assert not ok_ and "他線略過" in msg_, f"C2：同對話但 change 是別的 goal，不得算本線：{msg_}"
         run, cwd, _, _ = scene(Path(d) / "c", [{**r, "session": "S1"} for r in base], start_rec={"event": "start", "ts": at(0), **mine})
         assert check(run, cwd)[0], "C3：舊紀錄無 change 欄，照舊用對話標記歸屬"
+        # C5：新帳本＋既無 change 也無 session 的派發＝無法歸屬，不得算本線（避免忘了帶 --change 時被別線席位冒充）
+        run, cwd, _, _ = scene(Path(d) / "e", base, start_rec={"event": "start", "ts": at(0), **mine})
+        ok_, msg_ = check(run, cwd)
+        assert not ok_ and "未歸屬略過" in msg_, f"C5：新帳本不得收下無法歸屬的席位：{msg_}"
+        run, cwd, _, _ = scene(Path(d) / "f", base, start_rec={"event": "start", "ts": at(0), "session": "S1"})
+        assert check(run, cwd)[0], "C5b：舊帳本（無 goal）收下無標記的舊紀錄，行為不變"
         # C4：舊帳本（start 無 goal）＋他線舊紀錄（session 不符、無 change）仍須略過，不得因空字串相等而混入
         run, cwd, _, _ = scene(Path(d) / "d", [{**r, "session": "S2"} for r in base], start_rec={"event": "start", "ts": at(0), "session": "S1"})
         ok_, msg_ = check(run, cwd)
@@ -828,7 +837,7 @@ def _self_check() -> int:
                 with (cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps({"ts": now, "arm": arm, "status": "dispatch_start", "command": cmd}) + "\n")
                     f.write(json.dumps({"ts": now, "arm": arm, "status": "ok", "elapsed_s": 0,
-                                        "command": cmd, "rungs": [rung(1, DEFAULT_MODEL[arm])]}) + "\n")
+                                        "command": cmd, "change": run.name, "rungs": [rung(1, DEFAULT_MODEL[arm])]}) + "\n")
 
         def code_of(args):
             try:
