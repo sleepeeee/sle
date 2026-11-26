@@ -35,7 +35,7 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 | `evidence_requests` | NEED_EVIDENCE 時必填，列出要什麼與為什麼 |
 | `report_markdown` | 完整繁體中文報告 |
 | `score`、`verdict` | review 的 COMPLETE 必須有 0–10 的 `score`；drift_hunt／muse 為 null |
-| `findings` | 已核實發現；每條有 `title`、`evidence`（repo、sha、path；Critical／Major 另要 `lines`），`evidence.sha` 必須是本次請求鎖定的 SHA |
+| `findings` | 已核實發現；每條有 `title`、`evidence`（單一物件，或一條 finding 多處證據時為物件陣列；每個物件有 repo、sha、path，Critical／Major 另要 `lines`），每個 `evidence.sha` 必須是本次請求鎖定的 SHA |
 | `strategic_findings` | drift_hunt 的高層漂移（使命、架構、策略、研究方向、證據層級）；COMPLETE 必須是 list |
 
 muse 的假說、替代方案等其他欄位不在驗證範圍，原樣經 `extra_fields` 交給主代理。

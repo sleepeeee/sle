@@ -141,14 +141,16 @@ def validate(resp: dict, req: dict) -> list[str]:
     locked |= {x.get("sha") for x in req.get("authorized_repos") or [] if isinstance(x, dict)}
     critical = False
     for f in findings:
-        evd = f.get("evidence") if isinstance(f, dict) else None
-        if not (isinstance(f, dict) and f.get("title") and isinstance(evd, dict) and all(evd.get(k) for k in ("repo", "sha", "path"))):
+        evs = f.get("evidence") if isinstance(f, dict) else None
+        evs = [evs] if isinstance(evs, dict) else evs  # 真實回程：evidence 可是單一物件，也可是物件陣列（一條 finding 多處證據）
+        if not (isinstance(f, dict) and f.get("title") and isinstance(evs, list) and evs
+                and all(isinstance(e, dict) and all(e.get(k) for k in ("repo", "sha", "path")) for e in evs)):
             bad.append("finding_malformed")
             continue
-        if evd["sha"] not in locked:
+        if any(e["sha"] not in locked for e in evs):
             bad.append("finding_evidence_sha_unlocked")
         sev = str(f.get("severity") or "").lower()
-        if sev in ("critical", "major") and not str(evd.get("lines") or "").strip():
+        if sev in ("critical", "major") and not all(str(e.get("lines") or "").strip() for e in evs):
             bad.append("finding_missing_lines")
         critical = critical or sev == "critical"
     score = resp.get("score")
@@ -193,12 +195,12 @@ def build_request(a: argparse.Namespace) -> dict:
     }
 
 
-def inventory_block(path: str) -> str:
+def inventory_block(path: str, inline: bool = True) -> str:
     """把 drift-hunt 的 .rsx 機械清單（JSONL）轉成可貼進網頁的文字。
 
     ChatGPT 讀不到本機，清單只能內嵌。.rsx/run/ 以外逐行原文；run/ 底下是臂的 log／trace／暫存，
     量大且技能本就規定「只看檔名與 metadata」，改給各子目錄筆數（機械計算，非摘要）。
-    完整檔 sha256 一併附上，讓人能對回原檔。
+    完整檔 sha256 一併附上，讓人能對回原檔。inline=False 時不內嵌任何列，只留筆數與 sha256（原檔另以附件上傳）。
     """
     raw = Path(path).read_bytes()
     rows = [json.loads(l) for l in raw.decode("utf-8").splitlines() if l.strip()]
@@ -210,6 +212,9 @@ def inventory_block(path: str) -> str:
             counts[sub] = counts.get(sub, 0) + 1
         else:
             keep.append(r)
+    if not inline:
+        return (f"本機 .rsx 機械清單（原始 metadata，未摘要）已作為附件上傳：{Path(path).name}，總 {len(rows)} 行，"
+                f"完整檔 sha256={hashlib.sha256(raw).hexdigest()}。只有 metadata，沒有任何檔案內容。")
     return (f"本機 .rsx 機械清單（原始 metadata，非摘要）：總 {len(rows)} 行，完整檔 sha256={hashlib.sha256(raw).hexdigest()}。\n"
             f"下列為 .rsx/run/ 以外的 {len(keep)} 行原文；.rsx/run/ 的 {sum(counts.values())} 行只給各子目錄筆數：\n"
             + json.dumps(counts, ensure_ascii=False, sort_keys=True) + "\n"
@@ -237,7 +242,12 @@ def load_state(cwd: Path, did: str) -> dict:
     p = state_file(cwd, did)
     if not p.is_file():
         raise SeatError(f"找不到派發狀態：{p}")
-    return json.loads(p.read_text(encoding="utf-8"))
+    st = json.loads(p.read_text(encoding="utf-8"))
+    for k, v in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False)):
+        st.setdefault(k, v)  # 向下相容：舊版程式建立的派發狀態沒有這些欄位
+    if isinstance(st.get("finished"), str):  # 舊版 finished 是時間字串
+        st["finished"] = {"ts": st["finished"], "status": "unknown", "outcome": "", "phase": ""}
+    return st
 
 
 def save_state(cwd: Path, st: dict) -> None:
@@ -383,8 +393,9 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     body = "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2)
     if a.context_file:
         body += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + Path(a.context_file).read_text(encoding="utf-8-sig")
+    attach = _attachments(a)
     if a.inventory_file:
-        body += "\n\n" + inventory_block(a.inventory_file)
+        body += "\n\n" + inventory_block(a.inventory_file, a.inventory_inline)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     msg.parent.mkdir(parents=True, exist_ok=True)
     msg.write_text(body, encoding="utf-8")
@@ -394,7 +405,7 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
           "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN)}
     save_state(cwd, st)
     log_row(cwd, st, status="dispatch_start", phase="dispatch")
-    res = bridge(["send", "--new", "--topic", topic, "--message", str(msg), "--mention", PLUGIN], str(repo), 660)
+    res = bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660)
     st["conv_url"] = res.get("conv_url")
     if res.get("status") != "sent":
         if st["conv_url"]:  # 橋接契約：帶 conv_url 的 error＝訊息可能已送出，先 read 對帳，不重派、不判死
@@ -406,6 +417,17 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     save_state(cwd, st)
     return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
             "deadline_min": a.timeout_min or DEFAULT_TIMEOUT_MIN}, 0
+
+
+def _attachments(a: argparse.Namespace) -> list[str]:
+    """橋接 --attach 參數：--attach 指定的檔，加上預設以附件上傳的 .rsx 清單原檔（--inventory-inline 才改內嵌）。"""
+    files = [str(Path(f).resolve()) for f in (a.attach or [])]
+    if a.inventory_file and not a.inventory_inline:
+        files.append(str(Path(a.inventory_file).resolve()))
+    missing = [f for f in files if not Path(f).is_file()]
+    if missing:
+        raise SeatError(f"附件不存在：{missing}")
+    return ["--attach", *files] if files else []
 
 
 def _ack(st: dict, rid: str | None, humans: list[dict]) -> None:
@@ -481,11 +503,12 @@ def cmd_supplement(a: argparse.Namespace) -> tuple[dict, int]:
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
     body = "SLE_COUNCIL_SUPPLEMENT\n" + json.dumps(msg_obj, ensure_ascii=False, indent=2) + "\n\n補充資料：\n" + raw
+    attach = _attachments(a)
     if a.inventory_file:
-        body += "\n\n" + inventory_block(a.inventory_file)
+        body += "\n\n" + inventory_block(a.inventory_file, a.inventory_inline)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{len(st['supplements']) + 1}.md"
     msg.write_text(body, encoding="utf-8")
-    argv = ["send", "--topic", st["topic"], "--message", str(msg), "--mention", PLUGIN]
+    argv = ["send", "--topic", st["topic"], "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
     res = bridge(argv, st["bridge_cwd"], 660)
@@ -541,7 +564,7 @@ def _self_check() -> int:
                             sle_repo="sleepeeee/sle", sle_sha=sha("c"), mission="m", task="t", stage="s", change="ch",
                             round=1, focus="f", authorized_repo=None, phase="independent", prior_id=None,
                             context_file=None, timeout_min=None, repo_dir=None, cwd=None, inventory_file=None,
-                            ack_human=False, evidence_file=None)
+                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None)
     req = build_request(argparse.Namespace(**{**vars(ns), "dispatch_id": "review-test0001"}))
 
     # 1 解析：UI 範例區塊不算、唯一合法區塊被取出、重複與串錯對話被擋
@@ -571,6 +594,10 @@ def _self_check() -> int:
     assert "drift_without_strategic_findings" in validate(
         dict(r, score=None, command="drift_hunt", strategic_findings=None), dict(req, command="drift_hunt")), "2g"
     assert validate(dict(r, score=3, findings=[good_finding(severity="Critical")]), req) == [], "2h 低分＋Critical 是一致的"
+    multi = good_finding(evidence=[ev(), ev(path="b.py")])  # 2h2 真實回程的形狀：evidence 是物件陣列
+    assert validate(dict(r, findings=[multi]), req) == [], "2h2 evidence 陣列應被接受"
+    assert "finding_evidence_sha_unlocked" in validate(dict(r, findings=[good_finding(evidence=[ev(), ev(sha=sha("e"))])]), req), "2h3 陣列中任一條 SHA 未鎖定都要抓"
+    assert "finding_malformed" in validate(dict(r, findings=[good_finding(evidence=[])]), req), "2h4 空 evidence 陣列"
     # 2f 清單內嵌：run/ 以外原文、run/ 只給筆數，並附完整檔 sha256
     with tempfile.TemporaryDirectory() as itd:
         inv = Path(itd) / "inv.jsonl"
@@ -579,6 +606,10 @@ def _self_check() -> int:
         inv.write_text("\n".join(json.dumps(x) for x in rows_in) + "\n", encoding="utf-8")
         blk = inventory_block(str(inv))
         assert "a.md" in blk and "x.log" not in blk and '"council": 2' in blk and hashlib.sha256(inv.read_bytes()).hexdigest() in blk, blk
+        att = inventory_block(str(inv), inline=False)
+        assert "a.md" not in att and "附件" in att and "總 3 行" in att and hashlib.sha256(inv.read_bytes()).hexdigest() in att, att
+        assert _attachments(argparse.Namespace(attach=None, inventory_file=str(inv), inventory_inline=False)) == ["--attach", str(inv.resolve())]
+        assert _attachments(argparse.Namespace(attach=None, inventory_file=str(inv), inventory_inline=True)) == []
     # 2i remote 必須指向目標倉庫
     for url, ok in (("https://github.com/Sleepeeee/sle.git", True), ("git@github.com:sleepeeee/sle.git", True),
                     ("https://github.com/sleepeeee/sle-fork.git", False), ("https://gitlab.com/sleepeeee/sle.git", False)):
@@ -587,6 +618,16 @@ def _self_check() -> int:
     doc = (PLUGIN_ROOT / "skills" / "about" / "references" / "council-web-v1.md").read_text(encoding="utf-8")
     for k in set(REQUIRED) | set(req) | {"strategic_findings"}:
         assert f"`{k}`" in doc, f"2j 契約文件缺欄位 {k}（chatgpt_seat.py 與 council-web-v1.md 不同步）"
+
+    # 2k 舊版狀態檔（缺新欄位、finished 是字串）仍能讀
+    with tempfile.TemporaryDirectory() as otd:
+        sf = state_file(Path(otd), "review-oldstate1")
+        sf.parent.mkdir(parents=True)
+        sf.write_text(json.dumps({"request": dict(req, dispatch_id="review-oldstate1"), "topic": "t", "started": now(),
+                                  "bridge_cwd": ".", "collected": ["x"], "expected_phase": "independent", "finished": "2026-01-01"}),
+                      encoding="utf-8")
+        old_st = load_state(Path(otd), "review-oldstate1")
+        assert old_st["supplements"] == [] and old_st["replies"] == [] and old_st["finished"]["status"] == "unknown", old_st
 
     # 3 完整流程（fake 橋接、fake git）
     global bridge, ensure_pushed
@@ -844,7 +885,9 @@ def parser() -> argparse.ArgumentParser:
     d.add_argument("--phase", choices=["independent", "cross_review"], default="independent")
     d.add_argument("--prior-id")
     d.add_argument("--context-file")
-    d.add_argument("--inventory-file", help="drift-hunt 的 .rsx 機械清單 JSONL（內嵌進請求）")
+    d.add_argument("--inventory-file", help="drift-hunt 的 .rsx 機械清單 JSONL；預設整檔以附件上傳")
+    d.add_argument("--inventory-inline", action="store_true", help="改成把 .rsx/run/ 以外的列內嵌在訊息裡（附件不可用時）")
+    d.add_argument("--attach", nargs="*", help="其他要上傳的原始證據檔")
     d.add_argument("--timeout-min", type=int)
     c = sub.add_parser("collect")
     c.add_argument("--cwd", required=True)
@@ -857,6 +900,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence-file", required=True)
     s.add_argument("--phase", choices=["independent", "cross_review"])
     s.add_argument("--inventory-file")
+    s.add_argument("--inventory-inline", action="store_true")
+    s.add_argument("--attach", nargs="*")
     s.add_argument("--ack-human", action="store_true", help="已讀過使用者在網頁的插話，補證時一併標記處理")
     s.add_argument("--timeout-min", type=int)
     return ap

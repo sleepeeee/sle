@@ -158,7 +158,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py dispatch --cwd <cwd> --repo
 python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
 ```
 
-每次獨立審查都是新對話、新 `dispatch_id`（不可重用）；派發可與其他席位並行，各自 `collect`。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘等待期限（`--timeout-min` 可調），逾時記 `unavailable`。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份，`chatgpt_seat.py` 會把 `.rsx/run/` 以外的行原文內嵌、`run/` 以下只給筆數與完整檔 sha256）；請求與回程的欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+每次獨立審查都是新對話、新 `dispatch_id`（不可重用）；派發可與其他席位並行，各自 `collect`。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘等待期限（`--timeout-min` 可調），逾時記 `unavailable`。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；ChatGPT 讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach <檔…>`；請求與回程的欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
