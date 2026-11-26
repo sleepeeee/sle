@@ -103,7 +103,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>
   ```
 
 - **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身在 `C:/sle` 跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，寫齊四份 version 與六處 description；pre-commit 會擋未升版的提交）。其他專案的版號同樣在 commit 當下讀 `git show HEAD:<manifest>` 再加 1，不沿用 plan 或實作時記下的號碼（他線可能已先用掉，2026-11-26 撞號實例）。
-- **整合（sle 自身，有他線並行時）**：在工作 worktree 以 `SLE_RELEASE_DEFER=1` 提交內容，再從來源 repo 跑 `python scripts/release.py land --source <分支> [--review-pin <釘住檔>]`——版號由整合階段在 target 當下的舊值上 +1 並以 `update-ref` 帶舊值寫入，exit 3＝別線先到，rebase 後重跑。審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 釘住對象。單線作業沿用上一條 bump。
+- **整合（sle 自身，有他線並行時）**：在工作 worktree 以 `SLE_RELEASE_DEFER=1` 提交內容，再從來源 repo 跑 `python scripts/release.py land --source <分支> [--review-pin <釘住檔>]`（動可分發檔時必填，旁路要 `--no-review-pin <理由>`）——版號由整合階段在 target 當下的舊值上 +1 並以 `update-ref` 帶舊值寫入，exit 3＝別線先到，rebase 後重跑。審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 釘住對象。單線作業沿用上一條 bump。
 - commit：只提交本 change 動到的明確路徑：`git add -- <路徑…> && git commit --only -m "sle ship: <change>" -- <路徑…>`。不用 `git add -A`：同 repo 其他對話的未審改動會一起被提交（2026-11-26 `a2417ee` 實例）。
 - **commit 落點**（commit 後必跑，結果要進出口那一句）：在剛 commit 的那個 repo 跑。先取分發分支的**實名**，再拿它去驗——不要寫死 `main`（本機預設可能叫 `master`）：
 

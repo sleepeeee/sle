@@ -197,7 +197,7 @@ def _checked_out_at(cwd: Path, target: str) -> Path | None:
 
 
 def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main", pin: str | None = None,
-         _before_cas=None) -> tuple[int, str]:
+         _before_cas=None, no_pin_reason: str | None = None) -> tuple[int, str]:
     """受控整合：回傳 (exit code, 訊息)。0 成功／無事可做；3 競爭（target 已前進，什麼都沒寫）；2 其他拒絕。"""
     def rp(r: str) -> str:
         return git("rev-parse", "--verify", "-q", r + "^{commit}", cwd=cwd).stdout.strip()
@@ -212,13 +212,15 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
         return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
+    changed = [f for f in gz("diff", "--name-only", old, work, cwd=cwd) if DIST_RE.match(f)]
+    if changed and not pin and not no_pin_reason:  # 可分發檔變更必須有審查釘；旁路要明說理由
+        return 2, "動了可分發檔卻沒給 --review-pin；要旁路請明寫 --no-review-pin <理由>"
     if pin:
         import review_pin
         res = review_pin.verify(Path(pin), cwd, rev=work, since=old)  # old..work＝本分支相對 target 的淨變更，rebase 後仍成立
         if not res["ok"]:
             return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
     base_v = read_json(VERSIONED[0], cwd, old)["version"]
-    changed = [f for f in gz("diff", "--name-only", old, work, cwd=cwd) if DIST_RE.match(f)]
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
@@ -341,15 +343,16 @@ def land_self_check() -> None:
             (w / f"skills/{f}.md").write_text(f, encoding="utf-8")
             bump(w)
             g("add", "-A", c=w); g("commit", "-q", "--no-verify", "-m", f"{f} 0.1.1", c=w)
-        assert land(main, "a")[0] == 0 and ver(main) == "0.1.1"
-        code, msg = land(main, "b")
+        assert land(main, "a")[0] == 2, "L9：動可分發檔卻無 pin、無旁路理由必須拒"
+        assert land(main, "a", no_pin_reason="selfcheck")[0] == 0 and ver(main) == "0.1.1"
+        code, msg = land(main, "b", no_pin_reason="selfcheck")
         assert code == 3 and ver(main) == "0.1.1", f"L1：第二個撞號者必須被拒、target 不動：{msg}"
         # L2 新流程：worker 不升版（延後），整合階段代配；rebase 後第二個拿到 0.1.2、不撞號
         wc = Path(tmp) / "wc"
         g("worktree", "add", "-q", "-b", "c", str(wc), "main")
         (wc / "skills/c.md").write_text("c", encoding="utf-8")
         g("add", "-A", c=wc); g("commit", "-q", "--no-verify", "-m", "c 不升版", c=wc)
-        code, msg = land(main, "c")
+        code, msg = land(main, "c", no_pin_reason="selfcheck")
         assert code == 0 and ver(main) == "0.1.2" and not tree_problems(main, "main", "main~1"), f"L2：整合階段應代配 0.1.2：{msg}"
         # L3 沒升版（89d9e89）：--no-verify 繞過 pre-commit 的提交，在整合閘門仍被補版號
         wd = Path(tmp) / "wd"
@@ -357,7 +360,7 @@ def land_self_check() -> None:
         (wd / "skills/a.md").write_text("改", encoding="utf-8")
         g("commit", "-q", "--no-verify", "-am", "漏升版", c=wd)
         assert check_commit("d", main), "L3：重播確認這個提交確實漏升版"
-        assert land(main, "d")[0] == 0 and ver(main) == "0.1.3", "L3：land 必須補上版號"
+        assert land(main, "d", no_pin_reason="selfcheck")[0] == 0 and ver(main) == "0.1.3", "L3：land 必須補上版號"
         # L4 CAS 故障注入：驗完、寫 ref 的瞬間別線搶先 → 不寫、ref 維持別線的值
         we = Path(tmp) / "we"
         g("worktree", "add", "-q", "-b", "e", str(we), "main")
@@ -368,7 +371,7 @@ def land_self_check() -> None:
             tree = g("rev-parse", "main^{tree}").stdout.strip()
             stolen["oid"] = g("commit-tree", tree, "-p", "main", "-m", "別線搶先").stdout.strip()
             g("update-ref", "refs/heads/main", stolen["oid"])
-        code, msg = land(main, "e", _before_cas=steal)
+        code, msg = land(main, "e", _before_cas=steal, no_pin_reason="selfcheck")
         assert code == 3 and g("rev-parse", "main").stdout.strip() == stolen["oid"], f"L4：CAS 失敗必須不覆蓋別線：{msg}"
         # L5 --no-verify 被繞過 pre-commit 不影響保障：upstream tip 若未升版就不會被 land 放行（tree_problems）
         assert tree_problems(main, g("rev-parse", "d").stdout.strip(), g("rev-parse", "d~1").stdout.strip()), "L5：d 相對其父動了分發檔但版號未高於 → 閘門要擋"
@@ -403,7 +406,7 @@ def land_self_check() -> None:
         (main / "skills/e.md").write_text("髒", encoding="utf-8")
         (wd / "skills/e.md").write_text("e2", encoding="utf-8"); g("add", "-A", c=wd); g("commit", "-q", "--no-verify", "-m", "e2", c=wd)
         before = g("rev-parse", "main").stdout.strip()
-        code, _ = land(main, "d")
+        code, _ = land(main, "d", no_pin_reason="selfcheck")
         assert before == g("rev-parse", "main").stdout.strip() and code in (2, 3), "L7：工作樹衝突時 ref 不得移動"
 
 
@@ -429,8 +432,10 @@ def main(argv: list[str]) -> int:
             print(f"[release] {e}", file=sys.stderr)
         return 1 if errs else 0
     if cmd == "land":
-        opt = {a: argv[i + 1] for i, a in enumerate(argv) if a in ("--source", "--target", "--review-pin") and i + 1 < len(argv)}
-        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"), pin=opt.get("--review-pin"))
+        opt = {a: argv[i + 1] for i, a in enumerate(argv) if a in ("--source", "--target", "--review-pin", "--no-review-pin") and i + 1 < len(argv)}
+        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"), pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"))
+        if opt.get("--no-review-pin"):
+            print(f"[release] 旁路審查釘：{opt['--no-review-pin']}", file=sys.stderr)
         print(f"[release] {msg}", file=sys.stderr if code else sys.stdout)
         return code
     if cmd in ("verify", "status", "l3", "record-live"):

@@ -186,6 +186,24 @@ class _Lock:
         self.p.unlink(missing_ok=True)
 
 
+def live_evidence_problems(ev: Path, host: str, commit: str) -> str:
+    """證據檔必須是 JSON：host、commit 對得上現在的 HEAD，且 result=="pass"（失敗或過期的證據不能當成功）。"""
+    try:
+        d = json.loads(ev.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return f"不是可解析的 JSON（{e}）"
+    if not isinstance(d, dict):
+        return "JSON 頂層必須是物件"
+    errs = []
+    if d.get("host") != host:
+        errs.append(f"host={d.get('host')!r}≠{host}")
+    if d.get("commit") != commit:
+        errs.append(f"commit={str(d.get('commit'))[:7]}≠HEAD {commit[:7]}")
+    if d.get("result") != "pass":
+        errs.append(f"result={d.get('result')!r}（須為 'pass'）")
+    return "；".join(errs)
+
+
 def merge_state(version: str, commit: str, mutate) -> dict:
     """在鎖內重讀最新狀態、套用 mutate(st)、原子寫回；回傳寫入的狀態。"""
     with _Lock():
@@ -273,10 +291,14 @@ def main(argv: list[str]) -> int:
     if cmd == "record-live":
         ev = Path(opt("--evidence", ""))
         if len(rest) < 1 or rest[0] not in HOSTS or not ev.is_file():
-            print("[release] 用法：record-live HOST --evidence FILE（證據檔必須存在）", file=sys.stderr)
+            print("[release] 用法：record-live HOST --evidence FILE（JSON：host、commit＝HEAD、result=pass）", file=sys.stderr)
             return 2
         version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
         commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+        bad = live_evidence_problems(ev, rest[0], commit)
+        if bad:
+            print(f"[release] 實呼證據不合格，拒登記：{bad}", file=sys.stderr)
+            return 2
         rec = {"evidence": str(ev), "sha256": sha(ev.read_bytes()), "at": time.strftime("%FT%T")}
         merge_state(version, commit, lambda s: s.setdefault("live", {}).update({rest[0]: rec}))
         return 0
@@ -307,6 +329,17 @@ def self_check() -> None:
     global STATE
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
+        c0 = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+        for name, body, want_bad in (
+            ("ok", {"host": "codex", "commit": c0, "result": "pass"}, False),
+            ("fail", {"host": "codex", "commit": c0, "result": "fail"}, True),
+            ("stale", {"host": "codex", "commit": "0" * 40, "result": "pass"}, True),
+            ("wronghost", {"host": "agy", "commit": c0, "result": "pass"}, True),
+        ):
+            f = t / f"ev-{name}.json"; f.write_text(json.dumps(body), encoding="utf-8")
+            assert bool(live_evidence_problems(f, "codex", c0)) == want_bad, f"R1 實呼證據 {name} 判定錯"
+        (t / "ev-junk.json").write_text("任意文字", encoding="utf-8")
+        assert live_evidence_problems(t / "ev-junk.json", "codex", c0), "R1 非 JSON 證據必須拒"
         STATE = t / "state" / "s.json"
         subprocess.run(["git", "archive", "-o", str(t / "a.tar"), "HEAD"], cwd=cwd, check=True)
         home, local = t / "home", t / "local"
