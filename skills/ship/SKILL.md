@@ -102,8 +102,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>
   cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md
   ```
 
-- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身的五份檔案同步規則見 `C:/sle/AGENTS.md`（沒 bump 等於沒發布，description 要與最終實作核對過）。
-- commit：`git add -A && git commit -m "sle ship: <change>"`。
+- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身的五份檔案同步規則見 `C:/sle/AGENTS.md`（沒 bump 等於沒發布，description 要與最終實作核對過）。版號在 commit 當下讀 `git show HEAD:<manifest>` 的版本再加 1，不沿用 plan 或實作時記下的號碼（他線可能已先用掉，2026-11-26 撞號實例）。
+- commit：只提交本 change 動到的明確路徑：`git add -- <路徑…> && git commit --only -m "sle ship: <change>" -- <路徑…>`。不用 `git add -A`：同 repo 其他對話的未審改動會一起被提交（2026-11-26 `a2417ee` 實例）。
 - **commit 落點**（commit 後必跑，結果要進出口那一句）：在剛 commit 的那個 repo 跑。先取分發分支的**實名**，再拿它去驗——不要寫死 `main`（本機預設可能叫 `master`）：
 
   ```bash
