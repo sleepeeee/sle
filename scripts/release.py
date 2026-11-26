@@ -275,7 +275,7 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
             if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
                 errs.append(f"無法比對推送範圍 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]}（{r.stderr.strip()[:80]}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
                 break
-            files = [f for f in r.stdout.split("\0") if f and DIST_RE.match(f)]
+            files = [f for f in r.stdout.split("\0") if f and (DIST_RE.match(f) or f in VERSIONED or f in (MARKETPLACE, ".mcp.json"))]  # manifest 與 .mcp.json 也會被宿主載入
             if not files:
                 break
             note = git("notes", "--ref=sle-land", "show", cur, cwd=cwd)
@@ -287,6 +287,8 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
                 errs.append(f"{cur[:7]} 的 land 留痕沒有 base（舊版或手寫），無法確認前面的提交也經過 land；請重新 land")
                 break
             cur = m.group(1)
+        else:  # 鏈長超過上限（含 note 互指成環）：fail closed
+            errs.append("land 留痕鏈超過 100 段或成環，無法確認；請重新 land")
     why = os.environ.get("SLE_ALLOW_UNLANDED_PUSH", "").strip()
     if errs and why:
         print(f"[release] 旁路推送守門：{why}", file=sys.stderr)
@@ -505,6 +507,14 @@ def land_self_check() -> None:
         assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j：tip 有 note 但沒 base，不得遮住前面未 land 的 dist 提交"
         git("notes", "--ref=sle-land", "add", "-f", "-m", f"pin=fake; base={g('rev-parse', 'HEAD~1').stdout.strip()}", dtip, cwd=main)
         assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j2：base 接到的下一段（evil）沒有留痕，仍要擋"
+        # L10l：只改 manifest（不在 skills/scripts… 底下）也算動了可分發檔；note 互指成環要 fail closed
+        g("reset", "-q", "--hard", remote0)
+        (main / "plugin.json").write_text(json.dumps({**json.loads((main / "plugin.json").read_text(encoding="utf-8")), "description": "手改"}), encoding="utf-8")
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "manifest-only")
+        mtip = g("rev-parse", "HEAD").stdout.strip()
+        assert check_push([f"refs/heads/main {mtip} refs/heads/main {remote0}"], main), "L10l：只改 manifest 沒有留痕必須擋"
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"loop; base={mtip}", mtip, cwd=main)
+        assert check_push([f"refs/heads/main {mtip} refs/heads/main {remote0}"], main), "L10l2：留痕 base 指回自己（成環）必須 fail closed"
         # L10k：把 skills/ 的檔改名搬到 docs/：--name-only 只會列新路徑，--no-renames 才看得到舊路徑被刪
         g("reset", "-q", "--hard", remote0)
         (main / "skills" / "mv.md").write_text("m", encoding="utf-8"); g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "addmv")

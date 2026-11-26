@@ -28,8 +28,8 @@ TOP_FILES = R.VERSIONED + (R.MARKETPLACE, "hooks.json")
 OVERRIDES = {"agy": {"hooks/hooks.json": "hooks/gemini-hooks.json"}, "gemini": {"hooks/hooks.json": "hooks/gemini-hooks.json"}}
 HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
              "agy": "hooks.json", "gemini": "hooks/hooks.json"}
-SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".js", ".mjs", ".toml", ".yaml", ".yml")
-SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node_modules", ".git")
+SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".bat", ".cmd", ".js", ".mjs", ".toml", ".yaml", ".yml")  # 比對時副檔名轉小寫
+SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node_modules", ".git", ".sle")  # .sle＝宿主複製時帶進來的發布狀態檔，不是原始碼
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
@@ -75,13 +75,11 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
     res["junk"] = [j for j in JUNK_TOP if (root / j).exists()]
     # 供應鏈溯源：宿主副本裡有「來源 commit 沒有」的原始碼檔＝未發布程式正在被載入（directory-source 整目錄複製工作樹會夾帶未追蹤檔）
     tracked = set(R.gz("ls-tree", "-r", "--name-only", rev, cwd=cwd))
-    for top in ("skills", "scripts", "hooks", "prompts", "templates", "commands", "agents"):
-        base = root / top
-        if base.is_dir():
-            for f in base.rglob("*"):
-                rel = f.relative_to(root).as_posix()
-                if f.is_file() and f.suffix in SRC_EXT and not any(d in rel.split("/") for d in SKIP_DIRS) and rel not in tracked:
-                    res["extra"].append(rel)
+    for f in root.rglob("*"):  # 整個安裝根都掃（含根目錄的 .mcp.json、evil.py、.claude-plugin/*.json），不只 dist 目錄
+        rel = f.relative_to(root).as_posix()
+        parts = rel.split("/")
+        if f.is_file() and f.suffix.lower() in SRC_EXT and not any(d in parts[:-1] for d in SKIP_DIRS)                 and parts[0] not in JUNK_TOP and rel not in tracked and rel not in over:
+            res["extra"].append(rel)
     try:
         inst_v = json.loads((root / R.VERSIONED[0]).read_text(encoding="utf-8"))["version"]
     except (OSError, ValueError, KeyError):
@@ -389,6 +387,16 @@ def self_check() -> None:
         assert r["claude"]["installed"]["extra"] == ["scripts/rogue.py"] and r["claude"]["installed"]["status"] == "fail", f"V5b 未發布原始碼進宿主要失敗（快取目錄不算）：{r['claude']['installed']}"
         st = load_state()
         assert st["installed"]["claude"]["status"] == "fail", "V6 狀態要落盤"
+        # V5c：其他都乾淨時，只多一個未發布檔，l1 也必須 fail（V5b 的宿主同時缺檔，測不到 extra 本身對 status 的影響）
+        (roots["claude"] / "skills/ship/SKILL.md").write_bytes(R.git_bytes("show", "HEAD:skills/ship/SKILL.md", cwd=cwd))
+        (roots["claude"] / "scripts/rogue.py").unlink()
+        assert l1("claude", roots["claude"], cwd, version)["status"] == "ok", "V5c：還原後應全綠"
+        for bad in ("evil.py", ".mcp.json", ".claude-plugin/evil.json", "scripts/Rogue.PY", "scripts/r.bat"):
+            (roots["claude"] / bad).write_text("x", encoding="utf-8")
+            assert l1("claude", roots["claude"], cwd, version)["status"] == "fail", f"V5c：{bad} 夾帶必須 fail"
+            (roots["claude"] / bad).unlink()
+        assert l1("claude", roots["claude"], cwd, version)["status"] == "ok", "V5c：清掉後回到 ok"
+        (roots["claude"] / "skills/ship/SKILL.md").unlink()  # 還原 V3 的缺檔，後面 V7 要 claude 仍壞
         # V7 只修好 codex，retry-failed 只重跑壞的宿主（claude 仍壞）
         (roots["codex"] / "scripts/council.py").write_bytes(R.git_bytes("show", "HEAD:scripts/council.py", cwd=cwd))
         r = run(retry=True)
