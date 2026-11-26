@@ -181,13 +181,13 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 **暫時性橋接錯誤**：ChatGPT 後端回 `http_429`／5xx、橋接逾時這類暫時性錯誤，`collect` 先回 `PENDING`（連續 3 次才記 `unavailable`）；已記 `unavailable` 的派發，回覆其實可能早就好了，用 `collect --retry` 重新收回。補證送出遇暫時性錯誤同理：回 `RETRY_LATER`，不終結。
 
-**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，且只能開一次、不可倒退：`supplement --phase cross_review --evidence-file <對方席位的結論>`。辯論的 log 列記成 `cross_review_ok`／`cross_review_failed`，不算成第二筆席位成功；辯論的結果另存 `cross_final`，**首輪終態與 `status` 顯示都不被辯論失敗改寫**；辯論送不出去只回 `UNAVAILABLE`。補證與辯論送出前若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`，讀過再帶 `--ack-human`；沒有明確送出就整個轉移退回、不計補證次數；送達未確認則視同已補證（次數、世代、期限都已轉移），直接 `collect` 對帳。補證回程必須回顯 `supplement_id`，不符判 `INVALID`。
+**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，且只能開一次、不可倒退：`supplement --phase cross_review --evidence-file <對方席位的結論>`。辯論的 log 列記成 `cross_review_ok`／`cross_review_failed`，不算成第二筆席位成功；辯論的結果另存 `cross_final`，**首輪終態與 `status` 顯示都不被辯論失敗改寫**；辯論送不出去只回 `UNAVAILABLE`。補證送出途中被殺（意圖已落地、橋接回覆沒記下）時，重跑 `supplement` **預設視同已送出未確認**（橋接沒有以 `supplement_id` 去重，貿然重送會產生兩則補證）：先 `collect` 對帳，確定沒送達才加 `--resend` 退回重送。補證與辯論送出前若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`，讀過再帶 `--ack-human`；沒有明確送出就整個轉移退回、不計補證次數；送達未確認則視同已補證（次數、世代、期限都已轉移），直接 `collect` 對帳。補證回程必須回顯 `supplement_id`，不符判 `INVALID`。
 
 **退出碼只用來分三類**（參數錯誤、參數檔讀不到也走 4，輸出 JSON `ERROR`）：0＝可以往下走；3＝要處理（`INCOMPLETE`／`INVALID`／`UNAVAILABLE`／`ENV_ERROR` 走降級；`RETRY_LATER`／`BUSY`／`ACK_PENDING` 是重跑，不是降級——以 `outcome` 為準，別只看退出碼）；4＝呼叫端自己的錯；2＝`HUMAN_INPUT`（或沒給參數印用法）。
 
 **`RESULT_LOST` 與研究帳本（已決定的取捨）**：此時 log 仍有該派發的 `ok` 列，帳本照「席位完成」計；這是正式接受的語意（帳本只做機器旁證，不讀報告）。結論必須實際取得由主代理負責：收到 `RESULT_LOST` 就要重派新對話，新派發自己的 `ok` 列才是可用結論，不得拿舊派發的結論或把它當已有可用結論。
 
-**收尾前**：跑 `status`，已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
+**收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
 **降級**：第三席失敗**不阻塞整輪**，也不計入 `PAUSE`：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派一次新對話。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
 
