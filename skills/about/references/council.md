@@ -76,20 +76,13 @@ codex 臂未 pin 模型時走自動降級階梯（依 `--tier`：normal＝Terra(
 
 **claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `--model sonnet --effort high`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `TIERS` 表的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
 
-**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶會在 stderr 印 `[TIER-DEFAULTED]` 提醒、再用 `normal`。對照表在 `council_arms.py` 的 `TIERS`（模型名只放那裡）：
+**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶會在 stderr 印 `[TIER-DEFAULTED]` 提醒、再用 `normal`。各 tier 實際派哪個模型**只寫在 `council_arms.py` 的 `TIERS`**；要看就跑 `council.py --quota`，輸出的 `tiers` 欄由 `TIERS` 直接算出（本文件刻意不抄模型名：2026-11-26 一次換模型要同步約 20 處）。原則：hard 用最強模型與較高思考，easy／saver 用便宜模型（codex 開滿思考），claude 四級同模型、只調思考程度。
 
-| tier | codex | claude | gemini（agy，思考程度是模型名後綴） |
-|---|---|---|---|
-| easy | luna/max → terra/high | sonnet/medium | hydrogen-high |
-| normal | terra/high → luna/max | sonnet/high | hydrogen-xhigh |
-| hard | sol/high → terra/high | sonnet/xhigh | neon-high |
-| saver | luna/max → terra/high | sonnet/medium | hydrogen-high（明指相容用；不依低額度自動選用） |
-
-gemini 依題目難度明指模型（使用者 2026-11-26 定案）。所有 `gemini-*` 共用 Gemini Models 一池（本機 `agy /quota` 實測只剩 Gemini Models 與 Claude and GPT models 兩池；Argon 與 3.8 Flash 官方標 2026-11-30 下架）；Gemini 池低於 30% 只提醒，仍依難度選首選，池耗盡或撞額度牆才換池，而同池的 gemini 不互為後備，唯一後備是 `claude-sonnet-5-5-high`。
-- `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回——claude 用 `sonnet/xhigh`、gemini 用 `gemini-4-neon-high`、codex 用 `gpt-6.1-sol/high`（備援 Terra/high）。easy 用 `luna/max`（便宜模型開滿思考）、normal 用 `terra/high`。
-- `easy`：單檔小改、文件或文案、機械式重構、純確認事實——claude 降低思考，gemini 使用 `gemini-4-hydrogen-high`，codex 用便宜的 luna 但開滿 `max`，省額度。
+gemini 依題目難度明指模型。所有 `gemini-*` 共用 Gemini Models 一池；Gemini 池低於 30% 只提醒，仍依難度選首選，池耗盡或撞額度牆才換池，而同池的 gemini 不互為後備，唯一後備是 `GEMINI_FALLBACK`（claude 家族，同源席位）。
+- `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回。
+- `easy`：單檔小改、文件或文案、機械式重構、純確認事實，省額度。
 - 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
-- 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。`SLE_GEMINI_MODEL` 非空會把 gemini 的**首選**釘死（分級失效），撞額度牆時仍會換到後備（只剩 `claude-sonnet-5-5-high`）；**不得常駐**（2026-11-26 實測：它曾常駐為 `gemini-3.8-flash-high`，近 3 天 102 次派臂全被釘在 flash、`--tier` 對 gemini 臂形同不存在，已刪除），只供臨時測試。**已開啟的行程不會因刪登錄檔而丟掉舊值**，須重啟宿主視窗，或在派臂命令前顯式清空（bash：`SLE_GEMINI_MODEL= python …`；PowerShell：`$env:SLE_GEMINI_MODEL=''; python …`）。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。
+- 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。`SLE_GEMINI_MODEL` 非空會把 gemini 的**首選**釘死（分級失效），撞額度牆時仍會換到後備；**不得常駐**（2026-11-26 實測：它曾常駐為一個舊 flash 代號，近 3 天 102 次派臂全被釘在 flash、`--tier` 對 gemini 臂形同不存在，已刪除），只供臨時測試。**已開啟的行程不會因刪登錄檔而丟掉舊值**，須重啟宿主視窗，或在派臂命令前顯式清空（bash：`SLE_GEMINI_MODEL= python …`；PowerShell：`$env:SLE_GEMINI_MODEL=''; python …`）。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。
 
 **依剩餘額度選模型（派臂前先跑一次）**：
 
@@ -105,11 +98,11 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 來源與限制：codex 讀本機最新 session 的快照，取 primary／secondary 兩個視窗較緊的，視窗的 `resets_at` 已過就視為已重置（附 `age_s`，是上次用 codex 時的值，過舊就當參考）；agy 用 `agy -p "/quota" --output-format json`（在 **Git Bash 手打要加 `MSYS_NO_PATHCONV=1`**，否則 `/quota` 被改成 `C:/Program Files/Git/quota` 當一般文字送給模型）。
 
-**agy 的額度分兩個互相獨立的群組**：Gemini Models（所有 `gemini-*`，含 Hydrogen、Neon）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組；同一群組內的模型共用額度，所以同池換模型沒有意義。Gemini 席位先依難度選首選，已耗盡或撞額度牆才換其他群組；需要明指時用 `--model <代號>`（代號用 `agy models` 查）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」。**兩種開車情形都同源**：Claude 開車時它與主駕駛同源、不算獨立視角，不得當作異質席位放行依據；Codex 開車時另一席本來就是 claude 臂（sonnet），gemini 席退到 `claude-sonnet-5-5-high` 就成了**雙席皆 Claude 家族**，同樣須標明「雙席同源」、不得宣稱異質雙臂，並做共享盲點自問、在交接揭露。
+**agy 的額度分兩個互相獨立的群組**：Gemini Models（所有 `gemini-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組；同一群組內的模型共用額度，所以同池換模型沒有意義。Gemini 席位先依難度選首選，已耗盡或撞額度牆才換其他群組；需要明指時用 `--model <代號>`（代號用 `agy models` 查）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」。**兩種開車情形都同源**：Claude 開車時它與主駕駛同源、不算獨立視角，不得當作異質席位放行依據；Codex 開車時另一席本來就是 claude 臂（sonnet），gemini 席退到 claude 後備就成了**雙席皆 Claude 家族**，同樣須標明「雙席同源」、不得宣稱異質雙臂，並做共享盲點自問、在交接揭露。
 
 **派臂時 `council.py` 會在 stderr 主動印出（不必記得先跑 `--quota`）**：`[TIER-DEFAULTED]`（你沒帶 `--tier`，附判斷準則）、`[PLAN: <arm> tier=…]`（這次實際會用的模型階梯）、`[QUOTA: …]`（該臂剩餘額度）、`[QUOTA-LOW]`（codex <50% 且 tier 不是 saver／easy 時建議 saver；gemini 只提醒低額度池名與百分比）、`[MODEL-STALE]`（同系列有更新版模型，請更新 `TIERS`）、`[MODEL-OLDGEN]`（同廠牌有更新一代；用在 saver 是刻意的）、`[MODEL-UNAVAILABLE]`（僅 Gemini 臂：tier 表或後備引用的模型已不在 `agy models` 清單，請更新 `TIERS`；codex 清單只含互動選單可見的模型，不判）。`--quota` 的 `models` 欄一次列出所有寫死模型的世代檢查（對照 `agy models` 與 `~/.codex/models_cache.json`）。**看到這些行就照做：`[TIER-DEFAULTED]` 要補判斷難度重派，`[MODEL-STALE]`、`[MODEL-UNAVAILABLE]` 要回報給使用者。**
 
-**gemini 臂自動換額度群組（2026-11-07 起寫在程式裡）**：`council.py --arm gemini` 派出前自動 `/quota`，跳過剩餘 ≤1% 的群組，撞額度牆（訊息含 `quota`／`429`／`rate limit`／`usage_limit`／`credits balance`／`RESOURCE_EXHAUSTED`）時自動換下一個**不同額度群組**的模型（順序：首選 → `claude-sonnet-5-5-high`（唯一後備，不含 gpt；同池 gemini 不互為後備）；`--model gpt-*` 或環境變數 pin gpt 一律拒絕），stderr 會印 `[QUOTA-SWITCH: gemini]`；`SLE_GEMINI_AUTO_SWITCH=0` 可關（gpt 禁令不受影響）。起因：實測 agent 跑了 `--quota` 卻沒帶 `--model`、撞牆直接派子代理，文字規則不可靠。codex／claude 臂沒有自動換（codex 兩級共用同一個額度），仍照下段處置。
+**gemini 臂自動換額度群組（2026-11-07 起寫在程式裡）**：`council.py --arm gemini` 派出前自動 `/quota`，跳過剩餘 ≤1% 的群組，撞額度牆（訊息含 `quota`／`429`／`rate limit`／`usage_limit`／`credits balance`／`RESOURCE_EXHAUSTED`）時自動換下一個**不同額度群組**的模型（順序：首選 → `GEMINI_FALLBACK`（唯一後備，不含 gpt；同池 gemini 不互為後備）；`--model gpt-*` 或環境變數 pin gpt 一律拒絕），stderr 會印 `[QUOTA-SWITCH: gemini]`；`SLE_GEMINI_AUTO_SWITCH=0` 可關（gpt 禁令不受影響）。起因：實測 agent 跑了 `--quota` 卻沒帶 `--model`、撞牆直接派子代理，文字規則不可靠。codex／claude 臂沒有自動換（codex 兩級共用同一個額度），仍照下段處置。
 
 **撞額度牆時的處置**：臂回 429／`quota reached`／`credits balance too low`／`usage_limit`／`RESOURCE_EXHAUSTED` 等失敗診斷時，不原樣重跑同一支指令。Gemini 預設已自動跳過耗盡的池並在撞牆時換池；檢查逐級摘要，若允許的候選已試完，不要再手動重派那些已撞牆的池，依席位規則補位。若 `SLE_GEMINI_AUTO_SWITCH=0` 或另有未嘗試的允許池，先查 `--quota`，確認其他池仍可用或額度未知，再以 `--model` 明指該池；不得重試已撞牆的池。Gemini 改用 agy 的 `claude-*` 須標明同源，禁止 `gpt-*`。Codex／Claude 沒有同臂自動換池；Codex 階梯共用帳號額度，撞牆不靠換模型解決，依席位規則補位。
 

@@ -21,7 +21,7 @@
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不 commit／archive，花錢計算只在出發前簽好的條件式起跑單內），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**，五份檔案一起改：`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、`gemini-extension.json`、根 `plugin.json`（四份帶 `version` 欄位）與 `.claude-plugin/marketplace.json`（無 `version` 欄位，但 description 掛著版本字串，不同步會誤導 `codex plugin list`）。「四份彼此一致」不等於做完——**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當 cache key（`~/.codex/plugins/cache/sle/sle/<version>/`），版本號沒動就判定「已是最新」直接跳過，內容改了也永遠拉不到。2026-08-28 的 F117（`89d9e89`，把雙臂監看與分診內嵌進四個 caller skill）只改 skill 內容沒 bump，Codex 與 AGY 一路停在 8/23 的 `26f8b9b`，隔天才發現。
+修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊四份 `version` 與六處 description；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
 
 要真的發布到四宿主時讀 `RELEASE.md`（比 hash、各宿主快取與 staging、hook schema 分流都在那邊；本檔只留必須常駐的邊界）。
 
@@ -36,6 +36,7 @@ python scripts/lit_openalex.py --selfcheck
 python scripts/prepend_log.py --self-check
 python scripts/check_goal_ledger.py --self-check
 python scripts/wait_council.py --self-check
+python scripts/release.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python hooks/test_openspec_scaffold_guard.py
 python hooks/test_post_tool_use_index.py

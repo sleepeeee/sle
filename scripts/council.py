@@ -4390,7 +4390,7 @@ def main() -> int:
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
                     help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；非 Gemini 臂剩餘額度 <50%% 時建議 saver，Gemini 僅提醒；saver "
-                         "時用較便宜的模型（codex 開滿思考；各臂實際模型見 council.md）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
+                         "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
@@ -4408,6 +4408,7 @@ def main() -> int:
     if a.quota:
         _rep = council_arms.quota_report()
         _rep["models"] = council_arms.models_report()
+        _rep["tiers"] = council_arms.tiers_report()
         print(json.dumps(_rep, ensure_ascii=False, indent=2))
         return EXIT_OK
     tier_defaulted = a.tier is None

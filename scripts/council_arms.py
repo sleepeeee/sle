@@ -281,6 +281,7 @@ TIERS = {
     # 3.8 flash 於 2026-11-30 下架；agy /quota 只剩 Gemini Models（所有 gemini-*）與 Claude and GPT models 兩池。
     "saver":  {"claude": ("sonnet", "medium"), "codex_ladder": _LADDER_CHEAP, "gemini": "gemini-4-hydrogen-high"},
 }
+GEMINI_FALLBACK = "claude-sonnet-5-5-high"  # gemini 臂唯一後備（同池 gemini 不互為後備）
 
 # 主 agent 查完 `--quota` 後可用 `--model`／`--effort` 明指。claude 走這兩個全域；codex 的 effort 走
 # CODEX_CLI_EFFORT（`_ladder_rungs_for` 用它蓋過階梯自帶值）、模型由 main() 設 SLE_CODEX_MODEL（等同 pin）；
@@ -447,7 +448,7 @@ def _gemini_expand(rungs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     ponytail: 後備清單手維護，新模型上線要手改；查不到額度時不過濾（寧可多試一級）。"""
     if not GEMINI_AUTO_SWITCH:
         return rungs
-    pool = ["claude-sonnet-5-5-high"]
+    pool = [GEMINI_FALLBACK]
     cands: list[str] = []
     for m in [rungs[0][0] if rungs else ""] + pool:
         if m.lower().startswith("gpt"):
@@ -529,9 +530,17 @@ def models_report() -> dict:
     """`--quota` 附帶：目前寫死在程式裡的模型，逐一對照本機實際清單（unavailable／stale／older-generation 才列出；codex 不判 unavailable）。"""
     av = _available_models()
     codex = list(dict.fromkeys([m for m, _ in DEFAULT_MODEL_LADDER] + [m for t in TIERS.values() for m, _ in (t["codex_ladder"] or [])]))
-    gem = list(dict.fromkeys([t["gemini"] for t in TIERS.values() if t["gemini"]] + ["claude-sonnet-5-5-high"]))
+    gem = list(dict.fromkeys([t["gemini"] for t in TIERS.values() if t["gemini"]] + [GEMINI_FALLBACK]))
     return {"codex": models_check(codex, av["codex"], check_unavailable=False), "gemini": models_check(gem, av["gemini"]),
             "note": "空陣列＝沒發現問題，或模型清單查不到（agy 不在／查詢失敗／codex 快取不可讀時也是空，不代表已確認）；unavailable＝代號已不在清單（請更新 TIERS）；stale＝同系列有更新版（請更新 TIERS）；older-generation＝同廠牌有更新一代"}
+
+
+
+def tiers_report() -> dict:
+    """`--quota` 附帶：各 tier 實際會派的模型（由 TIERS 直接算出；文件不抄模型名，一律指向這裡）。"""
+    return {tier: {"codex": [f"{m}/{e}" for m, e in (t["codex_ladder"] or DEFAULT_MODEL_LADDER)],
+                   "claude": "/".join(t["claude"] or (CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT)),
+                   "gemini": [t["gemini"], GEMINI_FALLBACK]} for tier, t in TIERS.items()}
 
 
 def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
