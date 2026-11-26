@@ -804,6 +804,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     save_state(cwd, st)
     res = _clean(bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660))
     st["conv_url"] = res.get("conv_url")
+    if res.get("message_id"):
+        st["send_message_id"] = res["message_id"]  # binding_not_saved 時橋接沒記到 seen：之後用 --conv 首讀要以它當基線，不吞插話
     if res.get("status") != "sent":
         err = str(res.get("error", ""))
         unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
@@ -823,6 +825,11 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
 def _ref(st: dict) -> list[str]:
     """橋接用哪個把手指到這個對話：預設 topic；橋接當初沒能寫下綁定時（binding_not_saved）改用 conv_url。"""
     return ["--conv", st["conv_url"]] if st.get("topic_unbound") and st.get("conv_url") else ["--topic", st["topic"]]
+
+
+def _read_argv(st: dict, wait_min) -> list[str]:
+    base = ["--baseline-id", st["send_message_id"]] if st.get("topic_unbound") and st.get("send_message_id") else []
+    return ["read", *_ref(st), "--wait-min", str(wait_min), *base]
 
 
 def _ack(st: dict, rid: str | None, ids: list[str]) -> bool:
@@ -927,11 +934,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
         return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="abandoned_by_caller")
     req = st["request"]
-    res = _clean(bridge(["read", *_ref(st), "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240))
+    res = _clean(bridge(_read_argv(st, a.wait_min), st["bridge_cwd"], a.wait_min * 60 + 240))
     if res.get("status") == "error" and "未綁定" in str(res.get("error", "")) and st.get("conv_url") and not st.get("topic_unbound"):
         st["topic_unbound"] = True  # 橋接當初沒能寫下 topic 綁定：改用 conv_url 讀（之後的 ack、補證也用它）
         save_state(cwd, st)
-        res = _clean(bridge(["read", *_ref(st), "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240))
+        res = _clean(bridge(_read_argv(st, a.wait_min), st["bridge_cwd"], a.wait_min * 60 + 240))
     s, rid = res.get("status"), res.get("reply_id")
     late = time.time() > st["deadline"]
     if s != "error" and st["read_errors"]:
@@ -1175,7 +1182,7 @@ def _orphan_bridge(cwd: Path, did: str):
     try:
         rec = json.loads(p.read_text(encoding="utf-8"))
         age = time.time() - float(rec.get("t", 0))
-        if rec.get("pid") is None and age < 300:
+        if rec.get("pid") is None and age < 1800:
             return -1  # 啟動中就被殺、pid 沒落地：保守當成可能有孤兒，5 分鐘內擋著
         if age < 7200 and _pid_alive(rec.get("pid")):
             return rec["pid"]
@@ -1214,11 +1221,9 @@ def _with_lock(fn):
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
                         "holder_pid": _holder_pid(Path(a.cwd), a.dispatch_id)}, 3
             pid = _orphan_bridge(Path(a.cwd), a.dispatch_id)
-            if pid and (fn is _supplement or getattr(a, "retry", False)):  # 會改遠端狀態的操作：上一個橋接行程還在跑就先別動
+            if pid:  # 上一個橋接行程可能還在跑：任何會呼叫橋接的操作都先別動（普通 collect 也會經由橋接改綁定檔、消費插話）
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "orphan_bridge_still_running", "holder_pid": pid,
                         "note": "上次被強殺時橋接行程可能還活著（pid＝-1 表示啟動中就被殺、pid 沒落地），可能還會送出訊息；先確認該 pid 真的是橋接行程（命令列含 gpt_consult／ego-browser，pid 可能被別的程式重用），確定它已不存在就刪掉 <id>.bridge，再重跑"}, 3
-            if pid:  # 只讀的普通 collect 照跑，但不追蹤：否則新的橋接呼叫會覆蓋、結束後還會刪掉孤兒的標記，守門就失效
-                return fn(a)
             with _tracking_bridge(Path(a.cwd), a.dispatch_id):
                 return fn(a)
     return run
@@ -2188,7 +2193,7 @@ def _self_check() -> int:
             orphan.wait()
             out, code = sup(did)
             assert out["outcome"] == "SENT" and not state_file(cwd, did).with_suffix(".bridge").exists(), out
-            # 3AD 啟動中被殺（pid 沒落地）：5 分鐘內保守擋 supplement；普通 collect 不追蹤、不覆蓋也不刪孤兒標記
+            # 3AD 啟動中被殺（pid 沒落地）：30 分鐘內保守擋 supplement 與 collect；不覆蓋也不刪孤兒標記
             did = started()
             rd("r120", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
             col(did)
@@ -2198,11 +2203,12 @@ def _self_check() -> int:
             assert out["outcome"] == "BUSY" and out["holder_pid"] == -1, out
             before_mark = mark.read_bytes()
             script["read"] = {"status": "pending"}
-            assert col(did)[0]["outcome"] == "PENDING" and mark.read_bytes() == before_mark, "普通 collect 不得動孤兒標記"
-            old_mark = {"pid": None, "t": time.time() - 400}
+            o_, c_ = col(did)
+            assert o_["outcome"] == "BUSY" and c_ == 3 and mark.read_bytes() == before_mark, "孤兒（含啟動中）時普通 collect 也 BUSY，且不得動標記"
+            old_mark = {"pid": None, "t": time.time() - 1900}
             mark.write_text(json.dumps(old_mark), encoding="utf-8")
-            assert _orphan_bridge(cwd, did) is None, "啟動中標記過了 5 分鐘不再擋"
-            # 3AE 真的走 _bridge_run：孤兒活著時，普通 collect 呼叫真橋接，孤兒標記仍在且內容不變
+            assert _orphan_bridge(cwd, did) is None, "啟動中標記過了 30 分鐘不再擋"
+            # 3AE 真的走 _bridge_run：孤兒活著時，collect 直接 BUSY，孤兒標記仍在且內容不變
             orphan2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
             mark.write_text(json.dumps({"pid": orphan2.pid, "t": time.time()}), encoding="utf-8")
             fb_dir = Path(td) / "fakebridge"
@@ -2213,7 +2219,7 @@ def _self_check() -> int:
             bridge = _bridge_run
             try:
                 before_mark = mark.read_bytes()
-                assert col(did)[0]["outcome"] == "PENDING" and mark.exists() and mark.read_bytes() == before_mark, "3AE 真橋接呼叫不得覆蓋或刪孤兒標記"
+                assert col(did)[0]["outcome"] == "BUSY" and mark.exists() and mark.read_bytes() == before_mark, "3AE 孤兒活著時不呼叫橋接，標記不變"
             finally:
                 bridge = saved_bridge
                 os.environ.pop("SLE_GPT_BRIDGE", None)
@@ -2255,6 +2261,7 @@ def _self_check() -> int:
             assert out["outcome"] == "COMPLETE", out
             assert load_state(cwd, did)["topic_unbound"] and any(c[0] == "read" and "--conv" in c for c in seen_calls), seen_calls
             assert any(c[0] == "done" and "--conv" in c and "--topic" not in c for c in seen_calls), "ack 也要改用 --conv"
+            assert any(c[0] == "read" and "--baseline-id" in c and c[c.index("--baseline-id") + 1] == "m1" for c in seen_calls), "M-1 首讀要帶 baseline"
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
