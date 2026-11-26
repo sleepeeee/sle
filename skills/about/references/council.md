@@ -163,7 +163,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
-| `SENT` | 已送出（`send_unconfirmed` 表示送達未確認） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
+| `SENT` | 已送出（`send_unconfirmed` 表示送達未確認：橋接帶 `conv_url` 的錯誤，或逾時、無輸出這類送出狀態未知的錯誤；補證中途被殺時重跑 `supplement` 會退回未送出的那一則再送） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
 | `PENDING` | 還在想 | 再 `collect`，不重派 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
@@ -177,13 +177,13 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 | `ENV_ERROR`（exit 3） | 環境故障（fetch 逾時、檔案或 state 損毀） | 當席位不可用走降級；state 損毀要先看是不是殘檔 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計；結論取不到（上次輸出前被中斷）時加 `collect --replay` 重播 |
 
-驗證與資料保存：只認 `dispatch_id` 相符、身分欄位回顯正確、引用都在授權的 (repo, SHA) 內且查得到（被審倉庫與本機有 git 的契約倉庫：path 必須是 blob、行號不得超過檔案行數；本機查不到的倉庫標為未驗證，不當成已核實）的合格回程（逐條規則只在 council-web-v1.md；合格只證明有結構、引用查得到，不證明席位真的讀懂，抽查仍是主代理的事）；回覆原文、終態、待 ack、待寫的 log 列**同一次存檔**，之後才寫 log、才向橋接 ack；任何一步被中斷，下次 `collect` 補寫 log、補 ack 並重播（log 以 `ts` 去重，所以補寫是冪等的）；`SLE_COUNCIL_TRACE=0` 時不留原文與 trace，只留 sha256（補 ack 時改重讀同一則並核對雜湊）。log 每列的 `ts` 與 CLI 臂同義＝派發時間（`ts + elapsed_s` ＝完成時間，研究帳本靠它），同派發各列的 `ts` 以微秒錯開避免被 `--merge-log` 去重吃掉；`started`／`finished_at` 另給明確時間。
+驗證與資料保存：只認 `dispatch_id` 相符、身分欄位回顯正確、引用都在授權的 (repo, SHA) 內且查得到（被審倉庫與本機有 git 的契約倉庫：path 必須是 blob、行號不得超過檔案行數；本機查不到的倉庫，回報的 `warnings` 帶 `refs_unverified:<數量>`，主代理不可把這些引用當成已核實）的合格回程（逐條規則只在 council-web-v1.md；合格只證明有結構、引用查得到，不證明席位真的讀懂，抽查仍是主代理的事）；回覆原文、終態、待 ack、待寫的 log 列**同一次存檔**，之後才寫 log、才向橋接 ack；任何一步被中斷，下次 `collect` 補寫 log、補 ack 並重播（log 以 `ts` 去重，所以補寫是冪等的）；`SLE_COUNCIL_TRACE=0` 時不留原文與 trace，只留 sha256（補 ack 時改重讀同一則並核對雜湊）。log 每列的 `ts` 與 CLI 臂同義＝派發時間（`ts + elapsed_s` ＝完成時間，研究帳本靠它），同派發各列的 `ts` 以微秒錯開避免被 `--merge-log` 去重吃掉；`started`／`finished_at` 另給明確時間。
 
 **暫時性橋接錯誤**：ChatGPT 後端回 `http_429`／5xx、橋接逾時這類暫時性錯誤，`collect` 先回 `PENDING`（連續 3 次才記 `unavailable`）；已記 `unavailable` 的派發，回覆其實可能早就好了，用 `collect --retry` 重新收回。補證送出遇暫時性錯誤同理：回 `RETRY_LATER`，不終結。
 
 **交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，且只能開一次、不可倒退：`supplement --phase cross_review --evidence-file <對方席位的結論>`。辯論的 log 列記成 `cross_review_ok`／`cross_review_failed`，不算成第二筆席位成功；辯論的結果另存 `cross_final`，**首輪終態與 `status` 顯示都不被辯論失敗改寫**；辯論送不出去只回 `UNAVAILABLE`。補證與辯論送出前若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`，讀過再帶 `--ack-human`；沒有明確送出就整個轉移退回、不計補證次數；送達未確認則視同已補證（次數、世代、期限都已轉移），直接 `collect` 對帳。補證回程必須回顯 `supplement_id`，不符判 `INVALID`。
 
-**退出碼只用來分三類**：0＝可以往下走；3＝要處理（`INCOMPLETE`／`INVALID`／`UNAVAILABLE`／`ENV_ERROR` 走降級；`RETRY_LATER`／`BUSY`／`ACK_PENDING` 是重跑，不是降級——以 `outcome` 為準，別只看退出碼）；4＝呼叫端自己的錯；2＝`HUMAN_INPUT`（或沒給參數印用法）。
+**退出碼只用來分三類**（參數錯誤、參數檔讀不到也走 4，輸出 JSON `ERROR`）：0＝可以往下走；3＝要處理（`INCOMPLETE`／`INVALID`／`UNAVAILABLE`／`ENV_ERROR` 走降級；`RETRY_LATER`／`BUSY`／`ACK_PENDING` 是重跑，不是降級——以 `outcome` 為準，別只看退出碼）；4＝呼叫端自己的錯；2＝`HUMAN_INPUT`（或沒給參數印用法）。
 
 **`RESULT_LOST` 與研究帳本（已決定的取捨）**：此時 log 仍有該派發的 `ok` 列，帳本照「席位完成」計；這是正式接受的語意（帳本只做機器旁證，不讀報告）。結論必須實際取得由主代理負責：收到 `RESULT_LOST` 就要重派新對話，新派發自己的 `ok` 列才是可用結論，不得拿舊派發的結論或把它當已有可用結論。
 

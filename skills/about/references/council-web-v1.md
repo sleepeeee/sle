@@ -35,7 +35,7 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 | `contracts_read` | 實際讀取的契約引用物件陣列（`repo`、`sha`、`path`）；COMPLETE 必填，且必須含 `sle_repo`@`sle_sha` 的引用 |
 | `coverage` | COMPLETE 必填：`checked`（非空字串陣列，每項不得是占位值：空白、純標點、同字元重複、`N/A`／`TBD`／`none`／`無`／`暫無資料`…；短但有意義的 `src`、`契約` 可以）、`not_checked`、`limitations`（字串陣列，可空） |
 | `evidence_requests` | NEED_EVIDENCE 時必填非空，列出要什麼與為什麼 |
-| `report_markdown` | 完整繁體中文報告（COMPLETE 至少 50 字） |
+| `report_markdown` | 完整繁體中文報告（COMPLETE 至少 50 字，且不得幾乎只有重複字元） |
 | `score`、`verdict` | review 的 COMPLETE 必須有 0–10 的 `score`；drift_hunt／muse 的 `score`、`verdict` 必須是 null |
 | `findings` | 已核實發現陣列；每條有 `title`、`evidence`；review 另要 `severity`（`Critical`／`Major`／`Minor`，不分大小寫與前後空白） |
 | `strategic_findings` | drift_hunt 的高層漂移（使命、架構、策略、研究方向、證據層級）；COMPLETE 必須是 list |
