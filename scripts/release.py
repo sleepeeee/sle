@@ -241,11 +241,15 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; source={source}", new, cwd=cwd)
+    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。留痕失敗也要照樣同步，否則工作樹停在舊樹、下次提交會還原這次整合
+    sync_bad = bool(wt) and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
+    msgs = []
     if nr.returncode != 0:  # 不可靜默：沒留痕的 tip 之後會被 pre-push 擋，使用者要知道為什麼
-        return 4, f"{target} 已前進到 {new[:7]}，但 land 留痕寫入失敗（{nr.stderr.strip()}）；請手動 `git notes --ref=sle-land add -m \"<理由>\" {new[:7]}`"
-    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說
-    if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
-        return 4, f"{target} 已前進到 {new[:7]}，但 {wt} 同步失敗，請手動 `git -C {wt} reset --keep {new[:7]}`"
+        msgs.append(f"land 留痕寫入失敗（{nr.stderr.strip()}）；請手動 `git notes --ref=sle-land add -m \"<理由>\" {new[:7]}`")
+    if sync_bad:  # ref 已在 new、HEAD＝new，`reset --keep new` 什麼都不會更新；要用 old→new 的兩路合併保留本機變更
+        msgs.append(f"{wt} 同步失敗：先處理衝突的本機變更（commit 或另存），再 `git -C {wt} read-tree -m -u {old[:7]} {new[:7]}`")
+    if msgs:
+        return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
 
 
@@ -473,6 +477,7 @@ def land_self_check() -> None:
         lock.parent.mkdir(parents=True, exist_ok=True); lock.write_text("", encoding="utf-8")
         try:
             assert land(main, "lk", no_pin_reason="selfcheck")[0] == 4, "L10h：留痕寫失敗必須回非 0"
+            assert not g("status", "--porcelain", "--untracked-files=no").stdout.strip(), "L10h2：留痕失敗也必須同步工作樹（不得留下反向差異）"
         finally:
             lock.unlink()
         g("reset", "-q", "--hard", "HEAD")  # 清掉 L7 留下的髒工作樹
