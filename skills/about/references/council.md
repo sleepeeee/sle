@@ -10,7 +10,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 
 - 第一節：跑起來之後怎麼看、掛了怎麼分診（排障先看這節）
 - 臂路由與 exit code
-- 第三席：ChatGPT 網頁席位
+- 第三席：網頁席位（預設 ChatGPT）
 - 外部臂失敗的降級階梯
 - 拿到健康探針證據後怎麼分流
 - file-path mode 的掃描邊界
@@ -140,47 +140,51 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--prompt-limit` 調整），超過回 exit 3；gemini 臂另有 16000 字元預檢（prompt 走命令列參數，撞作業系統長度限制），muse 不放寬這一條。
 
-## 第三席：ChatGPT 網頁席位
+## 第三席：網頁席位（預設 ChatGPT）
 
-預設的第三個獨立審查席，review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經 `scripts/chatgpt_seat.py` 派發、收回，底層是使用者的 `chatgpt-web-consult` 橋接（ego-browser 操作已登入的 chatgpt.com，外掛名「SLE Council Reviewer」，協議 `sle-council-web/v1`）。ChatGPT 專屬的事（外掛名、請求與回程欄位、驗證規則）只住在 `chatgpt_seat.py`；席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，`--merge-log`、`wait_council.py`、`check_goal_ledger.py` 都讀它，所以這個席位在 log 與帳本裡跟其他席位一視同仁。
+預設的第三個獨立審查席，review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝預設派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
-**席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。ChatGPT 純唯讀，只讀 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理用補證遞過去。
+**席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**何時派、何時不派**：第三席是預設追加的席位，**不是新增的必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。三種情況**不派**並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。
+**何時派、何時不派**：第三席是預設追加的席位，**不是新增的必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。三種情況**不派**並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`，不 ready 的視同不可用（走降級，不是故障排除）。
 
-**前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push（`chatgpt_seat.py dispatch` 會 fetch 指向 `--target-repo` 的 remote 驗證，沒推或 remote 不是該倉庫都直接拒絕）；`--sle-sha` 是已推送的 SLE 契約 commit，與 `--head-sha` 可以不同（審 SLE 自己時要分開，免得待審版本替自己放行）。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體會被拒）。
+**前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
 ```
-python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py dispatch --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
+python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
   --command review|drift_hunt|muse --target-repo <owner/name> --head-sha <40碼> [--base-sha <40碼>] --sle-sha <40碼> \
   --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
-  [--authorized-repo owner/name@sha] [--context-file <補充說明檔>]
-python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
+  [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>]
+python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
+python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>                         # 還有哪些派發沒收完
 ```
 
-每次獨立審查都是新對話、新 `dispatch_id`（不可重用）；派發可與其他席位並行，各自 `collect`。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘等待期限（`--timeout-min` 可調），逾時記 `unavailable`。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；ChatGPT 讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach <檔…>`；請求與回程的欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+每次獨立審查都是新對話、新 `dispatch_id`（不可重用）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`，逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
 
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
-| `SENT` | 已送出 | 接著 `collect` |
+| `SENT` | 已送出（`send_unconfirmed` 表示送達未確認） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
 | `PENDING` | 還在想 | 再 `collect`，不重派 |
-| `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`report_markdown` 當該席結果；`score` 照 review 規則歸三值 |
-| `NEED_EVIDENCE`（exit 0） | 缺證據，`evidence_requests` 列出要什麼 | 備**原始證據檔**（不是摘要），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，仍缺就當 `INCOMPLETE` |
-| `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`；使用者的話優先 |
-| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 走下方降級；**不得**當通過，也不得把殘缺回程裡的 findings 當 verdict |
+| `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
+| `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，仍缺就當 `INCOMPLETE` 走降級。一次把它要的證據備齊，補證額度很有限 |
+| `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`（或 `supplement`）；使用者的話優先；只有真正由網頁使用者發的才算，我方自己送出但橋接沒記到的訊息會被認出並濾掉 |
+| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 走降級；**不得**當通過，也不得把殘缺回程裡的 findings 當 verdict |
+| `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計 |
 
-驗證只認「單一合法 fenced JSON、`dispatch_id` 與鎖定身分欄位（SHA、command、phase…）原值回顯、status 合法，且 COMPLETE 附得出讀過的契約、覆蓋範圍與可回查的 finding 證據」的回程（細則在 council-web-v1.md；`score`≥7 卻列了 Critical 也判不合格）；回覆原文與 trace 先落地才向橋接 ack，`SLE_COUNCIL_TRACE=0` 時只留 sha256；過期或串錯對話的回程記 `INVALID`。`INCOMPLETE`／`INVALID` 在 log 記 `weak`，`UNAVAILABLE` 記 `unavailable`，兩者都不計成功。
+驗證與資料保存：只認 `dispatch_id` 相符、身分欄位回顯正確、引用都在授權的 (repo, SHA) 內且查得到的合格回程（逐條規則只在 council-web-v1.md；合格只證明有結構、引用查得到，不證明席位真的讀懂，抽查仍是主代理的事）；回覆原文、log、state **先落地才向橋接 ack**，ack 前被中斷時下次 `collect` 補 ack 並重播；`SLE_COUNCIL_TRACE=0` 時不留原文與 trace，只留 sha256（補 ack 時改重讀同一則並核對雜湊）。log 每列的 `ts` 與 CLI 臂同義＝派發時間（`ts + elapsed_s` ＝完成時間，研究帳本靠它），同派發各列的 `ts` 以微秒錯開避免被 `--merge-log` 去重吃掉；`started`／`finished_at` 另給明確時間。
 
-**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，用 `supplement --phase cross_review --evidence-file <對方席位的結論>` 遞過去（會另寫一列 `phase=cross_review` 的 log，首輪結果與 log 不被覆寫）；辯論只開一次。補證與辯論送出前，若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`（exit 2），讀過再帶 `--ack-human`。送達未確認（`SENT` 且 `send_unconfirmed`）時直接 `collect` 對帳，不要重派。
+**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，且只能開一次、不可倒退：`supplement --phase cross_review --evidence-file <對方席位的結論>`。辯論的 log 列記成 `cross_review_ok`／`cross_review_failed`，不算成第二筆席位成功，也不會把首輪已完成的席位蓋成失敗；辯論送不出去只回 `UNAVAILABLE`，不推翻首輪結果。補證與辯論送出前若使用者在網頁插話，`supplement` 回 `HUMAN_INPUT`，讀過再帶 `--ack-human`；沒有明確送出就整個轉移退回、不計補證次數；送達未確認則視同已補證（次數、世代、期限都已轉移），直接 `collect` 對帳。補證回程必須回顯 `supplement_id`，不符判 `INVALID`。
 
-**降級**：第三席失敗**不阻塞整輪**，也不計入 `PAUSE`：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派一次新對話。補位不冒充 ChatGPT，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
+**收尾前**：跑 `status`，已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**研究帳本**：`check_goal_ledger.py` 把 chatgpt 當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
+**降級**：第三席失敗**不阻塞整輪**，也不計入 `PAUSE`：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派一次新對話。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
 
-**單席重審**：只想重審 ChatGPT 席、不重派已通過的 CLI 席時，用 `--arm chatgpt`（review／drift-hunt／muse 通用）；它不可用就回 `PAUSE`（`required-review-seats-unavailable`），因為使用者指定的就是它。
+**研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
-**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；ChatGPT 的 JSON 不保證合法，所以一律過 `chatgpt_seat.py` 的驗證。新增、替換或移除別的網頁席位：在 `council_shared.py` 的 `WEB_SEATS` 登記，並加一支對應的 `<seat>_seat.py`，其他檔不用動。
+**單席重審**：只想重審網頁席位、不重派已通過的 CLI 席時，用 `--arm chatgpt`（review／drift-hunt／muse 通用；多個網頁席位時指名要重審的那個）；它不可用就回 `PAUSE`（`required-review-seats-unavailable`），因為使用者指定的就是它。
+
+**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；網頁席位的 JSON 不保證合法，所以一律過 `<seat>_seat.py` 的驗證；目前沒有「由登記表自動算出本輪該派哪些席位」的 dispatcher，派發仍是主代理照本節程序呼叫 `web_seat.py list` 與各席位。
 
 ## 外部臂失敗的降級階梯
 
@@ -193,7 +197,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py collect --cwd <cwd> --dispa
 3. **subagent 機制本身也失敗** → 先查是什麼原因叫不起來、修好執行環境，再補回席位，回到原任務。這類修復不計入 review 輪次，也不是任務結束的理由，不能因為工具壞掉就把沒審過的東西當成審過。
 4. **Codex 開車時沒有 subagent 構造** → 這是環境限制不是故障，沒得修。雙 CLI 均失效就 fail-safe `PAUSE`，不假裝自審。
 
-5. **第三席（ChatGPT 網頁席位）失敗** → 依上一節「第三席」的降級規則：Claude Code 開車時，不可重派的類型直接補一個 subagent 席位（同上規格、標明補位），可重派的類型重派一次新對話；Codex 開車沒有 subagent 就缺席並揭露。第三席失敗不觸發 1–4，也不改變它們的判斷。
+5. **第三席（網頁席位）失敗** → 依上一節「第三席」的降級規則：Claude Code 開車時，不可重派的類型直接補一個 subagent 席位（同上規格、標明補位），可重派的類型重派一次新對話；Codex 開車沒有 subagent 就缺席並揭露。第三席失敗不觸發 1–4，也不改變它們的判斷。
 
 補位只在本次 invocation 有效，下一次重新嘗試原本的外部臂，不保存失效狀態。補位過的席位要在回報中標明「由 subagent 補位」，**補位不冒充外部臂**，讓使用者知道這一輪獨立性的來源。
 

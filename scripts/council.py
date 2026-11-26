@@ -4379,7 +4379,7 @@ def main() -> int:
         )
         return EXIT_UNAVAILABLE
     ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）")
-    ap.add_argument("--arm", choices=["codex", "gemini", "claude"])
+    ap.add_argument("--arm", choices=list(council_shared.CLI_ARMS))
     ap.add_argument("--prompt-file")
     ap.add_argument("--cwd", default=".")
     ap.add_argument("--timeout", type=int, default=None,

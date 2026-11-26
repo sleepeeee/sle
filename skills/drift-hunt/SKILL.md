@@ -86,6 +86,6 @@ argument-hint: '[--arm {auto|codex|gemini|claude|chatgpt|both}] [--prompt-limit 
    清單中的 run/council、run/tmp 只看檔名與 metadata，不得開啟內容；必要證據不可讀時回 incomplete-verification。
    ```
 2. 用 `council.py` 派掃描臂（**先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節），帶 `--difficulty easy|normal|hard`；`council.py` 自己依額度套 saver，不必先跑 `--quota`、不必記門檻。**gemini 臂撞額度牆時 `council.py` 會自動換下一個額度群組的模型（不含 gpt；現在後備只剩 claude 家族＝同源席位，回報須標明（Codex 開車時為雙席同源）），不必手動，也不要因此改派子代理。臂的選法、監看與故障處理照 [council.md](../about/references/council.md)（每次 drift-hunt 均帶 `--command drift_hunt`；研究 goal 接收模式另見 `sle:research-run`）。跑的期間看 live log，log 暫時不長不代表掛了，等 council 自己結束。
-   預設再派第三席 ChatGPT（`chatgpt_seat.py dispatch --command drift_hunt`，流程與降級只在 [council.md](../about/references/council.md)「第三席」一節）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級）以它回程的 `strategic_findings`／`findings` 為線索。
+   預設再派第三席網頁席位（`web_seat.py <seat> dispatch --command drift_hunt --inventory-file <本輪清單>`，流程與降級只在 [council.md](../about/references/council.md)「第三席」一節；autopilot 呼叫時不派）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級）以它回程的 `strategic_findings`／`findings` 為線索。
 3. 核實後照 [`templates/drift-hunt.md`](../../templates/drift-hunt.md) 落檔 `.rsx/drift-hunts/<change>.md`（獨立呼叫用 `adhoc-<YYYYMMDD-HHMM>.md`），重跑用 `<change>-2.md`、`-3.md`。
 4. 回給呼叫方：狀態（`COMPLETED`；沒掃完回 `PAUSE`＋原因，例如 `incomplete-verification`、`orphan_reap_failed`）、各席實際由誰執行、報告路徑、這次改動造成且還沒修的條目。

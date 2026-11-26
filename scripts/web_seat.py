@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""web_seat.py — council 網頁席位的共同入口。
+
+席位名單的唯一正本是 council_shared.WEB_SEATS（順序即預設派發順序）。技能與 council.md 只說
+「對每個可用的網頁席位走這個入口」，不點名 provider；新增、替換或移除網頁席位＝改登記表一行
+加一支 scripts/<seat>_seat.py，不必改技能。
+
+用法：
+  web_seat.py list                    列出登記的網頁席位、腳本是否存在、橋接是否可用（ready）
+  web_seat.py <seat> <子指令> [參數…]  轉給 scripts/<seat>_seat.py（約定子指令 dispatch／collect／supplement／
+                                      status／probe；輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
+退出碼：0／2／3 照席位腳本原樣轉出；入口自己的錯誤（席位未登記、腳本不存在）回 2。
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import council_shared
+
+HERE = Path(__file__).resolve().parent
+
+
+def _script(seat: str) -> Path:
+    return HERE / f"{seat}_seat.py"
+
+
+def main(argv: list[str]) -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    if argv[0] == "list":
+        seats = []
+        for seat in council_shared.WEB_SEATS:
+            script, ready = _script(seat), False
+            if script.is_file():
+                p = subprocess.run([sys.executable, str(script), "probe"], capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=60)
+                try:
+                    ready = bool(json.loads(p.stdout.strip().splitlines()[-1]).get("ready"))
+                except (ValueError, IndexError):
+                    ready = False
+            seats.append({"seat": seat, "script": script.is_file(), "ready": ready})
+        print(json.dumps({"seats": seats}, ensure_ascii=False))
+        return 0
+    seat = argv[0]
+    if seat not in council_shared.WEB_SEATS:
+        print(json.dumps({"outcome": "ERROR", "error": f"{seat} 不是登記的網頁席位（{list(council_shared.WEB_SEATS)}）"}, ensure_ascii=False))
+        return 2
+    if not _script(seat).is_file():
+        print(json.dumps({"outcome": "ERROR", "error": f"缺少 {_script(seat).name}"}, ensure_ascii=False))
+        return 2
+    return subprocess.call([sys.executable, str(_script(seat)), *argv[1:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -2,21 +2,26 @@
 # -*- coding: utf-8 -*-
 r"""chatgpt_seat.py — council 的網頁席位（ChatGPT「SLE Council Reviewer」外掛，協議 sle-council-web/v1）。
 
-council.py 不起子行程跑它；主代理經本檔派發、收回，結果寫進與 CLI 臂相同的
-`<cwd>/.rsx/run/council/log.chatgpt.jsonl`，所以 --merge-log、wait_council.py、
-check_goal_ledger.py 當它是一般席位（登記在 council_shared.WEB_SEATS）。
-ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）只住在這一檔；技能與 council.md 只描述流程。
+council.py 不起子行程跑它；主代理經本檔（或共同入口 web_seat.py）派發、收回，結果寫進與 CLI 臂相同的
+`<cwd>/.rsx/run/council/log.chatgpt.jsonl`，所以 --merge-log、wait_council.py、check_goal_ledger.py
+當它是一般席位（登記在 council_shared.WEB_SEATS）。ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）
+只住在這一檔；技能與 council.md 只描述流程；欄位契約的正本是 skills/about/references/council-web-v1.md。
 
 底層橋接是使用者的 chatgpt-web-consult（gpt_consult.py，ego-browser 操作已登入的 chatgpt.com）。
-本檔不複製它，只以子行程呼叫；找不到橋接＝席位不可用，照既有降級階梯補位。
+本檔不複製它，只以子行程呼叫；找不到橋接＝席位不可用，照既有降級階梯處理。
 
 子指令（輸出一行 JSON；`outcome` 是給主代理看的結論）：
   dispatch   固定 SHA 組請求、新對話送出、記 dispatch_start
-  collect    讀回、驗證、寫 log／trace、標 done；pending 時再呼叫一次
-  supplement NEED_EVIDENCE 時，同對話、同 dispatch_id 補證（或進入 cross_review）
-outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPUT／UNAVAILABLE／DUPLICATE
-退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE；2＝HUMAN_INPUT；3＝其餘（席位沒給出可用結果，需降級）。
+  collect    讀回、驗證、先落地再 ack、寫 log／trace；PENDING 時再呼叫一次
+  supplement NEED_EVIDENCE 時同對話同 dispatch_id 補證；獨立首輪 COMPLETE 後可開一次 cross_review
+  status     列出本 cwd 的派發與各自狀態（收尾前確認沒有已派未收的第三席）
+  probe      橋接是否可用（web_seat.py list 用）
+outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPUT／UNAVAILABLE／DUPLICATE／ACK_PENDING
+退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝其餘（席位沒給出可用結果，需降級）。
 COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:review 的三值規則與呼叫方決定。
+
+時間語意（與 CLI 臂一致，研究帳本靠它）：每一列的 `ts` 是**派發時間**減去列序號的微秒（相異才不會被
+--merge-log 以 ts 去重吃掉），`ts + elapsed_s` ＝完成時間；`started`／`finished_at` 另給明確時間。
 """
 from __future__ import annotations
 
@@ -29,7 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROTOCOL = "sle-council-web/v1"
@@ -40,11 +45,15 @@ STATUSES = ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE")
 ECHO = ("protocol", "dispatch_id", "command", "target_repo", "base_sha", "head_sha", "sle_repo", "sle_sha", "phase")
 REQUIRED = ECHO + ("status", "reviewer", "contracts_read", "coverage", "evidence_requests",
                    "report_markdown", "score", "verdict", "findings")
+SEVERITIES = ("critical", "major", "minor")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 DID = re.compile(r"^[A-Za-z0-9_.-]{8,64}$")
 FENCE = re.compile(r"```[a-zA-Z]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.S)
-DEFAULT_TIMEOUT_MIN = 90  # 每次派發或補證各自的等待期限；超過記 unavailable 走降級
+LINE_TOKEN = r"[Ll]?\d+(?:\s*[-–]\s*[Ll]?\d+)?"
+LINES = re.compile(rf"^{LINE_TOKEN}(?:\s*[,、;]\s*{LINE_TOKEN})*$")
+DEFAULT_TIMEOUT_MIN = 90  # 每次派發或補證各自的「收集期限」；逾期仍 pending 記 unavailable，逾期才讀到的完整回程照收並標 late
 MAX_EVIDENCE_ROUNDS = 2  # 同一派發最多補證幾次
+MIN_REPORT_CHARS = 50
 BRIDGE_RELATIVE = "chatgpt-web-consult/scripts/gpt_consult.py"
 BRIDGE_ROOTS = (".claude/skills", ".agents/skills", ".gemini/config/skills")
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -73,19 +82,21 @@ def find_bridge() -> Path | None:
 
 
 def _bridge_run(argv: list[str], cwd: str, timeout_s: int) -> dict:
-    bridge = find_bridge()
-    if bridge is None:
+    bridge_path = find_bridge()
+    if bridge_path is None:
         return {"status": "error", "error": "bridge_not_found"}
     try:
-        proc = subprocess.run([sys.executable, str(bridge), *argv], cwd=cwd, capture_output=True, text=True,
+        proc = subprocess.run([sys.executable, str(bridge_path), *argv], cwd=cwd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout_s)
     except subprocess.TimeoutExpired:
         return {"status": "error", "error": "bridge_timeout"}
     for line in reversed((proc.stdout or "").strip().splitlines()):
         try:
-            return json.loads(line)
+            obj = json.loads(line)
         except ValueError:
             continue
+        if isinstance(obj, dict):  # 末行若是純量（0、"ok"）不是橋接的回應
+            return obj
     return {"status": "error", "error": "bridge_no_json", "stderr": (proc.stderr or "")[-400:]}
 
 
@@ -96,10 +107,11 @@ bridge = _bridge_run  # self-check 以 fake 取代
 
 
 def extract_response(text: str, did: str) -> tuple[dict | None, str]:
-    """從回覆文字找出本次派發的唯一回程 JSON。回 (物件, 問題碼)；問題碼空字串＝成功。
+    """從回覆文字找出本次派發的回程 JSON。回 (物件, 問題碼)；問題碼空字串＝成功。
 
-    回覆常夾著 UI 標記與範例區塊，所以只認「能解析、protocol 正確、dispatch_id 相符」的 fenced 區塊；
-    另有 protocol 正確卻 dispatch_id 不同的區塊＝過期或串錯對話，不當成本次回程。
+    回覆常夾著 UI 標記與範例區塊，所以只認「能解析、protocol 正確、dispatch_id 相符」的 fenced 區塊，
+    其他 dispatch_id 的區塊視為雜訊（若只有它們，則是過期或串錯對話，記 stale）。同一 dispatch_id 出現
+    兩個以上＝重複回程，一律不收。
     """
     mine, foreign = [], 0
     for m in FENCE.finditer(text or ""):
@@ -120,46 +132,87 @@ def extract_response(text: str, did: str) -> tuple[dict | None, str]:
     return None, "stale_dispatch_id" if foreign else "no_response_json"
 
 
-def validate(resp: dict, req: dict) -> list[str]:
-    """回傳問題清單；空＝合格。回程必須原值回顯請求鎖定的身分欄位，否則不是這次派發的答案；
-    COMPLETE 還要有實質證明（讀過的契約、覆蓋範圍、可回查的 finding 證據），不能只靠自報分數過關。"""
+def allowed_pairs(req: dict) -> set[tuple[str, str]]:
+    """請求授權席位讀取的 (repo, sha) 配對；證據與契約引用必須落在這個集合內。"""
+    p = {(str(req["target_repo"]).lower(), req["head_sha"]), (str(req["sle_repo"]).lower(), req["sle_sha"])}
+    if req.get("base_sha"):
+        p.add((str(req["target_repo"]).lower(), req["base_sha"]))
+    for x in req.get("authorized_repos") or []:
+        if isinstance(x, dict):
+            p.add((str(x.get("repo", "")).lower(), x.get("sha")))
+    return p
+
+
+def _str(v) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref) -> list[str]:
+    if not (isinstance(e, dict) and all(_str(e.get(k)) for k in ("repo", "sha", "path"))):
+        return [f"{tag}_malformed"]
+    repo, sha_, path = e["repo"].strip(), e["sha"].strip(), e["path"].strip()
+    if (repo.lower(), sha_) not in allowed:
+        return [f"{tag}_unauthorized_pair"]
+    out = []
+    lines = e.get("lines")
+    if need_lines and not (_str(lines) and LINES.match(lines.strip())):
+        out.append(f"{tag}_lines_invalid")
+    if check_ref is not None and check_ref(repo, sha_, path) is False:  # None＝無法查（不是 target repo），不當失敗
+        out.append(f"{tag}_path_missing")
+    return out
+
+
+def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
+    """回傳問題清單；空＝合格。不信席位自報：身分欄位原值回顯、引用落在授權的 (repo, SHA) 內、
+    COMPLETE 必須附 SLE 契約引用與覆蓋範圍、Review 的 finding 要有合法嚴重度與行號。
+    這證明的是「回程有結構、引用查得到」，不是席位真的讀懂；真偽抽查仍是主代理的事。"""
     bad = [f"missing:{k}" for k in REQUIRED if k not in resp]
     bad += [f"echo_mismatch:{k}" for k in ECHO if k in resp and resp[k] != req.get(k)]
     status, cmd = resp.get("status"), req.get("command")
     if status not in STATUSES:
         bad.append("bad_status")
     rv = resp.get("reviewer")
-    if not isinstance(rv, dict) or not str(rv.get("model") or "").strip():
+    if not (isinstance(rv, dict) and _str(rv.get("model"))):
         bad.append("reviewer_model_missing")
-    if not isinstance(resp.get("report_markdown"), str) or not resp["report_markdown"].strip():
+    if not _str(resp.get("report_markdown")):
         bad.append("report_empty")
+    allowed = allowed_pairs(req)
     findings = resp.get("findings")
     if not isinstance(findings, list):
         bad.append("findings_not_list")
         findings = []
-    locked = {req.get(k) for k in ("head_sha", "base_sha", "sle_sha")} - {None}
-    locked |= {x.get("sha") for x in req.get("authorized_repos") or [] if isinstance(x, dict)}
     critical = False
     for f in findings:
         evs = f.get("evidence") if isinstance(f, dict) else None
-        evs = [evs] if isinstance(evs, dict) else evs  # 真實回程：evidence 可是單一物件，也可是物件陣列（一條 finding 多處證據）
-        if not (isinstance(f, dict) and f.get("title") and isinstance(evs, list) and evs
-                and all(isinstance(e, dict) and all(e.get(k) for k in ("repo", "sha", "path")) for e in evs)):
+        evs = [evs] if isinstance(evs, dict) else evs  # evidence 可是單一物件，也可是物件陣列（一條 finding 多處證據）
+        if not (isinstance(f, dict) and _str(f.get("title")) and isinstance(evs, list) and evs):
             bad.append("finding_malformed")
             continue
-        if any(e["sha"] not in locked for e in evs):
-            bad.append("finding_evidence_sha_unlocked")
-        sev = str(f.get("severity") or "").lower()
-        if sev in ("critical", "major") and not all(str(e.get("lines") or "").strip() for e in evs):
-            bad.append("finding_missing_lines")
+        sev = str(f.get("severity") or "").strip().lower()
+        if cmd == "review" and sev not in SEVERITIES:
+            bad.append("finding_severity_invalid")
+        strict = sev in ("critical", "major")
+        for e in evs:
+            bad += _ref_problems(e, allowed, "finding_evidence", strict, check_ref)
         critical = critical or sev == "critical"
     score = resp.get("score")
     if status == "COMPLETE":
         cov = resp.get("coverage")
-        if not isinstance(resp.get("contracts_read"), list) or not resp["contracts_read"]:
-            bad.append("complete_without_contracts_read")
-        if not isinstance(cov, dict) or not isinstance(cov.get("checked"), list) or not cov["checked"]:
+        if not (isinstance(cov, dict) and isinstance(cov.get("checked"), list) and cov["checked"]
+                and all(_str(x) for x in cov["checked"])
+                and all(isinstance(cov.get(k), list) and all(_str(x) for x in cov[k]) for k in ("not_checked", "limitations"))):
             bad.append("complete_without_coverage")
+        cr = resp.get("contracts_read")
+        if not (isinstance(cr, list) and cr):
+            bad.append("complete_without_contracts_read")
+        else:
+            for e in cr:
+                bad += _ref_problems(e, allowed, "contract", False, None)
+            if not any(isinstance(e, dict) and str(e.get("repo", "")).strip().lower() == str(req["sle_repo"]).lower()
+                       and str(e.get("sha", "")).strip() == req["sle_sha"] for e in cr):
+                bad.append("contract_not_from_sle_sha")
+        if len(str(resp.get("report_markdown") or "").strip()) < MIN_REPORT_CHARS:
+            bad.append("report_too_short")
         if cmd == "drift_hunt" and not isinstance(resp.get("strategic_findings"), list):
             bad.append("drift_without_strategic_findings")
         if cmd == "review":
@@ -167,9 +220,11 @@ def validate(resp: dict, req: dict) -> list[str]:
                 bad.append("review_score_invalid")
             elif critical and score >= 7:
                 bad.append("score_conflicts_critical")
-    if status == "NEED_EVIDENCE" and not resp.get("evidence_requests"):
+        elif score is not None or resp.get("verdict") is not None:
+            bad.append("non_review_has_score_or_verdict")
+    if status == "NEED_EVIDENCE" and not (isinstance(resp.get("evidence_requests"), list) and resp["evidence_requests"]):
         bad.append("need_evidence_without_requests")
-    return bad
+    return list(dict.fromkeys(bad))
 
 
 def build_request(a: argparse.Namespace) -> dict:
@@ -179,12 +234,14 @@ def build_request(a: argparse.Namespace) -> dict:
             raise SeatError(f"--{k.replace('_', '-')} 必須是完整 40 位小寫 SHA")
     if a.base_sha and not SHA40.match(a.base_sha):
         raise SeatError("--base-sha 必須是完整 40 位小寫 SHA")
+    if a.phase != "independent":
+        raise SeatError("獨立派發一律從 independent 開始；cross_review 只能在首輪 COMPLETE 之後用 supplement 開")
     auth = []
     for item in a.authorized_repo or []:
-        repo, _, sha = item.partition("@")
-        if not repo or not SHA40.match(sha):
+        repo, _, sha_ = item.partition("@")
+        if not repo or not SHA40.match(sha_):
             raise SeatError(f"--authorized-repo 格式 owner/name@40位SHA：{item}")
-        auth.append({"repo": repo, "sha": sha})
+        auth.append({"repo": repo, "sha": sha_})
     return {
         "protocol": PROTOCOL, "dispatch_id": a.dispatch_id, "command": cmd,
         "target_repo": a.target_repo, "head_sha": a.head_sha, "base_sha": a.base_sha or None,
@@ -198,12 +255,16 @@ def build_request(a: argparse.Namespace) -> dict:
 def inventory_block(path: str, inline: bool = True) -> str:
     """把 drift-hunt 的 .rsx 機械清單（JSONL）轉成可貼進網頁的文字。
 
-    ChatGPT 讀不到本機，清單只能內嵌。.rsx/run/ 以外逐行原文；run/ 底下是臂的 log／trace／暫存，
-    量大且技能本就規定「只看檔名與 metadata」，改給各子目錄筆數（機械計算，非摘要）。
+    ChatGPT 讀不到本機，清單要嘛整檔當附件、要嘛內嵌。.rsx/run/ 以外逐行原文；run/ 底下是臂的
+    log／trace／暫存，量大且技能本就規定「只看檔名與 metadata」，改給各子目錄筆數（機械計算，非摘要）。
     完整檔 sha256 一併附上，讓人能對回原檔。inline=False 時不內嵌任何列，只留筆數與 sha256（原檔另以附件上傳）。
     """
     raw = Path(path).read_bytes()
     rows = [json.loads(l) for l in raw.decode("utf-8").splitlines() if l.strip()]
+    digest = hashlib.sha256(raw).hexdigest()
+    if not inline:
+        return (f"本機 .rsx 機械清單（原始 metadata，未摘要）已作為附件上傳：{Path(path).name}，總 {len(rows)} 行，"
+                f"完整檔 sha256={digest}。只有 metadata，沒有任何檔案內容。")
     keep, counts = [], {}
     for r in rows:
         norm = str(r.get("path", "")).replace("\\", "/")
@@ -212,17 +273,14 @@ def inventory_block(path: str, inline: bool = True) -> str:
             counts[sub] = counts.get(sub, 0) + 1
         else:
             keep.append(r)
-    if not inline:
-        return (f"本機 .rsx 機械清單（原始 metadata，未摘要）已作為附件上傳：{Path(path).name}，總 {len(rows)} 行，"
-                f"完整檔 sha256={hashlib.sha256(raw).hexdigest()}。只有 metadata，沒有任何檔案內容。")
-    return (f"本機 .rsx 機械清單（原始 metadata，非摘要）：總 {len(rows)} 行，完整檔 sha256={hashlib.sha256(raw).hexdigest()}。\n"
+    return (f"本機 .rsx 機械清單（原始 metadata，非摘要）：總 {len(rows)} 行，完整檔 sha256={digest}。\n"
             f"下列為 .rsx/run/ 以外的 {len(keep)} 行原文；.rsx/run/ 的 {sum(counts.values())} 行只給各子目錄筆數：\n"
             + json.dumps(counts, ensure_ascii=False, sort_keys=True) + "\n"
             + "\n".join(json.dumps(r, ensure_ascii=False) for r in keep))
 
 
-def verdict_text(resp: dict) -> str:
-    return resp["report_markdown"]
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", "", s or "")
 
 
 # ---------- 狀態與 log ----------
@@ -243,8 +301,10 @@ def load_state(cwd: Path, did: str) -> dict:
     if not p.is_file():
         raise SeatError(f"找不到派發狀態：{p}")
     st = json.loads(p.read_text(encoding="utf-8"))
-    for k, v in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False)):
-        st.setdefault(k, v)  # 向下相容：舊版程式建立的派發狀態沒有這些欄位
+    for k, v in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
+                 ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
+                 ("cross_used", False), ("session", "")):
+        st.setdefault(k, v)  # 向下相容：舊版程式建立的狀態檔沒有這些欄位
     if isinstance(st.get("finished"), str):  # 舊版 finished 是時間字串
         st["finished"] = {"ts": st["finished"], "status": "unknown", "outcome": "", "phase": ""}
     return st
@@ -269,13 +329,22 @@ def session_tag() -> str:
 def log_row(cwd: Path, st: dict, **fields) -> dict:
     """寫 log.chatgpt.jsonl；欄位形狀與 council_arms._log 的臂紀錄相容（ts、arm、status、exit、rungs…）。
 
-    每一列的 ts 都是寫入當下（--merge-log 以 ts 去重，同派發的起始列與終態列若共用 ts，終態會被吃掉）；
-    派發開始時間另放 started，elapsed_s 由它算。
+    ts 的語意跟 CLI 臂一致＝派發時間（研究帳本用 ts+elapsed_s 當完成時間）。--merge-log 以 ts 去重，所以
+    同派發的列不能共用 ts：起始列用派發時間，其餘列各減 N 微秒（N＝列序號）。
     """
     rq = st["request"]
-    rec = {"ts": now(), "started": st["started"], "arm": SEAT, "command": rq["command"], "session": session_tag(),
-           "change": rq["change"], "round": rq["round"], "dispatch_id": rq["dispatch_id"],
-           "phase": st["expected_phase"], "conv_url": st.get("conv_url"), "source": "chatgpt-web", **fields}
+    base = datetime.fromisoformat(st["started"])
+    if fields.get("status") == "dispatch_start":
+        ts = base
+    else:
+        st["row_n"] = st.get("row_n", 0) + 1
+        ts = base - timedelta(microseconds=st["row_n"])
+    rec = {"ts": ts.isoformat(), "started": st["started"], "arm": SEAT, "command": rq["command"],
+           "session": st.get("session", ""), "change": rq["change"], "round": rq["round"],
+           "dispatch_id": rq["dispatch_id"], "phase": st["expected_phase"], "conv_url": st.get("conv_url"),
+           "source": "chatgpt-web", **fields}
+    if fields.get("status") != "dispatch_start":
+        rec.setdefault("finished_at", now())
     d = cdir(cwd)
     d.mkdir(parents=True, exist_ok=True)
     with (d / f"log.{SEAT}.jsonl").open("a", encoding="utf-8") as f:
@@ -285,19 +354,6 @@ def log_row(cwd: Path, st: dict, **fields) -> dict:
 
 def trace_enabled() -> bool:
     return os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"  # 與 council_arms 同一個隱私逃生口
-
-
-def persist_reply(cwd: Path, st: dict, rid: str, text: str, resp: dict | None) -> str:
-    """回覆先落地再 ack：原文存 web/<id>.reply<N>.txt、結構化結果（若有）進 trace。逃生口關閉時只留 sha256。"""
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    rec = {"reply_id": rid, "sha256": digest, "chars": len(text), "saved": ""}
-    if trace_enabled():
-        p = cdir(cwd) / "web" / f"{st['request']['dispatch_id']}.reply{len(st['replies']) + 1}.txt"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
-        rec["saved"] = str(p)
-    st["replies"].append(rec)
-    return write_trace(cwd, st, text, resp) if trace_enabled() else ""
 
 
 def write_trace(cwd: Path, st: dict, reply_text: str, resp: dict | None) -> str:
@@ -314,30 +370,63 @@ def write_trace(cwd: Path, st: dict, reply_text: str, resp: dict | None) -> str:
     return str(p)
 
 
+def persist_reply(cwd: Path, st: dict, rid: str, text: str, resp: dict | None) -> str:
+    """回覆先落地再 ack：原文存 web/<id>.reply<N>.txt、結構化結果（若有）進 trace。逃生口關閉時只留 sha256。"""
+    rec = {"reply_id": rid, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "chars": len(text), "saved": ""}
+    if trace_enabled():
+        p = cdir(cwd) / "web" / f"{st['request']['dispatch_id']}.reply{len(st['replies']) + 1}.txt"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        rec["saved"] = str(p)
+    st["replies"].append(rec)
+    return write_trace(cwd, st, text, resp) if trace_enabled() else ""
+
+
 def elapsed(st: dict) -> float:
-    return round(time.time() - datetime.fromisoformat(st["started"]).timestamp(), 1)
+    return max(0.001, round(time.time() - datetime.fromisoformat(st["started"]).timestamp(), 3))
 
 
-def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: dict | None = None,
-           trace: str = "", reason: str = "", extra: dict | None = None) -> tuple[dict, int]:
-    """寫終態 log 並回傳給主代理的結論。未驗證通過的回程不進 verdict。"""
+def verdict_text(resp: dict) -> str:
+    return resp["report_markdown"]
+
+
+def make_out(st: dict, resp: dict | None) -> dict:
+    """由 st["final"] 與（驗證過的）回程組出給主代理的結論；落地後可重播，不必重寫 log。"""
+    fin = st["final"]
     model = ((resp or {}).get("reviewer") or {}).get("model") or ""
-    rec = log_row(cwd, st, status=status, exit=code, elapsed_s=elapsed(st), reason=reason,
-                  chars=len(verdict_text(resp)) if resp and status == "ok" else 0,
-                  rungs=[{"rung": 1, "model": model, "status": status, "exit": code}] if model else [],
-                  model_source="self-reported" if model else "",
-                  independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace)
-    st["finished"] = {"ts": rec["ts"], "status": status, "outcome": outcome, "phase": st["expected_phase"]}
-    save_state(cwd, st)
-    out = {"outcome": outcome, "dispatch_id": st["request"]["dispatch_id"], "conv_url": st.get("conv_url"),
-           "reason": reason, "model": model, "log_status": status, **(extra or {})}
-    if resp is not None and status == "ok":
-        known = set(REQUIRED) | {"strategic_findings"}
+    out = {"outcome": fin["outcome"], "dispatch_id": st["request"]["dispatch_id"], "conv_url": st.get("conv_url"),
+           "reason": fin["reason"], "model": model, "log_status": fin["log_status"], "phase": fin["phase"], **fin["extra"]}
+    if resp is not None and fin["status"] == "ok":
+        known = set(REQUIRED) | {"strategic_findings", "supplement_id"}
         out.update(score=resp.get("score"), verdict=resp.get("verdict"), findings=resp.get("findings"),
                    strategic_findings=resp.get("strategic_findings"), coverage=resp.get("coverage"),
                    report_markdown=verdict_text(resp), contracts_read=resp.get("contracts_read"),
                    extra_fields={k: v for k, v in resp.items() if k not in known})  # muse 的假說、替代方案等不丟
-    return out, code
+    return out
+
+
+def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: dict | None = None,
+           trace: str = "", reason: str = "", extra: dict | None = None) -> tuple[dict, int]:
+    """寫終態 log、存 state，回傳給主代理的結論。未驗證通過的回程不進 verdict。
+
+    cross_review 的列記成 cross_review_ok／cross_review_failed：它不是另一個席位結果，不能被 wait_council
+    與研究帳本當成第二筆成功，也不能把首輪已完成的席位蓋成失敗。
+    """
+    cross = st["expected_phase"] == "cross_review"
+    log_status = ("cross_review_ok" if status == "ok" else "cross_review_failed") if cross else status
+    model = ((resp or {}).get("reviewer") or {}).get("model") or ""
+    rec = log_row(cwd, st, status=log_status, exit=code, elapsed_s=elapsed(st), reason=reason,
+                  chars=len(verdict_text(resp)) if resp and status == "ok" else 0,
+                  rungs=[{"rung": 1, "model": model, "status": status, "exit": code}] if model and not cross else [],
+                  model_source="self-reported" if model else "",
+                  independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace,
+                  **({"late": True} if (extra or {}).get("late") else {}))
+    st["finished"] = {"ts": rec["ts"], "status": status, "outcome": outcome, "phase": st["expected_phase"]}
+    st["final"] = {"outcome": outcome, "status": status, "log_status": log_status, "reason": reason, "code": code,
+                   "phase": st["expected_phase"], "extra": extra or {}}
+    st["awaiting"], st["pending"], st["last_need"] = "done", None, None
+    save_state(cwd, st)
+    return make_out(st, resp), code
 
 
 # ---------- 子指令 ----------
@@ -355,68 +444,36 @@ def remote_matches(url: str, target: str) -> bool:
     return bool(m) and f"{m.group(1)}/{m.group(2)}".lower() == target.lower()
 
 
-def ensure_pushed(repo: Path, sha: str, target: str) -> None:
+def ensure_pushed(repo: Path, sha_: str, target: str) -> None:
     """要求 sha 已在 GitHub 的 target 倉庫上：找出指向 target 的 remote、fetch 它、再查它的遠端分支包含 sha。
 
     只看本機 remote-tracking ref 會被過期或指錯倉庫騙過，所以一定先對對的 remote 做 fetch。
     """
-    if not _git(repo, "cat-file", "-t", sha):
-        raise SeatError(f"{repo} 找不到 commit {sha}")
+    if not _git(repo, "cat-file", "-t", sha_):
+        raise SeatError(f"{repo} 找不到 commit {sha_}")
     remotes = [r for r in _git(repo, "remote").split() if remote_matches(_git(repo, "remote", "get-url", r), target)]
     if not remotes:
         raise SeatError(f"{repo} 沒有指向 github.com/{target} 的 remote；網頁席位只讀得到該 GitHub 倉庫")
     name = remotes[0]
     p = subprocess.run(["git", "-C", str(repo), "fetch", "-q", name], capture_output=True, text=True, timeout=300)
     if p.returncode != 0:
-        raise SeatError(f"fetch {name} 失敗，無法驗證 {sha} 已推送：{p.stderr.strip()[-200:]}")
-    heads = [b.strip() for b in _git(repo, "branch", "-r", "--contains", sha).splitlines() if b.strip().startswith(name + "/")]
+        raise SeatError(f"fetch {name} 失敗，無法驗證 {sha_} 已推送：{p.stderr.strip()[-200:]}")
+    heads = [b.strip() for b in _git(repo, "branch", "-r", "--contains", sha_).splitlines() if b.strip().startswith(name + "/")]
     if not heads:
-        raise SeatError(f"{sha} 還沒推到 {name}（{target}）；先依專案 Git 策略 commit 並 push，ChatGPT 只讀得到已推送的固定 SHA")
+        raise SeatError(f"{sha_} 還沒推到 {name}（{target}）；先依專案 Git 策略 commit 並 push，ChatGPT 只讀得到已推送的固定 SHA")
 
 
-def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
-    cwd = Path(a.cwd)
-    if not cwd.is_absolute():
-        raise SeatError("--cwd 必須是絕對路徑")
-    if cwd.resolve() == PLUGIN_ROOT:
-        raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")
-    a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
-    if not DID.match(a.dispatch_id):
-        raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
-    if state_file(cwd, a.dispatch_id).exists():
-        raise SeatError(f"dispatch_id 已用過：{a.dispatch_id}（不可重用；要補證請用 supplement）")
-    req = build_request(a)
-    repo = Path(a.repo_dir or a.cwd)
-    ensure_pushed(repo, req["head_sha"], req["target_repo"])
-    if req["base_sha"]:
-        ensure_pushed(repo, req["base_sha"], req["target_repo"])
-    body = "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2)
-    if a.context_file:
-        body += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + Path(a.context_file).read_text(encoding="utf-8-sig")
-    attach = _attachments(a)
-    if a.inventory_file:
-        body += "\n\n" + inventory_block(a.inventory_file, a.inventory_inline)
-    msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
-    msg.parent.mkdir(parents=True, exist_ok=True)
-    msg.write_text(body, encoding="utf-8")
-    topic = f"sle-{a.dispatch_id}"
-    st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "collected": [], "replies": [],
-          "supplements": [], "send_uncertain": False, "expected_phase": req["phase"],
-          "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN)}
-    save_state(cwd, st)
-    log_row(cwd, st, status="dispatch_start", phase="dispatch")
-    res = bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660)
-    st["conv_url"] = res.get("conv_url")
-    if res.get("status") != "sent":
-        if st["conv_url"]:  # 橋接契約：帶 conv_url 的 error＝訊息可能已送出，先 read 對帳，不重派、不判死
-            st["send_uncertain"] = True
-            save_state(cwd, st)
-            return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
-                    "send_unconfirmed": True, "note": "送達未確認；用 collect 對帳，不要重派"}, 0
-        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}")
-    save_state(cwd, st)
-    return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
-            "deadline_min": a.timeout_min or DEFAULT_TIMEOUT_MIN}, 0
+def make_check_ref(st: dict):
+    """回程引用的 path 要在固定 SHA 的 tree 裡查得到（只能查本機有的被審 repo；其他 repo 回 None＝無法查）。"""
+    repo, target = st["bridge_cwd"], st["request"]["target_repo"].lower()
+
+    def check(repo_name: str, sha_: str, path: str):
+        if repo_name.lower() != target:
+            return None
+        p = subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha_}:{path}"], capture_output=True, timeout=60)
+        return p.returncode == 0
+
+    return check
 
 
 def _attachments(a: argparse.Namespace) -> list[str]:
@@ -430,112 +487,286 @@ def _attachments(a: argparse.Namespace) -> list[str]:
     return ["--attach", *files] if files else []
 
 
-def _ack(st: dict, rid: str | None, humans: list[dict]) -> None:
-    bridge(["done", "--topic", st["topic"], "--reply-id", rid or "", "--human-ids", *[h["id"] for h in humans]],
-           st["bridge_cwd"], 120)
+def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
+    cwd = Path(a.cwd)
+    if not cwd.is_absolute():
+        raise SeatError("--cwd 必須是絕對路徑")
+    if cwd.resolve() == PLUGIN_ROOT or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
+        raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")
+    a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
+    if not DID.match(a.dispatch_id):
+        raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
+    if state_file(cwd, a.dispatch_id).exists():
+        raise SeatError(f"dispatch_id 已用過：{a.dispatch_id}（不可重用；要補證請用 supplement）")
+    req = build_request(a)
+    repo = Path(a.repo_dir or a.cwd)
+    ensure_pushed(repo, req["head_sha"], req["target_repo"])
+    if req["base_sha"]:
+        ensure_pushed(repo, req["base_sha"], req["target_repo"])
+    warnings = []
+    if req["sle_repo"].lower() == req["target_repo"].lower():
+        ensure_pushed(repo, req["sle_sha"], req["sle_repo"])
+    elif a.sle_repo_dir:
+        ensure_pushed(Path(a.sle_repo_dir), req["sle_sha"], req["sle_repo"])
+    else:
+        warnings.append("sle_sha_push_unverified")  # 契約倉庫不是被審倉庫又沒給本機目錄，查不了
+    body = "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2)
+    if a.context_file:
+        body += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + Path(a.context_file).read_text(encoding="utf-8-sig")
+    attach = _attachments(a)
+    if a.inventory_file:
+        body += "\n\n" + inventory_block(a.inventory_file, a.inventory_inline)
+    msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
+    msg.parent.mkdir(parents=True, exist_ok=True)
+    msg.write_text(body, encoding="utf-8")
+    topic = f"sle-{a.dispatch_id}"
+    st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
+          "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
+          "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
+          "cross_used": False, "row_n": 0, "request_file": str(msg),
+          "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN)}
+    save_state(cwd, st)
+    log_row(cwd, st, status="dispatch_start", phase="dispatch")
+    res = bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660)
+    st["conv_url"] = res.get("conv_url")
+    if res.get("status") != "sent":
+        if st["conv_url"]:  # 橋接契約：帶 conv_url 的 error＝訊息可能已送出，先 read 對帳，不重派、不判死
+            st["send_uncertain"] = True
+            save_state(cwd, st)
+            return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
+                    "send_unconfirmed": True, "note": "送達未確認；用 collect 對帳，不要重派", "warnings": warnings}, 0
+        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}")
+    save_state(cwd, st)
+    return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
+            "deadline_min": a.timeout_min or DEFAULT_TIMEOUT_MIN, "warnings": warnings}, 0
+
+
+def _ack(st: dict, rid: str | None, ids: list[str]) -> bool:
+    res = bridge(["done", "--topic", st["topic"], "--reply-id", rid or "", "--human-ids", *ids], st["bridge_cwd"], 120)
+    return res.get("status") == "ok"
+
+
+def _settle(cwd: Path, st: dict, rid: str, ids: list[str]) -> bool:
+    """落地之後才 ack；ack 前先把『待 ack』寫進 state，中斷後下一次 collect 能補。"""
+    st["ack_pending"] = {"reply_id": rid, "human_ids": ids}
+    save_state(cwd, st)
+    if _ack(st, rid, ids):
+        st["ack_pending"] = None
+        save_state(cwd, st)
+        return True
+    return False
+
+
+def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
+    """送達未確認時，橋接沒記到我們自己送的訊息，會把它當成使用者插話。用整則內容比對認出（不是比 dispatch_id 字樣，
+    否則使用者提到 dispatch_id 的停止指令會被吞掉）。"""
+    if not (st["send_uncertain"] or st.get("pending")):
+        return []
+    files = [st.get("request_file")] + [s.get("file") for s in st["supplements"]]
+    bodies = [_norm(Path(f).read_text(encoding="utf-8")) for f in files if f and Path(f).is_file()]
+    out = []
+    for h in humans:
+        t = _norm(h.get("text") or "")
+        if len(t) >= 60 and any(t in b or b in t for b in bodies):
+            out.append(h["id"])
+    return out
+
+
+def replay(st: dict) -> tuple[dict, int]:
+    """已落地的終態重播（ack 補完後回給主代理）：由已存的回覆原文，或（SLE_COUNCIL_TRACE=0）重讀同一則並核對 sha256。"""
+    fin, rep = st["final"], (st["replies"][-1] if st["replies"] else None)
+    resp = None
+    if fin["status"] == "ok" and rep:
+        text = ""
+        if rep.get("saved") and Path(rep["saved"]).is_file():
+            text = Path(rep["saved"]).read_text(encoding="utf-8")
+        else:
+            res = bridge(["read", "--topic", st["topic"], "--wait-min", "0"], st["bridge_cwd"], 240)
+            text = (res.get("reply_text") or "") if res.get("status") == "ok" else ""
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() == rep["sha256"]:
+            resp, _ = extract_response(text, st["request"]["dispatch_id"])
+    out = make_out(st, resp)
+    out["recovered"] = True
+    if fin["status"] == "ok" and resp is None:
+        out["note"] = "報告原文未能重建（SLE_COUNCIL_TRACE=0 且橋接已不回該則）；log 與 state 已有完整終態紀錄"
+    return out, fin["code"]
 
 
 def cmd_collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
+    ap = st.get("ack_pending")
+    if ap:  # 上次已落地、ack 沒完成就中斷：先補 ack，再把當時的結論補發給主代理
+        if not _ack(st, ap["reply_id"], ap["human_ids"]):
+            return {"outcome": "ACK_PENDING", "dispatch_id": a.dispatch_id, "reason": "ack_failed"}, 3
+        st["ack_pending"] = None
+        save_state(cwd, st)
+        if st.get("finished") and st.get("final"):
+            return replay(st)
+        if st.get("last_need"):
+            return dict(st["last_need"], recovered=True), 0
     if st.get("finished"):
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}, 0
     req = st["request"]
     res = bridge(["read", "--topic", st["topic"], "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240)
-    s = res.get("status")
-    rid = res.get("reply_id")
-    if s == "ok" and rid in st["collected"]:
-        _ack(st, rid, [])  # 上次落地後、ack 前被中斷：補 ack（冪等），不重複採計
+    s, rid = res.get("status"), res.get("reply_id")
+    late = time.time() > st["deadline"]
+    if s == "ok" and rid and rid in st["collected"]:
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "reply_already_collected"}, 0
     if s == "pending" or (s == "ok" and not res.get("fresh")):
-        if time.time() > st["deadline"]:
+        if late:
             return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="timeout")
         return {"outcome": "PENDING", "dispatch_id": a.dispatch_id}, 0
     if s in ("handoff", "selector_missing", "gen_error", "error"):
         return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"bridge_{s}:{res.get('error', '')}")
-    if s != "ok":
-        return finish(cwd, st, "INVALID", 3, "weak", reason=f"bridge_unexpected_status:{s}")
+    if s != "ok" or not rid:
+        return finish(cwd, st, "INVALID", 3, "weak", reason=f"bridge_unexpected:{s}:{'no_reply_id' if s == 'ok' else ''}")
     humans = res.get("human_turns") or []
-    if st["send_uncertain"]:  # 送達未確認時，橋接沒記到我們自己那則訊息，會把它當插話；用 dispatch_id 認出來
-        humans = [h for h in humans if st["request"]["dispatch_id"] not in (h.get("text") or "")]
+    mine = own_message_ids(st, humans)
+    humans = [h for h in humans if h["id"] not in mine]
     if humans and not a.ack_human:
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": humans,
                 "note": "使用者在網頁插話；先納入再帶 --ack-human 重跑 collect"}, 2
+    ack_ids = [h["id"] for h in humans] + mine
     text = res.get("reply_text") or ""
     exp = dict(req, phase=st["expected_phase"])
     resp, why = extract_response(text, req["dispatch_id"])
-    problems = [why] if why else validate(resp, exp)
-    trace = persist_reply(cwd, st, rid or "", text, resp if not problems else None)
+    warnings = ["late_reply"] if late else []
+    try:
+        problems = [why] if why else validate(resp, exp, make_check_ref(st))
+    except Exception as exc:  # 席位回傳什麼型別都不能讓 caller 崩潰卡死（卡住就永遠等不到終態）
+        problems = [f"validator_crash:{type(exc).__name__}"]
+    pend = st.get("pending")
+    if not problems and pend and resp is not None:
+        gen = pend["supplement_id"]
+        if "supplement_id" in resp and resp["supplement_id"] != gen:
+            problems.append("supplement_generation_mismatch")
+        elif "supplement_id" not in resp:
+            warnings.append("supplement_id_not_echoed")  # 席位沒回顯補證世代：無法證明它讀的是最新補證，揭露給主代理
+    trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
     st["collected"].append(rid)
+    st["send_uncertain"], st["pending"] = False, None
     if problems:
-        out = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems))
+        out, code = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems))
     elif resp["status"] == "NEED_EVIDENCE":
         log_row(cwd, st, status="need_evidence", exit=0, elapsed_s=elapsed(st), reply_id=rid)
+        st["awaiting"] = "evidence"
+        out = {"outcome": "NEED_EVIDENCE", "dispatch_id": a.dispatch_id, "evidence_requests": resp["evidence_requests"],
+               "model": resp["reviewer"]["model"], "supplements_used": len(st["supplements"]), "not_for_verdict": True,
+               "preliminary_report_markdown": resp["report_markdown"], "preliminary_findings": resp.get("findings"),
+               "warnings": warnings, "phase": st["expected_phase"]}
+        st["last_need"], code = out, 0
         save_state(cwd, st)
-        out = ({"outcome": "NEED_EVIDENCE", "dispatch_id": a.dispatch_id, "evidence_requests": resp["evidence_requests"],
-                "model": resp["reviewer"]["model"], "supplements_used": len(st["supplements"])}, 0)
     elif resp["status"] == "INCOMPLETE":
-        out = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete",
-                     extra={"evidence_requests": resp["evidence_requests"]})
+        out, code = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete",
+                           extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings})
     else:
         if st["expected_phase"] == "independent":
             st["independent"] = {"reply_id": rid, "score": resp.get("score"), "sha256": st["replies"][-1]["sha256"]}
-        out = finish(cwd, st, "COMPLETE", 0, "ok", resp=resp, trace=trace)
-    _ack(st, rid, humans)  # 一律在落地（log／state／回覆原文）之後才 ack；中斷在此之前，下次還讀得到同一則回覆
-    return out
+        out, code = finish(cwd, st, "COMPLETE", 0, "ok", resp=resp, trace=trace,
+                           extra={"warnings": warnings, **({"late": True} if late else {})})
+    if not _settle(cwd, st, rid, ack_ids):  # 一律在落地（log／state／回覆原文）之後才 ack
+        out["ack_pending"] = True
+    return out, code
 
 
 def cmd_supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
-    phase = a.phase or st["expected_phase"]
-    fin = st.get("finished")
-    to_cross = phase == "cross_review" and st["expected_phase"] == "independent"
-    if fin and not (to_cross and fin["status"] == "ok"):
-        raise SeatError("這次派發已終結；只有獨立首輪 COMPLETE 之後可轉 cross_review，head 或契約變了要用新的 dispatch_id 重派")
-    if not st["collected"]:
-        raise SeatError("還沒有收回過回覆，不能補證；先 collect")
-    kind = "cross_review" if to_cross else "evidence"
-    if kind == "evidence" and sum(1 for x in st["supplements"] if x["kind"] == "evidence") >= MAX_EVIDENCE_ROUNDS:
-        raise SeatError(f"同一派發補證已達 {MAX_EVIDENCE_ROUNDS} 次；仍缺證據就當 INCOMPLETE 走降級")
+    exp, fin = st["expected_phase"], st.get("finished")
+    if st.get("ack_pending") or st.get("pending"):
+        raise SeatError("上一則回覆或補證還沒處理完；先 collect")
+    if a.phase in (None, exp):
+        kind, phase = "evidence", exp
+        if fin or st["awaiting"] != "evidence":
+            raise SeatError("只有收到 NEED_EVIDENCE 之後才能補證（派發已終結或還在等回覆）")
+        if sum(1 for x in st["supplements"] if x["kind"] == "evidence") >= MAX_EVIDENCE_ROUNDS:
+            raise SeatError(f"同一派發補證已達 {MAX_EVIDENCE_ROUNDS} 次；仍缺證據就當 INCOMPLETE 走降級")
+    elif a.phase == "cross_review" and exp == "independent":
+        kind, phase = "cross_review", "cross_review"
+        if not (fin and fin["status"] == "ok" and st.get("independent")) or st["cross_used"]:
+            raise SeatError("cross_review 只能在獨立首輪 COMPLETE 之後開一次；不得在首輪完成前引入其他席位的意見")
+    else:
+        raise SeatError(f"不允許的 phase 轉移：{exp} → {a.phase}（只有 independent → cross_review 一個方向、一次）")
     raw = Path(a.evidence_file).read_text(encoding="utf-8-sig")
-    msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_SUPPLEMENT", "dispatch_id": a.dispatch_id,
+    attach = _attachments(a)
+    gen = len(st["supplements"]) + 1
+    sid = f"{a.dispatch_id}-s{gen}"
+    msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_SUPPLEMENT", "dispatch_id": a.dispatch_id, "supplement_id": sid,
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
-    body = "SLE_COUNCIL_SUPPLEMENT\n" + json.dumps(msg_obj, ensure_ascii=False, indent=2) + "\n\n補充資料：\n" + raw
-    attach = _attachments(a)
+    body = ("SLE_COUNCIL_SUPPLEMENT\n" + json.dumps(msg_obj, ensure_ascii=False, indent=2)
+            + "\n\n請在回程 JSON 原值回顯 supplement_id。\n\n補充資料：\n" + raw)
     if a.inventory_file:
         body += "\n\n" + inventory_block(a.inventory_file, a.inventory_inline)
-    msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{len(st['supplements']) + 1}.md"
+    msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
     msg.write_text(body, encoding="utf-8")
+    # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
+    backup = {"finished": fin, "expected_phase": exp, "awaiting": st["awaiting"], "deadline": st["deadline"],
+              "cross_used": st["cross_used"], "last_need": st["last_need"]}
+    st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                              "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent"})
+    st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
+    st.update(finished=None, expected_phase=phase, awaiting="reply", last_need=None, cross_used=st["cross_used"] or kind == "cross_review",
+              deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
+    save_state(cwd, st)
     argv = ["send", "--topic", st["topic"], "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
     res = bridge(argv, st["bridge_cwd"], 660)
+    if res.get("status") == "sent" or (res.get("status") != "human_input" and res.get("conv_url")):
+        uncertain = res.get("status") != "sent"
+        st["supplements"][-1]["send"] = st["pending"]["send"] = "uncertain" if uncertain else "sent"
+        st["send_uncertain"] = st["send_uncertain"] or uncertain
+        save_state(cwd, st)
+        out = {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "kind": kind, "supplement_id": sid}
+        if uncertain:
+            out["send_unconfirmed"] = True
+        return out, 0
+    # 明確沒送出（插話擋下或送出失敗）：把轉移整個退回，補證次數不算
+    st.update(**backup)
+    st["supplements"].pop()
+    st["pending"] = None
+    save_state(cwd, st)
     if res.get("status") == "human_input":
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": res.get("human_turns"),
                 "note": "補證前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement"}, 2
-    if res.get("status") != "sent":
-        if res.get("conv_url"):
-            st["send_uncertain"] = True  # 補證可能已送出：不判死，交給 collect 對帳
-            save_state(cwd, st)
-            return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "send_unconfirmed": True}, 0
-        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"supplement_send_{res.get('status')}:{res.get('error', '')}")
-    st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                              "ts": now(), "after_reply": st["collected"][-1]})
-    st["expected_phase"] = phase
-    st["finished"] = None  # cross_review 重新開啟等待；首輪結果留在 st["independent"] 與 log，不被覆寫
-    st["deadline"] = time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN)  # 每次派發或補證各自計時
-    save_state(cwd, st)
-    return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "kind": kind}, 0
+    reason = f"supplement_send_{res.get('status')}:{res.get('error', '')}"
+    if kind == "cross_review":  # 辯論送不出去不推翻首輪結果，也不寫第二筆終態
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id, "reason": reason, "phase": "cross_review"}, 3
+    return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=reason)
+
+
+def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
+    rows = []
+    for p in sorted((cdir(Path(a.cwd)) / "web").glob("*.json")):
+        if p.name.endswith(".request.json"):
+            continue
+        st = load_state(Path(a.cwd), p.stem)
+        fin = st.get("finished")
+        state = (f"finished:{fin['status']}" if fin else "need_evidence" if st["awaiting"] == "evidence" else "pending")
+        rows.append({"dispatch_id": p.stem, "command": st["request"]["command"], "phase": st["expected_phase"], "state": state,
+                     "ack_pending": bool(st.get("ack_pending")), "send_uncertain": st["send_uncertain"],
+                     "started": st["started"], "deadline_left_s": round(st["deadline"] - time.time())})
+    return {"outcome": "STATUS", "dispatches": rows,
+            "open": [r["dispatch_id"] for r in rows if not r["state"].startswith("finished")]}, 0
+
+
+def cmd_probe(a: argparse.Namespace) -> tuple[dict, int]:
+    b = find_bridge()
+    return {"outcome": "PROBE", "seat": SEAT, "ready": b is not None, "bridge": str(b) if b else None}, 0 if b else 3
 
 
 # ---------- self-check（不碰真實 ChatGPT；橋接以 fake 取代）----------
 
 
+class _Boom(Exception):
+    """模擬程序在 ack 當下被殺。"""
+
+
 def _self_check() -> int:
+    import shutil
     import tempfile
-    from datetime import timedelta
 
     import council
     import wait_council
@@ -553,7 +784,7 @@ def _self_check() -> int:
              "reviewer": {"host": "chatgpt-web", "model": "GPT-X", "independence": "separate-conversation"},
              "contracts_read": [{"repo": "sleepeeee/sle", "sha": sha("c"), "path": "AGENTS.md"}],
              "coverage": {"checked": ["a"], "not_checked": [], "limitations": []}, "evidence_requests": [],
-             "report_markdown": "報告", "score": 8, "verdict": None, "findings": [good_finding()],
+             "report_markdown": "報告" * 30, "score": 8, "verdict": None, "findings": [good_finding()],
              "strategic_findings": []}
         r.update({k: req[k] for k in ECHO})
         r.update(over)
@@ -564,7 +795,7 @@ def _self_check() -> int:
                             sle_repo="sleepeeee/sle", sle_sha=sha("c"), mission="m", task="t", stage="s", change="ch",
                             round=1, focus="f", authorized_repo=None, phase="independent", prior_id=None,
                             context_file=None, timeout_min=None, repo_dir=None, cwd=None, inventory_file=None,
-                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None)
+                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None, sle_repo_dir=None)
     req = build_request(argparse.Namespace(**{**vars(ns), "dispatch_id": "review-test0001"}))
 
     # 1 解析：UI 範例區塊不算、唯一合法區塊被取出、重複與串錯對話被擋
@@ -573,76 +804,94 @@ def _self_check() -> int:
     assert extract_response("沒有 json", req["dispatch_id"])[1] == "no_response_json", "1b"
     assert extract_response(reply(req, dispatch_id="other-id-0002"), req["dispatch_id"])[1] == "stale_dispatch_id", "1c 串錯對話"
     assert extract_response(reply(req) + "\n" + reply(req), req["dispatch_id"])[1] == "duplicate_response_blocks", "1d 重複"
-    # 2 驗證：突變逐項應被抓
+    # 2 驗證：突變逐項應被抓（每項都是一個「假資料能過關」的反例）
     assert validate(r, req) == [], f"2a 合格回程不應有問題：{validate(r, req)}"
     ev = lambda **k: dict(good_finding()["evidence"], **k)
-    for k, v, tag in (("head_sha", sha("d"), "echo_mismatch:head_sha"), ("sle_sha", sha("d"), "echo_mismatch:sle_sha"),
-                      ("status", "DONE", "bad_status"), ("score", None, "review_score_invalid"),
-                      ("score", 11, "review_score_invalid"), ("report_markdown", " ", "report_empty"),
-                      ("reviewer", {"host": "x"}, "reviewer_model_missing"), ("findings", {}, "findings_not_list"),
-                      ("contracts_read", [], "complete_without_contracts_read"),
-                      ("coverage", {"checked": []}, "complete_without_coverage"),
-                      ("coverage", "全部", "complete_without_coverage"),
-                      ("findings", [good_finding(evidence=ev(sha=sha("e")))], "finding_evidence_sha_unlocked"),
-                      ("findings", [good_finding(severity="Major", evidence=ev(lines=""))], "finding_missing_lines"),
-                      ("findings", [{"title": "x"}], "finding_malformed"),
-                      ("findings", [good_finding(severity="Critical")], "score_conflicts_critical")):
-        assert tag in validate(dict(r, **{k: v}), req), f"2b 突變 {k} 應被抓：{tag}"
+    ctr = lambda **k: dict({"repo": "sleepeeee/sle", "sha": sha("c"), "path": "AGENTS.md"}, **k)
+    cov_ok = {"checked": ["a"], "not_checked": [], "limitations": []}
+    for k, v, tag in (
+            ("head_sha", sha("d"), "echo_mismatch:head_sha"), ("sle_sha", sha("d"), "echo_mismatch:sle_sha"),
+            ("status", "DONE", "bad_status"), ("score", None, "review_score_invalid"), ("score", 11, "review_score_invalid"),
+            ("report_markdown", " ", "report_empty"), ("report_markdown", "x", "report_too_short"),
+            ("reviewer", {"host": "x"}, "reviewer_model_missing"), ("reviewer", "GPT", "reviewer_model_missing"),
+            ("findings", {}, "findings_not_list"), ("findings", [1, 2], "finding_malformed"),
+            ("contracts_read", [], "complete_without_contracts_read"), ("contracts_read", [None], "contract_malformed"),
+            ("contracts_read", [ctr(repo="evil/x")], "contract_unauthorized_pair"),
+            ("contracts_read", [ctr(repo="o/r", sha=sha("a"))], "contract_not_from_sle_sha"),
+            ("coverage", {"checked": []}, "complete_without_coverage"), ("coverage", {"checked": [None]}, "complete_without_coverage"),
+            ("coverage", {"checked": ["a"], "not_checked": []}, "complete_without_coverage"),
+            ("coverage", "全部", "complete_without_coverage"), ("coverage", None, "complete_without_coverage"),
+            ("findings", [good_finding(evidence=ev(repo="evil/x"))], "finding_evidence_unauthorized_pair"),
+            ("findings", [good_finding(evidence=ev(sha=sha("e")))], "finding_evidence_unauthorized_pair"),
+            ("findings", [good_finding(evidence=ev(sha=["a"]))], "finding_evidence_malformed"),
+            ("findings", [good_finding(evidence=ev(path=None))], "finding_evidence_malformed"),
+            ("findings", [good_finding(severity="Major", evidence=ev(lines=""))], "finding_evidence_lines_invalid"),
+            ("findings", [good_finding(severity="Major", evidence=ev(lines="N/A"))], "finding_evidence_lines_invalid"),
+            ("findings", [{"title": "x"}], "finding_malformed"),
+            ("findings", [good_finding(severity=None)], "finding_severity_invalid"),
+            ("findings", [good_finding(severity="blocker")], "finding_severity_invalid"),
+            ("findings", [good_finding(severity="Critical ")], "score_conflicts_critical")):
+        assert tag in validate(dict(r, **{k: v}), req), f"2b 突變 {k}={str(v)[:30]} 應被抓：{tag}"
     assert "need_evidence_without_requests" in validate(dict(r, status="NEED_EVIDENCE"), req), "2c"
-    assert validate(dict(r, score=None, command="muse"), dict(req, command="muse")) == [], "2d muse 允許 score=null"
     assert "missing:findings" in validate({k: v for k, v in r.items() if k != "findings"}, req), "2e 缺欄位"
+    mreq = dict(req, command="muse")
+    mr = dict(r, command="muse", score=None)
+    assert validate(mr, mreq) == [], "2d muse 允許 score=null"
+    for k, v in (("score", 9), ("verdict", "PROCEED")):
+        assert "non_review_has_score_or_verdict" in validate(dict(mr, **{k: v}), mreq), f"2d2 muse 不得帶 {k}"
     assert "drift_without_strategic_findings" in validate(
         dict(r, score=None, command="drift_hunt", strategic_findings=None), dict(req, command="drift_hunt")), "2g"
     assert validate(dict(r, score=3, findings=[good_finding(severity="Critical")]), req) == [], "2h 低分＋Critical 是一致的"
-    multi = good_finding(evidence=[ev(), ev(path="b.py")])  # 2h2 真實回程的形狀：evidence 是物件陣列
-    assert validate(dict(r, findings=[multi]), req) == [], "2h2 evidence 陣列應被接受"
-    assert "finding_evidence_sha_unlocked" in validate(dict(r, findings=[good_finding(evidence=[ev(), ev(sha=sha("e"))])]), req), "2h3 陣列中任一條 SHA 未鎖定都要抓"
+    assert validate(dict(r, findings=[good_finding(evidence=[ev(), ev(path="b.py")])]), req) == [], "2h2 evidence 陣列應被接受"
+    assert "finding_evidence_unauthorized_pair" in validate(
+        dict(r, findings=[good_finding(evidence=[ev(), ev(sha=sha("e"))])]), req), "2h3 陣列中任一條未授權都要抓"
     assert "finding_malformed" in validate(dict(r, findings=[good_finding(evidence=[])]), req), "2h4 空 evidence 陣列"
-    # 2f 清單內嵌：run/ 以外原文、run/ 只給筆數，並附完整檔 sha256
-    with tempfile.TemporaryDirectory() as itd:
+    assert validate(dict(r, findings=[good_finding(severity="Major", evidence=ev(lines="12-30、44"))]), req) == [], "2h5 合法行號寫法"
+    assert "finding_evidence_path_missing" in validate(r, req, lambda repo, s, p: False), "2h6 引用的 path 查不到"
+    assert validate(r, req, lambda repo, s, p: None) == [], "2h7 查不了（非被審 repo）不算失敗"
+    with tempfile.TemporaryDirectory() as itd:  # 2f 清單：內嵌（run/ 以外原文、run/ 只給筆數）與附件兩種模式
         inv = Path(itd) / "inv.jsonl"
         rows_in = [{"path": "C:/p/.rsx/decisions/a.md", "bytes": 1}, {"path": "C:/p/.rsx/run/council/x.log", "bytes": 2},
                    {"path": "C:\\p\\.rsx\\run\\council\\y.log", "bytes": 3}]  # 兩種斜線都要認得
         inv.write_text("\n".join(json.dumps(x) for x in rows_in) + "\n", encoding="utf-8")
+        digest = hashlib.sha256(inv.read_bytes()).hexdigest()
         blk = inventory_block(str(inv))
-        assert "a.md" in blk and "x.log" not in blk and '"council": 2' in blk and hashlib.sha256(inv.read_bytes()).hexdigest() in blk, blk
+        assert "a.md" in blk and "x.log" not in blk and '"council": 2' in blk and digest in blk, blk
         att = inventory_block(str(inv), inline=False)
-        assert "a.md" not in att and "附件" in att and "總 3 行" in att and hashlib.sha256(inv.read_bytes()).hexdigest() in att, att
+        assert "a.md" not in att and "附件" in att and "總 3 行" in att and digest in att, att
         assert _attachments(argparse.Namespace(attach=None, inventory_file=str(inv), inventory_inline=False)) == ["--attach", str(inv.resolve())]
         assert _attachments(argparse.Namespace(attach=None, inventory_file=str(inv), inventory_inline=True)) == []
-    # 2i remote 必須指向目標倉庫
     for url, ok in (("https://github.com/Sleepeeee/sle.git", True), ("git@github.com:sleepeeee/sle.git", True),
                     ("https://github.com/sleepeeee/sle-fork.git", False), ("https://gitlab.com/sleepeeee/sle.git", False)):
-        assert remote_matches(url, "sleepeeee/sle") is ok, url
-    # 2j 契約正本：請求／回程每個欄位都要在 council-web-v1.md 出現，漂移會紅
+        assert remote_matches(url, "sleepeeee/sle") is ok, url  # 2i remote 必須指向目標倉庫
     doc = (PLUGIN_ROOT / "skills" / "about" / "references" / "council-web-v1.md").read_text(encoding="utf-8")
-    for k in set(REQUIRED) | set(req) | {"strategic_findings"}:
-        assert f"`{k}`" in doc, f"2j 契約文件缺欄位 {k}（chatgpt_seat.py 與 council-web-v1.md 不同步）"
-
-    # 2k 舊版狀態檔（缺新欄位、finished 是字串）仍能讀
-    with tempfile.TemporaryDirectory() as otd:
+    for k in set(REQUIRED) | set(req) | {"strategic_findings", "supplement_id"}:
+        assert f"`{k}`" in doc, f"2j 契約文件缺欄位 {k}（欄位存在性檢查；語意同步靠上面的突變項）"
+    with tempfile.TemporaryDirectory() as otd:  # 2k 舊版狀態檔（缺新欄位、finished 是字串）仍能讀
         sf = state_file(Path(otd), "review-oldstate1")
         sf.parent.mkdir(parents=True)
         sf.write_text(json.dumps({"request": dict(req, dispatch_id="review-oldstate1"), "topic": "t", "started": now(),
                                   "bridge_cwd": ".", "collected": ["x"], "expected_phase": "independent", "finished": "2026-01-01"}),
                       encoding="utf-8")
         old_st = load_state(Path(otd), "review-oldstate1")
-        assert old_st["supplements"] == [] and old_st["replies"] == [] and old_st["finished"]["status"] == "unknown", old_st
+        assert old_st["supplements"] == [] and old_st["row_n"] == 0 and old_st["finished"]["status"] == "unknown", old_st
+    assert _bridge_run.__name__ and isinstance(_bridge_run(["x"], ".", 1), dict), "2l 橋接回傳一定是 dict"
 
-    # 3 完整流程（fake 橋接、fake git）
-    global bridge, ensure_pushed
-    saved = (bridge, ensure_pushed)
+    # 3 完整流程（fake 橋接、fake git、fake 引用查證）
+    global bridge, ensure_pushed, make_check_ref
+    saved = (bridge, ensure_pushed, make_check_ref)
     ensure_pushed = lambda repo, s, t: None
+    make_check_ref = lambda st: (lambda repo, s, p: None)
     calls: list[list[str]] = []
     script: dict = {}
-    order: list[str] = []
 
     def fake(argv, cwd, timeout):
         calls.append(argv)
-        order.append(argv[0])
-        if argv[0] == "done" and "on_done" in script:
-            script["on_done"]()
-        return script.get(argv[0], {"status": "error", "error": "unscripted"})
+        hook = script.get("on_" + argv[0])
+        if hook:
+            hook()
+        r = script.get(argv[0], {"status": "error", "error": "unscripted"})
+        return r.pop(0) if isinstance(r, list) else r
 
     bridge = fake
     try:
@@ -652,11 +901,11 @@ def _self_check() -> int:
 
             def run(cmd: str, **kw):
                 a = argparse.Namespace(**{**vars(ns), **kw})
-                return {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement}[cmd](a)
+                return {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement, "status": cmd_status}[cmd](a)
 
-            def started():
+            def started(**kw):
                 script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
-                out, code = run("dispatch")
+                out, code = run("dispatch", **kw)
                 assert out["outcome"] == "SENT" and code == 0, out
                 return out["dispatch_id"]
 
@@ -673,26 +922,35 @@ def _self_check() -> int:
             def rows():
                 return [json.loads(l) for l in (cdir(cwd) / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()]
 
-            # 3a 正常回收；mention 帶外掛名、新對話；落地先於 ack
+            def sup(did, **kw):
+                script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
+                return run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None, **kw)
+
+            evf = cwd / "ev.md"
+            evf.write_text("證據", encoding="utf-8")
+            script["done"] = {"status": "ok"}
+
+            # 3a 正常回收；mention 帶外掛名、新對話；落地先於 ack；ts 語意與帳本一致
             did = started()
             assert calls[-1][:2] == ["send", "--new"] and PLUGIN in calls[-1], calls[-1]
             script["read"] = {"status": "pending"}
             assert col(did)[0]["outcome"] == "PENDING"
             rd("r1", did)
             seen_at_ack: list[list[str]] = []
-            script["done"] = {"status": "ok"}
             script["on_done"] = lambda: seen_at_ack.append([r["status"] for r in rows()])
             out, code = col(did)
+            script.pop("on_done")
             assert out["outcome"] == "COMPLETE" and code == 0 and out["score"] == 8 and out["model"] == "GPT-X", out
             assert seen_at_ack and seen_at_ack[0][-1] == "ok", f"3a 呼叫 done 時終態必須已落地：{seen_at_ack}"
-            script.pop("on_done")
             rs = rows()
             assert [r["status"] for r in rs] == ["dispatch_start", "ok"] and rs[-1]["rungs"][0]["model"] == "GPT-X", rs
             assert len({r["ts"] for r in rs}) == len(rs), "3a 同派發各列 ts 必須相異（merge-log 以 ts 去重）"
+            t0, t1 = (datetime.fromisoformat(rs[0]["started"]), datetime.fromisoformat(rs[-1]["ts"]))
+            assert t1 <= t0 and t1 + timedelta(seconds=rs[-1]["elapsed_s"]) >= t0, "3a ts 必須是派發時間、ts+elapsed 是完成時間（帳本語意）"
             since = datetime.now(timezone.utc) - timedelta(minutes=5)
             mine, _ = wait_council.scan(cwd, since, "review", ("chatgpt",), "")
             assert mine.get("chatgpt", {}).get("status") == "ok", "3a wait_council 要認得 chatgpt 席"
-            council._merge_log(cwd)  # 3a2 兩列都要活過 --merge-log
+            council._merge_log(cwd)
             master = [json.loads(l)["status"] for l in (cdir(cwd) / "log.jsonl").read_text(encoding="utf-8").splitlines()]
             assert master == ["dispatch_start", "ok"], f"3a2 merge-log 吃掉了列：{master}"
             assert col(did)[0]["outcome"] == "DUPLICATE", "3b 已終結不重複收"
@@ -701,68 +959,136 @@ def _self_check() -> int:
             rd("r2", did, reply(dict(rq(did), dispatch_id="zzzzzzzz-old")))
             out, code = col(did)
             assert out["outcome"] == "INVALID" and code == 3 and "report_markdown" not in out, out
-            # 3d 使用者插話：先交給主代理，不終結、不 ack
+            # 3c2 驗證器遇到怪型別不崩潰（崩潰＝卡死到永遠等不到終態）、引用查不到的 path 判 INVALID
             did = started()
-            rd("r3", did, humans=[{"id": "h1", "text": "hi"}])
-            n_done = order.count("done")
+            rd("r2b", did, findings=[good_finding(evidence=ev(sha=["a"]))])
+            out, code = col(did)
+            assert out["outcome"] == "INVALID" and code == 3 and load_state(cwd, did)["finished"], out
+            make_check_ref = lambda st: (lambda repo, s, p: False)
+            did = started()
+            rd("r2c", did)
+            assert "path_missing" in col(did)[0]["reason"], "3c2 path 查不到要判 INVALID"
+            make_check_ref = lambda st: (lambda repo, s, p: None)
+            # 3d 使用者插話：先交給主代理，不終結、不 ack；--ack-human 時連 id 一起 ack
+            did = started()
+            rd("r3", did, humans=[{"id": "h1", "text": "停一下，我有想法"}])
+            n_done = [c[0] for c in calls].count("done")
             out, code = col(did)
             assert out["outcome"] == "HUMAN_INPUT" and code == 2 and not load_state(cwd, did).get("finished"), out
-            assert order.count("done") == n_done, "3d 插話未處理前不得 ack"
+            assert [c[0] for c in calls].count("done") == n_done, "3d 插話未處理前不得 ack"
             out, code = col(did, ack_human=True)
-            assert out["outcome"] == "COMPLETE" and calls[-1][-1] == "h1", (out, calls[-1])
-            # 3e NEED_EVIDENCE → supplement（同 dispatch_id、同對話、不吞插話）→ COMPLETE
+            assert out["outcome"] == "COMPLETE" and calls[-1][0] == "done" and calls[-1][-1] == "h1", (out, calls[-1])
+            # 3e NEED_EVIDENCE → supplement（同 dispatch_id、同對話、不吞插話、帶世代）→ COMPLETE
             did = started()
-            rd("r4", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            try:
+                sup(did)
+                raise AssertionError("3e0 還沒收到 NEED_EVIDENCE 就補證應被拒")
+            except SeatError:
+                pass
+            rd("r4", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None, findings=[good_finding()])
             out, code = col(did)
-            assert out["outcome"] == "NEED_EVIDENCE" and code == 0 and not load_state(cwd, did).get("finished"), out
-            evf = cwd / "ev.md"
-            evf.write_text("證據", encoding="utf-8")
-            script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
-            out, _ = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
+            assert out["outcome"] == "NEED_EVIDENCE" and code == 0 and out["not_for_verdict"] and out["preliminary_findings"], out
+            assert out["preliminary_report_markdown"] and not load_state(cwd, did).get("finished"), "3e 補證上下文要給主代理"
+            out, _ = sup(did)
             assert out["outcome"] == "SENT" and "--new" not in calls[-1] and "--ack-human" not in calls[-1], calls[-1]
             assert calls[-1][calls[-1].index("--topic") + 1] == f"sle-{did}", calls[-1]
-            rd("r5", did)
-            assert col(did)[0]["outcome"] == "COMPLETE", "3e 補證後完成"
-            script["read"] = {"status": "ok", "fresh": False, "reply_id": "r5", "human_turns": []}
-            assert col(did)[0]["outcome"] == "DUPLICATE"
-            # 3e2 補證前使用者插話：回 HUMAN_INPUT，不送出；帶 --ack-human 才送
+            sid = out["supplement_id"]
+            rd("r5", did, supplement_id="WRONG-s9")
+            assert "supplement_generation_mismatch" in col(did)[0]["reason"], "3e1 補證世代不符要擋"
+            did = started()  # 3e1b 世代回顯正確／沒回顯（揭露警告）
+            rd("r4x", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            col(did)
+            out, _ = sup(did)
+            rd("r5x", did, supplement_id=out["supplement_id"])
+            out, _ = col(did)
+            assert out["outcome"] == "COMPLETE" and "supplement_id_not_echoed" not in out["warnings"], out
+            did = started()
+            rd("r4y", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            col(did)
+            sup(did)
+            rd("r5y", did)
+            out, _ = col(did)
+            assert out["outcome"] == "COMPLETE" and "supplement_id_not_echoed" in out["warnings"], "3e1c 沒回顯世代要揭露"
+            # 3e2 補證前使用者插話：回 HUMAN_INPUT、轉移整個退回；帶 --ack-human 才送
             did = started()
             rd("r4b", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
             col(did)
             script["send"] = {"status": "human_input", "human_turns": [{"id": "h9", "text": "等等"}]}
             out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
-            assert out["outcome"] == "HUMAN_INPUT" and code == 2 and not load_state(cwd, did)["supplements"], out
-            script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
-            run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None, ack_human=True)
+            st = load_state(cwd, did)
+            assert out["outcome"] == "HUMAN_INPUT" and code == 2 and not st["supplements"] and st["awaiting"] == "evidence" and not st["pending"], out
+            sup(did, ack_human=True)
             assert "--ack-human" in calls[-1], calls[-1]
-            # 3e3 補證上限
-            for rid in ("r4c", "r4d"):
-                rd(rid, did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
-                col(did)
-                if rid == "r4c":
-                    run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
+            # 3e3 補證上限（兩次），第三次被拒
+            rd("r4c", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            col(did)
+            sup(did)
+            rd("r4d", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            col(did)
             try:
-                run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
+                sup(did)
                 raise AssertionError("3e3 第三次補證應被拒")
             except SeatError:
                 pass
-            # 3f 獨立首輪 COMPLETE 之後才能 cross_review，且不覆寫首輪結果
+            # 3e4 補證送達未確認：次數、世代、期限已轉移；橋接把自己那則當插話要濾掉並一起 ack，真正的人類指令（即使提到 dispatch_id）要保留
             did = started()
+            rd("r4e", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            col(did)
+            script["send"] = {"status": "error", "error": "sent_message_not_confirmed", "conv_url": "https://chatgpt.com/c/x"}
+            out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
+            st = load_state(cwd, did)
+            assert out["outcome"] == "SENT" and out["send_unconfirmed"] and st["send_uncertain"] and len(st["supplements"]) == 1, out
+            assert st["pending"]["send"] == "uncertain" and st["awaiting"] == "reply", "3e4 補證意圖要先落地"
+            try:
+                sup(did)
+                raise AssertionError("3e4 補證未收回前不得再補證")
+            except SeatError:
+                pass
+            mine_text = Path(st["supplements"][0]["file"]).read_text(encoding="utf-8")
+            rd("r5e", did, humans=[{"id": "mine1", "text": mine_text}, {"id": "hu1", "text": f"請停止 dispatch {did}，不要採計"}])
+            out, code = col(did)
+            assert out["outcome"] == "HUMAN_INPUT" and [h["id"] for h in out["human_turns"]] == ["hu1"], "3e4 提到 dispatch_id 的真人指令不能被吞"
+            out, code = col(did, ack_human=True)
+            assert out["outcome"] == "COMPLETE" and {"mine1", "hu1"} <= set(calls[-1]), calls[-1]
+            # 3f 獨立首輪 COMPLETE 之後才能 cross_review（且只一次、不可倒退）、不覆寫首輪、列用獨立狀態
+            did = started()
+            for bad in ("cross_review",):
+                try:
+                    run("dispatch", phase=bad)
+                    raise AssertionError("3f0 新派發直接指定 cross_review 應被拒")
+                except SeatError:
+                    pass
+            rd("r6a", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            col(did)
+            try:
+                run("supplement", dispatch_id=did, evidence_file=str(evf), phase="cross_review")
+                raise AssertionError("3f1 首輪未完成不得 cross_review")
+            except SeatError:
+                pass
+            sup(did)
             rd("r7", did)
             col(did)
             first = load_state(cwd, did)["independent"]
+            script["send"] = {"status": "selector_missing", "error": "x"}  # 辯論送不出去：不推翻首輪、不寫第二筆終態
+            n_rows = len(rows())
+            out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase="cross_review")
+            st = load_state(cwd, did)
+            assert out["outcome"] == "UNAVAILABLE" and code == 3 and len(rows()) == n_rows and st["finished"]["status"] == "ok" and not st["cross_used"], out
             script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
             out, _ = run("supplement", dispatch_id=did, evidence_file=str(evf), phase="cross_review")
             assert out["outcome"] == "SENT" and out["kind"] == "cross_review", out
             rd("r8", did, phase="cross_review", score=6)
             out, code = col(did)
             assert out["outcome"] == "COMPLETE" and out["score"] == 6 and load_state(cwd, did)["independent"] == first, out
-            assert [r["phase"] for r in rows() if r["dispatch_id"] == did and r["status"] == "ok"] == ["independent", "cross_review"]
-            try:
-                run("supplement", dispatch_id=did, evidence_file=str(evf), phase="cross_review")
-                raise AssertionError("3f 辯論結束後不得再開")
-            except SeatError:
-                pass
+            mine_rows = [r for r in rows() if r["dispatch_id"] == did]
+            assert [r["status"] for r in mine_rows if r["status"] in ("ok", "cross_review_ok")] == ["ok", "cross_review_ok"], mine_rows
+            assert len({r["ts"] for r in mine_rows}) == len(mine_rows), "3f 各列 ts 相異"
+            for bad_phase in ("cross_review", "independent"):
+                try:
+                    run("supplement", dispatch_id=did, evidence_file=str(evf), phase=bad_phase)
+                    raise AssertionError(f"3f2 辯論後不得再轉移 {bad_phase}")
+                except SeatError:
+                    pass
             # 3g 橋接 handoff（額度／驗證）→ UNAVAILABLE、exit 3
             did = started()
             script["read"] = {"status": "handoff", "error": "challenge"}
@@ -777,10 +1103,10 @@ def _self_check() -> int:
             out, code = run("dispatch")
             assert out["outcome"] == "SENT" and out["send_unconfirmed"] and code == 0, out
             did = out["dispatch_id"]
-            assert load_state(cwd, did)["send_uncertain"] and not load_state(cwd, did).get("finished")
-            rd("r9", did, humans=[{"id": "mine", "text": f"SLE_COUNCIL_REQUEST {did}"}])
+            own = Path(load_state(cwd, did)["request_file"]).read_text(encoding="utf-8")
+            rd("r9", did, humans=[{"id": "mine", "text": own}])
             assert col(did)[0]["outcome"] == "COMPLETE", "3h2 自己那則不算插話"
-            # 3i 逾時
+            # 3i 逾時：仍 pending 才判；3i2 逾期才讀到的完整回程照收並標 late
             did = started()
             st = load_state(cwd, did)
             st["deadline"] = time.time() - 1
@@ -788,6 +1114,14 @@ def _self_check() -> int:
             script["read"] = {"status": "pending"}
             out, code = col(did)
             assert out["outcome"] == "UNAVAILABLE" and out["reason"] == "timeout", out
+            did = started()
+            st = load_state(cwd, did)
+            st["deadline"] = time.time() - 1
+            save_state(cwd, st)
+            rd("r9b", did)
+            out, code = col(did)
+            assert out["outcome"] == "COMPLETE" and out["late"] and "late_reply" in out["warnings"], out
+            assert any(r.get("late") for r in rows() if r["dispatch_id"] == did), "3i2 log 也要標 late"
             # 3j INCOMPLETE 不當成功
             did = started()
             rd("r10", did, status="INCOMPLETE", score=None)
@@ -800,11 +1134,20 @@ def _self_check() -> int:
             out, code = col(did)
             assert out["outcome"] == "COMPLETE" and out["strategic_findings"] == [{"title": "漂移"}] and out["extra_fields"] == {"hypotheses": ["h"]}, out
             ns.command = "review"
-            # 3k dispatch_id 不可重用、cwd 不可是 plugin 本體
-            for kw, msg in ((dict(dispatch_id=did), "3k 重用 dispatch_id 應被拒"), (dict(cwd=str(PLUGIN_ROOT)), "3k cwd=plugin 本體應被拒")):
+            # 3k dispatch_id 不可重用、cwd 不可是 plugin 本體或長得像 plugin 原始碼的目錄
+            for kw, msg in ((dict(dispatch_id=did), "3k 重用 dispatch_id"), (dict(cwd=str(PLUGIN_ROOT)), "3k cwd=plugin 本體")):
                 try:
                     run("dispatch", **kw)
-                    raise AssertionError(msg)
+                    raise AssertionError(msg + "應被拒")
+                except SeatError:
+                    pass
+            with tempfile.TemporaryDirectory() as ptd2:
+                (Path(ptd2) / "scripts").mkdir()
+                (Path(ptd2) / "plugin.json").write_text("{}", encoding="utf-8")
+                (Path(ptd2) / "scripts" / "council.py").write_text("", encoding="utf-8")
+                try:
+                    run("dispatch", cwd=ptd2)
+                    raise AssertionError("3k2 plugin 原始碼目錄（如 cache 副本）應被拒")
                 except SeatError:
                     pass
             # 3l 隱私逃生口：SLE_COUNCIL_TRACE=0 時不落回覆原文與 trace，只留 sha256
@@ -817,31 +1160,75 @@ def _self_check() -> int:
                 s12 = load_state(cwd, did)
                 assert out["outcome"] == "COMPLETE" and s12["replies"][0]["saved"] == "" and s12["replies"][0]["sha256"], s12["replies"]
                 assert not list((cdir(cwd) / "web").glob(f"{did}.reply*")) and set((cdir(cwd) / "traces").glob("*")) == before, "3l 不得落原文"
+                # 3l2 trace 關閉＋ack 失敗：補 ack 時改重讀同一則並核對 sha256 重建結論
+                did = started()
+                rd("r12b", did)
+                script["done"] = [{"status": "error", "error": "x"}, {"status": "ok"}]
+                out, code = col(did)
+                assert out["outcome"] == "COMPLETE" and out["ack_pending"] and load_state(cwd, did)["ack_pending"], out
+                out, code = col(did)
+                assert out["recovered"] and out["outcome"] == "COMPLETE" and out["score"] == 8 and not load_state(cwd, did)["ack_pending"], out
             finally:
                 os.environ.pop("SLE_COUNCIL_TRACE", None)
-            # 3m 已落地但 ack 前中斷：再 collect 補 ack、不重複採計
+            script["done"] = {"status": "ok"}
+            # 3m ack 前真的被殺（不手工改 state）：state 已落地、再 collect 補 ack 並重播原結論，不重複採計
             did = started()
             rd("r13", did)
-            col(did)
+
+            def boom():
+                raise _Boom()
+
+            script["on_done"] = boom
+            try:
+                col(did)
+                raise AssertionError("3m 應該被模擬的中斷打斷")
+            except _Boom:
+                pass
+            script.pop("on_done")
             st = load_state(cwd, did)
-            st["finished"] = None
-            save_state(cwd, st)
-            n_done = order.count("done")
-            assert col(did)[0]["outcome"] == "DUPLICATE" and order.count("done") == n_done + 1, "3m 要補 ack"
+            assert st["finished"] and st["ack_pending"], "3m 中斷時終態與待 ack 都已落地"
+            n_ok = sum(1 for r in rows() if r["dispatch_id"] == did and r["status"] == "ok")
+            out, code = col(did)
+            assert out["recovered"] and out["outcome"] == "COMPLETE" and out["score"] == 8 and out["report_markdown"], out
+            assert calls[-1][0] == "done" and not load_state(cwd, did)["ack_pending"], "3m 要補 ack"
+            assert sum(1 for r in rows() if r["dispatch_id"] == did and r["status"] == "ok") == n_ok == 1, "3m 不得重複寫終態列"
+            # 3m2 NEED_EVIDENCE 的 ack 中斷：結論補發，不遺失
+            did = started()
+            rd("r13b", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "log"}], score=None)
+            script["on_done"] = boom
+            try:
+                col(did)
+            except _Boom:
+                pass
+            script.pop("on_done")
+            out, code = col(did)
+            assert out["recovered"] and out["outcome"] == "NEED_EVIDENCE" and out["evidence_requests"], out
+            # 3n 沒有 reply_id 的 ok 不收，也不吞掉之後的正常回覆
+            did = started()
+            script["read"] = {"status": "ok", "fresh": True, "reply_id": None, "human_turns": [], "reply_text": reply(rq(did))}
+            assert col(did)[0]["outcome"] == "INVALID", "3n 無 reply_id"
+            did = started()
+            rd("r14", did)
+            assert col(did)[0]["outcome"] == "COMPLETE"
+            # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
+            did_open = started()
+            out, _ = run("status")
+            assert did_open in out["open"] and did not in out["open"], out
     finally:
-        bridge, ensure_pushed = saved
+        bridge, ensure_pushed, make_check_ref = saved
     # 4 找不到橋接 → 不可用，不丟例外
     old = os.environ.get("SLE_GPT_BRIDGE")
     os.environ["SLE_GPT_BRIDGE"] = str(Path(__file__).with_name("no_such_bridge.py"))
     try:
         assert _bridge_run(["read"], ".", 5)["error"] == "bridge_not_found", "4"
+        assert cmd_probe(argparse.Namespace())[0]["ready"] is False, "4b probe 要回 ready=false"
     finally:
         if old is None:
             os.environ.pop("SLE_GPT_BRIDGE", None)
         else:
             os.environ["SLE_GPT_BRIDGE"] = old
-    # 5 擴充性：虛構新席位只改登記表一行，三個使用端都要自動認得（複製 scripts 到暫存、不碰正本）
-    import shutil
+    # 5 擴充性：虛構新席位只加登記表一行＋一支 fakeseat_seat.py，經共同入口 web_seat.py 走完派發→收回→log→下游認得，
+    #   不改任何技能或使用端（複製 scripts 到暫存、不碰正本）
     with tempfile.TemporaryDirectory() as ptd:
         dst = Path(ptd) / "scripts"
         shutil.copytree(Path(__file__).parent, dst, ignore=shutil.ignore_patterns("__pycache__"))
@@ -849,11 +1236,39 @@ def _self_check() -> int:
         raw = reg.read_bytes()
         assert b'WEB_SEATS = ("chatgpt",)' in raw, "5 登記表格式變了，這項測試要跟著改"
         reg.write_bytes(raw.replace(b'WEB_SEATS = ("chatgpt",)', b'WEB_SEATS = ("chatgpt", "fakeseat")'))
-        probe = ("import council, wait_council, council_stats, check_goal_ledger as g;"
+        (dst / "fakeseat_seat.py").write_text(
+            "import json, sys, pathlib, datetime\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'probe':\n    print(json.dumps({'outcome': 'PROBE', 'seat': 'fakeseat', 'ready': True}))\n"
+            "elif cmd == 'dispatch':\n    print(json.dumps({'outcome': 'SENT', 'dispatch_id': 'fake-0001'}))\n"
+            "elif cmd == 'collect':\n"
+            "    cwd = pathlib.Path(sys.argv[sys.argv.index('--cwd') + 1]) / '.rsx' / 'run' / 'council'\n"
+            "    cwd.mkdir(parents=True, exist_ok=True)\n"
+            "    ts = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
+            "    (cwd / 'log.fakeseat.jsonl').write_text(json.dumps({'ts': ts, 'arm': 'fakeseat', 'status': 'ok', 'command': 'review', 'elapsed_s': 1}) + '\\n', encoding='utf-8')\n"
+            "    print(json.dumps({'outcome': 'COMPLETE'}))\n", encoding="utf-8")
+        pe = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+        def sub(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, *args], capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=120, env=pe)
+
+        probe = ("import sys;sys.path.insert(0, sys.argv[1]);import council, wait_council, council_stats, check_goal_ledger as g;"
                  "print(sorted(set(council._MERGE_ARMS) & set(wait_council.ARMS) & set(g.ARMS) & set(council_stats.ARMS)))")
-        res = subprocess.run([sys.executable, "-I", "-c", "import sys;sys.path.insert(0, sys.argv[1]);" + probe, str(dst)],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        res = sub("-c", probe, str(dst))
         assert "fakeseat" in res.stdout and "chatgpt" in res.stdout, f"5 新席位未被四個使用端同時認得：{res.stdout}{res.stderr[-300:]}"
+        lst = json.loads(sub(str(dst / "web_seat.py"), "list").stdout)
+        assert {x["seat"]: x["ready"] for x in lst["seats"]}.get("fakeseat") is True, f"5 web_seat list：{lst}"
+        assert json.loads(sub(str(dst / "web_seat.py"), "fakeseat", "dispatch").stdout)["outcome"] == "SENT", "5 經共同入口派發"
+        wd = Path(ptd) / "proj"
+        assert json.loads(sub(str(dst / "web_seat.py"), "fakeseat", "collect", "--cwd", str(wd)).stdout)["outcome"] == "COMPLETE", "5 收回"
+        assert sub(str(dst / "web_seat.py"), "nope", "dispatch").returncode == 2, "5 未登記的席位要拒絕"
+        tail = ("import sys;sys.path.insert(0, sys.argv[1]);from pathlib import Path;from datetime import *;import council, wait_council;"
+                "council._merge_log(Path(sys.argv[2]));"
+                "m,_=wait_council.scan(Path(sys.argv[2]), datetime.now(timezone.utc)-timedelta(minutes=5), 'review', ('fakeseat',), '');"
+                "print(sorted(m))")
+        res = sub("-c", tail, str(dst), str(wd))
+        assert "fakeseat" in res.stdout.splitlines()[-1], f"5 下游（merge-log、wait_council）要認得它的結果列：{res.stdout}{res.stderr[-300:]}"
     print("chatgpt_seat self-check: ALL PASS")
     return 0
 
@@ -868,6 +1283,7 @@ def parser() -> argparse.ArgumentParser:
     d = sub.add_parser("dispatch")
     d.add_argument("--cwd", required=True)
     d.add_argument("--repo-dir", help="被審 repo 的本機目錄（驗 SHA 已推送、橋接的工作目錄）；預設 --cwd")
+    d.add_argument("--sle-repo-dir", help="契約倉庫（--sle-repo）的本機目錄，用來驗 --sle-sha 已推送；與被審 repo 同一個時不用給")
     d.add_argument("--command", required=True, choices=sorted(COMMANDS))
     d.add_argument("--dispatch-id")
     d.add_argument("--target-repo", required=True)
@@ -882,7 +1298,7 @@ def parser() -> argparse.ArgumentParser:
     d.add_argument("--round", type=int, default=1)
     d.add_argument("--focus", required=True)
     d.add_argument("--authorized-repo", action="append", metavar="OWNER/NAME@SHA")
-    d.add_argument("--phase", choices=["independent", "cross_review"], default="independent")
+    d.add_argument("--phase", choices=["independent"], default="independent")
     d.add_argument("--prior-id")
     d.add_argument("--context-file")
     d.add_argument("--inventory-file", help="drift-hunt 的 .rsx 機械清單 JSONL；預設整檔以附件上傳")
@@ -904,6 +1320,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--attach", nargs="*")
     s.add_argument("--ack-human", action="store_true", help="已讀過使用者在網頁的插話，補證時一併標記處理")
     s.add_argument("--timeout-min", type=int)
+    st_ = sub.add_parser("status")
+    st_.add_argument("--cwd", required=True)
+    sub.add_parser("probe")
     return ap
 
 
@@ -916,7 +1335,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_usage(sys.stderr)
         return 2
     try:
-        out, code = {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement}[a.cmd](a)
+        out, code = {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement,
+                     "status": cmd_status, "probe": cmd_probe}[a.cmd](a)
     except (SeatError, OSError, ValueError) as exc:
         out, code = {"outcome": "ERROR", "error": str(exc)}, 3
     sys.stdout.reconfigure(encoding="utf-8")

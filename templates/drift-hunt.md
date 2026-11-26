@@ -7,7 +7,7 @@ drift-hunt 報告範本：主代理核實後填寫，落 .rsx/drift-hunts/<id>.m
 id: <change-name>          # 與檔名一致
 title: <一句話標題>         # 索引器必填，缺了不會進 RAG
 date: 2026-MM-DD
-hunter: codex+gemini       # 各席實際執行者（Codex 開車時是 claude+gemini）；替補的寫 <原席位>-subagent-fallback
+hunter: codex+gemini       # 各席實際執行者（Codex 開車時是 claude+gemini；有派第三席網頁席位就加 +<席位名>，缺席不寫）；替補的寫 <原席位>-subagent-fallback
 ---
 
 # Drift Hunt: <標題>

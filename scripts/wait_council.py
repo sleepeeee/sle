@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
-from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
+from council_shared import ALL_SEATS as ARMS, CLI_ARMS  # 席位登記表唯一正本
 
 
 def _tag() -> str:
@@ -83,7 +83,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cwd", type=Path)
     ap.add_argument("--since")
     ap.add_argument("--command", default="review")
-    ap.add_argument("--arms", nargs="+", default=["codex", "gemini"], choices=ARMS)
+    ap.add_argument("--arms", nargs="+", default=["codex", "gemini"], choices=CLI_ARMS)  # 網頁席位的終態列在 collect 時才寫，不能等它
     ap.add_argument("--session", default=None, help="預設取環境 session id")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--interval", type=int, default=20)
