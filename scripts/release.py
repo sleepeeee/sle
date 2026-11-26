@@ -23,6 +23,7 @@ land 在 target 當下的舊值上 +1 並以 update-ref 帶舊值寫入，別線
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -240,10 +241,34 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說
     if wt and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0:
         return 4, f"{target} 已前進到 {new[:7]}，但 {wt} 同步失敗，請手動 `git -C {wt} reset --keep {new[:7]}`"
+    # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
+    how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
+    git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; source={source}", new, cwd=cwd)
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
 
 
+def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
+    """pre-push：推 main 且範圍內動了可分發檔時，tip 必須有 land 留痕；不得繞過受控整合。
+    緊急旁路：SLE_ALLOW_UNLANDED_PUSH=<理由>（理由印出，不靜默）。"""
+    errs = []
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) != 4 or parts[2] != "refs/heads/main" or set(parts[1]) == {"0"}:
+            continue
+        local, remote = parts[1], parts[3]
+        new_ref = set(remote) == {"0"}
+        files = [f for f in gz("diff", "--name-only", *(["--root", local] if new_ref else [remote, local]), cwd=cwd) if DIST_RE.match(f)]
+        if files and git("notes", "--ref=sle-land", "show", local, cwd=cwd).returncode != 0:
+            errs.append(f"推送 main 動了可分發檔（{files[0]} 等 {len(files)} 個），但 tip {local[:7]} 沒有 land 留痕；請走 `release.py land`")
+    why = os.environ.get("SLE_ALLOW_UNLANDED_PUSH", "").strip()
+    if errs and why:
+        print(f"[release] 旁路推送守門：{why}", file=sys.stderr)
+        return []
+    return errs
+
+
 HOOK = "#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec python scripts/release.py check --staged\n"
+PUSH_HOOK = "#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec python scripts/release.py check-push\n"
 
 
 def install_hook(cwd: Path = ROOT) -> Path:
@@ -253,6 +278,11 @@ def install_hook(cwd: Path = ROOT) -> Path:
         raise SystemExit(f"[release] {hook} 已有別的內容，不覆蓋；請手動合併")
     hook.write_text(HOOK, encoding="utf-8", newline="\n")
     hook.chmod(0o755)
+    ph = hook.with_name("pre-push")
+    if ph.exists() and ph.read_text(encoding="utf-8") != PUSH_HOOK:
+        raise SystemExit(f"[release] {ph} 已有別的內容，不覆蓋；請手動合併")
+    ph.write_text(PUSH_HOOK, encoding="utf-8", newline="\n")
+    ph.chmod(0o755)
     return hook
 
 
@@ -347,6 +377,20 @@ def land_self_check() -> None:
             g("add", "-A", c=w); g("commit", "-q", "--no-verify", "-m", f"{f} 0.1.1", c=w)
         assert land(main, "a")[0] == 2, "L9：動可分發檔卻無 pin、無旁路理由必須拒"
         assert land(main, "a", no_pin_reason="selfcheck")[0] == 0 and ver(main) == "0.1.1"
+        tip = g("rev-parse", "main").stdout.strip()
+        assert "bypass=selfcheck" in git("notes", "--ref=sle-land", "show", tip, cwd=main).stdout, "L10：land 要留痕（含旁路理由）"
+        assert check_push([f"refs/heads/main {tip} refs/heads/main {g('rev-parse', 'main~1').stdout.strip()}"], main) == [], "L10b：經 land 的 tip 可推"
+        wr = Path(tmp) / "wr"
+        g("worktree", "add", "-q", "-b", "raw", str(wr))
+        (wr / "skills" / "raw.md").write_text("r", encoding="utf-8")
+        g("add", "-A", c=wr); g("commit", "-q", "--no-verify", "-m", "raw", c=wr)
+        rawtip = g("rev-parse", "raw").stdout.strip()
+        assert check_push([f"refs/heads/main {rawtip} refs/heads/main {tip}"], main), "L10c：沒經 land 的可分發檔提交推 main 必須擋"
+        os.environ["SLE_ALLOW_UNLANDED_PUSH"] = "selfcheck"
+        try:
+            assert check_push([f"refs/heads/main {rawtip} refs/heads/main {tip}"], main) == [], "L10d：明寫理由可旁路"
+        finally:
+            del os.environ["SLE_ALLOW_UNLANDED_PUSH"]
         code, msg = land(main, "b", no_pin_reason="selfcheck")
         assert code == 3 and ver(main) == "0.1.1", f"L1：第二個撞號者必須被拒、target 不動：{msg}"
         # L2 新流程：worker 不升版（延後），整合階段代配；rebase 後第二個拿到 0.1.2、不撞號
@@ -447,6 +491,11 @@ def main(argv: list[str]) -> int:
         errs = check_commit(argv[1])
         for e in errs:
             print(f"[release] {e}")
+        return 1 if errs else 0
+    if cmd == "check-push":
+        errs = check_push(sys.stdin.read().splitlines())
+        for e in errs:
+            print(f"[release] {e}", file=sys.stderr)
         return 1 if errs else 0
     if cmd == "install-hook":
         print(f"[release] 已安裝 {install_hook()}")
