@@ -10,6 +10,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 
 - 第一節：跑起來之後怎麼看、掛了怎麼分診（排障先看這節）
 - 臂路由與 exit code
+- 第三席：ChatGPT 網頁席位
 - 外部臂失敗的降級階梯
 - 拿到健康探針證據後怎麼分流
 - file-path mode 的掃描邊界
@@ -139,6 +140,42 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--prompt-limit` 調整），超過回 exit 3；gemini 臂另有 16000 字元預檢（prompt 走命令列參數，撞作業系統長度限制），muse 不放寬這一條。
 
+## 第三席：ChatGPT 網頁席位
+
+預設的第三個獨立審查席，review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經 `scripts/chatgpt_seat.py` 派發、收回，底層是使用者的 `chatgpt-web-consult` 橋接（ego-browser 操作已登入的 chatgpt.com，外掛名「SLE Council Reviewer」，協議 `sle-council-web/v1`）。ChatGPT 專屬的事（外掛名、請求與回程欄位、驗證規則）只住在 `chatgpt_seat.py`；席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，`--merge-log`、`wait_council.py`、`check_goal_ledger.py` 都讀它，所以這個席位在 log 與帳本裡跟其他席位一視同仁。
+
+**席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。ChatGPT 純唯讀，只讀 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理用補證遞過去。
+
+**前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push（`chatgpt_seat.py dispatch` 會驗，未推送直接拒絕）；`--sle-sha` 是已推送的 SLE 契約 commit，與 `--head-sha` 可以不同（審 SLE 自己時要分開，免得待審版本替自己放行）。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體會被拒）。
+
+```
+python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py dispatch --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
+  --command review|drift_hunt|muse --target-repo <owner/name> --head-sha <40碼> [--base-sha <40碼>] --sle-sha <40碼> \
+  --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
+  [--authorized-repo owner/name@sha] [--context-file <補充說明檔>]
+python ${CLAUDE_PLUGIN_ROOT}/scripts/chatgpt_seat.py collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
+```
+
+每次獨立審查都是新對話、新 `dispatch_id`（不可重用）；派發可與其他席位並行，各自 `collect`。`collect` 最多等 8 分鐘，總期限預設 90 分鐘，逾時記 `unavailable`。
+
+| outcome | 意思 | 主代理動作 |
+|---|---|---|
+| `SENT` | 已送出 | 接著 `collect` |
+| `PENDING` | 還在想 | 再 `collect`，不重派 |
+| `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`report_markdown` 當該席結果；`score` 照 review 規則歸三值 |
+| `NEED_EVIDENCE`（exit 0） | 缺證據，`evidence_requests` 列出要什麼 | 備**原始證據檔**（不是摘要），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，仍缺就當 `INCOMPLETE` |
+| `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`；使用者的話優先 |
+| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 走下方降級；**不得**當通過，也不得把殘缺回程裡的 findings 當 verdict |
+| `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計 |
+
+驗證只認「單一合法 fenced JSON、`dispatch_id` 與鎖定身分欄位（SHA、command、phase…）原值回顯、status 合法」的回程；過期或串錯對話的回程記 `INVALID`。`INCOMPLETE`／`INVALID` 在 log 記 `weak`，`UNAVAILABLE` 記 `unavailable`，兩者都不計成功。
+
+**交叉辯論**：獨立首輪回程固定（`COMPLETE`）之後才可進行，用 `supplement --phase cross_review` 遞對方席位的結論；不得覆寫首輪結果。
+
+**降級**：第三席失敗時照下一節階梯，第三席是「補一個 subagent 席位並標明補位」，不是整輪卡住：橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派一次新對話。補位不冒充 ChatGPT，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
+
+**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；ChatGPT 的 JSON 不保證合法，所以一律過 `chatgpt_seat.py` 的驗證。新增、替換或移除別的網頁席位：在 `council_shared.py` 的 `WEB_SEATS` 登記，並加一支對應的 `<seat>_seat.py`，其他檔不用動。
+
 ## 外部臂失敗的降級階梯
 
 所有 caller（review、drift-hunt、muse、autopilot、plan、ship）共用。目標是**維持席位數量與獨立視角**，不是減少工作量。
@@ -149,6 +186,8 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才同規格派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 3. **subagent 機制本身也失敗** → 先查是什麼原因叫不起來、修好執行環境，再補回席位，回到原任務。這類修復不計入 review 輪次，也不是任務結束的理由，不能因為工具壞掉就把沒審過的東西當成審過。
 4. **Codex 開車時沒有 subagent 構造** → 這是環境限制不是故障，沒得修。雙 CLI 均失效就 fail-safe `PAUSE`，不假裝自審。
+
+5. **第三席（ChatGPT 網頁席位）失敗** → 依上一節「第三席」的降級規則：不可重派的類型直接補一個 subagent 席位（同上規格、標明補位），可重派的類型重派一次新對話；其餘席位照 1–4。
 
 補位只在本次 invocation 有效，下一次重新嘗試原本的外部臂，不保存失效狀態。補位過的席位要在回報中標明「由 subagent 補位」，**補位不冒充外部臂**，讓使用者知道這一輪獨立性的來源。
 

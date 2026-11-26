@@ -28,6 +28,15 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
+# 席位登記表：council 有哪些席位的唯一正本。新增／換掉席位只改這裡，
+# council.py（--merge-log）、wait_council.py、check_goal_ledger.py 都讀它。
+# CLI_ARMS：council.py 自己起子行程的臂（--arm 的可選值也只認這組）。
+# WEB_SEATS：由主代理經橋接派發、chatgpt_seat.py 負責收回，council.py 不起子行程；
+# 兩者寫同一套 log.<seat>.jsonl，下游一律當「席位」看待。
+CLI_ARMS = ("codex", "gemini", "claude")
+WEB_SEATS = ("chatgpt",)
+ALL_SEATS = CLI_ARMS + WEB_SEATS
+
 def _is_reparse_entry(path: Path) -> bool:
     try:
         info = path.lstat()

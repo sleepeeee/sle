@@ -31,4 +31,5 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 
    先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節），帶 `--difficulty easy|normal|hard`；`council.py` 自己依額度套 saver，不必先跑 `--quota`、不必記門檻。gemini 臂撞額度牆時 `council.py` 會自動換下一個額度群組的模型（不含 gpt；現在後備只剩 claude 家族＝同源席位，回報須標明（Codex 開車時為雙席同源）），不必手動，也不要因此改派子代理。
    `--command muse` 讓 council.py 自動放寬審查專用的檢查；進度看 `live.muse.<arm>.log`。結果讀背景任務的輸出，被截斷時讀 `.rsx/run/council/log.<arm>.jsonl` 最新一筆 `command=="muse"` 的 `trace_path`。
-5. 把兩臂的角度分成「想法」與「待驗證的事實」攤給使用者，最後一句標明視角完整度。
+   預設再召第三席 ChatGPT（`chatgpt_seat.py dispatch --command muse`，流程與降級只在 [council.md](../about/references/council.md)「第三席」一節）；它的假說與替代方案一樣只當線索，事實另列待驗證。
+5. 把各席的角度分成「想法」與「待驗證的事實」攤給使用者，最後一句標明視角完整度。

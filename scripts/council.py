@@ -376,7 +376,7 @@ _MANDATORY_DENY_SUBDIRS = (
 
 # cut-prompt-duplication-and-grill-explore：固定枚舉、不用 glob（避免誤吃 master log 自己
 # 或 self-check 遺留的雜項 jsonl 檔）。
-_MERGE_ARMS = ("codex", "gemini", "claude")
+_MERGE_ARMS = council_shared.ALL_SEATS
 
 
 def _merge_log(cwd: Path) -> int:

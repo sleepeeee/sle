@@ -53,7 +53,7 @@ from pathlib import Path
 
 OK = {"ok", "ok_partial"}
 FAILED = {"weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed"}
-ARMS = ("codex", "gemini", "claude")
+from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
 # 鍵要蓋住 argparse 的 --kind choices 全部四個值：少一個就是未捕獲 KeyError（ship 第 2 輪 gemini C-1——
 # skills/research-run/SKILL.md 教的就是 --kind drift，而自查只測過 drift_hunt，所以整批沒發現）。
 KINDS = {"muse": "muse", "drift": "drift", "drift_hunt": "drift", "drift-hunt": "drift", "review": "review"}

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
-ARMS = ("codex", "gemini", "claude")
+from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
 
 
 def _tag() -> str:
