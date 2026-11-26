@@ -243,8 +243,13 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 4, f"{target} 已前進到 {new[:7]}，但 {wt} 同步失敗，請手動 `git -C {wt} reset --keep {new[:7]}`"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
-    git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; source={source}", new, cwd=cwd)
+    nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; source={source}", new, cwd=cwd)
+    if nr.returncode != 0:  # 不可靜默：沒留痕的 tip 之後會被 pre-push 擋，使用者要知道為什麼
+        return 4, f"{target} 已前進到 {new[:7]}，但 land 留痕寫入失敗（{nr.stderr.strip()}）；請手動 `git notes --ref=sle-land add -m \"<理由>\" {new[:7]}`"
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
@@ -256,8 +261,12 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
         if len(parts) != 4 or parts[2] != "refs/heads/main" or set(parts[1]) == {"0"}:
             continue
         local, remote = parts[1], parts[3]
-        new_ref = set(remote) == {"0"}
-        files = [f for f in gz("diff", "--name-only", *(["--root", local] if new_ref else [remote, local]), cwd=cwd) if DIST_RE.match(f)]
+        base = EMPTY_TREE if set(remote) == {"0"} else remote  # 新遠端 main：和空樹比，整個歷史都算
+        r = git("diff", "--name-only", "-z", base, local, cwd=cwd)
+        if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
+            errs.append(f"無法比對推送範圍 {base[:7]}..{local[:7]}（{r.stderr.strip()[:80]}）；先 fetch 後再推")
+            continue
+        files = [f for f in r.stdout.split("\0") if f and DIST_RE.match(f)]
         if files and git("notes", "--ref=sle-land", "show", local, cwd=cwd).returncode != 0:
             errs.append(f"推送 main 動了可分發檔（{files[0]} 等 {len(files)} 個），但 tip {local[:7]} 沒有 land 留痕；請走 `release.py land`")
     why = os.environ.get("SLE_ALLOW_UNLANDED_PUSH", "").strip()
@@ -342,7 +351,7 @@ def self_check() -> None:
         assert check_commit("HEAD", repo) and not check_commit("HEAD^", repo), "S8：check-commit 判別錯誤"
     print("[release] self-check OK（S1–S8）")
     land_self_check()
-    print("[release] land／歷史重播 OK（L1–L8）")
+    print("[release] land／歷史重播 OK（L1–L10）")
 
 
 
@@ -380,12 +389,14 @@ def land_self_check() -> None:
         tip = g("rev-parse", "main").stdout.strip()
         assert "bypass=selfcheck" in git("notes", "--ref=sle-land", "show", tip, cwd=main).stdout, "L10：land 要留痕（含旁路理由）"
         assert check_push([f"refs/heads/main {tip} refs/heads/main {g('rev-parse', 'main~1').stdout.strip()}"], main) == [], "L10b：經 land 的 tip 可推"
+        assert check_push([f"refs/heads/main {tip} refs/heads/main {'0' * 40}"], main) == [], "L10e：新遠端 main，tip 有留痕可推"
         wr = Path(tmp) / "wr"
         g("worktree", "add", "-q", "-b", "raw", str(wr))
         (wr / "skills" / "raw.md").write_text("r", encoding="utf-8")
         g("add", "-A", c=wr); g("commit", "-q", "--no-verify", "-m", "raw", c=wr)
         rawtip = g("rev-parse", "raw").stdout.strip()
         assert check_push([f"refs/heads/main {rawtip} refs/heads/main {tip}"], main), "L10c：沒經 land 的可分發檔提交推 main 必須擋"
+        assert check_push([f"refs/heads/main {tip} refs/heads/main {'1' * 40}"], main), "L10g：遠端 sha 本機沒有＝比不出範圍，必須 fail closed"
         os.environ["SLE_ALLOW_UNLANDED_PUSH"] = "selfcheck"
         try:
             assert check_push([f"refs/heads/main {rawtip} refs/heads/main {tip}"], main) == [], "L10d：明寫理由可旁路"
@@ -454,6 +465,20 @@ def land_self_check() -> None:
         before = g("rev-parse", "main").stdout.strip()
         code, _ = land(main, "d", no_pin_reason="selfcheck")
         assert before == g("rev-parse", "main").stdout.strip() and code in (2, 3), "L7：工作樹衝突時 ref 不得移動"
+        # L10h：留痕寫不進去（notes ref 被鎖）時 land 不得靜默回 0
+        g("worktree", "add", "-q", "-b", "lk", str(Path(tmp) / "wl"))
+        (Path(tmp) / "wl" / "skills" / "lk.md").write_text("l", encoding="utf-8")
+        g("add", "-A", c=Path(tmp) / "wl"); g("commit", "-q", "--no-verify", "-m", "lk", c=Path(tmp) / "wl")
+        lock = Path(g("rev-parse", "--path-format=absolute", "--git-path", "refs/notes/sle-land.lock").stdout.strip())
+        lock.parent.mkdir(parents=True, exist_ok=True); lock.write_text("", encoding="utf-8")
+        try:
+            assert land(main, "lk", no_pin_reason="selfcheck")[0] == 4, "L10h：留痕寫失敗必須回非 0"
+        finally:
+            lock.unlink()
+        # L10f：直接在 main 提交 dist 檔（工作樹＝tip）再推到「新遠端」：舊的 --root 寫法此時 diff 為空而放行
+        (main / "skills" / "direct.md").write_text("d", encoding="utf-8")
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "direct")
+        assert check_push([f"refs/heads/main {g('rev-parse', 'HEAD').stdout.strip()} refs/heads/main {'0' * 40}"], main), "L10f：新遠端 main 推未 land 的 dist 歷史必須擋"
 
 
 def main(argv: list[str]) -> int:
