@@ -17,7 +17,7 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 
 ## 怎麼做
 
-1. 告訴使用者要召各席（兩個 CLI 臂，加預設的第三席網頁席位；要花額度和時間）。
+1. 告訴使用者要召各席（兩個 CLI 臂，被使用者特別指定時才加第三席網頁席位；要花額度和時間）。
 2. 濃縮兩格：`{{PROBLEM_AND_GOAL}}` 一句話講想解決什麼、目的是什麼；`{{CURRENT_THINKING}}` 講卡在哪或目前的方案——早喊凸顯困境與沒被質疑的假設，晚喊保留方案的核心特徵。整份不超過 14000 字（gemini 臂的命令列上限是 16000）。
 3. 填進 [`prompts/muse.md`](../../prompts/muse.md)，寫到 `<cwd>/.rsx/run/tmp/muse-prompt.md`。
 4. 兩臂同時在背景跑（Codex 開車時 `codex` 換成 `claude`）：
@@ -31,5 +31,5 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 
    先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節），帶 `--difficulty easy|normal|hard`；`council.py` 自己依額度套 saver，不必先跑 `--quota`、不必記門檻。gemini 臂撞額度牆時 `council.py` 會自動換下一個額度群組的模型（不含 gpt；現在後備只剩 claude 家族＝同源席位，回報須標明（Codex 開車時為雙席同源）），不必手動，也不要因此改派子代理。
    `--command muse` 讓 council.py 自動放寬審查專用的檢查；進度看 `live.muse.<arm>.log`。結果讀背景任務的輸出，被截斷時讀 `.rsx/run/council/log.<arm>.jsonl` 最新一筆 `command=="muse"` 的 `trace_path`。
-   預設再召第三席網頁席位（`web_seat.py <seat> dispatch --command muse`，流程與降級只在 [council.md](../about/references/council.md)「第三席」一節）；它的假說與替代方案一樣只當線索，事實另列待驗證。
+   使用者特別指定時才再召第三席網頁席位（預設不召）（`web_seat.py <seat> dispatch --command muse`，流程與降級只在 [council.md](../about/references/council.md)「第三席」一節）；它的假說與替代方案一樣只當線索，事實另列待驗證。
 5. 把各席的角度分成「想法」與「待驗證的事實」攤給使用者，最後一句標明視角完整度。

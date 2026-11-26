@@ -10,7 +10,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 
 - 第一節：跑起來之後怎麼看、掛了怎麼分診（排障先看這節）
 - 臂路由與 exit code
-- 第三席：網頁席位（預設 ChatGPT）
+- 第三席：網頁席位（ChatGPT；**預設不派，使用者特別指定才派**）
 - 外部臂失敗的降級階梯
 - 拿到健康探針證據後怎麼分流
 - file-path mode 的掃描邊界
@@ -142,11 +142,11 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 ## 第三席：網頁席位（預設 ChatGPT）
 
-預設的第三個獨立審查席，review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝預設派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+第三個獨立審查席，**預設不派，只有使用者特別指定（口頭要求加派，或 `--arm <網頁席位名>`）才派**；派出後 review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝預設派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**何時派、何時不派**：第三席是預設追加的席位，**不是新增的必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。三種情況**不派**並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
+**何時派、何時不派**：第三席**預設不派**（使用者沒特別指定就一律不派，也不必在回報寫「未派」），**不是必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。使用者有指定、但下列三種情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
