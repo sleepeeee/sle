@@ -10,7 +10,7 @@ r"""web_seat.py — council 網頁席位的共同入口。
   web_seat.py list                    列出登記的網頁席位、腳本是否存在、橋接是否可用（ready）
   web_seat.py <seat> <子指令> [參數…]  轉給 scripts/<seat>_seat.py（約定子指令 dispatch／collect／supplement／
                                       status／probe；輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
-退出碼：照席位腳本原樣轉出（0／2／3／4，定義見 chatgpt_seat.py 檔頭）；入口自己的錯誤（席位未登記、腳本不存在）回 2。
+退出碼：照席位腳本原樣轉出（0／2／3／4，定義見 chatgpt_seat.py 檔頭）；入口自己的錯誤（席位未登記、腳本不存在）回 4（呼叫端錯，不降級）；沒給參數印用法回 2。
 """
 from __future__ import annotations
 
@@ -50,10 +50,10 @@ def main(argv: list[str]) -> int:
     seat = argv[0]
     if seat not in council_shared.WEB_SEATS:
         print(json.dumps({"outcome": "ERROR", "error": f"{seat} 不是登記的網頁席位（{list(council_shared.WEB_SEATS)}）"}, ensure_ascii=False))
-        return 2
+        return 4
     if not _script(seat).is_file():
         print(json.dumps({"outcome": "ERROR", "error": f"缺少 {_script(seat).name}"}, ensure_ascii=False))
-        return 2
+        return 4
     return subprocess.call([sys.executable, str(_script(seat)), *argv[1:]])
 
 

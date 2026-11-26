@@ -17,8 +17,8 @@ council.py 不起子行程跑它；主代理經本檔（或共同入口 web_seat
   status     列出本 cwd 的派發與各自狀態（收尾前確認沒有已派未收的第三席）
   probe      橋接是否可用（web_seat.py list 用）
 outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPUT／UNAVAILABLE／DUPLICATE／ACK_PENDING
-退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝席位沒給出可用結果（需降級）或需稍後重跑
-（RETRY_LATER、BUSY、ACK_PENDING）；4＝呼叫端參數或前置條件錯誤（ERROR，不是席位故障，不降級）。
+退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝席位沒給出可用結果（INCOMPLETE／INVALID／UNAVAILABLE／ENV_ERROR，需降級）或需稍後重跑
+（RETRY_LATER、BUSY、ACK_PENDING：重跑即可，不是降級）；4＝呼叫端參數或前置條件錯誤（ERROR，不是席位故障，不降級）。
 COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:review 的三值規則與呼叫方決定。
 
 時間語意（與 CLI 臂一致，研究帳本靠它）：每一列的 `ts` 是**派發時間**減去列序號的微秒（相異才不會被
@@ -50,7 +50,6 @@ REQUIRED = ECHO + ("status", "reviewer", "contracts_read", "coverage", "evidence
 SEVERITIES = ("critical", "major", "minor")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
-FENCE = re.compile(r"```[a-zA-Z]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.S)
 LINE_TOKEN = r"[Ll]?\d+(?:\s*[-–]\s*[Ll]?\d+)?"
 LINES = re.compile(rf"^{LINE_TOKEN}(?:\s*[,、;]\s*{LINE_TOKEN})*$")
 DEFAULT_TIMEOUT_MIN = 90  # 每次派發或補證各自的「收集期限」；逾期仍 pending 記 unavailable，逾期才讀到的完整回程照收並標 late
@@ -68,6 +67,10 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 class SeatError(Exception):
     """呼叫端參數或前置條件錯誤（不是席位故障）。"""
+
+
+class SeatEnvError(SeatError):
+    """環境故障（網路、檔案、state 損毀）：不是呼叫端的錯，照席位不可用處理。"""
 
 
 def now() -> str:
@@ -113,6 +116,22 @@ bridge = _bridge_run  # self-check 以 fake 取代
 # ---------- 純函式：解析與驗證 ----------
 
 
+def _fences(text: str) -> list[str]:
+    """fenced 區塊內容（開頭 ``` 可帶語言標記與縮排，結尾是單獨一行 ```）；逐行線性掃描。"""
+    out, cur = [], None
+    for line in text.splitlines():
+        t = line.strip()
+        if cur is None:
+            if t.startswith("```"):
+                cur = []
+        elif t == "```":
+            out.append("\n".join(cur))
+            cur = None
+        else:
+            cur.append(line)
+    return out
+
+
 def extract_response(text: str, did: str) -> tuple[dict | None, str]:
     """從回覆文字找出本次派發的回程 JSON。回 (物件, 問題碼)；問題碼空字串＝成功。
 
@@ -121,9 +140,9 @@ def extract_response(text: str, did: str) -> tuple[dict | None, str]:
     兩個以上＝重複回程，一律不收。
     """
     mine, foreign = [], 0
-    for m in FENCE.finditer((text or "")[:MAX_REPLY_CHARS]):  # 上限也擋住 FENCE 對大量未閉合區塊的平方級掃描
+    for block in _fences((text or "")[:MAX_REPLY_CHARS]):
         try:
-            obj = json.loads(m.group(1))
+            obj = json.loads(block)
         except (ValueError, RecursionError):  # 深層巢狀的 JSON 會丟 RecursionError，不能讓它崩掉整次收回
             continue
         if not isinstance(obj, dict) or obj.get("protocol") != PROTOCOL or "status" not in obj:
@@ -152,13 +171,13 @@ def _depth(o) -> int:
     return deepest
 
 
-PLACEHOLDERS = {"n/a", "na", "tbd", "todo", "none", "null", "nil", "x", "-", "—", "無", "略", "同上", "unknown", "empty", "..."}
+PLACEHOLDERS = {"n/a", "na", "tbd", "todo", "none", "null", "nil", "x", "無", "略", "同上", "暫無", "暫無資料", "無資料", "未提供", "unknown", "empty", "placeholder"}
 
 
 def _placeholder(x) -> bool:
-    """占位值：太短或是常見的空殼字樣。證明不了讀懂，但最粗的假資料要擋。"""
-    t = str(x).strip()
-    return len(t) < 4 or t.lower() in PLACEHOLDERS
+    """占位值：空白、純標點、同一字元重複、或常見空殼字樣（忽略大小寫與前後標點）。不看長度：src、契約、Makefile 都是合法的。"""
+    t = str(x).strip().strip(".。!！,，;；:：-—_ ").lower()
+    return not t or t in PLACEHOLDERS or (len(t) >= 2 and len(set(t)) == 1)
 
 
 def allowed_pairs(req: dict) -> set[tuple[str, str]]:
@@ -183,7 +202,7 @@ def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref) -> lis
     if (repo.lower(), sha_) not in allowed:
         return [f"{tag}_unauthorized_pair"]
     out = []
-    if _placeholder(path) or ("." not in path.rsplit("/", 1)[-1] and "/" not in path):
+    if _placeholder(path):
         return [f"{tag}_path_placeholder"]
     lines = e.get("lines")
     lines = str(lines) if isinstance(lines, int) and not isinstance(lines, bool) else lines
@@ -519,7 +538,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def remote_matches(url: str, target: str) -> bool:
     """remote URL 是否指向 GitHub 的 <owner/name>（https 與 ssh 寫法都認，大小寫不分）。"""
-    m = re.match(r"^(?:(?:https?|ssh|git)://)?(?:[^/@]+@)?github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip(), re.I)
+    m = re.match(r"^(?:(?:https?|ssh|git|git\+ssh)://)?(?:[A-Za-z0-9._-]+@)?(?:www\.|ssh\.)?github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip(), re.I)
     return bool(m) and f"{m.group(1)}/{m.group(2)}".lower() == target.lower()
 
 
@@ -537,9 +556,9 @@ def ensure_pushed(repo: Path, sha_: str, target: str) -> None:
     try:
         p = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--prune", name], capture_output=True, text=True, timeout=300)
     except subprocess.TimeoutExpired:
-        raise SeatError(f"fetch {name} 逾時，無法驗證 {sha_} 已推送")
+        raise SeatEnvError(f"fetch {name} 逾時，無法驗證 {sha_} 已推送")
     if p.returncode != 0:
-        raise SeatError(f"fetch {name} 失敗，無法驗證 {sha_} 已推送：{p.stderr.strip()[-200:]}")
+        raise SeatEnvError(f"fetch {name} 失敗，無法驗證 {sha_} 已推送：{p.stderr.strip()[-200:]}")
     heads = [b.strip() for b in _git(repo, "branch", "-r", "--contains", sha_).splitlines() if b.strip().startswith(name + "/")]
     if not heads:
         raise SeatError(f"{sha_} 還沒推到 {name}（{target}）；先依專案 Git 策略 commit 並 push，ChatGPT 只讀得到已推送的固定 SHA")
@@ -708,9 +727,15 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if fin and a.retry and fin["status"] == "unavailable" and str((st.get("final") or {}).get("reason", "")).startswith(("bridge_", "timeout")):
         # 橋接暫時性故障後重新嘗試收回：對話裡的回覆可能早就好了；重開後走正常收回流程（先前的 unavailable 列留著，之後的終態列會取代它）
         st.update(finished=None, final=None, awaiting="reply", read_errors=0, deadline=time.time() + 60 * DEFAULT_TIMEOUT_MIN)
+        last = st["supplements"][-1] if st["supplements"] else None
+        if last and last.get("send") in ("sent", "uncertain") and last.get("after_reply") == (st["collected"][-1] if st["collected"] else None):
+            # 最後一次補證已送出、回覆還沒收到：重開時把世代條件帶回來，否則舊世代的回覆會繞過 supplement_id 驗證
+            st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": {}}
         save_state(cwd, st)
     elif fin and a.replay and st.get("final"):  # 上次 collect 在輸出前被中斷：結論已落地，重播給主代理
         return replay(st)
+    elif not fin and a.replay and st.get("last_need"):
+        return dict(st["last_need"], recovered=True), 0
     elif fin:
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}, 0
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
@@ -719,8 +744,9 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     res = bridge(["read", "--topic", st["topic"], "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240)
     s, rid = res.get("status"), res.get("reply_id")
     late = time.time() > st["deadline"]
-    if s != "error":
+    if s != "error" and st["read_errors"]:
         st["read_errors"] = 0
+        save_state(cwd, st)
     waiting = s == "pending" or (s == "ok" and not res.get("fresh")) or (s == "ok" and rid in st["collected"] and st.get("pending"))
     if s == "ok" and rid and rid in st["collected"] and not st.get("pending"):
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "reply_already_collected"}, 0
@@ -804,7 +830,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         if fin or st["awaiting"] != "evidence":
             raise SeatError("只有收到 NEED_EVIDENCE 之後才能補證（派發已終結或還在等回覆）")
         if sum(1 for x in st["supplements"] if x["kind"] == "evidence") >= MAX_EVIDENCE_ROUNDS:
-            raise SeatError(f"同一派發補證已達 {MAX_EVIDENCE_ROUNDS} 次；仍缺證據就當 INCOMPLETE 走降級")
+            raise SeatError(f"同一派發補證已達 {MAX_EVIDENCE_ROUNDS} 次；用 collect --give-up 終結成 INCOMPLETE 再走降級")
     elif a.phase == "cross_review" and exp == "independent":
         kind, phase = "cross_review", "cross_review"
         if not (fin and fin["status"] == "ok" and st.get("independent")) or st["cross_used"]:
@@ -839,7 +865,9 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
     res = bridge(argv, st["bridge_cwd"], 660)
-    if res.get("status") == "sent" or (res.get("status") != "human_input" and res.get("conv_url")):
+    err = str(res.get("error", ""))
+    unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
+    if res.get("status") == "sent" or (res.get("status") != "human_input" and (res.get("conv_url") or unknown)):
         uncertain = res.get("status") != "sent"
         st["supplements"][-1]["send"] = st["pending"]["send"] = "uncertain" if uncertain else "sent"
         st["send_uncertain"] = st["send_uncertain"] or uncertain
@@ -857,7 +885,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": res.get("human_turns"),
                 "note": "補證前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement"}, 2
     reason = f"supplement_send_{res.get('status')}:{res.get('error', '')}"
-    if TRANSIENT.match(str(res.get("error", ""))):  # 暫時性錯誤（429／5xx／逾時）：什麼都沒送出，轉移已退回，稍後原樣重跑
+    if TRANSIENT.match(err):  # http 429／5xx 發生在橋接送出之前：什麼都沒送出，轉移已退回，稍後原樣重跑
         return {"outcome": "RETRY_LATER", "dispatch_id": a.dispatch_id, "reason": reason, "phase": exp}, 3
     if kind == "cross_review":  # 辯論送不出去不推翻首輪結果，也不寫第二筆終態
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id, "reason": reason, "phase": "cross_review"}, 3
@@ -872,7 +900,13 @@ def _locked(cwd: Path, did: str):
     try:
         fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        if time.time() - p.stat().st_mtime < LOCK_STALE_S:
+        try:
+            fresh = time.time() - p.stat().st_mtime < LOCK_STALE_S
+        except FileNotFoundError:  # 剛好被對方釋放：直接重試一次
+            with _locked(cwd, did) as ok2:
+                yield ok2
+            return
+        if fresh:
             yield False
             return
         p.unlink(missing_ok=True)  # 鎖太久沒動：前一個程序多半死了
@@ -886,6 +920,8 @@ def _locked(cwd: Path, did: str):
 
 def _with_lock(fn):
     def run(a: argparse.Namespace) -> tuple[dict, int]:
+        if not state_file(Path(a.cwd), a.dispatch_id).is_file():
+            raise SeatError(f"找不到派發狀態：{state_file(Path(a.cwd), a.dispatch_id)}")  # 先查再鎖：不為錯的 --cwd 建出 .rsx 目錄
         with _locked(Path(a.cwd), a.dispatch_id) as ok:
             if not ok:
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch"}, 3
@@ -993,17 +1029,23 @@ def _self_check() -> int:
             ("findings", [good_finding(severity="blocker")], "finding_severity_invalid"),
             ("findings", [good_finding(severity="Critical ")], "score_conflicts_critical")):
         assert tag in validate(dict(r, **{k: v}), req), f"2b 突變 {k}={str(v)[:30]} 應被抓：{tag}"
-    for ph in ("N/A", "TBD", "x", "-", "無", "略"):  # 2b2 空殼占位值（終驗補位席構造的反例）
+    for ok_txt in ("src", "契約", "程式碼", "Makefile", "LICENSE"):  # 2b1 合法的短內容不得誤殺
+        assert validate(dict(r, coverage={"checked": [ok_txt], "not_checked": [], "limitations": []}, contracts_read=[ctr(path=ok_txt)]), req) == [], f"2b1 誤殺 {ok_txt}"
+    for ph in ("N/A", "TBD", "x", "-", "無", "略", "N/A.", "....", "xxxx", "暫無資料", "none。", " "):  # 2b2 空殼占位值（終驗補位席構造的反例）
         assert "complete_without_coverage" in validate(dict(r, coverage={"checked": [ph], "not_checked": [], "limitations": []}), req), f"2b2 coverage 占位 {ph}"
-        assert "contract_path_placeholder" in validate(dict(r, contracts_read=[ctr(path=ph)]), req), f"2b2 contract path 占位 {ph}"
+        assert {"contract_path_placeholder", "contract_malformed"} & set(validate(dict(r, contracts_read=[ctr(path=ph)]), req)), f"2b2 contract path 占位 {ph!r}"
     assert "finding_evidence_lines_invalid" in validate(dict(r, findings=[good_finding(severity="Major", evidence=ev(lines="30-12"))]), req), "2b3 顛倒行號"
     deep = json.loads("[" * 40 + "1" + "]" * 40)  # 2b4 深層巢狀：解析階段不得崩潰、要記 INVALID
+    t0_ = time.time()
+    extract_response("x```json\n" * 40000, "review-test0001")  # 2b5 大量未閉合區塊：線性掃描
+    assert time.time() - t0_ < 2, "2b5 FENCE 掃描不得是平方級"
     assert extract_response("```json\n" + "[" * 100000 + "]" * 100000 + "\n```", "review-test0001")[1] == "no_response_json", "2b4 超深 JSON"
     assert extract_response("```json\n" + json.dumps(dict(json.loads(reply(req).split("```json")[2].split("```")[0]), x=deep)) + "\n```",
                             "review-test0001")[1] == "response_too_deep", "2b4 合法但過深"
     assert _depth({"a": [1, {"b": 2}]}) == 4
     for url in ("https://evilgithub.com/o/r.git", "https://x.com/github.com/o/r"):
         assert remote_matches(url, "o/r") is False, url  # 2i2 github.com 要有左側錨定
+    assert remote_matches("https://evil.com?x=@github.com/o/r", "o/r") is False and remote_matches("git@ssh.github.com:o/r.git", "o/r"), "2i2b"
     assert DID.fullmatch("review-abcdefgh\n") is None and SHA40.fullmatch(sha("a") + "\n") is None, "2i3 結尾換行不得通過"
     assert "need_evidence_without_requests" in validate(dict(r, status="NEED_EVIDENCE"), req), "2c"
     assert "missing:findings" in validate({k: v for k, v in r.items() if k != "findings"}, req), "2e 缺欄位"
@@ -1502,6 +1544,14 @@ def _self_check() -> int:
             st = load_state(cwd, did)
             assert out["outcome"] == "RETRY_LATER" and code == 3 and not st["finished"] and not st["supplements"] and st["awaiting"] == "evidence", out
             assert sup(did)[0]["outcome"] == "SENT", "3v 退回後原樣重跑要能送出"
+            # 3v2 補證送出逾時（橋接被殺、送出狀態未知）：視同已送出未確認，不原樣重跑、不終結
+            did = started()
+            rd("r26b", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "x"}], score=None)
+            col(did)
+            script["send"] = {"status": "error", "error": "bridge_timeout"}
+            out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
+            st = load_state(cwd, did)
+            assert out["outcome"] == "SENT" and out["send_unconfirmed"] and len(st["supplements"]) == 1 and st["pending"], out
             # 3w 結論已落地但上次沒送到主代理（輸出前被中斷）：--replay 重播同一份結論
             did = started()
             rd("r27", did)
@@ -1519,6 +1569,18 @@ def _self_check() -> int:
             old_t = time.time() - LOCK_STALE_S - 5
             os.utime(lock, (old_t, old_t))
             assert col(did)[0]["outcome"] == "COMPLETE" and not lock.exists(), "3x 過期鎖要接手、跑完要釋放"
+            # 3y 補證後讀取 429 連續失敗被判 unavailable，再 --retry：世代驗證條件必須還在（舊世代回覆不能繞過）
+            did = started()
+            rd("r30", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "x"}], score=None)
+            col(did)
+            out, _ = sup(did)
+            script["read"] = {"status": "error", "error": "http_429"}
+            for _ in range(MAX_READ_ERRORS):
+                out2, _ = col(did)
+            assert out2["outcome"] == "UNAVAILABLE", out2
+            rd("r31", did, supplement_id="WRONG-s9")
+            out3, _ = col(did, retry=True)
+            assert out3["outcome"] == "INVALID" and "supplement_generation_mismatch" in out3["reason"], out3
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
@@ -1571,7 +1633,7 @@ def _self_check() -> int:
         assert json.loads(sub(str(dst / "web_seat.py"), "fakeseat", "dispatch").stdout)["outcome"] == "SENT", "5 經共同入口派發"
         wd = Path(ptd) / "proj"
         assert json.loads(sub(str(dst / "web_seat.py"), "fakeseat", "collect", "--cwd", str(wd)).stdout)["outcome"] == "COMPLETE", "5 收回"
-        assert sub(str(dst / "web_seat.py"), "nope", "dispatch").returncode == 2, "5 未登記的席位要拒絕"
+        assert sub(str(dst / "web_seat.py"), "nope", "dispatch").returncode == 4, "5 未登記的席位要拒絕（呼叫端錯，exit 4）"
         (dst / "fakeseat_seat.py").write_text("import sys\nif sys.argv[1] == 'probe':\n    raise SystemExit('boom')\n", encoding="utf-8")
         lst2 = json.loads(sub(str(dst / "web_seat.py"), "list").stdout)
         assert {x["seat"]: x["ready"] for x in lst2["seats"]}.get("fakeseat") is False and len(lst2["seats"]) == 2, f"5 一席壞掉不能拖垮 list：{lst2}"
@@ -1652,7 +1714,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         out, code = {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement,
                      "status": cmd_status, "probe": cmd_probe}[a.cmd](a)
-    except (SeatError, OSError, ValueError) as exc:
+    except (SeatEnvError, OSError, ValueError) as exc:  # ValueError 含 state 損毀的 JSONDecodeError
+        out, code = {"outcome": "ENV_ERROR", "error": str(exc)}, 3  # 環境故障：照席位不可用處理（降級）
+    except SeatError as exc:
         out, code = {"outcome": "ERROR", "error": str(exc)}, 4  # 呼叫端參數／前置條件錯誤，不是席位故障：不降級、修了重跑
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(out, ensure_ascii=False))
