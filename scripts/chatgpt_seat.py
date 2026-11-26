@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -266,7 +267,9 @@ def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref) -> lis
     if need_lines and not ok_lines:
         out.append(f"{tag}_lines_invalid")
     if check_ref is not None:  # None＝無法查（不是本機有的倉庫），不當失敗
-        r = check_ref(repo, sha_, path, lines.strip() if ok_lines else None)
+        r = r_
+        if r_ == "ok" and ok_lines:
+            r = check_ref(repo, sha_, path, lines.strip())  # 路徑查得到才再查行號範圍
         if r == "missing":
             out.append(f"{tag}_path_missing")
         elif r == "range":
@@ -777,17 +780,17 @@ def _settle(cwd: Path, st: dict) -> bool:
 
 
 def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
-    """送達未確認時，橋接沒記到我們自己送的訊息，會把它當成使用者插話。用整則內容比對認出：頭尾各 200 字都在、
-    長度與我方訊息相近（不是比 dispatch_id 字樣，也不是任意包含關係，否則使用者引用我方訊息或提到 dispatch_id 的指令會被吞）。"""
+    """送達未確認時，橋接沒記到我們自己送的訊息，會把它當成使用者插話。用整則內容相等認出（去掉空白後相等，
+    或只多了開頭的外掛提及文字）；使用者引用我方訊息再加自己的指令，長度對不上，不會被當成自己的訊息吞掉。"""
     if not (st["send_uncertain"] or st.get("pending")):
         return []
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]]
     bodies = [_norm(Path(f).read_text(encoding="utf-8")) for f in files if f and Path(f).is_file()]
     out = []
     for h in humans:
-        t = _norm(h.get("text") or "")
+        t = _norm(str(h.get("text") or ""))
         for b in bodies:
-            if len(b) >= 60 and b[:200] in t and b[-200:] in t and 0.9 * len(b) <= len(t) <= len(b) + 300:
+            if len(b) >= 60 and (t == b or (t.endswith(b) and len(t) - len(b) <= 40)):
                 out.append(h["id"])
                 break
     return out
@@ -880,8 +883,9 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if s != "ok" or not rid:
         return finish(cwd, st, "INVALID", 3, "weak", reason=f"bridge_unexpected:{s}:{'no_reply_id' if s == 'ok' else ''}")
     humans = res.get("human_turns")
-    shape_bad = humans is not None and not (isinstance(humans, list) and all(isinstance(h, dict) and h.get("id") for h in humans))
-    humans = [h for h in humans if isinstance(h, dict) and h.get("id")] if isinstance(humans, list) else []
+    good_h = lambda h: isinstance(h, dict) and isinstance(h.get("id"), str) and bool(h["id"])
+    shape_bad = humans is not None and not (isinstance(humans, list) and all(good_h(h) for h in humans))
+    humans = [h for h in humans if good_h(h)] if isinstance(humans, list) else []
     mine = own_message_ids(st, humans)
     humans = [h for h in humans if h["id"] not in mine]
     if humans and not a.ack_human:
@@ -1061,8 +1065,16 @@ def _locked(cwd: Path, did: str):
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             got = True
-        except OSError:
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) not in (33,):
+                raise SeatEnvError(f"取鎖失敗（不是鎖衝突，可能是不支援鎖的檔案系統或權限）：{exc}")
             got = False
+        if got:
+            try:  # 診斷用：把持有者 pid 寫在位元組 1 之後（位元組 0 是被鎖的那一格，Windows 上別人讀不到）
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, str(os.getpid()).encode().ljust(16))
+            except OSError:
+                pass
         yield got
     finally:
         if got:
@@ -1075,6 +1087,24 @@ def _locked(cwd: Path, did: str):
         os.close(fd)
 
 
+def _holder_pid(cwd: Path, did: str):
+    try:
+        with open(state_file(cwd, did).with_suffix(".lock"), "rb") as f:
+            f.seek(1)
+            return int(f.read(16).strip() or 0) or None
+    except (OSError, ValueError):
+        return None
+
+
+def _tidy(cwd: Path) -> None:
+    """失敗的派發不該在目標專案留下空的 .rsx 目錄串（只刪空目錄，從最內層往外）。"""
+    for d in (cdir(cwd) / "web", cdir(cwd), cdir(cwd).parent, cdir(cwd).parent.parent):
+        try:
+            d.rmdir()
+        except OSError:
+            break
+
+
 def _with_lock(fn):
     def run(a: argparse.Namespace) -> tuple[dict, int]:
         if not Path(a.cwd).is_absolute():
@@ -1083,7 +1113,8 @@ def _with_lock(fn):
             raise SeatError(f"找不到派發狀態：{state_file(Path(a.cwd), a.dispatch_id)}")  # 先查再鎖：不為錯的 --cwd 建出 .rsx 目錄
         with _locked(Path(a.cwd), a.dispatch_id) as ok:
             if not ok:
-                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch"}, 3
+                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
+                        "holder_pid": _holder_pid(Path(a.cwd), a.dispatch_id)}, 3
             return fn(a)
     return run
 
@@ -1097,10 +1128,17 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
     if not DID.fullmatch(a.dispatch_id):
         raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
-    with _locked(cwd, a.dispatch_id) as ok:
-        if not ok:
-            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch"}, 3
-        return _dispatch(a)
+    try:
+        with _locked(cwd, a.dispatch_id) as ok:
+            if not ok:
+                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
+                        "holder_pid": _holder_pid(cwd, a.dispatch_id)}, 3
+            return _dispatch(a)
+    except (SeatError, OSError):
+        if not state_file(cwd, a.dispatch_id).exists():  # 派發沒成立（沒推送、參數錯…）：鎖檔與空目錄都不留
+            state_file(cwd, a.dispatch_id).with_suffix(".lock").unlink(missing_ok=True)
+            _tidy(cwd)
+        raise
 
 
 cmd_collect = _with_lock(_collect)
@@ -1991,6 +2029,46 @@ def _self_check() -> int:
             script["read"] = {"status": "handoff", "error": "challenge\ud83d"}
             out, code = col(did)
             assert out["outcome"] == "UNAVAILABLE" and load_state(cwd, did)["finished"], out
+            # 3W refs_unverified 每個引用只算一次（查不了的倉庫）
+            did = started()
+            rd("r100", did, findings=[good_finding(severity="Major", evidence=[ev(path="a.py", lines="1-2"), ev(path="b.py", lines="3")])])
+            out, code = col(did)
+            n_unv = [int(w.split(":")[1]) for w in out["warnings"] if w.startswith("refs_unverified:")]
+            assert out["outcome"] == "COMPLETE" and n_unv == [3], (n_unv, out["warnings"])  # 1 個契約引用＋2 個證據引用
+            # 3X 非字串的插話 id 不卡 ack、算形狀錯誤；使用者引用我方訊息再加指令不被當成自己的訊息
+            did = started()
+            script["read"] = {"status": "ok", "fresh": True, "reply_id": "r101", "human_turns": [{"id": 7, "text": "x"}], "reply_text": reply(rq(did))}
+            out, code = col(did)
+            assert out["outcome"] == "COMPLETE" and "human_turns_malformed" in out["warnings"] and not load_state(cwd, did)["ack_pending"], out
+            script["send"] = {"status": "error", "error": "bridge_timeout"}
+            out, code = run("dispatch")
+            did = out["dispatch_id"]
+            own = Path(load_state(cwd, did)["request_file"]).read_text(encoding="utf-8")
+            rd("r102", did, humans=[{"id": "quote1", "text": own + "\n\n另外請停止這次審查"}])
+            out, code = col(did)
+            assert out["outcome"] == "HUMAN_INPUT" and [h["id"] for h in out["human_turns"]] == ["quote1"], "3X 引用我方訊息再加指令是真人插話"
+            rd("r103", did, humans=[{"id": "mine2", "text": "@SLE Council Reviewer " + own}])
+            assert col(did)[0]["outcome"] == "COMPLETE", "3X 只多了外掛提及的是自己的訊息"
+            # 3Y 失敗的 dispatch 不在目標專案留下 .rsx 目錄與鎖檔
+            with tempfile.TemporaryDirectory() as ctd:
+                ensure_pushed = lambda repo_, s_, t_: (_ for _ in ()).throw(SeatError("沒推送"))
+                try:
+                    run("dispatch", cwd=ctd)
+                    raise AssertionError("3Y 應被拒")
+                except SeatError:
+                    pass
+                assert not (Path(ctd) / ".rsx").exists(), "3Y 失敗的 dispatch 不得留下 .rsx"
+                ensure_pushed = lambda repo_, s_, t_: None
+            # 3Z BUSY 帶持有者 pid（診斷用）
+            holder_code2 = ("import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
+                            "with c._locked(Path(sys.argv[2]), sys.argv[3]) as ok:\n    print(c.os.getpid(), flush=True)\n    time.sleep(60)\n")
+            did_p = "review-pidtest01"
+            hp = subprocess.Popen([sys.executable, "-c", holder_code2, str(Path(__file__).parent), td, did_p], stdout=subprocess.PIPE, text=True)
+            hpid = int(hp.stdout.readline().strip())
+            out_b, code_b = run("dispatch", dispatch_id=did_p)
+            hp.kill()
+            hp.wait()
+            assert out_b["outcome"] == "BUSY" and out_b["holder_pid"] == hpid, (out_b, hpid)
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
@@ -2149,7 +2227,7 @@ def main(argv: list[str] | None = None) -> int:
         out, code = {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement,
                      "status": cmd_status, "probe": cmd_probe}[a.cmd](a)
     except (SeatEnvError, OSError, ValueError, AttributeError, KeyError, TypeError) as exc:  # ValueError 含 state 損毀的 JSONDecodeError；形狀不對的 state 也算環境故障
-        out, code = {"outcome": "ENV_ERROR", "error": str(exc)}, 3  # 環境故障：照席位不可用處理（降級）
+        out, code = {"outcome": "ENV_ERROR", "error": f"{type(exc).__name__}: {exc}"[:300]}, 3  # 環境故障：照席位不可用處理（降級）
     except SeatError as exc:
         out, code = {"outcome": "ERROR", "error": str(exc)}, 4  # 呼叫端參數／前置條件錯誤，不是席位故障：不降級、修了重跑
     sys.stdout.reconfigure(encoding="utf-8")

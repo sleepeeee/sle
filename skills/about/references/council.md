@@ -172,7 +172,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
 | `RESULT_LOST`（exit 3） | 席位其實做完，但中斷後報告原文重建不了（`SLE_COUNCIL_TRACE=0` 且橋接已不回該則） | 當作第三席失敗，走降級或重派新對話；log 有終態紀錄但沒有可用結論 |
 | `RETRY_LATER`（exit 3） | 補證送出遇 HTTP 429／5xx（發生在橋接送出之前），什麼都沒送出，轉移已退回（逾時、無輸出這類「送出狀態未知」的錯誤改視同已送出未確認，回 `SENT`＋`send_unconfirmed`，不會要你原樣重跑） | 稍後把同一個 `supplement` 原樣重跑；派發沒有終結 |
-| `BUSY`（exit 3） | 同一派發另一個 `collect`／`supplement` 正在跑（dispatch／collect／supplement 共用一把作業系統管理的跨行程鎖，鎖綁在持有者行程上：持有者怎麼死，作業系統都會立刻釋放，沒有過期接手或 pid 判定） | 等它做完再跑，不要並行；強殺後馬上就能重跑 |
+| `BUSY`（exit 3） | 同一派發另一個 `collect`／`supplement` 正在跑（dispatch／collect／supplement 共用一把作業系統管理的跨行程鎖，鎖綁在持有者行程上：持有者怎麼死，作業系統都會立刻釋放，沒有過期接手或 pid 判定） | 等它做完再跑，不要並行；強殺後馬上就能重跑。`holder_pid` 是持有者的 pid（診斷用）；持有者卡住不放時，確認那個行程是不是真在做事再 kill，鎖會立刻釋放 |
 | `ERROR`（exit 4） | **呼叫端**參數或前置條件錯誤（沒推送、cwd 不對、dispatch_id 重複、席位未登記…），不是席位故障 | 修好重跑；**不降級、不補位** |
 | `ENV_ERROR`（exit 3） | 環境故障（fetch 逾時、檔案或 state 損毀） | 當席位不可用走降級；state 損毀要先看是不是殘檔 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計；結論取不到（上次輸出前被中斷）時加 `collect --replay` 重播 |
@@ -194,6 +194,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
 **單席重審**：只想重審網頁席位、不重派已通過的 CLI 席時，用 `--arm chatgpt`（review／drift-hunt／muse 通用；多個網頁席位時指名要重審的那個）；它不可用就回 `PAUSE`（`required-review-seats-unavailable`），因為使用者指定的就是它。
+
+**橋接限制**：橋接的 `threads.json`（綁定檔）寫入已加作業系統鎖，多個派發同時寫不會互蓋；但「父行程被強殺後，已經啟動的 ego-browser 子行程仍可能繼續執行」是橋接層本質限制，鎖釋放不等於上一個邏輯操作已結束——強殺後先 `collect` 對帳，不要假設上一則送出沒發生。
 
 **已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；網頁席位的 JSON 不保證合法，所以一律過 `<seat>_seat.py` 的驗證；目前沒有「由登記表自動算出本輪該派哪些席位」的 dispatcher，派發仍是主代理照本節程序呼叫 `web_seat.py list` 與各席位。
 
