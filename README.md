@@ -40,7 +40,7 @@ skills/          init/explore/plan/ship + drift-hunt/review/muse/lit/exp/fig/deb
 scripts/         sle_init.py sle_upgrade.py council.py council_shared.py council_arms.py prepend_log.py lit_openalex.py check_goal_ledger.py
                                                     .rsx 初始化（sle_init）+ 契約合規檢查與 awareness 同步（sle_upgrade，靠 late import 取 sle_init 的符式；唯讀 `--check-notes`／明確 `--fix-notes`）
                                                     + 三臂 CLI dispatch（codex/gemini/claude、review/drift-hunt/muse/autopilot 四個 caller、主駕駛防自審路由住 skill 層；
-                                                    掃描根與私有暫存目錄守門住 council_shared，三臂 argv／env、退出碼與 SCAN_ROOTS 解析住 council_arms，council.py 只剩薄入口與 self-check）
+                                                    掃描根與私有暫存目錄守門住 council_shared，三臂 argv／env、退出碼與模型決策 `resolve_model()` 住 council_arms，council.py 只剩薄入口與 self-check）
                                                     + log.md 安全 prepend 後自動執行三層輪替 + OpenAlex 批次摘要補值（stdlib、熔斷、--selfcheck）
 hooks/           pre_tool_use_notes_guard.py post_tool_use_index.py _run_index.py
                  test_pre_tool_use_notes_guard.py test_post_tool_use_index.py README.md hooks.json
@@ -120,13 +120,13 @@ gemini extensions link $stage
 | `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
-| `SLE_GEMINI_MODEL` | `""` | agy 模型 pin，**僅供臨時測試、MUST NOT 常駐**（`setx` 寫進使用者環境變數會讓每個新程式都被固定）。非空時顯式傳入 `--model`，**蓋過 `--tier` 的 gemini 首選模型（分級失效）**；撞額度牆時仍會換到後備（只剩 `claude-*`，同源席位）。未設時 `--tier` 一律明指模型，不交給 agy 服務端挑。已開啟的行程不會因刪登錄檔而丟掉舊值，須重啟或在命令前顯式清空。代號用 `agy models` 查；固定的代號下架會直接報錯 |
+| `SLE_GEMINI_MODEL` | 已退役 | 不再讀取、不影響路由；偵測到印 `[ENV-IGNORED]`，並從臂子程序 env 剝除。模型由 `--model`／`--tier` 決定 |
 | `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>`。**只有可寫入的 agy 分支吃它**，而該分支（`WRITABLE_COMMANDS = {"ship"}`）目前不在 CLI `--command` 的 choices（只有 review／drift_hunt／muse）裡 → 現行没有任何 caller 拿得到它，留作保留介面。唯讀席位（review／drift-hunt／muse）一律忽略並印 `[EXTRA-DIRS-IGNORED: gemini]`，讀取範圍由派發單裡的 `SCAN_ROOTS：` 管——那是**讀取紀律、不是隔離牆**（agy 的 `permissions.allow` 只授權、不畫界；`permissions.deny` 真的會擋它點名的路徑，被擋的讀取直接讓席位 exit 3。見 `skills/about/references/council.md` 的誠實邊界） |
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
-| `SLE_CODEX_MODEL` | `""` | Codex 臂**單一模型 pin**；非空時停用自動階梯、只跑該模型一次。它是使用者明確驗證特定模型時的例外，**僅供臨時使用、MUST NOT 常駐** |
+| `SLE_CODEX_MODEL` | 已退役 | 同上；單模型驗證改用 `--model` |
 | `SLE_CODEX_REASONING_EFFORT` | `""` | Codex 臂推理強度覆寫，會以 `codex exec -c model_reasoning_effort="<值>"` 傳入；例：`xhigh`。pin 生效時直接採用；階梯生效時：`--tier normal` 作為某級未寫 effort 的回退值（階梯自帶 effort 優先），`--tier easy|hard|saver` 則環境變數優先於該級自帶 effort |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
 | `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示；自動路由依 `--tier` 分級（2026-11-07 起）：normal（預設）「`gpt-6.1-terra:high` → `gpt-6-luna:max`」、easy／saver「`gpt-6-luna:max` → `gpt-6.1-terra:high`」、hard「`gpt-6.1-sol:high` → `gpt-6.1-terra:high`」。gemini 臂依難度明指 easy／saver hydrogen-high、normal hydrogen-xhigh、hard neon-high；所有 `gemini-*` 同屬 Gemini Models 一池，低於 30% 僅提醒，耗盡或撞額度牆只退 `claude-sonnet-5-5-high`（同源席位）；派臂時 stderr 會印 `[TIER-DEFAULTED]`／`[PLAN]`／`[QUOTA]`／`[QUOTA-LOW]`／`[MODEL-STALE]`／`[MODEL-OLDGEN]`／`[MODEL-UNAVAILABLE]`，`council.py --quota` 可手動查額度與模型世代。`SLE_CODEX_MODEL` 非空時整段停用。兩級不共用時間預算：第一級閒置或失敗就一定進第二級 |

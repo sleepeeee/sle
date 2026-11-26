@@ -37,7 +37,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 交接 ship 前，只有 change 裡有要簽的那種計算時，才告知使用者「ship 會停在閘門等你點頭」；免簽的那種不打斷他。
 
 3. **審查迴圈**（同一 change 累計最多三輪，全席 `PROCEED` 可提前結束）
-   - 每輪先 `/sle:drift-hunt`、再 `/sle:review`，focus 是挑計畫毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。`REVIEW_INPUT` 列 `SCAN_ROOTS`、`proposal.md`、`tasks.md`、`design.md`（若有）、全部 spec delta、本輪 drift-hunt 報告路徑，與已完成輪次清單。
+   - 每輪先 `/sle:drift-hunt`、再 `/sle:review`，focus 是挑計畫毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。`REVIEW_INPUT` 列讀取範圍（council.py 以 `--scan-root` 傳）、`proposal.md`、`tasks.md`、`design.md`（若有）、全部 spec delta、本輪 drift-hunt 報告路徑，與已完成輪次清單。
    - 非 `PROCEED` 就修計畫檔與必要 spec 再開下一輪；動手修正前載入 `sle:rigor`，把該輪處置摘要寫進 `design.md`（沒有就 `proposal.md`）的「審查處置」段，寫明這次是補丁還是方向問題與理由；檔一改上一份 drift-hunt 報告就過期，所以下一輪要重跑。第二輪起另附上一輪的 finding 與處置摘要，要求審查席先驗證「處置是否解決原問題、有無引入新不一致」，再找新問題。
    - drift-hunt 或 review 回 `PAUSE`、`incomplete-verification`、`orphan_reap_failed`，都是產物不完整：不計輪次、不得據以修正計畫或當成 `PROCEED`，保留 root PID／trace evidence，下一次 invocation 再重試原席位。
    - 輪數按同一 change 累計，重開 invocation 或改名都不歸零：開場先讀 `proposal.md` 的「plan 審查已用輪數：N／3」，每輪結束更新；沒有這行時，這次新建的 change 從 0 起，接續既有 change 就數「審查處置」段已記的完整輪次並補上；autopilot 期間照實記；輪數行與處置段不一致取較大者並更正；重開時附上前幾輪 drift-hunt 報告與「審查處置」段；使用者明說要再審、或為解決安全類 `PAUSE` 重寫計畫，才加輪。已 `PROCEED` 的席位後續輪次預設不再叫；修正若動到它審過的決策、範圍或驗收條件，把變更摘要送回做 delta review。

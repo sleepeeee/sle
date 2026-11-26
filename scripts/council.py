@@ -62,14 +62,14 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 normal `gpt-6.1-terra:high → gpt-6-luna:max`、easy／saver `gpt-6-luna:max → gpt-6.1-terra:high`、
 hard `gpt-6.1-sol:high → gpt-6.1-terra:high`。第一級命中可換級失敗類別（exit
 3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試第二級——沒有時間預算，
-不會因「第一級跑太久」而跳過第二級。`SLE_CODEX_MODEL` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
+不會因「第一級跑太久」而跳過第二級。`CLI_MODEL_CODEX` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
 ## env vars（README 有小表）
 - SLE_EARLY_FAIL_S=60        60s 早夭門檻；設 0 關閉（CLI `--early-fail-s` 優先覆寫）
 - SLE_RATE_LIMIT_RETRY_S=30  rate-limit 偵測到 sleep 多久 retry；設 0 關 retry
 - SLE_COUNCIL_TRACE=1        structured trace 開關；設 0 為隱私逃生口（trace 可能含 prompt 回顯）
 - SLE_GEMINI_PROMPT_LIMIT=16000  gemini prompt 字元數預檢（agy argv 物理上限、muse 不放寬）
-- SLE_GEMINI_MODEL=""           agy 模型 pin（僅供臨時測試，MUST NOT 常駐）；非空時蓋過 --tier 的 gemini 首選（分級失效）；未設時依 --tier 明指模型，不交給服務端挑
+- CLI_MODEL_GEMINI=""           agy 模型 pin（僅供臨時測試，MUST NOT 常駐）；非空時蓋過 --tier 的 gemini 首選（分級失效）；未設時依 --tier 明指模型，不交給服務端挑
 - SLE_PROMPT_LIMIT=8000      prompt-file 字元數 gate（CLI `--prompt-limit` 優先覆寫、--command muse 自動關閉）
 - SLE_IDLE_TIMEOUT_S=600     距最後一次新輸出多久判定臂閒置卡死（exit 7），三臂都適用；這是唯一的
                              時間型截斷。設 0 關閉＝完全不截斷、一直等到臂自己結束
@@ -77,12 +77,12 @@ hard `gpt-6.1-sol:high → gpt-6.1-terra:high`。第一級命中可換級失敗�
                              MUST NOT 假設任何機器特有工具；必須是可直接執行的指令，不能是 shell 函式或 alias
                              不支援帶空格的引號化參數值（如 --config="a b"）；整個路徑加引號可以。
 - SLE_HEALTH_PROBE_TIMEOUT_S=10  健康探針執行逾時
-- SLE_CODEX_MODEL=""             Codex 臂單一模型 pin；非空時停用自動階梯，只跑
+- CLI_MODEL_CODEX=""             Codex 臂單一模型 pin；非空時停用自動階梯，只跑
                                  該模型一次，僅供單獨驗證特定模型時臨時使用、MUST NOT 常駐
 - SLE_CODEX_REASONING_EFFORT=""  Codex 臂 model_reasoning_effort override（未走階梯時）；
                                  pin 生效時／階梯某級未寫 effort 時的回退值；例 xhigh
 - SLE_CODEX_PROFILE=""           Codex 臂 --profile override；空字串＝不傳
-- SLE_CODEX_MODEL_LADDER         已退役（0.8.85）；不再讀取，設了無效也不提示。自動階梯依 `--tier` 分級（見上節）
+- CLI_MODEL_CODEX_LADDER         已退役（0.8.85）；不再讀取，設了無效也不提示。自動階梯依 `--tier` 分級（見上節）
 - SLE_CODEX_TIMEOUT_S／SLE_CODEX_MIN_RUNG_S  已退役（2026-09-29，總時長上限與階梯預算一起移除）；
                                  設成非空且非 `0` 才印 `[TIMEOUT-DEPRECATED]` 後忽略（設 `0` 或空值不印）
 - SLE_CLAUDE_ARM_API_KEY=""      claude 臂改吃訂閱附的 Claude Platform API 額度（見 `_claude_arm_api_key`）：
@@ -128,6 +128,7 @@ block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -196,15 +197,11 @@ from council_arms import (
     _write_trace,
     ARM_ERROR_SENTINELS,
     COUNCIL_TRACE,
-    _declared_scan_roots,
     _preflight_watchdog,
     _safe_env_int,
     _split_probe_cmd,
     _truncate_cap,
-    SCAN_ROOTS_LINE_RE,
     TRACE_CAP_BYTES,
-    _scan_roots_chunk,
-    _unfenced,
     DEFAULT_MODEL_LADDER,
     _CAPTURE_DIR_NAME,
 )
@@ -231,56 +228,9 @@ SENSITIVE_SCAN_FILES = frozenset({
 
 
 
-def _scan_roots_problems(prompt: str) -> tuple[list[str], list[str]]:
-    """prompt 裡 `SCAN_ROOTS：` 那行（與緊接的條列行）→ (控制字元, 不存在的路徑)。
-    控制字元＝反斜線在字串裡被吃掉的痕跡（`\\f`、`\\r`、`\\t`…，2026-10-17 事故），擋派發；
-    路徑不存在只警告：真實 prompt 的路徑常帶標點、空格、萬用字元，解析不保證準。"""
-    ctrl: list[str] = []
-    missing: list[str] = []
-    lines = _unfenced(re.split(r"\n", prompt))
-    for i, line in enumerate(lines):
-        m = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
-        if not m:
-            continue
-        chunk = [line] + _scan_roots_chunk(lines, i)
-        for c in chunk:
-            # Tab 只在夾在路徑字元中間時算（`\tests` 被吃成 TAB）；條列縮排、bullet 後的 Tab 不算
-            # 前綴要跟 SCAN_ROOTS_LINE_RE 同一套字元組，否則 `## SCAN_ROOTS:\tC:/x` 的 `## ` 留下，
-            # 下一行就清不掉冒號後的排版 Tab，把排版誤判成被吃掉的 \t（2026-10-25 雙臂實測）
-            body = re.sub(r"^[\s>#*\-]+", "", c.rstrip("\r"))
-            # 「SCAN_ROOTS：」標籤與路徑之間的 Tab 也是排版（`:` 接 `C` 會被上一條誤判成被吃掉的 \t）
-            body = re.sub(r"^\**SCAN_ROOTS\**\s*[：:=][ \t]+", "", body, count=1, flags=re.I)
-            bad = sorted({repr(ch) for ch in body if ord(ch) < 32 and ch != "\t"}
-                         | ({"'\\t'"} if re.search(r"[^\s]\t[A-Za-z0-9_]", body) else set()))
-            if bad:
-                ctrl.append(f"{c.strip()[:80]!r} 含 {'、'.join(bad)}")
-        try:
-            roots = _declared_scan_roots("\n".join(chunk))
-        except _ArmUnavailable:
-            roots = []
-        for root in roots:
-            probe = Path(str(root).split("*", 1)[0]).parent if "*" in str(root) else root
-            if not probe.exists():
-                missing.append(str(root))
-    return ctrl, missing
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+def _resolve_scan_root(raw: str) -> Path:
+    """`--scan-root` 的解析入口：只過 `_check_scan_root` 的結構守門（含存在且為目錄）。"""
+    return _check_scan_root(Path(raw).resolve())  # 結構守門已擋「不存在／不是目錄」
 
 
 def _checked_cwd_arg(raw: str) -> Path:
@@ -291,18 +241,6 @@ def _checked_cwd_arg(raw: str) -> Path:
     呼叫端等於每條新分支都要記得再寫一次，集中在這裡才補不完。
     """
     return _check_scan_root(Path(raw).resolve())
-
-
-
-
-def _prompt_has_usable_scan_roots(prompt: str) -> bool:
-    """prompt 有沒有 SCAN_ROOTS 那行**且抓得到至少一條絕對路徑**（連緊接的條列行一起看，取值方式照 _scan_roots_problems）。
-    模板被截斷有兩種形態：整段消失、或標籤留著而下面的路徑清單被截掉。兩種守門都等於沒跑——不能靜默當通過。"""
-    try:
-        return bool(_declared_scan_roots(prompt))
-    except _ArmUnavailable:
-        return False
-
 
 
 
@@ -594,10 +532,10 @@ def _self_check() -> int:
         assert run_arm("nonexistent-arm", "x", Path(td)) == EXIT_UNAVAILABLE, "unknown arm"
 
     # 6. gemini model pin 與 prompt 長度預檢
-    _orig_gemini_model = council_arms.SLE_GEMINI_MODEL
+    _orig_gemini_model = council_arms.CLI_MODEL_GEMINI
     _orig_gemini_command = council_arms.COMMAND
     _orig_gemini_extra_dirs = council_arms.SLE_GEMINI_EXTRA_DIRS
-    council_arms.SLE_GEMINI_MODEL = "gemini-test-model"
+    council_arms.CLI_MODEL_GEMINI = "gemini-test-model"
     council_arms.SLE_GEMINI_EXTRA_DIRS = ["C:/must-not-reach-readonly-gemini"]
     try:
         council_arms.COMMAND = "review"
@@ -614,8 +552,8 @@ def _self_check() -> int:
             "唯讀席位不得拿到 SLE_GEMINI_EXTRA_DIRS——要跨根就寫進 SCAN_ROOTS 走同一道守門"
         assert "--dangerously-skip-permissions" not in _argv, \
             "Gemini review arms MUST NOT auto-approve tool permissions"
-        assert _argv.count("--model") == 1 and _argv[_argv.index("--model") + 1] == council_arms.SLE_GEMINI_MODEL, \
-            "SLE_GEMINI_MODEL 非空時必須顯式傳給 agy"
+        assert _argv.count("--model") == 1 and _argv[_argv.index("--model") + 1] == council_arms.CLI_MODEL_GEMINI, \
+            "CLI_MODEL_GEMINI 非空時必須顯式傳給 agy"
         assert _argv[_argv.index("--output-format") + 1] == "stream-json", \
             "Gemini 臂必須走 agy 原生 stream-json，不能再依賴 pywinpty"
         assert "--print-timeout" not in _argv, \
@@ -686,7 +624,7 @@ def _self_check() -> int:
         _muse_perms = _gemini_readonly_settings(Path("C:/work/repo"), [])["permissions"]  # type: ignore[index]
         assert _muse_perms["allow"] == ["read_file(*)"],             "muse 不宣告 SCAN_ROOTS，allow 仍必須是 read_file(*)"  # type: ignore[index]
     finally:
-        council_arms.SLE_GEMINI_MODEL = _orig_gemini_model
+        council_arms.CLI_MODEL_GEMINI = _orig_gemini_model
         council_arms.SLE_GEMINI_EXTRA_DIRS = _orig_gemini_extra_dirs
         council_arms.COMMAND = _orig_gemini_command
 
@@ -1034,12 +972,12 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_gemini_stream_command
 
     # 真 parser + run_arm：拒讀不得被後續 ERROR/CANCELED 掩蓋；exit 0 的明確 error 事件仍換池。
-    _parser_env = (council_arms._quota_agy, council_arms.SLE_GEMINI_MODEL, council_arms.TIER,
+    _parser_env = (council_arms._quota_agy, council_arms.CLI_MODEL_GEMINI, council_arms.TIER,
                    council_arms.COMMAND, council_arms.GEMINI_AUTO_SWITCH, council_arms.HEALTH_PROBE_CMD,
                    council_arms._run_gemini, council_arms.COUNCIL_TRACE)
     try:
         council_arms._quota_agy = lambda: {"groups": []}
-        council_arms.SLE_GEMINI_MODEL = ""
+        council_arms.CLI_MODEL_GEMINI = ""
         council_arms.TIER = "normal"
         council_arms.COMMAND = "ship"
         council_arms.GEMINI_AUTO_SWITCH = True
@@ -1114,7 +1052,7 @@ def _self_check() -> int:
                 _rc = run_arm("gemini", "prompt", Path(td))
             assert _rc == EXIT_OK and "合法部分回答" in _buf.getvalue(), "2.11：合法 muse partial 須繼續輸出"
     finally:
-        (council_arms._quota_agy, council_arms.SLE_GEMINI_MODEL, council_arms.TIER,
+        (council_arms._quota_agy, council_arms.CLI_MODEL_GEMINI, council_arms.TIER,
          council_arms.COMMAND, council_arms.GEMINI_AUTO_SWITCH, council_arms.HEALTH_PROBE_CMD,
          council_arms._run_gemini, council_arms.COUNCIL_TRACE) = _parser_env
         subprocess.Popen = _orig_gemini_popen
@@ -1318,13 +1256,13 @@ def _self_check() -> int:
 
     # 15. Codex 臂可用 env 顯式覆寫 model/profile/reasoning；未設時回歸既有 argv。
     # （原本另驗 SLE_CODEX_TIMEOUT_S 覆寫總預算；該變數 2026-09-29 退役，改由 79 驗「不生效＋提示」。）
-    _orig_codex_model = council_arms.SLE_CODEX_MODEL
+    _orig_codex_model = council_arms.CLI_MODEL_CODEX
     _orig_codex_effort = council_arms.SLE_CODEX_REASONING_EFFORT
     _orig_codex_profile = council_arms.SLE_CODEX_PROFILE
     _orig_codex_command = council_arms.COMMAND
     try:
         council_arms.COMMAND = "review"
-        council_arms.SLE_CODEX_MODEL = "gpt-5.6-luna"
+        council_arms.CLI_MODEL_CODEX = "gpt-5.6-luna"
         council_arms.SLE_CODEX_REASONING_EFFORT = "xhigh"
         council_arms.SLE_CODEX_PROFILE = "luna-council"
         argv = council_arms._codex_argv("codex")
@@ -1332,9 +1270,9 @@ def _self_check() -> int:
         assert argv[-5:] == ["--sandbox", "read-only", "--json", "--skip-git-repo-check", "-"], \
             "codex review arms MUST enforce read-only sandbox and preserve json/stdin mode"
         assert argv[2:4] == ["--profile", "luna-council"], "codex argv MUST pass profile before model/config"
-        assert "--model" in argv and argv[argv.index("--model") + 1] == "gpt-5.6-luna", "codex argv MUST pass SLE_CODEX_MODEL"
+        assert "--model" in argv and argv[argv.index("--model") + 1] == "gpt-5.6-luna", "codex argv MUST pass CLI_MODEL_CODEX"
         assert "--config" in argv and 'model_reasoning_effort="xhigh"' in argv, "codex argv MUST pass SLE_CODEX_REASONING_EFFORT"
-        council_arms.SLE_CODEX_MODEL = ""
+        council_arms.CLI_MODEL_CODEX = ""
         council_arms.SLE_CODEX_REASONING_EFFORT = ""
         council_arms.SLE_CODEX_PROFILE = ""
         assert council_arms._codex_argv("codex") == [
@@ -1351,7 +1289,7 @@ def _self_check() -> int:
         assert "--sandbox" not in _writable_codex_argv, \
             "writable Codex callers MUST preserve prior sandbox behavior"
     finally:
-        council_arms.SLE_CODEX_MODEL = _orig_codex_model
+        council_arms.CLI_MODEL_CODEX = _orig_codex_model
         council_arms.SLE_CODEX_REASONING_EFFORT = _orig_codex_effort
         council_arms.SLE_CODEX_PROFILE = _orig_codex_profile
         council_arms.COMMAND = _orig_codex_command
@@ -1860,13 +1798,13 @@ def _self_check() -> int:
     _orig_preflight_fn = council_arms._preflight_arm
     _orig_probe_fn = council_arms._run_health_probe
     _orig_route_ssot = council_shared.ROUTE_SSOT
-    _orig_pin5 = council_arms.SLE_CODEX_MODEL
+    _orig_pin5 = council_arms.CLI_MODEL_CODEX
     _orig_effort5 = council_arms.SLE_CODEX_REASONING_EFFORT
     _orig_command5 = council_arms.COMMAND
-    # 本機部署常駐設定 SLE_CODEX_MODEL（pin）用於平時單模型驗證；以下階梯相關 case 都要在
+    # 本機部署常駐設定 CLI_MODEL_CODEX（pin）用於平時單模型驗證；以下階梯相關 case 都要在
     # 「未 pin」的前提下測（design D5：pin 非空會整個停用階梯），案 44 除外——它就是在測
     # pin 生效的那一分支。真正的機器原始值留到本節結尾才還原。
-    council_arms.SLE_CODEX_MODEL = ""
+    council_arms.CLI_MODEL_CODEX = ""
 
     # 40.（空號）2026-09-19 review 已砍掉「拿常數跟自己比」的那條，2026-10-27 0.8.85
     # （refactor-python-side）把剩下的 `_parse_model_ladder("legacy:model")` 一起移除：
@@ -1876,13 +1814,13 @@ def _self_check() -> int:
     # 41. _codex_argv 優先序（design D5，tasks 5.15）：pin 生效忽略傳入階梯 model/effort；
     # 未 pin 時該級自帶 effort 優先、未寫回退全域、兩者皆無不傳 --config。
     try:
-        council_arms.SLE_CODEX_MODEL = "gpt-5.6-luna"
+        council_arms.CLI_MODEL_CODEX = "gpt-5.6-luna"
         council_arms.SLE_CODEX_REASONING_EFFORT = "xhigh"
         argv = council_arms._codex_argv("codex", model="gpt-5.6-terra", effort="high")
         assert argv[argv.index("--model") + 1] == "gpt-5.6-luna", "ladder argv：pin 非空時忽略傳入的階梯 model"
         assert argv[argv.index("--config") + 1] == 'model_reasoning_effort="xhigh"', \
             "ladder argv：pin 生效時 effort 用 SLE_CODEX_REASONING_EFFORT"
-        council_arms.SLE_CODEX_MODEL = ""
+        council_arms.CLI_MODEL_CODEX = ""
         council_arms.SLE_CODEX_REASONING_EFFORT = ""
         argv2 = council_arms._codex_argv("codex", model="gpt-5.6-terra", effort="high")
         assert argv2[argv2.index("--model") + 1] == "gpt-5.6-terra", "ladder argv：無 pin 時用傳入的階梯 model"
@@ -1897,7 +1835,7 @@ def _self_check() -> int:
         assert argv4[argv4.index("--config") + 1] == 'approval_policy="never"', \
             "ladder argv：兩者皆無時仍傳無害 --config 錨點（防 shim 插入 bug，見 §30）"
     finally:
-        council_arms.SLE_CODEX_MODEL = ""  # 本節其餘 case 需要未 pin 的前提，真正原始值留到本節結尾還原
+        council_arms.CLI_MODEL_CODEX = ""  # 本節其餘 case 需要未 pin 的前提，真正原始值留到本節結尾還原
         council_arms.SLE_CODEX_REASONING_EFFORT = _orig_effort5
 
     # 42. 換級判定（design D3，tasks 5.9/5.10）：exit 5／8 各自的兩種分流 + 其餘一律換級
@@ -1953,7 +1891,7 @@ def _self_check() -> int:
         result.exit = 0
         result.verdict_text = "pin 生效時只應派工一次、內容長度足夠通過門檻測試測試測試" * 2
 
-    council_arms.SLE_CODEX_MODEL = "pinned-model"
+    council_arms.CLI_MODEL_CODEX = "pinned-model"
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium")]
     council_arms._run_codex_json = _fake_pin_check
     try:
@@ -1963,7 +1901,7 @@ def _self_check() -> int:
             assert rc == EXIT_OK, f"5.4：pin 生效時應正常成功，got {rc}"
             assert len(_seen_models44) == 1, f"5.4：pin 生效時只應呼叫一次（停用階梯），got {len(_seen_models44)}"
     finally:
-        council_arms.SLE_CODEX_MODEL = ""  # 本節其餘 case 需要未 pin 的前提，真正原始值留到本節結尾還原
+        council_arms.CLI_MODEL_CODEX = ""  # 本節其餘 case 需要未 pin 的前提，真正原始值留到本節結尾還原
         council_arms.MODEL_LADDER = _orig_ladder
         council_arms._run_codex_json = _orig_run_codex_json5
         council_arms.COMMAND = _orig_command5
@@ -2199,11 +2137,11 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command5
         council_arms.MODEL_LADDER = _orig_ladder
         council_arms._run_codex_json = _orig_run_codex_json5
-        council_arms.SLE_CODEX_MODEL = _orig_pin5  # 本節結尾還原機器真正的 pin 設定
+        council_arms.CLI_MODEL_CODEX = _orig_pin5  # 本節結尾還原機器真正的 pin 設定
 
-    # 5.6c-5.20（本機部署常駐 SLE_CODEX_MODEL pin 會整個停用階梯，design D5）：以下六條
+    # 5.6c-5.20（本機部署常駐 CLI_MODEL_CODEX pin 會整個停用階梯，design D5）：以下六條
     # 新案例多數要測未 pin 前提下的階梯行為，比照上一節做法先清 pin、於本節最末統一還原。
-    council_arms.SLE_CODEX_MODEL = ""
+    council_arms.CLI_MODEL_CODEX = ""
 
     # 5.6c：add-codex-model-ladder task 5.6c — turn_failed=True 且 verdict_text 非空、
     # COMMAND="muse" 時 MUST NOT 被判為 ok_partial，應仍回 EXIT_UNAVAILABLE。哨兵／
@@ -2555,7 +2493,7 @@ def _self_check() -> int:
         council_arms.MODEL_LADDER = _orig_ladder
         council_arms._run_codex_json = _orig_run_codex_json5
         council_arms.COMMAND = _orig_command5
-        council_arms.SLE_CODEX_MODEL = _orig_pin5  # 本節（5.6c-5.20）結尾還原機器真正的 pin 設定
+        council_arms.CLI_MODEL_CODEX = _orig_pin5  # 本節（5.6c-5.20）結尾還原機器真正的 pin 設定
 
     # 61. ship review C-2 迴歸案例：級內 rate-limit 重試若自己拋出非預期例外（dispatcher
     # 自身 bug，而非模型/渠道問題），`retry_terminal_status` 短路 SHALL 讓分類鏈維持
@@ -3434,13 +3372,13 @@ def _self_check() -> int:
     )
     _arm_plan: dict[str, tuple[str, str]] = {}
     _saved_79 = (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
-                 council_arms.SLE_CODEX_MODEL, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv)
+                 council_arms.CLI_MODEL_CODEX, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv)
     council_arms.IDLE_TIMEOUT_S = 1
     council_arms.EARLY_FAIL_S = 0          # 隔離早夭，只驗閒置看門狗
     council_arms.COMMAND = "review"
     council_shared.ROUTE_SSOT = ""           # 不跑真的 Headroom preflight
     council_arms.HEALTH_PROBE_CMD = ""     # 不跑真的健康探針
-    council_arms.SLE_CODEX_MODEL = ""
+    council_arms.CLI_MODEL_CODEX = ""
     council_arms._resolve_trusted_binary = lambda name, env_path=None: sys.executable
     council_arms._codex_argv = lambda exe, model="", effort="": [exe, "-c", _fake_arm_src, *_arm_plan[model]]
     council_arms._claude_argv = lambda exe: [exe, "-c", _fake_arm_src, *_arm_plan["claude"]]
@@ -3458,7 +3396,7 @@ def _self_check() -> int:
             _pf = Path(td) / "prompt.md"
             # 邊界宣告是派發閘門（review 沒宣告直接 EXIT_PAUSE），這測的是閒置看門狗，先給合法 prompt
             _pf.write_text("SCAN_ROOTS：\n- C:/sle/scripts\n", encoding="utf-8")
-            sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--timeout", "1"]
+            sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--scan-root", "C:/sle/scripts", "--timeout", "1"]
             _err, _out = _gemini_io.StringIO(), _gemini_io.StringIO()
             _t0 = time.monotonic()
             with contextlib.redirect_stderr(_err), contextlib.redirect_stdout(_out):
@@ -3485,7 +3423,7 @@ def _self_check() -> int:
             with tempfile.TemporaryDirectory() as td:
                 _pf = Path(td) / "prompt.md"
                 _pf.write_text("SCAN_ROOTS：\n- C:/sle/scripts\n", encoding="utf-8")
-                sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, *_argv_79b]
+                sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--scan-root", "C:/sle/scripts", *_argv_79b]
                 _err, _out = _gemini_io.StringIO(), _gemini_io.StringIO()
                 _saved_env_79b = {k: os.environ.get(k) for k in _env_79b}
                 os.environ.update(_env_79b)
@@ -3557,91 +3495,19 @@ def _self_check() -> int:
             assert not _pid_alive(int(_rec["recovery"]["root_pid"])), "83：閒置中止後 claude root 不得存活"
     finally:
         (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
-         council_arms.SLE_CODEX_MODEL, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv) = _saved_79
+         council_arms.CLI_MODEL_CODEX, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv) = _saved_79
 
-    # 91. SCAN_ROOTS：反斜線被吃成控制字元（\f \r \t）→ 擋；路徑不存在只警告；說明文字裡的 `C:\`、中文標點、
-    #     萬用字元段、網址都不誤報
-    with tempfile.TemporaryDirectory() as td:
-        _ok = Path(td).as_posix()
-        (Path(td) / "graph").mkdir()
-        _p = (f"`SCAN_ROOTS` 是硬性資源邊界，禁止 `find C:\\`\nSCAN_ROOTS：{_ok} — 程式；{_ok}/graph。只讀：不要改；"
-              f"{_ok}/graph/F236_*.md；https://example.com/x；{_ok}/no_such_dir — 文件\n說明行 D:/not/listed\n")
-        _c, _m = _scan_roots_problems(_p)
-        assert _c == [] and len(_m) == 1 and _m[0].endswith("no_such_dir"), f"91：{_c} {_m}"
-        for _eaten in ("\f", "\r", "\t", "\x0b"):
-            _c, _ = _scan_roots_problems(f"SCAN_ROOTS：C:/x{_eaten}indings\n- {_ok}\n")
-            assert len(_c) == 1, f"91：{_eaten!r} 應被擋"
-        assert _scan_roots_problems(f"SCAN_ROOTS: {_ok}\r\n") == ([], []), "91：CRLF 行尾與存在的根不該被擋"
-        assert _scan_roots_problems(f"SCAN_ROOTS：\n-\t{_ok}\n\t- {_ok}\n") == ([], []), "91：條列縮排的 Tab 不該被擋"
-        _pf = Path(td) / "p.md"  # 走真實派發路徑的讀法：檔案裡的裸 \r 不能被換行吞掉
-        _pf.write_bytes("SCAN_ROOTS：C:/x/.rsx\run\n".encode("utf-8"))
-        assert len(_scan_roots_problems(_pf.read_bytes().decode("utf-8", "replace"))[0]) == 1, "91：檔案裡的裸 \\r 應被擋"
-
-    # 92. 「SCAN_ROOTS：」後的 Tab 是排版不是控制字元（誤擋修復）；整段缺失要能被查出來（不能靜默當通過）
-    assert _scan_roots_problems("SCAN_ROOTS:\tC:/x\n")[0] == [], "92：冒號後的 Tab 不該誤判成被吃掉的 \\t"
-    assert len(_scan_roots_problems("SCAN_ROOTS：C:/x\ty\n")[0]) == 1, "92：路徑中間的 Tab 仍要擋"
-    assert _prompt_has_usable_scan_roots("SCAN_ROOTS:\tC:/x\n") and _prompt_has_usable_scan_roots("- **SCAN_ROOTS**：C:/x"), "92：有這行要認得出"
-    assert not _prompt_has_usable_scan_roots("請審查以下變更：\n沒有資源邊界\n"), "92：整段缺失要能被查出來"
-
-    # 93. 「標籤留著、下面的路徑清單被截掉」是最常見的截斷形態，不能靜默當通過（宣告不完整在派發前就擋，見 _validated_scan_roots）
-    assert not _prompt_has_usable_scan_roots("SCAN_ROOTS：\n背景任務如下\n"), "93：有標籤但一條路徑也沒有，仍算整段缺失"
-    assert not _prompt_has_usable_scan_roots("- **SCAN_ROOTS**：（見下）\n這行被截斷了\n"), "93：粗體標籤＋無條列路徑"
-    assert _prompt_has_usable_scan_roots("- SCAN_ROOTS：\n  - C:/sle/scripts\n"), "93：路徑寫在緊接的條列行也要算"
-    # 2026-10-25 事故：正則前綴不認 `#`，主 session 手組的 `## SCAN_ROOTS（...）` 判定為未宣告，
-    # 只印警告照樣派發——邊界檢查整輪靜默沒跑。標題寫法兩關都要認。
-    assert _prompt_has_usable_scan_roots("## SCAN_ROOTS（只能在這些根目錄下讀取）\n- C:/sle/scripts\n"), \
-        "93：markdown 標題寫法要算已宣告"
-    assert _prompt_has_usable_scan_roots("### **SCAN_ROOTS** 讀取範圍\n- C:/sle/scripts\n"), \
-        "93：標題＋無 `：` 分隔符也要算已宣告"
-    assert len(_scan_roots_problems("## SCAN_ROOTS（讀取範圍）\n- C:/x\ty\n")[0]) == 1, \
-        "93：標題寫法也要跑控制字元檢查"
-    assert not _prompt_has_usable_scan_roots("## SCAN_ROOTS（讀取範圍）\n被截斷了\n"), "93：標題寫法無路徑仍算缺失"
-    # 94. 2026-10-25 雙臂覆核實測到的三條：空行斷裂、標題帶 Tab、說明句冒充宣告
-    assert _prompt_has_usable_scan_roots("## SCAN_ROOTS（讀取範圍）\n\n- C:/sle/scripts\n"), \
-        "94：標題與條列之間照 markdown 習慣留空行，仍要算已宣告（原本 break 掉→假缺失）"
-    assert len(_scan_roots_problems("## SCAN_ROOTS\n\n- C:/x\ty\n")[0]) == 1, \
-        "94：空行之後的條列帶控制字元，不能漏檢（原本漏檢→假綠）"
-    assert _scan_roots_problems("## SCAN_ROOTS:\tC:/x\n")[0] == [], \
-        "94：標題帶 `## ` 前綴時冒號後的排版 Tab 不該誤判成被吃掉的 \\t（誤判會 EXIT_PAUSE 擋派發）"
-    assert not _prompt_has_usable_scan_roots("## SCAN_ROOTS 規範與禁止路徑\n- 嚴禁越界讀取 C:/Windows\n"), \
-        "94：說明句開頭＋條列內出現路徑，不是宣告（誤認會讓真的缺失靜默通過）"
-
-    # 96. 標籤行的說明文字不能冒充 root；單行路徑宣告仍須接受
-    assert not _prompt_has_usable_scan_roots("## SCAN_ROOTS (forbidden example C:/Windows)\n"), \
-        "96：標題括號內的示例路徑不是 SCAN_ROOTS 宣告"
-    assert not _prompt_has_usable_scan_roots("SCAN_ROOTS: no root list; e.g. C:/Windows is forbidden\n"), \
-        "96：標籤行說明文字中的路徑不是 root 宣告"
-    assert _prompt_has_usable_scan_roots("SCAN_ROOTS: C:/sle/scripts — plugin source\n"), \
-        "96：行內有效 root 宣告仍應接受"
-    assert _declared_scan_roots("SCAN_ROOTS: C:/source — source, C:/Windows is forbidden\n") == [Path("C:/source")], \
-        "96：root 後的說明文字不能把其中的絕對路徑升格為另一個 root"
-    assert _declared_scan_roots("SCAN_ROOTS: C:/first, D:/second — sources; E:/third\n") == [
-        Path("C:/first"), Path("D:/second"), Path("E:/third")
-    ], "96：說明前可用逗號分根，說明後只用分號開始下一根"
-    assert _declared_scan_roots("SCAN_ROOTS: `C:/source tree`; 'D:/second root' — evidence\n") == [
-        Path("C:/source tree"), Path("D:/second root")
-    ], "96：明確以分號分隔的多個引號 root 必須保留，說明段的路徑不得加入"
-    assert _declared_scan_roots("SCAN_ROOTS: C:/Program Files (x86)/Tool — source; D:/second root — data\n") == [
-        Path("C:/Program Files (x86)/Tool"), Path("D:/second root")
-    ], "96：括號是路徑字元，多根清單要先按分號切開再讀說明"
-    assert _declared_scan_roots("SCAN_ROOTS: C:/my - proj/src\n") == [Path("C:/my - proj/src")], \
-        "96：空格連字號路徑不得被截成更大的父目錄"
-    if os.name == "nt":
-        assert not _prompt_has_usable_scan_roots("## SCAN_ROOTS\n- /sle:review 範圍\n"), \
-            "96：Windows 上缺少磁碟代號的說明路徑不能當成 SCAN_ROOTS"
-        for _unsupported_root_96 in (r"\\server\share", r"\\?\C:\device", r"\\.\C:\device"):
-            try:
-                _check_scan_root(Path(_unsupported_root_96), Path.cwd())
-                raise AssertionError(f"96：UNC/device SCAN_ROOTS 必須拒絕：{_unsupported_root_96}")
-            except _ArmUnavailable as _unsupported_exc_96:
-                assert "unsupported UNC/device root" in str(_unsupported_exc_96), \
-                    f"96：UNC/device 拒絕訊息不明確：{_unsupported_exc_96}"
+    # 91-96（prompt SCAN_ROOTS regex 解析）已隨解析器整段刪除；取代它們的是下方的 --scan-root 測試（#106）。
 
     # 97. Gemini 唯讀席位的 workspace／allow 只覆蓋宣告的 SCAN_ROOTS＋cwd，Plan 升 YOLO 也不會寫回原始根目錄。
     #     下方幾段驗的是唯讀席位的**開機參數**（spawn 的 argv／cwd／env 與 antigravity settings.json
     #     的 workspace、allow、deny），不是複製動作——複製快照的機制 0.8.85 已整個拔除，
     #     席位一律就地讀宣告的 SCAN_ROOTS（見 `council_arms.py` 的 `_run_gemini` docstring）。
     _orig_seat_command = council_arms.COMMAND
+
+    def _vsr_97(root):
+        council_arms.SCAN_ROOTS[:] = [Path(root)]
+        return _validated_scan_roots()
     try:
         council_arms.COMMAND = "review"
         _approved_temp_97 = _private_temp_root()
@@ -3653,8 +3519,6 @@ def _self_check() -> int:
                 f"- `{_seat_source.as_posix()}` — source, example path: {(_seat_source / 'nested').as_posix()}\n"
                 f"讀取 ({_seat_source.as_posix()}/evidence.md),\n"
             )
-            assert _declared_scan_roots(_seat_prompt) == [_seat_source], \
-                "97：root 清單的用途說明中即使出現另一個絕對路徑也不能當作 root"
         assert _is_readonly_command("drift-hunt") and _is_readonly_command("drift_hunt"), \
             "97：drift-hunt 兩種拼法都必須走唯讀分支"
         assert not _is_readonly_command("ship") and _is_readonly_command("typo"), \
@@ -3671,7 +3535,7 @@ def _self_check() -> int:
             _rsx_run_root.mkdir(parents=True)
             (_rsx_run_root / "log.gemini.jsonl").write_text("sibling log", encoding="utf-8")
             try:
-                _validated_scan_roots(f"SCAN_ROOTS: {_rsx_run_root}\n")
+                _vsr_97(_rsx_run_root)
                 raise AssertionError("97：直接宣告 .rsx/run root 必須拒絕")
             except _ArmUnavailable as _rsx_run_exc:
                 assert "root inside .rsx/run" in str(_rsx_run_exc), \
@@ -3684,12 +3548,12 @@ def _self_check() -> int:
             for _blocked in ("council", "tmp"):
                 (_run_base / _blocked).mkdir()
                 (_run_base / _blocked / "secret.txt").write_text("exam", encoding="utf-8")
-            _allowed = _validated_scan_roots(f"SCAN_ROOTS: {_run_base / 'p-wallet' / 'evidence'}\n")
+            _allowed = _vsr_97(_run_base / 'p-wallet' / 'evidence')
             assert [str(p) for p in _allowed] == [str((_run_base / "p-wallet" / "evidence").resolve())], \
                 "97：.rsx/run 下呼叫端自己的證據子目錄必須能當 SCAN_ROOTS（研究案 gemini 席位靠這條活）"
             for _blocked in ("council", "tmp"):
                 try:
-                    _validated_scan_roots(f"SCAN_ROOTS: {_run_base / _blocked}\n")
+                    _vsr_97(_run_base / _blocked)
                     raise AssertionError(f"97：.rsx/run/{_blocked} 必須拒絕（考題與答案不得給席位讀）")
                 except _ArmUnavailable as _blocked_exc:
                     assert f".rsx/run/{_blocked}" in str(_blocked_exc), \
@@ -3697,8 +3561,8 @@ def _self_check() -> int:
 
 
             try:
-                _declared_scan_roots("SCAN_ROOTS: C:/source/../private\n")
-                raise AssertionError("97：dot-segment root 必須拒絕")
+                _resolve_scan_root(str(Path(_security_td) / "no" / ".." / "such_dir"))
+                raise AssertionError("97：不存在的目錄必須拒絕")
             except _ArmUnavailable:
                 pass
             try:
@@ -3711,7 +3575,7 @@ def _self_check() -> int:
             _orig_is_reparse_entry = council_shared._is_reparse_entry
             try:
                 council_shared._is_reparse_entry = lambda path: Path(path) == _reparse_root.parent  # type: ignore[assignment]
-                _validated_scan_roots(f"SCAN_ROOTS: {_reparse_root}\n")
+                _vsr_97(_reparse_root)
                 raise AssertionError("97：reparse-point ancestor 必須拒絕")
             except _ArmUnavailable:
                 pass
@@ -3754,6 +3618,7 @@ def _self_check() -> int:
                     f"`{_runtime_root.as_posix()}`; `{_runtime_second.as_posix()}` — evidence\n"
                     f"讀取 ({_runtime_root.as_posix()}/read.md), and `{_runtime_second.as_posix()}/read.md`.\n"
                 )
+                council_arms.SCAN_ROOTS[:] = [_runtime_root, _runtime_second]
                 os.environ["SANDBOX_MOUNTS"] = "C:/Users"
                 os.environ["SANDBOX_FLAGS"] = "--privileged"
                 os.environ["ANTHROPIC_API_KEY"] = "test-only"
@@ -3787,14 +3652,12 @@ def _self_check() -> int:
                 _runtime_add_dirs = [_runtime_argv[i + 1] for i, arg in enumerate(_runtime_argv[:-1]) if arg == "--add-dir"]
                 assert Path(_seat_spawn["spawn_cwd"]) == _runtime_cwd, \
                     "97：唯讀席位必須在呼叫端真實 workspace 執行（2026-10-26 起不複製快照）"
-                _runtime_roots = _validated_scan_roots(_runtime_prompt)
+                _runtime_roots = _validated_scan_roots()
                 assert _runtime_add_dirs == [str(_runtime_cwd), *(str(root) for root in _runtime_roots)], \
                     "97：--add-dir 必須是真實 workspace 加上逐條 SCAN_ROOTS，不能多給別的根"
                 _runtime_prompt_arg = _runtime_argv[-1]
                 assert _runtime_prompt_arg == _runtime_prompt, \
                     "97：席位直接讀真實目錄，SCAN_ROOTS 路徑不得被改寫"
-                assert _declared_scan_roots(_runtime_prompt_arg) == _declared_scan_roots(_runtime_prompt), \
-                    "97：派發給席位的根目錄清單必須與呼叫端宣告的一致"
                 assert not any(key in _seat_spawn["settings"] for key in ("modelProvider", "model", "gcp")), \
                     "97：隔離 profile 不得讀取或複製使用者全域 agy 選擇"
                 assert _seat_spawn["settings"]["agentMode"] == "plan" and \
@@ -3889,63 +3752,55 @@ def _self_check() -> int:
     finally:
         council_arms.COMMAND = _orig_seat_command
 
-    # 95. code fence 裡的範例不是宣告（2026-10-25 雙臂實測：只有範例也算已宣告）
-    assert not _prompt_has_usable_scan_roots("範例長這樣：\n```markdown\n## SCAN_ROOTS\n- C:/sle/scripts\n```\n照着寫就好\n"), \
-        "95：整段 SCAN_ROOTS 只在圍欄範例裡，不是宣告"
-    assert _prompt_has_usable_scan_roots("SCAN_ROOTS：\n- C:/sle/scripts\n\n範例：\n```\n## SCAN_ROOTS\n- C:/fake\n```\n"), \
-        "95：真宣告在圍欄外，仍要算已宣告（圍欄不能把真的也抹掉）"
-    assert _scan_roots_problems("```\nSCAN_ROOTS：\n- C:/x\ty\n```\n") == ([], []), \
-        "95：圍欄內範例帶控制字元，不該擋派發（那是範例不是真邊界）"
-
     # 98. SLE-142：非階梯的單級路徑也要在 log 的 rungs 裡記得出席位身分。2026-10-27
     #     冒煙實測 gemini 席 rungs 是 `model=""`、`effort=""`，而席位自報的名字不可信
     #     （同測 codex 自報 GPT-6、log 實為 gpt-6-luna）→「這一輪是誰審的」查不到。
     #     這裡測的是解析器本身；`run_arm` 寫 log 那段由 5.21／5.14 的 rungs 斷言覆蓋。
-    _g98 = council_arms.SLE_GEMINI_MODEL
-    _p98 = council_arms.SLE_CODEX_MODEL
+    _g98 = council_arms.CLI_MODEL_GEMINI
+    _p98 = council_arms.CLI_MODEL_CODEX
     try:
-        council_arms.SLE_GEMINI_MODEL = "gemini-pin-x"
-        _r98 = council_arms._ladder_rungs_for("gemini")
+        council_arms.CLI_MODEL_GEMINI = "gemini-pin-x"
+        _r98 = council_arms.resolve_model("gemini").rungs[:1]
         assert _r98 == [("gemini-pin-x", "")], f"98a：gemini pin 時 rungs 要帶 pin 值，got {_r98}"
-        council_arms.SLE_GEMINI_MODEL = ""
-        _r98 = council_arms._ladder_rungs_for("gemini")
+        council_arms.CLI_MODEL_GEMINI = ""
+        _r98 = council_arms.resolve_model("gemini").rungs[:1]
         assert _r98 == [("gemini-4-hydrogen-xhigh", "")], \
             f"98b：未 pin 的 gemini 由 normal tier 指定 Hydrogen xhigh，got {_r98}"
-        _r98 = council_arms._ladder_rungs_for("claude")
+        _r98 = council_arms.resolve_model("claude").rungs
         assert _r98 == [(council_arms.CLAUDE_ARM_MODEL, council_arms.CLAUDE_ARM_EFFORT)] and all(_r98[0]), \
             f"98c：claude 單級要帶 pin 的 model 與 effort，got {_r98}"
-        council_arms.SLE_CODEX_MODEL = "some-pinned-model"
-        _r98 = council_arms._ladder_rungs_for("codex")
+        council_arms.CLI_MODEL_CODEX = "some-pinned-model"
+        _r98 = council_arms.resolve_model("codex").rungs
         assert _r98 == [("some-pinned-model", council_arms.SLE_CODEX_REASONING_EFFORT)], \
             f"98d：codex pin 時 rungs 要帶 pin 值（與 _codex_argv 的回退逐字等價），got {_r98}"
-        council_arms.SLE_CODEX_MODEL = ""
-        assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, \
+        council_arms.CLI_MODEL_CODEX = ""
+        assert council_arms.resolve_model("codex").rungs == council_arms.MODEL_LADDER, \
             "98e：未 pin 的 codex 仍走 MODEL_LADDER，別被這輪改動改成單級"
-        assert council_arms._ladder_rungs_for("bogus-arm") == [], \
+        assert council_arms.resolve_model("bogus-arm").rungs == [], \
             "98f：未知 arm 照舊回空 list（由 _dispatch_arm 判死），不能憑空造一個席位"
     finally:
-        council_arms.SLE_GEMINI_MODEL = _g98
-        council_arms.SLE_CODEX_MODEL = _p98
+        council_arms.CLI_MODEL_GEMINI = _g98
+        council_arms.CLI_MODEL_CODEX = _p98
 
     # 99：--tier 難度分級。normal 必須與分級前逐字相同；easy／hard 換模型與 effort；env 仍優先。
-    _t99, _g99, _c99, _e99 = (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
-                              council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT)
+    _t99, _g99, _c99, _e99 = (council_arms.TIER, council_arms.CLI_MODEL_GEMINI,
+                              council_arms.CLI_MODEL_CODEX, council_arms.SLE_CODEX_REASONING_EFFORT)
     try:
-        council_arms.SLE_GEMINI_MODEL = council_arms.SLE_CODEX_MODEL = council_arms.SLE_CODEX_REASONING_EFFORT = ""
+        council_arms.CLI_MODEL_GEMINI = council_arms.CLI_MODEL_CODEX = council_arms.SLE_CODEX_REASONING_EFFORT = ""
         council_arms.TIER = "normal"
         _ag0 = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag0[_ag0.index("--model") + 1] == "gemini-4-hydrogen-xhigh", "99a：normal 的 gemini 使用 hydrogen-xhigh"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "high"), "99b：normal 的 claude 要等於分級前"
-        assert council_arms._ladder_rungs_for("codex") == council_arms.MODEL_LADDER, "99c：normal 的 codex 階梯不變"
+        assert council_arms.resolve_model("codex").rungs == council_arms.MODEL_LADDER, "99c：normal 的 codex 階梯不變"
         council_arms.TIER = "easy"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "99d：easy 的 claude"
-        assert council_arms._ladder_rungs_for("codex") == [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")], "99e：easy 的 codex＝Luna/max → Terra/high"
+        assert council_arms.resolve_model("codex").rungs == [("gpt-6-luna", "max"), ("gpt-6.1-terra", "high")], "99e：easy 的 codex＝Luna/max → Terra/high"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-4-hydrogen-high", "99g：easy 的 gemini 模型"
         council_arms.TIER = "hard"
-        assert council_arms._ladder_rungs_for("codex") == [("gpt-6.1-sol", "high"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/high → Terra/high"
+        assert council_arms.resolve_model("codex").rungs == [("gpt-6.1-sol", "high"), ("gpt-6.1-terra", "high")], "99h2：hard 的 codex＝Sol/high → Terra/high"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "xhigh"), "99h：hard 的 claude"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
@@ -3953,22 +3808,22 @@ def _self_check() -> int:
         council_arms.TIER = "saver"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
         assert _ag[_ag.index("--model") + 1] == "gemini-4-hydrogen-high", "99i2：saver 的 gemini 模型"
-        council_arms.SLE_GEMINI_MODEL = "gemini-pin-x"
+        council_arms.CLI_MODEL_GEMINI = "gemini-pin-x"
         _ag = council_arms._gemini_argv("agy", "p", Path("."))
-        assert _ag[_ag.index("--model") + 1] == "gemini-pin-x", "99j：SLE_GEMINI_MODEL 優先於 tier"
-        council_arms.SLE_CODEX_MODEL = "pin-m"
-        assert council_arms._ladder_rungs_for("codex") == [("pin-m", "")], "99k：codex pin 優先於 tier"
-        council_arms.SLE_CODEX_MODEL = ""
+        assert _ag[_ag.index("--model") + 1] == "gemini-pin-x", "99j：CLI_MODEL_GEMINI 優先於 tier"
+        council_arms.CLI_MODEL_CODEX = "pin-m"
+        assert council_arms.resolve_model("codex").rungs == [("pin-m", "")], "99k：codex pin 優先於 tier"
+        council_arms.CLI_MODEL_CODEX = ""
         council_arms.TIER = "easy"
         council_arms.SLE_CODEX_REASONING_EFFORT = "low"
-        assert all(e == "low" for _, e in council_arms._ladder_rungs_for("codex")), "99l：環境變數 effort 優先於 easy tier（模型不變）"
+        assert all(e == "low" for _, e in council_arms.resolve_model("codex").rungs), "99l：環境變數 effort 優先於 easy tier（模型不變）"
     finally:
-        (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
-         council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT) = _t99, _g99, _c99, _e99
+        (council_arms.TIER, council_arms.CLI_MODEL_GEMINI,
+         council_arms.CLI_MODEL_CODEX, council_arms.SLE_CODEX_REASONING_EFFORT) = _t99, _g99, _c99, _e99
 
     # 100：--quota 的建議判定、saver tier、--model／--effort 明指。
     _qc, _qa = council_arms._quota_codex, council_arms._quota_agy
-    _t100, _g100, _co, _ce = (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
+    _t100, _g100, _co, _ce = (council_arms.TIER, council_arms.CLI_MODEL_GEMINI,
                               council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT)
     try:
         council_arms._quota_codex = lambda: {"remaining": 0.2}
@@ -3977,9 +3832,9 @@ def _self_check() -> int:
         assert _rep["codex"]["suggest"] == "saver", "100a：<50% 建議 saver"
         assert [g["suggest"] for g in _rep["gemini"]["groups"]] == ["exhausted", "by-difficulty", "by-difficulty", "unknown"], "100b：agy 低額不建議 saver"
         assert _rep["claude"]["suggest"] == "unknown", "100c：claude 查不到＝unknown（照難度）"
-        council_arms.SLE_GEMINI_MODEL = ""
+        council_arms.CLI_MODEL_GEMINI = ""
         council_arms.TIER = "saver"
-        assert council_arms._ladder_rungs_for("codex")[0] == ("gpt-6-luna", "max"), "100d：saver 的 codex＝Luna/max"
+        assert council_arms.resolve_model("codex").rungs[0] == ("gpt-6-luna", "max"), "100d：saver 的 codex＝Luna/max"
         _av = council_arms._claude_argv("claude")
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("sonnet", "medium"), "100e：saver 的 claude"
         council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT = "opus", "high"
@@ -3987,7 +3842,7 @@ def _self_check() -> int:
         assert (_av[_av.index("--model") + 1], _av[_av.index("--effort") + 1]) == ("opus", "high"), "100f：--model/--effort 明指優先於 tier"
     finally:
         council_arms._quota_codex, council_arms._quota_agy = _qc, _qa
-        (council_arms.TIER, council_arms.SLE_GEMINI_MODEL,
+        (council_arms.TIER, council_arms.CLI_MODEL_GEMINI,
          council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT) = _t100, _g100, _co, _ce
 
     # 101：--quota 真函式吃壞輸入不崩、codex 取緊視窗與過期視窗；--model／--effort 明指接線（不 stub 解析本體）。
@@ -3995,7 +3850,7 @@ def _self_check() -> int:
     import types as _types
     _sh, _rb, _run, _cl = (council_arms._safe_home, council_arms._resolve_trusted_binary,
                            council_arms.subprocess.run, council_arms.CODEX_CLI_EFFORT)
-    _env101 = (council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.SLE_GEMINI_MODEL,
+    _env101 = (council_arms.CLI_MODEL_CODEX, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.CLI_MODEL_GEMINI,
                council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT, council_arms.TIER)
     try:
         with tempfile.TemporaryDirectory() as _td:
@@ -4039,26 +3894,26 @@ def _self_check() -> int:
     try:
         _ca = council_arms
         _ns = lambda **k: _types.SimpleNamespace(**{"arm": "codex", "model": "", "effort": "", "tier": "normal", **k})  # noqa: E731
-        _ca.SLE_CODEX_MODEL = _ca.SLE_CODEX_REASONING_EFFORT = _ca.SLE_GEMINI_MODEL = ""
+        _ca.CLI_MODEL_CODEX = _ca.SLE_CODEX_REASONING_EFFORT = _ca.CLI_MODEL_GEMINI = ""
         _ca.TIER = "normal"
         assert _apply_cli_pin(_ns(effort="low")) is None
-        assert all(e == "low" for _, e in _ca._ladder_rungs_for("codex")), "101f：--effort 在 normal 也要蓋過階梯自帶值"
+        assert all(e == "low" for _, e in _ca.resolve_model("codex").rungs), "101f：--effort 在 normal 也要蓋過階梯自帶值"
         _ca.CODEX_CLI_EFFORT = _ca.SLE_CODEX_REASONING_EFFORT = ""
         assert _apply_cli_pin(_ns(model="m-x")) is None
-        assert _ca._ladder_rungs_for("codex") == [("m-x", "high")] and _ca.SLE_CODEX_REASONING_EFFORT == "high", \
+        assert _ca.resolve_model("codex").rungs == [("m-x", "high")] and _ca.SLE_CODEX_REASONING_EFFORT == "high", \
             "101g：只給 --model 要補 effort（不可退回 ~/.codex/config.toml）"
         assert "gpt" in (_apply_cli_pin(_ns(arm="gemini", model="gpt-oss-120b-medium")) or ""), "101h：gemini 席位擋 gpt"
-        assert _apply_cli_pin(_ns(arm="gemini", model="claude-sonnet-5-5-high")) is None and _ca.SLE_GEMINI_MODEL == "claude-sonnet-5-5-high", "101i：gemini 席位可用 claude 家族"
+        assert _apply_cli_pin(_ns(arm="gemini", model="claude-sonnet-5-5-high")) is None and _ca.CLI_MODEL_GEMINI == "claude-sonnet-5-5-high", "101i：gemini 席位可用 claude 家族"
         assert _apply_cli_pin(_ns(arm=None, model="opus", effort="high")) is None and _ca._claude_pin() == ("opus", "high"), "101j：--live-arm（無 --arm）走 claude 覆寫"
     finally:
-        (council_arms.SLE_CODEX_MODEL, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.SLE_GEMINI_MODEL,
+        (council_arms.CLI_MODEL_CODEX, council_arms.SLE_CODEX_REASONING_EFFORT, council_arms.CLI_MODEL_GEMINI,
          council_arms.CLAUDE_OVERRIDE_MODEL, council_arms.CLAUDE_OVERRIDE_EFFORT, council_arms.TIER) = _env101
         council_arms.CODEX_CLI_EFFORT = _cl
 
     # 102：gemini 臂自動換額度群組。用「真的 _quota_agy 解析」吃 agy 形狀的 JSON（不 stub 解析函式，也不手塞 suggest——
     # 2026-11-07 drift 抓到舊版測試自己帶 suggest，真函式沒有，預濾是死碼卻全綠）。
     _ca2 = council_arms
-    _sv102 = (_ca2.GEMINI_AUTO_SWITCH, _ca2._run_gemini, _ca2.SLE_GEMINI_MODEL, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG,
+    _sv102 = (_ca2.GEMINI_AUTO_SWITCH, _ca2._run_gemini, _ca2.CLI_MODEL_GEMINI, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG,
               _ca2._resolve_trusted_binary, _ca2.subprocess.run)
     _seen102: list[str] = []
     _plans102: list[tuple[str, int]] = []  # (stderr 文字, 退出碼)
@@ -4086,7 +3941,7 @@ def _self_check() -> int:
     import types
     try:
         _ca2.GEMINI_AUTO_SWITCH = True
-        _ca2.SLE_GEMINI_MODEL = ""
+        _ca2.CLI_MODEL_GEMINI = ""
         _ca2.COMMAND = "review"
         _ca2._run_gemini = _fake_gemini_102
         _ca2._resolve_trusted_binary = lambda name, env_path=None: "agy"
@@ -4097,7 +3952,7 @@ def _self_check() -> int:
         assert [m for m, _ in _ca2._gemini_expand([("gemini-4-hydrogen-xhigh", "")])] == ["gemini-4-hydrogen-xhigh"], "102a：用完的群組要被預先跳過（真 _quota_agy 解析）；Claude 池用完時不留後備"
         _fake_run(_agy_json(garbage=True))
         assert _ca2._quota_agy()["groups"][0]["remaining"] is None, "102b：壞形狀（buckets 非 list、群組非 dict）不崩"
-        _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
+        _ca2.CLI_MODEL_GEMINI = "gpt-oss-120b-medium"
         _fake_run(_agy_json())
         assert not any(m.startswith("gpt") for m, _ in _ca2._gemini_expand([("gpt-oss-120b-medium", "")])), "102c：後備清單不得含 gpt"
         _ca2.GEMINI_AUTO_SWITCH = False
@@ -4107,7 +3962,7 @@ def _self_check() -> int:
         except _ca2._ArmUnavailable:
             pass
         _ca2.GEMINI_AUTO_SWITCH = True
-        _ca2.SLE_GEMINI_MODEL = ""
+        _ca2.CLI_MODEL_GEMINI = ""
         _ca2.TIER = "hard"
         assert [m for m, _ in _ca2._gemini_expand([("gemini-4-neon-high", "")])] == ["gemini-4-neon-high", "claude-sonnet-5-5-high"], "102d：hard 的後備只有 claude-sonnet（不含同池 gemini）"
         _ca2.TIER = "saver"
@@ -4121,19 +3976,19 @@ def _self_check() -> int:
             _seen102.clear(); _plans102[:] = [("boom", 3), ("", 0)]
             assert run_arm("gemini", "p", Path(td)) != EXIT_OK and len(_seen102) == 1, f"102g：非額度失敗不換模型，got {_seen102}"
             # 撞牆後換到不同群組（neon 撞牆 → claude-sonnet；不再試同池的 hydrogen）
-            _ca2.SLE_GEMINI_MODEL = "gemini-4-neon-high"
+            _ca2.CLI_MODEL_GEMINI = "gemini-4-neon-high"
             _seen102.clear(); _plans102[:] = [("quota reached", 3), ("", 0)]
             assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[1].startswith("claude-sonnet"), f"102h：撞牆後跳到不同群組，got {_seen102}"
             # 102h2（鑑別力）：塞多級同池候選，run_arm 的「執行期剔除同池」若被刪就會多派一次 hydrogen
             _sx = _ca2._gemini_expand
             _ca2._gemini_expand = lambda r_: [("gemini-4-neon-high", ""), ("gemini-4-hydrogen-high", ""), ("claude-sonnet-5-5-high", "")]
             try:
-                _ca2.SLE_GEMINI_MODEL = ""
+                _ca2.CLI_MODEL_GEMINI = ""
                 _seen102.clear(); _plans102[:] = [("quota reached", 3), ("", 0)]
                 assert run_arm("gemini", "p", Path(td)) == EXIT_OK and _seen102[-1] == "claude-sonnet-5-5-high" and len(_seen102) == 2 and "gemini-4-hydrogen-high" not in _seen102, f"102h2：撞牆後須剔除同池 hydrogen 直接換 claude，got {_seen102}"
             finally:
                 _ca2._gemini_expand = _sx
-            _ca2.SLE_GEMINI_MODEL = ""
+            _ca2.CLI_MODEL_GEMINI = ""
             _ca2._quota_agy = lambda: {"groups": [{"group": n, "remaining": 0.0} for n in
                                                    ("Gemini Models", "Claude and GPT models")]}
             _seen102.clear()
@@ -4153,10 +4008,10 @@ def _self_check() -> int:
             assert _ca2._gemini_expand([("claude-opus-5-5-high", "")]) == [("claude-opus-5-5-high", "")], "102j5：同池去重"
             _ca2.TIER = "normal"
             _ca2._quota_agy = lambda: {"groups": []}
-            _ca2.SLE_GEMINI_MODEL = "gpt-oss-120b-medium"
+            _ca2.CLI_MODEL_GEMINI = "gpt-oss-120b-medium"
             _seen102.clear()
             assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_UNAVAILABLE and not _seen102, "102k：環境 pin GPT 直接拒絕"
-            _ca2.SLE_GEMINI_MODEL = ""
+            _ca2.CLI_MODEL_GEMINI = ""
             _qres = _ca2._ArmResult()
             _qres.exit = 0
             _qres.raw_stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "quota 429"}})
@@ -4227,7 +4082,7 @@ def _self_check() -> int:
             _ca2._run_gemini = _fake_idle_quota
             assert _ca2.run_arm("gemini", "p", Path(td)) == EXIT_SILENT and len(_seen102) == 1, "102s：閒置失敗不可誤換池"
     finally:
-        (_ca2.GEMINI_AUTO_SWITCH, _ca2._run_gemini, _ca2.SLE_GEMINI_MODEL, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG,
+        (_ca2.GEMINI_AUTO_SWITCH, _ca2._run_gemini, _ca2.CLI_MODEL_GEMINI, _ca2.TIER, _ca2.COMMAND, _ca2.GEMINI_RUNG,
          _ca2._resolve_trusted_binary, _ca2.subprocess.run) = _sv102
         _ca2._quota_agy = _qa
 
@@ -4250,9 +4105,9 @@ def _self_check() -> int:
     import io
     import contextlib
     _ann = (council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy,
-            council_arms.SLE_GEMINI_MODEL, council_arms.SLE_CODEX_MODEL, council_arms.GEMINI_AUTO_SWITCH)
+            council_arms.CLI_MODEL_GEMINI, council_arms.CLI_MODEL_CODEX, council_arms.GEMINI_AUTO_SWITCH)
     try:
-        council_arms.SLE_GEMINI_MODEL = council_arms.SLE_CODEX_MODEL = ""  # 未重啟的視窗可能殘留舊 pin，不隔離會讓 104c 假紅
+        council_arms.CLI_MODEL_GEMINI = council_arms.CLI_MODEL_CODEX = ""  # 未重啟的視窗可能殘留舊 pin，不隔離會讓 104c 假紅
         council_arms.GEMINI_AUTO_SWITCH = True
         council_arms._quota_codex = lambda: {"remaining": 0.1, "age_s": 5}
         council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra", "gpt-6-luna"], "gemini": []}
@@ -4261,7 +4116,7 @@ def _self_check() -> int:
         with contextlib.redirect_stderr(_buf):
             council_arms.announce_dispatch("codex", tier_defaulted=True)
         _txt = _buf.getvalue()
-        assert "[TIER-DEFAULTED]" in _txt and "[PLAN: codex tier=normal]" in _txt and "[QUOTA-LOW]" in _txt, f"104a：提示要齊全，got {_txt}"
+        assert "[TIER-DEFAULTED]" in _txt and "[PLAN: codex tier=normal source=tier]" in _txt and "[QUOTA-LOW]" in _txt, f"104a：提示要齊全，got {_txt}"
         council_arms._quota_codex = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
         _buf = io.StringIO()
         with contextlib.redirect_stderr(_buf):
@@ -4300,7 +4155,7 @@ def _self_check() -> int:
             council_arms.subprocess.run, council_arms._resolve_trusted_binary = _sr, _rb
     finally:
         (council_arms._quota_codex, council_arms._available_models, council_arms._quota_agy,
-         council_arms.SLE_GEMINI_MODEL, council_arms.SLE_CODEX_MODEL, council_arms.GEMINI_AUTO_SWITCH) = _ann
+         council_arms.CLI_MODEL_GEMINI, council_arms.CLI_MODEL_CODEX, council_arms.GEMINI_AUTO_SWITCH) = _ann
         council_arms.TIER = "normal"
 
     # 105. F-051：`--merge-log`／`--live-arm` 搶在派發之前 return。與 `--arm`／`--prompt-file` 同給時
@@ -4313,7 +4168,7 @@ def _self_check() -> int:
         _hits_105 = []
         try:
             for _flag in ("--merge-log", "--live-arm"):
-                sys.argv = ["council.py", _flag, "--cwd", td, "--arm", "codex", "--prompt-file", str(_pf_105)]
+                sys.argv = ["council.py", _flag, "--cwd", td, "--arm", "codex", "--prompt-file", str(_pf_105), "--scan-root", "C:/sle/scripts"]
                 _err_105 = io.StringIO()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(_err_105):
                     _rc_105 = main()
@@ -4332,13 +4187,132 @@ def _self_check() -> int:
             sys.argv = _argv_105
             globals()["_live_arm_probe"] = _probe_105
 
+    # 106. 結構化派發介面（change council-structured-dispatch-interface）：--scan-root／模型單一入口／log 與 blocked 留痕。
+    #      「範圍」（scope）與「隔離」（isolation）各自驗證、互不替代。歷史失敗字串（log.gemini.jsonl 實錄）當 fixture 重播。
+    _HIST_106 = (  # 70 筆 SCAN_ROOTS 失敗裡的代表字串：說明文字寫進行內、控制字元、敏感說明
+        "SCAN_ROOTS：C:\\sle （唯一允許讀取的根目錄；說明文字）\n",
+        "## SCAN_ROOTS（讀取範圍）\n\n- C:/x\ty\n",
+        "SCAN_ROOTS: C:/x/.rsx\run\n",
+        "SCAN_ROOTS: no root list; e.g. C:/Windows is forbidden\n",
+    )
+    _saved_106 = (council_arms.SCAN_ROOTS[:], dict(council_arms.DISPATCH), council_arms.COMMAND, globals()["run_arm"],
+                  council_arms.announce_dispatch, dict(council_arms.ISOLATION_SEEN))
+    _env_106 = {k: os.environ.get(k) for k in ("SLE_GEMINI_MODEL", "SLE_CODEX_MODEL", "SLE_ALLOW_PLACEHOLDER")}
+    try:
+        with tempfile.TemporaryDirectory() as td106:
+            _root = Path(td106) / "src"
+            _root.mkdir()
+            (_root / "status.md").write_text("x", encoding="utf-8")
+            _cwd = Path(td106) / "cwd"
+            _cwd.mkdir()
+            _hits: list = []
+            _prompts: list = []
+            globals()["run_arm"] = lambda arm, prompt, *a, **k: (_hits.append("ran"), _prompts.append(prompt), EXIT_OK)[2]
+            council_arms.announce_dispatch = lambda *a, **k: None
+
+            def _main106(prompt: str, *extra: str, cmd: str = "review") -> tuple[int, str]:
+                _pf = Path(td106) / "p.md"
+                _pf.write_text(prompt, encoding="utf-8")
+                _saved_argv = sys.argv
+                sys.argv = ["council.py", "--arm", "gemini", "--tier", "normal", "--command", cmd, "--cwd", str(_cwd),
+                            "--prompt-file", str(_pf), *extra]
+                _e = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(_e):
+                        _rc = main()
+                finally:
+                    sys.argv = _saved_argv
+                return _rc, _e.getvalue()
+
+            def _blocked_recs() -> list:
+                _f = _cwd / ".rsx" / "run" / "council" / "log.gemini.jsonl"
+                return [json.loads(x) for x in _f.read_text(encoding="utf-8").splitlines()] if _f.exists() else []
+
+            # a. 歷史壞字串只是 prompt 文字：給合法 --scan-root 就照派，且不產生 blocked（舊版會被 regex 擋或誤判）
+            for _h in _HIST_106:
+                _hits.clear()
+                _rc, _err = _main106("審查本變更\n" + _h, "--scan-root", str(_root), "--change", "chg-x", "--round", "2")
+                assert _rc == EXIT_OK and _hits == ["ran"], f"106a：歷史字串不該影響派發：{_h!r} → rc={_rc} {_err}"
+            assert council_arms.SCAN_ROOTS == [_root.resolve()] and council_arms.DISPATCH["change"] == "chg-x" \
+                and council_arms.DISPATCH["round"] == 2 and len(council_arms.DISPATCH["prompt_hash"]) == 16, "106a：範圍與派發資訊要進全域"
+            assert not _blocked_recs(), "106a：正常派發不該寫 blocked"
+            assert _prompts[-1].startswith("SCAN_ROOTS（council 驗證後") and f"- {_root.resolve().as_posix()}" in _prompts[-1] \
+                and "審查本變更" in _prompts[-1], "106a：驗證後的範圍必須送到席位收到的 prompt（單一權威）"
+            # b. 沒給 --scan-root：擋下＋留痕；prompt 裡寫了 SCAN_ROOTS 也一樣（不再解析）
+            _hits.clear()
+            _rc, _err = _main106("SCAN_ROOTS：" + _root.as_posix() + "\n審查")
+            assert _rc == EXIT_PAUSE and not _hits and "SCAN-ROOTS-MISSING" in _err and "--scan-root" in _err, f"106b：{_rc} {_err}"
+            _r = _blocked_recs()[-1]
+            assert _r["status"] == "blocked" and _r["blocked_reason"] == "scan_roots_missing" and len(_r["prompt_hash"]) == 16, f"106b：{_r}"
+            # c. muse 不必給根；review 給不存在／檔案／說明文字當根 → 參數錯 exit 3 且留痕
+            _hits.clear()
+            assert _main106("想一下", cmd="muse")[0] == EXIT_OK and _hits == ["ran"], "106c：muse 不需要 --scan-root"
+            for _bad in (str(_root / "status.md"), str(_root / "no_such"), "C:\\sle （唯一允許讀取的根目錄；說明文字）"):
+                _hits.clear()
+                _rc, _err = _main106("審查", "--scan-root", _bad)
+                assert _rc == EXIT_UNAVAILABLE and not _hits and "SCAN-ROOT-REFUSED" in _err, f"106c：{_bad!r} → {_rc} {_err}"
+                assert _blocked_recs()[-1]["blocked_reason"] == "scan_root_refused", "106c：被擋要留痕"
+            # d. 佔位符與超長也留痕
+            os.environ.pop("SLE_ALLOW_PLACEHOLDER", None)
+            _rc, _err = _main106("填 {{TARGET_LABEL}}", "--scan-root", str(_root))
+            assert _rc == EXIT_PAUSE and _blocked_recs()[-1]["blocked_reason"] == "placeholder_left", "106d：佔位符要留痕"
+            _rc, _err = _main106("x" * 9000, "--scan-root", str(_root))
+            assert _rc == EXIT_UNAVAILABLE and _blocked_recs()[-1]["blocked_reason"] == "prompt_too_long", "106d：超長要留痕"
+            # e. 範圍（scope）與隔離（isolation）分開驗證
+            council_arms.COMMAND = "review"
+            _gv = council_arms._gemini_argv("agy", "p", _cwd, [_root])
+            assert [_gv[i + 1] for i, x in enumerate(_gv) if x == "--add-dir"] == [str(_cwd), str(_root)], "106e-scope：roots 進 --add-dir"
+            assert council_arms.ISOLATION_SEEN["gemini"] == {"write_restriction_requested": True, "read_confined": False}, "106e-isolation：gemini 唯讀旗標"
+            _ca = council_arms._codex_argv("codex")
+            assert council_arms.isolation_of("codex", _ca)["write_restriction_requested"] is True, "106e：codex read-only sandbox"
+            _mut = [x for x in _ca if x not in ("--sandbox", "read-only")]
+            assert council_arms.isolation_of("codex", _mut)["write_restriction_requested"] is False, "106e：拿掉 sandbox 旗標 isolation 必須變紅"
+            assert council_arms.isolation_of("gemini", [x for x in _gv if x != "plan"])["write_restriction_requested"] is False, "106e：gemini 缺 plan 要變紅"
+            assert council_arms.isolation_of("claude", ["claude", "-p"])["write_restriction_requested"] is False, "106e：claude 缺 plan 要變紅"
+            # f. 模型單一入口：來源／env 退役
+            council_arms.TIER = "normal"
+            os.environ["SLE_GEMINI_MODEL"] = "stale-pin-x"
+            os.environ["SLE_CODEX_MODEL"] = "stale-pin-y"
+            assert council_arms.resolve_model("gemini").rungs[0][0] != "stale-pin-x" and council_arms.resolve_model("gemini").source == "tier", "106f：舊 env 不得影響路由"
+            assert all(m != "stale-pin-y" for m, _ in council_arms.resolve_model("codex").rungs), "106f：舊 codex env 不得影響路由"
+            assert set(council_arms.retired_env_notices()) == {"SLE_GEMINI_MODEL", "SLE_CODEX_MODEL"}, "106f：要偵測殘留"
+            assert not (set(council_arms.RETIRED_MODEL_ENV) & set(council_arms._codex_env())), "106f：codex 子程序 env 不得帶退役變數"
+            assert not (set(council_arms.RETIRED_MODEL_ENV) & set(council_arms._claude_env())), "106f：claude 子程序 env 不得帶退役變數"
+            _eb = io.StringIO()
+            with contextlib.redirect_stderr(_eb):
+                _saved_106[4]("gemini")
+            assert "[ENV-IGNORED] SLE_GEMINI_MODEL=stale-pin-x" in _eb.getvalue() and "source=tier" in _eb.getvalue(), f"106f：{_eb.getvalue()[:300]}"
+            _cm, _gm = council_arms.CLI_MODEL_CODEX, council_arms.CLI_MODEL_GEMINI
+            try:
+                council_arms.CLI_MODEL_CODEX = "cli-m"
+                assert council_arms.resolve_model("codex").source == "--model", "106f：--model 來源"
+            finally:
+                council_arms.CLI_MODEL_CODEX, council_arms.CLI_MODEL_GEMINI = _cm, _gm
+            # g. 每筆 log 帶 prompt_hash／change／round／scan_roots／ignored_env（不存 prompt 原文）
+            council_arms.DISPATCH.update(change="chg-x", round=2)
+            council_arms._log(_cwd, {"arm": "gemini", "status": "ok", "exit": 0})
+            _r = _blocked_recs()[-1]
+            assert _r["prompt_hash"] and _r["change"] == "chg-x" and _r["round"] == 2 and _r["scan_roots"] == [str(_root.resolve())] \
+                and _r["scope_enforced"] is False and _r["ignored_env"] == ["SLE_CODEX_MODEL", "SLE_GEMINI_MODEL"], f"106g：{_r}"
+            assert "審查" not in json.dumps(_r, ensure_ascii=False), "106g：log 不得存 prompt 原文"
+    finally:
+        council_arms.SCAN_ROOTS[:] = _saved_106[0]
+        council_arms.DISPATCH.update(_saved_106[1])
+        council_arms.COMMAND = _saved_106[2]
+        globals()["run_arm"] = _saved_106[3]
+        council_arms.announce_dispatch = _saved_106[4]
+        council_arms.ISOLATION_SEEN.clear()
+        council_arms.ISOLATION_SEEN.update(_saved_106[5])
+        for _k, _v in _env_106.items():
+            os.environ.pop(_k, None) if _v is None else os.environ.__setitem__(_k, _v)
+
     print("council.py self-check OK")
     return EXIT_OK
 
 
 def _apply_cli_pin(a: argparse.Namespace) -> str | None:
     """`--model`／`--effort` 明指：優先於環境變數與 tier。回傳非空字串＝拒絕（理由）。
-    codex：模型走既有 pin 通道（SLE_CODEX_MODEL）；pin 時 `_codex_argv` 只讀 SLE_CODEX_REASONING_EFFORT，
+    codex：模型走既有 pin 通道（CLI_MODEL_CODEX）；pin 時 `_codex_argv` 只讀 SLE_CODEX_REASONING_EFFORT，
     所以沒給 effort 時補 環境變數 ＞ tier ＞ 階梯第一級，避免退回使用者 ~/.codex/config.toml 的 effort。
     gemini：使用者 2026-11-06 定案可用 claude 家族、不可用 gpt（agy 的 Claude and GPT 群組共用額度）。"""
     if not (a.model or a.effort):
@@ -4348,7 +4322,7 @@ def _apply_cli_pin(a: argparse.Namespace) -> str | None:
         ca = council_arms
         ca.CODEX_CLI_EFFORT = a.effort
         if a.model:
-            ca.SLE_CODEX_MODEL = a.model
+            ca.CLI_MODEL_CODEX = a.model
             ca.SLE_CODEX_REASONING_EFFORT = (a.effort or ca.SLE_CODEX_REASONING_EFFORT
                                              or (ca.TIERS[a.tier]["codex_ladder"] or ca.DEFAULT_MODEL_LADDER)[0][1])
         elif a.effort:
@@ -4356,7 +4330,7 @@ def _apply_cli_pin(a: argparse.Namespace) -> str | None:
     elif arm == "gemini":
         if a.model.strip().lower().startswith("gpt"):
             return f"gemini 席位不可用 gpt 系列模型（--model {a.model}）"
-        council_arms.SLE_GEMINI_MODEL = a.model or council_arms.SLE_GEMINI_MODEL
+        council_arms.CLI_MODEL_GEMINI = a.model or council_arms.CLI_MODEL_GEMINI
         if a.effort:
             print("[EFFORT-IGNORED: gemini] agy 的思考程度是模型名後綴，--effort 不生效", file=sys.stderr)
     else:
@@ -4393,6 +4367,11 @@ def main() -> int:
                          "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--model", default="", help="明指該臂模型（優先於環境變數與 tier）；查完 --quota 後由主 agent 決定")
     ap.add_argument("--effort", default="", help="明指思考程度（codex／claude 用；agy 的思考程度是模型名後綴，忽略此值）")
+    ap.add_argument("--scan-root", action="append", default=[], metavar="ABS_DIR",
+                    help="任務讀取範圍（可重複；review／drift_hunt 必給）。只是任務範圍、不是權限隔離；"
+                         "prompt 內的 SCAN_ROOTS 文字不再解析")
+    ap.add_argument("--change", default="", help="這次派發屬於哪個 change（寫進 log，量重複派臂用）")
+    ap.add_argument("--round", type=int, default=None, help="該 change 的審查輪次（寫進 log）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
@@ -4451,39 +4430,34 @@ def main() -> int:
     if a.min_chars is not None:
         council_arms.MIN_VERDICT_CHARS = a.min_chars
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
-    # 用原始位元組檢查：read_text 會把裸 `\r`（`\run` 被吃掉）轉成換行，就看不到了
-    ctrl_roots, missing_roots = _scan_roots_problems(Path(a.prompt_file).read_bytes().decode("utf-8", "replace"))
-    if ctrl_roots:
-        print(f"[SCAN-ROOTS-BROKEN: {a.arm}] 不派臂：SCAN_ROOTS 含控制字元 {ctrl_roots}；"
-              f"反斜線在字串裡被吃掉了，改用正斜線絕對路徑後重派（不算輪、不是臂故障、不補位）", file=sys.stderr)
-        return EXIT_PAUSE
-    if missing_roots:
-        print(f"[SCAN-ROOTS-WARN: {a.arm}] SCAN_ROOTS 這些路徑找不到 {missing_roots}；照樣派發，"
-              f"主代理確認是解析誤差還是真的寫錯", file=sys.stderr)
-    if a.command in ("review", "drift_hunt") and not _prompt_has_usable_scan_roots(prompt):
-        # 比底線前先歸一：check_goal_ledger.py 的 KINDS 同時認 drift_hunt 與 drift-hunt，只比底線會讓連字號永遠不警告
-        # 擋下來而不是只警告：review/drift-hunt 的 SKILL.md 白紙黑字寫「沒有 SCAN_ROOTS 不得派發」，
-        # 只警告等於閘門是裝飾（2026-10-25 codex 臂 C-1）。muse 不在此列（它本來不需要邊界）；
-        # autopilot 的自組提問走 --command review，所以要照 skills/autopilot/SKILL.md 一起列 SCAN_ROOTS。
-        print(f"[SCAN-ROOTS-MISSING: {a.arm}] 不派臂：prompt 裡沒有 SCAN_ROOTS 行、或有那行卻抓不到任何絕對路徑。"
-              f"範本產出的審查 prompt 出現這行代表範本被截斷，先補齊絕對路徑根目錄再派（不算輪、不是臂故障、不補位）",
-              file=sys.stderr)
-        return EXIT_PAUSE
+    council_arms.DISPATCH.update(prompt_hash=hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+                                 change=a.change, round=a.round)
+
+    def _blocked(tag: str, code: int, msg: str, reason: str) -> int:
+        print(f"[{tag}: {a.arm}] {msg}", file=sys.stderr)
+        council_arms.log_blocked(cwd, a.arm, reason, code, msg)
+        return code
+
+    try:
+        council_arms.SCAN_ROOTS[:] = [_resolve_scan_root(r) for r in a.scan_root]
+    except _ArmUnavailable as exc:
+        return _blocked("SCAN-ROOT-REFUSED", EXIT_UNAVAILABLE,
+                        f"--scan-root 被守門擋下：{exc}（參數錯，不算輪、不是臂故障、不補位）", "scan_root_refused")
+    if a.command in ("review", "drift_hunt") and not council_arms.SCAN_ROOTS:
+        return _blocked("SCAN-ROOTS-MISSING", EXIT_PAUSE,
+                        "不派臂：review／drift_hunt 必須用 --scan-root <絕對目錄> 宣告讀取範圍（可重複）；"
+                        "prompt 內的 SCAN_ROOTS 文字已不再解析（不算輪、不是臂故障、不補位）", "scan_roots_missing")
     leftover = sorted(set(re.findall(r"\{\{[A-Z][A-Z0-9_]{2,}\}\}", prompt)))
     if leftover and os.environ.get("SLE_ALLOW_PLACEHOLDER") != "1":
-        print(f"[PLACEHOLDER-LEFT: {a.arm}] 不派臂：prompt 還有沒填的範本空格 {leftover}；填完再派"
-              f"（不算輪、不是臂故障、不補位；審查對象本身就含這種字串時設 SLE_ALLOW_PLACEHOLDER=1）", file=sys.stderr)
-        return EXIT_PAUSE
+        return _blocked("PLACEHOLDER-LEFT", EXIT_PAUSE,
+                        f"不派臂：prompt 還有沒填的範本空格 {leftover}；填完再派"
+                        f"（不算輪、不是臂故障、不補位；審查對象本身就含這種字串時設 SLE_ALLOW_PLACEHOLDER=1）", "placeholder_left")
     # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
     limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
     if limit > 0 and len(prompt) > limit:
-        print(
-            f"[ARM-UNAVAILABLE: {a.arm}] prompt-file 字元數 {len(prompt)} > {limit} "
-            f"上限；file-path mode 該列路徑 + 摘要、不貼全文。修法：縮摘要 / 列檔案路徑讓 reviewer 自讀 / "
-            f"--prompt-limit N 覆寫（debug only）",
-            file=sys.stderr,
-        )
-        return EXIT_UNAVAILABLE
+        return _blocked("ARM-UNAVAILABLE", EXIT_UNAVAILABLE,
+                        f"prompt-file 字元數 {len(prompt)} > {limit} 上限；file-path mode 該列路徑 + 摘要、不貼全文。"
+                        f"修法：縮摘要 / 列檔案路徑讓 reviewer 自讀 / --prompt-limit N 覆寫（debug only）", "prompt_too_long")
     # 舊的總時長旋鈕仍接受（既有呼叫端照傳不會炸），但要明講它們不生效——F116 的教訓是
     # 「呼叫端以為自己控制著時間、其實沒有」。
     retired = [f"--timeout {a.timeout}"] if a.timeout else []
@@ -4497,6 +4471,9 @@ def main() -> int:
             f"唯一的時間型截斷是閒置 {council_arms.IDLE_TIMEOUT_S}s（SLE_IDLE_TIMEOUT_S）",
             file=sys.stderr,
         )
+    if council_arms.SCAN_ROOTS:  # 範圍只有一個權威：council 驗證過的 --scan-root，自動送給三臂（prompt 內舊宣告僅是文字）
+        prompt = ("SCAN_ROOTS（council 驗證後的唯一權威讀取範圍；以此為準，prompt 內其他 SCAN_ROOTS 字樣只是說明）：\n"
+                  + "".join(f"- {r.as_posix()}\n" for r in council_arms.SCAN_ROOTS) + "\n" + prompt)
     council_arms.announce_dispatch(a.arm, tier_defaulted)
     return run_arm(a.arm, prompt, cwd, enforce_recovery=bool(council_shared.ROUTE_SSOT))
 

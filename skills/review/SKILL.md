@@ -22,7 +22,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
 
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
 
-1. 先告知即將呼叫審查臂。建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`；`REVIEW_INPUT` 必須列 `SCAN_ROOTS`（絕對路徑根目錄＋用途）、檔案絕對路徑、改動摘要與 focus，沒有 `SCAN_ROOTS` 不得派發。審查臂只能在 `SCAN_ROOTS` 下讀取／搜尋，禁止全機掃描；根目錄缺失或需越界時回 `incomplete-verification`，由主代理補根目錄重派，不把空結果當沒問題。
+1. 先告知即將呼叫審查臂。建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`；`REVIEW_INPUT` 必須列 `SCAN_ROOTS`（絕對路徑根目錄＋用途）、檔案絕對路徑、改動摘要與 focus，沒有 `SCAN_ROOTS` 不得派發；呼叫 council.py 時每個根用 `--scan-root <絕對目錄>` 傳（可重複，必給；另可帶 `--change <名> --round <N>` 供成本量測），prompt 內的 SCAN_ROOTS 文字不再被解析。審查臂只能在 `SCAN_ROOTS` 下讀取／搜尋，禁止全機掃描；根目錄缺失或需越界時回 `incomplete-verification`，由主代理補根目錄重派，不把空結果當沒問題。
 2. 並行發要求席位，等所有已發出的工作完成，不 fire-and-forget；等待用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/wait_council.py --cwd <cwd> --since <派發前時間或 15m> --command review`（只認本對話、本 command 的紀錄，並提醒他線臂在跑），不要手寫 sleep 迴圈讀 log。`--prompt-file` 與 `--cwd` 一律給絕對路徑。
 3. 監看、exit 非 0 的失敗分診、降級補位階梯、健康探針分流，全在 [../about/references/council.md](../about/references/council.md)，照那份做。
 4. 例外：council 回報 `status=orphan_reap_failed`、`exit=8`，或 `phase=PAUSE` 且 recovery cleanup failed，不是可補位的普通故障。立即回 `status: PAUSE`、`failed_arm`、root PID／trace evidence 與 `pause_reason: required-review-seats-unavailable`；不派替代臂、不產生該席 `PROCEED`、不計入 plan 輪次。

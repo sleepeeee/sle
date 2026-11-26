@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import council_shared
@@ -45,120 +46,16 @@ MIN_VERDICT_CHARS = 50
 TRACE_CAP_BYTES = 1024 * 1024
 
 
-# 前綴含 `#`：手組 prompt 常寫成 markdown 標題 `## SCAN_ROOTS（...）`（2026-10-25 事故，兩關一起靜默）。
-# 分隔符可省：標題寫法用 `（）` 而非 `：` 接說明。宣告與檢查必須認同一種寫法，故兩關共用這一份。
-SCAN_ROOTS_LINE_RE = re.compile(r"^[\s>#*\-]*\**SCAN_ROOTS\**\s*[：:=]?\s*(.*)$")
+# 任務讀取範圍：main() 由 `--scan-root` 填入（比照 COMMAND 的 module global）。這只是「任務要讀哪」，
+# 不是權限隔離；隔離由 `isolation_of()` 從實際 argv 另行驗證。prompt 文字裡的 SCAN_ROOTS 行不再解析。
+SCAN_ROOTS: list[Path] = []
 
 
-ABS_PATH_START_RE = re.compile(r"(?<![A-Za-z0-9_./:])([A-Za-z]:[\\/]|/)(?!/)")
-
-
-BULLET_LINE_RE = re.compile(r"^\s*[-*]\s")
-
-
-SCAN_ROOT_DESCRIPTION_RE = re.compile(r"\s+(?:—|–|\|)\s+|[。]")
-
-
-FENCE_LINE_RE = re.compile(r"^\s*(?:```|~~~)")
-
-
-def _unfenced(lines: list[str]) -> list[str]:
-    """把 code fence 內部的行抹成空行（保留索引）。範例區塊裡寫的 `## SCAN_ROOTS` ＋假路徑不是宣告
-    （2026-10-25 雙臂實測：只有範例的 prompt 也算已宣告，真的漏宣告時閘門被範例壓掉）。"""
-    out, open_fence = [], False
-    for ln in lines:
-        if FENCE_LINE_RE.match(ln):
-            open_fence = not open_fence
-            out.append("")
-            continue
-        out.append("" if open_fence else ln)
-    return out
-
-
-def _scan_roots_chunk(lines: list[str], i: int) -> list[str]:
-    """標籤行之後緊接的條列行。跳過空行、遇非條列行才停（2026-10-25 雙臂實測：原本遇空行就 break，
-    `## SCAN_ROOTS` 後照 markdown 習慣留一個空行，整段條列就逃過控制字元檢查、也算沒宣告）。"""
-    chunk: list[str] = []
-    for nxt in lines[i + 1:]:
-        if not nxt.strip():
-            continue
-        if not BULLET_LINE_RE.match(nxt):
-            break
-        chunk.append(nxt)
-    return chunk
-
-
-def _declared_scan_roots(prompt: str) -> list[Path]:
-    """Parse declared roots, including quoted paths that contain spaces."""
-    roots: list[Path] = []
-    lines = _unfenced(re.split(r"\n", prompt))
-    for i, line in enumerate(lines):
-        match = SCAN_ROOTS_LINE_RE.match(line.rstrip("\r"))
-        if not match:
-            continue
-        candidates = [match.group(1)] + _scan_roots_chunk(lines, i)
-        for candidate in candidates:
-            body = re.sub(r"^[\s>#*\-]+", "", candidate.rstrip("\r"))
-            body = re.sub(r"^\**SCAN_ROOTS\**\s*[：:=][ \t]*", "", body, count=1, flags=re.I)
-            segments: list[str] = []
-            start_index = 0
-            quote = ""
-            in_description = False
-            for index, char in enumerate(body):
-                if quote:
-                    if char == quote:
-                        quote = ""
-                elif char in "`'\"":
-                    quote = char
-                elif char in ";；":
-                    if not in_description:
-                        segments.append(body[start_index:index])
-                    start_index = index + 1
-                    in_description = False
-                elif not in_description and char in ",，、":
-                    segments.append(body[start_index:index])
-                    start_index = index + 1
-                elif not in_description:
-                    description = SCAN_ROOT_DESCRIPTION_RE.match(body, index)
-                    if description:
-                        segments.append(body[start_index:index])
-                        start_index = description.end()
-                        in_description = True
-            if not in_description:
-                segments.append(body[start_index:])
-            for segment in segments:
-                segment = segment.lstrip()
-                quote = segment[0] if segment and segment[0] in "`'\"" else ""
-                path_start = 1 if quote else 0
-                start = ABS_PATH_START_RE.match(segment, path_start)
-                if not start:
-                    continue
-                if quote:
-                    close = segment.find(quote, start.start() + len(start.group(1)))
-                    if close < 0:
-                        raise _ArmUnavailable("council seat has an unclosed quoted SCAN_ROOTS path")
-                    raw = segment[start.start():close]
-                else:
-                    description = SCAN_ROOT_DESCRIPTION_RE.search(segment, start.start())
-                    raw = segment[start.start():description.start() if description else len(segment)].strip()
-                if re.search(r"(?:^|[\\/])(?:\.|\.\.)(?:[\\/]|$)", raw):
-                    raise _ArmUnavailable(f"council seat refuses dot-segment SCAN_ROOTS path: {raw}")
-                root = Path(raw)
-                if not root.is_absolute():
-                    continue
-                if root not in roots:
-                    roots.append(root)
-    return roots
-
-
-def _validated_scan_roots(prompt: str) -> list[Path]:
-    """唯讀席位實際要讀的根目錄：解析 SCAN_ROOTS 後逐條過 `_check_scan_root`。
-    席位直接讀這些真實目錄（不複製），所以這裡拒掉的就是真的讀不到——敏感目錄、
-    家目錄、`.rsx/run` 底下裝考題與暫存 prompt 的 council／tmp 都在這擋。"""
-    roots = _declared_scan_roots(prompt)
-    if COMMAND.replace("-", "_") in {"review", "drift_hunt"} and not roots:
-        raise _ArmUnavailable("council seat has no parseable SCAN_ROOTS")
-    return [_check_scan_root(root) for root in roots]
+def _validated_scan_roots() -> list[Path]:
+    """唯讀席位實際要讀的根目錄：`--scan-root` 逐條過 `_check_scan_root`（只擋結構問題）。"""
+    if COMMAND.replace("-", "_") in {"review", "drift_hunt"} and not SCAN_ROOTS:
+        raise _ArmUnavailable("council seat has no --scan-root")
+    return [_check_scan_root(root) for root in SCAN_ROOTS]
 
 
 EXIT_OK = 0
@@ -206,7 +103,15 @@ COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
 GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
 
 
-SLE_GEMINI_MODEL = os.environ.get("SLE_GEMINI_MODEL", "").strip()
+# 模型只由 `--model`（main() 寫入）／TIERS 決定。舊環境變數 SLE_GEMINI_MODEL／SLE_CODEX_MODEL 已退役：
+# 不讀、只診斷（`retired_env_notices`），並從臂子程序 env 剝除。
+CLI_MODEL_GEMINI = ""
+RETIRED_MODEL_ENV = ("SLE_GEMINI_MODEL", "SLE_CODEX_MODEL")
+
+
+def retired_env_notices() -> dict[str, str]:
+    """目前行程環境裡殘留的已退役模型 pin（舊視窗常見）；只供診斷與 log，不影響路由。"""
+    return {k: os.environ[k].strip() for k in RETIRED_MODEL_ENV if os.environ.get(k, "").strip()}
 
 
 # surface-arm-failure-diagnosis：距最後一次新輸出多久判定臂閒置卡死。600 秒依實測本機
@@ -225,7 +130,7 @@ HEALTH_PROBE_CMD = os.environ.get("SLE_HEALTH_PROBE_CMD", "")
 HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 
 
-SLE_CODEX_MODEL = os.environ.get("SLE_CODEX_MODEL", "").strip()
+CLI_MODEL_CODEX = ""
 
 
 SLE_CODEX_REASONING_EFFORT = os.environ.get("SLE_CODEX_REASONING_EFFORT", "").strip()
@@ -250,8 +155,8 @@ SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
 DEFAULT_MODEL_LADDER = [("gpt-6.1-terra", "high"), ("gpt-6-luna", "max")]
 
 
-# 舊 env `SLE_CODEX_MODEL_LADDER` 於 0.8.85（refactor-python-side）整條退役：不再讀取、
-# 不再提示，設了也和沒設一樣。自動路由固定用上面的兩級；要單模型驗證請設 SLE_CODEX_MODEL。
+# 舊 env `CLI_MODEL_CODEX_LADDER` 於 0.8.85（refactor-python-side）整條退役：不再讀取、
+# 不再提示，設了也和沒設一樣。自動路由固定用上面的兩級；要單模型驗證請設 CLI_MODEL_CODEX。
 MODEL_LADDER = list(DEFAULT_MODEL_LADDER)
 
 
@@ -262,8 +167,8 @@ COMMAND = "review"
 
 
 # 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
-# 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（SLE_CODEX_MODEL／SLE_CODEX_REASONING_EFFORT／
-# SLE_GEMINI_MODEL）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
+# 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（CLI_MODEL_CODEX／SLE_CODEX_REASONING_EFFORT／
+# CLI_MODEL_GEMINI）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
 # gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；tier 一律明指模型。
 # codex_ladder=None＝用 MODEL_LADDER（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。
@@ -284,8 +189,8 @@ TIERS = {
 GEMINI_FALLBACK = "claude-sonnet-5-5-high"  # gemini 臂唯一後備（同池 gemini 不互為後備）
 
 # 主 agent 查完 `--quota` 後可用 `--model`／`--effort` 明指。claude 走這兩個全域；codex 的 effort 走
-# CODEX_CLI_EFFORT（`_ladder_rungs_for` 用它蓋過階梯自帶值）、模型由 main() 設 SLE_CODEX_MODEL（等同 pin）；
-# gemini 由 main() 設 SLE_GEMINI_MODEL。
+# CODEX_CLI_EFFORT（`resolve_model` 用它蓋過階梯自帶值）、模型由 main() 設 CLI_MODEL_CODEX（等同 pin）；
+# gemini 由 main() 設 CLI_MODEL_GEMINI。
 CLAUDE_OVERRIDE_MODEL = ""
 CLAUDE_OVERRIDE_EFFORT = ""
 CODEX_CLI_EFFORT = ""
@@ -408,14 +313,11 @@ _QUOTA_WALL_RE = re.compile(
 )
 
 
-def _gemini_base() -> str:
-    return SLE_GEMINI_MODEL or TIERS[TIER]["gemini"]
-
-
 def _gemini_model() -> str:
     if GEMINI_RUNG is not None:
         return "" if GEMINI_RUNG == _AGY_DEFAULT_MARK else GEMINI_RUNG
-    return _gemini_base()
+    primary = _gemini_primary()
+    return "" if primary == _AGY_DEFAULT_MARK else primary
 
 
 def _agy_group(model: str) -> str:
@@ -550,13 +452,14 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
         if tier_defaulted:
             print("[TIER-DEFAULTED] 沒帶 --tier，用 normal。設計取捨／跨多檔／安全／被打回過→hard；"
                   "單檔小改／文件／純確認事實→easy；其餘 normal；Gemini 低額只提醒", file=sys.stderr)
-        if arm == "codex":
-            rungs = _ladder_rungs_for("codex")
-        elif arm == "gemini":
-            rungs = _gemini_expand(_ladder_rungs_for("gemini"))
-        else:
-            rungs = [_claude_pin()]
-        print(f"[PLAN: {arm} tier={TIER}] " + " → ".join(f"{m or _AGY_DEFAULT_MARK}" + (f"/{e}" if e else "") for m, e in rungs), file=sys.stderr)
+        decision = resolve_model(arm)
+        rungs = decision.rungs
+        print(f"[PLAN: {arm} tier={TIER} source={decision.source}] "
+              + " → ".join(f"{m or _AGY_DEFAULT_MARK}" + (f"/{e}" if e else "") for m, e in rungs)
+              + (f"  fallback原因：{decision.reason}" if decision.reason else ""), file=sys.stderr)
+        for _k, _v in retired_env_notices().items():
+            print(f"[ENV-IGNORED] {_k}={_v} 已退役、不影響路由（模型由 --model／--tier 決定）；"
+                  f"請從 shell／settings／使用者環境變數移除", file=sys.stderr)
         low = []
         if arm == "codex":
             q = _quota_codex()
@@ -612,7 +515,7 @@ _RATE_LIMIT_RE = re.compile(r"rate.?limit|429|quota.?exceed", re.I)
 def _codex_env() -> dict[str, str]:
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith("ANTHROPIC_"):
+        if key.startswith("ANTHROPIC_") or key in RETIRED_MODEL_ENV:
             env.pop(key, None)
     home = _safe_home()
     if home is not None:
@@ -623,23 +526,45 @@ def _codex_env() -> dict[str, str]:
     return env
 
 
+# 權限隔離（與「任務讀取範圍」分開驗證）：從**真正組好的 argv** 推出唯讀旗標是否在。讀取不受限（read_confined 恆 False，
+# council.md 2026-11-02 決定）；這裡只回答「argv 有沒有要求唯讀」——旗標只證明「要求了」，宿主是否真擋住屬實呼驗證（未做）。
+_ISOLATION_FLAGS = {
+    "codex": (("--sandbox", "read-only"),),
+    "gemini": (("--mode", "plan"), ("--sandbox", None)),
+    "claude": (("--permission-mode", "plan"),),
+}
+ISOLATION_SEEN: dict[str, dict] = {}
+
+
+def isolation_of(arm: str, argv: list[str]) -> dict:
+    def has(flag: str, value: "str | None") -> bool:
+        return flag in argv and (value is None or argv[argv.index(flag) + 1:argv.index(flag) + 2] == [value])
+    ok = all(has(f, v) for f, v in _ISOLATION_FLAGS.get(arm, ()))
+    return {"write_restriction_requested": bool(_ISOLATION_FLAGS.get(arm)) and ok, "read_confined": False}
+
+
+def _note_isolation(arm: str, argv: list[str]) -> list[str]:
+    ISOLATION_SEEN[arm] = isolation_of(arm, argv)
+    return argv
+
+
 def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
     """add-codex-model-ladder tasks 1.2／design D5：`model`/`effort` 是呼叫端（`_run_rung`）
     為當前這一級解析好的值，未走階梯（非 codex 臂／未設定階梯／pin 生效）時呼叫端傳空字串，
-    此函式仍逐字回退既有行為。優先序：`SLE_CODEX_MODEL`（pin）非空時忽略傳入的階梯 model、
+    此函式仍逐字回退既有行為。優先序：`CLI_MODEL_CODEX`（pin）非空時忽略傳入的階梯 model、
     只用 pin；effort 一律「傳入值優先、空則回退 `SLE_CODEX_REASONING_EFFORT`」——pin 生效時
     呼叫端本就不會傳階梯 effort（階梯已停用），所以這條回退同時滿足 D5 表第一列「pin 生效時
     `SLE_CODEX_REASONING_EFFORT` 照既有行為使用」。"""
     argv = [exe, "exec"]
     if SLE_CODEX_PROFILE:
         argv += ["--profile", SLE_CODEX_PROFILE]
-    use_model = SLE_CODEX_MODEL or model
+    use_model = CLI_MODEL_CODEX or model
     if use_model:
         argv += ["--model", use_model]
     # D5：pin 非空時忽略傳入的階梯 effort、只用全域 SLE_CODEX_REASONING_EFFORT（既有行為）；
     # 未 pin 時該級自帶 effort 優先、未寫則回退全域。自成一份完整的優先序，不依賴呼叫端
     # （`run_arm`）保證 pin 生效時不傳階梯 effort。
-    use_effort = SLE_CODEX_REASONING_EFFORT if SLE_CODEX_MODEL else (effort or SLE_CODEX_REASONING_EFFORT)
+    use_effort = SLE_CODEX_REASONING_EFFORT if CLI_MODEL_CODEX else (effort or SLE_CODEX_REASONING_EFFORT)
     if use_effort:
         argv += [
             "--config",
@@ -657,7 +582,7 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
     if _is_readonly_command():
         argv += ["--sandbox", "read-only"]
     argv += ["--json", "--skip-git-repo-check", "-"]
-    return argv
+    return _note_isolation("codex", argv)
 
 
 def _claude_arm_path(env: dict[str, str]) -> str:
@@ -692,7 +617,7 @@ def _claude_env() -> dict[str, str]:
     在帶 key 時不成立。此時不置頂 shim、不設 required mode——那條路根本沒有 Headroom 可繞。"""
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith("ANTHROPIC_"):
+        if key.startswith("ANTHROPIC_") or key in RETIRED_MODEL_ENV:
             env.pop(key, None)
     # CLAUDECODE 防臂誤認自己在開車（review m-1）；其餘防宿主憑證接管。
     # CLAUDE_CODE_EFFORT_LEVEL 官方優先於 `--effort`：不剝的話駕駛 shell profile 設一個 low
@@ -1671,7 +1596,7 @@ def _gemini_argv(
     # 不傳 `--print-timeout`（agy 預設 0＝等到 turn 結束）：傳了就是 agy 自己的總時長上限，
     # 會砍掉還在產出的臂；時間型截斷只交給 council 的閒置看門狗。
     argv += ["--output-format", "stream-json", "-p", prompt]
-    return argv
+    return _note_isolation("gemini", argv)
 
 
 def _gemini_tool_key(tool_name: object) -> str:
@@ -1780,7 +1705,7 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
         return
 
     try:
-        read_roots = _validated_scan_roots(prompt)
+        read_roots = _validated_scan_roots()
         # cwd 進 trustedWorkspaces／--add-dir，跟宣告根走同一道（結構＋council/tmp）守門。
         workspace = _check_scan_root(cwd)
     except _ArmUnavailable:
@@ -2074,6 +1999,15 @@ def session_tag() -> str:
     return ""
 
 
+DISPATCH: dict = {"prompt_hash": "", "change": "", "round": None}  # main() 填，比照 COMMAND
+
+
+def log_blocked(cwd: Path, arm: str, reason: str, exit_code: int, detail: str = "") -> None:
+    """被擋下、沒派出的派發也要留痕（以前只印 stderr，重複派臂與擋下次數量不到）。"""
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm, "status": "blocked", "exit": exit_code,
+               "elapsed_s": 0.0, "blocked_reason": reason, "stderr_head": detail[:300]})
+
+
 def _log(cwd: Path, rec: dict) -> None:
     """寫 per-arm jsonl 防雙臂並行 race；`--merge-log` 原生合併到 master `.rsx/run/council/log.jsonl`。
 
@@ -2088,6 +2022,17 @@ def _log(cwd: Path, rec: dict) -> None:
     arm = rec.get("arm", "unknown")
     rec.setdefault("command", COMMAND)
     rec.setdefault("session", session_tag())  # 查帳靠它分辨「哪個對話派的」，不再只靠時間窗
+    # 成本可量測：提示雜湊（不存原文）、change、輪次；範圍與隔離分開記（scope 不強制、isolation 由 argv 推得）
+    rec.setdefault("prompt_hash", DISPATCH["prompt_hash"])
+    rec.setdefault("change", DISPATCH["change"])
+    rec.setdefault("round", DISPATCH["round"])
+    if SCAN_ROOTS:
+        rec.setdefault("scan_roots", [str(r) for r in SCAN_ROOTS])
+        rec.setdefault("scope_enforced", False)
+    if arm in ISOLATION_SEEN:
+        rec.setdefault("isolation", ISOLATION_SEEN[arm])
+    if retired_env_notices():
+        rec.setdefault("ignored_env", sorted(retired_env_notices()))
     with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -2146,7 +2091,7 @@ def _claude_argv(claude_bin: str) -> list[str]:
         argv += ["--permission-mode", "plan"]
     _m, _e = _claude_pin()
     argv += ["--model", _m, "--effort", _e]
-    return argv
+    return _note_isolation("claude", argv)
 
 
 def _claude_init_event(raw: str) -> dict:
@@ -2354,30 +2299,44 @@ def _run_one(
         raise _ArmUnavailable(f"未知 arm {arm}")
 
 
-def _ladder_rungs_for(arm: str) -> list[tuple[str, str]]:
-    """add-codex-model-ladder design D1／D5：codex 臂走依 tier 的兩級階梯（gemini 的多級在 `_gemini_expand`，claude 單級）；`SLE_CODEX_MODEL`
-    （pin）非空時停用階梯（單獨測某個模型時不該被階梯靜默切走）。回傳空 list 代表
-    「這次只跑一級、不走階梯」，由呼叫端統一處理成單級迴圈（逐字等價既有行為）。
+@dataclass(frozen=True)
+class ModelDecision:
+    """模型決策的唯一輸出。source：`--model`（呼叫端明指）／`tier`（TIERS 表或該 tier 的內建階梯）／
+    `fallback`（首選不可用而改用後備，reason 寫原因）。rungs＝[(model, effort)]，第一級是首選。"""
+    arm: str
+    tier: str
+    rungs: list
+    source: str
+    reason: str = ""
 
-    0.8.86（SLE-142）：單級路徑也要把「這一輪實際用的是誰」記進 log。原本回傳空 list
-    時 `run_arm` 記成 `model=""`、`effort=""`，事後查不到席位身分（2026-10-27 實測
-    gemini 席 rungs `model=""`，而席位自報的模型名不可信）。這裡只改 log 的 rung 記錄：
-    gemini／claude 的 argv 由 `_run_gemini`／`_run_claude` 自己組、不吃這兩個值；codex
-    pin 那條與 `_codex_argv` 的 `SLE_CODEX_MODEL or model`、「pin 時 effort 只用全域」
-    兩條回退逐字等價。gemini 一律依 tier 明指模型（`_gemini_base()` 永不為空）；只有 tier 表被
-    清空等極端情況才會退回 agy 自己挑模型、本機不可知，那時記成顯式標記而不是空字串，免得跟「漏記」混為一談。"""
+
+def _gemini_primary() -> str:
+    return CLI_MODEL_GEMINI or TIERS[TIER]["gemini"] or _AGY_DEFAULT_MARK
+
+
+def resolve_model(arm: str) -> ModelDecision:
+    """模型與推理強度的**唯一**決策點（取代 `_ladder_rungs_for`／`_claude_pin` 的各自決定）。
+    優先序：`--model`／`--effort` ＞ TIERS ＞ 階梯自帶值；環境變數 SLE_*_MODEL 不參與。
+    非 gemini 臂回傳空 rungs 時由呼叫端當單級預設（本函式不回空，除 gemini 額度全耗盡）。"""
+    t = TIERS[TIER]
     if arm == "codex":
-        if SLE_CODEX_MODEL:
-            return [(SLE_CODEX_MODEL, SLE_CODEX_REASONING_EFFORT)]
-        tier_ladder = TIERS[TIER]["codex_ladder"]
-        # --effort ＞（非 normal 時）環境變數 ＞ 該級自帶 effort；normal 維持「階梯自帶值優先於環境變數」的舊行為（self-check 41）。
-        eff = CODEX_CLI_EFFORT or (SLE_CODEX_REASONING_EFFORT if tier_ladder else "")
-        return [(m, eff or e) for m, e in (tier_ladder or MODEL_LADDER)]
+        if CLI_MODEL_CODEX:
+            return ModelDecision(arm, TIER, [(CLI_MODEL_CODEX, SLE_CODEX_REASONING_EFFORT)], "--model")
+        eff = CODEX_CLI_EFFORT or (SLE_CODEX_REASONING_EFFORT if t["codex_ladder"] else "")
+        return ModelDecision(arm, TIER, [(m, eff or e) for m, e in (t["codex_ladder"] or MODEL_LADDER)], "tier")
     if arm == "claude":
-        return [_claude_pin()]
+        return ModelDecision(arm, TIER, [_claude_pin()], "--model" if CLAUDE_OVERRIDE_MODEL else "tier")
     if arm == "gemini":
-        return [(_gemini_base() or _AGY_DEFAULT_MARK, "")]
-    return []
+        primary = _gemini_primary()
+        rungs = _gemini_expand([(primary, "")])
+        src = "--model" if CLI_MODEL_GEMINI else "tier"
+        reason = ""
+        if rungs and rungs[0][0] != primary:
+            src, reason = "fallback", f"首選 {primary} 的額度群組已耗盡，改用 {rungs[0][0]}"
+        elif len(rungs) > 1:
+            reason = f"後備 {rungs[1][0]} 僅在額度牆時換級"
+        return ModelDecision(arm, TIER, rungs, src, reason)
+    return ModelDecision(arm, TIER, [], "tier")
 
 
 def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
@@ -2611,12 +2570,10 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
 
     # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
     # 讓第一級可吃光整臂預算，「第一級跑太久」正好是保證第二級永遠跑不到的那種失敗（F116）。
-    ladder_rungs = _ladder_rungs_for(arm)
-    if arm == "gemini" and SLE_GEMINI_MODEL.lower().startswith("gpt"):
+    if arm == "gemini" and CLI_MODEL_GEMINI.lower().startswith("gpt"):
         print("[ARM-UNAVAILABLE: gemini] 不允許 GPT 模型", file=sys.stderr)
         return EXIT_UNAVAILABLE
-    if arm == "gemini":
-        ladder_rungs = _gemini_expand(ladder_rungs)
+    ladder_rungs = resolve_model(arm).rungs
     rungs = ladder_rungs if arm == "gemini" else ladder_rungs or [("", "")]
     dispatch_state = {"n": 0}
     rung_records: list[dict] = []

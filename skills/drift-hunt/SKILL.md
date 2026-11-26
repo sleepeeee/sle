@@ -75,7 +75,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|both}] [--prompt-limit N]'
        os.unlink(tmp)
    ```
 
-   派發單成形長這樣（`SCAN_ROOTS` 逐條宣告、全形冒號；白名單正本在 plugin 內，不列進席位就讀不到、只能回 `incomplete-verification`）：
+   派發單成形長這樣（每個根用 council.py 的 `--scan-root` 逐條宣告（可重複；下方 prompt 內的 `SCAN_ROOTS：` 行只是說明、不再解析）；白名單正本在 plugin 內，不列進席位就讀不到、只能回 `incomplete-verification`）：
 
    ```
    SCAN_ROOTS：C:/some/project

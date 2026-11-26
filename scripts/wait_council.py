@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed"}
+DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
 ARMS = ("codex", "gemini", "claude")
 
 
@@ -107,10 +107,12 @@ def main(argv=None) -> int:
         time.sleep(a.interval)
     for arm in a.arms:
         r = mine.get(arm)
-        print(f"{arm}: {r['status']} elapsed={r.get('elapsed_s')}s trace={r.get('trace_path')}" if r else f"{arm}: 未回（逾時）")
+        print(f"{arm}: {r['status']} elapsed={r.get('elapsed_s')}s trace={r.get('trace_path')}"
+              + (f" blocked_reason={r.get('blocked_reason')}（本次沒派出）" if r and r["status"] == "blocked" else "")
+              if r else f"{arm}: 未回（逾時）")
     for f in foreign:
         print(f"[提醒] 他線臂在跑（不算進本線）：{f}")
-    return 0 if all(x in mine for x in a.arms) else 1
+    return 0 if all(x in mine and mine[x]["status"] != "blocked" for x in a.arms) else 1
 
 
 def _self_check() -> int:
@@ -144,6 +146,10 @@ def _self_check() -> int:
         w("codex", status="ok", session="A", elapsed_s=1, command="drift_hunt")
         assert "codex" in scan(cwd, since, "drift-hunt", ("codex",), "A")[0], "drift-hunt 與 drift_hunt 視為同一個 command"
         assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--command", "muse", "--timeout", "1", "--interval", "1"]) == 1
+        # 被擋下的派發（council 寫 status=blocked）是終態：晚於先前成功時以它為準，且 exit 非 0
+        w("codex", status="blocked", session="A", elapsed_s=0, command="review", blocked_reason="scan_roots_missing", ago=0)
+        assert scan(cwd, since, "review", ("codex",), "A")[0]["codex"]["status"] == "blocked", "先成功、後 blocked：以 blocked 為準"
+        assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--arms", "codex", "--timeout", "1"]) == 1, "blocked 要 exit 1"
     print("wait_council self-check OK")
     return 0
 

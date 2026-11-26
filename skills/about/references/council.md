@@ -82,7 +82,7 @@ gemini 依題目難度明指模型。所有 `gemini-*` 共用 Gemini Models 一�
 - `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回。
 - `easy`：單檔小改、文件或文案、機械式重構、純確認事實，省額度。
 - 其餘或拿不準：`normal`。判斷的是**題目**難度，不是你有多累；不為省錢把設計題降成 `easy`。
-- 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數 `SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_GEMINI_MODEL` ＞ tier 表。`SLE_GEMINI_MODEL` 非空會把 gemini 的**首選**釘死（分級失效），撞額度牆時仍會換到後備；**不得常駐**（2026-11-26 實測：它曾常駐為一個舊 flash 代號，近 3 天 102 次派臂全被釘在 flash、`--tier` 對 gemini 臂形同不存在，已刪除），只供臨時測試。**已開啟的行程不會因刪登錄檔而丟掉舊值**，須重啟宿主視窗，或在派臂命令前顯式清空（bash：`SLE_GEMINI_MODEL= python …`；PowerShell：`$env:SLE_GEMINI_MODEL=''; python …`）。gemini 的思考程度是模型名後綴（`agy models` 可查），`--effort` 對 gemini 不生效。
+- 優先序（單一函式 `resolve_model()`，`[PLAN]` 行顯示來源 `--model`／`tier`／`fallback` 與 fallback 原因）：`--model`／`--effort`（主代理明指）＞ tier 表。環境變數 `SLE_GEMINI_MODEL`／`SLE_CODEX_MODEL` **已退役**：不影響路由，偵測到印 `[ENV-IGNORED]`、log 記 `ignored_env`、不傳給臂子程序；請從 shell／settings／使用者環境變數移除。`SLE_CODEX_REASONING_EFFORT` 仍有效。
 
 **依剩餘額度選模型（派臂前先跑一次）**：
 
@@ -174,7 +174,7 @@ port 對照：claude `18787`、codex `18788`（`_headroom_port`）。preflight �
 
 ## file-path mode 的掃描邊界
 
-`review` 與 `drift-hunt` 採 file-path mode：`REVIEW_INPUT` 是路徑清單＋摘要＋focus，審查者自己讀檔，不貼全文進 prompt。它 SHALL 明列 `SCAN_ROOTS`：本次需要讀取的**絕對路徑根目錄**與每個根的用途；多根建議以分號分隔，逗號只在說明文字開始前分根，說明開始後的逗號視為說明內容。說明用 em dash、en dash 或 `|`，路徑本身含空格、括號或空格連字號時可保留原樣。審查臂以這些根為任務範圍（讀取不強制隔離，見下）；根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`／`PAUSE`，不得把「全機掃描」當補救。
+`review` 與 `drift-hunt` 採 file-path mode：`REVIEW_INPUT` 是路徑清單＋摘要＋focus，審查者自己讀檔，不貼全文進 prompt。它 SHALL 明列本次需要讀取的**絕對路徑根目錄**與每個根的用途，並以 `--scan-root` 傳給 council.py（見「派發閘門」）；多根建議以分號分隔，逗號只在說明文字開始前分根，說明開始後的逗號視為說明內容。說明用 em dash、en dash 或 `|`，路徑本身含空格、括號或空格連字號時可保留原樣。審查臂以這些根為任務範圍（讀取不強制隔離，見下）；根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`／`PAUSE`，不得把「全機掃描」當補救。
 
 ### 唯讀 caller 的執行模式
 
@@ -205,7 +205,7 @@ council 自己的產物全部在 `<cwd>/.rsx/run/council/`（`.rsx/run/` 是 ign
 - `live.[<command>.]<arm>.log`：mid-run 即時輸出。
 - `traces/<ts>-<command>-<arm>.log`：結構化 JSONL（逐行 `json.loads`），含 token usage，事後驗屍用。`SLE_COUNCIL_TRACE=0` 是隱私逃生口。
 - `log.<arm>.jsonl`：每臂一檔，避免雙臂並行寫入 race；`council.py --merge-log` 合併成 `log.jsonl`，不要手動讀寫合併。每筆另記 `rungs`（降級階梯各級的 `model`／`status`／`exit`）、`tool_error_count`／`tool_errors`（gemini 席位中途的工具錯誤明細，只觀測不判死）、`turn_failed_reason`（判死原因，空字串代表不是 turn 自己掛），給研究 goal 的 `check_goal_ledger.py` 與事後驗屍用。該帳本（範圍型題每批一本，「終驗後交付檔不得再改」作用到該批查完帳為止，見 `research-run`）只判四類機器旁證（派發與回程、凍結檔 sha256、終驗報告 sha256 與登記時間、終驗後交付檔不得再改），席位按「關」逐類各要兩席，並把每席實際跑的模型名照 log 印出來（取 `rungs` 中 `exit` 小於 3 的最後一級）；它不讀席位報告的文字，兩席是不是同一個模型由讀的人自己比對。
-- 派臂前檢查 prompt 的 `SCAN_ROOTS` 標籤行（`## SCAN_ROOTS`、`> SCAN_ROOTS：`、裸行都認；含緊接的條列行，**標題與條列之間留空行也算同一段**）：有控制字元（反斜線在字串裡被吃成 `\f`、`\r`、`\t`）→ 印 `[SCAN-ROOTS-BROKEN: <arm>]`、exit PAUSE、不派臂、不寫 log，改正斜線重派，不是臂故障、不補位；列的絕對路徑找不到 → 只印 `[SCAN-ROOTS-WARN: <arm>]`，照樣派；`review`／`drift-hunt` 完全沒有宣告（無標籤行，或有那行卻抓不到任何以絕對路徑開頭的條列）→ 印 `[SCAN-ROOTS-MISSING: <arm>]`、exit PAUSE、**不派臂**（`skills/review/SKILL.md` 白紙黑字寫「沒有 SCAN_ROOTS 不得派發」，2026-10-25 前只警告照樣派＝閘門是裝飾）。`muse` 不受 MISSING 限制（它本來不需要邊界）。條列行要**以絕對路徑開頭**才算宣告，說明句（`- 嚴禁越界讀取 C:/Windows`）不算。2026-10-24 以原始位元組掃過去 1103 份含 SCAN_ROOTS 的真實 prompt：擋下 5 份，都是真的被吃掉（含 10/17 事故），沒有誤擋。抓不到的：`\n` 被吃成換行（路徑斷成兩行）、`\260` 變成 `°`（只會 WARN）。
+- 派發閘門（change `council-structured-dispatch-interface`）：council.py 一律用 `--scan-root <絕對目錄>`（可重複，review／drift_hunt 必給）傳讀取範圍；council 驗證後自動把範圍前置進席位 prompt，prompt 內的 `SCAN_ROOTS` 文字只是說明、**不再被解析**（沒給就 `[SCAN-ROOTS-MISSING]` 不派臂並寫 blocked log）。`--scan-root` 不是存在的目錄／被 `_check_scan_root` 擋（結構問題）→ `[SCAN-ROOT-REFUSED]` exit 3（參數錯，不算輪）；prompt 殘留 `{{…}}` → `[PLACEHOLDER-LEFT]` exit 8；超長 → exit 3。**所有被擋下的派發都寫一筆 `status=blocked`（含 `blocked_reason`、`prompt_hash`）**，`wait_council.py` 視為終態並 exit 1。`muse` 不需要 `--scan-root`。log 另有 `prompt_hash`（sha256 前 16 碼，不存原文）、`change`／`round`（`--change`／`--round`）、`scan_roots`＋`scope_enforced:false`、`isolation`（`write_restriction_requested` 只證明 argv 要求了唯讀，不證明宿主真擋住；`read_confined` 恆 false）、`ignored_env`。成本基線用 `python scripts/council_stats.py <cwd>…`（唯一的「呼叫」口徑，缺 token 不補 0、不估價）。
 
 同屬 `.rsx/run/` 但**不是 council 寫的**兩個目錄：`run/tmp/` 放考題與各席暫存 prompt（席位對它這條是 deny，讀到就破壞獨立性）、`run/review/` 放 `/sle:ship` 的 diff 與 `/sle:drift-hunt` 的機械清單暫存檔（席位照 prompt 要讀它，所以**不能**放 `run/tmp`，見 `skills/ship/SKILL.md`）。
 
