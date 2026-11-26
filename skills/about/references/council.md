@@ -172,7 +172,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
 | `RESULT_LOST`（exit 3） | 席位其實做完，但中斷後報告原文重建不了（`SLE_COUNCIL_TRACE=0` 且橋接已不回該則） | 當作第三席失敗，走降級或重派新對話；log 有終態紀錄但沒有可用結論 |
 | `RETRY_LATER`（exit 3） | 補證送出遇 HTTP 429／5xx（發生在橋接送出之前），什麼都沒送出，轉移已退回（逾時、無輸出這類「送出狀態未知」的錯誤改視同已送出未確認，回 `SENT`＋`send_unconfirmed`，不會要你原樣重跑） | 稍後把同一個 `supplement` 原樣重跑；派發沒有終結 |
-| `BUSY`（exit 3） | 同一派發另一個 `collect`／`supplement` 正在跑（鎖記著持有者 pid；持有者程序已死、或鎖 30 分鐘沒動（空鎖 30 秒），就會被下一個呼叫接手——接手要先搶「接手守衛」，同時搶的人被序列化，只有一個接得成） | 等它做完再跑，不要並行；強殺後不必等 30 分鐘 |
+| `BUSY`（exit 3） | 同一派發另一個 `collect`／`supplement` 正在跑（dispatch／collect／supplement 共用一把作業系統管理的跨行程鎖，鎖綁在持有者行程上：持有者怎麼死，作業系統都會立刻釋放，沒有過期接手或 pid 判定） | 等它做完再跑，不要並行；強殺後馬上就能重跑 |
 | `ERROR`（exit 4） | **呼叫端**參數或前置條件錯誤（沒推送、cwd 不對、dispatch_id 重複、席位未登記…），不是席位故障 | 修好重跑；**不降級、不補位** |
 | `ENV_ERROR`（exit 3） | 環境故障（fetch 逾時、檔案或 state 損毀） | 當席位不可用走降級；state 損毀要先看是不是殘檔 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計；結論取不到（上次輸出前被中斷）時加 `collect --replay` 重播 |

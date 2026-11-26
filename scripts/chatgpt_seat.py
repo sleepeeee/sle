@@ -56,8 +56,6 @@ LINES = re.compile(rf"^{LINE_TOKEN}(?:\s*[,、;]\s*{LINE_TOKEN})*$")
 DEFAULT_TIMEOUT_MIN = 90  # 每次派發或補證各自的「收集期限」；逾期仍 pending 記 unavailable，逾期才讀到的完整回程照收並標 late
 MAX_EVIDENCE_ROUNDS = 2  # 同一派發最多補證幾次
 MIN_REPORT_CHARS = 50
-LOCK_EMPTY_S = 30  # 空鎖／壞內容的鎖超過這麼久視為寫到一半被殺
-LOCK_STALE_S = 1800  # collect／supplement 的鎖超過這麼久沒動就當前一個程序死了
 MAX_REPLY_CHARS = 2_000_000
 MAX_JSON_DEPTH = 30
 MAX_READ_ERRORS = 3  # 橋接連續讀取失敗幾次才判不可用（http 429／5xx、逾時等暫時性錯誤先重試）
@@ -125,7 +123,7 @@ def _bridge_run(argv: list[str], cwd: str, timeout_s: int) -> dict:
         except ValueError:
             continue
         if isinstance(obj, dict):  # 末行若是純量（0、"ok"）不是橋接的回應
-            return obj
+            return _clean(obj)
     return {"status": "error", "error": "bridge_no_json", "stderr": (stderr or "")[-400:]}
 
 
@@ -258,7 +256,8 @@ def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref) -> lis
     if (repo.lower(), sha_) not in allowed:
         return [f"{tag}_unauthorized_pair"]
     out = []
-    if _placeholder(path):
+    r_ = check_ref(repo, sha_, path, None) if check_ref is not None else None
+    if r_ != "ok" and _placeholder(path):
         return [f"{tag}_path_placeholder"]
     lines = e.get("lines")
     lines = str(lines) if isinstance(lines, int) and not isinstance(lines, bool) else lines
@@ -699,7 +698,7 @@ def _attachments(a: argparse.Namespace) -> list[str]:
     return ["--attach", *files] if files else []
 
 
-def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
+def _dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
@@ -744,7 +743,7 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     log_row(cwd, st, status="dispatch_start", phase="dispatch")
     st["send_uncertain"] = True  # 送出前先記：橋接送出後、存檔前被殺，下次 collect 才不會把自己的請求當成使用者插話
     save_state(cwd, st)
-    res = bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660)
+    res = _clean(bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660))
     st["conv_url"] = res.get("conv_url")
     if res.get("status") != "sent":
         err = str(res.get("error", ""))
@@ -808,6 +807,7 @@ def replay(st: dict) -> tuple[dict, int]:
             text = (res.get("reply_text") or "") if res.get("status") == "ok" else ""
         if hashlib.sha256(text.encode("utf-8", "replace")).hexdigest() == rep["sha256"]:
             resp, _ = extract_response(text, st["request"]["dispatch_id"])
+            resp = _clean(resp) if resp is not None else None
     if fin["status"] == "ok" and resp is None:
         return {"outcome": "RESULT_LOST", "dispatch_id": st["request"]["dispatch_id"], "recovered": True, "phase": fin["phase"],
                 "note": "席位已完成但報告原文未能重建（SLE_COUNCIL_TRACE=0 且橋接已不回該則）；log 有完整終態紀錄，請重派新對話"}, 3
@@ -836,7 +836,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         st.update(finished=None, awaiting="reply", read_errors=0, deadline=time.time() + 60 * DEFAULT_TIMEOUT_MIN)
         last = st["supplements"][-1] if st["supplements"] else None
         if last and last.get("send") in ("sent", "uncertain", "intent"):
-            st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": {}}
+            st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": last.get("backup") or {}}
         save_state(cwd, st)
         fin = None
     elif fin and a.retry and fin["status"] == "unavailable" and str((st.get("final") or {}).get("reason", "")).startswith(("bridge_", "timeout")):
@@ -845,7 +845,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         last = st["supplements"][-1] if st["supplements"] else None
         if last and last.get("send") in ("sent", "uncertain", "intent") and last.get("after_reply") == (st["collected"][-1] if st["collected"] else None):
             # 最後一次補證已送出、回覆還沒收到：重開時把世代條件帶回來，否則舊世代的回覆會繞過 supplement_id 驗證
-            st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": {}}
+            st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": last.get("backup") or {}}
         save_state(cwd, st)
     elif fin and a.replay and st.get("final"):  # 上次 collect 在輸出前被中斷：結論已落地，重播給主代理
         return replay(st)
@@ -856,7 +856,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
         return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="abandoned_by_caller")
     req = st["request"]
-    res = bridge(["read", "--topic", st["topic"], "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240)
+    res = _clean(bridge(["read", "--topic", st["topic"], "--wait-min", str(a.wait_min)], st["bridge_cwd"], a.wait_min * 60 + 240))
     s, rid = res.get("status"), res.get("reply_id")
     late = time.time() > st["deadline"]
     if s != "error" and st["read_errors"]:
@@ -880,6 +880,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if s != "ok" or not rid:
         return finish(cwd, st, "INVALID", 3, "weak", reason=f"bridge_unexpected:{s}:{'no_reply_id' if s == 'ok' else ''}")
     humans = res.get("human_turns")
+    shape_bad = humans is not None and not (isinstance(humans, list) and all(isinstance(h, dict) and h.get("id") for h in humans))
     humans = [h for h in humans if isinstance(h, dict) and h.get("id")] if isinstance(humans, list) else []
     mine = own_message_ids(st, humans)
     humans = [h for h in humans if h["id"] not in mine]
@@ -893,6 +894,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     resp, why = extract_response(text, req["dispatch_id"])
     resp = _clean(resp) if resp is not None else None
     warnings = ["late_reply"] if late else []
+    if shape_bad:
+        warnings.append("human_turns_malformed")  # 橋接回傳的插話清單形狀不對：可能有使用者插話被忽略，主代理要去網頁確認
     try:
         unverified = [0]
         base_check = make_check_ref(st)
@@ -1002,7 +1005,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     backup = {"finished": fin, "expected_phase": exp, "awaiting": st["awaiting"], "deadline": st["deadline"],
               "cross_used": st["cross_used"], "last_need": st["last_need"]}
     st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                              "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent"})
+                              "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup})
     st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
     st.update(finished=None, expected_phase=phase, awaiting="reply", last_need=None, cross_used=st["cross_used"] or kind == "cross_review",
               deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
@@ -1010,7 +1013,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     argv = ["send", "--topic", st["topic"], "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
-    res = bridge(argv, st["bridge_cwd"], 660)
+    res = _clean(bridge(argv, st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
     unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
     if res.get("status") == "sent" or (res.get("status") != "human_input" and (res.get("conv_url") or unknown)):
@@ -1038,102 +1041,44 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=reason)
 
 
-def _pid_alive(pid) -> bool:
-    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 2**31:
-        return True  # 看不出來就當還活著，靠 mtime 過期兜底
-    try:
-        if sys.platform == "win32":
-            import ctypes
-            h = ctypes.windll.kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if h:  # 有人還握著已結束行程的 handle 時 OpenProcess 照樣成功，所以要再查結束碼是不是 STILL_ACTIVE(259)
-                code = ctypes.c_ulong()
-                ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-                ctypes.windll.kernel32.CloseHandle(h)
-                return (not ok) or code.value == 259
-            return ctypes.windll.kernel32.GetLastError() == 5  # 存取被拒＝存在；其他（找不到）＝已死
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except Exception:  # PermissionError、ctypes.ArgumentError、OverflowError…：判不出來就當活著
-        return True
-    return True
-
-
 @contextlib.contextmanager
 def _locked(cwd: Path, did: str):
-    """同一派發同一時間只讓一個 collect／supplement 動 state。鎖檔記 pid 與擁有者標記：
-    持有者的程序已死（或 30 分鐘沒動、或鎖檔建立後 30 秒仍是空的）才可接手。接手時先搶「接手守衛」（O_EXCL），
-    守衛內才判定並用 os.replace 搬走舊鎖——守衛把所有想接手的人序列化，避免 A 剛接手建了新鎖、B 還拿舊判定
-    把 A 的活鎖搬掉（ABA）；釋放時只刪標記相符的鎖。"""
+    """同一派發同一時間只讓一個 dispatch／collect／supplement 動 state。
+    用作業系統管理的跨行程鎖（Windows msvcrt.locking／POSIX flock），鎖綁在開著的檔案描述子上：持有者行程不論怎麼死，
+    作業系統都會釋放，所以沒有過期接手、沒有 pid 存活判定、沒有「判定與搬鎖之間被插隊」的競態（自製的鎖三輪審查都被構造出雙持有者）。
+    鎖檔本身不刪（刪除在 POSIX 上會讓兩個行程鎖到不同的 inode）。"""
     p = state_file(cwd, did).with_suffix(".lock")
-    guard = p.with_name(p.name + ".takeover")
     p.parent.mkdir(parents=True, exist_ok=True)
-    token = uuid.uuid4().hex
-
-    def take() -> bool:
+    fd = os.open(p, os.O_CREAT | os.O_RDWR)
+    got = False
+    try:
         try:
-            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError):
-            return False
-        os.write(fd, json.dumps({"token": token, "pid": os.getpid()}).encode())
-        os.close(fd)
-        return True
-
-    def stale() -> bool:
-        try:
-            held = json.loads(p.read_text(encoding="utf-8"))
+            if sys.platform == "win32":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            got = True
         except OSError:
-            return True  # 鎖剛好被釋放
-        except ValueError:
-            held = None
-        age = time.time() - p.stat().st_mtime if p.exists() else 1e9
-        if not isinstance(held, dict):
-            return age >= LOCK_EMPTY_S  # 空檔或壞內容：建立後馬上就會寫入，久了就是寫到一半被殺
-        return age >= LOCK_STALE_S or not _pid_alive(held.get("pid"))
-
-    got = take()
-    if not got:
-        try:
-            gfd = os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError):
+            got = False
+        yield got
+    finally:
+        if got:
             try:
-                if time.time() - guard.stat().st_mtime >= LOCK_EMPTY_S * 4:
-                    guard.unlink(missing_ok=True)  # 守衛持有者死在接手途中
+                if sys.platform == "win32":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             except OSError:
                 pass
-            yield False
-            return
-        os.close(gfd)
-        try:
-            if not take() and stale():
-                try:
-                    os.replace(p, p.with_name(p.name + f".stale-{token}"))
-                except OSError:
-                    pass
-                p.with_name(p.name + f".stale-{token}").unlink(missing_ok=True)
-            got = p.exists() and _lock_token(p) == token or take()
-        finally:
-            guard.unlink(missing_ok=True)
-        if not got:
-            yield False
-            return
-    try:
-        yield True
-    finally:
-        if _lock_token(p) == token:
-            p.unlink(missing_ok=True)
-
-
-def _lock_token(p: Path):
-    try:
-        held = json.loads(p.read_text(encoding="utf-8"))
-        return held.get("token") if isinstance(held, dict) else None
-    except (OSError, ValueError):
-        return None
+        os.close(fd)
 
 
 def _with_lock(fn):
     def run(a: argparse.Namespace) -> tuple[dict, int]:
+        if not Path(a.cwd).is_absolute():
+            raise SeatError("--cwd 必須是絕對路徑")
         if not state_file(Path(a.cwd), a.dispatch_id).is_file():
             raise SeatError(f"找不到派發狀態：{state_file(Path(a.cwd), a.dispatch_id)}")  # 先查再鎖：不為錯的 --cwd 建出 .rsx 目錄
         with _locked(Path(a.cwd), a.dispatch_id) as ok:
@@ -1141,6 +1086,21 @@ def _with_lock(fn):
                 return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch"}, 3
             return fn(a)
     return run
+
+
+def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
+    cwd = Path(a.cwd)
+    if not cwd.is_absolute():
+        raise SeatError("--cwd 必須是絕對路徑")
+    if cwd.resolve() == PLUGIN_ROOT or PLUGIN_ROOT in cwd.resolve().parents or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
+        raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")  # 先擋：鎖檔會建在 cwd 底下
+    a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
+    if not DID.fullmatch(a.dispatch_id):
+        raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
+    with _locked(cwd, a.dispatch_id) as ok:
+        if not ok:
+            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch"}, 3
+        return _dispatch(a)
 
 
 cmd_collect = _with_lock(_collect)
@@ -1792,16 +1752,6 @@ def _self_check() -> int:
             out, code = col(did, replay=True)
             assert out["recovered"] and out["outcome"] == "COMPLETE" and out["score"] == first["score"] and code == 0, out
             assert col(did)[0]["outcome"] == "DUPLICATE", "3w 沒帶 --replay 仍是 DUPLICATE"
-            # 3x 並行：鎖住時回 BUSY、不動 state；鎖過期則接手；跑完一定釋放
-            did = started()
-            lock = state_file(cwd, did).with_suffix(".lock")
-            lock.write_text("x", encoding="utf-8")
-            rd("r28", did)
-            out, code = col(did)
-            assert out["outcome"] == "BUSY" and code == 3 and not load_state(cwd, did)["collected"], out
-            old_t = time.time() - LOCK_STALE_S - 5
-            os.utime(lock, (old_t, old_t))
-            assert col(did)[0]["outcome"] == "COMPLETE" and not lock.exists(), "3x 過期鎖要接手、跑完要釋放"
             # 3y 補證後讀取 429 連續失敗被判 unavailable，再 --retry：世代驗證條件必須還在（舊世代回覆不能繞過）
             did = started()
             rd("r30", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
@@ -1891,29 +1841,6 @@ def _self_check() -> int:
             # 3D 呼叫端錯誤（檔名打錯）是 ERROR exit 4，不是環境故障
             assert main(["dispatch", "--cwd", td, "--command", "review", "--target-repo", "o/r", "--head-sha", sha("a"), "--sle-sha", sha("c"),
                          "--mission", "m", "--task", "t", "--stage", "s", "--focus", "f", "--context-file", str(cwd / "不存在.md")]) == 4, "3D"
-            # 3E 鎖有擁有者標記：鎖過期被接手後，舊持有者收尾不能刪掉新持有者的鎖
-            did = started()
-            lock = state_file(cwd, did).with_suffix(".lock")
-            with _locked(cwd, did) as ok_a:
-                assert ok_a and lock.read_text(encoding="utf-8")
-                old_t = time.time() - LOCK_STALE_S - 5
-                os.utime(lock, (old_t, old_t))
-                with _locked(cwd, did) as ok_b:  # 過期，B 接手
-                    assert ok_b, "3E 過期鎖要能接手"
-                    b_token = lock.read_text(encoding="utf-8")
-                assert lock.exists() is False or True
-            # A 收尾時 B 早已釋放；再驗一次「A 釋放時不能刪 B 的鎖」
-            did2 = started()
-            lock2 = state_file(cwd, did2).with_suffix(".lock")
-            a_ctx = _locked(cwd, did2)
-            a_ok = a_ctx.__enter__()
-            os.utime(lock2, (old_t, old_t))
-            b_ctx = _locked(cwd, did2)
-            b_ok = b_ctx.__enter__()
-            a_ctx.__exit__(None, None, None)  # A 先收尾
-            assert a_ok and b_ok and lock2.exists(), "3E 舊持有者收尾不得刪掉新持有者的鎖"
-            b_ctx.__exit__(None, None, None)
-            assert not lock2.exists(), "3E 新持有者收尾要釋放"
             # 3F 同一個 dispatch_id 的第二次派發被拒（排他建立）
             did3 = started()
             try:
@@ -1959,18 +1886,6 @@ def _self_check() -> int:
             out, _c = run("status")
             assert any(x["dispatch_id"] == "review-empty0001" and x["state"] == "corrupt" for x in out["dispatches"]) and "review-empty0001" in out["open"], "3I"
             state_file(cwd, "review-empty0001").unlink()
-            # 3J 鎖：持有者程序已死 → 馬上接手（不必等 30 分鐘）；持有者還活著且鎖新 → BUSY
-            did = started()
-            lock = state_file(cwd, did).with_suffix(".lock")
-            dead = subprocess.Popen([sys.executable, "-c", "pass"])
-            dead.wait()
-            lock.write_text(json.dumps({"token": "dead", "pid": dead.pid}), encoding="utf-8")
-            with _locked(cwd, did) as ok_dead:
-                assert ok_dead, "3J 持有者已死要能接手"
-            lock.write_text(json.dumps({"token": "alive", "pid": os.getpid()}), encoding="utf-8")
-            with _locked(cwd, did) as ok_alive:
-                assert not ok_alive, "3J 持有者活著、鎖又新，要回 BUSY"
-            lock.unlink()
             # 3K 橋接內層 TimeoutExpired（ego-browser 的逾時字串）＝送出狀態未知
             script["send"] = {"status": "error", "error": "Command '['ego-browser', 'nodejs']' timed out after 600 seconds"}
             out, code = run("dispatch")
@@ -2003,35 +1918,6 @@ def _self_check() -> int:
                 out, _c = run("status")
                 assert any(x["dispatch_id"] == "review-shape0001" and x["state"] == "corrupt" for x in out["dispatches"]), bad_state
             state_file(cwd, "review-shape0001").unlink()
-            # 3P 鎖：空鎖（建立後被殺）過 LOCK_EMPTY_S 可接手；壞內容與怪 pid 不崩
-            did = started()
-            lock = state_file(cwd, did).with_suffix(".lock")
-            lock.write_text("", encoding="utf-8")
-            old_t = time.time() - LOCK_EMPTY_S - 5
-            os.utime(lock, (old_t, old_t))
-            with _locked(cwd, did) as ok_e:
-                assert ok_e, "3P 空鎖要能接手"
-            for body_ in ("[]", "null", json.dumps({"token": "t", "pid": 10 ** 12}), json.dumps({"token": "t", "pid": "x"})):
-                lock.write_text(body_, encoding="utf-8")
-                with _locked(cwd, did) as ok_x:
-                    assert ok_x in (True, False)  # 不崩即可；活著判不出來時回 BUSY 是安全的
-                lock.unlink(missing_ok=True)
-            # 3Q 多行程搶接手：死 pid 的鎖，6 個行程同時搶，任何時刻最多一個持有（序列化接手，沒有 ABA）
-            did = started()
-            lock = state_file(cwd, did).with_suffix(".lock")
-            dead = subprocess.Popen([sys.executable, "-c", "pass"])
-            dead.wait()
-            lock.write_text(json.dumps({"token": "dead", "pid": dead.pid}), encoding="utf-8")
-            log_f = Path(td) / "race.log"
-            worker = ("import sys, time, json\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
-                      "with c._locked(Path(sys.argv[2]), sys.argv[3]) as ok:\n"
-                      "    if ok:\n        t0 = time.time(); time.sleep(0.4); t1 = time.time()\n"
-                      "        open(sys.argv[4], 'a').write(json.dumps([t0, t1]) + '\\n')\n")
-            procs = [subprocess.Popen([sys.executable, "-c", worker, str(Path(__file__).parent), td, did, str(log_f)]) for _ in range(6)]
-            for p_ in procs:
-                p_.wait()
-            spans = sorted(json.loads(l_) for l_ in log_f.read_text(encoding="utf-8").splitlines()) if log_f.exists() else []
-            assert spans and all(spans[i][1] <= spans[i + 1][0] + 0.001 for i in range(len(spans) - 1)), f"3Q 持有區間重疊：{spans}"
             # 3R 補證意圖中斷（intent）→ 逾時 → --retry：世代驗證條件仍在（舊世代回覆不能繞過）
             did = started()
             rd("r90", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
@@ -2062,6 +1948,49 @@ def _self_check() -> int:
             winner = json.loads(state_file(cwd, did5).read_text(encoding="utf-8"))["request"]["who"]
             assert winner in {str(i_) for i_ in range(6)} and not list((cdir(cwd) / "web").glob("*.new-*")), "3S 暫存檔要清乾淨"
             state_file(cwd, did5).unlink()
+            # 3x 作業系統鎖：持有者行程在，別人拿到 BUSY；持有者被強殺，作業系統立刻釋放（不必等任何逾時）
+            holder_code = ("import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
+                           "with c._locked(Path(sys.argv[2]), sys.argv[3]) as ok:\n    print('GOT' if ok else 'NO', flush=True)\n    time.sleep(60)\n")
+            did_l = "review-oslock001"
+            holder = subprocess.Popen([sys.executable, "-c", holder_code, str(Path(__file__).parent), td, did_l], stdout=subprocess.PIPE, text=True)
+            assert holder.stdout.readline().strip() == "GOT", "3x 持有者要拿到鎖"
+            with _locked(cwd, did_l) as ok_b:
+                assert not ok_b, "3x 持有者還活著，別人要 BUSY"
+            out_b, code_b = run("dispatch", dispatch_id=did_l)
+            assert out_b["outcome"] == "BUSY" and code_b == 3, "3x dispatch 也受同一把鎖約束"
+            holder.kill()
+            holder.wait()
+            with _locked(cwd, did_l) as ok_c:
+                assert ok_c, "3x 持有者被強殺後要立刻能拿到鎖"
+            # 3Q 6 個行程同時搶同一把鎖，各自重試到拿到為止：任何時刻最多一個持有者，且全部成功結束
+            did_q = "review-oslock002"
+            log_q = Path(td) / "race2.log"
+            worker_code = ("import sys, time, json\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
+                           "end = time.time() + 30\nwhile time.time() < end:\n"
+                           "    with c._locked(Path(sys.argv[2]), sys.argv[3]) as ok:\n"
+                           "        if ok:\n            t0 = time.time(); time.sleep(0.15); t1 = time.time()\n"
+                           "            open(sys.argv[4], 'a').write(json.dumps([t0, t1]) + '\\n')\n            sys.exit(0)\n"
+                           "    time.sleep(0.01)\nsys.exit(3)\n")
+            ps = [subprocess.Popen([sys.executable, "-c", worker_code, str(Path(__file__).parent), td, did_q, str(log_q)]) for _ in range(6)]
+            codes = [p_.wait() for p_ in ps]
+            spans = sorted(json.loads(l_) for l_ in log_q.read_text(encoding="utf-8").splitlines())
+            assert codes == [0] * 6 and len(spans) == 6, (codes, len(spans))
+            assert all(spans[k][1] <= spans[k + 1][0] + 0.001 for k in range(5)), f"3Q 持有區間重疊：{spans}"
+            # 3T 真實檔名 TODO／00／NONE 若查得到（blob 存在）不是占位值；查不到才依占位值規則擋
+            real_ok = lambda repo_, s_, p_, ln_=None: "ok"
+            assert validate(dict(r, findings=[good_finding(evidence=ev(path="TODO"))]), req, real_ok) == [], "3T 查得到的 TODO 不誤殺"
+            assert validate(dict(r, findings=[good_finding(evidence=ev(path="00"))]), req, real_ok) == [], "3T 查得到的 00 不誤殺"
+            assert "finding_evidence_path_placeholder" in validate(dict(r, findings=[good_finding(evidence=ev(path="TODO"))]), req, lambda *a_: None), "3T 查不到的 TODO 要擋"
+            # 3U human_turns 形狀不對：不 fail-open，COMPLETE 但 warnings 揭露
+            did = started()
+            script["read"] = {"status": "ok", "fresh": True, "reply_id": "r95", "human_turns": "abc", "reply_text": reply(rq(did))}
+            out, code = col(did)
+            assert out["outcome"] == "COMPLETE" and "human_turns_malformed" in out["warnings"], out
+            # 3V 橋接錯誤字串含孤立 surrogate：不卡死
+            did = started()
+            script["read"] = {"status": "handoff", "error": "challenge\ud83d"}
+            out, code = col(did)
+            assert out["outcome"] == "UNAVAILABLE" and load_state(cwd, did)["finished"], out
             # 3o status：未收的派發列為 open，收尾前用它確認沒有已派未收的第三席
             did_open = started()
             out, _ = run("status")
@@ -2219,12 +2148,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         out, code = {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement,
                      "status": cmd_status, "probe": cmd_probe}[a.cmd](a)
-    except (SeatEnvError, OSError, ValueError) as exc:  # ValueError 含 state 損毀的 JSONDecodeError
+    except (SeatEnvError, OSError, ValueError, AttributeError, KeyError, TypeError) as exc:  # ValueError 含 state 損毀的 JSONDecodeError；形狀不對的 state 也算環境故障
         out, code = {"outcome": "ENV_ERROR", "error": str(exc)}, 3  # 環境故障：照席位不可用處理（降級）
     except SeatError as exc:
         out, code = {"outcome": "ERROR", "error": str(exc)}, 4  # 呼叫端參數／前置條件錯誤，不是席位故障：不降級、修了重跑
     sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps(out, ensure_ascii=False))
+    print(json.dumps(_clean(out), ensure_ascii=False))  # 最後一道：任何輸出都不能因孤立 surrogate 編碼失敗
     return code
 
 

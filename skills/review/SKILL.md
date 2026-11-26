@@ -1,7 +1,7 @@
 ---
 name: review
 description: 對計畫或實作做異質對抗式審查；所有要求席位通過才可提前放行，供 plan 自動迴圈使用。
-argument-hint: '[--arm {auto|codex|gemini|claude|chatgpt|both}] [--prompt-limit N]'
+argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--prompt-limit N]'
 ---
 
 # sle / review
