@@ -140,9 +140,9 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--prompt-limit` 調整），超過回 exit 3；gemini 臂另有 16000 字元預檢（prompt 走命令列參數，撞作業系統長度限制），muse 不放寬這一條。
 
-## 第三席：網頁席位（預設 ChatGPT）
+## 第三席：網頁席位（ChatGPT，指定才派）
 
-第三個獨立審查席，**預設不派，只有使用者特別指定（口頭要求加派，或 `--arm <網頁席位名>`）才派**；派出後 review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝預設派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+第三個獨立審查席，**預設不派，只有使用者特別指定（口頭要求加派，或 `--arm <網頁席位名>`）才派**；派出後 review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝多個席位被同時指定時的派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
@@ -172,7 +172,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
 | `RESULT_LOST`（exit 3） | 席位其實做完，但中斷後報告原文重建不了（`SLE_COUNCIL_TRACE=0` 且橋接已不回該則） | 當作第三席失敗，走降級或重派新對話；log 有終態紀錄但沒有可用結論 |
 | `RETRY_LATER`（exit 3） | 補證送出遇 HTTP 429／5xx（發生在橋接送出之前），什麼都沒送出，轉移已退回（逾時、無輸出這類「送出狀態未知」的錯誤改視同已送出未確認，回 `SENT`＋`send_unconfirmed`，不會要你原樣重跑） | 稍後把同一個 `supplement` 原樣重跑；派發沒有終結 |
-| `BUSY`（exit 3） | 同一派發另一個 `collect`／`supplement` 正在跑（dispatch／collect／supplement 共用一把作業系統管理的跨行程鎖，鎖綁在持有者行程上：持有者怎麼死，作業系統都會立刻釋放，沒有過期接手或 pid 判定） | 等它做完再跑，不要並行；強殺後馬上就能重跑。`holder_pid` 是持有者的 pid（診斷用）；持有者卡住不放時，確認那個行程是不是真在做事再 kill，鎖會立刻釋放 |
+| `BUSY`（exit 3） | 同一派發另一個 `collect`／`supplement` 正在跑（dispatch／collect／supplement 共用一把作業系統管理的跨行程鎖，鎖綁在持有者行程上：持有者怎麼死，作業系統都會立刻釋放，沒有過期接手或 pid 判定；上次被強殺留下的橋接孤兒行程是另一種 BUSY，見下方「橋接限制」） | 等它做完再跑，不要並行；強殺後這把鎖馬上就能重跑（橋接孤兒行程另有守門，見「橋接限制」）。`holder_pid` 是持有者的 pid（診斷用）；持有者卡住不放時，確認那個行程是不是真在做事再 kill，鎖會立刻釋放 |
 | `ERROR`（exit 4） | **呼叫端**參數或前置條件錯誤（沒推送、cwd 不對、dispatch_id 重複、席位未登記…），不是席位故障 | 修好重跑；**不降級、不補位** |
 | `ENV_ERROR`（exit 3） | 環境故障（fetch 逾時、檔案或 state 損毀） | 當席位不可用走降級；state 損毀要先看是不是殘檔 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計；結論取不到（上次輸出前被中斷）時加 `collect --replay` 重播 |

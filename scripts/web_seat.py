@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""web_seat.py — council 網頁席位的共同入口。
 
-席位名單的唯一正本是 council_shared.WEB_SEATS（順序即預設派發順序）。技能與 council.md 只說
+席位名單的唯一正本是 council_shared.WEB_SEATS（順序即多個席位被同時指定時的派發順序）。技能與 council.md 只說
 「對每個可用的網頁席位走這個入口」，不點名 provider；新增、替換或移除網頁席位＝改登記表一行
 加一支 scripts/<seat>_seat.py，不必改技能。
 

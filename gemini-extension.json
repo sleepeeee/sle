@@ -1,5 +1,5 @@
 {
   "name": "sle",
-  "version": "0.8.148",
-  "description": "v0.8.148：SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂＋ChatGPT 網頁第三席）、連帶影響掃描（drift-hunt）、實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。"
+  "version": "0.8.149",
+  "description": "v0.8.149：SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，使用者指定時可加派 ChatGPT 網頁席）、連帶影響掃描（drift-hunt）、實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。"
 }
