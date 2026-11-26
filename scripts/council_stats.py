@@ -68,6 +68,7 @@ def summarize(recs: list[dict]) -> dict:
                  "duplicates": [], "no_hash_calls": 0}
     seen: Counter = Counter()
     for r in recs:
+        if r.get("shared_row"): continue  # 合併派發的第二筆列：同一次實體呼叫只計一次
         if r.get("status") == "blocked":
             out["blocked"][(r.get("arm"), r.get("blocked_reason", "unknown"))] += 1
             continue

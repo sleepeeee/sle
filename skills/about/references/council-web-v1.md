@@ -10,7 +10,7 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 |---|---|
 | `protocol` | 固定 `sle-council-web/v1` |
 | `dispatch_id` | 唯一、不可重用 |
-| `command` | `review`／`drift_hunt`／`muse` |
+| `command` | `review`／`drift_hunt`／`muse`／`review+drift_hunt`（合併派發：一則訊息要兩份結果，見下方「合併派發」） |
 | `target_repo` | 被審 GitHub 倉庫 `owner/name` |
 | `head_sha` | 40 位完整 SHA，必須已推送 |
 | `base_sha` | 比較基準 SHA；無則 null |
@@ -19,10 +19,29 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 | `authorized_repos` | 額外授權讀取的倉庫與各自 SHA（`repo`、`sha`） |
 | `phase` | 首輪一律 `independent`；`cross_review` 只能用補充訊息在首輪 COMPLETE 之後開一次 |
 | `prior_response_id` | 同派發續審時關聯前一則回覆 |
+| `continuation` | 只在延續輪出現且為 `true`（接續同一個對話的後續輪，見下方「延續輪」）；非延續輪的請求沒有這欄 |
+| `prior_dispatch_id` | 延續輪才有：前一個派發的 `dispatch_id`；與 `prior_response_id`（同派發補證）分工不同 |
 
 **授權配對**：席位引用的證據與契約，其 `(repo, sha)` 必須落在 {`target_repo`@`head_sha`、`target_repo`@`base_sha`、`sle_repo`@`sle_sha`、`authorized_repos` 各項} 之內。
 
 補證與交叉辯論用 `SLE_COUNCIL_SUPPLEMENT`，同 `dispatch_id`、同 SHA，另帶 `supplement_id`（`<dispatch_id>-s<序號>`）與 `phase`；席位必須在回程原值回顯 `supplement_id`。head 或契約 SHA 變了一律新 `dispatch_id`。
+
+## 延續輪（continuation）
+
+請求帶 `continuation: true` 與 `prior_dispatch_id` 時，這則請求是同一個 ChatGPT 對話裡**同一變更的後續輪**（同 `change`、同 `target_repo`；`dispatch_id` 是新的，`head_sha` 可以不同）。你已經看過上一輪的結論，這一輪**不是盲審**，也不當獨立證據。回覆規則：
+
+- 回程頂層（合併派發時也是頂層 envelope）要有 `continuation: true`，且 `reviewer.independence` 必須是 `continued-conversation`；**這一派發的每一次回覆都一樣**，含補證與 `cross_review`。缺或不符＝`INVALID`。
+- 沒有 `continuation` 的請求（非延續輪）：回程不得自稱 `continuation: true`，也不新增任何必填欄位（`independence` 照原樣自報）。
+- 其餘驗證（SHA 回顯、授權配對、證據行號）與首輪完全相同；不得把上一輪已回覆過的內容重貼當作本輪回程（`dispatch_id` 對不上一律不收）。
+
+## 合併派發（`command` 為 `review+drift_hunt`）
+
+一則訊息要兩份結果。回程是共同 envelope（身分欄位原值回顯，`command` 回顯 `review+drift_hunt`；`status`、`reviewer`，以及延續輪的 `continuation` 放這裡）加 `results`：
+
+- `results.review`：與單獨 `review` 的回程相同的 component 欄位（`status`、`contracts_read`、`coverage`、`evidence_requests`、`report_markdown`、`score`、`verdict`、`findings`）。
+- `results.drift_hunt`：與單獨 `drift_hunt` 的回程相同（`score`、`verdict` 為 null，COMPLETE 的 `strategic_findings` 必填）。
+
+caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單獨命令的規則；envelope 上的 `score`、`verdict`、`report_markdown` 不會被當成任何 component 的內容。**兩個 component 都 `COMPLETE` 才算 `COMPLETE`**；任一為 `NEED_EVIDENCE` 或 `INCOMPLETE`，整份當 `INCOMPLETE`；任一驗證不合格＝`INVALID`（`reason` 寫明是哪個 component）。v1 不支援合併派發的補證（`SLE_COUNCIL_SUPPLEMENT`），要重來就重派。
 
 ## 回程（席位 → 主代理）
 
@@ -31,7 +50,9 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 | 欄位 | 說明 |
 |---|---|
 | `status` | `COMPLETE`／`NEED_EVIDENCE`／`INCOMPLETE`；只代表席位做完與否，不代表放行 |
-| `reviewer` | `host`、`model`（非空字串，自報）、`independence` |
+| `reviewer` | `host`、`model`（非空字串，自報）、`independence`（延續輪必須是 `continued-conversation`） |
+| `continuation` | 延續輪每次回覆都必須是 `true`；非延續輪不得是 `true` |
+| `results` | 只有合併派發：`results.review`、`results.drift_hunt` 兩個 component（見上方「合併派發」） |
 | `contracts_read` | 實際讀取的契約引用物件陣列（`repo`、`sha`、`path`）；COMPLETE 必填，且必須含 `sle_repo`@`sle_sha` 的引用 |
 | `coverage` | COMPLETE 必填：`checked`（非空字串陣列，每項不得是占位值：空白、純標點、同字元重複、`N/A`／`TBD`／`none`／`無`／`暫無資料`／`待補`…，或整串都由占位值組成如 `N/A / N/A`；短但有意義的 `src`、`契約` 可以）、`not_checked`、`limitations`（字串陣列，可空） |
 | `evidence_requests` | NEED_EVIDENCE 時必填非空，列出要什麼與為什麼 |
@@ -47,4 +68,4 @@ muse 的假說、替代方案等其他欄位不在驗證範圍，原樣經 `extr
 
 ## caller 側的驗證（chatgpt_seat.py 負責，不信席位自報）
 
-回程不合格＝`INVALID`，不進 verdict：沒有或有重複的合法 JSON 區塊、`dispatch_id` 不符（串錯對話或過期回覆）、身分欄位回顯不符、`status` 不合法、COMPLETE 卻缺契約引用或覆蓋範圍、引用不在授權配對內或 `path` 查不到、review 的 `severity` 不合法或 Critical／Major 缺合法行號、review 的 `score`≥7 卻列了 Critical、非 review 帶了 `score` 或 `verdict`、`supplement_id` 不符。**這證明的是回程有結構、引用查得到，不是席位真的讀懂**；抽查引用是否支持結論仍是主代理的事。完成與否、補證次數上限（2）、收集期限（逾期仍 pending 才記 `unavailable`，逾期才讀到的完整回程照收並標 `late`）與重複回覆都由 caller 判斷，席位只負責回報。
+回程不合格＝`INVALID`，不進 verdict：沒有或有重複的合法 JSON 區塊、`dispatch_id` 不符（串錯對話或過期回覆）、身分欄位回顯不符、`status` 不合法、COMPLETE 卻缺契約引用或覆蓋範圍、引用不在授權配對內或 `path` 查不到、review 的 `severity` 不合法或 Critical／Major 缺合法行號、review 的 `score`≥7 卻列了 Critical、非 review 帶了 `score` 或 `verdict`、`supplement_id` 不符、延續輪缺 `continuation: true` 或 `reviewer.independence` 不是 `continued-conversation`（每次回覆都驗）、非延續輪自稱 `continuation: true`、合併派發缺 `results` 或任一 component 不合格（`reason` 寫 component 名）。**這證明的是回程有結構、引用查得到，不是席位真的讀懂**；抽查引用是否支持結論仍是主代理的事。完成與否、補證次數上限（2）、收集期限（逾期仍 pending 才記 `unavailable`，逾期才讀到的完整回程照收並標 `late`）與重複回覆都由 caller 判斷，席位只負責回報。

@@ -11,12 +11,18 @@ council.py 不起子行程跑它；主代理經本檔（或共同入口 web_seat
 本檔不複製它，只以子行程呼叫；找不到橋接＝席位不可用，照既有降級階梯處理。
 
 子指令（輸出一行 JSON；`outcome` 是給主代理看的結論）：
-  dispatch   固定 SHA 組請求、新對話送出、記 dispatch_start
+  dispatch   固定 SHA 組請求、送出、記 dispatch_start；預設新對話，--continue-from <前一個 dispatch_id> 在條件成立時
+             接續同一個對話（新 dispatch_id、標「延續審查」；任一條件不成立退回新對話並在 warnings 寫原因）；
+             --command review+drift_hunt 以一則訊息要兩份結果（兩個 component 都 COMPLETE 才 COMPLETE）
   collect    讀回、驗證、先落地再 ack、寫 log／trace；PENDING 時再呼叫一次
   supplement NEED_EVIDENCE 時同對話同 dispatch_id 補證；獨立首輪 COMPLETE 後可開一次 cross_review
   status     列出本 cwd 的派發與各自狀態（收尾前確認沒有已派未收的第三席）
   probe      橋接是否可用（web_seat.py list 用）
-outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPUT／UNAVAILABLE／DUPLICATE／ACK_PENDING
+outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPUT／UNAVAILABLE／DUPLICATE／ACK_PENDING／RETRY_LATER
+
+讀取節流：橋接設定（一個帳號）共用一份冷卻檔 ~/.chatgpt-consult/sle-cooldown.chatgpt.json（SLE_WEB_COOLDOWN_DIR 可覆寫）。
+會呼叫橋接的操作（collect 的 read、supplement／dispatch 的 send、需橋接的 replay）先過冷卻：冷卻中 collect／replay 回
+PENDING＋retry_at，supplement／dispatch 回 RETRY_LATER（未送出）；暫時性錯誤（429／5xx／逾時）以帶 jitter 的指數退避延長冷卻。
 退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝席位沒給出可用結果（INCOMPLETE／INVALID／UNAVAILABLE／ENV_ERROR，需降級）或需稍後重跑
 （RETRY_LATER、BUSY、ACK_PENDING：重跑即可，不是降級）；4＝呼叫端參數或前置條件錯誤（ERROR，不是席位故障，不降級）。
 COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:review 的三值規則與呼叫方決定。
@@ -31,7 +37,9 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -44,7 +52,10 @@ from pathlib import Path
 PROTOCOL = "sle-council-web/v1"
 PLUGIN = "SLE Council Reviewer"
 SEAT = "chatgpt"
-COMMANDS = {"review": "review", "drift_hunt": "drift_hunt", "drift-hunt": "drift_hunt", "muse": "muse"}
+COMPOSITE = "review+drift_hunt"
+COMPONENTS = ("review", "drift_hunt")
+COMMANDS = {"review": "review", "drift_hunt": "drift_hunt", "drift-hunt": "drift_hunt", "muse": "muse", COMPOSITE: COMPOSITE}
+CONTINUABLE = ("review", "drift_hunt", COMPOSITE)  # muse 永不接續也不被接續
 STATUSES = ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE")
 ECHO = ("protocol", "dispatch_id", "command", "target_repo", "base_sha", "head_sha", "sle_repo", "sle_sha", "phase")
 REQUIRED = ECHO + ("status", "reviewer", "contracts_read", "coverage", "evidence_requests",
@@ -64,6 +75,9 @@ TRANSIENT = re.compile(r"^(http_(429|5\d\d)|bridge_timeout|bridge_no_json|ego �
 BRIDGE_RELATIVE = "chatgpt-web-consult/scripts/gpt_consult.py"
 BRIDGE_ROOTS = (".claude/skills", ".agents/skills", ".gemini/config/skills")
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+# 讀取節流（未驗證的暫定值，可逆；單處定義）
+COOL_BASE_S, COOL_CAP_S, MIN_GAP_S = 60, 600, 30
+CHAIN_MAX_BYTES = 600_000  # 同一個對話累計送出＋收回的位元組上限（保守啟發式，未驗證；不掃回覆文字找 context-full 字串）
 
 
 class SeatError(Exception):
@@ -331,6 +345,13 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
     rv = resp.get("reviewer")
     if not (isinstance(rv, dict) and _str(rv.get("model")) and not _placeholder(rv.get("model"))):
         bad.append("reviewer_model_missing")
+    if req.get("continuation", False):  # 舊 state 的 request 沒這欄；延續輪的每一次回覆（含補證、cross_review）都要維持
+        if resp.get("continuation") is not True:
+            bad.append("continuation_not_echoed")
+        if not (isinstance(rv, dict) and rv.get("independence") == "continued-conversation"):
+            bad.append("independence_not_continued")
+    elif resp.get("continuation") is True:
+        bad.append("continuation_claimed_without_request")
     if not _str(resp.get("report_markdown")):
         bad.append("report_empty")
     allowed = allowed_pairs(req)
@@ -385,6 +406,61 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
     if status == "NEED_EVIDENCE" and not (isinstance(er, list) and er and all(_nonempty(x) for x in er)):
         bad.append("need_evidence_without_requests")
     return list(dict.fromkeys(bad))
+
+
+def validate_composite(resp: dict, req: dict, check_ref=None) -> list[str]:
+    """合併派發：頂層 envelope 以合併 command 驗回顯（不信任它的 status，狀態由 component 重算），
+    再對每個 component 的「白名單 envelope 鍵＋該 component 欄位」副本呼叫既有 validate()；
+    頂層誤帶的 score／verdict／report_markdown 不會進任何 component。"""
+    bad = [f"missing:{k}" for k in ECHO + ("status",) if k not in resp]
+    bad += [f"echo_mismatch:{k}" for k in ECHO if k in resp and resp[k] != req.get(k)]
+    res = resp.get("results")
+    if not isinstance(res, dict):
+        return list(dict.fromkeys(bad + ["missing:results"]))
+    rv = resp.get("reviewer")
+    if not (isinstance(rv, dict) and _str(rv.get("model")) and not _placeholder(rv.get("model"))):
+        bad.append("reviewer_model_missing")  # 共同 envelope 的 reviewer 必填：flatten／log 讀的是頂層 reviewer，不能讓 component 各帶各的蒙混
+    if req.get("continuation", False):
+        if resp.get("continuation") is not True:
+            bad.append("continuation_not_echoed")
+        if not (isinstance(rv, dict) and rv.get("independence") == "continued-conversation"):
+            bad.append("independence_not_continued")
+    elif resp.get("continuation") is True:
+        bad.append("continuation_claimed_without_request")
+    for name in COMPONENTS:
+        comp = res.get(name)
+        if not isinstance(comp, dict):
+            bad.append(f"{name}:missing_component")
+            continue
+        sub = {k: resp[k] for k in ECHO + ("continuation", "reviewer") if k in resp}
+        sub.update(comp)
+        sub["command"] = name
+        sub["reviewer"] = resp.get("reviewer")  # component 不得覆寫共同 envelope 的 reviewer
+        bad += [f"{name}:{p}" for p in validate(sub, dict(req, command=name), check_ref)]
+    return list(dict.fromkeys(bad))
+
+
+def flatten(resp: dict) -> dict:
+    """驗證通過後把合併回程攤平成單一回程（finish／make_out／replay 都只認頂層欄位）；兩個 component 都 COMPLETE 才 COMPLETE。
+    report 依序串接、score／verdict 取 review、findings 合併並標 component、strategic_findings 取 drift_hunt。"""
+    rv, dh = resp["results"]["review"], resp["results"]["drift_hunt"]
+    lst = lambda c, k: c.get(k) if isinstance(c.get(k), list) else []
+    cov = lambda k: [x for c in (rv, dh) for x in (c.get("coverage", {}).get(k, []) if isinstance(c.get("coverage"), dict) else [])]
+    out = dict(resp)
+    out.update(
+        status="COMPLETE" if rv.get("status") == dh.get("status") == "COMPLETE" else "INCOMPLETE",
+        report_markdown="## review\n\n" + str(rv.get("report_markdown", "")) + "\n\n## drift_hunt\n\n" + str(dh.get("report_markdown", "")),
+        score=rv.get("score"), verdict=rv.get("verdict"),
+        findings=[dict(f, component=n) if isinstance(f, dict) else f for n, c in (("review", rv), ("drift_hunt", dh)) for f in lst(c, "findings")],
+        strategic_findings=dh.get("strategic_findings"),
+        coverage={k: cov(k) for k in ("checked", "not_checked", "limitations")},
+        contracts_read=lst(rv, "contracts_read") + lst(dh, "contracts_read"),
+        evidence_requests=lst(rv, "evidence_requests") + lst(dh, "evidence_requests"))
+    return out
+
+
+def check_response(resp: dict, req: dict, check_ref=None) -> list[str]:
+    return (validate_composite if req.get("command") == COMPOSITE else validate)(resp, req, check_ref)
 
 
 def build_request(a: argparse.Namespace) -> dict:
@@ -470,8 +546,12 @@ def load_state(cwd: Path, did: str) -> dict:
             time.sleep(0.02 * (i + 1))
     for k, v in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
                  ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
-                 ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None)):
-        st.setdefault(k, v)  # 向下相容：舊版程式建立的狀態檔沒有這些欄位
+                 ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None),
+                 ("read_stats", {"read": 0, "r429": 0, "r5xx": 0, "timeout": 0, "waited_s": 0}), ("send_state", None),
+                 ("continues", None), ("successor", None), ("prior_collected", []), ("chain_bytes", None), ("replay_pending", False)):
+        st.setdefault(k, v)  # 向下相容：舊版程式建立的狀態檔沒有這些欄位（chain_bytes 缺值＝未知，不當 0）
+    if isinstance(st.get("log_pending"), dict):  # 舊版 log_pending 是單筆 dict：轉成 list，部署前已存檔的派發仍能補寫 log
+        st["log_pending"] = [st["log_pending"]]
     if isinstance(st.get("finished"), str):  # 舊版 finished 是時間字串
         st["finished"] = {"ts": st["finished"], "status": "unknown", "outcome": "", "phase": ""}
     return st
@@ -514,13 +594,13 @@ def session_tag() -> str:
     return ""
 
 
-def _build_row(st: dict, **fields) -> dict:
+def _build_row(st: dict, _dup: int = 0, **fields) -> dict:
     """組一列 log（尚未寫檔）。ts 的語意跟 CLI 臂一致＝派發時間（研究帳本用 ts+elapsed_s 當完成時間）；
-    --merge-log 以 ts 去重，所以同派發的列不能共用 ts：起始列用派發時間，其餘列各減 N 微秒（N＝列序號）。"""
+    --merge-log 以 ts 去重，所以同派發的列不能共用 ts：起始列用派發時間（合併派發的第二筆加 1 微秒），其餘列各減 N 微秒（N＝列序號）。"""
     rq = st["request"]
     base = datetime.fromisoformat(st["started"])
     if fields.get("status") == "dispatch_start":
-        ts = base
+        ts = base + timedelta(microseconds=_dup)
     else:
         st["row_n"] = st.get("row_n", 0) + 1
         ts = base - timedelta(microseconds=st["row_n"])
@@ -528,15 +608,37 @@ def _build_row(st: dict, **fields) -> dict:
            "session": st.get("session", ""), "change": rq["change"], "round": rq["round"],
            "dispatch_id": rq["dispatch_id"], "phase": st["expected_phase"], "conv_url": st.get("conv_url"),
            "source": "chatgpt-web", **fields}
+    if rq.get("continuation"):
+        rec.update(continuation=True, prior_dispatch_id=rq.get("prior_dispatch_id"))
     if fields.get("status") != "dispatch_start":
         rec.setdefault("finished_at", now())
+        rs = st.get("read_stats") or {}
+        rec.setdefault("reads", rs.get("read", 0))
+        rec.setdefault("r429", rs.get("r429", 0))
     return rec
 
 
+def _build_rows(st: dict, reply_id: str | None = None, **fields) -> list[dict]:
+    """合併派發按 component 各寫一筆（command 分別是 review、drift_hunt；ts 各異、終態列各帶真實 elapsed_s），
+    第二筆標 shared_row（有回覆時另帶 shared_reply）；council_stats 只略過 shared_row。單一命令＝一筆，與舊行為相同。"""
+    comps = st["request"]["command"].split("+")
+    if len(comps) == 1:
+        return [_build_row(st, **fields)]
+    rows = []
+    for i, c in enumerate(comps):
+        f = dict(fields, command=c)
+        if reply_id:
+            f.update(reply_id=reply_id) if i == 0 else f.update(shared_reply=reply_id)
+        if i:
+            f["shared_row"] = True
+        rows.append(_build_row(st, _dup=i, **f))
+    return rows
+
+
 def _flush_log(cwd: Path, st: dict) -> None:
-    """把 state 裡待寫的 log 列補寫進 log.<seat>.jsonl（以 ts 去重，所以重做是冪等的）。"""
-    rec = st.get("log_pending")
-    if not rec:
+    """把 state 裡待寫的 log 列（list）補寫進 log.<seat>.jsonl（以 ts 去重，所以重做是冪等的）。"""
+    recs = st.get("log_pending")
+    if not recs:
         return
     d = cdir(cwd)
     d.mkdir(parents=True, exist_ok=True)
@@ -547,19 +649,21 @@ def _flush_log(cwd: Path, st: dict) -> None:
             seen.add(json.loads(line).get("ts"))
         except ValueError:
             continue
-    if rec["ts"] not in seen:
-        with p.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with p.open("a", encoding="utf-8") as f:
+        for rec in recs:
+            if rec["ts"] not in seen:
+                seen.add(rec["ts"])
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     st["log_pending"] = None
     save_state(cwd, st)
 
 
-def log_row(cwd: Path, st: dict, **fields) -> dict:
-    rec = _build_row(st, **fields)
-    st["log_pending"] = rec
-    save_state(cwd, st)
+def log_row(cwd: Path, st: dict, **fields) -> list[dict]:
+    recs = _build_rows(st, **fields)
+    st["log_pending"] = recs
+    save_state(cwd, st)  # 一次原子存檔：兩筆一起落地，崩潰後補寫才完整
     _flush_log(cwd, st)
-    return rec
+    return recs
 
 
 def trace_enabled() -> bool:
@@ -614,8 +718,10 @@ def make_out(st: dict, resp: dict | None, fin: dict | None = None) -> dict:
     model = ((resp or {}).get("reviewer") or {}).get("model") or ""
     out = {"outcome": fin["outcome"], "dispatch_id": st["request"]["dispatch_id"], "conv_url": st.get("conv_url"),
            "reason": fin["reason"], "model": model, "log_status": fin["log_status"], "phase": fin["phase"], **fin["extra"]}
+    if st["request"].get("continuation"):  # 「延續審查」標示放在輸出 JSON／log，不改 report_markdown（replay 以原文 sha256 核對）
+        out.update(continuation=True, prior_dispatch_id=st["request"].get("prior_dispatch_id"))
     if resp is not None and fin["status"] == "ok":
-        known = set(REQUIRED) | {"strategic_findings", "supplement_id"}
+        known = set(REQUIRED) | {"strategic_findings", "supplement_id", "continuation", "prior_dispatch_id", "results"}
         out.update(score=resp.get("score"), verdict=resp.get("verdict"), findings=resp.get("findings"),
                    strategic_findings=resp.get("strategic_findings"), coverage=resp.get("coverage"),
                    report_markdown=verdict_text(resp), contracts_read=resp.get("contracts_read"),
@@ -635,12 +741,13 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
     cross = st["expected_phase"] == "cross_review"
     log_status = ("cross_review_ok" if status == "ok" else "cross_review_failed") if cross else status
     model = ((resp or {}).get("reviewer") or {}).get("model") or ""
-    rec = _build_row(st, status=log_status, exit=code, elapsed_s=elapsed(st), reason=reason,
-                     chars=len(verdict_text(resp)) if resp and status == "ok" else 0,
-                     rungs=[{"rung": 1, "model": model, "status": status, "exit": code}] if model and not cross else [],
-                     model_source="self-reported" if model else "",
-                     independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace,
-                     **({"late": True} if (extra or {}).get("late") else {}))
+    recs = _build_rows(st, reply_id=ack[0] if ack else None, status=log_status, exit=code, elapsed_s=elapsed(st), reason=reason,
+                       chars=len(verdict_text(resp)) if resp and status == "ok" else 0,
+                       rungs=[{"rung": 1, "model": model, "status": status, "exit": code}] if model and not cross else [],
+                       model_source="self-reported" if model else "",
+                       independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace,
+                       **({"late": True} if (extra or {}).get("late") else {}))
+    rec = recs[0]
     fin = {"ts": rec["ts"], "status": status, "outcome": outcome, "phase": st["expected_phase"], "log_status": log_status,
            "reason": reason, "code": code, "extra": extra or {}}
     if cross:
@@ -652,10 +759,149 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
     st["awaiting"], st["pending"], st["last_need"] = "done", None, None
     if ack:
         st["ack_pending"] = {"reply_id": ack[0], "human_ids": ack[1]}
-    st["log_pending"] = rec
+    st["log_pending"] = recs
     save_state(cwd, st)
     _flush_log(cwd, st)
     return make_out(st, resp, fin), code
+
+
+# ---------- 讀取冷卻（一份橋接設定＝一個帳號；跨派發、跨專案共用，不放 web/）----------
+
+
+def _cool_file() -> Path:
+    d = os.environ.get("SLE_WEB_COOLDOWN_DIR", "").strip()
+    return (Path(d) if d else Path.home() / ".chatgpt-consult") / f"sle-cooldown.{SEAT}.json"
+
+
+@contextlib.contextmanager
+def _cool_lock():
+    """有界重試的阻塞 OS 鎖（約 3 秒內每 20ms 重試）；冷卻檔的讀改寫都在它之內。拿不到就 yield False。"""
+    p = _cool_file().with_suffix(".lock")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    end = time.time() + 3
+    while True:
+        with _lock_file(p) as got:
+            if got or time.time() >= end:
+                yield got
+                return
+        time.sleep(0.02)
+
+
+def _f(x) -> float:
+    try:
+        v = float(x or 0)
+        return v if math.isfinite(v) else 0.0  # Infinity／1e999 當損毀值：fail-open 路徑，不讓 _iso 丟 OverflowError
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _cool_load() -> dict:
+    try:
+        c = json.loads(_cool_file().read_text(encoding="utf-8"))
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cool_save(c: dict) -> None:
+    p = _cool_file()
+    tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")  # 暫存檔名唯一
+    tmp.write_text(json.dumps(c), encoding="utf-8")
+    for i in range(6):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            if i == 5:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.02 * (i + 1))
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+_RESERVED = [0.0]  # 本行程最近一次預約的 next_read_at：讀取成功時用它判斷別人有沒有在期間延長冷卻
+
+
+def cooldown_gate() -> tuple[str, str] | None:
+    """check-and-reserve：冷卻中回 (reason, retry_at)；放行回 None 並預約 next_read_at = now + MIN_GAP_S。
+    ponytail: 冷卻檔寫不了（唯讀家目錄等）就放行——節流是保護不是閘門；要更嚴就把 OSError 改成回 cooldown_unavailable。"""
+    t = time.time()
+    try:
+        with _cool_lock() as got:
+            if not got:
+                return "cooldown_lock", _iso(t + MIN_GAP_S)  # 保守：拿不到鎖就當冷卻中
+            c = _cool_load()
+            nr = _f(c.get("next_read_at"))
+            if t < nr:
+                return "cooldown", _iso(nr)
+            c["next_read_at"] = _RESERVED[0] = t + MIN_GAP_S
+            _cool_save(c)
+    except (OSError, SeatEnvError):
+        pass
+    return None
+
+
+def cooldown_update(res: dict | None) -> dict:
+    """橋接 read／send 返回後更新冷卻；回傳要併進輸出的 {retry_at, warnings}。
+    暫時性錯誤（TRANSIENT 全部）：transient_n+1、指數退避 min(CAP, BASE*2**(n-1))*jitter，橋接有 retry_after 取較大者；
+    其他：next_read_at 推到至少 now+MIN_GAP_S，成功讀取只在沒人延長過冷卻時把 transient_n 歸零。
+    CLI 是單次短命行程，沒有跨呼叫的記憶體內延遲：鎖拿不到寫不回時只能警示 cooldown_write_failed。"""
+    res = res or {}
+    is_err = res.get("status") == "error"
+    transient = is_err and bool(TRANSIENT.match(str(res.get("error", ""))))
+    t = time.time()
+    try:
+        with _cool_lock() as got:
+            if not got:
+                raise OSError("cooldown lock busy")
+            c = _cool_load()
+            nr = _f(c.get("next_read_at"))
+            if transient:
+                n = int(_f(c.get("transient_n"))) + 1
+                delay = min(COOL_CAP_S, COOL_BASE_S * 2 ** (n - 1)) * random.uniform(0.75, 1.25)
+                ra = res.get("retry_after")
+                if isinstance(ra, (int, float)) and not isinstance(ra, bool) and ra > 0:
+                    delay = max(ra, delay)
+                c.update(transient_n=n, next_read_at=max(nr, t + delay), last_reason=str(res.get("error", ""))[:80])
+            else:
+                if not is_err and nr <= _RESERVED[0] + 1e-6:
+                    c["transient_n"] = 0
+                c["next_read_at"] = max(nr, t + MIN_GAP_S)
+            _cool_save(c)
+            return {"retry_at": _iso(c["next_read_at"])} if transient else {}
+    except (OSError, SeatEnvError):
+        return {"warnings": ["cooldown_write_failed"], **({"retry_at": _iso(t + COOL_BASE_S)} if transient else {})}
+
+
+def _zero_stats() -> dict:
+    return {"read": 0, "r429": 0, "r5xx": 0, "timeout": 0, "waited_s": 0}
+
+
+def _read_call(st: dict, argv: list[str], timeout: int) -> tuple[dict, dict]:
+    """每一次橋接 read 都走這裡：記 read_stats（不記橋接內部的 fetch），並依結果更新冷卻。"""
+    t0 = time.time()
+    res = _clean(bridge(argv, st["bridge_cwd"], timeout))
+    rs = st.setdefault("read_stats", _zero_stats())
+    rs["read"] += 1
+    rs["waited_s"] = round(rs["waited_s"] + time.time() - t0, 3)
+    err = str(res.get("error", "")) if res.get("status") == "error" else ""
+    m = re.match(r"http_(429|5\d\d)", err)
+    if m:
+        rs["r429" if m.group(1) == "429" else "r5xx"] += 1
+    elif TRANSIENT.match(err):
+        rs["timeout"] += 1  # 逾時、無輸出
+    return res, cooldown_update(res)
+
+
+def _later(did: str, why: tuple[str, str], **kw) -> dict:
+    return {"outcome": "RETRY_LATER", "dispatch_id": did, "reason": why[0], "retry_at": why[1], **kw}
+
+
+def _pending_cool(did: str, why: tuple[str, str]) -> dict:
+    return {"outcome": "PENDING", "dispatch_id": did, "reason": why[0], "retry_at": why[1]}
 
 
 # ---------- 子指令 ----------
@@ -757,9 +1003,11 @@ def _prep(a: argparse.Namespace) -> dict:
         raise SeatError("--cwd 必須是絕對路徑")
     if cwd.resolve() == PLUGIN_ROOT or PLUGIN_ROOT in cwd.resolve().parents or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
         raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")
-    a.dispatch_id = a.dispatch_id or f"{COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"
+    a.dispatch_id = a.dispatch_id or f"{'review-drift' if COMMANDS[a.command] == COMPOSITE else COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"  # + 不在 DID 允許字元內
     if not DID.fullmatch(a.dispatch_id):
         raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
+    if getattr(a, "continue_from", None) and not DID.fullmatch(a.continue_from):
+        raise SeatError("--continue-from 必須是前一個 dispatch_id")
     if state_file(cwd, a.dispatch_id).exists():
         raise SeatError(f"dispatch_id 已用過：{a.dispatch_id}（不可重用；要補證請用 supplement）")
     req = build_request(a)
@@ -777,49 +1025,207 @@ def _prep(a: argparse.Namespace) -> dict:
         warnings.append("sle_sha_push_unverified")  # 契約倉庫不是被審倉庫又沒給本機目錄，查不了
     if a.dispatch_id.endswith((".request", ".lock", ".tmp")):
         raise SeatError("dispatch_id 不可以 .request／.lock／.tmp 結尾（會和暫存檔名混淆）")
-    body = "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2)
+    tail = ""
     if a.context_file:
-        body += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + _read_arg(a.context_file)
+        tail += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + _read_arg(a.context_file)
     attach = _attachments(a)
     if a.inventory_file:
-        body += "\n\n" + _inv(a)
-    return {"req": req, "repo": repo, "warnings": warnings, "body": body, "attach": attach}
+        tail += "\n\n" + _inv(a)
+    return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach}
+
+
+def _mk_body(req: dict, tail: str) -> str:
+    return "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2) + tail
+
+
+def _send_bytes(body: str, attach: list[str]) -> int:
+    """一次送出的位元組：本文 UTF-8 加附件檔案大小（attach 是 ['--attach', 檔...] 或空）。"""
+    return len(body.encode("utf-8")) + sum(Path(f).stat().st_size for f in attach[1:])
+
+
+def send_state_of(st: dict) -> str:
+    """intent→sending→sent／uncertain／not_sent；舊 state 缺值由 finished／send_uncertain 推得（不影響舊流程）。"""
+    if st.get("send_state"):
+        return st["send_state"]
+    if (st.get("finished") or {}).get("status") == "unavailable" and str((st.get("final") or {}).get("reason", "")).startswith("send_"):
+        return "not_sent"
+    return "uncertain" if st.get("send_uncertain") else "sent"
+
+
+def _not_sent(cwd: Path, st: dict, outcome: str) -> None:
+    st.update(send_state="not_sent", send_uncertain=False, awaiting="done",
+              finished={"ts": now(), "status": "not_sent", "outcome": outcome, "phase": "dispatch"})
+    save_state(cwd, st)
+
+
+def _successors(cwd: Path, xid: str, xst: dict, converge: bool = False) -> list[str]:
+    """X 的「有效 successor」：X.successor 指到的，或掃描 web/*.json 找到 continues=X 的派發（涵蓋 Y 已建、X.successor 還沒寫就崩潰），
+    且 send_state != not_sent。intent 且沒有行程持有 Y 的鎖＝確定沒進過橋接（送前崩潰），不算 successor；
+    sending／uncertain／sent 一律算，由 collect 對帳、不得自動解除。預設唯讀；converge=True 且持有 Y 的鎖時才把 intent 收斂成 not_sent。"""
+    ids = {xst["successor"]} if xst.get("successor") else set()
+    for p in (cdir(cwd) / "web").glob("*.json"):
+        if p.name.endswith(".request.json") or p.stem == xid:
+            continue
+        try:
+            if json.loads(p.read_text(encoding="utf-8")).get("continues") == xid:
+                ids.add(p.stem)
+        except (OSError, ValueError, AttributeError):
+            continue
+    live = []
+    for y in sorted(ids):
+        try:
+            ys = load_state(cwd, y)
+        except SeatError:
+            continue  # successor 指到不存在的 state：無效
+        except Exception:
+            live.append(y)  # 壞檔：保守當成有效，不冒險讓兩個派發搶同一個對話
+            continue
+        ss = send_state_of(ys)
+        if ss == "not_sent":
+            continue
+        if ss == "intent":
+            with _locked(cwd, y) as got:
+                if got:
+                    if converge:
+                        _not_sent(cwd, ys, "NOT_SENT")
+                    continue
+        live.append(y)
+    return live
+
+
+def _continue_why(cwd: Path, req: dict, xid: str, xst: dict, sbytes: int) -> str:
+    """--continue-from 的資格（呼叫端須持有 X 的鎖）。回空字串＝可接續；否則回退回新對話的原因。"""
+    rq = xst["request"]
+    if rq["command"] not in CONTINUABLE:
+        return "prior_command_not_continuable"
+    if not req["change"]:
+        return "change_empty"
+    if rq["change"] != req["change"]:
+        return "change_mismatch"
+    if str(rq["target_repo"]).lower() != req["target_repo"].lower():
+        return "target_repo_mismatch"
+    fin, cf = xst.get("finished"), xst.get("cross_final")
+    if not (fin and fin.get("status") == "ok"):
+        return "prior_not_ok"  # unavailable、weak、invalid 不接續：回覆可能還會到
+    if cf and cf.get("status") != "ok":
+        return "prior_cross_failed"
+    if any(xst.get(k) for k in ("ack_pending", "log_pending", "pending", "send_uncertain")):
+        return "prior_unsettled"
+    if not xst.get("conv_url"):
+        return "no_conv_url"
+    if xst.get("topic_unbound"):
+        return "topic_unbound"
+    if _orphan_bridge(cwd, xid):
+        return "orphan_bridge"
+    if _successors(cwd, xid, xst, converge=True):
+        return "has_successor"
+    cb = xst.get("chain_bytes")
+    if cb is None:
+        return "chain_bytes_unknown"  # 缺值＝未知，不當 0
+    if cb + sbytes > CHAIN_MAX_BYTES:
+        return "chain_limit"
+    return ""
+
+
+def _claim_prior(cwd: Path, a: argparse.Namespace, prep: dict, st: dict) -> dict | None:
+    """--continue-from：在 X 的鎖之下（非阻塞，鎖順序先新後舊）檢查資格；成立才改組 req／body、排他建 Y（send_state=intent）、
+    寫 X.successor（commit 點）。回 X 的 state；任一不成立回 None（退回新對話，原因寫進 warnings）。X 的鎖在離開時釋放。"""
+    xid, req, warnings = a.continue_from, prep["req"], prep["warnings"]
+    fb = lambda why: warnings.append(f"continue_fallback:{why}")
+    if req["command"] not in CONTINUABLE:
+        return fb("command_not_continuable")
+    if not state_file(cwd, xid).is_file():
+        return fb("prior_not_found")
+    with _locked(cwd, xid) as got:
+        if not got:
+            return fb("prior_locked")  # 拿不到鎖＝退回新對話，不回 BUSY
+        try:
+            xst = load_state(cwd, xid)
+            cand = dict(req, continuation=True, prior_dispatch_id=xid)  # 資格成立才真的採用；退回新對話不帶 continuation
+            cbody = _mk_body(cand, prep["tail"])
+            sbytes = _send_bytes(cbody, prep["attach"])
+            why = _continue_why(cwd, req, xid, xst, sbytes)
+        except (OSError, ValueError, KeyError, TypeError, SeatError):
+            return fb("prior_unreadable")
+        if why:
+            return fb(why)
+        prep.update(req=cand, body=cbody)
+        st.update(request=cand, topic=xst["topic"], continues=xid, conv_url=xst["conv_url"], chain_bytes=xst["chain_bytes"] + sbytes,
+                  prior_collected=list(dict.fromkeys([*xst.get("prior_collected", []), *xst["collected"]])))
+        create_state_exclusive(cwd, st)
+        xst["successor"] = req["dispatch_id"]
+        save_state(cwd, xst)
+        return xst
+
+
+def _rollback_successor(cwd: Path, xid: str, yid: str) -> None:
+    """Y 確定沒送出：回滾 X.successor。取不到 X 的鎖就算了——Y 的 send_state=not_sent 本身就使 successor 失效。"""
+    with _locked(cwd, xid) as got:
+        if got:
+            xst = load_state(cwd, xid)
+            if xst.get("successor") == yid:
+                xst["successor"] = None
+                save_state(cwd, xst)
 
 
 def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     cwd = Path(a.cwd)
-    req, repo, warnings, body, attach = prep["req"], prep["repo"], prep["warnings"], prep["body"], prep["attach"]
+    req, repo, warnings, attach = prep["req"], prep["repo"], prep["warnings"], prep["attach"]
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
-          "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN)}
-    create_state_exclusive(cwd, st)  # 排他＋完整內容一次落地：輸家不會碰到贏家的任何檔案，也不會留下空 state
+          "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN),
+          "send_state": "intent", "read_stats": _zero_stats(), "continues": None, "successor": None, "prior_collected": [],
+          "chain_bytes": _send_bytes(prep["body"], attach)}
+    xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
+    body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
+    if xst is None:
+        create_state_exclusive(cwd, st)  # 排他＋完整內容一次落地：輸家不會碰到贏家的任何檔案，也不會留下空 state
     msg.parent.mkdir(parents=True, exist_ok=True)
     msg.write_text(body, encoding="utf-8")
-    log_row(cwd, st, status="dispatch_start", phase="dispatch")
-    st["send_uncertain"] = True  # 送出前先記：橋接送出後、存檔前被殺，下次 collect 才不會把自己的請求當成使用者插話
+    fb = [w for w in warnings if w.startswith("continue_fallback")]
+    start = {"status": "dispatch_start", "phase": "dispatch", "chain_bytes": st["chain_bytes"], **({"continue_fallback": fb} if fb else {})}  # log 記每次檢查的 chain_bytes 與是否退回新對話
+    if xst is None:
+        log_row(cwd, st, **start)
+    # 呼叫橋接前先落盤 sending＋send_uncertain：只有 intent 能判確定沒送出；此後任何狀態都視同 uncertain（橋接子行程可能已送完才退出）
+    st["send_state"], st["send_uncertain"] = "sending", True
     save_state(cwd, st)
-    res = _clean(bridge(["send", "--new", "--topic", topic, "--message", str(msg), *attach, "--mention", PLUGIN], str(repo), 660))
-    st["conv_url"] = res.get("conv_url")
+    head = ["send", "--topic", st["topic"]] if xst else ["send", "--new", "--topic", topic]
+    res = _clean(bridge([*head, "--message", str(msg), *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
+    err = str(res.get("error", ""))
+    cool = cooldown_update(res) if res.get("status") == "error" and TRANSIENT.match(err) else {}  # send 階段的 429／5xx／逾時也先更新冷卻
+    if xst and res.get("status") == "human_input":  # 排在 conv_url 判斷之前：只認橋接回傳的 conv_url，不沿用 X 的；不送出、不留起始列
+        st["conv_url"] = res.get("conv_url")
+        _not_sent(cwd, st, "HUMAN_INPUT")
+        _rollback_successor(cwd, a.continue_from, a.dispatch_id)
+        return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": res.get("human_turns"), "continue_from": a.continue_from,
+                "note": "接續前使用者在網頁插話；納入後用新 dispatch_id 重派並帶 --ack-human", "warnings": warnings}, 2
+    res_url = res.get("conv_url")
+    st["conv_url"] = res_url or st.get("conv_url")  # 接續時預設沿用 X 的 conv_url，橋接回傳的優先；所以 send 逾時的 Y 之後也能被接續
+    if xst:
+        log_row(cwd, st, **start)  # 接續路徑專用：結果不是 human_input 才寫，不留幽靈起始列
     if res.get("message_id"):
         st["send_message_id"] = res["message_id"]  # binding_not_saved 時橋接沒記到 seen：之後用 --conv 首讀要以它當基線，不吞插話
+    extra_out = {"continuation": True, "continued_from": a.continue_from} if xst else {}
     if res.get("status") != "sent":
-        err = str(res.get("error", ""))
         unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
-        if st["conv_url"] or unknown:  # 橋接契約：帶 conv_url 的 error＝訊息可能已送出，先 read 對帳，不重派、不判死
-            st["send_uncertain"] = True
+        if res_url or unknown:  # 橋接契約：帶 conv_url 的 error＝訊息可能已送出，先 read 對帳，不重派、不判死
+            st["send_state"], st["send_uncertain"] = "uncertain", True
             save_state(cwd, st)
-            return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
-                    "send_unconfirmed": True, "note": "送達未確認；用 collect 對帳，不要重派", "warnings": warnings}, 0
-        st["send_uncertain"] = False
-        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}")
-    st["send_uncertain"] = False
+            return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
+                    "send_unconfirmed": True, "note": "送達未確認；用 collect 對帳，不要重派", "warnings": warnings, **extra_out}, 0
+        st["send_state"], st["send_uncertain"] = "not_sent", False
+        out_ = finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}", extra=cool or None)
+        if xst:  # 先讓 Y 的 not_sent＋終態落盤，再回滾 X：反過來的話，兩步之間崩潰會讓磁碟上的 Y 還是 sending，X 永遠被鎖住
+            _rollback_successor(cwd, a.continue_from, a.dispatch_id)
+        return out_
+    st["send_state"], st["send_uncertain"] = "sent", False
     save_state(cwd, st)
-    return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": topic,
-            "deadline_min": a.timeout_min or DEFAULT_TIMEOUT_MIN, "warnings": warnings}, 0
+    return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
+            "deadline_min": a.timeout_min or DEFAULT_TIMEOUT_MIN, "warnings": warnings, **extra_out}, 0
 
 
 def _ref(st: dict) -> list[str]:
@@ -871,21 +1277,45 @@ def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
     return out
 
 
+def _replay(cwd: Path, st: dict) -> tuple[dict, int]:
+    """replay 加上 replay_pending 旗標：需橋接重讀卻遇冷卻或暫時性錯誤（回 PENDING）時記下，下一次不帶 --replay 的 collect 自動續播；
+    成功輸出（或確定性的 RESULT_LOST）才清旗標。"""
+    out, code = replay(st)
+    st["replay_pending"] = out["outcome"] == "PENDING"
+    save_state(cwd, st)
+    return out, code
+
+
 def replay(st: dict) -> tuple[dict, int]:
     """已落地的終態重播（ack 補完後回給主代理）：由已存的回覆原文，或（SLE_COUNCIL_TRACE=0）重讀同一則並核對 sha256。
-    報告原文重建不了時不回 COMPLETE：席位其實做完了、但主代理沒拿到結論，回 RESULT_LOST 請重派新對話。"""
+    報告原文重建不了時不回 COMPLETE：席位其實做完了、但主代理沒拿到結論，回 RESULT_LOST 請重派新對話。
+    需要橋接重讀時走冷卻與 TRANSIENT 處理：冷卻或暫時性錯誤回 PENDING＋retry_at，只有確定性的內容不符才 RESULT_LOST。"""
     fin, rep = _last_fin(st), (st["replies"][-1] if st["replies"] else None)
-    resp = None
+    resp, did = None, st["request"]["dispatch_id"]
     if fin["status"] == "ok" and rep:
         text = ""
         if rep.get("saved") and Path(rep["saved"]).is_file():
             text = Path(rep["saved"]).read_text(encoding="utf-8")
         else:
-            res = bridge(["read", *_ref(st), "--wait-min", "0"], st["bridge_cwd"], 240)
-            text = (res.get("reply_text") or "") if res.get("status") == "ok" else ""
+            why = cooldown_gate()
+            if why:
+                return _pending_cool(did, why), 0
+            res, cool = _read_call(st, ["read", *_ref(st), "--wait-min", "0"], 240)
+            if res.get("status") == "pending":  # 回覆還沒好：不是遺失，之後再讀
+                return {"outcome": "PENDING", "dispatch_id": did, "reason": "bridge_pending", **cool}, 0
+            if res.get("status") == "error" and TRANSIENT.match(str(res.get("error", ""))):
+                return {"outcome": "PENDING", "dispatch_id": did, "reason": f"transient_bridge_error:{res.get('error')}", **cool}, 0
+            if res.get("status") != "ok":  # 讀不到（橋接錯誤、交接、選擇器壞掉…）≠ 內容不符：保留重播、之後再讀，不能鎖成 RESULT_LOST／DUPLICATE
+                return {"outcome": "PENDING", "dispatch_id": did, "reason": f"bridge_{res.get('status')}:{res.get('error', '')}", **cool}, 0
+            text = res.get("reply_text") or ""
         if hashlib.sha256(text.encode("utf-8", "replace")).hexdigest() == rep["sha256"]:
-            resp, _ = extract_response(text, st["request"]["dispatch_id"])
+            resp, _ = extract_response(text, did)
             resp = _clean(resp) if resp is not None else None
+            if resp is not None and st["request"]["command"] == COMPOSITE:
+                try:
+                    resp = flatten(resp)  # 與 _collect 同一個函式：重解後攤平，INCOMPLETE 也讀得到 evidence_requests
+                except (KeyError, TypeError, AttributeError):
+                    resp = None
     if fin["status"] == "ok" and resp is None:
         return {"outcome": "RESULT_LOST", "dispatch_id": st["request"]["dispatch_id"], "recovered": True, "phase": fin["phase"],
                 "note": "席位已完成但報告原文未能重建（SLE_COUNCIL_TRACE=0 且橋接已不回該則）；log 有完整終態紀錄，請重派新對話"}, 3
@@ -905,28 +1335,39 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if st.get("last_need") and not st.get("finished"):
             return dict(st["last_need"], recovered=True), 0
         if st.get("finished") and st.get("final"):
-            return replay(st)
+            return _replay(cwd, st)
     fin = st.get("finished")
     cf = st.get("cross_final")
-    if fin and a.retry and st.get("last_final") == "cross" and cf and cf["status"] == "unavailable" \
-            and str(cf["reason"]).startswith(("bridge_", "timeout")):
-        # 辯論階段的橋接暫時性故障：只重開辯論，首輪結果（final／independent）一概不動
-        st.update(finished=None, awaiting="reply", read_errors=0, deadline=time.time() + 60 * DEFAULT_TIMEOUT_MIN)
+    retry_cross = bool(fin and a.retry and st.get("last_final") == "cross" and cf and cf["status"] == "unavailable"
+                       and str(cf["reason"]).startswith(("bridge_", "timeout")))
+    retry_main = bool(fin and a.retry and not retry_cross and fin["status"] == "unavailable"
+                      and str((st.get("final") or {}).get("reason", "")).startswith(("bridge_", "timeout")))
+    reserved = False  # 冷卻預約：--retry 重開前先檢查的那次，同一次呼叫的第一次 read 不重複預約
+    if a.retry and _successors(cwd, a.dispatch_id, st):
+        raise SeatError("這個派發已被後續派發接續（同一個對話），不能再 --retry；請對後續派發 collect")
+    if a.retry and (retry_cross or retry_main):
+        why = cooldown_gate()  # 在清除 finished／final 之前先檢查：冷卻中不動 state、不寫 log
+        if why:
+            return _pending_cool(a.dispatch_id, why), 0
+        reserved = True
+    if retry_cross:
+        # 辯論階段的橋接暫時性故障：只重開辯論，首輪結果（final／independent）一概不動；期限不延長，只清 read_errors
+        st.update(finished=None, awaiting="reply", read_errors=0)
         last = st["supplements"][-1] if st["supplements"] else None
         if last and last.get("send") in ("sent", "uncertain", "intent"):
             st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": last.get("backup") or {}}
         save_state(cwd, st)
         fin = None
-    elif fin and a.retry and fin["status"] == "unavailable" and str((st.get("final") or {}).get("reason", "")).startswith(("bridge_", "timeout")):
-        # 橋接暫時性故障後重新嘗試收回：對話裡的回覆可能早就好了；重開後走正常收回流程（先前的 unavailable 列留著，之後的終態列會取代它）
-        st.update(finished=None, final=None, awaiting="reply", read_errors=0, deadline=time.time() + 60 * DEFAULT_TIMEOUT_MIN)
+    elif retry_main:
+        # 橋接暫時性故障後重新嘗試收回：對話裡的回覆可能早就好了；重開後走正常收回流程（先前的 unavailable 列留著，之後的終態列會取代它）；期限不延長
+        st.update(finished=None, final=None, awaiting="reply", read_errors=0)
         last = st["supplements"][-1] if st["supplements"] else None
         if last and last.get("send") in ("sent", "uncertain", "intent") and last.get("after_reply") == (st["collected"][-1] if st["collected"] else None):
             # 最後一次補證已送出、回覆還沒收到：重開時把世代條件帶回來，否則舊世代的回覆會繞過 supplement_id 驗證
             st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": last.get("backup") or {}}
         save_state(cwd, st)
-    elif fin and a.replay and st.get("final"):  # 上次 collect 在輸出前被中斷：結論已落地，重播給主代理
-        return replay(st)
+    elif fin and (a.replay or st.get("replay_pending")) and st.get("final"):  # 上次 collect 在輸出前被中斷（或重播被冷卻擋下）：結論已落地，重播給主代理
+        return _replay(cwd, st)
     elif not fin and a.replay and st.get("last_need"):
         return dict(st["last_need"], recovered=True), 0
     elif fin:
@@ -934,17 +1375,27 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
         return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="abandoned_by_caller")
     req = st["request"]
-    res = _clean(bridge(_read_argv(st, a.wait_min), st["bridge_cwd"], a.wait_min * 60 + 240))
+    if not st.get("finished") and send_state_of(st) == "intent":
+        # 送前崩潰的孤兒（建了 state 卻還沒落盤 sending＝確定沒進過橋接）：此時持有 Y 的鎖，不會有行程正在送。
+        # 直接收斂成 not_sent，不進橋接也不吃冷卻預約——否則延續輪的 Y 繼承了 X 的對話，會讀到 X 的舊回覆而一直 PENDING 到逾時。
+        _not_sent(cwd, st, "NOT_SENT")
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id, "reason": "send_never_started", "send_state": "not_sent"}, 3
+    if not reserved:
+        why = cooldown_gate()  # 冷卻優先、期限不延長：冷卻中一律 PENDING（含已逾期的派發），冷卻後那一次讀取才依 late 規則處理
+        if why:
+            return _pending_cool(a.dispatch_id, why), 0
+    res, cool = _read_call(st, _read_argv(st, a.wait_min), a.wait_min * 60 + 240)
     if res.get("status") == "error" and "未綁定" in str(res.get("error", "")) and st.get("conv_url") and not st.get("topic_unbound"):
         st["topic_unbound"] = True  # 橋接當初沒能寫下 topic 綁定：改用 conv_url 讀（之後的 ack、補證也用它）
         save_state(cwd, st)
-        res = _clean(bridge(_read_argv(st, a.wait_min), st["bridge_cwd"], a.wait_min * 60 + 240))
+        res, cool = _read_call(st, _read_argv(st, a.wait_min), a.wait_min * 60 + 240)  # 共用同一次預約、不重檢冷卻，但照計 read_stats
     s, rid = res.get("status"), res.get("reply_id")
     late = time.time() > st["deadline"]
     if s != "error" and st["read_errors"]:
         st["read_errors"] = 0
-        save_state(cwd, st)
-    waiting = s == "pending" or (s == "ok" and not res.get("fresh")) or (s == "ok" and rid in st["collected"] and st.get("pending"))
+    save_state(cwd, st)  # read_stats 每次都要落地
+    waiting = (s == "pending" or (s == "ok" and not res.get("fresh")) or (s == "ok" and rid in st["collected"] and st.get("pending"))
+               or (s == "ok" and rid in st.get("prior_collected", [])))  # 最後一項：接續對話時橋接還回前一輪的舊回覆＝新回覆還沒來，不是 stale
     if s == "ok" and rid and rid in st["collected"] and not st.get("pending"):
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "reply_already_collected"}, 0
     if waiting:  # 補證已送出、橋接還回舊回覆＝新回覆還沒來，不是重複
@@ -956,9 +1407,9 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         save_state(cwd, st)
         if st["read_errors"] < MAX_READ_ERRORS:  # 暫時性錯誤：回覆可能早就好了，不當終態
             return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"transient_bridge_error:{res.get('error')}",
-                    "read_errors": st["read_errors"]}, 0
+                    "read_errors": st["read_errors"], **cool}, 0
     if s in ("handoff", "selector_missing", "gen_error", "error"):
-        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"bridge_{s}:{res.get('error', '')}")
+        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"bridge_{s}:{res.get('error', '')}", extra=cool or None)
     if s != "ok" or not isinstance(rid, str) or not rid:
         return finish(cwd, st, "INVALID", 3, "weak", reason=f"bridge_unexpected:{s}:{'no_reply_id' if s == 'ok' else ''}")
     humans = res.get("human_turns")
@@ -977,6 +1428,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     resp, why = extract_response(text, req["dispatch_id"])
     resp = _clean(resp) if resp is not None else None
     warnings = ["late_reply"] if late else []
+    warnings += [w for w in (cool or {}).get("warnings", []) if w not in warnings]  # 冷卻檔寫不進去要讓主代理看得到，成功讀取路徑也一樣
+    cdetail = ""
     if shape_bad:
         warnings.append("human_turns_malformed")  # 橋接回傳的插話清單形狀不對：可能有使用者插話被忽略，主代理要去網頁確認
     try:
@@ -988,9 +1441,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             unverified[0] += r_ is None
             return r_
 
-        problems = [why] if why else validate(resp, exp, counting)
+        problems = [why] if why else check_response(resp, exp, counting)
         if unverified[0]:
             warnings.append(f"refs_unverified:{unverified[0]}")  # 本機沒有該倉庫，這些引用沒被核實，主代理不可當已核實
+        if not problems and exp["command"] == COMPOSITE:  # 驗證通過後、分流之前攤平：INCOMPLETE 路徑也讀得到 evidence_requests
+            cdetail = ",".join(f"{n}={resp['results'][n]['status']}" for n in COMPONENTS)
+            resp = flatten(resp)
     except Exception as exc:  # 席位回傳什麼型別都不能讓 caller 崩潰卡死（卡住就永遠等不到終態）
         problems = [f"validator_crash:{type(exc).__name__}"]
     pend = st.get("pending")
@@ -1003,7 +1459,9 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
     st["collected"].append(rid)
     st["send_uncertain"], st["pending"] = False, None
-    used = sum(1 for x in st["supplements"] if x["kind"] == "evidence")
+    if st.get("chain_bytes") is not None:  # 單調累計：收回的回覆也算（未知＝舊 state，維持未知）
+        st["chain_bytes"] += len(text.encode("utf-8", "replace"))
+    used =sum(1 for x in st["supplements"] if x["kind"] == "evidence")
     if problems or (resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS):  # 後者：補證用盡，不留永不終結的派發
         if problems:
             out_, code = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems), ack=ack)
@@ -1020,12 +1478,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                "warnings": warnings, "phase": st["expected_phase"]}
         keep = out if trace_enabled() else {k: v for k, v in out.items() if not k.startswith("preliminary_")}  # TRACE=0 不把暫定內容存進 state
         rec = _build_row(st, status="need_evidence", exit=0, elapsed_s=elapsed(st), reply_id=rid)
-        st.update(awaiting="evidence", last_need=keep, ack_pending={"reply_id": rid, "human_ids": ack[1]}, log_pending=rec)
+        st.update(awaiting="evidence", last_need=keep, ack_pending={"reply_id": rid, "human_ids": ack[1]}, log_pending=[rec])
         save_state(cwd, st)
         _flush_log(cwd, st)
         out_, code = out, 0
     elif resp["status"] == "INCOMPLETE":
-        out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete", ack=ack,
+        out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete" + (f":{cdetail}" if cdetail else ""), ack=ack,
                             extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings})
     else:
         if st["expected_phase"] == "independent":
@@ -1040,6 +1498,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
 def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
+    if st["request"]["command"] == COMPOSITE:
+        raise SeatError("合併派發（review+drift_hunt）v1 不支援補證；要重來就重派")
+    if _successors(cwd, a.dispatch_id, st):
+        raise SeatError("這個派發已被後續派發接續（同一個對話），不能再補證或 cross_review；請對後續派發操作")
+    gated = False  # --resend 路徑已先過冷卻閘就不重複預約
     pend0 = st.get("pending")
     if pend0 and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup") and (pend0["send"] == "intent" or a.resend):
         # 上次在「補證意圖已落地、橋接回覆還沒記下」時被殺：橋接可能已送出（橋接沒有以 supplement_id 去重）。
@@ -1050,6 +1513,10 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "send_unconfirmed": True,
                     "note": "上次補證在送出途中被中斷，無法確定是否已送達；先 collect 對帳，等不到回覆再加 --resend 重送"}, 0
+        why = cooldown_gate()  # 還原 backup、刪舊補證紀錄之前先過冷卻：冷卻拒絕時 state 位元組不變，舊的 uncertain 對帳依據才不會被抹掉
+        if why:
+            return _later(a.dispatch_id, why, phase=st["expected_phase"]), 3
+        gated = True
         st.update(**pend0["backup"])
         st["supplements"].pop()
         st["pending"] = None
@@ -1071,6 +1538,9 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         raise SeatError(f"不允許的 phase 轉移：{exp} → {a.phase}（只有 independent → cross_review 一個方向、一次）")
     raw = _read_arg(a.evidence_file)
     attach = _attachments(a)
+    why = None if gated else cooldown_gate()  # 先於寫訊息檔、pending、supplements 與 state 存檔：拒絕送出時不留下已補證的次數與意圖（--resend 路徑已在還原前過閘，不重複預約）
+    if why:
+        return _later(a.dispatch_id, why, phase=exp), 3
     gen = len(st["supplements"]) + 1
     sid = f"{a.dispatch_id}-s{gen}"
     msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_SUPPLEMENT", "dispatch_id": a.dispatch_id, "supplement_id": sid,
@@ -1086,7 +1556,9 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if kind == "cross_review":
         st["independent_finished"] = fin
     backup = {"finished": fin, "expected_phase": exp, "awaiting": st["awaiting"], "deadline": st["deadline"],
-              "cross_used": st["cross_used"], "last_need": st["last_need"]}
+              "cross_used": st["cross_used"], "last_need": st["last_need"], "chain_bytes": st.get("chain_bytes")}
+    if st.get("chain_bytes") is not None:  # 送出位元組累計（含附件）；送出失敗回滾時隨 backup 還原
+        st["chain_bytes"] += _send_bytes(body, attach)
     st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
                               "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup})
     st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
@@ -1098,6 +1570,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         argv.append("--ack-human")
     res = _clean(bridge(argv, st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
+    cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
     if res.get("status") == "sent" or (res.get("status") != "human_input" and (res.get("conv_url") or unknown)):
         uncertain = res.get("status") != "sent"
@@ -1118,7 +1591,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
                 "note": "補證前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement"}, 2
     reason = f"supplement_send_{res.get('status')}:{res.get('error', '')}"
     if TRANSIENT.match(err):  # http 429／5xx 發生在橋接送出之前：什麼都沒送出，轉移已退回，稍後原樣重跑
-        return {"outcome": "RETRY_LATER", "dispatch_id": a.dispatch_id, "reason": reason, "phase": exp}, 3
+        return {"outcome": "RETRY_LATER", "dispatch_id": a.dispatch_id, "reason": reason, "phase": exp, **cool}, 3
     if kind == "cross_review":  # 辯論送不出去不推翻首輪結果，也不寫第二筆終態
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id, "reason": reason, "phase": "cross_review"}, 3
     return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=reason)
@@ -1126,12 +1599,18 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
 
 @contextlib.contextmanager
 def _locked(cwd: Path, did: str):
-    """同一派發同一時間只讓一個 dispatch／collect／supplement 動 state。
-    用作業系統管理的跨行程鎖（Windows msvcrt.locking／POSIX flock），鎖綁在開著的檔案描述子上：持有者行程不論怎麼死，
-    作業系統都會釋放，所以沒有過期接手、沒有 pid 存活判定、沒有「判定與搬鎖之間被插隊」的競態（自製的鎖三輪審查都被構造出雙持有者）。
-    鎖檔本身不刪（刪除在 POSIX 上會讓兩個行程鎖到不同的 inode）。"""
+    """同一派發同一時間只讓一個 dispatch／collect／supplement 動 state（非阻塞；拿不到 yield False）。"""
     p = state_file(cwd, did).with_suffix(".lock")
     p.parent.mkdir(parents=True, exist_ok=True)
+    with _lock_file(p) as got:
+        yield got
+
+
+@contextlib.contextmanager
+def _lock_file(p: Path):
+    """用作業系統管理的跨行程鎖（Windows msvcrt.locking／POSIX flock），鎖綁在開著的檔案描述子上：持有者行程不論怎麼死，
+    作業系統都會釋放，所以沒有過期接手、沒有 pid 存活判定、沒有「判定與搬鎖之間被插隊」的競態（自製的鎖三輪審查都被構造出雙持有者）。
+    鎖檔本身不刪（刪除在 POSIX 上會讓兩個行程鎖到不同的 inode）。非阻塞，拿不到 yield False。"""
     fd = os.open(p, os.O_CREAT | os.O_RDWR)
     got = False
     try:
@@ -1183,7 +1662,7 @@ def _orphan_bridge(cwd: Path, did: str):
         rec = json.loads(p.read_text(encoding="utf-8"))
         age = time.time() - float(rec.get("t", 0))
         if rec.get("pid") is None and age < 1800:
-            return -1  # 啟動中就被殺、pid 沒落地：保守當成可能有孤兒，5 分鐘內擋著
+            return -1  # 啟動中就被殺、pid 沒落地：保守當成可能有孤兒，30 分鐘內擋著
         if age < 7200 and _pid_alive(rec.get("pid")):
             return rec["pid"]
     except (OSError, ValueError, TypeError, AttributeError):
@@ -1232,6 +1711,9 @@ def _with_lock(fn):
 def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     prep = _prep(a)  # 先驗證：沒推送、參數錯、cwd 不對都在這裡就停，不碰檔案系統
     cwd = Path(a.cwd)
+    why = cooldown_gate()  # 所有 dispatch 的 send 都過冷卻；在建 state、寫 X.successor、寫 dispatch_start 之前檢查，冷卻中什麼都不建
+    if why:
+        return _later(a.dispatch_id, why), 3
     with _locked(cwd, a.dispatch_id) as ok:
         if not ok:
             return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
@@ -1252,15 +1734,23 @@ def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
         try:
             st = load_state(Path(a.cwd), p.stem)
             fin = st.get("finished")
+            ss = send_state_of(st)
+            if not fin and ss == "intent":  # 唯讀推導：intent 且沒有行程持有鎖＝確定沒進橋接，顯示成 not_sent、不算 open（status 不改寫任何 state）
+                with _locked(Path(a.cwd), p.stem) as got:
+                    if got:
+                        ss, fin = "not_sent", {"status": "not_sent"}
             state = (f"finished:{fin['status']}" if fin else "need_evidence" if st["awaiting"] == "evidence" else "pending")
             if fin and (st.get("log_pending") or st.get("ack_pending")):
                 state = "unsettled"  # 終態已存但 log 或 ack 還沒補完：再 collect 一次補完
             rows.append({"dispatch_id": p.stem, "command": st["request"]["command"], "phase": st["expected_phase"], "state": state,
-                         "ack_pending": bool(st.get("ack_pending")), "send_uncertain": st["send_uncertain"],
+                         "ack_pending": bool(st.get("ack_pending")), "send_uncertain": st["send_uncertain"], "send_state": ss,
+                         "continues": st.get("continues"), "read_stats": st["read_stats"],
                          "started": st["started"], "deadline_left_s": round(st["deadline"] - time.time())})
         except Exception as exc:  # 壞檔、形狀不對（[]、null、缺欄位）都不能毒掉整份清單；它自己列為 corrupt（算 open）
             rows.append({"dispatch_id": p.stem, "command": "?", "phase": "?", "state": "corrupt", "error": f"{type(exc).__name__}: {exc}"[:120]})
+    c = _cool_load()
     return {"outcome": "STATUS", "dispatches": rows,
+            "cooldown": {"next_read_at": _iso(_f(c["next_read_at"])) if _f(c.get("next_read_at")) else None, "transient_n": c.get("transient_n", 0)},
             "open": [r["dispatch_id"] for r in rows if not r["state"].startswith("finished")]}, 0
 
 
@@ -1281,8 +1771,17 @@ def _self_check() -> int:
     import shutil
     import tempfile
 
+    import atexit
+
+    import check_goal_ledger
     import council
+    import council_stats
     import wait_council
+
+    real_uniform0 = random.uniform
+    cool_dir = tempfile.mkdtemp(prefix="sle-cool-")  # 冷卻檔一律指向暫存目錄：自檢不碰使用者的 ~/.chatgpt-consult
+    os.environ["SLE_WEB_COOLDOWN_DIR"] = cool_dir
+    atexit.register(shutil.rmtree, cool_dir, True)
 
     def sha(c: str) -> str:
         return c * 40
@@ -1308,7 +1807,8 @@ def _self_check() -> int:
                             sle_repo="sleepeeee/sle", sle_sha=sha("c"), mission="m", task="t", stage="s", change="ch",
                             round=1, focus="f", authorized_repo=None, phase="independent", prior_id=None,
                             context_file=None, timeout_min=None, repo_dir=None, cwd=None, inventory_file=None,
-                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None, sle_repo_dir=None, retry=False, give_up=False, replay=False, resend=False)
+                            ack_human=False, evidence_file=None, inventory_inline=False, attach=None, sle_repo_dir=None, retry=False, give_up=False, replay=False, resend=False,
+                            continue_from=None)
     req = build_request(argparse.Namespace(**{**vars(ns), "dispatch_id": "review-test0001"}))
 
     # 1 解析：UI 範例區塊不算、唯一合法區塊被取出、重複與串錯對話被擋
@@ -1407,8 +1907,10 @@ def _self_check() -> int:
                     ("https://github.com/sleepeeee/sle-fork.git", False), ("https://gitlab.com/sleepeeee/sle.git", False)):
         assert remote_matches(url, "sleepeeee/sle") is ok, url  # 2i remote 必須指向目標倉庫
     doc = (PLUGIN_ROOT / "skills" / "about" / "references" / "council-web-v1.md").read_text(encoding="utf-8")
-    for k in set(REQUIRED) | set(req) | {"strategic_findings", "supplement_id"}:
+    for k in set(REQUIRED) | set(req) | {"strategic_findings", "supplement_id", "continuation", "prior_dispatch_id", "results"}:
         assert f"`{k}`" in doc, f"2j 契約文件缺欄位 {k}（欄位存在性檢查；語意同步靠上面的突變項）"
+    for lit in (COMPOSITE, "continued-conversation", "results.review", "results.drift_hunt"):
+        assert lit in doc, f"2j 契約文件缺字面值 {lit}"
     with tempfile.TemporaryDirectory() as otd:  # 2k 舊版狀態檔（缺新欄位、finished 是字串）仍能讀
         sf = state_file(Path(otd), "review-oldstate1")
         sf.parent.mkdir(parents=True)
@@ -1458,6 +1960,8 @@ def _self_check() -> int:
             ns.cwd = td
 
             def run(cmd: str, **kw):
+                if not kw.pop("keep_cool", False):
+                    _cool_file().unlink(missing_ok=True)  # 既有測項不關心冷卻：每次呼叫前歸零；冷卻測項帶 keep_cool=True
                 a = argparse.Namespace(**{**vars(ns), **kw})
                 return {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement, "status": cmd_status}[cmd](a)
 
@@ -2266,8 +2770,710 @@ def _self_check() -> int:
             did_open = started()
             out, _ = run("status")
             assert did_open in out["open"] and did4 not in out["open"], (did_open, did4)
+
+            # ===== chatgpt-seat-conversation-reuse：讀取節流、接續同一對話、合併派發 =====
+            # 全部走上面的假橋接；冷卻檔指向暫存目錄（cool_dir）。沒有任何一項碰真實 ChatGPT 或真實橋接。
+            script["done"] = {"status": "ok"}
+            real_home_cf = Path.home() / ".chatgpt-consult" / f"sle-cooldown.{SEAT}.json"
+            home_before = real_home_cf.stat().st_mtime_ns if real_home_cf.exists() else None
+            assert _cool_file().parent == Path(cool_dir), "N0 冷卻檔要指向暫存目錄"
+            cf = _cool_file
+            cool = lambda: json.loads(cf().read_text(encoding="utf-8"))
+            set_cool = lambda secs, **kw: cf().write_text(json.dumps({"next_read_at": time.time() + secs, **kw}), encoding="utf-8")
+            n_reads = lambda: [c[0] for c in calls].count("read")
+            sent_ok = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
+            real_uniform = random.uniform
+            random.uniform = lambda a_, b_: 1.0  # 退避數學要可預測；jitter 範圍另測
+
+            # --- A 讀取節流 ---
+            # A1 429 之後冷卻：collect（含別的派發）不進橋接、回 PENDING＋reason=cooldown＋retry_at；到期後放行
+            dA, dB = started(), started()
+            script["read"] = {"status": "error", "error": "http_429"}
+            out, code = col(dA)
+            assert out["outcome"] == "PENDING" and out["retry_at"] and cool()["transient_n"] == 1 and cool()["next_read_at"] > time.time() + 50, out
+            n0 = len(calls)
+            out, code = col(dB, keep_cool=True)
+            assert out["outcome"] == "PENDING" and out["reason"] == "cooldown" and out["retry_at"] and code == 0 and len(calls) == n0, "A1 冷卻跨派發共用、不進橋接"
+            assert load_state(cwd, dA)["read_stats"]["r429"] == 1 and load_state(cwd, dA)["read_stats"]["read"] == 1, "A1 read_stats"
+            set_cool(-1)
+            script["read"] = {"status": "pending"}
+            assert col(dB, keep_cool=True)[0]["outcome"] == "PENDING" and len(calls) == n0 + 1, "A1 冷卻到期後放行"
+            # A2 不同 --cwd 共用同一冷卻檔；dispatch 冷卻中回 RETRY_LATER、什麼都沒建
+            with tempfile.TemporaryDirectory() as td2:
+                set_cool(100)
+                n_json = len(list((cdir(cwd) / "web").glob("*.json")))
+                out, code = run("dispatch", cwd=td2, keep_cool=True)
+                assert out["outcome"] == "RETRY_LATER" and code == 3 and out["retry_at"] and not (Path(td2) / ".rsx").exists(), out
+                assert len(list((cdir(cwd) / "web").glob("*.json"))) == n_json, "A2 冷卻中的 dispatch 不得建 state"
+                out, _ = run("dispatch", cwd=td2, keep_cool=True, continue_from=dA)
+                assert out["outcome"] == "RETRY_LATER" and not (Path(td2) / ".rsx").exists() and load_state(cwd, dA)["successor"] is None, "A2 接續也先過冷卻，且不寫 successor"
+            # A3 supplement 冷卻中：RETRY_LATER，沒寫訊息檔、pending、supplements、state
+            dN = started()
+            rd("rA3", dN, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(dN)
+            before_bytes = state_file(cwd, dN).read_bytes()
+            script["send"] = sent_ok
+            set_cool(100)
+            n0 = len(calls)
+            out, code = run("supplement", dispatch_id=dN, evidence_file=str(evf), phase=None, keep_cool=True)
+            assert out["outcome"] == "RETRY_LATER" and code == 3 and len(calls) == n0, out
+            assert state_file(cwd, dN).read_bytes() == before_bytes and not list((cdir(cwd) / "web").glob(f"{dN}.supplement*")), "A3 沒寫訊息檔／state"
+            assert load_state(cwd, dN)["pending"] is None and not load_state(cwd, dN)["supplements"], "A3"
+            # A4 純本地操作不被冷卻擋：DUPLICATE、--give-up、有已存回覆的 replay、_ack
+            dO = started()
+            rd("rA4", dO)
+            col(dO)
+            dG = started()
+            rd("rA4g", dG, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(dG)
+            set_cool(100)
+            n0 = len(calls)
+            assert col(dO, keep_cool=True)[0]["outcome"] == "DUPLICATE", "A4 DUPLICATE 不過冷卻"
+            assert col(dG, give_up=True, keep_cool=True)[0]["outcome"] == "INCOMPLETE", "A4 --give-up 不過冷卻"
+            assert col(dO, replay=True, keep_cool=True)[0]["outcome"] == "COMPLETE" and len(calls) == n0, "A4 有已存回覆的 replay 不進橋接"
+            st_ack = load_state(cwd, dO)
+            st_ack["ack_pending"] = {"reply_id": "rA4", "human_ids": []}
+            assert _settle(cwd, st_ack) and calls[-1][0] == "done", "A4 _ack 不過冷卻"
+            # A5 TRACE=0：需橋接的 replay 冷卻中／暫時性錯誤回 PENDING，不落入 RESULT_LOST／DUPLICATE；之後自動續播
+            os.environ["SLE_COUNCIL_TRACE"] = "0"
+            try:
+                dR = started()
+                rd("rA5", dR)
+                txt5 = script["read"]["reply_text"]
+                script["done"] = [{"status": "error"}, {"status": "ok"}]
+                out, _ = col(dR)
+                assert out["outcome"] == "COMPLETE" and out["ack_pending"], out
+                set_cool(100)
+                n0 = len(calls)
+                out, code = col(dR, keep_cool=True)
+                st5 = load_state(cwd, dR)
+                assert out["outcome"] == "PENDING" and out["reason"] == "cooldown" and out["retry_at"] and not st5["ack_pending"] and st5["replay_pending"] and len(calls) == n0 + 1 and calls[-1][0] == "done", (out, calls[-1])
+                script["read"] = {"status": "error", "error": "http_429"}
+                out, code = col(dR)  # 沒帶 --replay：replay_pending 自動續播（不是 DUPLICATE）；暫時性錯誤仍回 PENDING
+                assert out["outcome"] == "PENDING" and out["retry_at"] and out["outcome"] != "RESULT_LOST" and load_state(cwd, dR)["replay_pending"], out
+                script["read"] = {"status": "ok", "fresh": False, "reply_id": "rA5", "human_turns": [], "reply_text": txt5}
+                out, code = col(dR)
+                assert out["outcome"] == "COMPLETE" and out["recovered"] and out["score"] == 8 and not load_state(cwd, dR)["replay_pending"], out
+                assert col(dR)[0]["outcome"] == "DUPLICATE", "A5 續播成功後旗標已清"
+                dR2 = started()  # 確定性的內容不符才 RESULT_LOST（既有 3t 同款）
+                rd("rA5b", dR2)
+                script["done"] = [{"status": "error"}, {"status": "ok"}]
+                col(dR2)
+                script["read"] = {"status": "ok", "fresh": False, "reply_id": "rA5b", "human_turns": [], "reply_text": "換成別的內容"}
+                assert col(dR2)[0]["outcome"] == "RESULT_LOST", "A5 內容不符仍是 RESULT_LOST"
+            finally:
+                os.environ.pop("SLE_COUNCIL_TRACE", None)
+                script["done"] = {"status": "ok"}
+            # A6 --retry：冷卻中先檢查、不重開（state、log 都不動）；冷卻後可收逾期的完整回程；期限不重設
+            dT = started()
+            script["read"] = {"status": "error", "error": "http_429"}
+            for _ in range(MAX_READ_ERRORS):
+                out, _c = col(dT)
+            assert out["outcome"] == "UNAVAILABLE", out
+            st = load_state(cwd, dT)
+            st["deadline"] = time.time() - 5
+            save_state(cwd, st)
+            old_deadline, n_rows, bytes_before = st["deadline"], len(rows()), state_file(cwd, dT).read_bytes()
+            set_cool(100)
+            n0 = len(calls)
+            out, code = col(dT, retry=True, keep_cool=True)
+            assert out["outcome"] == "PENDING" and out["reason"] == "cooldown" and len(calls) == n0 and len(rows()) == n_rows, out
+            assert state_file(cwd, dT).read_bytes() == bytes_before and load_state(cwd, dT)["finished"], "A6 冷卻中 --retry 不動 state"
+            set_cool(-1)
+            rd("rA6", dT)
+            out, code = col(dT, retry=True, keep_cool=True)
+            assert out["outcome"] == "COMPLETE" and out["late"] and load_state(cwd, dT)["deadline"] == old_deadline, "A6 冷卻後 --retry 收逾期完整回程，期限不重設"
+            # A6b 逾期且冷卻中：不讀橋接、不終結（冷卻優先）；冷卻後仍 pending 才依 late 規則 timeout
+            dU = started()
+            st = load_state(cwd, dU)
+            st["deadline"] = time.time() - 1
+            save_state(cwd, st)
+            set_cool(100)
+            n0 = len(calls)
+            out, _ = col(dU, keep_cool=True)
+            assert out["outcome"] == "PENDING" and out["reason"] == "cooldown" and len(calls) == n0 and not load_state(cwd, dU)["finished"], out
+            set_cool(-1)
+            script["read"] = {"status": "pending"}
+            assert col(dU, keep_cool=True)[0]["reason"] == "timeout", "A6b 冷卻後才依 late 規則"
+            # A7 send 階段與 late 的 429 也更新冷卻
+            script["send"] = {"status": "error", "error": "http_429"}
+            out, code = run("dispatch")
+            assert out["outcome"] == "UNAVAILABLE" and cool()["transient_n"] == 1 and out.get("retry_at"), out
+            dL = started()
+            st = load_state(cwd, dL)
+            st["deadline"] = time.time() - 1
+            save_state(cwd, st)
+            script["read"] = {"status": "error", "error": "http_429"}
+            out, _ = col(dL)
+            assert out["outcome"] == "UNAVAILABLE" and cool()["transient_n"] == 1, "A7 late 的 429 也更新冷卻"
+            # A8 退避數學：指數、上限、retry_after 取較大者、jitter 範圍、transient_n 只在沒人延長冷卻時歸零
+            cf().unlink(missing_ok=True)
+            e429 = {"status": "error", "error": "http_429"}
+            for n, want in ((1, 60), (2, 120), (3, 240), (4, 480), (5, 600), (6, 600)):
+                cooldown_update(e429)
+                assert cool()["transient_n"] == n and abs(cool()["next_read_at"] - time.time() - want) < 5, (n, cool())
+                set_cool(-1, transient_n=n)
+            cooldown_update(dict(e429, retry_after=900))
+            assert cool()["next_read_at"] - time.time() > 890, "A8 retry_after 較大要採用"
+            cf().unlink(missing_ok=True)
+            assert cooldown_gate() is None and cooldown_gate() is not None, "A8 最小間隔預約"
+            c0 = cool()
+            c0["transient_n"] = 3
+            cf().write_text(json.dumps(c0), encoding="utf-8")
+            cooldown_update({"status": "ok"})
+            assert cool()["transient_n"] == 0, "A8 成功且沒人延長冷卻：歸零"
+            cf().unlink(missing_ok=True)
+            cooldown_gate()
+            cooldown_update(e429)  # 別的派發在期間累計退避
+            cooldown_update({"status": "ok"})
+            assert cool()["transient_n"] == 1, "A8 別人剛延長的退避不能被成功讀取清掉"
+            random.uniform = real_uniform
+            for _ in range(30):
+                set_cool(-1, transient_n=0)
+                cooldown_update(e429)
+                assert 44 <= cool()["next_read_at"] - time.time() <= 76, "A8 jitter 範圍 0.75–1.25"
+            random.uniform = lambda a_, b_: 1.0
+            for bad_c in ("not json", "[]", '{"next_read_at": "x", "transient_n": "y"}'):  # 壞檔不崩
+                cf().write_text(bad_c, encoding="utf-8")
+                cooldown_gate()
+                cooldown_update(e429)
+            # A9 真正的多行程：6 個行程同時過閘，只有一個放行；冷卻鎖被占住時保守回 cooldown_lock、寫不回時警示
+            cf().unlink(missing_ok=True)
+            gate_worker = ("import sys, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
+                           "while time.time() < float(sys.argv[2]):\n    time.sleep(0.005)\nprint('GO' if c.cooldown_gate() is None else 'WAIT')\n")
+            t_go = str(time.time() + 3)
+            ps = [subprocess.Popen([sys.executable, "-c", gate_worker, str(Path(__file__).parent), t_go], stdout=subprocess.PIPE, text=True) for _ in range(6)]
+            res_go = [p_.communicate()[0].strip() for p_ in ps]
+            assert res_go.count("GO") == 1 and res_go.count("WAIT") == 5, f"A9 兩個以上行程同時進橋接：{res_go}"
+            cool_holder = ("import sys, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\n"
+                           "with c._cool_lock() as ok:\n    print('GOT' if ok else 'NO', flush=True)\n    time.sleep(40)\n")
+            ch = subprocess.Popen([sys.executable, "-c", cool_holder, str(Path(__file__).parent)], stdout=subprocess.PIPE, text=True)
+            try:
+                assert ch.stdout.readline().strip() == "GOT"
+                t0_ = time.time()
+                why = cooldown_gate()
+                assert why and why[0] == "cooldown_lock" and 2 < time.time() - t0_ < 10, f"A9 鎖被占：有界重試後保守回冷卻 {why}"
+                upd = cooldown_update(e429)
+                assert upd["warnings"] == ["cooldown_write_failed"] and upd["retry_at"], "A9 寫不回要警示且仍給 retry_at"
+            finally:
+                ch.kill()
+                ch.wait()
+            # A10 冷卻檔存在不影響 status.open；status 帶 read_stats 與冷卻資訊
+            with tempfile.TemporaryDirectory() as td3:
+                script["send"] = sent_ok
+                out, _ = run("dispatch", cwd=td3)
+                d3 = out["dispatch_id"]
+                rd_ = {"status": "ok", "fresh": True, "reply_id": "rA10", "human_turns": [], "reply_text": reply(load_state(Path(td3), d3)["request"])}
+                script["read"] = rd_
+                assert run("collect", cwd=td3, dispatch_id=d3, wait_min=0)[0]["outcome"] == "COMPLETE"
+                set_cool(100, transient_n=2)
+                out, _ = run("status", cwd=td3, keep_cool=True)
+                assert out["open"] == [] and out["cooldown"]["transient_n"] == 2 and out["dispatches"][0]["read_stats"]["read"] == 1, out
+            assert (real_home_cf.stat().st_mtime_ns if real_home_cf.exists() else None) == home_before, "A11 自檢不得碰使用者的冷卻檔"
+
+            # --- B 同一變更共用對話 ---
+            CONT_RV = {"host": "chatgpt-web", "model": "GPT-X", "independence": "continued-conversation"}
+
+            def crd(rid, did, **over):
+                rd(rid, did, **{"continuation": True, "reviewer": CONT_RV, **over})
+
+            def finished_x(**kw):  # 已 COMPLETE、可被接續的派發
+                d_ = started(**kw)
+                rd("rx-" + d_, d_)
+                assert col(d_)[0]["outcome"] == "COMPLETE"
+                return d_
+
+            def cont(x, send=None, **kw):
+                script["send"] = send or sent_ok
+                return run("dispatch", continue_from=x, **kw)
+
+            def fell_back(out, why, x=None):
+                out = out[0] if isinstance(out, tuple) else out
+                assert out["outcome"] == "SENT" and "--new" in calls[-1] and f"continue_fallback:{why}" in out["warnings"], (why, out, calls[-1])
+                y_ = load_state(cwd, out["dispatch_id"])
+                assert not y_["continues"] and "continuation" not in y_["request"] and "--ack-human" not in calls[-1], (why, y_["request"])
+                if x:
+                    assert load_state(cwd, x)["successor"] is None, "退回新對話不得寫 successor"
+
+            # B1 接續成功：同 topic、不帶 --new、新 dispatch_id、successor／continues／prior_collected／chain_bytes
+            X = finished_x()
+            assert "continuation" not in rq(X), "B1 非接續請求不新增欄位（向下相容）"
+            xs = load_state(cwd, X)
+            out, code = cont(X)
+            Y = out["dispatch_id"]
+            assert out["outcome"] == "SENT" and out["continuation"] and out["continued_from"] == X and Y != X and code == 0, out
+            assert "--new" not in calls[-1] and calls[-1][calls[-1].index("--topic") + 1] == xs["topic"] and "--ack-human" not in calls[-1], calls[-1]
+            ys = load_state(cwd, Y)
+            assert ys["continues"] == X and ys["request"]["continuation"] is True and ys["request"]["prior_dispatch_id"] == X and ys["send_state"] == "sent", ys["request"]
+            assert load_state(cwd, X)["successor"] == Y and ys["prior_collected"] == ["rx-" + X] and ys["conv_url"] == xs["conv_url"], "B1 successor／prior_collected／沿用 conv_url"
+            assert ys["chain_bytes"] > xs["chain_bytes"] and ys["chain_bytes"] - xs["chain_bytes"] < 20000, "B1 chain_bytes 繼承 X 再累加本次送出，不沿鏈重加"
+            assert "continuation" in Path(ys["request_file"]).read_text(encoding="utf-8")
+            start_rows = [r for r in rows() if r["dispatch_id"] == Y and r["status"] == "dispatch_start"]
+            assert len(start_rows) == 1 and start_rows[0]["continuation"] is True and start_rows[0]["prior_dispatch_id"] == X and start_rows[0]["chain_bytes"] == ys["chain_bytes"], start_rows
+            # B1b Y 讀到 X 的舊回覆＝PENDING（不被 stale_dispatch_id 毒殺成 INVALID）；延續輪回覆要回顯 continuation 與 independence
+            script["read"] = {"status": "ok", "fresh": True, "reply_id": "rx-" + X, "human_turns": [], "reply_text": reply(rq(X))}
+            out, _ = col(Y)
+            assert out["outcome"] == "PENDING" and not load_state(cwd, Y)["finished"], ("B1b", out)
+            crd("ry-" + Y, Y)
+            out, code = col(Y)
+            assert out["outcome"] == "COMPLETE" and out["continuation"] is True and out["prior_dispatch_id"] == X and "延續" not in out["report_markdown"], out
+            ok_rows = [r for r in rows() if r["dispatch_id"] == Y and r["status"] == "ok"]
+            assert ok_rows and ok_rows[0]["continuation"] is True and ok_rows[0]["independence"] == "continued-conversation", ok_rows
+            assert load_state(cwd, Y)["chain_bytes"] > ys["chain_bytes"], "B1b 收回的回覆也累計 chain_bytes"
+            # B1c 延續輪回覆缺或不符＝INVALID；非延續輪自稱 continuation=true 也 INVALID
+            Y2 = cont(finished_x())[0]["dispatch_id"]
+            rd("ry2", Y2)
+            out, _ = col(Y2)
+            assert out["outcome"] == "INVALID" and "continuation_not_echoed" in out["reason"] and "independence_not_continued" in out["reason"], out
+            Y3 = cont(finished_x())[0]["dispatch_id"]
+            crd("ry3", Y3, reviewer={"host": "chatgpt-web", "model": "GPT-X", "independence": "separate-conversation"})
+            assert "independence_not_continued" in col(Y3)[0]["reason"], "B1c independence 不符"
+            dN2 = started()
+            rd("rn2", dN2, continuation=True)
+            assert "continuation_claimed_without_request" in col(dN2)[0]["reason"], "B1c 非延續輪不得自稱延續"
+            r_old = dict(r)
+            assert validate(r_old, req) == [] and validate(dict(r_old, continuation=False), req) == [], "B1c 舊 fixture／缺欄位照常通過"
+            creq = dict(req, continuation=True, prior_dispatch_id="x")
+            assert validate(dict(r_old, continuation=True, reviewer=CONT_RV), creq) == [], "B1c 延續輪合格回覆"
+            for ph in ("independent", "cross_review"):  # 補證、辯論的每一次回覆都要維持
+                assert {"continuation_not_echoed", "independence_not_continued"} <= set(validate(dict(r_old, phase=ph), dict(creq, phase=ph))), ph
+            # B1d 延續輪補證：每次回覆都要維持 continuation／independence，缺＝INVALID
+            Y4 = cont(finished_x())[0]["dispatch_id"]
+            crd("ry4a", Y4, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            assert col(Y4)[0]["outcome"] == "NEED_EVIDENCE"
+            out, _ = sup(Y4)
+            assert out["outcome"] == "SENT" and "--ack-human" not in calls[-1]
+            rd("ry4b", Y4, supplement_id=out["supplement_id"])
+            assert "continuation_not_echoed" in col(Y4)[0]["reason"], "B1d 補證回覆缺 continuation"
+            # B2 每個不成立的條件各自退回新對話（含 warnings 原因）；新對話永遠安全
+            X = finished_x()
+            fell_back(cont(X, command="muse"), "command_not_continuable", X)
+            fell_back(cont(X, change=""), "change_empty", X)
+            fell_back(cont(X, change="other-change"), "change_mismatch", X)
+            fell_back(cont(X, target_repo="o/other"), "target_repo_mismatch", X)
+            fell_back(cont("review-nosuchid1"), "prior_not_found")
+            script["send"] = {"status": "sent"}  # 沒 conv_url
+            Xn = run("dispatch")[0]["dispatch_id"]
+            rd("rn", Xn)
+            col(Xn)
+            fell_back(cont(Xn), "no_conv_url", Xn)
+            Xt = finished_x()
+            st = load_state(cwd, Xt)
+            st["topic_unbound"] = True
+            save_state(cwd, st)
+            fell_back(cont(Xt), "topic_unbound", Xt)
+            for k, v, why in (("ack_pending", {"reply_id": "x", "human_ids": []}, "prior_unsettled"), ("log_pending", [{"ts": "x"}], "prior_unsettled"),
+                              ("pending", {"kind": "evidence", "supplement_id": "s", "send": "sent", "backup": {}}, "prior_unsettled"),
+                              ("send_uncertain", True, "prior_unsettled"), ("chain_bytes", None, "chain_bytes_unknown"),
+                              ("chain_bytes", CHAIN_MAX_BYTES, "chain_limit")):
+                Xk = finished_x()
+                st = load_state(cwd, Xk)
+                st[k] = v
+                save_state(cwd, st)
+                fell_back(cont(Xk), why, Xk)
+            Xw = started()  # 終態非 ok（INCOMPLETE）
+            rd("rw", Xw, status="INCOMPLETE", score=None)
+            col(Xw)
+            fell_back(cont(Xw), "prior_not_ok", Xw)
+            Xc = finished_x()  # 辯論階段失敗（cross_final 非 ok）
+            script["send"] = sent_ok
+            run("supplement", dispatch_id=Xc, evidence_file=str(evf), phase="cross_review")
+            rd("rc", Xc, "亂碼，沒有 json")
+            assert col(Xc)[0]["outcome"] == "INVALID"
+            fell_back(cont(Xc), "prior_cross_failed", Xc)
+            Xo = finished_x()
+            orphan3 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            state_file(cwd, Xo).with_suffix(".bridge").write_text(json.dumps({"pid": orphan3.pid, "t": time.time()}), encoding="utf-8")
+            fell_back(cont(Xo), "orphan_bridge", Xo)
+            orphan3.kill()
+            orphan3.wait()
+            state_file(cwd, Xo).with_suffix(".bridge").unlink(missing_ok=True)
+            Xl = finished_x()  # X 的鎖被占：prior_locked（不回 BUSY）
+            with _locked(cwd, Xl) as got_l:
+                assert got_l
+                fell_back(cont(Xl), "prior_locked", Xl)
+            Xs = finished_x()  # 已有有效 successor
+            assert cont(Xs)[0]["continuation"]
+            fell_back(cont(Xs), "has_successor")
+            # B3 已交棒的 X 不能再被操作
+            for bad_op, call_ in (("--retry", lambda: col(Xs, retry=True)), ("supplement", lambda: sup(Xs)),
+                                  ("cross_review", lambda: run("supplement", dispatch_id=Xs, evidence_file=str(evf), phase="cross_review"))):
+                try:
+                    call_()
+                    raise AssertionError(f"B3 有 successor 的 X 應拒絕 {bad_op}")
+                except SeatError:
+                    pass
+            assert main(["collect", "--cwd", td, "--dispatch-id", Xs, "--retry"]) == 4, "B3 exit 4"
+            # B4 human_input：不送出、Y 為 not_sent、無 dispatch_start、status.open 為空、successor 失效；--ack-human 重派傳遞，退回新對話不傳
+            X = finished_x()
+            hi = {"status": "human_input", "conv_url": "https://chatgpt.com/c/x", "human_turns": [{"id": "h1", "text": "等等"}]}
+            out, code = cont(X, hi)
+            Yh = [p.stem for p in (cdir(cwd) / "web").glob("*.json") if json.loads(p.read_text(encoding="utf-8")).get("continues") == X][0]
+            sh = load_state(cwd, Yh)
+            assert out["outcome"] == "HUMAN_INPUT" and code == 2 and out["human_turns"][0]["id"] == "h1", out
+            assert sh["send_state"] == "not_sent" and sh["finished"]["outcome"] == "HUMAN_INPUT" and sh["finished"]["status"] == "not_sent", sh["finished"]
+            assert not [r for r in rows() if r["dispatch_id"] == Yh], "B4 human_input 不留起始列"
+            assert Yh not in run("status")[0]["open"] and load_state(cwd, X)["successor"] is None and _successors(cwd, X, load_state(cwd, X)) == [], "B4"
+            out, _ = cont(X, ack_human=True)
+            assert out["continuation"] and "--ack-human" in calls[-1], "B4 納入插話後 --ack-human 重派"
+            X2 = finished_x()
+            out, _ = cont(X2, change="other-change", ack_human=True)
+            fell_back(out, "change_mismatch", X2)
+            # B5 明確失敗：照現行 UNAVAILABLE 配對終態列、Y not_sent、回滾 successor；X 可再被接續。unknown 錯誤＝uncertain 且保留 successor
+            X = finished_x()
+            out, code = cont(X, {"status": "selector_missing", "error": "mention_not_selected"})
+            Yf = out.get("dispatch_id")
+            assert out["outcome"] == "UNAVAILABLE" and code == 3 and load_state(cwd, X)["successor"] is None, out
+            yrs = [r["status"] for r in rows() if r["dispatch_id"] == Yf]
+            assert yrs == ["dispatch_start", "unavailable"] and load_state(cwd, Yf)["send_state"] == "not_sent", yrs
+            assert cont(X)[0]["continuation"], "B5 明確失敗後 X 仍可接續"
+            X = finished_x()
+            out, _ = cont(X, {"status": "error", "error": "bridge_timeout"})
+            Yu = out["dispatch_id"]
+            assert out["outcome"] == "SENT" and out["send_unconfirmed"] and load_state(cwd, Yu)["send_state"] == "uncertain" and load_state(cwd, X)["successor"] == Yu, out
+            assert load_state(cwd, Yu)["conv_url"] == load_state(cwd, X)["conv_url"], "B5 沿用 X 的 conv_url：逾時的 Y 之後也能被接續"
+            fell_back(cont(X), "has_successor")
+            crd("ryu", Yu)
+            assert col(Yu)[0]["outcome"] == "COMPLETE", "B5 uncertain 的 Y 用 collect 對帳"
+            assert cont(Yu)[0]["continuation"], "B5 Y 之後可再被接續（鏈）"
+            # B5b 明確失敗後「Y 的 not_sent 先落盤、再回滾 X」：回滾那一步崩潰時，Y 在磁碟上已是 not_sent，X 不會被永遠鎖住
+            X = finished_x()
+            real_rb = globals()["_rollback_successor"]
+
+            def boom_rb(*a_, **k_):
+                raise _Boom()
+
+            globals()["_rollback_successor"] = boom_rb
+            try:
+                cont(X, {"status": "selector_missing", "error": "mention_not_selected"})
+                raise AssertionError("B5b 應在回滾步驟崩潰")
+            except _Boom:
+                pass
+            finally:
+                globals()["_rollback_successor"] = real_rb
+            Yb = [p.stem for p in (cdir(cwd) / "web").glob("*.json") if json.loads(p.read_text(encoding="utf-8")).get("continues") == X][0]
+            assert load_state(cwd, Yb)["send_state"] == "not_sent" and _successors(cwd, X, load_state(cwd, X)) == [], "B5b Y 已 not_sent，X 不被鎖"
+            assert cont(X)[0]["continuation"], "B5b 崩潰後 X 仍可接續"
+            # B5c intent 孤兒（建了 state 還沒落盤 sending）被 collect：直接收斂 not_sent，不進橋接、不吃冷卻預約
+            Xi = finished_x()
+            Yi = started()
+            sti = load_state(cwd, Yi)
+            sti.update(send_state="intent", send_uncertain=True)
+            save_state(cwd, sti)
+            n_calls = len(calls)
+            out, code = col(Yi)
+            assert out["outcome"] == "UNAVAILABLE" and out["reason"] == "send_never_started" and code == 3 and len(calls) == n_calls, out
+            assert load_state(cwd, Yi)["send_state"] == "not_sent" and load_state(cwd, Yi)["finished"]["status"] == "not_sent"
+            # B5d replay 重讀回 pending（TRACE=0、只存 SHA）：回 PENDING，不是 RESULT_LOST
+            os.environ["SLE_COUNCIL_TRACE"] = "0"
+            try:
+                Yr = started()
+                rd("r-b5d", Yr)
+                script["done"] = [{"status": "error"}, {"status": "ok"}]
+                col(Yr)
+                script["done"] = {"status": "ok"}
+                script["read"] = {"status": "pending"}
+                out, code = col(Yr)
+                assert out["outcome"] == "PENDING" and "RESULT_LOST" not in json.dumps(out), out
+                # 橋接非暫時錯誤（讀不到）也只能 PENDING 並保留重播；下一次普通 collect 續播，不得落入 DUPLICATE
+                script["read"] = {"status": "error", "error": "bridge_not_found"}
+                out, code = col(Yr)
+                assert out["outcome"] == "PENDING" and load_state(cwd, Yr).get("replay_pending"), out
+                rd("r-b5d", Yr)
+                out, code = col(Yr)
+                assert out["outcome"] != "DUPLICATE" and not load_state(cwd, Yr).get("replay_pending"), out
+            finally:
+                os.environ.pop("SLE_COUNCIL_TRACE", None)
+            script["done"] = {"status": "ok"}
+            # B5g 冷卻檔含非有限數字（Infinity／1e999）：當損毀值處理，不丟 OverflowError
+            _cool_file().write_text('{"next_read_at": 1e999, "transient_n": Infinity}', encoding="utf-8")
+            Xg = started()
+            _cool_file().unlink(missing_ok=True)
+            # B5e supplement --resend 遇冷卻：回 RETRY_LATER，且 state 位元組不變（舊的 uncertain 對帳依據不被抹掉）
+            did = started()
+            rd("r-b5e", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(did)
+            script["on_send"] = die_on_send
+            try:
+                sup(did)
+            except _Boom:
+                pass
+            script.pop("on_send")
+            assert sup(did)[0]["send_unconfirmed"]  # intent→uncertain
+            script["read"] = {"status": "pending"}
+            assert col(did)[0]["outcome"] == "PENDING"
+            before_b = state_file(cwd, did).read_bytes()
+            set_cool(300)
+            out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None, resend=True, keep_cool=True)
+            assert out["outcome"] == "RETRY_LATER" and code == 3 and state_file(cwd, did).read_bytes() == before_b, ("B5e", out)
+            _cool_file().unlink(missing_ok=True)
+            # B5f 合併回程的共同 envelope 必須有 reviewer（component 各帶各的不算）
+            Xc = started()
+            rq_c = dict(rq(Xc), command=COMPOSITE)
+            env_c = {k: rq_c[k] for k in ECHO if k in rq_c}
+            env_c["status"] = "COMPLETE"
+            bad_c = validate_composite(dict(env_c, results={"review": {}, "drift_hunt": {}}), rq_c)
+            assert "reviewer_model_missing" in bad_c, bad_c
+            # B6 三個崩潰窗口
+            real_create, real_save = globals()["create_state_exclusive"], globals()["save_state"]
+            # B6a 建 Y 之後、寫 X.successor 之前被殺
+            X = finished_x()
+            globals()["create_state_exclusive"] = lambda c_, s_: (real_create(c_, s_), (_ for _ in ()).throw(_Boom()) if s_.get("continues") else None)
+            try:
+                cont(X)
+                raise AssertionError("B6a 應被中斷")
+            except _Boom:
+                pass
+            finally:
+                globals()["create_state_exclusive"] = real_create
+            Ya = [p.stem for p in (cdir(cwd) / "web").glob("*.json") if json.loads(p.read_text(encoding="utf-8")).get("continues") == X][0]
+            assert load_state(cwd, Ya)["send_state"] == "intent" and load_state(cwd, X)["successor"] is None
+            assert _successors(cwd, X, load_state(cwd, X)) == [], "B6a intent 且無行程持鎖＝確定沒進橋接，不算 successor"
+            row_a = [r for r in run("status")[0]["dispatches"] if r["dispatch_id"] == Ya][0]
+            assert row_a["state"] == "finished:not_sent" and Ya not in run("status")[0]["open"] and load_state(cwd, Ya)["send_state"] == "intent", "B6a status 唯讀推導、不改寫 state"
+            out, _ = cont(X)
+            assert out["continuation"] and load_state(cwd, Ya)["send_state"] == "not_sent" and load_state(cwd, Ya)["finished"]["status"] == "not_sent", "B6a 接續資格檢查才把孤兒 intent 收斂"
+            # B6b 寫 X.successor 之後、橋接送出之前被殺
+            X = finished_x()
+
+            def save_then_die(c_, s_):
+                real_save(c_, s_)
+                if s_.get("successor") and s_["request"]["dispatch_id"] == X:
+                    raise _Boom()
+
+            globals()["save_state"] = save_then_die
+            n_before = len(calls)
+            try:
+                cont(X)
+                raise AssertionError("B6b 應被中斷")
+            except _Boom:
+                pass
+            finally:
+                globals()["save_state"] = real_save
+            Yb = load_state(cwd, X)["successor"]
+            assert len(calls) == n_before, "B6b 橋接沒被呼叫"
+            assert Yb and load_state(cwd, Yb)["send_state"] == "intent" and _successors(cwd, X, load_state(cwd, X)) == [], "B6b X.successor 已寫但 Y 確定沒送：無效"
+            out, _ = cont(X)
+            assert out["continuation"] and out["dispatch_id"] != Yb and load_state(cwd, X)["successor"] == out["dispatch_id"], "B6b 之後可重新接續"
+            # B6c 橋接已送出（子行程可能已完成）但 send_state 存檔前被殺：sending＋send_uncertain，一律視同 uncertain，不得自動解除
+            X = finished_x()
+            script["on_send"] = boom
+            try:
+                cont(X)
+                raise AssertionError("B6c 應被中斷")
+            except _Boom:
+                pass
+            finally:
+                script.pop("on_send")
+            Yc = load_state(cwd, X)["successor"]
+            sc = load_state(cwd, Yc)
+            assert sc["send_state"] == "sending" and sc["send_uncertain"], sc["send_state"]
+            assert _successors(cwd, X, load_state(cwd, X)) == [Yc], "B6c sending 算有效 successor"
+            fell_back(cont(X), "has_successor")
+            assert Yc in run("status")[0]["open"], "B6c 這個 Y 還開著，等 collect 對帳"
+            crd("ryc", Yc)
+            out, _ = col(Yc)
+            assert out["outcome"] == "COMPLETE" and out["continuation"], "B6c collect 對帳得到回覆"
+            # B7 兩個行程同時接續同一個 X：只有一個成功，另一個開新對話並在 warnings 寫明（多行程）
+            X = finished_x()
+            cont_worker = ("import sys, json, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\nc.ensure_pushed = lambda *a: None\n"
+                           "def fake(argv, cwd, t):\n    time.sleep(1.0)\n    return {'status': 'sent', 'conv_url': 'https://chatgpt.com/c/x'}\n"
+                           "c.bridge = fake\nsys.exit(c.main(json.loads(sys.argv[2])))\n")
+            procs = []
+            for i_ in range(2):
+                cd_ = Path(td) / f"cdir{i_}"
+                cd_.mkdir(exist_ok=True)
+                argv_ = ["dispatch", "--cwd", td, "--command", "review", "--target-repo", "o/r", "--head-sha", sha("a"), "--sle-sha", sha("c"), "--mission", "m",
+                         "--task", "t", "--stage", "s", "--focus", "f", "--change", "ch", "--continue-from", X, "--dispatch-id", f"review-par000{i_}"]
+                procs.append(subprocess.Popen([sys.executable, "-c", cont_worker, str(Path(__file__).parent), json.dumps(argv_)],
+                                              stdout=subprocess.PIPE, text=True, env={**os.environ, "SLE_WEB_COOLDOWN_DIR": str(cd_)}))
+            outs = [json.loads(p_.communicate()[0].strip().splitlines()[-1]) for p_ in procs]
+            assert [o.get("continuation", False) for o in outs].count(True) == 1, f"B7 只有一個接續成功：{outs}"
+            loser = [o for o in outs if not o.get("continuation")][0]
+            assert loser["outcome"] == "SENT" and any(w.startswith("continue_fallback:") for w in loser["warnings"]), loser
+            # B8 chain_bytes：附件算 st_size、UTF-8 位元組；supplement 失敗回滾還原
+            af = Path(td) / "att.bin"
+            af.write_bytes(b"x" * 1000)
+            assert _send_bytes("é", ["--attach", str(af)]) == 2 + 1000
+            d8 = started(attach=[str(af)])
+            assert 1000 < load_state(cwd, d8)["chain_bytes"] < 1000 + 20000, "B8 附件用 st_size 計入"
+            rd("r8a", d8, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(d8)
+            cb0 = load_state(cwd, d8)["chain_bytes"]
+            script["send"] = {"status": "selector_missing", "error": "x"}
+            run("supplement", dispatch_id=d8, evidence_file=str(evf), phase=None)  # 失敗並終結
+            assert load_state(cwd, d8)["chain_bytes"] == cb0, "B8 補證送出失敗回滾 chain_bytes"
+            d8b = started()
+            rd("r8b", d8b, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
+            col(d8b)
+            cb1 = load_state(cwd, d8b)["chain_bytes"]
+            sup(d8b)
+            assert load_state(cwd, d8b)["chain_bytes"] > cb1, "B8 補證送出累加"
+            # --- C 合併派發 ---
+            def comp_resp(did, rv=None, dh=None, _cwd=None, **top):
+                q = load_state(_cwd or cwd, did)["request"]
+                rv_ = {"status": "COMPLETE", "contracts_read": [{"repo": "sleepeeee/sle", "sha": sha("c"), "path": "AGENTS.md"}],
+                       "coverage": {"checked": ["讀過 AGENTS.md 與 council.md"], "not_checked": [], "limitations": []}, "evidence_requests": [],
+                       "report_markdown": "這是 review 的完整報告，涵蓋契約、覆蓋範圍與各項發現，供主代理抽查；引用的檔案與行號都已核對，限制另列於 coverage。",
+                       "score": 8, "verdict": None, "findings": [good_finding()], "strategic_findings": []}
+                dh_ = dict(rv_, report_markdown="這是 drift_hunt 的完整報告，涵蓋使命、架構與策略漂移，供主代理抽查；引用的檔案與行號都已核對，限制另列於 coverage。",
+                           score=None, findings=[], strategic_findings=[{"title": "漂移"}])
+                rv_.update(rv or {})
+                dh_.update(dh or {})
+                body = {"protocol": PROTOCOL, "status": "COMPLETE", "reviewer": {"host": "chatgpt-web", "model": "GPT-X", "independence": "separate-conversation"},
+                        **{k: q[k] for k in ECHO}, "results": {"review": rv_, "drift_hunt": dh_}, **top}
+                return "```json\n" + json.dumps(body, ensure_ascii=False, indent=2) + "\n```"
+
+            cdid = started(command="review+drift_hunt")
+            assert cdid.startswith("review-drift-") and "+" not in cdid and rq(cdid)["command"] == COMPOSITE, cdid
+            assert [r["status"] for r in rows() if r["dispatch_id"] == cdid] == ["dispatch_start", "dispatch_start"], "C1 起始列按 component 各一筆"
+            sr = [r for r in rows() if r["dispatch_id"] == cdid]
+            assert [r["command"] for r in sr] == ["review", "drift_hunt"] and len({r["ts"] for r in sr}) == 2 and "shared_row" not in sr[0] and sr[1]["shared_row"], sr
+            rd("rc1", cdid, text=comp_resp(cdid))
+            out, code = col(cdid)
+            assert out["outcome"] == "COMPLETE" and code == 0 and out["score"] == 8 and out["strategic_findings"] == [{"title": "漂移"}], out
+            assert out["extra_fields"] == {} and [f["component"] for f in out["findings"]] == ["review"], out
+            assert out["report_markdown"].index("## review") < out["report_markdown"].index("## drift_hunt"), "C1 report 依序串接"
+            crow = [r for r in rows() if r["dispatch_id"] == cdid and r["status"] == "ok"]
+            assert [r["command"] for r in crow] == ["review", "drift_hunt"] and all(r["elapsed_s"] > 0 for r in crow), crow
+            assert not crow[0].get("shared_row") and crow[1]["shared_row"] and crow[1]["shared_reply"] == crow[0]["reply_id"] == "rc1", crow
+            assert len({r["ts"] for r in rows() if r["dispatch_id"] == cdid}) == 4, "C1 四列 ts 各異（merge-log 以 ts 去重）"
+            # C2 一個 component 壞＝INVALID 且 reason 指 component；NEED_EVIDENCE／INCOMPLETE＝INCOMPLETE；頂層誤帶欄位不偷渡；頂層回顯被驗
+            def cbad(rid, **kw):
+                d_ = started(command="review+drift_hunt")
+                rd(rid, d_, text=comp_resp(d_, **kw))
+                return col(d_)
+
+            out, code = cbad("rc2", dh={"strategic_findings": None})
+            assert out["outcome"] == "INVALID" and "drift_hunt:drift_without_strategic_findings" in out["reason"] and "review:" not in out["reason"], out
+            out, _ = cbad("rc2b", rv={"score": 99})
+            assert out["outcome"] == "INVALID" and "review:review_score_invalid" in out["reason"], out
+            out, code = cbad("rc3", dh={"status": "NEED_EVIDENCE", "score": None, "evidence_requests": [{"need": "提供 council.md 原文"}]})
+            assert out["outcome"] == "INCOMPLETE" and code == 3 and "drift_hunt=NEED_EVIDENCE" in out["reason"] and out["evidence_requests"], out
+            out, _ = cbad("rc3b", rv={"status": "INCOMPLETE"})
+            assert out["outcome"] == "INCOMPLETE" and "review=INCOMPLETE" in out["reason"], out
+            out, _ = cbad("rc4", score=9, verdict="PROCEED", report_markdown="X" * 200)
+            assert out["outcome"] == "COMPLETE" and out["score"] == 8 and "X" * 50 not in out["report_markdown"], "C2 頂層 score／verdict／report 不得被 component 吃到"
+            d_ = started(command="review+drift_hunt")  # 頂層的 report_markdown 不得補進缺 report 的 component（白名單 envelope）
+            obj_ = json.loads(comp_resp(d_).split("```json\n")[1].rsplit("\n```", 1)[0])
+            del obj_["results"]["drift_hunt"]["report_markdown"]
+            obj_["report_markdown"] = "這是頂層偷渡的報告內容，不應被任何 component 吃到。" * 5
+            rd("rc4b", d_, text="```json\n" + json.dumps(obj_, ensure_ascii=False) + "\n```")
+            out, _ = col(d_)
+            assert out["outcome"] == "INVALID" and "drift_hunt:missing:report_markdown" in out["reason"], "C2 頂層欄位不得偷渡進 component"
+            out, _ = cbad("rc5", command="review")
+            assert out["outcome"] == "INVALID" and "echo_mismatch:command" in out["reason"], "C2 頂層 command 回顯被驗"
+            d_ = started(command="review+drift_hunt")
+            rd("rc6", d_, text=comp_resp(d_).replace('"results"', '"resultz"'))
+            assert "missing:results" in col(d_)[0]["reason"], "C2 缺 results"
+            d_ = started(command="review+drift_hunt")
+            try:
+                run("supplement", dispatch_id=d_, evidence_file=str(evf), phase=None)
+                raise AssertionError("C2 合併派發不支援補證")
+            except SeatError:
+                pass
+            # C3 replay 與 _collect 同一個 flatten（TRACE=0 重讀；INCOMPLETE 也不 KeyError）
+            os.environ["SLE_COUNCIL_TRACE"] = "0"
+            try:
+                d_ = started(command="review+drift_hunt")
+                rd("rc7", d_, text=comp_resp(d_))
+                script["done"] = [{"status": "error"}, {"status": "ok"}]
+                first, _ = col(d_)
+                again, _ = col(d_)
+                assert first["outcome"] == again["outcome"] == "COMPLETE" and again["recovered"], again
+                assert all(first[k] == again[k] for k in ("score", "findings", "strategic_findings", "coverage", "report_markdown", "contracts_read")), "C3 replay 與 collect 一致"
+            finally:
+                os.environ.pop("SLE_COUNCIL_TRACE", None)
+                script["done"] = {"status": "ok"}
+            rd("rc7b", cdid, text=comp_resp(cdid))
+            out, _ = col(cdid, replay=True)
+            assert out["recovered"] and out["outcome"] == "COMPLETE" and out["score"] == 8, "C3 有已存回覆的 replay"
+            # C4 log 下游（直接呼叫函式，列是真實派發寫出的 chatgpt 列）：wait_council foreign 判定、--merge-log、council_stats、check_goal_ledger
+            with tempfile.TemporaryDirectory() as td4:
+                c4 = Path(td4)
+                os.environ["SLE_SESSION_TAG"] = "sess-A"
+                try:
+                    script["send"] = sent_ok
+                    dd = run("dispatch", cwd=td4, command=COMPOSITE)[0]["dispatch_id"]
+                    since = datetime.now(timezone.utc) - timedelta(minutes=5)
+                    _, foreign = wait_council.scan(c4, since, "review", ("chatgpt",), "sess-B")
+                    assert len(foreign) == 2 and any("drift_hunt" in f_ for f_ in foreign), f"C4 未收回時兩個 component 都是他線在跑：{foreign}"
+                    script["read"] = {"status": "ok", "fresh": True, "reply_id": "rc8", "human_turns": [], "reply_text": comp_resp(dd, _cwd=c4)}
+                    assert run("collect", cwd=td4, dispatch_id=dd, wait_min=0)[0]["outcome"] == "COMPLETE"
+                    for cmd_ in ("review", "drift_hunt"):
+                        _, foreign = wait_council.scan(c4, since, cmd_, ("chatgpt",), "sess-B")
+                        mine, _ = wait_council.scan(c4, since, cmd_, ("chatgpt",), "sess-A")
+                        assert foreign == [] and mine["chatgpt"]["status"] == "ok", f"C4 起訖要成對、不誤判未完成：{cmd_} {foreign}"
+                    council._merge_log(c4)
+                    master = [json.loads(l_) for l_ in (c4 / ".rsx" / "run" / "council" / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+                    assert sorted(r_["command"] for r_ in master) == ["drift_hunt", "drift_hunt", "review", "review"], f"C4 --merge-log 不吃列（四列 ts 各異）：{master}"
+                    s4 = council_stats.summarize(council_stats.read_logs(c4))
+                    one = [r_ for r_ in master if r_["status"] == "ok" and not r_.get("shared_row")][0]
+                    assert s4["calls"][("chatgpt", "review")]["n"] == 1 and ("chatgpt", "drift_hunt") not in s4["calls"], "C4 council_stats 一次實體呼叫只計一次"
+                    assert s4["calls"][("chatgpt", "review")]["elapsed_s"] == int(one["elapsed_s"]), "C4 elapsed_s 不雙計"
+                    recs4, cnt4, _fb = check_goal_ledger._collect(c4, since, [])
+                    assert recs4["review"][0][2] == "chatgpt" and recs4["drift"][0][2] == "chatgpt" and not cnt4.get("log 壞行"), (recs4, cnt4)
+                    # 沒有回覆的失敗列（UNAVAILABLE）：第二筆照樣標 shared_row，只是沒有 shared_reply
+                    dd2 = run("dispatch", cwd=td4, command=COMPOSITE)[0]["dispatch_id"]
+                    script["read"] = {"status": "handoff", "error": "challenge"}
+                    assert run("collect", cwd=td4, dispatch_id=dd2, wait_min=0)[0]["outcome"] == "UNAVAILABLE"
+                    frows = [r_ for r_ in (json.loads(l_) for l_ in (c4 / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines())
+                             if r_["dispatch_id"] == dd2 and r_["status"] == "unavailable"]
+                    assert len(frows) == 2 and frows[1]["shared_row"] and "shared_reply" not in frows[1] and all(r_["elapsed_s"] > 0 for r_ in frows), frows
+                finally:
+                    os.environ.pop("SLE_SESSION_TAG", None)
+            # C5 log_pending 兩筆原子落地：終態存檔後、寫 log 前被殺，補寫完整且不重複；舊版單筆 dict 的 log_pending 載入後轉成 list 仍可補寫
+            d5 = started(command=COMPOSITE)
+            rd("rc9", d5, text=comp_resp(d5))
+            real_flush = globals()["_flush_log"]
+
+            def die_flush(c_, s_):
+                if s_.get("log_pending"):
+                    raise _Boom()
+
+            globals()["_flush_log"] = die_flush
+            try:
+                col(d5)
+                raise AssertionError("C5 應被中斷")
+            except _Boom:
+                pass
+            finally:
+                globals()["_flush_log"] = real_flush
+            st5 = load_state(cwd, d5)
+            assert len(st5["log_pending"]) == 2 and st5["finished"] and not [r_ for r_ in rows() if r_["dispatch_id"] == d5 and r_["status"] == "ok"], "C5 兩筆同一次落地、log 還沒寫"
+            out, _ = col(d5)
+            assert out["recovered"] and len([r_ for r_ in rows() if r_["dispatch_id"] == d5 and r_["status"] == "ok"]) == 2 and load_state(cwd, d5)["log_pending"] is None, "C5 補寫完整"
+            d6 = started()
+            probe_row = _build_row(load_state(cwd, d6), status="legacy_probe", exit=0)
+            raw6 = json.loads(state_file(cwd, d6).read_text(encoding="utf-8"))
+            raw6["log_pending"] = probe_row  # 部署前存檔的舊格式：單筆 dict
+            state_file(cwd, d6).write_text(json.dumps(raw6), encoding="utf-8")
+            st6 = load_state(cwd, d6)
+            assert st6["log_pending"] == [probe_row], "C5 舊 dict 轉 list"
+            _flush_log(cwd, st6)
+            assert any(r_["ts"] == probe_row["ts"] for r_ in rows()) and load_state(cwd, d6)["log_pending"] is None, "C5 舊格式補寫"
+            # C6 合併派發與接續整合：合併可被接續、也可接續別的 review／drift_hunt；延續輪的合併回覆要在頂層維持 continuation／independence
+            dcc = started(command=COMPOSITE)
+            rd("rc10", dcc, text=comp_resp(dcc))
+            assert col(dcc)[0]["outcome"] == "COMPLETE"
+            out, _ = cont(dcc, command="review")
+            assert out["continuation"] and out["continued_from"] == dcc, out
+            Xr = finished_x()
+            out, _ = cont(Xr, command=COMPOSITE)
+            Yc2 = out["dispatch_id"]
+            assert out["continuation"] and rq(Yc2)["command"] == COMPOSITE and rq(Yc2)["continuation"] is True, out
+            rd("rc11", Yc2, text=comp_resp(Yc2))
+            assert "continuation_not_echoed" in col(Yc2)[0]["reason"], "C6 延續輪的合併回覆缺 continuation＝INVALID"
+            Yc3 = cont(finished_x(), command=COMPOSITE)[0]["dispatch_id"]
+            rd("rc12", Yc3, text=comp_resp(Yc3, continuation=True, reviewer=CONT_RV))
+            out, _ = col(Yc3)
+            assert out["outcome"] == "COMPLETE" and out["continuation"] is True, out
+            # D 回歸：沒給 --continue-from 的派發請求不新增欄位；自檢全程沒碰使用者的冷卻檔
+            assert not ({"continuation", "prior_dispatch_id"} & set(rq(started()))), "D 向下相容"
+            assert (real_home_cf.stat().st_mtime_ns if real_home_cf.exists() else None) == home_before, "D 自檢不得碰使用者的冷卻檔"
     finally:
         bridge, ensure_pushed, make_check_ref = saved
+        random.uniform = real_uniform0
     # 4 找不到橋接 → 不可用，不丟例外
     old = os.environ.get("SLE_GPT_BRIDGE")
     os.environ["SLE_GPT_BRIDGE"] = str(Path(__file__).with_name("no_such_bridge.py"))
@@ -2383,6 +3589,8 @@ def parser() -> argparse.ArgumentParser:
     d.add_argument("--inventory-inline", action="store_true", help="改成把 .rsx/run/ 以外的列內嵌在訊息裡（附件不可用時）")
     d.add_argument("--attach", nargs="*", help="其他要上傳的原始證據檔")
     d.add_argument("--timeout-min", type=int)
+    d.add_argument("--continue-from", metavar="DISPATCH_ID", help="接續前一個派發的同一個對話（同 change＋target_repo；條件不成立退回新對話並在 warnings 寫原因）")
+    d.add_argument("--ack-human", action="store_true", help="只在接續時有效：已讀過使用者在網頁的插話，重派時一併標記處理")
     c = sub.add_parser("collect")
     c.add_argument("--cwd", required=True)
     c.add_argument("--dispatch-id", required=True)
