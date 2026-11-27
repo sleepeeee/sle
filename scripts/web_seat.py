@@ -97,6 +97,7 @@ def main(argv: list[str]) -> int:
     env = dict(os.environ)
     if rest and rest[0] == "dispatch" and seat in sle_policy.WEB_PROVIDERS:  # 政策身分交給席位腳本，派發時存進 state；後續 collect／supplement 讀 state
         env["SLE_POLICY_SHA"] = _res["sha"]
+        env.pop("SLE_POLICY_RUN_ID", None)  # 不繼承父行程殘留的 run-id；只記這次實際用的
         if o.policy_run_id:
             env["SLE_POLICY_RUN_ID"] = o.policy_run_id
     return subprocess.call([sys.executable, str(_script(seat)), *rest], env=env)
