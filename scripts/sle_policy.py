@@ -267,12 +267,18 @@ def validate_layer(content: dict) -> list[str]:
             errs.append(f"{k} 只能是 {ENUMS[k]}，收到 {v!r}")
         elif isinstance(v, int) and not isinstance(v, bool) and v < 0:
             errs.append(f"{k} 不可為負數")
-    cm = (content.get("council") or {}).get("models") if isinstance(content.get("council"), dict) else None
-    if cm is not None:  # models 子樹：把這層疊在預設上單獨驗，避免高層合法值蓋掉低層壞值
-        try:
-            validate_models(_merge(copy.deepcopy(defaults()["council"]["models"]), copy.deepcopy(cm)))
-        except PolicyError as e:
-            errs.append(str(e))
+    co = content.get("council")
+    if co is not None and not isinstance(co, dict):
+        errs.append("council 必須是物件")
+    elif isinstance(co, dict) and "models" in co:  # models 子樹：把這層疊在預設上單獨驗，避免高層合法值蓋掉低層壞值
+        cm = co["models"]
+        if not isinstance(cm, dict):
+            errs.append("council.models 必須是物件")
+        else:
+            try:
+                validate_models(_merge(copy.deepcopy(defaults()["council"]["models"]), copy.deepcopy(cm)))
+            except (PolicyError, AttributeError, TypeError) as e:
+                errs.append(f"council.models 無效：{e}")
     return errs
 
 
@@ -563,7 +569,7 @@ def _edit(scope, cwd, mutate) -> dict:
         if name == scope:
             content = cur
         _merge(eff, content)
-    errs = validate(eff)
+    errs = validate_layer(cur) + validate(eff)  # 先驗被寫的這一層本身（合併後會被高層蓋掉的壞值也要擋），再驗合併結果
     if errs:
         raise PolicyError("拒絕寫入，結果無效：" + "；".join(errs))
     cur["schema_version"] = SCHEMA_VERSION
@@ -689,6 +695,10 @@ def self_check() -> int:
         (td / "g.json").write_text('{"council": {"review": {"max_rounds": {"plan": -1}}}}', encoding="utf-8")
         rc, o = cli("validate", *C, "--set", "council.review.max_rounds.plan=3", env=G); assert rc == 2 and "負數" in o["error"]
         (td / "g.json").write_text("{}", encoding="utf-8")
+        rc, o = cli("validate", *C, "--set", "council.models=123", env=G); assert rc == 2 and "traceback" not in (o if isinstance(o, str) else json.dumps(o)).lower(), "council.models 非物件要 exit 2 而不是崩潰"
+        rc, o = cli("validate", *C, env={**G, "SLE_POLICY_SET": '{"council":{"models":[]}}'}); assert rc == 2
+        cli("set", "git.commit", '"auto"', "--scope", "project", *C, env=G)
+        rc, o = cli("set", "git.commit", '"maybe"', "--scope", "global", *C, env=G); assert rc == 2 and not (td / "g.json").read_text(encoding="utf-8").count("maybe"), "被高層蓋住的壞值也不可寫進全域檔"
         rc, o = cli("validate", *C, "--set", "council.modelsX=1", env=G); assert rc == 2, "council.models 前綴不可豁免 council.modelsX"
         lk2 = proj / ".rsx" / "run" / "policy" / "r2.json"; raw2 = lk2.read_text(encoding="utf-8"); lk2.write_text(raw2.replace('"run_id": "r2"', '"run_id": "zz"'), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert rc == 2 and "run_id" in o["error"], "鎖檔 envelope 被改要拒"
@@ -809,7 +819,7 @@ def main(argv=None) -> int:
             eff: dict = {}
             for name, _, content in layers(a.cwd if a.scope == "project" else None):
                 _merge(eff, restored if name == a.scope else content)
-            errs = validate(eff)
+            errs = validate_layer(restored) + validate(eff)
             if errs:
                 raise PolicyError("拒絕還原，上一版在目前 schema 下無效：" + "；".join(errs))
             _guard_dest(p)

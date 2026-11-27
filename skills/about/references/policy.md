@@ -36,8 +36,8 @@ python .../sle_policy.py git-check --action commit|push|archive [--workflow auto
 
 - `web_seat.py dispatch`：必須帶 `--policy-stage <階段>`，依政策檢查席位啟閉、該階段允許的 `--command` 形態、`--continue-from`；不符回 `policy_denied`（exit 4）。旗標用 argparse 解析（`--flag=value`、縮寫都擋得住）。可帶 `--policy-run-id <id>` 用鎖定值（不可為空）。
 - `council.py`：派 CLI 臂前依政策檢查席位啟閉與階段 dispatch=off（`--policy-stage` 沒給就以 `--command` 當階段），不符 exit 2、`[POLICY-DENIED]`；`--cwd`／`--policy-run-id` 在載入前預掃，模型表讀鎖定值或專案層；`--self-check` 一律用隔離預設政策。
-- `sle_policy.py` 所有寫入（lock／set／unset／restore／migrate）最後都經 `_write_layer` 拒絕落在 plugin 本體內的目的檔（含 `SLE_POLICY_GLOBAL` 指過去）。
-- 已知限制：merged 階段允許單項 `review`／`drift_hunt` 補派（缺項重派），`web_seat.py` 不驗前次派發狀態，「確實是缺項」屬技能層規則；council 的 log 目前不記 `policy_run_id`／`policy_sha`（追溯靠鎖檔與回報引用）。
+- `sle_policy.py` 所有寫入（lock／set／unset／restore／migrate）最後都經 `_guard_dest` 拒絕落在 plugin 本體內的目的檔（含 `SLE_POLICY_GLOBAL` 指過去）。
+- 已知限制：merged 階段允許單項 `review`／`drift_hunt` 補派（缺項重派），`web_seat.py` 不驗前次派發狀態，「確實是缺項」屬技能層規則；`policy_sha`（及有鎖時的 `policy_run_id`）會寫進 CLI 臂 log 與網頁席位 dispatch state／dispatch 起始列，後續的 collect／supplement 列沿用 state 裡的值。
 - `council_arms.py`：模型、思考強度、額度門檻、備援讀 `council.models`（含專案層）。
 - 其餘鍵（輪數、順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行，沒有程式替它擋；`enforced` 子命令列出哪些有。
 - 不支援的組合會被拒絕並說明（例如 CLI 席位設 `merged`：只有網頁席位能合併派發；muse 沒有可合併的對象）。
