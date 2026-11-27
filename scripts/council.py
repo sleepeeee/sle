@@ -4491,7 +4491,9 @@ def main() -> int:
     # 政策強制：CLI 席被政策關掉（seats.<arm>.enabled=false 或該階段 dispatch=off）就拒絕派發，不靠技能自律
     import sle_policy
     try:
-        _pol = sle_policy.resolve(cwd, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)["policy"]
+        _res = sle_policy.resolve(cwd, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)
+        _pol = _res["policy"]
+        os.environ["SLE_POLICY_SHA"] = _res["sha"]
         _why = sle_policy.check_cli_dispatch(_pol, a.arm, a.policy_stage or a.command)
     except sle_policy.PolicyError as e_:
         _why = f"政策無法解析：{e_}"

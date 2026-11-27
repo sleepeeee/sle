@@ -76,7 +76,7 @@ env | grep ^SLE_ | sort
 
 codex 臂未 pin 模型時走自動降級階梯（依 `--tier`，各級模型與 effort 見 `--quota` 的 `tiers`、權威在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）；使用者 2026-11-07 定案依難度分級，取代 9/19「一律 Luna」，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
-**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫） 的 `claude_default`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `tiers` 的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
+**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫） 的 `claude_default`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `tiers` 的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本改政策：`sle_policy.py set council.models.claude_default '["sonnet","medium"]' --scope project|global`（effort 合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設；不要改 Python 常數）。
 
 **選難度（帶 `--difficulty easy|normal|hard`）**：只報題目難度；額度政策由 `council.py` 套用（codex 或 Gemini 剩餘低於 saver 門檻且非 easy → saver，印 `[TIER-AUTO]`；claude 額度腳本查不到＝照難度，要省時自己改帶 `--tier saver`）。門檻只在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫） 的 `quota`，skills 與本檔其他段落不抄數字。下面的 `--tier` 是明指模式（不自動調整）。
 
@@ -189,7 +189,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：第三席失敗**不阻塞整輪**，也不計入 `PAUSE`（例外：政策把它設為 `required:true` 時，失敗回 `PAUSE`／`required-review-seats-unavailable`，不降級；`dispatch-plan` 的 `web.<seat>.required` 告訴你是哪一種）：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
+**降級**：（補位方式以 `dispatch-plan` 輸出的 `web.<seat>.fallback` 為準：`subagent`＝補位並標明，`absent`＝直接缺席並揭露；宿主沒有 subagent 構造時恆為 absent）第三席失敗**不阻塞整輪**，也不計入 `PAUSE`（例外：政策把它設為 `required:true` 時，失敗回 `PAUSE`／`required-review-seats-unavailable`，不降級；`dispatch-plan` 的 `web.<seat>.required` 告訴你是哪一種）：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 

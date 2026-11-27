@@ -710,6 +710,10 @@ def self_check() -> int:
         pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(bad)], capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})
         assert pr.returncode == 2 and "POLICY-DENIED" in pr.stderr, "無效專案政策在 council.py 匯入期也要 exit 2：" + pr.stderr[-200:]
         rc, _ = cli("lock", *C, "--run-id", "g1", env=G); rc, o = cli("git-check", "--action", "commit", *C, "--run-id", "g1", "--set", 'git.commit="never"', env=G); assert rc == 1, "git-check 不吃鎖，撤權即時生效"
+        # 6e 派發 log 帶 policy_sha（追溯）：council_arms._log 讀環境變數
+        lg = subprocess.run([sys.executable, "-c", "import sys,json,pathlib;sys.path.insert(0,sys.argv[1]);import council_arms as c;d=pathlib.Path(sys.argv[2]);c._log(d,{'arm':'codex','status':'ok'});print(open(d/'.rsx/run/council/log.codex.jsonl',encoding='utf-8').read())", str(HERE), str(td / "lg")],
+                            capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G, "SLE_POLICY_SHA": "abc123"})
+        assert lg.returncode == 0 and '"policy_sha": "abc123"' in lg.stdout, lg.stdout + lg.stderr[-300:]
         # 7 web_seat 派發前檢查
         pol = defaults()
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None

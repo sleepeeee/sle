@@ -16,6 +16,7 @@ r"""web_seat.py — council 網頁席位的共同入口。
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -91,7 +92,16 @@ def main(argv: list[str]) -> int:
         if why:
             print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: {why}"}, ensure_ascii=False))
             return 4
-    return subprocess.call([sys.executable, str(_script(seat)), *rest])
+    env = dict(os.environ)
+    try:  # 把本次派發採用的政策身分交給席位腳本寫進 log（追溯）；解析不了就不帶，不擋派發（前面已檢查過）
+        _r = sle_policy.resolve(d.cwd if rest and rest[0] == "dispatch" else ".", run_id=o.policy_run_id or None) if rest and rest[0] == "dispatch" else None
+        if _r:
+            env["SLE_POLICY_SHA"] = _r["sha"]
+            if o.policy_run_id:
+                env["SLE_POLICY_RUN_ID"] = o.policy_run_id
+    except Exception:
+        pass
+    return subprocess.call([sys.executable, str(_script(seat)), *rest], env=env)
 
 
 if __name__ == "__main__":

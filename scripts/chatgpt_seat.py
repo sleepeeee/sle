@@ -633,6 +633,7 @@ def _build_row(st: dict, _dup: int = 0, **fields) -> dict:
         st["row_n"] = st.get("row_n", 0) + 1
         ts = base - timedelta(microseconds=st["row_n"])
     rec = {"ts": ts.isoformat(), "started": st["started"], "arm": SEAT, "command": rq["command"],
+           **({"policy_sha": os.environ["SLE_POLICY_SHA"]} if os.environ.get("SLE_POLICY_SHA") else {}),
            "session": st.get("session", ""), "change": rq["change"], "round": rq["round"],
            "dispatch_id": rq["dispatch_id"], "phase": st["expected_phase"], "conv_url": st.get("conv_url"),
            "source": "chatgpt-web", **fields}

@@ -2045,6 +2045,10 @@ def _log(cwd: Path, rec: dict) -> None:
     rec.setdefault("command", COMMAND)
     rec.setdefault("session", session_tag())  # 查帳靠它分辨「哪個對話派的」，不再只靠時間窗
     # 成本可量測：提示雜湊（不存原文）、change、輪次；範圍與隔離分開記（scope 不強制、isolation 由 argv 推得）
+    if os.environ.get("SLE_POLICY_SHA"):  # 本次派發實際採用的政策身分（council.py 解析後設定）；追溯用
+        rec.setdefault("policy_sha", os.environ["SLE_POLICY_SHA"])
+        if os.environ.get("SLE_POLICY_RUN_ID"):
+            rec.setdefault("policy_run_id", os.environ["SLE_POLICY_RUN_ID"])
     rec.setdefault("prompt_hash", DISPATCH["prompt_hash"])
     rec.setdefault("change", DISPATCH["change"])
     rec.setdefault("round", DISPATCH["round"])
