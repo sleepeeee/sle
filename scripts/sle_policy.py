@@ -120,10 +120,14 @@ def _merge(base: dict, over: dict) -> dict:
     return base
 
 
+def _is_models(p: str) -> bool:
+    return p == "council.models" or p.startswith("council.models.")  # 精確比對：council.modelsX 不是 models 子樹
+
+
 def _leaves(d: dict, pre: str = ""):
     for k, v in d.items():
         p = f"{pre}.{k}" if pre else k
-        if isinstance(v, dict) and v and p != "council.models" and not p.startswith("council.models."):
+        if isinstance(v, dict) and v and not _is_models(p):
             yield from _leaves(v, p)
         else:
             yield p, v
@@ -204,10 +208,10 @@ def validate(eff: dict) -> list[str]:
     for k in got:
         if k == "_doc" or k == "schema_version":
             continue
-        if k not in ref and not k.startswith("council.models"):
+        if k not in ref and not _is_models(k):
             errs.append(f"未知政策鍵 {k}")
     for k, rv in ref.items():
-        if k in ("_doc", "schema_version") or k.startswith("council.models"):
+        if k in ("_doc", "schema_version") or _is_models(k):
             continue
         if k not in got:
             errs.append(f"缺少政策鍵 {k}")
@@ -241,6 +245,22 @@ def validate(eff: dict) -> list[str]:
             off = [st for st in ("plan", "ship", "review", "drift_hunt") if c["dispatch"][p][st] == "off"]
             if off:
                 errs.append(f"council.seats.{p}.required=true 但 council.dispatch.{p}.{'/'.join(off)}=off：必要席在審查階段不能被關掉")
+    return errs
+
+
+def validate_layer(content: dict) -> list[str]:
+    """單層檢查：每個出現的鍵都必須是已知鍵、型別與列舉正確。合併後才驗會讓高層的合法值蓋掉低層的壞值，所以逐層再驗一次。"""
+    errs: list[str] = []
+    ref = dict(_leaves(defaults()))
+    for k, v in _leaves(content):
+        if k in ("_doc", "schema_version") or _is_models(k):
+            continue
+        if k not in ref:
+            errs.append(f"未知政策鍵 {k}")
+        elif type(v) is not type(ref[k]):
+            errs.append(f"{k} 型別應為 {type(ref[k]).__name__}，收到 {type(v).__name__}")
+        elif k in ENUMS and v not in ENUMS[k]:
+            errs.append(f"{k} 只能是 {ENUMS[k]}，收到 {v!r}")
     return errs
 
 
@@ -301,6 +321,11 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
             if k != "_doc" and k != "schema_version":
                 prov[k] = name
         _merge(eff, content)
+    for name, src, content in layers(cwd, sets):
+        if name != "defaults" and content:
+            bad = validate_layer(content)
+            if bad:
+                raise PolicyError(f"{name} 層（{src}）無效：" + "；".join(bad))
     errs = validate(eff)
     if errs:
         raise PolicyError("政策無效：" + "；".join(errs))
@@ -324,6 +349,8 @@ def read_lock(lp: Path) -> dict:
         want = hashlib.sha256(json.dumps(pol, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise PolicyError(f"鎖檔損壞 {lp}：{e!r}")
+    if d.get("run_id") != lp.stem or not isinstance(d.get("sources"), dict) or not isinstance(d.get("provenance"), dict):
+        raise PolicyError(f"鎖檔 {lp} 的 run_id／sources／provenance 與檔案不符或缺漏：拒絕採用")
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
     d["locked"] = True
@@ -354,7 +381,14 @@ def lock(cwd, run_id: str, sets=None, reuse: bool = False) -> dict:
     r["locked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     r["run_id"] = run_id
     lp.parent.mkdir(parents=True, exist_ok=True)
-    lp.write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = lp.with_name(f".{lp.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        os.link(tmp, lp)  # 原子且「不覆寫」：兩個同時 lock 同一 run-id，只有一個成功，另一個得到 FileExistsError
+    except FileExistsError:
+        raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫（重試同一輪加 --reuse，下一輪用新的 run-id）")
+    finally:
+        tmp.unlink(missing_ok=True)
     return r
 
 
@@ -630,6 +664,17 @@ def self_check() -> int:
         rc, o = cli("enforced", env=G); assert "council.py" in json.dumps(o, ensure_ascii=False), "ENFORCED 必須涵蓋 council.py 的強制"
         gp = HERE / "sle_policy_defaults.json"; before = gp.read_bytes()
         rc, o = cli("set", "git.push", '"ask"', "--scope", "global", env={**G, "SLE_POLICY_GLOBAL": str(gp)}); assert rc == 2 and "plugin 本體" in o["error"] and gp.read_bytes() == before, "SLE_POLICY_GLOBAL 指到 plugin 本體也要擋"
+        (td / "g.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
+        rc, o = cli("validate", *C, "--set", 'git.commit="auto"', env=G); assert rc == 2 and "global" in o["error"], "低層壞值不可被高層合法值掩蓋"
+        (td / "g.json").write_text("{}", encoding="utf-8")
+        rc, o = cli("validate", *C, "--set", "council.modelsX=1", env=G); assert rc == 2, "council.models 前綴不可豁免 council.modelsX"
+        lk2 = proj / ".rsx" / "run" / "policy" / "r2.json"; raw2 = lk2.read_text(encoding="utf-8"); lk2.write_text(raw2.replace('"run_id": "r2"', '"run_id": "zz"'), encoding="utf-8")
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert rc == 2 and "run_id" in o["error"], "鎖檔 envelope 被改要拒"
+        lk2.write_text(raw2, encoding="utf-8")
+        import concurrent.futures as cf
+        with cf.ThreadPoolExecutor(4) as ex:
+            rcs = sorted(f.result()[0] for f in [ex.submit(cli, "lock", *C, "--run-id", "par9", env=G) for _ in range(4)])
+        assert rcs == [0, 2, 2, 2], f"同 run-id 並行 lock 只能有一個成功：{rcs}"
         rc, o = cli("validate", *C, "--set", "schema_version=99", env=G); assert rc == 2 and "99" in o["error"], "run 層 schema_version 也要檢查"
         rc, o = cli("validate", *C, "--set", "council.unknown={}", env=G); assert rc == 2, "空物件未知鍵不可默默放行"
         rc, o = cli("lock", *C, "--run-id", "r3", env=G); rc2, o2 = cli("lock", *C, "--run-id", "r3", "--reuse", env=G); assert rc == 0 and rc2 == 0 and o["sha"] == o2["sha"]
