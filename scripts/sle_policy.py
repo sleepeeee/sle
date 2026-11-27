@@ -430,6 +430,21 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
     return None
 
 
+def check_cli_dispatch(pol: dict, arm: str, stage: str | None) -> str | None:
+    """council.py 派 CLI 臂前的機械檢查：席位被關、或該階段 dispatch=off 就拒絕（回原因）；未登記的臂不受管。
+    stage 可為 plan／ship／review／drift_hunt／muse；council 的 --command drift-hunt 視同 drift_hunt。"""
+    if arm not in CLI_PROVIDERS:
+        return None
+    st = norm_command(stage or "")
+    if st not in STAGES:
+        return f"{arm}：階段 {stage!r} 不在 {STAGES}"
+    if not pol["council"]["seats"][arm]["enabled"]:
+        return f"政策已關閉 {arm}（council.seats.{arm}.enabled=false）"
+    if pol["council"]["dispatch"][arm][st] == "off":
+        return f"政策在 {st} 階段關閉 {arm}（council.dispatch.{arm}.{st}=off）"
+    return None
+
+
 def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False, purpose: str | None = None) -> dict:
     g = pol["git"]
     if action not in ("commit", "push", "archive"):
@@ -622,6 +637,19 @@ def self_check() -> int:
         rc, out = seat("--command", "review", "--policy-stage", "review", "--policy-run-id="); assert rc == 4 and "不可為空" in out
         rc, out = seat("--command", "review+drift_hunt", "--policy-stage", "review"); assert rc == 4, "review 階段預設是 split，不准合併形態"
         rc, out = seat("--command", "drift-hunt", "--policy-stage", "drift_hunt"); assert "policy_denied" not in out, "drift-hunt 別名不可被誤殺：" + out
+        # 6d CLI 臂強制、git 即時撤權、席位名單單一來源
+        import council_shared
+        assert set(PROVIDERS) == set(council_shared.CLI_ARMS) | set(council_shared.WEB_SEATS), "政策 provider 名單必須等於席位登記表（council_shared）"
+        assert check_cli_dispatch(defaults(), "codex", "review") is None and check_cli_dispatch(defaults(), "codex", "drift-hunt") is None
+        pc = copy.deepcopy(defaults()); pc["council"]["seats"]["codex"]["enabled"] = False
+        assert check_cli_dispatch(pc, "codex", "review") and check_cli_dispatch(pc, "gemini", "review") is None
+        pc = copy.deepcopy(defaults()); pc["council"]["dispatch"]["gemini"]["muse"] = "off"
+        assert check_cli_dispatch(pc, "gemini", "muse") and check_cli_dispatch(pc, "gemini", "review") is None
+        cm = HERE / "council.py"
+        pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(proj), "--command", "review"], capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, **G, "SLE_POLICY_SET": '{"council":{"seats":{"codex":{"enabled":false}}}}'})
+        assert pr.returncode == 2 and "POLICY-DENIED" in pr.stderr, "council.py 要真的擋掉被政策關掉的 CLI 臂：" + pr.stderr[-300:]
+        rc, _ = cli("lock", *C, "--run-id", "g1", env=G); rc, o = cli("git-check", "--action", "commit", *C, "--run-id", "g1", "--set", 'git.commit="never"', env=G); assert rc == 1, "git-check 不吃鎖，撤權即時生效"
         # 7 web_seat 派發前檢查
         pol = defaults()
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
@@ -716,7 +744,8 @@ def main(argv=None) -> int:
             out({"migrated": n}); return 0
         if a.cmd == "lock":
             out(lock(a.cwd, a.run_id or "", a.sets, a.reuse)); return 0
-        r = resolve(a.cwd, a.sets, a.run_id)
+        # git-check 永遠讀即時政策：撤回授權（git.push=never、秘密保護）必須立刻生效，不等下一輪鎖
+        r = resolve(a.cwd, a.sets, None if a.cmd == "git-check" else a.run_id)
         if a.cmd == "validate":
             out({"valid": True, "sha": r["sha"], "sources": r.get("sources")}); return 0
         if a.cmd == "show":

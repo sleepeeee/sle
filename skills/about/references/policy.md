@@ -29,13 +29,13 @@ python .../sle_policy.py git-check --action commit|push|archive [--workflow auto
 
 - 派審查席前跑 `dispatch-plan`，照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
 - commit／push／archive 前跑 `git-check`；`allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
-- 每輪（plan 的一輪審查、ship 的審查階段）開始 `lock`，之後用 `--run-id` 讀；鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。
+- 每輪（plan 的一輪審查、ship 的審查階段）開始 `lock`，之後用 `--run-id` 讀；`git-check` 與 `hard_limits` 永遠讀即時政策（不吃鎖）：撤回授權要立刻生效；其他鍵才依輪鎖定。外掛升級後舊鎖若不再通過新版驗證會被拒（重新 `lock` 開新一輪即可）。鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。
 - 看實際生效值與來源：`explain <key>`；看哪些鍵由程式機械強制：`enforced`。
 
 ## 機械強制到哪裡（誠實揭露）
 
 - `web_seat.py dispatch`：必須帶 `--policy-stage <階段>`，依政策檢查席位啟閉、該階段允許的 `--command` 形態、`--continue-from`；不符回 `policy_denied`（exit 4）。旗標用 argparse 解析（`--flag=value`、縮寫都擋得住）。可帶 `--policy-run-id <id>` 用鎖定值（不可為空）。
-- `council.py`：`--cwd`／`--policy-run-id` 在載入前預掃，模型表讀鎖定值或專案層；`--self-check` 一律用隔離預設政策。
+- `council.py`：派 CLI 臂前依政策檢查席位啟閉與階段 dispatch=off（`--policy-stage` 沒給就以 `--command` 當階段），不符 exit 2、`[POLICY-DENIED]`；`--cwd`／`--policy-run-id` 在載入前預掃，模型表讀鎖定值或專案層；`--self-check` 一律用隔離預設政策。
 - `sle_policy.py lock/set` 拒絕寫進 plugin 本體（dogfood 鐵則）。
 - `council_arms.py`：模型、思考強度、額度門檻、備援讀 `council.models`（含專案層）。
 - 其餘鍵（輪數、順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行，沒有程式替它擋；`enforced` 子命令列出哪些有。

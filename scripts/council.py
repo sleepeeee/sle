@@ -4432,6 +4432,7 @@ def main() -> int:
                     help="任務讀取範圍（可重複；review／drift_hunt 必給）。只是任務範圍、不是權限隔離；"
                          "prompt 內的 SCAN_ROOTS 文字不再解析")
     ap.add_argument("--change", default="", help="這次派發屬於哪個 change（寫進 log，量重複派臂用）")
+    ap.add_argument("--policy-stage", default=None, choices=list(("plan", "ship", "review", "drift_hunt", "muse")), help="本次派發屬於哪個階段（政策檢查用；沒給就以 --command 當階段）")
     ap.add_argument("--policy-run-id", default=None, help="用該輪鎖定的政策（sle_policy.py lock）載入模型表；council.py 啟動前就已讀取，這裡只是讓 argparse 認得")
     ap.add_argument("--round", type=int, default=None, help="該 change 的審查輪次（寫進 log）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
@@ -4486,6 +4487,16 @@ def main() -> int:
         return _merge_log(cwd)
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
+    # 政策強制：CLI 席被政策關掉（seats.<arm>.enabled=false 或該階段 dispatch=off）就拒絕派發，不靠技能自律
+    import sle_policy
+    try:
+        _pol = sle_policy.resolve(cwd, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)["policy"]
+        _why = sle_policy.check_cli_dispatch(_pol, a.arm, a.policy_stage or a.command)
+    except sle_policy.PolicyError as e_:
+        _why = f"政策無法解析：{e_}"
+    if _why:
+        print(f"[POLICY-DENIED] {a.arm}：{_why}", file=sys.stderr)
+        return 2  # 同 argparse 用法錯誤碼；4 是已停用碼位、3 會被當臂故障去補位
     council_arms.COMMAND = a.command
     if a.command == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
