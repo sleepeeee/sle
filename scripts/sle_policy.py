@@ -29,8 +29,12 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS_PATH = HERE / "sle_policy_defaults.json"
 SCHEMA_VERSION = 1
 STAGES = ("plan", "ship", "review", "drift_hunt", "muse")
-PROVIDERS = ("claude", "codex", "gemini", "chatgpt")
-WEB_PROVIDERS = ("chatgpt",)  # 與 council_shared.WEB_SEATS 同名；web_seat.py 派發前以此對照
+import council_shared  # 席位名單的唯一正本；政策不再自己維護第二份
+
+_DEF_SEATS = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))["council"]["seats"]
+# 名單來自席位登記表；預設檔還沒有項目的新席位不受政策管制（自檢斷言「登記表＝受管制名單」，所以在 source repo 不會漏）
+WEB_PROVIDERS = tuple(p for p in council_shared.WEB_SEATS if p in _DEF_SEATS)
+PROVIDERS = tuple(p for p in tuple(council_shared.CLI_ARMS) + tuple(council_shared.WEB_SEATS) if p in _DEF_SEATS)
 HARD_LIMITS = ("force_push", "history_rewrite", "delete_remote_branch", "commit_out_of_scope_files",
                "commit_or_push_secrets", "bypass_review_release_land_or_ledger", "unauthorized_remote")
 # 不是政策鍵：任何層都放寬不了。git-check 會原樣回報，呼叫端不得因政策 allow 就略過。
@@ -261,6 +265,14 @@ def validate_layer(content: dict) -> list[str]:
             errs.append(f"{k} 型別應為 {type(ref[k]).__name__}，收到 {type(v).__name__}")
         elif k in ENUMS and v not in ENUMS[k]:
             errs.append(f"{k} 只能是 {ENUMS[k]}，收到 {v!r}")
+        elif isinstance(v, int) and not isinstance(v, bool) and v < 0:
+            errs.append(f"{k} 不可為負數")
+    cm = (content.get("council") or {}).get("models") if isinstance(content.get("council"), dict) else None
+    if cm is not None:  # models 子樹：把這層疊在預設上單獨驗，避免高層合法值蓋掉低層壞值
+        try:
+            validate_models(_merge(copy.deepcopy(defaults()["council"]["models"]), copy.deepcopy(cm)))
+        except PolicyError as e:
+            errs.append(str(e))
     return errs
 
 
@@ -316,12 +328,13 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
         return read_lock(lp)
     eff: dict = {}
     prov: dict[str, str] = {}
-    for name, src, content in layers(cwd, sets):
+    snap = layers(cwd, sets)  # 只讀一次：合併、逐層驗證、sources 都用同一份快照，不會被中途改檔拆成不同版本
+    for name, src, content in snap:
         for k, _ in _walk(content):
             if k != "_doc" and k != "schema_version":
                 prov[k] = name
         _merge(eff, content)
-    for name, src, content in layers(cwd, sets):
+    for name, src, content in snap:
         if name != "defaults" and content:
             bad = validate_layer(content)
             if bad:
@@ -331,7 +344,7 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
         raise PolicyError("政策無效：" + "；".join(errs))
     sha = hashlib.sha256(json.dumps(eff, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {"policy": eff, "provenance": prov, "sha": sha, "locked": False,
-            "sources": {n: s for n, s, c in layers(cwd, sets) if c}}
+            "sources": {n: s for n, s, c in snap if c}}
 
 
 def models(cwd=None, run_id: str | None = None) -> dict:
@@ -504,10 +517,14 @@ def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: b
             "hard_limits": list(HARD_LIMITS), "note": "allow 只代表政策不擋；專案硬性限制與 hard_limits 仍適用"}
 
 
-def _write_layer(path: Path, data: dict) -> None:
-    rp = path.resolve()  # 所有寫入入口的最後一道：目的檔不可落在 plugin 本體內（含 SLE_POLICY_GLOBAL 指過去的情況）
+def _guard_dest(path: Path) -> None:
+    rp = path.resolve()  # 所有寫入入口（set／unset／restore／migrate）共用：目的檔不可落在 plugin 本體內（含 SLE_POLICY_GLOBAL 指過去）
     if rp == HERE.parent or HERE.parent in rp.parents:
         raise PolicyError(f"拒絕寫入 plugin 本體內的檔案 {rp}（政策檔屬於使用者或專案，不屬於 source repo）")
+
+
+def _write_layer(path: Path, data: dict) -> None:
+    _guard_dest(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         pv = _prev_path(path)
@@ -667,6 +684,11 @@ def self_check() -> int:
         (td / "g.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
         rc, o = cli("validate", *C, "--set", 'git.commit="auto"', env=G); assert rc == 2 and "global" in o["error"], "低層壞值不可被高層合法值掩蓋"
         (td / "g.json").write_text("{}", encoding="utf-8")
+        (td / "g.json").write_text('{"council": {"models": {"claude_default": 5}}}', encoding="utf-8")
+        rc, o = cli("validate", *C, "--set", 'council.models.claude_default=["sonnet","high"]', env=G); assert rc == 2 and "global" in o["error"], "低層壞的 models 不可被高層合法值掩蓋"
+        (td / "g.json").write_text('{"council": {"review": {"max_rounds": {"plan": -1}}}}', encoding="utf-8")
+        rc, o = cli("validate", *C, "--set", "council.review.max_rounds.plan=3", env=G); assert rc == 2 and "負數" in o["error"]
+        (td / "g.json").write_text("{}", encoding="utf-8")
         rc, o = cli("validate", *C, "--set", "council.modelsX=1", env=G); assert rc == 2, "council.models 前綴不可豁免 council.modelsX"
         lk2 = proj / ".rsx" / "run" / "policy" / "r2.json"; raw2 = lk2.read_text(encoding="utf-8"); lk2.write_text(raw2.replace('"run_id": "r2"', '"run_id": "zz"'), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert rc == 2 and "run_id" in o["error"], "鎖檔 envelope 被改要拒"
@@ -790,6 +812,7 @@ def main(argv=None) -> int:
             errs = validate(eff)
             if errs:
                 raise PolicyError("拒絕還原，上一版在目前 schema 下無效：" + "；".join(errs))
+            _guard_dest(p)
             tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(restored, ensure_ascii=False, indent=1), encoding="utf-8"); os.replace(tmp, p)
             prev.write_text(cur, encoding="utf-8")
             out({"restored": str(p)}); return 0

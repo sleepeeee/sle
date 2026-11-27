@@ -130,13 +130,18 @@ HEALTH_PROBE_CMD = os.environ.get("SLE_HEALTH_PROBE_CMD", "")
 HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 
 
+POLICY_RESULT: dict | None = None
+
+
 def _load_policy(path: Path | None = None) -> dict:
     """council.models 的載入：預設讀 sle_policy 的分層生效值（預設＋全域＋專案＋SLE_POLICY_SET）；
     給 path 時只讀該檔當模型表（自檢用壞檔）。驗證只有一份，在 sle_policy.validate_models。"""
     import sle_policy
     try:
         if path is None:
-            return sle_policy.models(os.environ.get("SLE_POLICY_CWD") or None, os.environ.get("SLE_POLICY_RUN_ID") or None)
+            global POLICY_RESULT  # 只解析一次：模型表與 council.py 的派發檢查／policy_sha 用同一份結果
+            POLICY_RESULT = sle_policy.resolve(os.environ.get("SLE_POLICY_CWD") or None, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)
+            return POLICY_RESULT["policy"]["council"]["models"]
         d = json.loads(path.read_text(encoding="utf-8"))
         sle_policy.validate_models(d)
         return d

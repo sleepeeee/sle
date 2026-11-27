@@ -78,6 +78,7 @@ def main(argv: list[str]) -> int:
             print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: 旗標解析失敗：{e}"}, ensure_ascii=False))
             return 4
         why = None
+        _res = None
         if seat in sle_policy.WEB_PROVIDERS:
             if o.policy_run_id is not None and not o.policy_run_id.strip():
                 why = "--policy-run-id 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）"
@@ -85,7 +86,8 @@ def main(argv: list[str]) -> int:
                 why = "受政策管制的席位 dispatch 必須帶 --cwd"
         if not why:
             try:
-                pol = sle_policy.resolve(d.cwd or ".", run_id=o.policy_run_id or None)["policy"]
+                _res = sle_policy.resolve(d.cwd or ".", run_id=o.policy_run_id or None)  # 只解析一次：授權檢查與記進 log 的 sha 同一份
+                pol = _res["policy"]
                 why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None, o.policy_stage)
             except sle_policy.PolicyError as e:
                 why = f"政策無法解析：{e}"
@@ -93,14 +95,10 @@ def main(argv: list[str]) -> int:
             print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: {why}"}, ensure_ascii=False))
             return 4
     env = dict(os.environ)
-    try:  # 把本次派發採用的政策身分交給席位腳本寫進 log（追溯）；解析不了就不帶，不擋派發（前面已檢查過）
-        _r = sle_policy.resolve(d.cwd if rest and rest[0] == "dispatch" else ".", run_id=o.policy_run_id or None) if rest and rest[0] == "dispatch" else None
-        if _r:
-            env["SLE_POLICY_SHA"] = _r["sha"]
-            if o.policy_run_id:
-                env["SLE_POLICY_RUN_ID"] = o.policy_run_id
-    except Exception:
-        pass
+    if rest and rest[0] == "dispatch" and seat in sle_policy.WEB_PROVIDERS:  # 政策身分交給席位腳本，派發時存進 state；後續 collect／supplement 讀 state
+        env["SLE_POLICY_SHA"] = _res["sha"]
+        if o.policy_run_id:
+            env["SLE_POLICY_RUN_ID"] = o.policy_run_id
     return subprocess.call([sys.executable, str(_script(seat)), *rest], env=env)
 
 

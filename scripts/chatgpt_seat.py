@@ -633,7 +633,7 @@ def _build_row(st: dict, _dup: int = 0, **fields) -> dict:
         st["row_n"] = st.get("row_n", 0) + 1
         ts = base - timedelta(microseconds=st["row_n"])
     rec = {"ts": ts.isoformat(), "started": st["started"], "arm": SEAT, "command": rq["command"],
-           **({"policy_sha": os.environ["SLE_POLICY_SHA"]} if os.environ.get("SLE_POLICY_SHA") else {}),
+           **({"policy_sha": st["policy_sha"], "policy_run_id": st.get("policy_run_id")} if st.get("policy_sha") else {}),
            "session": st.get("session", ""), "change": rq["change"], "round": rq["round"],
            "dispatch_id": rq["dispatch_id"], "phase": st["expected_phase"], "conv_url": st.get("conv_url"),
            "source": "chatgpt-web", **fields}
@@ -1211,6 +1211,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
+          "policy_sha": os.environ.get("SLE_POLICY_SHA") or None, "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
