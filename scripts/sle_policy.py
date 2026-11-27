@@ -425,7 +425,7 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
     ok = list(dispatch_plan(pol, stage, host)["web"].get(seat, {}).get("commands", []))
     if "review+drift_hunt" in ok and stage in ("plan", "ship"):
-        ok += ["review", "drift_hunt"]  # 合併派發部分 INCOMPLETE 後的單項重派（council-web-v1.md）；merged 不禁止補派單項
+        ok += ["review", "drift_hunt"]  # 合併派發部分 INCOMPLETE 後的單項重派（council-web-v1.md）。已知限制：web_seat 不驗前次派發狀態，所以「確實是缺項重派」是技能層規則，程式只擋 merged 以外的形態
     command = norm_command(command)
     if command not in ok:
         return f"政策不允許 {seat} 在 {stage} 階段派 {command or '(空)'}（允許：{ok}；看 council.dispatch.{seat}.{stage}）"
@@ -471,6 +471,9 @@ def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: b
 
 
 def _write_layer(path: Path, data: dict) -> None:
+    rp = path.resolve()  # 所有寫入入口的最後一道：目的檔不可落在 plugin 本體內（含 SLE_POLICY_GLOBAL 指過去的情況）
+    if rp == HERE.parent or HERE.parent in rp.parents:
+        raise PolicyError(f"拒絕寫入 plugin 本體內的檔案 {rp}（政策檔屬於使用者或專案，不屬於 source repo）")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         pv = _prev_path(path)
@@ -625,6 +628,8 @@ def self_check() -> int:
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
         lk.write_text(raw, encoding="utf-8")
         rc, o = cli("enforced", env=G); assert "council.py" in json.dumps(o, ensure_ascii=False), "ENFORCED 必須涵蓋 council.py 的強制"
+        gp = HERE / "sle_policy_defaults.json"; before = gp.read_bytes()
+        rc, o = cli("set", "git.push", '"ask"', "--scope", "global", env={**G, "SLE_POLICY_GLOBAL": str(gp)}); assert rc == 2 and "plugin 本體" in o["error"] and gp.read_bytes() == before, "SLE_POLICY_GLOBAL 指到 plugin 本體也要擋"
         rc, o = cli("validate", *C, "--set", "schema_version=99", env=G); assert rc == 2 and "99" in o["error"], "run 層 schema_version 也要檢查"
         rc, o = cli("validate", *C, "--set", "council.unknown={}", env=G); assert rc == 2, "空物件未知鍵不可默默放行"
         rc, o = cli("lock", *C, "--run-id", "r3", env=G); rc2, o2 = cli("lock", *C, "--run-id", "r3", "--reuse", env=G); assert rc == 0 and rc2 == 0 and o["sha"] == o2["sha"]
