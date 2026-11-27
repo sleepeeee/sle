@@ -123,7 +123,7 @@ def _merge(base: dict, over: dict) -> dict:
 def _leaves(d: dict, pre: str = ""):
     for k, v in d.items():
         p = f"{pre}.{k}" if pre else k
-        if isinstance(v, dict) and p != "council.models" and not p.startswith("council.models."):
+        if isinstance(v, dict) and v and p != "council.models" and not p.startswith("council.models."):
             yield from _leaves(v, p)
         else:
             yield p, v
@@ -278,6 +278,9 @@ def layers(cwd: str | Path | None = None, sets=None) -> list[tuple[str, str, dic
         if not isinstance(run, dict):
             raise PolicyError("SLE_POLICY_SET 頂層必須是 JSON 物件")
     run = _merge(run, _parse_set(sets))
+    if run:
+        run = migrate_data(run, None)  # run 層也要過 schema_version 檢查（99 之類直接拒）；補上戳記後再當一般層合併
+        run.pop("schema_version", None)
     ls.append(("run", "--set／SLE_POLICY_SET", run))
     return ls
 
@@ -621,6 +624,8 @@ def self_check() -> int:
         lk = proj / ".rsx" / "run" / "policy" / "r1.json"; raw = lk.read_text(encoding="utf-8"); lk.write_text(raw.replace('"max_rounds"', '"max_rounds"').replace('"plan": 3', '"plan": 9', 1), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
         lk.write_text(raw, encoding="utf-8")
+        rc, o = cli("validate", *C, "--set", "schema_version=99", env=G); assert rc == 2 and "99" in o["error"], "run 層 schema_version 也要檢查"
+        rc, o = cli("validate", *C, "--set", "council.unknown={}", env=G); assert rc == 2, "空物件未知鍵不可默默放行"
         rc, o = cli("lock", *C, "--run-id", "r3", env=G); rc2, o2 = cli("lock", *C, "--run-id", "r3", "--reuse", env=G); assert rc == 0 and rc2 == 0 and o["sha"] == o2["sha"]
         rc, o = cli("lock", "--cwd", str(HERE.parent), "--run-id", "x", env=G); assert rc == 2 and "plugin 本體" in o["error"]
         rc, o = cli("validate", *C, env={**G, "SLE_POLICY_SET": "[]"}); assert rc == 2, "非物件的 SLE_POLICY_SET 要走 PolicyError"
