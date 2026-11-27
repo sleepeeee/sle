@@ -285,7 +285,14 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
         lp = lock_path(cwd, run_id)
         if not lp.is_file():
             raise PolicyError(f"找不到鎖 {lp}；先 `lock`")
-        d = json.loads(lp.read_text(encoding="utf-8"))
+        try:
+            d = json.loads(lp.read_text(encoding="utf-8"))
+            pol = d["policy"]
+            want = hashlib.sha256(json.dumps(pol, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise PolicyError(f"鎖檔損壞 {lp}：{e!r}")
+        if want != d.get("sha") or validate(pol):
+            raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
         d["locked"] = True
         return d
     eff: dict = {}
@@ -316,7 +323,7 @@ def lock_path(cwd, run_id: str) -> Path:
 
 def _guard_plugin_root(cwd) -> None:
     root = project_root(cwd)
-    if root == HERE.parent or (root / "scripts" / "sle_policy.py").is_file():
+    if root == HERE.parent or HERE.parent in root.parents or (root / "scripts" / "sle_policy.py").is_file():
         raise PolicyError(f"--cwd 指到 plugin 本體 {root}：政策檔與鎖不可寫進 source repo（dogfood 指 C:/sle_speace，見 AGENTS.md）")
 
 
@@ -366,6 +373,7 @@ def dispatch_plan(pol: dict, stage: str, host: str) -> dict:
                 cmds = [stage]
             web[p] = {"commands": cmds, "required": c["seats"][p]["required"],
                       "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
+                      "invalid_redispatch": c["retry"]["invalid_redispatch"],
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
                       "fallback": c["seats"][p]["fallback"] if host == "claude" else "absent",
                       "fallback_note": None if host == "claude" else f"{host} 宿主沒有 subagent 構造，失敗時直接缺席並揭露"}
@@ -408,10 +416,12 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
     return None
 
 
-def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False, purpose: str = "release") -> dict:
+def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False, purpose: str | None = None) -> dict:
     g = pol["git"]
     if action not in ("commit", "push", "archive"):
         raise PolicyError("action 只能是 commit／push／archive")
+    if action == "push" and purpose not in ("snapshot", "release"):
+        raise PolicyError("git-check --action push 必須明確帶 --purpose snapshot（未放行的審查快照）或 release（正式放行後）")
     key = "archive" if action == "archive" else action
     mode = g[action] if action != "archive" else ("auto" if g["archive_after_release"] else "never")
     if workflow == "autopilot":
@@ -567,6 +577,10 @@ def self_check() -> int:
         flat = json.dumps(o["order"]); assert flat.index("web:chatgpt:drift_hunt") < flat.index("cli:codex:review"), "split 的網頁 drift 先於 CLI review"
         rc, o = cli("git-check", "--action", "push", "--purpose", "snapshot", *C, "--set", 'git.push="auto"', "--set", "git.push_review_snapshots=false", env=G); assert rc == 1 and not o["allow"]
         rc, o = cli("git-check", "--action", "push", "--purpose", "release", *C, "--set", 'git.push="auto"', "--set", "git.push_review_snapshots=false", env=G); assert rc == 0
+        rc, o = cli("git-check", "--action", "push", *C, env=G); assert rc == 2 and "purpose" in o["error"], "push 必須明確用途"
+        lk = proj / ".rsx" / "run" / "policy" / "r1.json"; raw = lk.read_text(encoding="utf-8"); lk.write_text(raw.replace('"max_rounds"', '"max_rounds"').replace('"plan": 3', '"plan": 9', 1), encoding="utf-8")
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
+        lk.write_text(raw, encoding="utf-8")
         rc, o = cli("lock", *C, "--run-id", "r3", env=G); rc2, o2 = cli("lock", *C, "--run-id", "r3", "--reuse", env=G); assert rc == 0 and rc2 == 0 and o["sha"] == o2["sha"]
         rc, o = cli("lock", "--cwd", str(HERE.parent), "--run-id", "x", env=G); assert rc == 2 and "plugin 本體" in o["error"]
         rc, o = cli("validate", *C, env={**G, "SLE_POLICY_SET": "[]"}); assert rc == 2, "非物件的 SLE_POLICY_SET 要走 PolicyError"
@@ -613,7 +627,7 @@ def main(argv=None) -> int:
     ap.add_argument("--run-id")
     ap.add_argument("--stage", default="plan")
     ap.add_argument("--host", default=None, choices=["claude", "codex", "gemini", "agy"], help="dispatch-plan 必填：目前主駕駛宿主")
-    ap.add_argument("--purpose", default="release", choices=["release", "snapshot"], help="git-check push 的用途：snapshot＝未放行的審查快照")
+    ap.add_argument("--purpose", default=None, choices=["release", "snapshot"], help="git-check --action push 必填：snapshot＝未放行的審查快照")
     ap.add_argument("--reuse", action="store_true", help="lock：同一輪重試沿用既有鎖")
     ap.add_argument("--action", default="commit")
     ap.add_argument("--workflow", default="default", choices=["default", "autopilot"])
@@ -637,14 +651,18 @@ def main(argv=None) -> int:
             if not a.key:
                 raise PolicyError("unset 需要 key")
             res = []
-            out(_edit(a.scope, a.cwd, lambda d: res.append(_del(d, a.key)))); return 0
+            o = _edit(a.scope, a.cwd, lambda d: res.append(_del(d, a.key)))
+            o["removed"] = bool(res and res[0]); out(o); return 0
         if a.cmd == "restore":
             p = _scope_path(a.scope, a.cwd)
             prev = p.with_suffix(".json.prev")
             if not prev.is_file():
                 raise PolicyError(f"沒有 {prev}，無從還原")
             cur = p.read_text(encoding="utf-8") if p.exists() else "{}"
-            restored = migrate_data(json.loads(prev.read_text(encoding="utf-8")), prev)
+            try:
+                restored = migrate_data(json.loads(prev.read_text(encoding="utf-8")), prev)
+            except ValueError as e:
+                raise PolicyError(f"{prev} 損壞：{e}")
             eff: dict = {}
             for name, _, content in layers(a.cwd if a.scope == "project" else None):
                 _merge(eff, restored if name == a.scope else content)
@@ -656,6 +674,8 @@ def main(argv=None) -> int:
             out({"restored": str(p)}); return 0
         if a.cmd == "migrate":
             n = []
+            if a.cwd:
+                _guard_plugin_root(a.cwd)
             for name, path in (("global", global_path()), ("project", project_path(a.cwd) if a.cwd else None)):
                 if path and path.is_file():
                     try:
@@ -676,6 +696,8 @@ def main(argv=None) -> int:
         if a.cmd == "show":
             out(r); return 0
         if a.cmd == "get":
+            if not a.key:
+                raise PolicyError("get 需要 key")
             out(_get(r["policy"], a.key)); return 0
         if a.cmd == "explain":
             if not a.key:

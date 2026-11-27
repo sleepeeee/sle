@@ -124,10 +124,15 @@ if "--self-check" in sys.argv[1:]:
     os.environ["SLE_POLICY_GLOBAL"] = str(Path(__file__).with_name("_no_such_policy.json")); os.environ.pop("SLE_POLICY_SET", None)
     os.environ.pop("SLE_POLICY_CWD", None); os.environ.pop("SLE_POLICY_RUN_ID", None)
 else:
-    if _prescan("--cwd"):
-        os.environ["SLE_POLICY_CWD"] = _prescan("--cwd")
-    if _prescan("--policy-run-id"):
-        os.environ["SLE_POLICY_RUN_ID"] = _prescan("--policy-run-id")
+    for _f, _e in (("--cwd", "SLE_POLICY_CWD"), ("--policy-run-id", "SLE_POLICY_RUN_ID")):
+        _v = _prescan(_f)
+        if _v is not None:
+            if not _v.strip():
+                sys.exit(f"[council] {_f} 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）")
+            os.environ[_e] = _v
+        elif _e == "SLE_POLICY_RUN_ID":
+            os.environ.pop(_e, None)  # 沒帶旗標就不吃殘留的舊鎖
+
 import council_arms
 import council_shared
 from council_shared import (

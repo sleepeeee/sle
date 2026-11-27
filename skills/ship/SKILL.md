@@ -24,7 +24,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 兩者皆執行 |
-| 6 | **產出捕捉 + commit** | 先跑 notes 驗證器，Finding/ADR/REF、status.md、`log*.md` 寫完再 commit；commit 已在 main 且已推上遠端 |
+| 6 | **產出捕捉 + commit** | 先跑 notes 驗證器，Finding/ADR/REF、status.md、`log*.md` 寫完再 commit；commit／push 依 `git-check` 政策，落點照第 6 步檢查 |
 | 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
 
 > 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
@@ -53,7 +53,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
 
-**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship --host <claude|codex|gemini|agy>` 的 `max_rounds`，預設 2；審查前先 `lock`，並依 `order`：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
+**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship --host <claude|codex|gemini|agy>` 的 `max_rounds`，預設 2；審查前先 `lock`（之後 `council.py`／`web_seat.py` 都帶 `--policy-run-id <同 id>`），並依 `order`（政策讓網頁席位合併派發時，`review+drift_hunt` 會早於第 3 步執行，需先備好 `.rsx` 機械清單）：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
 
 ## 3. 漂移掃描
 

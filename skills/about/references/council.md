@@ -146,7 +146,7 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>`，`web` 有該席位就派、在 `off` 就不派，**不是必要席**（`required` 預設 false）——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push` 回 `allow:false`（政策或專案 Git 策略不允許推送）——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
+**何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>`，`web` 有該席位就派、在 `off` 就不派，**不是必要席**（`required` 預設 false）——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push --purpose snapshot` 回 `allow:false`（政策或專案 Git 策略不允許推送）——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
@@ -189,7 +189,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：第三席失敗**不阻塞整輪**，也不計入 `PAUSE`：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派一次新對話。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
+**降級**：第三席失敗**不阻塞整輪**，也不計入 `PAUSE`：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 

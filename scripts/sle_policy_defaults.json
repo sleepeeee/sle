@@ -128,8 +128,7 @@
    }
   },
   "conversation": {
-   "continue_within_change": true,
-   "cross_repo_share": false
+   "continue_within_change": true
   },
   "review": {
    "max_rounds": {

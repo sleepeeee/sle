@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""chatgpt_seat.py — council 的網頁席位（ChatGPT「SLE Council Reviewer」外掛，協議 sle-council-web/v1）。
 
-council.py 不起子行程跑它；主代理經本檔（或共同入口 web_seat.py）派發、收回，結果寫進與 CLI 臂相同的
+council.py 不起子行程跑它；主代理經 web_seat.py 派發（會做政策檢查）、收回，結果寫進與 CLI 臂相同的
 `<cwd>/.rsx/run/council/log.chatgpt.jsonl`，所以 --merge-log、wait_council.py、check_goal_ledger.py
 當它是一般席位（登記在 council_shared.WEB_SEATS）。ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）
 只住在這一檔；技能與 council.md 只描述流程；欄位契約的正本是 skills/about/references/council-web-v1.md。
@@ -476,6 +476,12 @@ def retained_view(comps: dict, names) -> dict:
     return {n: {"status": "COMPLETE", "valid": True, **{k: comps[n].get(k) for k in keys}} for n in names}
 
 
+def _written(st: dict) -> list:
+    """合併派發已寫過 ok 列的 component；舊 state 沒這欄時以 retained 近似（舊版保留當下就寫 ok 列）。"""
+    w = st.get("ok_written")
+    return list(w) if w is not None else list(st.get("retained") or {})
+
+
 def retained_info(st: dict) -> dict:
     """state 內保留的已完成 component 輸出欄位（沒有保留就空）。"""
     ret = st.get("retained") or {}
@@ -648,7 +654,7 @@ def _build_rows(st: dict, reply_id: str | None = None, comps: list | None = None
     allc = st["request"]["command"].split("+")
     if len(allc) == 1:
         return [_build_row(st, **fields)]
-    ret = st.get("retained") or {}
+    ret = _written(st)
     comps = comps or [c for c in allc if c not in ret]
     rows = []
     for i, c in enumerate(comps):
@@ -758,7 +764,7 @@ def make_out(st: dict, resp: dict | None, fin: dict | None = None) -> dict:
 
 def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: dict | None = None,
            trace: str = "", reason: str = "", extra: dict | None = None,
-           ack: tuple[str, list[str]] | None = None) -> tuple[dict, int]:
+           ack: tuple[str, list[str]] | None = None, pre_rows: list | None = None) -> tuple[dict, int]:
     """寫終態、回傳給主代理的結論。未驗證通過的回程不進 verdict。
 
     終態、待 ack、待寫的 log 列在**同一次** save_state 落地，之後才寫 log 與 ack：任何一步被中斷，下一次
@@ -777,6 +783,7 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
                        independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace,
                        **({"late": True} if (extra or {}).get("late") else {}))
     rec = recs[0]
+    recs = (pre_rows or []) + recs  # 合併派發：本輪才完成、尚未寫 ok 列的 component 先寫（第一筆完成項不標 shared_row），再寫其餘項的終態列
     fin = {"ts": rec["ts"], "status": status, "outcome": outcome, "phase": st["expected_phase"], "log_status": log_status,
            "reason": reason, "code": code, "extra": extra or {}}
     if cross:
@@ -1509,14 +1516,24 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if st.get("chain_bytes") is not None:  # 單調累計：收回的回覆也算（未知＝舊 state，維持未知）
         st["chain_bytes"] += len(text.encode("utf-8", "replace"))
     used =sum(1 for x in st["supplements"] if x["kind"] == "evidence")
-    if partial and not problems:  # 與 collected／replies 同一次存檔落地（finish 或 NEED_EVIDENCE 分支的 save_state）
-        st["retained"] = {**old_ret, **{n: comp[n] for n in partial[0]}}
-        st["needing"] = {n: comp[n] for n in partial[1]}
+    ok_recs = []
+    if info and not problems:  # 與 collected／replies 同一次存檔落地（finish 或 NEED_EVIDENCE 分支的 save_state）
+        written = _written(st)
+        newly = [n for n in done if n not in written]  # 有效完成、還沒寫過 ok 列的：任何終態路徑都先補寫它的 ok 列
+        st["retained"] = {**old_ret, **{n: comp[n] for n in done}}
+        st["needing"] = {n: comp[n] for n in partial[1]} if partial else {}
+        if newly:
+            mdl = resp["reviewer"]["model"]
+            ok_recs = _build_rows(st, reply_id=rid, comps=newly, shared=bool(written), status="ok", exit=0, elapsed_s=elapsed(st),
+                                  reason="", chars=sum(len(str(comp[n].get("report_markdown", ""))) for n in newly),
+                                  rungs=[{"rung": 1, "model": mdl, "status": "ok", "exit": 0}], model_source="self-reported",
+                                  independence=resp["reviewer"].get("independence", ""), trace_path=trace)
+            st["ok_written"] = written + newly
     if problems or (resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS):  # 後者：補證用盡，不留永不終結的派發
         if problems:
             out_, code = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems), ack=ack)
         else:
-            out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", trace=trace, reason="evidence_rounds_exhausted", ack=ack,
+            out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", trace=trace, reason="evidence_rounds_exhausted", ack=ack, pre_rows=ok_recs,
                                 extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info})
         if not _settle(cwd, st):
             out_["ack_pending"] = True
@@ -1530,20 +1547,14 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             recs = [_build_row(st, status="need_evidence", exit=0, elapsed_s=elapsed(st), reply_id=rid)]
         else:  # not_for_verdict／preliminary_* 只指缺的那項；已完成那項在 retained_results，是有效結果
             out.update({"retained_results": {}, **info, "preliminary_components": partial[1]})
-            mdl = resp["reviewer"]["model"]
-            newly = [n for n in partial[0] if n not in old_ret]  # 這一輪才完成的：寫 ok 列（同一派發第一筆 ok 列不標 shared_row）
-            recs = (_build_rows(st, reply_id=rid, comps=newly, shared=bool(old_ret), status="ok", exit=0, elapsed_s=elapsed(st),
-                                reason="", chars=sum(len(str(comp[n].get("report_markdown", ""))) for n in newly),
-                                rungs=[{"rung": 1, "model": mdl, "status": "ok", "exit": 0}], model_source="self-reported",
-                                independence=resp["reviewer"].get("independence", ""), trace_path=trace) if newly else []
-                    ) + _build_rows(st, reply_id=rid, comps=partial[1], shared=True, status="need_evidence", exit=0, elapsed_s=elapsed(st))
+            recs = ok_recs + _build_rows(st, reply_id=rid, comps=partial[1], shared=True, status="need_evidence", exit=0, elapsed_s=elapsed(st))
         keep = out if trace_enabled() else {k: v for k, v in out.items() if not k.startswith("preliminary_")}  # TRACE=0 不把暫定內容存進 state
         st.update(awaiting="evidence", last_need=keep, ack_pending={"reply_id": rid, "human_ids": ack[1]}, log_pending=recs)
         save_state(cwd, st)
         _flush_log(cwd, st)
         out_, code = out, 0
     elif resp["status"] == "INCOMPLETE":
-        out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete" + (f":{cdetail}" if cdetail else ""), ack=ack,
+        out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete" + (f":{cdetail}" if cdetail else ""), ack=ack, pre_rows=ok_recs,
                             extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info})
     else:
         if st["expected_phase"] == "independent":
@@ -3633,6 +3644,61 @@ def _self_check() -> int:
                 raise AssertionError("C6 INCOMPLETE 不可補證")
             except SeatError:
                 pass
+            # C7 任何終態路徑：有效完成的 component 必有 ok 列（第一筆不標 shared_row），其餘項寫終態列；stats 計一次、wait_council 不誤判在跑
+            with tempfile.TemporaryDirectory() as td7:
+                c7 = Path(td7)
+                os.environ["SLE_SESSION_TAG"] = "sess-A"
+                try:
+                    ne7 = {"status": "NEED_EVIDENCE", "score": None, "evidence_requests": [{"need": "提供 council.md 原文"}], "findings": []}
+
+                    def c7_step(dd, rid, **kw):
+                        script["read"] = {"status": "ok", "fresh": True, "reply_id": rid, "human_turns": [], "reply_text": comp_resp(dd, _cwd=c7, **kw)}
+                        return run("collect", cwd=td7, dispatch_id=dd, wait_min=0)
+
+                    def c7_sup(dd):
+                        script["send"] = sent_ok
+                        assert run("supplement", cwd=td7, dispatch_id=dd, evidence_file=str(evf), phase=None, component="all")[0]["outcome"] == "SENT"
+
+                    def c7_check(dd, since, bad_status, label):
+                        lr = [json.loads(l_) for l_ in (c7 / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()]
+                        lr = [r_ for r_ in lr if r_["dispatch_id"] == dd]
+                        okr = [r_ for r_ in lr if r_["status"] == "ok"]
+                        assert [(r_["command"], bool(r_.get("shared_row"))) for r_ in okr] == [("review", False)], (label, okr)
+                        badr = [r_ for r_ in lr if r_["status"] == bad_status]
+                        assert [(r_["command"], bool(r_.get("shared_row"))) for r_ in badr] == [("drift_hunt", True)], (label, badr)
+                        assert len({r_["ts"] for r_ in lr}) == len(lr), label
+                        for cmd_ in ("review", "drift_hunt"):
+                            _, foreign = wait_council.scan(c7, since, cmd_, ("chatgpt",), "sess-B")
+                            assert foreign == [], (label, cmd_, foreign)
+                        s7 = council_stats.summarize([r_ for r_ in lr])
+                        assert s7["calls"][("chatgpt", "review")]["n"] == 1 and ("chatgpt", "drift_hunt") not in s7["calls"], (label, "stats 只計一次")
+
+                    script["send"] = sent_ok
+                    since7 = datetime.now(timezone.utc) - timedelta(minutes=5)
+                    # (a) 補證用盡：首輪兩項皆 NEED_EVIDENCE，最後一輪其中一項 COMPLETE、另一項仍 NEED_EVIDENCE
+                    da = run("dispatch", cwd=td7, command=COMPOSITE)[0]["dispatch_id"]
+                    assert c7_step(da, "ga1", rv=ne7, dh=ne7)[0]["outcome"] == "NEED_EVIDENCE"
+                    c7_sup(da)
+                    assert c7_step(da, "ga2", rv=ne7, dh=ne7, supplement_id=f"{da}-s1")[0]["outcome"] == "NEED_EVIDENCE"
+                    c7_sup(da)
+                    out, code = c7_step(da, "ga3", dh=ne7, supplement_id=f"{da}-s2")
+                    assert out["reason"] == "evidence_rounds_exhausted" and code == 3 and list(out["retained_results"]) == ["review"], out
+                    c7_check(da, since7, "weak", "7a 用盡")
+                    # (b) give-up：最後一輪完成一項、仍欠一項時放棄
+                    db = run("dispatch", cwd=td7, command=COMPOSITE)[0]["dispatch_id"]
+                    assert c7_step(db, "gb1", rv=ne7, dh=ne7)[0]["outcome"] == "NEED_EVIDENCE"
+                    c7_sup(db)
+                    assert c7_step(db, "gb2", dh=ne7, supplement_id=f"{db}-s1")[0]["outcome"] == "NEED_EVIDENCE"
+                    out, _ = run("collect", cwd=td7, dispatch_id=db, wait_min=0, give_up=True)
+                    assert out["reason"] == "abandoned_by_caller" and list(out["retained_results"]) == ["review"], out
+                    c7_check(db, since7, "weak", "7b give-up")
+                    # (c) 首輪一項 COMPLETE、一項 INCOMPLETE：log 與輸出一致
+                    dc = run("dispatch", cwd=td7, command=COMPOSITE)[0]["dispatch_id"]
+                    out, _ = c7_step(dc, "gc1", dh={"status": "INCOMPLETE"})
+                    assert out["outcome"] == "INCOMPLETE" and list(out["retained_results"]) == ["review"], out
+                    c7_check(dc, since7, "weak", "7c 首輪 COMPLETE+INCOMPLETE")
+                finally:
+                    os.environ.pop("SLE_SESSION_TAG", None)
             # C3 replay 與 _collect 同一個 flatten（TRACE=0 重讀；INCOMPLETE 也不 KeyError）
             os.environ["SLE_COUNCIL_TRACE"] = "0"
             try:

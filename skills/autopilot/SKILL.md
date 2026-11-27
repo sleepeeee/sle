@@ -67,7 +67,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 ## 4. 權限
 
-Git 動作一律先問政策：`sle_policy.py git-check --action <commit|push|archive> --workflow autopilot --cwd <cwd>`（歸檔另帶 `--gates-passed`，且只在 §2 列的條件全成立時才帶）。MUST NOT 做 `hard_limits` 內的事：強制推送、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行。`git add` 只加本 change 範圍內的明確路徑（不用 `git add -A`／`.`）；多工作線並行時先確認分支與檔案歸屬沒有衝突。Git 審查快照不等於正式發布：推到工作分支只是讓審查席讀得到，正式整合照專案 Git 策略與 release land。
+Git 動作一律先問政策：`sle_policy.py git-check --action <commit|push|archive> --workflow autopilot --cwd <cwd>`（push 必須帶 `--purpose snapshot|release`；歸檔另帶 `--gates-passed`，且只在「中心思想」第 2 點列的條件全成立時才帶）。MUST NOT 做 `hard_limits` 內的事：強制推送、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行。`git add` 只加本 change 範圍內的明確路徑（不用 `git add -A`／`.`）；多工作線並行時先確認分支與檔案歸屬沒有衝突。Git 審查快照不等於正式發布：推到工作分支只是讓審查席讀得到，正式整合照專案 Git 策略與 release land。
 
 **ship 跑到哪**：§1 `opsx:apply` → §2 實作 review → §3 drift-hunt → §4 `openspec validate --strict` →（有閘門時）閘門處理；全部判準達成且 `git-check --action archive --gates-passed` 放行時，才續跑 ship 的歸檔與收尾，否則停在這裡留給使用者。§2 用絕對路徑清單傳檔案給審查臂（審查前先依政策 commit／push 快照，讓網頁席位讀得到）。
 
