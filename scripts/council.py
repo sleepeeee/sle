@@ -126,12 +126,15 @@ if "--self-check" in sys.argv[1:]:
 else:
     for _f, _e in (("--cwd", "SLE_POLICY_CWD"), ("--policy-run-id", "SLE_POLICY_RUN_ID")):
         _v = _prescan(_f)
+        if _v is not None and not _v.strip():
+            sys.exit(f"[council] {_f} 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）")
         if _v is not None:
-            if not _v.strip():
-                sys.exit(f"[council] {_f} 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）")
             os.environ[_e] = _v
-        elif _e == "SLE_POLICY_RUN_ID":
-            os.environ.pop(_e, None)  # 沒帶旗標就不吃殘留的舊鎖
+        else:
+            os.environ.pop(_e, None)  # 沒帶旗標就不吃環境殘留（舊鎖、他專案）
+    if "SLE_POLICY_RUN_ID" in os.environ and "SLE_POLICY_CWD" not in os.environ:
+        os.environ["SLE_POLICY_CWD"] = "."  # --cwd 預設值
+
 
 import council_arms
 import council_shared
@@ -4400,7 +4403,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_UNAVAILABLE
-    ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）")
+    ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）", allow_abbrev=False)  # 縮寫會繞過啟動前的政策旗標預掃
     ap.add_argument("--arm", choices=list(council_shared.CLI_ARMS))
     ap.add_argument("--prompt-file")
     ap.add_argument("--cwd", default=".")

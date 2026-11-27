@@ -290,16 +290,7 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
         lp = lock_path(cwd, run_id)
         if not lp.is_file():
             raise PolicyError(f"找不到鎖 {lp}；先 `lock`")
-        try:
-            d = json.loads(lp.read_text(encoding="utf-8"))
-            pol = d["policy"]
-            want = hashlib.sha256(json.dumps(pol, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            raise PolicyError(f"鎖檔損壞 {lp}：{e!r}")
-        if want != d.get("sha") or validate(pol):
-            raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
-        d["locked"] = True
-        return d
+        return read_lock(lp)
     eff: dict = {}
     prov: dict[str, str] = {}
     for name, src, content in layers(cwd, sets):
@@ -320,6 +311,22 @@ def models(cwd=None, run_id: str | None = None) -> dict:
     return resolve(cwd, run_id=run_id)["policy"]["council"]["models"]
 
 
+def read_lock(lp: Path) -> dict:
+    """讀鎖檔並驗 sha 與結構；任何不符都拒絕（不降級讀未鎖定政策）。"""
+    try:
+        d = json.loads(lp.read_text(encoding="utf-8"))
+        pol = d["policy"]
+        if not isinstance(pol, dict):
+            raise TypeError("policy 不是物件")
+        want = hashlib.sha256(json.dumps(pol, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise PolicyError(f"鎖檔損壞 {lp}：{e!r}")
+    if want != d.get("sha") or validate(pol):
+        raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
+    d["locked"] = True
+    return d
+
+
 def lock_path(cwd, run_id: str) -> Path:
     if not run_id or any(c in run_id for c in "/\\:") or run_id.startswith("."):
         raise PolicyError(f"run-id 不合法：{run_id!r}")
@@ -336,8 +343,8 @@ def lock(cwd, run_id: str, sets=None, reuse: bool = False) -> dict:
     _guard_plugin_root(cwd)
     lp = lock_path(cwd, run_id)
     if lp.exists():
-        if reuse:  # 同一輪暫時性故障重試：沿用原鎖（內容不變）
-            return json.loads(lp.read_text(encoding="utf-8"))
+        if reuse:  # 同一輪暫時性故障重試：沿用原鎖（內容不變，仍驗 sha 與結構）
+            return read_lock(lp)
         raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫（重試同一輪加 --reuse，下一輪用新的 run-id）")
     r = resolve(cwd, sets)
     r["locked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -412,7 +419,9 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
     if not pol["council"]["seats"][seat]["enabled"]:
         return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
-    ok = dispatch_plan(pol, stage, host)["web"].get(seat, {}).get("commands", [])
+    ok = list(dispatch_plan(pol, stage, host)["web"].get(seat, {}).get("commands", []))
+    if "review+drift_hunt" in ok and stage in ("plan", "ship"):
+        ok += ["review", "drift_hunt"]  # 合併派發部分 INCOMPLETE 後的單項重派（council-web-v1.md）；merged 不禁止補派單項
     command = norm_command(command)
     if command not in ok:
         return f"政策不允許 {seat} 在 {stage} 階段派 {command or '(空)'}（允許：{ok}；看 council.dispatch.{seat}.{stage}）"
@@ -445,10 +454,19 @@ def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: b
 def _write_layer(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        (path.with_suffix(".json.prev")).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        pv = _prev_path(path)
+        pv.parent.mkdir(parents=True, exist_ok=True)
+        pv.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _prev_path(path: Path) -> Path:
+    """上一版備份：專案層放 .rsx/run/policy/（ignored，不讓 .rsx/ 根目錄多一個白名單外檔）；全域層放原檔旁。"""
+    if path.parent.name == ".rsx":
+        return path.parent / "run" / "policy" / (path.name + ".prev")
+    return path.with_suffix(".json.prev")
 
 
 def _scope_path(scope: str, cwd) -> Path:
@@ -609,6 +627,8 @@ def self_check() -> int:
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
         assert check_web_dispatch(pol, "chatgpt", "muse", True, "muse") and check_web_dispatch(pol, "nope", "review", False, None) is None
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "review"), "獨立 review 階段預設 split，不准合併"
+        assert check_web_dispatch(pol, "chatgpt", "drift_hunt", False, "plan") is None, "merged 階段允許單項補派（INCOMPLETE 後重派）"
+        assert check_web_dispatch(pol, "chatgpt", "muse", False, "plan"), "補派只限 review／drift_hunt"
         pol2 = copy.deepcopy(pol); pol2["council"]["dispatch"]["chatgpt"].update(plan="split")
         assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False, "plan"), "只關 plan 的合併：plan 階段被擋（不再被 ship 的合併放行）"
         assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False, "ship") is None
@@ -630,7 +650,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cwd")
     ap.add_argument("--scope", default="project", choices=["global", "project"])
     ap.add_argument("--set", dest="sets", action="append", default=[], metavar="KEY=JSON")
-    ap.add_argument("--run-id")
+    ap.add_argument("--run-id", "--policy-run-id", dest="run_id")
     ap.add_argument("--stage", default="plan")
     ap.add_argument("--host", default=None, choices=["claude", "codex", "gemini", "agy"], help="dispatch-plan 必填：目前主駕駛宿主")
     ap.add_argument("--purpose", default=None, choices=["release", "snapshot"], help="git-check --action push 必填：snapshot＝未放行的審查快照")
@@ -661,7 +681,7 @@ def main(argv=None) -> int:
             o["removed"] = bool(res and res[0]); out(o); return 0
         if a.cmd == "restore":
             p = _scope_path(a.scope, a.cwd)
-            prev = p.with_suffix(".json.prev")
+            prev = _prev_path(p)
             if not prev.is_file():
                 raise PolicyError(f"沒有 {prev}，無從還原")
             cur = p.read_text(encoding="utf-8") if p.exists() else "{}"
