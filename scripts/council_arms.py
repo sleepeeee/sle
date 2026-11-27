@@ -141,7 +141,8 @@ def _load_policy(path: Path | None = None) -> dict:
         sle_policy.validate_models(d)
         return d
     except (OSError, ValueError, sle_policy.PolicyError) as e:
-        raise SystemExit(f"[council] 政策載入失敗：{e}")
+        print(f"[POLICY-DENIED] 政策載入失敗：{e}", file=sys.stderr)
+        raise SystemExit(2)  # 與 council.py 的政策拒絕同碼；不是 1
 
 
 _POLICY = _load_policy()

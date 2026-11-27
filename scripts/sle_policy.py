@@ -47,10 +47,10 @@ for _p in PROVIDERS:
         ENUMS[f"council.dispatch.{_p}.{_s}"] = ("off", "split", "merged")
 # 誠實揭露：哪些鍵已被程式機械強制，其餘由技能照 dispatch-plan／git-check 的輸出執行
 ENFORCED = {
-    "council.seats.*.enabled": "web_seat.py 派發前檢查（網頁席位）；dispatch-plan 決定 CLI 席",
-    "council.dispatch.*": "web_seat.py 派發前檢查 --command 是否為某階段允許的形態；dispatch-plan 給順序",
+    "council.seats.*.enabled": "web_seat.py 派發前檢查（網頁席位）；council.py 派 CLI 臂前檢查（[POLICY-DENIED]、exit 2）；dispatch-plan 決定本輪名單",
+    "council.dispatch.*": "web_seat.py 派發前檢查 --policy-stage 與 --command 形態；council.py 檢查 CLI 臂的階段是否 off；dispatch-plan 給順序",
     "council.conversation.continue_within_change": "web_seat.py 拒絕 --continue-from（設為 false 時）",
-    "council.models": "council_arms.py 載入（--cwd 的專案層在 council.py main 重載）",
+    "council.models": "council_arms.py 載入；council.py 啟動前預掃 --cwd／--policy-run-id 設環境變數供它讀（專案層與鎖定值）",
     "git.*": "git-check 回 allow/deny；技能與 autopilot 必須先問它",
     "council.review.max_rounds": "dispatch-plan 輸出；plan／ship 技能照它計輪",
 }
@@ -624,6 +624,7 @@ def self_check() -> int:
         lk = proj / ".rsx" / "run" / "policy" / "r1.json"; raw = lk.read_text(encoding="utf-8"); lk.write_text(raw.replace('"max_rounds"', '"max_rounds"').replace('"plan": 3', '"plan": 9', 1), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
         lk.write_text(raw, encoding="utf-8")
+        rc, o = cli("enforced", env=G); assert "council.py" in json.dumps(o, ensure_ascii=False), "ENFORCED 必須涵蓋 council.py 的強制"
         rc, o = cli("validate", *C, "--set", "schema_version=99", env=G); assert rc == 2 and "99" in o["error"], "run 層 schema_version 也要檢查"
         rc, o = cli("validate", *C, "--set", "council.unknown={}", env=G); assert rc == 2, "空物件未知鍵不可默默放行"
         rc, o = cli("lock", *C, "--run-id", "r3", env=G); rc2, o2 = cli("lock", *C, "--run-id", "r3", "--reuse", env=G); assert rc == 0 and rc2 == 0 and o["sha"] == o2["sha"]
@@ -655,6 +656,9 @@ def self_check() -> int:
         pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(proj), "--command", "review"], capture_output=True, text=True, encoding="utf-8",
                             env={**os.environ, **G, "SLE_POLICY_SET": '{"council":{"seats":{"codex":{"enabled":false}}}}'})
         assert pr.returncode == 2 and "POLICY-DENIED" in pr.stderr, "council.py 要真的擋掉被政策關掉的 CLI 臂：" + pr.stderr[-300:]
+        bad = td / "badproj"; (bad / ".rsx").mkdir(parents=True); (bad / ".rsx" / "policy.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
+        pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(bad)], capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})
+        assert pr.returncode == 2 and "POLICY-DENIED" in pr.stderr, "無效專案政策在 council.py 匯入期也要 exit 2：" + pr.stderr[-200:]
         rc, _ = cli("lock", *C, "--run-id", "g1", env=G); rc, o = cli("git-check", "--action", "commit", *C, "--run-id", "g1", "--set", 'git.commit="never"', env=G); assert rc == 1, "git-check 不吃鎖，撤權即時生效"
         # 7 web_seat 派發前檢查
         pol = defaults()
@@ -720,9 +724,12 @@ def main(argv=None) -> int:
                 raise PolicyError(f"沒有 {prev}，無從還原")
             cur = p.read_text(encoding="utf-8") if p.exists() else "{}"
             try:
-                restored = migrate_data(json.loads(prev.read_text(encoding="utf-8")), prev)
+                raw_prev = json.loads(prev.read_text(encoding="utf-8"))
             except ValueError as e:
                 raise PolicyError(f"{prev} 損壞：{e}")
+            if not isinstance(raw_prev, dict):
+                raise PolicyError(f"{prev} 頂層必須是物件")
+            restored = migrate_data(raw_prev, prev)
             eff: dict = {}
             for name, _, content in layers(a.cwd if a.scope == "project" else None):
                 _merge(eff, restored if name == a.scope else content)

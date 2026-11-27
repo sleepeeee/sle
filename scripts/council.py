@@ -114,12 +114,13 @@ from pathlib import Path
 
 # 政策層要在 council_arms 載入前就知道 --cwd／--policy-run-id（鎖定值）；--self-check 一律用隔離的預設政策，不吃使用者覆寫
 def _prescan(flag):
+    found = None  # argparse 取最後一個出現的值，這裡一致
     for i, a_ in enumerate(sys.argv[1:], 1):
         if a_ == flag and i + 1 < len(sys.argv):
-            return sys.argv[i + 1]
-        if a_.startswith(flag + "="):
-            return a_.split("=", 1)[1]
-    return None
+            found = sys.argv[i + 1]
+        elif a_.startswith(flag + "="):
+            found = a_.split("=", 1)[1]
+    return found
 if "--self-check" in sys.argv[1:]:
     os.environ["SLE_POLICY_GLOBAL"] = str(Path(__file__).with_name("_no_such_policy.json")); os.environ.pop("SLE_POLICY_SET", None)
     os.environ.pop("SLE_POLICY_CWD", None); os.environ.pop("SLE_POLICY_RUN_ID", None)
@@ -127,13 +128,13 @@ else:
     for _f, _e in (("--cwd", "SLE_POLICY_CWD"), ("--policy-run-id", "SLE_POLICY_RUN_ID")):
         _v = _prescan(_f)
         if _v is not None and not _v.strip():
-            sys.exit(f"[council] {_f} 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）")
+            print(f"[POLICY-DENIED] {_f} 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）", file=sys.stderr); sys.exit(2)
         if _v is not None:
             os.environ[_e] = _v
         else:
             os.environ.pop(_e, None)  # 沒帶旗標就不吃環境殘留（舊鎖、他專案）
-    if "SLE_POLICY_RUN_ID" in os.environ and "SLE_POLICY_CWD" not in os.environ:
-        os.environ["SLE_POLICY_CWD"] = "."  # --cwd 預設值
+    if "SLE_POLICY_CWD" not in os.environ:
+        os.environ["SLE_POLICY_CWD"] = "."  # --cwd 預設值（與 main() 的預設一致，模型層與階段檢查讀同一個專案層）
 
 
 import council_arms
