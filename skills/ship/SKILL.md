@@ -1,13 +1,13 @@
 ---
 name: ship
-description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引（autopilot 期間只跑到第 4 步，有閘門時含閘門處理）。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
+description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引（autopilot 期間第 5–7 步只在政策與閘門放行時才做）。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
 ---
 
 # sle / ship — 做 + 收尾
 
 照 `/sle:plan` 的待辦清單把東西做出來，請別的模型看成品、驗格式，然後歸檔並記下學到的東西，下次找得到。plan 已交接，使用者不需再次確認（例外：change 裡有要簽的那種計算時，第 4 步後要使用者點頭才開跑）。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先 `/sle:init`。
 
-> autopilot 期間只跑第 1–4 步（有閘門時含閘門處理），第 5、6、7 步不做，細則見 [autopilot](../autopilot/SKILL.md)。
+> **Git 動作一律先問政策**：commit／push／archive 前跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action <commit|push|archive> --cwd <cwd>`（審查快照推送加 `--purpose snapshot`；autopilot 加 `--workflow autopilot`；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。autopilot 期間第 1–4 步照做，第 5、6、7 步只在 `git-check` 放行時才做，細則見 [autopilot](../autopilot/SKILL.md)。
 
 ## 中心思想
 
@@ -46,14 +46,14 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 跑 `/sle:review`，`{{USER_FOCUS}}` =「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。`REVIEW_INPUT` 走 file-path mode：
 
 ```bash
-git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間也可做：只 `git add -N` 本 change 範圍內的明確路徑，Git 動作先問 `sle_policy.py git-check`）
+git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間不做：規格禁止它寫 index，改用絕對路徑清單傳給審查臂）
 mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
 git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 turn_failed fail closed（把它列進 SCAN_ROOTS：／--cwd 才是派發前就整席 exit 3）
 ```
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
 
-**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship` 的 `max_rounds`，預設 2；審查前先 `lock`，並依 `order`：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
+**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship --host <claude|codex|gemini|agy>` 的 `max_rounds`，預設 2；審查前先 `lock`，並依 `order`：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
 
 ## 3. 漂移掃描
 
@@ -73,7 +73,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 ## 5. 歸檔
 
-`opsx:sync`（套 spec delta）→ `opsx:archive`。（autopilot 期間不做。）
+`opsx:sync`（套 spec delta）→ `opsx:archive`。（先 `git-check --action archive --gates-passed`；`allow:false` 就不歸檔。autopilot 期間同樣只在放行時才做。）
 
 歸檔前先 commit、再跑第 6 步的「commit 落點」檢查；不合格就不要歸檔。順序反了就會重演 F-042：spec 已標 Done、分發版卻停在舊內容，而失敗只表現在最後一行輸出上，沒有人擋得住。
 
@@ -127,7 +127,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>
 
 ## 7. 兜底索引
 
-（autopilot 期間不做。）`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景增量索引；本步確保這次的所有卡（含批次回填 `integrated_in`）都進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
+（autopilot 期間隨第 5 步放行才做。）`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景增量索引；本步確保這次的所有卡（含批次回填 `integrated_in`）都進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
 
 ```bash
 python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
@@ -141,4 +141,4 @@ exit 3 = 撞上 hook 背景索引，等 60–90 秒重試一次；exit 0／1 = �
 
 一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（照第 6 步的實際輸出寫：分發分支是哪一支、有沒有拿到這次改動、有沒有推上遠端；「已發布」只在比過四宿主快取 hash 之後才准寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
 
-autopilot 期間第 5、6 步都不做，這一格照實寫「未 commit、未歸檔（autopilot），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。
+autopilot 期間若第 5、6 步被政策或閘門擋下，這一格照實寫「未 commit、未歸檔（原因：<git-check 的 reason>），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。

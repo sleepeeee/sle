@@ -112,9 +112,22 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-# 專案層政策（<專案>/.rsx/policy.json 的 council.models）要在 council_arms 載入前就知道 --cwd
-if "SLE_POLICY_CWD" not in os.environ and "--cwd" in sys.argv[1:-1]:
-    os.environ["SLE_POLICY_CWD"] = sys.argv[sys.argv.index("--cwd") + 1]
+# 政策層要在 council_arms 載入前就知道 --cwd／--policy-run-id（鎖定值）；--self-check 一律用隔離的預設政策，不吃使用者覆寫
+def _prescan(flag):
+    for i, a_ in enumerate(sys.argv[1:], 1):
+        if a_ == flag and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if a_.startswith(flag + "="):
+            return a_.split("=", 1)[1]
+    return None
+if "--self-check" in sys.argv[1:]:
+    os.environ["SLE_POLICY_GLOBAL"] = str(Path(__file__).with_name("_no_such_policy.json")); os.environ.pop("SLE_POLICY_SET", None)
+    os.environ.pop("SLE_POLICY_CWD", None); os.environ.pop("SLE_POLICY_RUN_ID", None)
+else:
+    if _prescan("--cwd"):
+        os.environ["SLE_POLICY_CWD"] = _prescan("--cwd")
+    if _prescan("--policy-run-id"):
+        os.environ["SLE_POLICY_RUN_ID"] = _prescan("--policy-run-id")
 import council_arms
 import council_shared
 from council_shared import (
@@ -4411,6 +4424,7 @@ def main() -> int:
                     help="任務讀取範圍（可重複；review／drift_hunt 必給）。只是任務範圍、不是權限隔離；"
                          "prompt 內的 SCAN_ROOTS 文字不再解析")
     ap.add_argument("--change", default="", help="這次派發屬於哪個 change（寫進 log，量重複派臂用）")
+    ap.add_argument("--policy-run-id", default=None, help="用該輪鎖定的政策（sle_policy.py lock）載入模型表；council.py 啟動前就已讀取，這裡只是讓 argparse 認得")
     ap.add_argument("--round", type=int, default=None, help="該 change 的審查輪次（寫進 log）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
     ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")

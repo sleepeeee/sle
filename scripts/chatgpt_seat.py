@@ -1458,8 +1458,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     resp = _clean(resp) if resp is not None else None
     warnings = ["late_reply"] if late else []
     warnings += [w for w in (cool or {}).get("warnings", []) if w not in warnings]  # 冷卻檔寫不進去要讓主代理看得到，成功讀取路徑也一樣
-    cdetail, info, partial = "", {}, None  # info＝合併派發已完成那項的輸出欄位；partial＝(已完成, 缺的) 才走 NEED_EVIDENCE 補證
+    cdetail, info, partial = "", {}, None  # info＝合併派發已完成那些項的輸出欄位；partial＝(已完成, 要補證的) 才走 NEED_EVIDENCE 補證
     old_ret = dict(st.get("retained") or {})
+    prior = {**(st.get("needing") or {}), **old_ret}  # 先前輪次已知的 component 結果（已完成＋仍待補證）
+    last_sup = st["supplements"][-1] if st["supplements"] else None
+    targets = (last_sup.get("components") if last_sup else None) or list(COMPONENTS)  # 這一輪回程要求出現的 component；其餘沿用先前結果
+    base = {n: prior[n] for n in COMPONENTS if n not in targets and n in prior}
     if shape_bad:
         warnings.append("human_turns_malformed")  # 橋接回傳的插話清單形狀不對：可能有使用者插話被忽略，主代理要去網頁確認
     try:
@@ -1471,22 +1475,25 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             unverified[0] += r_ is None
             return r_
 
-        problems = [why] if why else check_response(resp, exp, counting, tuple(old_ret))
+        problems = [why] if why else check_response(resp, exp, counting, tuple(n for n in COMPONENTS if n not in targets))
         if unverified[0]:
             warnings.append(f"refs_unverified:{unverified[0]}")  # 本機沒有該倉庫，這些引用沒被核實，主代理不可當已核實
         if not problems and exp["command"] == COMPOSITE:  # 驗證通過後、分流之前攤平：INCOMPLETE 路徑也讀得到 evidence_requests
-            comp = {n: old_ret.get(n) or resp["results"][n] for n in COMPONENTS}
+            comp = {n: base.get(n) or resp["results"][n] for n in COMPONENTS}
             cdetail = ",".join(f"{n}={comp[n]['status']}" for n in COMPONENTS)
             done = [n for n in COMPONENTS if comp[n]["status"] == "COMPLETE"]
+            need = [n for n in COMPONENTS if comp[n]["status"] == "NEED_EVIDENCE"]
             miss = [n for n in COMPONENTS if n not in done]
-            resp = flatten(resp, old_ret)
-            if len(done) == 1:  # 一項有效完成：結果不能因另一項沒完成而丟掉
-                info = {"retained_results": retained_view(comp, done), "missing_components": miss}
-                if comp[miss[0]]["status"] == "NEED_EVIDENCE":  # 缺的那項只是要補證：整份走 NEED_EVIDENCE，只補缺的
-                    partial = (done, miss[0])
-                    resp.update(status="NEED_EVIDENCE", evidence_requests=comp[miss[0]].get("evidence_requests"),
-                                report_markdown=str(comp[miss[0]].get("report_markdown", "")),
-                                findings=[dict(f, component=miss[0]) if isinstance(f, dict) else f for f in (comp[miss[0]].get("findings") or [])])
+            resp = flatten(resp, base)
+            if miss:  # 有效完成的結果不能因另一項沒完成而丟掉；沒有可保留的也照實列出缺的
+                info = {"retained_results": retained_view(comp, done), "missing_components": miss} if done else {"missing_components": miss}
+                if need and len(need) == len(miss):  # 沒有任何 INCOMPLETE：整份走 NEED_EVIDENCE，只補要補證的 component
+                    partial = (done, need)
+                    ers = {n: comp[n].get("evidence_requests") for n in need}
+                    resp.update(status="NEED_EVIDENCE", evidence_requests=[x for n in need for x in ers[n]],
+                                report_markdown="\n\n".join(f"## {n}\n\n{comp[n].get('report_markdown', '')}" for n in need),
+                                findings=[dict(f, component=n) if isinstance(f, dict) else f for n in need for f in (comp[n].get("findings") or [])])
+                    info["component_evidence_requests"] = ers
     except Exception as exc:  # 席位回傳什麼型別都不能讓 caller 崩潰卡死（卡住就永遠等不到終態）
         problems = [f"validator_crash:{type(exc).__name__}"]
     pend = st.get("pending")
@@ -1504,12 +1511,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     used =sum(1 for x in st["supplements"] if x["kind"] == "evidence")
     if partial and not problems:  # 與 collected／replies 同一次存檔落地（finish 或 NEED_EVIDENCE 分支的 save_state）
         st["retained"] = {**old_ret, **{n: comp[n] for n in partial[0]}}
+        st["needing"] = {n: comp[n] for n in partial[1]}
     if problems or (resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS):  # 後者：補證用盡，不留永不終結的派發
         if problems:
             out_, code = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems), ack=ack)
         else:
             out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", trace=trace, reason="evidence_rounds_exhausted", ack=ack,
-                                extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings})
+                                extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info})
         if not _settle(cwd, st):
             out_["ack_pending"] = True
         return out_, code
@@ -1521,13 +1529,14 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if not partial:
             recs = [_build_row(st, status="need_evidence", exit=0, elapsed_s=elapsed(st), reply_id=rid)]
         else:  # not_for_verdict／preliminary_* 只指缺的那項；已完成那項在 retained_results，是有效結果
-            out.update(info, preliminary_components=[partial[1]], component_evidence_requests={partial[1]: resp["evidence_requests"]})
+            out.update({"retained_results": {}, **info, "preliminary_components": partial[1]})
             mdl = resp["reviewer"]["model"]
-            recs = ([] if old_ret else _build_rows(st, reply_id=rid, comps=partial[0], shared=False, status="ok", exit=0, elapsed_s=elapsed(st),
-                                                   reason="", chars=len(str(comp[partial[0][0]].get("report_markdown", ""))),
-                                                   rungs=[{"rung": 1, "model": mdl, "status": "ok", "exit": 0}], model_source="self-reported",
-                                                   independence=resp["reviewer"].get("independence", ""), trace_path=trace)
-                    ) + _build_rows(st, reply_id=rid, comps=[partial[1]], shared=True, status="need_evidence", exit=0, elapsed_s=elapsed(st))
+            newly = [n for n in partial[0] if n not in old_ret]  # 這一輪才完成的：寫 ok 列（同一派發第一筆 ok 列不標 shared_row）
+            recs = (_build_rows(st, reply_id=rid, comps=newly, shared=bool(old_ret), status="ok", exit=0, elapsed_s=elapsed(st),
+                                reason="", chars=sum(len(str(comp[n].get("report_markdown", ""))) for n in newly),
+                                rungs=[{"rung": 1, "model": mdl, "status": "ok", "exit": 0}], model_source="self-reported",
+                                independence=resp["reviewer"].get("independence", ""), trace_path=trace) if newly else []
+                    ) + _build_rows(st, reply_id=rid, comps=partial[1], shared=True, status="need_evidence", exit=0, elapsed_s=elapsed(st))
         keep = out if trace_enabled() else {k: v for k, v in out.items() if not k.startswith("preliminary_")}  # TRACE=0 不把暫定內容存進 state
         st.update(awaiting="evidence", last_need=keep, ack_pending={"reply_id": rid, "human_ids": ack[1]}, log_pending=recs)
         save_state(cwd, st)
@@ -1549,16 +1558,19 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
 def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
-    comp_name = getattr(a, "component", None)
+    comp_arg = getattr(a, "component", None)
+    comps = [comp_arg] if isinstance(comp_arg, str) else list(comp_arg or [])
     if st["request"]["command"] == COMPOSITE:
-        missing = [n for n in COMPONENTS if n not in (st.get("retained") or {})]
+        missing = [n for n in COMPONENTS if n in (st.get("needing") or {})]  # 目前仍 NEED_EVIDENCE 的 component
         if a.phase not in (None, st["expected_phase"]):
             raise SeatError("合併派發不支援 cross_review；只能補證")
-        if not st.get("retained") or len(missing) != 1:
-            raise SeatError("合併派發只有「一項已完成、另一項 NEED_EVIDENCE」才能補證；其餘情況請重派單項（--command <component>）")
-        if comp_name not in missing:
-            raise SeatError(f"合併派發補證必須指定 --component，且只能是缺的那項：{missing}")
-    elif comp_name:
+        if not missing:
+            raise SeatError("合併派發只有「沒有 INCOMPLETE、至少一項 NEED_EVIDENCE」才能補證；其餘情況請重派單項（--command <component>）")
+        given = comps
+        comps = missing if "all" in given else [n for n in COMPONENTS if n in given]
+        if not comps or any(n != "all" and n not in missing for n in given):
+            raise SeatError(f"合併派發補證必須指定 --component（可重複，或 all），且只能是仍缺的項：{missing}")
+    elif comps:
         raise SeatError("--component 只用於合併派發（review+drift_hunt）的補證")
     if _successors(cwd, a.dispatch_id, st):
         raise SeatError("這個派發已被後續派發接續（同一個對話），不能再補證或 cross_review；請對後續派發操作")
@@ -1607,10 +1619,14 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
     scope = ""
-    if comp_name:  # 合併派發：只要求缺的那項，聲明另一項已收到
-        msg_obj.update(component=comp_name, retained_components=[n for n in COMPONENTS if n != comp_name])
-        scope = (f"\n\n本次補證只要求 `results.{comp_name}` 這一項；另一項（{msg_obj['retained_components'][0]}）已收到有效結果，不需重做，"
-                 f"回程 `results` 不必再帶它（帶了也不採用）。回程仍須是完整 envelope（身分欄位、status、reviewer）加 `results.{comp_name}`。")
+    if st["request"]["command"] == COMPOSITE:  # 合併派發：只要求指定的 component；其餘已收到或本次不處理
+        rest = [n for n in COMPONENTS if n not in comps]
+        retained_ = [n for n in rest if n in (st.get("retained") or {})]
+        msg_obj.update(components=comps, retained_components=retained_)
+        want = "、".join(f"`results.{n}`" for n in comps)
+        scope = (f"\n\n本次補證只要求 {want}（回程必須逐項出現）；" + (f"{'、'.join(retained_)} 已收到有效結果，不需重做；" if retained_ else "")
+                 + (f"{'、'.join(n for n in rest if n not in retained_)} 本次不處理；" if len(retained_) != len(rest) else "")
+                 + "回程 `results` 不必再帶其餘項（帶了也不採用）。回程仍須是完整 envelope（身分欄位、status、reviewer）加上述 results。")
     body = ("SLE_COUNCIL_SUPPLEMENT\n" + json.dumps(msg_obj, ensure_ascii=False, indent=2)
             + "\n\n請在回程 JSON 原值回顯 supplement_id。" + scope + "\n\n補充資料：\n" + raw)
     if a.inventory_file:
@@ -1625,7 +1641,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if st.get("chain_bytes") is not None:  # 送出位元組累計（含附件）；送出失敗回滾時隨 backup 還原
         st["chain_bytes"] += _send_bytes(body, attach)
     st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                              "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup})
+                              "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup,
+                              **({"components": comps} if comps else {})})
     st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
     st.update(finished=None, expected_phase=phase, awaiting="reply", last_need=None, cross_used=st["cross_used"] or kind == "cross_review",
               deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
@@ -3416,8 +3433,8 @@ def _self_check() -> int:
             ne_ = {"status": "NEED_EVIDENCE", "score": None, "evidence_requests": [{"need": "提供 council.md 原文"}]}
             out, code = cbad("rc3", dh=ne_)
             assert out["outcome"] == "NEED_EVIDENCE" and code == 0 and out["missing_components"] == ["drift_hunt"] and out["evidence_requests"], out
-            out, code = cbad("rc3a", rv=dict(ne_, findings=[]), dh=ne_)  # 兩項都要補證：整份 INCOMPLETE，沒有可保留的
-            assert out["outcome"] == "INCOMPLETE" and code == 3 and "review=NEED_EVIDENCE,drift_hunt=NEED_EVIDENCE" in out["reason"] and "retained_results" not in out, out
+            out, code = cbad("rc3a", rv=dict(ne_, findings=[]), dh=ne_)  # 兩項都要補證：整份 NEED_EVIDENCE，沒有可保留的
+            assert out["outcome"] == "NEED_EVIDENCE" and code == 0 and out["missing_components"] == ["review", "drift_hunt"] and out["retained_results"] == {}, out
             out, _ = cbad("rc3b", rv={"status": "INCOMPLETE"})
             assert out["outcome"] == "INCOMPLETE" and "review=INCOMPLETE" in out["reason"], out
             assert list(out["retained_results"]) == ["drift_hunt"] and out["missing_components"] == ["review"], "C2 另一項有效完成：INCOMPLETE 仍附 retained_results"
@@ -3442,9 +3459,9 @@ def _self_check() -> int:
             except SeatError:
                 pass
             # C5 部分完成：一項 COMPLETE、另一項 NEED_EVIDENCE → 保留有效項、只補缺的、補齊後合併 COMPLETE
-            def only(text, name):  # 補證回程：results 只留缺的那項
+            def only(text, *names):  # 補證回程：results 只留指定的 component
                 o_ = json.loads(text.split("```json\n")[1].rsplit("\n```", 1)[0])
-                for n_ in [n for n in o_["results"] if n != name]:
+                for n_ in [n for n in o_["results"] if n not in names]:
                     del o_["results"][n_]
                 return "```json\n" + json.dumps(o_, ensure_ascii=False) + "\n```"
 
@@ -3478,7 +3495,7 @@ def _self_check() -> int:
             assert sup(d_, component="drift_hunt")[0]["outcome"] == "SENT"
             msgtxt = Path(load_state(cwd, d_)["supplements"][-1]["file"]).read_text(encoding="utf-8")
             sm_ = json.loads(msgtxt.split("\n\n")[0].split("\n", 1)[1])
-            assert sm_["component"] == "drift_hunt" and sm_["retained_components"] == ["review"] and "已收到有效結果，不需重做" in msgtxt and "results.drift_hunt" in msgtxt, msgtxt
+            assert sm_["components"] == ["drift_hunt"] and sm_["retained_components"] == ["review"] and "已收到有效結果，不需重做" in msgtxt and "results.drift_hunt" in msgtxt, msgtxt
             new_dh = {"report_markdown": "這是補證後 drift_hunt 的完整報告，涵蓋使命、架構與策略漂移，供主代理抽查；引用的檔案與行號都已核對。", "strategic_findings": [{"title": "補證後漂移"}]}
             both_ = json.loads(comp_resp(d_, dh=new_dh, rv={"score": 99}, supplement_id=f"{d_}-s1").split("```json\n")[1].rsplit("\n```", 1)[0])  # 重帶 retained 的 component：不驗、不採用
             rd("rp2", d_, text="```json\n" + json.dumps(both_, ensure_ascii=False) + "\n```")
@@ -3531,6 +3548,91 @@ def _self_check() -> int:
             rd("rq7", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s1"), "review"))
             out, _ = col(d_)
             assert out["outcome"] == "INVALID" and "drift_hunt:missing_component" in out["reason"], out
+            # C6 兩項都 NEED_EVIDENCE：整份 NEED_EVIDENCE、可一次補兩項（算 1 次額度）、補一項留一項、用盡保留已完成、單項 INCOMPLETE 不可補
+            ne_rv = dict(ne_dh, findings=[])
+            both_ne = lambda d__: comp_resp(d__, rv=ne_rv, dh=ne_dh)
+            d_ = started(command="review+drift_hunt")
+            rd("rs1", d_, text=both_ne(d_))
+            out, code = col(d_)
+            assert out["outcome"] == "NEED_EVIDENCE" and code == 0 and out["missing_components"] == ["review", "drift_hunt"] and out["retained_results"] == {}, out
+            assert set(out["component_evidence_requests"]) == {"review", "drift_hunt"} and len(out["evidence_requests"]) == 2 and out["preliminary_components"] == ["review", "drift_hunt"], out
+            st_ = load_state(cwd, d_)
+            assert not st_["retained"] and list(st_["needing"]) == ["review", "drift_hunt"] and st_["awaiting"] == "evidence", "C6 needing 落地、retained 空"
+            assert not [r for r in rows() if r["dispatch_id"] == d_ and r["status"] == "ok"], "C6 沒有任何完成項時不寫 ok 列"
+            for bad_kw in ({}, {"component": "nope"}):
+                try:
+                    sup(d_, **bad_kw)
+                    raise AssertionError(f"C6 補證參數應被拒：{bad_kw}")
+                except SeatError:
+                    pass
+            assert sup(d_, component=["review", "drift_hunt"])[0]["outcome"] == "SENT"
+            msgtxt = Path(load_state(cwd, d_)["supplements"][-1]["file"]).read_text(encoding="utf-8")
+            assert "`results.review`、`results.drift_hunt`" in msgtxt and '"components": [' in msgtxt, msgtxt
+            rd("rs2", d_, text=comp_resp(d_, supplement_id=f"{d_}-s1"))
+            out, code = col(d_)
+            assert out["outcome"] == "COMPLETE" and code == 0 and out["score"] == 8 and [f["component"] for f in out["findings"]] == ["review"], out
+            fr_ = [r for r in rows() if r["dispatch_id"] == d_ and r["status"] == "ok"]
+            assert [(r["command"], bool(r.get("shared_row"))) for r in fr_] == [("review", False), ("drift_hunt", True)], fr_
+            assert len([x for x in load_state(cwd, d_)["supplements"] if x["kind"] == "evidence"]) == 1, "C6 一次補兩項只算 1 次額度"
+            assert col(d_, replay=True)[0]["score"] == 8
+            # 補一項留一項（all 全補；回程只完成一項→已完成併入 retained，另一項續補，額度共用）
+            d_ = started(command="review+drift_hunt")
+            rd("rs3", d_, text=both_ne(d_))
+            col(d_)
+            assert sup(d_, component="all")[0]["outcome"] == "SENT"
+            rd("rs4", d_, text=comp_resp(d_, dh=ne_dh, supplement_id=f"{d_}-s1"))
+            out, code = col(d_)
+            assert out["outcome"] == "NEED_EVIDENCE" and out["missing_components"] == ["drift_hunt"] and list(out["retained_results"]) == ["review"] and out["supplements_used"] == 1, out
+            st_ = load_state(cwd, d_)
+            assert list(st_["retained"]) == ["review"] and list(st_["needing"]) == ["drift_hunt"], "C6 新完成併入 retained、其餘續缺"
+            assert [(r["command"], r["status"], bool(r.get("shared_row"))) for r in rows() if r["dispatch_id"] == d_ and r["status"] in ("ok", "weak")] == [("review", "ok", False)], "C6 完成那項寫 ok 列"
+            try:
+                sup(d_, component="review")
+                raise AssertionError("C6 已完成的項不得再補")
+            except SeatError:
+                pass
+            sup(d_, component="drift_hunt")
+            rd("rs5", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s2"), "drift_hunt"))
+            out, code = col(d_)
+            assert out["outcome"] == "COMPLETE" and out["score"] == 8 and out["strategic_findings"] == [{"title": "漂移"}], out
+            assert [(r["command"], bool(r.get("shared_row"))) for r in rows() if r["dispatch_id"] == d_ and r["status"] == "ok"] == [("review", False), ("drift_hunt", True)]
+            # 只補其中一項：另一項本次不處理、續缺；補證回程少了被指定的項＝INVALID
+            d_ = started(command="review+drift_hunt")
+            rd("rs6", d_, text=both_ne(d_))
+            col(d_)
+            sup(d_, component="review")
+            rd("rs7", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s1"), "review"))
+            out, _ = col(d_)
+            assert out["outcome"] == "NEED_EVIDENCE" and out["missing_components"] == ["drift_hunt"] and list(out["retained_results"]) == ["review"], out
+            d_ = started(command="review+drift_hunt")
+            rd("rs8", d_, text=both_ne(d_))
+            col(d_)
+            sup(d_, component="review")
+            rd("rs9", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s1"), "drift_hunt"))
+            out, _ = col(d_)
+            assert out["outcome"] == "INVALID" and "review:missing_component" in out["reason"] and "retained_results" not in out, out
+            # 用盡：保留已完成那項
+            d_ = started(command="review+drift_hunt")
+            rd("rs10", d_, text=both_ne(d_))
+            col(d_)
+            sup(d_, component="all")
+            rd("rs11", d_, text=comp_resp(d_, dh=ne_dh, supplement_id=f"{d_}-s1"))
+            assert col(d_)[0]["outcome"] == "NEED_EVIDENCE"
+            sup(d_, component="drift_hunt")
+            rd("rs12", d_, text=only(comp_resp(d_, dh=ne_dh, supplement_id=f"{d_}-s2"), "drift_hunt"))
+            out, code = col(d_)
+            assert out["reason"] == "evidence_rounds_exhausted" and code == 3 and list(out["retained_results"]) == ["review"] and out["missing_components"] == ["drift_hunt"], out
+            assert col(d_, replay=True)[0]["retained_results"] == out["retained_results"], "C6 用盡後 replay 一致"
+            # 單項 INCOMPLETE（另一項 NEED_EVIDENCE）：整份 INCOMPLETE、不可補證
+            d_ = started(command="review+drift_hunt")
+            rd("rs13", d_, text=comp_resp(d_, rv=ne_rv, dh={"status": "INCOMPLETE"}))
+            out, code = col(d_)
+            assert out["outcome"] == "INCOMPLETE" and code == 3 and "drift_hunt=INCOMPLETE" in out["reason"] and "retained_results" not in out, out
+            try:
+                sup(d_, component="all")
+                raise AssertionError("C6 INCOMPLETE 不可補證")
+            except SeatError:
+                pass
             # C3 replay 與 _collect 同一個 flatten（TRACE=0 重讀；INCOMPLETE 也不 KeyError）
             os.environ["SLE_COUNCIL_TRACE"] = "0"
             try:
@@ -3763,7 +3865,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--dispatch-id", required=True)
     s.add_argument("--evidence-file", required=True)
     s.add_argument("--phase", choices=["independent", "cross_review"])
-    s.add_argument("--component", choices=list(COMPONENTS), help="合併派發補證時必填：只補缺的那項")
+    s.add_argument("--component", action="append", choices=[*COMPONENTS, "all"], help="合併派發補證時必填：可重複，或 all＝全部仍缺的項")
     s.add_argument("--inventory-file")
     s.add_argument("--inventory-inline", action="store_true")
     s.add_argument("--attach", nargs="*")

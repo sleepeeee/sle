@@ -10,7 +10,7 @@ r"""web_seat.py — council 網頁席位的共同入口。
   web_seat.py list                    列出登記的網頁席位、腳本是否存在、橋接是否可用（ready）
   web_seat.py <seat> <子指令> [參數…]  轉給 scripts/<seat>_seat.py（約定子指令 dispatch／collect／supplement／
                                       status／probe；輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
-政策檢查：dispatch 前依 sle_policy 檢查（席位啟閉、--command 形態、--continue-from）；不符回 4（policy_denied），可帶 --policy-run-id 用該輪鎖定值。
+政策檢查：dispatch 前依 sle_policy 檢查（席位啟閉、--command 形態、--continue-from）；不符回 4（policy_denied），必須帶 --policy-stage <plan|ship|review|drift_hunt|muse>，可帶 --policy-run-id 用該輪鎖定值。
 退出碼：照席位腳本原樣轉出（0／2／3／4，定義見 chatgpt_seat.py 檔頭）；入口自己的錯誤（席位未登記、腳本不存在）回 4（呼叫端錯，不降級）；沒給參數印用法回 2。
 """
 from __future__ import annotations
@@ -56,20 +56,38 @@ def main(argv: list[str]) -> int:
     if not _script(seat).is_file():
         print(json.dumps({"outcome": "ERROR", "error": f"缺少 {_script(seat).name}"}, ensure_ascii=False))
         return 4
-    rest = list(argv[1:])
-    run_id = None
-    if "--policy-run-id" in rest:  # 本入口專用旗標：用該輪鎖定的政策檢查，不轉給席位腳本
-        i = rest.index("--policy-run-id")
-        run_id = rest[i + 1] if i + 1 < len(rest) else ""
-        del rest[i:i + 2]
+    # 本入口自己的旗標（--policy-run-id／--policy-stage）不轉給席位腳本；其餘照原樣轉。用 argparse（同席位腳本的解析規則，
+    # 含 --flag=value 與縮寫），不手掃 argv：手掃會被 `--continue-from=x` 之類寫法繞過。
+    import argparse
+    own = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    own.add_argument("--policy-run-id", default=None)
+    own.add_argument("--policy-stage", default=None)
+    try:
+        o, rest = own.parse_known_args(argv[1:])
+    except (argparse.ArgumentError, SystemExit) as e:
+        print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: 旗標解析失敗：{e}"}, ensure_ascii=False))
+        return 4
     if rest and rest[0] == "dispatch":
-        def _opt(n):
-            return rest[rest.index(n) + 1] if n in rest and rest.index(n) + 1 < len(rest) else None
+        sp = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+        for f in ("--cwd", "--command", "--continue-from"):
+            sp.add_argument(f, default=None)
         try:
-            pol = sle_policy.resolve(_opt("--cwd") or ".", run_id=run_id)["policy"]
-            why = sle_policy.check_web_dispatch(pol, seat, _opt("--command") or "", "--continue-from" in rest)
-        except sle_policy.PolicyError as e:
-            why = f"政策無法解析：{e}"
+            d, _ = sp.parse_known_args(rest[1:])
+        except (argparse.ArgumentError, SystemExit) as e:
+            print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: 旗標解析失敗：{e}"}, ensure_ascii=False))
+            return 4
+        why = None
+        if seat in sle_policy.WEB_PROVIDERS:
+            if o.policy_run_id is not None and not o.policy_run_id.strip():
+                why = "--policy-run-id 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）"
+            elif not d.cwd:
+                why = "受政策管制的席位 dispatch 必須帶 --cwd"
+        if not why:
+            try:
+                pol = sle_policy.resolve(d.cwd or ".", run_id=o.policy_run_id or None)["policy"]
+                why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None, o.policy_stage)
+            except sle_policy.PolicyError as e:
+                why = f"政策無法解析：{e}"
         if why:
             print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: {why}"}, ensure_ascii=False))
             return 4

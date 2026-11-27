@@ -136,7 +136,7 @@ def _load_policy(path: Path | None = None) -> dict:
     import sle_policy
     try:
         if path is None:
-            return sle_policy.models(os.environ.get("SLE_POLICY_CWD") or None)
+            return sle_policy.models(os.environ.get("SLE_POLICY_CWD") or None, os.environ.get("SLE_POLICY_RUN_ID") or None)
         d = json.loads(path.read_text(encoding="utf-8"))
         sle_policy.validate_models(d)
         return d

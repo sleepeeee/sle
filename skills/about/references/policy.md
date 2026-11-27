@@ -20,9 +20,9 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py show|get <key>|explain <key> 
 python .../sle_policy.py set <key> <JSON> --scope global|project [--cwd <cwd>]   # 寫入前驗證整份生效政策
 python .../sle_policy.py unset <key> --scope ...      restore --scope ...（回上一版）   wizard --scope ...（互動）
 python .../sle_policy.py validate|migrate --cwd <cwd>
-python .../sle_policy.py lock --cwd <cwd> --run-id <id>            # 每輪開始鎖定；設定中途改，到下一次 lock 才生效
-python .../sle_policy.py dispatch-plan --stage plan|ship|review|drift_hunt|muse --cwd <cwd> [--host claude|codex|gemini|agy] [--run-id <id>]
-python .../sle_policy.py git-check --action commit|push|archive [--workflow autopilot] [--gates-passed] --cwd <cwd>
+python .../sle_policy.py lock --cwd <cwd> --run-id <id> [--reuse]     # 每輪開始鎖定；設定中途改，到下一次 lock 才生效；同輪重試加 --reuse 沿用原鎖
+python .../sle_policy.py dispatch-plan --stage plan|ship|review|drift_hunt|muse --host claude|codex|gemini|agy --cwd <cwd> [--run-id <id>]   # --host 必填，輸出排除主駕駛同源臂（不自審）
+python .../sle_policy.py git-check --action commit|push|archive [--workflow autopilot] [--gates-passed] [--purpose snapshot|release] --cwd <cwd>   # snapshot＝未放行的審查快照推送，受 git.push_review_snapshots 約束
 ```
 
 ## 技能怎麼用
@@ -34,7 +34,9 @@ python .../sle_policy.py git-check --action commit|push|archive [--workflow auto
 
 ## 機械強制到哪裡（誠實揭露）
 
-- `web_seat.py dispatch`：依政策檢查席位啟閉、`--command` 形態、`--continue-from`；不符回 `policy_denied`（exit 4）。可帶 `--policy-run-id <id>` 用鎖定值。
+- `web_seat.py dispatch`：必須帶 `--policy-stage <階段>`，依政策檢查席位啟閉、該階段允許的 `--command` 形態、`--continue-from`；不符回 `policy_denied`（exit 4）。旗標用 argparse 解析（`--flag=value`、縮寫都擋得住）。可帶 `--policy-run-id <id>` 用鎖定值（不可為空）。
+- `council.py`：`--cwd`／`--policy-run-id` 在載入前預掃，模型表讀鎖定值或專案層；`--self-check` 一律用隔離預設政策。
+- `sle_policy.py lock/set` 拒絕寫進 plugin 本體（dogfood 鐵則）。
 - `council_arms.py`：模型、思考強度、額度門檻、備援讀 `council.models`（含專案層）。
 - 其餘鍵（輪數、順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行，沒有程式替它擋；`enforced` 子命令列出哪些有。
 - 不支援的組合會被拒絕並說明（例如 CLI 席位設 `merged`：只有網頁席位能合併派發；muse 沒有可合併的對象）。

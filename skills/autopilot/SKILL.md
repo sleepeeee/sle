@@ -6,7 +6,7 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 # sle / autopilot — 離場託管（Git 依政策自主、不繞閘門；花錢計算只在條件式起跑單內）
 
-使用者要離開電腦、手上的 change 還沒做完時用：AI 把剩下的計畫與施工做完，原本要問使用者的岔路改問另外兩個顧問模型，但由主代理拍板。Git 動作依政策自主進行（每次先跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action commit|push|archive --workflow autopilot --cwd <cwd> [--gates-passed]`，`allow:false` 就不做）：在里程碑、審查前、實驗成果保存與完成時 commit，並把審查前快照與未放行成果推到工作分支，讓網頁席位讀得到；歸檔與收尾只在驗收與放行閘門都過後。`hard_limits`（強推、改寫歷史、刪遠端分支、範圍外檔案、秘密、繞過 review／release land／研究帳本）永遠適用。審查席依政策派，不因 autopilot 而排除。
+使用者要離開電腦、手上的 change 還沒做完時用：AI 把剩下的計畫與施工做完，原本要問使用者的岔路改問另外兩個顧問模型，但由主代理拍板。Git 動作依政策自主進行（每次先跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action commit|push|archive --workflow autopilot --cwd <cwd> [--gates-passed]`，`allow:false` 就不做；審查快照推送加 `--purpose snapshot`）：在里程碑、審查前、實驗成果保存與完成時 commit，並把審查前快照與未放行成果推到工作分支，讓網頁席位讀得到；歸檔與收尾只在驗收與放行閘門都過後。`hard_limits`（強推、改寫歷史、刪遠端分支、範圍外檔案、秘密、繞過 review／release land／研究帳本）永遠適用。審查席依政策派，不因 autopilot 而排除。
 
 ## 中心思想
 

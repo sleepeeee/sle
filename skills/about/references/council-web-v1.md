@@ -43,12 +43,12 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 
 caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單獨命令的規則；envelope 上的 `score`、`verdict`、`report_markdown` 不會被當成任何 component 的內容。**兩個 component 都 `COMPLETE` 才算 `COMPLETE`**；任一驗證不合格＝`INVALID`（`reason` 寫明是哪個 component，且不保留任何 component）。兩項各自驗證、各自補證，不會把同一次呼叫當成兩個獨立席位。
 
-**部分完成與單項補證**：
+**部分完成與補證**（以 component 為單位）：
 
-- 一項結構合格且 `COMPLETE`、另一項是合格結構的 `NEED_EVIDENCE`：整份走 `NEED_EVIDENCE`，caller 保留已完成那項的完整結果（輸出的 `retained_results`；那是有效結果，不是 preliminary），`evidence_requests` 與 `preliminary_*`、`not_for_verdict` 只指未完成那項（`missing_components`、`component_evidence_requests`）。補證額度（2 次）整份共用。
-- 補證訊息（`SLE_COUNCIL_SUPPLEMENT`）多帶 `component`（要補的那一項）與 `retained_components`（已收到、不需重做的那一項），內文聲明「本次補證只要求 `results.<component>`；另一項已收到有效結果，不需重做」。你的回程仍須是完整 envelope（身分欄位、`status`、`reviewer`、`supplement_id`，延續輪另有 `continuation`），但 **`results` 只需含那一個 component**；retained 的那項不必再出現，帶了也不驗、不採用。
-- 補證回程中缺的 component 必須出現且合格：`COMPLETE` 時 caller 把它與 retained 合併成整份 `COMPLETE`；再次 `NEED_EVIDENCE` 則照額度續補；補證用盡（`evidence_rounds_exhausted`）、放棄或其他終態仍是 `INCOMPLETE`，但輸出保留 `retained_results` 與 `missing_components`。補證回程不合格＝`INVALID`，不外露 retained。
-- 兩項都 `NEED_EVIDENCE`，或任一項 `INCOMPLETE`／不合格：整份非 `COMPLETE`（`INCOMPLETE`／`INVALID`）、不能補證；另一項若合格 `COMPLETE`，`INCOMPLETE` 輸出仍附 `retained_results` 供主代理參考（可單項重派 `--command <missing component>`），`INVALID` 不附。
+- 沒有任何 component 是 `INCOMPLETE`／不合格、且至少一項是 `NEED_EVIDENCE`（可兩項都是）：整份走 `NEED_EVIDENCE`。已 `COMPLETE` 的 component caller 完整保留（輸出的 `retained_results`；那是有效結果，不是 preliminary，兩項都要補證時為空），`missing_components` 列出所有 `NEED_EVIDENCE` 的 component，`component_evidence_requests` 依 component 分開列各自的 `evidence_requests`；`preliminary_*`、`not_for_verdict` 只指這些未完成項。補證額度（2 次）整份共用。
+- 補證訊息（`SLE_COUNCIL_SUPPLEMENT`）多帶 `components`（這次要補的 component，可一項或多項，一次補證算 1 次額度）與 `retained_components`（已收到有效結果、不需重做的項）；內文逐項列出要求的 `results.<component>`，並聲明已收到的項不需重做、沒被指定的未完成項本次不處理。你的回程仍須是完整 envelope（身分欄位、`status`、`reviewer`、`supplement_id`，延續輪另有 `continuation`），但 **`results` 只需含被指定的 component**；沒被指定的項不必再出現，帶了也不驗、不採用。
+- 補證回程中被指定的每個 component 都必須出現且合格（缺任一項＝`INVALID`）：新 `COMPLETE` 的併入保留結果，仍 `NEED_EVIDENCE` 的繼續缺、額度未用盡可再補；全部 `COMPLETE` 時 caller 與保留結果合併成整份 `COMPLETE`。補證用盡（`evidence_rounds_exhausted`）、放棄或其他終態仍是 `INCOMPLETE`，但輸出保留 `retained_results` 與 `missing_components`。補證回程不合格＝`INVALID`，不外露 retained。
+- 任一項 `INCOMPLETE`／不合格：整份非 `COMPLETE`（`INCOMPLETE`／`INVALID`）、不能補證；`INCOMPLETE` 時若有項合格 `COMPLETE`，輸出仍附 `retained_results` 供主代理參考（可單項重派 `--command <missing component>`），`INVALID` 不附。
 - 合併派發不支援 `cross_review`。
 
 ## 回程（席位 → 主代理）

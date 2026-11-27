@@ -129,6 +129,16 @@ def _leaves(d: dict, pre: str = ""):
             yield p, v
 
 
+def _walk(d: dict, pre: str = ""):
+    """到最深的純量／陣列葉（含 council.models 內部），給來源追蹤用。"""
+    for k, v in d.items():
+        p = f"{pre}.{k}" if pre else k
+        if isinstance(v, dict) and v:
+            yield from _walk(v, p)
+        else:
+            yield p, v
+
+
 def _get(d: dict, key: str):
     cur = d
     for part in key.split("."):
@@ -174,7 +184,10 @@ def validate_models(d: dict) -> None:
             and 0 < q["gemini_low_below"] <= q["saver_below"] <= 1, "quota 門檻需為 0<gemini_low<=saver<=1 的小數"
         assert pair(d["claude_default"]) and isinstance(d["gemini_fallback"], str) and d["gemini_fallback"].strip(), "claude_default／gemini_fallback 格式錯"
         assert ladder(d["codex_default_ladder"]) and len(d["codex_default_ladder"]) >= 2, "codex_default_ladder 至少兩級、每級 [model, effort]"
+        assert set(d) == {"quota", "claude_default", "gemini_fallback", "codex_default_ladder", "tiers"}, f"council.models 只允許 quota／claude_default／gemini_fallback／codex_default_ladder／tiers，多或少：{sorted(set(d) ^ {'quota', 'claude_default', 'gemini_fallback', 'codex_default_ladder', 'tiers'})}"
+        assert set(q) == {"saver_below", "gemini_low_below"}, "quota 只允許 saver_below／gemini_low_below"
         assert set(d["tiers"]) == {"easy", "normal", "hard", "saver"}, "tiers 必須剛好是 easy／normal／hard／saver"
+        assert all(set(t) == {"claude", "codex_ladder", "gemini"} for t in d["tiers"].values()), "每個 tier 只允許 claude／codex_ladder／gemini"
         for k, t_ in d["tiers"].items():
             assert isinstance(t_["gemini"], str) and t_["gemini"].strip(), f"{k}.gemini 不可空"
             assert t_["claude"] is None or pair(t_["claude"]), f"{k}.claude 須為 null 或 [model, effort]"
@@ -257,6 +270,8 @@ def layers(cwd: str | Path | None = None, sets=None) -> list[tuple[str, str, dic
             run = json.loads(env)
         except ValueError as e:
             raise PolicyError(f"SLE_POLICY_SET 不是 JSON：{e}")
+        if not isinstance(run, dict):
+            raise PolicyError("SLE_POLICY_SET 頂層必須是 JSON 物件")
     run = _merge(run, _parse_set(sets))
     ls.append(("run", "--set／SLE_POLICY_SET", run))
     return ls
@@ -276,7 +291,7 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
     eff: dict = {}
     prov: dict[str, str] = {}
     for name, src, content in layers(cwd, sets):
-        for k, _ in _leaves(content):
+        for k, _ in _walk(content):
             if k != "_doc" and k != "schema_version":
                 prov[k] = name
         _merge(eff, content)
@@ -288,9 +303,9 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
             "sources": {n: s for n, s, c in layers(cwd, sets) if c}}
 
 
-def models(cwd=None) -> dict:
-    """council_arms 載入用：生效的 council.models（預設＋全域＋專案＋SLE_POLICY_SET）。"""
-    return resolve(cwd)["policy"]["council"]["models"]
+def models(cwd=None, run_id: str | None = None) -> dict:
+    """council_arms 載入用：生效的 council.models（預設＋全域＋專案＋SLE_POLICY_SET）；帶 run_id 就讀該輪鎖定值。"""
+    return resolve(cwd, run_id=run_id)["policy"]["council"]["models"]
 
 
 def lock_path(cwd, run_id: str) -> Path:
@@ -299,10 +314,19 @@ def lock_path(cwd, run_id: str) -> Path:
     return project_root(cwd) / ".rsx" / "run" / "policy" / f"{run_id}.json"
 
 
-def lock(cwd, run_id: str, sets=None) -> dict:
+def _guard_plugin_root(cwd) -> None:
+    root = project_root(cwd)
+    if root == HERE.parent or (root / "scripts" / "sle_policy.py").is_file():
+        raise PolicyError(f"--cwd 指到 plugin 本體 {root}：政策檔與鎖不可寫進 source repo（dogfood 指 C:/sle_speace，見 AGENTS.md）")
+
+
+def lock(cwd, run_id: str, sets=None, reuse: bool = False) -> dict:
+    _guard_plugin_root(cwd)
     lp = lock_path(cwd, run_id)
     if lp.exists():
-        raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫，下一輪用新的 run-id")
+        if reuse:  # 同一輪暫時性故障重試：沿用原鎖（內容不變）
+            return json.loads(lp.read_text(encoding="utf-8"))
+        raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫（重試同一輪加 --reuse，下一輪用新的 run-id）")
     r = resolve(cwd, sets)
     r["locked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     r["run_id"] = run_id
@@ -311,10 +335,19 @@ def lock(cwd, run_id: str, sets=None) -> dict:
     return r
 
 
-def dispatch_plan(pol: dict, stage: str, host: str = "claude") -> dict:
-    """某階段「派誰、怎麼派、什麼順序」的機械答案；技能照它做，不自己判斷。"""
+HOST_SELF_ARM = {"claude": "claude", "codex": "codex", "gemini": "gemini", "agy": "gemini"}  # 不自審：主駕駛同源的 CLI 臂不派
+
+
+def norm_command(c: str) -> str:
+    return (c or "").replace("-", "_")
+
+
+def dispatch_plan(pol: dict, stage: str, host: str) -> dict:
+    """某階段「派誰、怎麼派、什麼順序」的機械答案；技能照它做，不自己判斷。host 必填：宿主能力與不自審都依它。"""
     if stage not in STAGES:
         raise PolicyError(f"stage 只能是 {STAGES}")
+    if host not in HOST_SELF_ARM:
+        raise PolicyError(f"host 必填且只能是 {tuple(HOST_SELF_ARM)}")
     c = pol["council"]
     web, cli, off = {}, {}, []
     for p in PROVIDERS:
@@ -323,50 +356,59 @@ def dispatch_plan(pol: dict, stage: str, host: str = "claude") -> dict:
             off.append(p)
             continue
         if p in WEB_PROVIDERS:
-            cmds = {"merged": ["review+drift_hunt"] if stage in ("plan", "ship", "review", "drift_hunt") else ["muse"],
-                    "split": {"plan": ["review"], "ship": ["review"], "review": ["review"],
-                              "drift_hunt": ["drift_hunt"], "muse": ["muse"]}[stage]}[mode]
-            if mode == "split" and stage in ("plan", "ship"):
+            if stage == "muse":
+                cmds = ["muse"]
+            elif mode == "merged":
+                cmds = ["review+drift_hunt"]
+            elif stage in ("plan", "ship"):
                 cmds = ["review", "drift_hunt"]  # split 的 plan／ship＝各自獨立派發兩次
+            else:
+                cmds = [stage]
             web[p] = {"commands": cmds, "required": c["seats"][p]["required"],
                       "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
                       "fallback": c["seats"][p]["fallback"] if host == "claude" else "absent",
                       "fallback_note": None if host == "claude" else f"{host} 宿主沒有 subagent 構造，失敗時直接缺席並揭露"}
+        elif p == HOST_SELF_ARM[host]:
+            off.append(p)  # 不自審
         else:
             cli[p] = {"commands": {"plan": ["drift_hunt", "review"], "ship": ["review", "drift_hunt"]}.get(stage, [stage])}
-    if stage == "plan":
-        merged_web = any("review+drift_hunt" in v["commands"] for v in web.values())
-        order = ([{"parallel": ["web:merged(review+drift_hunt)", "cli:drift_hunt"]}, {"then": "cli:review"}] if merged_web
-                 else [{"sequence": ["cli:drift_hunt", "cli:review"] + [f"web:{p}" for p in web]}])
-    elif stage == "ship":
-        merged_web = any("review+drift_hunt" in v["commands"] for v in web.values())
-        order = ([{"after": "implement"}, {"parallel": ["web:merged(review+drift_hunt)", "cli:review"]}, {"then": "cli:drift_hunt"}] if merged_web
-                 else [{"sequence": ["implement", "cli:review", "cli:drift_hunt"] + [f"web:{p}" for p in web]}])
+    has = lambda cmd: [f"web:{p}:{cmd}" for p, v in web.items() if cmd in v["commands"]]
+    merged = [f"web:{p}:review+drift_hunt" for p, v in web.items() if "review+drift_hunt" in v["commands"]]
+    cl = lambda cmd: [f"cli:{p}:{cmd}" for p in cli]
+    if stage == "plan":  # 先掃漂移（網頁合併派發與 CLI drift 並行），再 CLI review；review 讀本輪 CLI drift 報告
+        order = [{"parallel": merged + has("drift_hunt") + cl("drift_hunt")}, {"then_parallel": has("review") + cl("review")}]
+    elif stage == "ship":  # 實作完成後：審查（網頁合併派發與 CLI review 並行），再 drift
+        order = [{"after": "implement"}, {"parallel": merged + has("review") + cl("review")}, {"then_parallel": has("drift_hunt") + cl("drift_hunt")}]
     else:
-        order = [{"parallel": [f"cli:{p}" for p in cli] + [f"web:{p}" for p in web]}]
-    return {"stage": stage, "host": host, "web": web, "cli": cli, "off": off, "order": order,
+        order = [{"parallel": [f"cli:{p}:{stage}" for p in cli] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
+    return {"stage": stage, "host": host, "web": web, "cli": cli, "off": off,
+            "excluded_self": HOST_SELF_ARM[host], "order": [o for o in order if any(o.values()) or "after" in o],
             "max_rounds": c["review"]["max_rounds"].get(stage),
             "critical_drift_into_review_verdict": True,
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話"}
 
 
-def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool) -> str | None:
-    """web_seat.py 派發前的機械檢查；回 None＝放行，否則回拒絕原因（呼叫端錯，不降級）。"""
+def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude") -> str | None:
+    """web_seat.py 派發前的機械檢查；回 None＝放行，否則回拒絕原因（呼叫端錯，不降級）。
+    受政策管制的席位必須帶 stage；--command 只對該階段的允許形態放行（drift-hunt 視同 drift_hunt）。"""
     if seat not in WEB_PROVIDERS:
         return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
+    if stage not in STAGES:
+        return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
     if not pol["council"]["seats"][seat]["enabled"]:
         return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
-    ok = {c for st in STAGES for c in dispatch_plan(pol, st)["web"].get(seat, {}).get("commands", [])}
+    ok = dispatch_plan(pol, stage, host)["web"].get(seat, {}).get("commands", [])
+    command = norm_command(command)
     if command not in ok:
-        return f"政策不允許 {seat} 派 {command}（允許：{sorted(ok)}；看 council.dispatch.{seat}.*）"
-    if continue_from and (command == "muse" or not pol["council"]["conversation"]["continue_within_change"]):
+        return f"政策不允許 {seat} 在 {stage} 階段派 {command or '(空)'}（允許：{ok}；看 council.dispatch.{seat}.{stage}）"
+    if continue_from and (stage == "muse" or command == "muse" or not pol["council"]["conversation"]["continue_within_change"]):
         return "政策不允許接續對話（muse 恆為新對話；或 council.conversation.continue_within_change=false）"
     return None
 
 
-def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False) -> dict:
+def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False, purpose: str = "release") -> dict:
     g = pol["git"]
     if action not in ("commit", "push", "archive"):
         raise PolicyError("action 只能是 commit／push／archive")
@@ -379,9 +421,9 @@ def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: b
     allow, reason = mode == "auto", f"policy {action}={mode}"
     if action == "archive" and allow and not gates_passed:
         allow, reason = False, "歸檔只在審查／驗收／release land 閘門全過後才放行（--gates-passed）"
-    if action == "push" and allow and not g["push_review_snapshots"]:
-        reason += "；push_review_snapshots=false：僅正式放行後才推"
-    return {"action": action, "workflow": workflow, "mode": mode, "allow": allow, "reason": reason,
+    if action == "push" and allow and purpose == "snapshot" and not g["push_review_snapshots"]:
+        allow, reason = False, "git.push_review_snapshots=false：未放行的審查快照不推（正式放行後用 --purpose release）"
+    return {"action": action, "workflow": workflow, "purpose": purpose, "mode": mode, "allow": allow, "reason": reason,
             "hard_limits": list(HARD_LIMITS), "note": "allow 只代表政策不擋；專案硬性限制與 hard_limits 仍適用"}
 
 
@@ -400,6 +442,7 @@ def _scope_path(scope: str, cwd) -> Path:
     if scope == "project":
         if cwd is None:
             raise PolicyError("project 範圍需要 --cwd")
+        _guard_plugin_root(cwd)
         return project_path(cwd)
     raise PolicyError("--scope 只能是 global 或 project")
 
@@ -452,7 +495,9 @@ def wizard(scope: str, cwd) -> int:
 
 def self_check() -> int:
     import contextlib, io, subprocess, tempfile
-    def cli(*args, env=None):
+    def cli(*args, env=None, raw=False):
+        if args[0] == "dispatch-plan" and "--host" not in args and not raw:
+            args = (*args, "--host", "claude")
         e = {**os.environ, **(env or {})}
         p = subprocess.run([sys.executable, str(Path(__file__)), *args], capture_output=True, text=True, encoding="utf-8", env=e)
         return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None)
@@ -514,14 +559,41 @@ def self_check() -> int:
         w = subprocess.run([sys.executable, str(Path(__file__)), "wizard", "--scope", "project", *C], input="false\nq\n", capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})
         assert w.returncode == 0, w.stderr
         rc, o = cli("get", "council.seats.claude.enabled", *C, env=G); assert o is False, "精靈寫入專案層"
+        # 6c 不自審、host 必填、快照推送、鎖重試
+        rc, o = cli("dispatch-plan", "--stage", "review", *C, raw=True, env=G); assert rc == 2 and "host" in o["error"]
+        rc, o = cli("dispatch-plan", "--stage", "plan", "--host", "claude", *C, env=G); assert "claude" not in o["cli"] and o["excluded_self"] == "claude" and set(o["cli"]) == {"codex", "gemini"}, o
+        rc, o = cli("dispatch-plan", "--stage", "plan", "--host", "agy", *C, env=G); assert "gemini" not in o["cli"] and "codex" in o["cli"]
+        rc, o = cli("dispatch-plan", "--stage", "plan", "--host", "claude", *C, "--set", 'council.dispatch.chatgpt.plan="split"', env=G)
+        flat = json.dumps(o["order"]); assert flat.index("web:chatgpt:drift_hunt") < flat.index("cli:codex:review"), "split 的網頁 drift 先於 CLI review"
+        rc, o = cli("git-check", "--action", "push", "--purpose", "snapshot", *C, "--set", 'git.push="auto"', "--set", "git.push_review_snapshots=false", env=G); assert rc == 1 and not o["allow"]
+        rc, o = cli("git-check", "--action", "push", "--purpose", "release", *C, "--set", 'git.push="auto"', "--set", "git.push_review_snapshots=false", env=G); assert rc == 0
+        rc, o = cli("lock", *C, "--run-id", "r3", env=G); rc2, o2 = cli("lock", *C, "--run-id", "r3", "--reuse", env=G); assert rc == 0 and rc2 == 0 and o["sha"] == o2["sha"]
+        rc, o = cli("lock", "--cwd", str(HERE.parent), "--run-id", "x", env=G); assert rc == 2 and "plugin 本體" in o["error"]
+        rc, o = cli("validate", *C, env={**G, "SLE_POLICY_SET": "[]"}); assert rc == 2, "非物件的 SLE_POLICY_SET 要走 PolicyError"
+        rc, o = cli("unset", *C, env=G); assert rc == 2
+        rc, o = cli("set", "council.models.bogus", "1", "--scope", "project", *C, env=G); assert rc == 2, "council.models 未知鍵必須被拒"
+        rc, o = cli("explain", "council.models.tiers.hard.claude", *C, "--set", 'council.models.tiers.hard.claude=["sonnet","max"]', env=G); assert o["from"] == "run"
+        # 7a web_seat.py 端到端（真的走入口腳本）：旗標寫法繞不過、階段必帶、drift-hunt 不誤殺
+        ws = HERE / "web_seat.py"
+        def seat(*args, env=None):
+            p = subprocess.run([sys.executable, str(ws), "chatgpt", "dispatch", "--cwd", str(proj), *args], capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G, **(env or {})})
+            return p.returncode, p.stdout
+        rc, out = seat("--command", "review"); assert rc == 4 and "policy-stage" in out, "沒帶階段要被拒"
+        rc, out = seat("--command", "muse", "--policy-stage", "muse", "--continue-from=abc"); assert rc == 4 and "接續" in out, "--flag=value 寫法不能繞過"
+        rc, out = seat("--command", "muse", "--policy-stage", "plan"); assert rc == 4 and "不允許" in out, "階段與命令不符要被拒"
+        rc, out = seat("--command", "review", "--policy-stage", "review", "--policy-run-id="); assert rc == 4 and "不可為空" in out
+        rc, out = seat("--command", "review+drift_hunt", "--policy-stage", "review"); assert rc == 4, "review 階段預設是 split，不准合併形態"
+        rc, out = seat("--command", "drift-hunt", "--policy-stage", "drift_hunt"); assert "policy_denied" not in out, "drift-hunt 別名不可被誤殺：" + out
         # 7 web_seat 派發前檢查
         pol = defaults()
-        assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False) is None
-        assert check_web_dispatch(pol, "chatgpt", "muse", True) and check_web_dispatch(pol, "nope", "review", False) is None
-        pol2 = copy.deepcopy(pol); pol2["council"]["dispatch"]["chatgpt"].update(plan="split", ship="split")
-        assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False), "合併關掉後合併形態被擋"
+        assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
+        assert check_web_dispatch(pol, "chatgpt", "muse", True, "muse") and check_web_dispatch(pol, "nope", "review", False, None) is None
+        assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "review"), "獨立 review 階段預設 split，不准合併"
+        pol2 = copy.deepcopy(pol); pol2["council"]["dispatch"]["chatgpt"].update(plan="split")
+        assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False, "plan"), "只關 plan 的合併：plan 階段被擋（不再被 ship 的合併放行）"
+        assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False, "ship") is None
         pol2["council"]["seats"]["chatgpt"]["enabled"] = False
-        assert check_web_dispatch(pol2, "chatgpt", "review", False)
+        assert check_web_dispatch(pol2, "chatgpt", "review", False, "review")
     print("sle_policy self-check OK")
     return 0
 
@@ -540,7 +612,9 @@ def main(argv=None) -> int:
     ap.add_argument("--set", dest="sets", action="append", default=[], metavar="KEY=JSON")
     ap.add_argument("--run-id")
     ap.add_argument("--stage", default="plan")
-    ap.add_argument("--host", default="claude", choices=["claude", "codex", "gemini", "agy"])
+    ap.add_argument("--host", default=None, choices=["claude", "codex", "gemini", "agy"], help="dispatch-plan 必填：目前主駕駛宿主")
+    ap.add_argument("--purpose", default="release", choices=["release", "snapshot"], help="git-check push 的用途：snapshot＝未放行的審查快照")
+    ap.add_argument("--reuse", action="store_true", help="lock：同一輪重試沿用既有鎖")
     ap.add_argument("--action", default="commit")
     ap.add_argument("--workflow", default="default", choices=["default", "autopilot"])
     ap.add_argument("--gates-passed", action="store_true")
@@ -560,6 +634,8 @@ def main(argv=None) -> int:
                 val = a.value
             out(_edit(a.scope, a.cwd, lambda d: _set(d, a.key, val))); return 0
         if a.cmd == "unset":
+            if not a.key:
+                raise PolicyError("unset 需要 key")
             res = []
             out(_edit(a.scope, a.cwd, lambda d: res.append(_del(d, a.key)))); return 0
         if a.cmd == "restore":
@@ -568,20 +644,32 @@ def main(argv=None) -> int:
             if not prev.is_file():
                 raise PolicyError(f"沒有 {prev}，無從還原")
             cur = p.read_text(encoding="utf-8") if p.exists() else "{}"
-            p.write_text(prev.read_text(encoding="utf-8"), encoding="utf-8")
+            restored = migrate_data(json.loads(prev.read_text(encoding="utf-8")), prev)
+            eff: dict = {}
+            for name, _, content in layers(a.cwd if a.scope == "project" else None):
+                _merge(eff, restored if name == a.scope else content)
+            errs = validate(eff)
+            if errs:
+                raise PolicyError("拒絕還原，上一版在目前 schema 下無效：" + "；".join(errs))
+            tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(restored, ensure_ascii=False, indent=1), encoding="utf-8"); os.replace(tmp, p)
             prev.write_text(cur, encoding="utf-8")
             out({"restored": str(p)}); return 0
         if a.cmd == "migrate":
             n = []
             for name, path in (("global", global_path()), ("project", project_path(a.cwd) if a.cwd else None)):
                 if path and path.is_file():
-                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    try:
+                        raw = json.loads(path.read_text(encoding="utf-8"))
+                    except ValueError as e:
+                        raise PolicyError(f"{path} 不是 JSON：{e}")
+                    if not isinstance(raw, dict):
+                        raise PolicyError(f"{path} 頂層必須是物件")
                     new = migrate_data(raw, path)
                     if new != raw:
                         _write_layer(path, new); n.append(str(path))
             out({"migrated": n}); return 0
         if a.cmd == "lock":
-            out(lock(a.cwd, a.run_id or "", a.sets)); return 0
+            out(lock(a.cwd, a.run_id or "", a.sets, a.reuse)); return 0
         r = resolve(a.cwd, a.sets, a.run_id)
         if a.cmd == "validate":
             out({"valid": True, "sha": r["sha"], "sources": r.get("sources")}); return 0
@@ -590,15 +678,17 @@ def main(argv=None) -> int:
         if a.cmd == "get":
             out(_get(r["policy"], a.key)); return 0
         if a.cmd == "explain":
-            vals = {n: _get(c, a.key) for n, _, c in layers(a.cwd, a.sets) if _has(c, a.key)}
+            if not a.key:
+                raise PolicyError("explain 需要 key")
+            vals = {} if a.run_id else {n: _get(c, a.key) for n, _, c in layers(a.cwd, a.sets) if _has(c, a.key)}
             out({"key": a.key, "effective": _get(r["policy"], a.key), "from": r["provenance"].get(a.key, "defaults"),
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
-            p = dispatch_plan(r["policy"], a.stage, a.host)
+            p = dispatch_plan(r["policy"], a.stage, a.host or "")
             p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]
             out(p); return 0
         if a.cmd == "git-check":
-            g = git_check(r["policy"], a.action, a.workflow, a.gates_passed)
+            g = git_check(r["policy"], a.action, a.workflow, a.gates_passed, a.purpose)
             g["policy_sha"] = r["sha"]
             out(g); return 0 if g["allow"] else 1
     except PolicyError as e:

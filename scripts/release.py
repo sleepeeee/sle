@@ -37,7 +37,7 @@ VERSIONED = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-
 MARKETPLACE = ".claude-plugin/marketplace.json"
 # 改這些路徑就是改了會分發給宿主的內容；宿主拿版號當快取鍵，沒升版就拉不到（F117）。
 DIST_RE = re.compile(r"^((skills|scripts|hooks|prompts|templates|commands|agents)/|hooks\.json$)")
-SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，使用者指定時可加派 ChatGPT 網頁席）、連帶影響掃描（drift-hunt）、"
+SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，網頁 ChatGPT 席位依政策派發）、連帶影響掃描（drift-hunt）、"
            "實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。")
 
 

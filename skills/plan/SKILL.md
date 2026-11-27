@@ -36,7 +36,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 依賴正式結果的 task（收結果、分析）標「閘門後」；起跑單檔放 change 目錄，先導跑完後由主代理填好六題與先導原文。只有該檔判定為要簽的那種計算（燒使用者雲端點數）才等使用者點頭；免簽的那種把先導原文寫進 log 即放行。
    - 交接 ship 前，只有 change 裡有要簽的那種計算時，才告知使用者「ship 會停在閘門等你點頭」；免簽的那種不打斷他。
 
-3. **審查迴圈**（同一 change 累計最多三輪，全席 `PROCEED` 可提前結束；輪數上限與下文所有「三輪」都以政策為準：每輪開始先 `sle_policy.py lock --cwd <cwd> --run-id <change>-plan-r<N>` 鎖定政策，再 `dispatch-plan --stage plan --run-id <同 id>` 取 `max_rounds`、`web`、`order`，預設 3；設定中途改了，下一輪才生效）
+3. **審查迴圈**（同一 change 累計最多三輪，全席 `PROCEED` 可提前結束；輪數上限與下文所有「三輪」都以政策為準：每輪開始先 `sle_policy.py lock --cwd <cwd> --run-id <change>-plan-r<N>` 鎖定政策，再 `dispatch-plan --stage plan --host <claude|codex|gemini|agy> --run-id <同 id>`；同一輪暫時性故障重試用 `lock ... --reuse` 沿用原鎖 取 `max_rounds`、`web`、`order`，預設 3；設定中途改了，下一輪才生效）
    - 派發順序照 `order`：政策開網頁席位合併派發（預設）時，網頁席位的 `review+drift_hunt` 與 CLI drift-hunt 並行，收集可用漂移結果後再跑 CLI review（review 讀 CLI 這份 drift 報告）；沒有網頁席位就照下一條的先 drift-hunt 再 review。同一 change 後續輪網頁席位依政策帶 `--continue-from` 接續（延續審查，回報要標明）；重大使命、架構、策略或契約漂移必須進 review 裁決。
    - 每輪先 `/sle:drift-hunt`、再 `/sle:review`，focus 是挑計畫毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。`REVIEW_INPUT` 列讀取範圍（council.py 以 `--scan-root` 傳）、`proposal.md`、`tasks.md`、`design.md`（若有）、全部 spec delta、本輪 drift-hunt 報告路徑，與已完成輪次清單。
    - 非 `PROCEED` 就修計畫檔與必要 spec 再開下一輪；動手修正前載入 `sle:rigor`，把該輪處置摘要寫進 `design.md`（沒有就 `proposal.md`）的「審查處置」段，寫明這次是補丁還是方向問題與理由；檔一改上一份 drift-hunt 報告就過期，所以下一輪要重跑。第二輪起另附上一輪的 finding 與處置摘要，要求審查席先驗證「處置是否解決原問題、有無引入新不一致」，再找新問題。
