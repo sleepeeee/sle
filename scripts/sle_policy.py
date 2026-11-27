@@ -529,14 +529,21 @@ def _guard_dest(path: Path) -> None:
         raise PolicyError(f"拒絕寫入 plugin 本體內的檔案 {rp}（政策檔屬於使用者或專案，不屬於 source repo）")
 
 
+def _guard_all(*paths: Path) -> None:
+    """每個實際會被寫的檔（主檔、備份、暫存）都要過守門，且不得是 symlink（write_text 會跟著連結寫到別處）。"""
+    for q in paths:
+        _guard_dest(q)
+        if q.is_symlink():
+            raise PolicyError(f"拒絕寫入符號連結 {q}（會寫到連結指向的檔案）")
+
+
 def _write_layer(path: Path, data: dict) -> None:
-    _guard_dest(path)
+    pv, tmp = _prev_path(path), path.with_suffix(".json.tmp")
+    _guard_all(path, pv, tmp)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        pv = _prev_path(path)
         pv.parent.mkdir(parents=True, exist_ok=True)
         pv.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-    tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -565,11 +572,14 @@ def _edit(scope, cwd, mutate) -> dict:
     mutate(cur)
     # 先在記憶體算出新的生效政策並驗證，無效就不寫檔
     eff: dict = {}
-    for name, _, content in layers(cwd if scope == "project" or cwd else None):
+    errs: list[str] = []
+    for name, src, content in layers(cwd if scope == "project" or cwd else None):
         if name == scope:
             content = cur
+        if name != "defaults" and content:  # 套用本次修改後，每一層都要單獨合格（其他層本來就壞的也要擋，否則寫入成功但之後 resolve 全拒）
+            errs += [f"{name} 層：{e}" for e in validate_layer(content)]
         _merge(eff, content)
-    errs = validate_layer(cur) + validate(eff)  # 先驗被寫的這一層本身（合併後會被高層蓋掉的壞值也要擋），再驗合併結果
+    errs += validate(eff)
     if errs:
         raise PolicyError("拒絕寫入，結果無效：" + "；".join(errs))
     cur["schema_version"] = SCHEMA_VERSION
@@ -699,6 +709,17 @@ def self_check() -> int:
         rc, o = cli("validate", *C, env={**G, "SLE_POLICY_SET": '{"council":{"models":[]}}'}); assert rc == 2
         cli("set", "git.commit", '"auto"', "--scope", "project", *C, env=G)
         rc, o = cli("set", "git.commit", '"maybe"', "--scope", "global", *C, env=G); assert rc == 2 and not (td / "g.json").read_text(encoding="utf-8").count("maybe"), "被高層蓋住的壞值也不可寫進全域檔"
+        (td / "g.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
+        rc, o = cli("set", "git.push", '"ask"', "--scope", "project", *C, env=G); assert rc == 2 and "global" in o["error"], "別層本來就壞時，改這層也要拒（否則寫了之後 resolve 全拒）"
+        (td / "g.json").write_text("{}", encoding="utf-8")
+        sl = td / "linkproj"; (sl / ".rsx" / "run" / "policy").mkdir(parents=True); target = td / "victim.txt"; target.write_text("keep", encoding="utf-8")
+        try:
+            os.symlink(target, sl / ".rsx" / "run" / "policy" / "policy.json.prev"); can_link = True
+        except OSError:
+            can_link = False  # Windows 無權建 symlink 時跳過
+        if can_link:
+            (sl / ".rsx" / "policy.json").write_text('{"schema_version": 1}', encoding="utf-8")
+            rc, o = cli("set", "git.push", '"ask"', "--scope", "project", "--cwd", str(sl), env=G); assert rc == 2 and "符號連結" in o["error"] and target.read_text(encoding="utf-8") == "keep"
         rc, o = cli("validate", *C, "--set", "council.modelsX=1", env=G); assert rc == 2, "council.models 前綴不可豁免 council.modelsX"
         lk2 = proj / ".rsx" / "run" / "policy" / "r2.json"; raw2 = lk2.read_text(encoding="utf-8"); lk2.write_text(raw2.replace('"run_id": "r2"', '"run_id": "zz"'), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert rc == 2 and "run_id" in o["error"], "鎖檔 envelope 被改要拒"
@@ -819,11 +840,12 @@ def main(argv=None) -> int:
             eff: dict = {}
             for name, _, content in layers(a.cwd if a.scope == "project" else None):
                 _merge(eff, restored if name == a.scope else content)
-            errs = validate_layer(restored) + validate(eff)
+            errs = [f"{a.scope} 層：{e}" for e in validate_layer(restored)] + [f"{n} 層：{e}" for n, _, c in layers(a.cwd if a.scope == "project" else None) if n not in ("defaults", a.scope) and c for e in validate_layer(c)] + validate(eff)
             if errs:
                 raise PolicyError("拒絕還原，上一版在目前 schema 下無效：" + "；".join(errs))
-            _guard_dest(p)
-            tmp = p.with_suffix(".json.tmp"); tmp.write_text(json.dumps(restored, ensure_ascii=False, indent=1), encoding="utf-8"); os.replace(tmp, p)
+            tmp = p.with_suffix(".json.tmp")
+            _guard_all(p, prev, tmp)
+            tmp.write_text(json.dumps(restored, ensure_ascii=False, indent=1), encoding="utf-8"); os.replace(tmp, p)
             prev.write_text(cur, encoding="utf-8")
             out({"restored": str(p)}); return 0
         if a.cmd == "migrate":
