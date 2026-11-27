@@ -236,6 +236,11 @@ def validate(eff: dict) -> list[str]:
                 errs.append(f"council.dispatch.{p}.{s}=merged 不支援：muse 沒有可合併的對象")
     if c["seats"]["chatgpt"]["required"] and not c["seats"]["chatgpt"]["enabled"]:
         errs.append("council.seats.chatgpt.required=true 但 enabled=false：必要席不能同時關閉")
+    for p in WEB_PROVIDERS:
+        if c["seats"][p]["required"]:
+            off = [st for st in ("plan", "ship", "review", "drift_hunt") if c["dispatch"][p][st] == "off"]
+            if off:
+                errs.append(f"council.seats.{p}.required=true 但 council.dispatch.{p}.{'/'.join(off)}=off：必要席在審查階段不能被關掉")
     return errs
 
 
@@ -577,6 +582,7 @@ def self_check() -> int:
         flat = json.dumps(o["order"]); assert flat.index("web:chatgpt:drift_hunt") < flat.index("cli:codex:review"), "split 的網頁 drift 先於 CLI review"
         rc, o = cli("git-check", "--action", "push", "--purpose", "snapshot", *C, "--set", 'git.push="auto"', "--set", "git.push_review_snapshots=false", env=G); assert rc == 1 and not o["allow"]
         rc, o = cli("git-check", "--action", "push", "--purpose", "release", *C, "--set", 'git.push="auto"', "--set", "git.push_review_snapshots=false", env=G); assert rc == 0
+        rc, o = cli("validate", *C, "--set", "council.seats.chatgpt.required=true", "--set", 'council.dispatch.chatgpt.plan="off"', env=G); assert rc == 2 and "必要席" in o["error"], "required 與 off 互斥"
         rc, o = cli("git-check", "--action", "push", *C, env=G); assert rc == 2 and "purpose" in o["error"], "push 必須明確用途"
         lk = proj / ".rsx" / "run" / "policy" / "r1.json"; raw = lk.read_text(encoding="utf-8"); lk.write_text(raw.replace('"max_rounds"', '"max_rounds"').replace('"plan": 3', '"plan": 9', 1), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
