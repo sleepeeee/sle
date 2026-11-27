@@ -19,7 +19,7 @@
 
 ## 唯一工作流程與改動邊界
 
-本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code、只改工作樹檔案不 commit／archive，花錢計算只在出發前簽好的條件式起跑單內），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
+本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code；Git 動作依 `sle_policy.py git-check` 自主進行，歸檔只在驗收與放行閘門過後；花錢計算只在出發前簽好的條件式起跑單內），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
 修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊四份 `version` 與六處 description；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
 
@@ -31,6 +31,7 @@
 
 ```powershell
 python scripts/council.py --self-check
+python scripts/sle_policy.py --self-check
 python scripts/sle_init.py --self-check
 python scripts/chatgpt_seat.py --self-check
 python scripts/lit_openalex.py --selfcheck

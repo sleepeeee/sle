@@ -1,0 +1,155 @@
+{
+ "_doc": "SLE 政策唯一權威（預設層）。改行為只改這裡的值或使用者／專案覆寫檔，不改程式與技能文字；用 `python scripts/sle_policy.py explain <key>` 查生效值與來源。council.models 的模型名以 agy models 為準；hard 的 codex 主力 Sol 為使用者明指。",
+ "schema_version": 1,
+ "council": {
+  "models": {
+   "quota": {
+    "saver_below": 0.5,
+    "gemini_low_below": 0.3
+   },
+   "claude_default": [
+    "sonnet",
+    "high"
+   ],
+   "gemini_fallback": "claude-sonnet-5-5-high",
+   "codex_default_ladder": [
+    [
+     "gpt-6.1-terra",
+     "high"
+    ],
+    [
+     "gpt-6-luna",
+     "max"
+    ]
+   ],
+   "tiers": {
+    "easy": {
+     "claude": [
+      "sonnet",
+      "medium"
+     ],
+     "codex_ladder": [
+      [
+       "gpt-6-luna",
+       "max"
+      ],
+      [
+       "gpt-6.1-terra",
+       "high"
+      ]
+     ],
+     "gemini": "gemini-4-hydrogen-high"
+    },
+    "normal": {
+     "claude": null,
+     "codex_ladder": null,
+     "gemini": "gemini-4-hydrogen-xhigh"
+    },
+    "hard": {
+     "claude": [
+      "sonnet",
+      "xhigh"
+     ],
+     "codex_ladder": [
+      [
+       "gpt-6.1-sol",
+       "high"
+      ],
+      [
+       "gpt-6.1-terra",
+       "high"
+      ]
+     ],
+     "gemini": "gemini-4-neon-high"
+    },
+    "saver": {
+     "claude": [
+      "sonnet",
+      "medium"
+     ],
+     "codex_ladder": [
+      [
+       "gpt-6-luna",
+       "max"
+      ],
+      [
+       "gpt-6.1-terra",
+       "high"
+      ]
+     ],
+     "gemini": "gemini-4-hydrogen-high"
+    }
+   }
+  },
+  "seats": {
+   "claude": {
+    "enabled": true
+   },
+   "codex": {
+    "enabled": true
+   },
+   "gemini": {
+    "enabled": true
+   },
+   "chatgpt": {
+    "enabled": true,
+    "required": false,
+    "fallback": "subagent"
+   }
+  },
+  "dispatch": {
+   "claude": {
+    "plan": "split",
+    "ship": "split",
+    "review": "split",
+    "drift_hunt": "split",
+    "muse": "split"
+   },
+   "codex": {
+    "plan": "split",
+    "ship": "split",
+    "review": "split",
+    "drift_hunt": "split",
+    "muse": "split"
+   },
+   "gemini": {
+    "plan": "split",
+    "ship": "split",
+    "review": "split",
+    "drift_hunt": "split",
+    "muse": "split"
+   },
+   "chatgpt": {
+    "plan": "merged",
+    "ship": "merged",
+    "review": "split",
+    "drift_hunt": "split",
+    "muse": "split"
+   }
+  },
+  "conversation": {
+   "continue_within_change": true,
+   "cross_repo_share": false
+  },
+  "review": {
+   "max_rounds": {
+    "plan": 3,
+    "ship": 2
+   }
+  },
+  "retry": {
+   "invalid_redispatch": 1
+  }
+ },
+ "git": {
+  "commit": "auto",
+  "push": "auto",
+  "push_review_snapshots": true,
+  "archive_after_release": true,
+  "autopilot": {
+   "commit": "inherit",
+   "push": "inherit",
+   "archive": "inherit"
+  }
+ }
+}

@@ -46,14 +46,14 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 跑 `/sle:review`，`{{USER_FOCUS}}` =「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。`REVIEW_INPUT` 走 file-path mode：
 
 ```bash
-git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間不做，改用絕對路徑清單傳給審查臂）
+git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間也可做：只 `git add -N` 本 change 範圍內的明確路徑，Git 動作先問 `sle_policy.py git-check`）
 mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
 git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 turn_failed fail closed（把它列進 SCAN_ROOTS：／--cwd 才是派發前就整席 exit 3）
 ```
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
 
-**最多兩輪**：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
+**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship` 的 `max_rounds`，預設 2；審查前先 `lock`，並依 `order`：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
 
 ## 3. 漂移掃描
 
@@ -79,7 +79,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 ## 6. 產出捕捉 + commit
 
-（autopilot 期間不做；該記的進收尾報告，不落檔、不 commit。）
+（autopilot 期間照 `git-check --workflow autopilot` 的結果；不允許時該記的進收尾報告，不落檔、不 commit。）
 
 **覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：
 

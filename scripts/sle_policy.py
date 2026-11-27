@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""sle_policy.py — SLE 政策的唯一解析入口（預設 < 全域 < 專案 < 單次覆寫，每輪鎖定）。
+
+層級（後者蓋前者，逐鍵合併）：
+  defaults  scripts/sle_policy_defaults.json   隨 plugin 發布，唯讀；外掛更新只換這層
+  global    ~/.sle/policy.json                 使用者偏好（SLE_POLICY_GLOBAL 可改路徑）；外掛更新不碰
+  project   <專案根>/.rsx/policy.json          專案覆寫（專案根＝--cwd 往上找到 .rsx 或 openspec）
+  run       --set key=JSON（可重複）／環境變數 SLE_POLICY_SET（JSON 物件） 單次覆寫，不落檔
+
+子命令：show／get／explain／set／unset／restore／validate／migrate／lock／dispatch-plan／git-check／wizard
+輸出一律 JSON（wizard 除外）；退出碼 0＝成功、2＝政策或參數無效（不默默忽略）。
+硬限制（HARD_LIMITS）不是政策鍵，任何層都無法放寬。
+鎖定：`lock` 把本輪生效政策＋來源＋sha 存到 <專案根>/.rsx/run/policy/<run-id>.json；
+之後帶 `--run-id` 的讀取只認鎖，設定檔改了要到下一次 `lock` 才生效。
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULTS_PATH = HERE / "sle_policy_defaults.json"
+SCHEMA_VERSION = 1
+STAGES = ("plan", "ship", "review", "drift_hunt", "muse")
+PROVIDERS = ("claude", "codex", "gemini", "chatgpt")
+WEB_PROVIDERS = ("chatgpt",)  # 與 council_shared.WEB_SEATS 同名；web_seat.py 派發前以此對照
+HARD_LIMITS = ("force_push", "history_rewrite", "delete_remote_branch", "commit_out_of_scope_files",
+               "commit_or_push_secrets", "bypass_review_release_land_or_ledger", "unauthorized_remote")
+# 不是政策鍵：任何層都放寬不了。git-check 會原樣回報，呼叫端不得因政策 allow 就略過。
+ENUMS = {
+    "council.seats.chatgpt.fallback": ("subagent", "absent"),
+    "git.commit": ("auto", "ask", "never"),
+    "git.push": ("auto", "ask", "never"),
+    "git.autopilot.commit": ("inherit", "auto", "ask", "never"),
+    "git.autopilot.push": ("inherit", "auto", "ask", "never"),
+    "git.autopilot.archive": ("inherit", "auto", "never"),
+}
+for _p in PROVIDERS:
+    for _s in STAGES:
+        ENUMS[f"council.dispatch.{_p}.{_s}"] = ("off", "split", "merged")
+# 誠實揭露：哪些鍵已被程式機械強制，其餘由技能照 dispatch-plan／git-check 的輸出執行
+ENFORCED = {
+    "council.seats.*.enabled": "web_seat.py 派發前檢查（網頁席位）；dispatch-plan 決定 CLI 席",
+    "council.dispatch.*": "web_seat.py 派發前檢查 --command 是否為某階段允許的形態；dispatch-plan 給順序",
+    "council.conversation.continue_within_change": "web_seat.py 拒絕 --continue-from（設為 false 時）",
+    "council.models": "council_arms.py 載入（--cwd 的專案層在 council.py main 重載）",
+    "git.*": "git-check 回 allow/deny；技能與 autopilot 必須先問它",
+    "council.review.max_rounds": "dispatch-plan 輸出；plan／ship 技能照它計輪",
+}
+
+
+class PolicyError(Exception):
+    pass
+
+
+def defaults() -> dict:
+    return json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
+
+
+def global_path() -> Path:
+    return Path(os.environ.get("SLE_POLICY_GLOBAL") or Path.home() / ".sle" / "policy.json")
+
+
+def project_root(cwd: str | Path) -> Path:
+    p = Path(cwd).resolve()
+    for q in (p, *p.parents):
+        if (q / ".rsx").is_dir() or (q / "openspec").is_dir():
+            return q
+    return p
+
+
+def project_path(cwd: str | Path) -> Path:
+    return project_root(cwd) / ".rsx" / "policy.json"
+
+
+def _read_layer(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise PolicyError(f"{path} 讀不到或不是 JSON：{e}")
+    if not isinstance(d, dict):
+        raise PolicyError(f"{path} 頂層必須是物件")
+    return migrate_data(d, path)
+
+
+def migrate_data(d: dict, path: Path | None = None) -> dict:
+    """設定檔遷移鏈：沒有 schema_version 視為 v0（只缺戳記）；比現行新的拒收（不降級解讀）。
+    之後 schema 改版就在 MIGRATIONS 加一個 {from_version: fn}；舊使用者檔升級時偏好原樣保留。"""
+    v = d.get("schema_version", 0)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        raise PolicyError(f"{path or '設定'} 的 schema_version 無效：{v!r}")
+    if v > SCHEMA_VERSION:
+        raise PolicyError(f"{path or '設定'} 是 schema v{v}，本版只懂到 v{SCHEMA_VERSION}；請升級 SLE，不默默忽略")
+    out = copy.deepcopy(d)
+    while v < SCHEMA_VERSION:
+        out = MIGRATIONS[v](out)
+        v += 1
+    out["schema_version"] = SCHEMA_VERSION
+    return out
+
+
+MIGRATIONS: dict = {0: lambda d: d}  # v0→v1 只補戳記
+
+
+def _merge(base: dict, over: dict) -> dict:
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _merge(base[k], v)
+        else:
+            base[k] = copy.deepcopy(v)
+    return base
+
+
+def _leaves(d: dict, pre: str = ""):
+    for k, v in d.items():
+        p = f"{pre}.{k}" if pre else k
+        if isinstance(v, dict) and p != "council.models" and not p.startswith("council.models."):
+            yield from _leaves(v, p)
+        else:
+            yield p, v
+
+
+def _get(d: dict, key: str):
+    cur = d
+    for part in key.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            raise KeyError(key)
+        cur = cur[part]
+    return cur
+
+
+def _set(d: dict, key: str, val) -> None:
+    parts = key.split(".")
+    cur = d
+    for part in parts[:-1]:
+        cur = cur.setdefault(part, {})
+        if not isinstance(cur, dict):
+            raise PolicyError(f"{key} 的上層不是物件")
+    cur[parts[-1]] = val
+
+
+def _del(d: dict, key: str) -> bool:
+    parts = key.split(".")
+    cur = d
+    for part in parts[:-1]:
+        cur = cur.get(part)
+        if not isinstance(cur, dict):
+            return False
+    return cur.pop(parts[-1], _MISSING) is not _MISSING
+
+
+_MISSING = object()
+
+
+def validate_models(d: dict) -> None:
+    """council.models 的結構驗證（原 council_arms._load_policy 的檢查，搬到這裡成唯一份）。"""
+    def pair(r):
+        return isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, str) and x.strip() for x in r)
+
+    def ladder(x):
+        return isinstance(x, list) and bool(x) and all(pair(r) for r in x)
+    try:
+        q = d["quota"]
+        assert all(isinstance(q[k], float) and not isinstance(q[k], bool) for k in ("saver_below", "gemini_low_below")) \
+            and 0 < q["gemini_low_below"] <= q["saver_below"] <= 1, "quota 門檻需為 0<gemini_low<=saver<=1 的小數"
+        assert pair(d["claude_default"]) and isinstance(d["gemini_fallback"], str) and d["gemini_fallback"].strip(), "claude_default／gemini_fallback 格式錯"
+        assert ladder(d["codex_default_ladder"]) and len(d["codex_default_ladder"]) >= 2, "codex_default_ladder 至少兩級、每級 [model, effort]"
+        assert set(d["tiers"]) == {"easy", "normal", "hard", "saver"}, "tiers 必須剛好是 easy／normal／hard／saver"
+        for k, t_ in d["tiers"].items():
+            assert isinstance(t_["gemini"], str) and t_["gemini"].strip(), f"{k}.gemini 不可空"
+            assert t_["claude"] is None or pair(t_["claude"]), f"{k}.claude 須為 null 或 [model, effort]"
+            assert t_["codex_ladder"] is None or ladder(t_["codex_ladder"]), f"{k}.codex_ladder 須為 null 或 [[model, effort]…]"
+    except (AssertionError, KeyError, TypeError) as e:
+        raise PolicyError(f"council.models 無效：{e!r}")
+
+
+def validate(eff: dict) -> list[str]:
+    """回傳錯誤清單（空＝有效）。未知鍵、型別不符、列舉外的值、不支援的組合都列出，不默默忽略。"""
+    errs: list[str] = []
+    ref = dict(_leaves(defaults()))
+    got = dict(_leaves(eff))
+    for k in got:
+        if k == "_doc" or k == "schema_version":
+            continue
+        if k not in ref and not k.startswith("council.models"):
+            errs.append(f"未知政策鍵 {k}")
+    for k, rv in ref.items():
+        if k in ("_doc", "schema_version") or k.startswith("council.models"):
+            continue
+        if k not in got:
+            errs.append(f"缺少政策鍵 {k}")
+            continue
+        v = got[k]
+        if type(v) is not type(rv):
+            errs.append(f"{k} 型別應為 {type(rv).__name__}，收到 {type(v).__name__}")
+        elif k in ENUMS and v not in ENUMS[k]:
+            errs.append(f"{k} 只能是 {ENUMS[k]}，收到 {v!r}")
+        elif isinstance(v, int) and not isinstance(v, bool) and v < 0:
+            errs.append(f"{k} 不可為負數")
+    try:
+        validate_models(eff["council"]["models"])
+    except (PolicyError, KeyError) as e:
+        errs.append(str(e))
+    if errs:
+        return errs
+    c = eff["council"]
+    for p in CLI_PROVIDERS:
+        for s in STAGES:
+            if c["dispatch"][p][s] == "merged":
+                errs.append(f"council.dispatch.{p}.{s}=merged 不支援：CLI 席位的 review 與 drift_hunt 是兩個獨立呼叫，只有網頁席位能合併派發（改 split 或 off）")
+    for s in ("muse",):
+        for p in PROVIDERS:
+            if c["dispatch"][p][s] == "merged":
+                errs.append(f"council.dispatch.{p}.{s}=merged 不支援：muse 沒有可合併的對象")
+    if c["seats"]["chatgpt"]["required"] and not c["seats"]["chatgpt"]["enabled"]:
+        errs.append("council.seats.chatgpt.required=true 但 enabled=false：必要席不能同時關閉")
+    return errs
+
+
+CLI_PROVIDERS = tuple(p for p in PROVIDERS if p not in WEB_PROVIDERS)
+
+
+def _parse_set(items) -> dict:
+    out: dict = {}
+    for it in items or []:
+        if "=" not in it:
+            raise PolicyError(f"--set 要 key=JSON，收到 {it!r}")
+        k, v = it.split("=", 1)
+        try:
+            val = json.loads(v)
+        except ValueError:
+            val = v
+        _set(out, k.strip(), val)
+    return out
+
+
+def layers(cwd: str | Path | None = None, sets=None) -> list[tuple[str, str, dict]]:
+    """[(層名, 來源描述, 內容)]，由低到高。"""
+    ls = [("defaults", str(DEFAULTS_PATH), defaults()),
+          ("global", str(global_path()), _read_layer(global_path()))]
+    if cwd is not None:
+        pp = project_path(cwd)
+        ls.append(("project", str(pp), _read_layer(pp)))
+    env = os.environ.get("SLE_POLICY_SET", "").strip()
+    run: dict = {}
+    if env:
+        try:
+            run = json.loads(env)
+        except ValueError as e:
+            raise PolicyError(f"SLE_POLICY_SET 不是 JSON：{e}")
+    run = _merge(run, _parse_set(sets))
+    ls.append(("run", "--set／SLE_POLICY_SET", run))
+    return ls
+
+
+def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
+    """回 {policy, provenance, sha, locked}。無效政策丟 PolicyError（不降級成預設）。"""
+    if run_id:
+        if cwd is None:
+            raise PolicyError("--run-id 需要 --cwd")
+        lp = lock_path(cwd, run_id)
+        if not lp.is_file():
+            raise PolicyError(f"找不到鎖 {lp}；先 `lock`")
+        d = json.loads(lp.read_text(encoding="utf-8"))
+        d["locked"] = True
+        return d
+    eff: dict = {}
+    prov: dict[str, str] = {}
+    for name, src, content in layers(cwd, sets):
+        for k, _ in _leaves(content):
+            if k != "_doc" and k != "schema_version":
+                prov[k] = name
+        _merge(eff, content)
+    errs = validate(eff)
+    if errs:
+        raise PolicyError("政策無效：" + "；".join(errs))
+    sha = hashlib.sha256(json.dumps(eff, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return {"policy": eff, "provenance": prov, "sha": sha, "locked": False,
+            "sources": {n: s for n, s, c in layers(cwd, sets) if c}}
+
+
+def models(cwd=None) -> dict:
+    """council_arms 載入用：生效的 council.models（預設＋全域＋專案＋SLE_POLICY_SET）。"""
+    return resolve(cwd)["policy"]["council"]["models"]
+
+
+def lock_path(cwd, run_id: str) -> Path:
+    if not run_id or any(c in run_id for c in "/\\:") or run_id.startswith("."):
+        raise PolicyError(f"run-id 不合法：{run_id!r}")
+    return project_root(cwd) / ".rsx" / "run" / "policy" / f"{run_id}.json"
+
+
+def lock(cwd, run_id: str, sets=None) -> dict:
+    lp = lock_path(cwd, run_id)
+    if lp.exists():
+        raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫，下一輪用新的 run-id")
+    r = resolve(cwd, sets)
+    r["locked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    r["run_id"] = run_id
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    lp.write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
+    return r
+
+
+def dispatch_plan(pol: dict, stage: str, host: str = "claude") -> dict:
+    """某階段「派誰、怎麼派、什麼順序」的機械答案；技能照它做，不自己判斷。"""
+    if stage not in STAGES:
+        raise PolicyError(f"stage 只能是 {STAGES}")
+    c = pol["council"]
+    web, cli, off = {}, {}, []
+    for p in PROVIDERS:
+        mode = c["dispatch"][p][stage]
+        if not c["seats"][p]["enabled"] or mode == "off":
+            off.append(p)
+            continue
+        if p in WEB_PROVIDERS:
+            cmds = {"merged": ["review+drift_hunt"] if stage in ("plan", "ship", "review", "drift_hunt") else ["muse"],
+                    "split": {"plan": ["review"], "ship": ["review"], "review": ["review"],
+                              "drift_hunt": ["drift_hunt"], "muse": ["muse"]}[stage]}[mode]
+            if mode == "split" and stage in ("plan", "ship"):
+                cmds = ["review", "drift_hunt"]  # split 的 plan／ship＝各自獨立派發兩次
+            web[p] = {"commands": cmds, "required": c["seats"][p]["required"],
+                      "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
+                      "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
+                      "fallback": c["seats"][p]["fallback"] if host == "claude" else "absent",
+                      "fallback_note": None if host == "claude" else f"{host} 宿主沒有 subagent 構造，失敗時直接缺席並揭露"}
+        else:
+            cli[p] = {"commands": {"plan": ["drift_hunt", "review"], "ship": ["review", "drift_hunt"]}.get(stage, [stage])}
+    if stage == "plan":
+        merged_web = any("review+drift_hunt" in v["commands"] for v in web.values())
+        order = ([{"parallel": ["web:merged(review+drift_hunt)", "cli:drift_hunt"]}, {"then": "cli:review"}] if merged_web
+                 else [{"sequence": ["cli:drift_hunt", "cli:review"] + [f"web:{p}" for p in web]}])
+    elif stage == "ship":
+        merged_web = any("review+drift_hunt" in v["commands"] for v in web.values())
+        order = ([{"after": "implement"}, {"parallel": ["web:merged(review+drift_hunt)", "cli:review"]}, {"then": "cli:drift_hunt"}] if merged_web
+                 else [{"sequence": ["implement", "cli:review", "cli:drift_hunt"] + [f"web:{p}" for p in web]}])
+    else:
+        order = [{"parallel": [f"cli:{p}" for p in cli] + [f"web:{p}" for p in web]}]
+    return {"stage": stage, "host": host, "web": web, "cli": cli, "off": off, "order": order,
+            "max_rounds": c["review"]["max_rounds"].get(stage),
+            "critical_drift_into_review_verdict": True,
+            "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
+            "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話"}
+
+
+def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool) -> str | None:
+    """web_seat.py 派發前的機械檢查；回 None＝放行，否則回拒絕原因（呼叫端錯，不降級）。"""
+    if seat not in WEB_PROVIDERS:
+        return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
+    if not pol["council"]["seats"][seat]["enabled"]:
+        return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
+    ok = {c for st in STAGES for c in dispatch_plan(pol, st)["web"].get(seat, {}).get("commands", [])}
+    if command not in ok:
+        return f"政策不允許 {seat} 派 {command}（允許：{sorted(ok)}；看 council.dispatch.{seat}.*）"
+    if continue_from and (command == "muse" or not pol["council"]["conversation"]["continue_within_change"]):
+        return "政策不允許接續對話（muse 恆為新對話；或 council.conversation.continue_within_change=false）"
+    return None
+
+
+def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False) -> dict:
+    g = pol["git"]
+    if action not in ("commit", "push", "archive"):
+        raise PolicyError("action 只能是 commit／push／archive")
+    key = "archive" if action == "archive" else action
+    mode = g[action] if action != "archive" else ("auto" if g["archive_after_release"] else "never")
+    if workflow == "autopilot":
+        o = g["autopilot"][key]
+        if o != "inherit":
+            mode = o
+    allow, reason = mode == "auto", f"policy {action}={mode}"
+    if action == "archive" and allow and not gates_passed:
+        allow, reason = False, "歸檔只在審查／驗收／release land 閘門全過後才放行（--gates-passed）"
+    if action == "push" and allow and not g["push_review_snapshots"]:
+        reason += "；push_review_snapshots=false：僅正式放行後才推"
+    return {"action": action, "workflow": workflow, "mode": mode, "allow": allow, "reason": reason,
+            "hard_limits": list(HARD_LIMITS), "note": "allow 只代表政策不擋；專案硬性限制與 hard_limits 仍適用"}
+
+
+def _write_layer(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        (path.with_suffix(".json.prev")).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _scope_path(scope: str, cwd) -> Path:
+    if scope == "global":
+        return global_path()
+    if scope == "project":
+        if cwd is None:
+            raise PolicyError("project 範圍需要 --cwd")
+        return project_path(cwd)
+    raise PolicyError("--scope 只能是 global 或 project")
+
+
+def _edit(scope, cwd, mutate) -> dict:
+    path = _scope_path(scope, cwd)
+    cur = _read_layer(path)
+    mutate(cur)
+    # 先在記憶體算出新的生效政策並驗證，無效就不寫檔
+    eff: dict = {}
+    for name, _, content in layers(cwd if scope == "project" or cwd else None):
+        if name == scope:
+            content = cur
+        _merge(eff, content)
+    errs = validate(eff)
+    if errs:
+        raise PolicyError("拒絕寫入，結果無效：" + "；".join(errs))
+    cur["schema_version"] = SCHEMA_VERSION
+    _write_layer(path, cur)
+    return {"path": str(path), "written": True}
+
+
+def wizard(scope: str, cwd) -> int:
+    """互動式：逐項列出常用鍵，Enter 保留、輸入值（JSON）修改；寫入前驗證。"""
+    keys = [k for k, _ in _leaves(defaults()) if not k.startswith("council.models") and k not in ("_doc", "schema_version")]
+    r = resolve(cwd if scope == "project" else None)
+    changes = {}
+    print(f"範圍：{scope}　（Enter＝保留，輸入 JSON 值＝修改，q＝結束）")
+    for k in keys:
+        cur = _get(r["policy"], k)
+        opt = f" 選項{ENUMS[k]}" if k in ENUMS else ""
+        ans = input(f"{k} = {json.dumps(cur, ensure_ascii=False)}{opt} → ").strip()
+        if ans == "q":
+            break
+        if ans:
+            try:
+                changes[k] = json.loads(ans)
+            except ValueError:
+                changes[k] = ans
+    if not changes:
+        print("沒有變更")
+        return 0
+
+    def mut(d):
+        for k, v in changes.items():
+            _set(d, k, v)
+    print(json.dumps(_edit(scope, cwd, mut), ensure_ascii=False))
+    return 0
+
+
+def self_check() -> int:
+    import contextlib, io, subprocess, tempfile
+    def cli(*args, env=None):
+        e = {**os.environ, **(env or {})}
+        p = subprocess.run([sys.executable, str(Path(__file__)), *args], capture_output=True, text=True, encoding="utf-8", env=e)
+        return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td); proj = td / "proj"; (proj / ".rsx").mkdir(parents=True)
+        G = {"SLE_POLICY_GLOBAL": str(td / "g.json"), "SLE_POLICY_SET": ""}
+        C = ["--cwd", str(proj)]
+        assert validate(defaults()) == [], "預設層必須有效"
+        # 1 層級優先序與來源
+        rc, _ = cli("set", "git.push", '"ask"', "--scope", "global", env=G); assert rc == 0
+        rc, o = cli("explain", "git.push", *C, env=G); assert o["effective"] == "ask" and o["from"] == "global"
+        rc, _ = cli("set", "git.push", '"never"', "--scope", "project", *C, env=G); assert rc == 0
+        rc, o = cli("explain", "git.push", *C, env=G); assert o["effective"] == "never" and o["from"] == "project" and o["per_layer"]["defaults"] == "auto"
+        rc, o = cli("get", "git.push", *C, "--set", 'git.push="auto"', env=G); assert o == "auto", "單次覆寫最高"
+        rc, o = cli("get", "git.push", *C, env=G); assert o == "never", "單次覆寫不落檔"
+        # 2 無效政策一律拒絕
+        for bad, why in (("git.nope", "未知鍵"), ("git.push", "列舉外")):
+            rc, o = cli("set", bad, '"xx"', "--scope", "global", env=G); assert rc == 2, why
+        rc, o = cli("set", "council.dispatch.codex.plan", '"merged"', "--scope", "global", env=G); assert rc == 2 and "不支援" in o["error"]
+        rc, o = cli("set", "council.seats.chatgpt.required", "true", "--scope", "global", "--cwd", str(proj), env={**G, "SLE_POLICY_SET": '{"council":{"seats":{"chatgpt":{"enabled":false}}}}'}); assert rc == 2
+        # 3 切換即生效（不改程式）：GPT 啟閉、合併、續審、對話、輪數、Git
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, env=G); assert o["web"]["chatgpt"]["commands"] == ["review+drift_hunt"] and o["order"][0].get("parallel")
+        rc, o = cli("dispatch-plan", "--stage", "muse", *C, env=G); assert o["web"]["chatgpt"]["fresh_conversation"] and not o["web"]["chatgpt"]["continue_within_change"]
+        rc, o = cli("dispatch-plan", "--stage", "review", *C, env=G); assert o["web"]["chatgpt"]["commands"] == ["review"], "獨立呼叫預設只跑指定技能"
+        rc, o = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, env=G); assert o["web"]["chatgpt"]["fallback"] == "absent"
+        for sets, check in (
+            (["council.seats.chatgpt.enabled=false"], lambda o: "chatgpt" in o["off"] and not o["web"]),
+            (['council.dispatch.chatgpt.plan="split"'], lambda o: o["web"]["chatgpt"]["commands"] == ["review", "drift_hunt"]),
+            (["council.conversation.continue_within_change=false"], lambda o: not o["web"]["chatgpt"]["continue_within_change"]),
+            (["council.review.max_rounds.plan=5"], lambda o: o["max_rounds"] == 5),
+            (['council.dispatch.gemini.plan="off"'], lambda o: "gemini" in o["off"] and "gemini" not in o["cli"]),
+            (['council.seats.chatgpt.fallback="absent"'], lambda o: o["web"]["chatgpt"]["fallback"] == "absent")):
+            rc, o = cli("dispatch-plan", "--stage", "plan", *C, *[x for kv in sets for x in ("--set", kv)], env=G); assert rc == 0 and check(o), sets
+        rc, o = cli("get", "council.models.tiers.hard.claude", *C, "--set", 'council.models.tiers.hard.claude=["sonnet","max"]', env=G); assert o == ["sonnet", "max"], "模型與思考強度可由設定切換"
+        rc, o = cli("get", "council.models.tiers", *C, "--set", 'council.models.tiers.easy.claude=["x"]', env=G); assert rc == 2, "壞模型表必須被拒"
+        # 4 Git 政策
+        rc, o = cli("git-check", "--action", "commit", "--workflow", "autopilot", *C, env=G); assert rc == 0 and o["allow"] and "force_push" in o["hard_limits"]
+        rc, o = cli("git-check", "--action", "archive", "--workflow", "autopilot", *C, env=G); assert rc == 1 and "閘門" in o["reason"], "沒過閘門不得歸檔"
+        rc, o = cli("git-check", "--action", "archive", "--workflow", "autopilot", "--gates-passed", *C, env=G); assert rc == 0
+        rc, o = cli("git-check", "--action", "commit", "--workflow", "autopilot", *C, "--set", 'git.autopilot.commit="never"', env=G); assert rc == 1
+        rc, o = cli("git-check", "--action", "commit", *C, "--set", 'git.commit="never"', env=G); assert rc == 1
+        # 5 鎖定：本輪不變、下一輪生效
+        rc, o = cli("lock", *C, "--run-id", "r1", env=G); assert rc == 0
+        rc, _ = cli("set", "council.review.max_rounds.plan", "4", "--scope", "project", *C, env=G); assert rc == 0
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert o["max_rounds"] == 3 and o["locked"], "本輪鎖定值不被中途改動影響"
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, env=G); assert o["max_rounds"] == 4
+        rc, _ = cli("lock", *C, "--run-id", "r1", env=G); assert rc == 2, "同輪鎖不可覆寫"
+        rc, _ = cli("lock", *C, "--run-id", "r2", env=G); rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert o["max_rounds"] == 4, "下一輪生效"
+        # 6 還原與遷移
+        rc, _ = cli("restore", "--scope", "project", *C, env=G); assert rc == 0
+        rc, o = cli("get", "council.review.max_rounds.plan", *C, env=G); assert o == 3
+        (td / "g.json").write_text(json.dumps({"git": {"push": "ask"}}), encoding="utf-8")  # v0：無戳記的舊使用者檔
+        rc, o = cli("migrate", env=G); assert str(td / "g.json") in o["migrated"]
+        assert json.loads((td / "g.json").read_text(encoding="utf-8")) == {"git": {"push": "ask"}, "schema_version": 1}, "遷移保留偏好"
+        (td / "g.json").write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
+        rc, o = cli("validate", *C, env=G); assert rc == 2 and "99" in o["error"], "比現行新的設定檔必須拒收"
+        (td / "g.json").write_text("{}", encoding="utf-8")
+        # 6b 互動精靈：第一項（claude 席）改成 false，其餘跳過
+        w = subprocess.run([sys.executable, str(Path(__file__)), "wizard", "--scope", "project", *C], input="false\nq\n", capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})
+        assert w.returncode == 0, w.stderr
+        rc, o = cli("get", "council.seats.claude.enabled", *C, env=G); assert o is False, "精靈寫入專案層"
+        # 7 web_seat 派發前檢查
+        pol = defaults()
+        assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False) is None
+        assert check_web_dispatch(pol, "chatgpt", "muse", True) and check_web_dispatch(pol, "nope", "review", False) is None
+        pol2 = copy.deepcopy(pol); pol2["council"]["dispatch"]["chatgpt"].update(plan="split", ship="split")
+        assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False), "合併關掉後合併形態被擋"
+        pol2["council"]["seats"]["chatgpt"]["enabled"] = False
+        assert check_web_dispatch(pol2, "chatgpt", "review", False)
+    print("sle_policy self-check OK")
+    return 0
+
+
+def main(argv=None) -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    if argv is None and "--self-check" in sys.argv[1:]:
+        return self_check()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["show", "get", "explain", "set", "unset", "restore", "validate", "migrate", "lock",
+                                    "dispatch-plan", "git-check", "wizard", "enforced"])
+    ap.add_argument("key", nargs="?")
+    ap.add_argument("value", nargs="?")
+    ap.add_argument("--cwd")
+    ap.add_argument("--scope", default="project", choices=["global", "project"])
+    ap.add_argument("--set", dest="sets", action="append", default=[], metavar="KEY=JSON")
+    ap.add_argument("--run-id")
+    ap.add_argument("--stage", default="plan")
+    ap.add_argument("--host", default="claude", choices=["claude", "codex", "gemini", "agy"])
+    ap.add_argument("--action", default="commit")
+    ap.add_argument("--workflow", default="default", choices=["default", "autopilot"])
+    ap.add_argument("--gates-passed", action="store_true")
+    a = ap.parse_args(argv)
+    out = lambda o: print(json.dumps(o, ensure_ascii=False, indent=1))
+    try:
+        if a.cmd == "wizard":
+            return wizard(a.scope, a.cwd)
+        if a.cmd == "enforced":
+            out(ENFORCED); return 0
+        if a.cmd == "set":
+            if not a.key or a.value is None:
+                raise PolicyError("set 需要 key 與 JSON 值")
+            try:
+                val = json.loads(a.value)
+            except ValueError:
+                val = a.value
+            out(_edit(a.scope, a.cwd, lambda d: _set(d, a.key, val))); return 0
+        if a.cmd == "unset":
+            res = []
+            out(_edit(a.scope, a.cwd, lambda d: res.append(_del(d, a.key)))); return 0
+        if a.cmd == "restore":
+            p = _scope_path(a.scope, a.cwd)
+            prev = p.with_suffix(".json.prev")
+            if not prev.is_file():
+                raise PolicyError(f"沒有 {prev}，無從還原")
+            cur = p.read_text(encoding="utf-8") if p.exists() else "{}"
+            p.write_text(prev.read_text(encoding="utf-8"), encoding="utf-8")
+            prev.write_text(cur, encoding="utf-8")
+            out({"restored": str(p)}); return 0
+        if a.cmd == "migrate":
+            n = []
+            for name, path in (("global", global_path()), ("project", project_path(a.cwd) if a.cwd else None)):
+                if path and path.is_file():
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    new = migrate_data(raw, path)
+                    if new != raw:
+                        _write_layer(path, new); n.append(str(path))
+            out({"migrated": n}); return 0
+        if a.cmd == "lock":
+            out(lock(a.cwd, a.run_id or "", a.sets)); return 0
+        r = resolve(a.cwd, a.sets, a.run_id)
+        if a.cmd == "validate":
+            out({"valid": True, "sha": r["sha"], "sources": r.get("sources")}); return 0
+        if a.cmd == "show":
+            out(r); return 0
+        if a.cmd == "get":
+            out(_get(r["policy"], a.key)); return 0
+        if a.cmd == "explain":
+            vals = {n: _get(c, a.key) for n, _, c in layers(a.cwd, a.sets) if _has(c, a.key)}
+            out({"key": a.key, "effective": _get(r["policy"], a.key), "from": r["provenance"].get(a.key, "defaults"),
+                 "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
+        if a.cmd == "dispatch-plan":
+            p = dispatch_plan(r["policy"], a.stage, a.host)
+            p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]
+            out(p); return 0
+        if a.cmd == "git-check":
+            g = git_check(r["policy"], a.action, a.workflow, a.gates_passed)
+            g["policy_sha"] = r["sha"]
+            out(g); return 0 if g["allow"] else 1
+    except PolicyError as e:
+        print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        return 2
+    except KeyError as e:
+        print(json.dumps({"error": f"沒有這個鍵 {e}"}, ensure_ascii=False))
+        return 2
+    return 0
+
+
+def _has(d: dict, key: str) -> bool:
+    try:
+        _get(d, key); return True
+    except KeyError:
+        return False
+
+
+def _glob(pat: str, key: str) -> bool:
+    import fnmatch
+    return fnmatch.fnmatch(key, pat) or key.startswith(pat.rstrip("*").rstrip("."))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

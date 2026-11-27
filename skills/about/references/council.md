@@ -10,7 +10,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 
 - 第一節：跑起來之後怎麼看、掛了怎麼分診（排障先看這節）
 - 臂路由與 exit code
-- 第三席：網頁席位（ChatGPT；**預設不派，使用者特別指定才派**）
+- 第三席：網頁席位（ChatGPT；**預設派發、非必要席，是否派與形態由 `sle_policy.py dispatch-plan` 決定**）
 - 外部臂失敗的降級階梯
 - 拿到健康探針證據後怎麼分流
 - file-path mode 的掃描邊界
@@ -74,13 +74,13 @@ env | grep ^SLE_ | sort
 
 **主駕駛偵測**：看 `CLAUDECODE` env 三態——有 ＝ Claude Code 開車（召 codex＋gemini）；無且確認是 Codex ＝ Codex 開車（召 claude＋gemini）；都無法確認則 fail loud，要求顯式 `--arm`。**只認 `CLAUDECODE` 這個確切變數，不用 `CLAUDE_CODE_*` 前綴判斷**，Codex 環境也帶那些變數，會誤判成同源而自審。
 
-codex 臂未 pin 模型時走自動降級階梯（依 `--tier`，各級模型與 effort 見 `--quota` 的 `tiers`、權威在 `council_policy.json`；使用者 2026-11-07 定案依難度分級，取代 9/19「一律 Luna」，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
+codex 臂未 pin 模型時走自動降級階梯（依 `--tier`，各級模型與 effort 見 `--quota` 的 `tiers`、權威在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）；使用者 2026-11-07 定案依難度分級，取代 9/19「一律 Luna」，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
-**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `council_policy.json` 的 `claude_default`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `tiers` 的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
+**claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫） 的 `claude_default`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `tiers` 的值（見下段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本先降 `CLAUDE_ARM_EFFORT`（合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設）。
 
-**選難度（帶 `--difficulty easy|normal|hard`）**：只報題目難度；額度政策由 `council.py` 套用（codex 或 Gemini 剩餘低於 saver 門檻且非 easy → saver，印 `[TIER-AUTO]`；claude 額度腳本查不到＝照難度，要省時自己改帶 `--tier saver`）。門檻只在 `council_policy.json` 的 `quota`，skills 與本檔其他段落不抄數字。下面的 `--tier` 是明指模式（不自動調整）。
+**選難度（帶 `--difficulty easy|normal|hard`）**：只報題目難度；額度政策由 `council.py` 套用（codex 或 Gemini 剩餘低於 saver 門檻且非 easy → saver，印 `[TIER-AUTO]`；claude 額度腳本查不到＝照難度，要省時自己改帶 `--tier saver`）。門檻只在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫） 的 `quota`，skills 與本檔其他段落不抄數字。下面的 `--tier` 是明指模式（不自動調整）。
 
-**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶會在 stderr 印 `[TIER-DEFAULTED]` 提醒、再用 `normal`。各 tier 實際派哪個模型**只寫在 `council_policy.json`**；要看就跑 `council.py --quota`，輸出的 `tiers` 欄由 `TIERS` 直接算出（本文件刻意不抄模型名：2026-11-26 一次換模型要同步約 20 處）。原則：hard 用最強模型與較高思考，easy／saver 用便宜模型（codex 開滿思考），claude 四級同模型、只調思考程度。
+**難度分級 `--tier easy|normal|hard|saver`（主代理自己判斷；依難度選的值兩臂同值，`saver` 依各臂剩餘額度分別帶）**：不帶會在 stderr 印 `[TIER-DEFAULTED]` 提醒、再用 `normal`。各 tier 實際派哪個模型**只寫在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）**；要看就跑 `council.py --quota`，輸出的 `tiers` 欄由 `TIERS` 直接算出（本文件刻意不抄模型名：2026-11-26 一次換模型要同步約 20 處）。原則：hard 用最強模型與較高思考，easy／saver 用便宜模型（codex 開滿思考），claude 四級同模型、只調思考程度。
 
 gemini 依題目難度明指模型。所有 `gemini-*` 共用 Gemini Models 一池；Gemini 池低於 saver 門檻且非 easy 時自動轉 saver（低於提醒門檻另印警告），池耗盡或撞額度牆才換池，而同池的 gemini 不互為後備，唯一後備是 `GEMINI_FALLBACK`（claude 家族，同源席位）。
 - `hard`：設計取捨、跨多檔或跨模組、安全／資料遺失／不可逆操作、同一 change 前一輪被打回。
@@ -140,13 +140,13 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--prompt-limit` 調整），超過回 exit 3；gemini 臂另有 16000 字元預檢（prompt 走命令列參數，撞作業系統長度限制），muse 不放寬這一條。
 
-## 第三席：網頁席位（ChatGPT，指定才派）
+## 第三席：網頁席位（ChatGPT，依政策派）
 
-第三個獨立審查席，**預設不派，只有使用者特別指定（口頭要求加派，或 `--arm <網頁席位名>`）才派**；派出後 review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝多個席位被同時指定時的派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+第三個審查席，**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；預設派發，詳見 [policy.md](policy.md)）；review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝多個席位被同時指定時的派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**何時派、何時不派**：第三席**預設不派**（使用者沒特別指定就一律不派，也不必在回報寫「未派」），**不是必要席**——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。使用者有指定、但下列三種情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①工作流禁止 commit／push（`/sle:autopilot` 只改工作樹、不 commit；專案 Git 策略不允許自動推送）——**不得為了派第三席而替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
+**何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段>`，`web` 有該席位就派、在 `off` 就不派，**不是必要席**（`required` 預設 false）——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push` 回 `allow:false`（政策或專案 Git 策略不允許推送）——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
@@ -199,7 +199,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 **接續同一個對話（`--continue-from`）**：同一個 change、同一個 target_repo 的後續輪（修完再審、再掃、`/sle:plan` 迴圈裡 drift-hunt 之後的 review）可以用 `dispatch --continue-from <前一個 dispatch_id>` 接續同一個 ChatGPT 對話，少開對話；`muse` 永不接續。席位在前一個派發的鎖之下檢查資格（命令限 review／drift_hunt／review+drift_hunt、前一個終態為 ok 且已收尾、有 `conv_url` 且橋接有 topic 綁定、無存活的孤兒橋接行程、無有效 successor、累計位元組未超限）；**任一不成立就自動退回開新對話並在 `warnings` 寫原因**，所以呼叫端可以放心帶。網頁上有使用者插話時回 `HUMAN_INPUT`（exit 2，什麼都沒送出）；納入後以**新的 dispatch_id** 重派並帶 `--ack-human`。已有後續派發的前一個派發不能再 `collect --retry` 或 `supplement`。**延續輪是「延續審查」**：ChatGPT 看過上一輪結論，不是盲審；算同一席、照常擋放行與記分，但主代理寫報告時必須明寫「這一席是延續審查（看過上一輪結論）」，且不得當作獨立證據；要同一版本的獨立意見就不帶 `--continue-from`、另開新對話。延續輪每一次回覆（含補證與辯論）都必須回顯 `continuation: true` 且 `reviewer.independence` 為 `continued-conversation`（見 `council-web-v1.md`）。對話上限只用累計位元組估計（暫定 600000，未驗證，不掃回覆文字找 context-full 字串）。`check_goal_ledger.py` 不區分延續輪與盲審輪。**共用對話不保證減少 429**：沒有資料比較開新對話與接續對話，節流才是主要槓桿。
 
-**合併派發（`--command review+drift_hunt`）**：一則訊息要求兩份結果（`results.review`、`results.drift_hunt`），兩個都 `COMPLETE` 才算 `COMPLETE`；任一缺、不合格、`NEED_EVIDENCE` 或 `INCOMPLETE` 就整份非 `COMPLETE`（`reason` 寫 component 名），v1 不支援合併派發的補證（`supplement` 回錯誤，要重來就重派）。log 起訖列按 component 各寫一筆（`command` 為 `review`、`drift_hunt`，都帶真實耗時），第二筆標 `shared_row`，`council_stats` 只計一次。**使用場合很窄**：`/sle:plan` 的 review 必須讀本輪 drift-hunt 報告、`/sle:ship` 先 review 修完才 drift-hunt，兩者前後相依用不上合併；plan 迴圈改用「drift-hunt 派發、review 帶 `--continue-from` 接續」。合併派發只給獨立呼叫、且 review 不需要讀 drift 報告的情況。
+**合併派發（`--command review+drift_hunt`）**：一則訊息要求兩份結果（`results.review`、`results.drift_hunt`），兩個都 `COMPLETE` 才算 `COMPLETE`；任一缺、不合格、`NEED_EVIDENCE` 或 `INCOMPLETE` 就整份非 `COMPLETE`（`reason` 寫 component 名），v1 不支援合併派發的補證（`supplement` 回錯誤，要重來就重派）。log 起訖列按 component 各寫一筆（`command` 為 `review`、`drift_hunt`，都帶真實耗時），第二筆標 `shared_row`，`council_stats` 只計一次。**使用時機由政策決定**：預設 plan 與 ship 階段用合併派發（`council.dispatch.<seat>.plan|ship=merged`），獨立呼叫 review／drift-hunt 只跑指定技能（`split`）。合併的是派發行為，不是職責：兩份結果各自驗證、記錄、補證，不得把同一次呼叫當成兩個獨立席位。plan 階段合併派發與 CLI drift-hunt 並行，收集可用的漂移結果後再跑 CLI review；ship 階段在實作完成後派發。
 
 **橋接限制**：橋接的 `threads.json`（綁定檔）寫入已加作業系統鎖，多個派發同時寫不會互蓋；但「父行程被強殺後，已經啟動的 ego-browser 子行程仍可能繼續執行」是橋接層本質限制，鎖釋放不等於上一個邏輯操作已結束——強殺後先 `collect` 對帳，不要假設上一則送出沒發生。SLE 把每次橋接呼叫的行程 pid 記在 `<id>.bridge`：`collect`（含 `--retry`）與 `supplement` 這類會呼叫橋接的操作，會先看上次留下的橋接行程還活不活，還活著就回 `BUSY`（`reason=orphan_bridge_still_running`，附 `holder_pid`；`holder_pid=-1` 表示橋接啟動中就被殺、pid 沒落地，30 分鐘內保守擋著），確認它結束再重跑；`status` 只讀本地狀態，不受影響；BUSY 時不會覆蓋或刪掉孤兒的標記。橋接的 `threads.json` 寫入採 patch 語意：每個操作只寫它自己改的欄位（`seen` 取聯集），在作業系統鎖內與最新紀錄合併，所以別的程序剛記下的 `last_done_id` 不會被舊快照蓋回；新對話綁定（含 `--rebind`）整筆取代、不繼承舊對話的紀錄；取鎖等不到 30 秒就失敗，不無鎖寫入；`done`／`read`／`send` 寫綁定時帶對話世代條件（`expect_conv`），對話已被改綁就拒絕寫入，舊操作污染不了新綁定；Windows 上讀檔與換檔互相被拒時短暫重試。若 `send` 已送出、卻因此沒能寫下 topic 綁定，橋接回 `error` 並帶 `conv_url`（`binding_not_saved`）：席位視同「送達未確認」，之後改用 `--conv <conv_url>` 讀取、ack 與補證（首讀帶 `--baseline-id <我方送出那則的 message_id>`，只把它之前的訊息當已讀，之後的使用者插話照常回 `HUMAN_INPUT`；送出未確認但綁定也寫不進去時同樣把 conv_url 交還），不會判死、不會留孤兒對話。
 
@@ -287,8 +287,8 @@ Gemini 唯讀席位**就地讀真實目錄**，且**不限制讀取範圍**（20
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
 | `SLE_CODEX_MODEL` | 已退役 | 同上；單模型驗證改用 `--model` |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_REASONING_EFFORT` | 已退役 | 不讀；殘留會印 `[ENV-IGNORED]` 並從臂子程序 env 剝除。要改 effort 用 `--effort`，各 tier 的值在 `council_policy.json`。 |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示。模型、思考強度、額度門檻、備援的唯一權威是 `scripts/council_policy.json`；實際生效值用 `council.py --quota` 的 `tiers` 看，這裡不抄值（抄了就會漂移）。 |
+| `SLE_CODEX_REASONING_EFFORT` | 已退役 | 不讀；殘留會印 `[ENV-IGNORED]` 並從臂子程序 env 剝除。要改 effort 用 `--effort`，各 tier 的值在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）。 |
+| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示。模型、思考強度、額度門檻、備援的唯一權威是 `scripts/sle_policy_defaults.json`；實際生效值用 `council.py --quota` 的 `tiers` 看，這裡不抄值（抄了就會漂移）。 |
 | `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_CLAUDE_ARM_API_KEY` | `""`（未設） | claude 臂改吃**訂閱附的 Claude Platform API 額度**：設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 臂的 Headroom 預檢（codex 臂不受影響）。process env 查無會回查 User 層註冊表（桌面 app 的 session 繼承不到 User 層 env，只設 env 會判成未設＝照扣訂閱）；設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth。席位用的模型與思考深度不吃這裡，由 council pin（見 `skills/about/references/council.md`） |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑；CLI `--route-ssot <絕對路徑>` 直接覆寫本變數。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |

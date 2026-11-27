@@ -58,7 +58,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        `phase` 判準，見 `_should_advance_rung`。
 
 ## Codex 臂模型降級階梯
-自動階梯依 `--tier` 分級；各級模型與 effort 的唯一權威是 `council_policy.json`（用 `--quota` 看生效值）。
+自動階梯依 `--tier` 分級；各級模型與 effort 的唯一權威是 `sle_policy_defaults.json（council.models）`（用 `--quota` 看生效值）。
 第一級命中可換級失敗類別（exit
 3／6／7；exit 5 僅 verdict 為空；exit 8 僅 `phase != "PAUSE"`）就一定嘗試第二級——沒有時間預算，
 不會因「第一級跑太久」而跳過第二級。`CLI_MODEL_CODEX` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
@@ -112,6 +112,9 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+# 專案層政策（<專案>/.rsx/policy.json 的 council.models）要在 council_arms 載入前就知道 --cwd
+if "SLE_POLICY_CWD" not in os.environ and "--cwd" in sys.argv[1:-1]:
+    os.environ["SLE_POLICY_CWD"] = sys.argv[sys.argv.index("--cwd") + 1]
 import council_arms
 import council_shared
 from council_shared import (
@@ -1980,7 +1983,7 @@ def _self_check() -> int:
     # design D3a 第三段：常數也可能落在共用模組（ROUTE_SSOT 那類），只掃入口＋arms 會留一個
     # 沒人看的落點。council_shared.py 目前不含模型名（實測 grep 0 命中），掃它是免費的。
     _shared_text = (_repo_root / "scripts" / "council_shared.py").read_text(encoding="utf-8")
-    # 模型值的權威是 council_policy.json；這裡只守結構不變量（備援必須是另一個模型——2026-08-06 假熔斷教訓），不複製值
+    # 模型值的權威是 sle_policy_defaults.json（council.models）；這裡只守結構不變量（備援必須是另一個模型——2026-08-06 假熔斷教訓），不複製值
     for _name, _lad in [("default", DEFAULT_MODEL_LADDER)] + [(k, v["codex_ladder"]) for k, v in council_arms.TIERS.items() if v["codex_ladder"]]:
         assert len(_lad) >= 2 and len({m for m, _ in _lad}) == len(_lad) and all(m and e for m, e in _lad), f"5.22：{_name} 階梯至少兩級、各級不同模型、都有 effort"
     # 使用者定案的硬規則（與值無關的獨立約束）：Sol 只給 hard；已公告下架的模型不得出現在政策裡
@@ -4089,7 +4092,7 @@ def _self_check() -> int:
             council_arms.CLI_MODEL_GEMINI, council_arms.CLI_MODEL_CODEX, council_arms.GEMINI_AUTO_SWITCH)
     _pol104 = (council_arms.TIERS, council_arms.MODEL_LADDER, council_arms.GEMINI_FALLBACK)
     try:
-        # 104 系列測世代／下架判斷，用自己的假政策（不讀 council_policy.json），換模型時不會連動壞
+        # 104 系列測世代／下架判斷，用自己的假政策（不讀 sle_policy_defaults.json（council.models）），換模型時不會連動壞
         _lad104 = [("gpt-6.1-terra", "high"), ("gpt-6-luna", "max")]
         council_arms.TIERS = {k: {"claude": None, "codex_ladder": list(_lad104) if k != "saver" else list(reversed(_lad104)),
                                   "gemini": "gemini-4-hydrogen-xhigh"} for k in ("easy", "normal", "hard", "saver")}
@@ -4138,7 +4141,8 @@ def _self_check() -> int:
                 council_arms.announce_dispatch("gemini")
             assert ("[QUOTA-LOW]" in _buf.getvalue()) == _want, f"104g：gemini {_r:.0%} 提醒判定錯，got {_buf.getvalue()}"
         # 104i：壞政策檔必須響亮失敗（缺檔／壞 JSON／格式錯／單級階梯／門檻反序），好檔載得進來
-        _good = json.loads((Path(council_arms.__file__).with_name("council_policy.json")).read_text(encoding="utf-8"))
+        import sle_policy
+        _good = sle_policy.defaults()["council"]["models"]
         def _bad(mut):
             d_ = json.loads(json.dumps(_good)); mut(d_)
             with tempfile.TemporaryDirectory() as td_:
@@ -4148,7 +4152,7 @@ def _self_check() -> int:
                 except SystemExit:
                     return True
             return False
-        assert council_arms._load_policy(Path(council_arms.__file__).with_name("council_policy.json")) , "104i：好檔要能載"
+        assert council_arms._load_policy() , "104i：好檔要能載"
         for _nm, _mut in (("claude 單元素", lambda d: d["tiers"]["easy"].update(claude=["sonnet"])), ("gemini 非字串", lambda d: d["tiers"]["hard"].update(gemini=123)),
                           ("階梯字串", lambda d: d["tiers"]["easy"].update(codex_ladder=["ab", "cd"])), ("門檻 bool", lambda d: d["quota"].update(saver_below=True)),
                           ("門檻反序", lambda d: d["quota"].update(gemini_low_below=0.9)), ("單級預設階梯", lambda d: d.update(codex_default_ladder=d["codex_default_ladder"][:1])),
@@ -4396,7 +4400,7 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；額度門檻見 council_policy.json（不抄數字）；saver "
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；額度門檻見 sle_policy_defaults.json（council.models）（不抄數字）；saver "
                          "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
     ap.add_argument("--difficulty", choices=["easy", "normal", "hard"], default=None,
                     help="只報難度，額度政策由本程式套用（codex／gemini 剩餘低於 saver 門檻且非 easy → saver，印 [TIER-AUTO]；claude 查不到額度＝照難度）；"

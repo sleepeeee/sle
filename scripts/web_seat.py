@@ -10,6 +10,7 @@ r"""web_seat.py — council 網頁席位的共同入口。
   web_seat.py list                    列出登記的網頁席位、腳本是否存在、橋接是否可用（ready）
   web_seat.py <seat> <子指令> [參數…]  轉給 scripts/<seat>_seat.py（約定子指令 dispatch／collect／supplement／
                                       status／probe；輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
+政策檢查：dispatch 前依 sle_policy 檢查（席位啟閉、--command 形態、--continue-from）；不符回 4（policy_denied），可帶 --policy-run-id 用該輪鎖定值。
 退出碼：照席位腳本原樣轉出（0／2／3／4，定義見 chatgpt_seat.py 檔頭）；入口自己的錯誤（席位未登記、腳本不存在）回 4（呼叫端錯，不降級）；沒給參數印用法回 2。
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ import sys
 from pathlib import Path
 
 import council_shared
+import sle_policy
 
 HERE = Path(__file__).resolve().parent
 
@@ -54,7 +56,24 @@ def main(argv: list[str]) -> int:
     if not _script(seat).is_file():
         print(json.dumps({"outcome": "ERROR", "error": f"缺少 {_script(seat).name}"}, ensure_ascii=False))
         return 4
-    return subprocess.call([sys.executable, str(_script(seat)), *argv[1:]])
+    rest = list(argv[1:])
+    run_id = None
+    if "--policy-run-id" in rest:  # 本入口專用旗標：用該輪鎖定的政策檢查，不轉給席位腳本
+        i = rest.index("--policy-run-id")
+        run_id = rest[i + 1] if i + 1 < len(rest) else ""
+        del rest[i:i + 2]
+    if rest and rest[0] == "dispatch":
+        def _opt(n):
+            return rest[rest.index(n) + 1] if n in rest and rest.index(n) + 1 < len(rest) else None
+        try:
+            pol = sle_policy.resolve(_opt("--cwd") or ".", run_id=run_id)["policy"]
+            why = sle_policy.check_web_dispatch(pol, seat, _opt("--command") or "", "--continue-from" in rest)
+        except sle_policy.PolicyError as e:
+            why = f"政策無法解析：{e}"
+        if why:
+            print(json.dumps({"outcome": "ERROR", "error": f"policy_denied: {why}"}, ensure_ascii=False))
+            return 4
+    return subprocess.call([sys.executable, str(_script(seat)), *rest])
 
 
 if __name__ == "__main__":

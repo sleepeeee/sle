@@ -131,29 +131,17 @@ HEALTH_PROBE_TIMEOUT_S = _safe_env_int("SLE_HEALTH_PROBE_TIMEOUT_S", 10)
 
 
 def _load_policy(path: Path | None = None) -> dict:
-    """載入並驗證 council_policy.json；缺欄位或空模型名直接失敗，不帶著壞表派臂。"""
-    path = path or Path(__file__).with_name("council_policy.json")
+    """council.models 的載入：預設讀 sle_policy 的分層生效值（預設＋全域＋專案＋SLE_POLICY_SET）；
+    給 path 時只讀該檔當模型表（自檢用壞檔）。驗證只有一份，在 sle_policy.validate_models。"""
+    import sle_policy
     try:
+        if path is None:
+            return sle_policy.models(os.environ.get("SLE_POLICY_CWD") or None)
         d = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise SystemExit(f"[council] 讀不到或解析不了 {path.name}：{e}")
-    def pair(r):
-        return isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, str) and x.strip() for x in r)
-    def ladder(l):
-        return isinstance(l, list) and bool(l) and all(pair(r) for r in l)
-    try:
-        q = d["quota"]
-        assert all(isinstance(q[k], float) and not isinstance(q[k], bool) for k in ("saver_below", "gemini_low_below")) and 0 < q["gemini_low_below"] <= q["saver_below"] <= 1, "quota 門檻需為 0<gemini_low<=saver<=1 的小數"
-        assert pair(d["claude_default"]) and isinstance(d["gemini_fallback"], str) and d["gemini_fallback"].strip(), "claude_default／gemini_fallback 格式錯"
-        assert ladder(d["codex_default_ladder"]) and len(d["codex_default_ladder"]) >= 2, "codex_default_ladder 至少兩級、每級 [model, effort]"
-        assert set(d["tiers"]) == {"easy", "normal", "hard", "saver"}, "tiers 必須剛好是 easy／normal／hard／saver"
-        for k, t_ in d["tiers"].items():
-            assert isinstance(t_["gemini"], str) and t_["gemini"].strip(), f"{k}.gemini 不可空"
-            assert t_["claude"] is None or pair(t_["claude"]), f"{k}.claude 須為 null 或 [model, effort]"
-            assert t_["codex_ladder"] is None or ladder(t_["codex_ladder"]), f"{k}.codex_ladder 須為 null 或 [[model, effort]…]"
-    except (AssertionError, KeyError, TypeError) as e:
-        raise SystemExit(f"[council] {path.name} 無效：{e!r}")
-    return d
+        sle_policy.validate_models(d)
+        return d
+    except (OSError, ValueError, sle_policy.PolicyError) as e:
+        raise SystemExit(f"[council] 政策載入失敗：{e}")
 
 
 _POLICY = _load_policy()
@@ -179,7 +167,7 @@ SLE_CODEX_PROFILE = os.environ.get("SLE_CODEX_PROFILE", "").strip()
 # 2026-11-07 使用者定案改成依難度分級（取代 9/19「一律 Luna」與 9/30 的 luna/xhigh）：normal＝Terra(6.1)/high，
 # 第二級備援 Luna/max；easy／saver 與 hard 的階梯在 TIERS["codex_ladder"]。備援一律是另一個模型，不因單一渠道
 # 掛掉就整臂消失（2026-08-06 假熔斷教訓）。Sol 只給 hard（使用者明指）；舊一代 Sol 仍禁用（self-check 48）。
-# 模型表在 council_policy.json（唯一權威）；下面的變數由它載入。決策歷史見 git log 與 council.md。
+# 模型表在 sle_policy_defaults.json（council.models）（唯一權威）；下面的變數由它載入。決策歷史見 git log 與 council.md。
 DEFAULT_MODEL_LADDER = [tuple(x) for x in _POLICY["codex_default_ladder"]]
 
 
@@ -219,7 +207,7 @@ def _claude_pin() -> tuple[str, str]:
     return (CLAUDE_OVERRIDE_MODEL or m, CLAUDE_OVERRIDE_EFFORT or e)
 
 
-# --quota：codex／Gemini 低於 saver 門檻建議 saver，Gemini 另在更低的提醒門檻多印警告（門檻在 council_policy.json）。
+# --quota：codex／Gemini 低於 saver 門檻建議 saver，Gemini 另在更低的提醒門檻多印警告（門檻在 sle_policy_defaults.json（council.models））。
 QUOTA_SAVER_BELOW = _POLICY["quota"]["saver_below"]
 GEMINI_LOW_BELOW = _POLICY["quota"]["gemini_low_below"]
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）

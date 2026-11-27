@@ -1,0 +1,48 @@
+# SLE 政策（唯一入口）
+
+SLE 的可調行為（council 席位與模型、派發形態、對話接續、審查輪數、Git 自主度）**只有一個權威**：`scripts/sle_policy.py` 解析出的生效政策。技能、腳本、宿主都問它，不各自記預設值。改行為＝改設定，不改程式、不改技能文字、不重新發布外掛。
+
+## 層級（後蓋前，逐鍵合併）
+
+| 層 | 檔案 | 誰改 |
+|---|---|---|
+| defaults | `scripts/sle_policy_defaults.json` | 隨 plugin 發布；改預設要走 spec＋bump |
+| global | `~/.sle/policy.json`（`SLE_POLICY_GLOBAL` 可換路徑） | 使用者；外掛更新不碰 |
+| project | `<專案根>/.rsx/policy.json` | 專案；專案根＝`--cwd` 往上找到 `.rsx` 或 `openspec` |
+| run | `--set key=JSON`（可重複）／`SLE_POLICY_SET` | 單次；不落檔 |
+
+`dogfood` 的 `--cwd` 鐵則照 AGENTS.md：政策檔與鎖落在 `--cwd` 的專案根，不是 plugin 本體。
+
+## 常用命令（輸出皆 JSON；無效政策退出碼 2，不默默忽略）
+
+```
+python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py show|get <key>|explain <key> --cwd <cwd>
+python .../sle_policy.py set <key> <JSON> --scope global|project [--cwd <cwd>]   # 寫入前驗證整份生效政策
+python .../sle_policy.py unset <key> --scope ...      restore --scope ...（回上一版）   wizard --scope ...（互動）
+python .../sle_policy.py validate|migrate --cwd <cwd>
+python .../sle_policy.py lock --cwd <cwd> --run-id <id>            # 每輪開始鎖定；設定中途改，到下一次 lock 才生效
+python .../sle_policy.py dispatch-plan --stage plan|ship|review|drift_hunt|muse --cwd <cwd> [--host claude|codex|gemini|agy] [--run-id <id>]
+python .../sle_policy.py git-check --action commit|push|archive [--workflow autopilot] [--gates-passed] --cwd <cwd>
+```
+
+## 技能怎麼用
+
+- 派審查席前跑 `dispatch-plan`，照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
+- commit／push／archive 前跑 `git-check`；`allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
+- 每輪（plan 的一輪審查、ship 的審查階段）開始 `lock`，之後用 `--run-id` 讀；鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。
+- 看實際生效值與來源：`explain <key>`；看哪些鍵由程式機械強制：`enforced`。
+
+## 機械強制到哪裡（誠實揭露）
+
+- `web_seat.py dispatch`：依政策檢查席位啟閉、`--command` 形態、`--continue-from`；不符回 `policy_denied`（exit 4）。可帶 `--policy-run-id <id>` 用鎖定值。
+- `council_arms.py`：模型、思考強度、額度門檻、備援讀 `council.models`（含專案層）。
+- 其餘鍵（輪數、順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行，沒有程式替它擋；`enforced` 子命令列出哪些有。
+- 不支援的組合會被拒絕並說明（例如 CLI 席位設 `merged`：只有網頁席位能合併派發；muse 沒有可合併的對象）。
+
+## 宿主差異
+
+政策檔與解析程式四宿主共用（Claude Code、Codex、Gemini、Antigravity）。能力差異由 `--host` 反映在輸出：沒有 subagent 構造的宿主（Codex 等）網頁席位失敗時 `fallback` 一律 `absent`（直接缺席並揭露）。plugin 載入方式與快取見 `RELEASE.md`。
+
+## 預設值（改前先 `show` 看生效值，這裡不抄）
+
+預設意圖：ChatGPT 網頁席位預設派發（非必要席）；plan／ship 合併派發 review＋drift_hunt、獨立 review／drift-hunt 只跑指定技能；muse 派 GPT 並開新對話；同一 change 預設接續同一對話（延續審查不是盲審）；Git 預設允許自主 commit／push（含 autopilot）。

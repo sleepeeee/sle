@@ -1,17 +1,17 @@
 ---
 name: autopilot
 disable-model-invocation: true
-description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設成帶判準的目標依序推進，岔路改問異質雙臂，只改檔不存檔；花錢計算只在出發前簽好的條件式起跑單內開跑。
+description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設成帶判準的目標依序推進，岔路改問異質雙臂，Git 動作依政策（`sle_policy.py git-check`）自主進行；花錢計算只在出發前簽好的條件式起跑單內開跑。
 ---
 
-# sle / autopilot — 離場託管（只改檔，不存檔；花錢計算只在條件式起跑單內）
+# sle / autopilot — 離場託管（Git 依政策自主、不繞閘門；花錢計算只在條件式起跑單內）
 
-使用者要離開電腦、手上的 change 還沒做完時用：AI 把剩下的計畫與施工做完，原本要問使用者的岔路改問另外兩個顧問模型，但由主代理拍板。只改工作樹檔案，不 commit、不 push、不 archive、不寫 git index（所以不派第三席 ChatGPT：它只讀得到已推送的快照，不得為它替使用者 commit 或 push，見 council.md「第三席」）。
+使用者要離開電腦、手上的 change 還沒做完時用：AI 把剩下的計畫與施工做完，原本要問使用者的岔路改問另外兩個顧問模型，但由主代理拍板。Git 動作依政策自主進行（每次先跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action commit|push|archive --workflow autopilot --cwd <cwd> [--gates-passed]`，`allow:false` 就不做）：在里程碑、審查前、實驗成果保存與完成時 commit，並把審查前快照與未放行成果推到工作分支，讓網頁席位讀得到；歸檔與收尾只在驗收與放行閘門都過後。`hard_limits`（強推、改寫歷史、刪遠端分支、範圍外檔案、秘密、繞過 review／release land／研究帳本）永遠適用。審查席依政策派，不因 autopilot 而排除。
 
 ## 中心思想
 
 1. **使用者不在場，唯一能取代他當場點頭的是事先講定的判準。** 啟動前把未完成待辦逐項設成帶機械判準的目標，經使用者確認後凍結，離場期間不改。
-2. **只改工作樹，不存檔。** 「存檔」（commit、push、archive、`git add`）永遠留給使用者早上看完 diff 再決定，所以也不在 `tasks.md` 打勾。
+2. **存檔依政策，不繞閘門。** commit、push、archive 以 `git-check` 為準：commit／push 可在工作分支自主做（只含本 change 範圍內的檔案，先看 `git status` 與 diff、不提交秘密、不碰他線的檔）；`tasks.md` 只在該 task 的機械判準已有證據時打勾；`openspec archive` 只在 review 全席放行、drift 重大項已納入裁決、驗收與（動到可分發檔時）release land 都完成、沒有「閘門後」task 待裁定時，帶 `--gates-passed` 問過 `git-check` 才做。
 3. **顧問給意見，主代理拍板。** 另外兩個模型多給候選與反例，不是審查閘門；最終決定權在主代理，並把採納哪一方、依據、另一方異議記下來。
 4. **花錢只在出發前簽好的條件式起跑單內。** 其餘情況一律停在閘門，雙臂不是核准者。
 5. **卡住不停手，但沒事可試就停。** 同一路徑正常重試，連續無進展才降級，全部達標或窮盡就收尾，繼續呼叫模型不是嘗試，是燒錢。
@@ -67,9 +67,9 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 ## 4. 權限
 
-MUST NOT `git commit`、`git push`、`openspec archive`，也 MUST NOT 執行任何寫 git index 的命令（含 `git add`、`git add -N`、`git stage`）。MUST NOT 在 `tasks.md` 打勾：完成與否由使用者看 diff 判定。
+Git 動作一律先問政策：`sle_policy.py git-check --action <commit|push|archive> --workflow autopilot --cwd <cwd>`（歸檔另帶 `--gates-passed`，且只在 §2 列的條件全成立時才帶）。MUST NOT 做 `hard_limits` 內的事：強制推送、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行。`git add` 只加本 change 範圍內的明確路徑（不用 `git add -A`／`.`）；多工作線並行時先確認分支與檔案歸屬沒有衝突。Git 審查快照不等於正式發布：推到工作分支只是讓審查席讀得到，正式整合照專案 Git 策略與 release land。
 
-**ship 只跑到第 4 步**：§1 `opsx:apply` → §2 實作 review → §3 drift-hunt → §4 `openspec validate --strict` →（有閘門時）閘門處理 → 停。§2 用絕對路徑清單傳新增檔案給審查臂，不靠 `git add -N`。收尾時檢查 `git status`：改動應全部未 staged、未 commit。
+**ship 跑到哪**：§1 `opsx:apply` → §2 實作 review → §3 drift-hunt → §4 `openspec validate --strict` →（有閘門時）閘門處理；全部判準達成且 `git-check --action archive --gates-passed` 放行時，才續跑 ship 的歸檔與收尾，否則停在這裡留給使用者。§2 用絕對路徑清單傳檔案給審查臂（審查前先依政策 commit／push 快照，讓網頁席位讀得到）。
 
 **唯一的花錢例外**是第 4 步後的閘門處理，且只在簽好的條件式起跑單範圍內：先導的原始結論行落在「明顯過」，且先導之後沒改過（開跑前再跑 `git status --short` 與 `git diff --stat`，和基準比，有新改動即失效；改了就依 plan 重跑先導、以新結果為準，但先導判出中間或不合格後不在此列）才可開跑。開跑時先記工作編號，並排跨 session 仍有效的中途檢查（`CronCreate` 的 `durable: true` 或監控腳本）。其餘（中間、明顯不過、任何改動、未簽或缺欄）一律停在閘門；除此之外 MUST NOT 觸發任何花錢或長跑計算。
 
@@ -91,7 +91,7 @@ plan 的三輪上限、ship 第 2 步的兩輪上限與 FAIL→PAUSE，在 autop
 2. 卡在哪、根因判定、試了幾次
 3. 替使用者做過的全部決策（採納方 / 證據 / 另一方異議）
 4. 被改動的檔案路徑，逐一列出
-5. 未存檔說明：沒有 commit、沒有 archive、沒有 push
+5. Git 動作紀錄：每次 commit／push／archive 的分支、SHA、`git-check` 輸出（含 policy_sha）；沒做的標明原因（政策不允許、閘門未過、`hard_limits`）
 
 有開跑或停在閘門時另加：起跑單路徑、工作編號、排程（或監控腳本）、花費上限、停損條件；停在閘門再附先導原始結論行。
 

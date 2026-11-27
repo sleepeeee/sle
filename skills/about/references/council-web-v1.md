@@ -41,7 +41,15 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 - `results.review`：與單獨 `review` 的回程相同的 component 欄位（`status`、`contracts_read`、`coverage`、`evidence_requests`、`report_markdown`、`score`、`verdict`、`findings`）。
 - `results.drift_hunt`：與單獨 `drift_hunt` 的回程相同（`score`、`verdict` 為 null，COMPLETE 的 `strategic_findings` 必填）。
 
-caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單獨命令的規則；envelope 上的 `score`、`verdict`、`report_markdown` 不會被當成任何 component 的內容。**兩個 component 都 `COMPLETE` 才算 `COMPLETE`**；任一為 `NEED_EVIDENCE` 或 `INCOMPLETE`，整份當 `INCOMPLETE`；任一驗證不合格＝`INVALID`（`reason` 寫明是哪個 component）。v1 不支援合併派發的補證（`SLE_COUNCIL_SUPPLEMENT`），要重來就重派。
+caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單獨命令的規則；envelope 上的 `score`、`verdict`、`report_markdown` 不會被當成任何 component 的內容。**兩個 component 都 `COMPLETE` 才算 `COMPLETE`**；任一驗證不合格＝`INVALID`（`reason` 寫明是哪個 component，且不保留任何 component）。兩項各自驗證、各自補證，不會把同一次呼叫當成兩個獨立席位。
+
+**部分完成與單項補證**：
+
+- 一項結構合格且 `COMPLETE`、另一項是合格結構的 `NEED_EVIDENCE`：整份走 `NEED_EVIDENCE`，caller 保留已完成那項的完整結果（輸出的 `retained_results`；那是有效結果，不是 preliminary），`evidence_requests` 與 `preliminary_*`、`not_for_verdict` 只指未完成那項（`missing_components`、`component_evidence_requests`）。補證額度（2 次）整份共用。
+- 補證訊息（`SLE_COUNCIL_SUPPLEMENT`）多帶 `component`（要補的那一項）與 `retained_components`（已收到、不需重做的那一項），內文聲明「本次補證只要求 `results.<component>`；另一項已收到有效結果，不需重做」。你的回程仍須是完整 envelope（身分欄位、`status`、`reviewer`、`supplement_id`，延續輪另有 `continuation`），但 **`results` 只需含那一個 component**；retained 的那項不必再出現，帶了也不驗、不採用。
+- 補證回程中缺的 component 必須出現且合格：`COMPLETE` 時 caller 把它與 retained 合併成整份 `COMPLETE`；再次 `NEED_EVIDENCE` 則照額度續補；補證用盡（`evidence_rounds_exhausted`）、放棄或其他終態仍是 `INCOMPLETE`，但輸出保留 `retained_results` 與 `missing_components`。補證回程不合格＝`INVALID`，不外露 retained。
+- 兩項都 `NEED_EVIDENCE`，或任一項 `INCOMPLETE`／不合格：整份非 `COMPLETE`（`INCOMPLETE`／`INVALID`）、不能補證；另一項若合格 `COMPLETE`，`INCOMPLETE` 輸出仍附 `retained_results` 供主代理參考（可單項重派 `--command <missing component>`），`INVALID` 不附。
+- 合併派發不支援 `cross_review`。
 
 ## 回程（席位 → 主代理）
 
@@ -68,4 +76,4 @@ muse 的假說、替代方案等其他欄位不在驗證範圍，原樣經 `extr
 
 ## caller 側的驗證（chatgpt_seat.py 負責，不信席位自報）
 
-回程不合格＝`INVALID`，不進 verdict：沒有或有重複的合法 JSON 區塊、`dispatch_id` 不符（串錯對話或過期回覆）、身分欄位回顯不符、`status` 不合法、COMPLETE 卻缺契約引用或覆蓋範圍、引用不在授權配對內或 `path` 查不到、review 的 `severity` 不合法或 Critical／Major 缺合法行號、review 的 `score`≥7 卻列了 Critical、非 review 帶了 `score` 或 `verdict`、`supplement_id` 不符、延續輪缺 `continuation: true` 或 `reviewer.independence` 不是 `continued-conversation`（每次回覆都驗）、非延續輪自稱 `continuation: true`、合併派發缺 `results` 或任一 component 不合格（`reason` 寫 component 名）。**這證明的是回程有結構、引用查得到，不是席位真的讀懂**；抽查引用是否支持結論仍是主代理的事。完成與否、補證次數上限（2）、收集期限（逾期仍 pending 才記 `unavailable`，逾期才讀到的完整回程照收並標 `late`）與重複回覆都由 caller 判斷，席位只負責回報。
+回程不合格＝`INVALID`，不進 verdict：沒有或有重複的合法 JSON 區塊、`dispatch_id` 不符（串錯對話或過期回覆）、身分欄位回顯不符、`status` 不合法、COMPLETE 卻缺契約引用或覆蓋範圍、引用不在授權配對內或 `path` 查不到、review 的 `severity` 不合法或 Critical／Major 缺合法行號、review 的 `score`≥7 卻列了 Critical、非 review 帶了 `score` 或 `verdict`、`supplement_id` 不符、延續輪缺 `continuation: true` 或 `reviewer.independence` 不是 `continued-conversation`（每次回覆都驗）、非延續輪自稱 `continuation: true`、合併派發缺 `results` 或任一 component 不合格（`reason` 寫 component 名；補證回程只驗缺的那項）。**這證明的是回程有結構、引用查得到，不是席位真的讀懂**；抽查引用是否支持結論仍是主代理的事。完成與否、補證次數上限（2）、收集期限（逾期仍 pending 才記 `unavailable`，逾期才讀到的完整回程照收並標 `late`）與重複回覆都由 caller 判斷，席位只負責回報。
