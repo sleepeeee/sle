@@ -1,0 +1,1 @@
+bypass=本 change 的審查證據＝帳本已登記的七輪終驗報告（最新 final-verification-r7.md sha256 ad9e0a6、交付檔 73 個）與第三關雙席 drift-hunt；既有 pin-3fdf983／pin-110e923 屬其他工作線（釘 sle_policy.py、council.py 等），涵蓋不了本分支 14 檔，硬用會假稱未審檔已審。略過 Claude CLI 審查臂與禁止未授權付費 API 是使用者的持續限制，外部臂撞額度牆走已批准的 subagent 補位並如實標明。; base=3fdf9832acb2489d597bdd8b23095666c45ac65f; source=feat/scientific-hypothesis-lifecycle-v1
