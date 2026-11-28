@@ -1431,6 +1431,50 @@ def _self_check() -> int:
                 d2, good_ref, prereg=f'"prereg_matrix_ref": "{c1}/{rel}#{"0" * 64}"')))
             assert code == 1 and rep["status"] == "MISMATCH", ("引號欄名的假雜湈必須被擋", rep)
             assert any("blob SHA-256 與宣稱不符" in m for m in rep["mismatches"]), rep
+            # 終驗 r6 B 項（REFUTED，讓消費者拿到合格）：區塊字面值裡一行縮排的 `  ---`。
+            # 修前三處都寫 `ln.strip() == "---"`，把那行當成收尾界定線：YAML 真值 status='refuted'
+            # 的紀錄被回報成 confirmed、查無漂移、exit 0、verification_passed=True、當前依賴合格。
+            # 該族原本零測試覆蓋（終驗者的 M4 突變撤掉收尾守門後 self-check 仍全綠）。
+            poisoned = ("---\nid: F001\nstatus: confirmed\nbody: |\n"
+                        "  逐字說明不含冒號\n  ---\nstatus: refuted\n---\n# F001\n")
+            # 現行紀錄側（快照完好）：修前 exit 0 PASS，修後必須 exit 2 UNKNOWN。
+            (proj / rel).write_text(poisoned, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "record with indented fence (current side)") == 0
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("縮排的 --- 收尾必須走 unknown", rep)
+            assert any("現行紀錄 frontmatter 收尾界定不合格" in u for u in rep["unknowns"]), rep
+            assert not rep["verification_passed"], ("縮排的 --- 不得讓消費者拿到合格", rep)
+            assert rep["current_dependency_eligibility_passed"] is False, rep
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "restore after indented-fence current side") == 0
+            assert blobsha("HEAD") == s1
+            # 快照側同族（現行紀錄完好）：與現行側各寫一條，缺任何一條撤掉對應守門都不會紅。
+            (proj / rel).write_text(poisoned, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "record with indented fence (snapshot side)") == 0
+            _cj, _sj = rev("HEAD"), blobsha("HEAD")
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "restore after indented-fence snapshot side") == 0
+            assert blobsha("HEAD") == s1
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, _cj).replace(s1, _sj))))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("快照側縮排的 --- 必須走 unknown", rep)
+            assert any("快照 frontmatter 收尾界定不合格" in u for u in rep["unknowns"]), rep
+            assert not rep["mismatches"], ("不得产出與輸入相反的話（如「沒有非空 status 欄」）", rep)
+            assert rep["historical_integrity_passed"] is False, rep
+            # 卡側同族：卡自己的 `body: |` 裡那行縮排的 --- 把卡的欄位區提前收尾，refs 之後的欄位讀不到。
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, good_ref,
+                prereg='body: |\n  卡的逐字說明不含冒號\n  ---\nstatus: refuted\nprereg_matrix_ref: ""')))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("卡內縮排的 --- 必須走 unknown", rep)
+            assert any("frontmatter 收尾界定不合格" in u for u in rep["unknowns"]), rep
+            assert not rep["verification_passed"], rep
+            # 控制組：區塊字面值內容有縮排、但沒有 ---，仍是合法輸入 → 不得誤擋。
+            #        沒有這條，把收尾守門改成「任何縮排行都拒」也能讓上面四條全綠。
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, good_ref, prereg='body: |\n  卡的逐字說明不含冒號\nprereg_matrix_ref: ""')))
+            assert code == 0 and rep["status"] == "PASS", ("合法區塊字面值內容不得被誤擋", rep)
             # K-10（安全項）：呼叫端設 GIT_DIR 把 git 讀取改道到別的 repo，不得改變驗證來源。
             #        修之前 `_git_blob` 繼承完整環境，同一份輸入只因 GIT_DIR 就 exit 0 → 2；
             #        修之後照舊驗 --project 那個 repo。後半段驗證淨化沒有把真偽造也放過。
@@ -1897,6 +1941,28 @@ def _resolve_record(project: Path, record_id: str) -> list[Path]:
 _EMPTY_VALUES = {"", "null", "~", "[]", "{}", "none"}
 
 
+def _fm_end_index(lines: list[str]) -> tuple[int | None, str | None]:
+    """找 frontmatter 的收尾界定線，回（索引, 不合格原因）。三份同義實作收這一處正本。
+
+    終驗 r6（REFUTED，放行型）：原本三處各自寫 `ln.strip() == "---"`，縮排的 `  ---` 也算收尾。
+    實測在 `body: |` 區塊字面值裡放一行 `  ---`，欄位區就在錯誤位置收尾：YAML 真值 status='refuted'
+    的紀錄被回報成 confirmed、查無漂移、exit 0、verification_passed=True、current_dependency_eligible=True
+    ——已反駁的紀錄帶著合格撐當前主張。YAML 的界定線必須在行首，縮排的 --- 是區塊字面值內容。
+    縮排而剝空白後等於 --- 的行不定為收尾，改回原因由呼叫端走 unknown：它既是解析失敗（本手寫
+    解析器不支援區塊字面值），也可能是有人把界定線藏進縮排，兩者都不該由工具替使用者猜。
+    """
+    for i, ln in enumerate(lines[1:], 1):
+        if ln[:1].isspace():
+            if ln.strip() == "---":
+                return None, (f"第 {i + 1} 行是縮排的 ---，不是合法的收尾界定線"
+                              "（YAML 界定線必須在行首；縮排的 --- 屬區塊字面值內容，"
+                              "也可能是把界定線藏進縮排）")
+            continue
+        if ln.strip() == "---":
+            return i, None
+    return None, None
+
+
 def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     """讀 frontmatter（首行 --- 到下一個 ---）的 status 與 id；不讀內文。
 
@@ -1921,7 +1987,10 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     # 有沒有收尾的 ---，所以視窗後的內文行也可能被當成欄位。改成掃到收尾 --- 為止；
     # 找不到就是解析失敗，照本檔規則記問題走 unknown，不得順勢回 exit 0
     # （與同檔 _hypothesis_refs 的 R3-D10 同一做法，不另立標準）。
-    fm_end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
+    fm_end, fence_problem = _fm_end_index(lines)
+    if fence_problem:
+        return None, None, [f"frontmatter 收尾界定不合格：{fence_problem}，欄位無法定界，"
+                            "無法判定 status 與 id"]
     if fm_end is None:
         return None, None, ["frontmatter 沒有收尾的 ---（首行是 --- 但全檔找不到第二個），"
                             "欄位無法定界，無法判定 status 與 id"]
@@ -2037,7 +2106,12 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
     #         不該被當成引用解析（也讀不到正文裡的假字串）。
     if not lines or lines[0].strip() != "---":
         return [], None, ["卡沒有 frontmatter（首行不是 ---），hypothesis_refs 與 prereg_matrix_ref 無法解析"]
-    fm_end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
+    fm_end, fence_problem = _fm_end_index(lines)
+    if fence_problem:
+        # 終驗 r6（放行型）：縮排的 `  ---`（例如 `body: |` 區塊字面值裡那行）會把欄位區在錯誤位置
+        # 收尾，讓區塊字面值之後的 status 永远讀不到。回空清單而不是回「已解析到的那幾筆」——
+        # 定不了界就沒有任何欄位可信，呼叫端據此走 unknown，不得拿到 exit 0。
+        return [], None, [f"frontmatter 收尾界定不合格：{fence_problem}，整張卡的欄位無法定界，無法解析"]
     if fm_end is None:
         # R3-D10：首行是 --- 但忘記收尾的 ---。原本 next(..., len(lines)) 讓整張卡變成 frontmatter，
         #         內文散文裡的 hypothesis_refs: 被當成欄位，結尾 exit 0 PASS——這是解析失敗，
@@ -2259,8 +2333,10 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
     _lines = card_text.splitlines()
     _body_start = 0
     if _lines and _lines[0].strip() == "---":
-        _body_start = next((i for i, ln in enumerate(_lines[1:], 1)
-                            if ln.strip() == "---"), len(_lines)) + 1
+        _end, _fence = _fm_end_index(_lines)
+        # 收尾定界不合格（縮排的 ---）時把整張卡當內文：寧可多看到「## 事前判別對照」而走 unknown，
+        # 也不要少看到而回 exit 0 不適用。（此輸入在 _hypothesis_refs 已記解析問題、必走 exit 2。）
+        _body_start = 0 if _fence else ((_end + 1) if _end is not None else len(_lines) + 1)
     body_text = "\n".join(_lines[_body_start:])
     refs, prereg, problems = _hypothesis_refs(card_text)
     unknowns = list(problems)
