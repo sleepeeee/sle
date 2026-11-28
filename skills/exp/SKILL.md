@@ -44,6 +44,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 - 問④ n：宣稱顯著之前，先算該檢定在此 n 下的最小可能 p 值；成對 Wilcoxon 在 n≤5 不得宣稱雙尾顯著，改報兩組原始點列與逐 seed 成對差值（表與驗證指令在 stats.md）。
 - 問④ 多重比較：同一輪檢定多個 metric 或設定，要寫明用哪種校正或為何不需要；「剛好一個 p<0.05」不算確認。
 - 問⑤ 獨立單位：明寫處理施加在哪一層、獨立複製就在哪一層，「已申報切分」不能代替。
+- **重要科學假說的確認性驗證或重要機制／因果驗證的事前判別**：看結果前，在此 EXP 卡或其引用的固定版本正式紀錄建立「假說 × 可觀測量」對照，列條件下各合理假說的預期方向／範圍或可判定條件、最具辨識力的觀測、反例與負控制、結果→決策。明列數值精度、噪聲、量測鏈、隨機與共同系統誤差、獨立單位、樣本數、檢定力及混淆；可信數值或模型未知就記 unknown，不得捏造。比較完整量測與分析設計；所有已規劃觀測的預測相同，或考慮完整誤差、獨立樣本數及檢定力仍無法區分時，記不可區分或重設計，MUST NOT 僅憑該設計的觀測宣稱已分辨，其他合格證據另行核實；共同觀測可在合格證據下同時支持多個假說相對第三解釋，但不能單靠它判其中一個優於另一個。探索後形成的預測只能標 exploratory；新的確認性實驗須在看其結果前另定判準，將對照及引用一起依既有 prereg 流程固定並 commit；固定版本引用只證明所指內容身分，commit 時間或順序本身不能證明執行者先前未看結果，須以可信來源核實每項預測的實際時序，缺證標 unknown，不能聲稱事前確認。完成後對照比照 prereg 凍結，不得事後改寫。資料或判別能力未知時不宣稱已取得確認資格。選實驗時比較能否改變決策、資訊價值、可行性、成本、風險與剩餘不確定性；無可信模型不虛構資訊價值數字。保持已核准資源上限及更嚴的既有 gate；一般工程、只比較方法效能、未檢驗重要科學假說且不提出機制／因果主張的確認性實驗，及僅探索不因本條硬套矩陣；探索標籤不得豁免重要機制／因果主張適用的獨立查核與確認資格要求。
 - 設計卡關或 GPU 成本高的大實驗，可手動 `/sle:muse` 補盲點。
 
 ## 2. 開卡
@@ -62,7 +63,8 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 **repro 四欄（跑的當下順手擷取）**：
 ```bash
 git rev-parse HEAD                                  # → repro.code_commit
-# data_version：合成 = hash(生成參數+seed)；真實 <1GB = 逐檔 sha256 聚合；≥1GB = 檔名+size manifest hash
+# data_version＋data_version_kind：四種 kind 與各自能證明什麼，正本在 templates/exp.md 的欄位註解，本檔不重寫
+#   只有 per-file-sha256（逐檔內容雜湈，<1GB）可作可信內容校驗；synthetic-params 與 name-size-manifest 只是資料識別
 pip freeze > results/env.txt                         # → repro.env_lock；另補一行 CUDA：有 nvidia-smi 用 `nvidia-smi --query-gpu=driver_version,cuda_version --format=csv,noheader`，無 GPU 記 "N/A"
 # seeds：本次要跑的 seed 清單，先寫入 repro.seeds；之後要跟 baseline 成對比較就直接沿用 baseline 卡的 seeds 原值
 ```
@@ -102,11 +104,12 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - **讀卡不讀大檔**：主代理讀卡本體的結論，不讀 `results/` 原始大檔；要稽核曲線或 checkpoint，checkout 對應 `repro.code_commit` 重跑，卡只記統計摘要。
 - **保留測試**：確認型涉及反覆調參或搜尋時，dev 評估可反覆看，保留測試只在最終宣告勝出時用一次，不當搜尋訊號；dev 好、保留測試沒過是過擬合，照實記錄，不重跑到過關（細節見 stats.md）。
 - **假設不回頭改**：MUST NOT 事後把假設改寫成更容易成立的說法來宣稱通過；要驗實質不同的假設就開新卡。
-- **卡凍結**：`status` 轉 `done`／`failed`／`aborted` 後，`prereg`、`config.yaml`、結果欄 MUST NOT 再改；要試新變體開新卡。被回答前（含先導重評後改參數續跑）不受此限；`integrated_in` 回寫、`supports_findings`／`next` 引用回填、錯字訂正屬 metadata 例外。
+- **卡凍結**（本條是唯一正本，`templates/exp.md` 規則 1 指回這裡，兩處不得各列一份）：`status` 轉 `done`／`failed`／`aborted` 後，`prereg`、`config.yaml`、結果欄（`runs`／結果表／觀察）MUST NOT 再改；要試新變體開新卡。被回答前（含先導重評後改參數續跑）不受此限；`integrated_in` 回寫、`supports_findings`／`next` 引用回填、錯字訂正屬 metadata 例外。
+- **機械旁證（收卡前跑）**：`hypothesis_refs`／`prereg_matrix_ref` 任一填過，**或**「## 事前判別對照」段還在，都要在收卡前跑一次 `python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py hypothesis-check --project <專案根> --exp <卡>`（`${CLAUDE_PLUGIN_ROOT}` 未替換時照本檔開頭的規定組出絕對路徑，不准把含未替換變數的命令原樣丟進 shell）。照範本開的卡預設就帶著該段，所以預設要跑；兩欄都留空**且**該段已刪才不必跑。順序是固定的：**先**在卡的觀察欄寫好一行 `機械旁證：見同資料夾 hypothesis-check.txt（收卡前跑）`，**然後**才跑檢查、把 stdout 原樣存進那個檔。跑完不得再回頭改卡——改過的卡與回報檔裡的 `exp_sha256` 對不上，綁定當場失效；要改卡就重跑檢查覆寫回報。回報檔的身份由它自己的 sha256 承載，不准抄進卡本體。exit 0／1／2 的語義正本在 `skills/research-run/references/hypothesis-lifecycle-ops.md`「契約資格核對」，本檔這句是摘抄、兩者不一致時以正本為準；這裡只留最容易被讀錯的一句：**2 不是合格也不是不合格**。判別段還是範本那段尖括號原文時會被當占位符擋下（exit 2），這是預期行為。**本入口零呼叫者、不在任何放行路上**（代碼自己這樣註解）：exit 0 只代表機械旁證過，不代表有人驗過這張卡能不能放行。
 - 收卡後 commit 該卡（`results/` gitignore、不進）。結果要畫成圖或放進報告時指向 `/sle:fig`。
 
 抽查物證是卡 frontmatter 保留的 seeds／runs 原始值，加上卡本文註明的 `ddof`。
 
 ## 出口
 
-卡、`config.yaml`、`results/` 都落在實驗目錄的 `EXP-NN_<slug>/`，卡本體進 git。`/sle:ship` 收尾掃實驗目錄做彙整；`change: ad-hoc` 的卡由之後任一 change 的 ship 順手彙整一次，用 `integrated_in` 標記避免重複。
+卡、`config.yaml`、`results/` 都落在實驗目錄的 `EXP-NN_<slug>/`，卡本體進 git；收卡前跑過機械旁證的卡另有 `hypothesis-check.txt`（也進 git，是 `.txt` 所以不會被當成卡）。`/sle:ship` 收尾掃實驗目錄做彙整；`change: ad-hoc` 的卡由之後任一 change 的 ship 順手彙整一次，用 `integrated_in` 標記避免重複。

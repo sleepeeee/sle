@@ -37,13 +37,24 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
     python check_goal_ledger.py final-check --run <run> --report <終驗報告.md> --final <結果檔> <新卡…>
     python check_goal_ledger.py check       --run <run> --cwd <cwd>
 
+    科研假說旁證（唯讀，只回報資格，不在任何放行路上）：
+    python check_goal_ledger.py hypothesis-check --project <專案根> --exp <EXP 卡>
+    contract-check 的參數與用法正本在 skills/research-run/references/hypothesis-lifecycle-ops.md
+    「契約資格核對」，本檔不重寫（重寫過一次並寫錯）。
+
     self-check：
     python check_goal_ledger.py --self-check
 """
 from __future__ import annotations
 
 import argparse
+import subprocess
+import threading
+import shutil
 import hashlib
+import hmac
+import os
+import stat
 import json
 import re
 import sys
@@ -53,7 +64,13 @@ from pathlib import Path
 
 OK = {"ok", "ok_partial"}
 FAILED = {"weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed"}
-from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
+try:
+    from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
+except ImportError as _e:
+    # R3-D13：載入崩潰原本是 exit code 1，而 exit 1 在本檔的定義是「有宣稱與實況不符」——
+    #        呼叫端把 import 崩潰讀成 MISMATCH。改用 3，與 0/1/2 的判定語義分開。
+    print(f"[IMPORT-FAILED] 載入 council_shared 失敗：{_e}（這不是 MISMATCH，也不是 PASS）", file=sys.stderr)
+    sys.exit(3)
 # 鍵要蓋住 argparse 的 --kind choices 全部四個值：少一個就是未捕獲 KeyError（ship 第 2 輪 gemini C-1——
 # skills/research-run/SKILL.md 教的就是 --kind drift，而自查只測過 drift_hunt，所以整批沒發現）。
 KINDS = {"muse": "muse", "drift": "drift", "drift_hunt": "drift", "drift-hunt": "drift", "review": "review"}
@@ -464,7 +481,9 @@ GHOST = {"has" + "_verdict": True, "has" + "_evidence": True, "pass" + "ed": Tru
 def _self_check() -> int:
     import contextlib
     import io
+    import subprocess
     import tempfile
+    global _PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH
 
     t0 = datetime.now(timezone.utc) - timedelta(hours=10)
 
@@ -1127,10 +1146,1042 @@ def _self_check() -> int:
         run, cwd, _, _ = scene(Path(d), only_old)
         ok, line = check(run, cwd)
         assert ok and f"codex={MODEL_UNKNOWN_LOG}" in line, line
-    # ponytail: 下面的 42 是手寫數字（含 42b 對照組同一組），新增情境要同時改它，否則這行開始自己說謊
-    #           （第 4 次 drift-hunt 低置信條目）；升級路徑＝把情境改成表 driven 後印 len()。
-    print(f"check_goal_ledger self-check：{42} 組情境全過")
+    # 43) contract-check 的機械資格：合法輸入必須真的能到 exit 0，不得把正式路徑做成永久不可達。
+    #     同時驗「被驗文件自報的 digest 不能當真值」與不需要 --run（不落入既有 check 路徑）。
+    def _cc(*args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["contract-check", *args])
+        return code, json.loads(buf.getvalue())
+
+    with tempfile.TemporaryDirectory() as d:
+        body = "# 契約正本樣本\n內容固定，只用來驗機械資格，不代表契約語義。\n"
+        good = Path(d) / "contract.md"
+        good.write_text(body, encoding="utf-8", newline="\n")
+        keep = (_PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH)
+        _PROTOTYPE_SHA256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        base = ["--contract", str(good), "--contract-id", _PROTOTYPE_CONTRACT_ID,
+                "--version", _PROTOTYPE_VERSION]
+        try:
+            code, rep = _cc(*base)
+            assert code == 2 and rep["local_status"] == "LOCAL_MATCH_SOURCE_UNCONFIGURED", rep
+            assert rep["mechanical_gate_passed"] is False, rep
+            code, rep = _cc(*base, "--claimed-sha256", "0" * 64)
+            assert code == 1 and rep["local_status"] == "CLAIM_MISMATCH", rep
+            code, rep = _cc("--contract", str(good), "--contract-id", "other/v9", "--version", "9")
+            assert code == 1 and rep["local_status"] == "UNSUPPORTED", rep
+            code, rep = _cc("--contract", str(Path(d) / "nope.md"), "--contract-id",
+                            _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
+            assert code == 1 and rep["local_status"] == "UNREADABLE", rep
+            code, rep = _cc("--contract", "..", "--contract-id",
+                            _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
+            assert code == 1 and rep["local_status"] == "UNREADABLE", rep
+            if shutil.which("git") is None:
+                print("check_goal_ledger self-check：情境 43 的 PASS 可達性未驗（本機無 git）")
+            else:
+                def gita(*a):
+                    return subprocess.run(["git", "-C", str(repo), *a], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL).returncode
+                ident = ["-c", "user.email=t@example.invalid", "-c", "user.name=selfcheck",
+                         # R3-D5：只钉身分不夠。全域 commit.gpgsign／core.hooksPath（本 repo 自己會裝
+                         # pre-commit hook）會讓這個 commit 失敗，於是「44 組全過」變成這台機器 git
+                         # 設定的性質，換人換 CI 重現不了。
+                         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=.no-such-hooks"]
+                repo = Path(d) / "repo"
+                (repo / "docs").mkdir(parents=True)
+                (repo / "docs" / "contract.md").write_text(body, encoding="utf-8", newline="\n")
+                assert gita("init", "-q") == 0
+                assert gita(*ident, "add", "-A") == 0
+                assert gita(*ident, "commit", "-q", "-m", "pin") == 0
+                head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                      capture_output=True, text=True).stdout.strip()
+                _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH = head, "docs/contract.md"
+                code, rep = _cc(*base, "--source-repo", str(repo), "--source-commit", head,
+                                "--source-path", "docs/contract.md")
+                assert code == 0 and rep["mechanical_gate_passed"] is True, rep
+                assert rep["remote_ref_status"] == "VERIFIED", rep
+                assert rep["formal_handoff_allowed"] is False, rep  # 授權不在本入口可讀範圍
+                # pin 指向的 blob 與本機不同 → 必須擋（呼叫者換 commit 也過不了）
+                (repo / "docs" / "contract.md").write_text(body + "多一行\n", encoding="utf-8",
+                                                            newline="\n")
+                assert gita(*ident, "commit", "-qam", "drift") == 0
+                head2 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                                       capture_output=True, text=True).stdout.strip()
+                _FIXED_SOURCE_COMMIT = head2
+                code, rep = _cc(*base, "--source-repo", str(repo), "--source-commit", head2,
+                                "--source-path", "docs/contract.md")
+                assert code == 1 and rep["local_status"] == "SOURCE_MISMATCH", rep
+        finally:
+            _PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH = keep
+    # 44) hypothesis-check：範本宣稱「缺欄 → unknown 並阻止正式確認」，這裡驗那條路真的在。
+    #     重點不是合法輸入能過，而是每種偷工都必须擋——只會綠的閘門等於沒有。
+    def _hc(*args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["hypothesis-check", *args])
+        return code, json.loads(buf.getvalue())
+
+    if shutil.which("git") is None:
+        print("check_goal_ledger self-check：情境 44 未驗（本機無 git）")
+    else:
+        with tempfile.TemporaryDirectory() as d2:
+            ident2 = ["-c", "user.email=t@example.invalid", "-c", "user.name=selfcheck"]
+            proj = Path(d2) / "proj"
+            (proj / ".rsx" / "findings").mkdir(parents=True)
+            rel = ".rsx/findings/F001_sample.md"
+            card0 = "---\nid: F001\nstatus: confirmed\ntitle: 樣本假說\n---\n# F001\n"
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+
+            def gitb(*a):
+                return subprocess.run(["git", "-C", str(proj), *a], stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL).returncode
+
+            def rev(c):
+                return subprocess.run(["git", "-C", str(proj), "rev-parse", c],
+                                      capture_output=True, text=True).stdout.strip()
+
+            def blobsha(c):
+                out = subprocess.run(["git", "-C", str(proj), "cat-file", "blob", f"{c}:{rel}"],
+                                     capture_output=True).stdout
+                return hashlib.sha256(out).hexdigest()
+
+            assert gitb("init", "-q") == 0
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "card") == 0
+            c1, s1 = rev("HEAD"), blobsha("HEAD")
+
+            # R3-M4：綠燈案例的內容必須是有意義內容的判別預測，不能是占位符——
+            #        否則檢查放過占位符這件事永遠測不到（原本的 `（樣本）` 就是這種假綠）。
+            PREREG_SECTION = ("## 事前判別對照\n"
+                              "H1 預測處理組反應時較短；H2 預測兩組無差。\n"
+                              "區分觀察：n=20 成對比較，p<0.05 支持 H1，否則支持 H2。\n")
+            PREREG_BODY = "# EXP-01\n\n" + PREREG_SECTION
+
+            def mkcard(tmp, refs_text, prereg='prereg_matrix_ref: ""', section=True):
+                p = Path(tmp) / "EXP.md"
+                p.write_text("---\nid: EXP-01\nstatus: done\n" + refs_text + "\n" + prereg + "\n---\n"
+                             + (PREREG_BODY if section else "# EXP-01\n"),
+                             encoding="utf-8", newline="\n")
+                return p
+
+            good_ref = ('hypothesis_refs:\n'
+                        f'  - record_id: "F001"\n'
+                        f'    revision_ref: "{c1}/{rel}#{s1}"\n'
+                        f'    status_ref: "{c1}/{rel}#{s1}/status"\n')
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 0 and rep["status"] == "PASS", rep
+            assert rep["verification_passed"] is True and rep["formal_handoff_allowed"] is False, rep
+            assert rep["historical_integrity_passed"] is True and rep["current_dependency_eligibility_passed"] is True, rep
+            assert rep["refs"][0]["snapshot_status"] == "confirmed", rep
+            # R3-G01（chatgpt 真席位隔離環境實跑出的失敗）：historical_only 原本只在「狀態不同」時
+            # 才被讀，所以同狀態（都 confirmed）＋historical_only: true 照樣拿到當前資格，直接違反
+            # 範本「歷史佐證不支撐當前主張」。用途要在每筆上判一次，與狀態是否相同無關。
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref + '    historical_only: "true"\n')))
+            assert code == 0 and rep["status"] == "PASS", rep
+            assert rep["refs"][0]["reference_purpose"] == "historical", rep
+            assert rep["refs"][0]["snapshot_matches_current_status"] is True, rep
+            assert rep["refs"][0]["current_dependency_eligible"] is False, rep
+            assert rep["current_dependency_eligibility_passed"] is False, rep
+            # 值域：範本只教 true／false。狀態相同時寫錯值也要被擋（原本這條路上完全沒守門，
+            # yes 會被當成「非歷史」直接拿到當前資格）。純 malformed → exit 2。
+            for _bad in ("yes", "TRUE", "1", "真"):
+                code, rep = _hc("--project", str(proj), "--exp",
+                                str(mkcard(d2, good_ref + f'    historical_only: "{_bad}"\n')))
+                assert code == 2 and rep["status"] == "UNKNOWN", (_bad, rep)
+                assert any("historical_only" in u for u in rep["unknowns"]), (_bad, rep)
+            # 假 blob 雜湈 → 必須擋
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref.replace(s1, "0" * 64))))
+            assert code == 1 and rep["status"] == "MISMATCH", rep
+            # 填分支名而非完整 commit → unknown（可變就等于無法證明事前未看結果）
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, "HEAD").replace(s1, s1))))
+            assert code == 2 and rep["status"] == "UNKNOWN", rep
+            # path 越界 → unknown
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(rel, "../outside.md"))))
+            assert code == 2 and rep["status"] == "UNKNOWN", rep
+            # record_id 查無（包括指向文件宣稱但無實例的層）→ unknown
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace('"F001"', '"CLM-014"'))))
+            assert code == 2 and any("查無" in u for u in rep["unknowns"]), rep
+            # 仍是範本註解（未啟用）→ unknown，等於範本那條宣稱沒有落空
+            commented = "".join(f"  # {ln.strip()}\n" for ln in good_ref.splitlines()[1:])
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, "hypothesis_refs: []\n" + commented)))
+            assert code == 2 and rep["status"] == "UNKNOWN", rep
+            # 事前判別兩處都沒有 → unknown
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref, section=False)))
+            assert code == 2 and any("事前判別" in u for u in rep["unknowns"]), rep
+            # 快照之後紀錄被改：status_ref 換 commit → 不同源必須擋
+            (proj / rel).write_text(card0.replace("status: confirmed", "status: refuted"),
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "drift") == 0
+            c2 = rev("HEAD")
+            # （原本的寫法是再追加一列 status_ref；現在重複鍵會被擋，改成換掉那一列）
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, good_ref.replace(f'    status_ref: "{c1}/{rel}#{s1}/status"',
+                                     f'    status_ref: "{c2}/{rel}#{blobsha("HEAD")}/status"'))))
+            assert code == 1 and any("不同源" in m for m in rep["mismatches"]), rep
+            # 同一快照但現行紀錄已改：填 hypothesis_refs＝當前依賴，過期狀態必須擋（M-01）
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 1 and rep["status"] == "MISMATCH", rep
+            assert rep["refs"][0]["snapshot_status"] == "confirmed", rep
+            assert rep["refs"][0]["current_status"] == "refuted", rep
+            assert "status_drift" in rep["refs"][0], rep
+            assert any("不是現行狀態" in m for m in rep["mismatches"]), rep
+            # 卡自己宣告只作歷史 as-run 佐證 → 不擋，但仍如實報出漂移（不是靜默綠燈）
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref + '    historical_only: "true"\n')))
+            assert code == 0 and rep["status"] == "PASS", rep
+            assert "status_drift" in rep["refs"][0], rep
+            # R2-M02：PASS 只代表歷史可重現，不得讀成「可以拿去撐當前主張」——兩欄必須分開綠
+            assert rep["refs"][0]["current_dependency_eligible"] is False, rep
+            assert rep["current_dependency_eligibility_passed"] is False, rep
+            assert rep["historical_integrity_passed"] is True, rep
+            # 值域守門在解析路上（原本只在「狀態不同」那條分支才擋得到 yes）。這裡同時踩到漂移，
+            # 退出碼照既有優先序 1＞2 報 MISMATCH，但 malformed 值必須仍看得見，不能被吞掉。
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref + '    historical_only: "yes"\n')))
+            assert code == 1 and rep["status"] == "MISMATCH", rep
+            assert any("historical_only" in u for u in rep["unknowns"]), rep
+            # 不同適用條件的兩筆引用可共存（一筆當前有效、一筆歷史佐證），不被彼此牽連擋下
+            rel2 = ".rsx/findings/F002_second.md"
+            (proj / rel2).write_text("---\nid: F002\nstatus: supported\n---\n# F002\n",
+                                     encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-qm", "second") == 0
+            c3 = rev("HEAD")
+            s2 = hashlib.sha256(subprocess.run(["git", "-C", str(proj), "cat-file", "blob", f"{c3}:{rel2}"],
+                                               capture_output=True).stdout).hexdigest()
+            two = (good_ref + '    historical_only: "true"\n'
+                   f'  - record_id: "F002"\n'
+                   f'    revision_ref: "{c3}/{rel2}#{s2}"\n'
+                   f'    status_ref: "{c3}/{rel2}#{s2}/status"\n')
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, two)))
+            assert code == 0 and len(rep["refs"]) == 2, rep
+            assert rep["refs"][0]["record_id"] == "F001" and rep["refs"][1]["record_id"] == "F002", rep
+
+            def ref_text(commit: str, path: str, rec: str = "F001") -> str:
+                sha = hashlib.sha256(subprocess.run(["git", "-C", str(proj), "cat-file", "blob",
+                                                     f"{commit}:{path}"], capture_output=True).stdout).hexdigest()
+                return ('hypothesis_refs:\n'
+                        f'  - record_id: "{rec}"\n'
+                        f'    revision_ref: "{commit}/{path}#{sha}"\n'
+                        f'    status_ref: "{commit}/{path}#{sha}/status"\n')
+
+            # R2-M01／F-02：快照指到「另一份紀錄」但湊出相同 status → 必須擋。
+            #              舊實作從不比較 record_file 與快照路徑，這正是漂移檢查被繞過的路。
+            rel_decoy = ".rsx/findings/F999_decoy.md"
+            (proj / rel_decoy).write_text("---\nid: F999\nstatus: refuted\n---\n# F999\n",
+                                          encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-qm", "decoy") == 0
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, ref_text(rev("HEAD"), rel_decoy))))
+            assert code == 1 and any("不是該紀錄本身" in m for m in rep["mismatches"]), rep
+            assert rep["historical_integrity_passed"] is False, rep
+
+            # F-01：現行與快照同為「已反駁」時本入口照過（各專案狀態詞表不同，無機械依據可判），
+            #      但輸出不得讓讀的人以為「已反駁假說已被擋下」——scope 要講清它判了什麼、沒判什麼。
+            cur_ref = ref_text(rev("HEAD"), rel)
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, cur_ref)))
+            assert code == 0 and rep["status"] == "PASS" and rep["refs"][0]["current_status"] == "refuted", rep
+            assert "不判斷 status 本身" in rep["scope"], rep
+
+            # F-06＋F-05：範本原樣那一行（值後帶說明註解）不得被判「不是清單寫法」；
+            #             留空且也沒有判別對照的卡 → 不適用 exit 0（範本承諾的「留空不擋」現在是真的）
+            (proj / "TPL.md").write_text(
+                '---\nid: EXP-02\nstatus: done\nhypothesis_refs: []               '
+                '# 重要科學假說適用時 SHALL 填；留空又同時留著「## 事前判別對照」段 → unknown\n'
+                'prereg_matrix_ref: ""             # 上方「事前判別對照」內嵌本卡時留空；'
+                '另存於等效正式紀錄時引用其固定快照，格式同 revision_ref\n---\n# EXP-02\n',
+                encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "TPL.md"))
+            assert code == 0 and rep["status"] == "NOT_APPLICABLE", rep
+            assert not any("不是清單寫法" in u for u in rep["unknowns"]), rep
+            # 解析失敗不是「不依賴假說」：沒有 frontmatter 的卡不得順勢回 exit 0（我自己寫出來的 fail-open）
+            (proj / "NOFM.md").write_text("# EXP-05\n這張卡沒有 frontmatter\n", encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "NOFM.md"))
+            assert code == 2 and rep["status"] == "UNKNOWN", rep
+
+            # R2-M04：重複鍵不得靜默由後者覆寫；正文出現同名列屬內容、不該被當成欄位
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, cur_ref + '    record_id: "F999"\n')))
+            assert code == 2 and any("重複欄位" in u for u in rep["unknowns"]), rep
+            (proj / "BODY.md").write_text(
+                "---\nid: EXP-03\nstatus: done\n" + cur_ref +
+                'prereg_matrix_ref: ""\n---\n# EXP-03\n\n## 事前判別對照\n正文引用：\n'
+                'hypothesis_refs: 這一列是內容，不是欄位\n', encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "BODY.md"))
+            assert code == 0 and rep["status"] == "PASS" and len(rep["refs"]) == 1, rep
+
+            # R2-M04：只有標題、內文是空的「## 事前判別對照」段不算有事前判別
+            (proj / "EMPTY_MATRIX.md").write_text(
+                "---\nid: EXP-04\nstatus: done\n" + cur_ref +
+                'prereg_matrix_ref: ""\n---\n# EXP-04\n\n## 事前判別對照\n| --- |\n',
+                encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "EMPTY_MATRIX.md"))
+            assert code == 2 and any("事前判別" in u for u in rep["unknowns"]), rep
+
+            # 剝行尾註解的危險方向：prereg_matrix_ref 的值本身內含 <path>#<sha>，
+            # 從第一個 # 砍就會把快照砍斷。加註解後必須仍然是同一個快照。
+            head_now = rev("HEAD")
+            sha_rel = hashlib.sha256(subprocess.run(["git", "-C", str(proj), "cat-file", "blob",
+                                                    f"{head_now}:{rel}"], capture_output=True).stdout).hexdigest()
+            snap = f'prereg_matrix_ref: "{head_now}/{rel}#{sha_rel}"'
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, cur_ref, prereg=snap, section=False)))
+            assert code == 0 and rep["status"] == "PASS", rep
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, cur_ref, prereg=snap + '               # 範本那樣的說明註解', section=False)))
+            assert code == 0 and rep["status"] == "PASS", rep
+            # R3-D1：被引用的紀錄自己出現重複 status 鍵時，原本靠後者覆蓋前者，漂移閘就被寫壞的
+            #        歷史紀錄癱瘓（快照讀 confirmed、現行讀 refuted 或反過來，取決於行序）。
+            rel3 = ".rsx/findings/F003_dupstatus.md"
+            (proj / rel3).write_text('---\nid: F003\nstatus: confirmed\nstatus: refuted\n---\n# F003\n',
+                                     encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-qm", "dupstatus") == 0
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, ref_text(rev("HEAD"), rel3, "F003"))))
+            assert code == 2 and any("重複的 status" in u for u in rep["unknowns"]), rep
+
+            # R3-D10：卡的首行是 --- 但忘記收尾 → 整張卡會被當成欄位區，內文散文可偽造欄位
+            (proj / "UNOPEN.md").write_text(
+                "---\nid: EXP-06\nstatus: done\n" + cur_ref + 'prereg_matrix_ref: ""\n'
+                "# EXP-06\n\n正文寫些別的。\n", encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "UNOPEN.md"))
+            assert code == 2 and any("收尾" in u for u in rep["unknowns"]), rep
+
+            # R3-D2：清單外的頂層子欄名不得掛到上一筆（畸型 YAML 換豁免）
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, cur_ref.replace("    revision_ref:", "revision_ref:"))))
+            assert code == 2 and any("縮排不合格" in u for u in rep["unknowns"]), rep
+
+            # R3-C2／R3-D3：頂層重複欄名與打錯的欄名都要擋，不能靜默變成「沒填」→ exit 0
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, cur_ref + 'prereg_matrix_ref: ""\n')))
+            assert code == 2 and any("重複的 prereg_matrix_ref" in u for u in rep["unknowns"]), rep
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, cur_ref + 'hypothesis_ref:\n  - record_id: "F001"\n')))
+            assert code == 2 and any("hypothesis_ref" in u for u in rep["unknowns"]), rep
+
+            # R3-D4：宣稱「照範本拿掉 # 就能啟用」就要真的讀範本，不是照抄一份一樣的敘述。
+            #        原本這條 self-check 從不讀 templates/exp.md，範本改了 self-check 也不會紅。
+            tpl = Path(__file__).resolve().parent.parent / "templates" / "exp.md"
+            assert tpl.is_file(), f"找不到範本 {tpl}（這條要跟著範本一起改，不能刪）"
+            raw = tpl.read_text(encoding="utf-8")
+            i0 = raw.index("\n---\n") + 1
+            i1 = raw.index("\n---\n", i0 + 4) + 5
+            tpl_fm = raw[i0:i1]
+            assert "hypothesis_refs:" in tpl_fm and "# - record_id:" in tpl_fm, "範本 refs 段換了寫法"
+            act = (tpl_fm.replace("  # - record_id:", "  - record_id:")
+                   .replace("  #   revision_ref:", "    revision_ref:")
+                   .replace("  #   status_ref:", "    status_ref:")
+                   .replace("  #   historical_only:", "    historical_only:"))
+            head_h = rev("HEAD")
+            sha_h = hashlib.sha256(subprocess.run(["git", "-C", str(proj), "cat-file", "blob",
+                                                  f"{head_h}:{rel}"], capture_output=True).stdout).hexdigest()
+            act = (act.replace('record_id: ""', 'record_id: "F001"')
+                   .replace('revision_ref: ""', f'revision_ref: "{head_h}/{rel}#{sha_h}"')
+                   .replace('status_ref: ""', f'status_ref: "{head_h}/{rel}#{sha_h}/status"')
+                   .replace('historical_only: ""', 'historical_only: "false"'))
+            # 判別段要一起填實內容：範本發出來的是佔位提示，照 R3-M4 那條它不算事前判別。
+            # 這條測的是「照範本填得出來並通過」，不是「範本原樣能過」（原樣過是第二輪 F-06 那條）。
+            (proj / "TPL_ACT.md").write_text(act + "# EXP-99\n\n" + PREREG_SECTION,
+                                             encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "TPL_ACT.md"))
+            assert code == 0 and rep["status"] == "PASS" and len(rep["refs"]) == 1, rep
+            assert not any(("縮排" in u or "未知欄位" in u or "無法理解" in u)
+                           for u in rep["unknowns"]), rep
+
+            # R3-M4：判別段只有占位符 → 不構成事前判別（綠燈 fixture 自己不能是占位符）
+            (proj / "PH.md").write_text(
+                "---\nid: EXP-07\nstatus: done\n" + cur_ref + 'prereg_matrix_ref: ""\n'
+                "---\n# EXP-07\n\n## 事前判別對照\nTBD\n（待填）\n", encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(proj / "PH.md"))
+            assert code == 2 and any("占位符" in u for u in rep["unknowns"]), rep
+    # 直接打解析器補測 CLI 路徑沒覆蓋的家族：R3-D1 只測兩筆都非空的重複，空值在前與重複 id 從沒測過
+    for _fm in ('---\nid: E\nstatus:\nstatus: confirmed\n---\n',
+                '---\nid: E1\nid: E2\nstatus: done\n---\n'):
+        _s, _i, _p = _frontmatter_fields(_fm)
+        assert _p, f"重複鍵未擋：{_fm!r}"
+    # 範本自己發行的尖括號提示語不得被當成「有事前判別」（內嵌判別段那條分支原本回 exit 0 PASS）。
+    # 抽卡要認得「```markdown 下一行是 ---」那一段：檔內有兩段 markdown 圍欄，抽錯就變成對
+    # 一段垃圾斷言、恰好拿到「不存在或只有標題」而假綠（2026-11-28 實測踩過）。
+    _ls = (Path(__file__).resolve().parent.parent / "templates" / "exp.md").read_text(encoding="utf-8").splitlines()
+    _s = next(i for i, _l in enumerate(_ls) if _l.strip() == "```markdown" and _ls[i + 1].strip() == "---")
+    _e = next(i for i in range(_s, len(_ls)) if _ls[i].strip() == "```")
+    _pm = _matrix_content_problems("\n".join(_ls[_s + 1:_e]), "範本判別段")
+    assert _pm and "占位符" in _pm[0], f"範本的佔位原文過了非空檢查：{_pm}"
+    assert _matrix_content_problems(
+        "## 事前判別對照\nH1 預期上升、H2 預期下降，最能區分的觀測是 X\n", "合法判別段") == []
+    # 不印情境數：原版印 f"{42} 組情境全過"，那個 42 是手寫整數、與實數對不上，而 repo 內沒人解析這行
+    assert _RECORD_ID.match("REF-AdversarialReview-FalsePositive-Adjudication"), \
+        "48 字元的真實 REF 名被 ID 長度上限誤擋（假陰性）"
+    print("check_goal_ledger self-check：全部情境通過")
     return 0
+
+
+# PROTOTYPE ONLY: pinned approved baseline, not a published compatibility registry.
+_PROTOTYPE_CONTRACT_ID = 'scientific-hypothesis-lifecycle/v1'
+_PROTOTYPE_VERSION = '1.0.0'
+_PROTOTYPE_SHA256 = '993fa7f99e2dddb7c371d7f91ede8a38d146289a82f74a4b9974fa375ba31aa2'
+# Source contract must be published first, then pinned by a later reviewed version.
+# Both values remain None until a real approved immutable commit/path is available.
+_FIXED_SOURCE_COMMIT: str | None = None
+_FIXED_SOURCE_PATH: str | None = None
+
+
+def _prototype_contract_check(contract: Path, contract_id: str, version: str,
+                              claimed_sha256: str | None, source_repo: Path | None,
+                              source_commit: str | None, source_path: str | None) -> int:
+    def report(status: str, code: int) -> int:
+        # 修 2026-11-28：原實作把 remote_ref_status／formal_handoff_allowed 一律寫死，
+        # 讓「本機 bytes 對上核准 digest 且固定 commit/path 的 blob 逐字相同」這條唯一合法
+        # 路徑與半成品狀態完全無法區分（exit 也一律 2），等於把正式路徑做成永久不可達。
+        # 現在由 status 推導機械資格，並把本入口讀不到的兩項（接收端支援、最新授權）明列為
+        # 呼叫端責任——formal_handoff_allowed 保持 False 不是判失敗，而是本入口無權判它。
+        verified = status == 'PASS'
+        print(json.dumps({
+            'local_status': status,
+            'remote_ref_status': 'VERIFIED' if verified else 'UNKNOWN',
+            'mechanical_gate_passed': verified,
+            'formal_handoff_allowed': False,
+            'outside_this_entry': ['接收端支援', '最新有效授權'],
+            'scope': '本入口只判兩項機械旁證：本機 bytes 等於核准 digest，以及固定 commit/path 的 blob 與之逐字相同。'
+                     '兩項都過才 exit 0。formal_handoff_allowed 恆為 False：它取決於本入口讀不到的授權與宿主支援，'
+                     '須由呼叫端依既有可信入口另證，不是本入口判它不合格。',
+        }, ensure_ascii=False))
+        return code
+
+    if contract_id != _PROTOTYPE_CONTRACT_ID or version != _PROTOTYPE_VERSION:
+        return report('UNSUPPORTED', 1)
+    if claimed_sha256 is not None:
+        # Accept only 64 ASCII hex digits; case is presentation, not identity.
+        if re.fullmatch(r'[0-9a-fA-F]{64}', claimed_sha256) is None:
+            return report('CLAIM_INVALID', 1)
+        if not hmac.compare_digest(claimed_sha256.lower(), _PROTOTYPE_SHA256):
+            return report('CLAIM_MISMATCH', 1)
+
+    # A local bytes check is not a trust boundary for an adversarial filesystem:
+    # pathname/parent replacement can race these checks, especially on Windows.
+    try:
+        raw_path = str(contract)
+        if (not contract.is_absolute() or '..' in contract.parts
+                or raw_path.startswith((chr(92) * 2, '//'))):
+            return report('UNREADABLE', 1)
+        for parent in reversed(contract.parents):
+            parent_info = parent.lstat()
+            parent_reparse = (getattr(parent_info, 'st_file_attributes', 0)
+                              & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
+            if parent_reparse or not stat.S_ISDIR(parent_info.st_mode):
+                return report('UNREADABLE', 1)
+        before = contract.lstat()
+        reparse = getattr(before, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+        if reparse or not stat.S_ISREG(before.st_mode) or before.st_size > 1024 * 1024:
+            return report('UNREADABLE', 1)
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(contract, flags)
+        with os.fdopen(fd, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size > 1024 * 1024:
+                return report('UNREADABLE', 1)
+            if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                return report('UNREADABLE', 1)
+            raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return report('UNREADABLE', 1)
+    except (OSError, ValueError):
+        return report('UNREADABLE', 1)
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), _PROTOTYPE_SHA256):
+        return report('MISMATCH', 1)
+    # The candidate contains no released source pin: a caller-supplied ref cannot
+    # create trust or be mistaken for the synthetic fixture used in earlier tests.
+    if _FIXED_SOURCE_COMMIT is None or _FIXED_SOURCE_PATH is None:
+        return report('LOCAL_MATCH_SOURCE_UNCONFIGURED', 2)
+    if source_repo is None or source_commit is None or source_path is None:
+        return report('LOCAL_MATCH', 2)
+    if source_commit != _FIXED_SOURCE_COMMIT or source_path != _FIXED_SOURCE_PATH:
+        return report('SOURCE_UNSUPPORTED', 1)
+    git = shutil.which('git')
+    if git is None:
+        return report('SOURCE_UNKNOWN', 2)
+    # Keep ordinary OS process variables, but discard every Git-specific override.
+    # Repo-local configuration and trusted executable still require review.
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith('GIT_')}
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = os.devnull
+    env['GIT_CONFIG_SYSTEM'] = os.devnull
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GIT_NO_LAZY_FETCH'] = '1'
+    try:
+        def git_read(*args):
+            proc = subprocess.Popen([git, '-C', str(source_repo), *args], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            captured = []
+            def read_limited():
+                captured.append(proc.stdout.read(1024 * 1024 + 1))
+            reader = threading.Thread(target=read_limited, daemon=True)
+            reader.start()
+            reader.join(10)
+            if reader.is_alive():
+                proc.kill()
+                proc.wait()
+                reader.join()
+                raise subprocess.TimeoutExpired(args, 10)
+            data = captured[0]
+            if len(data) > 1024 * 1024:
+                proc.kill()
+                proc.wait()
+                raise ValueError('git output exceeds bound')
+            try:
+                returncode = proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            return subprocess.CompletedProcess(args, returncode, data)
+        repo = source_repo.resolve(strict=True)
+        marker = repo / '.git'
+        if marker.is_dir():
+            expected_gitdir = marker.resolve(strict=True)
+        elif marker.is_file():
+            with marker.open('rb') as stream:
+                marker_bytes = stream.read(8193)
+            if len(marker_bytes) > 8192:
+                return report('SOURCE_UNKNOWN', 2)
+            line = marker_bytes.decode('utf-8').strip()
+            if not line.startswith('gitdir: '):
+                return report('SOURCE_UNKNOWN', 2)
+            expected_gitdir = (repo / line[8:]).resolve(strict=True)
+        else:
+            return report('SOURCE_UNKNOWN', 2)
+        top = git_read('rev-parse', '--show-toplevel')
+        gitdir = git_read('rev-parse', '--absolute-git-dir')
+        if top.returncode or gitdir.returncode:
+            return report('SOURCE_UNKNOWN', 2)
+        if (os.path.normcase(str(Path(os.fsdecode(top.stdout.strip())).resolve(strict=True))) != os.path.normcase(str(repo))
+            or os.path.normcase(str(Path(os.fsdecode(gitdir.stdout.strip())).resolve(strict=True))) != os.path.normcase(str(expected_gitdir))):
+            return report('SOURCE_UNKNOWN', 2)
+        common = git_read('rev-parse', '--git-common-dir')
+        if common.returncode:
+            return report('SOURCE_UNKNOWN', 2)
+        common_dir = Path(os.fsdecode(common.stdout.strip()))
+        if not common_dir.is_absolute():
+            common_dir = repo / common_dir
+        common_dir = common_dir.resolve(strict=True)
+        # Shared worktree metadata is supported; unverified Git alternates are not.
+        if (common_dir / 'objects' / 'info' / 'alternates').exists():
+            return report('SOURCE_UNKNOWN', 2)
+        # A promisor may trigger fetching; partial repositories are not verified.
+        if any((common_dir / 'objects' / 'pack').glob('*.promisor')):
+            return report('SOURCE_UNKNOWN', 2)
+        partial = git_read('config', '--local', '--includes', '--get-regexp',
+                           r'^(extensions\.partialclone|remote\..*\.promisor)$')
+        if partial.returncode != 1:
+            return report('SOURCE_UNKNOWN', 2)
+        typ = git_read('cat-file', '-t', _FIXED_SOURCE_COMMIT)
+        if typ.returncode or typ.stdout.strip() != b'commit':
+            return report('SOURCE_UNKNOWN', 2)
+        object_spec = _FIXED_SOURCE_COMMIT + ':' + _FIXED_SOURCE_PATH
+        blob_type = git_read('cat-file', '-t', object_spec)
+        blob_size = git_read('cat-file', '-s', object_spec)
+        if (blob_type.returncode or blob_type.stdout.strip() != b'blob'
+            or blob_size.returncode or not blob_size.stdout.strip().isdigit()
+            or int(blob_size.stdout.strip()) > 1024 * 1024):
+            return report('SOURCE_UNKNOWN', 2)
+        blob = git_read('cat-file', 'blob', _FIXED_SOURCE_COMMIT + ':' + _FIXED_SOURCE_PATH)
+        if blob.returncode:
+            return report('SOURCE_UNKNOWN', 2)
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        return report('SOURCE_UNKNOWN', 2)
+    if len(blob.stdout) > 1024 * 1024 or not hmac.compare_digest(hashlib.sha256(blob.stdout).hexdigest(), _PROTOTYPE_SHA256) or blob.stdout != raw:
+        return report('SOURCE_MISMATCH', 1)
+    # 到這裡才算機械資格兩項都過：本機 bytes 與固定 commit/path 的 blob 都對上核准 digest。
+    # 這是本入口能給的最高結論，exit 0；授權與宿主支援仍由呼叫端另證（見 report 的 scope）。
+    return report('PASS', 0)
+
+
+# ── hypothesis-check ────────────────────────────────────────────────────────
+# EXP 卡的 hypothesis_refs 欄位在範本裡宣稱「缺任欄 → validator 回 unknown 並阻止依賴該假說的
+# 正式確認」，但 candidate 沒有任何程式讀這些欄——宣稱的防線不在執行路上。本節把那条路補上。
+# 信任域：repo 就是研究專案本身（與本檔讀 EXP 卡、讀 --run 目錄同一域），故不重套 contract-check
+# 那套針對「外部來源 repo」的 git 加固；那套的理由見其註解。
+_RECORD_DIRS = (".rsx/findings", ".rsx/claims", ".rsx/knowledge")
+# 上限 96：本 change 自己的正本 `REF-AdversarialReview-FalsePositive-Adjudication` 就有 48 字元，
+# 原本 {0,31} 把它當非法 ID → exit 2「查無」，是把合法引用誤擋（假陰性），不是誤放行。
+# 字元集不含 `/`、`.`、空白，故放寬長度不帶來路徑穿越。
+_RECORD_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,95}$")
+_SNAPSHOT = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})$")
+_SNAPSHOT_STATUS = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})/status$")
+
+
+def _resolve_record(project: Path, record_id: str) -> list[Path]:
+    """專案**實際存在**的假說紀錄：Finding 卡、專案真的實作的 Claim 檔、知識卡。
+
+    找不到就回空清單——不得因專案標準文件定義了某個紀錄層就假設它可用（實測：某專案
+    _STANDARDS.md 定義了 .rsx/claims/ 與 validator，但目錄不存在、零個檔案、validator 已退役）。
+    """
+    if not _RECORD_ID.match(record_id):
+        return []
+    hits: list[Path] = []
+    for sub in _RECORD_DIRS:
+        base = project / sub
+        if not base.is_dir():
+            continue
+        for pattern in (f"{record_id}_*.md", f"{record_id}-*.md", f"{record_id}.md", f"{record_id}.yaml"):
+            hits.extend(sorted(base.glob(pattern)))
+    return hits
+
+
+_EMPTY_VALUES = {"", "null", "~", "[]", "{}", "none"}
+
+
+def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
+    """讀 frontmatter（首行 --- 到下一個 ---）的 status 與 id；不讀內文。
+
+    回 (status, id, 問題清單)。R3-D1／G-04：`status:` 重複出現時 YAML 通行語義是後者勝，
+    而本入口原只取第一行 —— 一張 `status: confirmed` ＋ `status: refuted` 的紀錄會被回報成
+    confirmed 並拿到「現行依賴合格」，整個漂移閘門被癱瘓。重複鍵屬「無法判斷」→ 記問題，
+    由呼叫端走 unknown，不猜哪一個才是真的。明顯空值（null／~／[]）一律算沒有 status。
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, None, []
+    problems: list[str] = []
+    status: str | None = None
+    ident: str | None = None
+    seen_status = seen_ident = False
+    for line in lines[1:400]:
+        if line.strip() == "---":
+            break
+        if line[:1].isspace() or ":" not in line:
+            continue
+        key = line.split(":", 1)[0].strip()
+        value = _strip_yaml_comment(line.split(":", 1)[1]).strip('"\'')
+        if key == "status":
+            if seen_status:
+                problems.append("frontmatter 出現重複的 status 欄（不得靠後者覆蓋前者，也無法判定哪個是現行值）")
+                continue
+            seen_status = True
+            status = None if value.lower() in _EMPTY_VALUES else (value or None)
+        elif key == "id":
+            if seen_ident:
+                problems.append("frontmatter 出現重複的 id 欄（不得靠後者覆蓋前者，也無法判定哪個是現行值）")
+                continue
+            seen_ident = True
+            ident = None if value.lower() in _EMPTY_VALUES else (value or None)
+    return status, ident, problems
+
+
+def _git_blob(project: Path, commit: str, rel_path: str) -> bytes | None:
+    """讀固定 commit 的某個 path；讀不到回 None（不猜、不回退到工作樹）。"""
+    proc = subprocess.run(["git", "-C", str(project), "cat-file", "blob", f"{commit}:{rel_path}"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _check_snapshot(project: Path, spec: str, bad: list[str], unknowns: list[str],
+                    label: str) -> tuple[str, str, str] | None:
+    """驗 <commit>/<path>#<sha>；回 (commit, path, sha)，不合格回 None。
+
+    分級照「我們知道什麼」：雜湈對不上＝宣稱與實況不符 → bad（exit 1）；
+    格式不合格或讀不起來＝無法判斷 → unknowns（exit 2）。
+    """
+    match = _SNAPSHOT.match(spec)
+    if not match:
+        unknowns.append(f"{label} 格式不符 <完整 commit>/<repo-relative path>#<blob SHA-256>：{spec[:80]!r}")
+        return None
+    commit, rel_path, claimed = match.groups()
+    if rel_path.startswith(("/", "\\")) or ".." in Path(rel_path).parts or ":" in rel_path:
+        unknowns.append(f"{label} 的 path 不是 repo 相對路徑：{rel_path[:80]!r}")
+        return None
+    try:
+        blob = _git_blob(project, commit, rel_path)
+    except subprocess.TimeoutExpired:
+        unknowns.append(f"{label} 的 git 讀取逾時")
+        return None
+    if blob is None:
+        unknowns.append(f"{label} 的快照讀不起來（commit 或 path 查無）：{commit[:12]}/{rel_path[:60]}")
+        return None
+    if not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), claimed):
+        bad.append(f"{label} 的 blob SHA-256 與宣稱不符（填的是分支名或 HEAD 也算）")
+        return None
+    return commit, rel_path, claimed
+
+
+def _strip_yaml_comment(value: str) -> str:
+    """剝 YAML 行尾註解。# 前面要有空白才算註解，否則 <path>#<sha> 會被從中間砍斷。"""
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
+
+
+def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, list[str]]:
+    """由 EXP 卡本體解析 hypothesis_refs 與 prereg_matrix_ref（YAML 子集手寫解析，不引依賴）。
+
+    回（每筆含 record_id/revision_ref/status_ref 的清單, prereg_matrix_ref, 解析問題清單）。
+    範本裡那三欄是註解（未啟用），啟用＝拿掉 `#`；註解狀態視為未填。
+    """
+    lines = card_text.splitlines()
+    # R2-M04：只認 frontmatter（首行 --- 到下一個 ---）內的欄位。正文出現同名列是內容不是欄位，
+    #         不該被當成引用解析（也讀不到正文裡的假字串）。
+    if not lines or lines[0].strip() != "---":
+        return [], None, ["卡沒有 frontmatter（首行不是 ---），hypothesis_refs 與 prereg_matrix_ref 無法解析"]
+    fm_end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
+    if fm_end is None:
+        # R3-D10：首行是 --- 但忘記收尾的 ---。原本 next(..., len(lines)) 讓整張卡變成 frontmatter，
+        #         內文散文裡的 hypothesis_refs: 被當成欄位，結尾 exit 0 PASS——這是解析失敗，
+        #         照本檔自己立的規則不得順勢回 exit 0。
+        return [], None, ["frontmatter 沒有收尾的 ---（首行是 --- 但全檔找不到第二個），整張卡會被當成欄位區，無法解析"]
+    lines = lines[1:fm_end]
+    refs: list[dict[str, str]] = []
+    problems: list[str] = []
+    prereg: str | None = None
+    current: dict[str, str] | None = None
+    inside = False
+    # R3-C2／R3-D3：頂層欄名從不驗證，而清單**內**的未知欄位會被拒——嚴格度兩側不一致。
+    #              實測：第二個頂層 hypothesis_refs: 整塊被丟棄、第二個 prereg_matrix_ref: 默默蓋掉前者、
+    #              hypothesis_ref（少一個 s）或 Hypothesis_Refs 讓整張卡被判「不適用」exit 0。
+    _TOP_KEYS = ("hypothesis_refs", "prereg_matrix_ref")
+    seen_top: set[str] = set()
+
+    def top_level(key: str) -> bool:
+        """頂層出現我們的欄名：重複即擋；疑似打錯（大小寫或單複數）也擋，不讓它靜默變成「沒填」。"""
+        if key in _TOP_KEYS:
+            if key in seen_top:
+                problems.append(f"frontmatter 頂層出現重複的 {key}:（不得靠後者覆蓋前者，也不得靠第二塊夾帶）")
+            seen_top.add(key)
+            return True
+        if key.lower().rstrip("s") in {k.rstrip("s") for k in _TOP_KEYS}:
+            # 兩邊都要去尾綴：原本只把收到的 key 去掉尾綴去比對複數名單，結果 hypothesis_ref
+            #（少一個 s，最常見的打錯法）比不中、靜默通過——反例 R3-D3 第一次就把它抓出來。
+            problems.append(f"頂層欄名 {key!r} 疑似 {key.lower().rstrip('s')}: 打錯（大小寫或單複數），"
+                            "不視為未填，避免整張卡被靜默判成不適用")
+            return True
+        return False
+
+    for raw in lines:
+        if not inside:
+            if not raw[:1].isspace() and ":" in raw:
+                key = raw.split(":", 1)[0].strip()
+                if top_level(key):
+                    if key == "hypothesis_refs":
+                        inside = True
+                        # F-06：範本這一行的行尾說明註解是發行的樣子，註解不是值，在這裡剝掉。
+                        rest = _strip_yaml_comment(raw.split(":", 1)[1])
+                        if rest and rest != "[]":
+                            problems.append(f"hypothesis_refs 不是清單寫法：{rest[:60]!r}")
+                    elif key == "prereg_matrix_ref":
+                        prereg = _strip_yaml_comment(raw.split(":", 1)[1]).strip('"\'')
+            continue
+        if raw and not raw[0].isspace():
+            inside = False
+            current = None  # R3-D2：清單外的頂層行不得讓子欄位掛到上一筆去
+            if ":" in raw:
+                key = raw.split(":", 1)[0].strip()
+                if key in ("record_id", "revision_ref", "status_ref", "historical_only"):
+                    problems.append(f"{key}: 縮排不合格（它是 hypothesis_refs 的子欄位，必須縮在清單下面），"
+                                    "不沿用上一筆，避免畸型 YAML 換到豁免")
+                elif top_level(key) and key == "prereg_matrix_ref":
+                    prereg = _strip_yaml_comment(raw.split(":", 1)[1]).strip('"\'')
+            continue
+        body = raw.strip()
+        if not body or body.startswith("#"):
+            continue
+        if body.startswith("- "):
+            current = {}
+            refs.append(current)
+            body = body[2:].strip()
+        if ":" not in body:
+            problems.append(f"hypothesis_refs 內無法理解的行：{body[:60]!r}")
+            continue
+        key, value = body.split(":", 1)
+        if key not in ("record_id", "revision_ref", "status_ref", "historical_only"):
+            problems.append(f"hypothesis_refs 出現未知欄位 {key!r}")
+            continue
+        if current is None:
+            current = {}
+            refs.append(current)
+        if key in current:
+            # R2-M04：重複鍵原本靜默被後者覆寫——同一筆出現兩個 status_ref 時，讀的人看到的是最後一個。
+            problems.append(f"hypothesis_refs 出現重複欄位 {key!r}（不得靠後者覆蓋前者）")
+            continue
+        # R3-D9：子行也剝行尾註解。發行範本的四條 sub-line 每一條都附說明註解，照範本教的
+        #        「拿掉 #」啟用後，record_id 變成 "F001   # 上層紀錄的自有 ID…" → exit 2 查無；
+        #        historical_only 同寫法 → exit 1 叫使用者去填同一個會被擋的值。
+        #        <path>#<sha> 的 # 前面沒有空白，_strip_yaml_comment 只切 \s+#，不會被砍斷。
+        if key == "historical_only":
+            _hv = _strip_yaml_comment(value).strip('"\'')
+            # 值域守門要放在解析路上，不能只放在漂移那條分支：原本 historical_only: yes 在
+            # 兩邊狀態相同時被當成「非歷史」直接過關，等於把豁免開給寫錯值的人（宣稱的防線
+            # 不在執行路上）。範本只教 true／false，其餘一律無法判斷（exit 2）。
+            if _hv not in ("true", "false"):
+                problems.append(f'historical_only 只能是 "true" 或 "false"（收到 {_hv!r}）：'
+                                "無法判斷這筆引用是當前依賴還是歷史佐證")
+                continue
+        current[key] = _strip_yaml_comment(value).strip('"\'')
+    return refs, prereg, problems
+
+
+_MATRIX_PLACEHOLDERS = {"tbd", "todo", "待填", "（待填）", "(待填)", "（樣本）", "(樣本)",
+                        "xxx", "n/a", "na", "無", "占位"}
+
+
+def _is_placeholder_line(line: str) -> bool:
+    """整行是不是佔位原文（不構成事前判別）。
+
+    兩類：黑名單短詞，或**範本自己發行的尖括號提示語**（`templates/exp.md` 每個佔位欄都是
+    `<…>`，照範本一字未改的卡原本會被判成有內容而 exit 0）。只比整行，句中出現尖括號不算。
+    """
+    t = line.strip()
+    return t.lower() in _MATRIX_PLACEHOLDERS or (len(t) > 2 and t.startswith("<") and t.endswith(">"))
+
+
+def _matrix_content_problems(text: str, label: str, require_heading: bool = True) -> list[str]:
+    """判「事前判別對照」有沒有實質內容。這是**非空檢查**，不是品質檢查：
+
+    一個有意義的一行就過、湊字也過——本入口不裁定預測的科學品質（協定與 self-check 同此界限，
+    不設最低字數：門檻是拍腦袋數值，仍能湊字過關）。R3-M4／G-05 補的是另一頭：明確占位符
+    （TBD／（樣本）／（待填））與範本發行的尖括號提示語一律擋（見 `_is_placeholder_line`），
+    且 self-check 不得再拿占位符當綠燈案例。
+    """
+    contents: list[str] = []
+    seen = not require_heading
+    for ln in text.splitlines():
+        if not seen:
+            seen = ln.strip().startswith("## 事前判別對照")
+            continue
+        if require_heading and ln.startswith("#"):
+            break
+        if ln.strip() and set(ln.strip()) - set("|-: #"):
+            contents.append(ln.strip())
+    if not contents:
+        return [f"{label} 不存在或只有標題——兩處都沒有內容就是缺事前判別"]
+    if all(_is_placeholder_line(c) for c in contents):
+        return [f"{label} 的內容只有占位符（{contents[:3]}）——占位符不構成事前判別"]
+    return []
+
+
+def _hypothesis_check(project: Path, exp_card: Path) -> int:
+    """只判機械旁證：紀錄查得到、status 非空、快照可 checkout 回讀且 blob 雜湈相符、狀態與快照同源。
+
+    不裁定科學主張的重要性或正確性——那是呼叫端與審查席的事。
+    exit 0 只在每個 ref 全部合格；任何不符 → 1；任何缺件／讀不到／格式不合格 → 2（unknown）。
+    """
+    def report(status: str, code: int, refs: list[dict], mismatches: list[str], unknowns: list[str],
+               declared: int = 0) -> int:
+        # R2-M03：本入口零呼叫者、不在任何放行路上，欄位不得掛 gate 之名。
+        # G-02：把「驗到什麼強度」寫進輸出，別讓呼叫端把 exit 0 讀成機械強制。
+        #         verification_passed 只說「機械旁證都過」，是否放行由消費它的呼叫端自己決定並綁卡 digest。
+        # R2-M02／R3-G01：歷史可重現與現行依賴合格是兩件事；歷史用途的引用一律拿不到當前資格。
+        # R3-M6：本入口原先不輸出任何可綁定的身份，卻在註解宣稱「由呼叫端綁卡 digest」——
+        #        補上卡的路徑與雜湈、專案與 HEAD，讓綁定至少成為可能。
+        #        ponytail: 仍無呼叫者會去核對這些欄；上限＝被動可稽核，升級路徑＝消費點接上時強制要求傳回 digest。
+        try:
+            _head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   timeout=10).stdout.decode().strip() or None
+        except (OSError, subprocess.TimeoutExpired):
+            _head = None
+        try:
+            _exp_sha = hashlib.sha256(exp_card.read_bytes()).hexdigest()
+        except OSError:
+            _exp_sha = None
+        print(json.dumps({
+            "status": status,
+            "verification_passed": code == 0 and status == "PASS",
+            "nothing_was_checked": status == "NOT_APPLICABLE",
+            "historical_integrity_passed": bool(refs) and len(refs) == declared,
+            "current_dependency_eligibility_passed": bool(refs) and all(
+                r.get("current_dependency_eligible") for r in refs),
+            "formal_handoff_allowed": False,
+            "enforcement_layer": "structure_only",
+            "exp_path": str(exp_card),
+            "exp_sha256": _exp_sha,
+            "project": str(project),
+            "head": _head,
+            "refs": refs,
+            "mismatches": mismatches,
+            "unknowns": unknowns,
+            "scope": "本入口只判機械旁證：紀錄查得到、status 非空、revision_ref 可回讀且 blob 相符、"
+                     "status_ref 與 revision_ref 同源、快照狀態與 HEAD 現行紀錄一致、現行內容與快照位元組比對。"
+                     "不裁定科學主張的重要性或正確性；也不判斷 status 本身是不是能支撐結論的狀態"
+                     "（各專案狀態詞表不同，無機械依據可判，引用已反駁假說與否屬審查席判定）。"
+                     "NOT_APPLICABLE 是卡的自我宣稱：本入口無法分辨「真的不依賴假說」與「為了過關把欄位與"
+                     "判別段一起刪掉」，該判斷屬審查席。"
+                     "「## 事前判別對照」那關是**非空檢查**（含拒絕明確占位符），不是品質檢查。"
+                     "enforcement_layer=structure_only：退出碼只證明結構驗證這一層，"
+                     "程序消費與機械強制都還沒有證據。"
+                     "formal_handoff_allowed 恆為 False——接收端支援與最新有效授權屬呼叫端責任。"
+                     "exit 0＝全部合格；1＝有宣稱與實況不符；2＝缺件或無法判斷（unknown）。",
+        }, ensure_ascii=False))
+        return code
+
+    if not project.is_dir():
+        return report("PROJECT_UNREADABLE", 2, [], [], [f"--project 不是目錄：{project}"])
+    try:
+        card_text = exp_card.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return report("CARD_UNREADABLE", 2, [], [], [f"讀不起來 EXP 卡：{exp_card}"])
+
+    # 判別對照段要看內文，不能連 frontmatter 一起看：範本那一列的說明本身就寫著那個標題，
+    # 照整張卡找會被範本註解騙過（留空也以為有事前判別）。
+    _lines = card_text.splitlines()
+    _body_start = 0
+    if _lines and _lines[0].strip() == "---":
+        _body_start = next((i for i, ln in enumerate(_lines[1:], 1)
+                            if ln.strip() == "---"), len(_lines)) + 1
+    body_text = "\n".join(_lines[_body_start:])
+    refs, prereg, problems = _hypothesis_refs(card_text)
+    unknowns = list(problems)
+    bad: list[str] = []
+    declared = len(refs)
+    if not refs:
+        if problems:
+            # 解析本身失敗（沒有 frontmatter、值不是清單寫法）不是「不依賴假說」，不得順勢回 exit 0
+            return report("UNKNOWN", 2, [], bad, unknowns)
+        # F-05：範本教「不依賴假說的卡 SHALL 留空（validator 不擋）」。留空、也沒有事前判別對照的卡
+        #      本來就沒有可驗的東西，回 unknown 會在消費點接上去那天把合法探索卡一起擋死。
+        #      「該不該填」是判斷不是機械事實，屬審查席；本入口只報不適用。
+        if (prereg not in (None, "", '""', "''")) or ("## 事前判別對照" in body_text):
+            unknowns.append("hypothesis_refs 為空或仍是範本註解（未啟用），但卡有「## 事前判別對照」段或 "
+                            "prereg_matrix_ref：有判別預測卻沒有假說引用，缺這些欄就是 unknown")
+            return report("UNKNOWN", 2, [], bad, unknowns)
+        return report("NOT_APPLICABLE", 0, [], bad, unknowns)
+
+    checked: list[dict] = []
+    for entry in refs:
+        missing = [k for k in ("record_id", "revision_ref", "status_ref") if not entry.get(k)]
+        if missing:
+            unknowns.append(f"一筆 hypothesis_ref 缺欄 {missing}")
+            continue
+        record_id = entry["record_id"]
+        rows: dict = {"record_id": record_id}
+        hits = _resolve_record(project, record_id)
+        if not hits:
+            unknowns.append(f"record_id {record_id!r} 在專案實際存在的紀錄裡查無"
+                            "（專案文件宣稱有某層不代表可用）")
+            continue
+        if len(hits) > 1:
+            unknowns.append(f"record_id {record_id!r} 同時命中 {len(hits)} 份紀錄，身分不唯一")
+            continue
+        rows["record_file"] = str(hits[0].relative_to(project)).replace("\\", "/")
+        snapshot = _check_snapshot(project, entry["revision_ref"], bad, unknowns, f"{record_id} 的 revision_ref")
+        if snapshot is None:
+            continue
+        commit, rel_path, _sha = snapshot
+        rows["revision_commit"] = commit[:12]
+        rows["revision_path"] = rel_path
+        # R2-M01／F-02：快照必須就是 record_id 解析出的那份紀錄本身。原本兩者從不比較，可以把快照指到
+        #              任何 commit 的任何檔案，湊出與現行紀錄相同的 status，讓下面的漂移檢查永不觸發。
+        # ponytail: 只比對當下路徑，不支援紀錄更名後沿用舊快照（本專案無更名機制）；
+        #           升級路徑＝研究專案提供紀錄沿革表後，改查沿革允許的舊路徑。
+        if rel_path != rows["record_file"]:
+            bad.append(f"{record_id} 的快照不是該紀錄本身（快照 {rel_path} ≠ 紀錄 {rows['record_file']}）："
+                       "revision_ref 必須指向 record_id 解析出的那份紀錄")
+            continue
+        try:
+            snap_blob = _git_blob(project, commit, rel_path)
+        except subprocess.TimeoutExpired:
+            unknowns.append(f"{record_id} 重讀快照逾時")
+            continue
+        snap_status, snap_ident, snap_problems = (
+            _frontmatter_fields(snap_blob.decode("utf-8", "replace")) if snap_blob else (None, None, []))
+        unknowns.extend(f"{record_id} 的快照 {p}" for p in snap_problems)
+        if not snap_status:
+            bad.append(f"{record_id} 的快照沒有非空 status 欄")
+            continue
+        rows["snapshot_status"] = snap_status
+        status_match = _SNAPSHOT_STATUS.match(entry["status_ref"])
+        if not status_match:
+            unknowns.append(f"{record_id} 的 status_ref 不合格：必須是 <與 revision_ref 同一 commit>"
+                            "/<同 path>#<blob SHA-256>/status")
+            continue
+        if (status_match.group(1), status_match.group(2), status_match.group(3)) != (commit, rel_path, _sha):
+            bad.append(f"{record_id} 的 status_ref 與 revision_ref 不同源（commit 不同即狀態與判讀不同源）")
+            continue
+        # R3-C1／R3-G07：「現行狀態」原本讀工作樹，快照讀 git blob——兩個信源。HEAD 是 refuted 時
+        #                只改工作樹為 confirmed、不 commit，漂移檢查就整條消失（實測 exit 0）。
+        #                同一路徑讀 HEAD blob 後，「現行」也有一個可比對的固定身份；symlink 逸出專案根
+        #                這條路徑同時消失（git 只認 repo 內路徑）。未 commit → 無可比對基準，報 unknown。
+        try:
+            cur_blob = _git_blob(project, "HEAD", rows["record_file"])
+        except subprocess.TimeoutExpired:
+            unknowns.append(f"{record_id} 讀 HEAD 現行紀錄逾時")
+            continue
+        if cur_blob is None:
+            unknowns.append(f"{record_id} 的現行紀錄不在 HEAD（未 commit 或不在版本控制），無可比較基準；"
+                            "不得用工作樹內容頂替，否則改檔不 commit 就能洗白漂移")
+            continue
+        cur_status, cur_ident, cur_problems = _frontmatter_fields(cur_blob.decode("utf-8", "replace"))
+        unknowns.extend(f"{record_id} 的現行紀錄 {p}" for p in cur_problems)
+        if cur_status is None:
+            bad.append(f"{record_id} 的現行紀錄沒有非空 status 欄，無法判斷狀態是否已變")
+            continue
+        rows["current_status"] = cur_status
+        # G-04：record_id 原本只由檔名 glob 推導，檔內 id 從不核對——檔名與真實紀錄身分可以不同源。
+        #      只在紀錄真的有 id 欄時核對（已支援的 Finding 格式）；查無 id 欄不猜、不擋。
+        for _lbl, _ident in (("快照", snap_ident), ("現行紀錄", cur_ident)):
+            if _ident and _ident != record_id:
+                bad.append(f"{record_id} 的{_lbl}檔內 id 是 {_ident!r}，與引用的 record_id 不一致"
+                           "（檔名與紀錄身分不同源，可能指到別份紀錄）")
+        # G-03／S-02：狀態字串相同不等於內容相同。同一把尺順手比位元組身份，不同就標 revision_drift
+        #            交既有 Audit 判——不自動判假說失效，也不宣稱判了語義。
+        same_bytes = hmac.compare_digest(hashlib.sha256(cur_blob).hexdigest(), _sha)
+        rows["content_matches_snapshot"] = same_bytes
+        if not same_bytes:
+            rows["revision_drift"] = ("現行紀錄與快照位元組不同（狀態可能仍相同）：內容、適用條件或證據已演進，"
+                                      "是否影響依賴交既有 Audit 判")
+        # R2-M02／R3-G01：歷史可重現 ≠ 現行依賴合格。原本 historical_only 只在「狀態不同」時才被讀，
+        #                所以 historical_only: true 且兩邊狀態相同（都 confirmed）時 eligibility 仍是 true，
+        #                直接違反範本 templates/exp.md「歷史佐證不支撐當前主張」。用途先在每筆上判一次，
+        #                歷史用途一律拿不到當前資格，不論狀態是否相同。
+        is_historical = entry.get("historical_only") == "true"
+        rows["reference_purpose"] = "historical" if is_historical else "current"
+        rows["snapshot_matches_current_status"] = cur_status == snap_status
+        rows["current_dependency_eligible"] = (not is_historical) and (cur_status == snap_status)
+        if cur_status != snap_status:
+            drift = f"快照 {snap_status} → 現行 {cur_status}"
+            rows["status_drift"] = drift
+            # 填 hypothesis_refs＝這張卡當前依賴該假說；引用過期狀態還放行，等於讓已被反駁的
+            # 假說用正確歷史雜湈繼續支撐新確認性主張。只有卡自己宣告 pure 歷史 as-run 佐證才不擋。
+            # ponytail: historical_only 由卡作者自宣，本入口不驗其真偽（無可信時序來源可查）；
+            #           誰有資格這樣宣稱屬審查席判定。升級路徑＝研究專案提供狀態變更時序入口後改讀該入口。
+            # 值域與範本一致：範本只教 true，程式就不偷偷多收 TRUE／yes／1（三席同點此裂）。
+            if not is_historical:
+                bad.append(f"{record_id} 引用的狀態不是現行狀態（{drift}）："
+                           "要撐當前主張請改指現行紀錄的快照；只作歷史 as-run 佐證請填 historical_only: true")
+        checked.append(rows)
+
+    if prereg is None:
+        unknowns.append("缺 prereg_matrix_ref 欄")
+    elif prereg in ("", '""', "''"):
+        # R2-M04：只有標題、內文是空的段不能算有事前判別——一個標題就換到過關等於沒有把關。
+        unknowns.extend(_matrix_content_problems(body_text, "「## 事前判別對照」段"))
+    else:
+        got = _check_snapshot(project, prereg, bad, unknowns, "prereg_matrix_ref")
+        # R3-D11／G-05：這條路原本只驗 blob 存在與雜湈，內容從不讀——把 prereg_matrix_ref 指到一份
+        #              與判別無關的已 commit 檔案就能整段繞過（實測 exit 0 PASS）。讀 blob 做非空檢查。
+        if got is not None:
+            try:
+                _pblob = _git_blob(project, got[0], got[1])
+            except subprocess.TimeoutExpired:
+                _pblob = None
+            if _pblob is None:
+                unknowns.append("prereg_matrix_ref 的快照內容讀不起來，無法確認其中有無判別內容")
+            else:
+                unknowns.extend(_matrix_content_problems(
+                    _pblob.decode("utf-8", "replace"), "prereg_matrix_ref 指向的外部快照",
+                    require_heading=False))
+
+    if bad:
+        return report("MISMATCH", 1, checked, bad, unknowns, declared)
+    if unknowns:
+        return report("UNKNOWN", 2, checked, bad, unknowns, declared)
+    return report("PASS", 0, checked, [], [], declared)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1168,7 +2219,23 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     p.add_argument("--save", action="store_true", help="把輸出另存成 <run>/check-NN.txt（自動編號、永不覆寫舊檔）")
+    p = sub.add_parser("contract-check", help="原型：只核對核准本機契約 bytes；來源與相容性未知")
+    p.add_argument("--contract", required=True, type=Path)
+    p.add_argument("--contract-id", required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--claimed-sha256", help="交接方聲稱值；不能取代內建核准基準")
+    p.add_argument("--source-repo", type=Path)
+    p.add_argument("--source-commit")
+    p.add_argument("--source-path")
+    p = sub.add_parser("hypothesis-check", help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、狀態與快照同源")
+    p.add_argument("--project", required=True, type=Path, help="研究專案根（紀錄與 git 所在）")
+    p.add_argument("--exp", required=True, type=Path, help="要驗的 EXP-NN.md 卡本體")
     ns = ap.parse_args(argv)
+    if ns.cmd == "contract-check":
+        return _prototype_contract_check(ns.contract, ns.contract_id, ns.version, ns.claimed_sha256,
+                                         ns.source_repo, ns.source_commit, ns.source_path)
+    if ns.cmd == "hypothesis-check":
+        return _hypothesis_check(ns.project, ns.exp)
     # 寫入端也要同一套解析，否則從別的目錄打 ``--run <goal 名>`` 會在脚下生出野生的 ./<goal 名>/ledger.jsonl
     ns.run = _resolve_run(ns.run, getattr(ns, "cwd", None) or Path.cwd())
 

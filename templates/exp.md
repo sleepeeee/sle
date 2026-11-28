@@ -31,6 +31,12 @@ status: pending                   # pending | running | done | failed | aborted
 mode: exploratory                 # exploratory | confirmatory —— 深度分級（六問全過或僅①②）見 skills/exp/SKILL.md 設計站
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
 supports_findings: []             # 佐證哪些 F-NNN；sle 無 claims 層，Finding 即決策層；n<3（tentative）SHALL 為空
+hypothesis_refs: []               # 重要科學假說適用時 SHALL 填，每筆三欄（見下）；缺任欄或缺 prereg_matrix_ref → validator 回 unknown。validator 只回報資格（exit 0 合格／1 宣稱與實況不符／2 缺件或無法判斷），是否放行由呼叫端與審查席決定——本範本不宣稱它會阻止任何事（它目前不在任何放行路上）。沿用該專案**實際存在並被使用**的假說紀錄類型，MUST NOT 新建平行庫；專案標準文件定義了某層不代表它可用——目錄、實例、驗證器三者都實測存在才算，缺任一就改用實際承載假說的紀錄並在卡上寫明缺口。一般工程、只比較方法效能、未驗重要科學假說且不主張機制／因果的確認性實驗及純探索 SHALL 留空，並連同卡內「## 事前判別對照」段一起刪掉（該段只對重要科學假說適用；留著它等於宣稱有判別預測）（validator 回 not_applicable、exit 0；留空卻同時留著「## 事前判別對照」段或填了 prereg_matrix_ref → unknown，那代表你有判別預測卻沒有假說）。「該不該填」由審查席判，不是 validator 判。
+  # - record_id: ""               # 上層紀錄的 ID（≤96 字元，無 / . 空白）：validator 只在 `.rsx/findings`、`.rsx/claims`、`.rsx/knowledge` 三個目錄裡找同名檔（如 Finding 卡的 F-NNN、知識卡的 REF-… 檔名；原生 Claim 層經實測確存在時才用它的 ID 格式）。放在別處的紀錄它查不到（會回 unknown），目前沒有覆寫目錄的旗標——ponytail: 上限＝專案自有紀錄層要支援得先加覆寫入口，有人真的這樣用才加。與實際格式不符或查無此紀錄 → validator 回 unknown，等於自創平行編號
+  #   revision_ref: ""            # 不可變快照：<完整 commit SHA>/<repo-relative path>#<blob SHA-256>；須能 checkout 回讀；填分支名或 HEAD 視為可變 → unknown
+  #   status_ref: ""              # 同快照狀態：<與 revision_ref 同一 commit>/<同 path>#<blob SHA-256>/status；commit 不同即狀態與判讀不同源 → validator 回 mismatch（exit 1，不是 unknown）；快照還必須就是 record_id 那份紀錄本身，指到別的檔案會被擋
+  #   historical_only: ""         # optional：填 true＝這筆只作歷史 as-run 佐證，不撐當前主張。快照與現行狀態不同時，只有填 true 才不擋（yes／1 不算，值域不比範本寬）；不填而狀態已變 → validator 回 mismatch（填了 hypothesis_refs 就是當前依賴）。不擋不等於合格：該筆的 current_dependency_eligible 仍是 false——歷史可重現與現行依賴合格是兩件事，別把 exit 0 讀成可以拿去撐當前主張。誰有資格這樣宣稱由審查席判定，validator 不驗其真偽（本機無可信時序來源可查），但它 SHALL 照常輸出兩個狀態讓審查者看得見。validator 也不判斷 status 本身是不是能支撐結論的狀態（各專案狀態詞表不同，無機械依據）——引用一個已反駁的假說對不對，屬審查席判定
+prereg_matrix_ref: ""             # 上方「事前判別對照」內嵌本卡時留空；另存於等效正式紀錄時引用其固定快照，格式同 revision_ref
 integrated_in: ""                 # optional：ship 收尾實驗彙整的幂等標記（AI 回寫，回填目標 change name；user 不用管）
 prereg:                           # mode: confirmatory 開卡時 SHALL 填齊三欄；缺任一 → 自動降 exploratory 並明示
   primary_metric: ""              # SHALL == 同資料夾 config.yaml 的 primary_metric
@@ -38,7 +44,12 @@ prereg:                           # mode: confirmatory 開卡時 SHALL 填齊三
   stop_rule: ""
 repro:                            # 跑實驗時 AI 順手擷取代填，人零成本；MUST NOT 留白待事後補
   code_commit: ""                 # git rev-parse HEAD（跑實驗當下）
-  data_version: ""                # hash 策略：合成 = hash(生成參數+seed)；真實 <1GB = 逐檔 sha256 聚合；≥1GB = 檔名+size manifest hash
+  data_version: ""                # 資料識別碼。填什麼由 data_version_kind 決定，兩欄一起讀才有意義
+  data_version_kind: ""           # synthetic-params｜per-file-sha256｜name-size-manifest｜unknown
+                                   # synthetic-params ＝ hash(生成參數+seed)：只證明「宣稱生成的是哪一份」，同 seed 不等於內容逐字相同（取決於生成器版本與實作），MUST NOT 當可信內容校驗
+                                   # name-size-manifest ＝ 檔名+size 聚合（≥1GB 用）：只證明資料組成，改一個位元組看不出來，MUST NOT 當可信內容校驗
+                                   # per-file-sha256 ＝ 逐檔內容雜湈聚合（<1GB 用）：唯一可作為內容校驗的 kind；要宣稱資料未被篡改或跨機可重現，只有這條夠
+                                   # 舊卡兩欄皆缺失 ＝ unknown：MUST NOT 追溯補標成任一 kind（那等於替歷史資料偽造校驗資格），需要校驗就重取
   seeds: []                       # 清單，與 runs 一一對應
   env_lock: results/env.txt       # pip freeze + CUDA 版本；指標路徑，不內嵌內容
 runs: []                          # 每 run 一項：{seed, primary_metric 值, 其他 metrics}；SHALL 全記（長度 ≥ seeds 長度，禁挑 seed）
@@ -54,6 +65,9 @@ created: <YYYY-MM-DD>
 
 ## 設定（與 baseline 的 diff）
 <只寫差異；全 config 在同資料夾 config.yaml>
+
+## 事前判別對照（重要科學假說的確認性驗證或重要機制／因果驗證適用）
+<看結果前記在此處，或引用固定版本的等效正式紀錄；保留各假說在條件下的可測方向／範圍及假說關係、觀測與不確定度、最有辨識力的觀測、反例與負控制、結果→決策。列量測鏈、精度／噪聲、隨機與共同系統誤差、獨立單位／樣本數、檢定力及混淆；未知標 unknown。列實驗選擇的決策影響、資訊價值、可行性、成本／風險；所有規劃觀測均同預測或完整設計下不可測的差異標不可區分，另定實驗或保留邊界。看過結果才形成的預測標 exploratory，另立事前確認，不回填；本對照或引用隨 prereg 固定，完成後同 prereg 凍結；固定版本與 commit 順序不單獨證明實際事前未看結果，須有可信時序證據，缺證標 unknown。一般工程、只比較方法效能、未檢驗重要科學假說且不主張機制／因果的確認性實驗及純探索可不填；不得用探索標籤規避重要機制／因果主張適用 gate；參見 sle:exp 設計站。>
 
 ## 結果（關鍵數字表）
 <mean±std（n≥3）+ confidence 標籤，**std 要註明 ddof=0 或 1**；引用 prereg 外指標必標 exploratory；n≤5 做成對比較時另列兩組原始點列與逐 seed 差值>
@@ -87,7 +101,7 @@ notes: ""
 
 ## 規則
 
-1. **永不刪、答完凍結**：放棄的實驗標 `aborted`，MUST NOT 刪檔。卡被回答後（`done`／`failed`／`aborted`）`prereg`、`config.yaml`、結果欄（`runs`／結果表／觀察）MUST NOT 再改，要試新變體開新卡；例外是 `integrated_in`、`supports_findings`／`next` 引用回填、純錯字訂正。
+1. **永不刪、答完凍結**：放棄的實驗標 `aborted`，MUST NOT 刪檔。卡被回答後（`done`／`failed`／`aborted`）准凍結的欄位與例外，**以 `skills/exp/SKILL.md` 第 4 步「卡凍結」為唯一正本**，本範本不重列（兩處曾各寫一份並已分岔：這裡多凍結「觀察」、SKILL 沒列）。
 2. **一實驗一資料夾**：`EXP-NN_<slug>/`（`EXP-NN.md`＋`config.yaml`＋`results/`）；`results/` 是重產物（checkpoint／曲線／env.txt）SHALL gitignore，卡本體進 git。
 3. **n<3 標 `tentative`**：`supports_findings` SHALL 為空、MUST NOT 在對話中當確認性結論陳述；exploratory 結果 MUST NOT 升格為確認性主張。
 4. **repro 由 AI 跑實驗當下代填**，MUST NOT 事後補；`data_version` 依資料量級選 hash 策略（見欄位註解）。

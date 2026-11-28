@@ -13,6 +13,11 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 - 適用研究 goal 的接收者，以及在本對話直接做研究的人；一般開發任務誤載入時忽略。
 - 與 goal 衝突時 goal 的授權、禁令、題目、完成條件優先；本技能不擴張 goal 沒核准的範圍。goal 禁用外部審查臂，該題結論標 exploratory 並註明無法取得審查。固定句在範圍型題的解讀見「範圍型題」第 7 點。
 
+
+## 科研假說生命週期（啟用已核准契約時）
+
+形成正式交接、宣告重要假說結論或升格確認性主張前，SHALL 先讀 [references/hypothesis-lifecycle-ops.md](references/hypothesis-lifecycle-ops.md) 並照該檔第一節跑 `contract-check` 核對隨版契約正本；未讀該檔不得宣稱已遵循。缺來源、固定 ref／path 未配置、接收端不相容或最新授權不可核實時標 unknown，停止依賴此契約的正式交接並保留合法舊路由。本機 hash 或 ledger PASS 不證明遠端 ref、宿主支援、授權或科學正確。一般工程與無新增語義的單純重現不受影響。
+
 ## 審查與路線關閉
 
 1. **主張被依賴前先過 review。** 任何會被後續工作或他題依賴的主張，先跑 `/sle:review`，所有要求席位 `PROCEED` 且無未處置 blocking finding 才可用。`USER_FOCUS` 要寫明審的是科研主張不是程式 diff：量綱與邊界、機制到觀測量的映射、樣品 identity 與獨立 n、不確定度與統計規則、確認性資格、負控制資格、競爭假設有沒有被公平檢驗；並要求審查者實讀原始證據。沒帶這些的 `PROCEED` 不能放行科研結論。
