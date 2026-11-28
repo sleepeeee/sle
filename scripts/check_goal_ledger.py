@@ -1343,16 +1343,30 @@ def _self_check() -> int:
             c4, s4 = rev("HEAD"), blobsha("HEAD")
             code, rep = _hc("--project", str(proj), "--exp",
                             str(mkcard(d2, good_ref.replace(c1, c4).replace(s1, s4))))
-            # 只斷「不得拿到 exit 0」與兩個 *_passed 為 False：讀不起來的 frontmatter 由呼叫端
-            # 分級成 MISMATCH（快照沒有非空 status 欄）而不是 UNKNOWN。兩者都擋、都不宣稱通過，
-            # 差在退出碼語意（该去修宣稱 vs 该去補件），不在本輪範圍，已記進 dispositions。
-            assert code != 0 and rep["verification_passed"] is False, ("沒有收尾 --- 的紀錄不得拿到 exit 0", rep)
+            # 條目六（終驗 r4 推翻我原本的判斷後改的斷言）：解析失敗必須走 unknown，不得冒充
+            # 「宣稱與實況不符」——舊行為會产出「快照沒有非空 status 欄」這句與輸入相反的話。
+            assert code == 2 and rep["status"] == "UNKNOWN", ("解析失敗必須走 unknown，不得冒充宣稱不符", rep)
             assert any("沒有收尾的 ---" in u for u in rep["unknowns"]), rep
+            assert not rep["mismatches"], ("解析失敗不得产出與輸入相反的 mismatches 訊息", rep)
             assert rep["historical_integrity_passed"] is False, rep
             assert rep["current_dependency_eligibility_passed"] is False, rep
             (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
             assert gitb(*ident2, "add", "-A") == 0
             assert gitb(*ident2, "commit", "-q", "-m", "restore clean card after unclosed-fence case") == 0
+            assert blobsha("HEAD") == s1
+            # 條目六的另一側：快照完好、只有現行紀錄解析失敗。快照側先 continue，所以這條
+            # 一定要單獨存在——否則撤掉現行紀錄側的守門也不會紅。
+            (proj / rel).write_text("---\nid: F001\nstatus: confirmed\ntitle: 樣本假說\n"
+                                    "# F001\n\n現行紀錄的欄位區沒有收尾界定線。\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "current record without closing fence") == 0
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("現行紀錄解析失敗必須走 unknown", rep)
+            assert any("現行紀錄 frontmatter 沒有收尾的 ---" in u for u in rep["unknowns"]), rep
+            assert not rep["mismatches"], ("現行紀錄解析失敗不得产出「沒有非空 status 欄」", rep)
+            assert rep["historical_integrity_passed"] is False, rep
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "restore clean card after current-side fence case") == 0
             assert blobsha("HEAD") == s1
             # 卡片側同族（終驗 r3 實測：縮排藏第二塊 hypothesis_refs／prereg_matrix_ref → exit 0、
             # unknowns 空、那塊從未被驗）。與紀錄側的縮排守門同一做法，不讓它靜默變成「沒這塊」。
@@ -1409,6 +1423,9 @@ def _self_check() -> int:
             code, rep = _hc("--project", str(proj), "--exp",
                             str(mkcard(d2, "hypothesis_refs: []\n" + commented)))
             assert code == 2 and rep["status"] == "UNKNOWN", rep
+            # N-2（終驗 r4）：零筆引用被核對過，就必須誠實說「什麼都沒驗」。
+            # 舊行為只在 NOT_APPLICABLE 時回 True，最需要這句話的場合反而回 False。
+            assert rep["nothing_was_checked"] is True, ("refs 為零筆卻說有驗過（N-2）", rep)
             # 事前判別兩處都沒有 → unknown
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref, section=False)))
             assert code == 2 and any("事前判別" in u for u in rep["unknowns"]), rep
@@ -2134,7 +2151,10 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
         print(json.dumps({
             "status": status,
             "verification_passed": code == 0 and status == "PASS",
-            "nothing_was_checked": status == "NOT_APPLICABLE",
+            # N-2（終驗 r4）：原本只在 NOT_APPLICABLE 時才誠實說「什麼都沒驗」。refs 為零筆時
+            # （解析失敗、或根本沒有可驗的引用）同樣是沒有任何東西被驗過，最需要這句話的場合
+            # 反而回 False。定義：沒有任何一筆引用被實際核對過。
+            "nothing_was_checked": status == "NOT_APPLICABLE" or not refs,
             # 終驗者實測：status=UNKNOWN 時這兩欄仍可為 true，只看欄位的消費者就把「無法判斷」讀成
             # 「那一維過了」（與 R3-C3 同一家族，只是走 unknowns 這條路）。UNKNOWN 一律回 false：
             # 沒驗到的維度沒有資格宣稱通過。MISMATCH／PASS 照舊逐維屬實，保留 R3-G01 的兩維區分。
@@ -2236,6 +2256,13 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
             _frontmatter_fields(snap_blob.decode("utf-8", "replace")) if snap_blob else (None, None, []))
         unknowns.extend(f"{record_id} 的快照 {p}" for p in snap_problems)
         if not snap_status:
+            # 條目六（終驗 r4 推翻主駕駛原本的判斷）：解析失敗時 status 也是 None，原本一律記
+            # bad「快照沒有非空 status 欄」——那句話與輸入相反（檔裡其實有 status: confirmed，
+            # 只是無法定界），三種不同原因塌縮成同一句，違反正本 hypothesis-lifecycle-ops.md
+            # 對 exit 1 的定義（只列狀態漂移／快照不同源／欄位重複），誤判會驅動錯誤的作廢連鎖。
+            # 有解析問題＝無法判斷，走上面已記進 unknowns 的那條路，不另立機制。
+            if snap_problems:
+                continue
             bad.append(f"{record_id} 的快照沒有非空 status 欄")
             continue
         rows["snapshot_status"] = snap_status
@@ -2263,6 +2290,9 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
         cur_status, cur_ident, cur_problems = _frontmatter_fields(cur_blob.decode("utf-8", "replace"))
         unknowns.extend(f"{record_id} 的現行紀錄 {p}" for p in cur_problems)
         if cur_status is None:
+            # 同條目六：解析失敗（例如 frontmatter 沒有收尾 ---）不得冒充「宣稱與實況不符」。
+            if cur_problems:
+                continue
             bad.append(f"{record_id} 的現行紀錄沒有非空 status 欄，無法判斷狀態是否已變")
             continue
         rows["current_status"] = cur_status
