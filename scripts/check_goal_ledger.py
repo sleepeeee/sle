@@ -1661,6 +1661,70 @@ def _self_check() -> int:
             (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
             assert gitb(*ident2, "add", "-A") == 0
             assert gitb(*ident2, "commit", "-q", "-m", "restore clean card after padding case") == 0
+            # ── 第 2 輪席位二 M-03／M-04／M-07：三條防線在 HEAD 上是「變異掉它 self-check 仍全綠」的，
+            #    也就是防線可以無聲消失。這一段把它們反向釘住，逐條用真實攻擊跑。
+            # M-03：紀錄內容演進但狀態不變。原本只寫進 revision_drift 回報欄，bad／unknowns 從不讀它，
+            #       把上面的位元組比對改成永遠相同也測不到——零斷言背書。現在走 unknown。
+            (proj / rel).write_text(card0 + "\n新增一條證據：n=20 成對比較完成，兩組差 3.1 秒。\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "record content evolved, status unchanged") == 0
+            c4, s4 = rev("HEAD"), blobsha("HEAD")
+            assert s4 != s1 and c4 != c1, "漂移案例的前提：blob 真的變了、狀態沒變"
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("內容漂移不得順勢綠", rep)
+            assert any("與快照位元組不同" in u for u in rep["unknowns"]), rep
+            assert rep["refs"][0]["content_matches_snapshot"] is False, rep
+            assert rep["current_dependency_eligibility_passed"] is False, ("漂移時不得宣稱當前資格通過", rep)
+            # 歷史用途（as-run 佐證）本來就該釘舊 blob，不得被這條誤擋。
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref + '    historical_only: "true"\n')))
+            assert code == 0 and rep["status"] == "PASS", ("歷史用途不得因內容漂移被誤擋", rep)
+            assert rep["refs"][0]["revision_drift"], ("歷史用途仍要誠實揭露漂移發生過", rep)
+            # 出口是重讀後重新釘位元組，不是繞過：重新釘到現行 blob 就該放行。
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, c4).replace(s1, s4))))
+            assert code == 0 and rep["status"] == "PASS", ("重釘到現行 blob 後必須放行", rep)
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "restore clean card after drift case") == 0
+            # M-07：把「現行紀錄讀 HEAD blob」改回讀工作樹，原本 self-check 仍全綠。
+            #       直接跑那條攻擊：HEAD 是反駁態，工作樹改成 confirmed 但**不 commit**。
+            (proj / rel).write_text("---\nid: F001\nstatus: refuted\ntitle: 樣本假說\n---\n# F001\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "record refuted at HEAD") == 0
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 1 and rep["status"] == "MISMATCH", ("HEAD 反駁態必須擋", rep)
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")  # 刻意不 commit
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 1 and rep["status"] == "MISMATCH", ("改工作樹不 commit 不得洗白反駁態", rep)
+            assert rep["refs"][0]["current_status"] == "refuted", ("「現行」的信源必須是 HEAD", rep)
+            assert gitb("checkout", "--", rel) == 0  # 丟掉未 commit 的工作樹差異
+            # M-04：檔名與檔內 id 不同源。原本關掉這條核對，self-check 也全綠。
+            (proj / rel).write_text("---\nid: F999\nstatus: confirmed\ntitle: 樣本假說\n---\n# F001\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "record id disagrees with its filename") == 0
+            c6, s6 = rev("HEAD"), blobsha("HEAD")
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, c6).replace(s1, s6))))
+            assert code == 1 and rep["status"] == "MISMATCH", ("檔內 id 與 record_id 不一致必須擋", rep)
+            assert any("檔內 id" in m for m in rep["mismatches"]), rep
+            # 空值欄不得當成實值：status: [] 不是「有非空 status 欄」。原本讓 null／[] 過關也測不到。
+            (proj / rel).write_text("---\nid: F001\nstatus: []\ntitle: 樣本假說\n---\n# F001\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "empty status value") == 0
+            c7, s7 = rev("HEAD"), blobsha("HEAD")
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, c7).replace(s1, s7))))
+            assert code == 1 and rep["status"] == "MISMATCH", ("status: [] 不得當成非空狀態", rep)
+            assert any("沒有非空 status 欄" in m for m in rep["mismatches"]), rep
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "restore clean card after the seat-2 backing cases") == 0
+            assert blobsha("HEAD") == s1, "收尾必須把紀錄還原成後續案例認得的乾淨版本"
             assert blobsha("HEAD") == s1
             # 同處修法關掉的第二個洞：原本從不檢查有沒有收尾的 ---，首行是 --- 卻忘記收尾時，
             # 內文會被當欄位區掃 400 行。這裡的內文刻意不含任何 `xxx:` 行，讓「舊行為拿到 exit 0」
@@ -3138,9 +3202,12 @@ def _hypothesis_check(project: Path, exp_card: Path,
                      "（各專案狀態詞表不同，無機械依據可判，引用已反駁假說與否屬審查席判定）。"
                      "NOT_APPLICABLE 是卡的自我宣稱：本入口無法分辨「真的不依賴假說」與「為了過關把欄位與"
                      "判別段一起刪掉」，該判斷屬審查席。"
-                     "「## 事前判別對照」那關是**非空檢查**（含拒絕明確占位符），不是品質檢查。"
+                     "「## 事前判別對照」那關是**非空檢查**（含拒絕明確占位符），不是品質檢查："
+                     "指向一份與本假說無關、但內容非空的已 commit 檔案，本入口也會放行（無結構要求、"
+                     "無與該 EXP 或該假說的關聯檢查、無「寫在結果之前」的時序證據——本專案沒有可信時序來源）。"
+                     "判別內容是否真的能區分競爭假說，屬 Skills／審查席判斷，本入口不冒充驗過。"
                      "enforcement_layer=structure_only 只講本入口自己：它的 exit 0 只證明結構驗證這一層。"
-                     "下游确有機械強制（帳本第四關要求同資料夾的 hypothesis-check.txt 存在、摘要未過期"
+                     "下游確有機械強制（帳本第四關要求同資料夾的 hypothesis-check.txt 存在、摘要未過期"
                      "並重驗，缺件即 LEDGER FAIL），但那屬另一個入口，不由本退出碼宣稱；"
                      "「技能一定有跑我」仍是文件約束，不是本入口能證明的。"
                      "formal_handoff_allowed 恆為 False——接收端支援與最新有效授權屬呼叫端責任。"
@@ -3275,17 +3342,27 @@ def _hypothesis_check(project: Path, exp_card: Path,
                            "（檔名與紀錄身分不同源，可能指到別份紀錄）")
         # G-03／S-02：狀態字串相同不等於內容相同。同一把尺順手比位元組身份，不同就標 revision_drift
         #            交既有 Audit 判——不自動判假說失效，也不宣稱判了語義。
-        same_bytes = hmac.compare_digest(hashlib.sha256(cur_blob).hexdigest(), _sha)
-        rows["content_matches_snapshot"] = same_bytes
-        if not same_bytes:
-            rows["revision_drift"] = ("現行紀錄與快照位元組不同（狀態可能仍相同）：內容、適用條件或證據已演進，"
-                                      "是否影響依賴交既有 Audit 判")
         # R2-M02／R3-G01：歷史可重現 ≠ 現行依賴合格。原本 historical_only 只在「狀態不同」時才被讀，
         #                所以 historical_only: true 且兩邊狀態相同（都 confirmed）時 eligibility 仍是 true，
         #                直接違反範本 templates/exp.md「歷史佐證不支撐當前主張」。用途先在每筆上判一次，
         #                歷史用途一律拿不到當前資格，不論狀態是否相同。
         is_historical = entry.get("historical_only") == "true"
         rows["reference_purpose"] = "historical" if is_historical else "current"
+        same_bytes = hmac.compare_digest(hashlib.sha256(cur_blob).hexdigest(), _sha)
+        rows["content_matches_snapshot"] = same_bytes
+        if not same_bytes:
+            rows["revision_drift"] = ("現行紀錄與快照位元組不同（狀態可能仍相同）：內容、適用條件或證據已演進，"
+                                      "是否影響依賴交既有 Audit 判")
+            # 第 2 輪席位二 M-03：這行原本只寫進回報，`bad`／`unknowns` 從不讀它——同一狀態下內容演進
+            # 只被「回報」，永不阻擋；把上面的比對硬改成永遠相同，self-check 仍全綠（零斷言背書）。
+            # 卡仍指舊 blob 而紀錄已動，屬「無法判斷當前依賴是否仍成立」，照本帳本自己的規矩
+            # （無法判斷必須進 bad，不得順勢綠）走 unknown：要放行就重讀該紀錄、把 revision_ref
+            # 重新釘到現行 blob——「動過就要重讀一次」正是 revision_ref 存在的目的。
+            # 歷史用途不擋：as-run 佐證本來就指舊 blob，釘死才對。
+            if not is_historical:
+                unknowns.append(f"{record_id} 的現行紀錄與快照位元組不同（狀態可能仍相同）："
+                                "內容、適用條件或證據已演進，無法判斷當前依賴是否仍成立；"
+                                "請重讀該紀錄後把 revision_ref 重新釘到現行 blob")
         rows["snapshot_matches_current_status"] = cur_status == snap_status
         # task 8.14（第 2 輪席位二 C1，Critical）：原本 `cur == snap` 就發當前資格，於是
         # 「卡從建立起就引用一筆現行已被反駁的紀錄」拿到 eligibility=true、exit 0（旧 self-check 還把
