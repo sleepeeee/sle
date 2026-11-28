@@ -1290,6 +1290,47 @@ def _self_check() -> int:
                                 str(mkcard(d2, good_ref + f'    historical_only: "{_bad}"\n')))
                 assert code == 2 and rep["status"] == "UNKNOWN", (_bad, rep)
                 assert any("historical_only" in u for u in rep["unknowns"]), (_bad, rep)
+                # 終驗者實測的缺陷（本輪 release blocker）：unknown 時這兩欄仍為 true，
+                # 只看欄位的消費者會把「無法判斷」讀成「那一維過了」。沒驗到的維度不得宣稱通過。
+                assert rep["historical_integrity_passed"] is False, (_bad, rep)
+                assert rep["current_dependency_eligibility_passed"] is False, (_bad, rep)
+            # S-m10（終驗者實測 exit 0 全綠）：`_frontmatter_fields` 原本把縮排行整行跳過，
+            #        把重複的 status 藏進縮排就完全繞過重複鍵守門。現在記問題、走 unknown。
+            (proj / rel).write_text("---\nid: F001\nstatus: confirmed\n  status: refuted\n"
+                                    "title: 樣本假說\n---\n# F001\n", encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "indented duplicate status") == 0
+            c2, s2 = rev("HEAD"), blobsha("HEAD")
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, c2).replace(s1, s2))))
+            assert code == 2 and rep["status"] == "UNKNOWN", rep
+            assert any("縮排的 status" in u for u in rep["unknowns"]), rep
+            assert rep["historical_integrity_passed"] is False, rep
+            # 還原紀錄內容並 commit，讓後面用 c1/s1 的案例仍比對得到乾淨的現行紀錄
+            # （HEAD _blob 會讀到現行版，留著髒內容會讓無辜的後續案例變 unknown）。
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "restore clean card") == 0
+            assert blobsha("HEAD") == s1
+            # K-10（安全項）：呼叫端設 GIT_DIR 把 git 讀取改道到別的 repo，不得改變驗證來源。
+            #        修之前 `_git_blob` 繼承完整環境，同一份輸入只因 GIT_DIR 就 exit 0 → 2；
+            #        修之後照舊驗 --project 那個 repo。後半段驗證淨化沒有把真偽造也放過。
+            attacker = Path(d2) / "attacker"
+            attacker.mkdir()
+            assert subprocess.run(["git", "init", "-q", str(attacker)]).returncode == 0
+            _saved_git_dir = os.environ.get("GIT_DIR")
+            os.environ["GIT_DIR"] = str(attacker / ".git")
+            try:
+                code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+                assert code == 0 and rep["status"] == "PASS", ("GIT_DIR 改變了驗證來源", rep)
+                code, rep = _hc("--project", str(proj), "--exp",
+                                str(mkcard(d2, good_ref.replace(s1, "0" * 64))))
+                assert code == 1 and rep["status"] == "MISMATCH", ("淨化後假雜湈仍必須被擋", rep)
+            finally:
+                if _saved_git_dir is None:
+                    os.environ.pop("GIT_DIR", None)
+                else:
+                    os.environ["GIT_DIR"] = _saved_git_dir
             # 假 blob 雜湈 → 必須擋
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref.replace(s1, "0" * 64))))
             assert code == 1 and rep["status"] == "MISMATCH", rep
@@ -1610,14 +1651,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         return report('SOURCE_UNKNOWN', 2)
     # Keep ordinary OS process variables, but discard every Git-specific override.
     # Repo-local configuration and trusted executable still require review.
-    env = {key: value for key, value in os.environ.items()
-           if not key.upper().startswith('GIT_')}
-    env['GIT_NO_REPLACE_OBJECTS'] = '1'
-    env['GIT_CONFIG_NOSYSTEM'] = '1'
-    env['GIT_CONFIG_GLOBAL'] = os.devnull
-    env['GIT_CONFIG_SYSTEM'] = os.devnull
-    env['GIT_TERMINAL_PROMPT'] = '0'
-    env['GIT_NO_LAZY_FETCH'] = '1'
+    env = _git_read_env()
     try:
         def git_read(*args):
             proc = subprocess.Popen([git, '-C', str(source_repo), *args], env=env,
@@ -1759,9 +1793,17 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     for line in lines[1:400]:
         if line.strip() == "---":
             break
-        if line[:1].isspace() or ":" not in line:
+        if ":" not in line:
             continue
         key = line.split(":", 1)[0].strip()
+        if line[:1].isspace():
+            # S-m10（終驗者實測：原本整行被跳過，縮排的重複 status 照樣拿到 exit 0 全綠）：
+            # 知識卡的 frontmatter 是扁平結構，縮排的 status／id 不是合法寫法。
+            # 一律記問題、由呼叫端走 unknown——不猜它是巢狀值還是藏起來的重複鍵。
+            if key in ("status", "id"):
+                problems.append(f"frontmatter 出現縮排的 {key} 欄（縮排值不合法，"
+                                "也可能是把重複鍵藏進縮排）")
+            continue
         value = _strip_yaml_comment(line.split(":", 1)[1]).strip('"\'')
         if key == "status":
             if seen_status:
@@ -1778,10 +1820,30 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     return status, ident, problems
 
 
+def _git_read_env() -> dict[str, str]:
+    """唯讀 git 子行程要用的環境：保留一般 OS 變數，剔除全部 `GIT_*` 覆寫。
+
+    不剔除時呼叫端只要設 `GIT_DIR`，就能把 `--project` 指定的 repo 換成別的 repo，
+    整個 HEAD-blob 防線改道（終驗者提出，主駕駛以同一輸入實測 exit 0 → 2 重現）。
+    `contract-check` 原本就自己寫了一套同樣的做法，兩處現在共用這份正本，不要再各寫一份。
+    上限：只防環境導向，不防 `PATH` 換掉 git 執行檔，也不防 repo 內自帶的 `.git/config`。
+    """
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith('GIT_')}
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = os.devnull
+    env['GIT_CONFIG_SYSTEM'] = os.devnull
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GIT_NO_LAZY_FETCH'] = '1'
+    return env
+
+
 def _git_blob(project: Path, commit: str, rel_path: str) -> bytes | None:
     """讀固定 commit 的某個 path；讀不到回 None（不猜、不回退到工作樹）。"""
     proc = subprocess.run(["git", "-C", str(project), "cat-file", "blob", f"{commit}:{rel_path}"],
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                          env=_git_read_env())
     return proc.stdout if proc.returncode == 0 else None
 
 
@@ -1983,7 +2045,7 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
         try:
             _head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   timeout=10).stdout.decode().strip() or None
+                                   timeout=10, env=_git_read_env()).stdout.decode().strip() or None
         except (OSError, subprocess.TimeoutExpired):
             _head = None
         try:
@@ -1994,8 +2056,11 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
             "status": status,
             "verification_passed": code == 0 and status == "PASS",
             "nothing_was_checked": status == "NOT_APPLICABLE",
-            "historical_integrity_passed": bool(refs) and len(refs) == declared,
-            "current_dependency_eligibility_passed": bool(refs) and all(
+            # 終驗者實測：status=UNKNOWN 時這兩欄仍可為 true，只看欄位的消費者就把「無法判斷」讀成
+            # 「那一維過了」（與 R3-C3 同一家族，只是走 unknowns 這條路）。UNKNOWN 一律回 false：
+            # 沒驗到的維度沒有資格宣稱通過。MISMATCH／PASS 照舊逐維屬實，保留 R3-G01 的兩維區分。
+            "historical_integrity_passed": status != "UNKNOWN" and bool(refs) and len(refs) == declared,
+            "current_dependency_eligibility_passed": status != "UNKNOWN" and bool(refs) and all(
                 r.get("current_dependency_eligible") for r in refs),
             "formal_handoff_allowed": False,
             "enforcement_layer": "structure_only",
