@@ -193,6 +193,10 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
+**席位計數單位（查帳前先讀這段，2026-11-28 實測）**：帳本認的席位名取自 council log 的**檔名**（`log.<arm>.jsonl` 的 `<arm>`），計數走 set——同一個名字派一百次仍只算一席；補位要與**同名**的失敗紀錄配對才算那個臂。因此「我派過三個 agent」在帳本裡是 0 席：子代理不寫 council log，只有經 `council.py`／`web_seat.py` 真正落 log 的派發才計數。MUST NOT 以重派、多派或補位宣稱湊齊兩席。本機可取的席位名要實查，不要照範本假設：`ls <cwd>/.rsx/run/council/log.*.jsonl` 逐檔 `grep -c '"change": "<run 目錄名>"'`，實測某一輪只有 `chatgpt` 有列（16 列），`claude`／`codex`／`gemini` 各 0 列 → 可用席位名只有 1 個，該輪各關 2 席不可達，帳本不會 `LEDGER PASS`。這屬環境事實，不是補派就能解的缺口。
+
+**查網頁席位有沒有真的交付**（別只看 `collect` 的 verdict）：報告原文落在 `<cwd>/.rsx/run/council/web/<dispatch_id>.reply1.txt`，先看它的**位元組數**；有 bytes 代表席位回話了。它被判 `weak`（頂層缺 `results` 鍵）時內容仍在那個檔裡，是人讀得懂、機器收不進——此時照實寫「席位有交付但回程協定不合」，並把該輪標 `incomplete-verification`，不得把有 bytes 的回覆當 0 丟掉，也不得因它丟掉就宣稱該席沒出席。
+
 **單席重審**：只想重審網頁席位、不重派已通過的 CLI 席時，用 `--arm chatgpt`（review／drift-hunt／muse 通用；多個網頁席位時指名要重審的那個）；它不可用就回 `PAUSE`（`required-review-seats-unavailable`），因為使用者指定的就是它。
 
 **讀取節流與冷卻**：網頁席位被 ChatGPT 限流（`http_429`）時，席位把「下次可讀時間」寫進橋接家目錄的冷卻檔（`~/.chatgpt-consult/sle-cooldown.chatgpt.json`；範圍＝一份橋接設定、一個帳號，跨專案、跨派發共用；`SLE_WEB_COOLDOWN_DIR` 可覆寫；要手動解除就刪這個檔）。冷卻中：`collect` 回 `PENDING`＋`reason=cooldown`＋`retry_at`，`supplement`／`dispatch` 回 `RETRY_LATER`（exit 3、什麼都沒送出也沒建立），都不碰橋接；純本地操作（ack、`--give-up`、已終結派發的查詢、有已存回覆的 `--replay`）不受影響；沒有已存回覆（`SLE_COUNCIL_TRACE=0`）的 `--replay` 要重讀橋接，會走冷卻與暫時性錯誤處理：回 `PENDING` 並記 `replay_pending`，下一次普通 `collect` 自動續播，只有讀到內容卻確定不符才回 `RESULT_LOST`；冷卻檔鎖被占住時回 `reason=cooldown_lock`，寫不進去時輸出 `warnings: ["cooldown_write_failed"]`。暫時性錯誤（429、5xx、逾時、無輸出）的退避＝`min(600s, 60s×2^(n-1))`×0.75–1.25 的隨機係數，進橋接前另預約 30 秒最小間隔。**冷卻優先、期限不延長**：冷卻中一律 `PENDING`，冷卻結束後那一次讀取才依逾期規則處理；`--retry` 保留原期限、冷卻中不重開。**排程建議**：兩次 `collect` 間隔至少 8 分鐘（`--wait-min` 預設已是 8，一次長等待），不要每幾分鐘輪詢；`status` 會列出 `read_stats` 與冷卻狀態，429 比例用 log 的 `reads`／`r429` 事後計算（2026-11-26 基準：66 次 read 中 12 次 429）。這些常數（60／600／30 秒）都是未驗證的暫定值。

@@ -43,7 +43,20 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
     「回報缺件」並使首行 FAIL，所以它在放行路上；但放行與否仍由第四關連同交付集合一起判）：
     python check_goal_ledger.py hypothesis-check --project <專案根> --exp <EXP 卡>
     contract-check 的參數與用法正本在 skills/research-run/references/hypothesis-lifecycle-ops.md
-    「契約資格核對」，本檔不重寫（重寫過一次並寫錯）。
+    「契約資格核對」，本檔不重寫（重寫過一次並寫錯）。四維的**判準**正本在治理 repo
+    openspec/specs/sle-research-goal 所引的 sle-research-run「客觀資格檢查與未知狀態」，本檔只列
+    生產者—消費者對應（task 8.5），不重抄判準（重抄即成第二副本，task 8.18）。
+
+    四維的生產者—消費者對應（task 8.5）：
+      狀態                       owner                     輸入來源                      時效        消費方式
+      content_status            本入口（可判）            隨版契約正本現行位元組        每次現算    進 exit
+      source_status             本入口（可判，有上限）    來源倉庫的遠端追蹤參考        每次現算    進 exit
+      receiver_support_status   本入口只判本地半邊        本地隨版副本                  每次現算    僅輸出欄位，恆不進 exit
+      authorization_status      本專案無產生者            無可信授權來源可讀            無          僅輸出欄位，恆不進 exit
+    三種結果 SHALL 分開講，不得互相冒充：
+      ①機械檢查成功＝本入口跑完且四維都有值（exit 只由前兩維決定，exit 0 不代表②或③）。
+      ②正式科研交接資格成立＝四維全 ok；本專案後兩維無產生者，故恒不成立，依賴契約的正式交接 SHALL 停止。
+      ③帳本第四關合格＝交付卡的 hypothesis-check.txt 存在、未過期、同源且合格，連同契約回報由 check 一起判。
 
     self-check：
     python check_goal_ledger.py --self-check
@@ -2369,6 +2382,15 @@ def _self_check() -> int:
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
                     assert needle in line_, (bad_defect, "話術不對", line_.splitlines()[0])
+                # task 8.3（R2-S-2 假綠防線）：負案例必須「只有這一處壞」。上面 t_ok 已證同一支 fixture
+                # 不注入缺陷時前三關與第四關全過；這裡再證拿掉契約回報後，FAIL 清單裡沒有別的關的缺陷。
+                # 少了這行，「FAIL 是因為缺契約回報」可能只是席位本來就不夠的順帶結果。
+                ok_, line_, _, _ = gate46("t_s2_pure", defect="no_contract")
+                badpart = line_.split("（終驗登記", 1)[0][len("LEDGER FAIL "):]
+                # 話術本身帶括號，括號內也有；，照它切會一條切兩段。先剝掉括號再切。
+                items = re.sub(r"（[^（）]*）", "", badpart).split("；")
+                assert all("契約回報" in b for b in items), \
+                    ("S-2 負案例摻了別的關的缺陷，不能歸因於缺契約回報", items)
                 # task 8.2：git 總計預算用盡是第三種「無法判斷」來源（前兩種是 norepo／驗證器不可用）。
                 #          不注入就會永遠測不到這條分支，而它一旦 fail-open，一次卡多就能讓整關不驗。
                 keep_budget = globals()["_GIT_BUDGET_S"]

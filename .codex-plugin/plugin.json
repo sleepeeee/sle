@@ -1,7 +1,7 @@
 {
   "name": "sle",
-  "version": "0.8.159",
-  "description": "v0.8.159：SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，網頁 ChatGPT 席位依政策派發）、連帶影響掃描（drift-hunt）、實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。",
+  "version": "0.8.160",
+  "description": "v0.8.160：SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，網頁 ChatGPT 席位依政策派發）、連帶影響掃描（drift-hunt）、實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。",
   "skills": "./skills/",
   "hooks": "./hooks/claude-codex-hooks.json"
 }
