@@ -1312,6 +1312,64 @@ def _self_check() -> int:
             assert gitb(*ident2, "add", "-A") == 0
             assert gitb(*ident2, "commit", "-q", "-m", "restore clean card") == 0
             assert blobsha("HEAD") == s1
+            # S-m10 的後半段（終驗 r3 實測：同一條攻擊只是把重複 status 墊到第 401 行，就拿到
+            # exit 0 與三個 *_passed 全 true）：原本只掃 lines[1:400]，視窗外的欄位從沒被讀到。
+            # 用頂層寫法（不是縮排），確保擋下它的是「掃到收尾 ---」而不是縮排守門，兩條分開驗。
+            pad = "".join(f"padding {n}\n" for n in range(430))
+            (proj / rel).write_text("---\nid: F001\nstatus: confirmed\n" + pad
+                                    + "status: refuted\ntitle: 樣本假說\n---\n# F001\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "duplicate status beyond the old 400-line window") == 0
+            c3, s3 = rev("HEAD"), blobsha("HEAD")
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, c3).replace(s1, s3))))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("第 401 行以後的重複 status 必須被看到", rep)
+            assert any("重複的 status" in u for u in rep["unknowns"]), rep
+            assert rep["historical_integrity_passed"] is False, rep
+            assert rep["current_dependency_eligibility_passed"] is False, rep
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "restore clean card after padding case") == 0
+            assert blobsha("HEAD") == s1
+            # 同處修法關掉的第二個洞：原本從不檢查有沒有收尾的 ---，首行是 --- 卻忘記收尾時，
+            # 內文會被當欄位區掃 400 行。這裡的內文刻意不含任何 `xxx:` 行，讓「舊行為拿到 exit 0」
+            # 與「新行為走 unknown」的差異只落在有沒有一座收尾 --- 上。
+            (proj / rel).write_text("---\nid: F001\nstatus: confirmed\ntitle: 樣本假說\n"
+                                    "# F001\n\n這篇紀錄的欄位區沒有收尾界定線。\n",
+                                    encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "record without closing frontmatter fence") == 0
+            c4, s4 = rev("HEAD"), blobsha("HEAD")
+            code, rep = _hc("--project", str(proj), "--exp",
+                            str(mkcard(d2, good_ref.replace(c1, c4).replace(s1, s4))))
+            # 只斷「不得拿到 exit 0」與兩個 *_passed 為 False：讀不起來的 frontmatter 由呼叫端
+            # 分級成 MISMATCH（快照沒有非空 status 欄）而不是 UNKNOWN。兩者都擋、都不宣稱通過，
+            # 差在退出碼語意（该去修宣稱 vs 该去補件），不在本輪範圍，已記進 dispositions。
+            assert code != 0 and rep["verification_passed"] is False, ("沒有收尾 --- 的紀錄不得拿到 exit 0", rep)
+            assert any("沒有收尾的 ---" in u for u in rep["unknowns"]), rep
+            assert rep["historical_integrity_passed"] is False, rep
+            assert rep["current_dependency_eligibility_passed"] is False, rep
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-q", "-m", "restore clean card after unclosed-fence case") == 0
+            assert blobsha("HEAD") == s1
+            # 卡片側同族（終驗 r3 實測：縮排藏第二塊 hypothesis_refs／prereg_matrix_ref → exit 0、
+            # unknowns 空、那塊從未被驗）。與紀錄側的縮排守門同一做法，不讓它靜默變成「沒這塊」。
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, '  hypothesis_refs:\n    record_id: "F999"\n' + good_ref))
+            )
+            assert code == 2 and rep["status"] == "UNKNOWN", ("縮排的第二塊 hypothesis_refs 必須被看到", rep)
+            assert any("縮排的 hypothesis_refs" in u for u in rep["unknowns"]), rep
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, '  prereg_matrix_ref: "x"\n' + good_ref))
+            )
+            assert code == 2 and any("縮排的 prereg_matrix_ref" in u for u in rep["unknowns"]), rep
+            # 子欄名走同一條守門：縮排在清單外藏 historical_only，不得靜默忽略
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, '  historical_only: "true"\n' + good_ref))
+            )
+            assert code == 2 and any("縮排的 historical_only" in u for u in rep["unknowns"]), rep
             # K-10（安全項）：呼叫端設 GIT_DIR 把 git 讀取改道到別的 repo，不得改變驗證來源。
             #        修之前 `_git_blob` 繼承完整環境，同一份輸入只因 GIT_DIR 就 exit 0 → 2；
             #        修之後照舊驗 --project 那個 repo。後半段驗證淨化沒有把真偽造也放過。
@@ -1790,9 +1848,16 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     status: str | None = None
     ident: str | None = None
     seen_status = seen_ident = False
-    for line in lines[1:400]:
-        if line.strip() == "---":
-            break
+    # S-m10 的後半段（終驗 r3 實測：把重複 status 墊到第 401 行，縮排與頂層都一樣 → exit 0、
+    # 三個 *_passed 全 true）。原本只掃 lines[1:400]：視窗外的欄位從沒被看到，而且从不檢查
+    # 有沒有收尾的 ---，所以視窗後的內文行也可能被當成欄位。改成掃到收尾 --- 為止；
+    # 找不到就是解析失敗，照本檔規則記問題走 unknown，不得順勢回 exit 0
+    # （與同檔 _hypothesis_refs 的 R3-D10 同一做法，不另立標準）。
+    fm_end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
+    if fm_end is None:
+        return None, None, ["frontmatter 沒有收尾的 ---（首行是 --- 但全檔找不到第二個），"
+                            "欄位無法定界，無法判定 status 與 id"]
+    for line in lines[1:fm_end]:
         if ":" not in line:
             continue
         key = line.split(":", 1)[0].strip()
@@ -1908,6 +1973,9 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
     #              實測：第二個頂層 hypothesis_refs: 整塊被丟棄、第二個 prereg_matrix_ref: 默默蓋掉前者、
     #              hypothesis_ref（少一個 s）或 Hypothesis_Refs 讓整張卡被判「不適用」exit 0。
     _TOP_KEYS = ("hypothesis_refs", "prereg_matrix_ref")
+    # 子欄位名單原本是同檔三份寫死的同義 tuple（頂層誤填處、清單內未知欄處、縮排守門處），
+    # 改一處漏兩處正是本檔反覆被抓的家族，收成一處正本。
+    _SUB_KEYS = ("record_id", "revision_ref", "status_ref", "historical_only")
     seen_top: set[str] = set()
 
     def top_level(key: str) -> bool:
@@ -1927,7 +1995,18 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
 
     for raw in lines:
         if not inside:
-            if not raw[:1].isspace() and ":" in raw:
+            if raw[:1].isspace():
+                # 終驗 r3 實測：縮排的 hypothesis_refs／prereg_matrix_ref 整行被跳過，
+                # 第二塊因此從未被驗（exit 0、unknowns 空）。與 _frontmatter_fields 的縮排守門
+                # 同一做法：不猜它是巢狀值還是藏起來的第二塊，一律記問題走 unknown。
+                # 只在 not inside 時擋——清單內的縮排子欄位是正常寫法，走下面那條路。
+                if ":" in raw and not raw.strip().startswith("#"):
+                    _ik = raw.split(":", 1)[0].strip()
+                    if _ik in _TOP_KEYS or _ik in _SUB_KEYS:
+                        problems.append(f"frontmatter 出現縮排的 {_ik} 欄"
+                                        "（它必須頂層；縮排也可能是把第二塊藏起來）")
+                continue
+            if ":" in raw:
                 key = raw.split(":", 1)[0].strip()
                 if top_level(key):
                     if key == "hypothesis_refs":
@@ -1944,7 +2023,7 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
             current = None  # R3-D2：清單外的頂層行不得讓子欄位掛到上一筆去
             if ":" in raw:
                 key = raw.split(":", 1)[0].strip()
-                if key in ("record_id", "revision_ref", "status_ref", "historical_only"):
+                if key in _SUB_KEYS:
                     problems.append(f"{key}: 縮排不合格（它是 hypothesis_refs 的子欄位，必須縮在清單下面），"
                                     "不沿用上一筆，避免畸型 YAML 換到豁免")
                 elif top_level(key) and key == "prereg_matrix_ref":
@@ -1961,7 +2040,7 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
             problems.append(f"hypothesis_refs 內無法理解的行：{body[:60]!r}")
             continue
         key, value = body.split(":", 1)
-        if key not in ("record_id", "revision_ref", "status_ref", "historical_only"):
+        if key not in _SUB_KEYS:
             problems.append(f"hypothesis_refs 出現未知欄位 {key!r}")
             continue
         if current is None:
