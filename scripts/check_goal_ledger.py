@@ -1674,10 +1674,10 @@ def _self_check() -> int:
             code, rep = _hc("--project", str(proj), "--exp",
                             str(mkcard(d2, good_ref.replace(c1, c4).replace(s1, s4))))
             # 條目六（終驗 r4 推翻我原本的判斷後改的斷言）：解析失敗必須走 unknown，不得冒充
-            # 「宣稱與實況不符」——舊行為會产出「快照沒有非空 status 欄」這句與輸入相反的話。
+            # 「宣稱與實況不符」——舊行為會產出「快照沒有非空 status 欄」這句與輸入相反的話。
             assert code == 2 and rep["status"] == "UNKNOWN", ("解析失敗必須走 unknown，不得冒充宣稱不符", rep)
             assert any("沒有收尾的 ---" in u for u in rep["unknowns"]), rep
-            assert not rep["mismatches"], ("解析失敗不得产出與輸入相反的 mismatches 訊息", rep)
+            assert not rep["mismatches"], ("解析失敗不得產出與輸入相反的 mismatches 訊息", rep)
             assert rep["historical_integrity_passed"] is False, rep
             assert rep["current_dependency_eligibility_passed"] is False, rep
             (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
@@ -1693,7 +1693,7 @@ def _self_check() -> int:
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
             assert code == 2 and rep["status"] == "UNKNOWN", ("現行紀錄解析失敗必須走 unknown", rep)
             assert any("現行紀錄 frontmatter 沒有收尾的 ---" in u for u in rep["unknowns"]), rep
-            assert not rep["mismatches"], ("現行紀錄解析失敗不得产出「沒有非空 status 欄」", rep)
+            assert not rep["mismatches"], ("現行紀錄解析失敗不得產出「沒有非空 status 欄」", rep)
             assert rep["historical_integrity_passed"] is False, rep
             (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
             assert gitb(*ident2, "commit", "-qam", "restore clean card after current-side fence case") == 0
@@ -1735,7 +1735,7 @@ def _self_check() -> int:
                                 str(mkcard(d2, good_ref.replace(c1, _cj).replace(s1, _sj))))
                 assert code == 2 and rep["status"] == "UNKNOWN", (f"{_lbl} 必須走 unknown", rep)
                 assert any("快照 文件沒有 frontmatter" in u for u in rep["unknowns"]), (f"{_lbl}", rep)
-                assert not rep["mismatches"], (f"{_lbl}：不得产出與輸入相反的 mismatches", rep)
+                assert not rep["mismatches"], (f"{_lbl}：不得產出與輸入相反的 mismatches", rep)
                 assert rep["historical_integrity_passed"] is False, rep
             # 現行紀錄側獨立一條（快照完好）：與 r4 那條同形，少了它撤掉現行側守門不會紅。
             (proj / rel).write_text("# 這行是註解，不是欄位\n", encoding="utf-8", newline="\n")
@@ -1791,7 +1791,7 @@ def _self_check() -> int:
                             str(mkcard(d2, good_ref.replace(c1, _cj).replace(s1, _sj))))
             assert code == 2 and rep["status"] == "UNKNOWN", ("快照側縮排的 --- 必須走 unknown", rep)
             assert any("快照 frontmatter 收尾界定不合格" in u for u in rep["unknowns"]), rep
-            assert not rep["mismatches"], ("不得产出與輸入相反的話（如「沒有非空 status 欄」）", rep)
+            assert not rep["mismatches"], ("不得產出與輸入相反的話（如「沒有非空 status 欄」）", rep)
             assert rep["historical_integrity_passed"] is False, rep
             # 卡側同族：卡自己的 `body: |` 裡那行縮排的 --- 把卡的欄位區提前收尾，refs 之後的欄位讀不到。
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
@@ -2773,7 +2773,7 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     ident: str | None = None
     seen_status = seen_ident = False
     # S-m10 的後半段（終驗 r3 實測：把重複 status 墊到第 401 行，縮排與頂層都一樣 → exit 0、
-    # 三個 *_passed 全 true）。原本只掃 lines[1:400]：視窗外的欄位從沒被看到，而且从不檢查
+    # 三個 *_passed 全 true）。原本只掃 lines[1:400]：視窗外的欄位從沒被看到，而且從不檢查
     # 有沒有收尾的 ---，所以視窗後的內文行也可能被當成欄位。改成掃到收尾 --- 為止；
     # 找不到就是解析失敗，照本檔規則記問題走 unknown，不得順勢回 exit 0
     # （與同檔 _hypothesis_refs 的 R3-D10 同一做法，不另立標準）。
@@ -2899,7 +2899,7 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
     fm_end, fence_problem = _fm_end_index(lines)
     if fence_problem:
         # 終驗 r6（放行型）：縮排的 `  ---`（例如 `body: |` 區塊字面值裡那行）會把欄位區在錯誤位置
-        # 收尾，讓區塊字面值之後的 status 永远讀不到。回空清單而不是回「已解析到的那幾筆」——
+        # 收尾，讓區塊字面值之後的 status 永遠讀不到。回空清單而不是回「已解析到的那幾筆」——
         # 定不了界就沒有任何欄位可信，呼叫端據此走 unknown，不得拿到 exit 0。
         return [], None, [f"frontmatter 收尾界定不合格：{fence_problem}，整張卡的欄位無法定界，無法解析"]
     if fm_end is None:
