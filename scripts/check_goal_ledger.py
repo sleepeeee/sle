@@ -698,7 +698,12 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
            ("錨點算終驗前那幾席" if full_before else "事後補審的那席也算錨點，收尾 drift 要在它之後重跑")),
         f"第三關 收尾 drift-hunt：{n_close}／{SEATS} 席（{_seat_detail(drift, keep_close)}）",
         f"第四關 假說與契約旁證：觸發卡 {fourth_n} 張"
-        + (f"；列為待驗（不阻擋）：{'、'.join(fourth_listed)}" if fourth_listed else ""),
+        + (f"；列為待驗（不阻擋）：{'、'.join(fourth_listed)}" if fourth_listed else "")
+        # 5.5（席位 D2 L7）：只傳「卡 → hypothesis_refs 指著的紀錄」這一條邊。其它四套既有引用
+        # 沒有固定快照可判「是否仍以其為當前依據」，硬套會誤連坐，所以沒查——講出來，
+        # 才不會讓「下游已標待驗」讀起來像所有引用關係都查過。
+        + "；未覆蓋的引用邊（本輪不傳播，無固定快照可判是否仍以其為當前依據）："
+          "parent、supports_findings、next、references_to",
     ]
     body += _freeze_lines(freezes)
     body += _final_lines(finals)
@@ -1825,6 +1830,27 @@ def _self_check() -> int:
             # 事前判別兩處都沒有 → unknown
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref, section=False)))
             assert code == 2 and any("事前判別" in u for u in rep["unknowns"]), rep
+            # HC-10 回歸（task 3.1）：revision_ref 與 status_ref 指到**不同 commit**、紀錄 bytes 卻**完全相同**。
+            # v1 歸檔把它記成未修缺陷（實測 exit 0），本 change 的凍結判準寫「已修」——這條就是讓它不能退化。
+            # 用 `--allow-empty` 造 commit：天然 bytes 相同、commit 不同，正是 HC-10 要的語義。
+            assert gitb(*ident2, "commit", "-q", "--allow-empty", "-m", "hc10") == 0
+            c_hc = rev("HEAD")
+            assert blobsha("HEAD") == s1, "HC-10 的前提是 bytes 相同；這條護欄一紅代表案例設計壞了"
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, good_ref.replace(f'    status_ref: "{c1}/{rel}#{s1}/status"',
+                                     f'    status_ref: "{c_hc}/{rel}#{s1}/status"'))))
+            assert code == 1 and rep["status"] == "MISMATCH", ("HC-10：commit 不同、bytes 相同就必須擋", rep)
+            # 斷言精度（席位 D1 F4）：FAIL 理由**只能**是「不同源」那一句，其它理由一概不接受——
+            # 紅在 bytes 或快照不符那條分支時，斷言綠著卻沒守到想守的東西。
+            # （不同源那條在 refs 條目成形前就 continue，所以這裡查 mismatches／unknowns 全集，不查 refs。）
+            assert len(rep["mismatches"]) == 1 and "status_ref 與 revision_ref 不同源" in rep["mismatches"][0], rep["mismatches"]
+            assert rep["unknowns"] == [], ("還夾了別的理由＝紅在錯的分支", rep["unknowns"])
+            assert not any(("位元組" in m or "快照" in m) for m in rep["mismatches"]), rep["mismatches"]
+            # 對照組＝同源比對的突變測試：把「比 commit」退化成「比 bytes」時，下面這條會轉綠、
+            # 上面那條就會轉紅（同一份 bytes 兩個 commit 若都判合格，表示守門已被換掉）。
+            # 不在 self-check 裡真的改壞原始碼再改回：那會在崩潰時留下改壞的檔。
+            code0, rep0 = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code0 == 0 and not any("不同源" in m for m in rep0["mismatches"]), rep0["mismatches"]
             # 快照之後紀錄被改：status_ref 換 commit → 不同源必須擋
             (proj / rel).write_text(card0.replace("status: confirmed", "status: refuted"),
                                     encoding="utf-8", newline="\n")
@@ -2115,11 +2141,13 @@ def _self_check() -> int:
 
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
                            born_refuted=False, hist_only=False, no_exps=False,
-                           drop_seat=False, rec_sub="findings"):
+                           drop_seat=False, rec_sub="findings", other_goal=False):
                     """建一個「前三關合格」的研究 goal fixture，依 defect 注入第四關缺陷，回 (ok, 首行, cwd, run)。
 
                     born_refuted：上游紀錄**第一次 commit 就是** disproved（task 8.14 的「出生即反駁」）。
                     hist_only：卡自宣這張引用只作歷史 as-run 佐證。
+                    other_goal（task 5.2／5.3／5.4）：帶 refs 的卡改放**另一個 goal 的實驗目錄**
+                    （EXP-07_other_goal），本次交付的是一張不依賴假說的卡（EXP-09_thisgoal）。
                     """
                     td = d46 / tag
                     cwd = td / "proj"
@@ -2127,8 +2155,10 @@ def _self_check() -> int:
                     rel = f".rsx/{rec_sub}/F001_s.md"
                     rec = cwd / rel
                     # 出生即反駁＝連建立紀錄的那個 commit 都是反駁態，不是後來才被改壞。
+                    # referenced_by 刻意留空清單（task 5.2 連帶：findings 52/56、knowledge 18/20 的
+                    # referenced_by 是空的，讀它當依賴正本就會得到「沒有人依賴它」的假綠）。
                     rec.write_text(f"---\nid: F001\nstatus: {'disproved' if born_refuted else 'confirmed'}"
-                                   f"\ntitle: 樣本假說\n---\n# F001\n正文\n",
+                                   f"\ntitle: 樣本假說\nreferenced_by: []\n---\n# F001\n正文\n",
                                    encoding="utf-8", newline="\n")
                     c1 = blob = None
                     if defect not in ("norepo", "zero_cards"):
@@ -2138,8 +2168,12 @@ def _self_check() -> int:
                         c1 = g4(cwd, "rev-parse", "HEAD", out=True).stdout.decode().strip()
                         blob = hashlib.sha256(
                             g4(cwd, "cat-file", "blob", f"{c1}:{rel}", out=True).stdout).hexdigest()
-                    ed = cwd / "experiments" / ("EXP-09_gate" if defect != "zero_cards" else "EXP-09_empty")
-                    card = ed / "EXP-09.md"
+                    _dn = ("EXP-07_other_goal" if other_goal else
+                           ("EXP-09_gate" if defect != "zero_cards" else "EXP-09_empty"))
+                    _idn = "EXP-07" if other_goal else "EXP-09"
+                    ed = cwd / "experiments" / _dn
+                    card = ed / (_idn + ".md")
+                    delivered = card
                     if not no_exps:
                         ed.mkdir(parents=True)
                     if defect != "zero_cards" and not no_exps:
@@ -2149,16 +2183,17 @@ def _self_check() -> int:
                         refs = (f"hypothesis_refs:\n  - record_id: F001\n"
                                 f"    revision_ref: {c1}/{rel}#{blob}\n" + sr
                                 + ('    historical_only: "true"\n' if hist_only else ""))
-                        card.write_text('---\nid: EXP-09\nstatus: done\n' + refs + 'prereg_matrix_ref: ""\n'
-                                        '---\n# EXP-09\n\n## 事前判別對照\nH1 預期上升、H2 預期下降，'
+                        card.write_text(f'---\nid: {_idn}\nstatus: done\n' + refs + 'prereg_matrix_ref: ""\n'
+                                        f'---\n# {_idn}\n\n## 事前判別對照\nH1 預期上升、H2 預期下降，'
                                         '最能區分的觀測是 n=30 符號檢驗\n', encoding="utf-8", newline="\n")
                         if defect == "text_only":
                             # 2.6：卡內那行「機械旁證：見……」文字不是證據。
                             with card.open("a", encoding="utf-8") as fh:
                                 fh.write("\n機械旁證：見同資料夾 hypothesis-check.txt（收卡前跑）\n")
                         if defect == "parse_fail":
-                            card.write_text('---\nid: EXP-09\nstatus: done\nhypothesis_refs: 這不是清單寫法\n'
-                                            'prereg_matrix_ref: ""\n---\n# EXP-09\n', encoding="utf-8", newline="\n")
+                            card.write_text(f'---\nid: {_idn}\nstatus: done\nhypothesis_refs: 這不是清單寫法\n'
+                                            f'prereg_matrix_ref: ""\n---\n# {_idn}\n',
+                                            encoding="utf-8", newline="\n")
                         if defect == "norepo":
                             pass   # 有意不 git init：要驗的是「不是 repo」那句話，不是「你沒 commit」
                         else:
@@ -2173,10 +2208,20 @@ def _self_check() -> int:
                         (cwd / "experiments" / "EXP-10_clean" / "EXP-10.md").write_text(
                             '---\nid: EXP-10\nstatus: done\nhypothesis_refs: []\nprereg_matrix_ref: ""\n'
                             '---\n# EXP-10\n', encoding="utf-8", newline="\n")
+                    if other_goal:
+                        # 本次 goal 交付的是這張——它不依賴任何假說紀錄，所以不該被上游反證連坐（5.3）。
+                        gd = cwd / "experiments" / "EXP-09_thisgoal"
+                        gd.mkdir(parents=True)
+                        delivered = gd / "EXP-09.md"
+                        delivered.write_text('---\nid: EXP-09\nstatus: done\nhypothesis_refs: []\n'
+                                             'prereg_matrix_ref: ""\n---\n# EXP-09\n',
+                                             encoding="utf-8", newline="\n")
+                        assert g4(cwd, *ID46, "add", "-A").returncode == 0
+                        assert g4(cwd, *ID46, "commit", "-q", "-m", "thisgoal").returncode == 0
                     # drop_seat：抽掉第一關某一類的一個席位（task 2.10 的假綠對照組）
                     run, cwd2, _gold, _final = scene(td, seats46[1:] if drop_seat else seats46,
-                                                     extra_deliver=({str(card.resolve()): _sha(card)}
-                                                                    if deliver and card.exists() else None))
+                                                     extra_deliver=({str(delivered.resolve()): _sha(delivered)}
+                                                                    if deliver and delivered.exists() else None))
                     if defect == "refuted":
                         # 8.1 端到端反例：**只**改上游紀錄並提交，卡與回報檔逐位元組不動。
                         rec.write_text("---\nid: F001\nstatus: disproved\ntitle: 樣本假說\n---\n# F001\n正文\n",
@@ -2258,6 +2303,17 @@ def _self_check() -> int:
                 # 8.7：同一張卡未列入交付 → 列為待驗、不阻擋這個 goal
                 ok_, line_, _, _ = gate46("t_refuted_listed", defect="refuted", deliver=False)
                 assert ok_ and "列為待驗" in line_ and "上游已被反證" in line_, line_.splitlines()[0]
+                # 5.2／5.3／5.4：反向索引由卡的 hypothesis_refs 現算（不落檔）。三件事要同時成立：
+                # 紀錄的 referenced_by 是空清單也查得到下游（不讀它當依賴正本）、下游在另一個 goal
+                # 的實驗目錄也查得到、本次交付的無依賴卡不連坐，且跑完不刪任何檔。
+                ok_, line_, cwd_g, run_g = gate46("t_cross_goal", defect="refuted", other_goal=True)
+                assert ok_ and line_.startswith("LEDGER PASS"), ("無依賴的交付卡被連坐", line_.splitlines()[0])
+                assert "EXP-07" in line_ and "列為待驗" in line_ and "上游已被反證" in line_, line_.splitlines()[0]
+                assert "觸發卡 1 張" in line_, line_.splitlines()[0]
+                assert "references_to" in line_, ("未覆蓋的引用邊沒揭露（5.5）", line_.splitlines()[0])
+                _porc = subprocess.run(["git", "-C", str(cwd_g), "status", "--porcelain"],
+                                       capture_output=True, text=True, timeout=60).stdout
+                assert not any(_l.startswith(" D ") for _l in _porc.splitlines()), ("帳本不得刪檔", _porc)
                 # 8.14：卡**從建立起**就引用 disproved 紀錄 → 擋，而且不得走「列為待驗」那條後門。
                 # 舊實作只在快照與現行狀態不同源時才擋，出生即反駁的卡從不同角度查都查不出差異。
                 ok_, line_, _, _ = gate46("t_born_refuted", born_refuted=True)
