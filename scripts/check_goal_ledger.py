@@ -9,11 +9,13 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
 本腳本只讀 council.py 寫的 `<cwd>/.rsx/run/council/log.<arm>.jsonl`（status ok／ok_partial 才算）
 與本帳的 start／freeze／fallback／final-check 紀錄，第一行印 LEDGER PASS／FAIL，其後逐行印人能讀的清單。
 
-這本帳只判四類「機器自己觀察得到的事實」，不判任何報告的自然語言：
+這本帳只判五類「機器自己觀察得到的事實」，不判任何報告的自然語言：
 - 派發與回程：council log 有這一筆、status 算成功（席位＝臂 codex／gemini／claude，臂掛掉時登記過的子代理補位算那個臂）；
 - 凍結檔 sha256：凍結後被改或不見 → FAIL；
 - 終驗報告 sha256 與其登記時間：報告登記後被改或不見 → FAIL；
-- 交付檔在終驗之後不得再改（含「終驗之後才完成的 review 或 drift-hunt 一律擋」）。
+- 交付檔在終驗之後不得再改（含「終驗之後才完成的 review 或 drift-hunt 一律擋」）；
+- 假說與契約旁證（第四關）：觸發卡各張的 `hypothesis-check.txt` 存在、摘要未過期、判定合格、
+  現行重驗與存下的回報一致，外加 run 層 `contract-check.txt` 的 content∧source 兩維合格。
 席位要求是 **per-command 逐關**（muse／review／drift_hunt 各自算，不得互相抵銷），不逐題：
 - 第一關：凍結前審完的 muse、review、drift-hunt 各兩席；
 - 第二關：凍結後的結論 review 兩席（含終驗之後補派的那幾席，席位數不挑時間）。
@@ -37,7 +39,8 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
     python check_goal_ledger.py final-check --run <run> --report <終驗報告.md> --final <結果檔> <新卡…>
     python check_goal_ledger.py check       --run <run> --cwd <cwd>
 
-    科研假說旁證（唯讀，只回報資格，不在任何放行路上）：
+    科研假說旁證（唯讀；它是上面 `check` 第四關的正式被依賴者——卡沒有它的回報檔，第四關就報
+    「回報缺件」並使首行 FAIL，所以它在放行路上；但放行與否仍由第四關連同交付集合一起判）：
     python check_goal_ledger.py hypothesis-check --project <專案根> --exp <EXP 卡>
     contract-check 的參數與用法正本在 skills/research-run/references/hypothesis-lifecycle-ops.md
     「契約資格核對」，本檔不重寫（重寫過一次並寫錯）。
@@ -3087,8 +3090,10 @@ def _hypothesis_check(project: Path, exp_card: Path,
                      "NOT_APPLICABLE 是卡的自我宣稱：本入口無法分辨「真的不依賴假說」與「為了過關把欄位與"
                      "判別段一起刪掉」，該判斷屬審查席。"
                      "「## 事前判別對照」那關是**非空檢查**（含拒絕明確占位符），不是品質檢查。"
-                     "enforcement_layer=structure_only：退出碼只證明結構驗證這一層，"
-                     "程序消費與機械強制都還沒有證據。"
+                     "enforcement_layer=structure_only 只講本入口自己：它的 exit 0 只證明結構驗證這一層。"
+                     "下游确有機械強制（帳本第四關要求同資料夾的 hypothesis-check.txt 存在、摘要未過期"
+                     "並重驗，缺件即 LEDGER FAIL），但那屬另一個入口，不由本退出碼宣稱；"
+                     "「技能一定有跑我」仍是文件約束，不是本入口能證明的。"
                      "formal_handoff_allowed 恆為 False——接收端支援與最新有效授權屬呼叫端責任。"
                      "exit 0＝全部合格；1＝有宣稱與實況不符；2＝缺件或無法判斷（unknown）。",
         }

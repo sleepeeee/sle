@@ -18,7 +18,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 ## 安裝
 
-研究交接可呼叫 `/sle:research-goal <交接內容或檔案>`。預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字；只有使用者明示在本對話執行才接 plan／ship。Claude 的 condition 正文長度 ≤4000 字元（不含 `/goal` 前綴），且完成條件先行。分工：[research-goal](skills/research-goal/SKILL.md) 生成 goal，[rigor](skills/rigor/SKILL.md) 是思考素養正本（接收者開工時載入，goal 固定句只放七步一行），[research-run](skills/research-run/SKILL.md) 是接收者的流程記帳（三關審查、SLE 路由、票根、沉澱）。原生 `/goal` 由宿主實際能力決定，不支援時明示使用 Markdown 契約。技能是提示層契約，不是自動復活服務；另有 `scripts/check_goal_ledger.py` 讀 council log 與登記檔、比對凍結檔／終驗報告／交付檔的 sha256 後印 `LEDGER PASS`／`FAIL`（四類機器旁證，不判終驗結論、不判報告寫得好不好），不是關卡、不會擋住對話。研究 goal 只在每題都有結論時完成（範圍型題的「有結論」指交付：工作時間達目標、沒有合格候選且 muse 也提不出、或新一批的審查席位湊不齊）：做不到只關閉那條路線、換方法續攻，帳本 FAIL 能補就補，補不了列缺口、流程報未完成。
+研究交接可呼叫 `/sle:research-goal <交接內容或檔案>`。預設先討論後只交付一段可複製、可貼入新 Claude 對話的單一 `/goal` 文字；只有使用者明示在本對話執行才接 plan／ship。Claude 的 condition 正文長度 ≤4000 字元（不含 `/goal` 前綴），且完成條件先行。分工：[research-goal](skills/research-goal/SKILL.md) 生成 goal，[rigor](skills/rigor/SKILL.md) 是思考素養正本（接收者開工時載入，goal 固定句只放七步一行），[research-run](skills/research-run/SKILL.md) 是接收者的流程記帳（三關審查、SLE 路由、票根、沉澱）。原生 `/goal` 由宿主實際能力決定，不支援時明示使用 Markdown 契約。技能是提示層契約，不是自動復活服務；另有 `scripts/check_goal_ledger.py` 讀 council log 與登記檔、比對凍結檔／終驗報告／交付檔的 sha256、再重驗交付卡片的假說回報後印 `LEDGER PASS`／`FAIL`（五類機器旁證，不判終驗結論、不判報告寫得好不好）；它是 ship 放行的必要條件之一，缺件即 `LEDGER FAIL`，但不是宿主層的硬擋——不跑它就等於自己放棄這層證據。研究 goal 只在每題都有結論時完成（範圍型題的「有結論」指交付：工作時間達目標、沒有合格候選且 muse 也提不出、或新一批的審查席位湊不齊）：做不到只關閉那條路線、換方法續攻，帳本 FAIL 能補就補，補不了列缺口、流程報未完成。
 
 ```bash
 /plugin marketplace add C:/sle
