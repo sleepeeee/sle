@@ -1470,6 +1470,10 @@ def _self_check() -> int:
                                 "--source-path", "docs/contract.md")
                 assert code == 0 and rep["content_status"] == "ok", rep
                 assert rep["source_status"] == "ok", rep
+                # task 8.6(b)：這條是「偽造追蹤參考」的案例，所以只准斷言輸出不得宣稱獨立驗證遠端。
+                #              D2 選的機制（本機 refs/remotes/origin/* 可達）本來證明不了偽造，
+                #              斷言「偽造被偵測到」會是把自報式設定當成可信來源的假綠。
+                assert "獨立驗證" in rep["published_means"] and "捏造" in rep["published_means"], rep
                 # 防假綠三條之二／之三：另外兩維恆 unknown 且各帶 owner，舊布林鍵不得復活。
                 assert rep["receiver_support_status"] == "unknown" and rep["authorization_status"] == "unknown", rep
                 assert set(rep["owners"]) == {"content_status", "source_status",
@@ -2362,6 +2366,16 @@ def _self_check() -> int:
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
                     assert needle in line_, (bad_defect, "話術不對", line_.splitlines()[0])
+                # task 8.2：git 總計預算用盡是第三種「無法判斷」來源（前兩種是 norepo／驗證器不可用）。
+                #          不注入就會永遠測不到這條分支，而它一旦 fail-open，一次卡多就能讓整關不驗。
+                keep_budget = globals()["_GIT_BUDGET_S"]
+                try:
+                    globals()["_GIT_BUDGET_S"] = -1.0     # 一定立刻判定「預算已盡」，不靠真實等待
+                    ok_, line_, _, _ = gate46("t_git_budget")
+                    assert not ok_ and line_.startswith("LEDGER FAIL"), line_.splitlines()[0]
+                    assert "無法判斷" in line_ and "預算" in line_, line_.splitlines()[0]
+                finally:
+                    globals()["_GIT_BUDGET_S"] = keep_budget
                 ok_, line_, _, _ = gate46("t_text_only", defect="text_only")
                 assert not ok_ and "回報缺件" in line_, line_.splitlines()[0]   # 2.6：卡內那行文字不算證據
                 # 反向證明（task 2.9）：把缺陷拿掉就轉 PASS，證明上面那 11 條守的是這個條件本身
