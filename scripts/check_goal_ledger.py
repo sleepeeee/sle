@@ -1709,6 +1709,19 @@ def _self_check() -> int:
                 d2, '  prereg_matrix_ref: "x"\n' + good_ref))
             )
             assert code == 2 and any("縮排的 prereg_matrix_ref" in u for u in rep["unknowns"]), rep
+            # 真材料實測到的逃收：refs 寫在內文而非 frontmatter → 原本 exit 0 NOT_APPLICABLE、
+            # unknowns 空，與純工程卡逐字一樣，整張卡逃過第四關。必須走 unknown，不是「沒填」。
+            _mis = mkcard(d2, "", section=False)
+            _mis.write_text(_mis.read_text(encoding="utf-8")
+                            + '\nhypothesis_refs:\n  - record_id: "F001"\n',
+                            encoding="utf-8", newline="\n")
+            code, rep = _hc("--project", str(proj), "--exp", str(_mis))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("內文的 hypothesis_refs 不得靜默 exit 0", rep)
+            assert any("frontmatter 之外" in u for u in rep["unknowns"]), rep
+            # 對照組：純工程卡（內文與欄位都沒有 refs）照樣 exit 0 NOT_APPLICABLE，不得被這條誤擋
+            _plain = mkcard(d2, "hypothesis_refs: []", section=False)
+            code, rep = _hc("--project", str(proj), "--exp", str(_plain))
+            assert code == 0 and rep["status"] == "NOT_APPLICABLE", ("無 refs 的卡不得被誤擋", rep)
             # 子欄名走同一條守門：縮排在清單外藏 historical_only，不得靜默忽略
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
                 d2, '  historical_only: "true"\n' + good_ref))
@@ -2907,6 +2920,7 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
         #         內文散文裡的 hypothesis_refs: 被當成欄位，結尾 exit 0 PASS——這是解析失敗，
         #         照本檔自己立的規則不得順勢回 exit 0。
         return [], None, ["frontmatter 沒有收尾的 ---（首行是 --- 但全檔找不到第二個），整張卡會被當成欄位區，無法解析"]
+    body_lines = lines[fm_end + 1:]
     lines = lines[1:fm_end]
     refs: list[dict[str, str]] = []
     problems: list[str] = []
@@ -3008,6 +3022,19 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
                                 "無法判斷這筆引用是當前依賴還是歷史佐證")
                 continue
         current[key] = _strip_yaml_comment(value).strip('"\'')
+    # 2026-11-28 真實材料 probe 實測：refs 寫在內文（frontmatter 之外）時，本函式原本回空清單、
+    # 驗證器 exit 0 NOT_APPLICABLE、unknowns 空、nothing_was_checked true，第四關也不把它列進觸發集合
+    # ——想引用假說的卡只因寫錯位置就整張自我除名，輸出與純工程卡逐字一樣（與 task 8.15 那兩條
+    # fail-open 同族）。只在欄區兩樣都沒填時響：欄區有填時內文同名列是內容不是欄位（R2-M04 的案例）。
+    # 「未填」的值域與第四關觸發條件同一份，改一處要改兩處。
+    # ponytail: 內文用程式碼區塊引用這個欄名也會觸發（保守走 unknown 並要求回報檔，不會誤放行）；
+    #           升級路徑＝真的出現那種卡時再排除 ``` 圍欄內。
+    if not refs and prereg in (None, "", '""', "''"):
+        for _ln in body_lines:
+            _key = _ln.strip().split(":", 1)[0].strip()
+            if _key in _TOP_KEYS:
+                problems.append(f"內文（frontmatter 之外）出現 {_key}:——欄位只認 frontmatter 內的寫法，"
+                                "它不會被當成引用，也不准被當成「沒有引用」")
     return refs, prereg, problems
 
 
