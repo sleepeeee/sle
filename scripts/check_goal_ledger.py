@@ -1946,6 +1946,33 @@ def _self_check() -> int:
             assert rep["refs"][0]["reference_purpose"] == "historical", rep
             assert "不判斷 status 本身" in rep["scope"], rep
 
+            # task 4.1／4.3：`--record-dir` 只幫人工預檢，不得變成繞過判定的後門。
+            #              三條一起看才成立：不帶＝缺件（不是合格）、帶對＝找得到、帶錯＝仍不是 PASS。
+            (proj / ".rsx" / "records").mkdir(parents=True)
+            rel3 = ".rsx/records/F003_overside.md"
+            (proj / rel3).write_text("---\nid: F003\nstatus: supported\n---\n# F003\n",
+                                     encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "add", "-A") == 0
+            assert gitb(*ident2, "commit", "-qm", "overside record") == 0
+            card3 = str(mkcard(d2, ref_text(rev("HEAD"), rel3, "F003")))
+            code, rep = _hc("--project", str(proj), "--exp", card3)
+            assert code == 2 and rep["status"] == "UNKNOWN", ("放三目錄外、不帶覆寫 → 缺件，不是合格", rep)
+            assert any("查無" in u for u in rep["unknowns"]), rep["unknowns"]
+            code, rep = _hc("--project", str(proj), "--exp", card3,
+                            "--record-dir", str(proj / ".rsx" / "records"))
+            assert code == 0 and rep["status"] == "PASS", ("帶對覆寫卻還查無＝4.1 的入口等於沒裝", rep)
+            code, rep = _hc("--project", str(proj), "--exp", card3,
+                            "--record-dir", str(proj / ".rsx" / "nowhere"))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("指到無關目錄就 PASS＝覆寫變後門", rep)
+            # 覆寫只動這個入口：帳本第四關照樣只認 _RECORD_DIRS（同資料的缺件判定見情境 46 的 t_record_elsewhere）
+            helpbuf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(helpbuf):
+                    main(["hypothesis-check", "--help"])
+            except SystemExit:
+                pass
+            assert "--record-dir" in helpbuf.getvalue(), "覆寫入口沒出現在 --help，接收者無從知道它存在"
+
             # F-06＋F-05：範本原樣那一行（值後帶說明註解）不得被判「不是清單寫法」；
             #             留空且也沒有判別對照的卡 → 不適用 exit 0（範本承諾的「留空不擋」現在是真的）
             (proj / "TPL.md").write_text(
@@ -2641,17 +2668,20 @@ _SNAPSHOT = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})$")
 _SNAPSHOT_STATUS = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})/status$")
 
 
-def _resolve_record(project: Path, record_id: str) -> list[Path]:
+def _resolve_record(project: Path, record_id: str, extra_dirs: tuple[Path, ...] = ()) -> list[Path]:
     """專案**實際存在**的假說紀錄：Finding 卡、專案真的實作的 Claim 檔、知識卡。
 
     找不到就回空清單——不得因專案標準文件定義了某個紀錄層就假設它可用（實測：某專案
     _STANDARDS.md 定義了 .rsx/claims/ 與 validator，但目錄不存在、零個檔案、validator 已退役）。
+
+    `extra_dirs` 只給 `hypothesis-check` 的人工預檢用（task 4.1）；帳本第四關不傳它，
+    所以把紀錄放到別處能讓預檢過，卻不會讓帳本認為紀錄存在（task 4.3）。
     """
     if not _RECORD_ID.match(record_id):
         return []
     hits: list[Path] = []
-    for sub in _RECORD_DIRS:
-        base = project / sub
+    bases: list[Path] = [project / sub for sub in _RECORD_DIRS] + [Path(d) for d in extra_dirs]
+    for base in bases:
         if not base.is_dir():
             continue
         for pattern in (f"{record_id}_*.md", f"{record_id}-*.md", f"{record_id}.md", f"{record_id}.yaml"):
@@ -2981,7 +3011,8 @@ def _matrix_content_problems(text: str, label: str, require_heading: bool = True
     return []
 
 
-def _hypothesis_check(project: Path, exp_card: Path) -> tuple[int, dict]:
+def _hypothesis_check(project: Path, exp_card: Path,
+                      extra_record_dirs: tuple[Path, ...] = ()) -> tuple[int, dict]:
     """只判機械旁證：紀錄查得到、status 非空、快照可 checkout 回讀且 blob 雜湈相符、狀態與快照同源。
 
     不裁定科學主張的重要性或正確性——那是呼叫端與審查席的事。
@@ -3091,7 +3122,7 @@ def _hypothesis_check(project: Path, exp_card: Path) -> tuple[int, dict]:
             continue
         record_id = entry["record_id"]
         rows: dict = {"record_id": record_id}
-        hits = _resolve_record(project, record_id)
+        hits = _resolve_record(project, record_id, extra_record_dirs)
         if not hits:
             unknowns.append(f"record_id {record_id!r} 在專案實際存在的紀錄裡查無"
                             "（專案文件宣稱有某層不代表可用）")
@@ -3295,13 +3326,17 @@ def main(argv: list[str] | None = None) -> int:
                             "0＝合格；1＝宣稱與實況不符；2＝缺件或無法判斷（不是合格也不是不合格）")
     p.add_argument("--project", required=True, type=Path, help="研究專案根（紀錄與 git 所在）")
     p.add_argument("--exp", required=True, type=Path, help="要驗的 EXP-NN.md 卡本體")
+    p.add_argument("--record-dir", action="append", type=Path, metavar="目錄",
+                   help="選填、可重複：額外的紀錄目錄，給人工預檢自己收錄在 _RECORD_DIRS 三目錄"
+                        "（.rsx/findings、.rsx/claims、.rsx/knowledge）之外的紀錄。"
+                        "只影響這個預檢入口；帳本第四關不認這個覆寫，紀錄放三目錄外仍判缺件")
     ns = ap.parse_args(argv)
     if ns.cmd == "contract-check":
         return _prototype_contract_check(ns.contract, ns.contract_id, ns.version, ns.claimed_sha256,
                                          ns.source_repo, ns.source_commit, ns.source_path)
     if ns.cmd == "hypothesis-check":
         # 印記只留在這裡（task 2.7）：第四關在 check() 內直接叫 _hypothesis_check，不會順帶印出 JSON。
-        _code, _rep = _hypothesis_check(ns.project, ns.exp)
+        _code, _rep = _hypothesis_check(ns.project, ns.exp, tuple(ns.record_dir or ()))
         print(json.dumps(_rep, ensure_ascii=False))
         return _code
     # 寫入端也要同一套解析，否則從別的目錄打 ``--run <goal 名>`` 會在脚下生出野生的 ./<goal 名>/ledger.jsonl
