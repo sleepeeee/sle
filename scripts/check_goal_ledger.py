@@ -1384,6 +1384,53 @@ def _self_check() -> int:
                 d2, '  historical_only: "true"\n' + good_ref))
             )
             assert code == 2 and any("縮排的 historical_only" in u for u in rep["unknowns"]), rep
+            # 終驗 r5 條目二（REFUTED）：`_frontmatter_fields` 原本對「首行不是 ---」回空問題清單，
+            # 呼叫端只能記出一句與輸入相反的話，unknowns 全空。五種輸入都中招，逐條實跑。
+            # 每次都 commit junk 取得 blob 身分後立刻還原並 commit，讓 HEAD 保持乾淨——這樣失敗
+            # 只落在快照側，診斷可歸因（現行紀錄側另有案例，見下）。
+            for _lbl, _junk in (("無 frontmatter", "# F001\n\n只有內文。\n"),
+                                ("只有註解", "# 這行是註解，不是欄位\n"),
+                                ("0 字節", ""),
+                                ("首行 BOM", chr(0xFEFF) + "---\nid: F001\nstatus: confirmed\n---\n"),
+                                ("首行空行", "\n---\nid: F001\nstatus: confirmed\n---\n")):
+                (proj / rel).write_text(_junk, encoding="utf-8", newline="\n")
+                assert gitb(*ident2, "add", "-A") == 0
+                assert gitb(*ident2, "commit", "-q", "-m", f"record without frontmatter: {_lbl}") == 0
+                _cj, _sj = rev("HEAD"), blobsha("HEAD")
+                (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+                assert gitb(*ident2, "add", "-A") == 0
+                assert gitb(*ident2, "commit", "-q", "-m", f"restore after {_lbl}") == 0
+                assert blobsha("HEAD") == s1
+                code, rep = _hc("--project", str(proj), "--exp",
+                                str(mkcard(d2, good_ref.replace(c1, _cj).replace(s1, _sj))))
+                assert code == 2 and rep["status"] == "UNKNOWN", (f"{_lbl} 必須走 unknown", rep)
+                assert any("快照 文件沒有 frontmatter" in u for u in rep["unknowns"]), (f"{_lbl}", rep)
+                assert not rep["mismatches"], (f"{_lbl}：不得产出與輸入相反的 mismatches", rep)
+                assert rep["historical_integrity_passed"] is False, rep
+            # 現行紀錄側獨立一條（快照完好）：與 r4 那條同形，少了它撤掉現行側守門不會紅。
+            (proj / rel).write_text("# 這行是註解，不是欄位\n", encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "current record without frontmatter") == 0
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref)))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("現行紀錄無 frontmatter 必須走 unknown", rep)
+            assert any("現行紀錄 文件沒有 frontmatter" in u for u in rep["unknowns"]), rep
+            assert not rep["mismatches"], rep
+            (proj / rel).write_text(card0, encoding="utf-8", newline="\n")
+            assert gitb(*ident2, "commit", "-qam", "restore clean card after no-frontmatter cases") == 0
+            assert blobsha("HEAD") == s1
+            # 終驗 r5 條目六（REFUTED，讓消費者拿到合格）：欄名從不去引號，而值一路去引號。
+            # 攻擊原形：未加引號的空值先佔住欄位，再用引號欄名夾帶假雜湈 → 舊行為 exit 0、
+            # verification_passed true，而 PyYAML 讀到的是假雜湈。修後第二行撞上重複欄守門。
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, good_ref,
+                prereg=f'prereg_matrix_ref: ""\n"prereg_matrix_ref": "{c1}/{rel}#{s1}"')))
+            assert code == 2 and rep["status"] == "UNKNOWN", ("引號欄名夾帶第二塊必須被看到", rep)
+            assert any("重複的 prereg_matrix_ref" in u for u in rep["unknowns"]), rep
+            assert not rep["verification_passed"], ("引號欄名不得讓消費者拿到合格", rep)
+            # 單獨一條引號欄名（不夾帶）：修後它要真的被驗——假雜湈必須 exit 1，而不是靜默消失。
+            code, rep = _hc("--project", str(proj), "--exp", str(mkcard(
+                d2, good_ref, prereg=f'"prereg_matrix_ref": "{c1}/{rel}#{"0" * 64}"')))
+            assert code == 1 and rep["status"] == "MISMATCH", ("引號欄名的假雜湈必須被擋", rep)
+            assert any("blob SHA-256 與宣稱不符" in m for m in rep["mismatches"]), rep
             # K-10（安全項）：呼叫端設 GIT_DIR 把 git 讀取改道到別的 repo，不得改變驗證來源。
             #        修之前 `_git_blob` 繼承完整環境，同一份輸入只因 GIT_DIR 就 exit 0 → 2；
             #        修之後照舊驗 --project 那個 repo。後半段驗證淨化沒有把真偽造也放過。
@@ -1860,7 +1907,11 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     """
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
-        return None, None, []
+        # 終驗 r5（REFUTED）：原本回空問題清單，呼叫端只能記「沒有非空 status 欄」——那句話與
+        # 輸入相反（檔裡根本沒有 frontmatter 可讀），unknowns 也全空。實測五種輸入都中招：
+        # 無 frontmatter、只有註解、0 字節空檔、首行 BOM、首行空行。與下面「沒有收尾 ---」
+        # 同一標準：解析失敗＝無法判斷，記問題由呼叫端走 unknown，不冒充宣稱與實況不符。
+        return None, None, ["文件沒有 frontmatter（首行不是 ---），無法判定 status 與 id"]
     problems: list[str] = []
     status: str | None = None
     ident: str | None = None
@@ -1877,7 +1928,7 @@ def _frontmatter_fields(text: str) -> tuple[str | None, str | None, list[str]]:
     for line in lines[1:fm_end]:
         if ":" not in line:
             continue
-        key = line.split(":", 1)[0].strip()
+        key = _key_of(line)
         if line[:1].isspace():
             # S-m10（終驗者實測：原本整行被跳過，縮排的重複 status 照樣拿到 exit 0 全綠）：
             # 知識卡的 frontmatter 是扁平結構，縮排的 status／id 不是合法寫法。
@@ -1963,6 +2014,18 @@ def _strip_yaml_comment(value: str) -> str:
     return re.split(r"\s+#", value, maxsplit=1)[0].strip()
 
 
+def _key_of(line: str) -> str:
+    """冒號左邊的欄名，去空白與引號。欄名與值必須同一套標準。
+
+    終驗 r5（REFUTED，必須修）：欄名從不去引號，而值一路 `.strip('"\'')`。結果
+    `"prereg_matrix_ref": <假雜湈>` 認不出欄名 → 不在名單、也不像打錯 → 整行被靜默丟棄；
+    前面再放一條未加引號的空值，實測 exit 0 PASS 且 `verification_passed: true`，
+    而 PyYAML 讀到的真值是那個假雜湈。同一輸入不加引號則 exit 1「blob SHA-256 與宣稱不符」。
+    去引號後它會撞上「頂層重複欄」守門，fail closed。
+    """
+    return line.split(":", 1)[0].strip().strip('"\'')
+
+
 def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, list[str]]:
     """由 EXP 卡本體解析 hypothesis_refs 與 prereg_matrix_ref（YAML 子集手寫解析，不引依賴）。
 
@@ -2018,13 +2081,13 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
                 # 同一做法：不猜它是巢狀值還是藏起來的第二塊，一律記問題走 unknown。
                 # 只在 not inside 時擋——清單內的縮排子欄位是正常寫法，走下面那條路。
                 if ":" in raw and not raw.strip().startswith("#"):
-                    _ik = raw.split(":", 1)[0].strip()
+                    _ik = _key_of(raw)
                     if _ik in _TOP_KEYS or _ik in _SUB_KEYS:
                         problems.append(f"frontmatter 出現縮排的 {_ik} 欄"
                                         "（它必須頂層；縮排也可能是把第二塊藏起來）")
                 continue
             if ":" in raw:
-                key = raw.split(":", 1)[0].strip()
+                key = _key_of(raw)
                 if top_level(key):
                     if key == "hypothesis_refs":
                         inside = True
@@ -2039,7 +2102,7 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
             inside = False
             current = None  # R3-D2：清單外的頂層行不得讓子欄位掛到上一筆去
             if ":" in raw:
-                key = raw.split(":", 1)[0].strip()
+                key = _key_of(raw)
                 if key in _SUB_KEYS:
                     problems.append(f"{key}: 縮排不合格（它是 hypothesis_refs 的子欄位，必須縮在清單下面），"
                                     "不沿用上一筆，避免畸型 YAML 換到豁免")
@@ -2056,7 +2119,7 @@ def _hypothesis_refs(card_text: str) -> tuple[list[dict[str, str]], str | None, 
         if ":" not in body:
             problems.append(f"hypothesis_refs 內無法理解的行：{body[:60]!r}")
             continue
-        key, value = body.split(":", 1)
+        key, value = _key_of(body), body.split(":", 1)[1]
         if key not in _SUB_KEYS:
             problems.append(f"hypothesis_refs 出現未知欄位 {key!r}")
             continue
@@ -2252,8 +2315,13 @@ def _hypothesis_check(project: Path, exp_card: Path) -> int:
         except subprocess.TimeoutExpired:
             unknowns.append(f"{record_id} 重讀快照逾時")
             continue
-        snap_status, snap_ident, snap_problems = (
-            _frontmatter_fields(snap_blob.decode("utf-8", "replace")) if snap_blob else (None, None, []))
+        # 終驗 r5：原本寫 `if snap_blob`，把「讀到 0 字節」與「讀不起來」混成同一件事，
+        # 空檔因此拿到與輸入相反的「快照沒有非空 status 欄」而 unknowns 全空。讀不到走
+        # unknowns（與下面現行紀錄 cur_blob is None 同一做法），讀到內容才交給解析器判。
+        if snap_blob is None:
+            unknowns.append(f"{record_id} 的快照重讀失敗（先前比對過，此刻讀不到）")
+            continue
+        snap_status, snap_ident, snap_problems = _frontmatter_fields(snap_blob.decode("utf-8", "replace"))
         unknowns.extend(f"{record_id} 的快照 {p}" for p in snap_problems)
         if not snap_status:
             # 條目六（終驗 r4 推翻主駕駛原本的判斷）：解析失敗時 status 也是 None，原本一律記
