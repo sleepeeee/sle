@@ -16,7 +16,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 
 ## 科研假說生命週期（啟用已核准契約時）
 
-形成正式交接、宣告重要假說結論或升格確認性主張前，SHALL 先讀 [references/hypothesis-lifecycle-ops.md](references/hypothesis-lifecycle-ops.md) 並照該檔第一節跑 `contract-check` 核對隨版契約正本；未讀該檔不得宣稱已遵循。缺來源、固定 ref／path 未配置、接收端不相容或最新授權不可核實時標 unknown，停止依賴此契約的正式交接並保留合法舊路由。本機 hash 或 ledger PASS 不證明遠端 ref、宿主支援、授權或科學正確。一般工程與無新增語義的單純重現不受影響。
+形成正式交接、宣告重要假說結論或升格確認性主張前，SHALL 先讀 [references/hypothesis-lifecycle-ops.md](references/hypothesis-lifecycle-ops.md) 並照該檔第一節跑 `contract-check` 核對隨版契約正本；未讀該檔不得宣稱已遵循。`contract-check` 的 exit 只反映內容與來源兩維（來源 pin 內建在驗證器裡，呼叫端要帶 `--source-repo`／`--source-commit`／`--source-path` 才會被查）；接收端支援與最新授權在本專案沒有產生者，查不到就標 unknown，停止依賴此契約的正式交接並保留合法舊路由。本機 hash 或 `LEDGER PASS` 不證明獨立驗證了遠端、宿主支援、授權或科學正確。帶 `hypothesis_refs` 的卡由帳本第四關逐張重驗，回報檔要原樣存在 `experiments/EXP-*/hypothesis-check.txt`。一般工程與無新增語義的單純重現不受影響。
 
 ## 審查與路線關閉
 

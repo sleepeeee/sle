@@ -1418,7 +1418,7 @@ def _self_check() -> int:
         base = ["--contract", str(good), "--contract-id", _PROTOTYPE_CONTRACT_ID,
                 "--version", _PROTOTYPE_VERSION]
         try:
-            # 出貨版 pin 已落地（task 1.2），未配置那條路從此不會被走到 → 暫時設回 None 才驗得到它，
+            # 出貨版 pin 已落地（task 1.2），來源未成立中「pin 缺失」那一支從此走不到 → 暫時設回 None 才驗得到它，
             # 並在下另開一條「pin 已配置、呼叫端沒帶 --source-* → LOCAL_MATCH exit 2」。
             _FIXED_SOURCE_COMMIT = _FIXED_SOURCE_PATH = None
             code, rep = _cc(*base)
@@ -2114,7 +2114,8 @@ def _self_check() -> int:
                     return json.dumps(r, ensure_ascii=False)
 
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
-                           born_refuted=False, hist_only=False):
+                           born_refuted=False, hist_only=False, no_exps=False,
+                           drop_seat=False, rec_sub="findings"):
                     """建一個「前三關合格」的研究 goal fixture，依 defect 注入第四關缺陷，回 (ok, 首行, cwd, run)。
 
                     born_refuted：上游紀錄**第一次 commit 就是** disproved（task 8.14 的「出生即反駁」）。
@@ -2122,8 +2123,8 @@ def _self_check() -> int:
                     """
                     td = d46 / tag
                     cwd = td / "proj"
-                    (cwd / ".rsx" / "findings").mkdir(parents=True)
-                    rel = ".rsx/findings/F001_s.md"
+                    (cwd / ".rsx" / rec_sub).mkdir(parents=True)
+                    rel = f".rsx/{rec_sub}/F001_s.md"
                     rec = cwd / rel
                     # 出生即反駁＝連建立紀錄的那個 commit 都是反駁態，不是後來才被改壞。
                     rec.write_text(f"---\nid: F001\nstatus: {'disproved' if born_refuted else 'confirmed'}"
@@ -2138,9 +2139,10 @@ def _self_check() -> int:
                         blob = hashlib.sha256(
                             g4(cwd, "cat-file", "blob", f"{c1}:{rel}", out=True).stdout).hexdigest()
                     ed = cwd / "experiments" / ("EXP-09_gate" if defect != "zero_cards" else "EXP-09_empty")
-                    ed.mkdir(parents=True)
                     card = ed / "EXP-09.md"
-                    if defect != "zero_cards":
+                    if not no_exps:
+                        ed.mkdir(parents=True)
+                    if defect != "zero_cards" and not no_exps:
                         # defect=unknown：故意漏掉 status_ref 子欄 → 驗證器回 UNKNOWN（缺欄，不是反證）
                         sr = ("" if defect == "unknown"
                               else f"    status_ref: {c1}/{rel}#{blob}/status\n")
@@ -2171,7 +2173,8 @@ def _self_check() -> int:
                         (cwd / "experiments" / "EXP-10_clean" / "EXP-10.md").write_text(
                             '---\nid: EXP-10\nstatus: done\nhypothesis_refs: []\nprereg_matrix_ref: ""\n'
                             '---\n# EXP-10\n', encoding="utf-8", newline="\n")
-                    run, cwd2, _gold, _final = scene(td, seats46,
+                    # drop_seat：抽掉第一關某一類的一個席位（task 2.10 的假綠對照組）
+                    run, cwd2, _gold, _final = scene(td, seats46[1:] if drop_seat else seats46,
                                                      extra_deliver=({str(card.resolve()): _sha(card)}
                                                                     if deliver and card.exists() else None))
                     if defect == "refuted":
@@ -2218,6 +2221,37 @@ def _self_check() -> int:
                 # 2.2：同一刻建的兩張卡，只有帶 refs 的那張進集合（mtime 不參與過濾）
                 ok_, line_, _, _ = gate46("t_clean", extra_clean=True)
                 assert ok_ and "觸發卡 1 張" in line_, line_.splitlines()[0]
+                # 2.4（design D8）：零卡觸發 → 連契約回報都不要求，LEDGER PASS 可達（不得誤擋不依賴契約的工作）
+                ok_, line_, cwd0, run0 = gate46("t_no_exps", no_exps=True, deliver=False)
+                (run0 / _CONTRACT_REPORT).unlink()        # 連回報檔都拿掉：零觸發時不該要求它
+                ok_, line_ = check(run0, cwd0)
+                assert ok_ and line_.startswith("LEDGER PASS"), ("零卡觸發被誤擋", line_.splitlines()[0])
+                assert "觸發卡 0 張" in line_ and "契約回報缺件" not in line_, line_.splitlines()[0]
+                # 2.10 假綠對照組：上面那個 PASS 的 scene 抽掉第一關一個席位就必須轉 FAIL，
+                # 證明 PASS 是靠席位彈到閘門，不是因為閘門根本沒上彈（本 run 就是栽在這裡，D15）。
+                ok_, line_, _, _ = gate46("t_one_seat_short", drop_seat=True)
+                assert not ok_ and line_.startswith("LEDGER FAIL"), ("抽掉席位還 PASS＝假綠", line_.splitlines()[0])
+                assert "第一關" in line_, line_.splitlines()[0]
+                # 2.2：卡寫於 run start 之前、之後沒碰過、本 run 沿用 → 仍要進集合（mtime 不參與過濾）
+                ok_, line_, cwd_p, run_p = gate46("t_pre_start")
+                assert ok_, line_.splitlines()[0]
+                _ts = (t0 - timedelta(hours=9)).timestamp()
+                for _f in ((cwd_p / "experiments" / "EXP-09_gate" / "EXP-09.md").resolve(),
+                           (cwd_p / "experiments" / "EXP-09_gate" / _HYPOTHESIS_REPORT).resolve()):
+                    os.utime(_f, (_ts, _ts))
+                ok_, line_ = check(run_p, cwd_p)
+                assert ok_ and "觸發卡 1 張" in line_, ("卡比 run 舊就被漏掉", line_.splitlines()[0])
+                # 2.3：驗證器不可用要說「驗證器不可用」，不得冒充合格、也不得報成「你沒 commit」
+                keep_which = shutil.which
+                try:
+                    shutil.which = lambda name: None
+                    ok_, line_, _, _ = gate46("t_no_git")
+                    assert not ok_ and "驗證器不可用" in line_, line_.splitlines()[0]
+                finally:
+                    shutil.which = keep_which
+                # 2.8：紀錄只認 _RECORD_DIRS 三目錄；放在別的目錄就是查不到 → 無法判斷，不是合格
+                ok_, line_, _, _ = gate46("t_record_elsewhere", rec_sub="records")
+                assert not ok_ and "無法判斷" in line_, ("覆寫目錄的紀錄被當成合法紀錄", line_.splitlines()[0])
                 # 8.1：只改上游紀錄 → 卡與回報檔沒動，仍必須 FAIL 並點名該卡
                 ok_, line_, _, _ = gate46("t_refuted_blocked", defect="refuted")
                 assert not ok_ and "EXP-09" in line_ and "現行重驗" in line_, line_.splitlines()[0]
@@ -2334,7 +2368,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         if content != 'ok':
             missing.append('本機契約內容與核准 digest 不符或讀不到')
         if source != 'ok':
-            missing.append('固定來源未成立（未配置、未發布、origin 不符、自指或 blob 不符）')
+            missing.append('固定來源未成立（尚未發布、origin 不符、自指或固定 commit 的 blob 不符）')
         missing += ['接收端支援未由可信入口回報', '最新有效授權未由可信入口回報']
         # 讓回報檔可以被消費點查「過期」（task 2.4：契約摘要與隨版檔現行不符 → 過期）。
         # 沒有這欄，帳本無從判斷存下的回報是不是對現行那份契約說的。
@@ -2405,8 +2439,9 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         return report('UNREADABLE')
     if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), _PROTOTYPE_SHA256):
         return report('MISMATCH')
-    # The candidate contains no released source pin: a caller-supplied ref cannot
-    # create trust or be mistaken for the synthetic fixture used in earlier tests.
+    # Defensive branch: the shipped build pins a released commit (see _FIXED_SOURCE_COMMIT), so this
+    # only fires if someone strips the pin out. A caller-supplied ref must never create trust here —
+    # trust comes only from matching the pin baked into this file.
     if _FIXED_SOURCE_COMMIT is None or _FIXED_SOURCE_PATH is None:
         return report('LOCAL_MATCH_SOURCE_UNCONFIGURED')
     if source_repo is None or source_commit is None or source_path is None:
@@ -2902,13 +2937,16 @@ def _hypothesis_check(project: Path, exp_card: Path) -> tuple[int, dict]:
     """
     def report(status: str, code: int, refs: list[dict], mismatches: list[str], unknowns: list[str],
                declared: int = 0) -> tuple[int, dict]:
-        # R2-M03：本入口零呼叫者、不在任何放行路上，欄位不得掛 gate 之名。
+        # R2-M03：本入口的呼叫者是 `check()` 的第四關，它決定放不放行；但本函數自己不是閘門，
+        #         欄位不得掛 gate 之名——放行與否由第四關按消費點自己判定（缺件、過期、不合格各有話術）。
         # G-02：把「驗到什麼強度」寫進輸出，別讓呼叫端把 exit 0 讀成機械強制。
         #         verification_passed 只說「機械旁證都過」，是否放行由消費它的呼叫端自己決定並綁卡 digest。
         # R2-M02／R3-G01：歷史可重現與現行依賴合格是兩件事；歷史用途的引用一律拿不到當前資格。
         # R3-M6：本入口原先不輸出任何可綁定的身份，卻在註解宣稱「由呼叫端綁卡 digest」——
         #        補上卡的路徑與雜湈、專案與 HEAD，讓綁定至少成為可能。
-        #        ponytail: 仍無呼叫者會去核對這些欄；上限＝被動可稽核，升級路徑＝消費點接上時強制要求傳回 digest。
+        #        第四關（`_fourth_gate`）確實核對 exp_sha256／project／exp_path：摘要不符即「回報過期」、
+        #        路徑不符即「不可對稱查證」。ponytail: 上限＝只認本專案這張卡，跨專案冒用同一份回報仍靠
+        #        project 比對擋；升級路徑＝改由 Goal 層正式引用入口簽發綁定憑證。
         try:
             _head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -3151,8 +3189,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv == ["--self-check"]:
         return _self_check()
     ap = argparse.ArgumentParser(
-        description="研究 goal 的審查帳：只判四類機器旁證（派發與回程、凍結檔 sha256、終驗報告 sha256 與登記時間、"
-                    "終驗後交付檔不得再改），不判報告的自然語言。")
+        description="研究 goal 的審查帳：只判五類機器旁證（派發與回程、凍結檔 sha256、終驗報告 sha256 與登記時間、"
+                    "終驗後交付檔不得再改，以及第四關假說與契約旁證——逐張卡的 hypothesis-check 回報存在、"
+                    "未過期、身分對得上本專案這張卡、現行重驗一致，加上 run 層的契約資格回報），"
+                    "不判報告的自然語言，也不裁定科學主張的重要性或正確性。")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def run_arg(p):
@@ -3181,7 +3221,10 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     p.add_argument("--save", action="store_true", help="把輸出另存成 <run>/check-NN.txt（自動編號、永不覆寫舊檔）")
-    p = sub.add_parser("contract-check", help="原型：只核對核准本機契約 bytes；來源與相容性未知")
+    p = sub.add_parser("contract-check",
+                       help="核對隨版契約正本：內容對核准 digest，來源對本檔內建的固定 commit／path／origin"
+                            "（含 blob 相同）。exit 只反映 content∧source 兩維；接收端支援與授權另列在輸出，"
+                            "不進 exit。0＝兩維都 ok；1＝查明不符；2＝查不了（unknown，不放行）")
     p.add_argument("--contract", required=True, type=Path)
     p.add_argument("--contract-id", required=True)
     p.add_argument("--version", required=True)
@@ -3189,7 +3232,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--source-repo", type=Path)
     p.add_argument("--source-commit")
     p.add_argument("--source-path")
-    p = sub.add_parser("hypothesis-check", help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、狀態與快照同源")
+    p = sub.add_parser("hypothesis-check",
+                       help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、"
+                            "狀態與快照同源、現行狀態不是反駁態（disproved／refuted 不得當前依賴）。"
+                            "stdout 原樣存進卡目錄的 hypothesis-check.txt 才算證據；帳本第四關會重驗一次。"
+                            "0＝合格；1＝宣稱與實況不符；2＝缺件或無法判斷（不是合格也不是不合格）")
     p.add_argument("--project", required=True, type=Path, help="研究專案根（紀錄與 git 所在）")
     p.add_argument("--exp", required=True, type=Path, help="要驗的 EXP-NN.md 卡本體")
     ns = ap.parse_args(argv)

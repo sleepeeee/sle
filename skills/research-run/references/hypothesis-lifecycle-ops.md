@@ -4,9 +4,11 @@
 
 ## 契約資格核對
 
-先以接收端隨版 `scripts/check_goal_ledger.py contract-check` 核對本技能隨版 `references/scientific-hypothesis-lifecycle-v1.md` 的契約 ID／版本及核准 digest；接收端先解析已載入的 SLE 插件根與該契約檔絕對路徑，再執行 `python -B "<插件根>/scripts/check_goal_ledger.py" contract-check --contract "<契約絕對路徑>" --contract-id scientific-hypothesis-lifecycle/v1 --version 1.0.0`（尖括號為呼叫前須解析的路徑提示，不原樣執行）。此唯讀入口不需研究帳本，也不能證明來源、宿主支援、授權或防對抗性路徑競態。固定 ref/path 未配置或未能核實時為 unknown，不放行依賴此契約的正式交接。再核對正式固定 ref/path、接收端支援及最新有效授權；未知或不相容就標缺件，停止依賴此契約的正式交接，保留合法舊路由，不冒稱本機 hash 已證遠端 ref 或機械強制。一般工程與無新增語義的單純重現不因此擋住。
+先以接收端隨版 `scripts/check_goal_ledger.py contract-check` 核對本技能隨版 `references/scientific-hypothesis-lifecycle-v1.md` 的契約 ID／版本及核准 digest；接收端先解析已載入的 SLE 插件根與該契約檔絕對路徑，再執行 `python -B "<插件根>/scripts/check_goal_ledger.py" contract-check --contract "<契約絕對路徑>" --contract-id scientific-hypothesis-lifecycle/v1 --version 1.0.0`（尖括號為呼叫前須解析的路徑提示，不原樣執行）。此唯讀入口不需研究帳本。它查兩維：**內容維**比對核准 digest，**來源維**比對腳本內建的固定 commit／path／origin，並要求該 commit 的 blob 與本機 bytes 相同。來源維的三個值由腳本內建的 `_FIXED_SOURCE_*` 決定，呼叫端要帶 `--source-repo`、`--source-commit`、`--source-path` 才會被查；不帶就是 `LOCAL_MATCH`（來源維 unknown），帶了但不等 pin 就是 `SOURCE_UNSUPPORTED`。`exit 0` 只代表 content∧source 兩維 ok，**不代表正式交接資格**：接收端支援與最新有效授權在本專案沒有任何產生者（無紀錄格式、無效期、無撤回核對），查不到就標 unknown 缺件。來源維也只到「本機所見的上游追蹤參考可達該 commit」，本機 `git update-ref` 就能捏造，所以不證明獨立驗證了遠端，也不證明機械強制。兩維任一不合格或 unknown → 停止依賴此契約的正式交接，保留合法舊路由。一般工程與無新增語義的單純重現不因此擋住。
 
-`hypothesis-check`（EXP 卡的假說引用旁證）的 exit 語義**以本段為正本**，`skills/exp/SKILL.md` 與 `templates/exp.md` 是摘抄，不一致時以本段為準：0＝卡上宣稱的每筆旁證全部合格；1＝有宣稱與實況不符（狀態漂移、快照不同源、欄位重複）；2＝缺件、讀不到或格式不合格，是 **unknown——既不是合格也不是不合格**，不得讀成放行、也不得寫成不合格。本入口零呼叫者、不在任何放行路上。
+`hypothesis-check`（EXP 卡的假說引用旁證）的 exit 語義**以本段為正本**，`skills/exp/SKILL.md` 與 `templates/exp.md` 是摘抄，不一致時以本段為準：0＝卡上宣稱的每筆旁證全部合格；1＝有宣稱與實況不符（狀態漂移、快照不同源、欄位重複、把現行 `disproved`／`refuted` 的紀錄當前依賴）；2＝缺件、讀不到或格式不合格，是 **unknown——既不是合格也不是不合格**，不得讀成放行、也不得寫成不合格。
+
+本入口的正式呼叫者是 `check_goal_ledger.py check` 的**第四關**：它逐張卡重跑一次，並比對存下的 `experiments/EXP-*/hypothesis-check.txt`。所以「跑過 hypothesis-check」要成為證據，只有一個辦法——把 stdout **原樣**寫進那張卡目錄的 `hypothesis-check.txt`。卡內寫一行「機械旁證：見某檔」不是證據；檔不存在，第四關報「回報缺件」，它無法區分「從未執行」與「驗證器不在」，兩者都不放行。沒列入本次交付的卡若上游已被反證，第四關列「待驗」不阻擋該 goal，但那張卡不會被驗，終驗席仍要看見它。
 
 ## 訓練互動與 Claude 長時程執行
 
