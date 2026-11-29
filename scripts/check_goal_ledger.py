@@ -311,24 +311,32 @@ _SEAT_CAUSE: dict[str, tuple[str, str]] = {
 }
 
 
-def _seat_causes(cwd: Path, kind: str, keep) -> str:
+def _seat_causes(cwd: Path, kind: str, keep, have=frozenset()) -> str:
     """逐臂講出「這一關這個 command 為什麼少一席」，讀的是 council log 既有欄位。
 
     呼叫端只在該關該 command 不足 SEATS 時叫它，所以印出來的都是「凑不满兩席時，各臂各自卡在哪」。
+    `have`＝這一關**已經計進席位**的席位名：它們不屬於缺口，印出來會與上面的席位行互相矛盾
+    （實測過「第三關：1／2 席（codex=…）」旁邊跟著「codex＝未計進本關席位」）。
     同一臂有多列時看最後一列（重派後的最後一次才是這關的現況）。
     """
     out = []
     for arm in ARMS:
+        if arm in have:
+            continue
         p = cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl"
         if not p.exists():
             out.append(f"{arm}＝{_SEAT_CAUSE['NO_LOG_ROW'][1]}")
             continue
         rows = []
+        n_cmd = 0        # 本 command 在檔案裡的總列數（不看視窗）：分不清「從未派」與「派在視窗外」就別講成因
+        first_cmd = ""
         try:
             for line in p.read_text(encoding="utf-8").splitlines():
                 r = json.loads(line)
                 if KINDS.get(r.get("command", "review")) != kind:
                     continue
+                n_cmd += 1
+                first_cmd = first_cmd or str(r.get("ts") or "")
                 t = _ts(r["ts"])
                 if not keep(t, t + timedelta(seconds=float(r.get("elapsed_s") or 0))):
                     continue
@@ -337,7 +345,13 @@ def _seat_causes(cwd: Path, kind: str, keep) -> str:
             out.append(f"{arm}＝log 讀不了（不得當成零命中）")
             continue
         if not rows:
-            out.append(f"{arm}＝{_SEAT_CAUSE['NO_LOG_ROW'][1]}")
+            # 「視窗內零列」有兩種完全不同的死法，講錯一種就把操作者指向錯的方向（實測：log 有 dispatch_start
+            # 與 ok 兩列、只因派發時間在凍結之後，被報成「連 dispatch_start 都沒有」）。
+            if n_cmd:
+                out.append(f"{arm}＝該 command 有 {n_cmd} 列但全部落在本關視窗外（最早 {first_cmd or 'ts 不明'}）"
+                           "——不是沒派，是派在這一關要求的時段之外")
+            else:
+                out.append(f"{arm}＝{_SEAT_CAUSE['NO_LOG_ROW'][1]}")
             continue
         last = rows[-1]
         st = last.get("status")
@@ -515,8 +529,32 @@ def _same_path(a, b) -> bool:
 
 
 _EXPLORATORY_MODE = "exploratory"
-_CAUSAL_HEAD = "## 事前判別對照"   # templates/exp.md:69 自己標示「重要機制／因果驗證適用」的那段
+_CAUSAL_HEAD = "## 事前判別對照"   # templates/exp.md:69 的段名前綴（範本在後面附適用條件）
+_CR_DROP = set(" \t　:：·・-—–_（）()【】[]「」『』／/、,.。")   # 段名比對前要丟掉的排版字元
 _EXPLORATORY_LINE = "探索層：本結果不構成正式放行"
+
+
+def _has_causal_section(text: str) -> bool:
+    """卡正文有沒有「事前判別對照」那一節——比對正規化後的**標題行**，不比逐字串。
+
+    段名是代理自己寫的：逐字比對等於少打一個字（或改成簡體）就能宣稱「這卡沒有判別預測，給我探索層」，
+    把正本「不由代理自報」又還給代理。所以丟掉空白與排版標點後，认「判別／判别」＋「對照／对照」兩個詞。
+    ponytail: 上限＝整節換掉這兩個詞（例如只寫「預期差異」）仍搜不到，那一卡就被當探索級。
+              機械只能認範本那一節；判「這段內容算不算判別預測」是科學判斷，正本明確交給審查席。
+              升級路徑＝範本把該節改成 frontmatter 必填欄位後改讀欄位。
+    """
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        end, fence = _fm_end_index(lines)
+        if fence is None and end is not None:
+            lines = lines[end + 1:]
+    for ln in lines:
+        if not ln.lstrip().startswith("#"):
+            continue
+        s = "".join(c for c in ln.lstrip().lstrip("#") if c not in _CR_DROP)
+        if ("判別" in s or "判别" in s) and ("對照" in s or "对照" in s):
+            return True
+    return False
 
 
 def _card_lane(text: str) -> tuple[str, str]:
@@ -530,7 +568,7 @@ def _card_lane(text: str) -> tuple[str, str]:
         return "causal", f"hypothesis_refs 有 {len(refs)} 筆"
     if prereg:
         return "causal", f"prereg_matrix_ref 已填（{prereg[:40]}）"
-    if _CAUSAL_HEAD in text.split("---", 2)[-1]:
+    if _has_causal_section(text):
         return "causal", f"正文有「{_CAUSAL_HEAD}」段（範本用它標示重要機制／因果驗證）"
     lines = text.splitlines()
     mode = ""
@@ -547,15 +585,18 @@ def _card_lane(text: str) -> tuple[str, str]:
     return "unknown", "frontmatter 沒有 mode 欄（探索層採 fail-closed：讀不到分級就不降級）"
 
 
-def _exploratory_lane(cwd: Path, f_last: dict | None) -> tuple[str, list[str], list[str]]:
+def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], list[str]]:
     """用 final-check 登記的交付檔清單界定本批的卡（tasks 3.2：不新造第三種集合，重用既有交付檔清單）。
 
+    取**全部** final-check 的聯集，不是只看最後一筆：第四關的阻擋範圍（`_fourth_gate` 的 `deliver`）也是聯集，
+    兩邊用同一個集合才封得住「把因果卡登記在較早那筆、較新那筆只登記探索卡」——那樣分級會看不见因果卡，
+    批次就拿到探索層 PASS，而第四關仍在驗那張卡（兩套說法會互相矛盾）。
     回 (這批的層級, 探索級卡名, 全部卡名)。目錄裡沒交付進來的舊卡不參與判定，交給呼叫端另列。
     """
-    if not f_last:
+    if not finals:
         return "empty", [], []
     lanes, names, expl = [], [], []
-    for path in f_last.get("files") or {}:
+    for path in sorted({str(p) for f in finals for p in (f.get("files") or {})}):
         p = Path(path)
         if not (p.name.startswith("EXP-") and p.suffix == ".md"):
             continue
@@ -839,14 +880,17 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         bad.append("沒有 freeze 紀錄（開跑前要凍結判定標準或題目計畫檔）")
     else:
         pre = lambda t, d: d <= first_freeze
-        n1_muse, n1_rev, n1_drift = (len(_seats(xs, pre)) for xs in (muse, rev, drift))
+        s1 = {k: _seats(xs, pre) for k, xs in (("muse", muse), ("review", rev), ("drift", drift))}
+        n1_muse, n1_rev, n1_drift = (len(s1[k]) for k in ("muse", "review", "drift"))
         if n1_muse < SEATS:
-            gap(f"第一關：凍結前審完的 muse 只有 {n1_muse} 個席位", True, _seat_causes(cwd, "muse", pre))
+            gap(f"第一關：凍結前審完的 muse 只有 {n1_muse} 個席位", True,
+                _seat_causes(cwd, "muse", pre, s1["muse"]))
         if n1_rev < SEATS:
-            gap(f"第一關：凍結前審完的 review 只有 {n1_rev} 個席位", True, _seat_causes(cwd, "review", pre))
+            gap(f"第一關：凍結前審完的 review 只有 {n1_rev} 個席位", True,
+                _seat_causes(cwd, "review", pre, s1["review"]))
         if n1_drift < SEATS:
             gap(f"第一關：凍結前審完的 drift-hunt 只有 {n1_drift} 個席位（派發要帶 --command drift_hunt）",
-                True, _seat_causes(cwd, "drift", pre))
+                True, _seat_causes(cwd, "drift", pre, s1["drift"]))
         post = [r for r in rev if r[0] >= first_freeze]
         # 兩席要求看全部第二關 review（tasks.md 1.4 原文）；「排除終驗之後的 review」只作用在錨點，而且只在
         # 第一次終驗前**已經**湊齊兩席時才排除——那時終驗後的 review 是 delta 補審，不該推遲錨點（合法返工）。
@@ -858,26 +902,29 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         n2_pre = len(_seats(pre_fc, lambda t, d: True))
         full_before = n2_pre >= SEATS
         anchor_src = pre_fc if full_before else post
-        n2 = len(_seats(post, lambda t, d: True))
+        s2 = _seats(post, lambda t, d: True)
+        n2 = len(s2)
         # 成因的視窗要跟該關的計數視窗一致（這裡＝派發時間在凍結後），否則凍結前的合格列會被當成「這關有回」而誤判成因
         keep_post = lambda t, d: t >= first_freeze
         if not post:
             gap("第二關：凍結後沒有任何結論 review", True, _seat_causes(cwd, "review", keep_post))
         elif n2 < SEATS:
             gap(f"第二關：凍結後的結論 review 只有 {n2} 個席位", True,
-                _seat_causes(cwd, "review", keep_post))
+                _seat_causes(cwd, "review", keep_post, s2))
         # 不另設「結論 review 全派在終驗之後就不算審過」那條（ship 第 2 輪 claude F1）：它和下面
         # 「終驗之後才完成 review 或 drift-hunt」重疊（該條比完成時間，全晚派必然也全晚回），而它唯一的額外
         # 效果是把 research-run SKILL.md:29 明文的「FAIL 就修完重驗」鎖成救不回來的死帳——第二關缺席一定在
         # 第一次終驗後才被發現，照帳本提示重跑終驗反而永遠 FAIL。晚到那席已被算進錨點（anchor_src 取 post），
         # 後面必須再跑一次收尾 drift-hunt，縫沒有開。
         anchor = max((r[1] for r in anchor_src), default=None)  # 完成時間，不是派出時間（D7）
-        n_close = len(_seats(drift, lambda t, d: anchor is not None and t >= anchor))
+        keep_close = lambda t, d: anchor is not None and t >= anchor
+        s_close = _seats(drift, keep_close)
+        n_close = len(s_close)
         if anchor is not None and n_close < SEATS:
             gap("第三關：結論 review 完成後的收尾 drift-hunt 只有 " + str(n_close) + " 個席位"
                 + ("（終驗前沒湊齊兩席，事後補審的那席也算錨點，收尾 drift 要在它之後重跑）"
                    if not full_before and pre_fc else ""),
-                True, _seat_causes(cwd, "drift", lambda t, d: anchor is not None and t >= anchor))
+                True, _seat_causes(cwd, "drift", keep_close, s_close))
     if not finals:
         bad.append("沒有終驗紀錄（收尾要派全新子代理終驗並用 final-check 登記）")
     else:
@@ -910,7 +957,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     keep_close = lambda t, d: anchor is not None and t >= anchor
     # 探索層路由（tasks 3.1–3.5）：只有「缺的全部是席位、且本批交付的卡全部探索級」才開。
     # 完整性缺口（無凍結、終驗報告被改、契約不合格、卡與旁證不符…）一律不開——那不是席位問題。
-    lane, expl_names, lane_cards = _exploratory_lane(cwd, f_last)
+    lane, expl_names, lane_cards = _exploratory_lane(cwd, finals)
     all_msgs = bad + [m for m, _c in seat_gaps]
     route_open = bool(seat_gaps) and not bad and lane == "exploratory"
     extra = ("（" + _EXPLORATORY_LINE + f"；正式放行仍缺 {len(seat_gaps)} 項，見「正式放行」行）"
@@ -948,7 +995,9 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     if seat_gaps:
         # 放行只看 final-check 登記的交付清單；目錄裡沒登記的卡不參與判定，但要列出來讓終驗席看見（tasks 3.2）
         try:
-            on_disk = sorted({p.name for p in (cwd / "experiments").glob("EXP-*/EXP-*.md")})
+            # 必須用 _experiments_dir()（讀 .rsx/sle.lock）而不是寫死 "experiments"：專案把實驗目錄搬家後，
+            # 豁免照樣生效、這條「終驗席仍要看見它」的補償會靜默消失，等於上限沒有記帳。
+            on_disk = sorted({p.name for p in (cwd / _experiments_dir(cwd)).glob("EXP-*/EXP-*.md")})
         except OSError:
             on_disk = []
         outside = sorted(set(on_disk) - set(lane_cards))
@@ -1740,7 +1789,7 @@ def _self_check() -> int:
                 assert code == 2 and rep["detail"] == "LOCAL_MATCH", rep
                 assert rep["content_status"] == "ok" and rep["source_status"] == "unknown", rep
                 # task 1.3／1.7：這正是文件那行可貼命令走的路徑（self-check 舊版只驗 exit 碼，
-                # 從沒斷言 missing 的內容，所以「四個沒發生的原因」能綠著上市）。三条斷言：
+                # 從沒斷言 missing 的內容，所以「四個沒發生的原因」能綠著上市）。三條斷言：
                 # ①成因講「未宣稱」②不得出現四個互斥原因任一 ③給一條能直接執行的修正命令。
                 joined = " ".join(rep["missing"])
                 assert "未宣稱" in joined, rep
@@ -2745,6 +2794,12 @@ def _self_check() -> int:
                                           defect="no_contract", deliver=False)
                 assert ok_ and "契約回報缺件" not in line_, \
                     ("未交付的卡把契約回報變成這個 Goal 的義務", line_.splitlines()[0])
+                # 正向對照（補位席 r1 Minor 2）：同一 fixture 把那張卡列入交付，就要要求契約回報。
+                # 沒有這組配對，上面那條只是「找不到某個字串」，措辭一改就假綠。
+                ok_, line_, _, _ = gate46("t_other_card_contract_when_delivered", other_card=True,
+                                          defect="no_contract", deliver=True)
+                assert (not ok_) and "契約回報缺件" in line_, \
+                    ("正向對照失效：交付了依賴契約的卡卻不要求契約回報", line_.splitlines()[0])
                 # 5.2／5.3／5.4：反向索引由卡的 hypothesis_refs 現算（不落檔）。三件事要同時成立：
                 # 紀錄的 referenced_by 是空清單也查得到下游（不讀它當依賴正本）、下游在另一個 goal
                 # 的實驗目錄也查得到、本次交付的無依賴卡不連坐，且跑完不刪任何檔。
@@ -2785,7 +2840,7 @@ def _self_check() -> int:
                             ("過期話術未列出兩組摘要值", line_.splitlines()[0])
                     if bad_defect == "fabricated_report":
                         # task 1.4（spec「存檔與重算不一致」Scenario）：四維全 ok、摘要也對的手寫回報，
-                        # 只因來源倉庫是假路徑就必須擋，而且要同時列出兩組值——只報「不合格」会让人
+                        # 只因來源倉庫是假路徑就必須擋，而且要同時列出兩組值——只報「不合格」會讓人
                         # 判不出是哪一維變了。移除該缺陷就轉 PASS 由下面的 rev 迴圈負責。
                         assert "存檔" in line_ and "現算" in line_, \
                             ("未同時列出存檔值與現算值", line_.splitlines()[0])
@@ -2891,7 +2946,7 @@ def _self_check() -> int:
                                    "另引 REF-1234 當參考文獻編號。\n"),
             # 補位：被要求查這個數才列出它；另含檔號寫法與 5678（只在補位＋自寫出現的值）
             "g3-drift-fallback-chatgpt.md": "補位回報：交付檔 EXP-1234 第 3 行有 1234，另記 5678。\n",
-            # 主代理自寫：三种檔號寫法（連字號／底線／無分隔）與一個 hex 追蹤碼
+            # 主代理自寫：三種檔號寫法（連字號／底線／無分隔）與一個 hex 追蹤碼
             "dispositions.md": ("處置紀錄：EXP-1234、EXP_1234 與 EXP1234 三種寫法都查過，trace 在 "
                                 ".rsx/tmp/abcd-1234-9b21-4c3d.jsonl，1234 已逐筆核對，另記 5678。\n"),
             # 凍結的判定標準：算獨立角色
@@ -2974,23 +3029,29 @@ def _self_check() -> int:
               + both("review", 5) + both("drift_hunt", 6))
     short48 = full48[:-2] + [row("codex", "drift_hunt", 6)]   # 收尾 drift 故意只有 1 席
 
-    def mkcard48(cwd: Path, cid: str, mode: str, causal: bool) -> Path:
-        ed = cwd / "experiments" / f"{cid}_x"
+    def mkcard48(cwd: Path, cid: str, mode: str, causal: bool, head: str = "## 事前判別對照",
+                 sub: str = "experiments") -> Path:
+        ed = cwd / sub / f"{cid}_x"
         ed.mkdir(parents=True, exist_ok=True)
         card = ed / f"{cid}.md"
         card.write_text(f'---\nid: {cid}\nstatus: done\nmode: {mode}\nhypothesis_refs: []\n'
                         f'prereg_matrix_ref: ""\n---\n# {cid}\n探索紀錄正文\n'
-                        + ("\n## 事前判別對照\nH1 預期上升、H2 預期下降\n" if causal else ""),
+                        + (f"\n{head}\nH1 預期上升、H2 預期下降\n" if causal else ""),
                         encoding="utf-8", newline="\n")
         return card
 
     def case48(tag: str, rows=None, mode: str = "exploratory", causal: bool = False,
-               deliver: bool = True, disk_extra: bool = False):
+               deliver: bool = True, disk_extra: bool = False, head: str = "## 事前判別對照",
+               sub: str = "experiments", relocated: bool = False):
         td = D48 / tag
         cwd0 = td / "proj"
-        cards = {c: mkcard48(cwd0, c, mode, causal) for c in ("EXP-21", "EXP-22")}
+        if relocated:   # 補位席 r1 M-3：專案把實驗目錄搬進 .rsx 後，「列給終驗席看」的補償不得靜默消失
+            (cwd0 / ".rsx").mkdir(parents=True, exist_ok=True)
+            (cwd0 / ".rsx" / "sle.lock").write_text(f"experiments_dir: {sub}\n",
+                                                    encoding="utf-8", newline="\n")
+        cards = {c: mkcard48(cwd0, c, mode, causal, head, sub) for c in ("EXP-21", "EXP-22")}
         if disk_extra:   # 目錄裡放一張「無關 goal 的舊探索卡」，刻意不登記進交付清單
-            mkcard48(cwd0, "EXP-23_other", "exploratory", False)
+            mkcard48(cwd0, "EXP-23_other", "exploratory", False, head, sub)
         deliv = {str(p.resolve()): _sha(p) for p in cards.values()} if deliver else None
         run, cwd, _g, _f = scene(td, short48 if rows is None else rows, extra_deliver=deliv)
         return run, cwd, cards
@@ -3073,6 +3134,60 @@ def _self_check() -> int:
         assert judge(msgH) == judge(msgI), ("席位齊全時，判定行必須逐字相同——降級路由不該留下痕跡",
                                             [(a, b) for a, b in zip(judge(msgH), judge(msgI)) if a != b])
         assert _EXPLORATORY_LINE not in msgH, msgH
+        # ---- 49) 補位席 r1 的四條反例（每條都寫成「把修復拆掉就會轉 PASS／轉缺行」的形式）----
+        # C-1：把因果卡登記在**較早那筆** final-check、較新那筆只登記探索卡 → 不得拿到探索層放行
+        #      （舊實作的分級只看最後一筆，第四關卻看聯集：同一張卡一邊被驗、一邊對分級隱形）
+        tdJ = D48 / "j"
+        cwdJ = tdJ / "proj"
+        cardJ = mkcard48(cwdJ, "EXP-21", "exploratory", True)      # 有判別段的因果卡
+        cardJ2 = mkcard48(cwdJ, "EXP-22", "exploratory", False)    # 純探索卡
+        runJ, cwdJ, _gJ, _fJ = scene(tdJ, short48, extra_deliver={str(cardJ.resolve()): _sha(cardJ)})
+        evJ = [json.loads(l) for l in (runJ / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert any(str(cardJ.resolve()) in (e.get("files") or {}) for e in evJ), ("因果卡沒進任何終驗登記", evJ)
+        repJ = cwdJ / "final-check-2.md"
+        repJ.write_text("第二次終驗正文\n", encoding="utf-8", newline="\n")
+        lateJ = (datetime.fromisoformat([e for e in evJ if e["event"] == "final-check"][-1]["ts"])
+                 + timedelta(seconds=1)).isoformat()
+        _append(runJ, {"event": "final-check", "ts": lateJ, "report": str(repJ.resolve()),
+                       "report_sha": _sha(repJ), "files": {str(cardJ2.resolve()): _sha(cardJ2)}})
+        okJ, msgJ = check(runJ, cwdJ)
+        headJ = msgJ.splitlines()[0]
+        assert not okJ and headJ.startswith("LEDGER FAIL"), ("拆兩筆終驗登記就繞過分級", headJ)
+        assert _EXPLORATORY_LINE not in msgJ, msgJ
+        # 正向對照：同一 fixture 只把因果卡的判別段拿掉 → 探索層照樣放行（證明上面那條紅是卡造成的，不是 fixture 壞）
+        tdK = D48 / "k"
+        cwdK = tdK / "proj"
+        cardK = mkcard48(cwdK, "EXP-21", "exploratory", False)
+        cardK2 = mkcard48(cwdK, "EXP-22", "exploratory", False)
+        runK, cwdK, _gK, _fK = scene(tdK, short48, extra_deliver={str(cardK.resolve()): _sha(cardK)})
+        evK = [json.loads(l) for l in (runK / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+        repK = cwdK / "final-check-2.md"
+        repK.write_text("第二次終驗正文\n", encoding="utf-8", newline="\n")
+        _append(runK, {"event": "final-check",
+                       "ts": (datetime.fromisoformat([e for e in evK if e["event"] == "final-check"][-1]["ts"])
+                              + timedelta(seconds=1)).isoformat(),
+                       "report": str(repK.resolve()), "report_sha": _sha(repK),
+                       "files": {str(cardK2.resolve()): _sha(cardK2)}})
+        okK, msgK = check(runK, cwdK)
+        assert okK and _EXPLORATORY_LINE in msgK.splitlines()[0], ("對照組不該紅（兩筆登記本身不是缺陷）", msgK)
+        # C-2：判別段的段名是代理自己寫的——加一個字、換簡體、插空白都不得剝奪成功
+        for hname, head49 in (("加一個字", "## 事前判別與對照"), ("換簡體", "## 事前判别对照"),
+                              ("插空白", "##  事前判別 對照")):
+            runM, cwdM, _cM = case48("m-" + hname, causal=True, head=head49)
+            okM, msgM = check(runM, cwdM)
+            assert not okM and _EXPLORATORY_LINE not in msgM, (
+                f"段名「{hname}」就把因果卡降成探索級", msgM.splitlines()[0])
+        # M-1：收尾 drift 缺的那席在第一關派過（log 有列），成因不得講成「從未派發」；已計進的席位不得再講成因
+        gl = next(l for l in msgA.splitlines() if "正式放行缺口：第三關" in l)
+        seg = gl.split("成因：", 1)[-1].split("、")
+        gem = [s for s in seg if s.startswith("gemini＝")]
+        assert gem and "視窗外" in gem[0] and "從未派發" not in gem[0], ("派在視窗外被報成從未派發", gl)
+        assert not any(s.startswith("codex＝") for s in seg), ("已計進席位的 arm 不該出現在成因裡", gl)
+        # M-3：實驗目錄搬家後，「未列入本批交付的卡」那一行仍要列得出來（豁免的補償不能一起消失）
+        runN, cwdN, _cN = case48("n", disk_extra=True, relocated=True, sub=".rsx/experiments")
+        okN, msgN = check(runN, cwdN)
+        assert okN and "EXP-23_other.md" in msgN and "未列入本批交付的卡" in msgN, (
+            "目錄搬家後待驗清單靜默消失", msgN)
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
@@ -3148,7 +3263,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         # 讓它們進 exit 會讓 A1.1 要的 exit 0 永遠不可達。
         dims = (content, source)
         code = 1 if 'fail' in dims else (2 if 'unknown' in dims else 0)
-        # 缺件說法依實際分支派生（見 _CC_CAUSE 的註解：舊寫法把四個互斥成因寫成一組猜测）。
+        # 缺件說法依實際分支派生（見 _CC_CAUSE 的註解：舊寫法把四個互斥成因寫成一組猜測）。
         cause = _CC_CAUSE.get(status)
         if cause is None:
             # 表漏了這個 detail：寧可承認查不了，也不給一句可能為真的假原因。
@@ -3402,7 +3517,7 @@ _PC_NOT_DOING = ('明確不做（防下一輪疊機制）：通用宣稱檢查�
 
 
 def _pc_role(name: str) -> str:
-    """依檔名分五類角色；判不了回 unclassified，由輸出逐檔列出让讀者自己看見。"""
+    """依檔名分五類角色；判不了回 unclassified，由輸出逐檔列出讓讀者自己看見。"""
     low = name.casefold()
     for role, keys in _PC_ROLES:
         if not any(k in low for k in keys):
