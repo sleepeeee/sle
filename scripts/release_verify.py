@@ -355,6 +355,11 @@ def status(cwd: Path) -> list[str]:
     lines = [f"版本 {version}（{commit[:7]}）",
              f"{'✓' if not dirty else '△'} 已提交{'' if not dirty else '（工作樹仍有未提交的追蹤檔變更）'}",
              f"{'✓' if pushed else '○'} 遠端同步（依本地 origin/main，未連網）{'' if pushed else '：尚未推送'}"]
+    # 2026-11-30 審查 R4-m01：status 之前只報 L1／L2／L3，來源長度契約紅時它照樣一片 ✓，
+    # 等於用一個看起來像總覽的出口瞞過 verify 的紅燈。長度維從 HEAD 現算，與 verify 同一個純函式。
+    lp = length_contract_problems(cwd, rev=commit)
+    lines.append(f"{'✓' if not lp else '✗'} 來源長度契約：{'合規' if not lp else '；'.join(lp)[:200]}"
+                 + ("" if not lp else "（補法：縮到上限內再重跑 verify）"))
     for key, label in (("installed", "已安裝（L1 hash）"), ("loaded", "已載入（L2）")):
         for h in HOSTS:
             r = st[key].get(h)
@@ -408,7 +413,11 @@ def main(argv: list[str]) -> int:
         return 2
     hosts = [rest[i + 1] for i, a in enumerate(rest) if a == "--host" and i + 1 < len(rest)] or list(HOSTS)
     rev = opt("--rev")   # 發布前預檢：拿候選 commit（還沒 land 成 HEAD）驗同一份碼，出口與正式 verify 同一個
-    res = run_verify(cwd, level, hosts, "--retry-failed" in rest, home, local, rev=rev)
+    # 2026-11-30 審查 R4-M02：`--rev <候選 commit>` 是預檢，驗的不是 HEAD。以前照樣落盤，
+    # 而狀態檔以 (version, commit) 為鍵，於是預檢把正式 HEAD 的 L1／L2／L3 索引整份換掉，
+    # 之後 status 講的是候選的狀態、land 後的正式核驗也失去基準。預檢一律唯讀。
+    res = run_verify(cwd, level, hosts, "--retry-failed" in rest, home, local,
+                     record=(rev is None), rev=rev)
     bad = 0
     meta = res.get("_meta", {})
     if meta:
@@ -602,12 +611,17 @@ def self_check() -> None:
             ship()
             rc, out = cli()
             assert rc == 0, f"V13 基準：HEAD 合規、四宿主與 HEAD 一致時，正式入口必須 exit 0：{rc}\n{out}"
+            # status 也要看得見來源維（R4-m01）：合規時打勾，超標時打叉——兩個方向都要，缺一邊都可能是永綠或永紅
+            assert "✓ 來源長度契約" in " ".join(status(e)), f"V13 status 要報來源長度維合規：{status(e)}"
             RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")
             ship()
             rc, out = cli()
             assert rc == 1, f"V13 四宿主全綠、唯獨來源長度紅時，正式入口必須 exit 1（main 忽略 source 的變異要在這裡紅）：{rc}\n{out}"
             assert "[release] source length: fail" in out, f"V13 來源長度要從正式入口報出來：{out}"
             assert not [l for l in out.splitlines() if ": fail" in l and not l.startswith("[release] source")], f"V13 此時四宿主必須全綠，否則測不到 source 自己撐起 exit：{out}"
+            stln = " ".join(status(e))
+            assert "✗ 來源長度契約" in stln and "rigor" in stln, \
+                f"V13 來源超標時 status 必須打叉並講出是哪個技能（四宿主全綠不該掩住它）：{stln}"
             RIGOR.write_text(REAL, encoding="utf-8", newline="\n")  # 工作樹改回合規，HEAD 仍超標
             rc, out = cli()
             assert rc == 1, f"V13 本機把工作樹改回合規，不得讓要發布的 commit 變綠（入口 rev 退回工作樹的變異要在這裡紅）：{rc}\n{out}"
@@ -631,18 +645,37 @@ def self_check() -> None:
             assert rc == 0 and " codex installed:" not in out, f"V13b --level 2 不該跑 L1：{out}"
             rc, out = cli2("--level", "nope")
             assert rc == 2, f"V13b 不認識的 --level 必須 exit 2，不能默默當成 all：{rc}"
-            rc, out = cli2("--rev", "HEAD")
+            rc, out = cli2("--rev", "HEAD")    # 只測「選項被解析、會回報身分」；真正的預檢（不同 SHA、不動狀態檔）在 V13c
             assert rc == 0 and "核驗對象" in out, f"V13b --rev 要能預檢並回報核驗身分：{rc}\n{out}"
             # 全部宿主被狀態檔判 ok 時 --retry-failed 會整個跳過；那一瞬間只剩來源維撐 exit。
             # 若那时候來源紅卻回 0，「只重試壞的」這條路就變成出貨驗證的假綠入口。
             RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")
             ship()                            # 把超標提交成 HEAD：先讓完整 verify 跑過一次，狀態檔才会有全綠的宿主
+            bloated = R.git("rev-parse", "HEAD", cwd=e).stdout.strip()
             rc, out = cli()
             assert rc == 1, f"V13b 基準（來源紅）要紅，否則 --retry-failed 那條測不到東西：{rc}\n{out}"
             rc, out = cli2("--retry-failed")
             assert rc == 1, f"V13b 宿主全被 --retry-failed 跳過時，來源維要獨自撐住 exit 1：{rc}\n{out}"
             assert not [l for l in out.splitlines() if ": fail" in l and not l.startswith("[release] source")], \
                 f"V13b 此處必須是「真的全跳過」（無宿主級 fail 行），否則測的不是來源維撐場：{out}"
+            # 2026-11-30 審查 R4-M05：只斷言「沒有 fail 行」不夠——把 --retry-failed 當成「全部重跑」也會通過。
+            # 這裡要的是零宿主核驗：狀態檔已判 ok 的宿主一個都不該再被量過。
+            assert not [l for l in out.splitlines() if any(f"[release] {h} " in l for h in HOSTS)], \
+                f"V13b --retry-failed 應該零宿主核驗，卻出現宿主行（代表它把好的也重跑了）：{out}"
+            # V13c 預檢要拿「與 HEAD 不同的 SHA」來驗（2026-11-30 審查 R4-M02／R4-M05）。
+            # 上面那條 `--rev HEAD` 與預設同解：查不出「預檢根本沒換 commit」，也查不出「預檢覆寫正式狀態檔」。
+            RIGOR.write_text(REAL, encoding="utf-8", newline="\n")
+            ship()                            # 把工作樹（改回合規）提交成 HEAD＝合規版，與超標的候選 SHA 不同
+            rc, out = cli()
+            assert rc == 0, f"V13c 基準：合規的 HEAD 要 exit 0：{rc}\n{out}"
+            state_ok = STATE.read_bytes()
+            rc, out = cli2("--rev", bloated)  # 預檢那筆超標的候選，它與 HEAD 是兩個 SHA
+            assert rc == 1 and "source length: fail" in out, \
+                f"V13c 預檢非 HEAD 的候選 commit 要抓到來源紅（與 HEAD 同解的變異要在這裡紅）：{rc}\n{out}"
+            assert f"rev={bloated[:7]}" in out and "這不是 HEAD" in out, \
+                f"V13c 預檢要講清楚量的是非 HEAD 的 SHA：{out}"
+            assert STATE.read_bytes() == state_ok, \
+                "V13c 預檢覆寫了正式狀態檔：狀態以 (version, commit) 為鍵，land 之後的正式核驗會失去基準"
             RIGOR.write_text(REAL, encoding="utf-8", newline="\n")
         finally:
             R.ROOT = keep

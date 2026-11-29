@@ -104,6 +104,22 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
     """
     import check_goal_ledger as cgl  # 契約 id／version 的正本在讀取端，這裡不再寫一份
 
+    # 2026-11-30 審查 R4-M01：results 是別人傳進來的 dict，以前完全不讀它的 `_meta`，於是「拿 A commit
+    # 的核驗結果去簽 B commit 的支援紀錄」在本函數內查不出來（呼叫方只要傳錯就成立）。
+    # run_verify 一定寫 _meta（commit／version／rev），缺欄或值對不上就是這份結果不是這個 commit 的產物：
+    # 缺證，不簽也不撤（跟來源維缺欄同一個道理，見下方 R3-M03／R3-M04 的註解）。
+    meta = results.get("_meta")
+    if not isinstance(meta, dict) or not meta.get("commit") or not meta.get("version"):
+        return {h: {"status": "not_written",
+                    "why": "核驗結果未帶身分（_meta 缺 commit／version）：無法證明這份結果就是 "
+                           f"{commit[:7]} 與 {version}，不簽發，也不撤回任何紀錄"}
+                for h in hosts}
+    if meta["commit"] != commit or meta["version"] != version:
+        return {h: {"status": "not_written",
+                    "why": f"核驗結果的身分不符：_meta 記 {meta['version']}/{str(meta['commit'])[:7]}，"
+                           f"要簽的是 {version}/{commit[:7]}，不簽發，也不撤回任何紀錄"}
+                for h in hosts}
+
     head = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
     if head != commit:
         # L1／L2 讀的是工作樹 HEAD 的內容（release_verify 那邊寫死），拿別的 commit 來簽紀錄
@@ -128,6 +144,12 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
                     "why": "核驗結果未回報來源維（沒有 source.length 這一節）：缺證，"
                            "不簽發，也不撤回任何紀錄"}
                 for h in hosts}
+    if sl.get("status") not in ("ok", "fail"):
+        # 2026-11-30 審查 R4-m03：只有明確的 `fail` 才是「有證據說這一版不合格」。
+        # status 是 None 或認不得的值時，這份結果跟缺欄一樣什麼都沒證明，照舊撤回就是拿「沒證據」撤綠燈。
+        return {h: {"status": "not_written",
+                    "why": f"來源維回報了判讀不了的狀態 {sl.get('status')!r}：缺證，不簽發，也不撤回任何紀錄"}
+                for h in hosts}
     if sl.get("status") != "ok":
         why = f"來源長度契約 {sl.get('status')}：{'；'.join(sl.get('problems', []))[:200]}"
         return {h: {"status": "not_written", "why": why,
@@ -143,10 +165,14 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
         else:
             installed_file = roots[h] / CONTRACT_REL
             got = installed_file.read_bytes() if installed_file.is_file() else None
+            manifest = roots[h] / R.VERSIONED[0]
+            got_manifest = manifest.read_bytes() if manifest.is_file() else None
             if got is None:
                 why = f"安裝處沒有 {CONTRACT_REL}"
             elif got != want:
                 why = "安裝處那份契約與被驗 commit 的位元組不同"
+            elif got_manifest is None:
+                why = f"安裝處沒有 {R.VERSIONED[0]}：記不出「安裝處當前是哪一版」，跨版共用目錄的宿主就查不出被蓋版"
         if why:
             out[h] = {"status": "not_written", "why": why,
                       "revoked_stale": _revoke(h, qual_dir, f"{commit[:7]} 這次核驗未過：{why}", now, version)}
@@ -158,7 +184,16 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
                "verified_commit": commit,
                "file": installed_file.as_posix(),
                "file_sha256": RV.sha(got),
-               "verify_command": f'python -B "{(R.ROOT / "scripts" / "release.py").as_posix()}" verify --level all --host {h}',
+               # 2026-11-30 審查 R4-M03：agy 的安裝路徑不含版號，跨版共用同一個目錄（release_verify.host_roots）。
+               # 隨版契約檔常常逐位元組相同，光比它就查不出「安裝處其實被別版蓋掉了」，所以連安裝處的 manifest 一起記。
+               # 比對在讀取端（check_goal_ledger._qualification）：每宿主只有一份紀錄檔，在這裡撤舊的馬上會被自己蓋掉。
+               "manifest_file": manifest.as_posix(),
+               "manifest_sha256": RV.sha(got_manifest),
+               # 2026-11-30 審查 R4-M04：這條命令是「日後重驗同一件事」用的，以前不帶 --rev，
+               # 日後 HEAD 一動，它驗的就是別的碼，綠燈與它所背書的 commit 分岔。
+               # home／local 也一并釘死：不帶的話重驗會讀當下預設位置，可能根本不是被驗的那份安裝副本。
+               "verify_command": (f'python -B "{(R.ROOT / "scripts" / "release.py").as_posix()}" verify --level all'
+                                  f' --host {h} --rev {commit} --home "{home}" --local "{local}"'),
                "verified_at": now.isoformat(),
                "expires_at": (now + timedelta(days=SUPPORT_TTL_DAYS)).isoformat()}
         p = support_path(h, qual_dir)
@@ -178,7 +213,9 @@ def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | N
     home = home or Path.home()
     local = local or Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
     version = R.read_json(R.VERSIONED[0], cwd, commit)["version"]
-    res = RV.run_verify(cwd, "all", hosts, False, home, local, record=False)
+    # 2026-11-30 審查 R4-M01：以前不傳 rev，run_verify 自己取 HEAD；一旦 commit 參數與 HEAD 不同，
+    # 簽出去的紀錄就對不上任何被驗過的碼（下方的 head 守門只是事後擋，_meta 核對才是查得出的那一道）。
+    res = RV.run_verify(cwd, "all", hosts, False, home, local, record=False, rev=commit)
     return _record_support(cwd, version, commit, hosts, res, home, local, qual_dir)
 
 
@@ -255,21 +292,36 @@ def self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp, qual = Path(td) / "q", Path(td) / "qual"
         def install(host: str, data: bytes | None, ver: str | None = None) -> Path:
-            f = RV.host_roots(ver or version, tmp / home, tmp / local)[host] / CONTRACT_REL
+            root = RV.host_roots(ver or version, tmp / home, tmp / local)[host]
+            f = root / CONTRACT_REL
             f.parent.mkdir(parents=True, exist_ok=True)
             if data is not None:
                 f.write_bytes(data)
+                # 安裝處一定要有一份講得出版號的 manifest：產生者靠它記「安裝處當前是哪一版」，
+                # 缺了它就是不簽發（不是跳過比對），見 _record_support 的 got_manifest 那一支。
+                man = root / R.VERSIONED[0]
+                man.parent.mkdir(parents=True, exist_ok=True)
+                man.write_text(
+                    json.dumps({"name": "sle", "version": ver or version}, ensure_ascii=False), encoding="utf-8")
             return f
 
-        def results(source=None, **per_host):
-            """合法輸入的 fixture：來源維是簽發必要條件，所以每筆要簽發的案例都要明確回報它 ok。
+        NO_SOURCE = object()   # 「這筆結果沒回報來源維」與「回報了 ok」是兩件事，不能用同一個 None 表達
 
-            少了這一節就是「缺證」，會被 _record_support 擋下（2026-11-30 審查 R3-M03）。
-            要驗來源紅就傳 source=；不傳才給 ok。這裡刻意不讓 per_host 裡同名的 key 悄悄蓋掉預設值，
+        def results(source=None, meta=None, **per_host):
+            """合法輸入的 fixture：來源維與身分欄（_meta）都是簽發必要條件，缺席的案例要明確表達。
+
+            少了 source 就是「缺證」，會被 _record_support 擋下（2026-11-30 審查 R3-M03）；
+            少了 _meta 或它記的 commit／version 對不上，是「憑證不是這個 commit 的產物」（R4-M01）。
+            要驗來源紅就傳 source=；要抽掉來源維傳 source=NO_SOURCE；要抽掉身分欄傳 meta=False。
+            這裡刻意不讓 per_host 裡同名的 key 悄悄蓋掉預設值，
             否則「以為自己在測來源紅燈、其實測的是 ok」會變成一種新的假綠。
             """
-            return {**per_host,
-                    "source": source or {"length": {"status": "ok", "problems": []}}}
+            out = dict(per_host)
+            if source is not NO_SOURCE:
+                out["source"] = source or {"length": {"status": "ok", "problems": []}}
+            if meta is not False:
+                out["_meta"] = meta or {"commit": commit, "version": version, "rev": "HEAD"}
+            return out
 
         def reader(rec_path: Path, host: str = "claude", root: Path | None = None):
             """拿讀取端逐欄重算，確認「產生端寫得出來的」與「消費端判得出的」是同一件事。
@@ -336,12 +388,11 @@ def self_check() -> int:
         assert res["codex"]["status"] == "ok", res          # 先有一張合法的
         # 合法輸入也要過得去：來源維被回報、而且回報 ok 時，新閘門不得順手把整張紀錄擋掉
         res = _record_support(R.ROOT, version, commit, ["codex"],
-                             {"codex": good, "source": {"length": {"status": "ok", "problems": []}}},
-                             tmp / home, tmp / local, qual)
+                             results(codex=good), tmp / home, tmp / local, qual)
         assert res["codex"]["status"] == "ok", f"來源維回報 ok 時不該擋：{res}"
         res = _record_support(R.ROOT, version, commit, ["codex"],
-                             {"codex": good,
-                              "source": {"length": {"status": "fail", "problems": ["技能 rigor 全文 2600 碼元，超過上限 2500"]}}},
+                             results(codex=good,
+                                     source={"length": {"status": "fail", "problems": ["技能 rigor 全文 2600 碼元，超過上限 2500"]}}),
                              tmp / home, tmp / local, qual)
         assert res["codex"]["status"] == "not_written" and "來源長度契約" in res["codex"]["why"], res
         assert res["codex"]["revoked_stale"] is True, res
@@ -359,7 +410,10 @@ def self_check() -> int:
         assert res["gemini"]["status"] == "not_written" and "L2=None" in res["gemini"]["why"], res
         assert not support_path("gemini", qual).exists()
         # ⑤ 拿別的 commit 來簽 → 全不寫：L1／L2 讀的是工作樹 HEAD，替別的 rev 簽等於替沒驗過的碼背書
-        res = _record_support(R.ROOT, version, "1" * 40, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
+        # 身分欄要與傳進來的 commit 一致，否則先被 R4-M01 那道攔掉，就走不到這一關的「不是工作樹 HEAD」
+        res = _record_support(R.ROOT, version, "1" * 40, ["claude"],
+                             results(claude=good, meta={"commit": "1" * 40, "version": version, "rev": "HEAD"}),
+                             tmp / home, tmp / local, qual)
         assert res["claude"]["status"] == "not_written" and "不是工作樹 HEAD" in res["claude"]["why"], res
         # ⑥ commit 裡沒有契約檔 → 不寫（不能靠「沒有基準就跳過比對」放行）。
         #    用一個真的 repo（HEAD 就是它自己，繞過 ⑤ 那一關）才走得到這一支。
@@ -371,7 +425,9 @@ def self_check() -> int:
         subprocess.run(["git", "-C", str(repo2), "add", "-A"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo2), "commit", "-q", "-m", "c"], check=True, capture_output=True)
         head2 = R.git("rev-parse", "HEAD", cwd=repo2).stdout.strip()
-        res = _record_support(repo2, version, head2, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
+        res = _record_support(repo2, version, head2, ["claude"],
+                             results(claude=good, meta={"commit": head2, "version": version, "rev": "HEAD"}),
+                             tmp / home, tmp / local, qual)
         assert res["claude"]["status"] == "not_written" and CONTRACT_REL in res["claude"]["why"], res
         # ⑦ 核驗結果被刪掉 source 欄（缺證）→ 不簽發，而且「一張紀錄都不動」。
         #    這是 2026-11-30 網頁席 R3-M03／R3-M04 的根因：舊寫法 `if sl and ...` 讓缺欄直接跳過閘門，
@@ -381,43 +437,136 @@ def self_check() -> int:
         assert res["agy"]["status"] == "ok", res            # 先有一張合法的
         old_agy = support_path("agy", qual)
         sha_before = RV.sha(old_agy.read_bytes())
-        res = _record_support(R.ROOT, version, commit, ["agy"], {"agy": good}, tmp / home, tmp / local, qual)
+        res = _record_support(R.ROOT, version, commit, ["agy"],
+                             results(agy=good, source=NO_SOURCE), tmp / home, tmp / local, qual)
         assert res["agy"]["status"] == "not_written" and "缺證" in res["agy"]["why"], res
         assert "revoked_stale" not in res["agy"], f"缺證不該碰別人的紀錄：{res}"
         assert RV.sha(old_agy.read_bytes()) == sha_before, "缺證卻改動了既有紀錄（留檔也不該改）"
         assert reader(old_agy, "agy")[0] == "ok", reader(old_agy, "agy")
+        # ⑦b 同一個道理用在身分欄上（2026-11-30 審查 R4-M01）：_meta 缺席、commit 不符、version 不符，
+        #     三種都只代表「這份結果證明不了這個 commit」→ 不簽發，也一張紀錄都不動。
+        for name, bad_meta in (
+            ("缺 _meta", False),
+            ("commit 不符", {"commit": "2" * 40, "version": version, "rev": "HEAD"}),
+            ("version 不符", {"commit": commit, "version": "0.0.0-other", "rev": "HEAD"}),
+        ):
+            res = _record_support(R.ROOT, version, commit, ["agy"],
+                                 results(agy=good, meta=bad_meta), tmp / home, tmp / local, qual)
+            assert res["agy"]["status"] == "not_written", f"{name}：身分不可信卻簽出去了：{res}"
+            assert "身分" in res["agy"]["why"] or "_meta" in res["agy"]["why"], f"{name}：出口沒講成因：{res}"
+            assert "revoked_stale" not in res["agy"], f"{name}：身分不可信卻去撤別人的紀錄：{res}"
+            assert RV.sha(old_agy.read_bytes()) == sha_before, f"{name}：動到了仍合法的紀錄"
+            assert reader(old_agy, "agy")[0] == "ok", f"{name}：把合法紀錄讀成非 ok：{reader(old_agy, 'agy')}"
+        # ⑦c 來源維回報了判讀不了的狀態（None／認不得的字串）＝跟缺欄一樣沒證明任何事 → 不簽也不撤（R4-m03）。
+        for st_bad in (None, "unknown", "ok-ish"):
+            res = _record_support(R.ROOT, version, commit, ["agy"],
+                                 results(agy=good, source={"length": {"status": st_bad, "problems": ["x"]}}),
+                                 tmp / home, tmp / local, qual)
+            assert res["agy"]["status"] == "not_written", f"status={st_bad!r} 卻簽發：{res}"
+            assert "判讀不了" in res["agy"]["why"], f"status={st_bad!r} 的成因沒講：{res}"
+            assert "revoked_stale" not in res["agy"], f"status={st_bad!r} 卻去撤別人的紀錄：{res}"
+            assert RV.sha(old_agy.read_bytes()) == sha_before, f"status={st_bad!r} 動到了仍合法的紀錄"
+        # ⑦d 反方向：明確 fail 就該撤（少了這列，上面三支「不撤」也能被永不過撤的寫法全綠）
+        res = _record_support(R.ROOT, version, commit, ["agy"],
+                             results(agy=good, source={"length": {"status": "fail", "problems": ["技能超標"]}}),
+                             tmp / home, tmp / local, qual)
+        assert res["agy"]["status"] == "not_written" and res["agy"]["revoked_stale"] is True, \
+            f"明確 fail 卻沒撤舊綠燈：{res}"
+        # 還原：⑧ 之後的案例以「agy 有一張合法綠燈」為基準
+        res = _record_support(R.ROOT, version, commit, ["agy"], results(agy=good), tmp / home, tmp / local, qual)
+        assert res["agy"]["status"] == "ok", res
         # ⑧ 跨版本負對照：A 版合法、B 版來源紅 → 只能撤 B，A 仍亮著（R3-M04）。
         ver_b = "9.9.8-selfcheck-b"
-        install("agy", want, ver_b)
+        # 這一個案例只講「B 版核驗失敗」：核驗是唯讀的，裝檔是另一個動作，所以安裝處保持 A 版那份。
+        # 「B 真的裝上去蓋掉共用目錄」是另一件事，由下面的 ⑧b 驗。
+        install("agy", want)
         res = _record_support(R.ROOT, ver_b, commit, ["agy"],
-                             results(agy=good, source={"length": {"status": "fail",
-                                                                  "problems": ["技能 research-run 12600 碼元，超過上限 12500"]}}),
+                             results(agy=good, meta={"commit": commit, "version": ver_b, "rev": "HEAD"},
+                                     source={"length": {"status": "fail",
+                                                        "problems": ["技能 research-run 12600 碼元，超過上限 12500"]}}),
                              tmp / home, tmp / local, qual)
         assert res["agy"]["status"] == "not_written" and "來源長度契約" in res["agy"]["why"], res
         assert res["agy"]["revoked_stale"] is False, f"B 版失敗卻撤回了 A 版的紀錄：{res}"
         assert reader(old_agy, "agy")[0] == "ok", "無關候选的失敗打掉了仍合法的研究交接"
-        # ⑨ 正式 write() 端到端（不碰 _record_support，走真的 run_verify 介面）：
-        #    缺 source 欄不簽發、回報 ok 才簽發；跑完務必還原，否則後面的 self-check 會被污染。
+        # ⑧b 共用安裝目錄被別版蓋掉（agy 的安裝路徑不含版號）→ 讀取端必須查得出來（R4-M03）。
+        #     這支反例的關鍵是「契約檔位元組故意保持相同」：那正是只比契約檔時看不見的覆蓋。
+        #     agy 每宿主只有一份紀錄檔，所以防線放在讀取端，不在產生者（產生者撤完馬上會被自己蓋掉）。
+        install("agy", want, ver_b)      # 同一個目錄：manifest 換成 B 版，契約檔位元組不變
+        st_b, why_b = reader(old_agy, "agy")
+        assert st_b == "incompatible", f"安裝處已被別版蓋掉，A 版紀錄卻還判 {st_b}：{why_b}"
+        assert "蓋掉" in why_b, f"成因沒講清是被別版覆蓋：{why_b}"
+        install("agy", want)             # 還原成 A 版的安裝處
+        assert reader(old_agy, "agy")[0] == "ok", "還原後讀不回來——比對寫錯方向，不是寫窄"
+        # 反方向（守門別太窄）：安裝處根本沒有 manifest 時，產生者要拒絕簽發，而不是跳過這一維的比對
+        root_agy = RV.host_roots(version, tmp / home, tmp / local)["agy"]
+        (root_agy / R.VERSIONED[0]).unlink()
+        res = _record_support(R.ROOT, version, commit, ["agy"],
+                             results(agy=good, meta={"commit": commit, "version": version, "rev": "HEAD"}),
+                             tmp / home, tmp / local, qual)
+        assert res["agy"]["status"] == "not_written" and R.VERSIONED[0] in res["agy"]["why"], \
+            f"安裝處無 manifest 卻照樣簽發：{res}"
+        assert not (root_agy / R.VERSIONED[0]).exists()
+        # ⑨ 正式 write() 端到端，走**真的** run_verify（2026-11-30 審查 R4-M05：以前整個换成 lambda，
+        #    等於把「產生者與核驗端的身分到底閉不閉合」這件想驗的事自己拿掉了）。
+        #    安裝副本用 HEAD 的 git archive（與 release_verify 自測同一種做法），才量得到真的 L1／L2。
+        #    跑完務必還原，否則後面的 self-check 會被污染。
+        import shutil
+        import tarfile
         ver_w = R.read_json(R.VERSIONED[0], R.ROOT, commit)["version"]
         qual_w = Path(td) / "qual-write"
         roots_w = RV.host_roots(ver_w, tmp / home, tmp / local)
+        subprocess.run(["git", "archive", "-o", str(tmp / "w.tar"), commit], cwd=R.ROOT, check=True,
+                       capture_output=True)
         for h in ("claude", "codex"):
-            (roots_w[h] / CONTRACT_REL).parent.mkdir(parents=True, exist_ok=True)
-            (roots_w[h] / CONTRACT_REL).write_bytes(want)
+            shutil.rmtree(roots_w[h], ignore_errors=True)
+            roots_w[h].mkdir(parents=True)
+            with tarfile.open(tmp / "w.tar") as tf:
+                tf.extractall(roots_w[h])
         real = RV.run_verify
+        seen: dict = {}
+
+        def spy(*a, **k):            # 只記錄參數後轉呼真實作：驗的是 write() 有沒有把 commit 傳下去
+            seen.clear()
+            seen.update(k)
+            return real(*a, **k)
+
         try:
-            RV.run_verify = lambda *a, **k: {h: dict(good) for h in RV.HOSTS}   # 故意不含 source
+            RV.run_verify = spy
+            out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
+            assert all(v["status"] == "ok" for v in out.values()), f"合法安裝應簽發：{out}"
+            assert seen.get("rev") == commit, f"write() 沒把被驗的 commit 傳給核驗端（傳了 {seen.get('rev')!r}）：紀錄會簽到沒驗過的碼"
+            assert seen.get("record") is False, f"write() 沒关落盤（record={seen.get('record')!r}）：產生者會順手改掉正式狀態"
+            for h in ("claude", "codex"):
+                assert reader(support_path(h, qual_w), h, qual_w)[0] == "ok", (h, reader(support_path(h, qual_w), h, qual_w))
+            # 缺 source 欄 → 不簽發也不落盤（保留 ⑦ 的口徑，但這次 _meta 是真的）
+            def no_source(*a, **k):
+                r = real(*a, **k)
+                r.pop("source", None)
+                return r
+            sha_w = {h: RV.sha(support_path(h, qual_w).read_bytes()) for h in ("claude", "codex")}
+            RV.run_verify = no_source
             out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
             assert all(v["status"] == "not_written" and "缺證" in v["why"] for v in out.values()), out
-            assert not any(support_path(h, qual_w).exists() for h in ("claude", "codex")), "缺證仍落盤"
-            RV.run_verify = lambda *a, **k: {**{h: dict(good) for h in RV.HOSTS},
-                                             "source": {"length": {"status": "ok", "problems": []}}}
+            # 這一段先跑過合法路徑（上面已簽好兩張），所以查的是「缺證不改動既有紀錄」，不是「不存在」
+            for h in ("claude", "codex"):
+                assert RV.sha(support_path(h, qual_w).read_bytes()) == sha_w[h], f"缺證改動了已簽好的紀錄：{h}"
+                assert reader(support_path(h, qual_w), h, qual_w)[0] == "ok", f"缺證把已簽好的讀成非 ok：{h}"
+            # 身分欄被換成別的 commit → 不簽發，而且不碰已經簽好的那兩張
+            def wrong_id(*a, **k):
+                r = real(*a, **k)
+                r["_meta"] = {"commit": "3" * 40, "version": ver_w, "rev": "HEAD"}
+                return r
+            RV.run_verify = wrong_id
+            sha_w = {h: RV.sha(support_path(h, qual_w).read_bytes()) for h in ("claude", "codex")}
             out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
+            assert all(v["status"] == "not_written" for v in out.values()), f"身分不符仍簽發：{out}"
+            assert all("revoked_stale" not in v for v in out.values()), f"身分不符卻去撤別人的紀錄：{out}"
+            for h in ("claude", "codex"):
+                assert RV.sha(support_path(h, qual_w).read_bytes()) == sha_w[h], f"{h}：無關的失敗動了已簽好的紀錄"
+                assert reader(support_path(h, qual_w), h, qual_w)[0] == "ok", h
         finally:
             RV.run_verify = real
-        assert all(v["status"] == "ok" for v in out.values()), out
-        for h in ("claude", "codex"):
-            assert reader(support_path(h, qual_w), h, qual_w)[0] == "ok", (h, reader(support_path(h, qual_w), h, qual_w))
+        (tmp / "w.tar").unlink(missing_ok=True)
     print("qualification_records self-check：全部情境通過")
     return 0
 

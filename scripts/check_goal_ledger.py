@@ -2055,10 +2055,19 @@ def _self_check() -> int:
                              encoding="utf-8")
                 return p
 
+            def _manifest(text: str = '{"name": "sle", "version": "0.8.175"}') -> Path:
+                """安裝處那份 manifest（產生者記它，為了查「共用安裝目錄被別版蓋掉」）。"""
+                p = Path(d) / "install" / "plugin.json"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+                return p
+
             def _sup(**over):
+                man = _manifest()
                 rec = {"host": "claude", "contract_id": _PROTOTYPE_CONTRACT_ID,
                        "contract_version": _PROTOTYPE_VERSION, "file": str(good),
                        "file_sha256": hashlib.sha256(good.read_bytes()).hexdigest(),
+                       "manifest_file": str(man), "manifest_sha256": hashlib.sha256(man.read_bytes()).hexdigest(),
                        "verify_command": "python -B scripts/release_verify.py --host claude",
                        "verified_at": "2026-11-29T00:00:00+00:00", "expires_at": FUTURE,
                        "plugin_version": "0.8.175", "verified_commit": "0" * 40}
@@ -2079,6 +2088,16 @@ def _self_check() -> int:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(src.read_bytes())
                 return _sup(file=str(p), file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+
+            def _stale_install():
+                """先簽一份合法紀錄，再把安裝處那份 manifest 換成別版的內容。
+
+                這正是 agy 那種「安裝路徑不含版號、跨版共用同一個目錄」的形態：隨版契約檔常常
+                逐位元組相同（本例就不動它），只比契約檔的話這張舊綠燈讀起來依舊 ok（2026-11-30 審查 R4-M03）。
+                """
+                p = _sup()
+                _manifest('{"name": "sle", "version": "0.8.999-other"}')
+                return p
 
             def _decoy():
                 # 誘餌：路徑隨便放、內容自己編，sha 也照自己那份算——這正是「自己寫紀錄自報 ok」的形態
@@ -2106,6 +2125,13 @@ def _self_check() -> int:
                      ("效期已過", "要補的是", "不猜成因", "摘要與現行檔不符")),
                     ("偽造 sha", lambda: (_sup(file_sha256="0" * 64), _gr()), "claude", "incompatible",
                      "摘要與現行檔不符", ("效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    # 跨版共用安裝目錄的宿主（agy 的安裝路徑不含版號）：隨版契約檔常常逐位元組相同，
+                    # 只比契約檔就查不出「安裝處其實已被別版蓋掉」，所以安裝處 manifest 也要比（2026-11-30 審查 R4-M03）。
+                    ("安裝處被別版蓋掉", lambda: (_stale_install(), _gr()), "claude", "incompatible", "蓋掉",
+                     ("摘要與現行檔不符", "效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    # 反方向（守門別太窄）：0.8.184 之前的紀錄沒有這兩欄，不得因為新增比對就變成查不了。
+                    ("舊紀錄沒有 manifest 兩欄", lambda: (_sup(manifest_file=None, manifest_sha256=None), _gr()),
+                     "claude", "ok", "宿主 claude", ("蓋掉", "效期已過", "已被撤回", "要補的是")),
                     # 自報 ok 的另一條路：紀錄自己決定「驗哪份檔」。誘餌檔配自己的 sha 過去就會得到 ok，
                     # 等於不用任何宿主簽核也能把這維填綠；所以被驗檔的 bytes 必須等於隨版契約。
                     ("誘餌副本（內容自己編）", lambda: (_decoy(), _gr()), "claude", "incompatible", "位元組不同",
@@ -4309,6 +4335,19 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     if not hmac.compare_digest(live, str(rec["file_sha256"]).lower()):
         return "incompatible", (f"{label}所載摘要與現行檔不符（紀錄 {str(rec['file_sha256'])[:16]}…"
                                 f"｜現算 {live[:16]}…）；處置是在現行檔重跑 verify_command")
+    if rec.get("manifest_file") and rec.get("manifest_sha256"):
+        # 2026-11-30 審查 R4-M03：agy 的安裝路徑不含版號（release_verify.host_roots），四個版本共用同一個目錄。
+        # 隨版契約檔常常逐位元組相同，於是「上版的綠燈」在裝了別版之後讀起來依舊 ok——查得出來的是安裝處那份 manifest。
+        # 缺席就跳過（0.8.184 之前的紀錄沒有這兩欄），有就必比：產生者從本版起一律寫上。
+        try:
+            live_manifest = hashlib.sha256(Path(str(rec["manifest_file"])).read_bytes()).hexdigest()
+        except OSError:
+            return "unknown", (f"{label}要驗的安裝 manifest 讀不起來（{str(rec['manifest_file'])[:80]}）；"
+                               "不猜安裝處當前是哪一版")
+        if not hmac.compare_digest(live_manifest, str(rec["manifest_sha256"]).lower()):
+            return "incompatible", (f"{label}簽的是 {str(rec['plugin_version'])[:20]} 那份安裝副本，"
+                                    f"安裝處已被別的內容蓋掉（{str(rec['manifest_file'])[:80]} 現算 {live_manifest[:16]}…）；"
+                                    "處置是在現行安裝處重跑 verify_command 再重簽")
     if contract_path is not None:
         # 紀錄不能自己決定「驗哪份檔」：被驗檔的位元組必須等於本機這份隨版契約，否則自己寫一份 JSON
         # 配一份內容自己編的誘餌檔就能自報 ok（2026-11-29 取證）。比內容不比路徑——合法紀錄指的本來就是

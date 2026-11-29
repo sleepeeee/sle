@@ -230,10 +230,11 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         new = _bump_commit(cwd, work, base_v)
     # 技能長度契約在整合閘門也擋（2026-11-30 審查 R3-M05）。判準只有一份：呼叫 release_verify 那個純函式，
     # 這裡不多寫一份規則（兩份遲早漂）。以前只有 verify 會紅，而 land 不查——「沒跑 verify 就 land」能把超標技能推出去。
-    # 上限：只擋「超標」與「關鍵段落判定不過」，不擋「這個 commit 讀不到該技能檔」——合成 repo（本檔 self-check 的
-    # tmp repo）本來就沒有 skills/<契約技能>/，缺檔由 verify 出口與 tree_problems 負責，這裡不複製第二份判準。
+    # 2026-11-30 審查 R4-C01：以前這裡用 `"讀不到" not in p` 放掉缺檔，註解還宣稱「缺檔由 tree_problems 負責」——
+    # 查證後 tree_problems 只查版號與 description，那道兜底根本不存在，於是「刪掉或改名契約技能」能繞過整合閘門，
+    # 把缺失核心科研技能的版本發布出去。現在全部 fail-closed，合成 repo 缺檔改由 _min_skill_files() 補合法基準檔。
     import release_verify
-    lp = [p for p in release_verify.length_contract_problems(cwd, rev=new) if "讀不到" not in p]
+    lp = release_verify.length_contract_problems(cwd, rev=new)
     if lp:
         return 2, "整合閘門不過（技能長度契約）：" + "；".join(lp)
     errs = tree_problems(cwd, new, old)
@@ -408,6 +409,27 @@ def self_check() -> None:
 
 
 
+def _min_skill_files() -> dict[str, str]:
+    """合成 repo 的最小合法契約技能。
+
+    技能清單與段落要求一律取自 `release_verify.LENGTH_CONTRACTS`，不在這裡重寫一份判準（兩份遲早漂）。
+    存在的理由：整合閘門現在對缺檔也 fail-closed（R4-C01），自測的合成 repo 得有合法基準檔，
+    缺檔與改名才能當紅案例用（L10n／L10o），而不是靠正式程式開豁免。
+    """
+    import release_verify
+    out: dict[str, str] = {}
+    for name, c in release_verify.LENGTH_CONTRACTS.items():
+        body = f"# {name}\n"
+        if "critical_prefix_heading" in c:
+            body += f"## {c['critical_prefix_heading']}\n占位\n"
+        if "section_heading" in c:
+            body += f"## {c['section_heading']}\n占位\n"
+        if "fixed_block_max" in c:
+            body += "研究專屬固定句（逐字）：\n\n```\n固定句占位\n```\n"
+        out[f"skills/{name}/SKILL.md"] = body
+    return out
+
+
 def _mkrepo(tmp: str, name: str = "main") -> Path:
     repo = Path(tmp) / name
     repo.mkdir()
@@ -419,6 +441,9 @@ def _mkrepo(tmp: str, name: str = "main") -> Path:
         (repo / rel).write_text(json.dumps({"name": "sle", "version": "0.1.0", "description": describe("0.1.0")}), encoding="utf-8")
     (repo / MARKETPLACE).write_text(json.dumps({"description": describe("0.1.0"), "plugins": [{"description": describe("0.1.0")}]}), encoding="utf-8")
     (repo / "skills/a.md").write_text("a", encoding="utf-8")
+    for rel, body in _min_skill_files().items():
+        (repo / rel).parent.mkdir(exist_ok=True)
+        (repo / rel).write_text(body, encoding="utf-8")
     g("add", "-A"); g("commit", "-q", "-m", "init")
     return repo
 
@@ -563,7 +588,7 @@ def land_self_check() -> None:
         assert code == 4 and git("notes", "--ref=sle-land", "show", g("rev-parse", "main").stdout.strip(), cwd=main).returncode == 0, "L10i：同步失敗的 exit 4 也要有留痕"
         (main / "skills" / "sy.md").unlink(missing_ok=True); g("reset", "-q", "--hard", "HEAD")
         # L10m：候選 commit 的技能超標，land 要自己擋下來（不能只靠「記得先跑 verify」這種口頭約定）。
-        #        只驗超標这一種紅：缺檔那類問題由 verify 出口負責，這裡故意不放行成紅，合成 repo 才測得下去。
+        #        缺檔與改名由 L10n／L10o 驗：整合閘門現在對 length_contract_problems 的全部問題 fail-closed（R4-C01）。
         main0 = g("rev-parse", "main").stdout.strip()
         g("checkout", "-q", "-b", "fat")
         (main / "skills" / "rigor").mkdir(parents=True, exist_ok=True)
@@ -579,6 +604,22 @@ def land_self_check() -> None:
         if d.is_dir():
             (d / "SKILL.md").unlink(missing_ok=True)
             d.rmdir()
+        # L10n／L10o（2026-11-30 審查 R4-C01）：以前 land 用字串過濾放掉「讀不到該技能檔」，註解卻宣稱
+        #        tree_problems 會兜底——查證後它只查版號與 description。於是「刪掉契約技能」或「把它改名」
+        #        就能把缺失核心科研能力的版本整合進 main。現在兩者都必須被拒，且 target 不得移動。
+        for case, mut in (
+            ("L10n 缺檔", lambda: (main / "skills/research-run/SKILL.md").unlink()),
+            ("L10o 改名", lambda: (main / "skills/rigor/SKILL.md").rename(main / "skills/rigor/SKILL.md.bak")),
+        ):
+            m0 = g("rev-parse", "main").stdout.strip()
+            g("checkout", "-q", "-b", "miss")
+            mut()
+            g("add", "-A"); g("commit", "-q", "--no-verify", "-m", case)
+            g("checkout", "-q", "main")
+            code, msg = land(main, "miss", no_pin_reason="selfcheck")
+            assert code == 2 and "讀不到" in msg, f"{case}：契約技能缺席的候選必須被 land 拒（得到 exit {code}：{msg}）"
+            assert g("rev-parse", "main").stdout.strip() == m0, f"{case}：被拒的 land 不得移動 target"
+            g("branch", "-D", "miss")
         # L10f：直接在 main 提交 dist 檔（工作樹＝tip）再推到「新遠端」：舊的 --root 寫法此時 diff 為空而放行
         (main / "skills" / "direct.md").write_text("d", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "direct")
