@@ -51,11 +51,14 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
       狀態                       owner                     輸入來源                      時效        消費方式
       content_status            本入口（可判）            隨版契約正本現行位元組        每次現算    進 exit
       source_status             本入口（可判，有上限）    來源倉庫的遠端追蹤參考        每次現算    進 exit
-      receiver_support_status   本入口只判本地半邊        本地隨版副本                  每次現算    僅輸出欄位，恆不進 exit
-      authorization_status      本專案無產生者            無可信授權來源可讀            無          僅輸出欄位，恆不進 exit
+      receiver_support_status   拍定的產生者（尚未拍定）  --support-record 的紀錄檔      依 expires_at  輸出欄位＋第四關，不進 exit
+      authorization_status      使用者手簽，代理不寫      --grant-record 的紀錄檔        依 expires_at  輸出欄位＋第四關，不進 exit
+    後兩維的狀態由本檔 `_qualification()` 依紀錄檔現算，六種值各有成因：missing（沒指定或檔不存在，
+    要補件）、unknown（有檔讀不起來或缺必要欄，不猜成因）、revoked、expired、incompatible、ok。
+    不接受呼叫端傳入狀態值；本地副本存在不等於宿主支援。
     三種結果 SHALL 分開講，不得互相冒充：
       ①機械檢查成功＝本入口跑完且四維都有值（exit 只由前兩維決定，exit 0 不代表②或③）。
-      ②正式科研交接資格成立＝四維全 ok；本專案後兩維無產生者，故恒不成立，依賴契約的正式交接 SHALL 停止。
+      ②正式科研交接資格成立＝四維全 ok；後兩維沒有紀錄檔就是 missing，仍是紅燈，依賴契約的正式交接 SHALL 停止。
       ③帳本第四關合格＝交付卡的 hypothesis-check.txt 存在、未過期、同源且合格，連同契約回報由 check 一起判。
 
     self-check：
@@ -615,7 +618,8 @@ def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], li
     return "formal", expl, names
 
 
-def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tuple[list[str], int]:
+def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
+                 disclose: list[str]) -> tuple[list[str], int]:
     """第 5 類旁證：假說卡的機械回報 ＋ run 層契約資格（specs/goal-review-ledger「假說與契約資格為放行的必要條件」）。
 
     卡級四項核對：回報存在、`exp_sha256` 與卡現行相符、判定合格、專案與卡身分可對稱查證。
@@ -817,18 +821,50 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
                     import contextlib
                     import io
                     _buf = io.StringIO()
+                    sr, gr = crep.get("support_record"), crep.get("grant_record")
                     try:
                         with contextlib.redirect_stdout(_buf):
+                            # 紀錄檔路徑取存檔自己記的那兩條：它宣稱 ok 卻講不出檔案，重算就會得到
+                            # missing，兩者一比就露餡（自報 ok 擋在這裡）。
                             _prototype_contract_check(_SHIPPED_CONTRACT, _PROTOTYPE_CONTRACT_ID,
                                                       _PROTOTYPE_VERSION, None, Path(src),
-                                                      _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH)
+                                                      _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH,
+                                                      support_record=Path(sr) if sr else None,
+                                                      grant_record=Path(gr) if gr else None,
+                                                      host=crep.get("receiver_support_host"))
                         live = json.loads(_buf.getvalue())
                     except (OSError, UnicodeError, ValueError):
                         live = None
                     if not isinstance(live, dict):
                         bad.append(f"第四關 無法判斷（原因：重算契約資格沒有產出可比對的結果）：{cr}")
                     else:
-                        _K = ("content_status", "source_status")
+                        _K = ["content_status", "source_status"]
+                        # 另兩維只有「當下查得到紀錄」才進比對集合（research-qualification-producers
+                        # spec「第四關只判有產生者的維度」）。沒有產生者時它是紅燈，不是通過也不是失敗：
+                        # 把它們直接入 bad 會讓所有既有 run 一起轉紅，等於用缺件當成擋人的理由。
+                        _compared, _skipped = list(_K), []
+                        for k in ("receiver_support_status", "authorization_status"):
+                            # 成因欄是 <維度名去掉 _status>_cause，不是 <維度名>_cause（寫錯會靜變未載成因）
+                            ck = k[:-len("_status")] + "_cause"
+                            st = live.get(k)
+                            if st in ("missing", "unknown") and crep.get(k) in (None, "missing", "unknown"):
+                                # 兩邊都承認查不到 → 該維沒有產生者，列紅燈不進比對。
+                                # 存檔一旦講了別的值（含自報 ok），就算有主張，照樣進下面比對被擋。
+                                _skipped.append(f"{k}＝{st}（{live.get(ck) or '未載成因'}）")
+                                continue
+                            _compared.append(k)
+                            why = live.get(ck) or "未載成因"
+                            if crep.get(k) != st:
+                                bad.append(f"第四關 契約回報與重算不符：{cr.name}｜{k} 存檔 {crep.get(k)}"
+                                           f"｜現算 {st}｜現算成因：{why}")
+                            elif st != "ok":
+                                bad.append(f"第四關 契約回報不合格：{cr.name}｜{k}＝{st}（有產生者且非 ok）"
+                                           f"｜成因：{why}")
+                        # 比了哪幾維、哪幾維因為沒有產生者而沒比，都要印出來（spec 同一條）。
+                        # 走 disclose 而不是 listed：listed 會進「列為待驗（不阻擋）」那行，那行的契約是
+                        # 「未交付的卡」，把資格維度混進去會被讀成有卡待驗（self-check 有斷言守著它）。
+                        disclose.append("契約資格比對維度：" + "、".join(_compared)
+                                        + "｜沒比（該維沒有產生者可重算）：" + ("；".join(_skipped) or "無"))
                         stored = {k: crep.get(k) for k in _K}
                         again = {k: live.get(k) for k in _K}
                         if stored != again:
@@ -959,7 +995,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
             diff = sorted(Path(p).name for p in set(prev["files"]) | set(cur["files"])
                           if prev["files"].get(p) != cur["files"].get(p))
             bad.append(f"終驗重設且交付檔漂移（沿用同一份終驗報告 {Path(cur['report']).name}）：{'、'.join(diff)}")
-    fourth_listed, fourth_n = _fourth_gate(cwd, run, finals, bad)   # 第 5 類旁證（shl-v2 第 2 節）
+    fourth_disclose: list[str] = []
+    fourth_listed, fourth_n = _fourth_gate(cwd, run, finals, bad, fourth_disclose)   # 第 5 類旁證（shl-v2 第 2 節）
     keep_pre = lambda t, d: first_freeze is not None and d <= first_freeze
     keep_close = lambda t, d: anchor is not None and t >= anchor
     # 探索層路由（tasks 3.1–3.5）：只有「缺的全部是席位、且本批交付的卡全部探索級」才開。
@@ -990,6 +1027,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         + "；未覆蓋的引用邊（本輪不傳播，無固定快照可判是否仍以其為當前依據）："
           "parent、supports_findings、next、references_to",
     ]
+    body += [f"第四關 {m}" for m in fourth_disclose]
     if route_open:
         body.append(f"{_EXPLORATORY_LINE}｜本批交付 {len(lane_cards)} 張卡全部探索級："
                     f"{'、'.join(lane_cards)}｜探索層放行＝是（僅探索，不構成正式放行）")
@@ -1784,8 +1822,11 @@ def _self_check() -> int:
                 #              D2 選的機制（本機 refs/remotes/origin/* 可達）本來證明不了偽造，
                 #              斷言「偽造被偵測到」會是把自報式設定當成可信來源的假綠。
                 assert "獨立驗證" in rep["published_means"] and "捏造" in rep["published_means"], rep
-                # 防假綠三條之二／之三：另外兩維恆 unknown 且各帶 owner，舊布林鍵不得復活。
-                assert rep["receiver_support_status"] == "unknown" and rep["authorization_status"] == "unknown", rep
+                # 防假綠三條之二／之三：沒有紀錄檔時另兩維是 missing（不是 ok，也不是查不了），
+                # 且各帶 owner 與成因；舊布林鍵不得復活。
+                assert rep["receiver_support_status"] == "missing" == rep["authorization_status"], rep
+                assert rep["receiver_support_cause"] and rep["authorization_cause"], rep
+                assert rep["support_record"] is None and rep["grant_record"] is None, rep
                 assert set(rep["owners"]) == {"content_status", "source_status",
                                               "receiver_support_status", "authorization_status"}, rep
                 for gone in ("mechanical_gate_passed", "formal_handoff_allowed",
@@ -1793,7 +1834,8 @@ def _self_check() -> int:
                     assert gone not in rep, (gone, rep)
                 for k in ("content_status", "source_status", "receiver_support_status",
                           "authorization_status"):
-                    assert rep[k] in ("ok", "unknown", "fail"), (k, rep)
+                    assert rep[k] in ("ok", "unknown", "fail", "missing", "expired",
+                                      "revoked", "incompatible"), (k, rep)
                 # pin 已配置、呼叫端沒帶 --source-* → 只能到 LOCAL_MATCH（unknown），不得 exit 0
                 _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH = head, "docs/contract.md"
                 code, rep = _cc(*base)
@@ -1809,8 +1851,11 @@ def _self_check() -> int:
                 assert "--from-pin" in joined and "python -B" in joined, rep["missing"]
                 # 拆掉 1.3 的查表、改回寫死那句 → 上面三條必紅（反向證明的對照組）；
                 # 未變異時此處 exit 碼與其它斷言仍全綠，這是「防線真的在守」而不是「斷言永真」。
-                # 第四維恆缺件，兩條要一直在。
-                assert rep["missing"][-2:] == ['接收端支援未由可信入口回報', '最新有效授權未由可信入口回報'], rep
+                # 第四維沒有紀錄檔時，缺件那兩條要一直在，而且要點名是哪一維、哪一種缺件（舊寫法是兩句
+                # 固定話術，讀的人分不出「沒人簽」與「查不了」，補件的方向就不同）。
+                assert rep["missing"][-2].startswith("receiver_support_status＝missing："), rep["missing"]
+                assert rep["missing"][-1].startswith("authorization_status＝missing："), rep["missing"]
+                assert "使用者" in rep["missing"][-1] and "手簽" in rep["missing"][-1], rep["missing"]
                 # task 1.2：--from-pin 免抄釘值就到 ok；同時傳入假 commit／假 path 也不生效。
                 code, rep = _cc(*base, "--source-repo", str(repo), "--from-pin",
                                 "--source-commit", "0" * 40, "--source-path", "elsewhere.md")
@@ -1876,6 +1921,85 @@ def _self_check() -> int:
                 assert code == 1 and rep["detail"] == "SOURCE_MISMATCH", rep
                 assert rep["content_status"] == "ok" and rep["source_status"] == "fail", rep
                 assert "blob 與本機 bytes 逐字不同" in " ".join(rep["missing"]), rep["missing"]
+            # 43b) 另兩維由紀錄檔現算（research-qualification-producers task 2.1／2.2／4.1）。
+            #      重點同前：不是合法輸入能過，而是每種植錯都必須擋，而且各說自己那句。
+            FUTURE, PAST = "2099-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"
+
+            def _w(name, rec):
+                p = Path(d) / name
+                p.write_text(rec if isinstance(rec, str) else json.dumps(rec, ensure_ascii=False),
+                             encoding="utf-8")
+                return p
+
+            def _sup(**over):
+                rec = {"host": "claude", "contract_id": _PROTOTYPE_CONTRACT_ID,
+                       "contract_version": _PROTOTYPE_VERSION, "file": str(good),
+                       "file_sha256": hashlib.sha256(good.read_bytes()).hexdigest(),
+                       "verify_command": "python -B scripts/release_verify.py --host claude",
+                       "verified_at": "2026-11-29T00:00:00+00:00", "expires_at": FUTURE}
+                rec.update(over)
+                return _w("support.json", {k: v for k, v in rec.items() if v is not None})
+
+            def _gr(**over):
+                rec = {"scope": "唯讀研究 repo", "status": "granted", "granted_by": "使用者",
+                       "granted_at": "2026-11-29T00:00:00+00:00"}
+                rec.update(over)
+                return _w("grant.json", {k: v for k, v in rec.items() if v is not None})
+
+            NONE_REC = str(Path(d) / "no-such-record.json")
+            # 每列的紀錄檔用 callable 延到該列才寫：表列若直接呼叫 _sup()／_gr()，整張表會在進入
+            # 迴圈前寫完同一個檔名，最後一列蓋掉前面全部，等於十三個案例驗同一份紀錄（假綠）。
+            # （案例, 產紀錄, 問的宿主, 期望狀態, 該講到的詞, 不得出現的別態措辭）
+            for name, mk, ask, want, kw, ban in (
+                    ("兩份齊備現行", lambda: (_sup(), _gr()), "claude", "ok", "宿主 claude",
+                     ("效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    ("支援紀錄缺件", lambda: (NONE_REC, _gr()), "claude", "missing", "要補的是",
+                     ("效期已過", "已被撤回", "不猜成因")),
+                    ("效期已過", lambda: (_sup(expires_at=PAST), _gr()), "claude", "expired", "效期已過",
+                     ("已被撤回", "要補的是", "不猜成因", "摘要與現行檔不符")),
+                    ("已被撤回", lambda: (_sup(revoked_at=PAST), _gr()), "claude", "revoked", "已被撤回",
+                     ("效期已過", "要補的是", "不猜成因", "摘要與現行檔不符")),
+                    ("偽造 sha", lambda: (_sup(file_sha256="0" * 64), _gr()), "claude", "incompatible",
+                     "摘要與現行檔不符", ("效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    ("契約改版", lambda: (_sup(contract_version="0.0.0"), _gr()), "claude", "incompatible",
+                     "升版重簽", ("摘要與現行檔不符", "已被撤回", "不猜成因")),
+                    ("一份紀錄冒用四宿主", lambda: (_sup(), _gr()), "codex", "incompatible", "四個宿主",
+                     ("摘要與現行檔不符", "效期已過", "不猜成因")),
+                    ("紀錄讀不起來", lambda: (_w("support.json", "{{{ 不是 JSON"), _gr()), "claude",
+                     "unknown", "讀不起來", ("效期已過", "已被撤回", "要補的是")),
+                    ("紀錄少必要欄", lambda: (_sup(file_sha256=None), _gr()), "claude", "unknown",
+                     "少了 file_sha256", ("效期已過", "已被撤回", "要補的是")),
+                    ("呼叫端自報 ok", lambda: (_w("support.json", {"receiver_support_status": "ok",
+                                                                   "authorization_status": "ok"}), _gr()),
+                     "claude", "unknown", "少了", ("效期已過", "已被撤回", "要補的是")),
+            ):
+                sp, gp = mk()
+                code, rep = _cc(*base, "--support-record", str(sp), "--grant-record", str(gp), "--host", ask)
+                assert rep["receiver_support_status"] == want, (name, rep)
+                assert kw in rep["receiver_support_cause"], (name, rep["receiver_support_cause"])
+                for b in ban:
+                    assert b not in rep["receiver_support_cause"], (name, b, rep["receiver_support_cause"])
+                # 紀錄再好也不會把 exit 變成 0：exit 仍只由 content∧source 決定（來源未宣稱 → 2）。
+                assert code == 2, (name, code, rep)
+            # 授權維自己那幾態（處置與支援維不同：撤權查撤回、缺件請使用者重簽）
+            for name, mk, want, kw in (
+                    ("授權現行", lambda: _gr(), "ok", "使用者"),
+                    ("授權撤權", lambda: _gr(revoked_at=PAST), "revoked", "已被撤回"),
+                    ("授權 status 非 granted", lambda: _gr(status="denied"), "incompatible", "不是 granted"),
+                    ("授權少簽訂者", lambda: _gr(granted_by=None), "unknown", "少了 granted_by"),
+                    ("授權缺件", lambda: NONE_REC, "missing", "手簽"),
+            ):
+                code, rep = _cc(*base, "--grant-record", str(mk()))
+                assert rep["authorization_status"] == want, (name, rep)
+                assert kw in rep["authorization_cause"], (name, rep["authorization_cause"])
+                assert code == 2, (name, code, rep)
+            # 不接受傳入狀態值：能傳入就等於讓呼叫端自報資格（argparse 認不出來 → exit 2 不執行）
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    _cc(*base, "--authorization-status", "ok")
+                    raise AssertionError("傳入 authorization_status 應該被拒，卻跑起來了")
+                except SystemExit as e:
+                    assert e.code == 2, e.code
             # 兩張表必須同鍵：加了 detail 卻忘了給成因，就會掉進「無法判斷缺件原因」那條。
             assert set(_CC_CAUSE) == set(_CC_DIMS), set(_CC_DIMS) ^ set(_CC_CAUSE)
             for _st, (_c, _s) in _CC_DIMS.items():
@@ -2604,6 +2728,28 @@ def _self_check() -> int:
                     r["contract_sha256"] = _sha(cfile)
                     return json.dumps(r, ensure_ascii=False)
 
+                def grant46(expired: bool):
+                    """一份合法的授權紀錄（欄位見 change 的 design.md），由「使用者」簽。"""
+                    p = d46 / "grant.json"
+                    p.write_text(json.dumps(
+                        {"scope": "唯讀研究 repo", "status": "granted", "granted_by": "使用者",
+                         "granted_at": "2026-11-01T00:00:00+00:00",
+                         "expires_at": "2000-01-01T00:00:00+00:00" if expired
+                         else "2099-01-01T00:00:00+00:00"}, ensure_ascii=False), encoding="utf-8")
+                    return p
+
+                def support46():
+                    """一份合法的接收宿主支援紀錄：它驗的就是隨版契約檔本身。"""
+                    p = d46 / "support.json"
+                    p.write_text(json.dumps(
+                        {"host": "claude", "contract_id": _PROTOTYPE_CONTRACT_ID,
+                         "contract_version": _PROTOTYPE_VERSION, "file": str(cfile),
+                         "file_sha256": _sha(cfile),
+                         "verify_command": "python -B scripts/release_verify.py --host claude",
+                         "verified_at": "2026-11-29T00:00:00+00:00",
+                         "expires_at": "2099-01-01T00:00:00+00:00"}, ensure_ascii=False), encoding="utf-8")
+                    return p
+
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
                            born_refuted=False, hist_only=False, no_exps=False,
                            drop_seat=False, rec_sub="findings", other_goal=False, other_card=False):
@@ -2741,6 +2887,35 @@ def _self_check() -> int:
                             cp.update({"content_status": "ok", "source_status": "ok", "missing": [],
                                        "source_repo": str(d46 / "not-a-repo")})
                             txt = json.dumps(cp, ensure_ascii=False)
+                        elif defect == "old_format":
+                            # 舊版產生的存檔沒有這五個欄位（task 3.3）：不得崩潰，也不得用預設值補齊後放行
+                            cp = json.loads(txt)
+                            for gone in ("support_record", "grant_record", "receiver_support_cause",
+                                         "authorization_cause", "receiver_support_host"):
+                                cp.pop(gone, None)
+                            txt = json.dumps(cp, ensure_ascii=False)
+                        elif defect in ("grant_expired", "grant_selfauth_ok", "support_selfauth_ok",
+                                        "four_ok"):
+                            # 另兩維的四種組合（research-qualification-producers task 3.1／3.2）。
+                            # 重點是「存檔講的」與「盤上紀錄現算的」之間的差分：只讀存檔就都過得去。
+                            cp = json.loads(txt)
+                            if defect == "four_ok":
+                                # 正向對照：兩份紀錄齊備現行、存檔老實講 → 四維全進比對且仍 PASS
+                                b4 = io.StringIO()
+                                with contextlib.redirect_stdout(b4):
+                                    _prototype_contract_check(
+                                        cfile, _PROTOTYPE_CONTRACT_ID, _PROTOTYPE_VERSION, None, src,
+                                        chead, "docs/contract.md", support_record=support46(),
+                                        grant_record=grant46(False), host="claude")
+                                txt = b4.getvalue()
+                            else:
+                                if defect.startswith("grant"):
+                                    cp["grant_record"] = str(grant46(True))
+                                    cp["authorization_status"] = ("expired" if defect == "grant_expired"
+                                                                   else "ok")
+                                else:
+                                    cp["receiver_support_status"] = "ok"   # 盤上根本沒有支援紀錄
+                                txt = json.dumps(cp, ensure_ascii=False)
                         (run / _CONTRACT_REPORT).write_text(txt, encoding="utf-8", newline="\n")
                     ok_, msg_ = check(run, cwd)
                     # 2.7 協定：第四關跑完後首行仍是 LEDGER …（回報 JSON 不得擠掉它）
@@ -2840,7 +3015,10 @@ def _self_check() -> int:
                           "no_contract": "契約回報缺件", "stale_contract": "契約回報過期",
                           "bad_contract": "契約回報不合格",
                           # 本 change task 1.4：存檔不可自證，消費點要重算。
-                          "no_source_repo": "無從重算", "fabricated_report": "與重算不符"}
+                          "no_source_repo": "無從重算", "fabricated_report": "與重算不符",
+                          # 另兩維：有產生者（盤上有紀錄）時非 ok 就擋；自報 ok 由重算抓破
+                          "grant_expired": "authorization_status＝expired",
+                          "grant_selfauth_ok": "與重算不符", "support_selfauth_ok": "與重算不符"}
                 for bad_defect, needle in GATE46.items():
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
@@ -2855,6 +3033,33 @@ def _self_check() -> int:
                         # 判不出是哪一維變了。移除該缺陷就轉 PASS 由下面的 rev 迴圈負責。
                         assert "存檔" in line_ and "現算" in line_, \
                             ("未同時列出存檔值與現算值", line_.splitlines()[0])
+                    if bad_defect == "grant_selfauth_ok":
+                        # 自報 ok 必須被重算抓破，而且點名是哪一維、兩個值各是多少
+                        assert "authorization_status 存檔 ok" in line_ and "現算 expired" in line_, \
+                            ("自報授權 ok 沒被抓破", line_.splitlines()[0])
+                    if bad_defect == "support_selfauth_ok":
+                        assert "receiver_support_status 存檔 ok" in line_ and "現算 missing" in line_, \
+                            ("沒有支援紀錄卻自報 ok，沒被抓破", line_.splitlines()[0])
+                    if bad_defect == "grant_expired":
+                        # 老實存 expired 也要擋：有產生者的維度非 ok，不是「列紅燈就好」
+                        assert "有產生者且非 ok" in line_ and "效期已過" in line_, \
+                            ("過期的授權紀錄沒被當不合格", line_.splitlines()[0])
+                # 升維的兩端都要看得見（spec「升維後紅燈不能消失」）：有紀錄時四維全進比對，
+                # 沒紀錄時那兩維以紅燈形式留在輸出裡，不得從輸出消失。
+                ok_, line_, _, _ = gate46("t_four_ok", defect="four_ok")
+                assert ok_ and line_.startswith("LEDGER PASS"), ("四維齊備反而不放行", line_.splitlines()[0])
+                assert ("契約資格比對維度：content_status、source_status、receiver_support_status、"
+                        "authorization_status") in line_, line_
+                assert "沒比（該維沒有產生者可重算）：無" in line_, line_
+                # 舊格式存檔（沒有新欄位）不得崩潰，也不得靠預設值補齊後宣稱四維已核（task 3.3）
+                ok_, line_, _, _ = gate46("t_old_format_report", defect="old_format")
+                assert ok_ and line_.startswith("LEDGER PASS"), ("舊格式存檔把整關打紅或打崩", line_.splitlines()[0])
+                assert "receiver_support_status＝missing" in line_ and "authorization_status＝missing" in line_, line_
+                assert "四維" not in line_, ("舊格式存檔卻宣稱四維核過", line_)
+                ok_, line_, _, _ = gate46("t_no_records")
+                assert ok_ and "receiver_support_status＝missing" in line_ \
+                    and "authorization_status＝missing" in line_, \
+                    ("沒有產生者的兩維從輸出消失（紅燈不得消失）", line_)
                 # task 8.3（R2-S-2 假綠防線）：負案例必須「只有這一處壞」。上面 t_ok 已證同一支 fixture
                 # 不注入缺陷時前三關與第四關全過；這裡再證拿掉契約回報後，FAIL 清單裡沒有別的關的缺陷。
                 # 少了這行，「FAIL 是因為缺契約回報」可能只是席位本來就不夠的順帶結果。
@@ -2882,7 +3087,8 @@ def _self_check() -> int:
                                         ("bad_verdict", "report"), ("identity", "report"),
                                         ("no_contract", "contract"), ("stale_contract", "contract"),
                                         ("bad_contract", "contract"), ("no_source_repo", "contract"),
-                                        ("fabricated_report", "contract")):
+                                        ("fabricated_report", "contract"),
+                                        ("grant_expired", "contract")):
                     ok_, line_, cwd_x, run_x = gate46("r_" + rev_defect, defect=rev_defect,
                                                       deliver=True)
                     if rev_defect == "stale":
@@ -3321,17 +3527,100 @@ _CC_CAUSE: dict[str, tuple[str, str]] = {
 }
 
 
+_QUAL_KIND = {
+    # 內部鍵 → （輸出欄名, 給人讀的名字, 誰有權寫）
+    "receiver_support": ("receiver_support_status", "接收宿主支援紀錄", "拍定的產生者（尚未拍定前不存在）"),
+    "authorization": ("authorization_status", "授權紀錄", "使用者（手簽，代理不寫）"),
+}
+
+
+def _qualification(path: Path | None, kind: str, *, contract_id: str, version: str,
+                   host: str | None) -> tuple[str, str]:
+    """讀一份資格紀錄 → (狀態, 成因)。本函數只讀不寫：寫入端是 research-qualification-producers 拍定的產生者。
+
+    派生順序固定（design.md §4），同一份檔只會有一種答案：
+      未指定／檔不存在 → missing（要補的是這份紀錄）
+      有檔但讀不起來、缺必要欄 → unknown（查不了就報查不了，不得猜成因）
+      revoked_at 有值 → revoked｜expires_at 已過 → expired
+      被驗檔 sha 或契約版本對不上 → incompatible｜都過 → ok
+    呼叫端不得傳入狀態字串或布爾值代替本函數的判定。
+    """
+    _, label, writer = _QUAL_KIND[kind]
+    if path is None:
+        return "missing", (f"呼叫端沒指定{label}；要補的是由{writer}產出這份紀錄，"
+                           "不是把該維填 ok，也不是自己算一個狀態傳進來")
+    if not path.is_file():
+        return "missing", (f"{label}不存在：{path.as_posix()}；要補的是由{writer}產出它，"
+                           "不是把該維填 ok")
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return "unknown", f"{label}讀不起來或不是 JSON 物件：{path.as_posix()}（查不了就報查不了，不猜成因）"
+    if not isinstance(rec, dict):
+        return "unknown", f"{label}不是 JSON 物件：{path.as_posix()}（查不了就報查不了，不猜成因）"
+    if rec.get("revoked_at"):
+        return "revoked", (f"{label}已被撤回（revoked_at={str(rec['revoked_at'])[:40]}）；"
+                           "處置是查撤回紀錄與改用新授權，不是重跑驗證")
+    exp = rec.get("expires_at")
+    if exp is not None:
+        try:
+            past = _ts(str(exp)) < datetime.now(timezone.utc)
+        except ValueError:
+            return "unknown", f"{label}的 expires_at 讀不出時間（{str(exp)[:40]}）；不猜它過沒過"
+        if past:
+            return "expired", (f"{label}效期已過（expires_at={str(exp)[:40]}）；"
+                               "處置是在現行檔重跑驗證並重簽，不是查撤回")
+    if kind == "authorization":
+        for f in ("scope", "granted_by", "granted_at", "status"):
+            if not rec.get(f):
+                return "unknown", (f"授權紀錄少了 {f} 欄，無從核實是誰在什麼時候簽的：{path.as_posix()}"
+                                   "（查不了就報查不了，不猜成因）")
+        if rec["status"] != "granted":
+            return "incompatible", (f"授權紀錄的 status 是 {str(rec['status'])[:40]}，不是 granted；"
+                                    "處置是請使用者重新簽訂")
+        return "ok", (f"由 {str(rec['granted_by'])[:40]} 於 {str(rec['granted_at'])[:40]} 簽訂"
+                      f"（範圍：{str(rec['scope'])[:60]}）")
+    for f in ("contract_id", "contract_version", "host", "file", "file_sha256",
+              "verify_command", "verified_at"):
+        if not rec.get(f):
+            return "unknown", f"{label}少了 {f} 欄，第三者無從重驗：{path.as_posix()}"
+    if rec["contract_id"] != contract_id or rec["contract_version"] != version:
+        return "incompatible", (f"{label}簽的是 {rec['contract_id']}/{rec['contract_version']}，"
+                                f"現行契約是 {contract_id}/{version}；處置是升版重簽")
+    if host is not None and rec["host"] != host:
+        return "incompatible", (f"{label}是宿主 {str(rec['host'])[:20]} 的，呼叫端問的是 {host}；"
+                                "一份宿主紀錄不得共用給四個宿主")
+    target = Path(rec["file"])
+    if not target.is_file():
+        return "incompatible", (f"{label}要驗的檔不存在（file={str(rec['file'])[:80]}）；"
+                                "處置是在現行檔重跑 verify_command")
+    try:
+        live = hashlib.sha256(target.read_bytes()).hexdigest()
+    except OSError:
+        return "unknown", f"{label}要驗的檔讀不起來：{str(rec['file'])[:80]}（不猜它有沒有被改過）"
+    if not hmac.compare_digest(live, str(rec["file_sha256"]).lower()):
+        return "incompatible", (f"{label}所載摘要與現行檔不符（紀錄 {str(rec['file_sha256'])[:16]}…"
+                                f"｜現算 {live[:16]}…）；處置是在現行檔重跑 verify_command")
+    # ok 也要講得出是誰、何時、用什麼命令驗的：只回一個 ok 等於要讀者自己去開紀錄檔才能確認。
+    return "ok", (f"宿主 {str(rec['host'])[:20]} 於 {str(rec['verified_at'])[:40]} 以 "
+                  f"`{str(rec['verify_command'])[:120]}` 驗過（檔：{str(rec['file'])[:80]}）")
+
+
 def _prototype_contract_check(contract: Path, contract_id: str, version: str,
                               claimed_sha256: str | None, source_repo: Path | None,
-                              source_commit: str | None, source_path: str | None) -> int:
+                              source_commit: str | None, source_path: str | None,
+                              support_record: Path | None = None,
+                              grant_record: Path | None = None,
+                              host: str | None = None) -> int:
     def report(status: str, why: str = '') -> int:
         # 內部狀態 → 四維。只在這張表推導一次，不在各個分支各寫一次 exit 碼。
         # 舊的 local_status／remote_ref_status／mechanical_gate_passed／formal_handoff_allowed 四個布林鍵
         # 已移除（shl-v2 task 1.4）：留著它們會以「相容層」名義長期並存，四維淪為裝飾。
         # 原始狀態名保留在 detail 欄供人查證，不供判準。
         content, source = _CC_DIMS[status]
-        # exit 只反映 content ∧ source 兩維（task 8.17）：receiver_support／authorization 恆 unknown，
-        # 讓它們進 exit 會讓 A1.1 要的 exit 0 永遠不可達。
+        # exit 只反映 content ∧ source 兩維（task 8.17）：另兩維自 0.8.170 起由紀錄檔現算，但它們
+        # 有沒有紀錄取決於使用者有沒有簽，讓它們進 exit 會讓 A1.1 要的 exit 0 永遠不可達。
+        # 它們的強制力在帳本第四關（那裡缺件列紅燈、非 ok 且非 missing／unknown 才入 bad）。
         dims = (content, source)
         code = 1 if 'fail' in dims else (2 if 'unknown' in dims else 0)
         # 缺件說法依實際分支派生（見 _CC_CAUSE 的註解：舊寫法把四個互斥成因寫成一組猜測）。
@@ -3351,7 +3640,15 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
                            + Path(__file__).as_posix() + '" contract-check --contract "'
                            + contract.as_posix() + '" --contract-id ' + contract_id + ' --version '
                            + version + ' --source-repo <治理 repo 的本機 checkout 目錄> --from-pin')
-        missing += ['接收端支援未由可信入口回報', '最新有效授權未由可信入口回報']
+        # 另兩維由本函數現算紀錄檔（research-qualification-producers：不接受呼叫端傳入的狀態字串）。
+        # 沒有紀錄檔就是缺件（missing），不是查不了（unknown）——兩者要補的東西不同。
+        rs, rs_why = _qualification(support_record, "receiver_support", contract_id=contract_id,
+                                    version=version, host=host)
+        az, az_why = _qualification(grant_record, "authorization", contract_id=contract_id,
+                                    version=version, host=host)
+        for dim, st, why in (("receiver_support_status", rs, rs_why), ("authorization_status", az, az_why)):
+            if st != "ok":
+                missing.append(f"{dim}＝{st}：{why}")
         # 讓回報檔可以被消費點查「過期」（task 2.4：契約摘要與隨版檔現行不符 → 過期）。
         # 沒有這欄，帳本無從判斷存下的回報是不是對現行那份契約說的。
         try:
@@ -3367,18 +3664,26 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             'source_status': source,
             # 記下這次是對哪個目錄查的：帳本第四關要照這個路徑重算一次（無它則無從重算 → 判缺件）。
             'source_repo': str(source_repo) if source_repo is not None else None,
-            'receiver_support_status': 'unknown',
-            'authorization_status': 'unknown',
+            'receiver_support_status': rs,
+            'receiver_support_cause': rs_why,
+            'receiver_support_host': host,
+            'authorization_status': az,
+            'authorization_cause': az_why,
+            # 記下這次是對哪兩份紀錄查的：第四關要照同樣的檔重算一次，缺這欄就無從重算。
+            'support_record': str(support_record) if support_record is not None else None,
+            'grant_record': str(grant_record) if grant_record is not None else None,
             'owners': {'content_status': '本檢查器（比對本機 bytes 與核准 digest）',
                        'source_status': '本檢查器（讀本機所見上游追蹤參考與 origin URL）',
-                       'receiver_support_status': '呼叫端／宿主（本入口讀不到，無權威來源可查）',
-                       'authorization_status': '授權簽發者（尚不存在此入口，故恆 unknown）'},
+                       'receiver_support_status': _QUAL_KIND['receiver_support'][2] + '（本入口只讀與重驗）',
+                       'authorization_status': _QUAL_KIND['authorization'][2] + '（本入口只讀）'},
             'missing': missing,
             'published_means': '「已發布」＝commit 可達於本機所見的 refs/remotes/origin/* 且 origin URL 等於釘死值；'
                                '這不構成對遠端的獨立驗證（本機 update-ref 就能捏造追蹤參考）。',
-            'scope': '本入口只判兩項機械旁證：本機 bytes 等於核准 digest，以及固定 commit/path 的 blob 與之逐字相同。'
-                     '兩項都過才 exit 0。receiver_support_status／authorization_status 恆為 unknown：'
-                     '不是判它們不合格，而是本入口讀不到、且目前沒有任何權威入口生產這兩項，須由呼叫端另證。',
+            'scope': '本入口判四項，但 exit 只由前兩項決定：①本機 bytes 等於核准 digest ②固定 commit/path 的 blob '
+                     '與之逐字相同（兩項都過才 exit 0）③接收宿主支援 ④授權。③④由本入口現算紀錄檔：沒有紀錄＝missing'
+                     '（要補件，③由拍定的產生者產出、④由使用者手簽），有紀錄但讀不起來或缺必要欄＝unknown（不猜成因），'
+                     'revoked_at／expires_at／sha 或契約版本不符分別報 revoked／expired／incompatible。'
+                     '本入口不接受呼叫端傳入這兩維的狀態值，也不因副本存在就宣稱宿主支援。',
         }, ensure_ascii=False))
         return code
 
@@ -4426,6 +4731,17 @@ def main(argv: list[str] | None = None) -> int:
                    help="來源維改由本檔內建的釘值判定，呼叫端不必抄 commit／path（抄錯會得到與「未發布」"
                         "同樣難查的錯結論）。帶了它再傳 --source-commit／--source-path 也不生效："
                         "值一律取自釘值，呼叫端無法由此塞入別的來源。判定本身不因此放寬")
+    # 另兩維只能由本入口讀紀錄檔現算（research-qualification-producers）。沒有這類參數就是缺件，
+    # 不是查不了；也不提供傳入狀態字串的參數——能傳入就等於讓呼叫端自報資格。
+    p.add_argument("--support-record", type=Path, metavar="檔",
+                   help="接收宿主支援紀錄（JSON）。不存在→receiver_support_status=missing；"
+                        "該檔由拍定的產生者產出，本入口只讀與重驗")
+    p.add_argument("--grant-record", type=Path, metavar="檔",
+                   help="授權紀錄（JSON），欄位見 change 的 design.md。不存在→authorization_status=missing；"
+                        "該檔由使用者手簽，代理不寫")
+    p.add_argument("--host", choices=("claude", "codex", "gemini", "agy"),
+                   help="問的是哪個宿主的支援。給了它，紀錄檔的 host 不符就判 incompatible"
+                        "（一份紀錄不得共用給四個宿主）；不給則不判宿主")
     p = sub.add_parser("hypothesis-check",
                        help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、"
                             "狀態與快照同源、現行狀態不是反駁態（disproved／refuted 不得當前依賴）。"
@@ -4463,7 +4779,9 @@ def main(argv: list[str] | None = None) -> int:
         commit = _FIXED_SOURCE_COMMIT if ns.from_pin else ns.source_commit
         path = _FIXED_SOURCE_PATH if ns.from_pin else ns.source_path
         return _prototype_contract_check(ns.contract, ns.contract_id, ns.version, ns.claimed_sha256,
-                                         ns.source_repo, commit, path)
+                                         ns.source_repo, commit, path,
+                                         support_record=ns.support_record, grant_record=ns.grant_record,
+                                         host=ns.host)
     if ns.cmd == "hypothesis-check":
         # 印記只留在這裡（task 2.7）：第四關在 check() 內直接叫 _hypothesis_check，不會順帶印出 JSON。
         _code, _rep = _hypothesis_check(ns.project, ns.exp, tuple(ns.record_dir or ()))
