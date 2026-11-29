@@ -36,9 +36,13 @@ SUPPORT_TTL_DAYS = 14                                  # 安裝處會被升級�
 CONTRACT_REL = "skills/research-run/references/scientific-hypothesis-lifecycle-v1.md"
 
 
-def contract_bytes(cwd: Path, commit: str) -> bytes | None:
-    """被驗 commit 裡那份隨版契約的位元組；None＝這個 commit 根本沒有契約檔，後面什麼都不必查。"""
-    return R.git_bytes("show", f"{commit}:{CONTRACT_REL}", cwd=cwd)
+def contract_bytes(cwd: Path, commit: str) -> tuple[bytes | None, str | None]:
+    """被驗 commit 裡那份隨版契約的位元組，並把「沒有這顆檔」與「讀不了」分開回（第 8 輪審查 R8-M03）。
+
+    兩者過去都是 None：讀取失敗被念成「這個 commit 根本沒有契約」，於是支援維直接跳過比對，
+    而不是回報查不了——那是把缺證據講成不需要證據。
+    """
+    return R.git_blob(cwd, f"{commit}:{CONTRACT_REL}")
 
 
 def qual_root(qual_dir: Path | None = None) -> Path:
@@ -127,7 +131,10 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
         # 等於替一份沒被驗過的碼背書。要驗別的 commit，先把它 checkout 成 HEAD。
         return {h: {"status": "not_written",
                     "why": f"被驗的 commit {commit[:7]} 不是工作樹 HEAD {head[:7]}"} for h in hosts}
-    want = contract_bytes(cwd, commit)
+    want, werr = contract_bytes(cwd, commit)
+    if werr:
+        # 讀不了 ≠ 沒有契約：這種時候不能簽，也不能念成「這個 commit 不需要比對基準」
+        return {h: {"status": "not_written", "why": f"{commit[:7]} 的隨版契約讀不起來（{werr}）"} for h in hosts}
     if want is None:
         return {h: {"status": "not_written", "why": f"{commit[:7]} 裡找不到 {CONTRACT_REL}"} for h in hosts}
     roots = RV.host_roots(version, home, local)
@@ -202,7 +209,7 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
                "manifest_sha256": RV.sha(got_manifest),
                # 2026-11-30 審查 R4-M04：這條命令是「日後重驗同一件事」用的，以前不帶 --rev，
                # 日後 HEAD 一動，它驗的就是別的碼，綠燈與它所背書的 commit 分岔。
-               # home／local 也一并釘死：不帶的話重驗會讀當下預設位置，可能根本不是被驗的那份安裝副本。
+               # home／local 也一併釘死：不帶的話重驗會讀當下預設位置，可能根本不是被驗的那份安裝副本。
                "verify_command": (f'python -B "{(R.ROOT / "scripts" / "release.py").as_posix()}" verify --level all'
                                   f' --host {h} --rev {commit} --home "{home}" --local "{local}"'),
                "verified_at": now.isoformat(),
@@ -226,7 +233,10 @@ def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | N
     不可變版本目錄，那是 RELEASE.md 邊界條文裡另一件事，不在這支腳本的承諾內。
     """
     hosts = list(hosts or RV.HOSTS)
-    if contract_bytes(cwd, commit) is None:
+    probe, perr = contract_bytes(cwd, commit)
+    if perr:
+        return {h: {"status": "not_written", "why": f"{commit[:7]} 的隨版契約讀不起來（{perr}）"} for h in hosts}
+    if probe is None:
         # 先花一次 git 問有沒有契約檔：沒有就別去掃四個安裝根（release 的 self-check 用暫存 repo 跑 land，
         # 那些 repo 沒有這個檔，先問一次省掉近百次 git 子行程）。
         return {h: {"status": "not_written", "why": f"{commit[:7]} 裡找不到 {CONTRACT_REL}"} for h in hosts}
@@ -314,7 +324,8 @@ def self_check() -> int:
         "release_verify.run_verify 沒有 record 參數——本檔的 write() 會 TypeError，支援維永遠寫不出來"
     version = "9.9.9-selfcheck"
     commit = R.git("rev-parse", "HEAD", cwd=R.ROOT).stdout.strip()   # 產生者只認工作樹 HEAD（見 _record_support）
-    want = R.git_bytes("show", f"{commit}:{CONTRACT_REL}", cwd=R.ROOT)
+    want, want_err = R.git_blob(R.ROOT, f"{commit}:{CONTRACT_REL}")
+    assert want_err is None, f"隨版契約讀不起來（{want_err}）——本 self-check 無法判定"
     assert want is not None, f"HEAD 裡找不到隨版契約 {CONTRACT_REL}——本 self-check 的前提不見了"
     home, local = Path("home"), Path("local")
     good = {"installed": {"status": "ok"}, "loaded": {"status": "ok"}}

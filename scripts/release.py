@@ -52,17 +52,58 @@ def is_distributable(path: str) -> bool:
     return bool(DIST_RE.match(path)) or path in DIST_EXTRA
 
 
-def changed_distributable_paths(cwd: Path, base: str, rev: str) -> tuple[list[str], str | None]:
-    """base..rev 的可分發變更集合。回 `(檔案清單, 錯誤訊息)`；錯誤非 None 時清單不可信，呼叫端必須 fail-closed。
+NULL_BLOB = "0" * 40
 
-    為什麼用 `--no-renames`：改名搬檔在預設的rename 判定下只列新路徑，把 `scripts/x.py` 搬到 `docs/`
-    就「看不見」舊路徑被刪；`--no-renames` 拆成「舊路徑刪除＋新路徑新增」，兩邊都進集合。
-    為什麼要把 git 的 exit code 帶出來：`git diff` 失敗時回空清單＝「沒動分發檔」＝放行，那正是假綠。
+
+def change_set(cwd: Path, base: str, rev: str) -> tuple[list[dict], str | None]:
+    """base..rev 的變更事實，**整條發布鏈只准讀這一份**（第 8 輪審查 R8-S01）。
+
+    land、tree_problems、check_push、review_pin.verify 過去各自組自己的路徑清單，
+    共用的是 `is_distributable` 這個布林，不是同一份事實：quoting、rename 判定、exit code 處理各走一套，
+    於是 land 說「沒動分發檔」、pre-push 說「動了」，未審內容照樣拿到正式留痕。
+    一份不可變的變更事實才真的止得住漂移，不需要新服務或第二套帳本。
+
+    每條是 `{"path","status","old_mode","new_mode","old_blob","new_blob"}`（Git 相對路徑）：
+    - `-z`：非 ASCII 檔名才不會被 `core.quotePath` 加上引號與八進位轉義。上一版 `--name-only` 把
+      `scripts/測試.py` 輸出成 `"scripts/\\346\\270\\254…py"`，`^scripts/` 配不上 → 未審腳本被當成沒動分發檔。
+    - `--no-renames`：改名拆成「舊路徑刪除＋新路徑新增」兩條，rename 偵測不再藏住被刪的舊分發路徑。
+    - `--raw --abbrev=40`：同一條就給 old/new 的 mode 與完整 blob SHA，不必再回頭 `ls-tree`
+      （舊 pin 從 HEAD 取 mode，新增檔永遠是 None，644↔755 的翻轉查不出來）。
+    - 看 returncode 並回錯誤：查不了就是查不了，不得把空清單唸成「沒有變更」。
     """
-    r = git("diff", "--name-only", "--no-renames", base, rev, cwd=cwd)
+    r = git("diff", "-z", "--raw", "--abbrev=40", "--no-renames", base, rev, cwd=cwd)
     if r.returncode != 0:
         return [], f"`git diff {base[:7]}..{rev[:7]}` 失敗（exit {r.returncode}：{r.stderr.strip()[:120]}）"
-    return [f for f in r.stdout.splitlines() if f and is_distributable(f)], None
+    recs = r.stdout.split(chr(0))
+    if recs and recs[-1] == "":
+        recs.pop()
+    if len(recs) % 2:
+        return [], f"`git diff -z --raw` 的輸出不是成對的（結尾少了路徑欄，得到 {len(recs)} 段）"
+    out: list[dict] = []
+    for i in range(0, len(recs), 2):
+        head, path = recs[i], recs[i + 1]
+        if not head.startswith(":") or not path:
+            return [], f"解析不了 `git diff --raw` 的記錄（{head[:40]!r}／{path[:40]!r}）"
+        fields = head[1:].split()
+        if len(fields) != 5:
+            return [], f"`git diff --raw` 記錄欄位不對（{head[:60]!r}，應為 old_mode new_mode old_blob new_blob status）"
+        old_mode, new_mode, old_blob, new_blob, status = fields
+        out.append({"path": path, "status": status[0], "old_mode": old_mode, "new_mode": new_mode,
+                    "old_blob": old_blob, "new_blob": new_blob})
+    return out, None
+
+
+def dist_entries(entries: list[dict]) -> list[str]:
+    """從變更事實挑出可分發的路徑（判準只有 `is_distributable` 這一份）。"""
+    return [e["path"] for e in entries if is_distributable(e["path"])]
+
+
+def changed_distributable_paths(cwd: Path, base: str, rev: str) -> tuple[list[str], str | None]:
+    """base..rev 的可分發變更集合。回 `(檔案清單, 錯誤訊息)`；錯誤非 None 時清單不可信，呼叫端必須 fail-closed。"""
+    entries, err = change_set(cwd, base, rev)
+    if err:
+        return [], err
+    return dist_entries(entries), None
 
 
 def describe(version: str) -> str:
@@ -82,14 +123,77 @@ def hash_blob(cwd: Path, data: bytes) -> str:
     return r.stdout.decode().strip()
 
 
-def gz(*args: str, cwd: Path) -> list[str]:
-    """回傳 NUL 分隔的路徑清單（-z）：檔名含空白或非 ASCII 也不會被切壞。"""
-    return [x for x in git(args[0], "-z", *args[1:], cwd=cwd).stdout.split(chr(0)) if x]
+def gz_ok(*args: str, cwd: Path) -> tuple[list[str], str | None]:
+    """回傳 NUL 分隔的路徑清單（-z）**與錯誤**：檔名含空白或非 ASCII 也不會被切壞。
+
+    為什麼不再留一個「只回清單」的版本（第 8 輪審查 R8-M03）：舊 `gz()` 完全不看 returncode，
+    `git` 掛掉時它回空清單，而每個呼叫端都把空清單讀成「沒有變更」——查不了被講成沒變更，
+    就是這整套閘門最怕的假綠。代價只是每個判定點多寫一行 `if err`，換掉的是整條 fail-open 路徑。
+    """
+    r = git(args[0], "-z", *args[1:], cwd=cwd)
+    if r.returncode != 0:
+        return [], f"`git {' '.join(args)[:60]}` 失敗（exit {r.returncode}：{r.stderr.strip()[:120]}）"
+    return [x for x in r.stdout.split(chr(0)) if x], None
 
 
-def git_bytes(*args: str, cwd: Path) -> bytes | None:
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
-    return r.stdout if r.returncode == 0 else None
+def _module_copies() -> list:
+    """本檔案作為模組的**全部**已載入副本。
+
+    `python scripts/release.py` 跑起來時本檔是 `__main__`，而 `release_verify` 走 `import release as R`
+    會拿到另一個模組物件。只改一份會造成 land 讀得到注入、L1／L3 讀不到（實測過：L1 照樣綠），
+    注入 therefore 必須一次蓋齊兩份，否則自測是假綠的。
+    """
+    out: list = []
+    for name in ("release", __name__):
+        m = sys.modules.get(name)
+        if m is not None and not any(m is x for x in out):
+            out.append(m)
+    return out
+
+
+class git_down:
+    """故障注入（第 8 輪審查 T-R8-05）：讓所有走 `git()` 的讀取一律回「exit 128、stdout 為空」。
+
+    不用「參數打錯」冒充失敗——那隻證明那個參數有被檢查；這裡要的是 **git 本身查不了** 時，每個判定點
+    都把它講成讀不到，而不是唸成空清單、沒變更或不需要核驗。
+    範圍只涵蓋 `git()`：`git_blob`／`hash_blob` 自己開 subprocess，要驗它們請用真實的壞 SHA 或目錄路徑。
+    """
+
+    def __init__(self, why: str = "注入：git 讀不了"):
+        self.why = why
+        self.saved: list = []
+
+    def __enter__(self):
+        def down(*args: str, cwd: Path | None = None, input: str | None = None,  # noqa: ARG001
+                 env: dict | None = None) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(["git", *args], 128, "", f"fatal: {self.why}")
+
+        for m in _module_copies():
+            if callable(getattr(m, "git", None)):
+                self.saved.append((m, m.git))
+                m.git = down
+        assert self.saved, "[release] git_down：找不到可注入的 release.git，注入會變成假綠"
+        return self
+
+    def __exit__(self, *a) -> bool:
+        for m, f in self.saved:
+            m.git = f
+        return False
+
+
+def git_blob(cwd: Path, spec: str) -> tuple[bytes | None, str | None]:
+    """讀一個 blob，並把「不存在」跟「讀不了」分開講（第 8 輪審查 R8-M03：舊 git_bytes 兩者都回 None）。
+
+    讀不了卻被當成不存在，L1 就會把來源讀取失敗唸成「這個宿主不需要這個檔」。
+    """
+    r = subprocess.run(["git", "cat-file", "blob", spec], cwd=cwd, capture_output=True)
+    if r.returncode == 0:
+        return r.stdout, None
+    err = r.stderr.decode(errors="replace").strip()
+    low = err.lower()
+    if "does not exist" in low or "not a valid object name" in low or "exists on disk, but not in" in low:
+        return None, None  # 真的不存在（呼叫端照 missing 處理）
+    return None, f"讀 {spec} 失敗（{err[:120]}）"
 
 
 INSTALL_FILE_MAX = 1 << 20  # 安裝處 manifest／契約檔的讀取上限（第 5 輪 R5-M02：無限 read_bytes 本身就是資源耗用面）
@@ -189,9 +293,15 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
             if d != describe(version):
                 out.append(f"{rel} 的 description 不是 release.py 生成的值（請跑 `python scripts/release.py bump`）")
                 break
-    diff = gz("diff", "--cached" if staged else "HEAD", "--name-only", "--no-renames", cwd=cwd)
+    # 工作樹／index 的狀態讀不出來就明講，不能默默當成「沒改分發檔所以版號不用動」（第 8 輪審查 R8-M03）。
+    diff, e1 = gz_ok("diff", "--cached" if staged else "HEAD", "--name-only", "--no-renames", cwd=cwd)
+    if e1:
+        return [f"{e1}；查不了就不判定「沒動可分發檔」"]
     if not staged:
-        diff += gz("ls-files", "--others", "--exclude-standard", cwd=cwd)
+        untracked, e2 = gz_ok("ls-files", "--others", "--exclude-standard", cwd=cwd)
+        if e2:
+            return [f"{e2}；未追蹤檔查不了，可能有分發檔被漏掉"]
+        diff += untracked
     changed = [f for f in diff if is_distributable(f)]
     head_r = git("show", f"HEAD:{VERSIONED[0]}", cwd=cwd)
     if changed and head_r.returncode == 0:
@@ -203,9 +313,15 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
 
 
 def check_commit(rev: str, cwd: Path = ROOT) -> list[str]:
-    files = gz("show", "--name-only", "--no-renames", "--format=", rev, cwd=cwd)
-    changed = [f for f in files if is_distributable(f)]
-    if not changed or git("rev-parse", "--verify", "-q", f"{rev}^", cwd=cwd).returncode != 0:
+    if git("rev-parse", "--verify", "-q", f"{rev}^", cwd=cwd).returncode != 0:
+        return []  # 初始提交沒有基準可比，本檢查不適用於它
+    # 走共同事實而非自己 `show --name-only`：改名搬走的舊路徑也要看見，否則「把腳本搬出 scripts/」
+    # 這種提交能同時躲開升版檢查與 land 的審查釘（第 8 輪審查 R8-C02）。
+    entries, err = change_set(cwd, f"{rev}^", rev)
+    if err:
+        return [f"{err}；查不了就不能當成「沒改可分發檔」"]
+    changed = dist_entries(entries)
+    if not changed:
         return []
     try:
         now, before = (read_json(VERSIONED[0], cwd, r)["version"] for r in (rev, f"{rev}^"))
@@ -235,6 +351,53 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
     return out
 
 
+def tree_mode(cwd: Path, rev: str, rel: str) -> tuple[str | None, str | None]:
+    """提交裡這顆檔的確切 Git mode（100644／100755／120000），並把「沒有這顆檔」與「查不了」分開回。
+
+    第 8 輪審查 R8-M01／M03：`git ls-tree` 空輸出過去一律當成「不存在」，mode 綁不上也沒人知道；
+    自動補版又把五份 manifest 一律寫死 100644，等於把候補樹原本的 mode 蓋掉還聲稱綁住了。
+    """
+    r = git("ls-tree", rev, "--", rel, cwd=cwd)
+    if r.returncode != 0:
+        return None, f"`git ls-tree {rev[:7]} -- {rel}` 失敗（exit {r.returncode}：{r.stderr.strip()[:100]}）"
+    out = r.stdout.strip()
+    return (out.split(" ", 1)[0] if out else None), None
+
+
+def strict_json(text: str, where: str) -> dict:
+    """解析 manifest 並拒絕重複鍵（第 8 輪審查 R8-M02：`json.loads` 讓後面的同名鍵蓋掉前面的，
+    於是 `{"source":"evil","source":"safe"}` 跟 `{"source":"safe"}` 比起來「相同」，未審欄位就搭補版班車進 main）。"""
+    def nodup(pairs):
+        seen = set()
+        for k, _ in pairs:
+            if k in seen:
+                raise ValueError(f"{where} 有重複鍵 {k}")
+            seen.add(k)
+        return dict(pairs)
+    return json.loads(text, object_pairs_hook=nodup)
+
+
+def same_json(a, b) -> bool:
+    """比兩份 JSON，**型別也算差異**：dict 相等會把 True 當成 1、1.0 當成 1（第 8 輪審查 R8-M02）。"""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def read_json_strict(rel: str, cwd: Path, rev: str) -> dict:
+    """讀 manifest 並走 `strict_json`：讀不到或格式有問題一律丟例外，呼叫端按 fail-closed 處理。"""
+    data, err = git_blob(cwd, f"{rev}:{rel}")
+    if err:
+        raise SystemExit(f"[release] {err}")
+    if data is None:
+        raise SystemExit(f"[release] {rev[:7]} 裡沒有 {rel}")
+    return strict_json(data.decode("utf-8"), rel)
+
+
 def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
     """在 parent 的樹上改寫版號檔、產生新提交；用暫存 index，不碰任何工作樹或 HEAD。"""
     major, minor, patch = vtuple(base_version)
@@ -244,14 +407,22 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
         if git("read-tree", parent, cwd=cwd, env=env).returncode != 0:
             raise SystemExit("[release] read-tree 失敗")
         for rel in VERSIONED + (MARKETPLACE,):
-            data = read_json(rel, cwd, parent)
+            raw, rerr = git_blob(cwd, f"{parent}:{rel}")
+            if rerr or raw is None:
+                raise SystemExit(f"[release] 補版讀不到 {parent[:7]}:{rel}"
+                                 f"（{rerr or '該提交裡沒有這顆檔'}）；讀不出來就不補版")
+            data = strict_json(raw.decode("utf-8"), rel)
             if rel in VERSIONED:
                 data["version"] = new
             data["description"] = describe(new)
             for plugin in data.get("plugins", []) if rel == MARKETPLACE else []:
                 plugin["description"] = describe(new)
             oid = hash_blob(cwd, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
-            if git("update-index", "--cacheinfo", f"100644,{oid},{rel}", cwd=cwd, env=env).returncode != 0:
+            mode, merr = tree_mode(cwd, parent, rel)
+            if merr or mode is None:
+                raise SystemExit(f"[release] 查不到 {parent[:7]} 裡 {rel} 的檔案模式"
+                                 f"（{merr or '該提交裡沒有這顆檔'}）；補版不得把模式改寫成猜的值")
+            if git("update-index", "--cacheinfo", f"{mode},{oid},{rel}", cwd=cwd, env=env).returncode != 0:
                 raise SystemExit(f"[release] update-index 失敗：{rel}")
         tree = git("write-tree", cwd=cwd, env=env).stdout.strip()
     if not tree:
@@ -270,29 +441,46 @@ def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
     ② 每檔剥掉 `version`／`description`（marketplace 連 `plugins[*].description` 一起）後兩份 JSON 必須逐鍵相同。
     讀不起來也算問題：讀不到就不知道改了什麼，不能當成沒改（fail closed）。
     """
-    r = git("diff", "--name-only", "--no-renames", work, new, cwd=cwd)
-    if r.returncode != 0:
-        return [f"讀不出 work..new 的變更集合（exit {r.returncode}：{r.stderr.strip()[:120]}）"]
+    # 讀取走共同事實：每條自帶 status 與 old/new mode，所以「順手改模式」「把 manifest 刪掉」
+    # 這種事不再靠呼叫端自己去猜（第 8 輪審查 R8-M02）。
+    entries, err = change_set(cwd, work, new)
+    if err:
+        return [f"讀不出 work..new 的變更集合（{err}）"]
     allowed = VERSIONED + (MARKETPLACE,)
     out = []
-    extra = [f for f in r.stdout.splitlines() if f and f not in allowed]
+    extra = sorted({e["path"] for e in entries} - set(allowed))
     if extra:
         out.append(f"補版提交動到版號檔以外的檔案 {extra[:5]}")
+    # 補版必須是被審提交直系下一顆：否則 new 可能來自別條線，`reviewed=` 留痕就成了錯的追溯（R8-M02）。
+    par = git("rev-parse", "--verify", "-q", f"{new}^", cwd=cwd)
+    if par.returncode != 0 or par.stdout.strip() != work:
+        out.append(f"補版提交 {new[:7]} 的父提交不是被審查的 {work[:7]}"
+                   f"（得到 {par.stdout.strip()[:12] or '無父提交'}）")
+    for e in entries:
+        if e["path"] not in allowed:
+            continue
+        if e["old_mode"] != e["new_mode"]:
+            out.append(f"{e['path']} 在補版前後模式改變（{e['old_mode']}→{e['new_mode']}）："
+                       "形式轉換不准動檔案模式")
+        if e["status"] == "D":
+            out.append(f"{e['path']} 在補版時被刪除")
 
-    def _sans(d: dict) -> dict:
+    def _sans(d: dict, rel: str) -> dict:
         keep = {k: v for k, v in d.items() if k not in ("version", "description")}
-        if isinstance(keep.get("plugins"), list):
+        if rel == MARKETPLACE and isinstance(keep.get("plugins"), list):
+            # 只有 marketplace 的 plugins[*].description 是 bump() 會改的。對別的 manifest 也剝這層，
+            # 等於允許有人在別的 manifest 塞一個同名巢狀 description 而不被查（R8-M02）。
             keep["plugins"] = [{k: v for k, v in p.items() if k != "description"} for p in keep["plugins"]]
         return keep
 
     for rel in allowed:
         try:
-            a, b = read_json(rel, cwd, work), read_json(rel, cwd, new)
+            a, b = read_json_strict(rel, cwd, work), read_json_strict(rel, cwd, new)
         except (SystemExit, ValueError, OSError) as e:
-            out.append(f"{rel} 在補版前後讀不起來（{type(e).__name__}）：查不了就是查不了")
+            out.append(f"{rel} 在補版前後讀不起來（{type(e).__name__}: {str(e)[:90]}）：查不了就是查不了")
             continue
-        if _sans(a) != _sans(b):
-            out.append(f"{rel} 動到 version／description 以外的欄位")
+        if not same_json(_sans(a, rel), _sans(b, rel)):
+            out.append(f"{rel} 動到 version／description 以外的欄位（含鍵型別與重複鍵差異）")
     return out
 
 
@@ -322,19 +510,30 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
         return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
-    changed, err = changed_distributable_paths(cwd, old, work)
+    entries, err = change_set(cwd, old, work)
     if err:
         # 讀不出來就當「動到了」處理：這裡回空清單會被當成「沒動分發檔」而免掉審查釘，那是假綠。
         return 2, f"讀不出可分發變更集合：{err}"
+    changed = dist_entries(entries)
     if no_pin_reason is not None and (not no_pin_reason.strip() or no_pin_reason.startswith("--")):
         return 2, "--no-review-pin 需要一句理由（不能空白或是別的選項）"
     if changed and not pin and not no_pin_reason:  # 可分發檔變更必須有審查釘；旁路要明說理由
         return 2, "動了可分發檔卻沒給 --review-pin；要旁路請明寫 --no-review-pin <理由>"
+    pin_sha = None
     if pin:
         import review_pin
-        res = review_pin.verify(Path(pin), cwd, rev=work, since=old)  # old..work＝本分支相對 target 的淨變更，rebase 後仍成立
+        # pin 檔在核驗前讀一次就定案，之後的留痕用這份摘要（第 8 輪審查 R8-m02：以前 ref 更新後才重讀，
+        # 中間被換檔會留下「留痕記的 pin 不是核驗的那份」，pin 檔消失時還會在 ref 已移動之後拋例外）。
+        try:
+            raw = Path(pin).read_bytes()
+        except OSError as e:
+            return 2, f"讀不到審查釘 {str(pin)[-80:]}（{type(e).__name__}）；查不了就不整合"
+        res = review_pin.verify_bytes(raw, cwd, rev=work, since=old)  # old..work＝本分支相對 target 的淨變更，rebase 後仍成立
         if not res["ok"]:
             return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
+        pin_sha = res.get("pin_sha256")
+        if not pin_sha:
+            return 2, "審查釘核驗沒回傳摘要，留痕會變成查不了的宣稱；拒絕整合"
     base_v = read_json(VERSIONED[0], cwd, old)["version"]
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
@@ -372,7 +571,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if r.returncode != 0:
         return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
-    how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
+    how = f"pin={pin_sha[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     # 自動補版時留痕要寫出「審查原本驗的是哪顆」：不然事後只看到 new，查不出它前面還有沒有別人動過（R7-M05）。
     conv = "" if new == work else f"; reviewed={work}"
     nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}{conv}", new, cwd=cwd)
@@ -431,11 +630,14 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
         for _ in range(100):  # 鏈長上限，防壞 note 造成迴圈
             if not new_remote and git("merge-base", "--is-ancestor", cur, remote, cwd=cwd).returncode == 0:
                 break  # 這一段遠端已經有了
-            r = git("diff", "--name-only", "--no-renames", "-z", EMPTY_TREE if new_remote else remote, cur, cwd=cwd)  # --no-renames：改名搬檔要看見舊路徑
-            if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
-                errs.append(f"無法比對推送範圍 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]}（{r.stderr.strip()[:80]}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
+            # 讀取走與 land 同一份事實（第 8 輪審查 R8-C01：以前這邊用 `-z`、land 用非 `-z`，
+            # 中文檔名兩側讀出不同結果，land 那側誤判「沒動分發檔」而蓋了 no-dist 留痕，
+            # 這邊卻只查留痕存不存在，於是那枚與事實不符的留痕反過來成了放行憑證）。
+            entries, cerr = change_set(cwd, EMPTY_TREE if new_remote else remote, cur)
+            if cerr:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
+                errs.append(f"無法比對推送範圍 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]}（{cerr}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
                 break
-            files = [f for f in r.stdout.split("\0") if f and is_distributable(f)]  # 判準只有一份（第 7 輪審查 R7-C01）
+            files = dist_entries(entries)
             if not files:
                 break
             note = git("notes", "--ref=sle-land", "show", cur, cwd=cwd)
@@ -445,6 +647,12 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
             m = re.search(r"base=([0-9a-f]{40})", note.stdout)
             if not m:
                 errs.append(f"{cur[:7]} 的 land 留痕沒有 base（舊版或手寫），無法確認前面的提交也經過 land；請重新 land")
+                break
+            if note.stdout.startswith("no-dist"):
+                # 兩側讀取同源之後，「有分發變更卻拿到 no-dist 留痕」只可能來自手寫、過期或錯基準的留痕，
+                # 那正是本守門要擋的東西，不能因為留痕存在就放行（第 8 輪審查 R8-C01 後半）。
+                errs.append(f"{cur[:7]} 的留痕宣稱「沒動可分發檔」，但 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]} "
+                            f"實際動了 {files[0]} 等 {len(files)} 個；留痕與事實不符，請重新走 land")
                 break
             cur = m.group(1)
         else:  # 鏈長超過上限（含 note 互指成環）：fail closed
@@ -531,7 +739,8 @@ def self_check() -> None:
         assert check_commit("HEAD", repo) and not check_commit("HEAD^", repo), "S8：check-commit 判別錯誤"
     print("[release] self-check OK（S1–S8）")
     land_self_check()
-    print("[release] land／歷史重播 OK（L1–L10）")
+    print("[release] land／歷史重播 OK（L1–L10、T-R8-01／02／04）")
+    fault_self_check()
 
 
 
@@ -801,7 +1010,7 @@ def land_self_check() -> None:
         #        三條紅案例各自都必須在**未提供 pin** 時被拒，而且不得留下 no-dist 留痕（留痕與事實不符就是假綠）。
         #        L10v 是正向對照：只改文件（含改名）必須照常放行，證明判準沒有寬到把不發的東西也擋下來。
         # 基準要先讓 main 真的擁有那支腳本：`old..work` 是「相對 target 的淨變更」，
-        #        若加入與搬走都发生在候選那側，淨diff 就只剩 docs/（老實結果，不是繞過）。真實事故形狀是
+        #        若加入與搬走都發生在候選那側，淨 diff 就只剩 docs/（老實結果，不是繞過）。真實事故形狀是
         #        「已發布的腳本被改名搬出去」，所以基準檔必須在 main 那一側。
         (main / "scripts").mkdir(exist_ok=True)
         (main / "scripts" / "tool.py").write_text("print(1)\n", encoding="utf-8")
@@ -902,6 +1111,387 @@ def land_self_check() -> None:
         (main / "skills" / "direct.md").write_text("d", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "direct")
         assert check_push([f"refs/heads/main {g('rev-parse', 'HEAD').stdout.strip()} refs/heads/main {'0' * 40}"], main), "L10f：新遠端 main 推未 land 的 dist 歷史必須擋"
+        # ── 第 8 輪外來審查席：T-R8-01（中文檔名）／T-R8-02（rename 只釘目的地）──────────────
+        import review_pin
+        # `mut_commit` 走 text=True 的 stdin，Windows 會把 \n 寫成 \r\n，pin 的 sha256 就永遠對不上；
+        # 需要「工作樹內容＝提交 blob」的案例（帶 pin 的正向對照）一律用這支 bytes 版。
+        def r8_commit(case: str, ops: list[tuple[str, str, str, str | None]], parent: str) -> str:
+            with tempfile.TemporaryDirectory() as it:
+                env = {"GIT_INDEX_FILE": str(Path(it) / "index")}
+                if git("read-tree", parent, cwd=main, env=env).returncode != 0:
+                    raise SystemExit(f"[release] {case}：read-tree 失敗")
+                for op, relp, mode, body in ops:
+                    if op == "rm":
+                        git("update-index", "--force-remove", relp, cwd=main, env=env)
+                    else:
+                        oid = hash_blob(main, (body or "").encode("utf-8"))
+                        if git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{relp}",
+                               cwd=main, env=env).returncode != 0:
+                            raise SystemExit(f"[release] {case}：update-index 失敗：{relp}")
+                tree = git("write-tree", cwd=main, env=env).stdout.strip()
+            c = git("commit-tree", tree, "-p", parent, "-m", case, cwd=main).stdout.strip()
+            assert tree and c, f"[release] {case}：提交造不出來（tree={tree!r} commit={c!r}）"
+            return c
+
+        def r8_clean(who: str) -> None:
+            assert g("status", "--porcelain").stdout.strip() == "", \
+                f"{who} 收尾：main 的工作樹必須回到乾淨，實際 {g('status', '--porcelain').stdout[:220]!r}"
+
+        # 基準回到 base183（L10m–L10r 之後的 main 帶著一顆超標的 rigor 技能，那是 L10r 故意 land 進去的），
+        # 否則下面任何一次「通過 pin 閘門」的 land 都會先紅在長度契約上，紅在錯的地方。
+        g("reset", "-q", "--hard", base183)
+        r8_clean("T-R8 基準")
+        r8base = g("rev-parse", "main").stdout.strip()
+        assert release_verify.length_contract_problems(main, rev=r8base) == [], \
+            f"T-R8 基準的契約技能必須零問題，實際 {release_verify.length_contract_problems(main, rev=r8base)}"
+        g("config", "core.quotePath", "true")  # 釘住預設值：這條驗的就是「沒關 quotePath」時會怎樣
+
+        # T-R8-01：只改一支已追蹤的中文檔名腳本。舊寫法用 `git diff --name-only`（非 -z）讀變更集合，
+        #        非 ASCII 路徑會被加上引號與八進位轉義，`^scripts/` 配不上 → 未審腳本被唸成「沒動可分發檔」，
+        #        land 免掉審查釘還蓋上 no-dist 留痕。三關都要紅：要求 pin、target 不動、不得留 no-dist 痕；
+        #        check_push 對「留痕宣稱沒動、實際動了」的矛盾 note 也不可接受。
+        zh = "scripts/測試.py"
+        zh_old, zh_new = "print('舊')\n", "print('未審')\n"
+        r8base = r8_commit("T-R8-01 基準：一支已追蹤的中文名腳本", [("add", zh, "100644", zh_old)], r8base)
+        g("reset", "-q", "--hard", r8base)
+        c_zh = r8_commit("T-R8-01 反例：只改這一支中文名腳本", [("add", zh, "100644", zh_new)], r8base)
+        # 反例本身要先成立：quotePath=true 下舊寫法拿到的是帶引號的八進位轉義字串，它配不上分發判準。
+        naive = g("diff", "--name-only", r8base, c_zh).stdout.strip()
+        assert naive.startswith('"') and "\\3" in naive and naive != f'"{zh}"', \
+            f"T-R8-01 反例不成立：--name-only 沒把中文檔名轉義成八進位（得到 {naive!r}）；本機設定可能關掉了 quotePath"
+        # 舊寫法把 git 吐出的整行（含引號）直接交給判準：開頭的引號讓 `^scripts/` 配不上 → 未審腳本被唸成沒變更。
+        assert not is_distributable(naive), f"T-R8-01 反例不成立：轉義字串 {naive!r} 竟然還被判成分發檔"
+        assert is_distributable(naive.strip('"')), \
+            f"T-R8-01 反例的紅必須來自引號而不是路徑本身（剝掉引號後仍應算分發檔）：{naive!r}"
+        assert is_distributable(zh), "T-R8-01：正確讀取下這顆必須算可分發檔，否則這條沒有東西在保"
+        ents, zerr = change_set(main, r8base, c_zh)
+        assert zerr is None and [e["path"] for e in ents] == [zh], \
+            f"T-R8-01：共同變更事實要原讀到中文名（err={zerr}／{ents}）"
+        g("branch", "-f", "r8zh", c_zh)
+        code, msg = land(main, "r8zh")
+        assert code == 2 and "review-pin" in msg, \
+            f"T-R8-01：改中文名腳本必須被認定動了可分發檔並要求審查釘（得到 exit {code}：{msg}）"
+        assert g("rev-parse", "main").stdout.strip() == r8base, "T-R8-01：被拒的 land 不得移動 target"
+        assert git("notes", "--ref=sle-land", "show", c_zh, cwd=main).returncode != 0, \
+            "T-R8-01：這顆 commit 不得拿到 no-dist 留痕（與事實不符的留痕會被 pre-push 當放行憑證）"
+        line_zh = f"refs/heads/main {c_zh} refs/heads/main {r8base}"
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"no-dist; base={r8base}", c_zh, cwd=main)
+        assert check_push([line_zh], main), \
+            "T-R8-01：留痕宣稱「沒動可分發檔」、實際動了中文名腳本，check_push 必須拒這種矛盾留痕"
+        # 正向對照：同一顆 commit，留痕改成與事實相符（非 no-dist、base 正確）就必須照常放行
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"pin={'0' * 16}; base={r8base}", c_zh, cwd=main)
+        assert check_push([line_zh], main) == [], "T-R8-01 正向對照：與事實相符的留痕必須放行（守門不得寬到一律拒）"
+        git("notes", "--ref=sle-land", "remove", c_zh, cwd=main)
+        # 正向對照：帶真實 pin 的中文名腳本變更必須整合成功，留痕是 pin= 而不是 no-dist
+        (main / "scripts" / "測試.py").write_text(zh_new, encoding="utf-8", newline="\n")
+        pfzh = Path(tmp) / "pin-zh.json"
+        pfzh.write_text(json.dumps(review_pin.pin(main, scope=["scripts"])), encoding="utf-8")
+        (main / "scripts" / "測試.py").write_text(zh_old, encoding="utf-8", newline="\n")
+        r8_clean("T-R8-01 拍 pin")
+        code, msg = land(main, "r8zh", pin=str(pfzh))
+        assert code == 0, f"T-R8-01 正向對照：帶正確 pin 的中文名變更必須整合成功（得到 exit {code}：{msg}）"
+        nzh = git("notes", "--ref=sle-land", "show", g("rev-parse", "main").stdout.strip(), cwd=main).stdout
+        assert nzh.startswith("pin=") and f"reviewed={c_zh}" in nzh, \
+            f"T-R8-01 正向對照：留痕要寫 pin= 與自動補版的 reviewed=（{nzh}）"
+        g("reset", "-q", "--hard", r8base)
+        g("branch", "-D", "r8zh")
+        r8_clean("T-R8-01")
+
+        # T-R8-02：把一支已發布的腳本原樣搬到 docs/（git 判為 rename）。pin 只釘目的地、舊路徑落進
+        #        excluded——這種 pin 過去能一路過關，被刪掉的 scripts/ 舊路徑從頭到尾沒受審。
+        #        反例要證明兩件事：git 確實判它是 rename，且只看新路徑的舊讀取根本看不到舊路徑被刪。
+        pub = "scripts/pub.py"
+        pub_body = "print('已發布')\n"
+        r8base = r8_commit("T-R8-02 基準：一支已發布的腳本", [("add", pub, "100644", pub_body)], r8base)
+        g("reset", "-q", "--hard", r8base)
+        c_mv = r8_commit("T-R8-02 反例：原樣搬到 docs/",
+                         [("rm", pub, "100644", None), ("add", "docs/pub.py", "100644", pub_body)], r8base)
+        ns = g("diff", "--name-status", "-M", r8base, c_mv).stdout
+        assert ns.startswith("R1") and "docs/pub.py" in ns, f"T-R8-02 反例不成立：git 沒把它判成 rename（{ns!r}）"
+        only_new = g("diff", "--name-only", "-M", r8base, c_mv).stdout.split()
+        assert only_new == ["docs/pub.py"], \
+            f"T-R8-02 反例不成立：只看新路徑的舊寫法竟然也看得到被刪的 {pub}（{only_new}）"
+        ents, merr = change_set(main, r8base, c_mv)
+        assert merr is None and sorted(e["path"] for e in ents) == sorted([pub, "docs/pub.py"]), \
+            f"T-R8-02：--no-renames 的變更事實必須同時給出兩側（err={merr}／{ents}）"
+        # 在工作樹還髒的時候拍兩份 pin：只審 docs/（紅）與兩側都審（正向對照）
+        (main / pub).unlink()
+        (main / "docs").mkdir(exist_ok=True)
+        (main / "docs" / "pub.py").write_text(pub_body, encoding="utf-8", newline="\n")
+        pf_half, pf_both = Path(tmp) / "pin-half.json", Path(tmp) / "pin-both.json"
+        pf_half.write_text(json.dumps(review_pin.pin(main, scope=["docs"])), encoding="utf-8")
+        pf_both.write_text(json.dumps(review_pin.pin(main)), encoding="utf-8")
+        half = json.loads(pf_half.read_text(encoding="utf-8"))
+        assert list(half["files"]) == ["docs/pub.py"] and half["excluded"] == [pub], \
+            f"T-R8-02 情境沒做出來：pin 要只釘 rename 目的地、舊路徑落進 excluded（{list(half['files'])}／{half['excluded']}）"
+        both = json.loads(pf_both.read_text(encoding="utf-8"))
+        assert sorted(both["files"]) == sorted([pub, "docs/pub.py"]) and not both["excluded"], \
+            f"T-R8-02 正向對照的 pin 沒蓋到 rename 兩側：{sorted(both['files'])}／{both['excluded']}"
+        (main / pub).write_text(pub_body, encoding="utf-8", newline="\n")
+        (main / "docs" / "pub.py").unlink()
+        r8_clean("T-R8-02 拍 pin")
+        res = review_pin.verify(pf_half, main, rev=c_mv, since=r8base)
+        txt = "；".join(res["problems"])
+        assert not res["ok"] and res["needs_incremental_review"] and pub in txt, \
+            f"T-R8-02：只釘目的地的 pin 必須被拒，且成因要點名未審的 {pub}：{res}"
+        assert "被推到審查範圍外" in txt, \
+            f"T-R8-02：必須由「excluded 與待整合集合相交」這道抓出，不能靠別的紅撐住：{res}"
+        g("branch", "-f", "r8mv", c_mv)
+        code, msg = land(main, "r8mv", pin=str(pf_half))
+        assert code == 2 and "審查證據" in msg and pub in msg, \
+            f"T-R8-02：land 帶這種 pin 必須拒並點名舊路徑（得到 exit {code}：{msg}）"
+        assert g("rev-parse", "main").stdout.strip() == r8base, "T-R8-02：被拒的 land 不得移動 target"
+        # 正向對照：完整審過 rename 兩側的 pin 必須通過 verify，而且讓 land 真的整合成功
+        assert review_pin.verify(pf_both, main, rev=c_mv, since=r8base)["ok"], \
+            f"T-R8-02 正向對照：兩側都審過的 pin 必須通過：{review_pin.verify(pf_both, main, rev=c_mv, since=r8base)}"
+        code, msg = land(main, "r8mv", pin=str(pf_both))
+        assert code == 0, f"T-R8-02 正向對照：兩側都審過的 pin 必須讓 land 放行（得到 exit {code}：{msg}）"
+        g("reset", "-q", "--hard", r8base)
+        g("branch", "-D", "r8mv")
+        r8_clean("T-R8-02")
+
+        # T-R8-04：自動補版那顆 commit 必須只是「改版號與描述」的形式轉換。五種越界逐項注入，
+        #        每種都只違反自己那一條（其餘照 `_bump_commit` 的正式寫法做），否則紅會由別的成因撐住。
+        def inject_bump(case: str, w: str, bv: str, *, parent: str | None = None,
+                        mode_of: dict[str, str] | None = None, patch: dict[str, dict] | None = None,
+                        dup: str | None = None) -> str:
+            major, minor, patch_v = vtuple(bv)
+            nv = f"{major}.{minor}.{patch_v + 1}"
+            with tempfile.TemporaryDirectory() as it:
+                env = {"GIT_INDEX_FILE": str(Path(it) / "index")}
+                if git("read-tree", w, cwd=main, env=env).returncode != 0:
+                    raise SystemExit(f"[release] {case}：注入補版 read-tree 失敗")
+                for rel in VERSIONED + (MARKETPLACE,):
+                    raw, rerr = git_blob(main, f"{w}:{rel}")
+                    if rerr or raw is None:
+                        raise SystemExit(f"[release] {case}：注入補版讀不到 {w[:7]}:{rel}（{rerr or '缺檔'}）")
+                    data = json.loads(raw.decode("utf-8"))
+                    if rel in VERSIONED:
+                        data["version"] = nv
+                    data["description"] = describe(nv)
+                    for pl in data.get("plugins", []) if rel == MARKETPLACE else []:
+                        pl["description"] = describe(nv)
+                    if patch and rel in patch:
+                        data.update(patch[rel])
+                    body = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+                    if dup == rel:  # 同鍵出現兩次：json.loads 讓後面蓋掉前面，dict 比對就看不出差異
+                        i, j = body.index('"'), body.index(",", body.index('"'))
+                        body = f'{body[:j + 1]} {body[i:j + 1]}{body[j + 1:]}'
+                    mode = (mode_of or {}).get(rel)
+                    if mode is None:
+                        mode, merr = tree_mode(main, w, rel)
+                        if merr or mode is None:
+                            raise SystemExit(f"[release] {case}：查不到 {rel} 的模式（{merr or '缺檔'}）")
+                    oid = hash_blob(main, body.encode("utf-8"))
+                    if git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{rel}",
+                           cwd=main, env=env).returncode != 0:
+                        raise SystemExit(f"[release] {case}：注入補版 update-index 失敗：{rel}")
+                tree = git("write-tree", cwd=main, env=env).stdout.strip()
+            c = git("commit-tree", tree, "-p", parent or w, "-m", case, cwd=main).stdout.strip()
+            assert tree and c, f"[release] {case}：注入補版造不出來（tree={tree!r} commit={c!r}）"
+            # 注入本身要驗成：缺陷沒做進去的紅案例，等於這條回歸從頭到尾沒測任何东西
+            if dup:
+                raw, e1 = git_blob(main, f"{c}:{dup}")
+                assert raw and raw.count(b'"name": "sle",') == 2, f"[release] {case}：重複鍵沒注進去（{raw!r}）"
+            for rel, want in (mode_of or {}).items():
+                got, e2 = tree_mode(main, c, rel)
+                assert not e2 and got == want, f"[release] {case}：{rel} 的 mode 沒注入成 {want}（得到 {got}／{e2}）"
+            for rel, kv in (patch or {}).items():
+                raw, e3 = git_blob(main, f"{c}:{rel}")
+                assert not e3 and raw is not None, f"[release] {case}：讀不到注入後的 {rel}（{e3}）"
+                got = json.loads(raw.decode("utf-8"))
+                for k, want in kv.items():
+                    assert got.get(k) == want and type(got.get(k)) is type(want), \
+                        f"[release] {case}：{rel} 的 {k} 沒注入成 {want!r}（得到 {got.get(k)!r}）"
+            if parent:
+                par = git("rev-parse", "--verify", "-q", f"{c}^", cwd=main).stdout.strip()
+                assert par == parent, f"[release] {case}：父提交沒注入成 {parent[:7]}（得到 {par[:7]}）"
+            return c
+
+        m804 = json.loads(git_blob(main, f"{r8base}:{VERSIONED[0]}")[0].decode("utf-8"))
+
+        def r8_bump_case(case: str, kw: str, *, work_patch: dict | None = None,
+                         inj: dict | None = None, bad_parent: bool = False,
+                         ok_control: bool = False) -> None:
+            cand = r8_commit(f"T-R8-04 候選：{case}",
+                             [("add", "skills/t804.md", "100644", f"{case}\n"),
+                              ("add", VERSIONED[0], "100644", json.dumps({**m804, **(work_patch or {})},
+                                                                         ensure_ascii=False))], r8base)
+            g("branch", "-f", "r8bump", cand)
+            kw_inj = dict(inj or {})
+            if bad_parent:
+                kw_inj["parent"] = r8base
+            saved = globals()["_bump_commit"]
+            globals()["_bump_commit"] = lambda c, w, bv: inject_bump(f"T-R8-04 {case}", w, bv, **kw_inj)
+            try:
+                code, msg = land(main, "r8bump", no_pin_reason="selfcheck")
+            finally:
+                globals()["_bump_commit"] = saved
+            assert code == 2 and "自動補版越界" in msg and kw in msg, \
+                f"T-R8-04 {case}：期望 exit 2 且訊息含「自動補版越界」與「{kw}」，得到 exit {code}：{msg}"
+            assert g("rev-parse", "main").stdout.strip() == r8base, f"T-R8-04 {case}：被拒的 land 不得移動 target"
+            if ok_control:  # 正向對照：同一顆候補把注入拿掉（走正式 `_bump_commit`）必須通過，
+                #             證明紅的是注入那一個缺陷，不是 work_patch 或補版本身被守門判死。
+                code, msg = land(main, "r8bump", no_pin_reason="selfcheck")
+                assert code == 0, f"T-R8-04 {case} 正向對照：不加注入時補版必須放行（得到 exit {code}：{msg}）"
+                g("reset", "-q", "--hard", r8base)
+            g("branch", "-f", "r8bump", r8base)
+
+        def _dup_ok(text: str) -> bool:
+            try:
+                strict_json(text, "T-R8-04 前提")
+                return True
+            except ValueError:
+                return False
+
+        # 先證明「為什麼需要 same_json／strict_json」本身：Python 的 dict 相等會把 True 當成 1，
+        # json.loads 讓後面的同名鍵蓋掉前面的——這兩種舊比對都會把下面的缺陷唸成「沒改」。
+        assert {"beta": True} == {"beta": 1} and not same_json({"beta": True}, {"beta": 1}), \
+            "T-R8-04 前提：布林轉整數必須只有 same_json 抓得到（一般 dict 比較會放過）"
+        assert json.loads('{"name": "sle", "name": "sle", "version": "1"}') == {"name": "sle", "version": "1"} \
+            and not _dup_ok('{"name": "sle", "name": "sle"}'), \
+            "T-R8-04 前提：重複鍵必須只有 strict_json 抓得到（json.loads 會自己蓋掉）"
+        r8_bump_case("manifest 的 mode 被改", "不准動檔案模式", inj={"mode_of": {VERSIONED[0]: "100755"}})
+        r8_bump_case("布林被寫成整數", "動到 version／description 以外的欄位",
+                     work_patch={"beta": True}, inj={"patch": {VERSIONED[0]: {"beta": 1}}}, ok_control=True)
+        r8_bump_case("manifest 有重複鍵", "重複鍵", inj={"dup": VERSIONED[0]})
+        r8_bump_case("非 marketplace 檔的巢狀 description 被改", "動到 version／description 以外的欄位",
+                     work_patch={"meta": {"description": "審過的"}},
+                     inj={"patch": {VERSIONED[0]: {"meta": {"description": "未審的"}}}}, ok_control=True)
+        r8_bump_case("補版掛在別的父提交上", "父提交不是被審查的", bad_parent=True)
+        # 正向對照：正常補版在**真實 pin** 下必須通過，而且留痕寫得出審查原本驗的是哪顆（補版是第二顆 commit）。
+        #        （L10w 那條用旁路理由走同一支補版，這條補上「帶 pin」的那一半。）
+        (main / "skills" / "t804ok.md").write_text("審過的\n", encoding="utf-8", newline="\n")
+        pfok = Path(tmp) / "pin-804.json"
+        pfok.write_text(json.dumps(review_pin.pin(main, scope=["skills"])), encoding="utf-8")
+        (main / "skills" / "t804ok.md").unlink()
+        r8_clean("T-R8-04 拍 pin")
+        cand_ok = r8_commit("T-R8-04 正向候選", [("add", "skills/t804ok.md", "100644", "審過的\n")], r8base)
+        g("branch", "-f", "r8bump", cand_ok)
+        code, msg = land(main, "r8bump", pin=str(pfok))
+        assert code == 0 and "自動補版為" in msg, \
+            f"T-R8-04 正向對照：正常補版在真實 pin 下必須通過並回報補版前後兩顆（得到 exit {code}：{msg}）"
+        nt804 = git("notes", "--ref=sle-land", "show", g("rev-parse", "main").stdout.strip(), cwd=main).stdout
+        assert nt804.startswith("pin=") and f"reviewed={cand_ok}" in nt804, \
+            f"T-R8-04 正向對照：留痕要含真實 pin 摘要與 reviewed= SHA（{nt804}）"
+        g("reset", "-q", "--hard", r8base)
+        g("branch", "-D", "r8bump")
+        r8_clean("T-R8-04")
+
+
+
+def fault_self_check() -> None:
+    """T-R8-05（第 8 輪外來審查席）：給 pre-commit 判定、推送守門、L1 比對、L3 判定各自注入
+    「git 回 exit 128、stdout 為空」。共同要求：不得把錯誤讀成空集合、沒變更或不需要核驗——
+    要出現明確成因並 fail closed。pin 讀取那半在 `review_pin.self_check`（共用同一支 `git_down`）。
+    """
+    import contextlib
+    import io
+    import tarfile
+    import release_verify
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _mkrepo(tmp)
+        g = lambda *a, c=repo: git(*a, cwd=c)  # noqa: E731
+        head = g("rev-parse", "HEAD").stdout.strip()
+
+        def cplumb(case: str, parent: str, rel: str, body: str) -> str:
+            """plumbing 造一顆只動 rel 的提交（不碰工作樹與 index，也不用 --no-verify）。"""
+            with tempfile.TemporaryDirectory() as it:
+                env = {"GIT_INDEX_FILE": str(Path(it) / "index")}
+                if git("read-tree", parent, cwd=repo, env=env).returncode != 0:
+                    raise SystemExit(f"[release] {case}：read-tree 失敗")
+                oid = hash_blob(repo, body.encode("utf-8"))
+                if git("update-index", "--add", "--cacheinfo", f"100644,{oid},{rel}",
+                       cwd=repo, env=env).returncode != 0:
+                    raise SystemExit(f"[release] {case}：update-index 失敗：{rel}")
+                tree = git("write-tree", cwd=repo, env=env).stdout.strip()
+            c = git("commit-tree", tree, "-p", parent, "-m", case, cwd=repo).stdout.strip()
+            assert tree and c, f"[release] {case}：提交造不出來"
+            return c
+
+        # ① pre-commit 判定（`release.py check --staged` 走的同一支 problems()）：
+        #    讀不到狀態時過去會唸成「沒動可分發檔 → 版號不用動」，那是這條最老的假綠。
+        assert problems(repo, staged=True) == [], "T-R8-05 基準：乾淨 repo 不該讓 pre-commit 報錯"
+        assert problems(repo) == [], "T-R8-05 基準：乾淨 repo 的工作樹判定不該報錯"
+        def precommit_said(staged: bool) -> str:
+            """git 查不了時 pre-commit 到底說了什麼；用例外逃出也算一種明確成因（照樣擋住提交）。"""
+            try:
+                return "；".join(problems(repo, staged=staged))
+            except SystemExit as e:
+                return f"[SystemExit] {e}"
+
+        for staged in (True, False):
+            with git_down():
+                said = precommit_said(staged)
+            assert "注入：git 讀不了" in said and ("查不了" in said or "讀不到" in said), (
+                f"T-R8-05 pre-commit 判定（staged={staged}）：git 查不了要給明確成因並擋下，"
+                f"不得唸成「沒動可分發檔、版號不用動」（實際出口：{said[:200]!r}）")
+            assert "未高於 HEAD" not in said and "不一致" not in said, \
+                f"T-R8-05 pre-commit 判定（staged={staged}）：出口的紅必須來自讀取失敗，不是別的判定湊巧：{said[:200]!r}"
+        # ② 推送守門：範圍讀不了不得當成「這段沒動分發檔」而放行
+        c_dist = cplumb("T-R8-05 dist 候選", head, "skills/z.md", "z\n")
+        c_docs = cplumb("T-R8-05 docs 候選", c_dist, "docs/x.md", "x\n")
+        c_hook = cplumb("T-R8-05 hooks 候選", c_docs, "hooks/x.json", "{}\n")
+        line = f"refs/heads/main {c_dist} refs/heads/main {head}"
+        assert check_push([line], repo), "T-R8-05 基準：沒留痕的 dist 提交推 main 必須先擋（否則下面的紅沒有對照）"
+        with git_down():
+            errs = check_push([line], repo)
+        assert errs and "無法比對推送範圍" in " ".join(errs), \
+            f"T-R8-05 推送守門：比不出範圍要 fail closed，不得當成沒變更放行：{errs}"
+        with git_down():
+            paths, perr = changed_distributable_paths(repo, head, c_dist)
+        assert perr and paths == [], f"T-R8-05 變更事實：讀取失敗要回錯誤而不是空清單（{paths}／{perr}）"
+        # ③ L1 逐檔比對：來源清單讀不了不得讀成「來源裡沒這些檔」
+        ar = subprocess.run(["git", "archive", "--format=tar", head], cwd=repo, capture_output=True)
+        assert ar.returncode == 0, f"T-R8-05：git archive 失敗（{ar.stderr.decode(errors='replace')[:120]}）"
+        inst = Path(tmp) / "install"
+        inst.mkdir()
+        tarfile.open(fileobj=io.BytesIO(ar.stdout)).extractall(inst)
+        ver = read_json(VERSIONED[0], repo, head)["version"]
+        ok1 = release_verify.l1("claude", inst, repo, ver, rev=head)
+        assert ok1["status"] == "ok", f"T-R8-05 L1 基準：安裝副本與來源逐檔相同時必須 ok（否則紅沒有正向對照）：{ok1}"
+        with git_down():
+            # 注入必須在「release_verify 實際讀的那份 release 副本」上也生效，否則 L1 會綠得毫無意義
+            assert getattr(release_verify.R, "git", None).__name__ == "down", \
+                "T-R8-05 L1：注入沒套到 release_verify 用的 release 副本（這關的綠是假的）"
+            bad1 = release_verify.l1("claude", inst, repo, ver, rev=head)
+        assert bad1["status"] == "fail" and "讀不出來源清單" in bad1.get("detail", ""), \
+            f"T-R8-05 L1 比對：來源讀不了要 fail 並講出成因：{bad1}"
+        assert not bad1.get("files"), f"T-R8-05 L1 比對：讀不了還算出檔數，代表它把錯誤當成比對過：{bad1}"
+        # ④ L3 判定：範圍讀不了不得讀成「不需要實呼，L1+L2 足夠」
+        copies = _module_copies()  # release_verify.main 用 R.ROOT 當工作目錄，兩份副本都要指到這顆暫存 repo
+        saved_root = [(m, m.ROOT) for m in copies]
+        for m in copies:
+            m.ROOT = repo
+        # 直接驗「release_verify 那一份副本」也被指過來：它才是 l3／l1 實際讀的 ROOT，沒指到就是在跑真 repo。
+        assert release_verify.R.ROOT == repo, \
+            f"T-R8-05 L3：release_verify 讀的 ROOT 仍是 {release_verify.R.ROOT}，這三條綠了也不算測過"
+        try:
+            def run_l3(*argv: str) -> tuple[int, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = release_verify.main(list(argv))
+                return rc, out.getvalue() + err.getvalue()
+
+            g("update-ref", "refs/heads/main", c_docs)
+            rc, txt = run_l3("l3", "--from", c_dist)
+            assert rc == 0 and "不需要，L1+L2 足夠" in txt, f"T-R8-05 L3 正向對照（只動 docs/）：{rc}／{txt}"
+            g("update-ref", "refs/heads/main", c_hook)
+            rc, txt = run_l3("l3", "--from", c_docs)
+            assert rc == 0 and "L3 實呼：需要" in txt and "hooks/x.json" in txt, \
+                f"T-R8-05 L3 正向對照（動到 hooks/）：要點名需要實呼的檔案：{rc}／{txt}"
+            with git_down():
+                assert getattr(release_verify.R, "git", None).__name__ == "down", \
+                    "T-R8-05 L3：注入沒套到 release_verify 用的 release 副本（這關的綠是假的）"
+                rc, txt = run_l3("l3", "--from", c_docs)
+            assert rc == 1 and "無法判定" in txt and "需要實呼" in txt, \
+                f"T-R8-05 L3 判定：讀不了要 fail closed 按「需要實呼」處理，不得回「不需要」：{rc}／{txt}"
+            assert all(m.ROOT == repo for m in copies), \
+                "T-R8-05 L3：ROOT 沒指到暫存 repo 的話，這三條其實在跑真 repo，綠了也不算測過"
+        finally:
+            for m, v in saved_root:
+                m.ROOT = v
+    print("[release] 讀取失敗注入 OK（T-R8-05：pre-commit／推送／L1／L3）")
 
 
 def main(argv: list[str]) -> int:

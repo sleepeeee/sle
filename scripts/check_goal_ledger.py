@@ -2334,6 +2334,41 @@ def _self_check() -> int:
                     assert b not in rep["receiver_support_cause"], (name, b, rep["receiver_support_cause"])
                 # 紀錄再好也不會把 exit 變成 0：exit 仍只由 content∧source 決定（來源未宣稱 → 2）。
                 assert code == 2, (name, code, rep)
+            # 第 8 輪審查 R8-M06：隨版基準的禁連結檢查舊寫法只守最後兩層（根取 `cp.parents[1]`），
+            # 上面幾層是連結就查不到；而「根可以是別名」是給安裝處的部署放行，基準由校驗端自己給、
+            # 沒有外部安裝根，照抄那條放行等於自己開洞。下面兩列一正一反：
+            # 三層真目錄的基準要放行（少了這列，把基準一律判紅也能全綠），中間一層換成同內容 junction 要紅。
+            deep = Path(d) / "skills" / "research-run" / "references"
+            deep.mkdir(parents=True, exist_ok=True)
+            (deep / "contract.md").write_bytes(good.read_bytes())
+            sp, gp = _sup(), _gr()
+            code, rep = _cc(base[0], str(deep / "contract.md"), *base[2:], *_REC_ARGS,
+                            "--support-record", str(sp), "--grant-record", str(gp), "--host", "claude")
+            assert rep["receiver_support_status"] == "ok", ("基準在深層真目錄就被拒——守門太窄", rep)
+            assert code == 2, code
+            # 反向：三層目錄（skills、research-run、references）逐層各自換成指向根外的同內容 junction（第 8 輪
+            # 審查 T-R8-08）——只測其中一層，等於另兩層沒驗。基準這一側刻意**不放行**「根是別名」：
+            # 那條放行是給安裝處的部署形態（見上方「整顆安裝根用別名挂出（合法）」那列），
+            # 基準由校驗端自己給、沒有外部安裝根，照抄就等於自己開洞。
+            for depth, _layer in enumerate(("skills", "research-run", "references")):
+                tail = ("skills", "research-run", "references")[depth:] + ("contract.md",)
+                real = Path(d) / f"bl-real-{depth}"
+                (real / Path(*tail)).parent.mkdir(parents=True, exist_ok=True)
+                (real / Path(*tail)).write_bytes(good.read_bytes())
+                head = ("skills", "research-run", "references")[:depth]
+                root = Path(d) / f"b3-{depth}"
+                link_dir = root.joinpath(*head) if head else root
+                link_dir.parent.mkdir(parents=True, exist_ok=True)
+                _mklink(link_dir, real)
+                sp, gp = _sup(), _gr()
+                code, rep = _cc(base[0], str(link_dir.joinpath(*tail)), *base[2:], *_REC_ARGS,
+                                "--support-record", str(sp), "--grant-record", str(gp), "--host", "claude")
+                assert rep["receiver_support_status"] == "incompatible", (
+                    f"{_layer} 那層是連結卻沒紅——位置與內容兩關一起失效", rep)
+                assert "連結" in rep["receiver_support_cause"], (_layer, rep["receiver_support_cause"])
+                # 基準讀不起來時，--contract 那一側的內容維也一起紅（fail-closed，不是只紅支援維），
+                # 所以這條的 exit 是 1，與上面那些「來源未宣稱 → 2」的案例不同。
+                assert code == 1 and rep["content_status"] != "ok", (_layer, code, rep)
             # 不帶 --host 問支援維。0.8.172 之前這是**預設路徑**（--host 不是必填，帳本又從回報
             # 自己讀 host 回來），所以一份 host 欄瞎編的紀錄就能拿到 ok 並冒用四個宿主。
             sp, gp = _sup(host="我隨便編的宿主"), _gr()
@@ -2413,7 +2448,7 @@ def _self_check() -> int:
                 assert rep["authorization_status"] == "missing", ("同一個根下的授權也缺件時要判 missing，不能借本機既有紀錄過關", rep)
                 assert str(QR) in str(rep["grant_record"]), ("缺授權紀錄也要講得出那個正式位置", rep["grant_record"])
                 assert rep["records_authoritative"] is True, rep
-                _gr()  # 補一份合法授權進沙箱：授權維要因此轉 ok，證明它讀的是沙箱；跑去读本機目錄時這條會停在 missing
+                _gr()  # 補一份合法授權進沙箱：授權維要因此轉 ok，證明它讀的是沙箱；跑去讀本機目錄時這條會停在 missing
                 _sup(file_sha256="0" * 64)  # 反方向：目錄裡有紀錄，但它簽的是別的位元組
                 code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
                 assert rep["receiver_support_status"] == "incompatible", (
@@ -4381,6 +4416,37 @@ def _scope_ok(scope, required) -> bool:
     return any(want in cl and not _scope_negated(cl) for cl in _scope_clauses(scope))
 
 
+def _read_baseline(fp: Path) -> tuple[str, bytes | None, str]:
+    """讀「校驗基準」那份檔：從磁碟根往下**每一層**都禁連結，檔案本身也禁。
+
+    與 release.read_install_file 的差別只有一條：那邊放行「安裝根自己是別名」，
+    因為整顆安裝根用 junction 挂出去是合法部署形態。基準這份沒有外部安裝根當邊界——
+    路徑是校驗端自己給的，留任何一層放行等於自己開洞。第 8 輪審查 R8-M06 就是這件事：
+    舊寫法取 `cp.parents[1]` 當根，根剛好選在中間那層連結的下方，禁連結規則整條被繞過。
+    status ∈ ok｜missing｜link｜unreadable｜too_big。
+    """
+    import release as _R  # 延後 import：連結判準與大小上限都只有一份正本（同 _qualification 的做法）
+    anchor = Path(fp.anchor)
+    parts = fp.parts[len(anchor.parts):]
+    cur = anchor
+    for part in parts:
+        cur = cur / part
+        if _R.is_link(cur):
+            return "link", None, f"基準路徑上的 {str(cur)[-90:]} 是連結（{part}）"
+    if not parts:
+        return "missing", None, f"基準是磁碟根本身（{str(fp)[:80]}）"
+    if not os.path.lexists(cur):
+        return "missing", None, f"基準不存在（{str(cur)[-90:]}）"
+    try:
+        with open(cur, "rb") as fh:
+            data = fh.read(_R.INSTALL_FILE_MAX + 1)
+    except OSError as e:
+        return "unreadable", None, f"基準讀不起來（{str(cur)[-90:]}：{type(e).__name__}）"
+    if len(data) > _R.INSTALL_FILE_MAX:
+        return "too_big", None, f"基準超過 {_R.INSTALL_FILE_MAX} 位元組，不像契約（{str(cur)[-90:]}）；不讀它"
+    return "ok", data, ""
+
+
 def _qualification(path: Path | None, kind: str, *, contract_id: str, version: str,
                    host: str | None, contract_path: Path | None = None,
                    required_scope: str | None = None, record_root: Path | None = None) -> tuple[str, str]:
@@ -4558,14 +4624,11 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
         # 紀錄不能自己決定「驗哪份檔」：被驗檔的位元組必須等於本機這份隨版契約，否則自己寫一份 JSON
         # 配一份內容自己編的誘餌檔就能自報 ok（2026-11-29 取證）。比內容不比路徑——合法紀錄指的本來就是
         # 該宿主安裝處那份副本（正本 records.example/support-claude.json），比路徑會讓合法紀錄永久不可達。
-        # 本機這份基準也走同一支判準（第 7 輪審查 R7-M01）：根取「父目錄的上一層」，所以契約檔本身
-        # 是連結、或它的父目錄被换成同內容的連結，都會轉紅；再往上是部署形態（整根別名），照樣放行。
+        # 本機這份基準也走同一支禁連結判準（第 7 輪審查 R7-M01）：契約檔本身是連結、
+        # 或它上面任何一層目錄被換成同內容的連結，都會轉紅（第 8 輪審查 R8-M06 補齊每一層，
+        # 見 _read_baseline；基準由校驗端自己給，所以不像安裝處那樣放行「根是別名」）。
         # 比內容不比路徑的既有規矩不變：基準放在哪裡都行，內容不是那份契約就不算支援。
-        cp = Path(contract_path)
-        if len(cp.parts) < 3:
-            return "unknown", (f"{label}要對的隨版契約路徑太短（{str(cp)[:80]}）；"
-                               "查不出它是不是那份基準，不猜宿主驗的是哪一份")
-        stc, want_bytes, why_c = _R.read_install_file(cp.parents[1], f"{cp.parts[-2]}/{cp.parts[-1]}")
+        stc, want_bytes, why_c = _read_baseline(Path(contract_path))
         if stc == "link":
             return "incompatible", (f"{label}要對的隨版契約是連結、或其父目錄是連結（{why_c}）；"
                                     "比對用的基準内容由連結那頭決定，不接受")

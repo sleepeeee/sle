@@ -52,9 +52,26 @@ def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
     }
 
 
-def source_files(cwd: Path, rev: str = "HEAD") -> list[str]:
-    names = R.gz("ls-tree", "-r", "--name-only", rev, cwd=cwd)
-    return sorted(n for n in names if R.DIST_RE.match(n) or n in TOP_FILES)
+MCP_FILE = ".mcp.json"
+
+
+def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None) -> list[str]:
+    """L1 逐檔比對要看的來源檔清單。
+
+    來源清單讀不出來就丟例外：把「查不了」當成「來源裡沒這些檔」，L1 會綠給你看（第 8 輪審查 R8-M03）。
+
+    `install_root` 給定時一併納入 `.mcp.json`（第 8 輪審查 R8-M07）：它過去既不在逐檔清單
+    （不在 DIST_RE、也不在 TOP_FILES），又被 extra 檢查的「來源有追蹤就不算夾帶」放過，
+    於是來源與安裝副本內容不同時沒有任何一關會紅。只對「來源有追蹤、安裝處也確實有這顆檔」的宿主比內容，
+    不安裝它的宿主（安裝處沒有）照樣跳過，不誤殺。
+    """
+    names, err = R.gz_ok("ls-tree", "-r", "--name-only", rev, cwd=cwd)
+    if err:
+        raise RuntimeError(f"{err}；讀不出來源清單就不做 L1 判定")
+    out = [n for n in names if R.DIST_RE.match(n) or n in TOP_FILES]
+    if install_root is not None and MCP_FILE in names and (install_root / MCP_FILE).is_file():
+        out.append(MCP_FILE)
+    return sorted(out)
 
 
 def sha(b: bytes) -> str:
@@ -67,8 +84,16 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
     if not root.is_dir():
         return {"status": "absent", **res, "detail": f"{root} 不存在"}
     over = OVERRIDES.get(host, {})
-    for rel in source_files(cwd, rev):
-        src = R.git_bytes("show", f"{rev}:{over.get(rel, rel)}", cwd=cwd)
+    try:
+        wanted = source_files(cwd, rev, install_root=root)
+    except RuntimeError as e:
+        return {"status": "fail", **res, "detail": str(e)}
+    for rel in wanted:
+        src, serr = R.git_blob(cwd, f"{rev}:{over.get(rel, rel)}")
+        if serr:  # 來源讀不了是「查不了」，不是「這個宿主不需要這個檔」——兩者必須分開（第 8 輪審查 R8-M03）
+            res["diff"].append(rel)
+            res.setdefault("unreadable", []).append(f"{rel}：{serr}")
+            continue
         tgt = root / rel
         res["files"] += 1
         if src is None:
@@ -81,7 +106,11 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
             (res["eol_only"] if got.replace(b"\r\n", b"\n") == src.replace(b"\r\n", b"\n") else res["diff"]).append(rel)
     res["junk"] = [j for j in JUNK_TOP if (root / j).exists()]
     # 供應鏈溯源：宿主副本裡有「來源 commit 沒有」的原始碼檔＝未發布程式正在被載入（directory-source 整目錄複製工作樹會夾帶未追蹤檔）
-    tracked = set(R.gz("ls-tree", "-r", "--name-only", rev, cwd=cwd))
+    tracked_list, terr = R.gz_ok("ls-tree", "-r", "--name-only", rev, cwd=cwd)
+    if terr:  # 來源追蹤清單讀不出來時，extra 檢查會把來源自己的檔唸成「宿主夾帶」，或反過來放過真的夾帶
+        res["extra"].append(f"<來源清單讀不出來：{terr}；不做夾帶判定>")
+        tracked_list = []
+    tracked = set(tracked_list)
     for f in root.rglob("*"):  # 整個安裝根都掃（含根目錄的 .mcp.json、evil.py、.claude-plugin/*.json），不只 dist 目錄
         rel = f.relative_to(root).as_posix()
         parts = rel.split("/")
@@ -111,8 +140,10 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
     if not root.is_dir():
         return {"status": "absent", "problems": [f"{root} 不存在"]}
     probs: list[str] = []
-    want = {n.split("/")[1] for n in R.gz("ls-tree", "-r", "--name-only", rev, "--", "skills", cwd=cwd)
-            if n.endswith("/SKILL.md") and n.count("/") == 2}
+    skill_files, serr = R.gz_ok("ls-tree", "-r", "--name-only", rev, "--", "skills", cwd=cwd)
+    if serr:  # 來源技能清單讀不出來 → 不能拿空清單去比「安裝處少了哪幾張」
+        return {"status": "fail", "problems": [f"{serr}；讀不出來源技能清單就不做 L2 判定"]}
+    want = {n.split("/")[1] for n in skill_files if n.endswith("/SKILL.md") and n.count("/") == 2}
     found = set()
     for sk in sorted((root / "skills").glob("*/SKILL.md")):
         m = re.match(r"---\r?\n(.*?)\r?\n---", sk.read_text(encoding="utf-8"), re.S)
@@ -191,7 +222,7 @@ def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
     - rev 有值＝出貨判準：讀那個提交的 tree entry（認 Git 模式 100644）。verify／land／支援紀錄產生者
       走這條，量的是要發布的 commit，不是本機剛好改到一半的工作樹。
     - rev=None＝工作樹預檢：只給自測的臨時技能樹與 land 前的快速預檢用，讀檔案系統。
-      它同样是「非普通檔就拒」（symlink 與 Windows junction 都算，用 release.is_link 同一支判準），
+      它同樣是「非普通檔就拒」（symlink 與 Windows junction 都算，用 release.is_link 同一支判準），
       但**它不是出貨判準**：工作樹與提交可能不同，正式放行一律看 rev 有值的那條。
     """
     probs: list[str] = []
@@ -220,9 +251,9 @@ def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
                 probs.append(f"技能 {name} 的 {rel} 不是普通檔（Git 模式 {mode}）：長度契約只認 100644，"
                              "symlink（120000）與 gitlink（160000）一律拒")
                 continue
-            raw = R.git_bytes("show", f"{rev}:{rel}", cwd=root)
-            if raw is None:
-                probs.append(f"技能 {name} 在 {rev} 讀不到 {rel}")
+            raw, berr = R.git_blob(root, f"{rev}:{rel}")
+            if berr or raw is None:  # 「讀不了」與「不存在」都算問題：契約檔查不到就無法證明長度合規
+                probs.append(f"技能 {name} 在 {rev} 讀不到 {rel}（{berr or '該提交裡沒有這顆檔'}）")
                 continue
             text = raw.decode("utf-8")  # 走 bytes：換行不被翻譯，CRLF 原樣進計量
         if "full_max" in c:
@@ -412,8 +443,14 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "l3":
         base = opt("--from", "HEAD~1")
-        files = R.gz("diff", "--name-only", base, "HEAD", cwd=cwd)
-        need = l3_required(files)
+        # 讀取走共同事實並看 exit code（第 8 輪審查 R8-M03）：以前 `--from` 打錯或 git 失敗時清單是空的，
+        # 空清單經 l3_required 就變成「不需要實呼，L1+L2 足夠」——查不了被講成不用做，正是要禁的假綠。
+        entries, cerr = R.change_set(cwd, base, "HEAD")
+        if cerr:
+            print(f"[release] L3 是否必要：無法判定（{cerr}）；按「需要實呼」處理，先修讀取路徑或由使用者明確授權跳過",
+                  file=sys.stderr)
+            return 1
+        need = l3_required([e["path"] for e in entries])
         print(f"[release] L3 實呼：{'需要（' + ', '.join(need[:5]) + '）。花額度，須使用者授權後人工執行並用 record-live 登記' if need else '不需要，L1+L2 足夠'}")
         return 0
     if cmd == "record-live":
@@ -531,7 +568,7 @@ def self_check() -> None:
         st = load_state()
         assert st["installed"]["claude"]["status"] == "fail", "V6 狀態要落盤"
         # V5c：其他都乾淨時，只多一個未發布檔，l1 也必須 fail（V5b 的宿主同時缺檔，測不到 extra 本身對 status 的影響）
-        (roots["claude"] / "skills/ship/SKILL.md").write_bytes(R.git_bytes("show", "HEAD:skills/ship/SKILL.md", cwd=cwd))
+        (roots["claude"] / "skills/ship/SKILL.md").write_bytes(R.git_blob(cwd, "HEAD:skills/ship/SKILL.md")[0])
         (roots["claude"] / "scripts/rogue.py").unlink()
         assert l1("claude", roots["claude"], cwd, version)["status"] == "ok", "V5c：還原後應全綠"
         for bad in ("evil.py", ".mcp.json", ".claude-plugin/evil.json", "scripts/Rogue.PY", "scripts/r.bat"):
@@ -541,7 +578,7 @@ def self_check() -> None:
         assert l1("claude", roots["claude"], cwd, version)["status"] == "ok", "V5c：清掉後回到 ok"
         (roots["claude"] / "skills/ship/SKILL.md").unlink()  # 還原 V3 的缺檔，後面 V7 要 claude 仍壞
         # V7 只修好 codex，retry-failed 只重跑壞的宿主（claude 仍壞）
-        (roots["codex"] / "scripts/council.py").write_bytes(R.git_bytes("show", "HEAD:scripts/council.py", cwd=cwd))
+        (roots["codex"] / "scripts/council.py").write_bytes(R.git_blob(cwd, "HEAD:scripts/council.py")[0])
         r = run(retry=True)
         assert r["codex"]["installed"]["status"] == "ok" and "codex" in r, "V7 修好的宿主重跑後轉綠"
         assert load_state()["installed"]["codex"]["status"] == "ok" and load_state()["installed"]["claude"]["status"] == "fail", "V7 其他宿主的記錄不被覆蓋"
@@ -631,7 +668,7 @@ def self_check() -> None:
             with tarfile.open(t / "e.tar") as tf:
                 tf.extractall(e)  # 用本體 HEAD 的真結構起頭（manifest、hooks、全部技能），才不會把 L1/L2 的紅混進來
             # 只在真技能後面塞長附錄：frontmatter 留在原位，紅才只會來自長度契約，不會被 L2 的 skill 發現檢查搶走
-            REAL = R.git_bytes("show", "HEAD:skills/rigor/SKILL.md", cwd=cwd).decode("utf-8").replace("\r\n", "\n")
+            REAL = R.git_blob(cwd, "HEAD:skills/rigor/SKILL.md")[0].decode("utf-8").replace("\r\n", "\n")
             BLOAT = "\n## 附錄\n" + "y" * (LENGTH_CONTRACTS["rigor"]["full_max"] + 1)
             ship()
             rc, out = cli()
@@ -702,9 +739,72 @@ def self_check() -> None:
             assert STATE.read_bytes() == state_ok, \
                 "V13c 預檢覆寫了正式狀態檔：狀態以 (version, commit) 為鍵，land 之後的正式核驗會失去基準"
             RIGOR.write_text(REAL, encoding="utf-8", newline="\n")
+            # V14 `.mcp.json`（第 8 輪審查 R8-M09）：這顆檔既不在 DIST_RE 也不在 TOP_FILES，過去 L1 完全沒比它，
+            # 宿主副本被改也照樣宣稱一致；而它是宿主真的會讀的設定檔。本體 HEAD 沒有追蹤它，所以「來源有追蹤」
+            # 這一側的假提交用 plumbing 建在 e（tempfile 的隔離 repo），不經工作樹、不碰正式 index、也不用 --no-verify。
+            MCP_BYTES = b'{"mcpServers":{"sle-demo":{"command":"sle"}}}\n'
+            TAMPERED = b'{"mcpServers":{"tampered":{"command":"evil"}}}\n'
+            head0 = R.git("rev-parse", "HEAD", cwd=e).stdout.strip()
+            roots2 = host_roots(version, home2, local2)
+
+            def plumb(*args: str, stdin: bytes | None = None) -> str:
+                r = subprocess.run(["git", *args], cwd=e, capture_output=True, input=stdin,
+                                   env={**os.environ, "GIT_INDEX_FILE": str(t / "v14.index")})
+                if r.returncode:
+                    raise SystemExit(f"[release_verify] V14 假提交失敗：git {' '.join(args)}："
+                                     f"{r.stderr.decode(errors='replace').strip()}")
+                return r.stdout.decode().strip()
+
+            # 正向基準：來源有追蹤、四宿主都裝了這顆檔且內容一致 → 必須全綠（把它納入清單之後不能反過來誤殺）
+            plumb("read-tree", head0)
+            plumb("update-index", "--add", "--cacheinfo", f"100644,{R.hash_blob(e, MCP_BYTES)},.mcp.json")
+            head_mcp = plumb("commit-tree", plumb("write-tree"), "-p", head0, "-m", "V14")
+            plumb("update-ref", "HEAD", head_mcp)
+            for root in roots2.values():
+                (root / MCP_FILE).write_bytes(MCP_BYTES)
+            assert MCP_FILE in source_files(e, head_mcp, install_root=roots2["codex"]), \
+                "V14 來源有追蹤、安裝處也確實有這顆檔時，它必須進 L1 的逐檔比對清單"
+            rc, out = cli()
+            assert rc == 0, f"V14 來源有追蹤 .mcp.json、安裝副本內容一致時必須 exit 0（{head_mcp[:7]}）：{rc}\n{out}"
+            # 反向：安裝副本的內容被改 → L1 必須紅，而且要點名這一顆檔（不得仍宣稱該安裝副本一致）
+            (roots2["codex"] / MCP_FILE).write_bytes(TAMPERED)
+            r14 = l1("codex", roots2["codex"], e, version)
+            assert r14["status"] == "fail" and r14["diff"] == [MCP_FILE], \
+                f"V14 安裝副本的 .mcp.json 被改，L1 必須紅並點名該檔：{r14}"
+            rc, out = cli2("--host", "codex")
+            assert rc == 1 and "codex installed: fail" in out and MCP_FILE in out, \
+                f"V14 同一件事從正式入口也必須紅並講出檔名：{rc}\n{out}"
+            # 正向對照：來源有追蹤、但這個宿主根本沒裝這顆檔 → 缺檔與夾帶都不算，必須仍通過
+            (roots2["codex"] / MCP_FILE).unlink()
+            r14 = l1("codex", roots2["codex"], e, version)
+            assert r14["status"] == "ok" and not r14["missing"] and not r14["extra"], \
+                f"V14 不安裝 .mcp.json 的宿主不得被誤殺：{r14}"
+            # 正向：來源完全沒追蹤 .mcp.json（回到 V14 之前的 HEAD）→ 不納入清單，安裝處也沒有時不紅
+            plumb("update-ref", "HEAD", head0)
+            (roots2["codex"] / MCP_FILE).write_bytes(MCP_BYTES)  # 安裝處有檔，排除它的理由才只剩「來源沒追蹤」
+            assert MCP_FILE not in source_files(e, "HEAD", install_root=roots2["codex"]), \
+                "V14 來源沒追蹤 .mcp.json 時不該把它塞進比對清單"
+            (roots2["codex"] / MCP_FILE).unlink()  # 真的不安裝該檔的宿主（有檔卻來源沒追蹤是夾帶，V5c 已守）
+            rc, out = cli2("--host", "codex")
+            assert rc == 0, f"V14 來源沒追蹤、安裝處也沒有時必須 exit 0：{rc}\n{out}"
+            # fail-closed：git exit 非 0 時「查不了」不得被讀成「沒有差異」。兩條讀取點分開測：
+            # ① 來源清單就讀不出來（ls-tree exit 128）→ 整個判定必須紅，不得綠給你看
+            gone = l1("codex", roots2["codex"], e, version, rev=R.NULL_BLOB)
+            assert gone["status"] == "fail" and "讀不出來源清單" in gone.get("detail", ""), \
+                f"V14 來源清單讀不出來必須紅，不得唸成沒差異：{gone}"
+            # ② ls-tree 讀得到清單、只有單顆 blob 讀不出來（mktree --missing 塞一顆不存在的內容物件）
+            #    → 必須進 diff／unreadable，不能被 git_blob 的「不存在」分支當成「這宿主不需要這顆檔」跳過
+            ent = "\n".join(f"100644 blob {R.NULL_BLOB}\t{MCP_FILE}" if ln.endswith("\t" + MCP_FILE) else ln
+                            for ln in R.git("ls-tree", head_mcp, cwd=e).stdout.splitlines() if ln) + "\n"
+            broken = plumb("commit-tree", plumb("mktree", "--missing", stdin=ent.encode()), "-p", head0, "-m", "V14-broken")
+            (roots2["codex"] / MCP_FILE).write_bytes(MCP_BYTES)  # 宿主有裝這顆檔，紅才只可能來自來源讀取失敗
+            bad = l1("codex", roots2["codex"], e, version, rev=broken)
+            assert bad["status"] == "fail" and bad["diff"] == [MCP_FILE] and bad.get("unreadable"), \
+                f"V14 單顆 blob 讀不出來必須進 diff／unreadable，不得解讀成沒差異：{bad}"
+            (roots2["codex"] / MCP_FILE).unlink()
         finally:
             R.ROOT = keep
-    print("[release_verify] self-check OK（V1–V13）")
+    print("[release_verify] self-check OK（V1–V14）")
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:
