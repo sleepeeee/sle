@@ -2085,7 +2085,7 @@ def _self_check() -> int:
                      "unknown", "少了 verified_commit", ("效期已過", "已被撤回", "宿主 claude")),
                     ("支援紀錄少 plugin_version", lambda: (_sup(plugin_version=None), _gr()), "claude",
                      "unknown", "少了 plugin_version", ("效期已過", "已被撤回", "宿主 claude")),
-                    # M-3（第 3 輪網頁席）：file 給清單會在 Path() 那里炸成 TypeError，
+                    # M-3（第 3 輪網頁席）：file 給清單會在 Path() 那裡炸成 TypeError，
                     # 輸出連本函數承諾的 unknown 都給不出來（整支 contract-check 掛掉）。
                     ("支援紀錄 file 是清單（畸形要報 unknown）", lambda: (_sup(file=["a"]), _gr()),
                      "claude", "unknown", "的 file 是 list", ("效期已過", "已被撤回")),
@@ -3123,7 +3123,7 @@ def _self_check() -> int:
                                 txt = legit46()
                             elif defect == "grant_hidden":
                                 # C-3：盤上那份授權其實已過期，存檔卻「沒講是哪份」→ 該維就不是沒有產生者。
-                                # 省略輸入不等于沒有產生者；讓它跳過就是把紅牌藏進輸入欄位裡。
+                                # 省略輸入不等於沒有產生者；讓它跳過就是把紅牌藏進輸入欄位裡。
                                 grant46(True)
                                 for gone in ("grant_id", "grant_record", "required_scope"):
                                     cp.pop(gone, None)
@@ -3919,7 +3919,7 @@ def _self_check() -> int:
         assert (not okO) and "終驗後又改過" in msgO, ("登記過後被改寫的交付檔逃過檢查（M1）", msgO.splitlines()[0])
         assert _EXPLORATORY_LINE not in msgO, msgO
         # M1 修法的正向對照：合法返工＝把改過的檔在**新一筆**終驗重新登記，不得被「終驗後又改過」誤擋
-        #      （舊那筆登記要被取代，不是永久連坐；这条沒驗的話，M1 的修法會悄悄把合法返工一起擋死）
+        #      （舊那筆登記要被取代，不是永久連坐；這條沒驗的話，M1 的修法會悄悄把合法返工一起擋死）
         tdQ = D48 / "q"
         cwdQ = tdQ / "proj"
         cardQ = mkcard48(cwdQ, "EXP-21", "exploratory", False)
@@ -4303,7 +4303,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             'support_record': str(sup_rec) if sup_rec is not None else None,
             'grant_record': str(gra_rec) if gra_rec is not None else None,
             # 記下這次是對哪顆紀錄根、問的哪份授權與哪件工作：第四關要照同樣的座標重算一次。
-            # records_authoritative=false 代表这次查的是自測用的替代根，這種結果不得進正式帳本。
+            # records_authoritative=false 代表這次查的是自測用的替代根，這種結果不得進正式帳本。
             'record_root': str(root),
             'records_authoritative': record_root is None,
             'grant_id': grant_id,
