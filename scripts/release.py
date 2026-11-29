@@ -260,7 +260,7 @@ def _record_support_after_land(cwd: Path, commit: str) -> None:
 
     寫之前真的把四個宿主的 L1∧L2 跑一遍，安裝處那份契約與被整合 commit 位元組不同就不寫——紀錄的內容不是自報出來的。
     失敗只印 stderr：支援維只是四維之一，寫不成頂多保持缺件，不得讓已完成的整合回報成敗。
-    shortcut: 核驗取 cwd 的 HEAD、紀錄綁 commit，兩者不同時（land 別的 rev）宁可不寫；要支援別的 rev 請在該工作樹重跑。
+    shortcut: 核驗取 cwd 的 HEAD、紀錄綁 commit，兩者不同時（land 別的 rev）寧可不寫；要支援別的 rev 請在該工作樹重跑。
     """
     try:
         import qualification_records as QR

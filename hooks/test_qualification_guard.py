@@ -105,14 +105,45 @@ def _self_check() -> int:
     if (out.get("decision"), out.get("reason")) != ("deny", "R"):
         fails.append(f"BeforeTool 協定不對：{out}")
 
+    # ⑧ symlink／junction 繞路（2026-11-29 第 3 輪網頁席 M-6）：讀取端用 resolve() 認落點，
+    #    守門若只看 abspath／normpath，經連結的路徑就放行，而那份檔還是會被讀成受保護目錄裡的紀錄。
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        td48 = Path(td)
+        keep_root = hook.QUAL_ROOT
+        try:
+            fake = td48 / "qual"
+            (fake / "support").mkdir(parents=True)
+            (td48 / "elsewhere").mkdir()
+            hook.QUAL_ROOT = str(fake)
+            try:
+                os.symlink(str(fake), str(td48 / "link"), target_is_directory=True)
+                os.symlink(str(td48 / "elsewhere"), str(td48 / "freelink"), target_is_directory=True)
+                linked = True
+            except OSError as exc:
+                linked = False
+                print(f"[qualification-guard] 本機不給建 symlink（{exc.__class__.__name__}）："
+                      "⑧ 的連結形態這一輪未測，這是「沒測到」不是「測過不會」")
+            if linked:
+                deny(_w(str(td48 / "link" / "support" / "support-claude.json")), "拒絕寫入",
+                     "經 symlink 寫進紀錄目錄")
+                deny({"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                      "tool_input": {"input": f"*** Begin Patch\n*** Add File: "
+                                      f"{td48 / 'link' / 'grants' / 'x.json'}\n+{{}}\n*** End Patch\n"}},
+                     "拒絕寫入", "apply_patch 經 symlink 加進紀錄目錄")
+                allow(_w(str(td48 / "freelink" / "notes.md")), "經 symlink 寫到別處（反向對照）")
+        finally:
+            hook.QUAL_ROOT = keep_root
+
     if fails:
         print(f"[sle-qualification-guard self_check] FAIL {len(fails)} 條:", file=sys.stderr)
         for f in fails:
             print("   ", f, file=sys.stderr)
         return 1
-    print("pre_tool_use_qualification_guard.py self_check OK（8 組：兩類紀錄四種寫法／多參數命中／"
+    print("pre_tool_use_qualification_guard.py self_check OK（9 組：兩類紀錄四種寫法／多參數命中／"
           "apply_patch 本文／apply_patch 目標語法（含 Move to 與大小寫繞路，兩條反向對照）／"
-          "六條反向對照放行／fail-open／與產生者同目錄／兩種拒絕協定）")
+          "六條反向對照放行／fail-open／與產生者同目錄／兩種拒絕協定／"
+          "symlink 繞路（含寫到別處的反向對照））")
     return 0
 
 

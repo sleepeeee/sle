@@ -544,7 +544,7 @@ def _has_causal_section(text: str) -> bool:
     """卡正文有沒有「事前判別對照」那一節——比對正規化後的**標題行**，不比逐字串。
 
     段名是代理自己寫的：逐字比對等於少打一個字（或改成簡體）就能宣稱「這卡沒有判別預測，給我探索層」，
-    把正本「不由代理自報」又還給代理。所以丟掉空白與排版標點後，认「判別／判别」＋「對照／对照」兩個詞。
+    把正本「不由代理自報」又還給代理。所以丟掉空白與排版標點後，認「判別／判别」＋「對照／对照」兩個詞。
     ponytail: 上限＝整節換掉這兩個詞（例如只寫「預期差異」）仍搜不到，那一卡就被當探索級。
               機械只能認範本那一節；判「這段內容算不算判別預測」是科學判斷，正本明確交給審查席。
               升級路徑＝範本把該節改成 frontmatter 必填欄位後改讀欄位。
@@ -591,18 +591,52 @@ def _card_lane(text: str) -> tuple[str, str]:
     return "unknown", "frontmatter 沒有 mode 欄（探索層採 fail-closed：讀不到分級就不降級）"
 
 
+def _is_card(path: Path, text: str, exp_root: Path) -> bool:
+    """「什麼算一張卡」的唯一判準——分級（_exploratory_lane）與第四關（_fourth_gate）都叫這一個。
+
+    兩邊各寫一套就會漂移：檔名不像卡、靠首行 frontmatter 辨認的卡，只要其中一邊改了規則，
+    就會出現「分級看不見它、第四關還在驗它」的卡，整批就能在因果卡被漏掉的情況下拿到探索層 PASS
+    （2026-11-29 第 3 輪網頁席 C-4）。
+    路徑比對兩條都算：未解析的 path 與 resolve() 後的實路徑，任一在實驗目錄底下就算卡。
+    symlink／junction 指到目錄外時這樣採寬的那個（fail-closed）——採窄的那個，兩邊會一致地
+    同時看不見那張卡，等於在 experiments/ 底下放一個連結目錄就能讓因果卡不被驗。
+    """
+    if path.name.startswith("EXP-") and path.suffix == ".md":
+        return True
+    head = text.lstrip("﻿").splitlines()
+    if not (head and head[0].strip() == "---"):
+        return False
+    roots = {exp_root, exp_root.resolve()}
+    return any(r in path.parents or r in path.resolve().parents for r in roots)
+
+
+def _readable_card(path: Path, exp_root: Path) -> bool:
+    """讀得出本文而且判成卡→True；讀不起來→False（那種檔由第四關「卡讀不起來」那條自己處理）。"""
+    try:
+        return _is_card(path, path.read_text(encoding="utf-8"), exp_root)
+    except (OSError, UnicodeError):
+        return False
+
+
 def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], list[str]]:
     """用 final-check 登記的交付檔清單界定本批的卡（tasks 3.2：不新造第三種集合，重用既有交付檔清單）。
 
     取**全部** final-check 的聯集，不是只看最後一筆：第四關的阻擋範圍（`_fourth_gate` 的 `deliver`）也是聯集，
-    兩邊用同一個集合才封得住「把因果卡登記在較早那筆、較新那筆只登記探索卡」——那樣分級會看不见因果卡，
+    兩邊用同一個集合才封得住「把因果卡登記在較早那筆、較新那筆只登記探索卡」——那樣分級會看不見因果卡，
     批次就拿到探索層 PASS，而第四關仍在驗那張卡（兩套說法會互相矛盾）。
     回 (這批的層級, 探索級卡名, 全部卡名)。目錄裡沒交付進來的舊卡不參與判定，交給呼叫端另列。
     """
     if not finals:
         return "empty", [], []
     lanes, names, expl = [], [], []
-    exp_root = (cwd / _experiments_dir(cwd)).resolve()
+    exp_root = cwd / _experiments_dir(cwd)   # 不預先 resolve：_is_card 兩條路徑都會比
+    # 第四關那臺掃描器（_exp_dirs，只收 experiments/EXP-* 的直屬 .md）也認的檔，一律算卡。
+    # 需要它的理由：交付清單存的是 resolve() 後的實路徑，卡目錄被 symlink／junction 指到實驗目錄外時，
+    # 分級手上只剩「外面」那個位置，兩條路徑比起來都不在實驗目錄底下——這樣兩邊會一致地看不見它，
+    # 等於在 experiments/ 放一個連結目錄就能讓因果卡不被分級（第 3 輪網頁席 C-4 的 symlink 形態）。
+    # 讀不起來的檔不在這裡判：第四關有「卡讀不起來」那條自己的出口。
+    gate_seen = {str(q.resolve()) for _d, fs in _exp_dirs(cwd) for q in fs
+                 if _readable_card(q, exp_root)}
     for path in sorted({str(p) for f in finals for p in (f.get("files") or {})}):
         p = Path(path)
         try:
@@ -611,13 +645,8 @@ def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], li
             names.append(p.name)
             lanes.append("unknown")   # 讀不到就不是探索級（fail-closed），不當成零張
             continue
-        # 「什麼算一張卡」必須與 _fourth_gate 同一條判準：它擋的是「檔名像卡 **或** 首行是 frontmatter」的檔。
-        # 只看檔名的時候，一張 frontmatter 齊全的確認級卡改名成 case-1.md 就從分級隐形，
-        # 整批卻還被第四關老實驗著——分級看不見它，批次就能拿到探索層 PASS（少席位）。
-        head = text.lstrip("﻿").splitlines()
-        looks_card = (p.name.startswith("EXP-") and p.suffix == ".md") or (
-            exp_root in p.resolve().parents and bool(head) and head[0].strip() == "---")
-        if not looks_card:
+        # 「什麼算一張卡」與第四關共用 _is_card，這裡不另寫一套（兩套必然漂移，見該函數說明）。
+        if not _is_card(p, text, exp_root) and str(p.resolve()) not in gate_seen:
             continue
         names.append(p.name)
         lane, _why = _card_lane(text)
@@ -680,9 +709,9 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
                 # 讀不起來的卡不能默認成「沒有假說依賴」——那是最省力的繞過法（D4 第 6 列）。
                 gate(f"第四關 無法判斷（原因：卡讀不起來）：{rel(card)}", card)
                 continue
-            head = text.lstrip("﻿").splitlines()
             # 卡的本體慣例是帶 frontmatter；檔名不像卡又完全沒有 frontmatter 的是隨卡放的筆記，不列入。
-            if not (card.name.startswith("EXP-") or (head and head[0].strip() == "---")):
+            # 判準與分級共用 _is_card（第 3 輪網頁席 C-4：兩套寫法漂移過一次）。
+            if not _is_card(card, text, exp_root):
                 continue
             candidates.append((card, text))
 
@@ -804,11 +833,20 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
         bad.append(f"第四關 契約回報缺件：{cr.name}（{len(triggered)} 張卡依賴契約，卻沒有 run 層契約資格回報；"
                    "先跑 contract-check 並把 stdout 原樣存進這個檔）")
     else:
+        crep, parsed = None, False
         try:
             crep = json.loads(cr.read_text(encoding="utf-8"))
+            parsed = True
         except (OSError, UnicodeError, ValueError):
-            crep = None
             bad.append(f"第四關 無法判斷（原因：契約回報讀不起來或不是 contract-check 的 JSON 輸出）：{cr}")
+        # 「讀不起來」與「讀得起來但不是物件」要用旗標分，不能拿 crep is None 當判準：
+        # 檔案內容是 `null` 時 crep 也是 None，照 None 判就正好漏掉要擋的那一種。
+        if parsed and not isinstance(crep, dict):
+            # 讀得起來、也是合法 JSON，但頂層不是物件（null／[]／5／"x"）：舊寫法只有 isinstance(dict)
+            # 這一個分支，這種檔案不進 bad，整段四維重算被跳過——放一個 `[]` 進去就把資格變綠
+            #（2026-11-29 網頁席 C-1）。
+            bad.append(f"第四關 無法判斷（原因：契約回報的頂層不是 JSON 物件（拿到的是 "
+                       f"{type(crep).__name__}），不是 contract-check 的 stdout）：{cr}")
         if isinstance(crep, dict):
             if not _SHIPPED_CONTRACT.is_file():
                 bad.append(f"第四關 無法判斷（原因：隨版契約檔不存在，無從比對摘要）：{_SHIPPED_CONTRACT}")
@@ -835,19 +873,20 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
                     import io
                     _buf = io.StringIO()
                     # 重算的落點一律由本關自己導出（受保護的固定目錄），不拿存檔記的路徑去讀；
-                    # 存檔只負責講「當時問的是哪家宿主、哪份授權、哪件工作」。这样呼叫端省略座標
+                    # 存檔只負責講「當時問的是哪家宿主、哪份授權、哪件工作」。這樣呼叫端省略座標
                     # 也不能讓紅牌消失：受保護目錄裡那份紀錄還在，重算就查得到它過期或撤回
                     # （2026-11-29 網頁席 C-1／C-3：任意路徑與省略輸入都能把資格變綠）。
                     ask_host = crep.get("receiver_support_host")
                     ask_grant = crep.get("grant_id")
                     _sup = _QUAL_ROOT / _RECORD_SUBDIR["receiver_support"]
                     _grt = _QUAL_ROOT / _RECORD_SUBDIR["authorization"]
-                    # 「有產生者」的判準＝受保護目錄裡那份紀錄在不在（講得出宿主/授權 id 就查那一份，
-                    # 講不出就看整個目錄有沒有東西）。缺件與「有紀錄卻沒被問到」是兩件事，不能混。
-                    _has = {"receiver_support": (_sup / f"support-{ask_host}.json").is_file()
-                            if ask_host else any(_sup.glob("support-*.json")),
-                            "authorization": (_grt / f"{ask_grant}.json").is_file()
-                            if ask_grant else any(_grt.glob("*.json"))}
+                    # 「有產生者」＝受保護目錄該維子目錄有任何紀錄，**不看存檔報的 id**。照存檔 id 查
+                    # 等於讓回報自己決定考卷：填一個根本不存在的 grant_id，盤上那份過期或已撤回的紀錄
+                    # 就查不到、該維被判成「沒有產生者」而跳過（2026-11-29 網頁席 C-3）。
+                    # 代價要講明：任何人產過一份紀錄後，該維就不能再用「沒有產生者」跳過。這是故意的——
+                    # 產生者已經被人用過，缺這一維就是真缺口，補法是叫產生者產一份，不是改存檔。
+                    _has = {"receiver_support": any(_sup.glob("support-*.json")),
+                            "authorization": any(_grt.glob("*.json"))}
                     try:
                         if crep.get("record_root") and _real(Path(crep["record_root"])) != _real(_QUAL_ROOT):
                             bad.append(f"第四關 契約回報來自受保護目錄以外的紀錄根（{crep['record_root']}），"
@@ -2046,6 +2085,12 @@ def _self_check() -> int:
                      "unknown", "少了 verified_commit", ("效期已過", "已被撤回", "宿主 claude")),
                     ("支援紀錄少 plugin_version", lambda: (_sup(plugin_version=None), _gr()), "claude",
                      "unknown", "少了 plugin_version", ("效期已過", "已被撤回", "宿主 claude")),
+                    # M-3（第 3 輪網頁席）：file 給清單會在 Path() 那里炸成 TypeError，
+                    # 輸出連本函數承諾的 unknown 都給不出來（整支 contract-check 掛掉）。
+                    ("支援紀錄 file 是清單（畸形要報 unknown）", lambda: (_sup(file=["a"]), _gr()),
+                     "claude", "unknown", "的 file 是 list", ("效期已過", "已被撤回")),
+                    ("支援紀錄 host 是數字（畸形要報 unknown）", lambda: (_sup(host=7), _gr()),
+                     "claude", "unknown", "的 host 是 int", ("效期已過", "已被撤回")),
                     ("呼叫端自報 ok", lambda: (_w("qual/support/support-claude.json", {"receiver_support_status": "ok",
                                                                    "authorization_status": "ok"}), _gr()),
                      "claude", "unknown", "少了", ("效期已過", "已被撤回", "要補的是")),
@@ -2087,12 +2132,22 @@ def _self_check() -> int:
                      ("--required-scope", "GPU")),
                     ("範圍寫成清單也要命中（反向對照）", lambda: _gr(scope=["唯讀研究", "GPU"]), "ok", "涵蓋",
                      ("--required-scope", "GPU")),
+                    # M-2（第 3 輪網頁席）：禁止條款不得被判成准許。上面那條用的是沒空白的
+                    # 「不准跑GPU」，拍平後根本沒有 "gpu" 這個詞，所以它抓不到「有空白」那一種：
+                    # 「不准跑 GPU」逐詞拆完 "gpu" 是乾淨的詞，舊寫法照樣命中。
+                    ("範圍是禁止條款（有空白）", lambda: _gr(scope="不准跑 GPU"), "incompatible",
+                     "帶否定詞", ("--required-scope", "GPU")),
+                    ("准許條款照樣命中（M-2 的反向對照）", lambda: _gr(scope="准跑 GPU"), "ok", "涵蓋",
+                     ("--required-scope", "GPU")),
+                    ("同一份裡另一條准許要命中（否定詞只否自己那條）",
+                     lambda: _gr(scope="唯讀研究, 不准寫入"), "ok", "涵蓋",
+                     ("--required-scope", "唯讀研究")),
             ):
                 code, rep = _cc(*base, *_REC_ARGS, "--grant-record", str(mk()), *extra)
                 assert rep["authorization_status"] == want, (name, rep)
                 assert kw in rep["authorization_cause"], (name, rep["authorization_cause"])
                 assert code == 2, (name, code, rep)
-            # 問授權卻不講範圍／不講是哪份 → 查不了，不是可過。这两條都是 0.8.175 之前的預設綠燈路徑。
+            # 問授權卻不講範圍／不講是哪份 → 查不了，不是可過。這兩條都是 0.8.175 之前的預設綠燈路徑。
             _gr()
             code, rep = _cc(*base, "--record-root", str(QR), "--grant-id", "goal-x")
             assert rep["authorization_status"] == "unknown", ("不給 required_scope 就放行", rep)
@@ -3053,7 +3108,8 @@ def _self_check() -> int:
                             txt = json.dumps(cp, ensure_ascii=False)
                         elif defect in ("grant_expired", "grant_selfauth_ok", "support_selfauth_ok",
                                         "four_ok", "grant_hidden", "records_outside",
-                                        "records_wrong_name", "fake_qual_root"):
+                                        "records_wrong_name", "fake_qual_root",
+                                        "non_dict_report", "grant_phantom_id", "phantom_id_empty"):
                             # 另兩維的各種組合（research-qualification-producers task 3.1／3.2，
                             # 加上 2026-11-29 兩席網頁審查點名的 C-1／C-3）。
                             # 重點是「存檔講的」與「盤上紀錄現算的」之間的差分：只讀存檔就都過得去。
@@ -3072,6 +3128,24 @@ def _self_check() -> int:
                                 for gone in ("grant_id", "grant_record", "required_scope"):
                                     cp.pop(gone, None)
                                 cp["authorization_status"] = "missing"
+                                txt = json.dumps(cp, ensure_ascii=False)
+                            elif defect == "non_dict_report":
+                                # C-1：合法 JSON、頂層卻不是物件。舊寫法只認 dict，整段四維重算被跳過。
+                                txt = "null"
+                            elif defect == "grant_phantom_id":
+                                # C-3：盤上那份授權其實已過期，存檔卻報一個根本不存在的 grant_id，
+                                # 讓「有產生者」照存檔 id 查成 False → 該維被跳過（紅牌藏進座標欄位）。
+                                grant46(True)
+                                cp["grant_id"] = "goal-ghost"
+                                cp["grant_record"] = str(_QUAL_ROOT / "grants" / "goal-ghost.json")
+                                cp["authorization_status"] = "missing"
+                                txt = json.dumps(cp, ensure_ascii=False)
+                            elif defect == "phantom_id_empty":
+                                # 上面那條的合法反例：座標填了（也是殭屍 id），但受保護目錄該維根本沒東西
+                                # → 仍是「沒有產生者」，必須照樣跳過並放行，否則守門只是太窄。
+                                cp["grant_id"] = "goal-ghost"
+                                cp["receiver_support_host"] = "ghost-host"
+                                cp["authorization_status"] = cp["receiver_support_status"] = "missing"
                                 txt = json.dumps(cp, ensure_ascii=False)
                             elif defect == "records_outside":
                                 # C-1：兩份紀錄欄位全對、內容真的與隨版檔相符，只是放在受保護目錄外，
@@ -3228,7 +3302,12 @@ def _self_check() -> int:
                           "grant_selfauth_ok": "與重算不符", "support_selfauth_ok": "與重算不符",
                           # 2026-11-29 兩席網頁審查的 C-1／C-3：紀錄的落點與存檔的座標都不能由呼叫端決定
                           "grant_hidden": "authorization_status＝missing",
-                          "records_outside": "與重算不符", "fake_qual_root": "紀錄根"}
+                          "records_outside": "與重算不符", "fake_qual_root": "紀錄根",
+                          # 2026-11-29 第 3 輪網頁席：固定檔名、非物件頂層、殭屍座標各一條
+                          "records_wrong_name": "與重算不符",
+                          "non_dict_report": "頂層不是 JSON 物件",
+                          # 殭屍座標不得把該維降成「沒有產生者」：它必須還是被比對、還是被擋
+                          "grant_phantom_id": "authorization_status＝missing（有產生者且非 ok）"}
                 for bad_defect, needle in GATE46.items():
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
@@ -3258,6 +3337,12 @@ def _self_check() -> int:
                         # C-3：存檔省略座標不等於該維沒有產生者——盤上那份過期的授權必須還是被查到
                         assert "有產生者且非 ok" in line_, \
                             ("省略授權座標就跳過該維（紅牌藏進輸入欄位）", line_.splitlines()[0])
+                    if bad_defect == "grant_phantom_id":
+                        # 填一個不存在的 grant_id 也不准把該維降成「沒有產生者」：它必須出現在「比對」那一段，
+                        # 不是出現在「沒比」那一段（本案沒有支援紀錄，支援維被跳過是對的，不要一起斷言）
+                        _d46 = next((l for l in line_.splitlines() if "契約資格比對維度" in l), "")
+                        assert "authorization_status" in _d46.split("沒比")[0], \
+                            ("殭屍座標讓授權維被跳過", line_.splitlines()[0])
                     if bad_defect == "records_outside":
                         # C-1：欄位全對、放在受保護目錄外並由存檔指過來的紀錄，要被抓破而不是照讀
                         assert "receiver_support_status 存檔 ok" in line_ and "現算 missing" in line_, \
@@ -3269,6 +3354,26 @@ def _self_check() -> int:
                     if bad_defect == "fake_qual_root":
                         assert "受保護目錄以外的紀錄根" in line_, \
                             ("存檔自報另一顆紀錄根也被采信", line_.splitlines()[0])
+                # C-1 的每種「合法 JSON 但頂層不是物件」都要擋（舊寫法只有 isinstance(dict) 一個分支，
+                # 放一個 `[]` 進契約回報就能把整段四維重算跳掉）。同一支 fixture 換回合法 dict 就必須放行
+                # ——沒有這組反例，上面那條只是「找不到某個字串」，把守門改窄也照樣綠。
+                ok_, line_, cwd_nd, run_nd = gate46("t_non_dict_payloads")
+                assert ok_ and line_.startswith("LEDGER PASS"), ("反例基準就不過", line_.splitlines()[0])
+                for payload in ("null", "[]", "[{}]", "5", '"x"', "true"):
+                    (run_nd / _CONTRACT_REPORT).write_text(payload, encoding="utf-8", newline="\n")
+                    ok_, line_ = check(run_nd, cwd_nd)
+                    assert not ok_ and "頂層不是 JSON 物件" in line_, (payload, line_.splitlines()[0])
+                (run_nd / _CONTRACT_REPORT).write_text(rebaseline(), encoding="utf-8", newline="\n")
+                ok_, line_ = check(run_nd, cwd_nd)
+                assert ok_ and line_.startswith("LEDGER PASS"), \
+                    ("合法 dict 回報被非物件守門誤殺", line_.splitlines()[0])
+                # C-3 的合法反例：座標填了但該維在受保護目錄裡根本沒東西 → 仍是「沒有產生者」，照樣放行
+                #（少了這組，把「有產生者」改成「一律比對」也測不出來，等於用缺件擋掉所有既有 run）。
+                ok_, line_, _, _ = gate46("t_phantom_id_empty", defect="phantom_id_empty")
+                assert ok_ and line_.startswith("LEDGER PASS"), \
+                    ("該維沒有紀錄時被當成有產生者（守門太窄）", line_.splitlines()[0])
+                assert "receiver_support_status＝missing" in line_ \
+                    and "authorization_status＝missing" in line_, line_
                 # 升維的兩端都要看得見（spec「升維後紅燈不能消失」）：有紀錄時四維全進比對，
                 # 沒紀錄時那兩維以紅燈形式留在輸出裡，不得從輸出消失。
                 ok_, line_, _, _ = gate46("t_four_ok", defect="four_ok")
@@ -3316,7 +3421,11 @@ def _self_check() -> int:
                                         # grant_expired 的正解不是改存檔，是請使用者重簽一份現行的並重跑
                                         ("grant_expired", "records"), ("grant_hidden", "records"),
                                         ("records_outside", "records"),
-                                        ("fake_qual_root", "records")):
+                                        ("fake_qual_root", "records"),
+                                        # 同上：把盤上紀錄補齊並重跑 contract-check 才是正解
+                                        ("records_wrong_name", "records"),
+                                        ("grant_phantom_id", "records"),
+                                        ("non_dict_report", "contract")):
                     ok_, line_, cwd_x, run_x = gate46("r_" + rev_defect, defect=rev_defect,
                                                       deliver=True)
                     if rev_defect == "stale":
@@ -3718,10 +3827,19 @@ def _self_check() -> int:
         #      整批卻仍被第四關當作交付卡——分級隱形就等於少席位放行。
         #      刻意用「只有判別段、沒有 hypothesis_refs」的卡：這種卡第四關不觸發（不會因回報缺件變紅），
         #      所以下面那條紅只能來自分級，不會是別的關替它背書。
-        def weird48(td: Path, causal: bool) -> tuple[Path, Path]:
+        def weird48(td: Path, causal: bool, rel: str = "case-21_x/case-21.md",
+                    via_link: bool = False) -> tuple[Path, Path]:
             cwd0 = td / "proj"
-            card0 = cwd0 / "experiments" / "case-21_x" / "case-21.md"
-            card0.parent.mkdir(parents=True, exist_ok=True)
+            card0 = cwd0 / "experiments" / rel
+            if via_link:
+                # 卡目錄改成 symlink 指到實驗目錄外面：判準若只看 resolve() 後的實路徑，兩邊會
+                # 「一致地」看不見它，等於在 experiments/ 放一個連結目錄就能讓因果卡不被驗。
+                real = cwd0 / "outside" / "real"
+                real.mkdir(parents=True)
+                card0.parent.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(str(real), str(card0.parent), target_is_directory=True)
+            else:
+                card0.parent.mkdir(parents=True, exist_ok=True)
             card0.write_text('---\nid: case-21\nstatus: done\nmode: exploratory\nhypothesis_refs: []\n'
                              'prereg_matrix_ref: ""\n---\n# case-21\n探索紀錄正文\n'
                              + ("\n## 事前判別對照\nH1 預期上升、H2 預期下降\n" if causal else ""),
@@ -3732,13 +3850,42 @@ def _self_check() -> int:
         runW, cwdW = weird48(D48 / "c3a", True)
         okW, msgW = check(runW, cwdW)
         assert not okW and _EXPLORATORY_LINE not in msgW, (
-            "檔名不像卡的因果卡從分級隐形，批次拿到探索層放行（分級與第四關分集合）", msgW.splitlines()[0])
+            "檔名不像卡的因果卡從分級隱形，批次拿到探索層放行（分級與第四關分集合）", msgW.splitlines()[0])
         # 反向對照（合法輸入）：同一張卡拿掉判別段 → 它就是一張探索卡，探索層照樣放行。
         # 沒有這條，上面那條紅可能只是 fixture 壞了（只驗「種錯會紅」抓不到守門太窄）。
         runV, cwdV = weird48(D48 / "c3b", False)
         okV, msgV = check(runV, cwdV)
         assert okV and _EXPLORATORY_LINE in msgV.splitlines()[0], (
             "對照組不該紅（沒有判別段的非 EXP 命名卡不得剝奪降級）", msgV.splitlines()[0])
+        # C-4（第 3 輪網頁席）：上面那組用的 `case-21_x/` 目錄第四關根本不掃（_exp_dirs 只收 EXP-* 目錄），
+        # 所以它證明的是「分級看得見」，證明不了兩邊同一條判準。這一組換成**兩邊都掃得到**的版型：
+        # 目錄像卡、檔名不像卡、靠首行 frontmatter 認領的因果卡。分級一旦比第四關窄，批次就會
+        # 在一張第四關正在驗的因果卡之上拿到探索層放行。
+        runW2, cwdW2 = weird48(D48 / "c4a", True, rel="EXP-24_x/notes.md")
+        okW2, msgW2 = check(runW2, cwdW2)
+        assert not okW2 and _EXPLORATORY_LINE not in msgW2, (
+            "第四關驗的卡不在分級集合裡（兩套判準漂移）", msgW2.splitlines()[0])
+        runV2, cwdV2 = weird48(D48 / "c4b", False, rel="EXP-24_x/notes.md")
+        okV2, msgV2 = check(runV2, cwdV2)
+        assert okV2 and _EXPLORATORY_LINE in msgV2.splitlines()[0], (
+            "對照組不該紅（同一版型拿掉判別段就要放行）", msgV2.splitlines()[0])
+        # 卡目錄被 symlink 指到實驗目錄外面：採寬的那條路徑要還把這張卡當卡（兩邊一起看不見＝放過因果卡）
+        try:
+            runW3, cwdW3 = weird48(D48 / "c4c", True, rel="EXP-25_link/notes.md", via_link=True)
+            okW3, msgW3 = check(runW3, cwdW3)
+            assert not okW3 and _EXPLORATORY_LINE not in msgW3, (
+                "symlink 出去的卡目錄讓因果卡從兩邊同時消失", msgW3.splitlines()[0])
+            # 同一個 symlink fixture 拿掉判別段就必須放行：沒有這條，上面那條紅可能只是 symlink 讓
+            # fixture 在別的關壞掉（紅在別處也算紅，是假綠的一種）。
+            runV3, cwdV3 = weird48(D48 / "c4d", False, rel="EXP-25_link2/notes.md", via_link=True)
+            okV3, msgV3 = check(runV3, cwdV3)
+            assert okV3 and _EXPLORATORY_LINE in msgV3.splitlines()[0], (
+                "symlink 反例基準就不過（上面那條紅不能歸給分級）", msgV3.splitlines()[0])
+            link_note49 = "symlink 版型已測（含反例）"
+        except OSError:
+            # Windows 沒給建 symlink 的權限時走這裡。講出來，不要把「這台沒測到」講成「測過不會」。
+            link_note49 = "本機不給建 symlink，EXP-25_link 那一版型本輪未測"
+        print(f"[C-4 卡集合對照] 兩邊共掃版型已測｜{link_note49}")
         # M-1：收尾 drift 缺的那席在第一關派過（log 有列），成因不得講成「從未派發」；已計進的席位不得再講成因
         gl = next(l for l in msgA.splitlines() if "正式放行缺口：第三關" in l)
         seg = gl.split("成因：", 1)[-1].split("、")
@@ -3904,13 +4051,36 @@ def _in_record_dir(p: Path, root: Path, kind: str) -> bool:
     return q.parent == _real(root / _RECORD_SUBDIR[kind]) and q.suffix == ".json"
 
 
-def _scope_tokens(scope) -> list[str]:
-    """把 scope 拆成詞清單。拆詞而不做「逐字包含」：子串命中會讓「不准跑 GPU」這種 scope 被 "GPU" 命中。"""
+_CJK_NEG = ("不", "未", "勿", "禁", "別")
+_LATIN_NEG = {"no", "not", "never", "without", "denied", "prohibited", "forbidden"}
+
+
+def _scope_clauses(scope) -> list[list[str]]:
+    """把 scope 拆成一條條**條款**（每條是詞清單），並保留條款邊界。
+
+    拆詞而不做「逐字包含」：子串命中會讓「不准跑GPU」這種 scope 被 "GPU" 命中。
+    留著條款邊界（不拍成一整張詞表）是為了否定詞：使用者寫「不准跑 GPU」（中間有空白）時，
+    拍平後 "gpu" 會變成一個乾淨的詞，逐詞比對就命中——使用者禁止的事被判成准許
+    （2026-11-29 第 3 輪網頁席 M-2）。所以命中那一条條款的整段文字要留著查有沒有否定詞。
+    """
     parts = scope if isinstance(scope, list) else re.split(r"[,;、；/｜|]+", str(scope))
-    out: list[str] = []
-    for part in parts:
-        out += [t for t in re.split(r"\s+", str(part).strip()) if t]
-    return [t.casefold() for t in out]
+    return [[t.casefold() for t in re.split(r"\s+", str(p).strip()) if t]
+            for p in parts if str(p).strip()]
+
+
+def _scope_negated(clause: list[str]) -> bool:
+    """這條條款帶否定詞嗎。中文查子串（「不准跑」是一個詞，只能查子串），拉丁文查整個詞。"""
+    return any(n in "".join(clause) for n in _CJK_NEG) or bool(set(clause) & _LATIN_NEG)
+
+
+def _scope_ok(scope, required) -> bool:
+    """required 必須被某一條**沒寫否定詞**的條款整個詞命中才算涵蓋。
+
+    ponytail: 上限＝准許那條裡剛好出現否定字（例如「唯讀（不含寫入）」）會被整條否決，
+              處置是請使用者把那條重寫清楚。走這個方向是故意的：誤擋看得見、誤放行看不見。
+    """
+    want = str(required).strip().casefold()
+    return any(want in cl and not _scope_negated(cl) for cl in _scope_clauses(scope))
 
 
 def _qualification(path: Path | None, kind: str, *, contract_id: str, version: str,
@@ -3964,8 +4134,12 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     for f in need:
         if not rec.get(f):
             return "unknown", f"{label}少了 {f} 欄，第三者無從重驗：{path.as_posix()}"
-        if not isinstance(rec[f], (str, list)):
-            return "unknown", (f"{label}的 {f} 是 {type(rec[f]).__name__}，不是字串或清單；"
+        # 只有 scope 允許清單（一份授權本來就能列好幾項）；其餘必要欄要嘛是字串、嘛就是畸形紀錄。
+        # file 放清單會在下面 Path(rec["file"]) 直接 TypeError，輸出連本函數承諾的 unknown 都給不出來
+        #（2026-11-29 第 3 輪網頁席 M-3）。
+        if not (isinstance(rec[f], (str, list)) if f == "scope" else isinstance(rec[f], str)):
+            return "unknown", (f"{label}的 {f} 是 {type(rec[f]).__name__}，"
+                               f"{'不是字串或清單' if f == 'scope' else '不是字串'}；"
                                f"畸形紀錄查不了（{path.as_posix()}），不猜它想表達什麼")
     if kind == "receiver_support" and host is None:
         # 問「哪個宿主支援」卻不給宿主，等於跳過宿主比對：一份紀錄就能冒用四個宿主。
@@ -3999,11 +4173,15 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
         if rec["status"] != "granted":
             return "incompatible", (f"授權紀錄的 status 是 {str(rec['status'])[:40]}，不是 granted；"
                                     "處置是請使用者重新簽訂")
-        want = str(required_scope).strip().casefold()
-        if want not in _scope_tokens(rec["scope"]):
+        if not _scope_ok(rec["scope"], required_scope):
+            want = str(required_scope).strip().casefold()
+            # 命中但被否定詞否決，要單獨講出來：那種紀錄不是「範圍沒寫到」，是「寫了但不准」，
+            # 處置完全不同（前者另簽一份就夠，後者要回去看使用者當初禁止的是什麼）。
+            neg = any(want in cl and _scope_negated(cl) for cl in _scope_clauses(rec["scope"]))
             return "incompatible", (f"授權紀錄的範圍不含這件工作要的「{required_scope}」"
                                     f"（紀錄範圍：{str(rec['scope'])[:60]}）；"
-                                    "處置是請使用者就這件事另簽一份，不是拿別份授權湊")
+                                    + ("有條款提到它但帶否定詞，視為不准，不是沒寫到"
+                                       if neg else "處置是請使用者就這件事另簽一份，不是拿別份授權湊"))
         return "ok", (f"由 {str(rec['granted_by'])[:40]} 於 {str(rec['granted_at'])[:40]} 簽訂，"
                       f"涵蓋「{required_scope}」（範圍：{str(rec['scope'])[:60]}）")
     # expires_at 對兩維都是必要欄（2026-11-29 獨立終驗席與網頁席先後實測）：少了它整份紀錄永不過期，

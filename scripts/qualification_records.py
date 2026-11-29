@@ -57,7 +57,7 @@ def _revoke(host: str, qual_dir: Path | None, why: str, now: datetime) -> bool:
     """把該宿主那份還亮著的舊紀錄標成撤回（不刪檔）：留著它，這次驗不過也會被讀取端判成 ok。
 
     2026-11-29 兩席網頁審查同點名的 Major：舊寫法「驗不過就什麼都不動」，於是上一次的綠燈紀錄
-    會一直撐著那一維到效期為止。留檔是為瞭留證據（誰、何時、為何失效），不是留通行證。
+    會一直撐著那一維到效期為止。留檔是為了留證據（誰、何時、為何失效），不是留通行證。
     """
     p = support_path(host, qual_dir)
     if not p.is_file():

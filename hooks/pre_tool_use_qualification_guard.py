@@ -49,11 +49,22 @@ def _norm(p: str) -> str:
 
 
 def _under_qualification(raw: str) -> bool:
+    """這條路徑寫的是不是受保護目錄裡的檔（是→要擋）。
+
+    未解析與已解析兩種形態都比，任一落在目錄下就擋。只比 abspath/normpath 會被 symlink 繞過：
+    在目錄旁邊放一個指向它的連結、用連結路徑寫檔，守門看到的是「外面的路徑」而放行，
+    讀取端（用 resolve() 認落點）卻把那份檔當成受保護目錄裡的紀錄——那座 hook 就變成裝飾
+    （2026-11-29 第 3 輪網頁席 M-6，本機用目錄 symlink 實測可重現）。
+    """
     if not raw or "\x00" in raw:
         return False
-    target = _norm(os.path.abspath(os.path.expanduser(raw.strip().strip('"\''))))
-    root = _norm(QUAL_ROOT)
-    return target == root or target.startswith(root + "/")
+    raw_path = os.path.expanduser(raw.strip().strip('"\''))
+    roots = {_norm(QUAL_ROOT), _norm(os.path.realpath(QUAL_ROOT))}
+    for cand in (raw_path, os.path.realpath(raw_path)):
+        target = _norm(os.path.abspath(cand))
+        if any(target == r or target.startswith(r + "/") for r in roots):
+            return True
+    return False
 
 
 def evaluate(payload: dict[str, Any]) -> str | None:
