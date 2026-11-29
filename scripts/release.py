@@ -11,7 +11,7 @@
   python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--rev <完整 SHA>] [--home D] [--local D]
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
                                               # （各 worktree 共用、不進版控；工作樹下的 .sle/release-state.json 是舊路徑殘留，沒人讀）
-  python scripts/release.py status            # 已提交／遠端同步／已安裝／已載入／已實呼 五段狀態
+  python scripts/release.py status            # 已提交／遠端同步／已安裝（L1）／安裝結構核驗（L2）／已實呼（L3）
   python scripts/release.py l3 [--from REV]   # 這次變更要不要實呼（只判斷；實呼需使用者授權）
   python scripts/release.py record-live HOST --evidence FILE   # 人工授權實呼後登記證據
   python scripts/release.py --self-check      # 暫存 git repo 故障注入＋歷史事故重播
@@ -67,6 +67,55 @@ def gz(*args: str, cwd: Path) -> list[str]:
 def git_bytes(*args: str, cwd: Path) -> bytes | None:
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
     return r.stdout if r.returncode == 0 else None
+
+
+INSTALL_FILE_MAX = 1 << 20  # 安裝處 manifest／契約檔的讀取上限（第 5 輪 R5-M02：無限 read_bytes 本身就是資源耗用面）
+
+
+def is_link(p: Path) -> bool:
+    """symlink 與 Windows junction 都算連結。3.11 沒有 os.path.isjunction，改看 reparse point。"""
+    import stat
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    if os.name == "nt":
+        return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return stat.S_ISLNK(st.st_mode)
+
+
+def read_install_file(root: Path, rel: str) -> tuple[str, bytes | None, str]:
+    """安裝處一顆檔的**唯一**讀取判準：產生者取樣與讀取端共用（第 6 輪審查 R6-M05——兩套接受條件遲早漂）。
+
+    回 (status, data, why)，status ∈ ok｜missing｜outside_root｜link｜too_big｜unreadable。
+    規則：
+    - rel 是 root 相對路徑；絕對路徑或含 `..` 一律拒（不給藉口逃出安裝根）。
+    - root **以下**每一層（含檔案本身）都不准是連結；根本身可以是別名。整顆安裝根用 junction
+      挂到別處是合法部署（正向對照見 qualification_records 自測⑧c），但根內的連結能把
+      「摘要量到的內容」搬到根外，位置與內容兩關就一起失效（第 6 輪審查 R6-M01）。
+    - 有大小上限，超限不讀，也不回傳內容。
+    """
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        return "outside_root", None, f"要讀的是絕對路徑或含 .. 的路徑（{str(rel)[:80]}），不在安裝根內"
+    cur = Path(root)
+    for part in p.parts[:-1]:
+        cur = cur / part
+        if is_link(cur):
+            return "link", None, f"安裝根內的目錄 {str(cur)[-90:]} 是連結（{part}）"
+    f = cur / p.parts[-1]
+    if is_link(f):
+        return "link", None, f"{rel} 本身是連結（{str(f)[-90:]}）：摘要量的是連結那頭的內容"
+    if not os.path.lexists(f):
+        return "missing", None, f"安裝處沒有 {rel}（{str(f)[-90:]}）"
+    try:
+        with open(f, "rb") as fh:
+            data = fh.read(INSTALL_FILE_MAX + 1)
+    except OSError as e:
+        return "unreadable", None, f"{rel} 讀不起來（{str(f)[-90:]}：{type(e).__name__}）"
+    if len(data) > INSTALL_FILE_MAX:
+        return "too_big", None, f"{rel} 超過 {INSTALL_FILE_MAX} 位元組，不像 manifest（{str(f)[-90:]}）；不讀它"
+    return "ok", data, ""
 
 
 def read_json(rel: str, cwd: Path, rev: str | None) -> dict:

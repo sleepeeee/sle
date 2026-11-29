@@ -165,15 +165,19 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
             why = f"L1={inst.get('status')} L2={loaded.get('status')}"
         else:
             installed_file = roots[h] / CONTRACT_REL
-            got = installed_file.read_bytes() if installed_file.is_file() else None
-            manifest = roots[h] / R.VERSIONED[0]
-            got_manifest = manifest.read_bytes() if manifest.is_file() else None
-            if got is None:
-                why = f"安裝處沒有 {CONTRACT_REL}"
+            manifest = roots[h] / R.VERSIONED[0]      # 紀錄自報的安裝處 manifest 路徑（判準見下方 read_install_file）
+            # 兩檔都走與讀取端同一支判準（第 6 輪審查 R6-M05）：以前是 is_file＋無限 read_bytes，
+            # symlink 會把連結那頭的內容簽進紀錄、超大檔或 I/O 例外會直接讓整支 write() 跳出去
+            # ——連「撤銷該宿主舊紀錄」都執行不到，等於用一次例外換掉一整維的撤回。
+            st_c, got, why_c = R.read_install_file(roots[h], CONTRACT_REL)
+            st_m, got_manifest, why_m = R.read_install_file(roots[h], R.VERSIONED[0])
+            if st_c != "ok":
+                why = f"安裝處的隨版契約讀不起來：{why_c}"
             elif got != want:
                 why = "安裝處那份契約與被驗 commit 的位元組不同"
-            elif got_manifest is None:
-                why = f"安裝處沒有 {R.VERSIONED[0]}：記不出「安裝處當前是哪一版」，跨版共用目錄的宿主就查不出被蓋版"
+            elif st_m != "ok":
+                why = (f"安裝處 manifest 讀不起來：{why_m}：記不出「安裝處當前是哪一版」，"
+                       "跨版共用目錄的宿主就查不出被蓋版")
             elif manifest_before is not None and manifest_before.get(h) != RV.sha(got_manifest):
                 # 2026-11-30 第 5 輪審查 R5-M02 的競爭窗口：L1／L2 跑完與簽發之間安裝處被升級的話，
                 # 隨版契約檔常常逐位元組相同（比對查不出），只有 manifest 會動。變過就是不簽，
@@ -211,7 +215,13 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
 
 def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | None = None,
           local: Path | None = None, qual_dir: Path | None = None) -> dict:
-    """跑一次全量部署核驗（L1＋L2，免費、不連網、不跑 L3），通過的宿主才寫支援紀錄。"""
+    """跑一次全量部署核驗（L1＋L2，免費、不連網、不跑 L3），通過的宿主才寫支援紀錄。
+
+    這張紀錄是**點時核驗**（point-in-time），不是安裝交易的證明：取樣、核驗、簽發是三次分開的讀，
+    中間只要安裝處被換掉且換回來的是同樣的 bytes（ABA），兩次取樣都看不出來（第 6 輪審查 R6-M02，
+    自測 ⑨b 把這個上限釘成測試）。要宣稱「簽發當時的安裝副本不可能被換過」，需要安裝層的交易鎖或
+    不可變版本目錄，那是 RELEASE.md 邊界條文裡另一件事，不在這支腳本的承諾內。
+    """
     hosts = list(hosts or RV.HOSTS)
     if contract_bytes(cwd, commit) is None:
         # 先花一次 git 問有沒有契約檔：沒有就別去掃四個安裝根（release 的 self-check 用暫存 repo 跑 land，
@@ -224,10 +234,11 @@ def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | N
     # 換版時它不動、只有 manifest 會動，所以先在核驗之前拍一份安裝處 manifest 指紋，簽發前再讀一次比對；
     # 不同就不簽（把新版那份摘要記到舊版紀錄上，等於親手拆掉跨版偵測）。
     roots = RV.host_roots(version, home, local)
+    # 取樣走與讀取端同一支判準（第 6 輪審查 R6-M05）：不認連結、有上限、I/O 失敗分類成狀態而非拋例外。
     before = {}
     for h in hosts:
-        m = roots[h] / R.VERSIONED[0]
-        before[h] = RV.sha(m.read_bytes()) if m.is_file() else None
+        st, data, _why = R.read_install_file(roots[h], R.VERSIONED[0])
+        before[h] = RV.sha(data) if st == "ok" else None
     # 2026-11-30 審查 R4-M01：以前不傳 rev，run_verify 自己取 HEAD；一旦 commit 參數與 HEAD 不同，
     # 簽出去的紀錄就對不上任何被驗過的碼（下方的 head 守門只是事後擋，_meta 核對才是查得出的那一道）。
     res = RV.run_verify(cwd, "all", hosts, False, home, local, record=False, rev=commit)
@@ -591,6 +602,63 @@ def self_check() -> int:
             for h in ("claude", "codex"):
                 assert RV.sha(support_path(h, qual_w).read_bytes()) == sha_w[h], f"{h}：無關的失敗動了已簽好的紀錄"
                 assert reader(support_path(h, qual_w), h, qual_w)[0] == "ok", h
+            # ⑨b 第 6 輪審查 R6-M02：在 run_verify **返回之後**、簽發之前動手換安裝處。
+            #    ⑧c 是把 manifest_before 直接灌進 _record_support，那隻證「比較與撤回分支」會動；
+            #    這裡走真的 write()，量的是「取樣→核驗→簽發」這段窗口實際擋住什麼。三個方向：
+            #    ①事後換 manifest → 必須拒簽 ②事後換安裝副本（非 manifest 檔）→ 必須拒簽
+            #    ③ABA（換掉再換回同樣的 bytes）→ 現行判準查不出來，這是**已聲明的上限**，
+            #      所以這條斷言「如實放行」，把上限釘成測試而不是口頭承諾；要堵住需要安裝層的交易鎖。
+            orig_man = {h: (roots_w[h] / R.VERSIONED[0]).read_bytes() for h in ("claude", "codex")}
+            orig_copy = {h: (roots_w[h] / CONTRACT_REL).read_bytes() for h in ("claude", "codex")}
+
+            def _restore_install():
+                for h in ("claude", "codex"):
+                    (roots_w[h] / R.VERSIONED[0]).write_bytes(orig_man[h])
+                    (roots_w[h] / CONTRACT_REL).write_bytes(orig_copy[h])
+
+            def swap_manifest(*a, **k):
+                r = real(*a, **k)
+                for h in ("claude", "codex"):
+                    (roots_w[h] / R.VERSIONED[0]).write_text('{"name": "sle", "version": "9.9.9-swapped"}',
+                                                             encoding="utf-8")
+                return r
+
+            RV.run_verify = swap_manifest
+            out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
+            assert all(v["status"] == "not_written" and "核驗期間被換掉" in v["why"] for v in out.values()), \
+                f"核驗後換掉安裝處 manifest 卻照樣簽發：{out}"
+            _restore_install()
+
+            def swap_copy(*a, **k):
+                r = real(*a, **k)
+                for h in ("claude", "codex"):
+                    (roots_w[h] / CONTRACT_REL).write_bytes("# 換過的安裝副本\n".encode("utf-8"))
+                return r
+
+            RV.run_verify = swap_copy
+            out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
+            assert all(v["status"] == "not_written" and "位元組不同" in v["why"] for v in out.values()), \
+                f"核驗後換掉安裝副本卻照樣簽發：{out}"
+            _restore_install()
+
+            def aba(*a, **k):
+                r = real(*a, **k)
+                for h in ("claude", "codex"):
+                    m = roots_w[h] / R.VERSIONED[0]
+                    keep = m.read_bytes()
+                    m.write_text('{"name": "sle", "version": "9.9.9-aba"}', encoding="utf-8")
+                    m.write_bytes(keep)
+                return r
+
+            RV.run_verify = aba
+            out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
+            assert all(v["status"] == "ok" for v in out.values()), \
+                f"ABA 竟然擋住了（代表判準已換代，這段說明與 RELEASE.md 要一起改）：{out}"
+            _restore_install()
+            # 收尾：還原成只記錄參數的包裝並重簽一次，證明「換代之後能重簽回來」，也留合法基準給後面。
+            RV.run_verify = spy
+            out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
+            assert all(v["status"] == "ok" for v in out.values()), f"安裝處還原後重簽不成功：{out}"
         finally:
             RV.run_verify = real
         (tmp / "w.tar").unlink(missing_ok=True)

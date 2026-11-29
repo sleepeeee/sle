@@ -2131,6 +2131,66 @@ def _self_check() -> int:
                 return _sup(man=_manifest(beside=p.parent), file=str(p),
                             file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
 
+            # 第 6 輪審查 R6-M01：位置守門過去比 realpath，父目錄一旦是連結，被驗檔與它的 manifest
+            # 就「一起到根外」了，位置與摘要兩關同時通過。下面三列一正一反：
+            # ①被驗檔上方的目錄連結跨根 → 必須擋 ②manifest 上方的目錄是連結 → 必須擋
+            # ③整顆安裝根被 junction 挂成別名（合法部署）→ 必須仍 ok（少了這條，「一律拒連結」也能全綠）
+            def _mklink(link: Path, target_dir: Path) -> Path:
+                """建目錄連結：POSIX 用 os.symlink；Windows 沒 symlink 權限時退到 junction（mklink /J 不需管理員）。
+                兩種都是讀取端要擋的東西，只用其中一種驗等於半條路沒驗；建完立刻用同一支判準驗它真的算連結。"""
+                import release as _R
+                link.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.symlink(str(target_dir), str(link), target_is_directory=True)
+                except (OSError, NotImplementedError):
+                    assert os.name == "nt", f"非 Windows 卻建不起目錄連結：{link}"
+                    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target_dir)],
+                                       capture_output=True, text=True)
+                    assert r.returncode == 0, f"連 junction 都建不起來，這條案例等於沒驗：{r.stderr}"
+                assert _R.is_link(link), f"連結建了但判準判不出來（{link}）——先修 is_link，別把案例當成已驗"
+                return link
+
+            def _linked_ancestor():
+                """root/skills 做成指向根外的 junction，紀錄照被驗檔的「邏輯路徑」寫，manifest 寫到連結那頭。"""
+                import release as _R
+                root, evil = Path(d) / "rootA", Path(d) / "evil"
+                (evil / "x").mkdir(parents=True, exist_ok=True)
+                (evil / "x" / "contract.md").write_bytes(good.read_bytes())  # 內容就是那份隨版契約（隔離變因）
+                man = _manifest('{"name": "sle", "version": "0.8.175"}', beside=evil)  # 攻擊者自己編的安裝處 manifest
+                _mklink(root / "skills", evil)
+                return _sup(man=man, file=str(root / "skills" / "x" / "contract.md"),
+                            file_sha256=hashlib.sha256(good.read_bytes()).hexdigest())
+
+            def _linked_manifest_dir():
+                """合法簽好之後，把 manifest 所在那層目錄換成指向根外的 junction，內容逐位元組不變。
+                摘要比對會過，紅只能紅在「這一路徑上有連結」——少了這條就測不到連結判準。
+                自己用一顆 rootC，不碰 good.parent：動那座會把後面所有合法案例一起弄髒
+                （2026-11-30 實測過，後面「自己導出落點反而查不到」就是被這裡連坐）。"""
+                import release as _R
+                real = Path(d) / "rootC"
+                (real / "x").mkdir(parents=True, exist_ok=True)
+                (real / "x" / "contract.md").write_bytes(good.read_bytes())
+                man = _manifest(beside=real)
+                evil = Path(d) / "evil2"
+                evil.mkdir(parents=True, exist_ok=True)
+                (evil / Path(_R.VERSIONED[0]).name).write_bytes(man.read_bytes())
+                man.unlink()
+                man.parent.rmdir()  # 目錄還在就建不了連結（mklink 回「檔案已存在」）
+                _mklink(man.parent, evil)
+                return _sup(man=man, file=str(real / "x" / "contract.md"),
+                            file_sha256=hashlib.sha256(good.read_bytes()).hexdigest())
+
+            def _root_alias():
+                """整顆安裝根用 junction 挂成另一個路徑（本機部署常見形態）：兩欄都寫別名路徑，必須仍 ok。"""
+                import release as _R
+                real, alias = Path(d) / "rootB", Path(d) / "aliasB"
+                (real / "x").mkdir(parents=True, exist_ok=True)
+                (real / "x" / "contract.md").write_bytes(good.read_bytes())
+                _manifest(beside=real)
+                _mklink(alias, real)
+                return _sup(man=alias / _R.VERSIONED[0], file=str(alias / "x" / "contract.md"),
+                            file_sha256=hashlib.sha256(good.read_bytes()).hexdigest())
+
             # 「缺件」要放在受保護目錄裡的一個不存在的檔名：放在目錄外會被先判成「從別處指進來」，
             # 那是 unknown（另一種成因），就測不到缺件這條路了。
             NONE_SUP, NONE_REC = (str(QR / "support" / "no-such-record.json"),
@@ -2180,6 +2240,17 @@ def _self_check() -> int:
                     # 產生者簽的是哪一版、安裝處卻是另一版：agy 的安裝路徑不含版號，這是最真實的一條
                     ("agy 跨版被蓋掉", lambda: (_stale_install("agy"), _gr()), "agy", "incompatible", "蓋掉",
                      ("摘要與現行檔不符", "效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    # 第 6 輪審查 R6-M01（位置守門的兩條反向與一條合法對照）：
+                    # 舊的 realpath 寫法下，前兩列會得到 ok——被驗檔上方的目錄是連結時，
+                    # realpath 把 target 與它的 manifest 一起解到根外，兩關同時通過、內容由攻擊者決定。
+                    ("被驗檔上方的目錄連結跨根", lambda: (_linked_ancestor(), _gr()), "claude", "incompatible",
+                     "安裝根下", ("宿主 claude", "效期已過", "已被撤回", "要補的是")),
+                    ("manifest 上方目錄是連結", lambda: (_linked_manifest_dir(), _gr()), "claude", "incompatible",
+                     "連結", ("宿主 claude", "蓋掉", "效期已過", "已被撤回", "要補的是")),
+                    # 第三列是「合法輸入仍要放行」：整顆根用 junction 挂出去是本機常見部署，
+                    # 一律拒連結會把它擋死（那種守門太窄，跟沒有守門一樣不可信）。
+                    ("整顆安裝根用別名挂出（合法）", lambda: (_root_alias(), _gr()), "claude", "ok", "宿主 claude",
+                     ("位元組不同", "效期已過", "已被撤回", "要補的是", "連結")),
                     # 自報 ok 的另一條路：紀錄自己決定「驗哪份檔」。誘餌檔配自己的 sha 過去就會得到 ok，
                     # 等於不用任何宿主簽核也能把這維填綠；所以被驗檔的 bytes 必須等於隨版契約。
                     ("誘餌副本（內容自己編）", lambda: (_decoy(), _gr()), "claude", "incompatible", "位元組不同",
@@ -4408,29 +4479,31 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     if not isinstance(mf, str) or not isinstance(ms, str) or not _SHA256_HEX.fullmatch(ms.strip().lower()):
         return "unknown", (f"{label}的 manifest 兩欄畸形（manifest_sha256 要 64 位十六進位，現 {str(ms)[:24]!r}）；"
                            f"畸形紀錄查不了（{path.as_posix()}），不猜它想表達什麼")
-    import release as _R  # 延後 import：安裝處 manifest 的相對路徑只有一份正本（release.VERSIONED[0]）
+    import release as _R  # 延後 import：安裝處 manifest 的相對路徑與讀取判準都只有一份正本
     man = Path(mf)
+    rel = _R.VERSIONED[0]
     # 產生者從同一個安裝根寫這兩檔：manifest 在根下的 release.VERSIONED[0]，被驗檔在那個根底下某處
-    # （契約檔深在 skills/…/references/ 下，所以不是「同目錄」）。因此合法的充要條件是：
-    # 存在 target 的某個祖先目錄 a，使 manifest ＝ a/VERSIONED[0]。比 realpath 後的實位——
-    # 只比字串的話，一根指到別宿主安裝處的 symlink 就能同時過位置與摘要兩關（第 5 輪審查 R5-M02）。
-    want = {os.path.normcase(os.path.realpath(str(a / _R.VERSIONED[0])))
-            for a in (target.parent, *target.parents)}
-    if os.path.normcase(os.path.realpath(str(man))) not in want:
+    # （契約檔深在 skills/…/references/ 下，所以不是「同目錄」）。合法的充要條件是：
+    # 存在 target 的某個祖先目錄 a，使 **邏輯路徑** manifest ＝ a/VERSIONED[0]。
+    # 第 6 輪審查 R6-M01 推翻 realpath 的寫法：realpath 會把 target 上方任何一層目錄連結一路解到底，
+    # 攻擊者只要把 root/skills 做成指向根外的 junction，被驗檔與它的 manifest 就「同一根」了——
+    # 位置關與摘要關同時通過，而那份 manifest 的內容由攻擊者決定。
+    # 所以改成：根用邏輯路徑認（整顆根用 junction 挂到別處仍是合法部署），
+    # 根**以下**的每一層是不是連結則交給 read_install_file 逐層查（它同時管上限與 I/O 分類）。
+    root = next((a for a in (target.parent, *target.parents)
+                 if os.path.normcase(os.path.normpath(str(a / rel)))
+                 == os.path.normcase(os.path.normpath(str(man)))), None)
+    if root is None:
         return "incompatible", (f"{label}的 manifest 不在被驗檔所屬的安裝根下（紀錄 {str(mf)[:80]}；"
-                                f"應為被驗檔某層祖先目錄下的 {_R.VERSIONED[0]}）；指向另一宿主安裝處或"
+                                f"應為被驗檔某層祖先目錄下的 {rel}）；指向另一宿主安裝處或"
                                 "根外連結的紀錄不構成該宿主的支援，處置是在現行安裝處重跑 verify_command 再重簽")
-    if man.is_symlink():
-        return "incompatible", (f"{label}的安裝 manifest 是 symlink（{str(mf)[:80]}）；"
+    st, man_bytes, why = _R.read_install_file(root, rel)
+    if st == "link":
+        return "incompatible", (f"{label}的安裝 manifest 這一路徑上有連結（{why}）；"
                                 "長度與摘要量的是連結那頭的內容，不接受，處置同上")
-    try:
-        if man.stat().st_size > _MANIFEST_MAX:
-            return "unknown", (f"{label}的安裝 manifest 有 {man.stat().st_size} 位元組，超過 "
-                               f"{_MANIFEST_MAX} 的上限，不像 manifest；不讀它（{str(mf)[:80]}），不猜是哪一版")
-        live_manifest = hashlib.sha256(man.read_bytes()).hexdigest()
-    except OSError:
-        return "unknown", (f"{label}要驗的安裝 manifest 讀不起來（{str(mf)[:80]}）；"
-                           "不猜安裝處當前是哪一版")
+    if st != "ok":
+        return "unknown", (f"{label}要驗的安裝 manifest 讀不起來（{why}）；不猜安裝處當前是哪一版")
+    live_manifest = hashlib.sha256(man_bytes).hexdigest()
     if not hmac.compare_digest(live_manifest, ms.strip().lower()):
         return "incompatible", (f"{label}簽的是 {str(rec['plugin_version'])[:20]} 那份安裝副本，"
                                 f"安裝處已被別的內容蓋掉（{str(mf)[:80]} 現算 {live_manifest[:16]}…）；"
@@ -4972,9 +5045,9 @@ _RECORD_DIRS = (".rsx/findings", ".rsx/claims", ".rsx/knowledge")
 # 原本 {0,31} 把它當非法 ID → exit 2「查無」，是把合法引用誤擋（假陰性），不是誤放行。
 # 字元集不含 `/`、`.`、空白，故放寬長度不帶來路徑穿越。
 _RECORD_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,95}$")
-# 支援紀錄的 manifest 兩欄要用（第 5 輪 R5-M01）：sha 要真的像 sha，路徑欄不該是任意大小的檔。
+# 支援紀錄的 manifest 兩欄要用（第 5 輪 R5-M01）：sha 要真的像 sha。
+# 讀取上限不在這裡定：它與產生者的取樣是同一件事，判準只有一份（release.read_install_file，第 6 輪 R6-M05）。
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
-_MANIFEST_MAX = 1 << 20  # 1 MiB：安裝處 manifest 是幾 KB 的 JSON，超它的就不是 manifest，別拿它去吃記憶體
 _SNAPSHOT = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})$")
 _SNAPSHOT_STATUS = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})/status$")
 

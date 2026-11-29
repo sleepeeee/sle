@@ -1,4 +1,4 @@
-"""審查對象固定：審查證據綁 base 提交、逐檔 sha256（含未追蹤檔）、diff 總 hash。
+"""審查對象固定：審查證據綁 base 提交、逐檔 sha256（含未追蹤檔）與 Git 檔案形態、diff 總 hash。
 
   python scripts/review_pin.py pin --out FILE [--scope PATH…]   # 審查前拍快照（--scope 外的髒檔記為 excluded，不算審過）
   python scripts/review_pin.py verify FILE [--rev REV]          # 對照工作樹或某提交；掃入未審路徑／審後被改 → exit 1
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -30,6 +31,28 @@ def _dirty(cwd: Path) -> list[str]:
     return sorted(set(tracked + gz("ls-files", "--others", "--exclude-standard", cwd=cwd)))
 
 
+def _fs_class(p: Path) -> str:
+    """工作樹上這顆檔的「形態」：file｜link｜missing。
+
+    只分普通檔與非普通檔，不分 100644／100755：executable 位元在 Windows（core.filemode=false）
+    本來就讀不準，比它只會假紅。120000（symlink）與 160000（gitlink）才是差別所在——
+    同樣的 blob 換成連結後，摘要查不動，內容卻能被人搬到別處（第 6 輪審查 R6-M03）。
+    """
+    if not os.path.lexists(p):
+        return "missing"
+    from release import is_link  # 同一支連結判準（Windows junction 也算），不在這裡重寫一份
+    return "link" if is_link(p) else "file"
+
+
+def _git_class(cwd: Path, rev: str, rel: str) -> str:
+    """提交裡這顆檔的形態：看 tree entry 的 mode，不看 blob 內容（內容由 sha256 那欄管）。"""
+    out = git("ls-tree", rev, "--", rel, cwd=cwd).stdout.strip()
+    if not out:
+        return "missing"
+    mode = out.split(" ", 1)[0]
+    return "file" if mode == "100644" or mode == "100755" else ("link" if mode == "120000" else f"mode:{mode}")
+
+
 def pin(cwd: Path, scope: list[str] | None = None) -> dict:
     base = git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
     files, excluded = {}, []
@@ -41,10 +64,10 @@ def pin(cwd: Path, scope: list[str] | None = None) -> dict:
         if p.is_file():
             data = p.read_bytes()
             oid = hash_blob(cwd, data)
-            files[rel] = {"sha256": sha(data), "blob": oid}
+            files[rel] = {"sha256": sha(data), "blob": oid, "mode": _fs_class(p)}
         else:
-            files[rel] = {"sha256": "<deleted>", "blob": None}
-    snap = sha("\n".join(f"{k}\0{v['sha256']}" for k, v in sorted(files.items())).encode())
+            files[rel] = {"sha256": "<deleted>", "blob": None, "mode": _fs_class(p)}
+    snap = sha("\n".join(f"{k}\0{v['sha256']}\0{v['mode']}" for k, v in sorted(files.items())).encode())
     return {"base": base, "files": files, "excluded": excluded, "snapshot": snap}
 
 
@@ -56,23 +79,33 @@ def verify(pin_file: Path, cwd: Path, rev: str | None = None, since: str | None 
         cur = {}
         for rel in gz("diff", "--name-only", since or pf["base"], rev, cwd=cwd):
             b = git_bytes("show", f"{rev}:{rel}", cwd=cwd)
-            cur[rel] = sha(b) if b is not None else "<deleted>"
+            cur[rel] = {"sha256": sha(b) if b is not None else "<deleted>",
+                        "mode": _git_class(cwd, rev, rel)}
     else:
         cur = {}
         for rel in _dirty(cwd):
             p = cwd / rel
-            cur[rel] = sha(p.read_bytes()) if p.is_file() else "<deleted>"
+            cur[rel] = {"sha256": sha(p.read_bytes()) if p.is_file() else "<deleted>",
+                        "mode": _fs_class(p)}
     swept = sorted(r for r in cur if r not in pinned)
-    changed = sorted(r for r in cur if r in pinned and cur[r] != pinned[r]["sha256"])
+    changed = sorted(r for r in cur if r in pinned and cur[r]["sha256"] != pinned[r]["sha256"])
+    # 形態與內容分開比：mode-only 的改動（普通檔↔symlink）blob 不變，只比 sha256 查不出來。
+    nomode = sorted(r for r in cur if r in pinned and not pinned[r].get("mode"))
+    modediff = sorted(r for r in cur if r in pinned and pinned[r].get("mode")
+                      and cur[r]["mode"] != pinned[r]["mode"])
     gone = sorted(r for r in pinned if r not in cur and pinned[r]["sha256"] != "<deleted>")
     probs = []
     if swept:
         probs.append(f"掃入未審查路徑 {swept[:6]}")
     if changed:
         probs.append(f"審後內容已變 {changed[:6]}")
+    if modediff:
+        probs.append(f"審後檔案形態已變 {modediff[:6]}（內容沒變但已不是普通檔，或反過來）")
+    if nomode:
+        probs.append(f"pin 沒綁檔案形態（0.8.187 之前的舊格式），證據不足，重新釘住 {nomode[:6]}")
     if gone:
         probs.append(f"審過的檔不在目標裡 {gone[:6]}")
-    delta = sorted(set(swept + changed + gone))
+    delta = sorted(set(swept + changed + modediff + nomode + gone))
     return {"ok": not probs, "problems": probs, "delta": delta,
             "needs_incremental_review": any(DIST_RE.match(f) for f in delta), "snapshot": pf["snapshot"]}
 
@@ -100,6 +133,42 @@ def self_check() -> None:
         (repo / "skills/a.md").write_text("a3", encoding="utf-8"); g("commit", "-q", "--only", "-m", "審後又改", "--", "skills/a.md")
         r = verify(pf, repo, rev="HEAD")
         assert not r["ok"] and r["delta"] == ["skills/a.md"] and r["needs_incremental_review"], f"審後變更要要求增量審查：{r}"
+
+        # R6-M03（第 6 輪審查）：pin 過去只綁 blob，不綁 Git 檔案形態。普通檔換成 symlink（120000）
+        # 時 blob 一模一樣，只比 sha256 的 verify 照樣綠，等於審查過的是普通檔、落地的是連結。
+        # 一正一反：①內容與形態都沒變 → 必須 ok（少了這條，「形態比對」寫成永真也能全綠）
+        #            ②同 blob 換 symlink → 必須紅在「形態」
+        #            ③舊 pin（沒有 mode 欄）→ 必須判證據不足，不得當成比對過
+        g("reset", "-q", "--hard", base)
+        (repo / "skills/m.md").write_text("a", encoding="utf-8")
+        pfm = repo.parent / "pin-mode.json"
+        pfm.write_text(json.dumps(pin(repo, scope=["skills"])), encoding="utf-8")
+        assert json.loads(pfm.read_text(encoding="utf-8"))["files"]["skills/m.md"]["mode"] == "file", \
+            "工作樹普通檔要釘成 file"
+        g("add", "--", "skills/m.md"); g("commit", "-q", "--only", "-m", "普通檔 m", "--", "skills/m.md")
+        r = verify(pfm, repo, rev="HEAD")
+        assert r["ok"], f"內容與形態都沒變就必須放行（正向對照）：{r}"
+        # 用 plumbing 造「同內容、換形態」的提交：本機不一定有建 symlink 的權限，不能靠 os.symlink
+        oid = git("hash-object", "-w", "--stdin", cwd=repo, input="a").stdout.strip()
+        with tempfile.TemporaryDirectory() as itmp:
+            env = {"GIT_INDEX_FILE": str(Path(itmp) / "index")}
+            git("read-tree", "HEAD", cwd=repo, env=env)
+            git("update-index", "--add", "--cacheinfo", f"120000,{oid},skills/m.md", cwd=repo, env=env)
+            tree = git("write-tree", cwd=repo, env=env).stdout.strip()
+        c = git("commit-tree", tree, "-p", "HEAD", "-m", "同內容改成 symlink", cwd=repo).stdout.strip()
+        assert git("ls-tree", c, "--", "skills/m.md", cwd=repo).stdout.startswith("120000"), "反例沒做成 symlink"
+        assert sha(git_bytes("show", f"{c}:skills/m.md", cwd=repo)) == sha(git_bytes("show", f"HEAD:skills/m.md", cwd=repo)), \
+            "反例必須是 mode-only（blob 要相同），否則驗的是內容"
+        r = verify(pfm, repo, rev=c)
+        assert not r["ok"] and r["delta"] == ["skills/m.md"] and "形態" in " ".join(r["problems"]), \
+            f"mode-only 改動必須被抓到：{r}"
+        old = json.loads(pfm.read_text(encoding="utf-8"))
+        for v in old["files"].values():
+            v.pop("mode", None)
+        pfo = repo.parent / "pin-old.json"
+        pfo.write_text(json.dumps(old), encoding="utf-8")
+        r = verify(pfo, repo, rev="HEAD")
+        assert not r["ok"] and "pin 沒綁檔案形態" in " ".join(r["problems"]), f"舊格式 pin 要判證據不足：{r}"
     print("[review_pin] self-check OK")
 
 

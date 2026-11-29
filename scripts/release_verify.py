@@ -2,7 +2,8 @@
 
 狀態分五段、分開記錄在 <git common dir>/sle-release-state.json（各 worktree 共用、不進版控）：
   已提交（git，即時算）／遠端同步（本地 origin/main 是否含此提交，不連網）／
-  已安裝（L1，逐宿主）／已載入（L2，逐宿主）／已實呼（L3，只接受使用者授權後登記的證據）。
+  已安裝（L1，逐宿主）／安裝結構核驗（L2，逐宿主：查安裝目錄的檔與 hash，宿主真的載入要靠 L3）／
+  已實呼（L3，只接受使用者授權後登記的證據）。
 部分宿主失敗不影響其他宿主的記錄；`verify --retry-failed` 只重跑尚未通過的宿主。
 """
 from __future__ import annotations
@@ -185,7 +186,14 @@ def _h2(text: str) -> list[tuple[str, int, int]]:
 
 
 def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
-    """逐檔比 LENGTH_CONTRACTS；rev=None 讀工作樹（自測的臨時技能樹用），rev 有值讀那個提交——出貨驗證量的是要發布的 commit，不是本機剛好改到一半的工作樹。"""
+    """逐檔比 LENGTH_CONTRACTS。兩個入口的語意**不同**，不要把其中一個說成另一個（第 6 輪審查 R6-m01）：
+
+    - rev 有值＝出貨判準：讀那個提交的 tree entry（認 Git 模式 100644）。verify／land／支援紀錄產生者
+      走這條，量的是要發布的 commit，不是本機剛好改到一半的工作樹。
+    - rev=None＝工作樹預檢：只給自測的臨時技能樹與 land 前的快速預檢用，讀檔案系統。
+      它同样是「非普通檔就拒」（symlink 與 Windows junction 都算，用 release.is_link 同一支判準），
+      但**它不是出貨判準**：工作樹與提交可能不同，正式放行一律看 rev 有值的那條。
+    """
     probs: list[str] = []
     for name, c in LENGTH_CONTRACTS.items():
         rel = f"skills/{name}/SKILL.md"
@@ -195,8 +203,8 @@ def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
         # 判準放在這裡（不是 land 裡），三個入口 verify／land／支援紀錄產生者才共用同一份。
         if rev is None:
             f = root / rel
-            if f.is_symlink():
-                probs.append(f"技能 {name} 的 {rel} 不是普通檔（工作樹上是 symlink，指向 "
+            if R.is_link(f):  # 同一支連結判準：Windows 的 junction 不是 symlink，is_symlink() 查不出來
+                probs.append(f"技能 {name} 的 {rel} 不是普通檔（工作樹上是 symlink／junction，指向 "
                              f"{(f.readlink() if hasattr(f, 'readlink') else '?')}）：長度契約只認普通檔")
                 continue
             if not f.is_file():
@@ -375,7 +383,9 @@ def status(cwd: Path) -> list[str]:
     lp = length_contract_problems(cwd, rev=commit)
     lines.append(f"{'✓' if not lp else '✗'} 來源長度契約：{'合規' if not lp else '；'.join(lp)[:200]}"
                  + ("" if not lp else "（補法：縮到上限內再重跑 verify）"))
-    for key, label in (("installed", "已安裝（L1 hash）"), ("loaded", "已載入（L2）")):
+    # 第 6 輪審查 R6-m02：L2 是「安裝目錄的結構核驗」，不是宿主真的載入了技能；
+    # 「已載入」三個字會被讀成宿主內實測（那要 L3）。人類可見標籤改準，機器欄位名（loaded）不動。
+    for key, label in (("installed", "已安裝（L1 hash）"), ("loaded", "安裝結構核驗（L2）")):
         for h in HOSTS:
             r = st[key].get(h)
             mark, note = ("○", "尚未驗證") if not r else (("✓", r["at"]) if r["status"] == "ok" else ("✗", f"{r['status']}（重跑 verify --host {h}）"))
