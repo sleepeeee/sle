@@ -2215,8 +2215,11 @@ def _self_check() -> int:
             assert rep["receiver_support_status"] == "ok", ("自己導出落點反而查不到", rep)
             assert rep["records_authoritative"] is False, rep
             # 不帶 --record-root 時落點自己導到受保護目錄；缺件也要講得出那個正式位置。
+            # 本機已有產生者寫的真實紀錄時，這裡拿到的是 incompatible（那份紀錄簽給安裝處的文件，
+            # 不是這份暫存契約）——兩種都算對，但絕不能因為「本機剛好有一份紀錄」就判 ok。
             code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
-            assert rep["receiver_support_status"] == "missing", ("不帶 record-root 就導不出正式落點", rep)
+            assert rep["receiver_support_status"] in ("missing", "incompatible"), (
+                "不帶 record-root 就導不出正式落點，或本機紀錄被當成合格", rep)
             assert str(_QUAL_ROOT) in str(rep["support_record"]), rep["support_record"]
             assert rep["records_authoritative"] is True, rep
             # 不接受傳入狀態值：能傳入就等於讓呼叫端自報資格（argparse 認不出來 → exit 2 不執行）

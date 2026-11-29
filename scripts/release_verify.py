@@ -34,6 +34,12 @@ LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
 L3_RE = re.compile(r"^(scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json)")
+# 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
+LENGTH_CONTRACTS: dict[str, dict] = {
+    "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
+    "rigor": {"full_max": 2500, "section_heading": "核心", "section_max": 1200},
+    "research-goal": {"fixed_block_max": 1200},
+}
 
 
 def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
@@ -167,6 +173,65 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
     return {"status": "ok" if not probs else "fail", "problems": probs, "skills": len(found)}
 
 
+def utf16_units(text: str) -> int:
+    # 計量慣例正本：openspec/specs/sle-rigor/spec.md「核心段仍受……≤1200 碼元預算約束（換行計 CRLF）」——換行一律先轉成 CRLF 再計，與檔案實際換行無關
+    return len(text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le")) // 2
+
+
+def _h2(text: str) -> list[tuple[str, int, int]]:
+    """`## ` 層級小節：(標題, 起, 迄)，迄＝下一個 `## ` 標題或檔尾。"""
+    ms = list(re.finditer(r"(?m)^## +(.+?)\s*$", text))
+    return [(m.group(1), m.start(), ms[i + 1].start() if i + 1 < len(ms) else len(text)) for i, m in enumerate(ms)]
+
+
+def length_contract_problems(root: Path) -> list[str]:
+    """來源樹 skills/<name>/SKILL.md 逐檔比 LENGTH_CONTRACTS；回傳問題字串清單（空＝全部合規）。"""
+    probs: list[str] = []
+    for name, c in LENGTH_CONTRACTS.items():
+        f = root / "skills" / name / "SKILL.md"
+        if not f.is_file():
+            probs.append(f"技能 {name} 讀不到 {f}")
+            continue
+        with f.open(encoding="utf-8", newline="") as fh:  # 保留原始換行；計量時一律按 CRLF
+            text = fh.read()
+        if "full_max" in c:
+            n = utf16_units(text)
+            if n > c["full_max"]:
+                probs.append(f"技能 {name} 全文 {n} 碼元，超過上限 {c['full_max']}")
+        if "critical_prefix_heading" in c:
+            h = c["critical_prefix_heading"]
+            sec = [s for s in _h2(text) if s[0] == h]
+            if not sec:
+                probs.append(f"技能 {name} 找不到關鍵前綴結束標題「## {h}」，無法判定補回窗內容量")
+            else:
+                n = utf16_units(text[:sec[0][2]])
+                if n > c["critical_prefix_max"]:
+                    probs.append(f"技能 {name} 關鍵前綴（檔案開頭到「## {h}」節結束）{n} 碼元，超過上限 {c['critical_prefix_max']}")
+        if "section_heading" in c:
+            h = c["section_heading"]
+            sec = [s for s in _h2(text) if s[0] == h]
+            if not sec:
+                probs.append(f"技能 {name} 找不到「## {h}」小節，無法判定該節容量")
+            else:
+                n = utf16_units(text[sec[0][1]:sec[0][2]])
+                if n > c["section_max"]:
+                    probs.append(f"技能 {name}「## {h}」段 {n} 碼元，超過上限 {c['section_max']}")
+        if "fixed_block_max" in c:
+            mark = "研究專屬固定句（逐字）"
+            i = text.find(mark)
+            if i < 0:
+                probs.append(f"技能 {name} 找不到「{mark}」，無法定位固定句")
+            else:
+                m = re.search(r"```[^\n]*\n(.*?)\r?\n?```", text[i:], re.S)  # 只取 block 內容，不含包圍的 ``` 行
+                if not m:
+                    probs.append(f"技能 {name} 在「{mark}」之後找不到 fenced code block，無法定位固定句")
+                else:
+                    n = utf16_units(m.group(1))
+                    if n > c["fixed_block_max"]:
+                        probs.append(f"技能 {name} 研究專屬固定句 {n} 碼元，超過上限 {c['fixed_block_max']}")
+    return probs
+
+
 def load_state() -> dict:
     try:
         return json.loads(STATE.read_text(encoding="utf-8"))
@@ -245,6 +310,8 @@ def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home
     st = _fresh(load_state(), version, commit)
     roots = host_roots(version, home, local)
     out: dict = {}
+    lp = length_contract_problems(cwd)  # 查來源樹的工作檔，不是各宿主安裝副本；不進狀態檔（不是宿主）
+    out["source"] = {"length": {"status": "ok" if not lp else "fail", "problems": lp}}
     for h in hosts:
         if retry_failed and st["installed"].get(h, {}).get("status") == "ok" and st["loaded"].get(h, {}).get("status") == "ok":
             continue
@@ -371,7 +438,9 @@ def self_check() -> None:
                 shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
         run = lambda **k: run_verify(cwd, "all", list(HOSTS), k.get("retry", False), home, local)  # noqa: E731
         r = run()
-        assert all(v["status"] == "ok" for h in r.values() for v in h.values()), f"V1 乾淨安裝應全過：{r}"
+        assert all(v["status"] == "ok" for h, hr in r.items() if h != "source" for v in hr.values()), f"V1 乾淨安裝應全過：{r}"
+        src = length_contract_problems(cwd)  # V1b：來源樹長度契約的問題必須原樣從 run_verify 帶出來（不另立輸出欄位）
+        assert r["source"]["length"]["status"] == ("fail" if src else "ok") and r["source"]["length"]["problems"] == src, f"V1b run_verify 要彙報來源樹長度契約：{r.get('source')}"
         roots = host_roots(version, home, local)
         (roots["codex"] / "scripts/council.py").write_text("# 被改\n", encoding="utf-8")        # diff
         (roots["claude"] / "skills/ship/SKILL.md").unlink()                                       # 缺檔
@@ -409,7 +478,31 @@ def self_check() -> None:
         merge_state(version, R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip(), lambda s: s.setdefault("live", {}).update({"codex": {"evidence": "x", "sha256": "y", "at": "z"}}))
         ln = " ".join(status(cwd))
         assert "scope 未知" in ln and "宿主內實呼" in ln and "未驗證" in ln, f"V10 舊證據要標 scope 未知、且提示宿主內實呼未驗證：{ln}"
-    print("[release_verify] self-check OK（V1–V10）")
+        # V11 技能長度契約：以臨時技能樹故障注入（門檻取自 LENGTH_CONTRACTS，不另寫死數字）
+        assert utf16_units("a\nb") == 4 and utf16_units("a\nb") == utf16_units("a\r\nb"), "V11 計量慣例：換行一律計 CRLF，LF 與 CRLF 必須同數"
+        lc_root = t / "lc"
+        GOOD = {"research-run": "## 審查與路線關閉\nx\n## 其後\ny\n",
+                "rigor": "## 核心\nx\n",
+                "research-goal": "研究專屬固定句（逐字）\n```text\nabc\n```\n"}
+        def lc(**over):  # 未點名的技能一律寫成合規最小樣本
+            for nm, body in GOOD.items():
+                d = lc_root / "skills" / nm
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "SKILL.md").write_text(over.get(nm, body), encoding="utf-8", newline="\n")
+            return length_contract_problems(lc_root)
+        assert lc() == [], f"V11 合規技能不應回報：{lc()}"
+        p = lc(rigor="## 核心\nx\n## 附錄\n" + "y" * (LENGTH_CONTRACTS["rigor"]["full_max"] + 1))
+        assert len(p) == 1 and "rigor" in p[0] and "全文" in p[0], f"V11 全文超標要抓到且訊息含技能名：{p}"
+        p = lc(rigor="## 核心\n" + "x" * (LENGTH_CONTRACTS["rigor"]["section_max"] + 1))
+        assert len(p) == 1 and "rigor" in p[0] and "核心" in p[0], f"V11 核心段超標要抓到：{p}"
+        p = lc(**{"research-goal": "研究專屬固定句（逐字）\n```text\n" + "x" * (LENGTH_CONTRACTS["research-goal"]["fixed_block_max"] + 1) + "\n```\n"})
+        assert len(p) == 1 and "research-goal" in p[0] and "固定句" in p[0], f"V11 固定句超標要抓到：{p}"
+        p = lc(**{"research-run": "## 別的東西\nx\n"})
+        assert len(p) == 1 and "research-run" in p[0] and "關鍵前綴結束標題" in p[0], f"V11 找不到關鍵前綴結束標題要報問題、不得靜默：{p}"
+        lc(); (lc_root / "skills/rigor/SKILL.md").unlink()  # 還原合規後再抽掉一個檔，確認只報缺失
+        p = length_contract_problems(lc_root)
+        assert len(p) == 1 and "rigor" in p[0], f"V11 技能檔缺失要報問題、不拋例外：{p}"
+    print("[release_verify] self-check OK（V1–V11）")
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:
