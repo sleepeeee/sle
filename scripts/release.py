@@ -241,8 +241,16 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if errs:
         return 2, "整合閘門不過：" + "；".join(errs)
     wt = _checked_out_at(cwd, target)
-    if wt and (not wt.is_dir() or git("read-tree", "-m", "-u", "-n", old, new, cwd=wt).returncode != 0):
-        return 2, f"{wt} 的工作樹或 index 有衝突變更（或目錄不存在），無法同步前進；先處理後重跑（ref 未動）"
+    if wt and not wt.is_dir():
+        return 2, f"{wt}（target 檢出的工作樹）不存在，無法同步前進（ref 未動）"
+    if wt:
+        # 訊息要帶 read-tree 自己的話：它會點出是哪個檔案「將丟失本地修改」，只講「有衝突變更」
+        # 等於叫使用者自己去猜（2026-11-30 第 5 輪自測卡兩次都卡在看不出是哪個檔）。
+        rt = git("read-tree", "-m", "-u", "-n", old, new, cwd=wt)
+        if rt.returncode != 0:
+            why = ((rt.stderr or "") + (rt.stdout or "")).strip()[:400]
+            return 2, (f"{wt} 的工作樹或 index 無法同步前進；先處理後重跑（ref 未動）"
+                       f"｜read-tree {old[:7]}→{new[:7]}：{why or '無輸出，手動跑 git read-tree -m -u -n 看'}")
     if _before_cas:
         _before_cas()
     r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
@@ -600,26 +608,91 @@ def land_self_check() -> None:
         assert code == 2 and "超過上限" in msg, f"L10m：超標技能的候選必須被 land 拒（得到 exit {code}：{msg}）"
         assert g("rev-parse", "main").stdout.strip() == main0, "L10m：被拒的 land 不得移動 target"
         g("branch", "-D", "fat")
-        d = main / "skills" / "rigor"          # checkout 回 main 後通常連目錄都沒了，留著時才清
-        if d.is_dir():
-            (d / "SKILL.md").unlink(missing_ok=True)
-            d.rmdir()
-        # L10n／L10o（2026-11-30 審查 R4-C01）：以前 land 用字串過濾放掉「讀不到該技能檔」，註解卻宣稱
-        #        tree_problems 會兜底——查證後它只查版號與 description。於是「刪掉契約技能」或「把它改名」
-        #        就能把缺失核心科研能力的版本整合進 main。現在兩者都必須被拒，且 target 不得移動。
-        for case, mut in (
-            ("L10n 缺檔", lambda: (main / "skills/research-run/SKILL.md").unlink()),
-            ("L10o 改名", lambda: (main / "skills/rigor/SKILL.md").rename(main / "skills/rigor/SKILL.md.bak")),
+        # R5-M03（2026-11-30 第 5 輪審查）：下面這六行原本把 skills/rigor 整個清掉。那是為「rigor 不是追蹤檔」
+        #        的舊情境寫的；`_min_skill_files()` 之後 rigor/SKILL.md 是**合法基準檔**，清掉它等於讓 L10n 在
+        #        「已經少一個技能」的髒基準上跑——缺 research-run 的候選就算被放過，訊息裡還是有 rigor 的「讀不到」，
+        #        斷言照樣綠。改法：① 變異前驗工作樹乾淨、基準零契約問題；② 断言指名被動的那個技能，
+        #        並要求其他契約技能的名字不得出現（獨立性）；③ 變異改用 plumbing 造提交，不碰工作樹與 index。
+        # 不在這裡 read-tree：拿真實 index 當草稿會寫進零 stat，後面 land 的同步守門就報
+        # 「not uptodate. Cannot merge.」（見 mut_commit 註解）。乾淨與否由下面的 status 直接驗。
+        assert g("status", "--porcelain").stdout.strip() == "", \
+            f"L10m 收尾：工作樹必須回到乾淨，實際 {g('status', '--porcelain').stdout[:220]!r}"
+        import release_verify  # land 內部也是 lazily import 這一模組，變異判準才共用得到同一份
+        base_probs = release_verify.length_contract_problems(main, rev="main")
+        assert base_probs == [], f"L10m 收尾：基準 main 的契約技能必須零問題（否則後續紅案例分不清誰缺），實際 {base_probs}"
+        BODIES = _min_skill_files()
+
+        def mut_commit(case: str, ops: list[tuple[str, str, str, str | None]]) -> str:
+            """在 main 之上用 plumbing 造一個變異提交並回傳 SHA，全程不動工作樹與 index 以外的東西。
+
+            ops 每條是 (op, 路徑, Git 模式, 內容)；op=="rm" 時內容忽略。
+            Windows 的工作樹連 symlink 都未必建得出來，而 land 讀的是 commit（ls-tree／show），
+            用 index＋commit-tree 才把「symlink 模式的技能檔」這種非法 tree 真的造出來。
+            """
+            parent = g("rev-parse", "main").stdout.strip()
+            # 變異用暫存 index（GIT_INDEX_FILE），絕不拿 repo 的真實 index 當草稿：`read-tree <tree>` 為新條目
+            # 寫的 stat 是零，之後 land 的同步守門 `read-tree -m -u -n old new` 會報
+            # 「Entry '...' not uptodate. Cannot merge.」（2026-11-30 實測紅在 L10r 就是這個），
+            # 等於讓紅案例紅在錯的地方。與 _bump_commit 同一個做法。
+            with tempfile.TemporaryDirectory() as itmp:
+                env = {"GIT_INDEX_FILE": str(Path(itmp) / "index")}
+                if git("read-tree", parent, cwd=main, env=env).returncode != 0:
+                    raise SystemExit(f"[release] {case}：變異 read-tree 失敗")
+                for op, relp, mode, body in ops:
+                    if op == "rm":
+                        git("update-index", "--force-remove", relp, cwd=main, env=env)
+                    else:
+                        blob = git("hash-object", "-w", "--stdin", cwd=main, input=body or "").stdout.strip()
+                        git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{relp}", cwd=main, env=env)
+                tree = git("write-tree", cwd=main, env=env).stdout.strip()
+            new = git("commit-tree", tree, "-p", parent, "-m", case, cwd=main).stdout.strip()
+            assert tree and new, f"[release] {case}：變異提交造不出來（tree={tree!r} commit={new!r}）"
+            return new
+
+        # L10n／L10o（2026-11-30 審查 R4-C01）＋ L10p／L10q（第 5 輪 R5-M03／M04 點名的兩個缺口）：
+        #        以前 land 用字串過濾放掉「讀不到該技能檔」，註解卻宣稱 tree_problems 會兜底——查證後它只查
+        #        版號與 description。於是「刪掉契約技能」「改名」「大小寫改名」或「把它變 symlink」
+        #        就能把缺失核心科研能力的版本整合進 main。四個案例各自獨立必須被拒，且 target 不得移動。
+        RR = "skills/research-run/SKILL.md"
+        RG = "skills/rigor/SKILL.md"
+        for case, skill, need, ops in (
+            ("L10n 缺檔", "research-run", "讀不到", [("rm", RR, "100644", None)]),
+            ("L10o 改名", "rigor", "讀不到",
+             [("rm", RG, "100644", None), ("add", "skills/rigor/SKILL.md.bak", "100644", BODIES[RG])]),
+            ("L10p 大小寫改名", "research-run", "讀不到",
+             [("rm", RR, "100644", None), ("add", "skills/research-run/sKILL.md", "100644", BODIES[RR])]),
+            ("L10q symlink", "research-run", "不是普通檔",
+             [("rm", RR, "100644", None), ("add", RR, "120000", "../elsewhere.md")]),
         ):
             m0 = g("rev-parse", "main").stdout.strip()
-            g("checkout", "-q", "-b", "miss")
-            mut()
-            g("add", "-A"); g("commit", "-q", "--no-verify", "-m", case)
-            g("checkout", "-q", "main")
+            c = mut_commit(case, ops)
+            g("branch", "-f", "miss", c)
             code, msg = land(main, "miss", no_pin_reason="selfcheck")
-            assert code == 2 and "讀不到" in msg, f"{case}：契約技能缺席的候選必須被 land 拒（得到 exit {code}：{msg}）"
+            assert code == 2 and need in msg, f"{case}：契約技能被動成這樣必須被 land 拒（得到 exit {code}：{msg}）"
+            assert skill in msg, f"{case}：紅的成因必須點名被動的 {skill}，否則可能由別的缺失代為撐住（{msg}）"
+            others = [n for n in release_verify.LENGTH_CONTRACTS if n != skill]
+            leaked = [n for n in others if f"技能 {n} {need}" in msg or f"技能 {n} 讀不到" in msg]
+            assert not leaked, f"{case}：訊息裡出現別的技能 {leaked} 的缺失 → 這一案例不再獨立，紅可能來自別處（{msg}）"
             assert g("rev-parse", "main").stdout.strip() == m0, f"{case}：被拒的 land 不得移動 target"
-            g("branch", "-D", "miss")
+            g("branch", "-f", "miss", m0)  # 不 read-tree 還原真實 index，理由見 mut_commit 註解
+        g("branch", "-D", "miss")
+        # L10r（第 5 輪補證 E3「契約表縮減」）：把上限調高，同一份超標技能就必須被放過。
+        #        這條驗的是「land 讀的確實是 release_verify.LENGTH_CONTRACTS 這一份表」，不是另一個常數；
+        #        上限：**不防**候選自己改表（改表等於改判準），那一環由審查 pin 覆蓋 release_verify.py 把關。
+        fat_body = "# r\n## 核心\n" + "a" * 800 + "\n## 附錄\n" + "y" * 3000
+        fc = mut_commit("超長技能（L10r）", [("add", RG, "100644", fat_body)])
+        g("branch", "-f", "fat2", fc)
+        assert land(main, "fat2", no_pin_reason="selfcheck")[0] == 2, "L10r：變異前超標技能必須先被拒（基準不成立）"
+        saved = release_verify.LENGTH_CONTRACTS["rigor"]["full_max"]
+        try:
+            release_verify.LENGTH_CONTRACTS["rigor"]["full_max"] = saved + 10 ** 6
+            rc10r, msg10r = land(main, "fat2", no_pin_reason="selfcheck")
+            assert rc10r == 0, (
+                "L10r：把契約表上限調高後 land 必須放過——不放就代表 land 沒讀這份表、判準有第二份"
+                f"（exit {rc10r}：{msg10r}｜status={g('status', '--porcelain').stdout[:300]!r}）")
+        finally:
+            release_verify.LENGTH_CONTRACTS["rigor"]["full_max"] = saved
+        g("branch", "-D", "fat2")
         # L10f：直接在 main 提交 dist 檔（工作樹＝tip）再推到「新遠端」：舊的 --root 寫法此時 diff 為空而放行
         (main / "skills" / "direct.md").write_text("d", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "direct")

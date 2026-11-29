@@ -189,14 +189,29 @@ def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
     probs: list[str] = []
     for name, c in LENGTH_CONTRACTS.items():
         rel = f"skills/{name}/SKILL.md"
+        # 2026-11-30 第 5 輪審查 R5-M04：只量 blob 的文字長度，等於承認「任何 tree 項目都算技能檔」。
+        # symlink 指向別處一份長文時，blob 本身只有幾個字、長度全綠，裝到宿主載入的卻是超標內容；
+        # gitlink（子模組）根本沒有內容可讀。所以先認檔案模式：契約技能必須是 100644 普通檔。
+        # 判準放在這裡（不是 land 裡），三個入口 verify／land／支援紀錄產生者才共用同一份。
         if rev is None:
             f = root / rel
+            if f.is_symlink():
+                probs.append(f"技能 {name} 的 {rel} 不是普通檔（工作樹上是 symlink，指向 "
+                             f"{(f.readlink() if hasattr(f, 'readlink') else '?')}）：長度契約只認普通檔")
+                continue
             if not f.is_file():
                 probs.append(f"技能 {name} 讀不到 {f}")
                 continue
             with f.open(encoding="utf-8", newline="") as fh:  # 保留原始換行；計量時一律按 CRLF
                 text = fh.read()
         else:
+            entry = (R.git("ls-tree", rev, "--", rel, cwd=root).stdout or "").strip()
+            # 預設輸出形如「100644 blob <sha>\t<path>」；空字串代表該路徑在該提交不存在（下面的讀不到分支接）。
+            mode = entry.split(" ", 1)[0] if entry else ""
+            if mode and mode != "100644":
+                probs.append(f"技能 {name} 的 {rel} 不是普通檔（Git 模式 {mode}）：長度契約只認 100644，"
+                             "symlink（120000）與 gitlink（160000）一律拒")
+                continue
             raw = R.git_bytes("show", f"{rev}:{rel}", cwd=root)
             if raw is None:
                 probs.append(f"技能 {name} 在 {rev} 讀不到 {rel}")

@@ -95,7 +95,8 @@ def _atomic_write(p: Path, rec: dict) -> None:
 
 
 def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], results: dict,
-                    home: Path, local: Path, qual_dir: Path | None = None) -> dict:
+                    home: Path, local: Path, qual_dir: Path | None = None,
+                    manifest_before: dict[str, str | None] | None = None) -> dict:
     """把「這次真的驗過這個宿主」記成一份 JSON；條件不成立就回 not_written 並講卡在哪一步。
 
     results 是 `release_verify.run_verify` 的輸出（本函數不自己跑核驗，避免重複掃一次 git）。
@@ -173,6 +174,12 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
                 why = "安裝處那份契約與被驗 commit 的位元組不同"
             elif got_manifest is None:
                 why = f"安裝處沒有 {R.VERSIONED[0]}：記不出「安裝處當前是哪一版」，跨版共用目錄的宿主就查不出被蓋版"
+            elif manifest_before is not None and manifest_before.get(h) != RV.sha(got_manifest):
+                # 2026-11-30 第 5 輪審查 R5-M02 的競爭窗口：L1／L2 跑完與簽發之間安裝處被升級的話，
+                # 隨版契約檔常常逐位元組相同（比對查不出），只有 manifest 會動。變過就是不簽，
+                # 而不是把新版那份 manifest 的摘要記到舊版的紀錄上（那等於親手拆掉跨版偵測）。
+                why = (f"安裝處 manifest 在核驗期間被換掉（核驗前 {str(manifest_before.get(h))[:16]}…"
+                       f"／簽發前 {RV.sha(got_manifest)[:16]}…）：這份紀錄要背書的安裝副本已經不是現在這份")
         if why:
             out[h] = {"status": "not_written", "why": why,
                       "revoked_stale": _revoke(h, qual_dir, f"{commit[:7]} 這次核驗未過：{why}", now, version)}
@@ -213,10 +220,18 @@ def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | N
     home = home or Path.home()
     local = local or Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
     version = R.read_json(R.VERSIONED[0], cwd, commit)["version"]
+    # 2026-11-30 第 5 輪審查 R5-M02：核驗要跑一段時間，中途安裝處可能被升級。隨版契約檔常常逐位元組相同，
+    # 換版時它不動、只有 manifest 會動，所以先在核驗之前拍一份安裝處 manifest 指紋，簽發前再讀一次比對；
+    # 不同就不簽（把新版那份摘要記到舊版紀錄上，等於親手拆掉跨版偵測）。
+    roots = RV.host_roots(version, home, local)
+    before = {}
+    for h in hosts:
+        m = roots[h] / R.VERSIONED[0]
+        before[h] = RV.sha(m.read_bytes()) if m.is_file() else None
     # 2026-11-30 審查 R4-M01：以前不傳 rev，run_verify 自己取 HEAD；一旦 commit 參數與 HEAD 不同，
     # 簽出去的紀錄就對不上任何被驗過的碼（下方的 head 守門只是事後擋，_meta 核對才是查得出的那一道）。
     res = RV.run_verify(cwd, "all", hosts, False, home, local, record=False, rev=commit)
-    return _record_support(cwd, version, commit, hosts, res, home, local, qual_dir)
+    return _record_support(cwd, version, commit, hosts, res, home, local, qual_dir, manifest_before=before)
 
 
 def readback_hint(host: str, qual_dir: Path | None = None) -> str:
@@ -506,6 +521,18 @@ def self_check() -> int:
         assert res["agy"]["status"] == "not_written" and R.VERSIONED[0] in res["agy"]["why"], \
             f"安裝處無 manifest 卻照樣簽發：{res}"
         assert not (root_agy / R.VERSIONED[0]).exists()
+        # ⑧c 核驗與簽發之間安裝處被升級（2026-11-30 第 5 輪審查 R5-M02 的競爭窗口）：核驗前拍的 manifest
+        #    指紋與簽發前讀到的不同，就是不簽——把新版那份摘要記到舊版紀錄上，等於親手拆掉跨版偵測。
+        #    反方向同要：指紋一致必須照樣 ok，否則這條守門只是把正常流程一起擋死。
+        install("agy", want)  # 還原 A 版安裝處（上一支把 manifest 移除了）
+        live_agy = RV.sha((root_agy / R.VERSIONED[0]).read_bytes())
+        res = _record_support(R.ROOT, version, commit, ["agy"], results(agy=good),
+                             tmp / home, tmp / local, qual, manifest_before={"agy": live_agy})
+        assert res["agy"]["status"] == "ok", f"指紋一致卻不簽（守門太窄）：{res}"
+        res = _record_support(R.ROOT, version, commit, ["agy"], results(agy=good),
+                             tmp / home, tmp / local, qual, manifest_before={"agy": "0" * 64})
+        assert res["agy"]["status"] == "not_written" and "核驗期間被換掉" in res["agy"]["why"], res
+        assert reader(old_agy, "agy")[0] == "revoked", "TOCTOU 拒簽時同版舊綠燈要一起撤，否則紅了還撐著 ok"
         # ⑨ 正式 write() 端到端，走**真的** run_verify（2026-11-30 審查 R4-M05：以前整個换成 lambda，
         #    等於把「產生者與核驗端的身分到底閉不閉合」這件想驗的事自己拿掉了）。
         #    安裝副本用 HEAD 的 git archive（與 release_verify 自測同一種做法），才量得到真的 L1／L2。

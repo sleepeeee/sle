@@ -2055,15 +2055,30 @@ def _self_check() -> int:
                              encoding="utf-8")
                 return p
 
-            def _manifest(text: str = '{"name": "sle", "version": "0.8.175"}') -> Path:
-                """安裝處那份 manifest（產生者記它，為了查「共用安裝目錄被別版蓋掉」）。"""
-                p = Path(d) / "install" / "plugin.json"
+            def _manifest(text: str = '{"name": "sle", "version": "0.8.175"}',
+                          beside: Path | None = None) -> Path:
+                """安裝處那份 manifest（產生者記它，為了查「共用安裝目錄被別版蓋掉」）。
+
+                位置不是隨意挑的：讀取端從被驗檔所在目錄推出來（第 5 輪審查 R5-M02），所以每種合法
+                fixture 都要把它放在自己那份 `file` 的同目錄下（release.VERSIONED[0] 那個相對路徑）。
+                """
+                import release as _R  # 檔名正本只有一份，不在這裡抄字串
+                p = (beside or good.parent) / _R.VERSIONED[0]
+                # fixture 只准寫進自己那顆暫存樹。少了這行守門，`file` 傳進畸形值（清單）時
+                # Path(str(..)).parent 會变成 "."，manifest 就落到執行目錄的 .claude-plugin/，
+                # 直接覆蓋真的可分發 manifest（2026-11-30 實測過一次，靠 git checkout 才救回）。
+                assert p.resolve().is_relative_to(Path(d).resolve()), f"fixture 要把 manifest 寫到暫存樹外：{p}"
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(text, encoding="utf-8")
                 return p
 
-            def _sup(**over):
-                man = _manifest()
+            def _sup(man: Path | None = None, **over):
+                # 合法基準：manifest 就在被驗檔旁邊（呼叫端換 file 位置時要一併給 man，否則會被位置守門擋）
+                # 被驗檔是畸形值（清單）或相對路徑時，它給不出可用的安裝根：退回合法基準那份，
+                # 該案例要驗的是「file 畸形要報 unknown」，與 manifest 位置無關。
+                f = over.get("file")
+                base = Path(f).parent if isinstance(f, str) and Path(f).is_absolute() else good.parent
+                man = man or _manifest(beside=base)
                 rec = {"host": "claude", "contract_id": _PROTOTYPE_CONTRACT_ID,
                        "contract_version": _PROTOTYPE_VERSION, "file": str(good),
                        "file_sha256": hashlib.sha256(good.read_bytes()).hexdigest(),
@@ -2087,16 +2102,24 @@ def _self_check() -> int:
                 p = Path(d) / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(src.read_bytes())
-                return _sup(file=str(p), file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+                return _sup(man=_manifest(beside=p.parent), file=str(p),
+                            file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
 
-            def _stale_install():
+            def _stale_install(host: str = "claude"):
                 """先簽一份合法紀錄，再把安裝處那份 manifest 換成別版的內容。
 
                 這正是 agy 那種「安裝路徑不含版號、跨版共用同一個目錄」的形態：隨版契約檔常常
                 逐位元組相同（本例就不動它），只比契約檔的話這張舊綠燈讀起來依舊 ok（2026-11-30 審查 R4-M03）。
                 """
-                p = _sup()
+                p = _sup(host=host)
                 _manifest('{"name": "sle", "version": "0.8.999-other"}')
+                return p
+
+            def _manifest_gone():
+                """合法簽好之後把安裝處那份 manifest 移除：讀不起來是缺證，不得照樣 ok（第 5 輪補證 E2）。"""
+                p = _sup()
+                import release as _R
+                (good.parent / _R.VERSIONED[0]).unlink(missing_ok=True)
                 return p
 
             def _decoy():
@@ -2104,7 +2127,9 @@ def _self_check() -> int:
                 p = Path(d) / "decoy" / "contract.md"
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(good.read_bytes() + "這一行是誘餌，宿主從沒驗過\n".encode("utf-8"))
-                return _sup(file=str(p), file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+                # 位置守門要放過它（誘餌本來就有自己的安裝根），紅要紅在「內容不是那份隨版契約」
+                return _sup(man=_manifest(beside=p.parent), file=str(p),
+                            file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
 
             # 「缺件」要放在受保護目錄裡的一個不存在的檔名：放在目錄外會被先判成「從別處指進來」，
             # 那是 unknown（另一種成因），就測不到缺件這條路了。
@@ -2129,9 +2154,32 @@ def _self_check() -> int:
                     # 只比契約檔就查不出「安裝處其實已被別版蓋掉」，所以安裝處 manifest 也要比（2026-11-30 審查 R4-M03）。
                     ("安裝處被別版蓋掉", lambda: (_stale_install(), _gr()), "claude", "incompatible", "蓋掉",
                      ("摘要與現行檔不符", "效期已過", "已被撤回", "要補的是", "不猜成因")),
-                    # 反方向（守門別太窄）：0.8.184 之前的紀錄沒有這兩欄，不得因為新增比對就變成查不了。
-                    ("舊紀錄沒有 manifest 兩欄", lambda: (_sup(manifest_file=None, manifest_sha256=None), _gr()),
-                     "claude", "ok", "宿主 claude", ("蓋掉", "效期已過", "已被撤回", "要補的是")),
+                    # 第 5 輪審查 R5-M01 推翻上列的反方向：留舊格式 ok，等於「不寫這兩欄」就能永久免驗
+                    # 跨版偵測（升級時不需要偽造任何东西就保留舊版綠燈）。舊格式改判 unknown＝缺證要重簽，
+                    # 「合法輸入仍放行」這條反方向改由第一列（兩欄齊備現行）與「宿主安裝處同內容副本」承擔。
+                    ("舊格式沒有 manifest 兩欄", lambda: (_sup(manifest_file=None, manifest_sha256=None), _gr()),
+                     "claude", "unknown", "兩欄不齊",
+                     ("宿主 claude", "蓋掉", "效期已過", "已被撤回", "要補的是")),
+                    # 只缺一欄也是缺證（R5-M01：兩欄要成對），且要講得出缺哪一欄
+                    ("只缺 manifest_file", lambda: (_sup(manifest_file=None), _gr()), "claude", "unknown",
+                     "缺 manifest_file", ("宿主 claude", "蓋掉", "效期已過", "已被撤回")),
+                    ("只缺 manifest_sha256", lambda: (_sup(manifest_sha256=None), _gr()), "claude", "unknown",
+                     "缺 manifest_sha256", ("宿主 claude", "蓋掉", "效期已過", "已被撤回")),
+                    # 畸形摘要不得當成「比對過」（R5-M01：要驗型別與 64 位十六進位）
+                    ("manifest sha 畸形", lambda: (_sup(manifest_sha256="abc"), _gr()), "claude", "unknown",
+                     "十六進位", ("宿主 claude", "蓋掉", "效期已過", "已被撤回")),
+                    # R5-M02：manifest 是紀錄自報的任意路徑時，指到另一宿主安裝處就失去跨版偵測
+                    ("manifest 指到別處", lambda: (_sup(man=_manifest(beside=Path(d) / "other-host")), _gr()),
+                     "claude", "incompatible", "安裝根下",
+                     ("宿主 claude", "效期已過", "已被撤回", "要補的是")),
+                    ("manifest 已被刪", lambda: (_manifest_gone(), _gr()), "claude", "unknown", "讀不起來",
+                     ("宿主 claude", "蓋掉", "效期已過", "已被撤回")),
+                    # 任意可讀路徑＋無上限 read_bytes 本身就是資源耗用面（R5-M02）
+                    ("manifest 超大", lambda: (_sup(man=_manifest("x" * ((1 << 20) + 16))), _gr()), "claude",
+                     "unknown", "不像 manifest", ("宿主 claude", "蓋掉", "效期已過", "已被撤回")),
+                    # 產生者簽的是哪一版、安裝處卻是另一版：agy 的安裝路徑不含版號，這是最真實的一條
+                    ("agy 跨版被蓋掉", lambda: (_stale_install("agy"), _gr()), "agy", "incompatible", "蓋掉",
+                     ("摘要與現行檔不符", "效期已過", "已被撤回", "要補的是", "不猜成因")),
                     # 自報 ok 的另一條路：紀錄自己決定「驗哪份檔」。誘餌檔配自己的 sha 過去就會得到 ok，
                     # 等於不用任何宿主簽核也能把這維填綠；所以被驗檔的 bytes 必須等於隨版契約。
                     ("誘餌副本（內容自己編）", lambda: (_decoy(), _gr()), "claude", "incompatible", "位元組不同",
@@ -3023,12 +3071,22 @@ def _self_check() -> int:
                     return p
 
                 def support46():
-                    """一份合法的接收宿主支援紀錄：它驗的就是隨版契約檔本身。"""
+                    """一份合法的接收宿主支援紀錄：它驗的就是隨版契約檔本身。
+
+                    安裝 manifest 兩欄自 0.8.185 起是必要維（第 5 輪審查 R5-M01：缺席就等於免驗跨版偵測），
+                    所以「合法輸入」的 fixture 也必須帶上它們；位置由被驗檔的某個祖先目錄推出來（R5-M02），
+                    與產生者寫的形態一致（manifest 在安裝根下、契約檔在根底下深處）。
+                    """
                     p = qual46("support", "support-claude.json")
+                    import release as _R
+                    man = cfile.parent / _R.VERSIONED[0]
+                    man.parent.mkdir(parents=True, exist_ok=True)
+                    man.write_text('{"name": "sle", "version": "0.8.175"}', encoding="utf-8")
                     p.write_text(json.dumps(
                         {"host": "claude", "contract_id": _PROTOTYPE_CONTRACT_ID,
                          "contract_version": _PROTOTYPE_VERSION, "file": str(cfile),
                          "file_sha256": _sha(cfile),
+                         "manifest_file": str(man), "manifest_sha256": _sha(man),
                          "verify_command": "python -B scripts/release_verify.py --host claude",
                          "verified_at": "2026-11-29T00:00:00+00:00",
                          "expires_at": "2099-01-01T00:00:00+00:00",
@@ -4335,19 +4393,48 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     if not hmac.compare_digest(live, str(rec["file_sha256"]).lower()):
         return "incompatible", (f"{label}所載摘要與現行檔不符（紀錄 {str(rec['file_sha256'])[:16]}…"
                                 f"｜現算 {live[:16]}…）；處置是在現行檔重跑 verify_command")
-    if rec.get("manifest_file") and rec.get("manifest_sha256"):
-        # 2026-11-30 審查 R4-M03：agy 的安裝路徑不含版號（release_verify.host_roots），四個版本共用同一個目錄。
-        # 隨版契約檔常常逐位元組相同，於是「上版的綠燈」在裝了別版之後讀起來依舊 ok——查得出來的是安裝處那份 manifest。
-        # 缺席就跳過（0.8.184 之前的紀錄沒有這兩欄），有就必比：產生者從本版起一律寫上。
-        try:
-            live_manifest = hashlib.sha256(Path(str(rec["manifest_file"])).read_bytes()).hexdigest()
-        except OSError:
-            return "unknown", (f"{label}要驗的安裝 manifest 讀不起來（{str(rec['manifest_file'])[:80]}）；"
-                               "不猜安裝處當前是哪一版")
-        if not hmac.compare_digest(live_manifest, str(rec["manifest_sha256"]).lower()):
-            return "incompatible", (f"{label}簽的是 {str(rec['plugin_version'])[:20]} 那份安裝副本，"
-                                    f"安裝處已被別的內容蓋掉（{str(rec['manifest_file'])[:80]} 現算 {live_manifest[:16]}…）；"
-                                    "處置是在現行安裝處重跑 verify_command 再重簽")
+    # 安裝處那份 manifest（R4-M03 加入，第 5 輪 R5-M01／M02 把它從「有就比」補成**必要維**）：
+    # agy 的安裝路徑不含版號（release_verify.host_roots），四個版本共用同一個目錄，而隨版契約檔常常
+    # 逐位元組相同——只比契約檔，「上版的綠燈」在裝了別版之後讀起來依舊 ok。
+    # 第 5 輪審查 R5-M01 點名的升級漏洞就是「缺席就跳過」：不寫這兩欄等於永久免驗跨版偵測。
+    # 現在四件事缺一不可：① 兩欄成對存在（舊格式一律 unknown，要重簽）② 型別與 64 位 hex ③
+    # 路徑由 file 推出來（產生者從同一安裝根寫這兩檔），不接受自報的任意路徑 ④ 必須是普通檔且有讀取上限。
+    mf, ms = rec.get("manifest_file"), rec.get("manifest_sha256")
+    if not mf or not ms:
+        return "unknown", (f"{label}的安裝 manifest 兩欄不齊（缺 "
+                           f"{'manifest_file' if not mf else 'manifest_sha256'}）：查不出安裝處當前是哪一版，"
+                           "跨版共用目錄的宿主就查不出被蓋版；0.8.184 之前的舊格式兩欄都缺，照樣算缺證，"
+                           "處置是用現行產生者重簽一份，不是把這維填 ok")
+    if not isinstance(mf, str) or not isinstance(ms, str) or not _SHA256_HEX.fullmatch(ms.strip().lower()):
+        return "unknown", (f"{label}的 manifest 兩欄畸形（manifest_sha256 要 64 位十六進位，現 {str(ms)[:24]!r}）；"
+                           f"畸形紀錄查不了（{path.as_posix()}），不猜它想表達什麼")
+    import release as _R  # 延後 import：安裝處 manifest 的相對路徑只有一份正本（release.VERSIONED[0]）
+    man = Path(mf)
+    # 產生者從同一個安裝根寫這兩檔：manifest 在根下的 release.VERSIONED[0]，被驗檔在那個根底下某處
+    # （契約檔深在 skills/…/references/ 下，所以不是「同目錄」）。因此合法的充要條件是：
+    # 存在 target 的某個祖先目錄 a，使 manifest ＝ a/VERSIONED[0]。比 realpath 後的實位——
+    # 只比字串的話，一根指到別宿主安裝處的 symlink 就能同時過位置與摘要兩關（第 5 輪審查 R5-M02）。
+    want = {os.path.normcase(os.path.realpath(str(a / _R.VERSIONED[0])))
+            for a in (target.parent, *target.parents)}
+    if os.path.normcase(os.path.realpath(str(man))) not in want:
+        return "incompatible", (f"{label}的 manifest 不在被驗檔所屬的安裝根下（紀錄 {str(mf)[:80]}；"
+                                f"應為被驗檔某層祖先目錄下的 {_R.VERSIONED[0]}）；指向另一宿主安裝處或"
+                                "根外連結的紀錄不構成該宿主的支援，處置是在現行安裝處重跑 verify_command 再重簽")
+    if man.is_symlink():
+        return "incompatible", (f"{label}的安裝 manifest 是 symlink（{str(mf)[:80]}）；"
+                                "長度與摘要量的是連結那頭的內容，不接受，處置同上")
+    try:
+        if man.stat().st_size > _MANIFEST_MAX:
+            return "unknown", (f"{label}的安裝 manifest 有 {man.stat().st_size} 位元組，超過 "
+                               f"{_MANIFEST_MAX} 的上限，不像 manifest；不讀它（{str(mf)[:80]}），不猜是哪一版")
+        live_manifest = hashlib.sha256(man.read_bytes()).hexdigest()
+    except OSError:
+        return "unknown", (f"{label}要驗的安裝 manifest 讀不起來（{str(mf)[:80]}）；"
+                           "不猜安裝處當前是哪一版")
+    if not hmac.compare_digest(live_manifest, ms.strip().lower()):
+        return "incompatible", (f"{label}簽的是 {str(rec['plugin_version'])[:20]} 那份安裝副本，"
+                                f"安裝處已被別的內容蓋掉（{str(mf)[:80]} 現算 {live_manifest[:16]}…）；"
+                                "處置是在現行安裝處重跑 verify_command 再重簽")
     if contract_path is not None:
         # 紀錄不能自己決定「驗哪份檔」：被驗檔的位元組必須等於本機這份隨版契約，否則自己寫一份 JSON
         # 配一份內容自己編的誘餌檔就能自報 ok（2026-11-29 取證）。比內容不比路徑——合法紀錄指的本來就是
@@ -4361,8 +4448,11 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
             return "incompatible", (f"{label}所驗的檔與本機這份隨版契約位元組不同（file={str(rec['file'])[:80]}）；"
                                     "指向別份內容的紀錄不構成宿主支援，處置是對這份檔重跑 verify_command 再重簽")
     # ok 也要講得出是誰、何時、用什麼命令驗的：只回一個 ok 等於要讀者自己去開紀錄檔才能確認。
+    # 尾巴那句是 2026-11-30 第 5 輪審查 R5-C01 要求的宣稱邊界：這一維證的是「與本機這份基準一致」，
+    # 不是「不可偽造」——紀錄住在同一個帳號目錄裡，同帳號的直接寫檔擋不住（hook 只擋代理的寫檔工具）。
     return "ok", (f"宿主 {str(rec['host'])[:20]} 於 {str(rec['verified_at'])[:40]} 以 "
-                  f"`{str(rec['verify_command'])[:120]}` 驗過（檔：{str(rec['file'])[:80]}）")
+                  f"`{str(rec['verify_command'])[:120]}` 驗過（檔：{str(rec['file'])[:80]}）；"
+                  "與本機這份基準一致——防誤填，不防同帳號蓄意偽造")
 
 
 def _prototype_contract_check(contract: Path, contract_id: str, version: str,
@@ -4882,6 +4972,9 @@ _RECORD_DIRS = (".rsx/findings", ".rsx/claims", ".rsx/knowledge")
 # 原本 {0,31} 把它當非法 ID → exit 2「查無」，是把合法引用誤擋（假陰性），不是誤放行。
 # 字元集不含 `/`、`.`、空白，故放寬長度不帶來路徑穿越。
 _RECORD_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,95}$")
+# 支援紀錄的 manifest 兩欄要用（第 5 輪 R5-M01）：sha 要真的像 sha，路徑欄不該是任意大小的檔。
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+_MANIFEST_MAX = 1 << 20  # 1 MiB：安裝處 manifest 是幾 KB 的 JSON，超它的就不是 manifest，別拿它去吃記憶體
 _SNAPSHOT = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})$")
 _SNAPSHOT_STATUS = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})/(.+?)#([0-9a-f]{64})/status$")
 
