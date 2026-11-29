@@ -3147,13 +3147,16 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as d47:
         D47 = Path(d47)
         TABLE = "| 1234 | 席位 |"
+        # 第二列是刻意放短的（值＋單位）：它專門用來測「包含比對的門檻」。少了這列，
+        # 拿掉 len(r)*2>=len(t) 那道門檻，self-check 也不會紅（2026-11-29 變異實測就是這樣）。
+        TABLE2 = "| 0.06 | eV |"
         F47 = {
             # 交付檔：自身檔號含被追的數字，並用絕對句宣稱零命中
-            "EXP-1234.md": ("# EXP-1234\n\n席位覆核表：\n\n| 數值 | 出處 |\n" + TABLE + "\n\n"
-                            "席位輸出全部是檔號，零命中。\n"),
+            "EXP-1234.md": ("# EXP-1234\n\n席位覆核表：\n\n| 數值 | 出處 |\n" + TABLE + "\n" + TABLE2 +
+                            "\n\n席位輸出全部是檔號，零命中。\n"),
             # 同一份交付檔改成逐檔列舉的版本（2.6 的反向對照：只有這行不同）
-            "EXP-1234-cited.md": ("# EXP-1234\n\n席位覆核表：\n\n| 數值 | 出處 |\n" + TABLE + "\n\n"
-                                  "席位輸出全部是檔號：見 g1-review-codex.out、g1-review-gemini.out，零命中。\n"),
+            "EXP-1234-cited.md": ("# EXP-1234\n\n席位覆核表：\n\n| 數值 | 出處 |\n" + TABLE + "\n" + TABLE2 +
+                                  "\n\n席位輸出全部是檔號：見 g1-review-codex.out、g1-review-gemini.out，零命中。\n"),
             # 席位 A：那一行與交付檔的表格逐字相同 → 疑似照抄
             "g1-review-codex.out": TABLE + "\n",
             # 席位 B：回到原始證據覆核；同檔另有一個 21234 的對照組編號（子串不得被誤計）
@@ -3238,6 +3241,36 @@ def _self_check() -> int:
                             str(D47 / "EXP-1234-cited.md"), "--term", "1234")
         assert code10 == 2 and rep10["detail"] == "UNREADABLE", rep10
         assert "不得把讀不到當成零命中" in " ".join(rep10["missing"]), rep10
+        # 2.5b：照抄只換排版就繞得過「整行相等」。2026-11-29 取證：四種抄法（條列、去分隔線、
+        #        反引號、前面加標籤）當時全被計成獨立覆核（review_count 5，其中只 1 份是真算的）。
+        #        正規化因此連排版裝飾一起去掉；包含比對再限制「這行主要就是那份表格」，
+        #        否則席位自己報同值同單位（如交付檔有 "| 0.06 | eV |"）會被誤標。
+        F47B = {
+            "g7-review-codex.out": "- 1234 - 席位\n",
+            "g8-review-codex.out": "1234 席位\n",
+            "g9-review-gemini.out": "`| 1234 | 席位 |`\n",
+            "g10-review-codex.out": "覆核結果：| 1234 | 席位 |\n",
+            "g11-review-gemini.out": "| 1234 | 自己算的 |\n",
+            # 這一行刻意把交付檔那列短表格的內容（0.06 eV）包在自己的敘述裡：
+            # 沒有「這行主要就是那份表格」的門檻，它會被誤標成照抄而失去覆核計數
+            "g12-review-claude.out": "獨立重算 1234，判讀：支持 H1，另記 0.06 eV 於附錄。\n",
+        }
+        for nm, body in F47B.items():
+            (D47 / nm).write_text(body, encoding="utf-8", newline="\n")
+        code11, rep11 = _pc(*sum([["--corpus", str(D47 / f)] for f in SEATS47 + list(F47B)], []),
+                            "--deliverable", str(D47 / "EXP-1234-cited.md"), "--term", "1234",
+                            "--self-id", "EXP-1234")
+        f11 = rep11["terms"]["1234"]["files"]
+        for nm in ("g7-review-codex.out", "g8-review-codex.out", "g9-review-gemini.out",
+                   "g10-review-codex.out"):
+            assert f11[str(D47 / nm)].get("copy_suspect"), f"{nm}：改排版的照抄未標，會被計成獨立覆核"
+        for nm in ("g11-review-gemini.out", "g12-review-claude.out"):
+            assert not f11[str(D47 / nm)].get("copy_suspect"), f"{nm}：真覆核被誤標成照抄"
+        counted = {Path(k).name for k, v in f11.items()
+                   if v["count"] and not v.get("copy_suspect") and not v.get("self_reference")}
+        assert counted == {"g1-review-gemini.out", "PREREG.md",
+                           "g11-review-gemini.out", "g12-review-claude.out"}, counted
+        assert code11 == 0 and rep11["status"] == "PASS", rep11
 
     # 48) 探索層路由與席位成因分列（本 change 根因③，tasks 3.1–3.7）
     #     席位是去識別化 fixture（codex／gemini 兩臂列），不是真實宿主；這裡驗的是判定語義，不是席位可用性。
@@ -3882,12 +3915,22 @@ _PC_TOKCHARS = set("-_0123456789"
                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _PC_ABSOLUTE = re.compile(r"全部|零命中|從未|從來沒|都是|完全沒有|沒有任何|一律|每個都")
 _PC_FILETOK = re.compile(r"[\w.\-]+\.(?:md|out|txt|jsonl|json|log)\b", re.IGNORECASE)
+# 照抄比對要把 markdown／表格裝飾與空白一起去掉：席位把交付檔的表格換個排版再貼（| 變 -、加反引號、
+# 前面補一段標籤）就是 EXP-346 那輪的形狀，只比「去空白後整行相等」會讓它算進獨立覆核計數。
+_PC_COPY_DECOR = re.compile(r"[\s|*`>#\-–—~～:：]+")
+
+
+def _pc_copy_norm(s: str) -> str:
+    """照抄比對用的正規化：去掉排版裝飾與空白，只留內容字元並小寫化。"""
+    return _PC_COPY_DECOR.sub("", s).casefold()
 _PC_SCOPE = ('本入口只判四條機械可重算的事：語料由具名清單決定、命中判定用邊界並排除自身識別符變體、'
              '命中所在檔案依角色分桶、席位命中是否疑似照抄交付檔。四條全過只證明「來源歸屬宣稱可重算'
              '且角色沒混」，不證明該數值正確、該引文支援結論、該判別具備區辨力或該主張已獲獨立覆核。')
 _PC_LIMIT = ('角色分桶以檔名為據：檔名是記帳，不是防偽。把補位檔改名成席位名稱就騙得過這個分類；'
              '真正的獨立性判讀屬帳本第一到三關（依 council log 的列計席），本入口不重複判，'
-             '也不因本入口通過就宣稱獨立性成立。')
+             '也不因本入口通過就宣稱獨立性成立。'
+             '照抄偵測只認「換排版的照抄」（表格改條列、去分隔線、加反引號、前後加標籤）；'
+             '把表格改寫成自己的句子或換同義詞就繞得過——那是語意比對，屬審查席的判斷，不機械化。')
 _PC_NOT_DOING = ('明確不做（防下一輪疊機制）：通用宣稱檢查器、跨檔數字同步、宣稱鍵對照表、'
                  '自動「未審」標記，以及判定判別內容有沒有區辨力（屬科學判斷，留審查席與人）。')
 
@@ -3972,10 +4015,27 @@ def _provenance_check(corpus: list[Path], deliverables: list[Path], terms: list[
     ids |= {re.sub(r'[^0-9a-z]', '', p.stem.casefold()) for p, _, _ in texts.values()}
     ids.discard("")
     dlv_norm: set[str] = set()
+    dlv_rows: set[str] = set()
     for d in deliverables:
         t = texts.get(str(d))
-        if t:
-            dlv_norm |= {re.sub(r'\s+', ' ', ln).strip().casefold() for ln in t[1] if ln.strip()}
+        if not t:
+            continue
+        for ln in t[1]:
+            n = _pc_copy_norm(ln)
+            if not n:
+                continue
+            dlv_norm.add(n)
+            # 只有「原本就是表格列」才拿去允許被包在敘述裡比：散文短句這樣比會誤傷真覆核
+            if "|" in ln and any(c.isdigit() for c in n) and len(n) >= 4:
+                dlv_rows.add(n)
+
+    def _copy_hit(htext: str) -> bool:
+        """席位這一行是不是把交付檔的內容貼過來（換排版也算）。
+        包含比對只認「這行主要就是那份表格」：否则席位自己報同值同單位（"| 0.06 | eV |" 之類）會被誤標。"""
+        t = _pc_copy_norm(htext)
+        if not t:
+            return False
+        return t in dlv_norm or any(r in t and len(r) * 2 >= len(t) for r in dlv_rows)
     roles = {k: _pc_role(p.name) for k, (p, _l, _r) in texts.items()}
     INDEP = ("seat", "frozen_standard")
     findings: list[str] = []
@@ -3993,7 +4053,7 @@ def _provenance_check(corpus: list[Path], deliverables: list[Path], terms: list[
             entry = {"role": role, "count": len(hit), "hits": hit[:20], "excluded": exc[:20]}
             if hit and role not in INDEP:
                 entry["self_reference"] = True    # 補位／muse／自寫檔的命中不得計入「有人覆核過」
-            elif hit and any(re.sub(r'\s+', ' ', h["text"]).casefold() in dlv_norm for h in hit):
+            elif hit and any(_copy_hit(h["text"]) for h in hit):
                 # 只標記不判死：席位 legitimately 會引用交付檔文字，但沒標記就不能當成回到原始證據。
                 entry["copy_suspect"] = "該命中可能是照抄交付檔自己的表格，而非回到原始證據覆核"
             else:
