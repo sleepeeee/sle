@@ -51,8 +51,10 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
       狀態                       owner                     輸入來源                      時效        消費方式
       content_status            本入口（可判）            隨版契約正本現行位元組        每次現算    進 exit
       source_status             本入口（可判，有上限）    來源倉庫的遠端追蹤參考        每次現算    進 exit
-      receiver_support_status   拍定的產生者（尚未拍定）  --support-record 的紀錄檔      依 expires_at  輸出欄位＋第四關，不進 exit
+      receiver_support_status   scripts/qualification_records.py（L1∧L2 真的過才寫）      --support-record 的紀錄檔      依 expires_at  輸出欄位＋第四關，不進 exit
       authorization_status      使用者手簽，代理不寫      --grant-record 的紀錄檔        依 expires_at  輸出欄位＋第四關，不進 exit
+    兩類紀錄的固定落點是 `~/.sle/qualification/`（support/ 由產生者寫、grants/ 只有使用者簽得動）；
+    代理用宿主工具寫那個目錄會被 `hooks/pre_tool_use_qualification_guard.py` 擋。
     後兩維的狀態由本檔 `_qualification()` 依紀錄檔現算，六種值各有成因：missing（沒指定或檔不存在，
     要補件）、unknown（有檔讀不起來或缺必要欄，不猜成因）、revoked、expired、incompatible、ok。
     不接受呼叫端傳入狀態值；本地副本存在不等於宿主支援。
@@ -4921,13 +4923,16 @@ def main(argv: list[str] | None = None) -> int:
     # 不是查不了；也不提供傳入狀態字串的參數——能傳入就等於讓呼叫端自報資格。
     p.add_argument("--support-record", type=Path, metavar="檔",
                    help="接收宿主支援紀錄（JSON）。不存在→receiver_support_status=missing；"
-                        "該檔由拍定的產生者產出，本入口只讀與重驗")
+                        "產生者是 scripts/qualification_records.py，固定寫在 "
+                        "~/.sle/qualification/support/support-<host>.json（該宿主的 L1∧L2 真的過才寫得出來）；"
+                        "本入口只讀與重驗")
     p.add_argument("--grant-record", type=Path, metavar="檔",
                    help="授權紀錄（JSON），欄位見 change 的 design.md。不存在→authorization_status=missing；"
                         "該檔由使用者手簽，代理不寫")
     p.add_argument("--host", choices=("claude", "codex", "gemini", "agy"),
                    help="問的是哪個宿主的支援。給了它，紀錄檔的 host 不符就判 incompatible"
-                        "（一份紀錄不得共用給四個宿主）；不給則不判宿主")
+                        "（一份紀錄不得共用給四個宿主）；問支援維卻不給它 → 該維判 unknown，"
+                        "不得跳過宿主比對直接放行")
     p = sub.add_parser("hypothesis-check",
                        help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、"
                             "狀態與快照同源、現行狀態不是反駁態（disproved／refuted 不得當前依賴）。"

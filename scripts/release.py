@@ -250,7 +250,24 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         msgs.append(f"{wt} 同步失敗：先處理衝突的本機變更（commit 或另存），再 `git -C {wt} read-tree -m -u {old[:7]} {new[:7]}`")
     if msgs:
         return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
+    _record_support_after_land(cwd, new)
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
+
+
+def _record_support_after_land(cwd: Path, commit: str) -> None:
+    """整合成功後寫接收宿主支援紀錄（資格四維第三維的產生者，見 sle_speace 的 research-qualification-producers）。
+
+    寫之前真的把四個宿主的 L1∧L2 跑一遍，安裝處那份契約與被整合 commit 位元組不同就不寫——紀錄的內容不是自報出來的。
+    失敗只印 stderr：支援維只是四維之一，寫不成頂多保持缺件，不得讓已完成的整合回報成敗。
+    shortcut: 核驗取 cwd 的 HEAD、紀錄綁 commit，兩者不同時（land 別的 rev）宁可不寫；要支援別的 rev 請在該工作樹重跑。
+    """
+    try:
+        import qualification_records as QR
+        rec = QR.write(cwd, commit)
+        print("[land] 支援紀錄：" + "、".join(f"{h}={v['status']}" for h, v in rec.items()), file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - 產生者失敗只報不缺件，不影響整合結果
+        print(f"[land] 支援紀錄寫入失敗（{type(e).__name__}: {e}）；支援維保持缺件，"
+              f"重跑 `python scripts/release.py verify` 可補", file=sys.stderr)
 
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

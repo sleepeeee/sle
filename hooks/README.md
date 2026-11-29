@@ -20,6 +20,7 @@ gemini extensions link $stage
 | `post_tool_use_index.py` | `Edit\|Write\|MultiEdit`（PostToolUse） | 知識卡寫入即自動向量索引（best-effort 即時增量）——三重 guard（工具名 / 知識卡路徑 / sle 專案）皆滿足才 spawn `_run_index.py` 背景執行；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入 |
 | `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY／Gemini 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
 
+| `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY／Gemini 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
 `post_tool_use_index.py` 的背景索引邏輯（鎖協定、collection 範圍、standalone 模式供
 `/sle:ship` 第 7 步前景呼叫）全在 `_run_index.py`；細節見該檔 docstring。
 
@@ -64,6 +65,42 @@ echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rs
 py -3.11 C:/sle/hooks/test_openspec_scaffold_guard.py
 ```
 
+## 資格紀錄寫入安全網（`pre_tool_use_qualification_guard.py`）
+
+給 AI 看的：`check_goal_ledger.py contract-check` 判「接收宿主支援」與「授權」兩維時，讀的是
+`~/.sle/qualification/` 下的兩份 JSON。誰都能寫那個目錄，這兩維就退回自報。本 hook 擋住寫入工具
+（`Write`／`Edit`／`MultiEdit`／`apply_patch`，含 patch 本文裡的路徑）碰那個目錄，被擋時講清楚兩條正路：
+支援紀錄跑 `python -B scripts/qualification_records.py`（該宿主的 L1∧L2 真的過才寫得出來），
+授權紀錄請使用者本人簽到 `grants/`。
+
+已知上限（不得在別處宣稱成「代理無法偽造」）：
+
+- 它看的是宿主送來的工具呼叫參數。`Bash` 的 `echo … > ~/.sle/qualification/…` 不是寫檔工具呼叫，擋不到。
+- 真正的支點在產生者：`record_support()` 在該宿主 L1 或 L2 沒過、或安裝處那份契約與被驗 commit 位元組不同時
+  什麼都不寫。守門只是讓「那個目錄裡的檔不是代理寫的」這件事在正當流程裡站得住。
+- `QUAL_ROOT` 與產生者各持一份常數（hook 不能 import `scripts/`，那會在 hook 啟動時跑 git）；
+  測試檔有一條斷言兩側相同，改路徑只改一邊就會紅。
+
+手動 self-check：
+
+```bash
+python C:/sle/hooks/test_qualification_guard.py
+```
+
+七組案例，含六條**反向對照**（寫本體同名檔、`qualification.bak/`、同父目錄的別子目錄、`~/.sle/` 其他檔、
+讀取該目錄、非寫檔工具）——只驗「種錯會紅」的守門抓不到「守門太窄」，所以合法輸入必須放行這條是硬性案例。
+變異測試（太寬／太窄／搬家三型各自轉紅）在
+`C:/sle_speace/openspec/changes/research-qualification-producers/evidence/producer-writer/mutate.py`。
+
+### 宿主載入實測（誠實標）
+
+| 宿主 | manifest | 狀態 |
+|---|---|---|
+| Claude Code | `hooks/claude-codex-hooks.json`（plugin 通道） | 註冊完成；測試檔綠；照宿主的真實呼叫形態（`CLAUDE_PLUGIN_ROOT` ＋ stdin）實測過寫 `grants/x.json` 得到 `permissionDecision=deny`、寫本體檔無輸出。**尚未**在真的 session 裡讓代理親手寫那個目錄 |
+| Codex | 同上 | **未實測** |
+| AGY | 根目錄 `hooks.json` | 刻意不列 |
+| Gemini CLI | `hooks/gemini-hooks.json` | 刻意不列 |
+
 ## notes 讀取安全網（`pre_tool_use_notes_guard.py`）
 
 給 AI 看的：`.rsx/notes/log*.md` 與 `backlog/<ID>.md` 是越寫越長的檔，整檔 `Read` 一個
@@ -79,6 +116,7 @@ py -3.11 C:/sle/hooks/test_openspec_scaffold_guard.py
 ```bash
 python C:/sle/hooks/test_pre_tool_use_notes_guard.py
 ```
+
 
 ### 宿主載入實測（誠實標，未測前不得宣稱多宿主）
 

@@ -1,0 +1,127 @@
+"""Block agent-side writes to the qualification records directory (Claude Code only).
+
+``~/.sle/qualification/`` holds the two records that ``check_goal_ledger.py contract-check`` reads to
+judge the receiver-support and authorization dimensions. Their whole value is that the agent does not
+write them: support records come from ``scripts/qualification_records.py`` (which only writes after the
+host's L1 and L2 actually pass), authorization records are hand-signed by the user. This guard keeps
+the host's own write tools out of that directory.
+
+Honest limits (do not over-claim this in docs):
+
+* It guards tool-call payloads only. A shell redirect (``echo ... > ~/.sle/...``) is not a Write/Edit
+  tool call and is not blocked here; the real anchor is that ``record_support`` refuses to write when
+  L1/L2 fail, not this hook.
+* ``QUAL_ROOT`` is duplicated from ``scripts/qualification_records.py`` on purpose — importing that
+  module here would spawn git at hook start-up (5s hook budget). ``hooks/test_qualification_guard.py``
+  asserts the two copies agree, so drift fails a test instead of silently opening the directory.
+
+Host coverage mirrors ``pre_tool_use_notes_guard.py``: registered in ``claude-codex-hooks.json``, so
+Claude Code is the only measured host. Codex points at the same file and is expected to load it, but
+that has never been measured; AGY/Gemini read their own manifests and deliberately do not list it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any
+
+# 與 scripts/qualification_records.py 的 QUAL_ROOT 同數；動一邊必須連另一邊一起動（測試會擋住不同步）。
+QUAL_ROOT = os.path.join(os.path.expanduser("~"), ".sle", "qualification")
+_WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "create_file",
+                "edit_file", "replace", "search_replace", "str_replace_editor"}
+_PATH_KEYS = ("file_path", "path", "target_file", "targetFile", "filename")
+# 像 apply_patch 這類工具的路徑在 patch 本文裡，只能退而對整個 tool_input 做子串比對。
+_PATCHISH = ("apply_patch", "patch")
+
+
+def _warn(message: str) -> None:
+    print(f"[sle-qualification-guard] WARNING: {message}", file=sys.stderr)
+
+
+def _norm(p: str) -> str:
+    return os.path.normcase(os.path.normpath(p.replace("\\", "/"))).replace("\\", "/")
+
+
+def _under_qualification(raw: str) -> bool:
+    if not raw or "\x00" in raw:
+        return False
+    target = _norm(os.path.abspath(os.path.expanduser(raw.strip().strip('"\''))))
+    root = _norm(QUAL_ROOT)
+    return target == root or target.startswith(root + "/")
+
+
+def evaluate(payload: dict[str, Any]) -> str | None:
+    """Return a deny reason, or ``None`` when the tool call is allowed."""
+
+    tool = str(payload.get("tool_name") or "").strip()
+    if tool.lower() not in _WRITE_TOOLS:
+        return None  # 讀取一律放行：判定本來就靠讀
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    hit = None
+    for key in _PATH_KEYS:
+        raw = tool_input.get(key)
+        if isinstance(raw, str) and _under_qualification(raw):
+            hit = raw
+            break
+    if hit is None and any(k in tool.lower() for k in _PATCHISH):
+        # patch 類工具的路徑在本文裡（*** Update File: ...），沒有獨立的 path 參數可查，只能掃整個 payload。
+        blob = json.dumps(tool_input, ensure_ascii=False).replace(chr(92), "/")  # JSON 把目錄分隔符逃成雙 backslash，先還原成 / 再折疊重複的 /
+        while "//" in blob:
+            blob = blob.replace("//", "/")
+        blob = blob.casefold()
+        hit = blob if ".sle/qualification" in blob else None
+    if hit is None:
+        return None
+    return (
+        f"拒絕寫入資格紀錄目錄 {QUAL_ROOT}（碰到的參數：{str(hit)[:120]}）。\n"
+        "這兩類紀錄是資格四維的外部錨點，代理寫進去就等於自報資格：\n"
+        "  · 支援紀錄 → 由產生者跑 `python -B scripts/qualification_records.py`（該宿主的 L1∧L2 真的過才寫得出來）\n"
+        "  · 授權紀錄 → 由使用者本人手簽到 grants/ 下，代理只有讀權\n"
+        "要查現況請讀該目錄下的檔（讀取不受限），或跑 `python -B scripts/check_goal_ledger.py contract-check --help`。"
+    )
+
+
+def _uses_decision_output(payload: dict[str, Any]) -> bool:
+    return str(payload.get("hook_event_name", "")).lower() == "beforetool"
+
+
+def _emit_deny(payload: dict[str, Any], reason: str) -> None:
+    if _uses_decision_output(payload):
+        print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
+        return
+    event = str(payload.get("hook_event_name") or "PreToolUse")
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def main() -> int:
+    try:
+        payload = json.loads(sys.stdin.read())
+        if not isinstance(payload, dict):
+            _warn("payload is not a JSON object; allowing")
+            return 0
+        reason = evaluate(payload)
+        if reason:
+            _emit_deny(payload, reason)
+        return 0
+    except Exception as exc:  # pragma: no cover - defensive hook boundary
+        _warn(f"unexpected error ({exc}); allowing")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
