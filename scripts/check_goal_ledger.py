@@ -1002,13 +1002,16 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     # 放行只看 final-check 登記的交付清單；目錄裡沒登記的卡不參與判定，但要列出來讓終驗席看見（tasks 3.2）。
     # **無條件列**：這條是「把卡從交付清單拿掉」唯一的補償，綁在席位缺口上就變成「席位齊全時悄悄消失」
     # （獨立終驗席 r1 M2 實測：四項核對全過的因果卡放在集合外、席位齊全 → 整行不存在，正本卻宣稱一律看得見）。
+    # 掃描一定要重用 _exp_dirs（第四關同一個來源，讀 .rsx/sle.lock 並跳過 run 目錄下的副本）：
+    # 自己另外 glob 一套會比第四關窄——放在 `EXP-99/notes.md` 這種非 `EXP-99.md` 檔名的卡、或與已交付卡
+    # 同檔名的卡就不會被列出來（獨立終驗席 r2 Minor），而 `_exp_dirs` 的註解本來就警告「兩套掃描必然漂移」。
+    # 比對用**實路徑**不用檔名：兩個目錄裡同名的卡不得互相抵銷（同一條 Minor 的後半）。
     try:
-        # 必須用 _experiments_dir()（讀 .rsx/sle.lock）而不是寫死 "experiments"：專案把實驗目錄搬家後，
-        # 豁免照樣生效、這條「終驗席仍要看見它」的補償會靜默消失，等於上限沒有記帳。
-        on_disk = sorted({p.name for p in (cwd / _experiments_dir(cwd)).glob("EXP-*/EXP-*.md")})
+        deliv_paths = {str(Path(p).resolve()) for f in finals for p in (f.get("files") or {})}
+        outside = sorted(f"{d.name}/{p.name}" for d, files in _exp_dirs(cwd) for p in files
+                         if str(p.resolve()) not in deliv_paths)
     except OSError:
-        on_disk = []
-    outside = sorted(set(on_disk) - set(lane_cards))
+        outside = []
     if outside:
         body.append(f"  實驗目錄內未列入本批交付的卡（不參與本次判定，終驗席仍要看見它）：{'、'.join(outside)}")
     body += _freeze_lines(freezes)
@@ -3242,6 +3245,20 @@ def _self_check() -> int:
         okP, msgP = check(runP, cwdP)
         assert okP and "EXP-23_other.md" in msgP and "未列入本批交付的卡" in msgP, (
             "席位齊全時待驗清單整行消失（M2）", msgP)
+        # 獨立終驗席 r2：那行的掃描範圍不得比第四關窄——兩種形態的卡都要被列出來
+        #   ①放在 EXP-* 目錄裡但檔名不是 `EXP-*.md`（舊寫法的 glob 掃不到）
+        #   ②與已交付卡**同檔名**、住在另一個目錄（用檔名相減會被誤抵銷）
+        runR, cwdR, _cR = case48("r", rows=full48, disk_extra=True)
+        (cwdR / "experiments" / "EXP-24_x").mkdir(parents=True, exist_ok=True)
+        (cwdR / "experiments" / "EXP-24_x" / "notes.md").write_text("# 附帶紀錄\n不是卡檔名\n",
+                                                                    encoding="utf-8", newline="\n")
+        (cwdR / "experiments" / "EXP-25_x").mkdir(parents=True, exist_ok=True)
+        (cwdR / "experiments" / "EXP-25_x" / "EXP-21.md").write_text(   # 與已交付的 EXP-21 同檔名
+            '---\nid: EXP-21\nstatus: done\nmode: exploratory\nhypothesis_refs: []\n'
+            'prereg_matrix_ref: ""\n---\n# EXP-21（另一個目錄）\n探索紀錄正文\n', encoding="utf-8", newline="\n")
+        okR, msgR = check(runR, cwdR)
+        assert okR and "EXP-24_x/notes.md" in msgR and "EXP-25_x/EXP-21.md" in msgR, (
+            "待驗清單漏掉非卡檔名或與交付卡同檔名的卡（r2 Minor）", msgR)
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
