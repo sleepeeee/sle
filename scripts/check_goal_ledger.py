@@ -2065,7 +2065,7 @@ def _self_check() -> int:
                 import release as _R  # 檔名正本只有一份，不在這裡抄字串
                 p = (beside or good.parent) / _R.VERSIONED[0]
                 # fixture 只准寫進自己那顆暫存樹。少了這行守門，`file` 傳進畸形值（清單）時
-                # Path(str(..)).parent 會变成 "."，manifest 就落到執行目錄的 .claude-plugin/，
+                # Path(str(..)).parent 會變成 "."，manifest 就落到執行目錄的 .claude-plugin/，
                 # 直接覆蓋真的可分發 manifest（2026-11-30 實測過一次，靠 git checkout 才救回）。
                 assert p.resolve().is_relative_to(Path(d).resolve()), f"fixture 要把 manifest 寫到暫存樹外：{p}"
                 p.parent.mkdir(parents=True, exist_ok=True)

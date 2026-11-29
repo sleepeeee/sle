@@ -573,7 +573,7 @@ def self_check() -> int:
             out = write(R.ROOT, commit, ["claude", "codex"], tmp / home, tmp / local, qual_w)
             assert all(v["status"] == "ok" for v in out.values()), f"合法安裝應簽發：{out}"
             assert seen.get("rev") == commit, f"write() 沒把被驗的 commit 傳給核驗端（傳了 {seen.get('rev')!r}）：紀錄會簽到沒驗過的碼"
-            assert seen.get("record") is False, f"write() 沒关落盤（record={seen.get('record')!r}）：產生者會順手改掉正式狀態"
+            assert seen.get("record") is False, f"write() 沒管落盤（record={seen.get('record')!r}）：產生者會順手改掉正式狀態"
             for h in ("claude", "codex"):
                 assert reader(support_path(h, qual_w), h, qual_w)[0] == "ok", (h, reader(support_path(h, qual_w), h, qual_w))
             # 缺 source 欄 → 不簽發也不落盤（保留 ⑦ 的口徑，但這次 _meta 是真的）
