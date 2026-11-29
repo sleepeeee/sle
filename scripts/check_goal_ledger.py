@@ -932,7 +932,14 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         rp = Path(f_last["report"])
         if not rp.is_file() or _sha(rp) != f_last["report_sha"]:
             bad.append("終驗報告登記後被改或不見")
-        for path, h in f_last["files"].items():
+        # 「終驗後交付檔不得再改」要覆蓋**每一次**登記，不是只看最後一筆：同一個檔案以最後一次登記的 sha 為準
+        # （合法返工是把改過的檔在新一筆終驗重新登記，舊那筆就被取代，不會永久連坐——與下面跨登記漂移那條同一套
+        # 免死邏輯）。只比最後一筆時，把因果卡登記在 fc1、事後改寫成 `hypothesis_refs: []`＋`mode: exploratory`、
+        # fc2 不再登記它，就同時躲掉「被改過」與分級判定，拿到探索層 PASS（獨立終驗席 r1 M1 實測）。
+        latest: dict[str, str] = {}
+        for r in sorted(finals, key=lambda r: _ts(r["ts"])):
+            latest.update(r["files"])
+        for path, h in latest.items():
             p = Path(path)
             if not p.is_file() or _sha(p) != h:
                 bad.append(f"終驗後又改過：{p.name}")
@@ -992,17 +999,18 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     elif seat_gaps:
         # 沒開探索路由時，成因也要印得出來：首行只放短訊息，不在這裡印就等於丟了資訊
         body += [f"  席位缺口成因：{m}｜{c}" for m, c in seat_gaps]
-    if seat_gaps:
-        # 放行只看 final-check 登記的交付清單；目錄裡沒登記的卡不參與判定，但要列出來讓終驗席看見（tasks 3.2）
-        try:
-            # 必須用 _experiments_dir()（讀 .rsx/sle.lock）而不是寫死 "experiments"：專案把實驗目錄搬家後，
-            # 豁免照樣生效、這條「終驗席仍要看見它」的補償會靜默消失，等於上限沒有記帳。
-            on_disk = sorted({p.name for p in (cwd / _experiments_dir(cwd)).glob("EXP-*/EXP-*.md")})
-        except OSError:
-            on_disk = []
-        outside = sorted(set(on_disk) - set(lane_cards))
-        if outside:
-            body.append(f"  實驗目錄內未列入本批交付的卡（不參與本次判定，終驗席仍要看見它）：{'、'.join(outside)}")
+    # 放行只看 final-check 登記的交付清單；目錄裡沒登記的卡不參與判定，但要列出來讓終驗席看見（tasks 3.2）。
+    # **無條件列**：這條是「把卡從交付清單拿掉」唯一的補償，綁在席位缺口上就變成「席位齊全時悄悄消失」
+    # （獨立終驗席 r1 M2 實測：四項核對全過的因果卡放在集合外、席位齊全 → 整行不存在，正本卻宣稱一律看得見）。
+    try:
+        # 必須用 _experiments_dir()（讀 .rsx/sle.lock）而不是寫死 "experiments"：專案把實驗目錄搬家後，
+        # 豁免照樣生效、這條「終驗席仍要看見它」的補償會靜默消失，等於上限沒有記帳。
+        on_disk = sorted({p.name for p in (cwd / _experiments_dir(cwd)).glob("EXP-*/EXP-*.md")})
+    except OSError:
+        on_disk = []
+    outside = sorted(set(on_disk) - set(lane_cards))
+    if outside:
+        body.append(f"  實驗目錄內未列入本批交付的卡（不參與本次判定，終驗席仍要看見它）：{'、'.join(outside)}")
     body += _freeze_lines(freezes)
     body += _final_lines(finals)
     if fb_lines:
@@ -3188,6 +3196,52 @@ def _self_check() -> int:
         okN, msgN = check(runN, cwdN)
         assert okN and "EXP-23_other.md" in msgN and "未列入本批交付的卡" in msgN, (
             "目錄搬家後待驗清單靜默消失", msgN)
+        # M1（獨立終驗席 r1）：因果卡登記在 fc1，事後被改寫成探索卡、fc2 不再登記它
+        #      → 必須紅在「終驗後又改過」。「終驗後不得再改」只比最後一筆登記時，它同時躲掉那條檢查與分級判定
+        #        （聯集讀的是磁碟上的內文，改完就沒有判別段了），會拿到探索層 PASS。
+        tdO = D48 / "o"
+        cwdO = tdO / "proj"
+        cardO = mkcard48(cwdO, "EXP-21", "exploratory", True)
+        cardO2 = mkcard48(cwdO, "EXP-22", "exploratory", False)
+        runO, cwdO, _gO, _fO = scene(tdO, short48, extra_deliver={str(cardO.resolve()): _sha(cardO)})
+        evO = [json.loads(l) for l in (runO / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+        cardO.write_text('---\nid: EXP-21\nstatus: done\nmode: exploratory\nhypothesis_refs: []\n'
+                         'prereg_matrix_ref: ""\n---\n# EXP-21\n探索紀錄正文\n', encoding="utf-8", newline="\n")
+        repO = cwdO / "final-check-2.md"
+        repO.write_text("第二次終驗正文\n", encoding="utf-8", newline="\n")
+        _append(runO, {"event": "final-check",
+                       "ts": (datetime.fromisoformat([e for e in evO if e["event"] == "final-check"][-1]["ts"])
+                              + timedelta(seconds=1)).isoformat(),
+                       "report": str(repO.resolve()), "report_sha": _sha(repO),
+                       "files": {str(cardO2.resolve()): _sha(cardO2)}})
+        okO, msgO = check(runO, cwdO)
+        assert (not okO) and "終驗後又改過" in msgO, ("登記過後被改寫的交付檔逃過檢查（M1）", msgO.splitlines()[0])
+        assert _EXPLORATORY_LINE not in msgO, msgO
+        # M1 修法的正向對照：合法返工＝把改過的檔在**新一筆**終驗重新登記，不得被「終驗後又改過」誤擋
+        #      （舊那筆登記要被取代，不是永久連坐；这条沒驗的話，M1 的修法會悄悄把合法返工一起擋死）
+        tdQ = D48 / "q"
+        cwdQ = tdQ / "proj"
+        cardQ = mkcard48(cwdQ, "EXP-21", "exploratory", False)
+        cardQ2 = mkcard48(cwdQ, "EXP-22", "exploratory", False)
+        runQ, cwdQ, _gQ, _fQ = scene(tdQ, full48, extra_deliver={str(cardQ.resolve()): _sha(cardQ),
+                                                                 str(cardQ2.resolve()): _sha(cardQ2)})
+        evQ = [json.loads(l) for l in (runQ / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+        cardQ.write_text(cardQ.read_text(encoding="utf-8") + "\n返工補的觀察\n", encoding="utf-8", newline="\n")
+        repQ = cwdQ / "final-check-2.md"
+        repQ.write_text("第二次終驗正文（返工後重驗）\n", encoding="utf-8", newline="\n")
+        _append(runQ, {"event": "final-check",
+                       "ts": (datetime.fromisoformat([e for e in evQ if e["event"] == "final-check"][-1]["ts"])
+                              + timedelta(seconds=1)).isoformat(),
+                       "report": str(repQ.resolve()), "report_sha": _sha(repQ),
+                       "files": {str(cardQ.resolve()): _sha(cardQ), str(cardQ2.resolve()): _sha(cardQ2)}})
+        okQ, msgQ = check(runQ, cwdQ)
+        assert okQ and "終驗後又改過" not in msgQ, ("合法返工（改過的檔在新一筆終驗重新登記）被誤擋", msgQ)
+        # M2（獨立終驗席 r1）：席位齊全（無缺口）時，「未列入本批交付的卡」那行照樣要印——
+        #      它是「把卡從交付清單拿掉」唯一的補償，綁在席位缺口上就變成「席位齊全時悄悄消失」。
+        runP, cwdP, _cP = case48("p", rows=full48, disk_extra=True)
+        okP, msgP = check(runP, cwdP)
+        assert okP and "EXP-23_other.md" in msgP and "未列入本批交付的卡" in msgP, (
+            "席位齊全時待驗清單整行消失（M2）", msgP)
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
