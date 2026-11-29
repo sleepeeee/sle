@@ -320,7 +320,7 @@ _SEAT_CAUSE: dict[str, tuple[str, str]] = {
     'ORPHAN': ("ORPHAN_REAP_FAILED", "孤兒行程收不掉，該席的完成狀態不可信"),
 }
 
-# 生命週期與記帳列：它們不是席位對本關的回報，不得当成「該臂回報 status=…」、也不得佔用「最後一列」。
+# 生命週期與記帳列：它們不是席位對本關的回報，不得當成「該臂回報 status=…」、也不得佔用「最後一列」。
 # 詞表取自真實 log（C:/sle_speace/.rsx/run/council/log.{gemini,codex,chatgpt,claude}.jsonl 實測）：
 # billing_mode 與 arm_selfreport 都是我們自己寫的對帳列（council_arms.py:2153 明寫「不是證據」）。
 _NON_REPORT = {"dispatch_start", "report60s", "preflight_start", "preflight_done",
