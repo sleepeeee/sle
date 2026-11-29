@@ -78,6 +78,7 @@ import json
 import time
 import re
 import sys
+import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1437,7 +1438,7 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as d:
         # 26b/26c 「--run 只給 goal 名」要解析得到、帳本缺失要與「沒記 start」分得開。
         # 2026-11-10 實測：--run p-wallet --cwd <root> 從 C:/sle 跑 → 兩種失敗共用一句話，
-        # 而 check() 是 .rsx/reviews/ 刪除前那道閘，紅燈讀不出原因就等于把刪除鎖死或放行錯的東西。
+        # 而 check() 是 .rsx/reviews/ 刪除前那道閘，紅燈讀不出原因就等於把刪除鎖死或放行錯的東西。
         cwd26 = Path(d) / "proj"
         run26 = cwd26 / ".rsx" / "run" / "g"
         run26.mkdir(parents=True)
@@ -1992,6 +1993,10 @@ def _self_check() -> int:
                      "unknown", "讀不起來", ("效期已過", "已被撤回", "要補的是")),
                     ("紀錄少必要欄", lambda: (_sup(file_sha256=None), _gr()), "claude", "unknown",
                      "少了 file_sha256", ("效期已過", "已被撤回", "要補的是")),
+                    # 少了效期就等於永不過期：拿掉 expires_at 必須報查不了，不得照樣 ok
+                    # （2026-11-29 獨立終驗席實測：舊寫法拿掉它仍是 ok，且 verified_at 填 2020 也過）。
+                    ("支援紀錄少 expires_at", lambda: (_sup(expires_at=None), _gr()), "claude", "unknown",
+                     "少了 expires_at", ("效期已過", "已被撤回", "要補的是", "宿主 claude")),
                     ("呼叫端自報 ok", lambda: (_w("support.json", {"receiver_support_status": "ok",
                                                                    "authorization_status": "ok"}), _gr()),
                      "claude", "unknown", "少了", ("效期已過", "已被撤回", "要補的是")),
@@ -2004,6 +2009,15 @@ def _self_check() -> int:
                     assert b not in rep["receiver_support_cause"], (name, b, rep["receiver_support_cause"])
                 # 紀錄再好也不會把 exit 變成 0：exit 仍只由 content∧source 決定（來源未宣稱 → 2）。
                 assert code == 2, (name, code, rep)
+            # 不帶 --host 問支援維。0.8.172 之前這是**預設路徑**（--host 不是必填，帳本又從回報
+            # 自己讀 host 回來），所以一份 host 欄瞎編的紀錄就能拿到 ok 並冒用四個宿主。
+            sp, gp = _sup(host="我隨便編的宿主"), _gr()
+            code, rep = _cc(*base, "--support-record", str(sp), "--grant-record", str(gp))
+            assert rep["receiver_support_status"] == "unknown", ("不帶 --host 就跳過宿主比對", rep)
+            assert "沒給宿主" in rep["receiver_support_cause"], rep["receiver_support_cause"]
+            for b in ("宿主 我隨便編的宿主", "效期已過", "已被撤回", "要補的是"):
+                assert b not in rep["receiver_support_cause"], (b, rep["receiver_support_cause"])
+            assert code == 2, code
             # 授權維自己那幾態（處置與支援維不同：撤權查撤回、缺件請使用者重簽）
             for name, mk, want, kw in (
                     ("授權現行", lambda: _gr(), "ok", "使用者"),
@@ -2392,7 +2406,7 @@ def _self_check() -> int:
             # 假 blob 雜湈 → 必須擋
             code, rep = _hc("--project", str(proj), "--exp", str(mkcard(d2, good_ref.replace(s1, "0" * 64))))
             assert code == 1 and rep["status"] == "MISMATCH", rep
-            # 填分支名而非完整 commit → unknown（可變就等于無法證明事前未看結果）
+            # 填分支名而非完整 commit → unknown（可變就等於無法證明事前未看結果）
             code, rep = _hc("--project", str(proj), "--exp",
                             str(mkcard(d2, good_ref.replace(c1, "HEAD").replace(s1, s1))))
             assert code == 2 and rep["status"] == "UNKNOWN", rep
@@ -3295,6 +3309,58 @@ def _self_check() -> int:
                            "g11-review-gemini.out", "g12-review-claude.out"}, counted
         assert code11 == 0 and rep11["status"] == "PASS", rep11
 
+        # 2.5c：正體標點與不可見字元也算「換排版」。2026-11-29 獨立終驗席實測：舊正規化把裝飾字元
+        #        手列成一張清單，漏了零寬空格、全形逗號、頓號、全形括號與欄位對調，
+        #        12 種抄法只擋住 4 種（其餘 8 種全部計成獨立覆核）。正規化因此改按 Unicode 類別
+        #        只留文字與數字（NFKC 先折全形與上標），另加「字元多重集相等」專打欄位對調。
+        F47C = {
+            "c1-review-codex.out": "1234\u200b席位\n",       # 零寬空格：肉眼與逐字表格同形
+            "c2-review-codex.out": "1234，席位\n",          # 把 | 換成全形逗號
+            "c3-review-gemini.out": "1234、席位\n",         # 頓號
+            "c4-review-gemini.out": "1234（席位）\n",       # 全形括號插進列內
+            "c5-review-claude.out": "席位 1234\n",          # 欄位對調：子串與整行都不中
+            "c6-review-claude.out": "席位 | 1234\n",        # 欄位對調並保留分隔線
+        }
+        # 已知擋不住的三型，钉成「照樣計入」：這是上限而不是假綠。哪天它們變得過了，
+        # 這三條斷言會紅，逼著回去改 _PC_LIMIT 那段自陳話術（上限寫窄比寫漏好）。
+        X47 = {
+            "x1-review-codex.out": "本席逐格比對原始輸出與交付件後確認 1234 席位\n",  # 標籤長過表格
+            "x2-review-gemini.out": "1234\u00b9席位\n",                                  # 表格字元中間插字
+            # 全形數字抄法連「原文子串命中」都過不了，報告裡根本沒有這個檔：它少算一席（偏安全那側），
+            # 不會冒充獨立覆核。放這裡是為日後把命中判定也改成正規化比對時，這條斷言會先紅。
+            "x3-review-codex.out": "\uff11\uff12\uff13\uff14席位\n",
+        }
+        for nm, body in list(F47C.items()) + list(X47.items()):
+            (D47 / nm).write_text(body, encoding="utf-8", newline="\n")
+        code12, rep12 = _pc(*sum([["--corpus", str(D47 / f)]
+                                  for f in SEATS47 + list(F47C) + list(X47)], []),
+                            "--deliverable", str(D47 / "EXP-1234-cited.md"), "--term", "1234",
+                            "--self-id", "EXP-1234")
+        f12 = rep12["terms"]["1234"]["files"]
+        for nm in F47C:
+            assert f12[str(D47 / nm)].get("copy_suspect"), \
+                f"{nm}：標點／不可見字元級的照抄未標，會被計成獨立覆核"
+        for nm in X47:
+            assert not (f12.get(str(D47 / nm)) or {}).get("copy_suspect"), \
+                f"{nm}：這條上限已被突破，請同步放寬 _PC_LIMIT 的自陳並把本案例移到必標群"
+        # 誤傷那一側也钉住（同一條取捨的另一頭）：席位自己算完只報「值＋單位」或一句短話，
+        # 與搬表格在字面上同形 → 一律標記並失去計數；要寫出獨立敘述才活得下來。
+        P47 = {
+            "p1-review-codex.out": "0.06 eV\n",
+            "p2-review-gemini.out": "重算得 0.06 eV 已核\n",
+            "p3-review-claude.out": "獨立重算 0.06 eV，與原始輸出逐字相符，判讀支持 H1\n",
+        }
+        for nm, body in P47.items():
+            (D47 / nm).write_text(body, encoding="utf-8", newline="\n")
+        _c13, rep13 = _pc(*sum([["--corpus", str(D47 / f)] for f in SEATS47 + list(P47)], []),
+                          "--deliverable", str(D47 / "EXP-1234-cited.md"), "--term", "0.06",
+                          "--self-id", "EXP-1234")
+        f13 = rep13["terms"]["0.06"]["files"]
+        for nm in ("p1-review-codex.out", "p2-review-gemini.out"):
+            assert f13[str(D47 / nm)].get("copy_suspect"), f"{nm}：簡短自算應被標記（已知誤傷）"
+        assert not f13[str(D47 / "p3-review-claude.out")].get("copy_suspect"), \
+            "p3：帶獨立敘述的真覆核被誤標，會把該值打成零覆核"
+
     # 48) 探索層路由與席位成因分列（本 change 根因③，tasks 3.1–3.7）
     #     席位是去識別化 fixture（codex／gemini 兩臂列），不是真實宿主；這裡驗的是判定語義，不是席位可用性。
     # 不用外層的 good：它在情境 43 被改綁成一個 Path（同情境 46 的教訓），跨情境共用同名變數是假綠來源
@@ -3640,10 +3706,18 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
                                     "處置是請使用者重新簽訂")
         return "ok", (f"由 {str(rec['granted_by'])[:40]} 於 {str(rec['granted_at'])[:40]} 簽訂"
                       f"（範圍：{str(rec['scope'])[:60]}）")
+    # expires_at 列必要欄（2026-11-29 獨立終驗席實測）：少了它整份紀錄永不過期，
+    # verified_at 填 2020 年也照樣 ok——那就不叫「有效支援」，叫永久自我宣稱。
     for f in ("contract_id", "contract_version", "host", "file", "file_sha256",
-              "verify_command", "verified_at"):
+              "verify_command", "verified_at", "expires_at"):
         if not rec.get(f):
             return "unknown", f"{label}少了 {f} 欄，第三者無從重驗：{path.as_posix()}"
+    if kind == "receiver_support" and host is None:
+        # 問「哪個宿主支援」卻不給宿主，等於跳過宿主比對：一份紀錄就能冒用四個宿主。
+        # 這在 0.8.172 之前是**預設路徑**（--host 不是必填，帳本又從回報自己讀 host 回來）。
+        return "unknown", (f"{label}問的是哪個宿主支援，但呼叫端沒給宿主（沒帶 --host、"
+                           "或存檔的 receiver_support_host 是空的）；沒宿主就無從判是不是問的那家，"
+                           "不得跳過比對直接放行")
     if rec["contract_id"] != contract_id or rec["contract_version"] != version:
         return "incompatible", (f"{label}簽的是 {rec['contract_id']}/{rec['contract_version']}，"
                                 f"現行契約是 {contract_id}/{version}；處置是升版重簽")
@@ -3954,22 +4028,30 @@ _PC_TOKCHARS = set("-_0123456789"
                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _PC_ABSOLUTE = re.compile(r"全部|零命中|從未|從來沒|都是|完全沒有|沒有任何|一律|每個都")
 _PC_FILETOK = re.compile(r"[\w.\-]+\.(?:md|out|txt|jsonl|json|log)\b", re.IGNORECASE)
-# 照抄比對要把 markdown／表格裝飾與空白一起去掉：席位把交付檔的表格換個排版再貼（| 變 -、加反引號、
-# 前面補一段標籤）就是 EXP-346 那輪的形狀，只比「去空白後整行相等」會讓它算進獨立覆核計數。
-_PC_COPY_DECOR = re.compile(r"[\s|*`>#\-–—~～:：]+")
-
-
+# 照抄比對要把排版、標點、空白與不可見字元一起去掉，只留文字與數字類字元，而且要**按 Unicode 類別剝、
+# 不手列字元**。手列清單是實測出來的教訓（2026-11-29 獨立終驗席）：舊清單漏了全形逗號、頓號、全形括號
+# 與零寬空格，席位把同一份表格用這些字符重新分隔就全數計成獨立覆核——12 種抄法只擋住 4 種。
+# shortcut: 刻意不做 NFKC 折全形。全形數字的抄法在「原文子串命中」那關就進不來（實測：報告裡連那個檔
+#           都沒有），所以它不會冒充獨立覆核，只會少算一席（偏安全那側）。日後把命中判定也改成正規化
+#           比對時，要把 NFKC 加回來，並把 self-check 的 x3 從「照樣計入」移到必標群。
 def _pc_copy_norm(s: str) -> str:
-    """照抄比對用的正規化：去掉排版裝飾與空白，只留內容字元並小寫化。"""
-    return _PC_COPY_DECOR.sub("", s).casefold()
+    """照抄比對用的正規化：只留文字與數字，標點／符號／空白／不可見字元一律去掉。"""
+    return "".join(c for c in s.casefold() if unicodedata.category(c)[0] in ("L", "M", "N"))
+
 _PC_SCOPE = ('本入口只判四條機械可重算的事：語料由具名清單決定、命中判定用邊界並排除自身識別符變體、'
              '命中所在檔案依角色分桶、席位命中是否疑似照抄交付檔。四條全過只證明「來源歸屬宣稱可重算'
              '且角色沒混」，不證明該數值正確、該引文支援結論、該判別具備區辨力或該主張已獲獨立覆核。')
 _PC_LIMIT = ('角色分桶以檔名為據：檔名是記帳，不是防偽。把補位檔改名成席位名稱就騙得過這個分類；'
              '真正的獨立性判讀屬帳本第一到三關（依 council log 的列計席），本入口不重複判，'
              '也不因本入口通過就宣稱獨立性成立。'
-             '照抄偵測只認「換排版的照抄」（表格改條列、去分隔線、加反引號、前後加標籤）；'
-             '把表格改寫成自己的句子或換同義詞就繞得過——那是語意比對，屬審查席的判斷，不機械化。')
+             '照抄偵測是「抓最明顯的搬表格」下限訊號，不是獨立性的充分條件：它比的是字元，'
+             '所以擋得住逐字貼、改分隔符（| → - ／全形逗號／頓號）、加反引號、欄位對調、前後加短標籤；'
+             '擋不住把表格改寫成自己的句子、換同義詞、在表格字元中間插字（例：上標註腳 1234¹席位）、'
+             '或把標籤寫長到蓋過表格本身（實測：長前綴與上標註腳那一型繞得過）。全形數字（１２３４）'
+             '那型在命中判定就進不來，結果是少算一席而不是冒充一席，偏安全那側，不另設防。'
+             '反向也會誤傷：席位自己算完只報「值＋單位」（0.06 eV）或簡短敘述（重算得 0.06 eV 已核）時，'
+             '與搬表格在字面上無法區分，會被標記並失去計數——要把句子寫長才活得下來，這個誘因是錯的，'
+             '但拆掉比對就會換成假獨立覆核放行，屬同一條取捨。語意級判讀屬審查席的判斷，不機械化。')
 _PC_NOT_DOING = ('明確不做（防下一輪疊機制）：通用宣稱檢查器、跨檔數字同步、宣稱鍵對照表、'
                  '自動「未審」標記，以及判定判別內容有沒有區辨力（屬科學判斷，留審查席與人）。')
 
@@ -4068,13 +4150,18 @@ def _provenance_check(corpus: list[Path], deliverables: list[Path], terms: list[
             if "|" in ln and any(c.isdigit() for c in n) and len(n) >= 4:
                 dlv_rows.add(n)
 
+    dlv_rowbags = {frozenset(Counter(r).items()) for r in dlv_rows}
+
     def _copy_hit(htext: str) -> bool:
-        """席位這一行是不是把交付檔的內容貼過來（換排版也算）。
-        包含比對只認「這行主要就是那份表格」：否则席位自己報同值同單位（"| 0.06 | eV |" 之類）會被誤標。"""
+        """席位這一行是不是把交付檔的內容貼過來（換排版、換分隔符、欄位對調都算）。
+        包含比對只認「這行主要就是那份表格」：否則席位自己報同值同單位（"| 0.06 | eV |" 之類）會被誤標。
+        字元多重集相等那一條專打欄位對調（`席位 | 1234`）：它既不是子串、整行也不相等。"""
         t = _pc_copy_norm(htext)
         if not t:
             return False
-        return t in dlv_norm or any(r in t and len(r) * 2 >= len(t) for r in dlv_rows)
+        if t in dlv_norm or frozenset(Counter(t).items()) in dlv_rowbags:
+            return True
+        return any(r in t and len(r) * 2 >= len(t) for r in dlv_rows)
     roles = {k: _pc_role(p.name) for k, (p, _l, _r) in texts.items()}
     INDEP = ("seat", "frozen_standard")
     findings: list[str] = []
