@@ -2221,17 +2221,23 @@ def _self_check() -> int:
             keep_root = globals()["_QUAL_ROOT"]
             globals()["_QUAL_ROOT"] = QR
             try:
+                # 授權維一起清到零：它跟支援維共用同一個受保護根，只清一邊就測不到「授權那一維到底讀沙箱還是讀本機」。
                 (QR / "support" / "support-claude.json").unlink(missing_ok=True)  # 先清空，才測得到缺件
+                (QR / "grants" / "goal-x.json").unlink(missing_ok=True)
                 code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
                 assert rep["receiver_support_status"] == "missing", ("受保護目錄沒有紀錄時要判 missing", rep)
                 assert "要補的是" in rep["receiver_support_cause"], rep["receiver_support_cause"]
                 assert str(QR) in str(rep["support_record"]), ("缺件也要講得出那個正式位置", rep["support_record"])
+                assert rep["authorization_status"] == "missing", ("同一個根下的授權也缺件時要判 missing，不能借本機既有紀錄過關", rep)
+                assert str(QR) in str(rep["grant_record"]), ("缺授權紀錄也要講得出那個正式位置", rep["grant_record"])
                 assert rep["records_authoritative"] is True, rep
+                _gr()  # 補一份合法授權進沙箱：授權維要因此轉 ok，證明它讀的是沙箱；跑去读本機目錄時這條會停在 missing
                 _sup(file_sha256="0" * 64)  # 反方向：目錄裡有紀錄，但它簽的是別的位元組
                 code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
                 assert rep["receiver_support_status"] == "incompatible", (
                     "目錄裡有紀錄不等於合格：簽給別的檔的紀錄不能因為『剛好有一份』就判 ok", rep)
                 assert "摘要與現行檔不符" in rep["receiver_support_cause"], rep["receiver_support_cause"]
+                assert rep["authorization_status"] == "ok", ("支援維紅不該連帶把沙箱裡的合法授權判紅；兩維各自判定", rep)
                 assert rep["records_authoritative"] is True, rep
             finally:
                 globals()["_QUAL_ROOT"] = keep_root

@@ -313,21 +313,23 @@ def _fresh(st: dict, version: str, commit: str) -> dict:
 
 
 def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home: Path, local: Path, record: bool = True) -> dict:
-    version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
+    # 入口只解析一次 HEAD，之後版本、長度、L1、L2 全用同一個完整 SHA。
+    # 各自傳 "HEAD" 時，中途有人在這個 repo commit 就會量到兩個提交（長度讀新的、L1 讀舊的），那不是不可變快照。
     commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+    version = R.read_json(R.VERSIONED[0], cwd, commit)["version"]
     st = _fresh(load_state(), version, commit)
     roots = host_roots(version, home, local)
     out: dict = {}
-    lp = length_contract_problems(cwd, rev="HEAD")  # 量要發布的那個 commit（與 l1／l2 同一個 rev），不是各宿主安裝副本、也不是本機工作樹；不進狀態檔（不是宿主）
+    lp = length_contract_problems(cwd, rev=commit)  # 量要發布的那個 commit（與 l1／l2 同一個 rev），不是各宿主安裝副本、也不是本機工作樹；不進狀態檔（不是宿主）
     out["source"] = {"length": {"status": "ok" if not lp else "fail", "problems": lp}}
     for h in hosts:
         if retry_failed and st["installed"].get(h, {}).get("status") == "ok" and st["loaded"].get(h, {}).get("status") == "ok":
             continue
         out[h] = {}
         if level in ("1", "all"):
-            out[h]["installed"] = {**l1(h, roots[h], cwd, version), "at": time.strftime("%FT%T")}
+            out[h]["installed"] = {**l1(h, roots[h], cwd, version, rev=commit), "at": time.strftime("%FT%T")}
         if level in ("2", "all"):
-            out[h]["loaded"] = {**l2(h, roots[h], cwd), "at": time.strftime("%FT%T")}
+            out[h]["loaded"] = {**l2(h, roots[h], cwd, rev=commit), "at": time.strftime("%FT%T")}
         if record:  # 每個宿主做完就合併落盤：中途掛掉已完成的不丟，並行的別處結果不被蓋掉
             def put(s, h=h, r=out[h]):
                 s["installed"].update({h: r["installed"]} if "installed" in r else {})
@@ -414,6 +416,8 @@ def main(argv: list[str]) -> int:
 
 def self_check() -> None:
     """故障注入：用 HEAD 的 git archive 偽造四宿主安裝副本，逐項破壞，確認 L1/L2 抓得到、部分失敗可只重試壞的。"""
+    import contextlib
+    import io
     import shutil
     import subprocess
     import tarfile
@@ -534,7 +538,58 @@ def self_check() -> None:
         snap(); put(rigor=OVER)  # HEAD 合規，工作樹被改壞但沒提交
         assert length_contract_problems(vr, rev="HEAD") == [], "V12 本機改到一半的工作樹，不得把要發布的 commit 拖成紅"
         assert length_contract_problems(vr), "V12 rev=None 要抓到工作樹自己的超標"
-    print("[release_verify] self-check OK（V1–V12）")
+        # V13 走正式出貨入口（release.py verify → main）的兩側回歸。V12 只直接呼叫 helper：
+        # 「main 不把 source 計入 exit」與「入口的 rev 退回讀工作樹」兩種變異，V12 與 V1b 都不會紅，這條補的就是那個洞。
+        e = t / "entry"; e.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=e, check=True)
+        home2, local2 = t / "e_home", t / "e_local"
+        RIGOR = e / "skills/rigor/SKILL.md"
+
+        def ship():  # 提交目前的工作樹，並把它重裝進四宿主位置：宿主副本永遠等於 HEAD，紅才只會來自長度契約
+            subprocess.run(["git", "add", "-A"], cwd=e, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "t"], cwd=e, check=True)
+            subprocess.run(["git", "archive", "-o", str(t / "e.tar"), "HEAD"], cwd=e, check=True)
+            for h, root in host_roots(version, home2, local2).items():
+                shutil.rmtree(root, ignore_errors=True)
+                root.mkdir(parents=True)
+                with tarfile.open(t / "e.tar") as tf:
+                    tf.extractall(root)
+                if h in OVERRIDES:
+                    shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
+
+        def cli():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main(["verify", "--home", str(home2), "--local", str(local2)])
+            return rc, buf.getvalue()
+
+        keep = R.ROOT
+        try:
+            R.ROOT = e  # main 的工作目錄寫死本體；這裡只換這一個讀取點，讓正式入口量臨時樹
+            subprocess.run(["git", "archive", "-o", str(t / "e.tar"), "HEAD"], cwd=cwd, check=True)
+            with tarfile.open(t / "e.tar") as tf:
+                tf.extractall(e)  # 用本體 HEAD 的真結構起頭（manifest、hooks、全部技能），才不會把 L1/L2 的紅混進來
+            # 只在真技能後面塞長附錄：frontmatter 留在原位，紅才只會來自長度契約，不會被 L2 的 skill 發現檢查搶走
+            REAL = R.git_bytes("show", "HEAD:skills/rigor/SKILL.md", cwd=cwd).decode("utf-8").replace("\r\n", "\n")
+            BLOAT = "\n## 附錄\n" + "y" * (LENGTH_CONTRACTS["rigor"]["full_max"] + 1)
+            ship()
+            rc, out = cli()
+            assert rc == 0, f"V13 基準：HEAD 合規、四宿主與 HEAD 一致時，正式入口必須 exit 0：{rc}\n{out}"
+            RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")
+            ship()
+            rc, out = cli()
+            assert rc == 1, f"V13 四宿主全綠、唯獨來源長度紅時，正式入口必須 exit 1（main 忽略 source 的變異要在這裡紅）：{rc}\n{out}"
+            assert "[release] source length: fail" in out, f"V13 來源長度要從正式入口報出來：{out}"
+            assert not [l for l in out.splitlines() if ": fail" in l and not l.startswith("[release] source")], f"V13 此時四宿主必須全綠，否則測不到 source 自己撐起 exit：{out}"
+            RIGOR.write_text(REAL, encoding="utf-8", newline="\n")  # 工作樹改回合規，HEAD 仍超標
+            rc, out = cli()
+            assert rc == 1, f"V13 本機把工作樹改回合規，不得讓要發布的 commit 變綠（入口 rev 退回工作樹的變異要在這裡紅）：{rc}\n{out}"
+            ship(); RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")  # HEAD 合規（已提交），工作樹被改壞但沒提交
+            rc, out = cli()
+            assert rc == 0, f"V13 未提交的工作樹超標，不得把出貨驗證拖紅：{rc}\n{out}"
+        finally:
+            R.ROOT = keep
+    print("[release_verify] self-check OK（V1–V13）")
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:
