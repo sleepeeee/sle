@@ -312,9 +312,20 @@ _SEAT_CAUSE: dict[str, tuple[str, str]] = {
     'WEAK': ("SEAT_WEAK", "該臂回報 weak：有回覆但內容不足（查 log 的 tool_error_count 與 report60s_chars）"),
     'PAUSED': ("SEAT_PAUSED", "該臂回報 pause：中途停下等輸入或等外部條件，沒有完成該關的動作"),
     'WATCHDOG': ("TIMEOUT_WATCHDOG", "看門狗強制結束（log 的 watchdog_fired 列，查 phase 與 limit_s）——不是沒派，是派了卡死"),
+    # 舊版 council.py 的 --timeout 留下的列（現行改由看門狗記 watchdog_fired，但 log 是累計檔，
+    # 視窗仍讀得到舊列）。不另立這條就會掉進「不認識的成因」兜底，首行講不出超時。
+    'TIMEOUT': ("TIMEOUT_LIMIT", "該臂回報 timeout：舊版 --timeout 的總時長上限開火（現行由看門狗記 watchdog_fired）"
+                               "——不是沒派，是派了沒在期限內回，查 log 的 phase 與 elapsed_s"),
     'NEED_EVIDENCE': ("NEED_EVIDENCE", "網頁席回 NEED_EVIDENCE：它要更多證據才給結論，這輪不計席"),
     'ORPHAN': ("ORPHAN_REAP_FAILED", "孤兒行程收不掉，該席的完成狀態不可信"),
 }
+
+# 生命週期與記帳列：它們不是席位對本關的回報，不得当成「該臂回報 status=…」、也不得佔用「最後一列」。
+# 詞表取自真實 log（C:/sle_speace/.rsx/run/council/log.{gemini,codex,chatgpt,claude}.jsonl 實測）：
+# billing_mode 與 arm_selfreport 都是我們自己寫的對帳列（council_arms.py:2153 明寫「不是證據」）。
+_NON_REPORT = {"dispatch_start", "report60s", "preflight_start", "preflight_done",
+               "repair_start", "repair_done", "repair_failed",
+               "billing_mode", "arm_selfreport", "live_arm_probe", "orphan_reaped"}
 
 
 def _seat_causes(cwd: Path, kind: str, keep, have=frozenset()) -> str:
@@ -359,22 +370,33 @@ def _seat_causes(cwd: Path, kind: str, keep, have=frozenset()) -> str:
             else:
                 out.append(f"{arm}＝{_SEAT_CAUSE['NO_LOG_ROW'][1]}")
             continue
-        last = rows[-1]
-        st = last.get("status")
         if all(r.get("status") == "dispatch_start" for r in rows):
             out.append(f"{arm}＝只有派發起始列，沒有任何完成列（派了但沒跑完，或完成列寫到別處）")
             continue
+        # 生命週期與記帳列不是席位回報：唸成「該臂回報 status=…」是錯誤署名。billing_mode 是 spawn 前
+        # council_arms.py:2153 自己算的、arm_selfreport 是拿去對帳的自報列，真實 log 裡常排在最後一列
+        # （claude 臂各 46／35 列），照 rows[-1] 取會把我們的記帳講成臂的回報，也蓋掉該臂真正的完成列。
+        rep = [r for r in rows if r.get("status") not in _NON_REPORT]
+        if not rep:
+            out.append(f"{arm}＝只有派發與記帳列（dispatch_start／billing_mode／arm_selfreport 等），"
+                       "沒有任何席位回報列（不得當成該臂回報了什麼）")
+            continue
+        last = rep[-1]
+        st = last.get("status")
         if st in OK:
             # 有合格完成列卻沒被計進這一關的席位：成因在本帳的歸屬規則（change／session）或視窗外，
             # 不在 log 本身。照實講「有列但沒計進來」，不得把它報成「從未派發」——那是把判讀冒充成觀測。
             out.append(f"{arm}＝該視窗外有 status={st} 的合格完成列，但未計進本關席位"
                        "（歸屬別的 goal／對話，或派發時間在本關視窗外）")
             continue
-        oc = str(last.get("outcome") or "").upper()
         if st == "watchdog_fired":
             key = 'WATCHDOG'
-        elif oc == "NEED_EVIDENCE":
+        elif str(st or "").lower() == "need_evidence":
+            # 真實網頁席（chatgpt_seat.py:1549）寫的是 status="need_evidence"；原本只比 outcome，
+            # 而三份真實 log 的每一列都沒有 outcome 欄——那 25 列全部掉進兜底句，等於沒這條成因。
             key = 'NEED_EVIDENCE'
+        elif st == "timeout":
+            key = 'TIMEOUT'
         elif st == "rate_limit":
             key = 'RATE_LIMITED'
         elif st in ("unavailable", "transport_fail"):
@@ -3742,25 +3764,60 @@ def _self_check() -> int:
         okE, msgE = check(runE, cwdE)
         assert not okE, msgE
         assert "EXP-23_other.md" in msgE, ("已交付的卡也要在清單裡看得見它的歸屬", msgE)
-        # 3.6 六種席位缺失成因：各注入一例，必須講出六種互不相同的句子
+        # 3.6 八種席位缺失成因：各注入一例，必須講出八種互不相同的句子。
+        #     注入值照真實 log 的形狀取（C:/sle_speace/.rsx/run/council/log.*.jsonl 實測詞表）：
+        #     真實臂吐的是 timeout（舊版 --timeout）與 status="need_evidence"（沒有 outcome 欄），
+        #     只注入 watchdog_fired 與 ("weak","NEED_EVIDENCE") 會測到真實宿主根本不會吐的形狀。
         causes6 = []
-        for inj in (None, "rate_limit", "unavailable", "silent", ("weak", "NEED_EVIDENCE"), "watchdog_fired"):
+        for inj in (None, "rate_limit", "unavailable", "silent", "weak",
+                    "watchdog_fired", "timeout", "need_evidence"):
             rws = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5)
             if inj is not None:
                 r = row("codex", "drift_hunt", 6)
-                if isinstance(inj, tuple):
-                    r["status"], r["outcome"] = inj
-                else:
-                    r["status"] = inj
+                r["status"] = inj
                 rws = rws + [r]
             runF, cwdF, _cF = case48("f-" + str(inj), rows=rws)
             causes6.append(_seat_causes(cwdF, "drift", lambda t, d: True))
-        assert len(set(causes6)) == 6, ("六種缺失要講出六種不同句子", causes6)
+        assert len(set(causes6)) == 8, ("八種缺失要講出八種不同句子", causes6)
         assert "完全沒有派發列" in causes6[0] and "沒有內容" not in causes6[0], causes6[0]
         assert "沒有內容" in causes6[3], causes6[3]      # 回了空（silent）
         assert causes6[0] != causes6[3], "「完全沒有派發列」與「回了空」不得共用同一句"
-        assert "NEED_EVIDENCE" in causes6[4], causes6[4]
+        assert "內容不足" in causes6[4], causes6[4]      # 有回覆但太薄（weak）
         assert "看門狗" in causes6[5], causes6[5]
+        assert "期限內回" in causes6[6] and causes6[6] != causes6[5], \
+            ("timeout 要自成一句，不得借用看門狗那句（兩者是不同的列）", causes6[6])
+        assert "NEED_EVIDENCE" in causes6[7], \
+            ("真實 status=need_evidence（無 outcome 欄）必須講得出「要更多證據」", causes6[7])
+        # 反向對照：真實存在、但刻意不映射的狀態要照原值走兜底，不得被近似成因吞掉
+        rwsU = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5) \
+            + [dict(row("codex", "drift_hunt", 6), status="snapshot_coverage_incomplete")]
+        runU, cwdU, _cU = case48("u-unmapped", rows=rwsU)
+        causeU = _seat_causes(cwdU, "drift", lambda t, d: True)
+        assert "不在本帳認識的成因清單內" in causeU and "snapshot_coverage_incomplete" in causeU, causeU
+        # 3.6b 記帳列不得冒充席位回報（真實 claude 臂把 billing_mode／arm_selfreport 排在最後一列，
+        #      舊實作照 rows[-1] 取就唸成「claude＝該臂回報 status=billing_mode」——把我們自己算的列
+        #      署在臂名下，同時蓋掉該臂真正的完成列。詞表與列序取自 C:/sle_speace 真實 log。）
+        baseF = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5)
+        casesF = {
+            # ① 該臂真正的失敗列在前、記帳列在後 → 要講出真正的失敗，不得講記帳列
+            "bookkeeping-after-fail": ([row("claude", "drift_hunt", 5.5, "unavailable"),
+                                        row("claude", "drift_hunt", 5.9, "billing_mode"),
+                                        row("claude", "drift_hunt", 5.95, "arm_selfreport")],
+                                       lambda c: "呼叫端起不來" in c and "該臂回報 status=billing_mode" not in c),
+            # ② 只有派發與記帳列 → 要明講沒有任何席位回報列，不得套一個臂的回報
+            "bookkeeping-only": ([row("claude", "drift_hunt", 5.5, "dispatch_start"),
+                                  row("claude", "drift_hunt", 5.9, "billing_mode")],
+                                 lambda c: "只有派發與記帳列" in c
+                                           and "claude＝該臂回報" not in c),
+            # ③ 反向對照（合法輸入）：合格完成列之後才補記帳列 → 仍要走到「有合格完成列」那條
+            "ok-then-bookkeeping": ([row("claude", "drift_hunt", 5.5, "ok"),
+                                     row("claude", "drift_hunt", 5.9, "billing_mode")],
+                                    lambda c: "合格完成列" in c),
+        }
+        for nmF, (extraF, judgeF) in casesF.items():
+            runV, cwdV, _cV = case48("v-" + nmF, rows=baseF + extraF)
+            causeV = _seat_causes(cwdV, "drift", lambda t, d: True)
+            assert judgeF(causeV), (nmF, causeV)
         throttle = next(c for c in causes6 if "rate_limit" in c)
         assert "重試" not in throttle and "--retry" not in throttle, ("限流那條不得給重試命令", throttle)
         # 限流成因要從 check 的輸出讀得到，不是只有內部函數講得爽
