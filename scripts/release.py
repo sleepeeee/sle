@@ -8,7 +8,7 @@
   python scripts/release.py install-hook      # 在本 repo 安裝 pre-commit：python scripts/release.py check --staged
   python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE]
                                               # 受控整合：fast-forward 檢查＋缺版時代配版號＋update-ref 帶舊值（compare-and-swap）
-  python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--home D] [--local D]
+  python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--rev <完整 SHA>] [--home D] [--local D]
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
                                               # （各 worktree 共用、不進版控；工作樹下的 .sle/release-state.json 是舊路徑殘留，沒人讀）
   python scripts/release.py status            # 已提交／遠端同步／已安裝／已載入／已實呼 五段狀態
@@ -228,8 +228,14 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
-    # 上限說明：技能長度契約不在這裡擋——它是 `release.py verify` 的出口（紅＝exit 1）。同一個判定不在整合閘門再做一份，
-    # 兩個入口遲早會漂；要擋發布就跑 verify，紅了不該 land。
+    # 技能長度契約在整合閘門也擋（2026-11-30 審查 R3-M05）。判準只有一份：呼叫 release_verify 那個純函式，
+    # 這裡不多寫一份規則（兩份遲早漂）。以前只有 verify 會紅，而 land 不查——「沒跑 verify 就 land」能把超標技能推出去。
+    # 上限：只擋「超標」與「關鍵段落判定不過」，不擋「這個 commit 讀不到該技能檔」——合成 repo（本檔 self-check 的
+    # tmp repo）本來就沒有 skills/<契約技能>/，缺檔由 verify 出口與 tree_problems 負責，這裡不複製第二份判準。
+    import release_verify
+    lp = [p for p in release_verify.length_contract_problems(cwd, rev=new) if "讀不到" not in p]
+    if lp:
+        return 2, "整合閘門不過（技能長度契約）：" + "；".join(lp)
     errs = tree_problems(cwd, new, old)
     if errs:
         return 2, "整合閘門不過：" + "；".join(errs)
@@ -556,6 +562,23 @@ def land_self_check() -> None:
         code, _ = land(main, "sy", no_pin_reason="selfcheck", _before_cas=lambda: (main / "skills" / "sy.md").write_text("髒", encoding="utf-8"))
         assert code == 4 and git("notes", "--ref=sle-land", "show", g("rev-parse", "main").stdout.strip(), cwd=main).returncode == 0, "L10i：同步失敗的 exit 4 也要有留痕"
         (main / "skills" / "sy.md").unlink(missing_ok=True); g("reset", "-q", "--hard", "HEAD")
+        # L10m：候選 commit 的技能超標，land 要自己擋下來（不能只靠「記得先跑 verify」這種口頭約定）。
+        #        只驗超標这一種紅：缺檔那類問題由 verify 出口負責，這裡故意不放行成紅，合成 repo 才測得下去。
+        main0 = g("rev-parse", "main").stdout.strip()
+        g("checkout", "-q", "-b", "fat")
+        (main / "skills" / "rigor").mkdir(parents=True, exist_ok=True)
+        (main / "skills" / "rigor" / "SKILL.md").write_text(
+            "# r\n## 核心\n" + "a" * 800 + "\n## 附錄\n" + "y" * 3000, encoding="utf-8", newline="\n")
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "超長技能")
+        g("checkout", "-q", "main")
+        code, msg = land(main, "fat", no_pin_reason="selfcheck")
+        assert code == 2 and "超過上限" in msg, f"L10m：超標技能的候選必須被 land 拒（得到 exit {code}：{msg}）"
+        assert g("rev-parse", "main").stdout.strip() == main0, "L10m：被拒的 land 不得移動 target"
+        g("branch", "-D", "fat")
+        d = main / "skills" / "rigor"          # checkout 回 main 後通常連目錄都沒了，留著時才清
+        if d.is_dir():
+            (d / "SKILL.md").unlink(missing_ok=True)
+            d.rmdir()
         # L10f：直接在 main 提交 dist 檔（工作樹＝tip）再推到「新遠端」：舊的 --root 寫法此時 diff 為空而放行
         (main / "skills" / "direct.md").write_text("d", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "direct")

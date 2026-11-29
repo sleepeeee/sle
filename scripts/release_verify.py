@@ -312,14 +312,18 @@ def _fresh(st: dict, version: str, commit: str) -> dict:
     return st
 
 
-def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home: Path, local: Path, record: bool = True) -> dict:
-    # 入口只解析一次 HEAD，之後版本、長度、L1、L2 全用同一個完整 SHA。
+def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home: Path, local: Path,
+               record: bool = True, rev: str | None = None) -> dict:
+    # 入口只解析一次 rev（預設 HEAD），之後版本、長度、L1、L2 全用同一個完整 SHA。
     # 各自傳 "HEAD" 時，中途有人在這個 repo commit 就會量到兩個提交（長度讀新的、L1 讀舊的），那不是不可變快照。
-    commit = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+    # rev 由呼叫端顯式傳入是 2026-11-30 審查 R3-M05：發布候選還沒 land 成 HEAD 之前也要能預檢同一份碼，
+    # 而且核驗身分（哪一版、哪一個 commit）要跟著結果一起交出去，產生端才不需要自己再猜一次。
+    commit = R.git("rev-parse", rev or "HEAD", cwd=cwd).stdout.strip()
     version = R.read_json(R.VERSIONED[0], cwd, commit)["version"]
     st = _fresh(load_state(), version, commit)
     roots = host_roots(version, home, local)
     out: dict = {}
+    out["_meta"] = {"commit": commit, "version": version, "rev": rev or "HEAD"}
     lp = length_contract_problems(cwd, rev=commit)  # 量要發布的那個 commit（與 l1／l2 同一個 rev），不是各宿主安裝副本、也不是本機工作樹；不進狀態檔（不是宿主）
     out["source"] = {"length": {"status": "ok" if not lp else "fail", "problems": lp}}
     for h in hosts:
@@ -403,9 +407,16 @@ def main(argv: list[str]) -> int:
         print(f"[release] --level 只接受 1、2、all（得到 {level!r}）；L3 實呼不由 verify 執行", file=sys.stderr)
         return 2
     hosts = [rest[i + 1] for i, a in enumerate(rest) if a == "--host" and i + 1 < len(rest)] or list(HOSTS)
-    res = run_verify(cwd, level, hosts, "--retry-failed" in rest, home, local)
+    rev = opt("--rev")   # 發布前預檢：拿候選 commit（還沒 land 成 HEAD）驗同一份碼，出口與正式 verify 同一個
+    res = run_verify(cwd, level, hosts, "--retry-failed" in rest, home, local, rev=rev)
     bad = 0
+    meta = res.get("_meta", {})
+    if meta:
+        print(f"[release] 核驗對象 {meta['version']}（{meta['commit'][:7]}，rev={meta['rev']}）"
+              + ("　← 這不是 HEAD，land 之後要再驗一次 HEAD" if meta["rev"] != "HEAD" else ""))
     for h, r in res.items():
+        if h == "_meta":
+            continue
         for k, v in r.items():
             ok = v["status"] == "ok"
             bad += not ok
@@ -424,7 +435,23 @@ def self_check() -> None:
     cwd = R.ROOT
     version = R.read_json(R.VERSIONED[0], cwd, "HEAD")["version"]
     global STATE
-    with tempfile.TemporaryDirectory() as tmp:
+
+    class _Tmp(tempfile.TemporaryDirectory):
+        """清 temp 目錄時把全域 STATE 一起指回原位（2026-11-30 審查 R3-m01）。
+
+        少了這個，中途任何 assert 變紅就會讓全域 STATE 留在一個已被刪掉的目錄裡；同一行程之後的
+        正式 verify 會把 L1／L2 證據寫進一個沒人讀的地方，`status` 則顯示全部尚未驗證。
+        """
+        keep: Path
+
+        def cleanup(self):
+            global STATE
+            STATE, self.keep = self.keep, STATE
+            super().cleanup()
+
+    t0 = _Tmp()
+    t0.keep = STATE
+    with t0 as tmp:
         t = Path(tmp)
         c0 = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
         for name, body, want_bad in (
@@ -450,7 +477,7 @@ def self_check() -> None:
                 shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
         run = lambda **k: run_verify(cwd, "all", list(HOSTS), k.get("retry", False), home, local)  # noqa: E731
         r = run()
-        assert all(v["status"] == "ok" for h, hr in r.items() if h != "source" for v in hr.values()), f"V1 乾淨安裝應全過：{r}"
+        assert all(v["status"] == "ok" for h, hr in r.items() if h not in ("source", "_meta") for v in hr.values()), f"V1 乾淨安裝應全過：{r}"
         # V1b 只守「run_verify 有沒有把來源長度契約原樣帶出來」（不另立輸出欄位）；rev 該不該是 HEAD 由 V12 守，別把這裡當成覆蓋
         src = length_contract_problems(cwd, rev="HEAD")
         assert r["source"]["length"]["status"] == ("fail" if src else "ok") and r["source"]["length"]["problems"] == src, f"V1b run_verify 要彙報來源樹長度契約：{r.get('source')}"
@@ -587,6 +614,36 @@ def self_check() -> None:
             ship(); RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")  # HEAD 合規（已提交），工作樹被改壞但沒提交
             rc, out = cli()
             assert rc == 0, f"V13 未提交的工作樹超標，不得把出貨驗證拖紅：{rc}\n{out}"
+
+            def cli2(*extra):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc2 = main(["verify", "--home", str(home2), "--local", str(local2), *extra])
+                return rc2, buf.getvalue()
+
+            # V13b 選項矩陣（2026-11-30 審查 R3-m01）：上面只走過預設全量，main 的選項解析從沒被測過。
+            rc, out = cli2("--host", "codex")
+            assert rc == 0 and not [l for l in out.splitlines() if l.startswith("[release] claude ")], \
+                f"V13b --host 沒過濾掉別的宿主：{out}"
+            rc, out = cli2("--level", "1")
+            assert rc == 0 and " codex loaded:" not in out, f"V13b --level 1 不該跑 L2：{out}"
+            rc, out = cli2("--level", "2")
+            assert rc == 0 and " codex installed:" not in out, f"V13b --level 2 不該跑 L1：{out}"
+            rc, out = cli2("--level", "nope")
+            assert rc == 2, f"V13b 不認識的 --level 必須 exit 2，不能默默當成 all：{rc}"
+            rc, out = cli2("--rev", "HEAD")
+            assert rc == 0 and "核驗對象" in out, f"V13b --rev 要能預檢並回報核驗身分：{rc}\n{out}"
+            # 全部宿主被狀態檔判 ok 時 --retry-failed 會整個跳過；那一瞬間只剩來源維撐 exit。
+            # 若那时候來源紅卻回 0，「只重試壞的」這條路就變成出貨驗證的假綠入口。
+            RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")
+            ship()                            # 把超標提交成 HEAD：先讓完整 verify 跑過一次，狀態檔才会有全綠的宿主
+            rc, out = cli()
+            assert rc == 1, f"V13b 基準（來源紅）要紅，否則 --retry-failed 那條測不到東西：{rc}\n{out}"
+            rc, out = cli2("--retry-failed")
+            assert rc == 1, f"V13b 宿主全被 --retry-failed 跳過時，來源維要獨自撐住 exit 1：{rc}\n{out}"
+            assert not [l for l in out.splitlines() if ": fail" in l and not l.startswith("[release] source")], \
+                f"V13b 此處必須是「真的全跳過」（無宿主級 fail 行），否則測的不是來源維撐場：{out}"
+            RIGOR.write_text(REAL, encoding="utf-8", newline="\n")
         finally:
             R.ROOT = keep
     print("[release_verify] self-check OK（V1–V13）")
