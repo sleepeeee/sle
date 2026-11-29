@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release import DIST_RE, git, git_bytes, gz, hash_blob  # noqa: E402
+from release import git, git_bytes, gz, hash_blob, is_distributable  # noqa: E402
 
 
 def sha(b: bytes) -> str:
@@ -53,6 +53,18 @@ def _git_class(cwd: Path, rev: str, rel: str) -> str:
     return "file" if mode == "100644" or mode == "100755" else ("link" if mode == "120000" else f"mode:{mode}")
 
 
+def _tree_mode(cwd: Path, rev: str, rel: str) -> str | None:
+    """提交裡這顆檔的**確切** Git mode（100644／100755／120000／160000）；該提交裡沒有它就回 None。
+
+    `_git_class` 把 100644 與 100755 一起收成 "file"（Windows 的 executable 位元讀不準，比它只會假紅），
+    但「存起來」不必跟著丢精度：pin 存確切 mode，verify 才分得出 644↔755 的翻轉——鉤子腳本被改成可執行、
+    或技能檔莫名其妙變成 755，blob 不變、sha256 查不出（第 7 輪審查 R7-M05）。
+    兩種形态不合并成一個欄位：`mode` 講工作樹/ tree 的粗形態，`git_mode` 講提交裡的確切 mode。
+    """
+    out = git("ls-tree", rev, "--", rel, cwd=cwd).stdout.strip()
+    return out.split(" ", 1)[0] if out else None
+
+
 def pin(cwd: Path, scope: list[str] | None = None) -> dict:
     base = git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
     files, excluded = {}, []
@@ -61,13 +73,15 @@ def pin(cwd: Path, scope: list[str] | None = None) -> dict:
             excluded.append(rel)
             continue
         p = cwd / rel
+        gm = _tree_mode(cwd, "HEAD", rel)  # 未追蹤檔在 HEAD 裡沒有 mode → None（比對時跳過，不猜）
         if p.is_file():
             data = p.read_bytes()
             oid = hash_blob(cwd, data)
-            files[rel] = {"sha256": sha(data), "blob": oid, "mode": _fs_class(p)}
+            files[rel] = {"sha256": sha(data), "blob": oid, "mode": _fs_class(p), "git_mode": gm}
         else:
-            files[rel] = {"sha256": "<deleted>", "blob": None, "mode": _fs_class(p)}
-    snap = sha("\n".join(f"{k}\0{v['sha256']}\0{v['mode']}" for k, v in sorted(files.items())).encode())
+            files[rel] = {"sha256": "<deleted>", "blob": None, "mode": _fs_class(p), "git_mode": gm}
+    snap = sha("\n".join(f"{k}\0{v['sha256']}\0{v['mode']}\0{v['git_mode']}"
+                         for k, v in sorted(files.items())).encode())
     return {"base": base, "files": files, "excluded": excluded, "snapshot": snap}
 
 
@@ -80,19 +94,22 @@ def verify(pin_file: Path, cwd: Path, rev: str | None = None, since: str | None 
         for rel in gz("diff", "--name-only", since or pf["base"], rev, cwd=cwd):
             b = git_bytes("show", f"{rev}:{rel}", cwd=cwd)
             cur[rel] = {"sha256": sha(b) if b is not None else "<deleted>",
-                        "mode": _git_class(cwd, rev, rel)}
+                        "mode": _git_class(cwd, rev, rel), "git_mode": _tree_mode(cwd, rev, rel)}
     else:
         cur = {}
         for rel in _dirty(cwd):
             p = cwd / rel
+            # 工作樹沒有「Git mode」這回事，退而取 HEAD 裡的那一份：pin 之後被 commit 成 755 也查得出來。
             cur[rel] = {"sha256": sha(p.read_bytes()) if p.is_file() else "<deleted>",
-                        "mode": _fs_class(p)}
+                        "mode": _fs_class(p), "git_mode": _tree_mode(cwd, "HEAD", rel)}
     swept = sorted(r for r in cur if r not in pinned)
     changed = sorted(r for r in cur if r in pinned and cur[r]["sha256"] != pinned[r]["sha256"])
     # 形態與內容分開比：mode-only 的改動（普通檔↔symlink）blob 不變，只比 sha256 查不出來。
     nomode = sorted(r for r in cur if r in pinned and not pinned[r].get("mode"))
     modediff = sorted(r for r in cur if r in pinned and pinned[r].get("mode")
                       and cur[r]["mode"] != pinned[r]["mode"])
+    gitmode = sorted(r for r in cur if r in pinned and pinned[r].get("git_mode") and cur[r].get("git_mode")
+                     and cur[r]["git_mode"] != pinned[r]["git_mode"])
     gone = sorted(r for r in pinned if r not in cur and pinned[r]["sha256"] != "<deleted>")
     probs = []
     if swept:
@@ -101,13 +118,16 @@ def verify(pin_file: Path, cwd: Path, rev: str | None = None, since: str | None 
         probs.append(f"審後內容已變 {changed[:6]}")
     if modediff:
         probs.append(f"審後檔案形態已變 {modediff[:6]}（內容沒變但已不是普通檔，或反過來）")
+    if gitmode:
+        probs.append(f"審後 Git 檔案模式已變 {gitmode[:6]}（例如 100644↔100755：blob 不變、sha256 查不出）")
     if nomode:
         probs.append(f"pin 沒綁檔案形態（0.8.187 之前的舊格式），證據不足，重新釘住 {nomode[:6]}")
     if gone:
         probs.append(f"審過的檔不在目標裡 {gone[:6]}")
-    delta = sorted(set(swept + changed + modediff + nomode + gone))
+    delta = sorted(set(swept + changed + modediff + gitmode + nomode + gone))
     return {"ok": not probs, "problems": probs, "delta": delta,
-            "needs_incremental_review": any(DIST_RE.match(f) for f in delta), "snapshot": pf["snapshot"]}
+            # 判準與 land／pre-push 同一份：只改 manifest 也算動到分發內容，得要求補審（第 7 輪審查 R7-C01）。
+            "needs_incremental_review": any(is_distributable(f) for f in delta), "snapshot": pf["snapshot"]}
 
 
 def self_check() -> None:
@@ -162,6 +182,40 @@ def self_check() -> None:
         r = verify(pfm, repo, rev=c)
         assert not r["ok"] and r["delta"] == ["skills/m.md"] and "形態" in " ".join(r["problems"]), \
             f"mode-only 改動必須被抓到：{r}"
+        # R7-M05（第 7 輪審查）：上面那條抓的是「普通檔↔symlink」；`_git_class` 把 100644 與 100755 都收成
+        #        "file"，所以 644↔755 翻轉（hook 腳本變成可執行、技能檔莫名拿到執行位）兩關都查不出——
+        #        blob 不變、sha256 不變。pin 現在另存提交裡的確切 mode（`git_mode`，與粗形態分开存，不合并）。
+        #        走真實流程：改一支已追蹤的腳本 → 拍 pin（此時 HEAD 裡是 100644）→ 提交。
+        #        一正一反：①照樣 100644 提交 → 必須 ok（少了這條，「比 git_mode」寫成永真也能全綠）
+        #                  ②同 blob 改 100755 提交 → 必須紅在「Git 檔案模式」
+        (repo / "scripts" / "h.py").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        g("add", "--", "scripts/h.py")
+        g("commit", "-q", "--only", "-m", "hook 100644", "--", "scripts/h.py")
+        (repo / "scripts" / "h.py").write_text("#!/bin/sh\necho hi2\n", encoding="utf-8")  # 本輪要改的就是這支
+        pfh = repo.parent / "pin-hook.json"
+        pfh.write_text(json.dumps(pin(repo, scope=["scripts"])), encoding="utf-8")
+        got_mode = json.loads(pfh.read_text(encoding="utf-8"))["files"]["scripts/h.py"]["git_mode"]
+        assert got_mode == "100644", f"已追蹤的腳本要把提交裡的確切 mode 釘下來（得到 {got_mode!r}）"
+        oidh = git("hash-object", "-w", "--stdin", cwd=repo, input="#!/bin/sh\necho hi2\n").stdout.strip()
+
+        def _commit_hook(mode: str, msg: str) -> str:
+            with tempfile.TemporaryDirectory() as itmp2:
+                env2 = {"GIT_INDEX_FILE": str(Path(itmp2) / "index")}
+                git("read-tree", "HEAD", cwd=repo, env=env2)
+                git("update-index", "--add", "--cacheinfo", f"{mode},{oidh},scripts/h.py", cwd=repo, env=env2)
+                tree = git("write-tree", cwd=repo, env=env2).stdout.strip()
+            return git("commit-tree", tree, "-p", "HEAD", "-m", msg, cwd=repo).stdout.strip()
+
+        c6 = _commit_hook("100644", "照樣 644")
+        assert git("ls-tree", c6, "--", "scripts/h.py", cwd=repo).stdout.startswith("100644")
+        assert verify(pfh, repo, rev=c6)["ok"], "內容與模式都沒變就必須放行（正向對照）"
+        c7 = _commit_hook("100755", "同內容改成 755")
+        assert git("ls-tree", c7, "--", "scripts/h.py", cwd=repo).stdout.startswith("100755"), "反例沒做成 755"
+        assert sha(git_bytes("show", f"{c7}:scripts/h.py", cwd=repo)) == sha(
+            git_bytes("show", f"{c6}:scripts/h.py", cwd=repo)), "反例必須是 mode-only（blob 要相同）"
+        r = verify(pfh, repo, rev=c7)
+        assert not r["ok"] and r["delta"] == ["scripts/h.py"] and "Git 檔案模式" in " ".join(r["problems"]), \
+            f"644→755 的 mode-only 改動必須被抓到：{r}"
         old = json.loads(pfm.read_text(encoding="utf-8"))
         for v in old["files"].values():
             v.pop("mode", None)

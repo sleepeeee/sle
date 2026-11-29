@@ -673,7 +673,7 @@ def self_check() -> None:
             rc, out = cli2("--rev", "HEAD")    # 只測「選項被解析、會回報身分」；真正的預檢（不同 SHA、不動狀態檔）在 V13c
             assert rc == 0 and "核驗對象" in out, f"V13b --rev 要能預檢並回報核驗身分：{rc}\n{out}"
             # 全部宿主被狀態檔判 ok 時 --retry-failed 會整個跳過；那一瞬間只剩來源維撐 exit。
-            # 若那时候來源紅卻回 0，「只重試壞的」這條路就變成出貨驗證的假綠入口。
+            # 若那時候來源紅卻回 0，「只重試壞的」這條路就變成出貨驗證的假綠入口。
             RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")
             ship()                            # 把超標提交成 HEAD：先讓完整 verify 跑過一次，狀態檔才会有全綠的宿主
             bloated = R.git("rev-parse", "HEAD", cwd=e).stdout.strip()

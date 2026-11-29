@@ -40,6 +40,29 @@ MARKETPLACE = ".claude-plugin/marketplace.json"
 DIST_RE = re.compile(r"^((skills|scripts|hooks|prompts|templates|commands|agents)/|hooks\.json$)")
 SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，網頁 ChatGPT 席位依政策派發）、連帶影響掃描（drift-hunt）、"
            "實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。")
+# 四份 manifest、marketplace 與 .mcp.json 也會被宿主載入，所以同屬「可分發變更」（第 7 輪審查 R7-C01：
+# 以前 land 只比 DIST_RE、pre-push 比的是寬集合，於是「只改 manifest」或「把腳本改名搬出 skills/」
+# 讓 land 認為沒動分發檔、不要求審查釘，而 pre-push 那邊才算它——同一件事兩套判準遲早漂）。
+DIST_EXTRA = VERSIONED + (MARKETPLACE, ".mcp.json")
+
+
+def is_distributable(path: str) -> bool:
+    """一顆路徑算不算「會分發給宿主的內容」——唯一判準，五個入口共用（land、tree_problems、
+    check_commit、預檢、check_push）。呼叫者給的是 Git 相對路徑（正斜線、無前導 `./`）。"""
+    return bool(DIST_RE.match(path)) or path in DIST_EXTRA
+
+
+def changed_distributable_paths(cwd: Path, base: str, rev: str) -> tuple[list[str], str | None]:
+    """base..rev 的可分發變更集合。回 `(檔案清單, 錯誤訊息)`；錯誤非 None 時清單不可信，呼叫端必須 fail-closed。
+
+    為什麼用 `--no-renames`：改名搬檔在預設的rename 判定下只列新路徑，把 `scripts/x.py` 搬到 `docs/`
+    就「看不見」舊路徑被刪；`--no-renames` 拆成「舊路徑刪除＋新路徑新增」，兩邊都進集合。
+    為什麼要把 git 的 exit code 帶出來：`git diff` 失敗時回空清單＝「沒動分發檔」＝放行，那正是假綠。
+    """
+    r = git("diff", "--name-only", "--no-renames", base, rev, cwd=cwd)
+    if r.returncode != 0:
+        return [], f"`git diff {base[:7]}..{rev[:7]}` 失敗（exit {r.returncode}：{r.stderr.strip()[:120]}）"
+    return [f for f in r.stdout.splitlines() if f and is_distributable(f)], None
 
 
 def describe(version: str) -> str:
@@ -166,10 +189,10 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
             if d != describe(version):
                 out.append(f"{rel} 的 description 不是 release.py 生成的值（請跑 `python scripts/release.py bump`）")
                 break
-    diff = gz("diff", "--cached" if staged else "HEAD", "--name-only", cwd=cwd)
+    diff = gz("diff", "--cached" if staged else "HEAD", "--name-only", "--no-renames", cwd=cwd)
     if not staged:
         diff += gz("ls-files", "--others", "--exclude-standard", cwd=cwd)
-    changed = [f for f in diff if DIST_RE.match(f)]
+    changed = [f for f in diff if is_distributable(f)]
     head_r = git("show", f"HEAD:{VERSIONED[0]}", cwd=cwd)
     if changed and head_r.returncode == 0:
         head = json.loads(head_r.stdout)["version"]
@@ -180,8 +203,8 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
 
 
 def check_commit(rev: str, cwd: Path = ROOT) -> list[str]:
-    files = gz("show", "--name-only", "--format=", rev, cwd=cwd)
-    changed = [f for f in files if DIST_RE.match(f)]
+    files = gz("show", "--name-only", "--no-renames", "--format=", rev, cwd=cwd)
+    changed = [f for f in files if is_distributable(f)]
     if not changed or git("rev-parse", "--verify", "-q", f"{rev}^", cwd=cwd).returncode != 0:
         return []
     try:
@@ -201,7 +224,9 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
     for rel in VERSIONED + (MARKETPLACE,):
         if any(d != describe(version) for d in descriptions(rel, read_json(rel, cwd, rev))):
             out.append(f"{rel} 的 description 不是 release.py 生成的值")
-    changed = [f for f in gz("diff", "--name-only", base, rev, cwd=cwd) if DIST_RE.match(f)]
+    changed, err = changed_distributable_paths(cwd, base, rev)
+    if err:
+        out.append(f"讀不出 base..rev 的可分發變更集合：{err}（查不了就是查不了，不放行）")
     base_v = read_json(VERSIONED[0], cwd, base)["version"]
     if vtuple(version) < vtuple(base_v):
         out.append(f"版號 {version} 低於 target 的 {base_v}（版號必須單調遞增，連只改文件的整合也一樣）")
@@ -237,6 +262,40 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
     return r.stdout.strip()
 
 
+def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
+    """自動補版必須只是「形式轉換」——審查釘驗的是 work，補出來的 new 若還改了別的，等於未審內容搭這班車進 main。
+
+    查兩件事（第 7 輪審查 R7-M05）：
+    ① `work..new` 只准出現四份 manifest 與 marketplace，別的路徑一個都不准出現；
+    ② 每檔剥掉 `version`／`description`（marketplace 連 `plugins[*].description` 一起）後兩份 JSON 必須逐鍵相同。
+    讀不起來也算問題：讀不到就不知道改了什麼，不能當成沒改（fail closed）。
+    """
+    r = git("diff", "--name-only", "--no-renames", work, new, cwd=cwd)
+    if r.returncode != 0:
+        return [f"讀不出 work..new 的變更集合（exit {r.returncode}：{r.stderr.strip()[:120]}）"]
+    allowed = VERSIONED + (MARKETPLACE,)
+    out = []
+    extra = [f for f in r.stdout.splitlines() if f and f not in allowed]
+    if extra:
+        out.append(f"補版提交動到版號檔以外的檔案 {extra[:5]}")
+
+    def _sans(d: dict) -> dict:
+        keep = {k: v for k, v in d.items() if k not in ("version", "description")}
+        if isinstance(keep.get("plugins"), list):
+            keep["plugins"] = [{k: v for k, v in p.items() if k != "description"} for p in keep["plugins"]]
+        return keep
+
+    for rel in allowed:
+        try:
+            a, b = read_json(rel, cwd, work), read_json(rel, cwd, new)
+        except (SystemExit, ValueError, OSError) as e:
+            out.append(f"{rel} 在補版前後讀不起來（{type(e).__name__}）：查不了就是查不了")
+            continue
+        if _sans(a) != _sans(b):
+            out.append(f"{rel} 動到 version／description 以外的欄位")
+    return out
+
+
 def _checked_out_at(cwd: Path, target: str) -> Path | None:
     cur = None
     for line in git("worktree", "list", "--porcelain", cwd=cwd).stdout.splitlines():
@@ -263,7 +322,10 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
         return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
-    changed = [f for f in gz("diff", "--name-only", old, work, cwd=cwd) if DIST_RE.match(f)]
+    changed, err = changed_distributable_paths(cwd, old, work)
+    if err:
+        # 讀不出來就當「動到了」處理：這裡回空清單會被當成「沒動分發檔」而免掉審查釘，那是假綠。
+        return 2, f"讀不出可分發變更集合：{err}"
     if no_pin_reason is not None and (not no_pin_reason.strip() or no_pin_reason.startswith("--")):
         return 2, "--no-review-pin 需要一句理由（不能空白或是別的選項）"
     if changed and not pin and not no_pin_reason:  # 可分發檔變更必須有審查釘；旁路要明說理由
@@ -277,6 +339,10 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
+        # 審查釘核驗的是 work；自動補版出來的 new 是「第二顆 commit」，不查就等於讓未審內容搭班車（R7-M05）。
+        bp = bump_only_problems(cwd, work, new)
+        if bp:
+            return 2, f"自動補版越界（審查釘驗的是 {work[:7]}，補出 {new[:7]}）：" + "；".join(bp)
     # 技能長度契約在整合閘門也擋（2026-11-30 審查 R3-M05）。判準只有一份：呼叫 release_verify 那個純函式，
     # 這裡不多寫一份規則（兩份遲早漂）。以前只有 verify 會紅，而 land 不查——「沒跑 verify 就 land」能把超標技能推出去。
     # 2026-11-30 審查 R4-C01：以前這裡用 `"讀不到" not in p` 放掉缺檔，註解還宣稱「缺檔由 tree_problems 負責」——
@@ -307,7 +373,9 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={hashlib.sha256(Path(pin).read_bytes()).hexdigest()[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
-    nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}", new, cwd=cwd)
+    # 自動補版時留痕要寫出「審查原本驗的是哪顆」：不然事後只看到 new，查不出它前面還有沒有別人動過（R7-M05）。
+    conv = "" if new == work else f"; reviewed={work}"
+    nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}{conv}", new, cwd=cwd)
     # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。留痕失敗也要照樣同步，否則工作樹停在舊樹、下次提交會還原這次整合
     sync_bad = bool(wt) and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
     msgs = []
@@ -318,7 +386,8 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if msgs:
         return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
     _record_support_after_land(cwd, new)
-    return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}）"
+    conv_msg = "" if new == work else f"；審查釘驗 {work[:7]}，自動補版為 {new[:7]}"
+    return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}{conv_msg}）"
 
 
 def _record_support_after_land(cwd: Path, commit: str) -> None:
@@ -366,7 +435,7 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
             if r.returncode != 0:  # 比不出範圍（例如遠端 sha 本機沒有）：fail closed，不放行
                 errs.append(f"無法比對推送範圍 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]}（{r.stderr.strip()[:80]}）；先 fetch；SHA-256 repo 不適用本守門，請用 SLE_ALLOW_UNLANDED_PUSH 明寫理由")
                 break
-            files = [f for f in r.stdout.split("\0") if f and (DIST_RE.match(f) or f in VERSIONED or f in (MARKETPLACE, ".mcp.json"))]  # manifest 與 .mcp.json 也會被宿主載入
+            files = [f for f in r.stdout.split("\0") if f and is_distributable(f)]  # 判準只有一份（第 7 輪審查 R7-C01）
             if not files:
                 break
             note = git("notes", "--ref=sle-land", "show", cur, cwd=cwd)
@@ -671,14 +740,15 @@ def land_self_check() -> None:
         assert base_probs == [], f"L10m 收尾：基準 main 的契約技能必須零問題（否則後續紅案例分不清誰缺），實際 {base_probs}"
         BODIES = _min_skill_files()
 
-        def mut_commit(case: str, ops: list[tuple[str, str, str, str | None]]) -> str:
-            """在 main 之上用 plumbing 造一個變異提交並回傳 SHA，全程不動工作樹與 index 以外的東西。
+        def mut_commit(case: str, ops: list[tuple[str, str, str, str | None]],
+                       parent: str | None = None) -> str:
+            """在 main（或給定的 parent）之上用 plumbing 造一個變異提交並回傳 SHA，全程不動工作樹與 index。
 
             ops 每條是 (op, 路徑, Git 模式, 內容)；op=="rm" 時內容忽略。
             Windows 的工作樹連 symlink 都未必建得出來，而 land 讀的是 commit（ls-tree／show），
             用 index＋commit-tree 才把「symlink 模式的技能檔」這種非法 tree 真的造出來。
             """
-            parent = g("rev-parse", "main").stdout.strip()
+            parent = parent or g("rev-parse", "main").stdout.strip()
             # 變異用暫存 index（GIT_INDEX_FILE），絕不拿 repo 的真實 index 當草稿：`read-tree <tree>` 為新條目
             # 寫的 stat 是零，之後 land 的同步守門 `read-tree -m -u -n old new` 會報
             # 「Entry '...' not uptodate. Cannot merge.」（2026-11-30 實測紅在 L10r 就是這個），
@@ -725,6 +795,92 @@ def land_self_check() -> None:
             assert g("rev-parse", "main").stdout.strip() == m0, f"{case}：被拒的 land 不得移動 target"
             g("branch", "-f", "miss", m0)  # 不 read-tree 還原真實 index，理由見 mut_commit 註解
         g("branch", "-D", "miss")
+        # L10s／L10t／L10u（2026-11-30 第 7 輪審查 R7-C01）：「什麼算動到可分發內容」只准有一份判準。
+        #        以前 land 只比 DIST_RE、pre-push 比的是寬集合，於是「把腳本改名搬出 scripts/」或「只改 manifest」
+        #        讓 land 判定「沒動分發檔」：既不要求審查釘，還蓋上 no-dist 留痕，未審內容就此一路放行到推送。
+        #        三條紅案例各自都必須在**未提供 pin** 時被拒，而且不得留下 no-dist 留痕（留痕與事實不符就是假綠）。
+        #        L10v 是正向對照：只改文件（含改名）必須照常放行，證明判準沒有寬到把不發的東西也擋下來。
+        # 基準要先讓 main 真的擁有那支腳本：`old..work` 是「相對 target 的淨變更」，
+        #        若加入與搬走都发生在候選那側，淨diff 就只剩 docs/（老實結果，不是繞過）。真實事故形狀是
+        #        「已發布的腳本被改名搬出去」，所以基準檔必須在 main 那一側。
+        (main / "scripts").mkdir(exist_ok=True)
+        (main / "scripts" / "tool.py").write_text("print(1)\n", encoding="utf-8")
+        g("add", "--", "scripts/tool.py")
+        g("commit", "-q", "--no-verify", "-m", "基準：一支已發布的分發腳本")
+        base183 = g("rev-parse", "main").stdout.strip()
+        mv1 = mut_commit("L10s 變異：把腳本改名搬到 docs/",
+                         [("rm", "scripts/tool.py", "100644", None), ("add", "docs/tool.py", "100644", "print(1)\n")])
+        mj = json.loads(g("show", "main:plugin.json").stdout)
+        mjc = json.loads(g("show", f"main:{VERSIONED[0]}").stdout)
+        mf1 = mut_commit("L10t 變異：只改根 manifest",
+                         [("add", "plugin.json", "100644",
+                           json.dumps({**mj, "description": mj.get("description", "") + "（未審）"},
+                                      ensure_ascii=False))])
+        # L10u 刻意挑 VERSIONED[0]（land 拿來比對版號的那一份）：判準若漏掉它，land 除了免掉審查釘，
+        #        還會連「動到分發檔卻沒升版」的檢查一起跳過——no-dist 留痕就此與事實不符。
+        mf2 = mut_commit("L10u 變異：只改版號來源 manifest",
+                         [("add", VERSIONED[0], "100644",
+                           json.dumps({**mjc, "description": mjc.get("description", "") + "（未審）"},
+                                      ensure_ascii=False))])
+        pv1 = mut_commit("L10v 對照：只在 docs/ 加檔並改名",
+                         [("add", "docs/a.md", "100644", "a\n"), ("add", "docs/b.md", "100644", "a\n")])
+        r7refs = []
+        for case, ref, sha_c in (("L10s 腳本搬出分發目錄", "r7mv", mv1),
+                                 ("L10t 只改根 manifest", "r7mf", mf1),
+                                 ("L10u no-dist 留痕與事實不符", "r7nd", mf2)):
+            g("branch", "-f", ref, sha_c)
+            r7refs.append(ref)
+            code, msg = land(main, ref)  # 故意不給 pin，也不給旁路理由
+            assert code == 2 and "review-pin" in msg, (
+                f"{case}：動到可分發內容卻沒給 pin，land 必須拒（得到 exit {code}：{msg}）")
+            assert g("rev-parse", "main").stdout.strip() == base183, f"{case}：被拒的 land 不得移動 target"
+            assert git("notes", "--ref=sle-land", "show", sha_c, cwd=main).returncode != 0, (
+                f"{case}：被誤判為「沒動分發檔」的 commit 不得拿到 no-dist 留痕（那是與事實不符的放行憑證）")
+        g("branch", "-D", *r7refs)
+        g("branch", "-f", "r7doc", pv1)
+        code, msg = land(main, "r7doc")  # 正向對照：同樣沒給 pin，純文件變更必須放行
+        assert code == 0, f"L10v：只改 docs/ 不該要求審查釘（判準過窄會假綠、過寬會誤擋）：exit {code}：{msg}"
+        assert git("notes", "--ref=sle-land", "show", pv1, cwd=main).stdout.startswith("no-dist"), (
+            "L10v：真正沒動分發檔的 land 才應該蓋 no-dist 留痕")
+        g("reset", "-q", "--hard", base183)
+        g("branch", "-D", "r7doc")
+        assert g("rev-parse", "main").stdout.strip() == base183, "L10v 收尾：target 必須回到基準"
+        assert g("status", "--porcelain").stdout.strip() == "", \
+            f"L10s–L10v 收尾：工作樹必須回到乾淨，實際 {g('status', '--porcelain').stdout[:220]!r}"
+        # L10w／L10x（2026-11-30 第 7 輪審查 R7-M05）：pin 核驗的是 work，land 之後可能再自動補出一顆 new。
+        #        那顆 new 必須只是「改版號與描述」的形式轉換，否則未審內容就搭著補版進 main。
+        #        L10w 是正向對照（正常補版要放行，且留痕寫得出審查原本驗的是哪顆）；
+        #        L10x 注入一顆越界的補版（順手改一支技能檔），整合必須被拒、target 不得移動。
+        def _bad_bump(c: Path, w: str, bv: str) -> str:
+            mj_w = json.loads(git("show", f"{w}:{VERSIONED[0]}", cwd=c).stdout)
+            return mut_commit("越界補版", [("add", VERSIONED[0], "100644",
+                                           json.dumps({**mj_w, "version": "9.9.1"}, ensure_ascii=False)),
+                                          ("add", "skills/a.md", "100644", "搭補版進 main\n")], parent=w)
+        for case, bump_impl, want_code, want_kw in (
+                ("L10w 正常補版", _bump_commit, 0, ""),
+                ("L10x 補版順手改技能檔", _bad_bump, 2, "補版越界"),
+        ):
+            cand = mut_commit(f"{case} 候選（沒升版）", [("add", "skills/bb.md", "100644", "x\n")])
+            g("branch", "-f", "bumpc", cand)
+            saved_bump = globals()["_bump_commit"]
+            globals()["_bump_commit"] = bump_impl  # land 呼叫的是模組層函式，故障注入就在這裡
+            try:
+                code, msg = land(main, "bumpc", no_pin_reason="selfcheck")
+            finally:
+                globals()["_bump_commit"] = saved_bump
+            assert code == want_code and want_kw in msg, \
+                f"{case}：期望 exit {want_code} 且訊息含「{want_kw}」，得到 exit {code}：{msg}"
+            tip = g("rev-parse", "main").stdout.strip()
+            if want_code == 0:
+                nt = git("notes", "--ref=sle-land", "show", tip, cwd=main).stdout
+                assert f"reviewed={cand}" in nt, f"{case}：補版後的留痕要寫出審查原本驗的是哪顆（{nt}）"
+                assert "自動補版為" in msg, f"{case}：回報要講出補版前後兩顆 SHA（{msg}）"
+                g("reset", "-q", "--hard", base183)
+            else:
+                assert tip == base183, f"{case}：被拒的 land 不得移動 target（{tip[:7]}≠{base183[:7]}）"
+        g("branch", "-D", "bumpc")
+        assert g("status", "--porcelain").stdout.strip() == "", \
+            f"L10w/L10x 收尾：工作樹必須回到乾淨，實際 {g('status', '--porcelain').stdout[:220]!r}"
         # L10r（第 5 輪補證 E3「契約表縮減」）：把上限調高，同一份超標技能就必須被放過。
         #        這條驗的是「land 讀的確實是 release_verify.LENGTH_CONTRACTS 這一份表」，不是另一個常數；
         #        上限：**不防**候選自己改表（改表等於改判準），那一環由審查 pin 覆蓋 release_verify.py 把關。

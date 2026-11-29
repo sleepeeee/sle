@@ -2191,6 +2191,36 @@ def _self_check() -> int:
                 return _sup(man=alias / _R.VERSIONED[0], file=str(alias / "x" / "contract.md"),
                             file_sha256=hashlib.sha256(good.read_bytes()).hexdigest())
 
+            def _linked_file_itself():
+                """第 7 輪審查 R7-M01：原紀錄一個欄位都不動，只把**被驗的契約檔本身**换成指向根外的 junction，
+                兩頭內容逐位元組相同。舊寫法是 is_file＋read_bytes，會跟著連結讀到 evil4 那份，
+                摘要比過、位置關（邏輯路徑）也過；現在必須紅在「這一路徑上有連結」。"""
+                real = Path(d) / "rootD"
+                (real / "x").mkdir(parents=True, exist_ok=True)
+                f = real / "x" / "contract.md"
+                f.write_bytes(good.read_bytes())
+                man = _manifest(beside=real)
+                evil = Path(d) / "evil4"
+                evil.mkdir(parents=True, exist_ok=True)
+                (evil / "contract.md").write_bytes(good.read_bytes())
+                rec = _sup(man=man, file=str(f), file_sha256=hashlib.sha256(good.read_bytes()).hexdigest())
+                f.unlink()  # 名字佔著就建不起 junction（mklink 回「檔案已存在」）
+                _mklink(f, evil)
+                return rec
+
+            def _linked_file_parent():
+                """同上，但連結頂在**父目錄**上（rootE/y → evil5），檔案自己仍是普通檔。
+                這條測的是「根以下每一層都要查」，只查檔案本身等於半條路沒驗。"""
+                real = Path(d) / "rootE"
+                real.mkdir(parents=True, exist_ok=True)
+                evil = Path(d) / "evil5"
+                evil.mkdir(parents=True, exist_ok=True)
+                (evil / "contract.md").write_bytes(good.read_bytes())
+                rec = _sup(man=_manifest(beside=real), file=str(real / "y" / "contract.md"),
+                           file_sha256=hashlib.sha256(good.read_bytes()).hexdigest())
+                _mklink(real / "y", evil)
+                return rec
+
             # 「缺件」要放在受保護目錄裡的一個不存在的檔名：放在目錄外會被先判成「從別處指進來」，
             # 那是 unknown（另一種成因），就測不到缺件這條路了。
             NONE_SUP, NONE_REC = (str(QR / "support" / "no-such-record.json"),
@@ -2251,6 +2281,13 @@ def _self_check() -> int:
                     # 一律拒連結會把它擋死（那種守門太窄，跟沒有守門一樣不可信）。
                     ("整顆安裝根用別名挂出（合法）", lambda: (_root_alias(), _gr()), "claude", "ok", "宿主 claude",
                      ("位元組不同", "效期已過", "已被撤回", "要補的是", "連結")),
+                    # 第 7 輪審查 R7-M01：位置守門當時只擋「manifest 那一側」的連結，被驗契約這一側仍是
+                    # is_file＋read_bytes。下面兩列把契約檔本身與它的父目錄各自换成同內容連結，
+                    # 紀錄完全不動——舊寫法兩列都會得到 ok（摘要量的是連結那頭，邏輯路徑又合法）。
+                    ("被驗契約本身是連結", lambda: (_linked_file_itself(), _gr()), "claude", "incompatible",
+                     "連結", ("宿主 claude", "蓋掉", "效期已過", "已被撤回", "要補的是")),
+                    ("被驗契約父目錄是連結", lambda: (_linked_file_parent(), _gr()), "claude", "incompatible",
+                     "連結", ("宿主 claude", "蓋掉", "效期已過", "已被撤回", "要補的是")),
                     # 自報 ok 的另一條路：紀錄自己決定「驗哪份檔」。誘餌檔配自己的 sha 過去就會得到 ok，
                     # 等於不用任何宿主簽核也能把這維填綠；所以被驗檔的 bytes 必須等於隨版契約。
                     ("誘餌副本（內容自己編）", lambda: (_decoy(), _gr()), "claude", "incompatible", "位元組不同",
@@ -4453,23 +4490,15 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     if host is not None and rec["host"] != host:
         return "incompatible", (f"{label}是宿主 {str(rec['host'])[:20]} 的，呼叫端問的是 {host}；"
                                 "一份宿主紀錄不得共用給四個宿主")
-    target = Path(rec["file"])
-    if not target.is_file():
-        return "incompatible", (f"{label}要驗的檔不存在（file={str(rec['file'])[:80]}）；"
-                                "處置是在現行檔重跑 verify_command")
-    try:
-        live = hashlib.sha256(target.read_bytes()).hexdigest()
-    except OSError:
-        return "unknown", f"{label}要驗的檔讀不起來：{str(rec['file'])[:80]}（不猜它有沒有被改過）"
-    if not hmac.compare_digest(live, str(rec["file_sha256"]).lower()):
-        return "incompatible", (f"{label}所載摘要與現行檔不符（紀錄 {str(rec['file_sha256'])[:16]}…"
-                                f"｜現算 {live[:16]}…）；處置是在現行檔重跑 verify_command")
+    import release as _R  # 延後 import：安裝根推導與兩檔讀取判準都只有一份正本（第 7 輪審查 R7-M01）
     # 安裝處那份 manifest（R4-M03 加入，第 5 輪 R5-M01／M02 把它從「有就比」補成**必要維**）：
     # agy 的安裝路徑不含版號（release_verify.host_roots），四個版本共用同一個目錄，而隨版契約檔常常
     # 逐位元組相同——只比契約檔，「上版的綠燈」在裝了別版之後讀起來依舊 ok。
     # 第 5 輪審查 R5-M01 點名的升級漏洞就是「缺席就跳過」：不寫這兩欄等於永久免驗跨版偵測。
     # 現在四件事缺一不可：① 兩欄成對存在（舊格式一律 unknown，要重簽）② 型別與 64 位 hex ③
     # 路徑由 file 推出來（產生者從同一安裝根寫這兩檔），不接受自報的任意路徑 ④ 必須是普通檔且有讀取上限。
+    # 第 7 輪審查 R7-M01 把順序改成「先定邏輯安裝根，再讀兩檔」：根沒定下來之前，「被驗檔」根本沒有
+    # 「根內／根外」的意義，先讀它無從判斷該不該信它的內容。
     mf, ms = rec.get("manifest_file"), rec.get("manifest_sha256")
     if not mf or not ms:
         return "unknown", (f"{label}的安裝 manifest 兩欄不齊（缺 "
@@ -4479,7 +4508,7 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     if not isinstance(mf, str) or not isinstance(ms, str) or not _SHA256_HEX.fullmatch(ms.strip().lower()):
         return "unknown", (f"{label}的 manifest 兩欄畸形（manifest_sha256 要 64 位十六進位，現 {str(ms)[:24]!r}）；"
                            f"畸形紀錄查不了（{path.as_posix()}），不猜它想表達什麼")
-    import release as _R  # 延後 import：安裝處 manifest 的相對路徑與讀取判準都只有一份正本
+    target = Path(rec["file"])
     man = Path(mf)
     rel = _R.VERSIONED[0]
     # 產生者從同一個安裝根寫這兩檔：manifest 在根下的 release.VERSIONED[0]，被驗檔在那個根底下某處
@@ -4497,6 +4526,23 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
         return "incompatible", (f"{label}的 manifest 不在被驗檔所屬的安裝根下（紀錄 {str(mf)[:80]}；"
                                 f"應為被驗檔某層祖先目錄下的 {rel}）；指向另一宿主安裝處或"
                                 "根外連結的紀錄不構成該宿主的支援，處置是在現行安裝處重跑 verify_command 再重簽")
+    # 被驗的契約檔本身也走同一支判準（第 7 輪審查 R7-M01）：以前是 is_file＋read_bytes，於是
+    # 「把契約檔做成指向根外的 junction」或「把它上層目錄换成同內容的連結」兩關一起通過——
+    # read_bytes 跟著連結走出安裝根，摘要量的是攻擊者那頭的內容，邏輯路徑看起來卻完全合法。
+    st, tgt_bytes, why_t = _R.read_install_file(root, target.relative_to(root).as_posix())
+    if st == "link":
+        return "incompatible", (f"{label}的被驗契約這一路徑上有連結（{why_t}）；"
+                                "長度與摘要量的是連結那頭的內容，不接受，"
+                                "處置是在現行安裝處重跑 verify_command 再重簽")
+    if st == "missing":
+        return "incompatible", (f"{label}要驗的檔不存在（file={str(rec['file'])[:80]}）；"
+                                "處置是在現行檔重跑 verify_command")
+    if st != "ok":
+        return "unknown", f"{label}要驗的檔讀不起來：{why_t}（不猜它有沒有被改過）"
+    live = hashlib.sha256(tgt_bytes).hexdigest()
+    if not hmac.compare_digest(live, str(rec["file_sha256"]).lower()):
+        return "incompatible", (f"{label}所載摘要與現行檔不符（紀錄 {str(rec['file_sha256'])[:16]}…"
+                                f"｜現算 {live[:16]}…）；處置是在現行檔重跑 verify_command")
     st, man_bytes, why = _R.read_install_file(root, rel)
     if st == "link":
         return "incompatible", (f"{label}的安裝 manifest 這一路徑上有連結（{why}）；"
@@ -4512,11 +4558,21 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
         # 紀錄不能自己決定「驗哪份檔」：被驗檔的位元組必須等於本機這份隨版契約，否則自己寫一份 JSON
         # 配一份內容自己編的誘餌檔就能自報 ok（2026-11-29 取證）。比內容不比路徑——合法紀錄指的本來就是
         # 該宿主安裝處那份副本（正本 records.example/support-claude.json），比路徑會讓合法紀錄永久不可達。
-        try:
-            want = hashlib.sha256(Path(contract_path).read_bytes()).hexdigest()
-        except OSError:
-            return "unknown", (f"{label}要對的隨版契約讀不起來（{str(contract_path)[:80]}）；"
+        # 本機這份基準也走同一支判準（第 7 輪審查 R7-M01）：根取「父目錄的上一層」，所以契約檔本身
+        # 是連結、或它的父目錄被换成同內容的連結，都會轉紅；再往上是部署形態（整根別名），照樣放行。
+        # 比內容不比路徑的既有規矩不變：基準放在哪裡都行，內容不是那份契約就不算支援。
+        cp = Path(contract_path)
+        if len(cp.parts) < 3:
+            return "unknown", (f"{label}要對的隨版契約路徑太短（{str(cp)[:80]}）；"
+                               "查不出它是不是那份基準，不猜宿主驗的是哪一份")
+        stc, want_bytes, why_c = _R.read_install_file(cp.parents[1], f"{cp.parts[-2]}/{cp.parts[-1]}")
+        if stc == "link":
+            return "incompatible", (f"{label}要對的隨版契約是連結、或其父目錄是連結（{why_c}）；"
+                                    "比對用的基準内容由連結那頭決定，不接受")
+        if stc != "ok":
+            return "unknown", (f"{label}要對的隨版契約讀不起來（{why_c}）；"
                                "不猜宿主驗的是不是這份")
+        want = hashlib.sha256(want_bytes).hexdigest()
         if not hmac.compare_digest(live, want):
             return "incompatible", (f"{label}所驗的檔與本機這份隨版契約位元組不同（file={str(rec['file'])[:80]}）；"
                                     "指向別份內容的紀錄不構成宿主支援，處置是對這份檔重跑 verify_command 再重簽")

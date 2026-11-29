@@ -215,7 +215,10 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
 
 def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | None = None,
           local: Path | None = None, qual_dir: Path | None = None) -> dict:
-    """跑一次全量部署核驗（L1＋L2，免費、不連網、不跑 L3），通過的宿主才寫支援紀錄。
+    """跑一次全量核驗（L1 安裝副本逐檔比對＋L2 安裝結構檢查，免費、不連網、不跑 L3），通過的宿主才寫支援紀錄。
+
+    用詞固定為「安裝副本與安裝結構核驗」，不寫成「載入」：L2 查的是技能檔有沒有被發現、hook 有沒有註冊，
+    宿主真的載入完成屬 L3，只能引用 `record-live` 登記的實呼證據（第 7 輪審查 R7-m02；純文字，不新增機制）。
 
     這張紀錄是**點時核驗**（point-in-time），不是安裝交易的證明：取樣、核驗、簽發是三次分開的讀，
     中間只要安裝處被換掉且換回來的是同樣的 bytes（ABA），兩次取樣都看不出來（第 6 輪審查 R6-M02，
