@@ -294,6 +294,90 @@ def _seat_detail(rs: list[tuple], keep) -> str:
     return "、".join(f"{s}={m or MODEL_UNKNOWN_LOG}" for s, m in seen.items()) or "無"
 
 
+# 席位缺失成因（tasks 3.6）：一個成因一種句子，全部取自 council log **既有欄位**，不新造欄位、不讓代理自報。
+# 分兩類來源：status 值（council_arms 寫的完成列）、網頁席的 outcome（chatgpt_seat 寫的另一類完成列）。
+# 注意 watchdog_fired 不在 OK|FAILED 內，過去被整批丟掉——它在外觀上與「完全沒有派發列」同形，
+# 這就是六種缺失全部 collapse 成一句「席位不足」的機械成因之一。
+_SEAT_CAUSE: dict[str, tuple[str, str]] = {
+    'NO_LOG_ROW': ("NO_LOG_ROW", "完全沒有派發列（連 dispatch_start 都沒有）——從未派發，或派發寫到別的 run 目錄"),
+    'ARM_UNAVAILABLE': ("ARM_UNAVAILABLE", "該臂回報 unavailable／transport_fail：呼叫端起不來或傳輸斷了"),
+    'RATE_LIMITED': ("SEAT_THROTTLED", "該臂回報 rate_limit：額度群組已耗盡（查 log 的 turn_failed_reason 看是哪一組）"),
+    'SILENT': ("EMPTY_REPLY", "該臂回報 silent：行程正常結束但沒有內容（chars=0／EXIT_SILENT）"),
+    'WEAK': ("SEAT_WEAK", "該臂回報 weak：有回覆但內容不足（查 log 的 tool_error_count 與 report60s_chars）"),
+    'PAUSED': ("SEAT_PAUSED", "該臂回報 pause：中途停下等輸入或等外部條件，沒有完成該關的動作"),
+    'WATCHDOG': ("TIMEOUT_WATCHDOG", "看門狗強制結束（log 的 watchdog_fired 列，查 phase 與 limit_s）——不是沒派，是派了卡死"),
+    'NEED_EVIDENCE': ("NEED_EVIDENCE", "網頁席回 NEED_EVIDENCE：它要更多證據才給結論，這輪不計席"),
+    'ORPHAN': ("ORPHAN_REAP_FAILED", "孤兒行程收不掉，該席的完成狀態不可信"),
+}
+
+
+def _seat_causes(cwd: Path, kind: str, keep) -> str:
+    """逐臂講出「這一關這個 command 為什麼少一席」，讀的是 council log 既有欄位。
+
+    呼叫端只在該關該 command 不足 SEATS 時叫它，所以印出來的都是「凑不满兩席時，各臂各自卡在哪」。
+    同一臂有多列時看最後一列（重派後的最後一次才是這關的現況）。
+    """
+    out = []
+    for arm in ARMS:
+        p = cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl"
+        if not p.exists():
+            out.append(f"{arm}＝{_SEAT_CAUSE['NO_LOG_ROW'][1]}")
+            continue
+        rows = []
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                r = json.loads(line)
+                if KINDS.get(r.get("command", "review")) != kind:
+                    continue
+                t = _ts(r["ts"])
+                if not keep(t, t + timedelta(seconds=float(r.get("elapsed_s") or 0))):
+                    continue
+                rows.append(r)
+        except (ValueError, KeyError, TypeError, OSError):
+            out.append(f"{arm}＝log 讀不了（不得當成零命中）")
+            continue
+        if not rows:
+            out.append(f"{arm}＝{_SEAT_CAUSE['NO_LOG_ROW'][1]}")
+            continue
+        last = rows[-1]
+        st = last.get("status")
+        if all(r.get("status") == "dispatch_start" for r in rows):
+            out.append(f"{arm}＝只有派發起始列，沒有任何完成列（派了但沒跑完，或完成列寫到別處）")
+            continue
+        if st in OK:
+            # 有合格完成列卻沒被計進這一關的席位：成因在本帳的歸屬規則（change／session）或視窗外，
+            # 不在 log 本身。照實講「有列但沒計進來」，不得把它報成「從未派發」——那是把判讀冒充成觀測。
+            out.append(f"{arm}＝該視窗外有 status={st} 的合格完成列，但未計進本關席位"
+                       "（歸屬別的 goal／對話，或派發時間在本關視窗外）")
+            continue
+        oc = str(last.get("outcome") or "").upper()
+        if st == "watchdog_fired":
+            key = 'WATCHDOG'
+        elif oc == "NEED_EVIDENCE":
+            key = 'NEED_EVIDENCE'
+        elif st == "rate_limit":
+            key = 'RATE_LIMITED'
+        elif st in ("unavailable", "transport_fail"):
+            key = 'ARM_UNAVAILABLE'
+        elif st == "silent":
+            key = 'SILENT'
+        elif st == "weak":
+            key = 'WEAK'
+        elif st == "pause":
+            key = 'PAUSED'
+        elif st == "orphan_reap_failed":
+            key = 'ORPHAN'
+        else:
+            out.append(f"{arm}＝該臂回報 status={st}，不在本帳認識的成因清單內（照原值回報，不套近似成因）")
+            continue
+        out.append(f"{arm}＝{_SEAT_CAUSE[key][1]}")
+    grouped: dict[str, list[str]] = {}
+    for entry in out:                      # 同句子的臂合併講：四臂各唸一遍會把首行撐到沒人在讀
+        arm, _, sentence = entry.partition("＝")
+        grouped.setdefault(sentence, []).append(arm)
+    return "｜".join(f"{'、'.join(arms)}＝{s}" for s, arms in grouped.items())
+
+
 def _rung_detail(groups: list[tuple[str, list[tuple]]], keep) -> list[str]:
     """逐級明細要帶動作名（muse／review／drift）：第一關把三種記錄串在一起印，讀的人分不出哪筆是哪一關派的，
     這份清單就白印（ship 第 2 輪 gemini M-2）。"""
@@ -430,6 +514,66 @@ def _same_path(a, b) -> bool:
         return False
 
 
+_EXPLORATORY_MODE = "exploratory"
+_CAUSAL_HEAD = "## 事前判別對照"   # templates/exp.md:69 自己標示「重要機制／因果驗證適用」的那段
+_EXPLORATORY_LINE = "探索層：本結果不構成正式放行"
+
+
+def _card_lane(text: str) -> tuple[str, str]:
+    """判一張 EXP 卡屬探索層還是正式層，並給出判讀依據（印進輸出，讓人能反駁）。
+
+    剝奪降級資格**不看 mode 標籤**，看欄位實質（tasks 3.4：不得以卡上探索標籤為免席位依據）：
+    有 hypothesis_refs、有 prereg_matrix_ref、或正文有範本那節「## 事前判別對照」→ 確認級或因果級。
+    """
+    refs, prereg, _problems = _hypothesis_refs(text)
+    if refs:
+        return "causal", f"hypothesis_refs 有 {len(refs)} 筆"
+    if prereg:
+        return "causal", f"prereg_matrix_ref 已填（{prereg[:40]}）"
+    if _CAUSAL_HEAD in text.split("---", 2)[-1]:
+        return "causal", f"正文有「{_CAUSAL_HEAD}」段（範本用它標示重要機制／因果驗證）"
+    lines = text.splitlines()
+    mode = ""
+    if lines and lines[0].strip() == "---":
+        end, fence = _fm_end_index(lines)
+        if fence is None and end is not None:
+            for ln in lines[1:end]:
+                if ln[:1] not in (" ", "\t", "#") and ln.strip().startswith("mode:"):
+                    mode = ln.split(":", 1)[1].split("#")[0].strip().strip("\"'").lower()
+    if mode == _EXPLORATORY_MODE:
+        return "exploratory", f"mode: {mode}，且無任何確認級／因果欄位"
+    if mode:
+        return "confirmatory", f"mode: {mode}"
+    return "unknown", "frontmatter 沒有 mode 欄（探索層採 fail-closed：讀不到分級就不降級）"
+
+
+def _exploratory_lane(cwd: Path, f_last: dict | None) -> tuple[str, list[str], list[str]]:
+    """用 final-check 登記的交付檔清單界定本批的卡（tasks 3.2：不新造第三種集合，重用既有交付檔清單）。
+
+    回 (這批的層級, 探索級卡名, 全部卡名)。目錄裡沒交付進來的舊卡不參與判定，交給呼叫端另列。
+    """
+    if not f_last:
+        return "empty", [], []
+    lanes, names, expl = [], [], []
+    for path in f_last.get("files") or {}:
+        p = Path(path)
+        if not (p.name.startswith("EXP-") and p.suffix == ".md"):
+            continue
+        names.append(p.name)
+        try:
+            lane, _why = _card_lane(p.read_text(encoding="utf-8"))
+        except OSError:
+            lane = "unknown"   # 讀不到就不是探索級（fail-closed），不當成零張
+        lanes.append(lane)
+        if lane == "exploratory":
+            expl.append(p.name)
+    if not names:
+        return "none", [], []
+    if all(l == "exploratory" for l in lanes):
+        return "exploratory", expl, names
+    return "formal", expl, names
+
+
 def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tuple[list[str], int]:
     """第 5 類旁證：假說卡的機械回報 ＋ run 層契約資格（specs/goal-review-ledger「假說與契約資格為放行的必要條件」）。
 
@@ -449,6 +593,23 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
         except ValueError:
             return card.name
 
+    # 阻擋範圍＝本批交付集合（沿用 final-check 登記的清單，不新造第三種集合）。
+    # 交付集合外的卡是別的 Goal 留在同一個 experiments/ 下的卡：列出來讓終驗席看見，但不擋這個 Goal
+    #（正本 hypothesis-lifecycle-ops.md「沒列入本次交付的卡……不阻擋該 goal」；task 8.7 同一個道理）。
+    deliver = {str(Path(p).resolve()) for f in finals for p in f["files"]}
+    listed: list[str] = []
+
+    def gate(msg: str, card: Path) -> None:
+        """卡片缺件的統一出口：交付集合內才擋，集合外只列（修在共同必經處，不逐條判）。
+
+        ponytail: 上限＝把卡從交付檔清單拿掉就避開阻擋，代價是那張卡不會被驗、終驗席仍要看見它。
+                  升級路徑＝Goal 層有正式引用入口後改讀該入口。
+        """
+        if str(card.resolve()) in deliver:
+            bad.append(msg)
+        else:
+            listed.append(msg[len("第四關 "):] + "（未列入本次交付，不參與本次判定，終驗席仍要看見它）")
+
     exp_root = cwd / _experiments_dir(cwd)
     dirs = _exp_dirs(cwd)
     candidates: list[tuple[Path, str]] = []      # (卡, 卡本文)
@@ -459,7 +620,7 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
                 text = card.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
                 # 讀不起來的卡不能默認成「沒有假說依賴」——那是最省力的繞過法（D4 第 6 列）。
-                bad.append(f"第四關 無法判斷（原因：卡讀不起來）：{rel(card)}")
+                gate(f"第四關 無法判斷（原因：卡讀不起來）：{rel(card)}", card)
                 continue
             head = text.lstrip("﻿").splitlines()
             # 卡的本體慣例是帶 frontmatter；檔名不像卡又完全沒有 frontmatter 的是隨卡放的筆記，不列入。
@@ -501,8 +662,6 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
                    f"；{len(triggered)} 張卡未重驗")
         return [], len(triggered)
 
-    deliver = {str(Path(p).resolve()) for f in finals for p in f["files"]}
-    listed: list[str] = []
     started = time.monotonic()
     for card, _refs, _prereg, problems in triggered:
         if time.monotonic() - started > _GIT_BUDGET_S:
@@ -511,45 +670,45 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
         # D4 第 6 列：欄位存在但解析失敗 → 無法判斷，且排在四項核對之前——欄位都讀不出來時，
         # 先報「回報缺件」會把人導向補回報，而真正要做的是修卡的寫法。
         if problems:
-            bad.append(f"第四關 無法判斷（原因：欄位解析失敗——{problems[0]}）：{rel(card)}")
+            gate(f"第四關 無法判斷（原因：欄位解析失敗——{problems[0]}）：{rel(card)}", card)
             continue
         rep_file = card.parent / _HYPOTHESIS_REPORT
         # ① 回報存在。卡內那行「機械旁證：見……」文字不算證據（task 2.6）。
         if not rep_file.is_file():
-            bad.append(f"第四關 回報缺件：{rel(card)}（同資料夾沒有 {_HYPOTHESIS_REPORT}；"
-                       "本檢查無法區分「從未執行」與「驗證器不在」，兩者都是這個觀察）")
+            gate(f"第四關 回報缺件：{rel(card)}（同資料夾沒有 {_HYPOTHESIS_REPORT}；"
+                 "本檢查無法區分「從未執行」與「驗證器不在」，兩者都是這個觀察）", card)
             continue
         try:
             rep = json.loads(rep_file.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
-            bad.append(f"第四關 無法判斷（原因：回報檔讀不起來或不是 hypothesis-check 的 JSON 輸出）：{rel(card)}")
+            gate(f"第四關 無法判斷（原因：回報檔讀不起來或不是 hypothesis-check 的 JSON 輸出）：{rel(card)}", card)
             continue
         if not isinstance(rep, dict):
-            bad.append(f"第四關 無法判斷（原因：回報檔不是物件型的 JSON）：{rel(card)}")
+            gate(f"第四關 無法判斷（原因：回報檔不是物件型的 JSON）：{rel(card)}", card)
             continue
         # ② 回報現行：帳本當下重算卡的摘要，過期回報不得冒充現行。
         now_sha = _sha(card)
         if rep.get("exp_sha256") != now_sha:
-            bad.append(f"第四關 回報過期：{rel(card)}（回報所載 exp_sha256={str(rep.get('exp_sha256'))[:12]}"
-                       f"… 不同於帳本當下重算的 {now_sha[:12]}…；改過卡就要重跑檢查覆寫回報）")
+            gate(f"第四關 回報過期：{rel(card)}（回報所載 exp_sha256={str(rep.get('exp_sha256'))[:12]}"
+                 f"… 不同於帳本當下重算的 {now_sha[:12]}…；改過卡就要重跑檢查覆寫回報）", card)
             continue
         # ④ 身分對稱：回報所載的專案與卡，必須就是現在這一份（防「拿別的專案的回報頂替」）。
         if not _same_path(rep.get("project"), cwd) or not _same_path(rep.get("exp_path"), card):
-            bad.append(f"第四關 回報不合格：{rel(card)}（回報所載專案或卡路徑與本專案這張卡不可對稱查證："
-                       f"project={rep.get('project')!r} exp_path={rep.get('exp_path')!r}）")
+            gate(f"第四關 回報不合格：{rel(card)}（回報所載專案或卡路徑與本專案這張卡不可對稱查證："
+                 f"project={rep.get('project')!r} exp_path={rep.get('exp_path')!r}）", card)
             continue
         # ③ 回報判定合格（與「無法判斷」分話術）。
         if rep.get("verification_passed") is not True:
             if rep.get("status") == "UNKNOWN":
-                bad.append(f"第四關 無法判斷（原因：{_why_unknown(rep)}）：{rel(card)}")
+                gate(f"第四關 無法判斷（原因：{_why_unknown(rep)}）：{rel(card)}", card)
             else:
                 why = "；".join(rep.get("mismatches") or []) or "回報未載不合格原因"
-                bad.append(f"第四關 回報不合格：{rel(card)}｜{why}")   # 轉述，不覆寫不淡化（spec）
+                gate(f"第四關 回報不合格：{rel(card)}｜{why}", card)   # 轉述，不覆寫不淡化（spec）
             continue
         # 8.1 現行重驗：只讀存下的回報，四項核對可以在上游被反證之後全過。
         code, cur = _hypothesis_check(cwd, card)
         if cur["status"] == "UNKNOWN":
-            bad.append(f"第四關 無法判斷（原因：現行重驗無法判定——{_why_unknown(cur)}）：{rel(card)}")
+            gate(f"第四關 無法判斷（原因：現行重驗無法判定——{_why_unknown(cur)}）：{rel(card)}", card)
             continue
         if code != 0:
             dead = [r for r in cur.get("refs") or []
@@ -576,6 +735,11 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
                               "、".join(f"{r.get('record_id')} 快照 {r.get('snapshot_status')} → "
                                         f"現行 {r.get('current_status')}" for r in hist) + "）")
 
+    # run 層契約回報是「本批依賴契約」的負擔：交付集合外的卡（別的 Goal 留在同目錄）不得替這個 Goal
+    # 簽下這份義務，否則又回到「無關舊卡擋住本批」的舊症状。
+    if not [c for c, *_ in triggered if str(c.resolve()) in deliver]:
+        return listed, len(triggered)
+
     # run 層契約資格回報：只在卡級觸發集合非空時要求（design D8，第 1 輪席位 D1 M2）。
     cr = run / _CONTRACT_REPORT
     if not cr.is_file():
@@ -591,12 +755,44 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str]) -> tu
             if not _SHIPPED_CONTRACT.is_file():
                 bad.append(f"第四關 無法判斷（原因：隨版契約檔不存在，無從比對摘要）：{_SHIPPED_CONTRACT}")
             elif crep.get("contract_sha256") != _sha(_SHIPPED_CONTRACT):
-                bad.append(f"第四關 契約回報過期：{cr.name}（回報所載契約摘要與隨版檔現行摘要不同："
-                           "隨版檔改版後要重跑 contract-check）")
+                # 兩個值都要印出來：只說「不同」等於要讀者自己去算才能確認，而這是它本來就能自己核的事。
+                bad.append(f"第四關 契約回報過期：{cr.name}（回報所載契約摘要 {crep.get('contract_sha256')}"
+                           f"｜隨版檔現行摘要 {_sha(_SHIPPED_CONTRACT)}；隨版檔改版後要重跑 contract-check）")
             elif crep.get("content_status") != "ok" or crep.get("source_status") != "ok":
                 bad.append(f"第四關 契約回報不合格：{cr.name}｜content_status={crep.get('content_status')}"
                            f" source_status={crep.get('source_status')}"
                            f"｜未滿足項目：{'、'.join(crep.get('missing') or ['未載'])}")
+            else:
+                # 存檔寫著 ok 不等於資格成立：這份 JSON 任何人都能手寫出來，只讀它就是把資格交給
+                # 產生它那一方自證（spec「客觀資格檢查與未知狀態」：屬放行必要條件的回報要由消費點
+                # 對現行對象重算）。重算走與 --from-pin 同一條路——commit／path 取本檔釘值，
+                # 只有「去哪個目錄查」沿用存檔自己記的路徑；想捏造回報的人必須讓那個目錄真的通過
+                # origin URL 與釘值可達性檢查，那樣就不是捏造。重算做不到就入 bad，不 fail-open。
+                src = crep.get("source_repo")
+                if not src:
+                    bad.append(f"第四關 無法判斷（原因：契約回報未記錄來源倉庫路徑，無從重算）：{cr}"
+                               "（重跑 contract-check --from-pin 後把 stdout 原樣存進這個檔）")
+                else:
+                    import contextlib
+                    import io
+                    _buf = io.StringIO()
+                    try:
+                        with contextlib.redirect_stdout(_buf):
+                            _prototype_contract_check(_SHIPPED_CONTRACT, _PROTOTYPE_CONTRACT_ID,
+                                                      _PROTOTYPE_VERSION, None, Path(src),
+                                                      _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH)
+                        live = json.loads(_buf.getvalue())
+                    except (OSError, UnicodeError, ValueError):
+                        live = None
+                    if not isinstance(live, dict):
+                        bad.append(f"第四關 無法判斷（原因：重算契約資格沒有產出可比對的結果）：{cr}")
+                    else:
+                        _K = ("content_status", "source_status")
+                        stored = {k: crep.get(k) for k in _K}
+                        again = {k: live.get(k) for k in _K}
+                        if stored != again:
+                            bad.append(f"第四關 契約回報與重算不符：{cr.name}｜存檔 {stored}｜現算 {again}"
+                                       f"｜現算成因：{'、'.join(live.get('missing') or ['未載'])}")
     return listed, len(triggered)
 
 
@@ -630,6 +826,12 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     fc_cut = min(_ts(f["ts"]) for f in finals) if finals else None
     f_last = max(finals, key=lambda r: _ts(r["ts"])) if finals else None
     n1_muse = n1_rev = n1_drift = n2 = n_close = n2_pre = 0
+    seat_gaps: list[tuple[str, str]] = []   # 席位缺口與完整性缺口分開收：探索層路由只降前者（tasks 3.3）
+
+    def gap(msg: str, seat: bool = False, cause: str = "") -> None:
+        """席位缺口把「短訊息」與「成因」分兩欄：首行是機械協定行，只放短訊息；成因進內文逐條列。"""
+        (seat_gaps.append((msg, cause)) if seat else bad.append(msg))
+
     anchor_src: list = []  # 沒有 freeze 時走不到上面的賦值，輸出段仍會讀它
     full_before: bool | None = None  # None＝沒有凍結、根本不排時序（輸出段要分開講）
     anchor: datetime | None = None
@@ -639,11 +841,12 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         pre = lambda t, d: d <= first_freeze
         n1_muse, n1_rev, n1_drift = (len(_seats(xs, pre)) for xs in (muse, rev, drift))
         if n1_muse < SEATS:
-            bad.append(f"第一關：凍結前審完的 muse 只有 {n1_muse} 個席位")
+            gap(f"第一關：凍結前審完的 muse 只有 {n1_muse} 個席位", True, _seat_causes(cwd, "muse", pre))
         if n1_rev < SEATS:
-            bad.append(f"第一關：凍結前審完的 review 只有 {n1_rev} 個席位")
+            gap(f"第一關：凍結前審完的 review 只有 {n1_rev} 個席位", True, _seat_causes(cwd, "review", pre))
         if n1_drift < SEATS:
-            bad.append(f"第一關：凍結前審完的 drift-hunt 只有 {n1_drift} 個席位（派發要帶 --command drift_hunt）")
+            gap(f"第一關：凍結前審完的 drift-hunt 只有 {n1_drift} 個席位（派發要帶 --command drift_hunt）",
+                True, _seat_causes(cwd, "drift", pre))
         post = [r for r in rev if r[0] >= first_freeze]
         # 兩席要求看全部第二關 review（tasks.md 1.4 原文）；「排除終驗之後的 review」只作用在錨點，而且只在
         # 第一次終驗前**已經**湊齊兩席時才排除——那時終驗後的 review 是 delta 補審，不該推遲錨點（合法返工）。
@@ -656,10 +859,13 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         full_before = n2_pre >= SEATS
         anchor_src = pre_fc if full_before else post
         n2 = len(_seats(post, lambda t, d: True))
+        # 成因的視窗要跟該關的計數視窗一致（這裡＝派發時間在凍結後），否則凍結前的合格列會被當成「這關有回」而誤判成因
+        keep_post = lambda t, d: t >= first_freeze
         if not post:
-            bad.append("第二關：凍結後沒有任何結論 review")
+            gap("第二關：凍結後沒有任何結論 review", True, _seat_causes(cwd, "review", keep_post))
         elif n2 < SEATS:
-            bad.append(f"第二關：凍結後的結論 review 只有 {n2} 個席位")
+            gap(f"第二關：凍結後的結論 review 只有 {n2} 個席位", True,
+                _seat_causes(cwd, "review", keep_post))
         # 不另設「結論 review 全派在終驗之後就不算審過」那條（ship 第 2 輪 claude F1）：它和下面
         # 「終驗之後才完成 review 或 drift-hunt」重疊（該條比完成時間，全晚派必然也全晚回），而它唯一的額外
         # 效果是把 research-run SKILL.md:29 明文的「FAIL 就修完重驗」鎖成救不回來的死帳——第二關缺席一定在
@@ -668,9 +874,10 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         anchor = max((r[1] for r in anchor_src), default=None)  # 完成時間，不是派出時間（D7）
         n_close = len(_seats(drift, lambda t, d: anchor is not None and t >= anchor))
         if anchor is not None and n_close < SEATS:
-            bad.append(f"第三關：結論 review 完成後的收尾 drift-hunt 只有 {n_close} 個席位"
-                       + ("（終驗前沒湊齊兩席，事後補審的那席也算錨點，收尾 drift 要在它之後重跑）"
-                          if not full_before and pre_fc else ""))
+            gap("第三關：結論 review 完成後的收尾 drift-hunt 只有 " + str(n_close) + " 個席位"
+                + ("（終驗前沒湊齊兩席，事後補審的那席也算錨點，收尾 drift 要在它之後重跑）"
+                   if not full_before and pre_fc else ""),
+                True, _seat_causes(cwd, "drift", lambda t, d: anchor is not None and t >= anchor))
     if not finals:
         bad.append("沒有終驗紀錄（收尾要派全新子代理終驗並用 final-check 登記）")
     else:
@@ -701,8 +908,16 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     fourth_listed, fourth_n = _fourth_gate(cwd, run, finals, bad)   # 第 5 類旁證（shl-v2 第 2 節）
     keep_pre = lambda t, d: first_freeze is not None and d <= first_freeze
     keep_close = lambda t, d: anchor is not None and t >= anchor
-    head = (f"LEDGER {'PASS' if not bad else 'FAIL ' + '；'.join(bad)}"
-            f"（終驗登記 {len(finals)} 次" + (f"，最後一次 {f_last['ts']}" if f_last else "") + "）")
+    # 探索層路由（tasks 3.1–3.5）：只有「缺的全部是席位、且本批交付的卡全部探索級」才開。
+    # 完整性缺口（無凍結、終驗報告被改、契約不合格、卡與旁證不符…）一律不開——那不是席位問題。
+    lane, expl_names, lane_cards = _exploratory_lane(cwd, f_last)
+    all_msgs = bad + [m for m, _c in seat_gaps]
+    route_open = bool(seat_gaps) and not bad and lane == "exploratory"
+    extra = ("（" + _EXPLORATORY_LINE + f"；正式放行仍缺 {len(seat_gaps)} 項，見「正式放行」行）"
+             if route_open else "")
+    head = (f"LEDGER {'PASS' if (not all_msgs or route_open) else 'FAIL ' + '；'.join(all_msgs)}"
+            + extra
+            + f"（終驗登記 {len(finals)} 次" + (f"，最後一次 {f_last['ts']}" if f_last else "") + "）")
     body = [
         f"第一關 凍結前審完（{len(freezes)} 次凍結，基準 {first_freeze.isoformat() if first_freeze else '無'}）："
         f"muse {n1_muse}／{SEATS} 席（{_seat_detail(muse, keep_pre)}）｜"
@@ -721,6 +936,24 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         + "；未覆蓋的引用邊（本輪不傳播，無固定快照可判是否仍以其為當前依據）："
           "parent、supports_findings、next、references_to",
     ]
+    if route_open:
+        body.append(f"{_EXPLORATORY_LINE}｜本批交付 {len(lane_cards)} 張卡全部探索級："
+                    f"{'、'.join(lane_cards)}｜探索層放行＝是（僅探索，不構成正式放行）")
+        body.append(f"正式放行：不放行（{len(seat_gaps)} 項席位缺口，逐條如下；補齊席位即轉正式放行，"
+                    "既有席位與凍結與輪次預算一律不清零——升格是追加不是重跑）")
+        body += [f"  正式放行缺口：{m}｜成因：{c}" for m, c in seat_gaps]
+    elif seat_gaps:
+        # 沒開探索路由時，成因也要印得出來：首行只放短訊息，不在這裡印就等於丟了資訊
+        body += [f"  席位缺口成因：{m}｜{c}" for m, c in seat_gaps]
+    if seat_gaps:
+        # 放行只看 final-check 登記的交付清單；目錄裡沒登記的卡不參與判定，但要列出來讓終驗席看見（tasks 3.2）
+        try:
+            on_disk = sorted({p.name for p in (cwd / "experiments").glob("EXP-*/EXP-*.md")})
+        except OSError:
+            on_disk = []
+        outside = sorted(set(on_disk) - set(lane_cards))
+        if outside:
+            body.append(f"  實驗目錄內未列入本批交付的卡（不參與本次判定，終驗席仍要看見它）：{'、'.join(outside)}")
     body += _freeze_lines(freezes)
     body += _final_lines(finals)
     if fb_lines:
@@ -735,7 +968,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         if detail:
             body.append(f"席位各級明細（{label}）：")
             body += detail
-    return (not bad), "\n".join([head] + body)
+    # ok 的依據是「完整性缺口＋席位缺口」兩欄都空，或探索路由開著；只看 bad 會把席位缺口當不存在（C2 實測踩到）
+    return (not all_msgs or route_open), "\n".join([head] + body)
 
 
 # 舊帳檔的報告文字欄：本檔對已刪的格式判定設了「檔內零命中」的 grep 關卡（規格要求），而讀舊帳這條情境
@@ -1505,12 +1739,44 @@ def _self_check() -> int:
                 code, rep = _cc(*base)
                 assert code == 2 and rep["detail"] == "LOCAL_MATCH", rep
                 assert rep["content_status"] == "ok" and rep["source_status"] == "unknown", rep
+                # task 1.3／1.7：這正是文件那行可貼命令走的路徑（self-check 舊版只驗 exit 碼，
+                # 從沒斷言 missing 的內容，所以「四個沒發生的原因」能綠著上市）。三条斷言：
+                # ①成因講「未宣稱」②不得出現四個互斥原因任一 ③給一條能直接執行的修正命令。
+                joined = " ".join(rep["missing"])
+                assert "未宣稱" in joined, rep
+                for lie in ("尚未發布", "origin 不符", "自指", "blob 不符"):
+                    assert lie not in joined, (lie, rep["missing"])
+                assert "--from-pin" in joined and "python -B" in joined, rep["missing"]
+                # 拆掉 1.3 的查表、改回寫死那句 → 上面三條必紅（反向證明的對照組）；
+                # 未變異時此處 exit 碼與其它斷言仍全綠，這是「防線真的在守」而不是「斷言永真」。
+                # 第四維恆缺件，兩條要一直在。
+                assert rep["missing"][-2:] == ['接收端支援未由可信入口回報', '最新有效授權未由可信入口回報'], rep
+                # task 1.2：--from-pin 免抄釘值就到 ok；同時傳入假 commit／假 path 也不生效。
+                code, rep = _cc(*base, "--source-repo", str(repo), "--from-pin",
+                                "--source-commit", "0" * 40, "--source-path", "elsewhere.md")
+                assert code == 0 and rep["detail"] == "PASS", rep
+                assert rep["source_status"] == "ok", rep
+                # 不帶 --source-repo 時 --from-pin 變不出環境路徑：誠實報未宣稱，不假裝查過。
+                code, rep = _cc(*base, "--from-pin")
+                assert code == 2 and rep["detail"] == "LOCAL_MATCH", rep
+                # task 1.5：來源查不了要點名「這一次」卡在哪一步。舊話術是三款猜測擠成一句，
+                # 讀者還是得自己試錯；現在不得把沒發生的那兩款一起扣上。
+                (Path(d) / "plain-dir").mkdir()
+                code, rep = _cc(*base, "--source-repo", str(Path(d) / "plain-dir"), "--from-pin")
+                assert code == 2 and rep["detail"] == "SOURCE_UNKNOWN", rep
+                j2 = " ".join(rep["missing"])
+                assert "該目錄沒有 .git" in j2, rep["missing"]
+                for not_this in ("逾時", "找不到 git 執行檔"):
+                    assert not_this not in j2, (not_this, "把沒發生的成因一起扣上", rep["missing"])
                 # 未發布（拿掉追蹤參考）→ source=unknown 且 exit ≠ 0（A1.3）
                 assert gita("update-ref", "-d", "refs/remotes/origin/main") == 0
                 code, rep = _cc(*base, "--source-repo", str(repo), "--source-commit", head,
                                 "--source-path", "docs/contract.md")
                 assert code == 2 and rep["source_status"] == "unknown", rep
                 assert rep["detail"] == "NOT_PUBLISHED", rep
+                # 每個成因講自己那句（task 1.3 驗收：互斥、不共用）。
+                assert "refs/remotes/origin" in " ".join(rep["missing"]), rep["missing"]
+                assert "未宣稱" not in " ".join(rep["missing"]), rep["missing"]
                 assert gita("update-ref", "refs/remotes/origin/main", head) == 0
                 # origin URL 不符 → 不放行（A1.5）
                 assert gita("remote", "set-url", "origin",
@@ -1519,6 +1785,13 @@ def _self_check() -> int:
                                 "--source-path", "docs/contract.md")
                 assert code == 1 and rep["source_status"] == "fail", rep
                 assert rep["detail"] == "ORIGIN_MISMATCH", rep
+                assert "remote.origin.url" in " ".join(rep["missing"]), rep["missing"]
+                # 呼叫端自己宣稱的來源與釘值不符 → SOURCE_UNSUPPORTED。這條防線在 --from-pin 出現後
+                # 更容易被誤做成不可達（大家都用免抄旗標），所以這裡要有一條專職案例。
+                code, rep = _cc(*base, "--source-repo", str(repo), "--source-commit", "0" * 40,
+                                "--source-path", "docs/contract.md")
+                assert code == 1 and rep["detail"] == "SOURCE_UNSUPPORTED", rep
+                assert "釘值" in " ".join(rep["missing"]), rep["missing"]
                 assert gita("remote", "set-url", "origin", _FIXED_SOURCE_ORIGIN_URL) == 0
                 # 防自指（A1.4）：來源倉庫＝承載檢查器的倉庫 → 不放行
                 own = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(Path(__file__).parent),
@@ -1528,6 +1801,7 @@ def _self_check() -> int:
                                     "--source-path", "docs/contract.md")
                     assert rep["source_status"] == "fail" and code != 0, rep
                     assert rep["detail"] == "SELF_REPO", rep
+                    assert "自己核自己" in " ".join(rep["missing"]), rep["missing"]
                 # pin 指向的 blob 與本機不同 → 必須擋（呼叫者換 commit 也過不了）
                 (repo / "docs" / "contract.md").write_text(body + "多一行\n", encoding="utf-8",
                                                             newline="\n")
@@ -1541,6 +1815,13 @@ def _self_check() -> int:
                                 "--source-path", "docs/contract.md")
                 assert code == 1 and rep["detail"] == "SOURCE_MISMATCH", rep
                 assert rep["content_status"] == "ok" and rep["source_status"] == "fail", rep
+                assert "blob 與本機 bytes 逐字不同" in " ".join(rep["missing"]), rep["missing"]
+            # 兩張表必須同鍵：加了 detail 卻忘了給成因，就會掉進「無法判斷缺件原因」那條。
+            assert set(_CC_CAUSE) == set(_CC_DIMS), set(_CC_DIMS) ^ set(_CC_CAUSE)
+            for _st, (_c, _s) in _CC_DIMS.items():
+                for _dim, _txt in ((_c, _CC_CAUSE[_st][0]), (_s, _CC_CAUSE[_st][1])):
+                    if _dim != 'ok':
+                        assert _txt, (_st, "該維不是 ok 卻沒有成因說法")
         finally:
             _PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH = keep
     # 44) hypothesis-check：範本宣稱「缺欄 → unknown 並阻止正式確認」，這裡驗那條路真的在。
@@ -2265,7 +2546,7 @@ def _self_check() -> int:
 
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
                            born_refuted=False, hist_only=False, no_exps=False,
-                           drop_seat=False, rec_sub="findings", other_goal=False):
+                           drop_seat=False, rec_sub="findings", other_goal=False, other_card=False):
                     """建一個「前三關合格」的研究 goal fixture，依 defect 注入第四關缺陷，回 (ok, 首行, cwd, run)。
 
                     born_refuted：上游紀錄**第一次 commit 就是** disproved（task 8.14 的「出生即反駁」）。
@@ -2342,6 +2623,18 @@ def _self_check() -> int:
                                              encoding="utf-8", newline="\n")
                         assert g4(cwd, *ID46, "add", "-A").returncode == 0
                         assert g4(cwd, *ID46, "commit", "-q", "-m", "thisgoal").returncode == 0
+                    if other_card:
+                        # 本 change（必達成果 1）：別的 Goal 留在同一個 experiments/ 下的卡，自己宣稱假說
+                        # 依賴又沒有回報檔。正本說這種「沒列入本次交付的卡」不得阻擋本 Goal，只列出來給
+                        # 終驗席看見；舊實作照樣報「回報缺件」擋整批（等於 PLM 的舊卡擋掉蝕刻坑那輪）。
+                        od = cwd / "experiments" / "EXP-08_other_goal"
+                        od.mkdir(parents=True)
+                        (od / "EXP-08.md").write_text(
+                            f'---\nid: EXP-08\nstatus: done\nhypothesis_refs:\n  - record_id: F001\n'
+                            f'    revision_ref: {c1}/{rel}#{blob}\n'
+                            f'    status_ref: {c1}/{rel}#{blob}/status\n'
+                            'prereg_matrix_ref: ""\n---\n# EXP-08\n別的 Goal 的卡，不屬於本批\n',
+                            encoding="utf-8", newline="\n")
                     # drop_seat：抽掉第一關某一類的一個席位（task 2.10 的假綠對照組）
                     run, cwd2, _gold, _final = scene(td, seats46[1:] if drop_seat else seats46,
                                                      extra_deliver=({str(delivered.resolve()): _sha(delivered)}
@@ -2376,6 +2669,17 @@ def _self_check() -> int:
                             cp = json.loads(txt)
                             cp.update({"content_status": "fail",
                                        "missing": ["本機契約內容與核准 digest 不符"]})
+                            txt = json.dumps(cp, ensure_ascii=False)
+                        elif defect == "no_source_repo":
+                            cp = json.loads(txt)
+                            cp.pop("source_repo", None)
+                            txt = json.dumps(cp, ensure_ascii=False)
+                        elif defect == "fabricated_report":
+                            # 手寫一份「全部 ok」的回報：四維與摘要欄都對，只把來源倉庫指向一個不是 repo
+                            # 的目錄。舊實作只讀存檔，這種回報過得去——資格等於由產生它那一方自證。
+                            cp = json.loads(txt)
+                            cp.update({"content_status": "ok", "source_status": "ok", "missing": [],
+                                       "source_repo": str(d46 / "not-a-repo")})
                             txt = json.dumps(cp, ensure_ascii=False)
                         (run / _CONTRACT_REPORT).write_text(txt, encoding="utf-8", newline="\n")
                     ok_, msg_ = check(run, cwd)
@@ -2427,6 +2731,20 @@ def _self_check() -> int:
                 # 8.7：同一張卡未列入交付 → 列為待驗、不阻擋這個 goal
                 ok_, line_, _, _ = gate46("t_refuted_listed", defect="refuted", deliver=False)
                 assert ok_ and "列為待驗" in line_ and "上游已被反證" in line_, line_.splitlines()[0]
+                # 本 change 必達成果 1：別的 Goal 的卡自己宣稱假說依賴又缺回報 → 不擋本批，但要列出來。
+                # 「觸發卡 2 張」是防範假綠：它必須真的進過觸發集合，不是被當成不相關的卡直接忽略。
+                ok_, line_, _, _ = gate46("t_other_card_isolated", other_card=True)
+                head49 = line_.splitlines()[0]
+                g49 = next((l for l in line_.splitlines() if l.startswith("第四關")), "")
+                assert ok_ and head49.startswith("LEDGER PASS"), ("無關 Goal 的卡擋掉本批", head49)
+                assert "觸發卡 2 張" in g49, ("那張卡沒進觸發集合，下面的斷言是空的", g49)
+                assert "EXP-08" in g49 and "回報缺件" in g49 and "未列入本次交付" in g49, g49
+                # 交付集合內一張依賴契約的卡都沒有時，未交付的卡不得替這個 Goal 簽下 run 層契約義務。
+                # （本批自己交付了依賴契約的卡時仍照常要求——那條由 GATE46 的 no_contract 守著。）
+                ok_, line_, _, _ = gate46("t_other_card_no_contract", other_card=True,
+                                          defect="no_contract", deliver=False)
+                assert ok_ and "契約回報缺件" not in line_, \
+                    ("未交付的卡把契約回報變成這個 Goal 的義務", line_.splitlines()[0])
                 # 5.2／5.3／5.4：反向索引由卡的 hypothesis_refs 現算（不落檔）。三件事要同時成立：
                 # 紀錄的 referenced_by 是空清單也查得到下游（不讀它當依賴正本）、下游在另一個 goal
                 # 的實驗目錄也查得到、本次交付的無依賴卡不連坐，且跑完不刪任何檔。
@@ -2454,11 +2772,23 @@ def _self_check() -> int:
                           "identity": "不可對稱查證", "unknown": "無法判斷", "parse_fail": "無法判斷",
                           "zero_cards": "掃不到任何卡", "norepo": "不是 git repo",
                           "no_contract": "契約回報缺件", "stale_contract": "契約回報過期",
-                          "bad_contract": "契約回報不合格"}
+                          "bad_contract": "契約回報不合格",
+                          # 本 change task 1.4：存檔不可自證，消費點要重算。
+                          "no_source_repo": "無從重算", "fabricated_report": "與重算不符"}
                 for bad_defect, needle in GATE46.items():
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
                     assert needle in line_, (bad_defect, "話術不對", line_.splitlines()[0])
+                    if bad_defect == "stale_contract":
+                        # 宣稱「兩個摘要不同」就要把兩個都印出來，否則讀者得自己去算才能確認。
+                        assert _sha(cfile) in line_ and json.loads(ct46)["contract_sha256"] in line_, \
+                            ("過期話術未列出兩組摘要值", line_.splitlines()[0])
+                    if bad_defect == "fabricated_report":
+                        # task 1.4（spec「存檔與重算不一致」Scenario）：四維全 ok、摘要也對的手寫回報，
+                        # 只因來源倉庫是假路徑就必須擋，而且要同時列出兩組值——只報「不合格」会让人
+                        # 判不出是哪一維變了。移除該缺陷就轉 PASS 由下面的 rev 迴圈負責。
+                        assert "存檔" in line_ and "現算" in line_, \
+                            ("未同時列出存檔值與現算值", line_.splitlines()[0])
                 # task 8.3（R2-S-2 假綠防線）：負案例必須「只有這一處壞」。上面 t_ok 已證同一支 fixture
                 # 不注入缺陷時前三關與第四關全過；這裡再證拿掉契約回報後，FAIL 清單裡沒有別的關的缺陷。
                 # 少了這行，「FAIL 是因為缺契約回報」可能只是席位本來就不夠的順帶結果。
@@ -2480,15 +2810,31 @@ def _self_check() -> int:
                     globals()["_GIT_BUDGET_S"] = keep_budget
                 ok_, line_, _, _ = gate46("t_text_only", defect="text_only")
                 assert not ok_ and "回報缺件" in line_, line_.splitlines()[0]   # 2.6：卡內那行文字不算證據
-                # 反向證明（task 2.9）：把缺陷拿掉就轉 PASS，證明上面那 11 條守的是這個條件本身
+                # 反向證明（task 2.9）：把缺陷拿掉就轉 PASS，證明上面 GATE46 每條守的是這個條件本身
+                #（條數不寫死在註解裡，免得加了案例而這裡還在講舊數字）
                 for rev_defect, fix in (("no_report", "report"), ("stale", "report"),
                                         ("bad_verdict", "report"), ("identity", "report"),
                                         ("no_contract", "contract"), ("stale_contract", "contract"),
-                                        ("bad_contract", "contract")):
-                    # stale 會改到卡本身；卡若在交付檔裡就會另外觸發「終驗後又改過」，
-                    # 那條不是第四關的條件，反向證明要隔離它就讓這張卡不列入交付（第四關照常擋）。
+                                        ("bad_contract", "contract"), ("no_source_repo", "contract"),
+                                        ("fabricated_report", "contract")):
                     ok_, line_, cwd_x, run_x = gate46("r_" + rev_defect, defect=rev_defect,
-                                                      deliver=(rev_defect != "stale"))
+                                                      deliver=True)
+                    if rev_defect == "stale":
+                        # stale 改到卡本身，卡又在交付集合內 → 會另外觸發「終驗後又改過」，那條不是第四關
+                        # 的條件。舊寫法靠「把這張卡不列入交付」隔離它；本 change 後未交付的卡不再擋本批，
+                        # 那招失效，改用帳本自己要求的正確補救：改過卡就重新終驗、登記一份 sha 不同的新報告
+                        #（沿用同一個 ts，免得把收尾 drift-hunt 擠到終驗之前）。
+                        ev = [json.loads(l) for l in (run_x / "ledger.jsonl").read_text(
+                                  encoding="utf-8").splitlines()][-1]
+                        nf = run_x / "re-final.md"
+                        nf.write_text("重新終驗正文\n", encoding="utf-8", newline="\n")
+                        cx = cwd_x / "experiments" / "EXP-09_gate" / "EXP-09.md"
+                        # ts 要比原本晚一點點：f_last 用 max(key=_ts) 取，同 ts 會取到舊那筆，
+                        # 「終驗後又改過」就會繼續紅。也不能晚太多，免得把收尾 drift-hunt 擠到終驗之前。
+                        late = (datetime.fromisoformat(ev["ts"]) + timedelta(seconds=1)).isoformat()
+                        _append(run_x, {"event": "final-check", "ts": late, "report": str(nf.resolve()),
+                                        "report_sha": _sha(nf),
+                                        "files": {**ev["files"], str(cx.resolve()): _sha(cx)}})
                     assert not ok_, (rev_defect, "前置不成立", line_.splitlines()[0])
                     assert GATE46[rev_defect] in line_, (rev_defect, "反向案例的 FAIL 理由不對",
                                                          line_.splitlines()[0])
@@ -2498,6 +2844,10 @@ def _self_check() -> int:
                         (ed_x / _HYPOTHESIS_REPORT).write_text(json.dumps(rep1, ensure_ascii=False),
                                                                encoding="utf-8", newline="\n")
                     else:
+                        # 契約類缺陷有一半在隨版檔本身（stale_contract 改的就是它）：移除缺陷要連它一起
+                        # 還原。舊實作只重寫回報就能轉 PASS，因為沒人重算；有了重算之後只改回報修不好，
+                        # 這個差異本身就是「只讀存檔等於讓產生方自證」的證據，留在這裡當註解。
+                        cfile.write_text(CANON46, encoding="utf-8", newline="\n")
                         (run_x / _CONTRACT_REPORT).write_text(rebaseline(), encoding="utf-8", newline="\n")
                     ok_, line_ = check(run_x, cwd_x)
                     assert ok_ and line_.startswith("LEDGER PASS"), (rev_defect, "移除缺陷後仍 FAIL", line_.splitlines()[0])
@@ -2513,6 +2863,216 @@ def _self_check() -> int:
             finally:
                 (_PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH,
                  _FIXED_SOURCE_ORIGIN_URL, _SHIPPED_CONTRACT) = keep46
+    # 47) provenance-check（本 change 根因②）：交付檔宣稱「這個數出自席位」要能機械重算。
+    #     素材是去識別化的假材料：形態複寫 EXP-346 那四輪終驗的坑（檔號含被追的數字、hex UUID 含它、
+    #     muse 檔含無關列表、補位檔被要求查這個數才列出它、席位照抄交付檔的表格），內容與數字全假。
+    def _pc(*args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main(["provenance-check", *args])
+        return code, json.loads(buf.getvalue())
+
+    with tempfile.TemporaryDirectory() as d47:
+        D47 = Path(d47)
+        TABLE = "| 1234 | 席位 |"
+        F47 = {
+            # 交付檔：自身檔號含被追的數字，並用絕對句宣稱零命中
+            "EXP-1234.md": ("# EXP-1234\n\n席位覆核表：\n\n| 數值 | 出處 |\n" + TABLE + "\n\n"
+                            "席位輸出全部是檔號，零命中。\n"),
+            # 同一份交付檔改成逐檔列舉的版本（2.6 的反向對照：只有這行不同）
+            "EXP-1234-cited.md": ("# EXP-1234\n\n席位覆核表：\n\n| 數值 | 出處 |\n" + TABLE + "\n\n"
+                                  "席位輸出全部是檔號：見 g1-review-codex.out、g1-review-gemini.out，零命中。\n"),
+            # 席位 A：那一行與交付檔的表格逐字相同 → 疑似照抄
+            "g1-review-codex.out": TABLE + "\n",
+            # 席位 B：回到原始證據覆核；同檔另有一個 21234 的對照組編號（子串不得被誤計）
+            "g1-review-gemini.out": "獨立重算得 1234，與原始輸出逐字相符。對照組樣本編號 21234 不相關。\n",
+            # muse：含 1234 但只是無關列表，不能計成覆核
+            "g1-muse-gemini.out": ("角度掃描 rmask ∈ {10, 15, 25, 1234} 各跑一次，"
+                                   "另引 REF-1234 當參考文獻編號。\n"),
+            # 補位：被要求查這個數才列出它；另含檔號寫法與 5678（只在補位＋自寫出現的值）
+            "g3-drift-fallback-chatgpt.md": "補位回報：交付檔 EXP-1234 第 3 行有 1234，另記 5678。\n",
+            # 主代理自寫：三种檔號寫法（連字號／底線／無分隔）與一個 hex 追蹤碼
+            "dispositions.md": ("處置紀錄：EXP-1234、EXP_1234 與 EXP1234 三種寫法都查過，trace 在 "
+                                ".rsx/tmp/abcd-1234-9b21-4c3d.jsonl，1234 已逐筆核對，另記 5678。\n"),
+            # 凍結的判定標準：算獨立角色
+            "PREREG.md": "判準：達到 1234 即支持 H1。\n",
+        }
+        for nm, body in F47.items():
+            (D47 / nm).write_text(body, encoding="utf-8", newline="\n")
+        SEATS47 = ["g1-review-codex.out", "g1-review-gemini.out", "g3-drift-fallback-chatgpt.md",
+                   "g1-muse-gemini.out", "dispositions.md", "PREREG.md"]
+        full = sum([["--corpus", str(D47 / f)] for f in SEATS47], [])
+        # 2.1／2.7：範圍、上限與「明確不做」要寫進輸出，免得四條全綠被讀成科學已驗證
+        code, rep = _pc(*full, "--deliverable", str(D47 / "EXP-1234-cited.md"),
+                        "--term", "1234", "--self-id", "EXP-1234")
+        blob = json.dumps(rep, ensure_ascii=False)
+        for needle in ("只判四條", "檔名是記帳，不是防偽", "明確不做"):
+            assert needle in blob, needle
+        assert code == 0 and rep["status"] == "PASS", rep
+        # 2.3：三種偽命中各自被排除並留下理由，而真的獨立命中沒被一起排掉（負對照）
+        files47 = rep["terms"]["1234"]["files"]
+        exc = {e["token"]: e["reason"] for f in files47.values() for e in f["excluded"]}
+        # 呼叫端宣告的被驗物件識別符：兩種寫法算同一個 ID，都不該計成命中
+        assert exc.get("EXP-1234") == "自身識別符變體", exc
+        assert exc.get("EXP_1234") == "自身識別符變體", exc
+        # 不是被驗物件、但形態像檔號的標識符 → 走檔號型那條
+        assert exc.get("REF-1234") == "檔號型標識符中的巧合", exc
+        assert any(tk.startswith("abcd-1234") and "十六進位" in r for tk, r in exc.items()), exc
+        # 計數是這裡最可靠的訊號：那三個同檔的假候選（21234 的子串、無分隔的 EXP1234、hex 中段）
+        # 若在，這一檔的計入數就會比 1 大。命中存的是整行文字，所以不能拿子串去判。
+        assert files47[str(D47 / "dispositions.md")]["count"] == 1, files47[str(D47 / "dispositions.md")]
+        assert files47[str(D47 / "g1-review-gemini.out")]["count"] == 1, files47[str(D47 / "g1-review-gemini.out")]
+        assert any(h["text"].startswith("獨立重算得 1234")
+                   for f in files47.values() for h in f["hits"]), "真命中被一起做掉了"
+        # 2.5：照抄與真覆核必須不同結果，否則這條防線是假的
+        assert files47[str(D47 / "g1-review-codex.out")].get("copy_suspect"), "照抄未標"
+        assert not files47[str(D47 / "g1-review-gemini.out")].get("copy_suspect"), "真覆核被誤標照抄"
+        # 2.4：非獨立角色的命中標自我引用，且只有它們命中的值覆核計數為 0
+        assert files47[str(D47 / "g1-muse-gemini.out")]["self_reference"], "muse 命中未標自我引用"
+        assert files47[str(D47 / "g3-drift-fallback-chatgpt.md")]["self_reference"], "補位未標自我引用"
+        assert files47[str(D47 / "dispositions.md")]["self_reference"], "主代理自寫未標自我引用"
+        code5, rep5 = _pc(*full, "--deliverable", str(D47 / "EXP-1234-cited.md"), "--term", "5678")
+        assert code5 == 1 and rep5["terms"]["5678"]["review_count"] == 0, rep5
+        assert "不得宣稱有人覆核過它" in " ".join(rep5["findings"]), rep5["findings"]
+        assert sorted(Path(x).name for x in rep5["terms"]["5678"]["self_referenced"]) == \
+            ["dispositions.md", "g3-drift-fallback-chatgpt.md"], rep5
+        # 把那兩檔改名成席位名稱 → 分桶跟著變（證明它真的在看檔名，也印證「記帳不是防偽」那個上限）
+        (D47 / "g2-review-claude.md").write_text(
+            (D47 / "g3-drift-fallback-chatgpt.md").read_text(encoding="utf-8"),
+            encoding="utf-8", newline="\n")
+        code6, rep6 = _pc(*sum([["--corpus", str(D47 / f)] for f in
+                               ["g1-review-codex.out", "g1-review-gemini.out", "g2-review-claude.md",
+                                "g1-muse-gemini.out", "dispositions.md", "PREREG.md"]], []),
+                          "--deliverable", str(D47 / "EXP-1234-cited.md"), "--term", "5678")
+        assert rep6["terms"]["5678"]["review_count"] > 0 and code6 == 0, rep6
+        assert "檔名是記帳，不是防偽" in json.dumps(rep6, ensure_ascii=False)
+        # 2.6：絕對句沒有逐檔佐證就點名；同一句補上檔名就不點名（兩案必須不同結果）
+        code7, rep7 = _pc(*full, "--deliverable", str(D47 / "EXP-1234.md"), "--term", "1234")
+        assert code7 == 1 and len(rep7["absolute_claims"]) == 1, rep7["absolute_claims"]
+        assert "零命中" in rep7["absolute_claims"][0]["text"], rep7["absolute_claims"]
+        # 2.2：語料只能具名；萬用字元篩的集合視為未定義語料，直接 unknown 而非給個漂亮的結論
+        code8, rep8 = _pc("--corpus", str(D47 / "g1-review-*"), "--deliverable",
+                          str(D47 / "EXP-1234-cited.md"), "--term", "1234")
+        assert code8 == 2 and rep8["detail"] == "UNDEFINED_CORPUS", rep8
+        assert "具名" in " ".join(rep8["missing"]), rep8
+        # 用具名前綴篩卻漏掉一席：席位清單要逐檔印出來，讓「漏了哪一席」對讀者看得見
+        code9, rep9 = _pc(*sum([["--corpus", str(D47 / f)] for f in
+                               ["g1-review-codex.out", "g3-drift-fallback-chatgpt.md",
+                                "g1-muse-gemini.out", "dispositions.md", "PREREG.md"]], []),
+                          "--deliverable", str(D47 / "EXP-1234-cited.md"), "--term", "1234")
+        assert [Path(x).name for x in rep9["seat_files"]] == ["g1-review-codex.out"], rep9["seat_files"]
+        # 讀不到的檔要報 unknown，不得當成零命中（假零最危險：它看起來像證據）
+        code10, rep10 = _pc(*full[:2], "--corpus", str(D47 / "nope-gone.out"), "--deliverable",
+                            str(D47 / "EXP-1234-cited.md"), "--term", "1234")
+        assert code10 == 2 and rep10["detail"] == "UNREADABLE", rep10
+        assert "不得把讀不到當成零命中" in " ".join(rep10["missing"]), rep10
+
+    # 48) 探索層路由與席位成因分列（本 change 根因③，tasks 3.1–3.7）
+    #     席位是去識別化 fixture（codex／gemini 兩臂列），不是真實宿主；這裡驗的是判定語義，不是席位可用性。
+    # 不用外層的 good：它在情境 43 被改綁成一個 Path（同情境 46 的教訓），跨情境共用同名變數是假綠來源
+    full48 = (both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3)
+              + both("review", 5) + both("drift_hunt", 6))
+    short48 = full48[:-2] + [row("codex", "drift_hunt", 6)]   # 收尾 drift 故意只有 1 席
+
+    def mkcard48(cwd: Path, cid: str, mode: str, causal: bool) -> Path:
+        ed = cwd / "experiments" / f"{cid}_x"
+        ed.mkdir(parents=True, exist_ok=True)
+        card = ed / f"{cid}.md"
+        card.write_text(f'---\nid: {cid}\nstatus: done\nmode: {mode}\nhypothesis_refs: []\n'
+                        f'prereg_matrix_ref: ""\n---\n# {cid}\n探索紀錄正文\n'
+                        + ("\n## 事前判別對照\nH1 預期上升、H2 預期下降\n" if causal else ""),
+                        encoding="utf-8", newline="\n")
+        return card
+
+    def case48(tag: str, rows=None, mode: str = "exploratory", causal: bool = False,
+               deliver: bool = True, disk_extra: bool = False):
+        td = D48 / tag
+        cwd0 = td / "proj"
+        cards = {c: mkcard48(cwd0, c, mode, causal) for c in ("EXP-21", "EXP-22")}
+        if disk_extra:   # 目錄裡放一張「無關 goal 的舊探索卡」，刻意不登記進交付清單
+            mkcard48(cwd0, "EXP-23_other", "exploratory", False)
+        deliv = {str(p.resolve()): _sha(p) for p in cards.values()} if deliver else None
+        run, cwd, _g, _f = scene(td, short48 if rows is None else rows, extra_deliver=deliv)
+        return run, cwd, cards
+
+    with tempfile.TemporaryDirectory() as d48s:
+        D48 = Path(d48s)
+        # 3.1／3.3 全探索級＋有席位缺口 → 探索層放行，但正式放行欄照樣列缺口，固定句在首行
+        runA, cwdA, _cA = case48("a")
+        okA, msgA = check(runA, cwdA)
+        headA = msgA.splitlines()[0]
+        assert okA and headA.startswith("LEDGER PASS"), msgA
+        assert _EXPLORATORY_LINE in headA, ("探索層放行時首行一定要含固定句，缺它視為 FAIL", headA)
+        assert "正式放行：不放行" in msgA, msgA
+        assert any("正式放行缺口：第三關" in l for l in msgA.splitlines()), msgA
+        assert "收尾 drift-hunt 只有 1 個席位" in msgA, msgA
+        # 3.1 對照組：同席位、同缺口，只差卡片分級 → 兩案例輸出必須不同（生效／不生效）
+        runB, cwdB, _cB = case48("b", mode="confirmatory")
+        okB, msgB = check(runB, cwdB)
+        assert not okB and msgB.splitlines()[0].startswith("LEDGER FAIL"), msgB
+        assert _EXPLORATORY_LINE not in msgB, msgB
+        assert msgA != msgB, "探索級與確認級的兩案例輸出必須不同，否則路由是假的"
+        # 3.4 因果主張自動剝奪降級資格，且**不得**以卡上 mode: exploratory 標籤為免席位依據
+        runC, cwdC, _cC = case48("c", causal=True)
+        okC, msgC = check(runC, cwdC)
+        assert not okC and msgC.splitlines()[0].startswith("LEDGER FAIL"), msgC
+        assert _EXPLORATORY_LINE not in msgC, msgC
+        assert "mode: exploratory" in (cwdC / "experiments" / "EXP-21_x" / "EXP-21.md").read_text(encoding="utf-8")
+        # 3.5 升格是追加不是重跑：同批席位在探索級與確認級兩次的計數必須逐字相同（不因升格歸零）
+        def seat_counts(msg: str) -> tuple[str, str, str]:
+            ls = msg.splitlines()
+            return (next(l for l in ls if l.startswith("第一關")),
+                    next(l for l in ls if l.startswith("第二關")),
+                    next(l for l in ls if l.startswith("第三關")))
+        assert seat_counts(msgA) == seat_counts(msgC), ("升格後席位、凍結或輪次計數被歸零了", seat_counts(msgA), seat_counts(msgC))
+        assert "既有席位與凍結與輪次預算一律不清零" in msgA, msgA
+        # 3.2 目錄內那張沒登記進交付清單的舊卡：不阻擋、但要列出來給終驗席看見
+        runD, cwdD, _cD = case48("d", disk_extra=True)
+        okD, msgD = check(runD, cwdD)
+        assert okD, msgD
+        assert "EXP-23_other.md" in msgD and "未列入本批交付的卡" in msgD, msgD
+        # 同一張卡列入交付集合後，它要過該過的判定（這裡是探索級，仍放行；分級判定照樣執行）
+        runE, cwdE, _cE = case48("e", mode="confirmatory", disk_extra=True)
+        okE, msgE = check(runE, cwdE)
+        assert not okE, msgE
+        assert "EXP-23_other.md" in msgE, ("已交付的卡也要在清單裡看得見它的歸屬", msgE)
+        # 3.6 六種席位缺失成因：各注入一例，必須講出六種互不相同的句子
+        causes6 = []
+        for inj in (None, "rate_limit", "unavailable", "silent", ("weak", "NEED_EVIDENCE"), "watchdog_fired"):
+            rws = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5)
+            if inj is not None:
+                r = row("codex", "drift_hunt", 6)
+                if isinstance(inj, tuple):
+                    r["status"], r["outcome"] = inj
+                else:
+                    r["status"] = inj
+                rws = rws + [r]
+            runF, cwdF, _cF = case48("f-" + str(inj), rows=rws)
+            causes6.append(_seat_causes(cwdF, "drift", lambda t, d: True))
+        assert len(set(causes6)) == 6, ("六種缺失要講出六種不同句子", causes6)
+        assert "完全沒有派發列" in causes6[0] and "沒有內容" not in causes6[0], causes6[0]
+        assert "沒有內容" in causes6[3], causes6[3]      # 回了空（silent）
+        assert causes6[0] != causes6[3], "「完全沒有派發列」與「回了空」不得共用同一句"
+        assert "NEED_EVIDENCE" in causes6[4], causes6[4]
+        assert "看門狗" in causes6[5], causes6[5]
+        throttle = next(c for c in causes6 if "rate_limit" in c)
+        assert "重試" not in throttle and "--retry" not in throttle, ("限流那條不得給重試命令", throttle)
+        # 限流成因要從 check 的輸出讀得到，不是只有內部函數講得爽
+        runG, cwdG, _cG = case48("g", rows=both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3)
+                                 + both("review", 5) + [dict(row("codex", "drift_hunt", 6), status="rate_limit")])
+        okG, msgG = check(runG, cwdG)
+        assert any("rate_limit" in l and "成因" in l for l in msgG.splitlines()), msgG
+        # 3.7 健康席位恢復後，正常政策照樣生效：判定與未降級時逐字相同（降級不是新的寬鬆常態）
+        runH, cwdH, _cH = case48("h", rows=full48)
+        okH, msgH = check(runH, cwdH)
+        runI, cwdI, _cI = case48("i", rows=full48, mode="confirmatory")
+        okI, msgI = check(runI, cwdI)
+        assert okH and okI, (msgH, msgI)
+        # 「終驗登記」行含各案例自己的暫存路徑與卡片摘要（兩案卡片內文只差在 mode 欄），不是判定，故不比較
+        judge = lambda m: [l for l in m.splitlines() if not l.startswith("終驗登記")]
+        assert judge(msgH) == judge(msgI), ("席位齊全時，判定行必須逐字相同——降級路由不該留下痕跡",
+                                            [(a, b) for a, b in zip(judge(msgH), judge(msgI)) if a != b])
+        assert _EXPLORATORY_LINE not in msgH, msgH
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
@@ -2549,11 +3109,36 @@ _CC_DIMS: dict[str, tuple[str, str]] = {
     'NOT_PUBLISHED': ('ok', 'unknown'),
 }
 
+# 每個 detail 自己的成因說法，兩個位置依序對應 (content_status, source_status)，只取該維不是 ok 的那句。
+# 為什麼要一張表而不是一句通用的「資格未成立」：舊實作在 source 不是 ok 時一律套同一句
+# 「尚未發布、origin 不符、自指或固定 commit 的 blob 不符」，而那四個是互斥成因。實測（本 change
+# evidence/baseline/contract-check-doc-example.txt）照文件那行跑——根本沒帶來源旗標、來源維從未被查——
+# 也照樣拿到這四個原因，於是讀者被推去查四件沒發生的事，而真正的原因只在 detail 那個「不供判準」的欄位。
+# 一句只講一個成因；新增 detail 時這裡要一起補，底下 self-check 會驗兩張表的鍵一致。
+_CC_CAUSE: dict[str, tuple[str, str]] = {
+    'PASS': ('', ''),
+    'UNSUPPORTED': ('contract-id／version 不是本檢查器支援的那份契約', '來源維未查（內容維已先不合格）'),
+    'CLAIM_INVALID': ('--claimed-sha256 不是 64 位十六進位字元', '來源維未查（內容維已先不合格）'),
+    'CLAIM_MISMATCH': ('--claimed-sha256 與內建核准 digest 不同', '來源維未查（內容維已先不合格）'),
+    'UNREADABLE': ('契約檔讀不起來：路徑不合格、不是普通檔、是連結或超過 1 MiB', '來源維未查（內容維已先不合格）'),
+    'MISMATCH': ('本機契約 bytes 與內建核准 digest 不同', '來源維未查（內容維已先不合格）'),
+    'LOCAL_MATCH_SOURCE_UNCONFIGURED': ('', '本檢查器未內建固定來源（pin 被移除），來源維無從核對'),
+    'LOCAL_MATCH': ('', '呼叫端未宣稱來源（沒帶 --source-repo），來源維從未被查過；這是未宣稱，不是查出不合格'),
+    'SOURCE_UNSUPPORTED': ('', '呼叫端宣稱的來源與本檢查器內建釘值不同（改用 --from-pin 就由釘值判定）'),
+    # 這句只在 call site 忘了帶 why 時出現；真出現就是本檔的缺陷，所以要讀者連 detail 一起回報，
+    # 不能退化成「git 不可用、不是倉庫、或逾時」那種三选一猜測。
+    'SOURCE_UNKNOWN': ('', '來源查不了（本檢查器未記錄這次卡在哪一步，請連 detail 一起回報）'),
+    'SOURCE_MISMATCH': ('', '固定 commit 的該 path 之 blob 與本機 bytes 逐字不同'),
+    'SELF_REPO': ('', '來源倉庫就是承載本檢查器的倉庫（自己核自己，不構成外部來源）'),
+    'ORIGIN_MISMATCH': ('', '來源倉庫的 remote.origin.url 與內建釘死的 origin URL 不同'),
+    'NOT_PUBLISHED': ('', '固定 commit 不在本機所見任何 refs/remotes/origin/* 之下（本機尚未取得該遠端狀態）'),
+}
+
 
 def _prototype_contract_check(contract: Path, contract_id: str, version: str,
                               claimed_sha256: str | None, source_repo: Path | None,
                               source_commit: str | None, source_path: str | None) -> int:
-    def report(status: str) -> int:
+    def report(status: str, why: str = '') -> int:
         # 內部狀態 → 四維。只在這張表推導一次，不在各個分支各寫一次 exit 碼。
         # 舊的 local_status／remote_ref_status／mechanical_gate_passed／formal_handoff_allowed 四個布林鍵
         # 已移除（shl-v2 task 1.4）：留著它們會以「相容層」名義長期並存，四維淪為裝飾。
@@ -2563,11 +3148,23 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         # 讓它們進 exit 會讓 A1.1 要的 exit 0 永遠不可達。
         dims = (content, source)
         code = 1 if 'fail' in dims else (2 if 'unknown' in dims else 0)
-        missing = []
-        if content != 'ok':
-            missing.append('本機契約內容與核准 digest 不符或讀不到')
-        if source != 'ok':
-            missing.append('固定來源未成立（尚未發布、origin 不符、自指或固定 commit 的 blob 不符）')
+        # 缺件說法依實際分支派生（見 _CC_CAUSE 的註解：舊寫法把四個互斥成因寫成一組猜测）。
+        cause = _CC_CAUSE.get(status)
+        if cause is None:
+            # 表漏了這個 detail：寧可承認查不了，也不給一句可能為真的假原因。
+            missing = [f'本檢查器對 {status} 沒有成因說明，無法判斷缺件原因']
+        else:
+            if why:
+                # 「來源查不了」有十幾種現場，擠成一句猜測就又回到「輸出代造證據」老毛病：
+                # 講得出這一次卡在哪一步，讀者才不需要自己去猜該裝 git 還是該重抓 checkout。
+                cause = (cause[0], '來源查不了：' + why)
+            missing = [c for c, dim in zip(cause, dims) if c and dim != 'ok']
+        if status == 'LOCAL_MATCH':
+            # 「未宣稱」要連帶給一條能把該維真正核起來的命令，否則讀者只知道缺、不知道怎麼補。
+            missing.append('要核對來源維就改用內建釘值重跑（不必自己抄釘值）：python -B "'
+                           + Path(__file__).as_posix() + '" contract-check --contract "'
+                           + contract.as_posix() + '" --contract-id ' + contract_id + ' --version '
+                           + version + ' --source-repo <治理 repo 的本機 checkout 目錄> --from-pin')
         missing += ['接收端支援未由可信入口回報', '最新有效授權未由可信入口回報']
         # 讓回報檔可以被消費點查「過期」（task 2.4：契約摘要與隨版檔現行不符 → 過期）。
         # 沒有這欄，帳本無從判斷存下的回報是不是對現行那份契約說的。
@@ -2582,6 +3179,8 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             'contract_sha256': _csha,
             'content_status': content,
             'source_status': source,
+            # 記下這次是對哪個目錄查的：帳本第四關要照這個路徑重算一次（無它則無從重算 → 判缺件）。
+            'source_repo': str(source_repo) if source_repo is not None else None,
             'receiver_support_status': 'unknown',
             'authorization_status': 'unknown',
             'owners': {'content_status': '本檢查器（比對本機 bytes 與核准 digest）',
@@ -2649,7 +3248,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         return report('SOURCE_UNSUPPORTED')
     git = shutil.which('git')
     if git is None:
-        return report('SOURCE_UNKNOWN')
+        return report('SOURCE_UNKNOWN', '本機找不到 git 執行檔')
     # Keep ordinary OS process variables, but discard every Git-specific override.
     # Repo-local configuration and trusted executable still require review.
     env = _git_read_env()
@@ -2688,37 +3287,37 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             with marker.open('rb') as stream:
                 marker_bytes = stream.read(8193)
             if len(marker_bytes) > 8192:
-                return report('SOURCE_UNKNOWN')
+                return report('SOURCE_UNKNOWN', '.git 指標檔超過 8 KiB')
             line = marker_bytes.decode('utf-8').strip()
             if not line.startswith('gitdir: '):
-                return report('SOURCE_UNKNOWN')
+                return report('SOURCE_UNKNOWN', '.git 不是 gitdir: 指標檔')
             expected_gitdir = (repo / line[8:]).resolve(strict=True)
         else:
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '該目錄沒有 .git，不是 git 倉庫')
         top = git_read('rev-parse', '--show-toplevel')
         gitdir = git_read('rev-parse', '--absolute-git-dir')
         if top.returncode or gitdir.returncode:
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', 'rev-parse 讀不到 toplevel 或 git-dir')
         if (os.path.normcase(str(Path(os.fsdecode(top.stdout.strip())).resolve(strict=True))) != os.path.normcase(str(repo))
             or os.path.normcase(str(Path(os.fsdecode(gitdir.stdout.strip())).resolve(strict=True))) != os.path.normcase(str(expected_gitdir))):
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', 'toplevel 或 git-dir 不指向預期目錄')
         common = git_read('rev-parse', '--git-common-dir')
         if common.returncode:
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '讀不到 git-common-dir')
         common_dir = Path(os.fsdecode(common.stdout.strip()))
         if not common_dir.is_absolute():
             common_dir = repo / common_dir
         common_dir = common_dir.resolve(strict=True)
         # Shared worktree metadata is supported; unverified Git alternates are not.
         if (common_dir / 'objects' / 'info' / 'alternates').exists():
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '該倉庫設定了指向別處的 objects/info/alternates')
         # A promisor may trigger fetching; partial repositories are not verified.
         if any((common_dir / 'objects' / 'pack').glob('*.promisor')):
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '該倉庫是部分複製（有 promisor pack）')
         partial = git_read('config', '--local', '--includes', '--get-regexp',
                            r'^(extensions\.partialclone|remote\..*\.promisor)$')
         if partial.returncode != 1:
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '該倉庫設定了 partialClone 或 promisor 設定')
         # 防自指（task 1.3）：來源倉庫就是承載本檢查器的倉庫 → 自己核自己，不放行。
         checker_root = os.path.normcase(str(Path(__file__).resolve().parents[1]))
         if os.path.normcase(str(repo)) == checker_root:
@@ -2738,7 +3337,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             return report('ORIGIN_MISMATCH')
         refs = git_read('for-each-ref', '--format=%(refname)', 'refs/remotes/origin/')
         if refs.returncode:
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '列不出 refs/remotes/origin/*')
         published = False
         for ref in os.fsdecode(refs.stdout).split():
             if ref.endswith('/HEAD'):
@@ -2750,24 +3349,195 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             return report('NOT_PUBLISHED')
         typ = git_read('cat-file', '-t', _FIXED_SOURCE_COMMIT)
         if typ.returncode or typ.stdout.strip() != b'commit':
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '釘死的 commit 在該倉庫查不到，或不是 commit 物件')
         object_spec = _FIXED_SOURCE_COMMIT + ':' + _FIXED_SOURCE_PATH
         blob_type = git_read('cat-file', '-t', object_spec)
         blob_size = git_read('cat-file', '-s', object_spec)
         if (blob_type.returncode or blob_type.stdout.strip() != b'blob'
             or blob_size.returncode or not blob_size.stdout.strip().isdigit()
             or int(blob_size.stdout.strip()) > 1024 * 1024):
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '固定 commit 的該 path 查不到 blob，或體積過大')
         blob = git_read('cat-file', 'blob', _FIXED_SOURCE_COMMIT + ':' + _FIXED_SOURCE_PATH)
         if blob.returncode:
-            return report('SOURCE_UNKNOWN')
+            return report('SOURCE_UNKNOWN', '讀不到該 blob')
     except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
-        return report('SOURCE_UNKNOWN')
+        return report('SOURCE_UNKNOWN', 'git 子行程逾時或輸出過大')
     if len(blob.stdout) > 1024 * 1024 or not hmac.compare_digest(hashlib.sha256(blob.stdout).hexdigest(), _PROTOTYPE_SHA256) or blob.stdout != raw:
         return report('SOURCE_MISMATCH')
     # 到這裡才算機械資格兩項都過：本機 bytes 與固定 commit/path 的 blob 都對上核准 digest。
     # 這是本入口能給的最高結論，exit 0；授權與宿主支援仍由呼叫端另證（見 report 的 scope）。
     return report('PASS')
+
+
+# ── provenance-check ────────────────────────────────────────────────────────
+# 交付檔把「這個數值出自席位」寫成事實，卻從沒被機械重算過。EXP-346 四輪終驗就栽在這裡：
+# 搜 346 命中檔號 EXP-346、搜 40 命中「240 原子」的子串與 muse 檔的無關列表、把補位子代理的報告
+# 當成席位覆核、席位把交付檔自己的表格抄一遍當成覆核。本節只做機械可重算的四條，不做科學判斷。
+# 信任域與 hypothesis-check 相同：檔案都是本機自己寫的紀錄，不重套 contract-check 那套外部來源加固。
+# 順序有意為之：非席位標記要先判。事故裡的補位檔就叫 g3-drift-fallback-chatgpt.md，
+# 它同時帶 "drift"（席位動作）與 "chatgpt"（臂名），席位先判就會把補位當成審查席位。
+_PC_ROLES = (
+    ("fallback", ("fallback", "補位")),
+    ("muse", ("muse",)),
+    ("self_written", ("dispositions", "work-log", "work_log", "report", "task", "scan",
+                      "known-risks", "known_risks")),
+    ("frozen_standard", ("prereg", "contract", "acceptance", "凍結")),
+    ("seat", ("review", "drift")),      # 真 CLI 審查席位：檔名要同時帶必備動作與臂名
+)
+_PC_ARMS = ("codex", "gemini", "claude", "chatgpt", "agy")
+_PC_IDLIKE = re.compile(r"^[A-Za-z]+[-_][0-9A-Za-z]+$")
+_PC_HEXISH = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,}$")
+_PC_TOKCHARS = set("-_0123456789"
+                   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_PC_ABSOLUTE = re.compile(r"全部|零命中|從未|從來沒|都是|完全沒有|沒有任何|一律|每個都")
+_PC_FILETOK = re.compile(r"[\w.\-]+\.(?:md|out|txt|jsonl|json|log)\b", re.IGNORECASE)
+_PC_SCOPE = ('本入口只判四條機械可重算的事：語料由具名清單決定、命中判定用邊界並排除自身識別符變體、'
+             '命中所在檔案依角色分桶、席位命中是否疑似照抄交付檔。四條全過只證明「來源歸屬宣稱可重算'
+             '且角色沒混」，不證明該數值正確、該引文支援結論、該判別具備區辨力或該主張已獲獨立覆核。')
+_PC_LIMIT = ('角色分桶以檔名為據：檔名是記帳，不是防偽。把補位檔改名成席位名稱就騙得過這個分類；'
+             '真正的獨立性判讀屬帳本第一到三關（依 council log 的列計席），本入口不重複判，'
+             '也不因本入口通過就宣稱獨立性成立。')
+_PC_NOT_DOING = ('明確不做（防下一輪疊機制）：通用宣稱檢查器、跨檔數字同步、宣稱鍵對照表、'
+                 '自動「未審」標記，以及判定判別內容有沒有區辨力（屬科學判斷，留審查席與人）。')
+
+
+def _pc_role(name: str) -> str:
+    """依檔名分五類角色；判不了回 unclassified，由輸出逐檔列出让讀者自己看見。"""
+    low = name.casefold()
+    for role, keys in _PC_ROLES:
+        if not any(k in low for k in keys):
+            continue
+        if role == "seat" and not any(a in low for a in _PC_ARMS):
+            continue          # 帶 review/drift 卻連臂名都沒有 → 不像真 CLI 席位落的檔
+        return role
+    return "unclassified"
+
+
+def _pc_scan(term: str, lines: list[str], self_ids: set[str]) -> tuple[list, list]:
+    """在一份檔的逐行裡追一個 term。回 (計入的命中, 排除的記錄)；排除一律留痕，不靜默丟。"""
+    counted: list[dict] = []
+    excluded: list[dict] = []
+    pat = re.compile(r'(?<![0-9A-Za-z])' + re.escape(term) + r'(?![0-9A-Za-z])')
+    norm_term = re.sub(r'[^0-9a-z]', '', term.casefold())
+    for no, line in enumerate(lines, 1):
+        for m in pat.finditer(line):
+            a, b = m.start(), m.end()
+            while a > 0 and line[a - 1] in _PC_TOKCHARS:
+                a -= 1
+            while b < len(line) and line[b] in _PC_TOKCHARS:
+                b += 1
+            tok = line[a:b]
+            norm_tok = re.sub(r'[^0-9a-z]', '', tok.casefold())
+            if norm_tok and norm_tok in self_ids:
+                excluded.append({"line": no, "token": tok, "reason": "自身識別符變體"})
+                continue
+            if norm_term and _PC_IDLIKE.match(tok) and norm_term in norm_tok:
+                excluded.append({"line": no, "token": tok, "reason": "檔號型標識符中的巧合"})
+                continue
+            if norm_term and _PC_HEXISH.match(tok) and len(norm_tok.replace('-', '')) >= 8 \
+                    and norm_term in norm_tok.replace('-', ''):
+                excluded.append({"line": no, "token": tok, "reason": "十六進位識別碼中的巧合"})
+                continue
+            counted.append({"line": no, "text": line.strip()[:200]})
+    return counted, excluded
+
+
+def _provenance_check(corpus: list[Path], deliverables: list[Path], terms: list[str],
+                      self_ids: list[str]) -> int:
+    def out(payload: dict, code: int) -> int:
+        payload.update({"scope": _PC_SCOPE, "upper_bound": _PC_LIMIT, "not_doing": _PC_NOT_DOING})
+        print(json.dumps(payload, ensure_ascii=False))
+        return code
+
+    # 語料只能由具名清單決定。萬用字元篩出來的集合視為未定義語料：同一個前綴會同時撈進 muse 檔、
+    # 又漏掉名稱不合的真席位檔，而兩處（判覆核、算席位）各用一套時沒人會發現對不起來。
+    wilds = [c for c in corpus if any(ch in str(c) for ch in "*?[]")]
+    if not corpus or wilds:
+        return out({"status": "UNKNOWN", "detail": "UNDEFINED_CORPUS",
+                    "missing": [f"語料要逐檔具名，不接受萬用字元：{'、'.join(map(str, wilds))}"
+                                if wilds else "語料是空的：--corpus 一個都沒給"],
+                    "findings": []}, 2)
+    texts: dict[str, tuple[Path, list[str], str]] = {}
+    unreadable: list[str] = []
+    for f in corpus + [d for d in deliverables if d not in corpus]:
+        try:
+            raw = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            unreadable.append(str(f))
+            continue
+        texts[str(f)] = (f, raw.splitlines(), raw)
+    if unreadable:
+        return out({"status": "UNKNOWN", "detail": "UNREADABLE",
+                    "missing": [f"讀不到：{'、'.join(unreadable)}——查不了就是查不了，"
+                                "不得把讀不到當成零命中"],
+                    "findings": []}, 2)
+    if not any(_pc_role(p.name) != "unclassified" for p, _l, _r in texts.values()):
+        return out({"status": "UNKNOWN", "detail": "UNCLASSIFIABLE_CORPUS",
+                    "missing": ["語料裡沒有任何一份檔能被分類成席位／補位／muse／主代理自寫／凍結標準；"
+                                "檔名是角色分桶的唯一依據，全部判不了就等於沒有可信語料"],
+                    "findings": []}, 2)
+    # 被驗物件自身的識別符：呼叫端給的，外加每份檔自己的檔名（不含副檔名）——事故就是檔號本身被當成命中。
+    ids = {re.sub(r'[^0-9a-z]', '', s.casefold()) for s in self_ids if s}
+    ids |= {re.sub(r'[^0-9a-z]', '', p.stem.casefold()) for p, _, _ in texts.values()}
+    ids.discard("")
+    dlv_norm: set[str] = set()
+    for d in deliverables:
+        t = texts.get(str(d))
+        if t:
+            dlv_norm |= {re.sub(r'\s+', ' ', ln).strip().casefold() for ln in t[1] if ln.strip()}
+    roles = {k: _pc_role(p.name) for k, (p, _l, _r) in texts.items()}
+    INDEP = ("seat", "frozen_standard")
+    findings: list[str] = []
+    per_term: dict[str, dict] = {}
+    for term in terms:
+        files: dict[str, dict] = {}
+        strong = 0
+        for key, (p, lines, _raw) in texts.items():
+            if p not in corpus:
+                continue              # 交付檔自己也在 texts 裡，但它不是覆核語料
+            role = roles[key]
+            hit, exc = _pc_scan(term, lines, ids)
+            if not hit and not exc:
+                continue
+            entry = {"role": role, "count": len(hit), "hits": hit[:20], "excluded": exc[:20]}
+            if hit and role not in INDEP:
+                entry["self_reference"] = True    # 補位／muse／自寫檔的命中不得計入「有人覆核過」
+            elif hit and any(re.sub(r'\s+', ' ', h["text"]).casefold() in dlv_norm for h in hit):
+                # 只標記不判死：席位 legitimately 會引用交付檔文字，但沒標記就不能當成回到原始證據。
+                entry["copy_suspect"] = "該命中可能是照抄交付檔自己的表格，而非回到原始證據覆核"
+            else:
+                strong += len(hit)      # 走到這裡必然是 INDEP 角色，才進得了強覆核計數
+            files[key] = entry
+        per_term[term] = {"files": files, "review_count": strong,
+                          "self_referenced": [k for k, v in files.items() if v.get("self_reference")]}
+        if strong == 0:
+            findings.append(f"「{term}」在具名語料裡沒有任何獨立角色（席位或凍結標準）的計入命中，"
+                            "覆核計數為 0——不得宣稱有人覆核過它")
+    absolute: list[dict] = []
+    for d in deliverables:
+        t = texts.get(str(d))
+        if not t:
+            continue
+        for no, line in enumerate(t[1], 1):
+            if _PC_ABSOLUTE.search(line) and not _PC_FILETOK.search(line):
+                absolute.append({"file": str(d), "line": no, "text": line.strip()[:200]})
+    if absolute:
+        findings.append(f"交付檔有 {len(absolute)} 行用「全部／零命中／從未／都是」這類絕對句講歸屬，"
+                        "卻沒有在同一行逐檔列出檔案——從單一檔案推到整個語料屬範圍擴張")
+    status = "PASS"
+    if findings:
+        status = "FAIL"
+    return out({"status": status,
+                "detail": "PASS" if status == "PASS" else "CLAIM_NOT_RECOMPUTABLE",
+                "roles": roles,
+                # 席位清單逐檔印出來：用具名前綴篩語料時「漏了哪一席」與「多撈了非席位檔」才看得見。
+                "seat_files": sorted(k for k, v in roles.items() if v == "seat" and Path(k) in corpus),
+                "unclassified_files": [k for k, v in roles.items() if v == "unclassified"],
+                "terms": per_term,
+                "absolute_claims": absolute,
+                "reviewable_roles": list(INDEP),
+                "findings": findings,
+                "missing": [] if status == "PASS" else findings}, 0 if status == "PASS" else 1)
 
 
 # ── hypothesis-check ────────────────────────────────────────────────────────
@@ -3461,9 +4231,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--contract-id", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--claimed-sha256", help="交接方聲稱值；不能取代內建核准基準")
-    p.add_argument("--source-repo", type=Path)
-    p.add_argument("--source-commit")
-    p.add_argument("--source-path")
+    p.add_argument("--source-repo", type=Path,
+                   help="治理 repo 的本機 checkout 目錄。這是環境路徑，不是可偽造的來源宣稱，"
+                        "所以 --from-pin 也要帶它")
+    p.add_argument("--source-commit", help="自己抄來的固定 commit；帶 --from-pin 就不用抄")
+    p.add_argument("--source-path", help="自己抄來的固定 path；帶 --from-pin 就不用抄")
+    p.add_argument("--from-pin", action="store_true",
+                   help="來源維改由本檔內建的釘值判定，呼叫端不必抄 commit／path（抄錯會得到與「未發布」"
+                        "同樣難查的錯結論）。帶了它再傳 --source-commit／--source-path 也不生效："
+                        "值一律取自釘值，呼叫端無法由此塞入別的來源。判定本身不因此放寬")
     p = sub.add_parser("hypothesis-check",
                        help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、"
                             "狀態與快照同源、現行狀態不是反駁態（disproved／refuted 不得當前依賴）。"
@@ -3475,10 +4251,33 @@ def main(argv: list[str] | None = None) -> int:
                    help="選填、可重複：額外的紀錄目錄，給人工預檢自己收錄在 _RECORD_DIRS 三目錄"
                         "（.rsx/findings、.rsx/claims、.rsx/knowledge）之外的紀錄。"
                         "只影響這個預檢入口；帳本第四關不認這個覆寫，紀錄放三目錄外仍判缺件")
+    p = sub.add_parser("provenance-check",
+                       help="重算交付檔的來源歸屬宣稱，四條：語料由具名清單決定、命中判定用邊界並排除"
+                            "自身識別符變體、命中所在檔依角色分桶（席位／補位／muse／主代理自寫／凍結標準）、"
+                            "席位命中若同行也出現在交付檔就標疑似照抄。四條全過只證明「歸屬可重算且角色沒混」，"
+                            "不證明該數值正確或已獲獨立覆核。0＝四條都過；1＝有宣稱重算不出來；"
+                            "2＝語料未定義或讀不到（unknown，既不是合格也不是不合格）")
+    p.add_argument("--corpus", action="append", type=Path, metavar="檔",
+                   help="具名的覆核語料檔（可重複）。不接受萬用字元：同一個前綴會同時撈進 muse 檔、"
+                        "又漏掉名稱不合的真席位檔")
+    p.add_argument("--deliverable", action="append", type=Path, required=True,
+                   help="被稽核的交付檔（可重複）")
+    p.add_argument("--term", action="append", required=True,
+                   help="要追的數值或識別符（可重複）；用邊界匹配，搜 40 不會命中 240")
+    p.add_argument("--self-id", action="append", default=[],
+                   help="被驗物件自身的識別符（可重複），其去連字號變體不計命中；"
+                        "每份檔自己的檔名已自動納入，不用重複列")
     ns = ap.parse_args(argv)
+    if ns.cmd == "provenance-check":
+        return _provenance_check(ns.corpus or [], ns.deliverable, ns.term, ns.self_id)
     if ns.cmd == "contract-check":
+        # --from-pin：commit／path 由本檔自己的釘值決定，呼叫端傳的這兩個值直接作廢——
+        # 不是「校驗後拒絕不符者」，而是根本不使用，所以這個入口無法被拿要塞入假來源。
+        # 讀的是模組當下的全域值（self-check 會暫時換掉釘值來驗各分支），不在這裡複製一份常數。
+        commit = _FIXED_SOURCE_COMMIT if ns.from_pin else ns.source_commit
+        path = _FIXED_SOURCE_PATH if ns.from_pin else ns.source_path
         return _prototype_contract_check(ns.contract, ns.contract_id, ns.version, ns.claimed_sha256,
-                                         ns.source_repo, ns.source_commit, ns.source_path)
+                                         ns.source_repo, commit, path)
     if ns.cmd == "hypothesis-check":
         # 印記只留在這裡（task 2.7）：第四關在 check() 內直接叫 _hypothesis_check，不會順帶印出 JSON。
         _code, _rep = _hypothesis_check(ns.project, ns.exp, tuple(ns.record_dir or ()))

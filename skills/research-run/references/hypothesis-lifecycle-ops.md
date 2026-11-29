@@ -4,11 +4,13 @@
 
 ## 契約資格核對
 
-先以接收端隨版 `scripts/check_goal_ledger.py contract-check` 核對本技能隨版 `references/scientific-hypothesis-lifecycle-v1.md` 的契約 ID／版本及核准 digest；接收端先解析已載入的 SLE 插件根與該契約檔絕對路徑，再執行 `python -B "<插件根>/scripts/check_goal_ledger.py" contract-check --contract "<契約絕對路徑>" --contract-id scientific-hypothesis-lifecycle/v1 --version 1.0.0`（尖括號為呼叫前須解析的路徑提示，不原樣執行）。此唯讀入口不需研究帳本。它查兩維：**內容維**比對核准 digest，**來源維**比對腳本內建的固定 commit／path／origin，並要求該 commit 的 blob 與本機 bytes 相同。來源維的三個值由腳本內建的 `_FIXED_SOURCE_*` 決定，呼叫端要帶 `--source-repo`、`--source-commit`、`--source-path` 才會被查；不帶就是 `LOCAL_MATCH`（來源維 unknown），帶了但不等 pin 就是 `SOURCE_UNSUPPORTED`。`exit 0` 只代表 content∧source 兩維 ok，**不代表正式交接資格**：接收端支援與最新有效授權在本專案沒有任何產生者（無紀錄格式、無效期、無撤回核對），查不到就標 unknown 缺件。來源維也只到「本機所見的上游追蹤參考可達該 commit」，本機 `git update-ref` 就能捏造，所以不證明獨立驗證了遠端，也不證明機械強制。兩維任一不合格或 unknown → 停止依賴此契約的正式交接，保留合法舊路由。一般工程與無新增語義的單純重現不因此擋住。
+先以接收端隨版 `scripts/check_goal_ledger.py contract-check` 核對本技能隨版 `references/scientific-hypothesis-lifecycle-v1.md` 的契約 ID／版本及核准 digest；接收端先解析已載入的 SLE 插件根與該契約檔絕對路徑，再執行 `python -B "<插件根>/scripts/check_goal_ledger.py" contract-check --contract "<契約絕對路徑>" --contract-id scientific-hypothesis-lifecycle/v1 --version 1.0.0 --source-repo "<治理 repo 的本機 checkout 目錄>" --from-pin`（尖括號為呼叫前須解析的路徑提示，不原樣執行；治理 repo 就是腳本內 `_FIXED_SOURCE_ORIGIN_URL` 那個倉庫）。此唯讀入口不需研究帳本。它查兩維：**內容維**比對核准 digest，**來源維**比對腳本內建的固定 commit／path／origin，並要求該 commit 的 blob 與本機 bytes 相同。來源維的釘值（commit／path／origin URL）由腳本內建的 `_FIXED_SOURCE_*` 決定，**預設走 `--from-pin`**：commit 與 path 由腳本自己給，呼叫端只交 `--source-repo` 這個環境路徑，沒有可抄錯的東西（舊版要呼叫端自己帶齊三個值，連維護者都抄錯過，抄錯得到的 `SOURCE_UNSUPPORTED` 與真的查不出來源難以區分）。帶 `--from-pin` 時再傳 `--source-commit`／`--source-path` 也不生效——值一律取自釘值，這個入口因此不能被拿來塞入別的來源。另一條自報路徑照舊存在：自己帶那兩個值而不帶 `--from-pin`，與釘值不符即 `SOURCE_UNSUPPORTED`。完全不帶來源就只能是 `LOCAL_MATCH`（來源維 unknown），輸出會寫「呼叫端未宣稱來源」並附上一條可直接執行的修正命令，不會再把四個互斥成因一起扣在你頭上。`exit 0` 只代表 content∧source 兩維 ok，**不代表正式交接資格**：接收端支援與最新有效授權在本專案沒有任何產生者（無紀錄格式、無效期、無撤回核對），查不到就標 unknown 缺件。來源維也只到「本機所見的上游追蹤參考可達該 commit」，本機 `git update-ref` 就能捏造，所以不證明獨立驗證了遠端，也不證明機械強制。兩維任一不合格或 unknown → 停止依賴此契約的正式交接，保留合法舊路由。一般工程與無新增語義的單純重現不因此擋住。
 
 `hypothesis-check`（EXP 卡的假說引用旁證）的 exit 語義**以本段為正本**，`skills/exp/SKILL.md` 與 `templates/exp.md` 是摘抄，不一致時以本段為準：0＝卡上宣稱的每筆旁證全部合格；1＝有宣稱與實況不符（狀態漂移、快照不同源、欄位重複、把現行 `disproved`／`refuted` 的紀錄當前依賴）；2＝缺件、讀不到或格式不合格，是 **unknown——既不是合格也不是不合格**，不得讀成放行、也不得寫成不合格。
 
-本入口的正式呼叫者是 `check_goal_ledger.py check` 的**第四關**：它逐張卡重跑一次，並比對存下的 `experiments/EXP-*/hypothesis-check.txt`。所以「跑過 hypothesis-check」要成為證據，只有一個辦法——把 stdout **原樣**寫進那張卡目錄的 `hypothesis-check.txt`。卡內寫一行「機械旁證：見某檔」不是證據；檔不存在，第四關報「回報缺件」，它無法區分「從未執行」與「驗證器不在」，兩者都不放行。沒列入本次交付的卡若上游已被反證，第四關列「待驗」不阻擋該 goal，但那張卡不會被驗，終驗席仍要看見它。
+本入口的正式呼叫者是 `check_goal_ledger.py check` 的**第四關**：它逐張卡重跑一次，並比對存下的 `experiments/EXP-*/hypothesis-check.txt`。所以「跑過 hypothesis-check」要成為證據，只有一個辦法——把 stdout **原樣**寫進那張卡目錄的 `hypothesis-check.txt`。卡內寫一行「機械旁證：見某檔」不是證據；檔不存在，第四關報「回報缺件」，它無法區分「從未執行」與「驗證器不在」，兩者都不放行。沒列入本次交付的卡一律不阻擋該 goal：不論它是回報缺件、回報過期、回報不合格、欄位解析失敗，還是上游已被反證，第四關都把它列在「列為待驗（不阻擋）」給終驗席看見，但那張卡不會被驗。交付集合內一張依賴契約的卡都沒有時，未交付的卡也不替這個 Goal 簽下 run 層契約回報義務。反面規定：同一張卡只要列入本次交付，上面每一條都照常擋，把卡從交付清單拿掉不是免稅，代價是它不會被驗、終驗席仍要看見它。
+
+run 層的 `contract-check.txt` 走同一個道理但更嚴：第四關不只讀它，還會對現行隨版契約**重算一次**並比對 `content_status`／`source_status`，兩者不一致就判不放行，並同時列出存檔值與現算值。所以那份回報必須由 `contract-check` 自己產生——它會記下這次查的是哪個 `source_repo`，第四關照那個路徑重查。手寫一份四維全 ok 的 JSON 過不了：重算會當場對不起來。存檔沒記 `source_repo`（舊版產生的回報就是這樣）判「無從重算」不放行，照上面那條命令重跑一次即可。
 
 ## 訓練互動與 Claude 長時程執行
 
@@ -20,7 +22,9 @@
 
 ## 主張分級與科學查核
 
-依實際主張分 L1 探索、L2 確認、L3 重要機制／因果／論文：L2 須事前判準與控制，L3 再經獨立反證及既有 `/sle:review` 的 Scientific Audit；探索不得回填升格或規避更嚴的既有三關。USER_FOCUS 除原有項目外核查第一原理、原始資料、負控制、凍結、重現及物理外推，區分靜態推論、他人日誌與授權內親自重現；必要證據或席位缺失不得放行確認性主張，既有政策允許的 exploratory 收尾仍依原關卡處理，不冒稱已通過確認。
+依實際主張分 L1 探索、L2 確認、L3 重要機制／因果／論文：L2 須事前判準與控制，L3 再經獨立反證及既有 `/sle:review` 的 Scientific Audit；探索不得回填升格或規避更嚴的既有三關。
+
+探索層路由的機械語義（帳本 `check` 自己判，不由代理自報）：分級讀 EXP 卡 frontmatter 的 `mode`（`templates/exp.md` 既有欄位），放行用的卡集合沿用 `final-check` 登記的交付檔清單，不列舉整個目錄。**降級資格的剝奪不看 `mode` 標籤，看欄位實質**——卡上有 `hypothesis_refs`、有 `prereg_matrix_ref`，或正文有範本那節「## 事前判別對照」，就是確認級或因果級主張，該批回到現行全套閘門，缺席位就 FAIL，寫 `mode: exploratory` 也救不回來。探索級批次只有在「缺口全部是席位數不足、且交付的卡全部探索級」時才放行，首行仍是 `LEDGER PASS` 但同一行附固定句「探索層：本結果不構成正式放行」，內文照樣逐條列出正式放行的每一項缺口與成因；固定句缺失視為 FAIL。升格是追加：把卡改成確認級重驗時，既有席位、凍結紀錄與輪次預算一律沿用，不得因升格歸零任何計數。席位缺口逐臂講成因（取自 council log 既有欄位，六種以上互不共用句子：完全沒有派發列、只有起始列沒有完成列、`rate_limit`、`silent` 回了空、`unavailable`／`transport_fail`、`watchdog_fired` 被看門狗強制結束、網頁席 `NEED_EVIDENCE`）；限流那條不給重試命令。席位齊全時探索級與確認級的判定逐字相同——降級不是新的寬鬆常態。USER_FOCUS 除原有項目外核查第一原理、原始資料、負控制、凍結、重現及物理外推，區分靜態推論、他人日誌與授權內親自重現；必要證據或席位缺失不得放行確認性主張，既有政策允許的 exploratory 收尾仍依原關卡處理，不冒稱已通過確認。
 
 ## 證據追溯與失效傳播
 
