@@ -1879,9 +1879,35 @@ def _self_check() -> int:
             code, rep = _cc("--contract", str(Path(d) / "nope.md"), "--contract-id",
                             _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
             assert code == 1 and rep["detail"] == "UNREADABLE", rep
+            # 成因要分得開：舊寫法 13 個出口共用「路徑不合格、不是普通檔、是連結或超過 1 MiB」一句，
+            # 讀者得自己查七件事（2026-11-29 踩點是相對路徑那一支）。每支各一條紅例。
+            miss = " ".join(rep["missing"])
+            assert 'lstat 或開啟失敗' in miss and '1 MiB' not in miss and '連結' not in miss, rep
+            assert '來源維未查' in miss, rep  # 內容維帶 why 不得把來源維那句蓋掉
+            code, rep = _cc("--contract", str(Path(d) / ".." / "escape.md"), "--contract-id",
+                            _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
+            assert code == 1 and rep["detail"] == "UNREADABLE", rep
+            assert '路徑含 ..' in " ".join(rep["missing"]), rep
             code, rep = _cc("--contract", "..", "--contract-id",
                             _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
             assert code == 1 and rep["detail"] == "UNREADABLE", rep
+            assert '相對路徑' in " ".join(rep["missing"]), rep  # 裸 .. 先被判相對，不是判向上跳
+            code, rep = _cc("--contract", "just-a-name.md", "--contract-id",
+                            _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
+            assert code == 1 and rep["detail"] == "UNREADABLE", rep
+            miss = " ".join(rep["missing"])
+            assert '相對路徑' in miss and '來源查不了：' not in miss, rep
+            code, rep = _cc("--contract", d, "--contract-id",
+                            _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
+            assert code == 1 and rep["detail"] == "UNREADABLE", rep
+            assert '不是普通檔' in " ".join(rep["missing"]), rep
+            big = Path(d) / "big.md"
+            big.write_bytes(b"# contract oversized\n" + b"x" * (1024 * 1024 + 8))
+            code, rep = _cc("--contract", str(big), "--contract-id",
+                            _PROTOTYPE_CONTRACT_ID, "--version", _PROTOTYPE_VERSION)
+            assert code == 1 and rep["detail"] == "UNREADABLE", rep
+            assert '超過 1 MiB' in " ".join(rep["missing"]), rep
+            # 反例：合法絕對路徑照舊走得過去（上面 base 那條 content_status == ok），不是被新分支擋住。
             if shutil.which("git") is None:
                 print("check_goal_ledger self-check：情境 43 的 PASS 可達性未驗（本機無 git）")
             else:
@@ -3491,7 +3517,7 @@ def _self_check() -> int:
                 assert _why_unknown({"unknowns": ["F001 重讀快照逾時"]}) == "git 子行程逾時"
                 assert _why_unknown({"unknowns": ["F001 的現行紀錄不在 HEAD"]}) == "紀錄未 commit 到 HEAD"
                 assert _why_unknown({"unknowns": ["--project 不是目錄：x"]}) == "--project 不是目錄"
-                # 2.7：直接叫 _hypothesis_check 不得印任何东西（第四關就是這樣叫它的）
+                # 2.7：直接叫 _hypothesis_check 不得印任何東西（第四關就是這樣叫它的）
                 _q = io.StringIO()
                 with contextlib.redirect_stdout(_q):
                     _c2, _rep2 = _hypothesis_check(cwd_, cwd_ / "experiments" / "EXP-09_gate" / "EXP-09.md")
@@ -4061,13 +4087,14 @@ _CC_CAUSE: dict[str, tuple[str, str]] = {
     'UNSUPPORTED': ('contract-id／version 不是本檢查器支援的那份契約', '來源維未查（內容維已先不合格）'),
     'CLAIM_INVALID': ('--claimed-sha256 不是 64 位十六進位字元', '來源維未查（內容維已先不合格）'),
     'CLAIM_MISMATCH': ('--claimed-sha256 與內建核准 digest 不同', '來源維未查（內容維已先不合格）'),
-    'UNREADABLE': ('契約檔讀不起來：路徑不合格、不是普通檔、是連結或超過 1 MiB', '來源維未查（內容維已先不合格）'),
+    # 只給頭一句，細部成因由 call site 的 why 貼上去（見 report()）：13 個出口擠成一句就違反上面那條規則。
+    'UNREADABLE': ('契約檔讀不起來', '來源維未查（內容維已先不合格）'),
     'MISMATCH': ('本機契約 bytes 與內建核准 digest 不同', '來源維未查（內容維已先不合格）'),
     'LOCAL_MATCH_SOURCE_UNCONFIGURED': ('', '本檢查器未內建固定來源（pin 被移除），來源維無從核對'),
     'LOCAL_MATCH': ('', '呼叫端未宣稱來源（沒帶 --source-repo），來源維從未被查過；這是未宣稱，不是查出不合格'),
     'SOURCE_UNSUPPORTED': ('', '呼叫端宣稱的來源與本檢查器內建釘值不同（改用 --from-pin 就由釘值判定）'),
     # 這句只在 call site 忘了帶 why 時出現；真出現就是本檔的缺陷，所以要讀者連 detail 一起回報，
-    # 不能退化成「git 不可用、不是倉庫、或逾時」那種三选一猜測。
+    # 不能退化成「git 不可用、不是倉庫、或逾時」那種三選一猜測。
     'SOURCE_UNKNOWN': ('', '來源查不了（本檢查器未記錄這次卡在哪一步，請連 detail 一起回報）'),
     'SOURCE_MISMATCH': ('', '固定 commit 的該 path 之 blob 與本機 bytes 逐字不同'),
     'SELF_REPO': ('', '來源倉庫就是承載本檢查器的倉庫（自己核自己，不構成外部來源）'),
@@ -4118,7 +4145,7 @@ def _scope_clauses(scope) -> list[list[str]]:
     拆詞而不做「逐字包含」：子串命中會讓「不准跑GPU」這種 scope 被 "GPU" 命中。
     留著條款邊界（不拍成一整張詞表）是為了否定詞：使用者寫「不准跑 GPU」（中間有空白）時，
     拍平後 "gpu" 會變成一個乾淨的詞，逐詞比對就命中——使用者禁止的事被判成准許
-    （2026-11-29 第 3 輪網頁席 M-2）。所以命中那一条條款的整段文字要留著查有沒有否定詞。
+    （2026-11-29 第 3 輪網頁席 M-2）。所以命中那一條條款的整段文字要留著查有沒有否定詞。
     """
     parts = scope if isinstance(scope, list) else re.split(r"[,;、；/｜|]+", str(scope))
     return [[t.casefold() for t in re.split(r"\s+", str(p).strip()) if t]
@@ -4306,7 +4333,13 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             if why:
                 # 「來源查不了」有十幾種現場，擠成一句猜測就又回到「輸出代造證據」老毛病：
                 # 講得出這一次卡在哪一步，讀者才不需要自己去猜該裝 git 還是該重抓 checkout。
-                cause = (cause[0], '來源查不了：' + why)
+                # 內容維的 UNREADABLE 同病（2026-11-29 實測：--contract 給相對路徑，拿到的卻是
+                # 「路徑不合格、不是普通檔、是連結或超過 1 MiB」——13 個出口共用這一句），
+                # 所以內容維的成因由 call site 帶。
+                if cause[0]:
+                    cause = (cause[0] + '：' + why, cause[1])
+                else:
+                    cause = (cause[0], '來源查不了：' + why)
             missing = [c for c, dim in zip(cause, dims) if c and dim != 'ok']
         if status == 'LOCAL_MATCH':
             # 「未宣稱」要連帶給一條能把該維真正核起來的命令，否則讀者只知道缺、不知道怎麼補。
@@ -4393,32 +4426,46 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
     # pathname/parent replacement can race these checks, especially on Windows.
     try:
         raw_path = str(contract)
-        if (not contract.is_absolute() or '..' in contract.parts
-                or raw_path.startswith((chr(92) * 2, '//'))):
-            return report('UNREADABLE')
+        # 一個出口只講一個成因（規則見 _CC_CAUSE 上方註解）。舊寫法是下面 13 個出口共用一句
+        # 「路徑不合格、不是普通檔、是連結或超過 1 MiB」，等於叫讀者去查四件事；
+        # 2026-11-29 實測踩點：--contract 給相對路徑，拿到的也是那一句。
+        if not contract.is_absolute():
+            return report('UNREADABLE', '路徑是相對路徑（--contract 要給絕對路徑）')
+        if '..' in contract.parts:
+            return report('UNREADABLE', '路徑含 ..（--contract 要給不向上跳的絕對路徑）')
+        if raw_path.startswith((chr(92) * 2, '//')):
+            return report('UNREADABLE', '路徑是 UNC／網路路徑（不接受）')
         for parent in reversed(contract.parents):
             parent_info = parent.lstat()
             parent_reparse = (getattr(parent_info, 'st_file_attributes', 0)
                               & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400))
-            if parent_reparse or not stat.S_ISDIR(parent_info.st_mode):
-                return report('UNREADABLE')
+            if parent_reparse:
+                return report('UNREADABLE', f'上層目錄有一層是連結（symlink／junction）：{parent}')
+            if not stat.S_ISDIR(parent_info.st_mode):
+                return report('UNREADABLE', f'路徑中有一層不是目錄：{parent}')
         before = contract.lstat()
         reparse = getattr(before, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
-        if reparse or not stat.S_ISREG(before.st_mode) or before.st_size > 1024 * 1024:
-            return report('UNREADABLE')
+        if reparse:
+            return report('UNREADABLE', '該檔本身是連結（symlink／junction），不接受')
+        if not stat.S_ISREG(before.st_mode):
+            return report('UNREADABLE', '該路徑不是普通檔')
+        if before.st_size > 1024 * 1024:
+            return report('UNREADABLE', '該檔超過 1 MiB 上限')
         flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
         fd = os.open(contract, flags)
         with os.fdopen(fd, 'rb') as stream:
             opened = os.fstat(stream.fileno())
-            if not stat.S_ISREG(opened.st_mode) or opened.st_size > 1024 * 1024:
-                return report('UNREADABLE')
+            if not stat.S_ISREG(opened.st_mode):
+                return report('UNREADABLE', '開啟後不是普通檔（檢查期間該路徑被換掉）')
+            if opened.st_size > 1024 * 1024:
+                return report('UNREADABLE', '開啟後的檔案超過 1 MiB 上限')
             if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
-                return report('UNREADABLE')
+                return report('UNREADABLE', 'lstat 與開啟後的檔案身分不同（檢查期間被換掉）')
             raw = stream.read(1024 * 1024 + 1)
             if len(raw) > 1024 * 1024:
-                return report('UNREADABLE')
+                return report('UNREADABLE', '讀到的位元組數超過 1 MiB 上限')
     except (OSError, ValueError):
-        return report('UNREADABLE')
+        return report('UNREADABLE', 'lstat 或開啟失敗（檔不存在、路徑某層不是目錄、或沒有讀取權）')
     if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), _PROTOTYPE_SHA256):
         return report('MISMATCH')
     # Defensive branch: the shipped build pins a released commit (see _FIXED_SOURCE_COMMIT), so this
@@ -4766,7 +4813,7 @@ def _provenance_check(corpus: list[Path], deliverables: list[Path], terms: list[
 
 # ── hypothesis-check ────────────────────────────────────────────────────────
 # EXP 卡的 hypothesis_refs 欄位在範本裡宣稱「缺任欄 → validator 回 unknown 並阻止依賴該假說的
-# 正式確認」，但 candidate 沒有任何程式讀這些欄——宣稱的防線不在執行路上。本節把那条路補上。
+# 正式確認」，但 candidate 沒有任何程式讀這些欄——宣稱的防線不在執行路上。本節把那條路補上。
 # 信任域：repo 就是研究專案本身（與本檔讀 EXP 卡、讀 --run 目錄同一域），故不重套 contract-check
 # 那套針對「外部來源 repo」的 git 加固；那套的理由見其註解。
 _RECORD_DIRS = (".rsx/findings", ".rsx/claims", ".rsx/knowledge")
