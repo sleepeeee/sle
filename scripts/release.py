@@ -228,6 +228,8 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
+    # 上限說明：技能長度契約不在這裡擋——它是 `release.py verify` 的出口（紅＝exit 1）。同一個判定不在整合閘門再做一份，
+    # 兩個入口遲早會漂；要擋發布就跑 verify，紅了不該 land。
     errs = tree_problems(cwd, new, old)
     if errs:
         return 2, "整合閘門不過：" + "；".join(errs)

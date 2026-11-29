@@ -184,16 +184,24 @@ def _h2(text: str) -> list[tuple[str, int, int]]:
     return [(m.group(1), m.start(), ms[i + 1].start() if i + 1 < len(ms) else len(text)) for i, m in enumerate(ms)]
 
 
-def length_contract_problems(root: Path) -> list[str]:
-    """來源樹 skills/<name>/SKILL.md 逐檔比 LENGTH_CONTRACTS；回傳問題字串清單（空＝全部合規）。"""
+def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
+    """逐檔比 LENGTH_CONTRACTS；rev=None 讀工作樹（自測的臨時技能樹用），rev 有值讀那個提交——出貨驗證量的是要發布的 commit，不是本機剛好改到一半的工作樹。"""
     probs: list[str] = []
     for name, c in LENGTH_CONTRACTS.items():
-        f = root / "skills" / name / "SKILL.md"
-        if not f.is_file():
-            probs.append(f"技能 {name} 讀不到 {f}")
-            continue
-        with f.open(encoding="utf-8", newline="") as fh:  # 保留原始換行；計量時一律按 CRLF
-            text = fh.read()
+        rel = f"skills/{name}/SKILL.md"
+        if rev is None:
+            f = root / rel
+            if not f.is_file():
+                probs.append(f"技能 {name} 讀不到 {f}")
+                continue
+            with f.open(encoding="utf-8", newline="") as fh:  # 保留原始換行；計量時一律按 CRLF
+                text = fh.read()
+        else:
+            raw = R.git_bytes("show", f"{rev}:{rel}", cwd=root)
+            if raw is None:
+                probs.append(f"技能 {name} 在 {rev} 讀不到 {rel}")
+                continue
+            text = raw.decode("utf-8")  # 走 bytes：換行不被翻譯，CRLF 原樣進計量
         if "full_max" in c:
             n = utf16_units(text)
             if n > c["full_max"]:
@@ -310,7 +318,7 @@ def run_verify(cwd: Path, level: str, hosts: list[str], retry_failed: bool, home
     st = _fresh(load_state(), version, commit)
     roots = host_roots(version, home, local)
     out: dict = {}
-    lp = length_contract_problems(cwd)  # 查來源樹的工作檔，不是各宿主安裝副本；不進狀態檔（不是宿主）
+    lp = length_contract_problems(cwd, rev="HEAD")  # 量要發布的那個 commit（與 l1／l2 同一個 rev），不是各宿主安裝副本、也不是本機工作樹；不進狀態檔（不是宿主）
     out["source"] = {"length": {"status": "ok" if not lp else "fail", "problems": lp}}
     for h in hosts:
         if retry_failed and st["installed"].get(h, {}).get("status") == "ok" and st["loaded"].get(h, {}).get("status") == "ok":
@@ -439,7 +447,8 @@ def self_check() -> None:
         run = lambda **k: run_verify(cwd, "all", list(HOSTS), k.get("retry", False), home, local)  # noqa: E731
         r = run()
         assert all(v["status"] == "ok" for h, hr in r.items() if h != "source" for v in hr.values()), f"V1 乾淨安裝應全過：{r}"
-        src = length_contract_problems(cwd)  # V1b：來源樹長度契約的問題必須原樣從 run_verify 帶出來（不另立輸出欄位）
+        # V1b 只守「run_verify 有沒有把來源長度契約原樣帶出來」（不另立輸出欄位）；rev 該不該是 HEAD 由 V12 守，別把這裡當成覆蓋
+        src = length_contract_problems(cwd, rev="HEAD")
         assert r["source"]["length"]["status"] == ("fail" if src else "ok") and r["source"]["length"]["problems"] == src, f"V1b run_verify 要彙報來源樹長度契約：{r.get('source')}"
         roots = host_roots(version, home, local)
         (roots["codex"] / "scripts/council.py").write_text("# 被改\n", encoding="utf-8")        # diff
@@ -502,7 +511,30 @@ def self_check() -> None:
         lc(); (lc_root / "skills/rigor/SKILL.md").unlink()  # 還原合規後再抽掉一個檔，確認只報缺失
         p = length_contract_problems(lc_root)
         assert len(p) == 1 and "rigor" in p[0], f"V11 技能檔缺失要報問題、不拋例外：{p}"
-    print("[release_verify] self-check OK（V1–V11）")
+        # V12 出貨驗證量的是「要發布的那個 commit」：HEAD 與工作樹分兩側注入，兩個方向都要抓到
+        vr = t / "revrepo"; vr.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=vr, check=True)
+        OVER = "## 核心\nx\n## 附錄\n" + "y" * (LENGTH_CONTRACTS["rigor"]["full_max"] + 1)  # 塞在附錄段，只撐爆全文、不碰核心段上限
+
+        def put(**over):
+            for nm, body in GOOD.items():
+                d = vr / "skills" / nm
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "SKILL.md").write_text(over.get(nm, body), encoding="utf-8", newline="\n")
+
+        def snap():
+            subprocess.run(["git", "add", "-A"], cwd=vr, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "t"], cwd=vr, check=True)
+
+        put(rigor=OVER); snap()  # HEAD 超標
+        put()                    # 工作樹改回合規，但沒提交
+        p = length_contract_problems(vr, rev="HEAD")
+        assert len(p) == 1 and "rigor" in p[0] and "全文" in p[0], f"V12 HEAD 超標而工作樹已被改回合規時，對 HEAD 的判定不能跟著變綠：{p}"
+        assert length_contract_problems(vr) == [], "V12 rev=None 仍要能量工作樹，否則自測的臨時技能樹測不到"
+        snap(); put(rigor=OVER)  # HEAD 合規，工作樹被改壞但沒提交
+        assert length_contract_problems(vr, rev="HEAD") == [], "V12 本機改到一半的工作樹，不得把要發布的 commit 拖成紅"
+        assert length_contract_problems(vr), "V12 rev=None 要抓到工作樹自己的超標"
+    print("[release_verify] self-check OK（V1–V12）")
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:

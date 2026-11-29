@@ -2215,13 +2215,26 @@ def _self_check() -> int:
             assert rep["receiver_support_status"] == "ok", ("自己導出落點反而查不到", rep)
             assert rep["records_authoritative"] is False, rep
             # 不帶 --record-root 時落點自己導到受保護目錄；缺件也要講得出那個正式位置。
-            # 本機已有產生者寫的真實紀錄時，這裡拿到的是 incompatible（那份紀錄簽給安裝處的文件，
-            # 不是這份暫存契約）——兩種都算對，但絕不能因為「本機剛好有一份紀錄」就判 ok。
-            code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
-            assert rep["receiver_support_status"] in ("missing", "incompatible"), (
-                "不帶 record-root 就導不出正式落點，或本機紀錄被當成合格", rep)
-            assert str(_QUAL_ROOT) in str(rep["support_record"]), rep["support_record"]
-            assert rep["records_authoritative"] is True, rep
+            # 這一段原本直接讀本機 ~/.sle/qualification：本機有產生者寫的真實紀錄時得到 incompatible、
+            # 沒有時得到 missing，兩種都被放行，等於 self-check 的結論取決於換哪台機器跑（2026-11-29 查核點名）。
+            # 改成把受保護目錄暫時指到本輪沙箱（第四關 46 同法），缺件與「有紀錄但不合格」兩個方向各自控制。
+            keep_root = globals()["_QUAL_ROOT"]
+            globals()["_QUAL_ROOT"] = QR
+            try:
+                (QR / "support" / "support-claude.json").unlink(missing_ok=True)  # 先清空，才測得到缺件
+                code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
+                assert rep["receiver_support_status"] == "missing", ("受保護目錄沒有紀錄時要判 missing", rep)
+                assert "要補的是" in rep["receiver_support_cause"], rep["receiver_support_cause"]
+                assert str(QR) in str(rep["support_record"]), ("缺件也要講得出那個正式位置", rep["support_record"])
+                assert rep["records_authoritative"] is True, rep
+                _sup(file_sha256="0" * 64)  # 反方向：目錄裡有紀錄，但它簽的是別的位元組
+                code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
+                assert rep["receiver_support_status"] == "incompatible", (
+                    "目錄裡有紀錄不等於合格：簽給別的檔的紀錄不能因為『剛好有一份』就判 ok", rep)
+                assert "摘要與現行檔不符" in rep["receiver_support_cause"], rep["receiver_support_cause"]
+                assert rep["records_authoritative"] is True, rep
+            finally:
+                globals()["_QUAL_ROOT"] = keep_root
             # 不接受傳入狀態值：能傳入就等於讓呼叫端自報資格（argparse 認不出來 → exit 2 不執行）
             with contextlib.redirect_stderr(io.StringIO()):
                 try:
