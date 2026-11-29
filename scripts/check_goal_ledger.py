@@ -1946,6 +1946,20 @@ def _self_check() -> int:
                 rec.update(over)
                 return _w("grant.json", {k: v for k, v in rec.items() if v is not None})
 
+            def _at(src: Path, name: str):
+                """把被驗檔複製到另一個位置（模擬該宿主安裝處那份副本，或一份誘餌檔）。"""
+                p = Path(d) / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(src.read_bytes())
+                return _sup(file=str(p), file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+
+            def _decoy():
+                # 誘餌：路徑隨便放、內容自己編，sha 也照自己那份算——這正是「自己寫紀錄自報 ok」的形態
+                p = Path(d) / "decoy" / "contract.md"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(good.read_bytes() + "這一行是誘餌，宿主從沒驗過\n".encode("utf-8"))
+                return _sup(file=str(p), file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+
             NONE_REC = str(Path(d) / "no-such-record.json")
             # 每列的紀錄檔用 callable 延到該列才寫：表列若直接呼叫 _sup()／_gr()，整張表會在進入
             # 迴圈前寫完同一個檔名，最後一列蓋掉前面全部，等於十三個案例驗同一份紀錄（假綠）。
@@ -1961,6 +1975,15 @@ def _self_check() -> int:
                      ("效期已過", "要補的是", "不猜成因", "摘要與現行檔不符")),
                     ("偽造 sha", lambda: (_sup(file_sha256="0" * 64), _gr()), "claude", "incompatible",
                      "摘要與現行檔不符", ("效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    # 自報 ok 的另一條路：紀錄自己決定「驗哪份檔」。誘餌檔配自己的 sha 過去就會得到 ok，
+                    # 等於不用任何宿主簽核也能把這維填綠；所以被驗檔的 bytes 必須等於隨版契約。
+                    ("誘餌副本（內容自己編）", lambda: (_decoy(), _gr()), "claude", "incompatible", "位元組不同",
+                     ("摘要與現行檔不符", "效期已過", "已被撤回", "要補的是", "不猜成因")),
+                    # 反向對照：合法紀錄指的本來就是宿主安裝處那份副本（正本 records.example 的路徑形態），
+                    # 路徑不同但 bytes 與隨版契約相同 → 必須仍放行。少了這列，「比路徑」的寫法也能全綠。
+                    ("宿主安裝處同內容副本", lambda: (_at(good, "cache/sle/0.0.0/contract.md"), _gr()),
+                     "claude", "ok", "宿主 claude",
+                     ("位元組不同", "效期已過", "已被撤回", "要補的是", "不猜成因")),
                     ("契約改版", lambda: (_sup(contract_version="0.0.0"), _gr()), "claude", "incompatible",
                      "升版重簽", ("摘要與現行檔不符", "已被撤回", "不猜成因")),
                     ("一份紀錄冒用四宿主", lambda: (_sup(), _gr()), "codex", "incompatible", "四個宿主",
@@ -3568,7 +3591,7 @@ _QUAL_KIND = {
 
 
 def _qualification(path: Path | None, kind: str, *, contract_id: str, version: str,
-                   host: str | None) -> tuple[str, str]:
+                   host: str | None, contract_path: Path | None = None) -> tuple[str, str]:
     """讀一份資格紀錄 → (狀態, 成因)。本函數只讀不寫：寫入端是 research-qualification-producers 拍定的產生者。
 
     派生順序固定（design.md §4），同一份檔只會有一種答案：
@@ -3577,6 +3600,10 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
       revoked_at 有值 → revoked｜expires_at 已過 → expired
       被驗檔 sha 或契約版本對不上 → incompatible｜都過 → ok
     呼叫端不得傳入狀態字串或布爾值代替本函數的判定。
+    contract_path 是本機這份隨版契約。給了它，被驗檔的**內容**必須等於這份契約（不比路徑：合法紀錄指的
+    就是該宿主安裝處的那份副本，見正本 records.example/support-claude.json）。少了這道，誰寫一份 JSON 配
+    一份自己編的誘餌檔就能自報 ok。殘留上限：路徑仍是記帳不是防偽——把誘餌檔放到宿主安裝處、內容照抄，
+    仍過得了這一維；獨立性由前三關判。
     """
     _, label, writer = _QUAL_KIND[kind]
     if path is None:
@@ -3634,6 +3661,18 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     if not hmac.compare_digest(live, str(rec["file_sha256"]).lower()):
         return "incompatible", (f"{label}所載摘要與現行檔不符（紀錄 {str(rec['file_sha256'])[:16]}…"
                                 f"｜現算 {live[:16]}…）；處置是在現行檔重跑 verify_command")
+    if contract_path is not None:
+        # 紀錄不能自己決定「驗哪份檔」：被驗檔的位元組必須等於本機這份隨版契約，否則自己寫一份 JSON
+        # 配一份內容自己編的誘餌檔就能自報 ok（2026-11-29 取證）。比內容不比路徑——合法紀錄指的本來就是
+        # 該宿主安裝處那份副本（正本 records.example/support-claude.json），比路徑會讓合法紀錄永久不可達。
+        try:
+            want = hashlib.sha256(Path(contract_path).read_bytes()).hexdigest()
+        except OSError:
+            return "unknown", (f"{label}要對的隨版契約讀不起來（{str(contract_path)[:80]}）；"
+                               "不猜宿主驗的是不是這份")
+        if not hmac.compare_digest(live, want):
+            return "incompatible", (f"{label}所驗的檔與本機這份隨版契約位元組不同（file={str(rec['file'])[:80]}）；"
+                                    "指向別份內容的紀錄不構成宿主支援，處置是對這份檔重跑 verify_command 再重簽")
     # ok 也要講得出是誰、何時、用什麼命令驗的：只回一個 ok 等於要讀者自己去開紀錄檔才能確認。
     return "ok", (f"宿主 {str(rec['host'])[:20]} 於 {str(rec['verified_at'])[:40]} 以 "
                   f"`{str(rec['verify_command'])[:120]}` 驗過（檔：{str(rec['file'])[:80]}）")
@@ -3676,7 +3715,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         # 另兩維由本函數現算紀錄檔（research-qualification-producers：不接受呼叫端傳入的狀態字串）。
         # 沒有紀錄檔就是缺件（missing），不是查不了（unknown）——兩者要補的東西不同。
         rs, rs_why = _qualification(support_record, "receiver_support", contract_id=contract_id,
-                                    version=version, host=host)
+                                    version=version, host=host, contract_path=contract)
         az, az_why = _qualification(grant_record, "authorization", contract_id=contract_id,
                                     version=version, host=host)
         for dim, st, why in (("receiver_support_status", rs, rs_why), ("authorization_status", az, az_why)):
