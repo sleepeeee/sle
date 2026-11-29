@@ -108,6 +108,14 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
         return {h: {"status": "not_written", "why": f"{commit[:7]} 裡找不到 {CONTRACT_REL}"} for h in hosts}
     roots = RV.host_roots(version, home, local)
     now = datetime.now(timezone.utc)
+    # 紀錄裡登記的 verify_command 是完整 verify：來源長度契約紅時，那條命令此刻會 exit 1。
+    # 「紀錄 ok」與「它所登記的命令會紅」分岔就是 2026-11-29 兩席審查的 D-01。擋在產生者這一處，
+    # 不在 land／verify 各複製一份長度閘門（同一個判定有兩個入口遲早會漂）。
+    sl = results.get("source", {}).get("length", {})
+    if sl and sl.get("status") != "ok":
+        why = f"來源長度契約 {sl.get('status')}：{'；'.join(sl.get('problems', []))[:200]}"
+        return {h: {"status": "not_written", "why": why,
+                    "revoked_stale": _revoke(h, qual_dir, f"{commit[:7]} {why}", now)} for h in hosts}
     out: dict = {}
     for h in hosts:
         r = results.get(h, {})
@@ -269,6 +277,23 @@ def self_check() -> int:
         assert old.is_file() and after["host"] == before["host"], "撤回把證據一起刪了"
         assert after["revoked_at"] and "L1=fail" in after["revoked_reason"], after
         assert reader(old)[0] == "revoked", reader(old)     # 讀取端真的把它當成撤回，不是繼續綠
+        # ②b 四宿主 L1／L2 全綠、唯獨來源長度契約紅 → 一樣不寫並撤回舊紀錄。
+        #      這份紀錄登記的 verify_command 是完整 verify，那個時候它會 exit 1（審查席 D-01 的口徑分離）。
+        install("codex", want)
+        res = _record_support(R.ROOT, version, commit, ["codex"], {"codex": good}, tmp / home, tmp / local, qual)
+        assert res["codex"]["status"] == "ok", res          # 先有一張合法的
+        # 合法輸入也要過得去：來源維被回報、而且回報 ok 時，新閘門不得順手把整張紀錄擋掉
+        res = _record_support(R.ROOT, version, commit, ["codex"],
+                             {"codex": good, "source": {"length": {"status": "ok", "problems": []}}},
+                             tmp / home, tmp / local, qual)
+        assert res["codex"]["status"] == "ok", f"來源維回報 ok 時不該擋：{res}"
+        res = _record_support(R.ROOT, version, commit, ["codex"],
+                             {"codex": good,
+                              "source": {"length": {"status": "fail", "problems": ["技能 rigor 全文 2600 碼元，超過上限 2500"]}}},
+                             tmp / home, tmp / local, qual)
+        assert res["codex"]["status"] == "not_written" and "來源長度契約" in res["codex"]["why"], res
+        assert res["codex"]["revoked_stale"] is True, res
+        assert reader(support_path("codex", qual))[0] == "revoked", "來源紅了卻留下一張 ok 的紀錄當證據"
         # ③ 裝的地方被動過（契約位元組不同）→ 不寫
         install("agy", want + b"\r\n# tampered")
         res = _record_support(R.ROOT, version, commit, ["agy"], {"agy": good}, tmp / home, tmp / local, qual)
