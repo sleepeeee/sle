@@ -57,6 +57,20 @@ def _self_check() -> int:
     deny({"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
           "tool_input": {"input": f"*** Begin Patch\n*** Update File: {root}/grants/x.json\n+added\n*** End Patch"}},
          "拒絕寫入", "apply_patch 本文")
+    # ③b apply_patch 的目標要照語法抓（含 Move to 的目的地）並走同一條正規化，不能只靠本文子串
+    def _patch(body: str) -> dict:
+        return {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                "tool_input": {"input": "*** Begin Patch\n" + body + "*** End Patch\n"}}
+
+    deny(_patch(f"*** Add File: {root}/grants/new.json\n+{{}}\n"), "拒絕寫入", "apply_patch Add 到紀錄目錄")
+    deny(_patch(f"*** Update File: docs/notes.md\n*** Move to: {root}/grants/x.json\n"),
+         "拒絕寫入", "apply_patch 把別檔搬進紀錄目錄")
+    deny(_patch("*** Update File: ~/.sle/../.SLE/qualification/grants/x.json\n+x\n"),
+         "拒絕寫入", "大小寫與 .. 混合的繞路寫法")
+    # 反向對照：文件本文「提到」那個目錄（改的是文件，不是紀錄）不得被擋——擋下去連改文件都做不了
+    allow(_patch(f"*** Update File: C:/sle/skills/research-goal/SKILL.md\n-碰 ~/.sle/qualification/ 的舊行\n+x\n"),
+         "文件裡提到該目錄")
+    allow(_patch("*** Update File: C:/sle/hooks/README.md\n-舊行\n+x\n"), "patch 與該目錄無關")
     # ④ 反向對照：合法輸入必須放行（守門太窄會把開發與本體一起擋掉）
     allow(_w("C:/sle/scripts/qualification_records.py"), "本體同名檔")
     allow(_w(root + ".bak/support-claude.json"), "前綴相似但不是該目錄")
@@ -96,8 +110,9 @@ def _self_check() -> int:
         for f in fails:
             print("   ", f, file=sys.stderr)
         return 1
-    print("pre_tool_use_qualification_guard.py self_check OK（7 組：兩類紀錄四種寫法／多參數命中／"
-          "apply_patch 本文／六條反向對照放行／fail-open／與產生者同目錄／兩種拒絕協定）")
+    print("pre_tool_use_qualification_guard.py self_check OK（8 組：兩類紀錄四種寫法／多參數命中／"
+          "apply_patch 本文／apply_patch 目標語法（含 Move to 與大小寫繞路，兩條反向對照）／"
+          "六條反向對照放行／fail-open／與產生者同目錄／兩種拒絕協定）")
     return 0
 
 

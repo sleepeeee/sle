@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -32,8 +33,11 @@ QUAL_ROOT = os.path.join(os.path.expanduser("~"), ".sle", "qualification")
 _WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "create_file",
                 "edit_file", "replace", "search_replace", "str_replace_editor"}
 _PATH_KEYS = ("file_path", "path", "target_file", "targetFile", "filename")
-# 像 apply_patch 這類工具的路徑在 patch 本文裡，只能退而對整個 tool_input 做子串比對。
+# 像 apply_patch 這類工具的路徑在 patch 本文裡：照它的語法把目標抓出來（含 Move to 的目的地），
+# 抓不到目標時才退成「本文提到就警告」。
 _PATCHISH = ("apply_patch", "patch")
+_PATCH_TARGET = re.compile(r"^\s*\*\*\*\s*(?:(?:Add|Update|Delete) File|Move to)\s*:\s*(.+?)\s*$",
+                           re.MULTILINE | re.IGNORECASE)
 
 
 def _warn(message: str) -> None:
@@ -68,12 +72,22 @@ def evaluate(payload: dict[str, Any]) -> str | None:
             hit = raw
             break
     if hit is None and any(k in tool.lower() for k in _PATCHISH):
-        # patch 類工具的路徑在本文裡（*** Update File: ...），沒有獨立的 path 參數可查，只能掃整個 payload。
-        blob = json.dumps(tool_input, ensure_ascii=False).replace(chr(92), "/")  # JSON 把目錄分隔符逃成雙 backslash，先還原成 / 再折疊重複的 /
-        while "//" in blob:
-            blob = blob.replace("//", "/")
-        blob = blob.casefold()
-        hit = blob if ".sle/qualification" in blob else None
+        # patch 類工具的路徑在本文裡（*** Update File: ...），沒有獨立的 path 參數可查。
+        # 先照語法把目標路徑抓出來走同一條正規化（大小寫、`..`、多餘分隔符都折疊後才比得準），
+        # 這比子串比對嚴：`~/.SLE/../SLE/qualification` 那種寫法子串掃不到，正規化掃得到。
+        body = ""
+        for v in tool_input.values():
+            if isinstance(v, str):
+                body += v + "\n"
+        for cand in _PATCH_TARGET.findall(body):
+            raw = cand.strip().strip('"\'')
+            if _under_qualification(raw):
+                hit = raw
+                break
+        if hit is None and ".sle" in body.casefold() and "qualification" in body.casefold():
+            # 本文只是「提到」那個目錄（改文件、刪掉一舊行）不是要寫它：擋下來會把正常文件工作一起鎖死。
+            # 保留可見度就夠——發一條警告，不 deny。真正的防線仍是「驗不過就寫不出來」。
+            _warn("patch 本文提到 .sle/qualification，但目標路徑不在該目錄內；放行")
     if hit is None:
         return None
     return (

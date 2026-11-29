@@ -9,7 +9,8 @@
   python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE]
                                               # 受控整合：fast-forward 檢查＋缺版時代配版號＋update-ref 帶舊值（compare-and-swap）
   python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--home D] [--local D]
-                                              # L1 產物 hash／L2 本地載入（免費）；結果記入 .sle/release-state.json
+                                              # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
+                                              # （各 worktree 共用、不進版控；工作樹下的 .sle/release-state.json 是舊路徑殘留，沒人讀）
   python scripts/release.py status            # 已提交／遠端同步／已安裝／已載入／已實呼 五段狀態
   python scripts/release.py l3 [--from REV]   # 這次變更要不要實呼（只判斷；實呼需使用者授權）
   python scripts/release.py record-live HOST --evidence FILE   # 人工授權實呼後登記證據
@@ -265,9 +266,16 @@ def _record_support_after_land(cwd: Path, commit: str) -> None:
         import qualification_records as QR
         rec = QR.write(cwd, commit)
         print("[land] 支援紀錄：" + "、".join(f"{h}={v['status']}" for h, v in rec.items()), file=sys.stderr)
+        miss = [h for h, v in rec.items() if v["status"] != "ok"]
+        if miss:
+            # 要點名是哪幾家、卡在哪一步、補法是哪一支：`release.py verify` 不寫紀錄（它只核驗），
+            # 叫使用者重跑它補不起支援維（2026-11-29 審查 m-1）。
+            why = "；".join(f"{h}：{rec[h].get('why')}" for h in miss)
+            print(f"[land] 支援維未寫入 {miss}（{why}）；補法："
+                  f"python scripts/qualification_records.py --hosts {','.join(miss)}", file=sys.stderr)
     except Exception as e:  # noqa: BLE001 - 產生者失敗只報不缺件，不影響整合結果
-        print(f"[land] 支援紀錄寫入失敗（{type(e).__name__}: {e}）；支援維保持缺件，"
-              f"重跑 `python scripts/release.py verify` 可補", file=sys.stderr)
+        print(f"[land] 支援紀錄寫入失敗（{type(e).__name__}: {e}）；支援維保持缺件，補法："
+              f"python scripts/qualification_records.py", file=sys.stderr)
 
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

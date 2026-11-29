@@ -602,15 +602,25 @@ def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], li
     if not finals:
         return "empty", [], []
     lanes, names, expl = [], [], []
+    exp_root = (cwd / _experiments_dir(cwd)).resolve()
     for path in sorted({str(p) for f in finals for p in (f.get("files") or {})}):
         p = Path(path)
-        if not (p.name.startswith("EXP-") and p.suffix == ".md"):
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError:
+            names.append(p.name)
+            lanes.append("unknown")   # 讀不到就不是探索級（fail-closed），不當成零張
+            continue
+        # 「什麼算一張卡」必須與 _fourth_gate 同一條判準：它擋的是「檔名像卡 **或** 首行是 frontmatter」的檔。
+        # 只看檔名的時候，一張 frontmatter 齊全的確認級卡改名成 case-1.md 就從分級隐形，
+        # 整批卻還被第四關老實驗著——分級看不見它，批次就能拿到探索層 PASS（少席位）。
+        head = text.lstrip("﻿").splitlines()
+        looks_card = (p.name.startswith("EXP-") and p.suffix == ".md") or (
+            exp_root in p.resolve().parents and bool(head) and head[0].strip() == "---")
+        if not looks_card:
             continue
         names.append(p.name)
-        try:
-            lane, _why = _card_lane(p.read_text(encoding="utf-8"))
-        except OSError:
-            lane = "unknown"   # 讀不到就不是探索級（fail-closed），不當成零張
+        lane, _why = _card_lane(text)
         lanes.append(lane)
         if lane == "exploratory":
             expl.append(p.name)
@@ -824,21 +834,35 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
                     import contextlib
                     import io
                     _buf = io.StringIO()
-                    sr, gr = crep.get("support_record"), crep.get("grant_record")
+                    # 重算的落點一律由本關自己導出（受保護的固定目錄），不拿存檔記的路徑去讀；
+                    # 存檔只負責講「當時問的是哪家宿主、哪份授權、哪件工作」。这样呼叫端省略座標
+                    # 也不能讓紅牌消失：受保護目錄裡那份紀錄還在，重算就查得到它過期或撤回
+                    # （2026-11-29 網頁席 C-1／C-3：任意路徑與省略輸入都能把資格變綠）。
+                    ask_host = crep.get("receiver_support_host")
+                    ask_grant = crep.get("grant_id")
+                    _sup = _QUAL_ROOT / _RECORD_SUBDIR["receiver_support"]
+                    _grt = _QUAL_ROOT / _RECORD_SUBDIR["authorization"]
+                    # 「有產生者」的判準＝受保護目錄裡那份紀錄在不在（講得出宿主/授權 id 就查那一份，
+                    # 講不出就看整個目錄有沒有東西）。缺件與「有紀錄卻沒被問到」是兩件事，不能混。
+                    _has = {"receiver_support": (_sup / f"support-{ask_host}.json").is_file()
+                            if ask_host else any(_sup.glob("support-*.json")),
+                            "authorization": (_grt / f"{ask_grant}.json").is_file()
+                            if ask_grant else any(_grt.glob("*.json"))}
                     try:
+                        if crep.get("record_root") and _real(Path(crep["record_root"])) != _real(_QUAL_ROOT):
+                            bad.append(f"第四關 契約回報來自受保護目錄以外的紀錄根（{crep['record_root']}），"
+                                       f"不構成正式資格：{cr}")
                         with contextlib.redirect_stdout(_buf):
-                            # 紀錄檔路徑取存檔自己記的那兩條：它宣稱 ok 卻講不出檔案，重算就會得到
-                            # missing，兩者一比就露餡（自報 ok 擋在這裡）。
                             _prototype_contract_check(_SHIPPED_CONTRACT, _PROTOTYPE_CONTRACT_ID,
                                                       _PROTOTYPE_VERSION, None, Path(src),
                                                       _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH,
-                                                      support_record=Path(sr) if sr else None,
-                                                      grant_record=Path(gr) if gr else None,
-                                                      host=crep.get("receiver_support_host"))
+                                                      host=ask_host,
+                                                      grant_id=ask_grant,
+                                                      required_scope=crep.get("required_scope"))
                         live = json.loads(_buf.getvalue())
                     except (OSError, UnicodeError, ValueError):
                         live = None
-                    if not isinstance(live, dict):
+                    if not isinstance(live, dict) or live.get("detail") is None:
                         bad.append(f"第四關 無法判斷（原因：重算契約資格沒有產出可比對的結果）：{cr}")
                     else:
                         _K = ["content_status", "source_status"]
@@ -849,10 +873,13 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
                         for k in ("receiver_support_status", "authorization_status"):
                             # 成因欄是 <維度名去掉 _status>_cause，不是 <維度名>_cause（寫錯會靜變未載成因）
                             ck = k[:-len("_status")] + "_cause"
+                            kind = k[:-len("_status")]
                             st = live.get(k)
-                            if st in ("missing", "unknown") and crep.get(k) in (None, "missing", "unknown"):
-                                # 兩邊都承認查不到 → 該維沒有產生者，列紅燈不進比對。
-                                # 存檔一旦講了別的值（含自報 ok），就算有主張，照樣進下面比對被擋。
+                            if (st in ("missing", "unknown")
+                                    and crep.get(k) in (None, "missing", "unknown")
+                                    and not _has[kind]):
+                                # 兩邊都承認查不到、而且受保護目錄裡確實沒這份東西 → 該維沒有產生者。
+                                # 存檔一旦講了別的值（含自報 ok），或紀錄其實還在，照樣進下面比對被擋。
                                 _skipped.append(f"{k}＝{st}（{live.get(ck) or '未載成因'}）")
                                 continue
                             _compared.append(k)
@@ -1086,6 +1113,7 @@ def _self_check() -> int:
     import tempfile
     global _PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH
     global _FIXED_SOURCE_ORIGIN_URL, _SHIPPED_CONTRACT, _REFUTED_STATUSES
+    global _QUAL_ROOT  # 第四關 self-check 把它指到暫存盤來扮演受保護目錄（正式值不進 self-check）
 
     t0 = datetime.now(timezone.utc) - timedelta(hours=10)
 
@@ -1928,8 +1956,14 @@ def _self_check() -> int:
             #      重點同前：不是合法輸入能過，而是每種植錯都必須擋，而且各說自己那句。
             FUTURE, PAST = "2099-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"
 
+            # 紀錄一定要落在受保護目錄的那兩個子目錄裡才判得動（0.8.175 起讀取端只認那座）。
+            # self-check 用 --record-root 指一顆暫存根來扮演它：合法輸入的反例也是同一顆，
+            # 少了這顆整組案例會一起變成「不在受保護的固定目錄」，那是一種紅，不是十三種紅。
+            QR = Path(d) / "qual"
+
             def _w(name, rec):
                 p = Path(d) / name
+                p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(rec if isinstance(rec, str) else json.dumps(rec, ensure_ascii=False),
                              encoding="utf-8")
                 return p
@@ -1939,15 +1973,18 @@ def _self_check() -> int:
                        "contract_version": _PROTOTYPE_VERSION, "file": str(good),
                        "file_sha256": hashlib.sha256(good.read_bytes()).hexdigest(),
                        "verify_command": "python -B scripts/release_verify.py --host claude",
-                       "verified_at": "2026-11-29T00:00:00+00:00", "expires_at": FUTURE}
+                       "verified_at": "2026-11-29T00:00:00+00:00", "expires_at": FUTURE,
+                       "plugin_version": "0.8.175", "verified_commit": "0" * 40}
                 rec.update(over)
-                return _w("support.json", {k: v for k, v in rec.items() if v is not None})
+                return _w("qual/support/support-claude.json",
+                          {k: v for k, v in rec.items() if v is not None})
 
             def _gr(**over):
+                # expires_at 是必要欄（缺它等於永生）：基準fixture 要有它，各案例再自己拿掉當反例。
                 rec = {"scope": "唯讀研究 repo", "status": "granted", "granted_by": "使用者",
-                       "granted_at": "2026-11-29T00:00:00+00:00"}
+                       "granted_at": "2026-11-29T00:00:00+00:00", "expires_at": FUTURE}
                 rec.update(over)
-                return _w("grant.json", {k: v for k, v in rec.items() if v is not None})
+                return _w("qual/grants/goal-x.json", {k: v for k, v in rec.items() if v is not None})
 
             def _at(src: Path, name: str):
                 """把被驗檔複製到另一個位置（模擬該宿主安裝處那份副本，或一份誘餌檔）。"""
@@ -1963,14 +2000,18 @@ def _self_check() -> int:
                 p.write_bytes(good.read_bytes() + "這一行是誘餌，宿主從沒驗過\n".encode("utf-8"))
                 return _sup(file=str(p), file_sha256=hashlib.sha256(p.read_bytes()).hexdigest())
 
-            NONE_REC = str(Path(d) / "no-such-record.json")
+            # 「缺件」要放在受保護目錄裡的一個不存在的檔名：放在目錄外會被先判成「從別處指進來」，
+            # 那是 unknown（另一種成因），就測不到缺件這條路了。
+            NONE_SUP, NONE_REC = (str(QR / "support" / "no-such-record.json"),
+                                  str(QR / "grants" / "no-such-grant.json"))
+            _REC_ARGS = ("--record-root", str(QR), "--grant-id", "goal-x", "--required-scope", "唯讀研究")
             # 每列的紀錄檔用 callable 延到該列才寫：表列若直接呼叫 _sup()／_gr()，整張表會在進入
             # 迴圈前寫完同一個檔名，最後一列蓋掉前面全部，等於十三個案例驗同一份紀錄（假綠）。
             # （案例, 產紀錄, 問的宿主, 期望狀態, 該講到的詞, 不得出現的別態措辭）
             for name, mk, ask, want, kw, ban in (
                     ("兩份齊備現行", lambda: (_sup(), _gr()), "claude", "ok", "宿主 claude",
                      ("效期已過", "已被撤回", "要補的是", "不猜成因")),
-                    ("支援紀錄缺件", lambda: (NONE_REC, _gr()), "claude", "missing", "要補的是",
+                    ("支援紀錄缺件", lambda: (NONE_SUP, _gr()), "claude", "missing", "要補的是",
                      ("效期已過", "已被撤回", "不猜成因")),
                     ("效期已過", lambda: (_sup(expires_at=PAST), _gr()), "claude", "expired", "效期已過",
                      ("已被撤回", "要補的是", "不猜成因", "摘要與現行檔不符")),
@@ -1991,7 +2032,7 @@ def _self_check() -> int:
                      "升版重簽", ("摘要與現行檔不符", "已被撤回", "不猜成因")),
                     ("一份紀錄冒用四宿主", lambda: (_sup(), _gr()), "codex", "incompatible", "四個宿主",
                      ("摘要與現行檔不符", "效期已過", "不猜成因")),
-                    ("紀錄讀不起來", lambda: (_w("support.json", "{{{ 不是 JSON"), _gr()), "claude",
+                    ("紀錄讀不起來", lambda: (_w("qual/support/support-claude.json", "{{{ 不是 JSON"), _gr()), "claude",
                      "unknown", "讀不起來", ("效期已過", "已被撤回", "要補的是")),
                     ("紀錄少必要欄", lambda: (_sup(file_sha256=None), _gr()), "claude", "unknown",
                      "少了 file_sha256", ("效期已過", "已被撤回", "要補的是")),
@@ -1999,12 +2040,19 @@ def _self_check() -> int:
                     # （2026-11-29 獨立終驗席實測：舊寫法拿掉它仍是 ok，且 verified_at 填 2020 也過）。
                     ("支援紀錄少 expires_at", lambda: (_sup(expires_at=None), _gr()), "claude", "unknown",
                      "少了 expires_at", ("效期已過", "已被撤回", "要補的是", "宿主 claude")),
-                    ("呼叫端自報 ok", lambda: (_w("support.json", {"receiver_support_status": "ok",
+                    # 講不出「驗的是哪一版、哪一個 commit」的紀錄撐不起這一維：核驗讀的是工作樹 HEAD，
+                    # 沒有這兩欄就對不回任何一份碼（產生者 0.8.175 起一律寫上）。
+                    ("支援紀錄少 verified_commit", lambda: (_sup(verified_commit=None), _gr()), "claude",
+                     "unknown", "少了 verified_commit", ("效期已過", "已被撤回", "宿主 claude")),
+                    ("支援紀錄少 plugin_version", lambda: (_sup(plugin_version=None), _gr()), "claude",
+                     "unknown", "少了 plugin_version", ("效期已過", "已被撤回", "宿主 claude")),
+                    ("呼叫端自報 ok", lambda: (_w("qual/support/support-claude.json", {"receiver_support_status": "ok",
                                                                    "authorization_status": "ok"}), _gr()),
                      "claude", "unknown", "少了", ("效期已過", "已被撤回", "要補的是")),
             ):
                 sp, gp = mk()
-                code, rep = _cc(*base, "--support-record", str(sp), "--grant-record", str(gp), "--host", ask)
+                code, rep = _cc(*base, *_REC_ARGS, "--support-record", str(sp),
+                                "--grant-record", str(gp), "--host", ask)
                 assert rep["receiver_support_status"] == want, (name, rep)
                 assert kw in rep["receiver_support_cause"], (name, rep["receiver_support_cause"])
                 for b in ban:
@@ -2014,24 +2062,60 @@ def _self_check() -> int:
             # 不帶 --host 問支援維。0.8.172 之前這是**預設路徑**（--host 不是必填，帳本又從回報
             # 自己讀 host 回來），所以一份 host 欄瞎編的紀錄就能拿到 ok 並冒用四個宿主。
             sp, gp = _sup(host="我隨便編的宿主"), _gr()
-            code, rep = _cc(*base, "--support-record", str(sp), "--grant-record", str(gp))
+            code, rep = _cc(*base, *_REC_ARGS, "--support-record", str(sp), "--grant-record", str(gp))
             assert rep["receiver_support_status"] == "unknown", ("不帶 --host 就跳過宿主比對", rep)
             assert "沒給宿主" in rep["receiver_support_cause"], rep["receiver_support_cause"]
             for b in ("宿主 我隨便編的宿主", "效期已過", "已被撤回", "要補的是"):
                 assert b not in rep["receiver_support_cause"], (b, rep["receiver_support_cause"])
             assert code == 2, code
             # 授權維自己那幾態（處置與支援維不同：撤權查撤回、缺件請使用者重簽）
-            for name, mk, want, kw in (
-                    ("授權現行", lambda: _gr(), "ok", "使用者"),
-                    ("授權撤權", lambda: _gr(revoked_at=PAST), "revoked", "已被撤回"),
-                    ("授權 status 非 granted", lambda: _gr(status="denied"), "incompatible", "不是 granted"),
-                    ("授權少簽訂者", lambda: _gr(granted_by=None), "unknown", "少了 granted_by"),
-                    ("授權缺件", lambda: NONE_REC, "missing", "手簽"),
+            for name, mk, want, kw, extra in (
+                    ("授權現行", lambda: _gr(), "ok", "使用者", ()),
+                    ("授權撤權", lambda: _gr(revoked_at=PAST), "revoked", "已被撤回", ()),
+                    ("授權 status 非 granted", lambda: _gr(status="denied"), "incompatible", "不是 granted", ()),
+                    ("授權少簽訂者", lambda: _gr(granted_by=None), "unknown", "少了 granted_by", ()),
+                    ("授權缺件", lambda: NONE_REC, "missing", "手簽", ()),
+                    # 2026-11-29 兩席網頁審查同點名：效期與範圍兩條「沒給就預設可過」的路徑沒有守門。
+                    ("授權過期", lambda: _gr(expires_at=PAST), "expired", "效期已過", ()),
+                    ("授權少效期", lambda: _gr(expires_at=None), "unknown", "少了 expires_at", ()),
+                    ("授權簽訂時間在未來", lambda: _gr(granted_at="2099-01-01T00:00:00+00:00"),
+                     "incompatible", "未來", ()),
+                    # 範圍比對要逐詞，不能用「逐字包含」：後者會讓 scope「不准跑GPU」被 required「GPU」命中。
+                    ("範圍不含這件工作（子串陷阱）", lambda: _gr(scope="不准跑GPU"), "incompatible",
+                     "範圍不含", ("--required-scope", "GPU")),
+                    ("範圍以整個詞命中（反向對照）", lambda: _gr(scope="唯讀研究 GPU"), "ok", "涵蓋",
+                     ("--required-scope", "GPU")),
+                    ("範圍寫成清單也要命中（反向對照）", lambda: _gr(scope=["唯讀研究", "GPU"]), "ok", "涵蓋",
+                     ("--required-scope", "GPU")),
             ):
-                code, rep = _cc(*base, "--grant-record", str(mk()))
+                code, rep = _cc(*base, *_REC_ARGS, "--grant-record", str(mk()), *extra)
                 assert rep["authorization_status"] == want, (name, rep)
                 assert kw in rep["authorization_cause"], (name, rep["authorization_cause"])
                 assert code == 2, (name, code, rep)
+            # 問授權卻不講範圍／不講是哪份 → 查不了，不是可過。这两條都是 0.8.175 之前的預設綠燈路徑。
+            _gr()
+            code, rep = _cc(*base, "--record-root", str(QR), "--grant-id", "goal-x")
+            assert rep["authorization_status"] == "unknown", ("不給 required_scope 就放行", rep)
+            assert "沒給 required_scope" in rep["authorization_cause"], rep["authorization_cause"]
+            code, rep = _cc(*base, "--record-root", str(QR), "--required-scope", "唯讀研究")
+            assert rep["authorization_status"] == "missing", ("沒給 grant_id 就查不到紀錄", rep)
+            # 從受保護目錄外指進來：內容完全正確也不算資格（否則那座擋寫入的 hook 只是裝飾）。
+            _sup()  # 先留一份合法的在正式位置，下面才分得出「擋的是路徑」而不是內容
+            out = _w("outside/support-outside.json",
+                     json.loads((QR / "support" / "support-claude.json").read_text(encoding="utf-8")))
+            code, rep = _cc(*base, *_REC_ARGS, "--host", "claude", "--support-record", str(out))
+            assert rep["receiver_support_status"] == "unknown", ("目錄外的紀錄照樣判 ok", rep)
+            assert "不在受保護的固定目錄" in rep["receiver_support_cause"], rep["receiver_support_cause"]
+            # 反向對照：同一份內容放進受保護目錄、由本入口自己導出落點 → 必須 ok（少了這條，「一律拒」也能全綠）。
+            # 帶 --record-root 代表查的是自測座標，要誠實標 False：這種結果不得進正式帳本（第四關會拒）。
+            code, rep = _cc(*base, *_REC_ARGS, "--host", "claude")
+            assert rep["receiver_support_status"] == "ok", ("自己導出落點反而查不到", rep)
+            assert rep["records_authoritative"] is False, rep
+            # 不帶 --record-root 時落點自己導到受保護目錄；缺件也要講得出那個正式位置。
+            code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
+            assert rep["receiver_support_status"] == "missing", ("不帶 record-root 就導不出正式落點", rep)
+            assert str(_QUAL_ROOT) in str(rep["support_record"]), rep["support_record"]
+            assert rep["records_authoritative"] is True, rep
             # 不接受傳入狀態值：能傳入就等於讓呼叫端自報資格（argparse 認不出來 → exit 2 不執行）
             with contextlib.redirect_stderr(io.StringIO()):
                 try:
@@ -2746,6 +2830,7 @@ def _self_check() -> int:
             assert g4(src, "update-ref", "refs/remotes/origin/main", chead).returncode == 0
             keep46 = (_PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH,
                       _FIXED_SOURCE_ORIGIN_URL, _SHIPPED_CONTRACT)
+            keep_qual46 = _QUAL_ROOT   # gate46 會逐案把它指到該案自己的暫存紀錄根
             _PROTOTYPE_SHA256 = hashlib.sha256(cfile.read_bytes()).hexdigest()
             _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH = chead, "docs/contract.md"
             _FIXED_SOURCE_ORIGIN_URL = str(bare)
@@ -2765,11 +2850,20 @@ def _self_check() -> int:
                     """把基準回報的摘要欄對齊隨版檔現行內容——只有 stale_contract 該帶著舊摘要。"""
                     r = json.loads(ct46)
                     r["contract_sha256"] = _sha(cfile)
+                    # ct46 是在外面（還沒換成本案受保護目錄時）產的，record_root 仍寫著真正的 ~/.sle；
+                    # 不換成本案那顆，第四關會先以「另一顆紀錄根」擋掉——那是 fixture 錯位，不是被測缺陷。
+                    r["record_root"] = str(_QUAL_ROOT)
                     return json.dumps(r, ensure_ascii=False)
+
+                def qual46(sub: str, name: str) -> Path:
+                    """受保護目錄（本案那份）底下的紀錄路徑：讀取端只認這顆，放別處一律不構成資格。"""
+                    p = _QUAL_ROOT / sub / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    return p
 
                 def grant46(expired: bool):
                     """一份合法的授權紀錄（欄位見 change 的 design.md），由「使用者」簽。"""
-                    p = d46 / "grant.json"
+                    p = qual46("grants", "goal-x.json")
                     p.write_text(json.dumps(
                         {"scope": "唯讀研究 repo", "status": "granted", "granted_by": "使用者",
                          "granted_at": "2026-11-01T00:00:00+00:00",
@@ -2779,15 +2873,29 @@ def _self_check() -> int:
 
                 def support46():
                     """一份合法的接收宿主支援紀錄：它驗的就是隨版契約檔本身。"""
-                    p = d46 / "support.json"
+                    p = qual46("support", "support-claude.json")
                     p.write_text(json.dumps(
                         {"host": "claude", "contract_id": _PROTOTYPE_CONTRACT_ID,
                          "contract_version": _PROTOTYPE_VERSION, "file": str(cfile),
                          "file_sha256": _sha(cfile),
                          "verify_command": "python -B scripts/release_verify.py --host claude",
                          "verified_at": "2026-11-29T00:00:00+00:00",
-                         "expires_at": "2099-01-01T00:00:00+00:00"}, ensure_ascii=False), encoding="utf-8")
+                         "expires_at": "2099-01-01T00:00:00+00:00",
+                         "plugin_version": "0.8.175", "verified_commit": "0" * 40},
+                        ensure_ascii=False), encoding="utf-8")
                     return p
+
+                def legit46() -> str:
+                    """把兩份紀錄放進受保護目錄，並產出一份老實的回報（第四關自己導路徑，所以要靠它自己查）。"""
+                    grant46(False)
+                    support46()
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        _prototype_contract_check(cfile, _PROTOTYPE_CONTRACT_ID, _PROTOTYPE_VERSION,
+                                                  None, src, chead, "docs/contract.md",
+                                                  host="claude", grant_id="goal-x",
+                                                  required_scope="唯讀研究")
+                    return buf.getvalue()
 
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
                            born_refuted=False, hist_only=False, no_exps=False,
@@ -2800,6 +2908,12 @@ def _self_check() -> int:
                     （EXP-07_other_goal），本次交付的是一張不依賴假說的卡（EXP-09_thisgoal）。
                     """
                     td = d46 / tag
+                    # 每案一顆自己的受保護目錄：共用一顆會讓上一案寫的紀錄繼續被下一案看見，
+                    # 「沒有產生者」這種案例就永遠測不到（而且是會讓人誤判修復失效的那種假綠）。
+                    # 走 globals() 而不是直接賦值：直接賦值會讓它變成 gate46 的區域變數，
+                    # fixture 與被測程式讀到的就不是同一顆（2026-11-29 這樣寫過一次，
+                    # 結果假紀錄落到真正的 ~/.sle/qualification，同下的清帳就是清它）。
+                    globals()["_QUAL_ROOT"] = td / "qual"
                     cwd = td / "proj"
                     (cwd / ".rsx" / rec_sub).mkdir(parents=True)
                     rel = f".rsx/{rec_sub}/F001_s.md"
@@ -2909,7 +3023,11 @@ def _self_check() -> int:
                     if defect == "stale_contract":
                         cfile.write_text(CANON46 + "（改版）\n", encoding="utf-8", newline="\n")
                     if defect != "no_contract":
-                        txt = ct46 if defect == "stale_contract" else rebaseline()
+                        # stale_contract 刻意帶著舊摘要，不能走 rebaseline（它會把摘要對齊現行檔）；
+                        # 但 record_root 仍要換成本案那顆，理由同 rebaseline。
+                        txt = (json.dumps({**json.loads(ct46), "record_root": str(_QUAL_ROOT)},
+                                          ensure_ascii=False)
+                               if defect == "stale_contract" else rebaseline())
                         if defect == "bad_contract":
                             cp = json.loads(txt)
                             cp.update({"content_status": "fail",
@@ -2934,19 +3052,69 @@ def _self_check() -> int:
                                 cp.pop(gone, None)
                             txt = json.dumps(cp, ensure_ascii=False)
                         elif defect in ("grant_expired", "grant_selfauth_ok", "support_selfauth_ok",
-                                        "four_ok"):
-                            # 另兩維的四種組合（research-qualification-producers task 3.1／3.2）。
+                                        "four_ok", "grant_hidden", "records_outside",
+                                        "records_wrong_name", "fake_qual_root"):
+                            # 另兩維的各種組合（research-qualification-producers task 3.1／3.2，
+                            # 加上 2026-11-29 兩席網頁審查點名的 C-1／C-3）。
                             # 重點是「存檔講的」與「盤上紀錄現算的」之間的差分：只讀存檔就都過得去。
                             cp = json.loads(txt)
+                            # 存檔要講得出「當時問的是哪家宿主、哪份授權、哪件工作」，重算才問得到同一件事。
+                            cp.update({"receiver_support_host": "claude", "grant_id": "goal-x",
+                                       "required_scope": "唯讀研究", "record_root": str(_QUAL_ROOT)})
                             if defect == "four_ok":
-                                # 正向對照：兩份紀錄齊備現行、存檔老實講 → 四維全進比對且仍 PASS
-                                b4 = io.StringIO()
-                                with contextlib.redirect_stdout(b4):
-                                    _prototype_contract_check(
-                                        cfile, _PROTOTYPE_CONTRACT_ID, _PROTOTYPE_VERSION, None, src,
-                                        chead, "docs/contract.md", support_record=support46(),
-                                        grant_record=grant46(False), host="claude")
-                                txt = b4.getvalue()
+                                # 正向對照：兩份紀錄齊備現行、存檔老實講 → 四維全進比對且仍 PASS。
+                                # 兩條路徑不傳給本入口，由它自己從受保護目錄導出（導不出來就是缺件）。
+                                txt = legit46()
+                            elif defect == "grant_hidden":
+                                # C-3：盤上那份授權其實已過期，存檔卻「沒講是哪份」→ 該維就不是沒有產生者。
+                                # 省略輸入不等于沒有產生者；讓它跳過就是把紅牌藏進輸入欄位裡。
+                                grant46(True)
+                                for gone in ("grant_id", "grant_record", "required_scope"):
+                                    cp.pop(gone, None)
+                                cp["authorization_status"] = "missing"
+                                txt = json.dumps(cp, ensure_ascii=False)
+                            elif defect == "records_outside":
+                                # C-1：兩份紀錄欄位全對、內容真的與隨版檔相符，只是放在受保護目錄外，
+                                # 並由存檔把路徑指過去。讀取端若照存檔的路徑讀，那座擋寫入的 hook 就是裝飾。
+                                for key, sub, name, body in (
+                                        ("support_record", "support", "support-claude.json",
+                                         json.loads(support46().read_text(encoding="utf-8"))),
+                                        ("grant_record", "grants", "goal-x.json",
+                                         json.loads(grant46(False).read_text(encoding="utf-8")))):
+                                    out = td / "elsewhere" / sub / name
+                                    out.parent.mkdir(parents=True, exist_ok=True)
+                                    out.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+                                    cp[key] = str(out)
+                                cp["receiver_support_status"] = cp["authorization_status"] = "ok"
+                                # 把受保護目錄裡那兩份清掉：盤上沒有正當紀錄，才是「靠外路徑變綠」的形態
+                                (_QUAL_ROOT / "support" / "support-claude.json").unlink()
+                                (_QUAL_ROOT / "grants" / "goal-x.json").unlink()
+                                txt = json.dumps(cp, ensure_ascii=False)
+                            elif defect == "records_wrong_name":
+                                # 兩份紀錄合法、也住在受保護目錄裡，只是檔名不是本入口會導出的那兩個
+                                # （support-claude.stale.json／goal-y.json），並由存檔把路徑指過去。
+                                # 這一條才單獨測到「落點由本關自己導出」：外路徑那種會被落點守門先擋掉，
+                                # 拆掉自己導路徑也一樣紅，等於那條變異沒牙。
+                                for key, sub, dst in (("support_record", "support", "support-claude.stale.json"),
+                                                      ("grant_record", "grants", "goal-y.json")):
+                                    src_p = support46() if sub == "support" else grant46(False)
+                                    dst_p = _QUAL_ROOT / sub / dst
+                                    dst_p.write_text(src_p.read_text(encoding="utf-8"), encoding="utf-8")
+                                    cp[key] = str(dst_p)
+                                    src_p.unlink()
+                                cp["receiver_support_status"] = cp["authorization_status"] = "ok"
+                                txt = json.dumps(cp, ensure_ascii=False)
+                            elif defect == "fake_qual_root":
+                                # 存檔自己講「紀錄在另一顆根」：那顆根不是 hook 守的那座，內容再真也不算資格。
+                                fake = td / "fake-qual"
+                                for sub, src_p in (("support", support46()), ("grants", grant46(False))):
+                                    dst = fake / sub / src_p.name
+                                    dst.parent.mkdir(parents=True, exist_ok=True)
+                                    dst.write_text(src_p.read_text(encoding="utf-8"), encoding="utf-8")
+                                    (src_p.parent / src_p.name).unlink()
+                                cp["record_root"] = str(fake)
+                                cp["receiver_support_status"] = cp["authorization_status"] = "ok"
+                                txt = json.dumps(cp, ensure_ascii=False)
                             else:
                                 if defect.startswith("grant"):
                                     cp["grant_record"] = str(grant46(True))
@@ -3057,7 +3225,10 @@ def _self_check() -> int:
                           "no_source_repo": "無從重算", "fabricated_report": "與重算不符",
                           # 另兩維：有產生者（盤上有紀錄）時非 ok 就擋；自報 ok 由重算抓破
                           "grant_expired": "authorization_status＝expired",
-                          "grant_selfauth_ok": "與重算不符", "support_selfauth_ok": "與重算不符"}
+                          "grant_selfauth_ok": "與重算不符", "support_selfauth_ok": "與重算不符",
+                          # 2026-11-29 兩席網頁審查的 C-1／C-3：紀錄的落點與存檔的座標都不能由呼叫端決定
+                          "grant_hidden": "authorization_status＝missing",
+                          "records_outside": "與重算不符", "fake_qual_root": "紀錄根"}
                 for bad_defect, needle in GATE46.items():
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
@@ -3083,6 +3254,21 @@ def _self_check() -> int:
                         # 老實存 expired 也要擋：有產生者的維度非 ok，不是「列紅燈就好」
                         assert "有產生者且非 ok" in line_ and "效期已過" in line_, \
                             ("過期的授權紀錄沒被當不合格", line_.splitlines()[0])
+                    if bad_defect == "grant_hidden":
+                        # C-3：存檔省略座標不等於該維沒有產生者——盤上那份過期的授權必須還是被查到
+                        assert "有產生者且非 ok" in line_, \
+                            ("省略授權座標就跳過該維（紅牌藏進輸入欄位）", line_.splitlines()[0])
+                    if bad_defect == "records_outside":
+                        # C-1：欄位全對、放在受保護目錄外並由存檔指過來的紀錄，要被抓破而不是照讀
+                        assert "receiver_support_status 存檔 ok" in line_ and "現算 missing" in line_, \
+                            ("照存檔路徑讀紀錄（目錄守門形同裝飾）", line_.splitlines()[0])
+                    if bad_defect == "records_wrong_name":
+                        # 存檔把路徑指向受保護目錄內的另一個檔名：只有「落點自己導」抓得到
+                        assert "receiver_support_status 存檔 ok" in line_ and "現算 missing" in line_, \
+                            ("第四關照存檔記的路徑讀紀錄（沒自己導落點）", line_.splitlines()[0])
+                    if bad_defect == "fake_qual_root":
+                        assert "受保護目錄以外的紀錄根" in line_, \
+                            ("存檔自報另一顆紀錄根也被采信", line_.splitlines()[0])
                 # 升維的兩端都要看得見（spec「升維後紅燈不能消失」）：有紀錄時四維全進比對，
                 # 沒紀錄時那兩維以紅燈形式留在輸出裡，不得從輸出消失。
                 ok_, line_, _, _ = gate46("t_four_ok", defect="four_ok")
@@ -3127,7 +3313,10 @@ def _self_check() -> int:
                                         ("no_contract", "contract"), ("stale_contract", "contract"),
                                         ("bad_contract", "contract"), ("no_source_repo", "contract"),
                                         ("fabricated_report", "contract"),
-                                        ("grant_expired", "contract")):
+                                        # grant_expired 的正解不是改存檔，是請使用者重簽一份現行的並重跑
+                                        ("grant_expired", "records"), ("grant_hidden", "records"),
+                                        ("records_outside", "records"),
+                                        ("fake_qual_root", "records")):
                     ok_, line_, cwd_x, run_x = gate46("r_" + rev_defect, defect=rev_defect,
                                                       deliver=True)
                     if rev_defect == "stale":
@@ -3159,7 +3348,12 @@ def _self_check() -> int:
                         # 還原。舊實作只重寫回報就能轉 PASS，因為沒人重算；有了重算之後只改回報修不好，
                         # 這個差異本身就是「只讀存檔等於讓產生方自證」的證據，留在這裡當註解。
                         cfile.write_text(CANON46, encoding="utf-8", newline="\n")
-                        (run_x / _CONTRACT_REPORT).write_text(rebaseline(), encoding="utf-8", newline="\n")
+                        if fix == "records":
+                            # 這三種缺陷的正解是把兩份紀錄放回受保護目錄後重跑 contract-check；
+                            # 只改存檔修不好——第四關自己導落點、不信存檔記的路徑（這正是本輪修復的目的）。
+                            (run_x / _CONTRACT_REPORT).write_text(legit46(), encoding="utf-8", newline="\n")
+                        else:
+                            (run_x / _CONTRACT_REPORT).write_text(rebaseline(), encoding="utf-8", newline="\n")
                     ok_, line_ = check(run_x, cwd_x)
                     assert ok_ and line_.startswith("LEDGER PASS"), (rev_defect, "移除缺陷後仍 FAIL", line_.splitlines()[0])
                 # 8.2／8.13：無法判斷不得 fail-open；話術要點名可觀察來源，不得講成「你沒 commit」
@@ -3174,6 +3368,7 @@ def _self_check() -> int:
             finally:
                 (_PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH,
                  _FIXED_SOURCE_ORIGIN_URL, _SHIPPED_CONTRACT) = keep46
+                _QUAL_ROOT = keep_qual46   # 還原受保護目錄：後面的案例不能看到本輪的假紀錄
     # 47) provenance-check（本 change 根因②）：交付檔宣稱「這個數出自席位」要能機械重算。
     #     素材是去識別化的假材料：形態複寫 EXP-346 那四輪終驗的坑（檔號含被追的數字、hex UUID 含它、
     #     muse 檔含無關列表、補位檔被要求查這個數才列出它、席位照抄交付檔的表格），內容與數字全假。
@@ -3518,6 +3713,32 @@ def _self_check() -> int:
             okM, msgM = check(runM, cwdM)
             assert not okM and _EXPLORATORY_LINE not in msgM, (
                 f"段名「{hname}」就把因果卡降成探索級", msgM.splitlines()[0])
+        # C-3：分級與第四關必須用同一條「什麼算一張卡」的判準。因果卡改名成不像卡的 case-21.md
+        #      （frontmatter 齊全、有「## 事前判別對照」那段）時，舊分級只認檔名 EXP-*.md 會看不見它，
+        #      整批卻仍被第四關當作交付卡——分級隱形就等於少席位放行。
+        #      刻意用「只有判別段、沒有 hypothesis_refs」的卡：這種卡第四關不觸發（不會因回報缺件變紅），
+        #      所以下面那條紅只能來自分級，不會是別的關替它背書。
+        def weird48(td: Path, causal: bool) -> tuple[Path, Path]:
+            cwd0 = td / "proj"
+            card0 = cwd0 / "experiments" / "case-21_x" / "case-21.md"
+            card0.parent.mkdir(parents=True, exist_ok=True)
+            card0.write_text('---\nid: case-21\nstatus: done\nmode: exploratory\nhypothesis_refs: []\n'
+                             'prereg_matrix_ref: ""\n---\n# case-21\n探索紀錄正文\n'
+                             + ("\n## 事前判別對照\nH1 預期上升、H2 預期下降\n" if causal else ""),
+                             encoding="utf-8", newline="\n")
+            other = mkcard48(cwd0, "EXP-22", "exploratory", False)
+            return scene(td, short48, extra_deliver={str(card0.resolve()): _sha(card0),
+                                                     str(other.resolve()): _sha(other)})[:2]
+        runW, cwdW = weird48(D48 / "c3a", True)
+        okW, msgW = check(runW, cwdW)
+        assert not okW and _EXPLORATORY_LINE not in msgW, (
+            "檔名不像卡的因果卡從分級隐形，批次拿到探索層放行（分級與第四關分集合）", msgW.splitlines()[0])
+        # 反向對照（合法輸入）：同一張卡拿掉判別段 → 它就是一張探索卡，探索層照樣放行。
+        # 沒有這條，上面那條紅可能只是 fixture 壞了（只驗「種錯會紅」抓不到守門太窄）。
+        runV, cwdV = weird48(D48 / "c3b", False)
+        okV, msgV = check(runV, cwdV)
+        assert okV and _EXPLORATORY_LINE in msgV.splitlines()[0], (
+            "對照組不該紅（沒有判別段的非 EXP 命名卡不得剝奪降級）", msgV.splitlines()[0])
         # M-1：收尾 drift 缺的那席在第一關派過（log 有列），成因不得講成「從未派發」；已計進的席位不得再講成因
         gl = next(l for l in msgA.splitlines() if "正式放行缺口：第三關" in l)
         seg = gl.split("成因：", 1)[-1].split("、")
@@ -3653,30 +3874,76 @@ _CC_CAUSE: dict[str, tuple[str, str]] = {
 
 _QUAL_KIND = {
     # 內部鍵 → （輸出欄名, 給人讀的名字, 誰有權寫）
-    "receiver_support": ("receiver_support_status", "接收宿主支援紀錄", "拍定的產生者（尚未拍定前不存在）"),
+    "receiver_support": ("receiver_support_status", "接收宿主支援紀錄",
+                         "拍定的產生者 scripts/qualification_records.py（該宿主 L1∧L2 真的過才寫得出來）"),
     "authorization": ("authorization_status", "授權紀錄", "使用者（手簽，代理不寫）"),
 }
+# 兩類紀錄的正本落點。產生者只寫這顆，hooks/pre_tool_use_qualification_guard.py 擋代理碰這顆。
+_QUAL_ROOT = Path.home() / ".sle" / "qualification"
+_RECORD_SUBDIR = {"receiver_support": "support", "authorization": "grants"}
+
+
+def _real(p: Path) -> Path:
+    """絕對化、解析連結、統一大小寫。比對落點一定要走這裡：`..`、符號連結與大小寫差異都能繞過純字串比對。"""
+    q = Path(os.path.expanduser(str(p)))
+    try:
+        q = q.resolve(strict=False)
+    except OSError:  # 非法路徑（例如含 NUL）：退回未解析的絕對路徑，讓上層判成「不在受保護目錄」
+        q = Path(os.path.abspath(str(q)))
+    return Path(os.path.normcase(str(q)))
+
+
+def _in_record_dir(p: Path, root: Path, kind: str) -> bool:
+    """紀錄必須是 <root>/<該維子目錄>/ 底下的一個 JSON。
+
+    用「父目錄相等」判定，不用字串前綴：前綴比對會放過 <root>.bak/support/x.json 這種兄弟目錄。
+    這一條是 2026-11-29 兩席網頁審查同點名的 Critical：只要讀取端接受任意路徑，寫入端那座 hook 就只是裝飾
+    ——代理把自己寫的 JSON 放進暫存目錄，再用 --support-record 指進來，照樣被判 ok。
+    """
+    q = _real(p)
+    return q.parent == _real(root / _RECORD_SUBDIR[kind]) and q.suffix == ".json"
+
+
+def _scope_tokens(scope) -> list[str]:
+    """把 scope 拆成詞清單。拆詞而不做「逐字包含」：子串命中會讓「不准跑 GPU」這種 scope 被 "GPU" 命中。"""
+    parts = scope if isinstance(scope, list) else re.split(r"[,;、；/｜|]+", str(scope))
+    out: list[str] = []
+    for part in parts:
+        out += [t for t in re.split(r"\s+", str(part).strip()) if t]
+    return [t.casefold() for t in out]
 
 
 def _qualification(path: Path | None, kind: str, *, contract_id: str, version: str,
-                   host: str | None, contract_path: Path | None = None) -> tuple[str, str]:
+                   host: str | None, contract_path: Path | None = None,
+                   required_scope: str | None = None, record_root: Path | None = None) -> tuple[str, str]:
     """讀一份資格紀錄 → (狀態, 成因)。本函數只讀不寫：寫入端是 research-qualification-producers 拍定的產生者。
 
-    派生順序固定（design.md §4），同一份檔只會有一種答案：
+    派生順序固定（design.md §4，順序寫死是因為同一份檔換個順序判會給兩種答案，下游話術要可預測）：
       未指定／檔不存在 → missing（要補的是這份紀錄）
-      有檔但讀不起來、缺必要欄 → unknown（查不了就報查不了，不得猜成因）
+      不在受保護的固定目錄 → unknown（這一維靠那座 hook 才有意義，指外面進來的不算）
+      讀不起來、不是 JSON 物件、缺必要欄或型別不對 → unknown（查不了就報查不了，不得猜成因）
+      問支援維卻沒給宿主／問授權維卻沒給 required_scope → unknown（跳過比對不等於通過）
       revoked_at 有值 → revoked｜expires_at 已過 → expired
-      被驗檔 sha 或契約版本對不上 → incompatible｜都過 → ok
+      契約 id／version／宿主／授權範圍不符，或被驗檔 sha 對不上 → incompatible
+      都過 → ok
     呼叫端不得傳入狀態字串或布爾值代替本函數的判定。
     contract_path 是本機這份隨版契約。給了它，被驗檔的**內容**必須等於這份契約（不比路徑：合法紀錄指的
     就是該宿主安裝處的那份副本，見正本 records.example/support-claude.json）。少了這道，誰寫一份 JSON 配
-    一份自己編的誘餌檔就能自報 ok。殘留上限：路徑仍是記帳不是防偽——把誘餌檔放到宿主安裝處、內容照抄，
-    仍過得了這一維；獨立性由前三關判。
+    一份自己編的誘餌檔就能自報 ok。落點那一關補的是另一半：紀錄本身必須住在受保護目錄裡。
+    殘留上限：這仍是「讀取端自己認路徑」，沒有外部簽章；拿到本機寫入權與 shell 的代理仍能改那顆目錄，
+    真正的支點是產生端「L1∧L2 不過就寫不出來」。獨立性由前三關判。
     """
     _, label, writer = _QUAL_KIND[kind]
+    root = record_root or _QUAL_ROOT
     if path is None:
-        return "missing", (f"呼叫端沒指定{label}；要補的是由{writer}產出這份紀錄，"
+        return "missing", (f"呼叫端沒指定{label}；要補的是由{writer}產出這份紀錄到 "
+                           f"{(root / _RECORD_SUBDIR[kind]).as_posix()}，"
                            "不是把該維填 ok，也不是自己算一個狀態傳進來")
+    if not _in_record_dir(path, root, kind):
+        # 這一條擋的是「把紀錄放到別處再指進來」：寫入端那座 hook 只護固定目錄，讀取端不認落點等於沒護。
+        return "unknown", (f"{label}不在受保護的固定目錄（現指 {path.as_posix()}；正式落點是 "
+                           f"{(root / _RECORD_SUBDIR[kind]).as_posix()} 底下的 JSON）；"
+                           "從別處指進來的紀錄不構成資格，處置是用產生者重寫到正式位置")
     if not path.is_file():
         return "missing", (f"{label}不存在：{path.as_posix()}；要補的是由{writer}產出它，"
                            "不是把該維填 ok")
@@ -3686,40 +3953,61 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
         return "unknown", f"{label}讀不起來或不是 JSON 物件：{path.as_posix()}（查不了就報查不了，不猜成因）"
     if not isinstance(rec, dict):
         return "unknown", f"{label}不是 JSON 物件：{path.as_posix()}（查不了就報查不了，不猜成因）"
-    if rec.get("revoked_at"):
-        return "revoked", (f"{label}已被撤回（revoked_at={str(rec['revoked_at'])[:40]}）；"
-                           "處置是查撤回紀錄與改用新授權，不是重跑驗證")
-    exp = rec.get("expires_at")
-    if exp is not None:
-        try:
-            past = _ts(str(exp)) < datetime.now(timezone.utc)
-        except ValueError:
-            return "unknown", f"{label}的 expires_at 讀不出時間（{str(exp)[:40]}）；不猜它過沒過"
-        if past:
-            return "expired", (f"{label}效期已過（expires_at={str(exp)[:40]}）；"
-                               "處置是在現行檔重跑驗證並重簽，不是查撤回")
-    if kind == "authorization":
-        for f in ("scope", "granted_by", "granted_at", "status"):
-            if not rec.get(f):
-                return "unknown", (f"授權紀錄少了 {f} 欄，無從核實是誰在什麼時候簽的：{path.as_posix()}"
-                                   "（查不了就報查不了，不猜成因）")
-        if rec["status"] != "granted":
-            return "incompatible", (f"授權紀錄的 status 是 {str(rec['status'])[:40]}，不是 granted；"
-                                    "處置是請使用者重新簽訂")
-        return "ok", (f"由 {str(rec['granted_by'])[:40]} 於 {str(rec['granted_at'])[:40]} 簽訂"
-                      f"（範圍：{str(rec['scope'])[:60]}）")
-    # expires_at 列必要欄（2026-11-29 獨立終驗席實測）：少了它整份紀錄永不過期，
-    # verified_at 填 2020 年也照樣 ok——那就不叫「有效支援」，叫永久自我宣稱。
-    for f in ("contract_id", "contract_version", "host", "file", "file_sha256",
-              "verify_command", "verified_at", "expires_at"):
+    # §4 步驟 1：必要欄與型別先驗。先判撤權／過期會讓同一份缺欄紀錄依順序不同給兩種答案，
+    # 而且 file 不是字串時 Path() 直接 TypeError，輸出連承諾的 unknown 都給不出來。
+    # plugin_version／verified_commit 是「這次驗的是哪一版、哪一個 commit」：缺了它們，紀錄就無法
+    # 對回任何一份碼（產生者 0.8.175 起會寫；它讀的是工作樹 HEAD，所以綁死 HEAD）。
+    need = (("scope", "granted_by", "granted_at", "status", "expires_at") if kind == "authorization"
+            else ("contract_id", "contract_version", "host", "file", "file_sha256",
+                  "verify_command", "verified_at", "expires_at",
+                  "plugin_version", "verified_commit"))
+    for f in need:
         if not rec.get(f):
             return "unknown", f"{label}少了 {f} 欄，第三者無從重驗：{path.as_posix()}"
+        if not isinstance(rec[f], (str, list)):
+            return "unknown", (f"{label}的 {f} 是 {type(rec[f]).__name__}，不是字串或清單；"
+                               f"畸形紀錄查不了（{path.as_posix()}），不猜它想表達什麼")
     if kind == "receiver_support" and host is None:
         # 問「哪個宿主支援」卻不給宿主，等於跳過宿主比對：一份紀錄就能冒用四個宿主。
         # 這在 0.8.172 之前是**預設路徑**（--host 不是必填，帳本又從回報自己讀 host 回來）。
         return "unknown", (f"{label}問的是哪個宿主支援，但呼叫端沒給宿主（沒帶 --host、"
                            "或存檔的 receiver_support_host 是空的）；沒宿主就無從判是不是問的那家，"
                            "不得跳過比對直接放行")
+    if kind == "authorization" and not required_scope:
+        # 同一條道理：授權問的是「這件事准不准做」，沒給所需範圍就無從比對，不能看到 granted 就放行。
+        return "unknown", (f"{label}問的是這件工作准不准做，但呼叫端沒給 required_scope（--required-scope）；"
+                           "沒有所需範圍就無從核對授權範圍，不得跳過比對直接放行")
+    if rec.get("revoked_at"):
+        return "revoked", (f"{label}已被撤回（revoked_at={str(rec['revoked_at'])[:40]}）；"
+                           "處置是查撤回紀錄與改用新授權，不是重跑驗證")
+    try:
+        past = _ts(str(rec["expires_at"])) < datetime.now(timezone.utc)
+    except ValueError:
+        return "unknown", f"{label}的 expires_at 讀不出時間（{str(rec['expires_at'])[:40]}）；不猜它過沒過"
+    if past:
+        return "expired", (f"{label}效期已過（expires_at={str(rec['expires_at'])[:40]}）；"
+                           "處置是在現行檔重跑驗證並重簽，不是查撤回")
+    if kind == "authorization":
+        try:
+            signed = _ts(str(rec["granted_at"]))
+        except ValueError:
+            return "unknown", (f"{label}的 granted_at 讀不出時間（{str(rec['granted_at'])[:40]}）；"
+                               "查不出是誰在什麼時候簽的就報查不了")
+        if signed > datetime.now(timezone.utc):
+            return "incompatible", (f"{label}的 granted_at 在未來（{str(rec['granted_at'])[:40]}）；"
+                                    "還沒生效的簽訂不是授權，處置是確認簽訂時間")
+        if rec["status"] != "granted":
+            return "incompatible", (f"授權紀錄的 status 是 {str(rec['status'])[:40]}，不是 granted；"
+                                    "處置是請使用者重新簽訂")
+        want = str(required_scope).strip().casefold()
+        if want not in _scope_tokens(rec["scope"]):
+            return "incompatible", (f"授權紀錄的範圍不含這件工作要的「{required_scope}」"
+                                    f"（紀錄範圍：{str(rec['scope'])[:60]}）；"
+                                    "處置是請使用者就這件事另簽一份，不是拿別份授權湊")
+        return "ok", (f"由 {str(rec['granted_by'])[:40]} 於 {str(rec['granted_at'])[:40]} 簽訂，"
+                      f"涵蓋「{required_scope}」（範圍：{str(rec['scope'])[:60]}）")
+    # expires_at 對兩維都是必要欄（2026-11-29 獨立終驗席與網頁席先後實測）：少了它整份紀錄永不過期，
+    # verified_at 填 2020 年也照樣 ok——那就不叫「有效支援」，叫永久自我宣稱。
     if rec["contract_id"] != contract_id or rec["contract_version"] != version:
         return "incompatible", (f"{label}簽的是 {rec['contract_id']}/{rec['contract_version']}，"
                                 f"現行契約是 {contract_id}/{version}；處置是升版重簽")
@@ -3759,7 +4047,10 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
                               source_commit: str | None, source_path: str | None,
                               support_record: Path | None = None,
                               grant_record: Path | None = None,
-                              host: str | None = None) -> int:
+                              host: str | None = None,
+                              grant_id: str | None = None,
+                              required_scope: str | None = None,
+                              record_root: Path | None = None) -> int:
     def report(status: str, why: str = '') -> int:
         # 內部狀態 → 四維。只在這張表推導一次，不在各個分支各寫一次 exit 碼。
         # 舊的 local_status／remote_ref_status／mechanical_gate_passed／formal_handoff_allowed 四個布林鍵
@@ -3790,10 +4081,23 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
                            + version + ' --source-repo <治理 repo 的本機 checkout 目錄> --from-pin')
         # 另兩維由本函數現算紀錄檔（research-qualification-producers：不接受呼叫端傳入的狀態字串）。
         # 沒有紀錄檔就是缺件（missing），不是查不了（unknown）——兩者要補的東西不同。
-        rs, rs_why = _qualification(support_record, "receiver_support", contract_id=contract_id,
-                                    version=version, host=host, contract_path=contract)
-        az, az_why = _qualification(grant_record, "authorization", contract_id=contract_id,
-                                    version=version, host=host)
+        # 落點由本函數自己導出，不由呼叫端告知：呼叫端可以不帶 --support-record，但不能讓一座已存在
+        # 且已過期／已撤回的紀錄因為「沒講路徑」而消失（2026-11-29 網頁席 C-3：省略輸入被當成沒有產生者）。
+        root = record_root or _QUAL_ROOT
+        # 用區域名稱，不直接改 support_record／grant_record：report() 裡對同名的賦值會讓整個函數
+        # 把它們當成未初始化區域變數（UnboundLocalError），呼叫 report 的那條路徑就整條炸掉。
+        sup_rec = support_record
+        gra_rec = grant_record
+        if sup_rec is None and host is not None:
+            sup_rec = root / _RECORD_SUBDIR["receiver_support"] / f"support-{host}.json"
+        if gra_rec is None and grant_id:
+            gra_rec = root / _RECORD_SUBDIR["authorization"] / f"{grant_id}.json"
+        rs, rs_why = _qualification(sup_rec, "receiver_support", contract_id=contract_id,
+                                    version=version, host=host, contract_path=contract,
+                                    record_root=root)
+        az, az_why = _qualification(gra_rec, "authorization", contract_id=contract_id,
+                                    version=version, host=host, required_scope=required_scope,
+                                    record_root=root)
         for dim, st, why in (("receiver_support_status", rs, rs_why), ("authorization_status", az, az_why)):
             if st != "ok":
                 missing.append(f"{dim}＝{st}：{why}")
@@ -3818,8 +4122,14 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             'authorization_status': az,
             'authorization_cause': az_why,
             # 記下這次是對哪兩份紀錄查的：第四關要照同樣的檔重算一次，缺這欄就無從重算。
-            'support_record': str(support_record) if support_record is not None else None,
-            'grant_record': str(grant_record) if grant_record is not None else None,
+            'support_record': str(sup_rec) if sup_rec is not None else None,
+            'grant_record': str(gra_rec) if gra_rec is not None else None,
+            # 記下這次是對哪顆紀錄根、問的哪份授權與哪件工作：第四關要照同樣的座標重算一次。
+            # records_authoritative=false 代表这次查的是自測用的替代根，這種結果不得進正式帳本。
+            'record_root': str(root),
+            'records_authoritative': record_root is None,
+            'grant_id': grant_id,
+            'required_scope': required_scope,
             'owners': {'content_status': '本檢查器（比對本機 bytes 與核准 digest）',
                        'source_status': '本檢查器（讀本機所見上游追蹤參考與 origin URL）',
                        'receiver_support_status': _QUAL_KIND['receiver_support'][2] + '（本入口只讀與重驗）',
@@ -4932,7 +5242,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", choices=("claude", "codex", "gemini", "agy"),
                    help="問的是哪個宿主的支援。給了它，紀錄檔的 host 不符就判 incompatible"
                         "（一份紀錄不得共用給四個宿主）；問支援維卻不給它 → 該維判 unknown，"
-                        "不得跳過宿主比對直接放行")
+                        "不得跳過宿主比對直接放行。帶了它就連記錄路徑一起導出："
+                        "<record-root>/support/support-<host>.json，呼叫端無法指到別處")
+    p.add_argument("--grant-id", metavar="ID",
+                   help="問授權維時要查哪一份授權紀錄（<record-root>/grants/<ID>.json）。不帶它就無從導出"
+                        "授權維落點 → authorization_status=missing；路徑不接受呼叫端指到受保護目錄之外")
+    p.add_argument("--required-scope", metavar="範圍",
+                   help="這件工作需要的授權範圍（例如「唯讀研究repo」，與紀錄的 scope 欄拆詞後逐詞比對）。"
+                        "問授權維卻不帶它 → 該維判 unknown，不得看到一份 status=granted 就放行")
+    p.add_argument("--record-root", type=Path, metavar="目錄",
+                   help="覆寫紀錄根目錄，只供 self-check 與離線自測；非預設值時輸出 "
+                        "records_authoritative=false，正式帳本第四關不得采信這種結果")
     p = sub.add_parser("hypothesis-check",
                        help="核對 EXP 卡的 hypothesis_refs：紀錄查得到、status 非空、快照可回讀且 blob 相符、"
                             "狀態與快照同源、現行狀態不是反駁態（disproved／refuted 不得當前依賴）。"
@@ -4972,7 +5292,9 @@ def main(argv: list[str] | None = None) -> int:
         return _prototype_contract_check(ns.contract, ns.contract_id, ns.version, ns.claimed_sha256,
                                          ns.source_repo, commit, path,
                                          support_record=ns.support_record, grant_record=ns.grant_record,
-                                         host=ns.host)
+                                         host=ns.host, grant_id=ns.grant_id,
+                                         required_scope=ns.required_scope,
+                                         record_root=ns.record_root)
     if ns.cmd == "hypothesis-check":
         # 印記只留在這裡（task 2.7）：第四關在 check() 內直接叫 _hypothesis_check，不會順帶印出 JSON。
         _code, _rep = _hypothesis_check(ns.project, ns.exp, tuple(ns.record_dir or ()))

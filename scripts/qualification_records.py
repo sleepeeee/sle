@@ -2,8 +2,10 @@
 
 為什麼要有這個檔案：`check_goal_ledger.py contract-check` 判「接收宿主支援」那一維時只讀一份 JSON。
 在那之前任何人都能自己寫一份說「支援」，讀取端查得出格式對不對，查不出有沒有人真的驗過。
-本檔把產生者收在一個地方：**只有四個宿主的 L1（逐檔 hash）與 L2（本地載入）真的跑過、
-而且安裝處那份契約檔與被驗 commit 逐位元組相同，才寫得出紀錄**。驗不過就不寫，也不刪舊檔。
+本檔把產生者收在一個地方：**只有四個宿主的 L1（逐檔 hash）與 L2（結構檢查：技能可被發現、hook 設定可解析
+且引用的腳本可編譯——不證明宿主真的啟動過並載入這份外掛）真的跑過、而且安裝處那份
+契約檔與被驗 commit（必須就是工作樹 HEAD）逐位元組相同，才寫得出紀錄**。驗不過就不寫，並把該宿主
+那份還亮著的舊紀錄標撤回——留檔不刪（留證據），但留通行證更糟。
 
 邊界（照 change 的 design.md §2／§3）：
   - 支援紀錄（`~/.sle/qualification/support/`）：本檔寫。代理用宿主工具寫不進去，見
@@ -11,14 +13,16 @@
   - 授權紀錄（`~/.sle/qualification/grants/`）：只由使用者手簽，本檔只印位置、永不寫它。
   - 讀取端一律由 `check_goal_ledger.py contract-check` 現算；本檔不判狀態、不執行 `verify_command`。
 
-上限（誠實記帳，不是漏掉）：七個欄位仍是寫的人自己填，`verify_command` 從不執行，真正的支點是
+上限（誠實記帳，不是漏掉）：九個欄位仍是寫的人自己填，`verify_command` 從不執行，真正的支點是
 「L1∧L2 不過就寫不出來」與「誰能寫那個目錄」；那個守門擋得住宿主工具的寫檔呼叫，擋不住 shell 重定向。
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -49,15 +53,56 @@ def grants_dir(qual_dir: Path | None = None) -> Path:
     return qual_root(qual_dir) / GRANTS_DIRNAME
 
 
-def record_support(cwd: Path, version: str, commit: str, hosts: list[str], results: dict,
-                   home: Path, local: Path, qual_dir: Path | None = None) -> dict:
+def _revoke(host: str, qual_dir: Path | None, why: str, now: datetime) -> bool:
+    """把該宿主那份還亮著的舊紀錄標成撤回（不刪檔）：留著它，這次驗不過也會被讀取端判成 ok。
+
+    2026-11-29 兩席網頁審查同點名的 Major：舊寫法「驗不過就什麼都不動」，於是上一次的綠燈紀錄
+    會一直撐著那一維到效期為止。留檔是為瞭留證據（誰、何時、為何失效），不是留通行證。
+    """
+    p = support_path(host, qual_dir)
+    if not p.is_file():
+        return False
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False                      # 讀不起來的檔案本來就不會被判 ok，不碰它
+    if not isinstance(rec, dict) or rec.get("revoked_at"):
+        return False
+    rec["revoked_at"] = now.isoformat()
+    rec["revoked_reason"] = why
+    _atomic_write(p, rec)
+    return True
+
+
+def _atomic_write(p: Path, rec: dict) -> None:
+    """原子換檔：中途斷掉不會留半截 JSON 讓讀取端判 unknown；暫存檔名唯一，兩個寫者不會互蓋。"""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp, p)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], results: dict,
+                    home: Path, local: Path, qual_dir: Path | None = None) -> dict:
     """把「這次真的驗過這個宿主」記成一份 JSON；條件不成立就回 not_written 並講卡在哪一步。
 
     results 是 `release_verify.run_verify` 的輸出（本函數不自己跑核驗，避免重複掃一次 git）。
-    不刪舊檔：舊紀錄留在原位會被判 expired／incompatible，比蓋成空白好查。
+    驗不過時不刪舊檔，但會把它標撤回——不然上一次的綠燈會一直撐著那一維。
+    函數名底線開頭：它假定 results 與 commit 是同一次核驗的產物，只在模組內由 write() 叫。
     """
     import check_goal_ledger as cgl  # 契約 id／version 的正本在讀取端，這裡不再寫一份
 
+    head = R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip()
+    if head != commit:
+        # L1／L2 讀的是工作樹 HEAD 的內容（release_verify 那邊寫死），拿別的 commit 來簽紀錄
+        # 等於替一份沒被驗過的碼背書。要驗別的 commit，先把它 checkout 成 HEAD。
+        return {h: {"status": "not_written",
+                    "why": f"被驗的 commit {commit[:7]} 不是工作樹 HEAD {head[:7]}"} for h in hosts}
     want = contract_bytes(cwd, commit)
     if want is None:
         return {h: {"status": "not_written", "why": f"{commit[:7]} 裡找不到 {CONTRACT_REL}"} for h in hosts}
@@ -67,30 +112,32 @@ def record_support(cwd: Path, version: str, commit: str, hosts: list[str], resul
     for h in hosts:
         r = results.get(h, {})
         inst, loaded = r.get("installed", {}), r.get("loaded", {})
+        why = None
         if inst.get("status") != "ok" or loaded.get("status") != "ok":
-            out[h] = {"status": "not_written", "why": f"L1={inst.get('status')} L2={loaded.get('status')}"}
-            continue
-        installed_file = roots[h] / CONTRACT_REL
-        got = installed_file.read_bytes() if installed_file.is_file() else None
-        if got is None:
-            out[h] = {"status": "not_written", "why": f"安裝處沒有 {CONTRACT_REL}"}
-            continue
-        if got != want:
-            out[h] = {"status": "not_written", "why": "安裝處那份契約與被驗 commit 的位元組不同"}
+            why = f"L1={inst.get('status')} L2={loaded.get('status')}"
+        else:
+            installed_file = roots[h] / CONTRACT_REL
+            got = installed_file.read_bytes() if installed_file.is_file() else None
+            if got is None:
+                why = f"安裝處沒有 {CONTRACT_REL}"
+            elif got != want:
+                why = "安裝處那份契約與被驗 commit 的位元組不同"
+        if why:
+            out[h] = {"status": "not_written", "why": why,
+                      "revoked_stale": _revoke(h, qual_dir, f"{commit[:7]} 這次核驗未過：{why}", now)}
             continue
         rec = {"host": h,
                "contract_id": cgl._PROTOTYPE_CONTRACT_ID,
                "contract_version": cgl._PROTOTYPE_VERSION,
+               "plugin_version": version,
+               "verified_commit": commit,
                "file": installed_file.as_posix(),
                "file_sha256": RV.sha(got),
                "verify_command": f'python -B "{(R.ROOT / "scripts" / "release.py").as_posix()}" verify --level all --host {h}',
                "verified_at": now.isoformat(),
                "expires_at": (now + timedelta(days=SUPPORT_TTL_DAYS)).isoformat()}
         p = support_path(h, qual_dir)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-        os.replace(tmp, p)  # 原子換檔：中途斷掉不會留半截 JSON 讓讀取端判 unknown
+        _atomic_write(p, rec)
         out[h] = {"status": "ok", "file": p.as_posix(), "expires_at": rec["expires_at"]}
     return out
 
@@ -107,7 +154,7 @@ def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | N
     local = local or Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
     version = R.read_json(R.VERSIONED[0], cwd, commit)["version"]
     res = RV.run_verify(cwd, "all", hosts, False, home, local, record=False)
-    return record_support(cwd, version, commit, hosts, res, home, local, qual_dir)
+    return _record_support(cwd, version, commit, hosts, res, home, local, qual_dir)
 
 
 def readback_hint(host: str, qual_dir: Path | None = None) -> str:
@@ -132,6 +179,10 @@ def main(argv: list[str]) -> int:
         if bad:
             print(f"[qualification] 不認識的宿主 {bad}；可用：{list(RV.HOSTS)}", file=sys.stderr)
             return 2
+        if not hosts:
+            # 空清單會讓後面「全數寫入」的判定變成 0==0 → exit 0，等於什麼都沒做卻報成功
+            print(f"[qualification] --hosts 是空的；可用：{list(RV.HOSTS)}", file=sys.stderr)
+            return 2
     if "--qual-dir" in argv:
         qual_dir = Path(argv[argv.index("--qual-dir") + 1])
     commit = R.git("rev-parse", "HEAD", cwd=R.ROOT).stdout.strip()
@@ -139,8 +190,13 @@ def main(argv: list[str]) -> int:
     for h, v in out.items():
         print(f"[qualification] {h}: {v['status']}"
               + (f" → {v['file']}（效期到 {v['expires_at'][:10]}）" if v["status"] == "ok"
-                 else f"（{v['why']}；保持缺件，補法：{readback_hint(h, qual_dir)}）"))
-    return 0 if any(v["status"] == "ok" for v in out.values()) else 1
+                 else f"（{v['why']}；"
+                      + ("該宿主的舊紀錄已標撤回，" if v.get("revoked_stale") else "保持缺件，")
+                      + f"補法：{readback_hint(h, qual_dir)}）"))
+    #  exit 講真話：0＝全數寫入、3＝只寫入一部分（部分成功不是成功）、1＝一個都沒寫。
+    #  舊寫法 any() 讓「四家過一家」也回 0，叫它的人會以為四家都發布好了。
+    ok_n = sum(1 for v in out.values() if v["status"] == "ok")
+    return 0 if ok_n == len(out) else (3 if ok_n else 1)
 
 
 def self_check() -> int:
@@ -153,7 +209,8 @@ def self_check() -> int:
     # 本檔靠 record=False 叫核驗別自己落盤；他線改掉這個參數時，這裡先紅，不要等 land 的時候才靜默失敗
     assert "record" in inspect.signature(RV.run_verify).parameters, \
         "release_verify.run_verify 沒有 record 參數——本檔的 write() 會 TypeError，支援維永遠寫不出來"
-    version, commit = "9.9.9-selfcheck", "HEAD"
+    version = "9.9.9-selfcheck"
+    commit = R.git("rev-parse", "HEAD", cwd=R.ROOT).stdout.strip()   # 產生者只認工作樹 HEAD（見 _record_support）
     want = R.git_bytes("show", f"{commit}:{CONTRACT_REL}", cwd=R.ROOT)
     assert want is not None, f"HEAD 裡找不到隨版契約 {CONTRACT_REL}——本 self-check 的前提不見了"
     home, local = Path("home"), Path("local")
@@ -167,20 +224,27 @@ def self_check() -> int:
                 f.write_bytes(data)
             return f
 
+        def reader(rec_path: Path):
+            """拿讀取端逐欄重算，確認「產生端寫得出來的」與「消費端判得出的」是同一件事。"""
+            own_copy = tmp / f"contract-copy-{rec_path.stem}.md"
+            own_copy.write_bytes(want)  # 讀取端拿它自己這份契約比內容，路徑不同不影響
+            return cgl._qualification(rec_path, "receiver_support",
+                                      contract_id=cgl._PROTOTYPE_CONTRACT_ID,
+                                      version=cgl._PROTOTYPE_VERSION, host="claude",
+                                      contract_path=own_copy, record_root=qual)
+
         # ① 合法路徑：L1∧L2 過、位元組相符 → 寫得出來，而且讀取端逐欄重算判 ok（產生與消費必須對得上）
         install("claude", want)
-        res = record_support(R.ROOT, version, commit, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
+        res = _record_support(R.ROOT, version, commit, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
         assert res["claude"]["status"] == "ok", res
         rec = json.loads(support_path("claude", qual).read_text(encoding="utf-8"))
         assert {rec["contract_id"], rec["contract_version"]} == {cgl._PROTOTYPE_CONTRACT_ID, cgl._PROTOTYPE_VERSION}, rec
         assert rec["host"] == "claude" and rec["file_sha256"] == RV.sha(want), rec
         assert "verify --level all --host claude" in rec["verify_command"], rec
         assert datetime.fromisoformat(rec["expires_at"]) > datetime.now(timezone.utc), rec
-        own_copy = tmp / "contract-copy.md"
-        own_copy.write_bytes(want)  # 讀取端拿它自己這份契約比內容，路徑不同不影響
-        st, why = cgl._qualification(support_path("claude", qual), "receiver_support",
-                                     contract_id=cgl._PROTOTYPE_CONTRACT_ID, version=cgl._PROTOTYPE_VERSION,
-                                     host="claude", contract_path=own_copy)
+        # 綁定被驗的那份碼：這兩欄缺了，紀錄就對不回任何 commit／版號（讀取端缺欄就判 unknown）
+        assert rec["verified_commit"] == commit and rec["plugin_version"] == version, rec
+        st, why = reader(support_path("claude", qual))
         assert st == "ok", (st, why)
         hint = readback_hint("claude", qual)  # 補法要真的能把剛剛那份讀成 ok，不能只講缺件
         assert f'--contract-id {cgl._PROTOTYPE_CONTRACT_ID}' in hint \
@@ -188,30 +252,48 @@ def self_check() -> int:
         # 路徑比正斜線還是反斜線都行（這條是要貼進 PowerShell 的），所以比正規化後的同一個檔案
         assert os.path.normpath(hint.split('--support-record "')[1].split('"')[0]) \
             == os.path.normpath(support_path("claude", qual)), hint
-        # ② L1 不過（安裝副本跟來源不一致）→ 不寫，而且既有的舊檔一個位元組都不動、也不被刪
-        old = support_path("codex", qual)
-        old.parent.mkdir(parents=True, exist_ok=True)
-        old.write_text('{"host":"codex","note":"舊紀錄"}', encoding="utf-8")
-        before = old.read_bytes()
+        # ② L1 不過（這次核驗沒過）→ 不寫新紀錄，而且把該宿主那份還亮著的舊紀錄標撤回。
+        #    舊行為是「什麼都不動」，於是上一次的綠燈會一路撐到效期（2026-11-29 審查 Major）。
+        #    留檔不刪：誰、何時、為何失效要查得到。
         install("codex", want)
-        res = record_support(R.ROOT, version, commit, ["codex"],
+        res = _record_support(R.ROOT, version, commit, ["codex"], {"codex": good}, tmp / home, tmp / local, qual)
+        assert res["codex"]["status"] == "ok", res          # 先有一張合法的舊紀錄
+        old = support_path("codex", qual)
+        before = json.loads(old.read_text(encoding="utf-8"))
+        res = _record_support(R.ROOT, version, commit, ["codex"],
                              {"codex": {"installed": {"status": "fail", "diff": ["x.md"]}, "loaded": {"status": "ok"}}},
                              tmp / home, tmp / local, qual)
         assert res["codex"]["status"] == "not_written" and "L1=fail" in res["codex"]["why"], res
-        assert old.read_bytes() == before, "驗不過卻動了舊紀錄"
+        assert res["codex"]["revoked_stale"] is True, res
+        after = json.loads(old.read_text(encoding="utf-8"))
+        assert old.is_file() and after["host"] == before["host"], "撤回把證據一起刪了"
+        assert after["revoked_at"] and "L1=fail" in after["revoked_reason"], after
+        assert reader(old)[0] == "revoked", reader(old)     # 讀取端真的把它當成撤回，不是繼續綠
         # ③ 裝的地方被動過（契約位元組不同）→ 不寫
         install("agy", want + b"\r\n# tampered")
-        res = record_support(R.ROOT, version, commit, ["agy"], {"agy": good}, tmp / home, tmp / local, qual)
+        res = _record_support(R.ROOT, version, commit, ["agy"], {"agy": good}, tmp / home, tmp / local, qual)
         assert res["agy"]["status"] == "not_written" and "位元組不同" in res["agy"]["why"], res
         assert not support_path("agy", qual).exists()
         # ④ 只跑過 L1（沒查載入）→ 不算通過，不寫
         install("gemini", want)
-        res = record_support(R.ROOT, version, commit, ["gemini"], {"gemini": {"installed": {"status": "ok"}}},
+        res = _record_support(R.ROOT, version, commit, ["gemini"], {"gemini": {"installed": {"status": "ok"}}},
                              tmp / home, tmp / local, qual)
         assert res["gemini"]["status"] == "not_written" and "L2=None" in res["gemini"]["why"], res
         assert not support_path("gemini", qual).exists()
-        # ⑤ commit 裡沒有契約檔 → 四家全不寫（不能靠「沒有基準就跳過比對」放行）
-        res = record_support(R.ROOT, version, "0" * 40, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
+        # ⑤ 拿別的 commit 來簽 → 全不寫：L1／L2 讀的是工作樹 HEAD，替別的 rev 簽等於替沒驗過的碼背書
+        res = _record_support(R.ROOT, version, "1" * 40, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
+        assert res["claude"]["status"] == "not_written" and "不是工作樹 HEAD" in res["claude"]["why"], res
+        # ⑥ commit 裡沒有契約檔 → 不寫（不能靠「沒有基準就跳過比對」放行）。
+        #    用一個真的 repo（HEAD 就是它自己，繞過 ⑤ 那一關）才走得到這一支。
+        repo2 = Path(td) / "repo2"
+        repo2.mkdir()
+        for a in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", str(repo2), *a], check=True, capture_output=True)
+        (repo2 / "README.md").write_text("沒有契約檔\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo2), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo2), "commit", "-q", "-m", "c"], check=True, capture_output=True)
+        head2 = R.git("rev-parse", "HEAD", cwd=repo2).stdout.strip()
+        res = _record_support(repo2, version, head2, ["claude"], {"claude": good}, tmp / home, tmp / local, qual)
         assert res["claude"]["status"] == "not_written" and CONTRACT_REL in res["claude"]["why"], res
     print("qualification_records self-check：全部情境通過")
     return 0
