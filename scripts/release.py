@@ -642,6 +642,17 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
                 break
             note = git("notes", "--ref=sle-land", "show", cur, cwd=cwd)
             if note.returncode != 0:
+                # 上面算的是「遠端..cur」的**累積**差異，所以一段已合法 land 的分發變更會讓累積差異一直非空。
+                # 直接提交到 main 的純文件提交（本 repo 的正常工作流，2026-11-30 實測 main 上 242 個提交有 216 個
+                # 沒有 land 留痕）本身沒有留痕，也不該有；照累積差異判就會把它誤擋（第 10 輪審查 R10-M01）。
+                # 只對**單親**提交放行這一步，且必須先證明「這一步自己」沒動可分發檔，然後沿 parent 繼續往上查 ——
+                # 前面若真有未 land 的分發提交，走到那裡照樣紅（不是放整條鏈）。
+                ps = git("rev-list", "--parents", "-n", "1", cur, cwd=cwd).stdout.split()
+                if len(ps) == 2:
+                    step, step_err = change_set(cwd, ps[1], cur)
+                    if not step_err and not dist_entries(step):
+                        cur = ps[1]
+                        continue
                 errs.append(f"推送 main 動了可分發檔（{files[0]} 等 {len(files)} 個），但 {cur[:7]} 沒有 land 留痕；請走 `release.py land`")
                 break
             m = re.search(r"base=([0-9a-f]{40})", note.stdout)
@@ -916,7 +927,7 @@ def land_self_check() -> None:
         assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j：tip 有 note 但沒 base，不得遮住前面未 land 的 dist 提交"
         git("notes", "--ref=sle-land", "add", "-f", "-m", f"pin=fake; base={g('rev-parse', 'HEAD~1').stdout.strip()}", dtip, cwd=main)
         assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j2：base 接到的下一段（evil）沒有留痕，仍要擋"
-        # L10m：多段 land 要兩個方向都驗（第 9 輪審查 R9-M02）。以前每段都拿「遠端」當比較基準，
+        # L10m2：多段 land 要兩個方向都驗（第 9 輪審查 R9-M02）。以前每段都拿「遠端」當比較基準，
         # 於是前一段動過分發檔、後一段合法 `no-dist` 時，合法留痕會被讀成「與事實不符」，正常發布鏈被拒；
         # 只改判基準還不夠，所以要同時證明「合法兩段放行」與「假 no-dist 仍擋」，別把守門改成永真。
         g("reset", "-q", "--hard", remote0)
@@ -925,15 +936,15 @@ def land_self_check() -> None:
         (wm1 / "skills" / "m1.md").write_text("m1", encoding="utf-8")
         bump(wm1)  # 動了可分發檔就要升版，否則 land 的 tree_problems 會先擋在別處，驗不到這條路徑
         g("add", "-A", c=wm1); g("commit", "-q", "--no-verify", "-m", "m1", c=wm1)
-        assert land(main, "m1", no_pin_reason="selfcheck")[0] == 0, "L10m：第一段（動分發檔）land 必須成功"
+        assert land(main, "m1", no_pin_reason="selfcheck")[0] == 0, "L10m2：第一段（動分發檔）land 必須成功"
         seg1 = g("rev-parse", "main").stdout.strip()
         g("worktree", "add", "-q", "-b", "m2", str(wm2))
         (wm2 / "docs").mkdir(exist_ok=True); (wm2 / "docs" / "m2.md").write_text("m2", encoding="utf-8")
         g("add", "-A", c=wm2); g("commit", "-q", "--no-verify", "-m", "m2", c=wm2)
-        assert land(main, "m2", no_pin_reason="selfcheck")[0] == 0, "L10m：第二段（只動文件）land 必須成功"
+        assert land(main, "m2", no_pin_reason="selfcheck")[0] == 0, "L10m2：第二段（只動文件）land 必須成功"
         tip_m = g("rev-parse", "main").stdout.strip()
         assert check_push([f"refs/heads/main {tip_m} refs/heads/main {remote0}"], main) == [], \
-            "L10m 正向：前一段動過分發檔、這一段合法 no-dist，兩段發布鏈必須放行（舊實作在這裡誤擋）"
+            "L10m2 正向：前一段動過分發檔、這一段合法 no-dist，兩段發布鏈必須放行（舊實作在這裡誤擋）"
         # 反向：第三段**真的有**分發變更，卻把 land 寫的留痕換成 `no-dist`——逐段比對後仍必須擋，
         # 否則「把基準改成逐段」就等於把守門改成永真（同一個反例也要能殺掉舊實作，兩邊都才算數）。
         wm3 = Path(tmp) / "wm3"
@@ -941,16 +952,54 @@ def land_self_check() -> None:
         (wm3 / "skills" / "m3.md").write_text("m3", encoding="utf-8")
         bump(wm3)
         g("add", "-A", c=wm3); g("commit", "-q", "--no-verify", "-m", "m3", c=wm3)
-        assert land(main, "m3", no_pin_reason="selfcheck")[0] == 0, "L10m：第三段（又動分發檔）land 必須成功"
+        assert land(main, "m3", no_pin_reason="selfcheck")[0] == 0, "L10m2：第三段（又動分發檔）land 必須成功"
         tip_m3 = g("rev-parse", "main").stdout.strip()
         git("notes", "--ref=sle-land", "add", "-f", "-m", f"no-dist; base={tip_m}", tip_m3, cwd=main)
         assert check_push([f"refs/heads/main {tip_m3} refs/heads/main {remote0}"], main), \
-            "L10m 反向：該段真有分發變更卻拿 no-dist 留痕，必須擋"
+            "L10m2 反向：該段真有分發變更卻拿 no-dist 留痕，必須擋"
         # 手寫留痕的另一種壞法：base 指向**別條線**（不是這段的祖先），意圖是跳過中間未審的段
         other = g("rev-parse", "refs/heads/b").stdout.strip()
         git("notes", "--ref=sle-land", "add", "-f", "-m", f"no-dist; base={other}", tip_m3, cwd=main)
         assert check_push([f"refs/heads/main {tip_m3} refs/heads/main {remote0}"], main), \
-            "L10m 反向二：留痕 base 不是該段的祖先（錯基準／手寫）必須擋"
+            "L10m2 反向二：留痕 base 不是該段的祖先（錯基準／手寫）必須擋"
+        g("reset", "-q", "--hard", remote0)
+        # L10y：已 land 的分發段之上，有人**直接**在 main 提交純文件變更（不起留痕），再起第二段 land。
+        # 沿鏈每步算的是「遠端..cur」的累積差異，那個文件提交會被前面的分發變更帶著一起要求留痕而被誤擋
+        #（第 10 輪審查 R10-M01；直接提交到 main 是本 repo 的正常工作流 —— 2026-11-30 實測 main 上
+        #  242 個提交有 216 個沒有 land 留痕）。要兩個方向：文件提交放行、未 land 的分發提交照樣擋。
+        g("reset", "-q", "--hard", remote0)
+        wy = Path(tmp) / "wy"
+        g("worktree", "add", "-q", "-b", "y1", str(wy))
+        (wy / "skills" / "y1.md").write_text("y1", encoding="utf-8")
+        bump(wy)
+        g("add", "-A", c=wy); g("commit", "-q", "--no-verify", "-m", "y1", c=wy)
+        assert land(main, "y1", no_pin_reason="selfcheck")[0] == 0, "L10y：第一段（動分發檔）land 必須成功"
+        (main / "docs").mkdir(exist_ok=True); (main / "docs" / "y.md").write_text("y", encoding="utf-8")
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "doc-direct")  # 直接提交：不走 land、不寫留痕
+        ydoc = g("rev-parse", "HEAD").stdout.strip()
+        assert check_push([f"refs/heads/main {ydoc} refs/heads/main {remote0}"], main) == [], \
+            "L10y 正向：已 land 的分發段之上直接提交純文件，pre-push 必須放行（舊實作在這裡誤擋）"
+        wy2 = Path(tmp) / "wy2"
+        g("worktree", "add", "-q", "-b", "y2", str(wy2))
+        (wy2 / "skills" / "y2.md").write_text("y2", encoding="utf-8")
+        bump(wy2)
+        g("add", "-A", c=wy2); g("commit", "-q", "--no-verify", "-m", "y2", c=wy2)
+        assert land(main, "y2", no_pin_reason="selfcheck")[0] == 0, "L10y：第二段（base 是那個文件提交）land 必須成功"
+        ytip = g("rev-parse", "main").stdout.strip()
+        assert check_push([f"refs/heads/main {ytip} refs/heads/main {remote0}"], main) == [], \
+            "L10y 正向二：兩段 land 之間夾一個無留痕的純文件提交，發布鏈必須放行"
+        # 反向：把中間那步換成**未 land 的分發**提交，必須照樣紅 —— 證明「跳過文件提交」不等於放整條鏈
+        g("reset", "-q", "--hard", remote0)
+        g("worktree", "add", "-q", "-b", "z1", str(Path(tmp) / "wz"))
+        (Path(tmp) / "wz" / "skills" / "z1.md").write_text("z1", encoding="utf-8")
+        bump(Path(tmp) / "wz")
+        g("add", "-A", c=Path(tmp) / "wz"); g("commit", "-q", "--no-verify", "-m", "z1", c=Path(tmp) / "wz")
+        assert land(main, "z1", no_pin_reason="selfcheck")[0] == 0, "L10y 反向 setup：第一段 land 必須成功"
+        (main / "skills" / "sneaky.md").write_text("s", encoding="utf-8")  # 未 land 的分發提交，無留痕
+        g("add", "-A"); g("commit", "-q", "--no-verify", "-m", "sneaky")
+        stub = g("rev-parse", "HEAD").stdout.strip()
+        assert check_push([f"refs/heads/main {stub} refs/heads/main {remote0}"], main), \
+            "L10y 反向：無留痕的**分發**提交必須擋（跳過文件提交不得放整條鏈）"
         g("reset", "-q", "--hard", remote0)
         # L10l：只改 manifest（不在 skills/scripts… 底下）也算動了可分發檔；note 互指成環要 fail closed
         g("reset", "-q", "--hard", remote0)
