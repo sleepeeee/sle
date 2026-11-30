@@ -533,7 +533,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     resource_unknown = []
     for p in PROVIDERS:
         mode = c["dispatch"][p][stage]
-        if resource_observation and p in CLI_PROVIDERS and p != HOST_SELF_ARM[host]:
+        if resource_observation is not None and p in CLI_PROVIDERS and p != HOST_SELF_ARM[host]:
             prior_failure = resource_observation.get("recent_cli_failures", {}).get(p)
             status = "unavailable" if prior_failure else resource_observation.get("cli", {}).get(p, {}).get("status", "unknown")
             if status != "available":
@@ -543,7 +543,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 else:
                     resource_unknown.append(f"cli:{p}")
                 continue
-        if resource_observation and p in WEB_PROVIDERS:
+        if resource_observation is not None and p in WEB_PROVIDERS:
             bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status", "unknown")
             if bridge != "ready" and mode != "fallback":
                 off.append(p)
@@ -556,7 +556,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             if not fallback_reasons:
                 off.append(p)
                 continue
-            bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status") if resource_observation else None
+            bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status") if resource_observation is not None else None
             if bridge != "ready":
                 off.append(p)
                 fallback_skip_reasons.append(f"web:{p}:bridge_{bridge or 'unknown'}")
@@ -586,9 +586,10 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             off.append(p)  # 不自審
         else:
             cli[p] = {"commands": {"plan": ["drift_hunt", "review"], "ship": ["review", "drift_hunt"]}.get(stage, [stage])}
-    required_missing = [p for p in WEB_PROVIDERS if c["seats"][p]["required"] and p not in web]
+    required_missing = ([p for p in WEB_PROVIDERS if c["seats"][p]["required"] and p not in web]
+                        if stage in ("plan", "ship", "review", "drift_hunt") else [])
     if required_missing:
-        return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": off,
+        return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS),
                 "resource_observation": resource_observation, "fallback_reasons": fallback_reasons,
                 "fallback_skip_reasons": fallback_skip_reasons, "resource_excluded": resource_excluded,
                 "resource_unknown": resource_unknown, "dispatch_status": "PAUSE",
@@ -972,10 +973,41 @@ def self_check() -> int:
             "真正 PAUSE 不得以 Gemini Web fallback 繞過"
         required_policy = copy.deepcopy(pol)
         required_policy["council"]["seats"]["chatgpt"]["required"] = True
-        unavailable_required = dispatch_plan(required_policy, "plan", "claude", unknown_resources)
+        muse_policy = copy.deepcopy(required_policy)
+        muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
+        assert dispatch_plan(muse_policy, "muse", "claude", unknown_resources)["dispatch_status"] != "PAUSE", \
+            "required Web 不得推翻合法的 Muse off 政策"
+        healthy_resources = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS},
+                             "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}}
+        unavailable_required_resources = copy.deepcopy(healthy_resources)
+        unavailable_required_resources["web"]["chatgpt"] = {"bridge_status": "unavailable"}
+        unavailable_required = dispatch_plan(required_policy, "plan", "claude", unavailable_required_resources)
         assert unavailable_required["dispatch_status"] == "PAUSE" and not unavailable_required["web"] \
+            and not unavailable_required["cli"] and not unavailable_required["order"] \
+            and unavailable_required["off"] == list(PROVIDERS) \
             and "required-seat-unavailable:chatgpt" in unavailable_required["pause_reasons"], \
-            "具名 required 席位被資源過濾時必須 PAUSE，不可靜默按降級繼續"
+            "required Web 不可用時必須停止整輪，連健康 CLI 也不得派發"
+        gemini_required_policy = copy.deepcopy(pol)
+        gemini_required_policy["council"]["seats"]["gemini_web"]["required"] = True
+        gemini_required_policy["council"]["dispatch"]["gemini_web"]["plan"] = "split"
+        for bridge in ("unknown", "unavailable"):
+            bad = copy.deepcopy(healthy_resources)
+            bad["web"]["gemini_web"] = {"bridge_status": bridge}
+            paused_required = dispatch_plan(gemini_required_policy, "plan", "claude", bad)
+            assert paused_required["dispatch_status"] == "PAUSE" and not paused_required["web"] \
+                and not paused_required["cli"] and not paused_required["order"] \
+                and paused_required["off"] == list(PROVIDERS) \
+                and "required-seat-unavailable:gemini_web" in paused_required["pause_reasons"], paused_required
+        recovered = copy.deepcopy(healthy_resources)
+        recovered["cli"]["gemini"] = {"status": "exhausted", "remaining": 0}
+        recovered["web"]["gemini_web"] = {"bridge_status": "ready"}
+        recovered_plan = dispatch_plan(required_policy, "plan", "claude", recovered)
+        assert recovered_plan["dispatch_status"] == "degraded" and recovered_plan["web"].get("chatgpt"), \
+            "required Web 健康時不得因另一 CLI 耗盡而誤 PAUSE"
+        empty_observation = dispatch_plan(pol, "plan", "claude", {})
+        assert empty_observation["dispatch_status"] == "pause-no-eligible-resource" \
+            and not empty_observation["web"] and not empty_observation["cli"], \
+            "明確空觀測必須視為 unknown，不可走無觀測的靜態派發路徑"
         council_logs = proj / ".rsx" / "run" / "council"
         council_logs.mkdir(parents=True, exist_ok=True)
         (council_logs / "log.gemini.jsonl").write_text(
