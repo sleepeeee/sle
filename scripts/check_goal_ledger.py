@@ -224,6 +224,7 @@ def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
             expected_command = {"drift": "drift_hunt", "drift_hunt": "drift_hunt"}.get(
                 artifact.get("kind"), artifact.get("kind"))
             if (row.get("dispatch_id") == artifact.get("dispatch_id")
+                    and row.get("status") == "ok" and row.get("outcome") == "COMPLETE"
                     and artifact.get("reply_id") in (row.get("reply_id"), row.get("shared_reply"))
                     and row.get("source") == artifact.get("source")
                     and (not isinstance(row.get("reviewer"), dict)
@@ -1786,7 +1787,8 @@ def _self_check() -> int:
                                                            "drift_hunt" if kind == "drift" else kind,
                                                 "dispatch_id": log_dispatch_id, "reply_id": reply_id,
                                                 **({"shared_reply": reply_id} if defect == "merged-components" and kind == "review" and index == 2 else {}),
-                                                "status": "ok", "outcome": "COMPLETE",
+                                                "status": "need_evidence" if defect == "nonterminal-source-event" else "ok",
+                                                "outcome": "NEED_EVIDENCE" if defect == "nonterminal-source-event" else "COMPLETE",
                                                 "reviewer": {"context_id": context_id}}, ensure_ascii=False) + "\n")
                 if defect == "duplicate-context" and kind == "review" and index == 2:
                     event["context_id"] = next(r for r in reversed(records) if r.get("kind") == kind)["context_id"]
@@ -1829,7 +1831,7 @@ def _self_check() -> int:
                 record_code = main(["record-seat", "--run", str(run), "--artifact", str(artifact_path)])
                 if defect in ("cross-run",) and not records:
                     assert record_code == 2, "record-seat 不得接受跨 run artifact"
-                elif defect in ("missing-source-event", "mismatched-source-event") and not records:
+                elif defect in ("missing-source-event", "mismatched-source-event", "nonterminal-source-event") and not records:
                     assert record_code == 2, "record-seat 不得接受沒有相同派發／回程的 Council runtime log"
                 elif defect in ("duplicate-context", "duplicate-report") and kind == "review" and index == 2:
                     assert record_code == 2, "record-seat 不得接受重複 context/report"
@@ -1877,7 +1879,7 @@ def _self_check() -> int:
         ok_, out_ = check(run, project)
         assert not ok_ and "freeze 後才持久登記" in out_ and "v2" in out_, (
             "v2 正向：帳本不得退回 legacy timestamp gate 假 PASS；凍結後不得回填較早 occurred_at")
-        for defect in ("unknown-model", "cross-run", "duplicate-report", "duplicate-context", "missing-source-event", "mismatched-source-event", "late-reply",
+        for defect in ("unknown-model", "cross-run", "duplicate-report", "duplicate-context", "missing-source-event", "mismatched-source-event", "nonterminal-source-event", "late-reply",
                        "stale-manifest", "bad-manifest-digest", "same-family", "unresolved-blocker",
                        "resource-stale", "auth-expired"):
             bad_run, _, bad_gold = direct_scene(Path(d) / defect, defect)
