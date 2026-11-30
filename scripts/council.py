@@ -4523,7 +4523,7 @@ def main() -> int:
         _pol = _res["policy"]
         os.environ["SLE_POLICY_SHA"] = _res["sha"]
         _why = sle_policy.check_cli_dispatch(_pol, a.arm, a.policy_stage or a.command, cwd=str(cwd),
-                                             run_id=os.environ.get("SLE_POLICY_RUN_ID"))
+                                             run_id=os.environ.get("SLE_POLICY_RUN_ID"), command=a.command)
     except sle_policy.PolicyError as e_:
         _why = f"政策無法解析：{e_}"
     if _why:

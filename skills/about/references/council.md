@@ -142,6 +142,8 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 ## 網頁席位（ChatGPT／Gemini Web，依政策派）
 
+provider adapter 的共用核心會在鎖與傳輸前再次核對入口傳入的政策 SHA、階段、命令及必要資源觀測；直接呼叫 adapter 而沒有有效授權會拒絕，以免繞過共同入口。
+
 網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。Gemini Web 預設採政策 `fallback` 模式：`dispatch-plan` 每輪讀最新可得的 Codex／Gemini CLI 額度和網頁橋接狀態，只有非自審 CLI 明確耗盡／本輪失敗、ChatGPT 橋接明確不可用，且 Gemini Web bridge probe ready 時才列入；unknown 不當成 available 或 exhausted。CLI 派發失敗後，必須用相同 `--policy-run-id` 重跑 `dispatch-plan` 才能讓它讀到本輪 log 並更新備援名單。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
@@ -158,6 +160,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage 
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>                         # 還有哪些派發沒收完
 ```
+
+當有效政策將任一 Web 席設為 required 時，`--policy-run-id` 必填；共同入口會以該鎖定 run 的即時資源觀測授權 CLI 與 Web 派發。
 
 每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
 

@@ -642,6 +642,7 @@ def cmd_dispatch(a):
         raise SeatError("--cwd 必須是絕對路徑")
     # Build/validate input before creating state or touching the browser.
     _input_files(a)
+    a.policy_seat = "gemini_web"
     return core.run_dispatch(a, lock=lambda path,did: _new_dispatch_lock(path,did), holder_pid=lambda *_: None,
                              tracking=lambda *_: contextlib.nullcontext(), handler=lambda: _send(a))
 
@@ -723,6 +724,8 @@ def _self_check():
     core.self_check()
     transport_calls = []
     real_transport = _run_ego
+    real_dispatch_authorizer = core.authorize_dispatch
+    core.authorize_dispatch = lambda *_: None  # Transport lifecycle tests bypass the separately tested policy boundary.
     try:
         def flaky_transport(action, **kw):
             transport_calls.append((action, kw.get("page_label"), kw.get("new_page")))
@@ -738,6 +741,7 @@ def _self_check():
         assert _dispatch_with_page_recovery("fixture", "gemini-no-retry-check")["status"] == "error"
     finally:
         _run_ego = real_transport
+        core.authorize_dispatch = real_dispatch_authorizer
     ident={"dispatch_id":"gemini-1234567890ab","command":"review","target_repo":"o/r","head_sha":"a"*40,
            "base_sha":None,"contract_repo":"sleepeeee/sle","contract_sha":"b"*40,"stage":"ship","change":"x","round":1,"phase":"independent"}
     good={"protocol":PROTOCOL,"identity":ident,"analysis":{"status":"COMPLETE","report_markdown":"這是一份完整的繁體中文審查報告，說明實際覆蓋、限制與證據。"*2,
@@ -752,6 +756,7 @@ def _self_check():
     unframed = "Gemini 說了\nJSON\n" + json.dumps(good, ensure_ascii=False)
     assert _parse_response(unframed, ident)[1] == ""
     real_transport = _run_ego
+    core.authorize_dispatch = lambda *_: None  # This fixture exercises transport persistence, not policy admission.
     try:
         with tempfile.TemporaryDirectory(prefix="sle-gemini-selfcheck-") as temp:
             root = Path(temp)
@@ -790,6 +795,7 @@ def _self_check():
             assert [row["status"] for row in rows] == ["dispatch_start","ok"], rows
     finally:
         _run_ego = real_transport
+        core.authorize_dispatch = real_dispatch_authorizer
     print("gemini_web_seat self-check: ALL PASS")
     return 0
 

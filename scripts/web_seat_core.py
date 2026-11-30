@@ -211,6 +211,12 @@ def run_locked(a, *, error_type, state_path_fn, lock, holder_pid, orphan, orphan
 def run_dispatch(a, *, lock, holder_pid, tracking, handler):
     """Serialize a fresh dispatch and track its transport process."""
     cwd = Path(a.cwd)
+    seat = getattr(a, "policy_seat", None)
+    if not seat:
+        return {"outcome": "ERROR", "error": "policy_denied: dispatch must enter through scripts/web_seat.py"}, 4
+    why = authorize_dispatch(a, seat)
+    if why:
+        return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
     with lock(cwd, a.dispatch_id) as acquired:
         if not acquired:
             return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
@@ -218,6 +224,33 @@ def run_dispatch(a, *, lock, holder_pid, tracking, handler):
                     "holder_pid": holder_pid(cwd, a.dispatch_id)}, 3
         with tracking(cwd, a.dispatch_id):
             return handler()
+
+
+def authorize_dispatch(a, seat, env=None):
+    """Recheck the gateway's policy receipt at the provider boundary."""
+    import sle_policy
+    env = os.environ if env is None else env
+    stage, command, host = (env.get("SLE_POLICY_STAGE"), env.get("SLE_POLICY_COMMAND"),
+                            env.get("SLE_POLICY_HOST"))
+    policy_sha = env.get("SLE_POLICY_SHA")
+    if not all((stage, command, host, policy_sha)):
+        return "dispatch authorization is missing; use scripts/web_seat.py"
+    try:
+        resolved = sle_policy.resolve(a.cwd, run_id=env.get("SLE_POLICY_RUN_ID") or None)
+        if resolved["sha"] != policy_sha:
+            return "dispatch authorization policy SHA is stale"
+        if sle_policy.norm_command(command) != sle_policy.norm_command(getattr(a, "command", "")):
+            return "dispatch authorization command does not match adapter request"
+        raw_observation = env.get("SLE_RESOURCE_OBSERVATION")
+        observation = json.loads(raw_observation) if raw_observation else None
+        if raw_observation and not isinstance(observation, dict):
+            return "dispatch authorization resource observation is invalid"
+        return sle_policy.check_web_dispatch(
+            resolved["policy"], seat, command, getattr(a, "continue_from", None) is not None,
+            stage, host=host, resource_observation=observation,
+            run_id=env.get("SLE_POLICY_RUN_ID") or None, cwd=a.cwd)
+    except Exception as exc:
+        return f"dispatch authorization could not be verified: {exc}"
 
 
 def status_rows(cwd: Path, *, load, send_state, lock, clock=time.time) -> tuple[list[dict], list[str]]:
@@ -259,6 +292,32 @@ def self_check() -> None:
     assert invoke_transport(lambda argv, cwd, timeout: seen.append((argv, cwd, timeout)) or {"status": "ok"},
                             ["read"], "repo", 7) == {"status": "ok"}
     assert seen == [(["read"], "repo", 7)]
+    from types import SimpleNamespace
+    denied_calls = []
+    denied, code = run_dispatch(SimpleNamespace(cwd="repo", dispatch_id="seat-0003"),
+                                lock=lambda *_: denied_calls.append("lock"), holder_pid=lambda *_: None,
+                                tracking=lambda *_: None, handler=lambda: denied_calls.append("send"))
+    assert code == 4 and denied["outcome"] == "ERROR" and not denied_calls, \
+        "provider dispatch without gateway authorization must be denied before lock or send"
+    for seat in ("chatgpt", "gemini_web"):
+        denied_calls = []
+        denied, code = run_dispatch(SimpleNamespace(cwd="repo", dispatch_id="seat-0004", policy_seat=seat),
+                                    lock=lambda *_: denied_calls.append("lock"), holder_pid=lambda *_: None,
+                                    tracking=lambda *_: None, handler=lambda: denied_calls.append("send"))
+        assert code == 4 and "authorization is missing" in denied["error"] and not denied_calls, \
+            f"{seat} direct adapter dispatch must require the gateway policy receipt"
+    import sle_policy
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory(prefix="sle-web-auth-") as temp, patch.object(
+            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": sle_policy.defaults()}):
+        a = SimpleNamespace(cwd=temp, command="review", continue_from=None)
+        receipt = {"SLE_POLICY_SHA": "policy-sha", "SLE_POLICY_STAGE": "review",
+                   "SLE_POLICY_COMMAND": "review", "SLE_POLICY_HOST": "claude"}
+        assert authorize_dispatch(a, "chatgpt", receipt) is None, "valid gateway receipt should pass provider recheck"
+        assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_SHA": "stale"}), \
+            "stale gateway policy receipt must fail closed"
+        assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_COMMAND": "muse"}), \
+            "gateway command must match the provider request"
     with tempfile.TemporaryDirectory(prefix="sle-web-core-") as temp:
         cwd = Path(temp)
         state = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}

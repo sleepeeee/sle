@@ -141,6 +141,10 @@ def main(argv: list[str]) -> int:
     if rest and rest[0] == "dispatch" and seat in sle_policy.WEB_PROVIDERS:  # 政策身分交給席位腳本，派發時存進 state；後續 collect／supplement 讀 state
         env["SLE_POLICY_SHA"] = _res["sha"]
         env.pop("SLE_POLICY_RUN_ID", None)  # 不繼承父行程殘留的 run-id；只記這次實際用的
+        env["SLE_POLICY_STAGE"] = o.policy_stage or ""
+        env["SLE_POLICY_COMMAND"] = d.command or ""
+        env["SLE_POLICY_HOST"] = o.policy_host or "claude"
+        env.pop("SLE_RESOURCE_OBSERVATION", None)
         if o.policy_run_id:
             env["SLE_POLICY_RUN_ID"] = o.policy_run_id
         if _resources is not None:

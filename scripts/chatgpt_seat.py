@@ -1140,6 +1140,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
           "policy_sha": os.environ.get("SLE_POLICY_SHA") or None, "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
+          "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
@@ -1694,6 +1695,7 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     why = cooldown_gate()  # 所有 dispatch 的 send 都過冷卻；在建 state、寫 X.successor、寫 dispatch_start 之前檢查，冷卻中什麼都不建
     if why:
         return _later(a.dispatch_id, why), 3
+    a.policy_seat = "chatgpt"
     return _web_core.run_dispatch(a, lock=_locked, holder_pid=_holder_pid,
                                   tracking=_tracking_bridge, handler=lambda: _send(a, prep))
 
@@ -1738,6 +1740,8 @@ def _self_check() -> int:
     from types import SimpleNamespace
 
     _probe_run, _probe_timeout = web_seat.subprocess.run, []
+    _real_dispatch_authorizer = _web_core.authorize_dispatch
+    _web_core.authorize_dispatch = lambda *_: None  # Transport lifecycle tests bypass the separately tested policy boundary.
     try:
         def _slow_probe(*args, **kwargs):
             _probe_timeout.append(kwargs.get("timeout"))
@@ -3257,7 +3261,7 @@ def _self_check() -> int:
             assert out["outcome"] == "COMPLETE" and out["continuation"], "B6c collect 對帳得到回覆"
             # B7 兩個行程同時接續同一個 X：只有一個成功，另一個開新對話並在 warnings 寫明（多行程）
             X = finished_x()
-            cont_worker = ("import sys, json, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\nc.ensure_pushed = lambda *a: None\n"
+            cont_worker = ("import sys, json, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\nc._web_core.authorize_dispatch = lambda *_: None\nc.ensure_pushed = lambda *a: None\n"
                            "def fake(argv, cwd, t):\n    time.sleep(1.0)\n    return {'status': 'sent', 'conv_url': 'https://chatgpt.com/c/x'}\n"
                            "c.bridge = fake\nsys.exit(c.main(json.loads(sys.argv[2])))\n")
             procs = []
@@ -3737,6 +3741,10 @@ def _self_check() -> int:
             "    ts = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
             "    (cwd / 'log.fakeseat.jsonl').write_text(json.dumps({'ts': ts, 'arm': 'fakeseat', 'status': 'ok', 'command': 'review', 'elapsed_s': 1}) + '\\n', encoding='utf-8')\n"
             "    print(json.dumps({'outcome': 'COMPLETE'}))\n", encoding="utf-8")
+        for _seat in ("chatgpt", "gemini_web"):
+            (dst / f"{_seat}_seat.py").write_text(
+                f"import json\nprint(json.dumps({{'outcome':'PROBE','seat':'{_seat}','ready':True}}))\n",
+                encoding="utf-8")
         pe = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
         def sub(*args: str) -> subprocess.CompletedProcess:
@@ -3765,6 +3773,7 @@ def _self_check() -> int:
                 "print(sorted(m))")
         res = sub("-c", tail, str(dst), str(wd))
         assert "fakeseat" in res.stdout.splitlines()[-1], f"5 下游（merge-log、wait_council）要認得它的結果列：{res.stdout}{res.stderr[-300:]}"
+    _web_core.authorize_dispatch = _real_dispatch_authorizer
     print("chatgpt_seat self-check: ALL PASS")
     return 0
 

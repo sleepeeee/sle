@@ -53,7 +53,7 @@ for _p in PROVIDERS:
 # 誠實揭露：哪些鍵已被程式機械強制，其餘由技能照 dispatch-plan／git-check 的輸出執行
 ENFORCED = {
     "council.seats.*.enabled": "web_seat.py 派發前檢查（網頁席位）；council.py 派 CLI 臂前檢查（[POLICY-DENIED]、exit 2）；dispatch-plan 決定本輪名單",
-    "council.dispatch.*": "web_seat.py 派發前檢查 --policy-stage 與 --command 形態；council.py 檢查 CLI 臂的階段是否 off；dispatch-plan 給順序",
+    "council.dispatch.*": "web_seat.py 與 web_seat_core.py 派發前檢查 --policy-stage／--command、policy SHA 及 required Web 的 run-bound 資源觀測；council.py 檢查 CLI 臂啟閉、階段／命令一致及 required Web 授權；dispatch-plan 給順序",
     "council.conversation.continue_within_change": "web_seat.py 拒絕 --continue-from（設為 false 時）",
     "council.models": "council_arms.py 載入；council.py 啟動前預掃 --cwd／--policy-run-id 設環境變數供它讀（專案層與鎖定值）",
     "git.*": "git-check 回 allow/deny；技能與 autopilot 必須先問它",
@@ -659,7 +659,8 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
 
 
 def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | None = None,
-                       run_id: str | None = None, resource_observation: dict | None = None) -> str | None:
+                       run_id: str | None = None, command: str | None = None,
+                       resource_observation: dict | None = None) -> str | None:
     """council.py 派 CLI 臂前的機械檢查：席位被關、或該階段 dispatch=off 就拒絕（回原因）；未登記的臂不受管。
     stage 可為 plan／ship／review／drift_hunt／muse；council 的 --command drift-hunt 視同 drift_hunt。"""
     if arm not in CLI_PROVIDERS:
@@ -667,6 +668,12 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     st = norm_command(stage or "")
     if st not in STAGES:
         return f"{arm}：階段 {stage!r} 不在 {STAGES}"
+    actual_command = norm_command(command or stage or "")
+    allowed_commands = {"plan": {"review", "drift_hunt"}, "ship": {"review", "drift_hunt"},
+                        "review": {"review", "drift_hunt"}, "drift_hunt": {"drift_hunt"},
+                        "muse": {"muse"}}
+    if actual_command not in allowed_commands[st]:
+        return f"{arm}：Council command {actual_command!r} 與 policy stage {st!r} 不相符"
     if not pol["council"]["seats"][arm]["enabled"]:
         return f"政策已關閉 {arm}（council.seats.{arm}.enabled=false）"
     if pol["council"]["dispatch"][arm][st] == "off":
@@ -689,9 +696,11 @@ def _required_dispatch_pause(pol: dict, stage: str, host: str, observation: dict
     required = [p for p in WEB_PROVIDERS if pol["council"]["seats"][p]["required"]]
     if not required or stage not in ("plan", "ship", "review", "drift_hunt"):
         return None
+    if not run_id:
+        return "required Web 席位派發必須提供 policy-run-id"
     if not isinstance(observation, dict) or not observation:
         return "required Web 席位資源觀測為 unknown，拒絕直接派發"
-    if run_id and observation.get("policy_run_id") != run_id:
+    if observation.get("policy_run_id") != run_id:
         return "required Web 席位資源觀測與 policy-run-id 不一致"
     decision = dispatch_plan(pol, stage, host, observation)
     if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource"):
@@ -949,6 +958,7 @@ def self_check() -> int:
         import council_shared
         assert set(PROVIDERS) == set(council_shared.CLI_ARMS) | set(council_shared.WEB_SEATS), "政策 provider 名單必須等於席位登記表（council_shared）"
         assert check_cli_dispatch(defaults(), "codex", "review") is None and check_cli_dispatch(defaults(), "codex", "drift-hunt") is None
+        assert check_cli_dispatch(defaults(), "codex", "review", command="muse"), "CLI stage-command mismatch must be denied"
         pc = copy.deepcopy(defaults()); pc["council"]["seats"]["codex"]["enabled"] = False
         assert check_cli_dispatch(pc, "codex", "review") and check_cli_dispatch(pc, "gemini", "review") is None
         pc = copy.deepcopy(defaults()); pc["council"]["dispatch"]["gemini"]["muse"] = "off"
@@ -1033,6 +1043,9 @@ def self_check() -> int:
         assert check_web_dispatch(required_policy, "chatgpt", "review+drift_hunt", False, "plan") \
             and check_cli_dispatch(required_policy, "codex", "plan"), \
             "缺必要席位即時觀測及 cwd 時直接派發必須拒絕"
+        assert check_cli_dispatch(required_policy, "codex", "plan", cwd=str(proj),
+                                  resource_observation=healthy_resources), \
+            "required Web 派發不得缺 policy-run-id"
         gemini_required_policy = copy.deepcopy(pol)
         gemini_required_policy["council"]["seats"]["gemini_web"]["required"] = True
         for stage in ("plan", "ship", "review", "drift_hunt"):
