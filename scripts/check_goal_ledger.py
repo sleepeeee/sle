@@ -554,7 +554,7 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime) -
     start = starts[0]
     events = [r for r in led if r["event"] == "direct-seat" and r.get("stage") == "design"]
     blockers = _v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
-    blockers.extend(_v2_admission_problems(run, start, freeze_ts))
+    blockers.extend(_v2_admission_problems(run, start, _ts(start["ts"])))
     for name, digest in start["initial_evidence_manifest"].items():
         path = Path(name)
         try:
@@ -582,7 +582,7 @@ def _v2_stage_gate(run: Path, led: list[dict]) -> list[str]:
     if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
         return []
     start = starts[0]
-    blockers = _v2_admission_problems(run, start, datetime.now(timezone.utc))
+    blockers = _v2_admission_problems(run, start, _ts(start["ts"]))
     freezes = [r for r in led if r["event"] == "freeze" and r.get("ledger_schema") == LEDGER_V2]
     finals = [r for r in led if r["event"] == "final-check" and r.get("ledger_schema") == LEDGER_V2]
     seats = [r for r in led if r["event"] == "direct-seat"]
@@ -1843,6 +1843,11 @@ def _self_check() -> int:
     with tempfile.TemporaryDirectory() as d:
         run, project, gold = direct_scene(Path(d) / "positive")
         parsed = _ledger(run)
+        start_event = next(r for r in parsed if r["event"] == "start")
+        start_time = datetime.fromisoformat(start_event["ts"])
+        assert not _v2_admission_problems(run, start_event, start_time), "v2 admission 在 start 時有效"
+        assert _v2_admission_problems(run, start_event, start_time + timedelta(hours=2)), \
+            "v2 self-check：歷史 admission 的新鮮度會到期，但不應重驗成當下授權"
         assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
         assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
         merged_run, _, _ = direct_scene(Path(d) / "merged-components", "merged-components")
