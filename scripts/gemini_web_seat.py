@@ -415,8 +415,12 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
 
 
 def _reviewer(state: dict) -> dict:
+    url = state.get("conv_url")
+    context = (f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:"
+               f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}" if isinstance(url, str) and url else
+               f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:unknown")
     return {"host": "google-gemini-web", "model": state.get("model") or "Gemini web UI model unreported",
-            "model_family": "gemini", "context_id": f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}"}
+            "model_family": "gemini", "context_id": context}
 
 
 def _verify_evidence(state: dict, response: dict) -> list[str]:

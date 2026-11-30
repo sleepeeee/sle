@@ -561,7 +561,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 off.append(p)
                 fallback_skip_reasons.append(f"web:{p}:bridge_{bridge or 'unknown'}")
                 continue
-            mode = "merged" if stage in ("plan", "ship") else "split"
+            # Only ChatGPT currently implements the merged review+drift protocol; keep other web adapters on the supported single-command path.
+            mode = "merged" if p == "chatgpt" and stage in ("plan", "ship") else "split"
         if not c["seats"][p]["enabled"] or mode == "off":
             off.append(p)
             continue
@@ -939,12 +940,14 @@ def self_check() -> int:
         depleted_resources["cli"]["gemini"] = {"status": "exhausted", "remaining": 0}
         depleted_resources["web"]["gemini_web"] = {"bridge_status": "ready"}
         planned = dispatch_plan(pol, "plan", "claude", depleted_resources)
-        assert planned["web"]["gemini_web"]["commands"] == ["review+drift_hunt"] \
+        assert planned["web"]["gemini_web"]["commands"] == ["review", "drift_hunt"] \
             and planned["fallback_reasons"] == ["cli:gemini:exhausted"], planned
         assert check_web_dispatch(pol, "gemini_web", "review+drift_hunt", False, "plan",
-                                  resource_observation=unknown_resources), "unknown 不可放行 fallback 派發"
-        assert check_web_dispatch(pol, "gemini_web", "review+drift_hunt", False, "plan",
-                                  resource_observation=depleted_resources) is None, "明確耗盡允許 Gemini Web fallback"
+                                  resource_observation=depleted_resources), "Gemini adapter 不支援合併命令"
+        assert check_web_dispatch(pol, "gemini_web", "review", False, "plan",
+                                  resource_observation=depleted_resources) is None, "明確耗盡允許 Gemini Web review fallback"
+        assert check_web_dispatch(pol, "gemini_web", "drift_hunt", False, "plan",
+                                  resource_observation=depleted_resources) is None, "明確耗盡允許 Gemini Web drift fallback"
         unknown_bridge = copy.deepcopy(depleted_resources)
         unknown_bridge["web"]["gemini_web"] = {"bridge_status": "unknown"}
         assert not dispatch_plan(pol, "plan", "claude", unknown_bridge)["web"].get("gemini_web"), \
