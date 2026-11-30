@@ -77,8 +77,9 @@ try {
   else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
   else task = await taskSpace(entry.id);
   let pages = await task.pages();
-  let page = pages.find((x) => x.label === p.page_label) || pages[0];
-  if (!page) page = await task.newPage();
+  let page = pages.find((x) => x.label === p.page_label);
+  if (!page && p.new_page) page = await task.newPage();
+  if (!page) page = pages[0] || await task.newPage();
   let url = await page.url();
   if (!url || !url.startsWith("https://gemini.google.com/")) {
     await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
@@ -153,11 +154,13 @@ try {
 
 
 def _run_ego(action: str, *, prompt: str = "", dispatch_id: str = "", conv_url: str | None = None,
-             wait_ms: int = 0, create_space: bool = False, timeout_s: int = 45) -> dict:
+             wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
+             timeout_s: int = 45) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
-    payload = {"action": action, "taskspace": TASKSPACE_NAME, "page_label": "p1", "url": GEMINI_URL,
+    payload = {"action": action, "taskspace": TASKSPACE_NAME, "page_label": page_label, "new_page": new_page,
+               "url": GEMINI_URL,
                "prompt": prompt, "dispatch_id": dispatch_id, "conv_url": conv_url, "wait_ms": wait_ms,
                "create_space": create_space}
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -195,6 +198,16 @@ def _run_ego(action: str, *, prompt: str = "", dispatch_id: str = "", conv_url: 
     return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
 
 
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
+    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, create_space=True,
+                      page_label="p1", new_page=False, timeout_s=60)
+    # `Input.insertText` fails before Enter can submit; retry once on a new Page in the same TaskSpace.
+    if result.get("status") == "error" and "Input.insertText" in str(result.get("error", "")):
+        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label="p2",
+                          new_page=True, timeout_s=60)
+    return result
+
+
 def _cdir(cwd: Path) -> Path:
     return core.council_dir(cwd)
 
@@ -212,7 +225,11 @@ def _load(cwd: Path, did: str) -> dict:
 
 
 def _log(cwd: Path, state: dict, **fields) -> None:
-    state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), **fields)]
+    pending = state.get("log_pending") or []
+    if isinstance(pending, dict):
+        pending = [pending]
+    pending.append(core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), **fields))
+    state["log_pending"] = pending
     _save(cwd, state)
     core.flush_log(cwd, state, SEAT, _save)
 
@@ -399,7 +416,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     core.create_state(cwd, state, SeatError)
     _log(cwd, state, status="dispatch_start", phase="dispatch", dispatch_id=a.dispatch_id,
          prompt_sha256=state["prompt_hash"], policy_sha=state.get("policy_sha"), policy_run_id=state.get("policy_run_id"))
-    result = _run_ego("dispatch", prompt=prompt, dispatch_id=a.dispatch_id, create_space=True, timeout_s=60)
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
     if result.get("status") != "sent":
         state["send_state"] = "not_sent"
         _save(cwd, state)
@@ -458,13 +475,19 @@ def _persist_raw_reply(cwd: Path, state: dict, text: str) -> str:
     directory = _cdir(cwd) / "web"
     directory.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
-    path = directory / f"{state['request']['dispatch_id']}.reply.txt"
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(text, encoding="utf-8", newline="")
-    os.replace(temp, path)
+    path = directory / f"{state['request']['dispatch_id']}.reply.{digest}.txt"
+    if path.is_file():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise SeatError("immutable_reply_digest_collision")
+    else:
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(text, encoding="utf-8", newline="")
+        os.replace(temp, path)
     state["reply_file"] = str(path)
     state["reply_sha256"] = digest
-    state.setdefault("reply_hashes", []).append(digest)
+    replies = state.setdefault("reply_hashes", [])
+    if digest not in [item.get("sha256") if isinstance(item, dict) else item for item in replies]:
+        replies.append({"sha256": digest, "path": str(path), "reply_id": digest[:16], "supplement_id": state.get("supplement_id")})
     return digest
 
 
@@ -475,8 +498,10 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if getattr(a, "give_up", False):
         state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
         state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller"}
+        state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="incomplete",
+             outcome="INCOMPLETE", reason="abandoned_by_caller", phase=state["expected_phase"])]
         _save(cwd, state)
-        _log(cwd, state, status="incomplete", outcome="INCOMPLETE", reason="abandoned_by_caller", phase=state["expected_phase"])
+        core.flush_log(cwd, state, SEAT, _save)
         return state["final"], 3
     if state.get("finished"):
         if (state.get("send_state") == "intent" and state.get("reply_sha256") and state.get("conv_url")
@@ -485,7 +510,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             _save(cwd, state)
         return {**(state.get("final") or {}), "outcome": "DUPLICATE", "reason": "already_finalized"}, 0
     wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
-    result = _run_ego("collect", dispatch_id=did, conv_url=state.get("conv_url"), wait_ms=wait_s*1000,
+    result = _run_ego("collect", dispatch_id=did, conv_url=state.get("conv_url"),
+                      page_label=state.get("page_label") or "p1", wait_ms=wait_s*1000,
                       timeout_s=max(30, wait_s+30))
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
                  taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"),
@@ -522,9 +548,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         final = {"outcome": status, "dispatch_id": did, "evidence_requests": analysis["evidence_requests"],
                  "report_markdown": analysis["report_markdown"], "reviewer": _reviewer(state), "warnings": warnings}
         state["final"] = final
+        state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="need_evidence",
+             outcome=status, reply_id=digest[:16], reply_sha256=digest, phase=state["expected_phase"],
+             reviewer=_reviewer(state), warnings=warnings)]
         _save(cwd, state)
-        _log(cwd, state, status="need_evidence", outcome=status, reply_id=digest[:16], reply_sha256=digest,
-             phase=state["expected_phase"], reviewer=_reviewer(state), warnings=warnings)
+        core.flush_log(cwd, state, SEAT, _save)
         return final, 0
     if status == "INCOMPLETE":
         return _finalize(cwd, state, status, "review_incomplete", result, 3, response=response, warnings=warnings)
@@ -545,12 +573,14 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
     state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
     state["final"] = result
     state["awaiting"] = "done"
-    _save(cwd, state)
-    reply_hash = (state.get("reply_hashes") or [None])[-1]
-    _log(cwd, state, status=status, outcome=outcome, reason=reason or None,
-         reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
+    last_reply = (state.get("reply_hashes") or [None])[-1]
+    reply_hash = last_reply.get("sha256") if isinstance(last_reply, dict) else last_reply
+    state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
+         reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
          phase=state["expected_phase"], elapsed_s=max(0, time.time()-datetime.fromisoformat(state["started"]).timestamp()),
-         reviewer=_reviewer(state), warnings=warnings or [])
+         reviewer=_reviewer(state), warnings=warnings or [])]
+    _save(cwd, state)
+    core.flush_log(cwd, state, SEAT, _save)
     return result, code
 
 
@@ -576,7 +606,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     state["awaiting"] = "reply"
     state["deadline"] = time.time()+60*(getattr(a,"timeout_min",None) or DEFAULT_TIMEOUT_MIN)
     _save(cwd, state)
-    result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, conv_url=state.get("conv_url"), timeout_s=60)
+    result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, conv_url=state.get("conv_url"),
+                      page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
         return {"outcome":"UNAVAILABLE","dispatch_id":rid,"reason":result.get("status"),"error":result.get("error")},3
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
@@ -689,6 +720,22 @@ def parser():
 def _self_check():
     global _run_ego
     core.self_check()
+    transport_calls = []
+    real_transport = _run_ego
+    try:
+        def flaky_transport(action, **kw):
+            transport_calls.append((action, kw.get("page_label"), kw.get("new_page")))
+            if len(transport_calls) == 1:
+                return {"status":"error", "error":"Input.insertText timeout"}
+            return {"status":"sent", "page":"p2"}
+        _run_ego = flaky_transport
+        assert _dispatch_with_page_recovery("fixture", "gemini-recovery-check")["status"] == "sent"
+        assert transport_calls == [("dispatch", "p1", False), ("dispatch", "p2", True)], transport_calls
+        transport_calls.clear()
+        _run_ego = lambda action, **kw: {"status":"error", "error":"submit state uncertain"}
+        assert _dispatch_with_page_recovery("fixture", "gemini-no-retry-check")["status"] == "error"
+    finally:
+        _run_ego = real_transport
     ident={"dispatch_id":"gemini-1234567890ab","command":"review","target_repo":"o/r","head_sha":"a"*40,
            "base_sha":None,"contract_repo":"sleepeeee/sle","contract_sha":"b"*40,"stage":"ship","change":"x","round":1,"phase":"independent"}
     good={"protocol":PROTOCOL,"identity":ident,"analysis":{"status":"COMPLETE","report_markdown":"這是一份完整的繁體中文審查報告，說明實際覆蓋、限制與證據。"*2,
@@ -706,6 +753,11 @@ def _self_check():
     try:
         with tempfile.TemporaryDirectory(prefix="sle-gemini-selfcheck-") as temp:
             root = Path(temp)
+            reply_state = {"request": {"dispatch_id": "gemini-reply-immutable"}, "reply_hashes": []}
+            first_reply = _persist_raw_reply(root, reply_state, "first reply")
+            second_reply = _persist_raw_reply(root, reply_state, "supplement reply")
+            assert first_reply != second_reply and Path(reply_state["reply_hashes"][0]["path"]).read_text(encoding="utf-8") == "first reply"
+            assert Path(reply_state["reply_hashes"][1]["path"]).read_text(encoding="utf-8") == "supplement reply"
             dispatch_id = "gemini-selfcheck-1234"
             def fake_transport(action, **kw):
                 if action == "dispatch":

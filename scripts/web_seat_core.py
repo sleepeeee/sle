@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -125,16 +126,25 @@ def flush_log(cwd: Path, state: dict, seat: str, save: Callable[[Path, dict], No
     directory = council_dir(cwd)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"log.{seat}.jsonl"
-    seen = set()
+    seen_ids = set()
+    seen_legacy_ts = set()
     for line in (path.read_text(encoding="utf-8").splitlines() if path.exists() else []):
         try:
-            seen.add(json.loads(line).get("ts"))
+            row = json.loads(line)
+            if row.get("event_id"):
+                seen_ids.add(row["event_id"])
+            else:
+                seen_legacy_ts.add(row.get("ts"))
         except ValueError:
             continue
     with path.open("a", encoding="utf-8") as stream:
         for record in records:
-            if record["ts"] not in seen:
-                seen.add(record["ts"])
+            event_id = record.get("event_id")
+            if (event_id and event_id not in seen_ids) or (not event_id and record.get("ts") not in seen_legacy_ts):
+                if event_id:
+                    seen_ids.add(event_id)
+                else:
+                    seen_legacy_ts.add(record.get("ts"))
                 stream.write(json.dumps(record, ensure_ascii=False) + "\n")
     state["log_pending"] = None
     save(cwd, state)
@@ -249,3 +259,17 @@ def self_check() -> None:
     assert invoke_transport(lambda argv, cwd, timeout: seen.append((argv, cwd, timeout)) or {"status": "ok"},
                             ["read"], "repo", 7) == {"status": "ok"}
     assert seen == [(["read"], "repo", 7)]
+    with tempfile.TemporaryDirectory(prefix="sle-web-core-") as temp:
+        cwd = Path(temp)
+        state = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}
+        def save(root: Path, value: dict) -> None:
+            path = root / "state.json"
+            path.write_text(json.dumps(value), encoding="utf-8")
+        first = {"event_id": "event-a", "ts": "same", "status": "ok"}
+        second = {"event_id": "event-b", "ts": "same", "status": "ok"}
+        state["log_pending"] = [first, second]
+        flush_log(cwd, state, "seat", save)
+        state["log_pending"] = [first]
+        flush_log(cwd, state, "seat", save)
+        rows = [json.loads(line) for line in (council_dir(cwd) / "log.seat.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert [row["event_id"] for row in rows] == ["event-a", "event-b"]
