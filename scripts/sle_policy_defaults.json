@@ -95,6 +95,11 @@
     "enabled": true,
     "required": false,
     "fallback": "subagent"
+   },
+   "gemini_web": {
+    "enabled": true,
+    "required": false,
+    "fallback": "absent"
    }
   },
   "dispatch": {
@@ -125,6 +130,13 @@
     "review": "split",
     "drift_hunt": "split",
     "muse": "split"
+   },
+   "gemini_web": {
+    "plan": "fallback",
+    "ship": "fallback",
+    "review": "fallback",
+    "drift_hunt": "fallback",
+    "muse": "fallback"
    }
   },
   "conversation": {

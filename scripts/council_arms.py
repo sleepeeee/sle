@@ -216,6 +216,8 @@ def _claude_pin() -> tuple[str, str]:
 # --quota：codex／Gemini 低於 saver 門檻建議 saver，Gemini 另在更低的提醒門檻多印警告（門檻在 sle_policy_defaults.json（council.models））。
 QUOTA_SAVER_BELOW = _POLICY["quota"]["saver_below"]
 GEMINI_LOW_BELOW = _POLICY["quota"]["gemini_low_below"]
+_MAX_CODEX_QUOTA_AGE_S = 300
+_QUOTA_PROBE_TIMEOUT_S = 8
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
     "Gemini Models": "gemini-*",
     # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
@@ -251,6 +253,21 @@ def _quota_codex() -> dict:
                 rl = payload.get("rate_limits") if isinstance(payload, dict) else None
                 if not isinstance(rl, dict):
                     continue
+                event_ts = obj.get("timestamp")
+                if not isinstance(event_ts, str):
+                    return {"remaining": None, "source": "codex-rollout-snapshot",
+                            "note": "rate_limits 事件缺少有效 timestamp"}
+                try:
+                    event_dt = datetime.fromisoformat(event_ts.replace("Z", "+00:00"))
+                    if event_dt.tzinfo is None:
+                        raise ValueError("timestamp lacks timezone")
+                    age_s = int(now - event_dt.timestamp())
+                except ValueError:
+                    return {"remaining": None, "source": "codex-rollout-snapshot",
+                            "note": "rate_limits 事件 timestamp 無效"}
+                if age_s < 0 or age_s > _MAX_CODEX_QUOTA_AGE_S:
+                    return {"remaining": None, "age_s": age_s, "source": "codex-rollout-snapshot",
+                            "note": f"rate_limits 快照過舊或時間異常（age_s={age_s}）"}
                 wins = []
                 for key in ("primary", "secondary"):
                     w = rl.get(key)
@@ -261,7 +278,7 @@ def _quota_codex() -> dict:
                 if wins:
                     rem, key, w = min(wins, key=lambda t: t[0])
                     return {"remaining": round(rem, 4), "window": key, "window_minutes": w.get("window_minutes"),
-                            "resets_at_epoch": w.get("resets_at"), "age_s": int(now - f.stat().st_mtime),
+                            "resets_at_epoch": w.get("resets_at"), "age_s": age_s,
                             "source": "codex-rollout-snapshot"}
     except Exception as exc:  # noqa: BLE001 — 查額度不能讓呼叫端拿到 traceback
         return {"remaining": None, "note": f"讀 codex 快照失敗：{exc}"}
@@ -277,7 +294,7 @@ def _quota_agy() -> dict:
     try:
         cp = subprocess.run([agy, "-p", "/quota", "--output-format", "json", "--log-file", os.devnull],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=30, env=env)
+                            errors="replace", timeout=_QUOTA_PROBE_TIMEOUT_S, env=env)
         data = json.loads(cp.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         return {"remaining": None, "note": f"agy /quota 失敗：{exc}"}
@@ -417,7 +434,7 @@ def _available_models() -> dict[str, list[str]]:
     if agy:
         try:
             cp = subprocess.run([agy, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=20, env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+                                errors="replace", timeout=_QUOTA_PROBE_TIMEOUT_S, env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
             # 只在 agy 正常結束時採信，且只收「代號<TAB>顯示名」那種行：失敗時的錯誤文字不能被當成模型清單，
             # 否則 models_check 的 unavailable 會把整組 tier 模型誤報成下架（fail-safe 要保住：解析不到就當查不到）
             if cp.returncode == 0:

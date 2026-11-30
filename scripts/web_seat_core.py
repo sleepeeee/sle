@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Provider-neutral persistence and command lifecycle primitives for web seats.
+
+Transport, seat identity, protocol validation, and error types are supplied by
+the seat module. This module intentionally knows nothing about a browser or a
+provider's credentials.
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable, Iterator
+
+_DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
+
+
+def invoke_transport(transport: Callable, argv: list[str], cwd: str, timeout_s: int) -> dict:
+    """Call an injected seat transport using the shared argv/cwd/timeout shape."""
+    return transport(argv, cwd, timeout_s)
+
+
+def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: int = 0, **fields) -> dict:
+    """Build a provider-labelled council row while keeping timestamp semantics shared."""
+    request = state["request"]
+    started = datetime.fromisoformat(state["started"])
+    if fields.get("status") == "dispatch_start":
+        timestamp = started + timedelta(microseconds=duplicate)
+    else:
+        state["row_n"] = state.get("row_n", 0) + 1
+        timestamp = started - timedelta(microseconds=state["row_n"])
+    record = {"event_id": uuid.uuid4().hex,
+              "ts": timestamp.isoformat(), "started": state["started"], "arm": seat, "command": request["command"],
+              **({"policy_sha": state["policy_sha"], "policy_run_id": state.get("policy_run_id")} if state.get("policy_sha") else {}),
+              "session": state.get("session", ""), "change": request["change"], "round": request["round"],
+              "dispatch_id": request["dispatch_id"], "phase": state["expected_phase"], "conv_url": state.get("conv_url"),
+              **({"resource_observation": state["resource_observation"]} if state.get("resource_observation") else {}),
+              "source": source, **fields}
+    if request.get("continuation"):
+        record.update(continuation=True, prior_dispatch_id=request.get("prior_dispatch_id"))
+    if fields.get("status") != "dispatch_start":
+        record.setdefault("finished_at", now)
+        read_stats = state.get("read_stats") or {}
+        record.setdefault("reads", read_stats.get("read", 0))
+        record.setdefault("r429", read_stats.get("r429", 0))
+    return record
+
+
+def council_dir(cwd: Path) -> Path:
+    return cwd / ".rsx" / "run" / "council"
+
+
+def state_path(cwd: Path, dispatch_id: str, error_type: type[Exception]) -> Path:
+    if not _DID.fullmatch(dispatch_id or ""):
+        raise error_type("dispatch_id 只可含英數與 ._-，長度 8–64")
+    return council_dir(cwd) / "web" / f"{dispatch_id}.json"
+
+
+def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception]) -> dict:
+    path = state_path(cwd, dispatch_id, error_type)
+    if not path.is_file():
+        raise error_type(f"找不到派發狀態：{path}")
+    for attempt in range(8):
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            break
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+    for key, value in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
+                       ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
+                       ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None),
+                       ("read_stats", {"read": 0, "r429": 0, "r5xx": 0, "timeout": 0, "waited_s": 0}), ("send_state", None),
+                       ("continues", None), ("successor", None), ("prior_collected", []), ("chain_bytes", None), ("replay_pending", False)):
+        state.setdefault(key, value)
+    if isinstance(state.get("log_pending"), dict):
+        state["log_pending"] = [state["log_pending"]]
+    if isinstance(state.get("finished"), str):
+        state["finished"] = {"ts": state["finished"], "status": "unknown", "outcome": "", "phase": ""}
+    return state
+
+
+def create_state(cwd: Path, state: dict, error_type: type[Exception]) -> None:
+    path = state_path(cwd, state["request"]["dispatch_id"], error_type)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + f".new-{uuid.uuid4().hex}")
+    temp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        raise error_type(f"dispatch_id 已用過：{state['request']['dispatch_id']}（不可重用；要補證請用 supplement）")
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def write_state(cwd: Path, state: dict, error_type: type[Exception]) -> None:
+    path = state_path(cwd, state["request"]["dispatch_id"], error_type)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    for attempt in range(6):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def flush_log(cwd: Path, state: dict, seat: str, save: Callable[[Path, dict], None]) -> None:
+    """Idempotently finish a log write recorded in state before interruption."""
+    records = state.get("log_pending")
+    if not records:
+        return
+    directory = council_dir(cwd)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"log.{seat}.jsonl"
+    seen = set()
+    for line in (path.read_text(encoding="utf-8").splitlines() if path.exists() else []):
+        try:
+            seen.add(json.loads(line).get("ts"))
+        except ValueError:
+            continue
+    with path.open("a", encoding="utf-8") as stream:
+        for record in records:
+            if record["ts"] not in seen:
+                seen.add(record["ts"])
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    state["log_pending"] = None
+    save(cwd, state)
+
+
+@contextmanager
+def file_lock(path: Path, env_error: type[Exception]) -> Iterator[bool]:
+    """A process lock whose ownership is released by the OS when a process exits."""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR)
+    got = False
+    try:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            got = True
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) not in (33,):
+                raise env_error(f"取鎖失敗（不是鎖衝突，可能是不支援鎖的檔案系統或權限）：{exc}")
+        if got:
+            try:
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, str(os.getpid()).encode().ljust(16))
+            except OSError:
+                pass
+        yield got
+    finally:
+        if got and sys.platform == "win32":
+            try:
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def run_locked(a, *, error_type, state_path_fn, lock, holder_pid, orphan, orphan_note, tracking, handler):
+    """Shared recovery guard for collect/supplement entrypoints."""
+    cwd = Path(a.cwd)
+    if not cwd.is_absolute():
+        raise error_type("--cwd 必須是絕對路徑")
+    path = state_path_fn(cwd, a.dispatch_id)
+    if not path.is_file():
+        raise error_type(f"找不到派發狀態：{path}")
+    with lock(cwd, a.dispatch_id) as acquired:
+        if not acquired:
+            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
+                    "reason": "another_process_is_working_on_this_dispatch",
+                    "holder_pid": holder_pid(cwd, a.dispatch_id)}, 3
+        pid = orphan(cwd, a.dispatch_id)
+        if pid:
+            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
+                    "reason": "orphan_bridge_still_running", "holder_pid": pid,
+                    "note": orphan_note}, 3
+        with tracking(cwd, a.dispatch_id):
+            return handler(a)
+
+
+def run_dispatch(a, *, lock, holder_pid, tracking, handler):
+    """Serialize a fresh dispatch and track its transport process."""
+    cwd = Path(a.cwd)
+    with lock(cwd, a.dispatch_id) as acquired:
+        if not acquired:
+            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
+                    "reason": "another_process_is_working_on_this_dispatch",
+                    "holder_pid": holder_pid(cwd, a.dispatch_id)}, 3
+        with tracking(cwd, a.dispatch_id):
+            return handler()
+
+
+def status_rows(cwd: Path, *, load, send_state, lock, clock=time.time) -> tuple[list[dict], list[str]]:
+    rows = []
+    directory = council_dir(cwd) / "web"
+    for path in sorted(directory.glob("*.json")):
+        if path.name.endswith(".request.json"):
+            continue
+        try:
+            state = load(cwd, path.stem)
+            finished = state.get("finished")
+            send = send_state(state)
+            if not finished and send == "intent":
+                with lock(cwd, path.stem) as acquired:
+                    if acquired:
+                        send, finished = "not_sent", {"status": "not_sent"}
+            label = (f"finished:{finished['status']}" if finished else "need_evidence" if state["awaiting"] == "evidence" else "pending")
+            if finished and (state.get("log_pending") or state.get("ack_pending")):
+                label = "unsettled"
+            rows.append({"dispatch_id": path.stem, "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
+                         "ack_pending": bool(state.get("ack_pending")), "send_uncertain": state["send_uncertain"], "send_state": send,
+                         "continues": state.get("continues"), "read_stats": state["read_stats"], "started": state["started"],
+                         "deadline_left_s": round(state["deadline"] - clock())})
+        except Exception as exc:
+            rows.append({"dispatch_id": path.stem, "command": "?", "phase": "?", "state": "corrupt",
+                         "error": f"{type(exc).__name__}: {exc}"[:120]})
+    return rows, [row["dispatch_id"] for row in rows if not row["state"].startswith("finished")]
+
+
+def self_check() -> None:
+    """Small checks for the injected provider identity and transport seams."""
+    state = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0001"},
+             "started": "2026-01-01T00:00:00+00:00", "expected_phase": "independent", "row_n": 0,
+             "policy_sha": None, "session": "s", "read_stats": {"read": 2, "r429": 1}}
+    row = build_log_row(state, seat="independent-seat", source="web", now="done", status="ok", elapsed_s=1)
+    assert row["arm"] == "independent-seat" and row["source"] == "web" and row["finished_at"] == "done"
+    assert row["ts"] == "2025-12-31T23:59:59.999999+00:00" and row["reads"] == 2 and row["r429"] == 1
+    seen = []
+    assert invoke_transport(lambda argv, cwd, timeout: seen.append((argv, cwd, timeout)) or {"status": "ok"},
+                            ["read"], "repo", 7) == {"status": "ok"}
+    assert seen == [(["read"], "repo", 7)]

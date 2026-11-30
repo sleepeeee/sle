@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Gemini Web Council seat, using only the ordinary logged-in Ego Lite UI.
+
+This adapter has its own wire format (sle-council-gemini/v1). It shares the
+provider-neutral state, log, locking, and command lifecycle with other web seats.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import web_seat_core as core
+
+SEAT = "gemini_web"
+SOURCE = "gemini-web"
+PROTOCOL = "sle-council-gemini/v1"
+TASKSPACE_NAME = "SLE Adaptive Council & Research Continuity - Gemini verification"
+GEMINI_URL = "https://gemini.google.com/app"
+DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
+SHA40 = re.compile(r"[0-9a-f]{40}")
+VALID_WORK = {"review", "drift_hunt", "drift-hunt", "muse"}
+TRANSIENT = re.compile(r"^(ego_timeout|ego_unresponsive|ego_no_output|gemini_ui_error)")
+DEFAULT_TIMEOUT_MIN = 90
+MAX_REPORT_CHARS = 2_000_000
+MAX_INPUT_BYTES = 1_500_000
+
+
+class SeatError(Exception):
+    """Caller error: invalid inputs or state transition."""
+
+
+class SeatEnvError(SeatError):
+    """Transport, local environment, or persisted state failure."""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _clean(value):
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_clean(k): _clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean(v) for v in value]
+    return value
+
+
+# Runs inside Ego Lite's documented Node runtime. It touches only the visible
+# Gemini page through TaskSpace/Page APIs; it does not call Gemini APIs or inspect
+# browser storage, cookies, or network traffic.
+_EGO_JS = r'''import fs from "node:fs/promises";
+const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
+const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
+const fail = (status, error, extra={}) => emit({status, error, ...extra});
+try {
+  const entries = await listTaskSpaces();
+  let entry = entries.find((x) => x.name === p.taskspace);
+  let task;
+  if (!entry && p.create_space) task = await taskSpace(p.taskspace);
+  else if (!entry) { fail("error", "taskspace_missing"); process.exit(0); }
+  else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
+  else task = await taskSpace(entry.id);
+  let pages = await task.pages();
+  let page = pages.find((x) => x.label === p.page_label) || pages[0];
+  if (!page) page = await task.newPage();
+  let url = await page.url();
+  if (!url || !url.startsWith("https://gemini.google.com/")) {
+    await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
+    url = await page.url();
+  }
+  let inspect = async () => {
+    const current = await page.url();
+    const title = await page.title();
+    const text = await page.evaluate(() => (document.body?.innerText || "").slice(-120000));
+    const snap = await page.snapshot();
+    const low = (current + "\n" + title + "\n" + text).toLowerCase();
+    if (/accounts\.google\.com\/servicelogin|sign in to continue|登入以繼續|要求登入/.test(low)) return {status:"login_required", url:current, title};
+    if (/captcha|人機驗證|驗證你是人類|unusual traffic|verify you are human/.test(low)) return {status:"human_verification", url:current, title};
+    const model = (snap.match(/button [^\n]*(?:Hydrogen|Argon|Flash|Pro|模式)[^\n]*/) || [""])[0].trim();
+    const input = /textfield|textbox/.test(snap) && /Gemini|prompt|提示詞/i.test(snap);
+    return {status: input ? "ready" : "ui_unavailable", url:current, title, model, snapshot:snap};
+  };
+  const probe = await inspect();
+  if (probe.status === "login_required" || probe.status === "human_verification") await task.handOff();
+  if (p.action === "probe") { emit({ ...probe, taskspace_id: task.spaceId, page: page.label }); process.exit(0); }
+  if (probe.status !== "ready") { emit({...probe, taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+  if (p.action === "dispatch" || p.action === "supplement") {
+    if (p.action === "supplement" && p.conv_url && url !== p.conv_url) {
+      if (!p.conv_url.startsWith("https://gemini.google.com/")) { emit({status:"error",error:"invalid_conversation_url"}); process.exit(0); }
+      await page.goto(p.conv_url, {timeout:30000});
+    }
+    const body = await page.evaluate(() => (document.body?.innerText || ""));
+    if (p.action === "dispatch" && !/你想從哪裡著手|What can I help|Ask Gemini/i.test(body)) {
+      const link = await page.snapshot();
+      if (/新對話|New chat/i.test(link)) await page.click('css=a[aria-label="新對話"]', {label:"start new Gemini chat"});
+      else { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    }
+    const box = 'loc=role:textbox[name*="Gemini"]';
+    await page.fill(box, p.prompt);
+    await page.press(box, "Enter");
+    try { await page.waitForFunction((id) => (document.body?.innerText || "").includes(id), p.dispatch_id, {timeout:15000}); }
+    catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    emit({status:"sent",conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label,model:probe.model});
+    process.exit(0);
+  }
+  if (p.action === "collect") {
+    if (p.conv_url && url !== p.conv_url) {
+      if (!p.conv_url.startsWith("https://gemini.google.com/")) { fail("error","invalid_conversation_url"); process.exit(0); }
+      await page.goto(p.conv_url, {timeout:30000});
+    }
+    const waitMs = Math.max(0, Math.min(p.wait_ms || 0, 120000));
+    const until = Date.now() + waitMs;
+    let visible = [];
+    while (Date.now() <= until) {
+      visible = await page.evaluate(() => {
+        const selectors = ["model-response", "message-content", "[data-message-author-role='assistant']"];
+        for (const selector of selectors) {
+          const values = [...document.querySelectorAll(selector)].map((n) => (n.innerText || n.textContent || "").trim()).filter(Boolean);
+          if (values.length) return values;
+        }
+        return [];
+      });
+      const joined = visible.join("\n\n");
+      if (joined.includes(p.dispatch_id) && !/正在思考|Thinking|Generating/i.test((await page.evaluate(() => document.body?.innerText || "")).slice(-2000))) break;
+      if (Date.now() >= until) break;
+      await page.waitForTimeout(1200);
+    }
+    if (!visible.length) { emit({status:"pending",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    emit({status:"ok",reply_text:visible[visible.length-1],conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label,model:probe.model});
+    process.exit(0);
+  }
+  fail("error", "unknown_action");
+} catch (e) {
+  fail("error", String(e?.message || e).slice(0,300));
+}
+'''
+
+
+def _run_ego(action: str, *, prompt: str = "", dispatch_id: str = "", conv_url: str | None = None,
+             wait_ms: int = 0, create_space: bool = False, timeout_s: int = 45) -> dict:
+    cli = shutil.which("ego-browser")
+    if not cli:
+        return {"status": "error", "error": "ego_browser_not_found"}
+    payload = {"action": action, "taskspace": TASKSPACE_NAME, "page_label": "p1", "url": GEMINI_URL,
+               "prompt": prompt, "dispatch_id": dispatch_id, "conv_url": conv_url, "wait_ms": wait_ms,
+               "create_space": create_space}
+    encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
+    with tempfile.TemporaryDirectory(prefix="sle-gemini-ego-") as tmp:
+        module = Path(tmp) / "run.mjs"
+        module.write_text(script, encoding="utf-8")
+        uri = module.as_uri()
+        try:
+            result = subprocess.run([cli, "nodejs", "-e", f"await import('{uri}')"], capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace", timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return {"status": "error", "error": "ego_timeout"}
+    if result.returncode:
+        return {"status": "error", "error": f"ego_exit_{result.returncode}:{result.stderr[-1200:]}"}
+    output = (result.stdout or "") + "\n" + (result.stderr or "")
+    marker = re.search(r"SLE_RESULT:([A-Za-z0-9+/=]+)", output)
+    if marker:
+        try:
+            decoded = base64.b64decode(marker.group(1), validate=True).decode("utf-8")
+            return json.loads(decoded)
+        except (ValueError, UnicodeDecodeError) as exc:
+            decode_error = f"result_decode:{type(exc).__name__}:{exc}"
+    else:
+        decode_error = "result_marker_missing"
+    for line in reversed(output.splitlines()):
+        try:
+            out = json.loads(line)
+            if isinstance(out, str):
+                out = json.loads(out)
+            if isinstance(out, dict):
+                return out
+        except ValueError:
+            continue
+    return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
+
+
+def _cdir(cwd: Path) -> Path:
+    return core.council_dir(cwd)
+
+
+def _state_path(cwd: Path, did: str) -> Path:
+    return core.state_path(cwd, did, SeatError)
+
+
+def _save(cwd: Path, state: dict) -> None:
+    core.write_state(cwd, state, SeatError)
+
+
+def _load(cwd: Path, did: str) -> dict:
+    return core.read_state(cwd, did, SeatError)
+
+
+def _log(cwd: Path, state: dict, **fields) -> None:
+    state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), **fields)]
+    _save(cwd, state)
+    core.flush_log(cwd, state, SEAT, _save)
+
+
+def _read_text(path: str) -> str:
+    try:
+        p = Path(path)
+        raw = p.read_bytes()
+        if len(raw) > MAX_INPUT_BYTES:
+            raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{p}")
+        return raw.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SeatError(f"證據檔無法讀取或不是 UTF-8：{path}: {exc}")
+
+
+def _input_files(a: argparse.Namespace) -> str:
+    chunks = []
+    for name in ("context_file", "inventory_file"):
+        path = getattr(a, name, None)
+        if path:
+            chunks.append(f"\n\n--- 輸入證據：{Path(path).name} ---\n{_read_text(path)}")
+    for path in (getattr(a, "attach", None) or []):
+        chunks.append(f"\n\n--- 輸入證據：{Path(path).name} ---\n{_read_text(path)}")
+    if sum(len(x.encode("utf-8")) for x in chunks) > MAX_INPUT_BYTES:
+        raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
+    return "".join(chunks)
+
+
+def _identity(a: argparse.Namespace) -> dict:
+    if a.command not in VALID_WORK:
+        raise SeatError(f"Gemini seat 不支援 command: {a.command}")
+    if not SHA40.fullmatch(a.head_sha or "") or not SHA40.fullmatch(a.sle_sha or ""):
+        raise SeatError("head_sha 與 sle_sha 必須是完整 40 位小寫 Git SHA")
+    if a.base_sha and not SHA40.fullmatch(a.base_sha):
+        raise SeatError("base_sha 必須是完整 40 位小寫 Git SHA 或省略")
+    a.dispatch_id = a.dispatch_id or f"gemini-{uuid.uuid4().hex[:12]}"
+    if not DID.fullmatch(a.dispatch_id):
+        raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
+    authorized = []
+    for item in (getattr(a, "authorized_repo", None) or []):
+        try:
+            repo, sha = item.rsplit("@", 1)
+        except ValueError:
+            raise SeatError(f"authorized repo 格式錯誤：{item}")
+        if not repo.strip() or not SHA40.fullmatch(sha):
+            raise SeatError(f"authorized repo 格式錯誤：{item}")
+        authorized.append({"repo": repo, "sha": sha})
+    return {"dispatch_id": a.dispatch_id, "command": "drift_hunt" if a.command == "drift-hunt" else a.command,
+            "target_repo": a.target_repo, "head_sha": a.head_sha, "base_sha": a.base_sha,
+            "contract_repo": a.sle_repo, "contract_sha": a.sle_sha, "stage": a.stage, "change": a.change,
+            "round": a.round, "phase": a.phase, "authorized_repos": authorized}
+
+
+def _prompt(identity: dict, a: argparse.Namespace, evidence: str, *, supplement_id: str | None = None) -> str:
+    action = "補充審查" if supplement_id else "獨立審查"
+    contract = {
+        "protocol": PROTOCOL,
+        "identity": {**identity, **({"supplement_id": supplement_id} if supplement_id else {})},
+        "analysis": {
+            "status": "COMPLETE | NEED_EVIDENCE | INCOMPLETE",
+            "report_markdown": "繁體中文完整報告，至少 50 個有意義文字字元",
+            "coverage_checked": ["實際檢查的範圍"],
+            "limitations": [],
+            "findings": [{"severity": "Critical | Major | Minor", "title": "發現標題", "claim": "可核對的主張",
+                           "evidence": [{"repo": "owner/name", "sha": "40 位 SHA", "path": "倉庫相對路徑", "lines": "1-5"}]}],
+            "evidence_requests": [], "score": (5 if identity["command"] == "review" else None),
+            "recommendation": "可放行 | 有條件 | 阻擋"
+        }
+    }
+    return (f"你是 SLE 的獨立 Gemini Web 審查席，執行{action}。請只根據以下固定版本與提供的證據工作；不可假稱讀過未提供的檔案，"
+            "不可捏造引用、路徑、行號或實驗結果。用繁體中文撰寫。若材料不足，回 NEED_EVIDENCE 並明確列出需要的證據；若發現未解 blocking finding，回 INCOMPLETE 或在 findings 清楚標示 Critical/Major。"
+            "只有完成可核查的報告時才回 COMPLETE。請只輸出一個 fenced JSON 區塊，不要在區塊外補充文字。回程物件須符合以下 Gemini 專用格式，原值回顯 protocol 與 identity；不可省略欄位：\n"
+            + "```json\n" + json.dumps(contract, ensure_ascii=False, indent=2) + "\n```\n\n"
+            + f"使命：{a.mission}\n任務：{a.task}\n階段：{a.stage}\n審查命令：{identity['command']}\n關注方向：{a.focus}\n"
+            + f"目標倉庫：{a.target_repo}@{a.head_sha}\nSLE 契約倉庫：{a.sle_repo}@{a.sle_sha}\n"
+            + (f"比較基準：{a.target_repo}@{a.base_sha}\n" if a.base_sha else "")
+            + ("\n提供的原始證據：\n" + evidence if evidence else "\n未附原始檔案；不可聲稱檢查過本機或倉庫內容。"))
+
+
+def _parse_response(text: str, expected: dict) -> tuple[dict | None, str]:
+    blocks = []
+    for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text or "", flags=re.I):
+        try:
+            obj = json.loads(match.group(1))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict) and obj.get("protocol") == PROTOCOL:
+            blocks.append(obj)
+    if not blocks:
+        # Gemini renders JSON as a labelled code block in the visible response;
+        # its DOM text omits Markdown fences, so recover one balanced JSON object.
+        source = text or ""
+        for start, char in enumerate(source):
+            if char != "{":
+                continue
+            depth, quoted, escaped = 0, False, False
+            for end in range(start, len(source)):
+                ch = source[end]
+                if quoted:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        quoted = False
+                elif ch == '"':
+                    quoted = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            obj = json.loads(source[start:end + 1])
+                        except (ValueError, RecursionError):
+                            break
+                        if isinstance(obj, dict) and obj.get("protocol") == PROTOCOL:
+                            blocks.append(obj)
+                        break
+    if len(blocks) != 1:
+        return None, "missing_or_duplicate_gemini_report"
+    response = blocks[0]
+    if response.get("identity") != expected:
+        return None, "identity_mismatch"
+    analysis = response.get("analysis")
+    if not isinstance(analysis, dict):
+        return None, "analysis_missing"
+    status = analysis.get("status")
+    if status not in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE"):
+        return None, "invalid_status"
+    report = analysis.get("report_markdown")
+    if not isinstance(report, str) or len(re.sub(r"[\W_]", "", report, flags=re.UNICODE)) < 50:
+        return None, "report_too_short"
+    checked = analysis.get("coverage_checked")
+    if status == "COMPLETE" and (not isinstance(checked, list) or not checked or any(not isinstance(x, str) or len(x.strip()) < 2 for x in checked)):
+        return None, "coverage_missing"
+    findings = analysis.get("findings")
+    if not isinstance(findings, list):
+        return None, "findings_missing"
+    for finding in findings:
+        if not isinstance(finding, dict) or not all(isinstance(finding.get(k), str) and finding[k].strip() for k in ("title", "claim")):
+            return None, "finding_shape_invalid"
+        if finding.get("severity") not in ("Critical", "Major", "Minor"):
+            return None, "finding_severity_invalid"
+        evidence = finding.get("evidence")
+        if status == "COMPLETE" and (not isinstance(evidence, list) or not evidence):
+            return None, "finding_evidence_missing"
+        for item in evidence or []:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("repo", "sha", "path", "lines")):
+                return None, "evidence_reference_invalid"
+            if not SHA40.fullmatch(item["sha"]):
+                return None, "evidence_sha_invalid"
+    reqs = analysis.get("evidence_requests")
+    if status == "NEED_EVIDENCE" and (not isinstance(reqs, list) or not reqs or any(not isinstance(x, str) or not x.strip() for x in reqs)):
+        return None, "evidence_requests_missing"
+    score = analysis.get("score")
+    if expected["command"] == "review":
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 10:
+            return None, "review_score_invalid"
+    elif score is not None:
+        return None, "non_review_score_must_be_null"
+    return response, ""
+
+
+def _send(a: argparse.Namespace) -> tuple[dict, int]:
+    cwd = Path(a.cwd)
+    if not cwd.is_absolute():
+        raise SeatError("--cwd 必須是絕對路徑")
+    identity = _identity(a)
+    evidence = _input_files(a)
+    prompt = _prompt(identity, a, evidence)
+    state = {"request": identity, "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
+             "session": os.environ.get("SLE_SESSION_TAG", ""), "policy_sha": os.environ.get("SLE_POLICY_SHA") or None,
+             "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
+             "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,
+             "expected_phase": identity["phase"],
+             "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "awaiting": "reply",
+             "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
+             "cross_used": False, "row_n": 0, "deadline": time.time()+60*(a.timeout_min or DEFAULT_TIMEOUT_MIN),
+             "send_state": "intent", "read_stats": {"read":0,"r429":0,"r5xx":0,"timeout":0,"waited_s":0},
+             "log_pending": None, "request_file": None, "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest(),
+             "reply_hashes": [], "warnings": [], "model": None, "taskspace_id": None, "page_label": None,
+             "conv_url": None, "supplement_rounds": 0, "supplement_id": None}
+    core.create_state(cwd, state, SeatError)
+    _log(cwd, state, status="dispatch_start", phase="dispatch", dispatch_id=a.dispatch_id,
+         prompt_sha256=state["prompt_hash"], policy_sha=state.get("policy_sha"), policy_run_id=state.get("policy_run_id"))
+    result = _run_ego("dispatch", prompt=prompt, dispatch_id=a.dispatch_id, create_space=True, timeout_s=60)
+    if result.get("status") != "sent":
+        state["send_state"] = "not_sent"
+        _save(cwd, state)
+        status = result.get("status", "error")
+        return {"outcome": "HUMAN_INPUT" if status in ("login_required", "human_verification") else "UNAVAILABLE",
+                "dispatch_id": a.dispatch_id, "reason": status, "error": result.get("error"),
+                "handoff_required": status in ("login_required", "human_verification")}, 2 if status in ("login_required", "human_verification") else 3
+    state.update(send_state="sent", conv_url=result.get("conv_url"), model=result.get("model"),
+                 taskspace_id=result.get("taskspace_id"), page_label=result.get("page"), send_uncertain=False)
+    _save(cwd, state)
+    return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": state["conv_url"],
+            "taskspace_id": state["taskspace_id"], "reviewer": _reviewer(state), "warnings": []}, 0
+
+
+def _reviewer(state: dict) -> dict:
+    return {"host": "google-gemini-web", "model": state.get("model") or "Gemini web UI model unreported",
+            "model_family": "gemini", "context_id": f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}"}
+
+
+def _verify_evidence(state: dict, response: dict) -> list[str]:
+    warnings = []
+    identity = state["request"]
+    allowed = {(identity["target_repo"].lower(), identity["head_sha"]),
+               (identity["contract_repo"].lower(), identity["contract_sha"])}
+    if identity.get("base_sha"):
+        allowed.add((identity["target_repo"].lower(), identity["base_sha"]))
+    allowed.update((item["repo"].lower(), item["sha"]) for item in identity.get("authorized_repos", []))
+    findings = response["analysis"].get("findings", [])
+    for finding in findings:
+        for ref in finding.get("evidence", []):
+            pair = (ref["repo"].lower(), ref["sha"])
+            if pair not in allowed:
+                raise SeatError("evidence_not_authorized")
+            repo_dir = Path(state["bridge_cwd"])
+            if pair[0] == identity["contract_repo"].lower() and Path(state.get("sle_repo_dir") or "").is_dir():
+                repo_dir = Path(state["sle_repo_dir"])
+            if not (repo_dir / ".git").exists():
+                warnings.append(f"evidence_unverified:{ref['repo']}:{ref['path']}")
+                continue
+            try:
+                blob = subprocess.run(["git", "-C", str(repo_dir), "cat-file", "-p", f"{ref['sha']}:{ref['path']}"],
+                                      capture_output=True, timeout=30, check=True).stdout
+            except (OSError, subprocess.SubprocessError):
+                raise SeatError(f"evidence_path_missing:{ref['path']}")
+            lines = [int(x) for x in re.findall(r"\d+", ref["lines"])]
+            if not lines or any(line < 1 or line > len(blob.splitlines()) for line in lines):
+                raise SeatError(f"evidence_line_range_invalid:{ref['path']}")
+    return warnings
+
+
+def _persist_raw_reply(cwd: Path, state: dict, text: str) -> str:
+    directory = _cdir(cwd) / "web"
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    path = directory / f"{state['request']['dispatch_id']}.reply.txt"
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(text, encoding="utf-8", newline="")
+    os.replace(temp, path)
+    state["reply_file"] = str(path)
+    state["reply_sha256"] = digest
+    state.setdefault("reply_hashes", []).append(digest)
+    return digest
+
+
+def _collect(a: argparse.Namespace) -> tuple[dict, int]:
+    cwd, did = Path(a.cwd), a.dispatch_id
+    state = _load(cwd, did)
+    core.flush_log(cwd, state, SEAT, _save)
+    if getattr(a, "give_up", False):
+        state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
+        state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller"}
+        _save(cwd, state)
+        _log(cwd, state, status="incomplete", outcome="INCOMPLETE", reason="abandoned_by_caller", phase=state["expected_phase"])
+        return state["final"], 3
+    if state.get("finished"):
+        if (state.get("send_state") == "intent" and state.get("reply_sha256") and state.get("conv_url")
+                and (state.get("final") or {}).get("outcome") in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID")):
+            state["send_state"] = "sent"
+            _save(cwd, state)
+        return {**(state.get("final") or {}), "outcome": "DUPLICATE", "reason": "already_finalized"}, 0
+    wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
+    result = _run_ego("collect", dispatch_id=did, conv_url=state.get("conv_url"), wait_ms=wait_s*1000,
+                      timeout_s=max(30, wait_s+30))
+    state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
+                 taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"),
+                 page_label=result.get("page") or state.get("page_label"))
+    if result.get("status") == "ok" and state.get("send_state") == "intent":
+        state["send_state"] = "sent"
+    state.setdefault("read_stats", {"read":0,"r429":0,"r5xx":0,"timeout":0,"waited_s":0})["read"] += 1
+    if result.get("status") == "pending":
+        _save(cwd, state)
+        return {"outcome": "PENDING", "dispatch_id": did}, 0
+    if result.get("status") != "ok":
+        return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
+    text = result.get("reply_text") or ""
+    if len(text) > MAX_REPORT_CHARS:
+        _persist_raw_reply(cwd, state, text)
+        return _finalize(cwd, state, "INVALID", "reply_too_large", result, 3)
+    reply_hash = _persist_raw_reply(cwd, state, text)
+    expected = dict(state["request"])
+    if state.get("supplement_id"):
+        expected["supplement_id"] = state["supplement_id"]
+    response, problem = _parse_response(text, expected)
+    if problem:
+        return _finalize(cwd, state, "INVALID", problem, result, 3)
+    try:
+        warnings = _verify_evidence(state, response)
+    except SeatError as exc:
+        return _finalize(cwd, state, "INVALID", str(exc), result, 3)
+    analysis = response["analysis"]
+    status = analysis["status"]
+    digest = reply_hash
+    state["replies"].append({"sha256": digest, "reply_id": digest[:16], "ts": now()})
+    if status == "NEED_EVIDENCE":
+        state.update(awaiting="evidence", last_need=analysis.get("evidence_requests"), finished=None)
+        final = {"outcome": status, "dispatch_id": did, "evidence_requests": analysis["evidence_requests"],
+                 "report_markdown": analysis["report_markdown"], "reviewer": _reviewer(state), "warnings": warnings}
+        state["final"] = final
+        _save(cwd, state)
+        _log(cwd, state, status="need_evidence", outcome=status, reply_id=digest[:16], reply_sha256=digest,
+             phase=state["expected_phase"], reviewer=_reviewer(state), warnings=warnings)
+        return final, 0
+    if status == "INCOMPLETE":
+        return _finalize(cwd, state, status, "review_incomplete", result, 3, response=response, warnings=warnings)
+    return _finalize(cwd, state, status, "", result, 0, response=response, warnings=warnings)
+
+
+def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_result: dict, code: int,
+              *, response: dict | None = None, warnings: list[str] | None = None) -> tuple[dict, int]:
+    did = state["request"]["dispatch_id"]
+    analysis = response.get("analysis", {}) if response else {}
+    status = {"COMPLETE": "ok", "NEED_EVIDENCE": "need_evidence", "INCOMPLETE": "incomplete", "INVALID": "invalid"}.get(outcome, "unavailable")
+    result = {"outcome": outcome, "dispatch_id": did, "reason": reason or None,
+              "reviewer": _reviewer(state), "report_markdown": analysis.get("report_markdown"),
+              "score": analysis.get("score"), "recommendation": analysis.get("recommendation"),
+              "coverage_checked": analysis.get("coverage_checked"), "findings": analysis.get("findings"),
+              "reply_file": state.get("reply_file"), "reply_sha256": state.get("reply_sha256"),
+              "warnings": warnings or []}
+    state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
+    state["final"] = result
+    state["awaiting"] = "done"
+    _save(cwd, state)
+    reply_hash = (state.get("reply_hashes") or [None])[-1]
+    _log(cwd, state, status=status, outcome=outcome, reason=reason or None,
+         reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
+         phase=state["expected_phase"], elapsed_s=max(0, time.time()-datetime.fromisoformat(state["started"]).timestamp()),
+         reviewer=_reviewer(state), warnings=warnings or [])
+    return result, code
+
+
+def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
+    cwd, did = Path(a.cwd), a.dispatch_id
+    state = _load(cwd, did)
+    if state.get("finished") or state.get("awaiting") != "evidence":
+        raise SeatError("只有 NEED_EVIDENCE 派發可以補證")
+    if state.get("supplement_rounds", 0) >= 2:
+        raise SeatError("同一派發補證已達 2 次；使用 collect --give-up 終結後降級")
+    evidence = _read_text(a.evidence_file)
+    rid = state["request"]["dispatch_id"]
+    sid = f"{rid}-s{state.get('supplement_rounds',0)+1}"
+    ident = dict(state["request"], supplement_id=sid)
+    prompt = ("以下是同一個 Gemini review 派發的補證。只使用新提供的證據回答尚缺項目，並維持原身分欄位；輸出格式與首次派發完全相同，"
+              "在 identity 中原值回顯 supplement_id。\n" + json.dumps({"protocol": PROTOCOL, "identity": ident,
+              "analysis": {"status":"COMPLETE | NEED_EVIDENCE | INCOMPLETE", "report_markdown":"完整繁體中文報告至少50字",
+              "coverage_checked":[],"limitations":[],"findings":[],"evidence_requests":[],"score":None,"recommendation":""}},
+              ensure_ascii=False, indent=2) + "\n\n前次待補項目：\n" + json.dumps(state.get("last_need"), ensure_ascii=False)
+              + "\n\n新證據：\n" + evidence)
+    state["supplement_rounds"] += 1
+    state["supplement_id"] = sid
+    state["awaiting"] = "reply"
+    state["deadline"] = time.time()+60*(getattr(a,"timeout_min",None) or DEFAULT_TIMEOUT_MIN)
+    _save(cwd, state)
+    result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, conv_url=state.get("conv_url"), timeout_s=60)
+    if result.get("status") != "sent":
+        return {"outcome":"UNAVAILABLE","dispatch_id":rid,"reason":result.get("status"),"error":result.get("error")},3
+    state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
+                 taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"), page_label=result.get("page") or state.get("page_label"))
+    _save(cwd,state)
+    return {"outcome":"SENT","dispatch_id":rid,"supplement_id":sid,"reviewer":_reviewer(state)},0
+
+
+def _with_lock(handler):
+    def run(a):
+        def tracking(cwd, did):
+            return contextlib.nullcontext()
+        return core.run_locked(a, error_type=SeatError, state_path_fn=_state_path, lock=lambda cwd,did: _dispatch_lock(cwd,did),
+                               holder_pid=lambda cwd,did: None, orphan=lambda cwd,did: None, orphan_note="",
+                               tracking=tracking, handler=handler)
+    return run
+
+
+@contextlib.contextmanager
+def _dispatch_lock(cwd: Path, did: str):
+    path = _state_path(cwd, did).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with core.file_lock(path, SeatEnvError) as acquired:
+        yield acquired
+
+
+def cmd_dispatch(a):
+    cwd = Path(a.cwd)
+    identity = _identity(a)
+    if not cwd.is_absolute():
+        raise SeatError("--cwd 必須是絕對路徑")
+    # Build/validate input before creating state or touching the browser.
+    _input_files(a)
+    return core.run_dispatch(a, lock=lambda path,did: _new_dispatch_lock(path,did), holder_pid=lambda *_: None,
+                             tracking=lambda *_: contextlib.nullcontext(), handler=lambda: _send(a))
+
+
+@contextlib.contextmanager
+def _new_dispatch_lock(cwd: Path, did: str):
+    path = _state_path(cwd, did).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with core.file_lock(path, SeatEnvError) as acquired:
+        yield acquired
+
+
+cmd_collect = _with_lock(_collect)
+cmd_supplement = _with_lock(_supplement)
+
+
+def cmd_status(a):
+    cwd=Path(a.cwd)
+    rows, open_ids = core.status_rows(cwd, load=_load, send_state=lambda s:s.get("send_state"), lock=_dispatch_lock)
+    return {"outcome":"STATUS","dispatches":rows,"open":open_ids},0
+
+
+def cmd_probe(_a):
+    result = _run_ego("probe", timeout_s=20)
+    ready = result.get("status") == "ready"
+    return {"outcome":"PROBE","seat":SEAT,"ready":ready,
+            **({"model":result.get("model"),"taskspace_id":result.get("taskspace_id"),"page":result.get("page")} if ready else {"reason":result.get("status"),"error":result.get("error")})}, 0 if ready else 3
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print(json.dumps({"outcome":"ERROR","error":f"參數錯誤：{message}"},ensure_ascii=False))
+        raise SystemExit(4)
+
+
+def parser():
+    ap=_Parser(description=__doc__)
+    ap.add_argument("--self-check",action="store_true")
+    sub=ap.add_subparsers(dest="cmd")
+    d=sub.add_parser("dispatch")
+    for flag in ("--cwd","--target-repo","--head-sha","--sle-sha","--mission","--task","--stage","--focus"):
+        d.add_argument(flag,required=True)
+    d.add_argument("--repo-dir")
+    d.add_argument("--sle-repo-dir")
+    d.add_argument("--command",required=True,choices=sorted(VALID_WORK))
+    d.add_argument("--dispatch-id")
+    d.add_argument("--base-sha")
+    d.add_argument("--sle-repo",default="sleepeeee/sle")
+    d.add_argument("--change",default="")
+    d.add_argument("--round",type=int,default=1)
+    d.add_argument("--phase",choices=["independent"],default="independent")
+    d.add_argument("--context-file")
+    d.add_argument("--inventory-file")
+    d.add_argument("--inventory-inline",action="store_true")
+    d.add_argument("--attach",nargs="*")
+    d.add_argument("--timeout-min",type=int)
+    d.add_argument("--authorized-repo",action="append")
+    d.add_argument("--continue-from")
+    d.add_argument("--prior-id")
+    d.add_argument("--ack-human",action="store_true")
+    c=sub.add_parser("collect")
+    c.add_argument("--cwd",required=True); c.add_argument("--dispatch-id",required=True)
+    c.add_argument("--wait-min",type=int,default=1); c.add_argument("--retry",action="store_true")
+    c.add_argument("--replay",action="store_true"); c.add_argument("--give-up",action="store_true")
+    c.add_argument("--ack-human",action="store_true")
+    s=sub.add_parser("supplement")
+    s.add_argument("--cwd",required=True); s.add_argument("--dispatch-id",required=True)
+    s.add_argument("--evidence-file",required=True); s.add_argument("--timeout-min",type=int)
+    s.add_argument("--phase",choices=["independent","cross_review"]); s.add_argument("--component",action="append")
+    s.add_argument("--inventory-file"); s.add_argument("--inventory-inline",action="store_true")
+    s.add_argument("--attach",nargs="*"); s.add_argument("--ack-human",action="store_true"); s.add_argument("--resend",action="store_true")
+    st=sub.add_parser("status"); st.add_argument("--cwd",required=True)
+    sub.add_parser("probe")
+    return ap
+
+
+def _self_check():
+    global _run_ego
+    core.self_check()
+    ident={"dispatch_id":"gemini-1234567890ab","command":"review","target_repo":"o/r","head_sha":"a"*40,
+           "base_sha":None,"contract_repo":"sleepeeee/sle","contract_sha":"b"*40,"stage":"ship","change":"x","round":1,"phase":"independent"}
+    good={"protocol":PROTOCOL,"identity":ident,"analysis":{"status":"COMPLETE","report_markdown":"這是一份完整的繁體中文審查報告，說明實際覆蓋、限制與證據。"*2,
+        "coverage_checked":["source code"],"limitations":[],"findings":[],"evidence_requests":[],"score":5,"recommendation":"有條件"}}
+    text="```json\n"+json.dumps(good,ensure_ascii=False)+"\n```"
+    assert _parse_response(text,ident)[1]==""
+    stale=dict(good,identity={**ident,"dispatch_id":"wrong-id"})
+    assert _parse_response("```json\n"+json.dumps(stale)+"\n```",ident)[1]=="identity_mismatch"
+    assert _parse_response(text+"\n"+text,ident)[1]=="missing_or_duplicate_gemini_report"
+    bad={**good,"analysis":{**good["analysis"],"report_markdown":"no"}}
+    assert _parse_response("```json\n"+json.dumps(bad)+"\n```",ident)[1]=="report_too_short"
+    unframed = "Gemini 說了\nJSON\n" + json.dumps(good, ensure_ascii=False)
+    assert _parse_response(unframed, ident)[1] == ""
+    real_transport = _run_ego
+    try:
+        with tempfile.TemporaryDirectory(prefix="sle-gemini-selfcheck-") as temp:
+            root = Path(temp)
+            dispatch_id = "gemini-selfcheck-1234"
+            def fake_transport(action, **kw):
+                if action == "dispatch":
+                    return {"status":"sent","conv_url":"https://gemini.google.com/app/selfcheck",
+                            "taskspace_id":5,"page":"p1","model":"Hydrogen"}
+                if action == "collect":
+                    request = _load(root, dispatch_id)["request"]
+                    response = {"protocol":PROTOCOL,"identity":request,"analysis":{
+                        "status":"COMPLETE","report_markdown":"這是足夠完整的模擬報告，確認 state、log 與原始回程保存正常。"*3,
+                        "coverage_checked":["provided fixture"],"limitations":[],"findings":[],
+                        "evidence_requests":[],"score":None,"recommendation":"可放行"}}
+                    return {"status":"ok","reply_text":"Gemini 說了\nJSON\n"+json.dumps(response,ensure_ascii=False),
+                            "conv_url":"https://gemini.google.com/app/selfcheck","taskspace_id":5,"page":"p1","model":"Hydrogen"}
+                raise AssertionError(action)
+            _run_ego = fake_transport
+            args = argparse.Namespace(cwd=str(root), repo_dir=str(root), sle_repo_dir=None, command="muse",
+                dispatch_id=dispatch_id, target_repo="local/fixture", head_sha="a"*40, base_sha=None,
+                sle_repo="sleepeeee/sle", sle_sha="b"*40, mission="smoke", task="transport check",
+                stage="review", change="selfcheck", round=1, focus="verify lifecycle", phase="independent",
+                authorized_repo=[], context_file=None, inventory_file=None, inventory_inline=False, attach=[], timeout_min=1)
+            sent, sent_code = cmd_dispatch(args)
+            assert sent["outcome"] == "SENT" and sent_code == 0, sent
+            out, code = _collect(argparse.Namespace(cwd=str(root), dispatch_id=dispatch_id, wait_min=0, give_up=False))
+            assert out["outcome"] == "COMPLETE" and code == 0 and out["reply_sha256"], out
+            state = _load(root, dispatch_id)
+            assert state["send_state"] == "sent" and Path(state["reply_file"]).is_file(), state
+            rows = [json.loads(line) for line in (_cdir(root)/f"log.{SEAT}.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert [row["status"] for row in rows] == ["dispatch_start","ok"], rows
+    finally:
+        _run_ego = real_transport
+    print("gemini_web_seat self-check: ALL PASS")
+    return 0
+
+
+def main(argv=None):
+    ap=parser(); a=ap.parse_args(argv)
+    if a.self_check: return _self_check()
+    if not a.cmd:
+        ap.print_usage(sys.stderr); return 2
+    try:
+        out,code={"dispatch":cmd_dispatch,"collect":cmd_collect,"supplement":cmd_supplement,
+                  "status":cmd_status,"probe":cmd_probe}[a.cmd](a)
+    except SeatError as exc:
+        out,code={"outcome":"ERROR","error":str(exc)},4
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as exc:
+        out,code={"outcome":"ENV_ERROR","error":f"{type(exc).__name__}: {exc}"[:300]},3
+    print(json.dumps(_clean(out),ensure_ascii=False))
+    return code
+
+
+if __name__=="__main__":
+    sys.exit(main())

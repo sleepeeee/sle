@@ -40,6 +40,7 @@ HARD_LIMITS = ("force_push", "history_rewrite", "delete_remote_branch", "commit_
 # 不是政策鍵：任何層都放寬不了。git-check 會原樣回報，呼叫端不得因政策 allow 就略過。
 ENUMS = {
     "council.seats.chatgpt.fallback": ("subagent", "absent"),
+    "council.seats.gemini_web.fallback": ("subagent", "absent"),
     "git.commit": ("auto", "ask", "never"),
     "git.push": ("auto", "ask", "never"),
     "git.autopilot.commit": ("inherit", "auto", "ask", "never"),
@@ -48,7 +49,7 @@ ENUMS = {
 }
 for _p in PROVIDERS:
     for _s in STAGES:
-        ENUMS[f"council.dispatch.{_p}.{_s}"] = ("off", "split", "merged")
+        ENUMS[f"council.dispatch.{_p}.{_s}"] = ("off", "split", "merged", "fallback") if _p in WEB_PROVIDERS else ("off", "split", "merged")
 # 誠實揭露：哪些鍵已被程式機械強制，其餘由技能照 dispatch-plan／git-check 的輸出執行
 ENFORCED = {
     "council.seats.*.enabled": "web_seat.py 派發前檢查（網頁席位）；council.py 派 CLI 臂前檢查（[POLICY-DENIED]、exit 2）；dispatch-plan 決定本輪名單",
@@ -242,10 +243,13 @@ def validate(eff: dict) -> list[str]:
         for p in PROVIDERS:
             if c["dispatch"][p][s] == "merged":
                 errs.append(f"council.dispatch.{p}.{s}=merged 不支援：muse 沒有可合併的對象")
-    if c["seats"]["chatgpt"]["required"] and not c["seats"]["chatgpt"]["enabled"]:
-        errs.append("council.seats.chatgpt.required=true 但 enabled=false：必要席不能同時關閉")
     for p in WEB_PROVIDERS:
+        if c["seats"][p]["required"] and not c["seats"][p]["enabled"]:
+            errs.append(f"council.seats.{p}.required=true 但 enabled=false：必要席不能同時關閉")
         if c["seats"][p]["required"]:
+            fallback = [st for st in ("plan", "ship", "review", "drift_hunt") if c["dispatch"][p][st] == "fallback"]
+            if fallback:
+                errs.append(f"council.seats.{p}.required=true 但 council.dispatch.{p}.{'/'.join(fallback)}=fallback：必要席不能條件式待命")
             off = [st for st in ("plan", "ship", "review", "drift_hunt") if c["dispatch"][p][st] == "off"]
             if off:
                 errs.append(f"council.seats.{p}.required=true 但 council.dispatch.{p}.{'/'.join(off)}=off：必要席在審查階段不能被關掉")
@@ -418,16 +422,146 @@ def norm_command(c: str) -> str:
     return (c or "").replace("-", "_")
 
 
-def dispatch_plan(pol: dict, stage: str, host: str) -> dict:
+def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, list[str]]:
+    if not cwd or not run_id:
+        return {}, []
+    from pathlib import Path
+    if not Path(cwd).is_absolute():
+        return {}, []
+    commands = {"plan": {"review", "drift_hunt"}, "ship": {"review", "drift_hunt"},
+                "review": {"review"}, "drift_hunt": {"drift_hunt"}, "muse": {"muse"}}[stage]
+    recent, hard_pauses = {}, []
+    root = Path(cwd) / ".rsx" / "run" / "council"
+    for arm in council_shared.CLI_ARMS:
+        path = root / f"log.{arm}.jsonl"
+        try:
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            continue
+        matches = [r for r in rows if r.get("policy_run_id") == run_id and r.get("command") in commands]
+        if not matches:
+            continue
+        last = matches[-1]
+        status = last.get("status")
+        if status in ("pause", "blocked", "orphan_reap_failed"):
+            hard_pauses.append(f"cli:{arm}:{status}")
+        elif status in ("unavailable", "transport_fail", "rate_limit", "silent"):
+            recent[arm] = {"status": status, "command": last.get("command"), "ts": last.get("ts"),
+                           "reason": last.get("turn_failed_reason") or last.get("blocked_reason")}
+    return recent, hard_pauses
+
+
+def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = "review") -> dict:
+    """Read fresh quota pools and adapter probes; missing/failed observations remain unknown."""
+    from concurrent.futures import ThreadPoolExecutor
+    import council_arms
+    import web_seat
+    from datetime import datetime, timezone
+
+    observed_at = datetime.now(timezone.utc).isoformat()
+    recent_failures, hard_pauses = _run_resource_events(cwd, run_id, stage)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        codex_future = pool.submit(council_arms._quota_codex)
+        agy_future = pool.submit(council_arms._quota_agy)
+        web_futures = {seat: pool.submit(web_seat._probe, web_seat._script(seat)) for seat in WEB_PROVIDERS}
+        codex, agy = codex_future.result(), agy_future.result()
+        web = {seat: future.result() for seat, future in web_futures.items()}
+
+    def quota_state(value):
+        return "unknown" if value is None else "exhausted" if value <= 0.01 else "available"
+
+    groups = agy.get("groups", [])
+    gemini_pool = next((g.get("remaining") for g in groups if g.get("group") == "Gemini Models"), None)
+    alt_pool = next((g.get("remaining") for g in groups if g.get("group") == "Claude and GPT models"), None)
+    gemini_status = ("available" if (gemini_pool is not None and gemini_pool > 0.01)
+                     or (alt_pool is not None and alt_pool > 0.01)
+                     else "exhausted" if gemini_pool is not None and alt_pool is not None else "unknown")
+    return {
+        "schema": "sle-resource-observation/v1", "observed_at": observed_at,
+        "policy_run_id": run_id, "recent_cli_failures": recent_failures, "hard_pauses": hard_pauses,
+        "cli": {
+            "codex": {**codex, "status": quota_state(codex.get("remaining"))},
+            "gemini": {"status": gemini_status, "pool": "Gemini Models", "remaining": gemini_pool,
+                       "source": "agy /quota", "other_pool": "Claude and GPT models", "other_pool_remaining": alt_pool},
+            "claude": {"status": "unknown", "source": "manual get_usage", "reason": "no non-inference probe"},
+        },
+        "web": {seat: {"bridge_status": result["status"], "reason": result["reason"],
+                       "elapsed_ms": result["elapsed_ms"], "authenticated_dispatch": "unknown"}
+                for seat, result in web.items()},
+    }
+
+
+def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
+    if not isinstance(observation, dict):
+        return []
+    reasons = []
+    for arm, failure in observation.get("recent_cli_failures", {}).items():
+        if arm != HOST_SELF_ARM[host]:
+            reasons.append(f"cli:{arm}:{failure.get('status', 'unavailable')}")
+    for arm, state in observation.get("cli", {}).items():
+        if arm != HOST_SELF_ARM[host] and isinstance(state, dict) and state.get("status") in ("exhausted", "unavailable"):
+            reason = f"cli:{arm}:{state['status']}"
+            if reason not in reasons:
+                reasons.append(reason)
+    chatgpt = observation.get("web", {}).get("chatgpt", {})
+    if isinstance(chatgpt, dict) and chatgpt.get("bridge_status") == "unavailable":
+        reasons.append("web:chatgpt:unavailable")
+    return reasons
+
+
+def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict | None = None) -> dict:
     """某階段「派誰、怎麼派、什麼順序」的機械答案；技能照它做，不自己判斷。host 必填：宿主能力與不自審都依它。"""
     if stage not in STAGES:
         raise PolicyError(f"stage 只能是 {STAGES}")
     if host not in HOST_SELF_ARM:
         raise PolicyError(f"host 必填且只能是 {tuple(HOST_SELF_ARM)}")
     c = pol["council"]
+    fallback_reasons = _fallback_trigger(resource_observation, host)
+    fallback_skip_reasons = []
+    if resource_observation and resource_observation.get("hard_pauses"):
+        return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS),
+                "resource_observation": resource_observation, "fallback_reasons": [],
+                "fallback_skip_reasons": [], "resource_excluded": {},
+                "resource_unknown": [], "dispatch_status": "PAUSE",
+                "pause_reasons": resource_observation["hard_pauses"],
+                "excluded_self": HOST_SELF_ARM[host], "order": [],
+                "max_rounds": c["review"]["max_rounds"].get(stage)}
     web, cli, off = {}, {}, []
+    resource_excluded = {}
+    resource_unknown = []
     for p in PROVIDERS:
         mode = c["dispatch"][p][stage]
+        if resource_observation and p in CLI_PROVIDERS and p != HOST_SELF_ARM[host]:
+            prior_failure = resource_observation.get("recent_cli_failures", {}).get(p)
+            status = "unavailable" if prior_failure else resource_observation.get("cli", {}).get(p, {}).get("status", "unknown")
+            if status != "available":
+                off.append(p)
+                if status in ("exhausted", "unavailable"):
+                    resource_excluded[p] = prior_failure or status
+                else:
+                    resource_unknown.append(f"cli:{p}")
+                continue
+        if resource_observation and p in WEB_PROVIDERS:
+            bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status", "unknown")
+            if bridge != "ready" and mode != "fallback":
+                off.append(p)
+                if bridge == "unavailable":
+                    resource_excluded[p] = f"bridge_{bridge}"
+                else:
+                    resource_unknown.append(f"web:{p}")
+                continue
+        if mode == "fallback":
+            if not fallback_reasons:
+                off.append(p)
+                continue
+            bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status") if resource_observation else None
+            if bridge != "ready":
+                off.append(p)
+                fallback_skip_reasons.append(f"web:{p}:bridge_{bridge or 'unknown'}")
+                continue
+            mode = "merged" if stage in ("plan", "ship") else "split"
         if not c["seats"][p]["enabled"] or mode == "off":
             off.append(p)
             continue
@@ -445,7 +579,8 @@ def dispatch_plan(pol: dict, stage: str, host: str) -> dict:
                       "invalid_redispatch": c["retry"]["invalid_redispatch"],
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
                       "fallback": c["seats"][p]["fallback"] if host == "claude" else "absent",
-                      "fallback_note": None if host == "claude" else f"{host} 宿主沒有 subagent 構造，失敗時直接缺席並揭露"}
+                      "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
+                                        None if host == "claude" else f"{host} 宿主沒有 subagent 構造，失敗時直接缺席並揭露")}
         elif p == HOST_SELF_ARM[host]:
             off.append(p)  # 不自審
         else:
@@ -459,7 +594,15 @@ def dispatch_plan(pol: dict, stage: str, host: str) -> dict:
         order = [{"after": "implement"}, {"parallel": merged + has("review") + cl("review")}, {"then_parallel": has("drift_hunt") + cl("drift_hunt")}]
     else:
         order = [{"parallel": [f"cli:{p}:{stage}" for p in cli] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
+    dispatch_status = "degraded" if fallback_reasons else "normal"
+    if not web and not cli:
+        dispatch_status = "pause-no-eligible-resource"
     return {"stage": stage, "host": host, "web": web, "cli": cli, "off": off,
+            "resource_observation": resource_observation,
+            "fallback_reasons": fallback_reasons,
+            "fallback_skip_reasons": fallback_skip_reasons,
+            "resource_excluded": resource_excluded, "resource_unknown": resource_unknown,
+            "dispatch_status": dispatch_status,
             "excluded_self": HOST_SELF_ARM[host], "order": [o for o in order if any(o.values()) or "after" in o],
             "max_rounds": c["review"]["max_rounds"].get(stage),
             "critical_drift_into_review_verdict": True,
@@ -467,7 +610,8 @@ def dispatch_plan(pol: dict, stage: str, host: str) -> dict:
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話"}
 
 
-def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude") -> str | None:
+def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude",
+                       resource_observation: dict | None = None, run_id: str | None = None) -> str | None:
     """web_seat.py 派發前的機械檢查；回 None＝放行，否則回拒絕原因（呼叫端錯，不降級）。
     受政策管制的席位必須帶 stage；--command 只對該階段的允許形態放行（drift-hunt 視同 drift_hunt）。"""
     if seat not in WEB_PROVIDERS:
@@ -476,7 +620,14 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
     if not pol["council"]["seats"][seat]["enabled"]:
         return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
-    ok = list(dispatch_plan(pol, stage, host)["web"].get(seat, {}).get("commands", []))
+    if pol["council"]["dispatch"][seat][stage] == "fallback" and resource_observation is not None:
+        if resource_observation.get("policy_run_id") != run_id:
+            return "fallback resource observation 與 dispatch policy-run-id 不一致"
+        if resource_observation.get("hard_pauses"):
+            return "Council 同一 policy run 已有 PAUSE／blocked 記錄，不得改走 fallback"
+    if resource_observation is None and pol["council"]["dispatch"][seat][stage] == "fallback":
+        resource_observation = live_resource_observation()
+    ok = list(dispatch_plan(pol, stage, host, resource_observation)["web"].get(seat, {}).get("commands", []))
     if "review+drift_hunt" in ok and stage in ("plan", "ship"):
         ok += ["review", "drift_hunt"]  # 合併派發部分 INCOMPLETE 後的單項重派（council-web-v1.md）。已知限制：web_seat 不驗前次派發狀態，所以「確實是缺項重派」是技能層規則，程式只擋 merged 以外的形態
     command = norm_command(command)
@@ -620,7 +771,7 @@ def self_check() -> int:
     def cli(*args, env=None, raw=False):
         if args[0] == "dispatch-plan" and "--host" not in args and not raw:
             args = (*args, "--host", "claude")
-        e = {**os.environ, **(env or {})}
+        e = {**os.environ, "SLE_POLICY_STATIC_RESOURCES": "1", **(env or {})}
         p = subprocess.run([sys.executable, str(Path(__file__)), *args], capture_output=True, text=True, encoding="utf-8", env=e)
         return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None)
     with tempfile.TemporaryDirectory() as td:
@@ -779,6 +930,42 @@ def self_check() -> int:
         assert check_web_dispatch(pol2, "chatgpt", "review+drift_hunt", False, "ship") is None
         pol2["council"]["seats"]["chatgpt"]["enabled"] = False
         assert check_web_dispatch(pol2, "chatgpt", "review", False, "review")
+        unknown_resources = {"cli": {"codex": {"status": "unknown"}, "gemini": {"status": "unknown"},
+                                     "claude": {"status": "unknown"}},
+                             "web": {"chatgpt": {"bridge_status": "unknown"}}}
+        assert not dispatch_plan(pol, "plan", "claude", unknown_resources)["web"].get("gemini_web"), \
+            "資源狀態 unknown 不可觸發 fallback"
+        depleted_resources = copy.deepcopy(unknown_resources)
+        depleted_resources["cli"]["gemini"] = {"status": "exhausted", "remaining": 0}
+        depleted_resources["web"]["gemini_web"] = {"bridge_status": "ready"}
+        planned = dispatch_plan(pol, "plan", "claude", depleted_resources)
+        assert planned["web"]["gemini_web"]["commands"] == ["review+drift_hunt"] \
+            and planned["fallback_reasons"] == ["cli:gemini:exhausted"], planned
+        assert check_web_dispatch(pol, "gemini_web", "review+drift_hunt", False, "plan",
+                                  resource_observation=unknown_resources), "unknown 不可放行 fallback 派發"
+        assert check_web_dispatch(pol, "gemini_web", "review+drift_hunt", False, "plan",
+                                  resource_observation=depleted_resources) is None, "明確耗盡允許 Gemini Web fallback"
+        unknown_bridge = copy.deepcopy(depleted_resources)
+        unknown_bridge["web"]["gemini_web"] = {"bridge_status": "unknown"}
+        assert not dispatch_plan(pol, "plan", "claude", unknown_bridge)["web"].get("gemini_web"), \
+            "Gemini Web bridge unknown 不可當成 ready 派發"
+        disabled_fallback = copy.deepcopy(pol)
+        disabled_fallback["council"]["dispatch"]["gemini_web"]["plan"] = "off"
+        assert not dispatch_plan(disabled_fallback, "plan", "claude", depleted_resources)["web"].get("gemini_web"), \
+            "政策明確 off 優先於資源 fallback"
+        paused_resources = copy.deepcopy(depleted_resources)
+        paused_resources["hard_pauses"] = ["cli:claude:pause"]
+        paused = dispatch_plan(pol, "plan", "claude", paused_resources)
+        assert paused["dispatch_status"] == "PAUSE" and not paused["web"] and not paused["cli"], \
+            "真正 PAUSE 不得以 Gemini Web fallback 繞過"
+        council_logs = proj / ".rsx" / "run" / "council"
+        council_logs.mkdir(parents=True, exist_ok=True)
+        (council_logs / "log.gemini.jsonl").write_text(
+            json.dumps({"policy_run_id": "same-run", "command": "review", "status": "transport_fail"}) + "\n"
+            + json.dumps({"policy_run_id": "old-run", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
+        observed_failure, observed_pause = _run_resource_events(proj, "same-run", "review")
+        assert observed_failure.get("gemini", {}).get("status") == "transport_fail" and not observed_pause, \
+            "只讀取同 policy run 的 resource failure，不能讓舊 PAUSE 串帳"
     print("sle_policy self-check OK")
     return 0
 
@@ -883,7 +1070,8 @@ def main(argv=None) -> int:
             out({"key": a.key, "effective": _get(r["policy"], a.key), "from": r["provenance"].get(a.key, "defaults"),
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
-            p = dispatch_plan(r["policy"], a.stage, a.host or "")
+            observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage)
+            p = dispatch_plan(r["policy"], a.stage, a.host or "", observation)
             p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]
             out(p); return 0
         if a.cmd == "git-check":

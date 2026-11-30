@@ -99,6 +99,7 @@ block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -110,6 +111,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 
 # 政策層要在 council_arms 載入前就知道 --cwd／--policy-run-id（鎖定值）；--self-check 一律用隔離的預設政策，不吃使用者覆寫
@@ -3864,9 +3866,10 @@ def _self_check() -> int:
             _day.mkdir(parents=True)
             _now = time.time()
 
-            def _rollout(*rls: object) -> None:
+            def _rollout(*rls: object, timestamp: float | None = None) -> None:
+                event_ts = datetime.fromtimestamp(_now if timestamp is None else timestamp, timezone.utc).isoformat()
                 _lines = ['not json "rate_limits"', json.dumps({"payload": None, "x": '"rate_limits"'})]
-                _lines += [json.dumps({"payload": {"rate_limits": r}}) for r in rls]
+                _lines += [json.dumps({"timestamp": event_ts, "payload": {"rate_limits": r}}) for r in rls]
                 (_day / "rollout-a.jsonl").write_text("\n".join(_lines), encoding="utf-8")
 
             council_arms._safe_home = lambda: _td
@@ -3879,11 +3882,24 @@ def _self_check() -> int:
             assert council_arms._quota_codex()["remaining"] == 0.6, "101b：resets_at 已過的視窗視為重置、不留死鎖"
             _rollout({"primary": {"used_percent": "40"}}, {"primary": None})
             assert council_arms._quota_codex()["remaining"] is None, "101c：型別壞的快照＝unknown、不崩"
+            _rollout({"primary": {"used_percent": 40, "resets_at": _now + 999}},
+                     timestamp=_now - council_arms._MAX_CODEX_QUOTA_AGE_S - 1)
+            _stale = _day / "rollout-a.jsonl"
+            _q = council_arms._quota_codex()
+            assert _q["remaining"] is None and _q["age_s"] > council_arms._MAX_CODEX_QUOTA_AGE_S, \
+                f"101c2：超過五分鐘的快照必須 unknown，got {_q}"
+            _rollout({"primary": {"used_percent": 40, "resets_at": _now + 999}})
+            os.utime(_stale, (_now - 1000, _now - 1000))
+            assert council_arms._quota_codex()["remaining"] == 0.6, "101c3：新鮮快照仍可用"
 
         council_arms._resolve_trusted_binary = lambda name, env_path=None: "agy"
 
+        _probe_timeout = []
         def _fake_agy(out: str):
-            council_arms.subprocess.run = lambda *a_, **k_: _types.SimpleNamespace(stdout=out)
+            def _run_agy(*a_, **k_):
+                _probe_timeout.append(k_.get("timeout"))
+                return _types.SimpleNamespace(stdout=out)
+            council_arms.subprocess.run = _run_agy
 
         for _bad in ("[]", "null", '{"command":null}', '{"command":{"data":{"groups":"x"}}}', "oops"):
             _fake_agy(_bad)
@@ -3894,6 +3910,13 @@ def _self_check() -> int:
             {"buckets": None}, "zz"]}}}))
         _g = council_arms._quota_agy()["groups"]
         assert _g[0]["remaining"] == 0.5 and _g[1]["remaining"] is None, f"101e：disabled 不算、缺欄位不崩，got {_g}"
+        assert _probe_timeout and set(_probe_timeout) == {council_arms._QUOTA_PROBE_TIMEOUT_S}, \
+            f"101e2：額度探測必須使用短逾時，got {_probe_timeout}"
+        council_arms.subprocess.run = lambda *a_, **k_: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(a_[0], k_["timeout"]))
+        _timed_out = council_arms._quota_agy()
+        assert _timed_out.get("remaining") is None and "timed out" in _timed_out.get("note", "").lower(), \
+            f"101e3：慢探測必須回 unknown 並結束，got {_timed_out}"
     finally:
         council_arms._safe_home, council_arms._resolve_trusted_binary = _sh, _rb
         council_arms.subprocess.run, council_arms.CODEX_CLI_EFFORT = _run, _cl
@@ -4449,8 +4472,13 @@ def main() -> int:
     if a.self_check:
         return _self_check()
     if a.quota:
-        _rep = council_arms.quota_report()
-        _rep["models"] = council_arms.models_report()
+        # These read-only reports launch independent local agy probes; overlap them to
+        # avoid serial CLI startup latency while keeping every value freshly observed.
+        with ThreadPoolExecutor(max_workers=2) as _pool:
+            _quota_future = _pool.submit(council_arms.quota_report)
+            _models_future = _pool.submit(council_arms.models_report)
+            _rep = _quota_future.result()
+            _rep["models"] = _models_future.result()
         _rep["tiers"] = council_arms.tiers_report()
         print(json.dumps(_rep, ensure_ascii=False, indent=2))
         return EXIT_OK

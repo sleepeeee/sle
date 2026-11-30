@@ -94,13 +94,13 @@ gemini 依題目難度明指模型。所有 `gemini-*` 共用 Gemini Models 一�
 python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 ```
 
-唯讀、不花額度、約 1–3 秒，印 JSON。每臂（agy 是每個額度群組）一筆 `remaining`（0–1）與 `suggest`：
+唯讀、不花推論額度，印 JSON。agy 額度與模型清單探測各自最多等 8 秒，超時回 unknown／未確認，不以舊快取代替。每臂（agy 是每個額度群組）一筆 `remaining`（0–1）與 `suggest`：
 - `by-difficulty`：照上面的難度選 `--tier easy|normal|hard`。Gemini 池低於 saver 門檻時此建議變 `saver`。
 - `saver`（codex／gemini 剩餘低於 saver 門檻；claude 額度腳本查不到，要省時自己判斷）：帶 `--tier saver`（各臂實際值見 `--quota` 的 `tiers`）。**題目是 `easy` 就維持 `easy`**。Gemini 的 Gemini Models 池低於 saver 門檻時，用 `--difficulty` 派的非 easy 題由程式自動轉 saver（Claude and GPT models 池低不算）。
 - `exhausted`（≈0%）：這一組別用，換同臂別的群組（見下）。
 - `unknown`（查不到，claude 目前一律如此）：照難度，不當成沒額度。claude 臂的額度主代理可用 `get_usage` 工具自己查。
 
-來源與限制：codex 讀本機最新 session 的快照，取 primary／secondary 兩個視窗較緊的，視窗的 `resets_at` 已過就視為已重置（附 `age_s`，是上次用 codex 時的值，過舊就當參考）；agy 用 `agy -p "/quota" --output-format json`（在 **Git Bash 手打要加 `MSYS_NO_PATHCONV=1`**，否則 `/quota` 被改成 `C:/Program Files/Git/quota` 當一般文字送給模型）。
+來源與限制：codex 讀本機最新 session 的快照，取 primary／secondary 兩個視窗較緊的，視窗的 `resets_at` 已過就視為已重置；快照年齡超過 5 分鐘或時間異常回 unknown。agy 用 `agy -p "/quota" --output-format json`（在 **Git Bash 手打要加 `MSYS_NO_PATHCONV=1`**，否則 `/quota` 被改成 `C:/Program Files/Git/quota` 當一般文字送給模型）。
 
 **agy 的額度分兩個互相獨立的群組**：Gemini Models（所有 `gemini-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組；同一群組內的模型共用額度，所以同池換模型沒有意義。Gemini 席位先依難度選首選，已耗盡或撞額度牆才換其他群組；需要明指時用 `--model <代號>`（代號用 `agy models` 查）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」。**兩種開車情形都同源**：Claude 開車時它與主駕駛同源、不算獨立視角，不得當作異質席位放行依據；Codex 開車時另一席本來就是 claude 臂（sonnet），gemini 席退到 claude 後備就成了**雙席皆 Claude 家族**，同樣須標明「雙席同源」、不得宣稱異質雙臂，並做共享盲點自問、在交接揭露。
 
@@ -140,18 +140,18 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 
 prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--prompt-limit` 調整），超過回 exit 3；gemini 臂另有 16000 字元預檢（prompt 走命令列參數，撞作業系統長度限制），muse 不放寬這一條。
 
-## 第三席：網頁席位（ChatGPT，依政策派）
+## 網頁席位（ChatGPT／Gemini Web，依政策派）
 
-第三個審查席，**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；預設派發，詳見 [policy.md](policy.md)）；review／drift-hunt／muse 都適用。它**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層是各席位自己的 `scripts/<seat>_seat.py`；現行唯一的網頁席位是 ChatGPT（`chatgpt_seat.py`，外掛「SLE Council Reviewer」，協議 `sle-council-web/v1`，經使用者的 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）。席位名單的唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`（`WEB_SEATS` 的順序＝多個席位被同時指定時的派發順序）；`--arm` 選項、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀它，所以技能與本節**不點名 provider**：新增、替換或移除網頁席位＝改登記表一行加一支 `<seat>_seat.py`，其他不用動（自檢以虛構席位經共同入口走完派發→收回→log→下游認得來驗）。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。Gemini Web 預設採政策 `fallback` 模式：`dispatch-plan` 每輪讀最新可得的 Codex／Gemini CLI 額度和網頁橋接狀態，只有非自審 CLI 明確耗盡／本輪失敗、ChatGPT 橋接明確不可用，且 Gemini Web bridge probe ready 時才列入；unknown 不當成 available 或 exhausted。CLI 派發失敗後，必須用相同 `--policy-run-id` 重跑 `dispatch-plan` 才能讓它讀到本輪 log 並更新備援名單。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>`，`web` 有該席位就派、在 `off` 就不派，**不是必要席**（`required` 預設 false）——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push --purpose snapshot --cwd <被審專案>` 回 `allow:false`（政策或專案 Git 策略不允許推送）——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 看哪些席位 `ready`（只代表橋接程式在；是否已登入網頁要實派才知道），不 ready 的視同不可用（走降級，不是故障排除）。
+**何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>`，`web` 有該席位就派、在 `off` 就不派，**不是必要席**（`required` 預設 false）——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push --purpose snapshot --cwd <被審專案>` 回 `allow:false`（政策或專案 Git 策略不允許推送）——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 同時輸出舊欄位 `ready` 及 `resource_status=ready|unavailable|unknown`：`ready` 只代表本機橋接可回應，不代表已登入或實際模型可派；timeout、壞回應或探測異常是 `unknown`，不得當成耗盡或可用，重試/重新探測後再決策。`unavailable` 只表示席位探測明確回報未就緒或 adapter 缺失。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
 ```
-python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage <plan|ship|review|drift_hunt|muse> [--policy-run-id <id>] --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
+python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage <plan|ship|review|drift_hunt|muse> --policy-host <claude|codex|gemini|agy> [--policy-run-id <id>] --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
   --command review|drift_hunt|review+drift_hunt|muse [--continue-from <前一個 dispatch_id> [--ack-human]] --target-repo <owner/name> --head-sha <40碼> [--base-sha <40碼>] --sle-sha <40碼> \
   --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
   [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>]

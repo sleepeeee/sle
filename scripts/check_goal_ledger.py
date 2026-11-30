@@ -81,6 +81,8 @@ import time
 import re
 import sys
 import unicodedata
+import uuid
+from contextlib import contextmanager
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -107,6 +109,275 @@ FALLBACK_WINDOW = timedelta(hours=3)  # 補位要對得上同席位在這段時�
 SEATS = 2  # 每一關、每一個 command 都要的席位下限（使用者 2026-11-08 拍板：每關加起來兩席，不逐題）
 MODEL_UNKNOWN_FB = "模型未知（補位紀錄未記主駕駛）"
 MODEL_UNKNOWN_LOG = "模型未知（log 未記型號）"
+LEDGER_V2 = "sle-goal-ledger/v2"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_EVENT_ID = re.compile(r"[0-9a-f]{32}")
+
+
+@contextmanager
+def _ledger_lock(run: Path):
+    """Lock ledger read/append transactions; a damaged or unavailable lock fails closed."""
+    run.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = run.with_name(f".{run.name}.ledger.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            for _ in range(100):
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            for _ in range(100):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+        if not locked:
+            raise OSError("ledger lock timeout")
+        yield
+    finally:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _append_unlocked(run: Path, rec: dict) -> None:
+    with (run / "ledger.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _v2_manifest_digest(manifest: dict) -> str:
+    raw = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _v2_admission_problems(run: Path, rec: dict, at: datetime) -> list[str]:
+    path = rec.get("admission_artifact")
+    digest = rec.get("admission_artifact_sha256")
+    if not isinstance(path, str) or not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        return ["v2 start 缺 caller-observed admission artifact"]
+    artifact = Path(path)
+    root = (run.parent.parent / "run" / "council").resolve()
+    try:
+        if root not in artifact.resolve().parents or not artifact.is_file() or _sha(artifact) != digest:
+            return ["v2 admission artifact 不在 Council 記錄目錄或 sha 不符"]
+        obj = json.loads(artifact.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ["v2 admission artifact 無法讀取"]
+    if not isinstance(obj, dict) or obj.get("schema") != "sle-run-admission/v1":
+        return ["v2 admission artifact schema unknown"]
+    problems = []
+    for key in ("run_id", "project_id", "policy_digest"):
+        if obj.get(key) != rec.get(key):
+            problems.append(f"v2 admission artifact {key} 與 start 不符")
+    if obj.get("status") != "admitted":
+        problems.append("v2 start admission 未確認可開始")
+    resource = obj.get("resource_observation")
+    if not isinstance(resource, dict) or resource.get("status") != "available":
+        problems.append("v2 start 外部資源狀態非確定可用")
+    else:
+        try:
+            if _ts(resource["observed_at"]) > at or _ts(resource["fresh_until"]) <= at:
+                problems.append("v2 start 資源觀測 unknown 或已過期")
+        except (KeyError, ValueError, TypeError):
+            problems.append("v2 start 資源觀測時間缺失或無效")
+    qualifications = obj.get("seat_qualifications")
+    if not isinstance(qualifications, list) or not any(
+            isinstance(q, dict) and q.get("source") and q.get("model_family")
+            and q.get("evidence_level") == "runtime_attested" for q in qualifications):
+        problems.append("v2 start 缺一個來源與模型家族均可核驗的合格席位")
+    return problems
+
+
+def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
+    """Return the persisted Council event that backs a direct-seat artifact claim."""
+    source_id = artifact.get("source_event_id")
+    if not isinstance(source_id, str) or not source_id:
+        return None
+    for path in council_root.glob("log*.jsonl"):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("event_id") != source_id:
+                continue
+            expected_command = {"drift": "drift_hunt", "drift_hunt": "drift_hunt"}.get(
+                artifact.get("kind"), artifact.get("kind"))
+            if (row.get("dispatch_id") == artifact.get("dispatch_id")
+                    and artifact.get("reply_id") in (row.get("reply_id"), row.get("shared_reply"))
+                    and row.get("source") == artifact.get("source")
+                    and (not isinstance(row.get("reviewer"), dict)
+                         or not row["reviewer"].get("context_id")
+                         or row["reviewer"].get("context_id") == artifact.get("context_id"))
+                    and row.get("command") in (expected_command, "review+drift_hunt")):
+                return row
+            return None
+    return None
+
+
+def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: datetime | None = None,
+                      upper: datetime | None = None, required_parents: set[str] | None = None) -> list[str]:
+    """Cross-check direct-seat claims against a persisted caller-observed runtime artifact."""
+    problems: list[str] = []
+    policy_check_time = upper or datetime.now(timezone.utc)
+    seen_dispatch: set[str] = set()
+    seen_reply: set[str] = set()
+    seen_report: set[str] = set()
+    seen_context: set[str] = set()
+    run_id = start.get("run_id")
+    project_id = start.get("project_id")
+    for event in events:
+        label = str(event.get("event_id", "?"))
+        if event.get("run_id") != run_id or not run_id:
+            problems.append(f"{label}: run 身分不符或未鎖定")
+        if event.get("project_id") != project_id or not project_id:
+            problems.append(f"{label}: project 身分不符或未鎖定")
+        if event.get("occurred_at") is None or event.get("completed_at") is None:
+            problems.append(f"{label}: 缺外部派發／完成時間")
+            continue
+        try:
+            occurred, completed = _ts(event["occurred_at"]), _ts(event["completed_at"])
+            if completed < occurred or (lower is not None and occurred < lower) or (upper is not None and completed > upper):
+                problems.append(f"{label}: 派發／回程時間不符合階段界線")
+        except (ValueError, TypeError):
+            problems.append(f"{label}: 外部事件時間無法解析")
+            continue
+        for key, seen, reason in (("dispatch_id", seen_dispatch, "重複派發"),
+                                  ("reply_id", seen_reply, "重複回程"),
+                                  ("report_sha256", seen_report, "重複報告"),
+                                  ("context_id", seen_context, "重複 context")):
+            value = event.get(key)
+            if not isinstance(value, str) or not value:
+                problems.append(f"{label}: 缺 {key}")
+            elif value in seen:
+                problems.append(f"{label}: {reason} {value}")
+            else:
+                seen.add(value)
+        manifest = event.get("evidence_manifest")
+        if not isinstance(manifest, dict) or not manifest:
+            problems.append(f"{label}: 缺階段 evidence manifest")
+        else:
+            if event.get("evidence_manifest_sha256") != _v2_manifest_digest(manifest):
+                problems.append(f"{label}: evidence manifest digest 不符")
+            for name, digest in manifest.items():
+                path = Path(name)
+                try:
+                    matches = isinstance(digest, str) and bool(_SHA256.fullmatch(digest)) and path.is_file() and _sha(path) == digest
+                except OSError:
+                    matches = False
+                if not matches:
+                    problems.append(f"{label}: evidence manifest 過期或檔案缺失 {path.name}")
+        report = event.get("report")
+        report_sha = event.get("report_sha256")
+        if not isinstance(report, str) or not isinstance(report_sha, str) or not _SHA256.fullmatch(report_sha):
+            problems.append(f"{label}: 缺報告路徑或 sha256")
+        else:
+            report_path = Path(report)
+            try:
+                report_matches = report_path.is_file() and _sha(report_path) == report_sha
+            except OSError:
+                report_matches = False
+            if not report_matches:
+                problems.append(f"{label}: 報告缺失或 sha256 不符")
+        causes = event.get("causation_ids")
+        if not isinstance(event.get("source_event_id"), str) or not event["source_event_id"] or not isinstance(causes, list) or not causes:
+            problems.append(f"{label}: 缺來源事件或因果 parent，順序為 unknown")
+        else:
+            expected = {event["source_event_id"], *(required_parents or set())}
+            if not expected.issubset(set(causes)):
+                problems.append(f"{label}: causation_ids 未連結派發來源與階段 parent")
+        if event.get("blind") is not True or event.get("prior_seat_exposure") is not False:
+            problems.append(f"{label}: 獨立盲審狀態缺失或已接觸其他席位結果")
+        artifact = event.get("runtime_artifact")
+        artifact_sha = event.get("runtime_artifact_sha256")
+        council_root = (run.parent.parent / "run" / "council").resolve()
+        if _runtime_source_event(council_root, event) is None:
+            problems.append(f"{label}: source_event_id 無法連回相同派發／回程的 Council runtime log")
+        if not isinstance(artifact, str) or not isinstance(artifact_sha, str) or not _SHA256.fullmatch(artifact_sha):
+            problems.append(f"{label}: 缺 caller-observed runtime artifact")
+            continue
+        artifact_path = Path(artifact)
+        try:
+            if council_root not in artifact_path.resolve().parents:
+                problems.append(f"{label}: runtime artifact 不在本專案 Council 記錄目錄")
+                continue
+            if not artifact_path.is_file() or _sha(artifact_path) != artifact_sha:
+                problems.append(f"{label}: runtime artifact 缺失或 sha256 不符")
+                continue
+            observed = json.loads(artifact_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            problems.append(f"{label}: runtime artifact 無法讀取")
+            continue
+        if not isinstance(observed, dict) or observed.get("schema") != "sle-seat-runtime/v1":
+            problems.append(f"{label}: runtime artifact schema 未知")
+            continue
+        for key in ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id",
+                    "model_family", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
+                    "completed_at", "report", "report_sha256", "evidence_manifest_sha256", "policy_digest",
+                    "round_policy_digest", "causation_ids", "blind", "prior_seat_exposure", "model_evidence_level",
+                    "authorization", "resource_observation", "unresolved_blocking_findings"):
+            if observed.get(key) != event.get(key):
+                problems.append(f"{label}: runtime artifact 與席位憑據的 {key} 不一致")
+        if observed.get("model_evidence_level") != "runtime_attested" or not observed.get("source") or not observed.get("model_family"):
+            problems.append(f"{label}: 來源／模型身份等級 unknown 或僅席位自報")
+        if event.get("policy_digest") != start.get("policy_digest"):
+            problems.append(f"{label}: dispatch policy digest 不符 start 鎖")
+        auth = observed.get("authorization")
+        resource = observed.get("resource_observation")
+        if not isinstance(auth, dict) or auth.get("status") != "ok":
+            problems.append(f"{label}: 授權狀態非有效")
+        elif isinstance(auth.get("expires_at"), str):
+            try:
+                if _ts(auth["expires_at"]) <= policy_check_time:
+                    problems.append(f"{label}: 授權於 freeze 前過期")
+            except (ValueError, TypeError):
+                problems.append(f"{label}: 授權到期時間 unknown")
+        else:
+            problems.append(f"{label}: 授權缺 expires_at，當下有效性 unknown")
+        if not isinstance(resource, dict) or resource.get("status") not in ("available", "degraded_allowed"):
+            problems.append(f"{label}: 資源觀測 unknown 或不可用")
+        elif not isinstance(resource.get("observed_at"), str):
+            problems.append(f"{label}: 資源觀測缺時間")
+        else:
+            try:
+                if _ts(resource["observed_at"]) > policy_check_time:
+                    problems.append(f"{label}: 資源觀測晚於 freeze")
+            except (ValueError, TypeError):
+                problems.append(f"{label}: 資源觀測時間 unknown")
+        if isinstance(resource, dict) and isinstance(resource.get("fresh_until"), str):
+            try:
+                if _ts(resource["fresh_until"]) <= policy_check_time:
+                    problems.append(f"{label}: 資源觀測已過期")
+            except (ValueError, TypeError):
+                problems.append(f"{label}: 資源觀測 freshness unknown")
+        elif isinstance(resource, dict):
+            problems.append(f"{label}: 資源觀測缺 fresh_until")
+        findings = observed.get("unresolved_blocking_findings")
+        if not isinstance(findings, list):
+            problems.append(f"{label}: 結構化 blocking finding 狀態缺失")
+        elif findings:
+            problems.append(f"{label}: 尚有未解除 blocking finding")
+    return problems
 
 
 def _ts(s: str) -> datetime:
@@ -160,6 +431,9 @@ def _ledger(run: Path) -> list[dict]:
     if not p.exists():
         return []
     out = []
+    v2_started = False
+    event_ids: set[str] = set()
+    last_seq = 0
     for i, x in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
         if not x.strip():
             continue
@@ -170,11 +444,67 @@ def _ledger(run: Path) -> list[dict]:
             if ev == "start":
                 if "questions" in r:  # 已無人讀，只在帶的時候保持可解析
                     int(r["questions"])
+                if "ledger_schema" in r:
+                    if r["ledger_schema"] != LEDGER_V2:
+                        raise ValueError
+                    v2_started = True
+                    _v2_event_header(r, last_seq, event_ids)
+                    last_seq = r["event_seq"]
+                    for key in ("run_id", "project_id", "contract_floor_digest", "policy_digest",
+                                "initial_manifest_digest", "admission_artifact", "admission_artifact_sha256"):
+                        if not isinstance(r.get(key), str) or not r[key]:
+                            raise ValueError
+                    if any(not _SHA256.fullmatch(r[key]) for key in
+                           ("contract_floor_digest", "policy_digest", "initial_manifest_digest", "admission_artifact_sha256")):
+                        raise ValueError
+                    initial_manifest = r.get("initial_evidence_manifest")
+                    if (not isinstance(initial_manifest, dict) or not initial_manifest
+                            or _v2_manifest_digest(initial_manifest) != r["initial_manifest_digest"]):
+                        raise ValueError
+                    if any(not Path(name).is_absolute() or not isinstance(digest, str)
+                           or not _SHA256.fullmatch(digest) for name, digest in initial_manifest.items()):
+                        raise ValueError
             elif ev == "freeze":
                 if not isinstance(r["files"], dict):
                     raise TypeError
                 if "label" in r:
                     str(r["label"])
+                if r.get("ledger_schema") == LEDGER_V2:
+                    if not v2_started:
+                        raise ValueError
+                    _v2_event_header(r, last_seq, event_ids)
+                    last_seq = r["event_seq"]
+                    if not isinstance(r.get("causation_ids"), list):
+                        raise ValueError
+                elif v2_started and not any(x.get("event") == "freeze" for x in out):
+                    raise ValueError
+            elif ev == "direct-seat":
+                if not v2_started or r.get("ledger_schema") != LEDGER_V2:
+                    raise ValueError
+                _v2_event_header(r, last_seq, event_ids)
+                last_seq = r["event_seq"]
+                for key in ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id",
+                            "model_family", "context_id", "dispatch_id", "reply_id", "source_event_id",
+                            "occurred_at", "completed_at", "report", "report_sha256", "evidence_manifest_sha256",
+                            "policy_digest", "round_policy_digest", "runtime_artifact", "runtime_artifact_sha256",
+                            "model_evidence_level"):
+                    if not isinstance(r.get(key), str) or not r[key]:
+                        raise ValueError
+                if r["kind"] not in ("muse", "review", "drift") or r["stage"] not in ("design", "conclusion", "close"):
+                    raise ValueError
+                if (not _SHA256.fullmatch(r["report_sha256"]) or not _SHA256.fullmatch(r["evidence_manifest_sha256"])
+                        or not _SHA256.fullmatch(r["runtime_artifact_sha256"]) or not _SHA256.fullmatch(r["policy_digest"])
+                        or not _SHA256.fullmatch(r["round_policy_digest"])):
+                    raise ValueError
+                if not isinstance(r.get("evidence_manifest"), dict) or not isinstance(r.get("causation_ids"), list):
+                    raise ValueError
+                if any(not Path(name).is_absolute() or not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+                       for name, digest in r["evidence_manifest"].items()):
+                    raise ValueError
+                _ts(r["occurred_at"]), _ts(r["completed_at"])
+                if (not isinstance(r.get("authorization"), dict) or not isinstance(r.get("resource_observation"), dict)
+                        or not isinstance(r.get("unresolved_blocking_findings"), list)):
+                    raise ValueError
             elif ev == "fallback":
                 str(r["kind"]), str(r["seat"]), str(r["file"]), str(r["sha"])
                 if "label" in r:
@@ -183,6 +513,13 @@ def _ledger(run: Path) -> list[dict]:
                 if not isinstance(r["files"], dict):
                     raise TypeError
                 str(r["report"]), str(r["report_sha"])
+                if r.get("ledger_schema") == LEDGER_V2:
+                    if not v2_started:
+                        raise ValueError
+                    _v2_event_header(r, last_seq, event_ids)
+                    last_seq = r["event_seq"]
+                    if not isinstance(r.get("causation_ids"), list) or not isinstance(r.get("finding_dispositions"), dict):
+                        raise ValueError
             else:
                 raise ValueError
         except (ValueError, KeyError, TypeError):
@@ -192,10 +529,130 @@ def _ledger(run: Path) -> list[dict]:
     return out
 
 
+def _v2_event_header(rec: dict, last_seq: int, event_ids: set[str]) -> None:
+    if rec.get("ledger_schema") != LEDGER_V2 or not _EVENT_ID.fullmatch(str(rec.get("event_id", ""))):
+        raise ValueError
+    if rec["event_id"] in event_ids or not isinstance(rec.get("event_seq"), int) or rec["event_seq"] <= last_seq:
+        raise ValueError
+    if not isinstance(rec.get("observed_at"), str):
+        raise ValueError
+    _ts(rec["observed_at"])
+    event_ids.add(rec["event_id"])
+
+
 def _append(run: Path, rec: dict) -> None:
     run.mkdir(parents=True, exist_ok=True)
-    with (run / "ledger.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with _ledger_lock(run):
+        _append_unlocked(run, rec)
+
+
+def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime) -> list[str]:
+    starts = [r for r in led if r["event"] == "start"]
+    if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
+        return []
+    start = starts[0]
+    events = [r for r in led if r["event"] == "direct-seat" and r.get("stage") == "design"]
+    blockers = _v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
+    blockers.extend(_v2_admission_problems(run, start, freeze_ts))
+    for name, digest in start["initial_evidence_manifest"].items():
+        path = Path(name)
+        try:
+            current = path.is_file() and _sha(path) == digest
+        except OSError:
+            current = False
+        if not current:
+            blockers.append(f"start evidence manifest 過期或檔案缺失 {path.name}")
+    if not events:
+        blockers.append("缺少已核驗的 direct-seat 派發／回程憑據")
+    eligible = [event for event in events if not _v2_seat_problems(
+        run, start, [event], upper=freeze_ts, required_parents={start["event_id"]})]
+    for kind in ("muse", "review", "drift"):
+        rows = [e for e in eligible if e.get("kind") == kind and e.get("stage") == "design"]
+        seats = {e.get("seat_id") for e in rows}
+        families = {e.get("model_family") for e in rows}
+        if len(seats) < SEATS or len(families) < SEATS:
+            blockers.append(f"{kind}: 合格異質直接席位 {min(len(seats), len(families))}/{SEATS}")
+    return blockers
+
+
+def _v2_stage_gate(run: Path, led: list[dict]) -> list[str]:
+    """Apply one source-linked stage order to design, conclusion, close and final-check events."""
+    starts = [r for r in led if r["event"] == "start"]
+    if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
+        return []
+    start = starts[0]
+    blockers = _v2_admission_problems(run, start, datetime.now(timezone.utc))
+    freezes = [r for r in led if r["event"] == "freeze" and r.get("ledger_schema") == LEDGER_V2]
+    finals = [r for r in led if r["event"] == "final-check" and r.get("ledger_schema") == LEDGER_V2]
+    seats = [r for r in led if r["event"] == "direct-seat"]
+    if len(freezes) != 1:
+        return blockers + ["v2 必須恰有一筆首次 freeze"]
+    freeze = freezes[0]
+    final = min(finals, key=lambda r: _ts(r["ts"])) if finals else None
+    blockers = list(blockers)
+    if any(r.get("stage") == "design" and r.get("event_seq", 0) > freeze.get("event_seq", 0) for r in seats):
+        blockers.append("freeze 後才持久登記第一關席位憑據")
+
+    def valid_rows(stage: str, kind: str, lower: datetime | None, upper: datetime | None,
+                   parents: set[str], seq_after: int, seq_before: int | None) -> list[dict]:
+        rows = [r for r in seats if r.get("stage") == stage and r.get("kind") == kind
+                and r.get("event_seq", 0) > seq_after
+                and (seq_before is None or r.get("event_seq", 0) < seq_before)]
+        for row in rows:
+            blockers.extend(_v2_seat_problems(run, start, [row], lower=lower, upper=upper,
+                                              required_parents=parents))
+        return [r for r in rows if not _v2_seat_problems(run, start, [r], lower=lower, upper=upper,
+                                                        required_parents=parents)]
+
+    design: dict[str, list[dict]] = {}
+    for kind in ("muse", "review", "drift"):
+        design[kind] = valid_rows("design", kind, None, _ts(freeze["ts"]),
+                                  {start["event_id"]}, start["event_seq"], freeze["event_seq"])
+        ids = {r["seat_id"] for r in design[kind]}
+        families = {r["model_family"] for r in design[kind]}
+        if len(ids) < SEATS or len(families) < SEATS:
+            blockers.append(f"v2 第一關 {kind} 合格異質席位 {min(len(ids), len(families))}/{SEATS}")
+    design_ids = {r["event_id"] for rows in design.values() for r in rows}
+    if not design_ids.issubset(set(freeze.get("causation_ids", []))):
+        blockers.append("v2 freeze 未連結全部已持久化的第一關席位憑據")
+
+    conclusion = valid_rows("conclusion", "review", _ts(freeze["ts"]),
+                            _ts(final["ts"]) if final else None, {freeze["event_id"]},
+                            freeze["event_seq"], final.get("event_seq") if final else None)
+    c_seats, c_families = {r["seat_id"] for r in conclusion}, {r["model_family"] for r in conclusion}
+    if len(c_seats) < SEATS or len(c_families) < SEATS:
+        blockers.append(f"v2 第二關 review 合格異質席位 {min(len(c_seats), len(c_families))}/{SEATS}")
+    conclusion_ids = {r["event_id"] for r in conclusion}
+    if not conclusion:
+        return blockers + ["v2 尚無 freeze 後 conclusion review"]
+    close_lower = max(_ts(r["completed_at"]) for r in conclusion)
+    close = valid_rows("close", "drift", close_lower, _ts(final["ts"]) if final else None,
+                       {freeze["event_id"], *conclusion_ids}, max(r["event_seq"] for r in conclusion),
+                       final.get("event_seq") if final else None)
+    close_seats, close_families = {r["seat_id"] for r in close}, {r["model_family"] for r in close}
+    if len(close_seats) < SEATS or len(close_families) < SEATS:
+        blockers.append(f"v2 第三關 drift-hunt 合格異質席位 {min(len(close_seats), len(close_families))}/{SEATS}")
+    if not final:
+        return blockers + ["v2 尚無 final-check 登記"]
+    close_ids = {r["event_id"] for r in close}
+    if (final.get("event_seq", 0) <= max((r["event_seq"] for r in close), default=0)
+            or not close_ids.issubset(set(final.get("causation_ids", [])))):
+        blockers.append("v2 final-check 未在收尾審查後登記或缺少因果 parent")
+    for event in finals:
+        if not isinstance(event.get("files"), dict) or not event.get("finding_dispositions"):
+            blockers.append("v2 final-check 缺 manifest 或結構化 finding disposition")
+        for finding_id, disposition in (event.get("finding_dispositions") or {}).items():
+            if not isinstance(disposition, dict) or str(disposition.get("status", "")).casefold() in {
+                    "open", "unresolved", "blocking"}:
+                blockers.append(f"v2 final-check 有未解阻塞 finding：{finding_id}")
+        for name, digest in event.get("files", {}).items():
+            path = Path(name)
+            try:
+                if not path.is_file() or _sha(path) != digest:
+                    blockers.append(f"v2 final-check 交付物缺失或 sha 不符：{path.name}")
+            except OSError:
+                blockers.append(f"v2 final-check 交付物無法讀取：{path.name}")
+    return list(dict.fromkeys(blockers))
 
 
 def _session_tag() -> str:
@@ -979,6 +1436,33 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     if not starts:
         return False, "LEDGER FAIL 沒有 start 紀錄"
     start = _ts(starts[0]["ts"])
+    if starts[0].get("ledger_schema") == LEDGER_V2:
+        bad = _v2_stage_gate(run, led)
+        for freeze in freezes:
+            for name, digest in freeze["files"].items():
+                path = Path(name)
+                try:
+                    if not path.is_file() or _sha(path) != digest:
+                        bad.append(f"凍結證據變更或缺失：{path.name}")
+                except OSError:
+                    bad.append(f"凍結證據無法讀取：{path.name}")
+        for final in finals:
+            report = Path(final["report"])
+            try:
+                if not report.is_file() or _sha(report) != final["report_sha"]:
+                    bad.append(f"v2 終驗報告缺失或 sha 不符：{report.name}")
+            except OSError:
+                bad.append(f"v2 終驗報告無法讀取：{report.name}")
+        disclosed: list[str] = []
+        fourth_listed, fourth_n = _fourth_gate(cwd, run, finals, bad, disclosed)
+        first = min(freezes, key=lambda r: _ts(r["ts"])) if freezes else None
+        state = "LEDGER PASS" if not bad and first and finals else "LEDGER FAIL"
+        lines = [f"{state}｜v2 source-linked gate：{'三關與 final-check 已核對' if not bad else '有阻擋項'}",
+                 f"v2 start：run={starts[0]['run_id']} schema={LEDGER_V2} policy={starts[0]['policy_digest'][:12]}",
+                 f"v2 direct-seat events={sum(r['event'] == 'direct-seat' for r in led)} freeze={len(freezes)} final-check={len(finals)}",
+                 *[f"阻擋：{x}" for x in dict.fromkeys(bad)],
+                 f"第四關假說與契約旁證：觸發卡 {fourth_n} 張；待驗 {len(fourth_listed)} 項"]
+        return state == "LEDGER PASS", "\n".join(lines)
     recs, cnt, fb_lines = _collect(cwd, start, [r for r in led if r["event"] == "fallback"],
                                    starts[0].get("session", ""), starts[0].get("goal", ""))
     muse, rev, drift = (recs.get(k, []) for k in ("muse", "review", "drift"))
@@ -1230,6 +1714,174 @@ def _self_check() -> int:
                                     "command": rec.get("command")}) + "\n")
                 f.write(json.dumps(rec) + "\n")
         return run, cwd, gold, final
+
+    def direct_scene(root: Path, defect: str = "") -> tuple[Path, Path, Path]:
+        """Build caller-observed v2 runtime artifacts in an isolated temporary project."""
+        project = root / "project"
+        run = project / ".rsx" / "run" / "goal-v2"
+        council = project / ".rsx" / "run" / "council" / "direct-seat"
+        council.mkdir(parents=True)
+        gold = project / "criteria.md"
+        gold.parent.mkdir(parents=True, exist_ok=True)
+        gold.write_text("固定判準\n", encoding="utf-8")
+        now = datetime.now(timezone.utc)
+        start_id = uuid.uuid4().hex
+        policy_digest = hashlib.sha256(b"policy").hexdigest()
+        manifest = {str(gold.resolve()): _sha(gold)}
+        admission = {"schema": "sle-run-admission/v1", "status": "admitted", "run_id": "v2-run-1",
+                     "project_id": str(project.resolve()), "policy_digest": policy_digest,
+                     "resource_observation": {"status": "available", "observed_at": now.isoformat(),
+                                              "fresh_until": (now + timedelta(hours=1)).isoformat()},
+                     "seat_qualifications": [{"source": "school-agent-runtime", "model_family": "qwen",
+                                              "evidence_level": "runtime_attested"}]}
+        admission_path = council / "admission.json"
+        admission_path.write_text(json.dumps(admission, ensure_ascii=False), encoding="utf-8")
+        assert main(["start", "--run", str(run), "--ledger-schema", "v2", "--run-id", "v2-run-1",
+                     "--project-id", str(project.resolve()), "--contract-floor-digest", hashlib.sha256(b"floor").hexdigest(),
+                     "--policy-digest", policy_digest, "--initial-evidence", str(gold),
+                     "--admission-artifact", str(admission_path)]) == 0, "v2 self-check fixture 建立 run 應走正式 start API"
+        start_id = _ledger(run)[0]["event_id"]
+        records = []
+        for kind in ("muse", "review", "drift"):
+            for index, (seat, source, model, family) in enumerate((
+                    ("school-agent", "school-agent-runtime", "qwen-edu", "qwen"),
+                    ("chatgpt-web", "chatgpt-web", "gpt-6.2", "openai")), 1):
+                if defect == "same-family":
+                    family = "qwen"
+                seq = len(records) + 2
+                event_id = uuid.uuid4().hex
+                context_id, dispatch_id, reply_id = (f"ctx-{kind}-{index}", f"dispatch-{kind}-{index}", f"reply-{kind}-{index}")
+                report = project / f"{kind}-{index}.md"
+                report.write_text(f"獨立審查 {kind} {index}\n", encoding="utf-8")
+                evidence_sha = _v2_manifest_digest(manifest)
+                source_event = f"runtime-event-{kind}-{index}"
+                event = {"event": "direct-seat", "ts": now.isoformat(), "ledger_schema": LEDGER_V2, "event_id": event_id,
+                         "event_seq": seq, "observed_at": now.isoformat(), "run_id": "v2-run-1",
+                         "project_id": str(project.resolve()), "stage": "design", "kind": kind,
+                         "seat_id": seat, "source": source, "model_id": model, "model_family": family,
+                         "context_id": context_id, "dispatch_id": dispatch_id, "reply_id": reply_id,
+                         "source_event_id": source_event, "occurred_at": (now - timedelta(seconds=30)).isoformat(),
+                         "completed_at": (now - timedelta(seconds=10)).isoformat(),
+                         "causation_ids": [start_id, source_event], "evidence_manifest": manifest,
+                         "evidence_manifest_sha256": evidence_sha, "report": str(report.resolve()),
+                         "report_sha256": _sha(report), "policy_digest": policy_digest,
+                         "round_policy_digest": hashlib.sha256(f"round-{kind}".encode()).hexdigest(),
+                         "authorization": {"status": "ok", "expires_at": (now + timedelta(hours=1)).isoformat()},
+                         "resource_observation": {"status": "available", "observed_at": now.isoformat(),
+                                                  "fresh_until": (now + timedelta(hours=1)).isoformat()},
+                         "blind": True, "prior_seat_exposure": False,
+                         "model_evidence_level": "runtime_attested", "unresolved_blocking_findings": []}
+                if defect != "missing-source-event":
+                    log_path = council.parent / f"log.{seat}.jsonl"
+                    log_dispatch_id = "wrong-dispatch" if defect == "mismatched-source-event" else dispatch_id
+                    with log_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"event_id": source_event, "arm": seat, "source": source,
+                                                "command": "drift_hunt" if kind == "drift" else kind,
+                                                "dispatch_id": log_dispatch_id, "reply_id": reply_id,
+                                                "status": "ok", "outcome": "COMPLETE",
+                                                "reviewer": {"context_id": context_id}}, ensure_ascii=False) + "\n")
+                if defect == "duplicate-context" and kind == "review" and index == 1:
+                    event["context_id"] = records[0]["context_id"]
+                if defect == "bad-manifest-digest" and not records:
+                    event["evidence_manifest_sha256"] = "0" * 64
+                if defect == "resource-stale":
+                    event["resource_observation"]["fresh_until"] = (now - timedelta(seconds=1)).isoformat()
+                if defect == "auth-expired":
+                    event["authorization"]["expires_at"] = (now - timedelta(seconds=1)).isoformat()
+                artifact = {k: v for k, v in event.items() if k not in ("event", "ledger_schema", "event_seq", "observed_at")}
+                artifact.update(schema="sle-seat-runtime/v1", model_evidence_level="runtime_attested",
+                                unresolved_blocking_findings=[])
+                if defect == "unresolved-blocker" and not records:
+                    artifact["unresolved_blocking_findings"] = ["finding-1"]
+                    event["unresolved_blocking_findings"] = ["finding-1"]
+                if defect == "unknown-model" and not records:
+                    artifact["model_evidence_level"] = "self-reported"
+                    event["model_evidence_level"] = "self-reported"
+                artifact_path = council / f"{event_id}.json"
+                artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+                event.update(runtime_artifact=str(artifact_path.resolve()), runtime_artifact_sha256=_sha(artifact_path))
+                if defect == "cross-run" and not records:
+                    event["run_id"] = "other-run"
+                    artifact["run_id"] = "other-run"
+                    artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+                    event["runtime_artifact_sha256"] = _sha(artifact_path)
+                if defect == "duplicate-report" and records and kind == "review" and index == 1:
+                    event["report"] = records[0]["report"]
+                    event["report_sha256"] = records[0]["report_sha256"]
+                    artifact["report"] = event["report"]
+                    artifact["report_sha256"] = event["report_sha256"]
+                    artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+                    event["runtime_artifact_sha256"] = _sha(artifact_path)
+                if defect == "late-reply" and not records:
+                    event["completed_at"] = (now + timedelta(minutes=1)).isoformat()
+                    artifact["completed_at"] = event["completed_at"]
+                    artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+                    event["runtime_artifact_sha256"] = _sha(artifact_path)
+                record_code = main(["record-seat", "--run", str(run), "--artifact", str(artifact_path)])
+                if defect in ("cross-run",) and not records:
+                    assert record_code == 2, "record-seat 不得接受跨 run artifact"
+                elif defect in ("missing-source-event", "mismatched-source-event") and not records:
+                    assert record_code == 2, "record-seat 不得接受沒有相同派發／回程的 Council runtime log"
+                elif defect in ("duplicate-context", "duplicate-report") and kind == "review" and index == 1:
+                    assert record_code == 2, "record-seat 不得接受重複 context/report"
+                else:
+                    assert record_code == 0, f"合規 runtime artifact 應可追加：{defect}/{kind}/{index}"
+                    records.append(_ledger(run)[-1])
+        if defect == "stale-manifest":
+            gold.write_text("事後改動判準\n", encoding="utf-8")
+        return run, project, gold
+
+    with tempfile.TemporaryDirectory() as d:
+        run, project, gold = direct_scene(Path(d) / "positive")
+        parsed = _ledger(run)
+        assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
+        assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
+        assert main(["freeze", "--run", str(run), "--label", "v2 criteria", str(gold)]) == 0, "v2 正向：合格 direct-seat 首次 freeze"
+        frozen = _ledger(run)
+        assert len([r for r in frozen if r["event"] == "freeze"]) == 1, "v2 正向：freeze 原子登記"
+        freeze_rec = next(r for r in frozen if r["event"] == "freeze")
+        late = dict(next(r for r in reversed(frozen) if r["event"] == "direct-seat"))
+        late["event_id"], late["event_seq"], late["observed_at"], late["ts"] = (
+            uuid.uuid4().hex, freeze_rec["event_seq"] + 1, _now(), _now())
+        late["context_id"], late["dispatch_id"], late["reply_id"] = "ctx-late-0001", "dispatch-late-01", "reply-late-001"
+        late["source_event_id"] = "runtime-event-late-001"
+        late["causation_ids"] = [frozen[0]["event_id"], late["source_event_id"]]
+        late_report = project / "late-report.md"
+        late_report.write_text("Late report\n", encoding="utf-8")
+        late["report"], late["report_sha256"] = str(late_report.resolve()), _sha(late_report)
+        source_artifact = json.loads(Path(next(r for r in frozen if r["event"] == "direct-seat")["runtime_artifact"]).read_text(encoding="utf-8"))
+        for key in ("event_id", "context_id", "dispatch_id", "reply_id", "source_event_id", "causation_ids", "report", "report_sha256"):
+            source_artifact[key] = late[key]
+        late_artifact = project / ".rsx" / "run" / "council" / "direct-seat" / f"{late['event_id']}.json"
+        late_artifact.write_text(json.dumps(source_artifact, ensure_ascii=False), encoding="utf-8")
+        late["runtime_artifact"], late["runtime_artifact_sha256"] = str(late_artifact.resolve()), _sha(late_artifact)
+        _append(run, late)
+        ok_, out_ = check(run, project)
+        assert not ok_ and "freeze 後才持久登記" in out_ and "v2" in out_, (
+            "v2 正向：帳本不得退回 legacy timestamp gate 假 PASS；凍結後不得回填較早 occurred_at")
+        for defect in ("unknown-model", "cross-run", "duplicate-report", "duplicate-context", "missing-source-event", "mismatched-source-event", "late-reply",
+                       "stale-manifest", "bad-manifest-digest", "same-family", "unresolved-blocker",
+                       "resource-stale", "auth-expired"):
+            bad_run, _, bad_gold = direct_scene(Path(d) / defect, defect)
+            original = (bad_run / "ledger.jsonl").read_bytes()
+            code = main(["freeze", "--run", str(bad_run), "--label", "invalid v2", str(bad_gold)])
+            assert code == 2, f"v2 負例 {defect}: 無效憑據必須拒絕首次 freeze"
+            assert (bad_run / "ledger.jsonl").read_bytes() == original, f"v2 負例 {defect}: 拒絕時 ledger 零寫入"
+
+    # A4 隔離回放：重現舊帳本只計 GPT Web、沒有同名 CLI failure 時子代理補位無效。
+    # 這只回放 _collect 記帳規則，不讀寫任何真實科研帳本，也不代表 v2 E2E。
+    with tempfile.TemporaryDirectory() as d:
+        cwd = Path(d)
+        council = cwd / ".rsx" / "run" / "council"
+        council.mkdir(parents=True)
+        web = {"ts": _now(), "command": "review", "status": "ok", "model": "gpt-6.2"}
+        (council / "log.chatgpt.jsonl").write_text(json.dumps(web) + "\n", encoding="utf-8")
+        report = cwd / "independent-child.md"
+        report.write_text("independent child review\n", encoding="utf-8")
+        fallback = {"ts": _now(), "kind": "review", "seat": "claude", "file": str(report), "sha": _sha(report)}
+        rows, counts, _ = _collect(cwd, datetime.now(timezone.utc) - timedelta(minutes=1), [fallback])
+        assert {r[2] for r in rows.get("review", [])} == {"chatgpt"} and counts["補位無效"] == 1, (
+            "A4 隔離回放應只計 GPT Web，沒有同席 CLI failure 的子代理補位須無效")
 
     # 變更歸屬：同一對話、同一時間窗，派發明指 --change 的 goal 才算本線；舊紀錄（無 change）照舊
     with tempfile.TemporaryDirectory() as d:
@@ -5821,6 +6473,16 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--questions", type=int, help="選填：本輪題數，只寫進帳檔給人讀，帳本不對它做任何判定")
     p.add_argument("--session", help="選填：本 goal 的對話標記（預設取環境的 session id）；派發沒帶 --change 時，查帳只算這個標記派的席位")
+    p.add_argument("--ledger-schema", choices=("v2",), help="建立新版 run；需同時提供 run/project/floor/policy、初始證據與准入 artifact")
+    p.add_argument("--run-id")
+    p.add_argument("--project-id")
+    p.add_argument("--contract-floor-digest")
+    p.add_argument("--policy-digest")
+    p.add_argument("--initial-evidence", nargs="+", type=Path)
+    p.add_argument("--admission-artifact", type=Path)
+    p = sub.add_parser("record-seat", help="只追加 caller-observed runtime artifact 的 v2 席位憑據")
+    run_arg(p)
+    p.add_argument("--artifact", required=True, type=Path, help="Council 記錄目錄內既存的 sle-seat-runtime/v1 artifact")
     p = sub.add_parser("freeze", help="凍結判定標準（開跑前），記每個檔案的 sha256")
     run_arg(p)
     p.add_argument("--label", help="選填：人讀的備忘（例：預登記 v1）；帳本不解析內容、不做任何判定")
@@ -5836,6 +6498,7 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--report", required=True, type=Path, help="終驗報告檔；帳本只記 sha256，不讀內容")
     p.add_argument("--final", required=True, nargs="+", type=Path, help="交付檔（可給資料夾）")
+    p.add_argument("--finding-dispositions", type=Path, help="v2 必填：結構化 finding 處置 JSON")
     p = sub.add_parser("check", help="核帳：第一行 LEDGER PASS／FAIL，其後逐行印人能讀的清單")
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
@@ -5942,7 +6605,98 @@ def main(argv: list[str] | None = None) -> int:
             return led, 2
         return led, 0
 
+    if ns.cmd == "record-seat":
+        try:
+            with _ledger_lock(ns.run):
+                led = _ledger(ns.run)
+                start = next((r for r in led if r["event"] == "start"), None)
+                if not start or start.get("ledger_schema") != LEDGER_V2:
+                    print("[record-seat 拒絕] 只接受已建立 v2 的 run。", file=sys.stderr)
+                    return 2
+                artifact_path = ns.artifact.resolve()
+                council_root = (ns.run.parent.parent / "run" / "council").resolve()
+                if council_root not in artifact_path.parents or not artifact_path.is_file():
+                    print("[record-seat 拒絕] runtime artifact 必須位於本專案 Council 記錄目錄。", file=sys.stderr)
+                    return 2
+                artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+                if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
+                    print("[record-seat 拒絕] runtime artifact schema unknown。", file=sys.stderr)
+                    return 2
+                fields = ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id", "model_family",
+                          "model_evidence_level", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
+                          "completed_at", "causation_ids", "evidence_manifest", "evidence_manifest_sha256", "report",
+                          "report_sha256", "policy_digest", "round_policy_digest", "authorization", "resource_observation",
+                          "blind", "prior_seat_exposure", "unresolved_blocking_findings")
+                missing = [key for key in fields if key not in artifact]
+                if missing or artifact.get("run_id") != start.get("run_id") or artifact.get("project_id") != start.get("project_id"):
+                    print("[record-seat 拒絕] artifact 缺欄或 project/run 身分不符：" + "、".join(missing), file=sys.stderr)
+                    return 2
+                if artifact.get("policy_digest") != start.get("policy_digest"):
+                    print("[record-seat 拒絕] artifact policy digest 與 start lock 不符。", file=sys.stderr)
+                    return 2
+                if _runtime_source_event(council_root, artifact) is None:
+                    print("[record-seat 拒絕] source_event_id 未連回相同派發／回程的 Council runtime log。", file=sys.stderr)
+                    return 2
+                for key in ("dispatch_id", "reply_id", "context_id", "report_sha256"):
+                    if any(r.get(key) == artifact.get(key) for r in led if r.get("event") == "direct-seat"):
+                        print(f"[record-seat 拒絕] 重複 {key}：{artifact.get(key)}", file=sys.stderr)
+                        return 2
+                rec = {key: artifact[key] for key in fields}
+                rec.update(event="direct-seat", ts=_now(), ledger_schema=LEDGER_V2,
+                           event_id=uuid.uuid4().hex, event_seq=max(r.get("event_seq", 0) for r in led) + 1,
+                           observed_at=_now(), runtime_artifact=str(artifact_path),
+                           runtime_artifact_sha256=_sha(artifact_path))
+                ns.run.mkdir(parents=True, exist_ok=True)
+                _append_unlocked(ns.run, rec)
+        except (OSError, ValueError, TypeError) as e:
+            print(f"[record-seat 拒絕] runtime artifact／帳本無法解析：{e}", file=sys.stderr)
+            return 2
+        print(f"direct-seat 憑據已追加：{rec['event_id']}（來源／模型資格仍由 gate 重驗）")
+        return 0
+
     if ns.cmd == "start":
+        if ns.ledger_schema == "v2":
+            required = (ns.run_id, ns.project_id, ns.contract_floor_digest, ns.policy_digest, ns.initial_evidence,
+                        ns.admission_artifact)
+            if not all(required) or not _SHA256.fullmatch(ns.contract_floor_digest or "") or not _SHA256.fullmatch(ns.policy_digest or ""):
+                print("[v2 start 缺件] run-id、project-id、兩個 digest、initial-evidence 與 admission-artifact 均必填。", file=sys.stderr)
+                return 2
+            initial_paths = [p.resolve() for p in _expand(ns.initial_evidence)]
+            if not initial_paths or _gone(initial_paths):
+                print("[v2 start 拒絕] initial-evidence 空白或檔案缺失。", file=sys.stderr)
+                return 2
+            admission_path = ns.admission_artifact.resolve()
+            council_root = (ns.run.parent.parent / "run" / "council").resolve()
+            if council_root not in admission_path.parents or not admission_path.is_file():
+                print("[v2 start 拒絕] admission artifact 必須是 Council 記錄目錄內的既存檔案。", file=sys.stderr)
+                return 2
+            manifest = {str(p): _sha(p) for p in initial_paths}
+            try:
+                with _ledger_lock(ns.run):
+                    led = _ledger(ns.run)
+                    if any(r["event"] == "start" for r in led):
+                        print("已開始，起點不變。")
+                        return 0
+                    now = _now()
+                    rec = {"event": "start", "ts": now, "goal": ns.run.name,
+                           "ledger_schema": LEDGER_V2, "event_id": uuid.uuid4().hex,
+                           "event_seq": 1, "observed_at": now, "run_id": ns.run_id,
+                           "project_id": ns.project_id, "contract_floor_digest": ns.contract_floor_digest,
+                           "policy_digest": ns.policy_digest, "initial_evidence_manifest": manifest,
+                           "initial_manifest_digest": _v2_manifest_digest(manifest),
+                           "admission_artifact": str(admission_path),
+                           "admission_artifact_sha256": _sha(admission_path)}
+                    blockers = _v2_admission_problems(ns.run, rec, _ts(now))
+                    if blockers:
+                        print("[v2 start 暫不准入] " + "；".join(blockers), file=sys.stderr)
+                        return 2
+                    ns.run.mkdir(parents=True, exist_ok=True)
+                    _append_unlocked(ns.run, rec)
+            except (OSError, ValueError) as e:
+                print(f"[v2 start 拒絕] 帳本／artifact 讀取或互斥失敗：{e}", file=sys.stderr)
+                return 2
+            print("v2 run start 已記錄；後續派發須引用此 run 與 policy lock。")
+            return 0
         try:
             led = _ledger(ns.run)
         except ValueError as e:
@@ -5961,29 +6715,45 @@ def main(argv: list[str] | None = None) -> int:
         print("起點已記。")
         return 0
     if ns.cmd == "freeze":
-        _, code = _need_start()
-        if code:
-            return code
-        paths = [p.resolve() for p in _expand(ns.paths)]
-        gone = _gone(paths)
-        if gone:
-            print(f"[凍結檔不存在] {'、'.join(str(p) for p in gone)}；凍結要逐檔都讀得到，路徑先在這裡確認。", file=sys.stderr)
+        try:
+            with _ledger_lock(ns.run):
+                led = _ledger(ns.run)
+                if not any(r["event"] == "start" for r in led):
+                    print("[沒先跑 start] 起點不明，登記無意義；先跑 start。", file=sys.stderr)
+                    return 2
+                paths = [p.resolve() for p in _expand(ns.paths)]
+                gone = _gone(paths)
+                if gone:
+                    print(f"[凍結檔不存在] {'、'.join(str(p) for p in gone)}；凍結要逐檔都讀得到，路徑先在這裡確認。", file=sys.stderr)
+                    return 2
+                runr = ns.run.resolve()
+                if any(p == runr or runr in p.parents for p in paths):
+                    print(f"[凍結檔越界] 不要把 {runr} 底下的檔列為凍結標準（帳本與逐條回覆表會一直變，凍結後必 FAIL）",
+                          file=sys.stderr)
+                    return 2
+                files = {str(p): _sha(p) for p in paths}
+                if not files:
+                    print("[凍結了空集合] 路徑給錯或資料夾是空的，這種帳沒有意義。", file=sys.stderr)
+                    return 2
+                now = _now()
+                start = next(r for r in led if r["event"] == "start")
+                if start.get("ledger_schema") == LEDGER_V2 and not any(r["event"] == "freeze" for r in led):
+                    blockers = _v2_first_freeze_blockers(ns.run, led, _ts(now))
+                    if blockers:
+                        print("[v2 首次 freeze 拒絕；帳本零寫入] " + "；".join(blockers), file=sys.stderr)
+                        return 2
+                rec = {"event": "freeze", "ts": now, "files": files}
+                if start.get("ledger_schema") == LEDGER_V2:
+                    rec.update(ledger_schema=LEDGER_V2, event_id=uuid.uuid4().hex,
+                               event_seq=max(r.get("event_seq", 0) for r in led) + 1, observed_at=_now(),
+                               causation_ids=[r["event_id"] for r in led
+                                              if r["event"] == "direct-seat" and r.get("stage") == "design"])
+                if ns.label:
+                    rec["label"] = ns.label
+                _append_unlocked(ns.run, rec)
+        except (OSError, ValueError) as e:
+            print(f"[凍結拒絕] 帳本讀取或互斥失敗：{e}", file=sys.stderr)
             return 2
-        # 與 final-check 的「交付檔越界」對稱：<run> 底下的檔（帳本本身、逐條回覆表）天生會一直變，把它凍結
-        # 起來等於自己把整本帳判死、而且救不回來（ship 第 2 輪 gemini M-1／漏洞 5A）。
-        runr = ns.run.resolve()
-        if any(p == runr or runr in p.parents for p in paths):
-            print(f"[凍結檔越界] 不要把 {runr} 底下的檔列為凍結標準（帳本與逐條回覆表會一直變，凍結後必 FAIL）",
-                  file=sys.stderr)
-            return 2
-        files = {str(p): _sha(p) for p in paths}
-        if not files:
-            print("[凍結了空集合] 路徑給錯或資料夾是空的，這種帳沒有意義。", file=sys.stderr)
-            return 2
-        rec = {"event": "freeze", "ts": _now(), "files": files}
-        if ns.label:
-            rec["label"] = ns.label
-        _append(ns.run, rec)
         print(f"凍結 {len(files)} 個檔（凍結後再改即 FAIL）。")
         return 0
     if ns.cmd == "fallback":
@@ -6033,8 +6803,35 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[交付檔越界] 不要把 {runr} 底下的檔列成交付檔（帳本會一直變；逐條回覆表會自動列入）", file=sys.stderr)
             return 2
         files = {str(p): _sha(p) for p in [disp] + [p for p in dict.fromkeys(paths) if p != disp]}
-        _append(ns.run, {"event": "final-check", "ts": _now(), "report": str(ns.report.resolve()),
-                         "report_sha": _sha(ns.report), "files": files})
+        try:
+            with _ledger_lock(ns.run):
+                led = _ledger(ns.run)
+                start = next((r for r in led if r["event"] == "start"), None)
+                rec = {"event": "final-check", "ts": _now(), "report": str(ns.report.resolve()),
+                       "report_sha": _sha(ns.report), "files": files}
+                if start and start.get("ledger_schema") == LEDGER_V2:
+                    if not ns.finding_dispositions or not ns.finding_dispositions.is_file():
+                        print("[v2 final-check 拒絕] 必須提供結構化 --finding-dispositions JSON。", file=sys.stderr)
+                        return 2
+                    findings = json.loads(ns.finding_dispositions.read_text(encoding="utf-8"))
+                    if not isinstance(findings, dict) or not findings or any(
+                            not isinstance(k, str) or not isinstance(v, dict) or not isinstance(v.get("status"), str)
+                            or not v["status"] for k, v in findings.items()):
+                        print("[v2 final-check 拒絕] finding disposition 必須是非空的 id→{status,...} JSON 物件。", file=sys.stderr)
+                        return 2
+                    blockers = [b for b in _v2_stage_gate(ns.run, led) if b != "v2 尚無 final-check 登記"]
+                    if blockers:
+                        print("[v2 final-check 拒絕] " + "；".join(blockers), file=sys.stderr)
+                        return 2
+                    close_ids = [r["event_id"] for r in led if r.get("event") == "direct-seat"
+                                 and r.get("stage") == "close" and r.get("kind") == "drift"]
+                    rec.update(ledger_schema=LEDGER_V2, event_id=uuid.uuid4().hex,
+                               event_seq=max(r.get("event_seq", 0) for r in led) + 1,
+                               observed_at=_now(), causation_ids=close_ids, finding_dispositions=findings)
+                _append_unlocked(ns.run, rec)
+        except (OSError, ValueError, TypeError) as e:
+            print(f"[終驗登記拒絕] 帳本互斥或輸入解析失敗：{e}", file=sys.stderr)
+            return 2
         print(f"已登記終驗：報告={ns.report.name} sha256={_sha(ns.report)[:7]} 交付檔={len(files)} 個（含逐條回覆表）"
               f"（帳本不讀報告內容，判定交給人與終驗子代理）")
         return 0

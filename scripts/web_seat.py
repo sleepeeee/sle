@@ -19,16 +19,42 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import council_shared
 import sle_policy
 
 HERE = Path(__file__).resolve().parent
+PROBE_TIMEOUT_S = 8
 
 
 def _script(seat: str) -> Path:
     return HERE / f"{seat}_seat.py"
+
+
+def _probe(script: Path) -> dict:
+    started = time.perf_counter()
+    try:
+        p = subprocess.run([sys.executable, str(script), "probe"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT_S)
+        data = json.loads(p.stdout.strip().splitlines()[-1])
+        if p.returncode == 0 and isinstance(data, dict) and data.get("ready") is True:
+            status, reason = "ready", None
+        elif p.returncode in (0, 3) and isinstance(data, dict) and data.get("ready") is False:
+            status, reason = "unavailable", data.get("reason") or "probe_not_ready"
+        else:
+            status, reason = "unknown", "probe_exit_or_payload_invalid"
+    except subprocess.TimeoutExpired:
+        status, reason = "unknown", "probe_timeout"
+    except (ValueError, IndexError, OSError, AttributeError):
+        status, reason = "unknown", "probe_error"
+    return {"status": status, "reason": reason,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
+
+
+def _ready(script: Path) -> bool:
+    return _probe(script)["status"] == "ready"
 
 
 def main(argv: list[str]) -> int:
@@ -39,15 +65,12 @@ def main(argv: list[str]) -> int:
     if argv[0] == "list":
         seats = []
         for seat in council_shared.WEB_SEATS:
-            script, ready = _script(seat), False
-            if script.is_file():
-                try:  # 一個席位的探測壞掉（崩潰、逾時、輸出不是 JSON）不能拖垮整份清單
-                    p = subprocess.run([sys.executable, str(script), "probe"], capture_output=True, text=True,
-                                       encoding="utf-8", errors="replace", timeout=60)
-                    ready = bool(json.loads(p.stdout.strip().splitlines()[-1]).get("ready"))
-                except (ValueError, IndexError, OSError, subprocess.TimeoutExpired, AttributeError):
-                    ready = False
-            seats.append({"seat": seat, "script": script.is_file(), "ready": ready})
+            script = _script(seat)
+            probe = _probe(script) if script.is_file() else {
+                "status": "unavailable", "reason": "adapter_missing", "elapsed_ms": 0}
+            seats.append({"seat": seat, "script": script.is_file(), "ready": probe["status"] == "ready",
+                          "resource_status": probe["status"], "probe_reason": probe["reason"],
+                          "probe_elapsed_ms": probe["elapsed_ms"]})
         print(json.dumps({"seats": seats}, ensure_ascii=False))
         return 0
     seat = argv[0]
@@ -63,6 +86,7 @@ def main(argv: list[str]) -> int:
     own = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     own.add_argument("--policy-run-id", default=None)
     own.add_argument("--policy-stage", default=None)
+    own.add_argument("--policy-host", choices=("claude", "codex", "gemini", "agy"), default=None)
     try:
         o, rest = own.parse_known_args(argv[1:])
     except (argparse.ArgumentError, SystemExit) as e:
@@ -79,6 +103,7 @@ def main(argv: list[str]) -> int:
             return 4
         why = None
         _res = None
+        _resources = None
         if seat in sle_policy.WEB_PROVIDERS:
             if o.policy_run_id is not None and not o.policy_run_id.strip():
                 why = "--policy-run-id 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）"
@@ -88,7 +113,19 @@ def main(argv: list[str]) -> int:
             try:
                 _res = sle_policy.resolve(d.cwd or ".", run_id=o.policy_run_id or None)  # 只解析一次：授權檢查與記進 log 的 sha 同一份
                 pol = _res["policy"]
-                why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None, o.policy_stage)
+                fallback_mode = (o.policy_stage in sle_policy.STAGES
+                                 and pol["council"]["dispatch"][seat][o.policy_stage] == "fallback")
+                if fallback_mode and not o.policy_host:
+                    why = "條件式 fallback 派發必須帶 --policy-host，依該宿主排除自審席"
+                if fallback_mode and o.policy_host:
+                    _resources = sle_policy.live_resource_observation(d.cwd, o.policy_run_id, o.policy_stage)
+                    _resources["decision"] = {"host": o.policy_host, "stage": o.policy_stage,
+                                               "policy_sha": _res["sha"], "policy_run_id": o.policy_run_id,
+                                               "fallback_reasons": sle_policy._fallback_trigger(_resources, o.policy_host)}
+                if not why:
+                    why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None,
+                                                        o.policy_stage, host=o.policy_host or "claude",
+                                                        resource_observation=_resources, run_id=o.policy_run_id)
             except sle_policy.PolicyError as e:
                 why = f"政策無法解析：{e}"
         if why:
@@ -100,6 +137,8 @@ def main(argv: list[str]) -> int:
         env.pop("SLE_POLICY_RUN_ID", None)  # 不繼承父行程殘留的 run-id；只記這次實際用的
         if o.policy_run_id:
             env["SLE_POLICY_RUN_ID"] = o.policy_run_id
+        if _resources is not None:
+            env["SLE_RESOURCE_OBSERVATION"] = json.dumps(_resources, ensure_ascii=False)
     return subprocess.call([sys.executable, str(_script(seat)), *rest], env=env)
 
 

@@ -48,6 +48,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import web_seat_core as _web_core
 
 PROTOCOL = "sle-council-web/v1"
 PLUGIN = "SLE Council Reviewer"
@@ -185,6 +186,18 @@ def _bridge_run_inner(argv: list[str], cwd: str, timeout_s: int) -> dict:
 
 
 bridge = _bridge_run  # self-check 以 fake 取代
+
+
+def _chatgpt_transport(argv: list[str], cwd: str, timeout_s: int) -> dict:
+    """ChatGPT's logged-in UI transport, injected into the shared lifecycle seam."""
+    return bridge(argv, cwd, timeout_s)
+
+
+TRANSPORT = _chatgpt_transport
+
+
+def _transport_call(argv: list[str], cwd: str, timeout_s: int) -> dict:
+    return _web_core.invoke_transport(TRANSPORT, argv, cwd, timeout_s)
 
 
 # ---------- 純函式：解析與驗證 ----------
@@ -551,68 +564,22 @@ def _norm(s: str) -> str:
 
 
 def cdir(cwd: Path) -> Path:
-    return cwd / ".rsx" / "run" / "council"
+    return _web_core.council_dir(cwd)
 
 
 def state_file(cwd: Path, did: str) -> Path:
-    if not DID.fullmatch(did or ""):
-        raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")
-    return cdir(cwd) / "web" / f"{did}.json"
+    return _web_core.state_path(cwd, did, SeatError)
 
 
 def load_state(cwd: Path, did: str) -> dict:
-    p = state_file(cwd, did)
-    if not p.is_file():
-        raise SeatError(f"找不到派發狀態：{p}")
-    for i in range(8):
-        try:
-            st = json.loads(p.read_text(encoding="utf-8"))
-            break
-        except PermissionError:
-            if i == 7:
-                raise
-            time.sleep(0.02 * (i + 1))
-    for k, v in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
-                 ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
-                 ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None),
-                 ("read_stats", {"read": 0, "r429": 0, "r5xx": 0, "timeout": 0, "waited_s": 0}), ("send_state", None),
-                 ("continues", None), ("successor", None), ("prior_collected", []), ("chain_bytes", None), ("replay_pending", False)):
-        st.setdefault(k, v)  # 向下相容：舊版程式建立的狀態檔沒有這些欄位（chain_bytes 缺值＝未知，不當 0）
-    if isinstance(st.get("log_pending"), dict):  # 舊版 log_pending 是單筆 dict：轉成 list，部署前已存檔的派發仍能補寫 log
-        st["log_pending"] = [st["log_pending"]]
-    if isinstance(st.get("finished"), str):  # 舊版 finished 是時間字串
-        st["finished"] = {"ts": st["finished"], "status": "unknown", "outcome": "", "phase": ""}
-    return st
-
+    return _web_core.read_state(cwd, did, SeatError)
 
 def create_state_exclusive(cwd: Path, st: dict) -> None:
-    """state 檔不存在才建立，且建出來就是完整內容（先寫暫存檔再 os.link：link 遇到已存在的目標會失敗，原子）。"""
-    p = state_file(cwd, st["request"]["dispatch_id"])
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + f".new-{uuid.uuid4().hex}")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
-    try:
-        os.link(tmp, p)
-    except FileExistsError:
-        raise SeatError(f"dispatch_id 已用過：{st['request']['dispatch_id']}（不可重用；要補證請用 supplement）")
-    finally:
-        tmp.unlink(missing_ok=True)
-
+    """Create a complete dispatch state atomically, refusing ID reuse."""
+    _web_core.create_state(cwd, st, SeatError)
 
 def save_state(cwd: Path, st: dict) -> None:
-    p = state_file(cwd, st["request"]["dispatch_id"])
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
-    for i in range(6):  # Windows：status 或殺毒軟體剛好開著目標檔時 replace 會被拒，短暫重試
-        try:
-            os.replace(tmp, p)
-            return
-        except PermissionError:
-            if i == 5:
-                raise
-            time.sleep(0.02 * (i + 1))
-
+    _web_core.write_state(cwd, st, SeatError)
 
 def session_tag() -> str:
     for k in ("SLE_SESSION_TAG", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
@@ -623,29 +590,9 @@ def session_tag() -> str:
 
 
 def _build_row(st: dict, _dup: int = 0, **fields) -> dict:
-    """組一列 log（尚未寫檔）。ts 的語意跟 CLI 臂一致＝派發時間（研究帳本用 ts+elapsed_s 當完成時間）；
-    --merge-log 以 ts 去重，所以同派發的列不能共用 ts：起始列用派發時間（合併派發的第二筆加 1 微秒），其餘列各減 N 微秒（N＝列序號）。"""
-    rq = st["request"]
-    base = datetime.fromisoformat(st["started"])
-    if fields.get("status") == "dispatch_start":
-        ts = base + timedelta(microseconds=_dup)
-    else:
-        st["row_n"] = st.get("row_n", 0) + 1
-        ts = base - timedelta(microseconds=st["row_n"])
-    rec = {"ts": ts.isoformat(), "started": st["started"], "arm": SEAT, "command": rq["command"],
-           **({"policy_sha": st["policy_sha"], "policy_run_id": st.get("policy_run_id")} if st.get("policy_sha") else {}),
-           "session": st.get("session", ""), "change": rq["change"], "round": rq["round"],
-           "dispatch_id": rq["dispatch_id"], "phase": st["expected_phase"], "conv_url": st.get("conv_url"),
-           "source": "chatgpt-web", **fields}
-    if rq.get("continuation"):
-        rec.update(continuation=True, prior_dispatch_id=rq.get("prior_dispatch_id"))
-    if fields.get("status") != "dispatch_start":
-        rec.setdefault("finished_at", now())
-        rs = st.get("read_stats") or {}
-        rec.setdefault("reads", rs.get("read", 0))
-        rec.setdefault("r429", rs.get("r429", 0))
-    return rec
-
+    """Build a log row with shared timestamp and provider identity rules."""
+    completed_at = now() if fields.get("status") != "dispatch_start" else ""
+    return _web_core.build_log_row(st, seat=SEAT, source="chatgpt-web", now=completed_at, duplicate=_dup, **fields)
 
 def _build_rows(st: dict, reply_id: str | None = None, comps: list | None = None, shared: bool | None = None, **fields) -> list[dict]:
     """合併派發按 component 各寫一筆（command 分別是 review、drift_hunt；ts 各異、終態列各帶真實 elapsed_s），
@@ -670,27 +617,8 @@ def _build_rows(st: dict, reply_id: str | None = None, comps: list | None = None
 
 
 def _flush_log(cwd: Path, st: dict) -> None:
-    """把 state 裡待寫的 log 列（list）補寫進 log.<seat>.jsonl（以 ts 去重，所以重做是冪等的）。"""
-    recs = st.get("log_pending")
-    if not recs:
-        return
-    d = cdir(cwd)
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / f"log.{SEAT}.jsonl"
-    seen = set()
-    for line in (p.read_text(encoding="utf-8").splitlines() if p.exists() else []):
-        try:
-            seen.add(json.loads(line).get("ts"))
-        except ValueError:
-            continue
-    with p.open("a", encoding="utf-8") as f:
-        for rec in recs:
-            if rec["ts"] not in seen:
-                seen.add(rec["ts"])
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    st["log_pending"] = None
-    save_state(cwd, st)
-
+    """Finish a pending provider log write idempotently."""
+    _web_core.flush_log(cwd, st, SEAT, save_state)
 
 def log_row(cwd: Path, st: dict, **fields) -> list[dict]:
     recs = _build_rows(st, **fields)
@@ -920,7 +848,7 @@ def _zero_stats() -> dict:
 def _read_call(st: dict, argv: list[str], timeout: int) -> tuple[dict, dict]:
     """每一次橋接 read 都走這裡：記 read_stats（不記橋接內部的 fetch），並依結果更新冷卻。"""
     t0 = time.time()
-    res = _clean(bridge(argv, st["bridge_cwd"], timeout))
+    res = _clean(_transport_call(argv, st["bridge_cwd"], timeout))
     rs = st.setdefault("read_stats", _zero_stats())
     rs["read"] += 1
     rs["waited_s"] = round(rs["waited_s"] + time.time() - t0, 3)
@@ -1232,7 +1160,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     st["send_state"], st["send_uncertain"] = "sending", True
     save_state(cwd, st)
     head = ["send", "--topic", st["topic"]] if xst else ["send", "--new", "--topic", topic]
-    res = _clean(bridge([*head, "--message", str(msg), *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
+    res = _clean(_transport_call([*head, "--message", str(msg), *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if res.get("status") == "error" and TRANSIENT.match(err) else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     if xst and res.get("status") == "human_input":  # 排在 conv_url 判斷之前：只認橋接回傳的 conv_url，不沿用 X 的；不送出、不留起始列
@@ -1277,7 +1205,7 @@ def _read_argv(st: dict, wait_min) -> list[str]:
 
 
 def _ack(st: dict, rid: str | None, ids: list[str]) -> bool:
-    res = bridge(["done", *_ref(st), "--reply-id", rid or "", "--human-ids", *ids], st["bridge_cwd"], 120)
+    res = _transport_call(["done", *_ref(st), "--reply-id", rid or "", "--human-ids", *ids], st["bridge_cwd"], 120)
     return res.get("status") == "ok"
 
 
@@ -1663,7 +1591,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     argv = ["send", *_ref(st), "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
-    res = _clean(bridge(argv, st["bridge_cwd"], 660))
+    res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
@@ -1703,42 +1631,9 @@ def _locked(cwd: Path, did: str):
 
 @contextlib.contextmanager
 def _lock_file(p: Path):
-    """用作業系統管理的跨行程鎖（Windows msvcrt.locking／POSIX flock），鎖綁在開著的檔案描述子上：持有者行程不論怎麼死，
-    作業系統都會釋放，所以沒有過期接手、沒有 pid 存活判定、沒有「判定與搬鎖之間被插隊」的競態（自製的鎖三輪審查都被構造出雙持有者）。
-    鎖檔本身不刪（刪除在 POSIX 上會讓兩個行程鎖到不同的 inode）。非阻塞，拿不到 yield False。"""
-    fd = os.open(p, os.O_CREAT | os.O_RDWR)
-    got = False
-    try:
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            got = True
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) not in (33,):
-                raise SeatEnvError(f"取鎖失敗（不是鎖衝突，可能是不支援鎖的檔案系統或權限）：{exc}")
-            got = False
-        if got:
-            try:  # 診斷用：把持有者 pid 寫在位元組 1 之後（位元組 0 是被鎖的那一格，Windows 上別人讀不到）
-                os.lseek(fd, 1, os.SEEK_SET)
-                os.write(fd, str(os.getpid()).encode().ljust(16))
-            except OSError:
-                pass
-        yield got
-    finally:
-        if got:
-            try:
-                if sys.platform == "win32":
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-        os.close(fd)
-
+    """Use the shared provider-neutral OS file lock."""
+    with _web_core.file_lock(p, SeatEnvError) as acquired:
+        yield acquired
 
 @contextlib.contextmanager
 def _tracking_bridge(cwd: Path, did: str):
@@ -1786,22 +1681,12 @@ def _tidy(cwd: Path) -> None:
 
 def _with_lock(fn):
     def run(a: argparse.Namespace) -> tuple[dict, int]:
-        if not Path(a.cwd).is_absolute():
-            raise SeatError("--cwd 必須是絕對路徑")
-        if not state_file(Path(a.cwd), a.dispatch_id).is_file():
-            raise SeatError(f"找不到派發狀態：{state_file(Path(a.cwd), a.dispatch_id)}")  # 先查再鎖：不為錯的 --cwd 建出 .rsx 目錄
-        with _locked(Path(a.cwd), a.dispatch_id) as ok:
-            if not ok:
-                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
-                        "holder_pid": _holder_pid(Path(a.cwd), a.dispatch_id)}, 3
-            pid = _orphan_bridge(Path(a.cwd), a.dispatch_id)
-            if pid:  # 上一個橋接行程可能還在跑：任何會呼叫橋接的操作都先別動（普通 collect 也會經由橋接改綁定檔、消費插話）
-                return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "orphan_bridge_still_running", "holder_pid": pid,
-                        "note": "上次被強殺時橋接行程可能還活著（pid＝-1 表示啟動中就被殺、pid 沒落地），可能還會送出訊息；先確認該 pid 真的是橋接行程（命令列含 gpt_consult／ego-browser，pid 可能被別的程式重用），確定它已不存在就刪掉 <id>.bridge，再重跑"}, 3
-            with _tracking_bridge(Path(a.cwd), a.dispatch_id):
-                return fn(a)
+        return _web_core.run_locked(a, error_type=SeatError, state_path_fn=state_file, lock=_locked,
+                                    holder_pid=_holder_pid, orphan=_orphan_bridge,
+                                    orphan_note="上次被強殺時橋接行程可能還活著（pid＝-1 表示啟動中就被殺、pid 沒落地），可能還會送出訊息；先確認該 pid 真的是橋接行程（命令列含 gpt_consult／ego-browser，pid 可能被別的程式重用），確定它已不存在就刪掉 <id>.bridge，再重跑",
+                                    tracking=_tracking_bridge,
+                                    handler=fn)
     return run
-
 
 def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     prep = _prep(a)  # 先驗證：沒推送、參數錯、cwd 不對都在這裡就停，不碰檔案系統
@@ -1809,12 +1694,8 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     why = cooldown_gate()  # 所有 dispatch 的 send 都過冷卻；在建 state、寫 X.successor、寫 dispatch_start 之前檢查，冷卻中什麼都不建
     if why:
         return _later(a.dispatch_id, why), 3
-    with _locked(cwd, a.dispatch_id) as ok:
-        if not ok:
-            return {"outcome": "BUSY", "dispatch_id": a.dispatch_id, "reason": "another_process_is_working_on_this_dispatch",
-                    "holder_pid": _holder_pid(cwd, a.dispatch_id)}, 3
-        with _tracking_bridge(cwd, a.dispatch_id):
-            return _send(a, prep)
+    return _web_core.run_dispatch(a, lock=_locked, holder_pid=_holder_pid,
+                                  tracking=_tracking_bridge, handler=lambda: _send(a, prep))
 
 
 cmd_collect = _with_lock(_collect)
@@ -1822,32 +1703,12 @@ cmd_supplement = _with_lock(_supplement)
 
 
 def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
-    rows = []
-    for p in sorted((cdir(Path(a.cwd)) / "web").glob("*.json")):
-        if p.name.endswith(".request.json"):
-            continue
-        try:
-            st = load_state(Path(a.cwd), p.stem)
-            fin = st.get("finished")
-            ss = send_state_of(st)
-            if not fin and ss == "intent":  # 唯讀推導：intent 且沒有行程持有鎖＝確定沒進橋接，顯示成 not_sent、不算 open（status 不改寫任何 state）
-                with _locked(Path(a.cwd), p.stem) as got:
-                    if got:
-                        ss, fin = "not_sent", {"status": "not_sent"}
-            state = (f"finished:{fin['status']}" if fin else "need_evidence" if st["awaiting"] == "evidence" else "pending")
-            if fin and (st.get("log_pending") or st.get("ack_pending")):
-                state = "unsettled"  # 終態已存但 log 或 ack 還沒補完：再 collect 一次補完
-            rows.append({"dispatch_id": p.stem, "command": st["request"]["command"], "phase": st["expected_phase"], "state": state,
-                         "ack_pending": bool(st.get("ack_pending")), "send_uncertain": st["send_uncertain"], "send_state": ss,
-                         "continues": st.get("continues"), "read_stats": st["read_stats"],
-                         "started": st["started"], "deadline_left_s": round(st["deadline"] - time.time())})
-        except Exception as exc:  # 壞檔、形狀不對（[]、null、缺欄位）都不能毒掉整份清單；它自己列為 corrupt（算 open）
-            rows.append({"dispatch_id": p.stem, "command": "?", "phase": "?", "state": "corrupt", "error": f"{type(exc).__name__}: {exc}"[:120]})
-    c = _cool_load()
+    cwd = Path(a.cwd)
+    rows, open_ids = _web_core.status_rows(cwd, load=load_state, send_state=send_state_of, lock=_locked)
+    cool = _cool_load()
     return {"outcome": "STATUS", "dispatches": rows,
-            "cooldown": {"next_read_at": _iso(_f(c["next_read_at"])) if _f(c.get("next_read_at")) else None, "transient_n": c.get("transient_n", 0)},
-            "open": [r["dispatch_id"] for r in rows if not r["state"].startswith("finished")]}, 0
-
+            "cooldown": {"next_read_at": _iso(_f(cool["next_read_at"])) if _f(cool.get("next_read_at")) else None,
+                         "transient_n": cool.get("transient_n", 0)}, "open": open_ids}, 0
 
 def cmd_probe(a: argparse.Namespace) -> tuple[dict, int]:
     b = find_bridge()
@@ -1872,6 +1733,31 @@ def _self_check() -> int:
     import council
     import council_stats
     import wait_council
+    _web_core.self_check()
+    import web_seat
+    from types import SimpleNamespace
+
+    _probe_run, _probe_timeout = web_seat.subprocess.run, []
+    try:
+        def _slow_probe(*args, **kwargs):
+            _probe_timeout.append(kwargs.get("timeout"))
+            raise web_seat.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        web_seat.subprocess.run = _slow_probe
+        assert web_seat._probe(Path("slow-seat"))["status"] == "unknown" and not web_seat._ready(Path("slow-seat")) \
+            and _probe_timeout == [web_seat.PROBE_TIMEOUT_S, web_seat.PROBE_TIMEOUT_S], \
+            f"web seat probe timeout must fail closed at {web_seat.PROBE_TIMEOUT_S}s: {_probe_timeout}"
+        web_seat.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=3, stdout='{"ready":true}')
+        assert web_seat._probe(Path("failed-seat"))["status"] == "unknown", "nonzero probe with ready-looking output is unknown"
+        web_seat.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=3, stdout='{"ready":false,"reason":"bridge_missing"}')
+        assert web_seat._probe(Path("missing-seat"))["status"] == "unavailable", "valid not-ready probe is unavailable"
+        for _invalid in ('{"ready":"false"}', '{"ready":1}', '{"ready":null}'):
+            web_seat.subprocess.run = lambda *args, _stdout=_invalid, **kwargs: SimpleNamespace(returncode=0, stdout=_stdout)
+            assert web_seat._probe(Path("invalid-seat"))["status"] == "unknown", f"non-boolean ready must stay unknown: {_invalid}"
+        web_seat.subprocess.run = lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout='{"ready":true}')
+        assert web_seat._probe(Path("healthy-seat"))["status"] == "ready" and web_seat._ready(Path("healthy-seat")), \
+            "successful probe JSON must remain usable"
+    finally:
+        web_seat.subprocess.run = _probe_run
 
     real_uniform0 = random.uniform
     cool_dir = tempfile.mkdtemp(prefix="sle-cool-")  # 冷卻檔一律指向暫存目錄：自檢不碰使用者的 ~/.chatgpt-consult
@@ -3837,8 +3723,9 @@ def _self_check() -> int:
         shutil.copytree(Path(__file__).parent, dst, ignore=shutil.ignore_patterns("__pycache__"))
         reg = dst / "council_shared.py"
         raw = reg.read_bytes()
-        assert b'WEB_SEATS = ("chatgpt",)' in raw, "5 登記表格式變了，這項測試要跟著改"
-        reg.write_bytes(raw.replace(b'WEB_SEATS = ("chatgpt",)', b'WEB_SEATS = ("chatgpt", "fakeseat")'))
+        registry_line = next((line for line in raw.splitlines() if line.startswith(b"WEB_SEATS = (")), None)
+        assert registry_line and b'"chatgpt"' in registry_line, "5 登記表格式變了，這項測試要跟著改"
+        reg.write_bytes(raw.replace(registry_line, registry_line[:-1] + b', "fakeseat")'))
         (dst / "fakeseat_seat.py").write_text(
             "import json, sys, pathlib, datetime\n"
             "cmd = sys.argv[1]\n"
@@ -3868,7 +3755,10 @@ def _self_check() -> int:
         assert sub(str(dst / "web_seat.py"), "nope", "dispatch").returncode == 4, "5 未登記的席位要拒絕（呼叫端錯，exit 4）"
         (dst / "fakeseat_seat.py").write_text("import sys\nif sys.argv[1] == 'probe':\n    raise SystemExit('boom')\n", encoding="utf-8")
         lst2 = json.loads(sub(str(dst / "web_seat.py"), "list").stdout)
-        assert {x["seat"]: x["ready"] for x in lst2["seats"]}.get("fakeseat") is False and len(lst2["seats"]) == 2, f"5 一席壞掉不能拖垮 list：{lst2}"
+        current = {x["seat"]: x["ready"] for x in lst2["seats"]}
+        assert current.get("fakeseat") is False and len(lst2["seats"]) == len(lst["seats"]) \
+            and all(current.get(seat) is True for seat in {x["seat"] for x in lst["seats"] if x["seat"] != "fakeseat"}), \
+            f"5 一席壞掉不能拖垮 list：{lst2}"
         tail = ("import sys;sys.path.insert(0, sys.argv[1]);from pathlib import Path;from datetime import *;import council, wait_council;"
                 "council._merge_log(Path(sys.argv[2]));"
                 "m,_=wait_council.scan(Path(sys.argv[2]), datetime.now(timezone.utc)-timedelta(minutes=5), 'review', ('fakeseat',), '');"
