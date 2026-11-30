@@ -973,12 +973,12 @@ def self_check() -> int:
             "真正 PAUSE 不得以 Gemini Web fallback 繞過"
         required_policy = copy.deepcopy(pol)
         required_policy["council"]["seats"]["chatgpt"]["required"] = True
-        muse_policy = copy.deepcopy(required_policy)
-        muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
-        assert dispatch_plan(muse_policy, "muse", "claude", unknown_resources)["dispatch_status"] != "PAUSE", \
-            "required Web 不得推翻合法的 Muse off 政策"
         healthy_resources = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS},
                              "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}}
+        muse_policy = copy.deepcopy(required_policy)
+        muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
+        assert dispatch_plan(muse_policy, "muse", "claude", healthy_resources)["dispatch_status"] == "normal", \
+            "required Web 不得推翻合法的 Muse off 政策"
         unavailable_required_resources = copy.deepcopy(healthy_resources)
         unavailable_required_resources["web"]["chatgpt"] = {"bridge_status": "unavailable"}
         unavailable_required = dispatch_plan(required_policy, "plan", "claude", unavailable_required_resources)
