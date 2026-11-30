@@ -648,13 +648,29 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
             if not m:
                 errs.append(f"{cur[:7]} 的 land 留痕沒有 base（舊版或手寫），無法確認前面的提交也經過 land；請重新 land")
                 break
-            if note.stdout.startswith("no-dist"):
-                # 兩側讀取同源之後，「有分發變更卻拿到 no-dist 留痕」只可能來自手寫、過期或錯基準的留痕，
-                # 那正是本守門要擋的東西，不能因為留痕存在就放行（第 8 輪審查 R8-C01 後半）。
-                errs.append(f"{cur[:7]} 的留痕宣稱「沒動可分發檔」，但 {(EMPTY_TREE if new_remote else remote)[:7]}..{cur[:7]} "
-                            f"實際動了 {files[0]} 等 {len(files)} 個；留痕與事實不符，請重新走 land")
+            seg = m.group(1)
+            # 判這一段的留痕符不符事實，要用**留痕自己的 base..cur**，不能一路拿遠端當基準
+            #（第 9 輪審查 R9-M02：多段 land 時，前一段動過分發檔、這一段合法 `no-dist`，
+            #  拿遠端比就會把合法留痕讀成「與事實不符」，正常發布鏈被拒，反而把人推向旁路推送）。
+            if seg == cur:
+                errs.append(f"{cur[:7]} 的 land 留痕 base 指向自己，無法界定這一段的範圍；請重新 land")
                 break
-            cur = m.group(1)
+            if git("merge-base", "--is-ancestor", seg, cur, cwd=cwd).returncode != 0:
+                errs.append(f"{cur[:7]} 的 land 留痕 base {seg[:7]} 不是它的祖先（手寫或錯基準的留痕）；請重新 land")
+                break
+            if note.stdout.startswith("no-dist"):
+                # 兩側讀取同源之後，「這一段有分發變更卻拿到 no-dist 留痕」只可能來自手寫、過期或錯基準的留痕，
+                # 那正是本守門要擋的東西，不能因為留痕存在就放行（第 8 輪審查 R8-C01 後半）。
+                seg_entries, seg_err = change_set(cwd, seg, cur)
+                if seg_err:  # 該段範圍查不了就不能放行：與外層同一規矩，查不了不能當成沒變更
+                    errs.append(f"無法比對 {seg[:7]}..{cur[:7]}（{seg_err}）；先 fetch 再推")
+                    break
+                seg_files = dist_entries(seg_entries)
+                if seg_files:
+                    errs.append(f"{cur[:7]} 的留痕宣稱「沒動可分發檔」，但 {seg[:7]}..{cur[:7]} "
+                                f"實際動了 {seg_files[0]} 等 {len(seg_files)} 個；留痕與事實不符，請重新走 land")
+                    break
+            cur = seg
         else:  # 鏈長超過上限（含 note 互指成環）：fail closed
             errs.append("land 留痕鏈超過 100 段或成環，無法確認；請重新 land")
     why = os.environ.get("SLE_ALLOW_UNLANDED_PUSH", "").strip()
@@ -900,6 +916,42 @@ def land_self_check() -> None:
         assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j：tip 有 note 但沒 base，不得遮住前面未 land 的 dist 提交"
         git("notes", "--ref=sle-land", "add", "-f", "-m", f"pin=fake; base={g('rev-parse', 'HEAD~1').stdout.strip()}", dtip, cwd=main)
         assert check_push([f"refs/heads/main {dtip} refs/heads/main {remote0}"], main), "L10j2：base 接到的下一段（evil）沒有留痕，仍要擋"
+        # L10m：多段 land 要兩個方向都驗（第 9 輪審查 R9-M02）。以前每段都拿「遠端」當比較基準，
+        # 於是前一段動過分發檔、後一段合法 `no-dist` 時，合法留痕會被讀成「與事實不符」，正常發布鏈被拒；
+        # 只改判基準還不夠，所以要同時證明「合法兩段放行」與「假 no-dist 仍擋」，別把守門改成永真。
+        g("reset", "-q", "--hard", remote0)
+        wm1, wm2 = Path(tmp) / "wm1", Path(tmp) / "wm2"
+        g("worktree", "add", "-q", "-b", "m1", str(wm1))
+        (wm1 / "skills" / "m1.md").write_text("m1", encoding="utf-8")
+        bump(wm1)  # 動了可分發檔就要升版，否則 land 的 tree_problems 會先擋在別處，驗不到這條路徑
+        g("add", "-A", c=wm1); g("commit", "-q", "--no-verify", "-m", "m1", c=wm1)
+        assert land(main, "m1", no_pin_reason="selfcheck")[0] == 0, "L10m：第一段（動分發檔）land 必須成功"
+        seg1 = g("rev-parse", "main").stdout.strip()
+        g("worktree", "add", "-q", "-b", "m2", str(wm2))
+        (wm2 / "docs").mkdir(exist_ok=True); (wm2 / "docs" / "m2.md").write_text("m2", encoding="utf-8")
+        g("add", "-A", c=wm2); g("commit", "-q", "--no-verify", "-m", "m2", c=wm2)
+        assert land(main, "m2", no_pin_reason="selfcheck")[0] == 0, "L10m：第二段（只動文件）land 必須成功"
+        tip_m = g("rev-parse", "main").stdout.strip()
+        assert check_push([f"refs/heads/main {tip_m} refs/heads/main {remote0}"], main) == [], \
+            "L10m 正向：前一段動過分發檔、這一段合法 no-dist，兩段發布鏈必須放行（舊實作在這裡誤擋）"
+        # 反向：第三段**真的有**分發變更，卻把 land 寫的留痕換成 `no-dist`——逐段比對後仍必須擋，
+        # 否則「把基準改成逐段」就等於把守門改成永真（同一個反例也要能殺掉舊實作，兩邊都才算數）。
+        wm3 = Path(tmp) / "wm3"
+        g("worktree", "add", "-q", "-b", "m3", str(wm3))
+        (wm3 / "skills" / "m3.md").write_text("m3", encoding="utf-8")
+        bump(wm3)
+        g("add", "-A", c=wm3); g("commit", "-q", "--no-verify", "-m", "m3", c=wm3)
+        assert land(main, "m3", no_pin_reason="selfcheck")[0] == 0, "L10m：第三段（又動分發檔）land 必須成功"
+        tip_m3 = g("rev-parse", "main").stdout.strip()
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"no-dist; base={tip_m}", tip_m3, cwd=main)
+        assert check_push([f"refs/heads/main {tip_m3} refs/heads/main {remote0}"], main), \
+            "L10m 反向：該段真有分發變更卻拿 no-dist 留痕，必須擋"
+        # 手寫留痕的另一種壞法：base 指向**別條線**（不是這段的祖先），意圖是跳過中間未審的段
+        other = g("rev-parse", "refs/heads/b").stdout.strip()
+        git("notes", "--ref=sle-land", "add", "-f", "-m", f"no-dist; base={other}", tip_m3, cwd=main)
+        assert check_push([f"refs/heads/main {tip_m3} refs/heads/main {remote0}"], main), \
+            "L10m 反向二：留痕 base 不是該段的祖先（錯基準／手寫）必須擋"
+        g("reset", "-q", "--hard", remote0)
         # L10l：只改 manifest（不在 skills/scripts… 底下）也算動了可分發檔；note 互指成環要 fail closed
         g("reset", "-q", "--hard", remote0)
         (main / "plugin.json").write_text(json.dumps({**json.loads((main / "plugin.json").read_text(encoding="utf-8")), "description": "手改"}), encoding="utf-8")

@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release import change_set, git, git_blob, git_down, gz_ok, hash_blob, is_distributable  # noqa: E402
+from release import change_set, git, git_blob, git_down, gz_ok, hash_blob, is_distributable, tree_mode  # noqa: E402
 
 
 def sha(b: bytes) -> str:
@@ -51,25 +51,26 @@ def _fs_class(p: Path) -> str:
     return "link" if is_link(p) else "file"
 
 
-def _git_class(cwd: Path, rev: str, rel: str) -> str:
-    """提交裡這顆檔的形態：看 tree entry 的 mode，不看 blob 內容（內容由 sha256 那欄管）。"""
-    out = git("ls-tree", rev, "--", rel, cwd=cwd).stdout.strip()
-    if not out:
-        return "missing"
-    mode = out.split(" ", 1)[0]
-    return "file" if mode == "100644" or mode == "100755" else ("link" if mode == "120000" else f"mode:{mode}")
+def _class_of(mode: str | None) -> str:
+    """把提交裡的確切 mode 收成粗形態（file｜link｜missing｜mode:xxx）。純函式，不讀 Git。
 
-
-def _tree_mode(cwd: Path, rev: str, rel: str) -> str | None:
-    """提交裡這顆檔的**確切** Git mode（100644／100755／120000／160000）；該提交裡沒有它就回 None。
-
-    `_git_class` 把 100644 與 100755 一起收成 "file"（Windows 的 executable 位元讀不準，比它只會假紅），
-    但「存起來」不必跟著丢精度：pin 存確切 mode，verify 才分得出 644↔755 的翻轉——鉤子腳本被改成可執行、
-    或技能檔莫名其妙變成 755，blob 不變、sha256 查不出（第 7 輪審查 R7-M05）。
-    兩種形態不合併成一個欄位：`mode` 講工作樹/ tree 的粗形態，`git_mode` 講提交裡的確切 mode。
+    第 9 輪審查 R9-m01：這裡以前自己有 `_git_class`／`_tree_mode` 兩支各叫一次 `git ls-tree`，
+    而且都不看 returncode——`git` 查不了時回空輸出，兩支都把「查不了」讀成「提交裡沒有這顆檔」。
+    mode 的判準只准住在 `release.tree_mode` 一份；粗形態由它派生，不再自己讀第二次。
+    粗形態把 100644 與 100755 收成同一個 "file"（Windows 的 executable 位元讀不準，比它只會假紅），
+    但 pin 存的是確切 mode，verify 才分得出 644↔755 的翻轉（第 7 輪審查 R7-M05）。
     """
-    out = git("ls-tree", rev, "--", rel, cwd=cwd).stdout.strip()
-    return out.split(" ", 1)[0] if out else None
+    if mode is None:
+        return "missing"
+    return "file" if mode in ("100644", "100755") else ("link" if mode == "120000" else f"mode:{mode}")
+
+
+def _tree_mode(cwd: Path, rev: str, rel: str) -> tuple[str | None, str | None]:
+    """提交裡這顆檔的確切 Git mode，轉接 `release.tree_mode`；回 `(mode, 錯誤)`，「不存在」與「查不了」分開。
+
+    保留這個名字只為讓自測的反例斷言讀得順；它不自己叫 Git，因此不會和 land／verify 讀出兩套事實。
+    """
+    return tree_mode(cwd, rev, rel)
 
 
 def _index_mode(cwd: Path, rel: str) -> tuple[str | None, str | None]:
@@ -167,7 +168,7 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
                 probs.append(berr)
                 return {"ok": False, "problems": probs, "delta": [], "needs_incremental_review": True,
                         "snapshot": pf.get("snapshot"), "pin_sha256": pin_sha}
-            cur[rel] = {"sha256": sha(b), "mode": _git_class(cwd, rev, rel), "git_mode": e["new_mode"]}
+            cur[rel] = {"sha256": sha(b), "mode": _class_of(e["new_mode"]), "git_mode": e["new_mode"]}
     else:
         dirty, derr = _dirty(cwd)
         if derr:
@@ -183,8 +184,13 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
                 probs.append(imerr)
                 return {"ok": False, "problems": probs, "delta": [], "needs_incremental_review": True,
                         "snapshot": pf.get("snapshot"), "pin_sha256": pin_sha}
+            tm, tmerr = _tree_mode(cwd, "HEAD", rel)
+            if tmerr:  # 讀不了就比不了形態：把它當成「HEAD 裡沒這顆檔」放行，就是 R9-m01 的假綠
+                probs.append(tmerr)
+                return {"ok": False, "problems": probs, "delta": [], "needs_incremental_review": True,
+                        "snapshot": pf.get("snapshot"), "pin_sha256": pin_sha}
             cur[rel] = {"sha256": sha(p.read_bytes()) if p.is_file() else "<deleted>",
-                        "mode": _fs_class(p), "git_mode": im or _tree_mode(cwd, "HEAD", rel)}
+                        "mode": _fs_class(p), "git_mode": im or tm}
     swept = sorted(r for r in cur if r not in pinned)
     changed = sorted(r for r in cur if r in pinned and cur[r]["sha256"] != pinned[r]["sha256"])
     # 形態與內容分開比：mode-only 的改動（普通檔↔symlink）blob 不變，只比 sha256 查不出來。
@@ -289,7 +295,7 @@ def self_check() -> None:
         r = verify(pfm, repo, rev=c)
         assert not r["ok"] and r["delta"] == ["skills/m.md"] and "形態" in " ".join(r["problems"]), \
             f"mode-only 改動必須被抓到：{r}"
-        # R7-M05（第 7 輪審查）：上面那條抓的是「普通檔↔symlink」；`_git_class` 把 100644 與 100755 都收成
+        # R7-M05（第 7 輪審查）：上面那條抓的是「普通檔↔symlink」；`_class_of` 把 100644 與 100755 都收成
         #        "file"，所以 644↔755 翻轉（hook 腳本變成可執行、技能檔莫名拿到執行位）兩關都查不出——
         #        blob 不變、sha256 不變。pin 現在另存提交裡的確切 mode（`git_mode`，與粗形態分開存，不合併）。
         #        走真實流程：改一支已追蹤的腳本 → 拍 pin（此時 HEAD 裡是 100644）→ 提交。
@@ -362,11 +368,11 @@ def self_check() -> None:
             assert rec["git_mode"] == base_mode and rec.get("git_mode_src") == "index", \
                 f"T-R8-03：新增檔的確切 mode 要從 index 釘住（得到 {rec['git_mode']!r}／來源 {rec.get('git_mode_src')}）"
             c_same = _commit_new(rel, oidn, base_mode, f"新檔照 {base_mode}")
-            assert _tree_mode(repo, c_same, rel) == base_mode, f"T-R8-03 反例基準沒做出來（{rel} 不是 {base_mode}）"
+            assert _tree_mode(repo, c_same, rel) == (base_mode, None), f"T-R8-03 反例基準沒做出來（{rel} 不是 {base_mode}）"
             ok_same = verify(pfn, repo, rev=c_same)
             assert ok_same["ok"], f"T-R8-03 正向對照：mode 沒翻轉就必須放行（{base_mode}）：{ok_same}"
             c_flip = _commit_new(rel, oidn, flip, f"新檔翻成 {flip}")
-            assert _tree_mode(repo, c_flip, rel) == flip, "T-R8-03 反例沒做成 mode 翻轉"
+            assert _tree_mode(repo, c_flip, rel) == (flip, None), "T-R8-03 反例沒做成 mode 翻轉"
             assert sha(git_blob(repo, f"{c_flip}:{rel}")[0]) == sha(git_blob(repo, f"{c_same}:{rel}")[0]), \
                 "T-R8-03 反例必須是 mode-only（blob 要相同），否則驗的是內容"
             r = verify(pfn, repo, rev=c_flip)

@@ -64,6 +64,10 @@ def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None)
     （不在 DIST_RE、也不在 TOP_FILES），又被 extra 檢查的「來源有追蹤就不算夾帶」放過，
     於是來源與安裝副本內容不同時沒有任何一關會紅。只對「來源有追蹤、安裝處也確實有這顆檔」的宿主比內容，
     不安裝它的宿主（安裝處沒有）照樣跳過，不誤殺。
+
+    shortcut: 「該宿主本來就該有這顆檔」這件事目前無從判定（第 9 輪審查 R9-M04 前半要的是每宿主一份
+    required／optional／forbidden 產物契約）。要升級時先有那份可查證的部署契約，再由它決定缺檔該不該紅；
+    在此之前本關只證明「兩側都有時內容相同」，不證明「該有的沒有缺」。
     """
     names, err = R.gz_ok("ls-tree", "-r", "--name-only", rev, cwd=cwd)
     if err:
@@ -97,6 +101,10 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
         tgt = root / rel
         res["files"] += 1
         if src is None:
+            # 清單是同一個 rev 的 `git ls-tree` 讀出來的，它列了這顆檔卻 cat-file 不到＝自相矛盾，
+            # 靜默跳過等於把「來源自己列出的檔」從驗收範圍裡弄丢（第 9 輪審查 R9-M04 後半）。
+            res["diff"].append(rel)
+            res.setdefault("unreadable", []).append(f"{rel}：來源清單列了它，但 {rev[:7]} 裡 cat-file 不到")
             continue
         if not tgt.is_file():
             res["missing"].append(rel)
