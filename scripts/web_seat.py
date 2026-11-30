@@ -115,9 +115,14 @@ def main(argv: list[str]) -> int:
                 pol = _res["policy"]
                 fallback_mode = (o.policy_stage in sle_policy.STAGES
                                  and pol["council"]["dispatch"][seat][o.policy_stage] == "fallback")
+                required_guard = (o.policy_stage in ("plan", "ship", "review", "drift_hunt")
+                                  and any(pol["council"]["seats"][p]["required"]
+                                          for p in sle_policy.WEB_PROVIDERS))
                 if fallback_mode and not o.policy_host:
                     why = "條件式 fallback 派發必須帶 --policy-host，依該宿主排除自審席"
-                if fallback_mode and o.policy_host:
+                if required_guard and not o.policy_host:
+                    why = "required Web 席位派發必須帶 --policy-host，以 run-bound 資源觀測檢查整輪資格"
+                if not why and (fallback_mode or required_guard):
                     _resources = sle_policy.live_resource_observation(d.cwd, o.policy_run_id, o.policy_stage)
                     _resources["decision"] = {"host": o.policy_host, "stage": o.policy_stage,
                                                "policy_sha": _res["sha"], "policy_run_id": o.policy_run_id,
@@ -125,7 +130,8 @@ def main(argv: list[str]) -> int:
                 if not why:
                     why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None,
                                                         o.policy_stage, host=o.policy_host or "claude",
-                                                        resource_observation=_resources, run_id=o.policy_run_id)
+                                                        resource_observation=_resources, run_id=o.policy_run_id,
+                                                        cwd=d.cwd)
             except sle_policy.PolicyError as e:
                 why = f"政策無法解析：{e}"
         if why:

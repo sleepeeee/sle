@@ -622,7 +622,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
 
 
 def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude",
-                       resource_observation: dict | None = None, run_id: str | None = None) -> str | None:
+                       resource_observation: dict | None = None, run_id: str | None = None,
+                       cwd: str | None = None) -> str | None:
     """web_seat.py 派發前的機械檢查；回 None＝放行，否則回拒絕原因（呼叫端錯，不降級）。
     受政策管制的席位必須帶 stage；--command 只對該階段的允許形態放行（drift-hunt 視同 drift_hunt）。"""
     if seat not in WEB_PROVIDERS:
@@ -636,8 +637,16 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
             return "fallback resource observation 與 dispatch policy-run-id 不一致"
         if resource_observation.get("hard_pauses"):
             return "Council 同一 policy run 已有 PAUSE／blocked 記錄，不得改走 fallback"
-    if resource_observation is None and pol["council"]["dispatch"][seat][stage] == "fallback":
-        resource_observation = live_resource_observation()
+    needs_required_guard = (stage in ("plan", "ship", "review", "drift_hunt")
+                            and any(pol["council"]["seats"][p]["required"] for p in WEB_PROVIDERS))
+    if resource_observation is None and (pol["council"]["dispatch"][seat][stage] == "fallback" or needs_required_guard):
+        if needs_required_guard and not cwd:
+            return "required Web 席位需要派發時資源觀測；dispatch 必須帶 --cwd"
+        resource_observation = live_resource_observation(cwd, run_id, stage)
+    if needs_required_guard:
+        block = _required_dispatch_pause(pol, stage, host, resource_observation, run_id)
+        if block:
+            return block
     ok = list(dispatch_plan(pol, stage, host, resource_observation)["web"].get(seat, {}).get("commands", []))
     if "review+drift_hunt" in ok and stage in ("plan", "ship"):
         ok += ["review", "drift_hunt"]  # 合併派發部分 INCOMPLETE 後的單項重派（council-web-v1.md）。已知限制：web_seat 不驗前次派發狀態，所以「確實是缺項重派」是技能層規則，程式只擋 merged 以外的形態
@@ -649,7 +658,8 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
     return None
 
 
-def check_cli_dispatch(pol: dict, arm: str, stage: str | None) -> str | None:
+def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | None = None,
+                       run_id: str | None = None, resource_observation: dict | None = None) -> str | None:
     """council.py 派 CLI 臂前的機械檢查：席位被關、或該階段 dispatch=off 就拒絕（回原因）；未登記的臂不受管。
     stage 可為 plan／ship／review／drift_hunt／muse；council 的 --command drift-hunt 視同 drift_hunt。"""
     if arm not in CLI_PROVIDERS:
@@ -661,6 +671,32 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None) -> str | None:
         return f"政策已關閉 {arm}（council.seats.{arm}.enabled=false）"
     if pol["council"]["dispatch"][arm][st] == "off":
         return f"政策在 {st} 階段關閉 {arm}（council.dispatch.{arm}.{st}=off）"
+    if st in ("plan", "ship", "review", "drift_hunt") and any(
+            pol["council"]["seats"][p]["required"] for p in WEB_PROVIDERS):
+        if resource_observation is None:
+            if not cwd:
+                return "required Web 席位需要派發時資源觀測；CLI dispatch 必須提供 cwd"
+            resource_observation = live_resource_observation(cwd, run_id, st)
+        block = _required_dispatch_pause(pol, st, "claude", resource_observation, run_id)
+        if block:
+            return block
+    return None
+
+
+def _required_dispatch_pause(pol: dict, stage: str, host: str, observation: dict | None,
+                             run_id: str | None) -> str | None:
+    """Make direct dispatch entrypoints honor the same required-Web resource gate as dispatch-plan."""
+    required = [p for p in WEB_PROVIDERS if pol["council"]["seats"][p]["required"]]
+    if not required or stage not in ("plan", "ship", "review", "drift_hunt"):
+        return None
+    if not isinstance(observation, dict) or not observation:
+        return "required Web 席位資源觀測為 unknown，拒絕直接派發"
+    if run_id and observation.get("policy_run_id") != run_id:
+        return "required Web 席位資源觀測與 policy-run-id 不一致"
+    decision = dispatch_plan(pol, stage, host, observation)
+    if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource"):
+        reasons = decision.get("pause_reasons") or decision.get("resource_unknown") or decision.get("resource_excluded")
+        return f"required-review-seats-unavailable：{reasons or 'no eligible resources'}"
     return None
 
 
@@ -987,17 +1023,39 @@ def self_check() -> int:
             and unavailable_required["off"] == list(PROVIDERS) \
             and "required-seat-unavailable:chatgpt" in unavailable_required["pause_reasons"], \
             "required Web 不可用時必須停止整輪，連健康 CLI 也不得派發"
+        direct_resources = copy.deepcopy(unavailable_required_resources)
+        direct_resources["policy_run_id"] = "direct-guard"
+        assert check_web_dispatch(required_policy, "chatgpt", "review+drift_hunt", False, "plan",
+                                  resource_observation=direct_resources, run_id="direct-guard") \
+            and check_cli_dispatch(required_policy, "codex", "plan", cwd=str(proj), run_id="direct-guard",
+                                   resource_observation=direct_resources), \
+            "Web 與 CLI 直接入口都必須消費同一 run-bound 必要席位停止決策"
+        assert check_web_dispatch(required_policy, "chatgpt", "review+drift_hunt", False, "plan") \
+            and check_cli_dispatch(required_policy, "codex", "plan"), \
+            "缺必要席位即時觀測及 cwd 時直接派發必須拒絕"
         gemini_required_policy = copy.deepcopy(pol)
         gemini_required_policy["council"]["seats"]["gemini_web"]["required"] = True
-        gemini_required_policy["council"]["dispatch"]["gemini_web"]["plan"] = "split"
-        for bridge in ("unknown", "unavailable"):
-            bad = copy.deepcopy(healthy_resources)
-            bad["web"]["gemini_web"] = {"bridge_status": bridge}
-            paused_required = dispatch_plan(gemini_required_policy, "plan", "claude", bad)
-            assert paused_required["dispatch_status"] == "PAUSE" and not paused_required["web"] \
-                and not paused_required["cli"] and not paused_required["order"] \
-                and paused_required["off"] == list(PROVIDERS) \
-                and "required-seat-unavailable:gemini_web" in paused_required["pause_reasons"], paused_required
+        for stage in ("plan", "ship", "review", "drift_hunt"):
+            gemini_required_policy["council"]["dispatch"]["gemini_web"][stage] = "split"
+        assert not validate(gemini_required_policy), "Gemini required 測試 fixture 必須符合完整政策驗證"
+        for stage in ("plan", "ship", "review", "drift_hunt"):
+            for bridge in ("unknown", "unavailable"):
+                bad = copy.deepcopy(healthy_resources)
+                bad["web"]["gemini_web"] = {"bridge_status": bridge}
+                paused_required = dispatch_plan(gemini_required_policy, stage, "claude", bad)
+                assert paused_required["dispatch_status"] == "PAUSE" and not paused_required["web"] \
+                    and not paused_required["cli"] and not paused_required["order"] \
+                    and paused_required["off"] == list(PROVIDERS) \
+                    and paused_required["pause_reasons"] == ["required-seat-unavailable:gemini_web"], paused_required
+        both_required_policy = copy.deepcopy(gemini_required_policy)
+        both_required_policy["council"]["seats"]["chatgpt"]["required"] = True
+        both_unavailable = copy.deepcopy(healthy_resources)
+        both_unavailable["web"]["chatgpt"] = {"bridge_status": "unknown"}
+        both_unavailable["web"]["gemini_web"] = {"bridge_status": "unavailable"}
+        both_paused = dispatch_plan(both_required_policy, "ship", "claude", both_unavailable)
+        assert both_paused["dispatch_status"] == "PAUSE" and not both_paused["web"] \
+            and not both_paused["cli"] and not both_paused["order"] \
+            and both_paused["pause_reasons"] == ["required-seat-unavailable:chatgpt", "required-seat-unavailable:gemini_web"], both_paused
         recovered = copy.deepcopy(healthy_resources)
         recovered["cli"]["gemini"] = {"status": "exhausted", "remaining": 0}
         recovered["web"]["gemini_web"] = {"bridge_status": "ready"}
