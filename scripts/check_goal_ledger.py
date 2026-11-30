@@ -240,10 +240,10 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
     """Cross-check direct-seat claims against a persisted caller-observed runtime artifact."""
     problems: list[str] = []
     policy_check_time = upper or datetime.now(timezone.utc)
-    seen_dispatch: set[str] = set()
-    seen_reply: set[str] = set()
-    seen_report: set[str] = set()
-    seen_context: set[str] = set()
+    seen_dispatch: set[tuple[str, str]] = set()
+    seen_reply: set[tuple[str, str]] = set()
+    seen_report: set[tuple[str, str]] = set()
+    seen_context: set[tuple[str, str]] = set()
     run_id = start.get("run_id")
     project_id = start.get("project_id")
     for event in events:
@@ -262,6 +262,7 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
         except (ValueError, TypeError):
             problems.append(f"{label}: 外部事件時間無法解析")
             continue
+        component_scope = str(event.get("kind", ""))
         for key, seen, reason in (("dispatch_id", seen_dispatch, "重複派發"),
                                   ("reply_id", seen_reply, "重複回程"),
                                   ("report_sha256", seen_report, "重複報告"),
@@ -269,10 +270,10 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
             value = event.get(key)
             if not isinstance(value, str) or not value:
                 problems.append(f"{label}: 缺 {key}")
-            elif value in seen:
+            elif (component_scope, value) in seen:
                 problems.append(f"{label}: {reason} {value}")
             else:
-                seen.add(value)
+                seen.add((component_scope, value))
         manifest = event.get("evidence_manifest")
         if not isinstance(manifest, dict) or not manifest:
             problems.append(f"{label}: 缺階段 evidence manifest")
@@ -1755,6 +1756,11 @@ def _self_check() -> int:
                 report.write_text(f"獨立審查 {kind} {index}\n", encoding="utf-8")
                 evidence_sha = _v2_manifest_digest(manifest)
                 source_event = f"runtime-event-{kind}-{index}"
+                merged_prior = None
+                if defect == "merged-components" and kind == "drift" and index == 2:
+                    merged_prior = next(r for r in records if r.get("kind") == "review" and r.get("seat_id") == "chatgpt-web")
+                    context_id, dispatch_id, reply_id = (merged_prior[k] for k in ("context_id", "dispatch_id", "reply_id"))
+                    source_event = merged_prior["source_event_id"]
                 event = {"event": "direct-seat", "ts": now.isoformat(), "ledger_schema": LEDGER_V2, "event_id": event_id,
                          "event_seq": seq, "observed_at": now.isoformat(), "run_id": "v2-run-1",
                          "project_id": str(project.resolve()), "stage": "design", "kind": kind,
@@ -1771,17 +1777,19 @@ def _self_check() -> int:
                                                   "fresh_until": (now + timedelta(hours=1)).isoformat()},
                          "blind": True, "prior_seat_exposure": False,
                          "model_evidence_level": "runtime_attested", "unresolved_blocking_findings": []}
-                if defect != "missing-source-event":
+                if defect != "missing-source-event" and merged_prior is None:
                     log_path = council.parent / f"log.{seat}.jsonl"
                     log_dispatch_id = "wrong-dispatch" if defect == "mismatched-source-event" else dispatch_id
                     with log_path.open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps({"event_id": source_event, "arm": seat, "source": source,
-                                                "command": "drift_hunt" if kind == "drift" else kind,
+                                                "command": "review+drift_hunt" if defect == "merged-components" and kind == "review" and index == 2 else
+                                                           "drift_hunt" if kind == "drift" else kind,
                                                 "dispatch_id": log_dispatch_id, "reply_id": reply_id,
+                                                **({"shared_reply": reply_id} if defect == "merged-components" and kind == "review" and index == 2 else {}),
                                                 "status": "ok", "outcome": "COMPLETE",
                                                 "reviewer": {"context_id": context_id}}, ensure_ascii=False) + "\n")
-                if defect == "duplicate-context" and kind == "review" and index == 1:
-                    event["context_id"] = records[0]["context_id"]
+                if defect == "duplicate-context" and kind == "review" and index == 2:
+                    event["context_id"] = next(r for r in reversed(records) if r.get("kind") == kind)["context_id"]
                 if defect == "bad-manifest-digest" and not records:
                     event["evidence_manifest_sha256"] = "0" * 64
                 if defect == "resource-stale":
@@ -1805,9 +1813,10 @@ def _self_check() -> int:
                     artifact["run_id"] = "other-run"
                     artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
                     event["runtime_artifact_sha256"] = _sha(artifact_path)
-                if defect == "duplicate-report" and records and kind == "review" and index == 1:
-                    event["report"] = records[0]["report"]
-                    event["report_sha256"] = records[0]["report_sha256"]
+                if defect == "duplicate-report" and records and kind == "review" and index == 2:
+                    prior_component = next(r for r in reversed(records) if r.get("kind") == kind)
+                    event["report"] = prior_component["report"]
+                    event["report_sha256"] = prior_component["report_sha256"]
                     artifact["report"] = event["report"]
                     artifact["report_sha256"] = event["report_sha256"]
                     artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
@@ -1822,7 +1831,7 @@ def _self_check() -> int:
                     assert record_code == 2, "record-seat 不得接受跨 run artifact"
                 elif defect in ("missing-source-event", "mismatched-source-event") and not records:
                     assert record_code == 2, "record-seat 不得接受沒有相同派發／回程的 Council runtime log"
-                elif defect in ("duplicate-context", "duplicate-report") and kind == "review" and index == 1:
+                elif defect in ("duplicate-context", "duplicate-report") and kind == "review" and index == 2:
                     assert record_code == 2, "record-seat 不得接受重複 context/report"
                 else:
                     assert record_code == 0, f"合規 runtime artifact 應可追加：{defect}/{kind}/{index}"
@@ -1836,6 +1845,10 @@ def _self_check() -> int:
         parsed = _ledger(run)
         assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
         assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
+        merged_run, _, _ = direct_scene(Path(d) / "merged-components", "merged-components")
+        merged = [r for r in _ledger(merged_run) if r["event"] == "direct-seat"]
+        assert len(merged) == 6 and not _v2_first_freeze_blockers(merged_run, _ledger(merged_run), datetime.now(timezone.utc)), \
+            "v2 正向：同一 merged review+drift_hunt 回程可在不同 component 各計一次"
         assert main(["freeze", "--run", str(run), "--label", "v2 criteria", str(gold)]) == 0, "v2 正向：合格 direct-seat 首次 freeze"
         frozen = _ledger(run)
         assert len([r for r in frozen if r["event"] == "freeze"]) == 1, "v2 正向：freeze 原子登記"
@@ -6638,7 +6651,8 @@ def main(argv: list[str] | None = None) -> int:
                     print("[record-seat 拒絕] source_event_id 未連回相同派發／回程的 Council runtime log。", file=sys.stderr)
                     return 2
                 for key in ("dispatch_id", "reply_id", "context_id", "report_sha256"):
-                    if any(r.get(key) == artifact.get(key) for r in led if r.get("event") == "direct-seat"):
+                    if any(r.get(key) == artifact.get(key) and r.get("kind") == artifact.get("kind")
+                           for r in led if r.get("event") == "direct-seat"):
                         print(f"[record-seat 拒絕] 重複 {key}：{artifact.get(key)}", file=sys.stderr)
                         return 2
                 rec = {key: artifact[key] for key in fields}
