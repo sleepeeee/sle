@@ -586,6 +586,15 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             off.append(p)  # 不自審
         else:
             cli[p] = {"commands": {"plan": ["drift_hunt", "review"], "ship": ["review", "drift_hunt"]}.get(stage, [stage])}
+    required_missing = [p for p in WEB_PROVIDERS if c["seats"][p]["required"] and p not in web]
+    if required_missing:
+        return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": off,
+                "resource_observation": resource_observation, "fallback_reasons": fallback_reasons,
+                "fallback_skip_reasons": fallback_skip_reasons, "resource_excluded": resource_excluded,
+                "resource_unknown": resource_unknown, "dispatch_status": "PAUSE",
+                "pause_reasons": [f"required-seat-unavailable:{p}" for p in required_missing],
+                "excluded_self": HOST_SELF_ARM[host], "order": [],
+                "max_rounds": c["review"]["max_rounds"].get(stage)}
     has = lambda cmd: [f"web:{p}:{cmd}" for p, v in web.items() if cmd in v["commands"]]
     merged = [f"web:{p}:review+drift_hunt" for p, v in web.items() if "review+drift_hunt" in v["commands"]]
     cl = lambda cmd: [f"cli:{p}:{cmd}" for p in cli]
@@ -961,6 +970,12 @@ def self_check() -> int:
         paused = dispatch_plan(pol, "plan", "claude", paused_resources)
         assert paused["dispatch_status"] == "PAUSE" and not paused["web"] and not paused["cli"], \
             "真正 PAUSE 不得以 Gemini Web fallback 繞過"
+        required_policy = copy.deepcopy(pol)
+        required_policy["council"]["seats"]["chatgpt"]["required"] = True
+        unavailable_required = dispatch_plan(required_policy, "plan", "claude", unknown_resources)
+        assert unavailable_required["dispatch_status"] == "PAUSE" and not unavailable_required["web"] \
+            and "required-seat-unavailable:chatgpt" in unavailable_required["pause_reasons"], \
+            "具名 required 席位被資源過濾時必須 PAUSE，不可靜默按降級繼續"
         council_logs = proj / ".rsx" / "run" / "council"
         council_logs.mkdir(parents=True, exist_ok=True)
         (council_logs / "log.gemini.jsonl").write_text(
