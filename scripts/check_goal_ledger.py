@@ -674,24 +674,42 @@ def _independent(rows: list) -> int:
 def _drop_superseded(problems: list, rows: list, valid: list) -> list:
     """席位自己的硬問題（偽造、重複、曝光、過期…）永遠是阻擋。只有「含未解 blocking finding」是一筆真實的審查結果：
     同階段同 kind 之後已有合格席位重審（新報告不再有該 finding），就視為已被取代，不再永久擋住整個 run。"""
+    def _gone(name: str) -> bool:
+        try:
+            return not Path(name).exists()
+        except OSError:
+            return False
+
+    def _cited(r: dict) -> list | None:
+        """被擋席的 blocking finding 點名的 manifest 檔案（以檔名出現在 finding 內容為準）；讀不到報告或沒點名任何檔案＝None。"""
+        try:
+            fs = blocking_findings(parse_report_findings(Path(r["report"]).read_text(encoding="utf-8", errors="replace"), r.get("dispatch_id")))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        blob = json.dumps(fs, ensure_ascii=False)
+        names = [n for n in (r.get("evidence_manifest") or {}) if Path(n).name and Path(n).name in blob]
+        return names or None
+
     def _reviews(v: dict, r: dict) -> bool:
-        """v 是 r 的「重審」：同階段同 kind、登記在後，而且 v 在 r 完成之後才開始（並行派出的盲審不算），
-        證據清單涵蓋 r 看過的全部檔案（不是只看了別的東西）。"""
+        """v 是 r 的「重審」：同階段同 kind、登記在後，而且 v 在 r 完成之後才開始（並行派出的盲審不算）；
+        v 的證據清單涵蓋 r 看過的全部檔案（已刪除的檔案不必涵蓋）；而且 r 的 finding 點名的每個檔案在 v 都是修正後的版本（雜湊不同或已刪除）。
+        同一份內容、後席沒提到問題，只是兩個審查者意見不同；只改了別的檔案也不等於 finding 已修（R14-B01、R15-B1）。"""
         try:
             started_after = _ts(v["occurred_at"]) > _ts(r["completed_at"])
         except (KeyError, ValueError, TypeError):
             return False
-        return (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
+        rm, vm = r.get("evidence_manifest") or {}, v.get("evidence_manifest") or {}
+        if not (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
                 and v.get("event_seq", 0) > r.get("event_seq", 0) and started_after
-                and set(r.get("evidence_manifest") or {}) <= set(v.get("evidence_manifest") or {})
-                # 重審必須看到「修正過的版本」：被擋席看過的檔案至少有一個在重審的清單裡雜湊不同。
-                # 同一份內容、後席沒提到問題，只是兩個審查者意見不同，不等於問題已解決（R14-B01）。
-                and any((v.get("evidence_manifest") or {}).get(n) != d for n, d in (r.get("evidence_manifest") or {}).items()))
+                and all(n in vm or _gone(n) for n in rm)):
+            return False
+        cited = _cited(r)
+        return bool(cited) and all(vm.get(n) != rm[n] or (n not in vm and _gone(n)) for n in cited)
 
     superseded = {r.get("event_id") for r in rows if any(_reviews(v, r) for v in valid)}
     # 被取代的席位：未解 finding 與「它看過的檔案後來被修正（manifest 過期）」都是歷史事實，不再永久阻擋（R14-B02）；
     # 該席報告與憑據仍留在帳上，沒有被改寫。
-    return [p for p in problems if not ((FINDING_PROBLEM in p or "evidence manifest 過期" in p) and p.split(":", 1)[0] in superseded)]
+    return [p for p in problems if not (((FINDING_PROBLEM in p and "未解" in p) or "evidence manifest 過期" in p) and p.split(":", 1)[0] in superseded)]
 
 
 def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
@@ -751,6 +769,9 @@ def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list
         for row in rows:
             blockers.extend(_drop_superseded(_v2_seat_problems(run, start, [row], lower=lower, upper=upper,
                                                                required_parents=parents), rows, valid))
+        for key in ("report_sha256", "context_id"):  # 逐筆驗證看不到「同一關的兩筆共用同一份報告／同一個 context」，這裡補查（R15-M5）
+            vals = [r.get(key) for r in valid]
+            blockers.extend(f"{stage}/{kind}: 重複 {key} {v}" for v in sorted({v for v in vals if v and vals.count(v) > 1}))
         return valid
 
     design: dict[str, list[dict]] = {}

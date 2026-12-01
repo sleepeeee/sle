@@ -120,9 +120,11 @@ def _hard_pause(project: Path, start: dict, kind: str) -> None:
 
 META_KEYS = ("dispatch_id", "head_sha", "base_sha", "sle_sha", "sle_repo", "target_repo", "protocol", "command", "phase", "stage", "change",
              "round", "status", "model", "host", "independence", "contract_repo", "contract_sha", "model_family", "context_id")
+_INCOMPLETE_WORDS = r"(?:incomplete[-_ ]verification|驗證不完整|無法完成驗證)"
 INCOMPLETE_CLAIM = re.compile(
-    r"(?mi)^[\s>*\-]*(?:(?:status|狀態|結論|result)\s*[:：=]\s*)?[\"']?incomplete[-_ ]verification[\"']?\s*(?:[:：，,。.]|$)"
-    r"|[\"']status[\"']\s*:\s*[\"']incomplete[-_ ]verification[\"']")
+    r"^[\s>*\-]*(?:(?:status|狀態|結論|result|pause_reason|驗證狀態)\s*\*{0,2}\s*[:：=]\s*\*{0,2}\s*)?[\"']?" + _INCOMPLETE_WORDS + r"[\"']?\s*(?:[:：，,。.]|$)"
+    r"|^[\s>*\-]*[\"']?(?:status|狀態)[\"']?\s*\*{0,2}\s*[:：=]\s*\*{0,2}\s*[\"']?PAUSE\b"  # 正式停止格式：status PAUSE（review spec）
+    r"|[\"'](?:status|pause_reason)[\"']\s*:\s*[\"'](?:PAUSE|" + _INCOMPLETE_WORDS + r")[\"']", re.M | re.I)
 
 
 def _incomplete(text: str) -> bool:
@@ -131,13 +133,39 @@ def _incomplete(text: str) -> bool:
     return bool(INCOMPLETE_CLAIM.search(text or ""))
 
 
+_ID_TOKEN = re.compile(r"[A-Za-z0-9_./:+@\\-]{1,64}")  # 識別符樣式：sha、id、路徑、短代號；含空白或中文的敘述不是
+
+
+def _short_scalar(v) -> bool:
+    return isinstance(v, (int, float, bool)) or v is None or (isinstance(v, str) and bool(_ID_TOKEN.fullmatch(v)))
+
+
+def _strip_meta(o):
+    """去掉協定回顯的元資料（鍵在 META_KEYS 且值是短純量，例：head_sha、dispatch_id）；長文字放在 status／model 等欄位時不去掉。"""
+    if isinstance(o, dict):
+        return {k: _strip_meta(v) for k, v in o.items() if not (k in META_KEYS and _short_scalar(v))}
+    if isinstance(o, list):
+        return [_strip_meta(v) for v in o]
+    return o
+
+
+def _leaves(o) -> list:
+    if isinstance(o, dict):
+        return [x for v in o.values() for x in _leaves(v)]
+    if isinstance(o, list):
+        return [x for v in o for x in _leaves(v)]
+    return [o] if isinstance(o, str) else []
+
+
 def _canon_objects(text: str, min_len: int = 40) -> set:
-    """文字裡所有能解析成 JSON 物件的區塊，轉成正規化字串（鍵排序、無空白）；太短的（共同骨架）不收。"""
+    """文字裡所有能解析成 JSON 物件的區塊：去掉元資料後轉成正規化字串（鍵排序、無空白）。
+    實質內容太少的（字串葉子合計 <40 字，或葉子全是本工具附的指令範例）是共同骨架，不收。"""
+    instr = _ALL_INSTRUCTIONS  # 字串（本工具附的全部指令文字）
     out = set()
     for o in ledger._report_json_objects(text):
-        c = json.dumps(o, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        if len(c) >= min_len:
-            out.add(c)
+        s = _strip_meta(o)
+        if sum(len(x) for x in _leaves(s) if x not in instr) >= min_len:
+            out.add(json.dumps(s, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
     return out
 
 
@@ -160,8 +188,8 @@ def _exposed_in_text(led: list, text: str) -> list:
             line = line.strip()
             structural = line in ("{", "}", "[", "]", "},", "],") or line.startswith("```")
             jsonish = line.startswith(("{", "[", '"'))
-            if jsonish and any(line.startswith(f'"{k}"') for k in META_KEYS):
-                continue  # 協定要求兩席共同回顯的識別欄位（head_sha、dispatch_id…）不是報告內容
+            if jsonish and any(line.startswith(f'"{k}"') and _ID_TOKEN.fullmatch(line.split(":", 1)[-1].strip(' ,"')) for k in META_KEYS):
+                continue  # 協定要求兩席共同回顯的識別欄位（head_sha、dispatch_id…，值短）不是報告內容；長文字放在這些欄位裡照算
             if (not structural and len(line) >= (40 if jsonish else 4)  # JSON 風格的行要夠長才算內容（避免 {"findings": []} 這類共同骨架誤判）
                     and line not in _ALL_INSTRUCTIONS and line not in lines):
                 lines.append(line)  # 排除 JSON／fence 結構行與本工具自己附的指令行（被前一席復述不算他席內容）
@@ -299,7 +327,7 @@ def _run_agent(prompt: str, timeout_s: int, cwd: Path) -> dict:
 FINDINGS_INSTRUCTION = (
     "\n\n【輸出格式要求】報告最後必須附一個 JSON 程式碼區塊（用三個反引號加 json 圍起來），內容為 "
     '{"findings": [{"id": "F1", "severity": "Major", "title": "…"}]}；沒有發現就給空陣列。'
-    "severity 只能是 Critical、Major、Minor 其中之一；Critical／Major 視為會阻擋放行，報告自稱已解決不算解決。沒有這個區塊的報告會被拒收。")
+    "有明確的檔案就加 file 欄位（檔名或路徑）；severity 只能是 Critical、Major、Minor 其中之一；Critical／Major 視為會阻擋放行，報告自稱已解決不算解決。沒有這個區塊的報告會被拒收。")
 FINDINGS_INSTRUCTION_DRIFT = (
     "\n\n【輸出格式要求】報告最後必須附一個 JSON 程式碼區塊（用三個反引號加 json 圍起來），內容為 "
     '{"findings": [{"id": "D1", "type": "contract", "scope": "current-change", "title": "…", "verification": "真：證據"}]}；沒有發現就給空陣列。'
@@ -896,22 +924,65 @@ def _self_check() -> int:
     assert not rec_ok or blockers, f"同 context 的兩席不得計為獨立席位：{blockers} {info}"
     # 取代語意（R12-M01）：含未解 blocking finding 的席位被同 kind 之後的合格重審取代後，不再永久擋住整個 run；其他硬問題照擋
     lg = ledger
-    def seat_row(eid, seq, occurred, completed, files):
-        return {"event_id": eid, "kind": "review", "stage": "design", "event_seq": seq, "occurred_at": occurred, "completed_at": completed,
-                "evidence_manifest": {f: "h" for f in files}}
-    blocked_row = seat_row("a", 2, "2026-12-01T10:00:00+00:00", "2026-12-01T10:05:00+00:00", ["x.md"])
-    rereview = seat_row("b", 5, "2026-12-01T10:30:00+00:00", "2026-12-01T10:40:00+00:00", ["x.md", "y.md"])  # 完成後才派、清單涵蓋原檔
-    parallel = seat_row("p", 6, "2026-12-01T10:01:00+00:00", "2026-12-01T10:04:00+00:00", ["x.md"])  # 與被擋席並行（開始在它完成之前）
-    narrow = seat_row("n", 7, "2026-12-01T10:30:00+00:00", "2026-12-01T10:40:00+00:00", ["z.md"])  # 完成後才派，但證據清單沒涵蓋 x.md
+    td = Path(tempfile.mkdtemp(prefix="sle-sup-"))
+    for n in ("x.md", "y.md", "z.md"):
+        (td / n).write_text(n, encoding="utf-8")
+    X, Y, Z, GONE = (str(td / n) for n in ("x.md", "y.md", "z.md", "gone.md"))  # gone.md 沒有建立＝已刪除的檔案
+
+    def report_of(name, title):
+        rp = td / f"{name}.json"
+        rp.write_text(json.dumps({"dispatch_id": name, "findings": [{"id": "F1", "severity": "Major", "title": title}]}, ensure_ascii=False), encoding="utf-8")
+        return str(rp)
+
+    def seat_row(eid, seq, occurred, completed, man, report=None):
+        return {"event_id": eid, "dispatch_id": eid, "kind": "review", "stage": "design", "event_seq": seq, "occurred_at": occurred,
+                "completed_at": completed, "evidence_manifest": man, "report": report or report_of(eid, "x.md 的判準缺失敗門檻")}
+    T0, T1, T2, T3 = ("2026-12-01T10:0%d:00+00:00" % i for i in (0, 5, 1, 4))
+    LATE, LATE_END = "2026-12-01T10:30:00+00:00", "2026-12-01T10:40:00+00:00"
+    blocked_row = seat_row("a", 2, T0, T1, {X: "h1"})
     probs_x = ["a: 報告原文含未解 blocking finding（gate 重解析）", "a: 重複報告 x", "c: 報告原文含未解 blocking finding"]
-    rows_x = [blocked_row, rereview]
-    assert lg._drop_superseded(probs_x, rows_x, [rereview]) == probs_x, "同一份內容（雜湊相同）的後席沒提到問題，只是意見不同，不能清除舊席的 blocker（R14-B01）"
-    rereview["evidence_manifest"]["x.md"] = "h2"  # 重審看到的是修正後的版本
-    assert lg._drop_superseded(probs_x, rows_x, [rereview]) == ["a: 重複報告 x", "c: 報告原文含未解 blocking finding"], "完成後才派、涵蓋原檔、看過修正版的合格重審才算取代；其他硬問題照擋"
-    assert lg._drop_superseded(probs_x + ["a: evidence manifest 過期或檔案缺失 x.md"], rows_x, [rereview]) == ["a: 重複報告 x", "c: 報告原文含未解 blocking finding"], "被取代席位看過的檔案後來被修正（manifest 過期）也不再永久阻擋（R14-B02）"
-    assert lg._drop_superseded(probs_x, rows_x, []) == probs_x, "沒有後續合格重審時全部保留"
+    kept = ["a: 重複報告 x", "c: 報告原文含未解 blocking finding"]
+    same = seat_row("b", 5, LATE, LATE_END, {X: "h1", Y: "h"})
+    assert lg._drop_superseded(probs_x, [blocked_row, same], [same]) == probs_x, "同一份內容（雜湊相同）的後席沒提到問題，只是意見不同，不能清除舊席的 blocker（R14-B01）"
+    fixed = seat_row("b", 5, LATE, LATE_END, {X: "h2", Y: "h"})
+    assert lg._drop_superseded(probs_x, [blocked_row, fixed], [fixed]) == kept, "完成後才派、涵蓋原檔、finding 點名的檔案已修正的合格重審才算取代；其他硬問題照擋"
+    assert lg._drop_superseded(probs_x + ["a: evidence manifest 過期或檔案缺失 x.md"], [blocked_row, fixed], [fixed]) == kept, "被取代席位看過的檔案後來被修正（manifest 過期）也不再永久阻擋（R14-B02）"
+    assert lg._drop_superseded(probs_x, [blocked_row, fixed], []) == probs_x, "沒有後續合格重審時全部保留"
+    two = seat_row("a2", 3, T0, T1, {X: "h1", Y: "h1"})  # finding 只點名 x.md
+    other_only = seat_row("b2", 6, LATE, LATE_END, {X: "h1", Y: "h2"})
+    assert lg._drop_superseded(probs_x, [two, other_only], [other_only]) == probs_x, "只改了 finding 沒點名的檔案，不等於 finding 已修（R15-B1）"
+    gone_blocked = seat_row("g", 4, T0, T1, {GONE: "h1", Y: "h"}, report_of("g", "gone.md 整個模組有除以零"))
+    after_delete = seat_row("g2", 7, LATE, LATE_END, {Y: "h"})
+    assert lg._drop_superseded(["g: 尚有未解除 blocking finding"], [gone_blocked, after_delete], [after_delete]) == [], "以刪檔修正：已刪除的檔案不必被後席涵蓋，視為已修正（R15-Codex-B2）"
+    uncited = seat_row("u", 8, T0, T1, {X: "h1"}, report_of("u", "判準缺失敗門檻（沒點名任何檔案）"))
+    assert lg._drop_superseded(["u: 尚有未解除 blocking finding"], [uncited, fixed], [fixed]) == ["u: 尚有未解除 blocking finding"], "finding 沒點名任何檔案＝無法連結修正，不取代"
+    unparse = ["a: gate 無法從報告原文確認 finding 狀態（報告找不到結構化 findings：無法確認有無 blocking finding）"]
+    assert lg._drop_superseded(unparse, [blocked_row, fixed], [fixed]) == unparse, "報告解析不了是結構失敗，不是已解的 finding，不得被重審清掉（R15-B2）"
+    parallel = seat_row("p", 9, T2, T3, {X: "h2"})  # 與被擋席並行（開始在它完成之前）
     assert lg._drop_superseded(probs_x, [blocked_row, parallel], [parallel]) == probs_x, "與被擋席並行的盲審不是重審，不能清掉它的 blocker（R13-B1）"
+    narrow = seat_row("n", 10, LATE, LATE_END, {Z: "h"})  # 完成後才派，但證據清單沒涵蓋仍存在的 x.md
     assert lg._drop_superseded(probs_x, [blocked_row, narrow], [narrow]) == probs_x, "證據清單沒涵蓋原檔的席位不能取代它"
+    # R15：曝光比對的元資料略過只套在短值；物件比對去掉元資料後比實質內容
+    long_conclusion = "前席的獨立結論：判準缺少失敗門檻，這份研究目前不能認定成功，請補上明確拒絕條件後再做正式審查。"
+    pj = td / "prior.md"
+    pj.write_text(json.dumps({"status": long_conclusion, "dispatch_id": "old", "head_sha": "a" * 40, "findings": []}, ensure_ascii=False, indent=2), encoding="utf-8")
+    led_pj = [{"event": "direct-seat", "report": str(pj)}]
+    repack = json.dumps({"status": long_conclusion, "dispatch_id": "new", "head_sha": "b" * 40, "findings": []}, ensure_ascii=False, separators=(",", ":"))
+    assert _exposed_in_text(led_pj, repack), "長結論放在 status 欄、只換 dispatch_id／head_sha 並壓成單行＝完整複製，必須判曝光（R15-B3／Codex-B4）"
+    pm = td / "prior-meta.md"
+    pm.write_text(json.dumps({"status": "COMPLETE", "score": 9, "findings": [], "contracts_read": ["A", "B"]}, indent=2), encoding="utf-8")
+    assert not _exposed_in_text([{"event": "direct-seat", "report": str(pm)}], json.dumps({"status": "COMPLETE", "score": 9, "findings": [], "contracts_read": ["A", "B"]}, indent=2)), \
+        "實質內容不足 40 字的共同骨架（每行都很短）不得判曝光（R15-Codex-B4）"
+    sha_only = td / "prior-sha.md"
+    sha_only.write_text(json.dumps({"head_sha": "c" * 40, "findings": []}, indent=2), encoding="utf-8")
+    assert not _exposed_in_text([{"event": "direct-seat", "report": str(sha_only)}], json.dumps({"head_sha": "c" * 40, "findings": []}, indent=2)), "只共用 head_sha 不算曝光"
+    ex = FINDINGS_INSTRUCTION_DRIFT.split("內容為 ", 1)[1].split("；", 1)[0]
+    assert ex.startswith("{"), ex
+    # R15：incomplete 宣告的中文與 PAUSE 格式
+    for claim in ("狀態：驗證不完整", "結論：無法完成驗證", "**status:** incomplete-verification", "驗證不完整：無法讀取 repo，本輪無發現",
+                  "status: PAUSE" + chr(10) + "pause_reason: incomplete-verification", json.dumps({"status": "PAUSE", "findings": []})):
+        assert _incomplete(claim), f"驗證未完成的宣告必須被擋：{claim!r}"
+    assert not _incomplete("本輪檢查無法完成驗證碼欄位的 UI 測試，但全部契約條款已讀完。") and not _incomplete("驗證不完整性測試已通過。"), "一般文句不誤擋"
     # Drift 原生格式（R12-D03）：沒有 severity，用 scope／verification
     drift_ok = {"findings": [{"id": "D1", "type": "contract", "scope": "unrelated", "title": "t", "verification": "真"},
                              {"id": "D2", "type": "literal", "scope": "current-change", "title": "t", "verification": "假：查無此事"}]}

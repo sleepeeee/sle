@@ -234,13 +234,13 @@ def _run_ego(action: str, *, prompt: str = "", dispatch_id: str = "", conv_url: 
 
 def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
     result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, create_space=True,
-                      page_label="p1", new_page=False, timeout_s=60)
+                      page_label="p1", new_page=False, timeout_s=150)
     # `Input.insertText` fails before Enter can submit; open at most two fresh Pages in the same TaskSpace.
     for page_label in ("p2", "p3"):
         if result.get("status") != "error" or "Input.insertText" not in str(result.get("error", "")):
             break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label=page_label,
-                          new_page=True, timeout_s=60)
+                          new_page=True, timeout_s=150)
     return result
 
 
