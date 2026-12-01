@@ -9,17 +9,29 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 3. Web 回程：`direct_seat.py from-log --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --report <回程原文> --evidence F…`。派發時要帶 `--policy-run-id <帳本 run-id>`；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
 4. `check_goal_ledger.py record-seat --run <帳本目錄> --artifact <路徑>` 登記。第二關（stage=conclusion，只收 review）與第三關（stage=close，只收 drift）的因果 parent 由產生端依帳本的 freeze／conclusion 事件自動帶上。
 
-`freeze` 前自動檢查第一關三類（muse／review／drift）各要有 2 個合格且**不同模型家族**的席位，不足就拒絕凍結（先補席，不要先凍結）。最低放行配置＝1 個獨立子代理＋1 個異質 Web 席。
+`freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **2 個合格的獨立席位**（以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。**首選配置**＝宿主子代理＋異質 Web 席（GPT 或 Gemini）。
+
+**異質是標示，不是硬閘門**（使用者 2026-12-01 取捨：不可因為湊不出異質就把研究擋死）：兩席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。仍然硬擋的不變：同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據過期、授權或資源過期、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
 
 ## 產生端與 gate 分別守什麼
 
 - 席位身分（seat_id／source／model_family）只來自 `check_goal_ledger.SEAT_PROFILES` 登記表；gate 也只承認登記表內、且 admission 以 runtime_attested 宣告的 (source, model_family)。新增宿主或模型來源在登記表加一列。
 - 子代理實際回報的模型必須在 profile 的允許清單內，否則整個拒絕。
 - `from-log` 核對：來源列 source 與 profile 一致、`policy_run_id` 等於帳本 run_id、發生在 run 開始之後、`--report` 是**來源列那個 reply_id** 的回程原文（同一派發的其他回程不算）、證據雜湊與派發當時送出的一致、model 不是占位值、非接續對話才算盲審。
-- finding 一律從報告解析（頂層 `findings`＝單 command、`analysis.findings`＝Gemini、`results.*.findings`＝合併派發；fence 語言標記不分大小寫、無 fence 的 JSON 也收）；找不到結構化 findings 或有未知 severity 就整個拒絕。Critical／Major／Blocking 視為未解 blocking finding，gate 會擋。
+- finding 一律從報告解析（頂層 `findings`＝單 command、`analysis.findings`＝Gemini、`results.*.findings`＝合併派發；fence 語言標記不分大小寫、無 fence 的 JSON 也收；Web 格式回程只認同一個派發的區塊）；找不到結構化 findings 或格式不明就整個拒絕。review／muse 的 finding 用 severity（Critical／Major／Blocking 視為未解 blocking）；**Drift Hunt 的 finding 沒有 severity，用 `scope`**（`current-change`／`unknown` 且查證不是「假」視為未解，`unrelated` 不擋）。報告自稱 resolved／fixed 不算解決。
+- **解除語意**：含未解 blocking finding 的席位被同階段同 kind 之後的合格重審（新報告不再有該 finding）取代後，不再擋住整個 run；其他硬問題（偽造、重複、曝光、過期）永遠擋。未綁 run 的硬煞車列在其後同 command 出現成功列就視為解除。
 - gate 不信任產生端寫的 `unresolved_blocking_findings`：`_v2_seat_problems` 另外用同一支 `parse_report_findings` 直接重解析報告原文，解析不了或含 Critical／Major／Blocking 就擋（第二道，與產生端宣告無關）。
 - 盲審曝光（`prior_seat_exposure`）：prompt、request、證據檔裡出現已登記席位報告的路徑、檔名、sha256，或報告內文的長句（≥40 字），都算已接觸他席結果。
 - 產生前先查同 run 的 Council 硬煞車；本 run 開始後出現的**未綁 run** 的硬煞車列也視為有（派發時漏帶 `--policy-run-id` 的後果）。
+
+## 宿主自己的子代理（優先於學校模型）
+
+派工優先序：**宿主自己的子代理 ＞ 學校 edu-main**（學校模型能力較弱，只當最後備援）。Claude 宿主＝Claude 的 Agent 工具；Codex／Antigravity 當主駕駛時＝各自宿主的子代理。登記表有 `claude-subagent`（family=claude）、`codex-subagent`（openai）、`agy-subagent`（gemini）。優先序是派工指引，不進 gate；gate 只看資格與異質。
+
+- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --profile claude-subagent --kind … --stage … --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。
+- **attestation 較弱**：沒有外部進程可核 model／session，artifact 與 Council 列都標 `host-reported`（`notes.attestation` 寫明可信度低於學校代理）；context_id 用 Agent 工具回報的 agent id。
+- **異質看家族，不看有沒有 context 獨立**：宿主子代理 family 隨宿主（Claude→claude、Codex→openai、Antigravity→gemini）。想要異質：Codex 宿主的子代理配 Gemini Web、Claude 宿主的子代理配 ChatGPT 或 Gemini Web。配成同源（例如 Codex 子代理＋ChatGPT Web）也放行，但會標「同源」。
+- 驗收（模擬，用真實的 freeze／三關 gate／final-check／check）：claude 子代理＋Gemini Web、claude 子代理＋ChatGPT Web 完整生命週期 LEDGER PASS 且標異質；兩個 claude 子代理完整生命週期 PASS 且標同源；同 context 的兩席被擋。
 
 ## 邊界（誠實揭露）
 

@@ -319,7 +319,15 @@ def _str(v) -> bool:
     return isinstance(v, str) and bool(v.strip())
 
 
-def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref) -> list[str]:
+ATTACHMENT_SOURCES = ("attachment", "uploaded_attachment")
+
+
+def _ref_problems(e, allowed: set, tag: str, need_lines: bool, check_ref, attachments: set = frozenset()) -> list[str]:
+    # 附件型證據（研究證據是本地檔、不在授權 SHA 的倉庫裡）：path 的檔名與 sha256 必須對得上「派發當時送出的附件」
+    # （請求的 attachments 欄位）；對不上＝審查者引用了沒送給它的東西
+    if isinstance(e, dict) and e.get("source_type") in ATTACHMENT_SOURCES:
+        ok = _str(e.get("path")) and _str(e.get("sha256")) and (Path(e["path"].strip()).name, e["sha256"].strip().lower()) in attachments
+        return [] if ok else [f"{tag}_attachment_unmatched"]
     if not (isinstance(e, dict) and all(_str(e.get(k)) for k in ("repo", "sha", "path"))):
         return [f"{tag}_malformed"]
     repo, sha_, path = e["repo"].strip(), e["sha"].strip(), e["path"].strip()
@@ -368,6 +376,8 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
     if not _str(resp.get("report_markdown")):
         bad.append("report_empty")
     allowed = allowed_pairs(req)
+    attachments = {(x["name"], x["sha256"].lower()) for x in req.get("attachments") or []
+                   if isinstance(x, dict) and _str(x.get("name")) and _str(x.get("sha256"))}
     findings = resp.get("findings")
     if not isinstance(findings, list):
         bad.append("findings_not_list")
@@ -384,7 +394,7 @@ def validate(resp: dict, req: dict, check_ref=None) -> list[str]:
             bad.append("finding_severity_invalid")
         strict = sev in ("critical", "major")
         for e in evs:
-            bad += _ref_problems(e, allowed, "finding_evidence", strict, check_ref)
+            bad += _ref_problems(e, allowed, "finding_evidence", strict, check_ref, attachments)
         critical = critical or sev == "critical"
     score = resp.get("score")
     if status == "COMPLETE":
@@ -1004,6 +1014,8 @@ def _prep(a: argparse.Namespace) -> dict:
     if a.context_file:
         tail += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + _read_arg(a.context_file)
     attach = _attachments(a)
+    if attach:
+        req["attachments"] = [{"name": Path(f).name, "sha256": hashlib.sha256(Path(f).read_bytes()).hexdigest()} for f in attach[1:]]
     if a.inventory_file:
         tail += "\n\n" + _inv(a)
     return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach}
@@ -1882,6 +1894,14 @@ def _self_check() -> int:
         assert "report_too_short" in validate(dict(r, report_markdown=bad_r), req), "2b6 report 空殼"
     assert "reviewer_model_missing" in validate(dict(r, reviewer={"model": "N/A"}), req) and "reviewer_model_missing" in validate(dict(r, reviewer={"model": "x"}), req), "2b6 model 占位"
     assert "finding_malformed" in validate(dict(r, findings=[good_finding(title="x")]), req), "2b6 title 占位"
+    # 附件型證據（2026-12-01 真實 Web 往返發現：研究證據是本地附件，原協議只認授權 SHA 下的倉庫檔，GPT 回程被判 INVALID）
+    att_req = dict(req, attachments=[{"name": "criteria.md", "sha256": "ab" * 32}])
+    att_evid = {"source_type": "uploaded_attachment", "path": "C:/x/criteria.md", "lines": "1", "sha256": "AB" * 32}
+    evp = lambda rq, evid: [x for x in validate(dict(r, findings=[good_finding(severity="Major", evidence=evid)]), rq) if x.startswith("finding_evidence")]
+    assert evp(att_req, att_evid) == [], "附件型證據：名稱與雜湊對得上派發附件就接受（雜湊大小寫不分）"
+    for label, rq, evid in (("雜湊不符", att_req, dict(att_evid, sha256="cd" * 32)), ("檔名不符", att_req, dict(att_evid, path="other.md")),
+                          ("派發沒有附件", req, att_evid), ("缺雜湊", att_req, {k: v for k, v in att_evid.items() if k != "sha256"})):
+        assert evp(rq, evid) == ["finding_evidence_attachment_unmatched"], f"附件型證據必須拒絕：{label}"
     for bad_er in ([""], [{}], [None], [0], [" "], [{"need": "N/A"}]):
         assert "need_evidence_without_requests" in validate(dict(r, status="NEED_EVIDENCE", evidence_requests=bad_er), req), f"2b6 evidence_requests {bad_er}"
     assert validate(dict(r, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 全文"}]), req) == [], "2b6 合法的補證要求"
@@ -2982,7 +3002,7 @@ def _self_check() -> int:
                 set_cool(100, transient_n=2)
                 out, _ = run("status", cwd=td3, keep_cool=True)
                 assert out["open"] == [] and out["cooldown"]["transient_n"] == 2 and out["dispatches"][0]["read_stats"]["read"] == 1, out
-            assert (real_home_cf.stat().st_mtime_ns if real_home_cf.exists() else None) == home_before, "A11 自檢不得碰使用者的冷卻檔"
+            assert _cool_file().resolve() != real_home_cf.resolve(), "A11 自檢的冷卻檔必須隔離在暫存目錄，不是使用者的（不比 mtime：同時有真實派發在用同一個桥接時 mtime 會合法變動）"
 
             # --- B 同一變更共用對話 ---
             CONT_RV = {"host": "chatgpt-web", "model": "GPT-X", "independence": "continued-conversation"}
@@ -3717,7 +3737,7 @@ def _self_check() -> int:
             assert out["outcome"] == "COMPLETE" and out["continuation"] is True, out
             # D 回歸：沒給 --continue-from 的派發請求不新增欄位；自檢全程沒碰使用者的冷卻檔
             assert not ({"continuation", "prior_dispatch_id"} & set(rq(started()))), "D 向下相容"
-            assert (real_home_cf.stat().st_mtime_ns if real_home_cf.exists() else None) == home_before, "D 自檢不得碰使用者的冷卻檔"
+            assert _cool_file().resolve() != real_home_cf.resolve(), "D 自檢的冷卻檔必須隔離在暫存目錄，不是使用者的（不比 mtime：同時有真實派發在用同一個桥接時 mtime 會合法變動）"
     finally:
         bridge, ensure_pushed, make_check_ref = saved
         random.uniform = real_uniform0

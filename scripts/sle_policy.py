@@ -474,8 +474,14 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
         if failures:
             flat = [r for rs in failures.values() for r in rs]
             last = max(flat, key=lambda r: str(r.get("ts") or ""))  # 時間上最新的一筆（不是最後一個 command 的）
+            def _cmd_status(rs):  # 額度牆（rate_limit）只要出現過就算；其餘取最新一筆「真的嘗試過」的失敗，閘門自己的拒絕只在沒有嘗試紀錄時才參考
+                real = [r for r in rs if r.get("phase") != "policy_gate"]
+                if any(r.get("status") == "rate_limit" for r in real):
+                    return "rate_limit"
+                return max(real or rs, key=lambda r: str(r.get("ts") or "")).get("status")
+
             by_command = {c: {"count": sum(1 for r in rs if r.get("phase") != "policy_gate"),  # 政策閘門自己的拒絕不算「嘗試過」
-                              "status": max(rs, key=lambda r: str(r.get("ts") or "")).get("status")} for c, rs in failures.items()}
+                              "status": _cmd_status(rs)} for c, rs in failures.items()}
             recent[arm] = {"status": last.get("status"), "command": last.get("command"), "ts": last.get("ts"),
                            "reason": last.get("turn_failed_reason") or last.get("blocked_reason"),
                            "count": sum(v["count"] for v in by_command.values()), "by_command": by_command}
@@ -569,10 +575,17 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     web, cli, off = {}, {}, []
     resource_excluded = {}
     resource_unknown = []
+    partial_failed: dict = {}  # 臂 -> 這個階段已失敗過的 command（只扣掉它們，不整臂排除）
     for p in PROVIDERS:
         mode = c["dispatch"][p][stage]
         if resource_observation is not None and p in CLI_PROVIDERS and p != HOST_SELF_ARM[host]:
             prior_failure = resource_observation.get("recent_cli_failures", {}).get(p)
+            if prior_failure and isinstance(prior_failure.get("by_command"), dict):
+                # 失敗按 command 隔離（與 check_cli_dispatch 同一規則）：這個階段的每個 command 都失敗過才整臂排除；只失敗一部分就保留該臂、只扣掉失敗的 command
+                stage_failed = [cm for cm in COMMANDS_BY_STAGE[stage] if cm in prior_failure["by_command"]]
+                if len(stage_failed) < len(COMMANDS_BY_STAGE[stage]):
+                    partial_failed[p] = stage_failed
+                    prior_failure = None
             status = "unavailable" if prior_failure else resource_observation.get("cli", {}).get(p, {}).get("status", "unknown")
             if status != "available":
                 off.append(p)
@@ -623,7 +636,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         elif p == HOST_SELF_ARM[host]:
             off.append(p)  # 不自審
         else:
-            cli[p] = {"commands": list(COMMANDS_BY_STAGE[stage])}
+            cli[p] = {"commands": [cm for cm in COMMANDS_BY_STAGE[stage] if cm not in partial_failed.get(p, [])]}
     required_missing = ([p for p in WEB_PROVIDERS if c["seats"][p]["required"] and p not in web]
                         if stage in ("plan", "ship", "review", "drift_hunt") else [])
     if required_missing:
@@ -1228,6 +1241,13 @@ def self_check() -> int:
                 "hard_pauses": ["cli:gemini:pause"],
                 "recent_cli_failures": {"codex": {"status": "transport_fail", "count": 5, "by_command": {"review": {"count": 5, "status": "transport_fail"}}}}}
         assert check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=both).kind == "pause"
+        # R12-M02：planner 也按 command 隔離失敗——ship 階段只有 review 失敗過，codex 仍可派 drift_hunt；兩個都失敗才整臂排除
+        part = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS}, "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}, "hard_pauses": [],
+                "recent_cli_failures": {"codex": {"status": "transport_fail", "count": 1, "by_command": {"review": {"count": 1, "status": "transport_fail"}}}}}
+        plan_part = dispatch_plan(defaults(), "ship", "claude", part)
+        assert plan_part["cli"].get("codex", {}).get("commands") == ["drift_hunt"], plan_part["cli"]
+        part["recent_cli_failures"]["codex"]["by_command"]["drift_hunt"] = {"count": 1, "status": "transport_fail"}
+        assert "codex" not in dispatch_plan(defaults(), "ship", "claude", part)["cli"], "兩個 command 都失敗過才整臂排除"
         (council_logs / "log.codex.jsonl").unlink()
         # B05／B06：CLI 派發本身——自己的舊失敗不擋有限重試；unknown（如 Claude 無非推論探測）不等於耗盡；exhausted 照拒
         healthy = {"cli": {p: {"status": "available", "remaining": 1.0} for p in CLI_PROVIDERS},

@@ -96,6 +96,8 @@ try {
     const input = /textfield|textbox/.test(snap) && /Gemini|prompt|提示詞/i.test(snap);
     return {status: input ? "ready" : "ui_unavailable", url:current, title, model, snapshot:snap};
   };
+  // 裸的 /app（送出瞬間網址還沒變成 /app/<對話 id>）不是對話網址：不能據此導航，否則會跳去一個空白新對話。
+  const convTarget = !!p.conv_url && !/^https:\/\/gemini\.google\.com\/app\/?$/.test(p.conv_url);
   let probe;
   try { probe = await inspect(); }
   catch (e) {
@@ -111,7 +113,7 @@ try {
   if (p.action === "probe") { emit({ ...probe, taskspace_id: task.spaceId, page: page.label }); process.exit(0); }
   if (probe.status !== "ready") { emit({...probe, taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
   if (p.action === "dispatch" || p.action === "supplement") {
-    if (p.action === "supplement" && p.conv_url && url !== p.conv_url) {
+    if (p.action === "supplement" && convTarget && url !== p.conv_url) {
       if (!p.conv_url.startsWith("https://gemini.google.com/")) { emit({status:"error",error:"invalid_conversation_url"}); process.exit(0); }
       await page.goto(p.conv_url, {timeout:30000});
     }
@@ -128,21 +130,30 @@ try {
     await page.keyboard.press("Delete");
     await page.keyboard.paste(p.prompt);
     await page.press(box, "Enter");
-    try { await page.waitForFunction((id) => (document.body?.innerText || "").includes(id), p.dispatch_id, {timeout:15000}); }
-    catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    // 「已送出」只認使用者發言元素（user-query）含 dispatch id。實測 2026-12-01：用整頁文字判斷會被輸入框裡還沒送出的草稿騙過（回 sent 但其實沒送）。
+    const submitted = () => page.waitForFunction((id) => [...document.querySelectorAll("user-query")].some((n) => (n.innerText || "").includes(id)), p.dispatch_id, {timeout: 8000});
+    try { await submitted(); }
+    catch {
+      try { await page.click('css=button[aria-label="傳送訊息"]', {label: "send Gemini message"}); await submitted(); }  // Enter 沒送出時，再按一次送出鈕
+      catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    }
     // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
-    try { await page.waitForFunction(() => /^\/app\/[0-9a-zA-Z_-]{6,}/.test(location.pathname), {timeout:20000}); } catch {}
+    for (let i = 0; i < 30; i++) {  // 輪詢 page.url()（waitForFunction 實測抓不到 SPA 的網址變化）；等不到就維持裸 /app，collect 不會據此導航
+      if (/^https:\/\/gemini\.google\.com\/app\/[0-9a-zA-Z_-]{6,}/.test(await page.url())) break;
+      await page.waitForTimeout(1000);
+    }
     emit({status:"sent",conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label,model:probe.model});
     process.exit(0);
   }
   if (p.action === "collect") {
-    if (p.conv_url && url !== p.conv_url) {
+    if (convTarget && url !== p.conv_url) {
       if (!p.conv_url.startsWith("https://gemini.google.com/")) { fail("error","invalid_conversation_url"); process.exit(0); }
       await page.goto(p.conv_url, {timeout:30000});
     }
     const waitMs = Math.max(0, Math.min(p.wait_ms || 0, 120000));
     const until = Date.now() + waitMs;
     let visible = [];
+    let prevText = "", stable = 0;
     while (Date.now() <= until) {
       visible = await page.evaluate(() => {
         const selectors = ["model-response", "message-content", "[data-message-author-role='assistant']"];
@@ -153,7 +164,15 @@ try {
         return [];
       });
       const joined = visible.join("\n\n");
-      if (joined.includes(p.dispatch_id) && !/正在思考|Thinking|Generating/i.test((await page.evaluate(() => document.body?.innerText || "")).slice(-2000))) break;
+      const busy = /正在思考|Thinking|Generating/i.test((await page.evaluate(() => document.body?.innerText || "")).slice(-2000));
+      // 實測 2026-12-01：Gemini 長 JSON 是邊寫邊長，「出現 dispatch id 且沒在思考」會在寫到第 223 字時就收走。
+      // 改成：文字連續 3 次輪詢（約 3.6 s）不再變化，且花括號配平，才算寫完。
+      if (joined.includes(p.dispatch_id) && !busy) {
+        stable = joined === prevText ? stable + 1 : 0;
+        prevText = joined;
+        const balanced = (joined.match(/{/g) || []).length === (joined.match(/}/g) || []).length;
+        if (stable >= 3 && balanced) break;
+      } else { stable = 0; prevText = ""; }
       if (Date.now() >= until) break;
       await page.waitForTimeout(1200);
     }
@@ -269,7 +288,7 @@ def _input_files(a: argparse.Namespace) -> str:
         if path:
             chunks.append(f"\n\n--- 輸入證據：{Path(path).name} ---\n{_read_text(path)}")
     for path in (getattr(a, "attach", None) or []):
-        chunks.append(f"\n\n--- 輸入證據：{Path(path).name} ---\n{_read_text(path)}")
+        chunks.append(f"\n\n--- 輸入證據：{Path(path).name}（sha256={hashlib.sha256(Path(path).read_bytes()).hexdigest()}）---\n{_read_text(path)}")
     if sum(len(x.encode("utf-8")) for x in chunks) > MAX_INPUT_BYTES:
         raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
     return "".join(chunks)
@@ -323,7 +342,10 @@ def _prompt(identity: dict, a: argparse.Namespace, evidence: str, *, supplement_
             + f"使命：{a.mission}\n任務：{a.task}\n階段：{a.stage}\n審查命令：{identity['command']}\n關注方向：{a.focus}\n"
             + f"目標倉庫：{a.target_repo}@{a.head_sha}\nSLE 契約倉庫：{a.sle_repo}@{a.sle_sha}\n"
             + (f"比較基準：{a.target_repo}@{a.base_sha}\n" if a.base_sha else "")
-            + ("\n提供的原始證據：\n" + evidence if evidence else "\n未附原始檔案；不可聲稱檢查過本機或倉庫內容。"))
+            + ("\n提供的原始證據：\n" + evidence
+               + "\n\n引用上面「提供的原始證據」裡的檔案時（它們不在倉庫），finding 的 evidence 請用附件形式："
+               '{"source_type": "uploaded_attachment", "path": "檔名", "sha256": "該檔標頭給的 sha256"}；引用倉庫檔案才用 repo／sha／path／lines。'
+               if evidence else "\n未附原始檔案；不可聲稱檢查過本機或倉庫內容。"))
 
 
 def _parse_response(text: str, expected: dict) -> tuple[dict | None, str]:
@@ -395,6 +417,11 @@ def _parse_response(text: str, expected: dict) -> tuple[dict | None, str]:
         if status == "COMPLETE" and (not isinstance(evidence, list) or not evidence):
             return None, "finding_evidence_missing"
         for item in evidence or []:
+            if isinstance(item, dict) and item.get("source_type") in ("attachment", "uploaded_attachment"):
+                # 附件型證據（研究證據是本地檔、不在授權 SHA 的倉庫裡）：只收 path＋sha256，是否對得上送出的檔由 _verify_evidence 驗
+                if not all(isinstance(item.get(k), str) and item[k].strip() for k in ("path", "sha256")) or not re.fullmatch(r"[0-9a-fA-F]{64}", item["sha256"].strip()):
+                    return None, "evidence_reference_invalid"
+                continue
             if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("repo", "sha", "path", "lines")):
                 return None, "evidence_reference_invalid"
             if not SHA40.fullmatch(item["sha"]):
@@ -468,12 +495,18 @@ def _verify_evidence(state: dict, response: dict) -> list[str]:
     findings = response["analysis"].get("findings", [])
     for finding in findings:
         for ref in finding.get("evidence", []):
+            if ref.get("source_type") in ("attachment", "uploaded_attachment"):
+                sent = {(Path(k).name, v.lower()) for k, v in (state.get("input_digests") or {}).items()}
+                if (Path(ref["path"].strip()).name, ref["sha256"].strip().lower()) not in sent:
+                    raise SeatError(f"evidence_attachment_unmatched:{ref['path']}")  # 引用了沒送給它的檔，或雜湊不是送出的版本
+                continue
             pair = (ref["repo"].lower(), ref["sha"])
             if pair not in allowed:
                 raise SeatError("evidence_not_authorized")
             repo_dir = Path(state["bridge_cwd"])
-            if pair[0] == identity["contract_repo"].lower() and Path(state.get("sle_repo_dir") or "").is_dir():
-                repo_dir = Path(state["sle_repo_dir"])
+            sle_dir = state.get("sle_repo_dir")  # Path("").is_dir() 是 True（當前目錄）：空值必須先排除，否則下一行 KeyError
+            if pair[0] == identity["contract_repo"].lower() and sle_dir and Path(sle_dir).is_dir():
+                repo_dir = Path(sle_dir)
             if not (repo_dir / ".git").exists():
                 warnings.append(f"evidence_unverified:{ref['repo']}:{ref['path']}")
                 continue
@@ -789,6 +822,31 @@ def _self_check():
     assert _parse_response("```json\n"+json.dumps(bad)+"\n```",ident)[1]=="report_too_short"
     unframed = "Gemini 說了\nJSON\n" + json.dumps(good, ensure_ascii=False)
     assert _parse_response(unframed, ident)[1] == ""
+    # 附件型證據（2026-12-01 真實 Gemini 往返：研究證據是內嵌的本地檔，不在授權 SHA 的倉庫裡，原驗證只認倉庫檔 → evidence_path_missing）
+    att = {"source_type": "uploaded_attachment", "path": "C:/x/criteria.md", "sha256": "ab" * 32}
+    with_att = {**good, "analysis": {**good["analysis"], "status": "COMPLETE", "findings": [
+        {"severity": "Major", "title": "判準缺拒絕條件", "claim": "未指定何時算不通過", "evidence": [att]}]}}
+    resp_att, prob_att = _parse_response("```json\n" + json.dumps(with_att, ensure_ascii=False) + "\n```", ident)
+    assert prob_att == "" and resp_att, f"附件型證據應通過解析：{prob_att}"
+    st_att = {"request": {**ident, "authorized_repos": []}, "bridge_cwd": ".", "input_digests": {"C:/y/criteria.md": "AB" * 32}}
+    assert _verify_evidence(st_att, resp_att) == [], "名稱與雜湊對得上送出的附件就接受（不查倉庫）"
+    for label, st_bad in (("雜湊不符", {**st_att, "input_digests": {"C:/y/criteria.md": "cd" * 32}}), ("沒有送出附件", {**st_att, "input_digests": {}}),
+                          ("檔名不符", {**st_att, "input_digests": {"C:/y/other.md": "ab" * 32}})):
+        try:
+            _verify_evidence(st_bad, resp_att)
+            raise AssertionError(f"附件型證據必須拒絕：{label}")
+        except SeatError:
+            pass
+    bad_sha = {**with_att, "analysis": {**with_att["analysis"], "findings": [{**with_att["analysis"]["findings"][0], "evidence": [{**att, "sha256": "zz"}]}]}}
+    assert _parse_response("```json\n" + json.dumps(bad_sha, ensure_ascii=False) + "\n```", ident)[1] == "evidence_reference_invalid"
+    # state 沒有 sle_repo_dir：Path("").is_dir() 是 True，舊程式會 KeyError（真實 Gemini collect 踩到）
+    st_repo = {"request": {**ident, "authorized_repos": []}, "bridge_cwd": ".", "input_digests": {}}
+    repo_resp = {**good, "analysis": {**good["analysis"], "findings": [{"severity": "Minor", "title": "x", "claim": "y",
+                                                                         "evidence": [{"repo": "sleepeeee/sle", "sha": "b" * 40, "path": "a.py", "lines": "1"}]}]}}
+    try:
+        _verify_evidence(st_repo, repo_resp)
+    except SeatError:
+        pass  # 查不到檔是合法的拒絕；重點是不得 KeyError
     real_transport = _run_ego
     core.authorize_dispatch = lambda *_: None  # This fixture exercises transport persistence, not policy admission.
     try:

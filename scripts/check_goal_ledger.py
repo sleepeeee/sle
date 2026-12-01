@@ -238,6 +238,7 @@ def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
 
 REPORT_SEVERITIES = {"critical", "major", "minor", "blocking", "blocker"}
 BLOCKING_SEVERITIES = {"blocking", "blocker", "critical", "major"}
+DRIFT_SCOPES = {"current-change", "unrelated", "unknown"}  # Drift Hunt 原生 finding 的 scope 枚舉（沒有 severity）
 
 
 def _report_json_objects(text: str) -> list:
@@ -262,9 +263,15 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
     """從回程／報告原文取出全部 finding（頂層 findings＝單 command、analysis.findings＝Gemini、results.*.findings＝合併派發）。
     產生端（direct_seat）與 gate 共用這一份；找不到任何結構化 findings、或有未知 severity，就 raise ValueError：未知不等於沒有。"""
     found = None
-    for o in _report_json_objects(text):
-        if dispatch_id and o.get("dispatch_id") not in (None, dispatch_id):
-            continue  # 別的派發的範例／雜訊區塊
+    objs = _report_json_objects(text)
+
+    def _did(o):  # ChatGPT 回程頂層 dispatch_id；Gemini 回程在 identity.dispatch_id
+        ident = o.get("identity") if isinstance(o.get("identity"), dict) else {}
+        return o.get("dispatch_id") or ident.get("dispatch_id")
+
+    if dispatch_id and any(_did(o) for o in objs):  # Web 格式回程：只認同一個派發的區塊（缺 dispatch_id 的區塊也不收，不能拿它蓋掉別的）
+        objs = [o for o in objs if _did(o) == dispatch_id]
+    for o in objs:
         lists = [o["findings"]] if isinstance(o.get("findings"), list) else []
         if isinstance(o.get("analysis"), dict) and isinstance(o["analysis"].get("findings"), list):
             lists.append(o["analysis"]["findings"])
@@ -274,18 +281,33 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
     if found is None:
         raise ValueError("報告找不到結構化 findings（頂層／analysis／results.*）：無法確認有無 blocking finding")
     for f in found:
-        if not isinstance(f, dict) or str(f.get("severity", "")).strip().lower() not in REPORT_SEVERITIES:
-            raise ValueError(f"finding 的 severity 不在 {sorted(REPORT_SEVERITIES)}：{str(f)[:120]}")
+        ok = isinstance(f, dict) and (str(f.get("severity", "")).strip().lower() in REPORT_SEVERITIES
+                                      or (not f.get("severity") and str(f.get("scope", "")).strip().lower() in DRIFT_SCOPES))
+        if not ok:
+            raise ValueError(f"finding 既沒有合法 severity（{sorted(REPORT_SEVERITIES)}）也不是 Drift Hunt 的 scope（{sorted(DRIFT_SCOPES)}）：{str(f)[:120]}")
     return found
 
 
+def _drift_blocking(f: dict) -> bool:
+    """Drift Hunt 原生 finding：本次改動造成（current-change）或範圍不明（unknown）而且查證為真，就是要處理的阻擋項；
+    unrelated 是別條線的舊問題，不擋；查證結果寫「假」的不擋。"""
+    return (not f.get("severity") and str(f.get("scope", "")).strip().lower() in ("current-change", "unknown")
+            and not str(f.get("verification", "")).strip().startswith("假"))
+
+
 def blocking_findings(findings) -> list:
-    return [f for f in findings if isinstance(f, dict) and str(f.get("severity", "")).strip().lower() in BLOCKING_SEVERITIES
-            and str(f.get("status", "open")).strip().lower() not in ("resolved", "closed", "fixed")]
+    """Critical／Major／Blocking 一律算未解：報告自己寫的 status（resolved／closed／fixed）是未驗證欄位，不能拿來放行。
+    真正的解除只有兩條路：後續席位的新報告不再有該 finding，或 final-check 的結構化 finding_dispositions。"""
+    return [f for f in findings if isinstance(f, dict) and (str(f.get("severity", "")).strip().lower() in BLOCKING_SEVERITIES or _drift_blocking(f))]
 
 
 # 席位身分登記表（唯一來源）：direct_seat.py 的 PROFILES 由它派生；gate 只承認登記表內的 (source, model_family)。新增宿主／模型來源在這裡加一列。
 SEAT_PROFILES = {
+    # 宿主自己的子代理（Claude 宿主＝Claude 的 Agent 工具；Codex／Antigravity 宿主＝各自的子代理）。派工優先序：宿主子代理 ＞ 學校 edu-main。
+    # family 隨宿主。異質是「標示」不是硬閘門（使用者 2026-12-01 取捨）：同源兩席照放行，輸出必須如實標「同源」，不得寫成異質。
+    "claude-subagent": {"source": "claude-host-subagent", "family": "claude"},
+    "codex-subagent": {"source": "codex-host-subagent", "family": "openai"},
+    "agy-subagent": {"source": "agy-host-subagent", "family": "gemini"},
     "school-agent": {"source": "school-agent-runtime", "family": "edu-main"},
     "chatgpt-web": {"source": "chatgpt-web", "family": "openai"},
     "gemini-web": {"source": "gemini-web", "family": "gemini"},
@@ -627,13 +649,40 @@ def _append(run: Path, rec: dict) -> None:
         _append_unlocked(run, rec)
 
 
-def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime) -> list[str]:
+FINDING_PROBLEM = "blocking finding"
+
+
+def _diversity(rows: list) -> str:
+    """每關席位的多樣性標示（使用者 2026-12-01 決定：異質從硬閘門降為標示，同源照放行但必須如實寫出，不得把同源寫成異質）。"""
+    fam = Counter(r.get("model_family") for r in rows)
+    label = "異質" if len(fam) >= 2 else "同源"
+    return f"{label} {len(rows)} 席（" + "、".join(f"{f}×{n}" for f, n in sorted(fam.items(), key=lambda x: str(x[0]))) + "）"
+
+
+def _independent(rows: list) -> int:
+    """獨立席位數：以 context_id 計（seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理）；
+    同 context／同報告／重複派發另由 _v2_seat_problems 擋。"""
+    return len({r.get("context_id") for r in rows})
+
+
+def _drop_superseded(problems: list, rows: list, valid: list) -> list:
+    """席位自己的硬問題（偽造、重複、曝光、過期…）永遠是阻擋。只有「含未解 blocking finding」是一筆真實的審查結果：
+    同階段同 kind 之後已有合格席位重審（新報告不再有該 finding），就視為已被取代，不再永久擋住整個 run。"""
+    superseded = {r.get("event_id") for r in rows
+                  if any(v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
+                         and v.get("event_seq", 0) > r.get("event_seq", 0) for v in valid)}
+    return [p for p in problems if not (FINDING_PROBLEM in p and p.split(":", 1)[0] in superseded)]
+
+
+def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
     starts = [r for r in led if r["event"] == "start"]
     if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
         return []
     start = starts[0]
     events = [r for r in led if r["event"] == "direct-seat" and r.get("stage") == "design"]
-    blockers = _v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
+    eligible = [event for event in events if not _v2_seat_problems(
+        run, start, [event], upper=freeze_ts, required_parents={start["event_id"]})]
+    blockers = _drop_superseded(_v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]}), events, eligible)
     blockers.extend(_v2_admission_problems(run, start, _ts(start["ts"])))
     for name, digest in start["initial_evidence_manifest"].items():
         path = Path(name)
@@ -645,18 +694,16 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime) -
             blockers.append(f"start evidence manifest 過期或檔案缺失 {path.name}")
     if not events:
         blockers.append("缺少已核驗的 direct-seat 派發／回程憑據")
-    eligible = [event for event in events if not _v2_seat_problems(
-        run, start, [event], upper=freeze_ts, required_parents={start["event_id"]})]
     for kind in ("muse", "review", "drift"):
         rows = [e for e in eligible if e.get("kind") == kind and e.get("stage") == "design"]
-        seats = {e.get("seat_id") for e in rows}
-        families = {e.get("model_family") for e in rows}
-        if len(seats) < SEATS or len(families) < SEATS:
-            blockers.append(f"{kind}: 合格異質直接席位 {min(len(seats), len(families))}/{SEATS}")
+        if info is not None:
+            info[f"第一關 {kind}"] = _diversity(rows)
+        if _independent(rows) < SEATS:
+            blockers.append(f"{kind}: 合格獨立直接席位 {_independent(rows)}/{SEATS}")
     return blockers
 
 
-def _v2_stage_gate(run: Path, led: list[dict]) -> list[str]:
+def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list[str]:
     """Apply one source-linked stage order to design, conclusion, close and final-check events."""
     starts = [r for r in led if r["event"] == "start"]
     if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
@@ -679,20 +726,21 @@ def _v2_stage_gate(run: Path, led: list[dict]) -> list[str]:
         rows = [r for r in seats if r.get("stage") == stage and r.get("kind") == kind
                 and r.get("event_seq", 0) > seq_after
                 and (seq_before is None or r.get("event_seq", 0) < seq_before)]
+        valid = [r for r in rows if not _v2_seat_problems(run, start, [r], lower=lower, upper=upper,
+                                                         required_parents=parents)]
         for row in rows:
-            blockers.extend(_v2_seat_problems(run, start, [row], lower=lower, upper=upper,
-                                              required_parents=parents))
-        return [r for r in rows if not _v2_seat_problems(run, start, [r], lower=lower, upper=upper,
-                                                        required_parents=parents)]
+            blockers.extend(_drop_superseded(_v2_seat_problems(run, start, [row], lower=lower, upper=upper,
+                                                               required_parents=parents), rows, valid))
+        return valid
 
     design: dict[str, list[dict]] = {}
     for kind in ("muse", "review", "drift"):
         design[kind] = valid_rows("design", kind, None, _ts(freeze["ts"]),
                                   {start["event_id"]}, start["event_seq"], freeze["event_seq"])
-        ids = {r["seat_id"] for r in design[kind]}
-        families = {r["model_family"] for r in design[kind]}
-        if len(ids) < SEATS or len(families) < SEATS:
-            blockers.append(f"v2 第一關 {kind} 合格異質席位 {min(len(ids), len(families))}/{SEATS}")
+        if info is not None:
+            info[f"第一關 {kind}"] = _diversity(design[kind])
+        if _independent(design[kind]) < SEATS:
+            blockers.append(f"v2 第一關 {kind} 合格獨立席位 {_independent(design[kind])}/{SEATS}")
     design_ids = {r["event_id"] for rows in design.values() for r in rows}
     if not design_ids.issubset(set(freeze.get("causation_ids", []))):
         blockers.append("v2 freeze 未連結全部已持久化的第一關席位憑據")
@@ -700,9 +748,10 @@ def _v2_stage_gate(run: Path, led: list[dict]) -> list[str]:
     conclusion = valid_rows("conclusion", "review", _ts(freeze["ts"]),
                             _ts(final["ts"]) if final else None, {freeze["event_id"]},
                             freeze["event_seq"], final.get("event_seq") if final else None)
-    c_seats, c_families = {r["seat_id"] for r in conclusion}, {r["model_family"] for r in conclusion}
-    if len(c_seats) < SEATS or len(c_families) < SEATS:
-        blockers.append(f"v2 第二關 review 合格異質席位 {min(len(c_seats), len(c_families))}/{SEATS}")
+    if info is not None:
+        info["第二關 review"] = _diversity(conclusion)
+    if _independent(conclusion) < SEATS:
+        blockers.append(f"v2 第二關 review 合格獨立席位 {_independent(conclusion)}/{SEATS}")
     conclusion_ids = {r["event_id"] for r in conclusion}
     if not conclusion:
         return blockers + ["v2 尚無 freeze 後 conclusion review"]
@@ -710,9 +759,10 @@ def _v2_stage_gate(run: Path, led: list[dict]) -> list[str]:
     close = valid_rows("close", "drift", close_lower, _ts(final["ts"]) if final else None,
                        {freeze["event_id"], *conclusion_ids}, max(r["event_seq"] for r in conclusion),
                        final.get("event_seq") if final else None)
-    close_seats, close_families = {r["seat_id"] for r in close}, {r["model_family"] for r in close}
-    if len(close_seats) < SEATS or len(close_families) < SEATS:
-        blockers.append(f"v2 第三關 drift-hunt 合格異質席位 {min(len(close_seats), len(close_families))}/{SEATS}")
+    if info is not None:
+        info["第三關 drift-hunt"] = _diversity(close)
+    if _independent(close) < SEATS:
+        blockers.append(f"v2 第三關 drift-hunt 合格獨立席位 {_independent(close)}/{SEATS}")
     if not final:
         return blockers + ["v2 尚無 final-check 登記"]
     close_ids = {r["event_id"] for r in close}
@@ -1518,7 +1568,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         return False, "LEDGER FAIL 沒有 start 紀錄"
     start = _ts(starts[0]["ts"])
     if starts[0].get("ledger_schema") == LEDGER_V2:
-        bad = _v2_stage_gate(run, led)
+        diversity: dict = {}
+        bad = _v2_stage_gate(run, led, diversity)
         for freeze in freezes:
             for name, digest in freeze["files"].items():
                 path = Path(name)
@@ -1541,6 +1592,8 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         lines = [f"{state}｜v2 source-linked gate：{'三關與 final-check 已核對' if not bad else '有阻擋項'}",
                  f"v2 start：run={starts[0]['run_id']} schema={LEDGER_V2} policy={starts[0]['policy_digest'][:12]}",
                  f"v2 direct-seat events={sum(r['event'] == 'direct-seat' for r in led)} freeze={len(freezes)} final-check={len(finals)}",
+                 *[f"席位多樣性｜{k}：{v}" for k, v in diversity.items()],
+                 *(["說明：同源席位照放行（使用者取捨），結果區塊必須如實寫「同源」，不得寫成異質。"] if any(v.startswith("同源") for v in diversity.values()) else []),
                  *[f"阻擋：{x}" for x in dict.fromkeys(bad)],
                  f"第四關假說與契約旁證：觸發卡 {fourth_n} 張；待驗 {len(fourth_listed)} 項"]
         return state == "LEDGER PASS", "\n".join(lines)
@@ -1829,8 +1882,8 @@ def _self_check() -> int:
             for index, (seat, source, model, family) in enumerate((
                     ("school-agent", "school-agent-runtime", "qwen-edu", "edu-main"),
                     ("chatgpt-web", "chatgpt-web", "gpt-6.2", "openai")), 1):
-                if defect == "same-family":
-                    family = "edu-main"
+                if defect == "same-family":  # 兩個各自獨立 context 的同源席位：照放行，只標「同源」（使用者 2026-12-01 取捨）
+                    seat, source, model, family = "school-agent", "school-agent-runtime", "qwen-edu", "edu-main"
                 seq = len(records) + 2
                 event_id = uuid.uuid4().hex
                 context_id, dispatch_id, reply_id = (f"ctx-{kind}-{index}", f"dispatch-{kind}-{index}", f"reply-{kind}-{index}")
@@ -1971,13 +2024,23 @@ def _self_check() -> int:
         assert not ok_ and "freeze 後才持久登記" in out_ and "v2" in out_, (
             "v2 正向：帳本不得退回 legacy timestamp gate 假 PASS；凍結後不得回填較早 occurred_at")
         for defect in ("unknown-model", "cross-run", "duplicate-report", "duplicate-context", "missing-source-event", "mismatched-source-event", "nonterminal-source-event", "late-reply",
-                       "stale-manifest", "bad-manifest-digest", "same-family", "unresolved-blocker",
+                       "stale-manifest", "bad-manifest-digest", "unresolved-blocker",
                        "resource-stale", "auth-expired"):
             bad_run, _, bad_gold = direct_scene(Path(d) / defect, defect)
             original = (bad_run / "ledger.jsonl").read_bytes()
             code = main(["freeze", "--run", str(bad_run), "--label", "invalid v2", str(bad_gold)])
             assert code == 2, f"v2 負例 {defect}: 無效憑據必須拒絕首次 freeze"
             assert (bad_run / "ledger.jsonl").read_bytes() == original, f"v2 負例 {defect}: 拒絕時 ledger 零寫入"
+
+        # 同源（兩席同為 school-agent／edu-main，各自獨立 context）：freeze 放行，且多樣性必須如實標「同源」
+        hom_run, _, hom_gold = direct_scene(Path(d) / "homogeneous", "same-family")
+        hom_info: dict = {}
+        assert not _v2_first_freeze_blockers(hom_run, _ledger(hom_run), datetime.now(timezone.utc), hom_info), "同源但各自獨立的兩席必須放行"
+        assert len(hom_info) == 3 and all(v.startswith("同源 2 席（edu-main×2）") for v in hom_info.values()), hom_info
+        assert main(["freeze", "--run", str(hom_run), "--label", "homogeneous", str(hom_gold)]) == 0
+        het_info: dict = {}
+        assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc), het_info)
+        assert all(v.startswith("異質 2 席") for v in het_info.values()), het_info
 
     # A4 隔離回放：重現舊帳本只計 GPT Web、沒有同名 CLI failure 時子代理補位無效。
     # 這只回放 _collect 記帳規則，不讀寫任何真實科研帳本，也不代表 v2 E2E。
@@ -6827,6 +6890,7 @@ def main(argv: list[str] | None = None) -> int:
         print("起點已記。")
         return 0
     if ns.cmd == "freeze":
+        freeze_info: dict = {}
         try:
             with _ledger_lock(ns.run):
                 led = _ledger(ns.run)
@@ -6850,7 +6914,7 @@ def main(argv: list[str] | None = None) -> int:
                 now = _now()
                 start = next(r for r in led if r["event"] == "start")
                 if start.get("ledger_schema") == LEDGER_V2 and not any(r["event"] == "freeze" for r in led):
-                    blockers = _v2_first_freeze_blockers(ns.run, led, _ts(now))
+                    blockers = _v2_first_freeze_blockers(ns.run, led, _ts(now), freeze_info)
                     if blockers:
                         print("[v2 首次 freeze 拒絕；帳本零寫入] " + "；".join(blockers), file=sys.stderr)
                         return 2
@@ -6867,6 +6931,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[凍結拒絕] 帳本讀取或互斥失敗：{e}", file=sys.stderr)
             return 2
         print(f"凍結 {len(files)} 個檔（凍結後再改即 FAIL）。")
+        for k, v in freeze_info.items():
+            print(f"席位多樣性｜{k}：{v}")
         return 0
     if ns.cmd == "fallback":
         _, code = _need_start()
