@@ -262,7 +262,10 @@ def _quota_codex() -> dict:
                     rem, key, w = min(wins, key=lambda t: t[0])
                     return {"remaining": round(rem, 4), "window": key, "window_minutes": w.get("window_minutes"),
                             "resets_at_epoch": w.get("resets_at"), "age_s": int(now - f.stat().st_mtime),
-                            "source": "codex-rollout-snapshot"}
+                            "source": "codex-rollout-snapshot",
+                            # 兩視窗分開列（只供顯示；判斷仍用上面較緊的 remaining）
+                            "windows": {k: {"remaining": round(r, 4), "window_minutes": x.get("window_minutes"),
+                                            "resets_at_epoch": x.get("resets_at")} for r, k, x in wins}}
     except Exception as exc:  # noqa: BLE001 — 查額度不能讓呼叫端拿到 traceback
         return {"remaining": None, "note": f"讀 codex 快照失敗：{exc}"}
     return {"remaining": None, "note": "找不到 rate_limits 快照（先用過一次 codex 才有）"}
