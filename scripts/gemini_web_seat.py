@@ -117,6 +117,11 @@ try {
       if (!p.conv_url.startsWith("https://gemini.google.com/")) { emit({status:"error",error:"invalid_conversation_url"}); process.exit(0); }
       await page.goto(p.conv_url, {timeout:30000});
     }
+    // 派發一定要在空白新對話：網址不是裸 /app（已有對話 id）就導回 /app。實測 2026-12-01：舊對話頁的整頁文字也含 "Ask Gemini"（輸入框標籤），
+    // 只看文字會誤判成已在新對話，結果後面的派發全接在同一個對話裡（context_id 相同、回程混在一起、被判重複報告）。
+    if (p.action === "dispatch" && !/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url())) {
+      await page.goto("https://gemini.google.com/app", {timeout: 30000});
+    }
     const body = await page.evaluate(() => (document.body?.innerText || ""));
     if (p.action === "dispatch" && !/你想從哪裡著手|What can I help|Ask Gemini/i.test(body)) {
       const link = await page.snapshot();
@@ -477,9 +482,11 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
 
 def _reviewer(state: dict) -> dict:
     url = state.get("conv_url")
-    context = (f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:"
-               f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}" if isinstance(url, str) and url else
-               f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:unknown")
+    if not (isinstance(url, str) and re.match(r"https://gemini\.google\.com/app/[0-9a-zA-Z_-]{6,}", url)):
+        # 派發時網址還沒變成真對話 id（裸 /app）：不能拿它算 context_id——所有這類派發會得到同一個值，「席位獨立」的判斷就失效
+        # （2026-12-01 實測，四次派發同一個 context_id）。改用 dispatch_id；每次派發都開新對話（見 _EGO_JS），所以 dispatch_id 一對一對應一個對話。
+        url = "dispatch:" + str((state.get("request") or {}).get("dispatch_id") or "")
+    context = f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}"
     return {"host": "google-gemini-web", "model": state.get("model") or "Gemini web UI model unreported",
             "model_family": "gemini", "context_id": context}
 
@@ -775,6 +782,13 @@ def _self_check():
     global _run_ego, _identity, _input_files
     from types import SimpleNamespace
     core.self_check()
+    # 派發必須在空白新對話：判斷看網址（裸 /app），不能只看整頁文字（舊對話頁也含 "Ask Gemini"，2026-12-01 實測會接在舊對話後面）
+    # 裸 /app 的派發：不同 dispatch_id 必須得到不同 context_id（否則所有席位算成同一個 context）
+    _s = lambda d: {"conv_url": "https://gemini.google.com/app", "taskspace_id": 1, "page_label": "p1", "request": {"dispatch_id": d}}
+    assert _reviewer(_s("a"))["context_id"] != _reviewer(_s("b"))["context_id"], "裸 /app 的兩次派發不得共用 context_id"
+    assert _reviewer({**_s("a"), "conv_url": "https://gemini.google.com/app/abcdef123456"})["context_id"] != _reviewer(_s("a"))["context_id"]
+    guard = _EGO_JS.index('p.action === "dispatch" && !/^https:')
+    assert 'await page.goto("https://gemini.google.com/app"' in _EGO_JS[guard:guard + 400], "dispatch 前的網址守門被改掉了"
     transport_calls = []
     real_transport = _run_ego
     real_dispatch_authorizer = core.authorize_dispatch

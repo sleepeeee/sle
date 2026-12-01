@@ -143,9 +143,9 @@ def _short_scalar(v) -> bool:
 
 
 def _strip_meta(o):
-    """去掉協定回顯的元資料（鍵在 META_KEYS 且值是短純量，例：head_sha、dispatch_id）；長文字放在 status／model 等欄位時不去掉。"""
+    """去掉協定回顯的欄位：值是識別符樣式的短純量（sha、檔名、id、數字、布林、null）一律去掉，不論鍵名；含空白或中文的敘述不去掉。"""
     if isinstance(o, dict):
-        return {k: _strip_meta(v) for k, v in o.items() if not (k in META_KEYS and _short_scalar(v))}
+        return {k: _strip_meta(v) for k, v in o.items() if not _short_scalar(v)}  # 識別符樣式的值（含附件清單的 name／sha256／bytes）是協議回顯，不是內容
     if isinstance(o, list):
         return [_strip_meta(v) for v in o]
     return o
@@ -178,7 +178,7 @@ def _canon_objects(text: str, min_len: int = 40) -> set:
         # 去元資料後正規化長度 ≥40、有實質內容，且至少有一個葉子不是本工具指令文字原樣（≥8 字才用子字串判，短的一律算內容）
         lv = _leaves(s)
         if (len(c) >= min_len and (sum(map(len, lv)) >= 20 or _nums(s) >= 6)
-                and any(not (len(x) >= 8 and x in instr) for x in lv)):
+                and (not lv or any(not (len(x) >= 8 and x in instr) for x in lv))):  # 沒有字串葉子（純數字內容）照算
             out.add(c)
     return out
 
@@ -202,8 +202,8 @@ def _exposed_in_text(led: list, text: str) -> list:
             line = line.strip()
             structural = line in ("{", "}", "[", "]", "},", "],") or line.startswith("```")
             jsonish = line.startswith(("{", "[", '"'))
-            if jsonish and any(line.startswith(f'"{k}"') and _ID_TOKEN.fullmatch(line.split(":", 1)[-1].strip(' ,"')) for k in META_KEYS):
-                continue  # 協定要求兩席共同回顯的識別欄位（head_sha、dispatch_id…，值短）不是報告內容；長文字放在這些欄位裡照算
+            if jsonish and _ID_TOKEN.fullmatch(line.split(":", 1)[-1].strip(' ,"')):
+                continue  # 值是識別符樣式（sha、檔名、id、路徑、數字）的欄位不是報告內容：協議要求兩席各自回顯（dispatch_id、head_sha、附件清單的 name／sha256…）；含空白或中文的敘述照算
             if (not structural and len(line) >= (40 if jsonish else 4)  # JSON 風格的行要夠長才算內容（避免 {"findings": []} 這類共同骨架誤判）
                     and line not in _ALL_INSTRUCTIONS and line not in lines):
                 lines.append(line)  # 排除 JSON／fence 結構行與本工具自己附的指令行（被前一席復述不算他席內容）
@@ -635,8 +635,10 @@ def _self_check() -> int:
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out["artifact"]]) == 2, "同一 artifact 重複登記要被擋"
         # 曝光：evidence 是已登記席位的報告檔
         out2 = run(runargs("muse", [Path(out["report"])]), agent=fake)
-        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out2["artifact"]]) == 0
-        exposed = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["kind"] == "muse")
+        n_seats = len(ledger._ledger(run_dir))
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out2["artifact"]]) == 2, "接觸他席報告的席位必須在登記門口就被拒（零寫入）"
+        assert len(ledger._ledger(run_dir)) == n_seats
+        exposed = {**seat, "kind": "muse", "blind": False, "prior_seat_exposure": True}  # gate 是第二道：就算有人繞過登記門口，帳上的曝光席位照樣被擋
         assert any("接觸其他席位" in p or "盲審" in p for p in ledger._v2_seat_problems(run_dir, led[0], [exposed])), "接觸他席報告必須被 gate 擋"
         # 曝光（R10-B3）：把他席報告「內容」複製進別的檔當證據，沒有路徑也沒有 sha，照樣要抓到
         pasted = project / "notes.md"
@@ -703,6 +705,9 @@ def _self_check() -> int:
         leak_out = run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--prompt-file", str(leaky),
                           "--evidence", str(gold)]), agent=fake)
         assert json.loads(Path(leak_out["artifact"]).read_text(encoding="utf-8"))["prior_seat_exposure"] is True, "prompt 洩漏他席報告必須標 exposure"
+        n_before = len(ledger._ledger(run_dir))
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", leak_out["artifact"]]) == 2, "非盲審席位必須在登記門口拒絕"
+        assert len(ledger._ledger(run_dir)) == n_before, "拒絕登記必須零寫入（否則這張席位會永遠毒死整個 run）"
         # parse_findings：三種合法回程形狀、fence 語言標記大小寫、無 fence JSON；解析不了一律拒絕
         top = fence + "JSON" + chr(10) + json.dumps({"dispatch_id": "d1", "findings": [{"severity": "Major"}]}) + chr(10) + fence
         assert len(_blocking(parse_findings(top, "d1"))) == 1, "ChatGPT 單 command 的頂層 findings（```JSON 大寫）"
@@ -992,6 +997,14 @@ def _self_check() -> int:
     assert lg._drop_superseded(["ix: 尚有未解除 blocking finding"], [seat_ix, fixed_x_only], [fixed_x_only]) == ["ix: 尚有未解除 blocking finding"],         "finding 只點名 index.md 時，x.md 不得因為子字串而被當成點名檔案（R16-Major）"
     fake_msg = ["a: severity 格式錯誤（finding 寫「blocking finding 尚未解決」未解）"]
     assert lg._drop_superseded(fake_msg, [blocked_row, fixed], [fixed]) == fake_msg, "只清兩種已知的 finding 問題，不看訊息裡剛好有沒有關鍵字（R16-Major）"
+    # 乾淨席位的證據被合法修正（審查通過後發現筆誤→修檔→重審）：舊席的「證據清單過期」要能被重審清掉，不能讓 run 走進死路
+    clean_rep = td / "clean.json"
+    clean_rep.write_text(json.dumps({"dispatch_id": "cl", "findings": []}), encoding="utf-8")
+    clean_old = seat_row("cl", 1, T0, T1, {X: "h1"}, str(clean_rep))
+    stale = ["cl: evidence manifest 過期或檔案缺失 x.md", "cl: 重複報告 zz"]
+    assert lg._drop_superseded(stale, [clean_old, fixed], [fixed]) == ["cl: 重複報告 zz"], "乾淨席位被修正後的重審取代：只清過期，其他硬問題照擋"
+    assert lg._drop_superseded(stale, [clean_old, parallel], [parallel]) == stale, "並行席位不是重審"
+    assert lg._drop_superseded(stale, [clean_old, narrow], [narrow]) == stale, "沒涵蓋它看過的檔案不算重審"
     # R16：短內容也要判曝光（正規化後 ≥60 字且不全是指令範例）
     for label, body_obj in (("短句結論", {"verdict": "判準缺少失敗門檻，目前不能認定成功，需補上拒絕條件後再送審", "findings": []}),
                             ("數字矩陣", {"verdict": "fail", "matrix": [[1, 2, 3], [4, 5, 6], [7, 8, 9]], "score": None, "findings": []})):
@@ -1004,6 +1017,11 @@ def _self_check() -> int:
                   json.dumps({"status": "NEED_EVIDENCE", "findings": []})):
         assert _incomplete(claim), f"驗證未完成的宣告必須被擋：{claim!r}"
     assert not _incomplete("status: COMPLETE" + chr(10) + "本輪已完整驗證。"), "COMPLETE 不是未完成"
+    # R16-實測：GPT 回程照協議回顯附件清單（name／sha256／bytes），請求檔也列同一份，不得判成曝光
+    att = {"attachment_verification": [{"name": "drift-inventory-5cac09d817ef40b694f3b78d160788fe.jsonl", "sha256": "ab" * 32, "bytes": 1234, "ok": True}], "findings": []}
+    pa = td / "prior-att.md"
+    pa.write_text(json.dumps(att, indent=2), encoding="utf-8")
+    assert not _exposed_in_text([{"event": "direct-seat", "report": str(pa)}], json.dumps(att, indent=2) + chr(10) + "請審查附件。"), "附件清單的協議回顯不是他席內容"
     # R15：曝光比對的元資料略過只套在短值；物件比對去掉元資料後比實質內容
     long_conclusion = "前席的獨立結論：判準缺少失敗門檻，這份研究目前不能認定成功，請補上明確拒絕條件後再做正式審查。"
     pj = td / "prior.md"

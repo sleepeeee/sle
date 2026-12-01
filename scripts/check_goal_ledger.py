@@ -682,11 +682,13 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
 
     def _cited(r: dict) -> list | None:
         """被擋席「每一條」blocking finding 各自點名的 manifest 檔案（檔名在路徑邊界上出現在該條 finding 內容裡才算，
-        x.md 不會因為 index.md 而被點名）；讀不到報告、沒有 blocking finding、或任何一條沒點名檔案＝None（無法連結修正，不取代）。"""
+        x.md 不會因為 index.md 而被點名）；沒有 blocking finding＝[]（乾淨席位）；讀不到報告、或任何一條沒點名檔案＝None（無法連結修正，不取代）。"""
         try:
             fs = blocking_findings(parse_report_findings(Path(r["report"]).read_text(encoding="utf-8", errors="replace"), r.get("dispatch_id")))
         except (OSError, ValueError, KeyError, TypeError):
             return None
+        if not fs:
+            return []  # 沒有 blocking finding 的乾淨席位：沒有 finding 需要連結修正；它看過的檔案之後被合法修正，只剩「證據清單過期」要清
         per = []
         for f in fs:
             blob = json.dumps(f, ensure_ascii=False)
@@ -712,8 +714,9 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
                 and any(n in vm for n in rm)):  # 重審至少要看到被擋席看過的一個檔案；全部刪光再隨便派一席不算（R16-B1）
             return False
         cited = _cited(r)
-        # 每一條 finding 點名的每個檔案：修正後的版本（在重審清單裡且雜湊不同），或已刪除（不在清單且確實不存在）
-        return bool(cited) and all((n in vm and vm[n] != rm[n]) or (n not in vm and _gone(n)) for names in cited for n in names)
+        # 每一條 finding 點名的每個檔案：修正後的版本（在重審清單裡且雜湊不同），或已刪除（不在清單且確實不存在）；
+        # 乾淨席位（cited == []）：只要重審涵蓋它看過的全部檔案即可，取代的只有「證據清單過期」這一類問題（沒有 finding 可清）
+        return cited is not None and all((n in vm and vm[n] != rm[n]) or (n not in vm and _gone(n)) for names in cited for n in names)
 
     superseded = {r.get("event_id") for r in rows if any(_reviews(v, r) for v in valid)}
     # 被取代的席位：未解 finding 與「它看過的檔案後來被修正（manifest 過期）」都是歷史事實，不再永久阻擋（R14-B02）；
@@ -6893,6 +6896,11 @@ def main(argv: list[str] | None = None) -> int:
                 artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
                 if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
                     print("[record-seat 拒絕] runtime artifact schema unknown。", file=sys.stderr)
+                    return 2
+                if artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False:
+                    # 帳本只增不改：把一張非盲審的席位寫進去，它的硬問題會永遠擋住整個 run（2026-12-01 實測，SiC 隔離 run sic3）。
+                    # 所以在登記門口就拒絕、零寫入；補救是重派一席全新、沒看過他席結果的審查。
+                    print("[record-seat 拒絕] 席位非盲審或接觸過他席內容：不登記（零寫入）；請重派一席沒看過他席結果的審查。", file=sys.stderr)
                     return 2
                 fields = ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id", "model_family",
                           "model_evidence_level", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",

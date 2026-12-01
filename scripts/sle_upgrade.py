@@ -1285,7 +1285,7 @@ def fix_notes(root) -> list:
     if any("BACKLOG 有重複的區名" in problem for problem in backlog_reds):
         return ["SKIP BACKLOG 有重複區名：先人工合併，避免把第二個表頭當成資料列"]
     actions: list = []
-    today = datetime.now()
+    today = datetime.fromisoformat(os.environ["SLE_NOTES_TODAY"]) if os.environ.get("SLE_NOTES_TODAY") else datetime.now()  # 只給 self-check 固定日期（fixture 寫死 2026-11，月份一過就紅）
     month = today.strftime("%Y-%m")
     notes.mkdir(parents=True, exist_ok=True)
 
@@ -1566,6 +1566,7 @@ def self_check() -> int:
     import hashlib
     import sle_init
 
+    os.environ["SLE_NOTES_TODAY"] = "2026-11-15T12:00:00"  # fixture 的日期是 2026-11；不固定「今天」就會隨月份翻紅（2026-12-01 起 main 同樣紅）
     DATE = "2026-11-10"
     fails: list = []
 

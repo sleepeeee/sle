@@ -33,6 +33,14 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 - **異質看家族，不看有沒有 context 獨立**：宿主子代理 family 隨宿主（Claude→claude、Codex→openai、Antigravity→gemini）。想要異質：Codex 宿主的子代理配 Gemini Web、Claude 宿主的子代理配 ChatGPT 或 Gemini Web。配成同源（例如 Codex 子代理＋ChatGPT Web）也放行，但會標「同源」。
 - 驗收（模擬，用真實的 freeze／三關 gate／final-check／check）：claude 子代理＋Gemini Web、claude 子代理＋ChatGPT Web 完整生命週期 LEDGER PASS 且標異質；兩個 claude 子代理完整生命週期 PASS 且標同源；同 context 的兩席被擋。
 
+## 實跑教訓（2026-12-01，SiC 隔離實跑揭露，皆已修並有回歸測試）
+
+- **非盲審的席位在登記門口就拒絕**（`record-seat` 零寫入）。帳本只增不改，寫進一張非盲審的席位，它的硬問題會永遠毒死整個 run。補救是重派一席沒看過他席結果的審查。
+- **乾淨席位的證據被合法修正**（審查通過後發現筆誤→修檔→重審）：舊席的「證據清單過期」可被後來、涵蓋同一批檔案的合格重審清掉，不必開新 run；帳上報告與憑據不改。有 blocking finding 的席位仍要求 finding 點名的檔案都已修正。
+- **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明（本實跑的第一個 drift 席就用錯了，改派新席，未登記）。
+- **Gemini Web**：每次派發都開新對話（網址不是裸 `/app` 就導回）；網址還沒變成對話 id 時 context_id 改用 dispatch_id；`--attach` 是 `nargs="*"`，多個檔要寫在同一個 `--attach` 後面。已知限制：長回覆時分頁可能卡住，卡死分頁恢復會換頁，此時若對話網址尚未解析，該對話找不回來——Gemini 派發請一次一席、收完再派下一席。
+- **ChatGPT Web**：附件證據必須寫 `source_type: uploaded_attachment`，否則協議判 INVALID；回程回顯的附件清單（name／sha256）不算他席內容。
+
 ## 邊界（誠實揭露）
 
 產生端與 gate 在同一個本機信任域：它防的是錯配與誤用，不防同一 OS 帳號的惡意程序。子代理的唯讀仰賴 `cc-sh` 的 allowedTools，沒有獨立沙箱。Web 席位的模型名是席位自報，只有 family 由渠道決定。

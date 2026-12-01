@@ -1,7 +1,7 @@
 """版號與 manifest 描述的唯一寫入口（取代「五份檔案手動一起改」）。
 
 用法（在 C:/sle 根目錄）：
-  python scripts/release.py bump              # 讀 HEAD 的版號 +1，寫齊四份 version 與六處 description
+  python scripts/release.py bump [--to X.Y.Z] # 讀 HEAD 的版號 +1（或 --to 指定更高的版號，例 0.9.0），寫齊四份 version 與六處 description
   python scripts/release.py check             # 工作樹：四份版號一致、描述正確、改了可分發檔就必須已升版
   python scripts/release.py check --staged    # 同上但讀 git index（pre-commit hook 用）
   python scripts/release.py check-commit REV  # 重播單一歷史提交：改了可分發檔卻沒升版 → exit 1
@@ -265,10 +265,14 @@ def descriptions(rel: str, data: dict) -> list[str]:
     return [data["description"]]
 
 
-def bump(cwd: Path = ROOT) -> str:
+def bump(cwd: Path = ROOT, to: str | None = None) -> str:
     head = read_json(VERSIONED[0], cwd, "HEAD")["version"]
     major, minor, patch = vtuple(head)
     new = f"{major}.{minor}.{patch + 1}"
+    if to is not None:  # 明確指定目標版（例：0.8.x → 0.9.0 的正式升版）；只准往上，不准同版或回退
+        if not re.fullmatch(r"\d+\.\d+\.\d+", to) or vtuple(to) <= vtuple(head):
+            raise SystemExit(f"[release] --to 必須是 X.Y.Z 且高於 HEAD 版號 {head}：{to!r}")
+        new = to
     for rel in VERSIONED + (MARKETPLACE,):
         p = cwd / rel
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -736,6 +740,14 @@ def self_check() -> None:
         assert any("未高於 HEAD" in p for p in problems(repo)), "S4a：版號等於 HEAD 仍要擋"
         assert bump(repo) == "0.1.2" and problems(repo) == [], "S4b：bump 必須讀 HEAD 再 +1"
         assert bump(repo) == "0.1.2", "S4c：重跑 bump 要冪等（讀 HEAD，不是讀工作樹再累加）"
+        assert bump(repo, to="0.2.0") == "0.2.0" and problems(repo) == [], "S4d：bump --to 指定更高的版號（例 0.8.x → 0.9.0）"
+        for bad in ("0.1.1", "0.1.0", "abc", "1.2"):
+            try:
+                bump(repo, to=bad)
+                raise AssertionError(f"S4e：--to {bad} 必須拒絕（不高於 HEAD 或格式不對）")
+            except SystemExit:
+                pass
+        assert bump(repo) == "0.1.2", "S4f：指定版號後再不帶 --to 仍回到 HEAD+1（讀 HEAD，不累加）"
         # S5 單份失同步
         d = json.loads((repo / VERSIONED[2]).read_text(encoding="utf-8")); d["version"] = "0.1.1"
         (repo / VERSIONED[2]).write_text(json.dumps(d), encoding="utf-8")
@@ -1604,7 +1616,8 @@ def main(argv: list[str]) -> int:
         self_check()
         return 0
     if cmd == "bump":
-        print(f"[release] 版號 → {bump()}（四份 version 與六處 description 已寫齊）")
+        to = argv[argv.index("--to") + 1] if "--to" in argv and argv.index("--to") + 1 < len(argv) else None
+        print(f"[release] 版號 → {bump(to=to)}（四份 version 與六處 description 已寫齊）")
         return 0
     if cmd == "check":
         errs = problems(staged="--staged" in argv)
