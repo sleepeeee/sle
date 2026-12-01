@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+CLI_RETRY_LIMIT = 2  # 同 run 同臂最多嘗試次數（首次＋原樣重試一次；council.md「普通失敗先原樣重試」），之後走補位
 DEFAULTS_PATH = HERE / "sle_policy_defaults.json"
 SCHEMA_VERSION = 1
 STAGES = ("plan", "ship", "review", "drift_hunt", "muse")
@@ -436,15 +437,16 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
     for arm in council_shared.CLI_ARMS:
         path = root / f"log.{arm}.jsonl"
         try:
-            raw = path.read_text(encoding="utf-8")
-            lines = [ln for ln in raw.splitlines() if ln.strip()]
+            parts = path.read_text(encoding="utf-8").split("\n")  # 最後一段＝沒有結尾換行的內容（檔尾剛好換行時為空字串）
             rows = []
-            for i, ln in enumerate(lines):
+            for i, part in enumerate(parts):
+                if not part.strip():
+                    continue
                 try:
-                    rows.append(json.loads(ln))
+                    rows.append(json.loads(part))
                 except ValueError:
-                    # 只容忍「檔尾沒有換行、還沒寫完的最後一行」（並行追加）；已換行的壞行與中間壞行＝無法確認有無硬煞車，fail-closed
-                    if i != len(lines) - 1 or raw.endswith(("\n", "\r")):
+                    # 只容忍「沒有結尾換行、還沒寫完的最後一行」（並行追加）；已換行的壞行與中間壞行＝無法確認有無硬煞車，fail-closed
+                    if i != len(parts) - 1:
                         raise
         except FileNotFoundError:
             continue
@@ -454,22 +456,33 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
         if any(not isinstance(row, dict) for row in rows):
             hard_pauses.append(f"cli:{arm}:resource_log_invalid_row")
             continue
-        last_by_command: dict = {}
-        for r in rows:  # 每個 command 各記一筆「最後狀態」：某 command 的硬煞車只有同 command 後續的成功才能解除，不被別的 command 蓋掉
-            if r.get("policy_run_id") == run_id and r.get("command") in commands:
-                last_by_command[r["command"]] = r
-        for command, last in last_by_command.items():
-            status = last.get("status")
+        paused: dict = {}  # command -> 目前仍有效的硬煞車列：只有同 command 後續的成功（status=ok）才解除；其他事件（含失敗、dispatch_start）都蓋不掉
+        failures: list = []
+        for r in rows:
+            if r.get("policy_run_id") != run_id or r.get("command") not in commands:
+                continue
+            status = r.get("status")
             if status in ("pause", "blocked", "orphan_reap_failed"):
-                hard_pauses.append(f"cli:{arm}:{status}")
+                paused[r["command"]] = status
+            elif status == "ok":
+                paused.pop(r["command"], None)
             elif status in ("unavailable", "transport_fail", "rate_limit", "silent"):
-                recent[arm] = {"status": status, "command": command, "ts": last.get("ts"),
-                               "reason": last.get("turn_failed_reason") or last.get("blocked_reason")}
+                failures.append(r)
+        for status in paused.values():
+            hard_pauses.append(f"cli:{arm}:{status}")
+        if failures:
+            last = max(failures, key=lambda r: str(r.get("ts") or ""))  # 時間上最新的一筆（不是最後一個 command 的）
+            recent[arm] = {"status": last.get("status"), "command": last.get("command"), "ts": last.get("ts"),
+                           "reason": last.get("turn_failed_reason") or last.get("blocked_reason"),
+                           "count": sum(1 for r in failures if r.get("phase") != "policy_gate")}  # 政策閘門自己的拒絕不算「嘗試過」
     return recent, hard_pauses
 
 
-def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = "review") -> dict:
-    """Read fresh quota pools and adapter probes; missing/failed observations remain unknown."""
+def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = "review", probe_cli=None, probe_web=None) -> dict:
+    """Read fresh quota pools and adapter probes; missing/failed observations remain unknown.
+    probe_cli：只探測這些 CLI 臂（codex／gemini；None＝全部）。沒探測的臂標 unknown/not_probed，不當可用也不當耗盡；
+    probe_web 同理（None＝全部，與 CLI 探測並行；Gemini Web 暖機約 0.4 s、冷啟動分頁約 3.5 s）。
+    agy /quota 要啟動外部程式約 3 s，派 Codex 時不需要等它（2026-12-01 實測）。"""
     from concurrent.futures import ThreadPoolExecutor
     import council_arms
     import web_seat
@@ -477,12 +490,14 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
 
     recent_failures, hard_pauses = _run_resource_events(cwd, run_id, stage)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        codex_future = pool.submit(council_arms._quota_codex)
-        agy_future = pool.submit(council_arms._quota_agy)
-        web_futures = {seat: pool.submit(web_seat._probe, web_seat._script(seat)) for seat in WEB_PROVIDERS}
-        codex, agy = codex_future.result(), agy_future.result()
+        want = {"codex", "gemini"} if probe_cli is None else set(probe_cli)
+        codex_future = pool.submit(council_arms._quota_codex) if "codex" in want else None
+        agy_future = pool.submit(council_arms._quota_agy) if "gemini" in want else None
+        web_want = WEB_PROVIDERS if probe_web is None else tuple(probe_web)
+        web_futures = {seat: pool.submit(web_seat._probe, web_seat._script(seat)) for seat in web_want}
+        codex = codex_future.result() if codex_future else {"remaining": None, "reason": "not_probed"}
+        agy = agy_future.result() if agy_future else {"groups": [], "reason": "not_probed"}
         web = {seat: future.result() for seat, future in web_futures.items()}
-    observed_at = datetime.now(timezone.utc).isoformat()  # 探測完成後才取：慢探測不會把新鮮度吃掉
 
     def quota_state(value):
         return "unknown" if value is None else "exhausted" if value <= 0.01 else "available"
@@ -493,18 +508,22 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
     gemini_status = ("available" if (gemini_pool is not None and gemini_pool > 0.01)
                      or (alt_pool is not None and alt_pool > 0.01)
                      else "exhausted" if gemini_pool is not None and alt_pool is not None else "unknown")
+    codex_status = quota_state(codex.get("remaining"))
+    observed_at = datetime.now(timezone.utc).isoformat()  # 探測完成後才取：慢探測不會把新鮮度吃掉
     return {
         "schema": "sle-resource-observation/v1", "observed_at": observed_at,
         "policy_run_id": run_id, "recent_cli_failures": recent_failures, "hard_pauses": hard_pauses,
         "cli": {
-            "codex": {**codex, "status": quota_state(codex.get("remaining"))},
+            "codex": {**codex, "status": codex_status},
             "gemini": {"status": gemini_status, "pool": "Gemini Models", "remaining": gemini_pool,
                        "source": "agy /quota", "other_pool": "Claude and GPT models", "other_pool_remaining": alt_pool},
             "claude": {"status": "unknown", "source": "manual get_usage", "reason": "no non-inference probe"},
         },
-        "web": {seat: {"bridge_status": result["status"], "reason": result["reason"],
-                       "elapsed_ms": result["elapsed_ms"], "authenticated_dispatch": "unknown"}
-                for seat, result in web.items()},
+        "web": {**{seat: {"bridge_status": "unknown", "reason": "not_probed", "elapsed_ms": 0,
+                          "authenticated_dispatch": "unknown"} for seat in WEB_PROVIDERS if seat not in web},
+                **{seat: {"bridge_status": result["status"], "reason": result["reason"],
+                          "elapsed_ms": result["elapsed_ms"], "authenticated_dispatch": "unknown"}
+                   for seat, result in web.items()}},
     }
 
 
@@ -673,6 +692,17 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
     return None
 
 
+class Denial(str):
+    """check_cli_dispatch 的拒絕原因；是 str（舊呼叫端照舊），另帶 kind 供 council.py 分流：
+    usage＝用法／政策錯誤；unavailable＝該臂此刻不可用（可補位）；pause＝硬煞車／required 席不可用（停研究）。"""
+    kind = "usage"
+
+    def __new__(cls, text, kind="usage"):
+        obj = super().__new__(cls, text)
+        obj.kind = kind
+        return obj
+
+
 def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | None = None,
                        run_id: str | None = None, command: str | None = None, host: str | None = None,
                        resource_observation: dict | None = None) -> str | None:
@@ -699,19 +729,23 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     if resource_observation is None:
         if not cwd:
             return "CLI dispatch 必須提供 cwd 以取得最新 Council 資源觀測"
-        resource_observation = live_resource_observation(cwd, run_id, st)
+        resource_observation = live_resource_observation(cwd, run_id, st, probe_cli=(arm,), probe_web=[p for p in WEB_PROVIDERS if pol["council"]["seats"][p]["required"]])  # 只探測要派的那一臂與 required 的 Web 席
     if required:
         block = _required_dispatch_pause(pol, st, host, resource_observation, run_id)
         if block:
-            return block
+            return Denial(block, "pause")
     # 這是「正在執行的那一次派發」本身：該臂在同 run 的舊失敗不能擋它自己的有限重試（council.md「普通失敗先原樣重試」）；
     # 舊失敗仍留在觀測裡，供規劃其他席位（fallback）使用。
+    own_failure = (resource_observation or {}).get("recent_cli_failures", {}).get(arm) if isinstance(resource_observation, dict) else None
+    if own_failure and (own_failure.get("count", 0) >= CLI_RETRY_LIMIT or own_failure.get("status") == "rate_limit"):
+        # 「普通失敗先原樣重試一次」：同 run 已嘗試過上限次就不再放行，改走補位；額度牆（rate_limit）重試沒有意義，直接不放行
+        return Denial(f"dispatch-plan 未選擇 {arm}:{actual_command}（同 run 該臂已失敗 {own_failure.get('count', 0)} 次、最近狀態 {own_failure.get('status')}；重試上限 {CLI_RETRY_LIMIT}，額度牆不重試）", "unavailable")
     if isinstance(resource_observation, dict) and arm in resource_observation.get("recent_cli_failures", {}):
         resource_observation = {**resource_observation, "recent_cli_failures": {
             k: v for k, v in resource_observation["recent_cli_failures"].items() if k != arm}}
     decision = dispatch_plan(pol, st, host, resource_observation)
     if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource") and decision.get("pause_reasons"):
-        return f"Council 派發暫停：{decision['pause_reasons']}"
+        return Denial(f"Council 派發暫停：{decision['pause_reasons']}", "pause")
     allowed = decision.get("cli", {}).get(arm, {}).get("commands", [])
     if actual_command not in allowed:
         # unknown（探測不到，例如 Claude 沒有非推論探測）≠ exhausted：這次執行本身就是探測，失敗會寫進 log 成為下一輪的 recent failure。
@@ -719,9 +753,7 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
         if f"cli:{arm}" in decision.get("resource_unknown", []) and arm != HOST_SELF_ARM[host]:
             return None
         reasons = decision.get("resource_excluded") or decision.get("resource_unknown")
-        if decision["dispatch_status"] == "pause-no-eligible-resource":
-            return f"Council 派發暫停：{reasons or 'no eligible resources'}"
-        return f"dispatch-plan 未選擇 {arm}:{actual_command}（host={host}，允許：{allowed}）"
+        return Denial(f"dispatch-plan 未選擇 {arm}:{actual_command}（host={host}，允許：{allowed}；{reasons or 'no eligible resources'}）", "unavailable")
     return None
 
 
@@ -1161,6 +1193,24 @@ def self_check() -> int:
         rows.append({"policy_run_id": "same-run", "command": "review", "status": "ok"})
         (council_logs / "log.codex.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         assert not any(p.startswith("cli:codex") for p in _run_resource_events(proj, "same-run", "ship")[1]), "同 command 後續成功解除 pause"
+        # R9-B1：PAUSE 只能被「同 command 後續成功」解除；同 command 的失敗或 dispatch_start 都不行
+        for later in ({"status": "unavailable"}, {"status": "transport_fail"}, {"status": "dispatch_start"}):
+            rows = [{"policy_run_id": "same-run", "command": "review", "status": "pause"},
+                    {"policy_run_id": "same-run", "command": "review", **later}]
+            (council_logs / "log.codex.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            assert "cli:codex:pause" in _run_resource_events(proj, "same-run", "review")[1], f"{later} 不得解除 pause"
+        # R9-B2：已換行的壞行後面只有空白（沒換行）仍是已持久化的損壞
+        (council_logs / "log.codex.jsonl").write_text("{" + chr(10) + " ", encoding="utf-8")
+        assert any(p.startswith("cli:codex:resource_log_unreadable:") for p in _run_resource_events(proj, "same-run", "review")[1]), \
+            "壞行後接空白不得被當成殘尾"
+        # R9-M5：同 run 重試有上限；R9-Minor1：最新失敗按時間不按 command 順序；政策閘門自己的拒絕不算嘗試
+        rows = [{"policy_run_id": "same-run", "command": "review", "status": "transport_fail", "ts": "2026-12-01T10:00:02+00:00"},
+                {"policy_run_id": "same-run", "command": "drift_hunt", "status": "rate_limit", "ts": "2026-12-01T10:00:01+00:00"},
+                {"policy_run_id": "same-run", "command": "review", "status": "unavailable", "phase": "policy_gate", "ts": "2026-12-01T10:00:03+00:00"}]
+        (council_logs / "log.codex.jsonl").write_text("".join(json.dumps(r) + chr(10) for r in rows), encoding="utf-8")
+        failed, _ = _run_resource_events(proj, "same-run", "ship")
+        assert failed["codex"]["count"] == 2 and failed["codex"]["ts"].endswith("10:00:03+00:00"), failed
+        (council_logs / "log.codex.jsonl").unlink()
         # B05／B06：CLI 派發本身——自己的舊失敗不擋有限重試；unknown（如 Claude 無非推論探測）不等於耗盡；exhausted 照拒
         healthy = {"cli": {p: {"status": "available", "remaining": 1.0} for p in CLI_PROVIDERS},
                    "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}, "recent_cli_failures": {}}
@@ -1174,7 +1224,28 @@ def self_check() -> int:
             "unknown 不等於耗盡：非 Claude 主駕駛仍可顯式派 Claude 臂"
         exhausted = copy.deepcopy(healthy)
         exhausted["cli"]["codex"] = {"status": "exhausted", "remaining": 0}
-        assert check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=exhausted), "明確耗盡必須拒絕"
+        why = check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=exhausted)
+        assert why and why.kind == "unavailable", "明確耗盡必須拒絕，且分類為 unavailable（exit 3＋補位）"
+        limit = copy.deepcopy(healthy)
+        limit["recent_cli_failures"] = {"codex": {"status": "transport_fail", "command": "review", "count": CLI_RETRY_LIMIT}}
+        why = check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=limit)
+        assert why and why.kind == "unavailable" and "重試上限" in why, "達重試上限不再放行"
+        wall = copy.deepcopy(healthy)
+        wall["recent_cli_failures"] = {"codex": {"status": "rate_limit", "command": "review", "count": 1}}
+        why = check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=wall)
+        assert why and why.kind == "unavailable", "額度牆（rate_limit）不得被當成可重試"
+        paused = copy.deepcopy(healthy)
+        paused["hard_pauses"] = ["cli:gemini:pause"]
+        why = check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=paused)
+        assert why and why.kind == "pause", "硬煞車分類為 pause"
+        req = copy.deepcopy(defaults())
+        req["council"]["seats"]["chatgpt"]["required"] = True
+        req["council"]["dispatch"]["chatgpt"]["review"] = "split"
+        down = copy.deepcopy(healthy)
+        down["web"]["chatgpt"] = {"bridge_status": "unavailable"}
+        why = check_cli_dispatch(req, "codex", "review", host="claude", run_id="r", resource_observation=down)
+        assert why and why.kind == "pause", f"required 席不可用分類為 pause：{why!r}"
+        assert getattr(check_cli_dispatch(defaults(), "codex", "review", command="muse", host="claude", resource_observation=healthy), "kind", "usage") == "usage", "用法錯誤分類為 usage（一般 str 即 usage）"
         # B07：合併派發只屬於 plan／ship；review／drift_hunt 設 merged 是無效政策
         for st in ("review", "drift_hunt"):
             bad = copy.deepcopy(defaults())
@@ -1192,6 +1263,12 @@ def self_check() -> int:
             t0 = _dt.now(_tz.utc)
             slow_obs = live_resource_observation(None, None, "review")
             assert _dt.fromisoformat(slow_obs["observed_at"]) - t0 >= _td(seconds=1.0), "observed_at 不得早於探測完成"
+            # 只探測要派的臂：派 Codex 不等 agy（慢探測 1.2 s 不得出現在延遲裡），沒探測的標 unknown/not_probed（不當可用也不當耗盡）
+            t1 = time.perf_counter()
+            fast_obs = live_resource_observation(None, None, "review", probe_cli=("codex",), probe_web=[])
+            assert time.perf_counter() - t1 < 0.8, "只探測 codex 時不得等 agy"
+            assert fast_obs["cli"]["codex"]["status"] == "available" and fast_obs["cli"]["gemini"]["status"] == "unknown", fast_obs["cli"]
+            assert all(v["bridge_status"] == "unknown" and v["reason"] == "not_probed" for v in fast_obs["web"].values()), fast_obs["web"]
         finally:
             council_arms._quota_codex, council_arms._quota_agy, web_seat._probe = saved_probe
     print("sle_policy self-check OK")

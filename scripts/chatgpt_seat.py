@@ -610,7 +610,7 @@ def _build_rows(st: dict, reply_id: str | None = None, comps: list | None = None
     （同一派發的第一筆 ok 列已經計過一次實體呼叫）。shared 可由呼叫端強制。"""
     allc = st["request"]["command"].split("+")
     if len(allc) == 1:
-        return [_build_row(st, **fields)]
+        return [_build_row(st, **({"reply_id": reply_id} if reply_id else {}), **fields)]  # 單 command 也要帶 reply_id（direct seat 轉換需要）
     ret = _written(st)
     comps = comps or [c for c in allc if c not in ret]
     rows = []
@@ -1468,7 +1468,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             ok_recs = _build_rows(st, reply_id=rid, comps=newly, shared=bool(written), status="ok", exit=0, elapsed_s=elapsed(st),
                                   reason="", chars=sum(len(str(comp[n].get("report_markdown", ""))) for n in newly),
                                   rungs=[{"rung": 1, "model": mdl, "status": "ok", "exit": 0}], model_source="self-reported",
-                                  independence=resp["reviewer"].get("independence", ""), trace_path=trace)
+                                  independence=resp["reviewer"].get("independence", ""), trace_path=trace,
+                                  outcome="COMPLETE", reviewer=_log_reviewer(st, resp))
             st["ok_written"] = written + newly
     if problems or (resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS):  # 後者：補證用盡，不留永不終結的派發
         if problems:

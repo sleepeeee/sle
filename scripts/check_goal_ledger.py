@@ -236,6 +236,16 @@ def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
     return None
 
 
+def _admission_quals(run: Path, start: dict) -> set:
+    """admission artifact 宣告的合格 (source, model_family) 集合；讀不到＝空集合（所有席位都不合格，fail-closed）。"""
+    try:
+        obj = json.loads(Path(start["admission_artifact"]).read_text(encoding="utf-8"))
+        return {(q["source"], q["model_family"]) for q in obj["seat_qualifications"]
+                if isinstance(q, dict) and q.get("evidence_level") == "runtime_attested" and q.get("source") and q.get("model_family")}
+    except (OSError, ValueError, TypeError, KeyError):
+        return set()
+
+
 def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: datetime | None = None,
                       upper: datetime | None = None, required_parents: set[str] | None = None) -> list[str]:
     """Cross-check direct-seat claims against a persisted caller-observed runtime artifact."""
@@ -247,8 +257,11 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
     seen_context: set[tuple[str, str]] = set()
     run_id = start.get("run_id")
     project_id = start.get("project_id")
+    quals = _admission_quals(run, start)
     for event in events:
         label = str(event.get("event_id", "?"))
+        if (event.get("source"), event.get("model_family")) not in quals:
+            problems.append(f"{label}: 席位來源／模型家族 {event.get('source')}/{event.get('model_family')} 不在 admission 宣告的合格清單")
         if event.get("run_id") != run_id or not run_id:
             problems.append(f"{label}: run 身分不符或未鎖定")
         if event.get("project_id") != project_id or not project_id:
@@ -1735,7 +1748,9 @@ def _self_check() -> int:
                      "resource_observation": {"status": "available", "observed_at": now.isoformat(),
                                               "fresh_until": (now + timedelta(hours=1)).isoformat()},
                      "seat_qualifications": [{"source": "school-agent-runtime", "model_family": "qwen",
-                                              "evidence_level": "runtime_attested"}]}
+                                              "evidence_level": "runtime_attested"},
+                                             {"source": "chatgpt-web", "model_family": "openai", "evidence_level": "runtime_attested"},
+                                             {"source": "chatgpt-web", "model_family": "qwen", "evidence_level": "runtime_attested"}]}
         admission_path = council / "admission.json"
         admission_path.write_text(json.dumps(admission, ensure_ascii=False), encoding="utf-8")
         assert main(["start", "--run", str(run), "--ledger-schema", "v2", "--run-id", "v2-run-1",
@@ -1852,6 +1867,9 @@ def _self_check() -> int:
             "v2 self-check：歷史 admission 的新鮮度會到期，但不應重驗成當下授權"
         assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
         assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
+        unlisted = dict(next(r for r in parsed if r["event"] == "direct-seat"), model_family="mistral")
+        assert any("不在 admission 宣告的合格清單" in p for p in _v2_seat_problems(run, start_event, [unlisted])), \
+            "席位的 (source, model_family) 必須在 admission 宣告的合格清單內（不能憑空自稱）"
         merged_run, _, _ = direct_scene(Path(d) / "merged-components", "merged-components")
         merged = [r for r in _ledger(merged_run) if r["event"] == "direct-seat"]
         assert len(merged) == 6 and not _v2_first_freeze_blockers(merged_run, _ledger(merged_run), datetime.now(timezone.utc)), \

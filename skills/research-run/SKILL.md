@@ -53,7 +53,6 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
    - 終驗報告存檔後：先寫好 `<run>/dispositions.md`（逐條回覆表，每條 finding：來源、採納或否決、改在哪或理由），再 `… final-check --run <同上> --report <終驗報告> --final <結果檔與本次新建或更新的卡…>`。沒寫回覆表、或回覆表整份是空白，登記直接 exit 2；它自動列進交付檔第一位，終驗後改它會報「終驗後又改過：dispositions.md」，要改就連同一份新終驗報告一起重登記。
    - 最後一回合：`… check --run <同上> --cwd <cwd>`，原始輸出貼進對話（範圍型題只對最後一批重跑，見「範圍型題」第 6 點）。
    - 臂掛掉照 council.md 派子代理補位時，把補位輸出存檔後登記：`… fallback --run <同上> --kind review|drift|muse --seat <被補的臂> --label <人讀備忘> <輸出檔>`。補位要對得上同一臂 3 小時內、且**已跑完**的失敗紀錄（一筆失敗只抵一次補位）、補位檔登記後不再改，否則記「補位無效」；PASS 行標「補位=N」，結果區塊照實寫「由 subagent 補位」。
-   - **v2 帳（`check_goal_ledger.py start --ledger-schema v2`）改用 direct seat，子代理與 Web 席都能直接計席，不必先派一個已知耗盡的 CLI 去湊失敗紀錄**：獨立子代理用 `scripts/direct_seat.py run`（跑一次真的獨立進程，如學校 LLM `cc-sh -p`，取它回報的 session／model）、已完成的 Web 回程用 `direct_seat.py from-log`（取 Council log 內 status=ok、outcome=COMPLETE 那列），兩者都產生 `sle-seat-runtime/v1` artifact，再 `check_goal_ledger.py record-seat --run <同上> --artifact <路徑>` 登記。`freeze` 前自動檢查第一關三類（muse／review／drift）各要有 2 個合格且**不同模型家族**的席位，不足就拒絕凍結（先補席，不要先凍結）；同源、同報告、同 context、evidence 與登記 sha 不符、授權或資源觀測過期、有未解 blocking finding 都不計。最低放行配置＝1 個獨立子代理＋1 個異質 Web 席。舊 v1 帳不改語意，仍照上面的補位規則。
    - FAIL 只在第一行頭（`LEDGER FAIL …`）列缺口，照它補（重派、重驗、重新登記、或對點名的卡跑 `hypothesis-check` 並把 stdout 原樣存成同資料夾 `hypothesis-check.txt`）後重跑 check（「參考（不判）」行的計數不是 FAIL 的一部分）。補不了的缺口（例：臂與補位都叫不起來、研究審查預算已用完、自己的指令弄丟登記）列進總表，`workflow_outcome` 報未完成，**不擋 goal 結束**。凍結檔在凍結後被改：用到該判準的題，結論資格一律改標 post-hoc；之後改回原版也不能撤銷，因為帳本只比對當下檔案，證明不了中途沒用改過的判準。**不換新 run 目錄、不重設帳本**（帳本錯誤訊息裡「換一個新的 --run 目錄」只適用開工前，研究中不照做；範圍型題每批一個 run 目錄是正常用法，不在此限）。
    - 輸出接在頭行下面：四行各關明細（第一關 muse／review／drift-hunt、第二關結論 review 並標出派在第一次終驗前有幾席、第三關收尾 drift-hunt、第四關觸發卡數與待驗清單——那行固定列出未覆蓋的引用邊，所以「已標待驗」不等於引用全查過）、終驗登記逐行、補位登記，再接「參考（不判）」行（動過的卡與 change 狀態加補位／臂失敗等計數，不判 PASS／FAIL，總表照實引用）；席位換過級時另有「席位各級明細（第幾關）」印型號與 exit，所以「參考（不判）」不是最後一行，判讀別照行數找它；實驗沒開卡、change 沒做完要在總表寫出來。
    - 這是記帳不是防偽：log、帳、補位檔與終驗報告都是接收者寫得到的檔，評估器只讀對話。`LEDGER PASS` 只代表五類旁證合格**且終驗有登記**（派過臂並回來、凍結檔沒改、終驗報告有登記且之後交付檔沒再動、交付卡的假說回報在且不過期）；那層回報由接收者自己產生，屬記帳不屬防偽。不代表終驗判定可交付，不代表讀過或算對，也不知道結果何時算出、卡片何時寫完。
@@ -119,3 +118,5 @@ grep 或直接讀檔不算查過。形成結論那一刻重讀原文，不沿用
 ## 結果區塊
 
 取得結論的題才輸出 `## 題 N 結果`（六欄見 goal 固定句；範圍型題的子題紀錄、輸出時點與總表寫法見「範圍型題」第 4、6 點）；未完成題的狀態寫在每輪進度報告。最後一回合先貼 `check_goal_ledger.py check` 的原始輸出（FAIL 照上方「審查帳」處置），總表只彙整先前已輸出的區塊，逐題報 `research_outcome`（支持／反駁／不可判定），整份只報一個 `workflow_outcome`（完成／未完成；有補不了的帳本缺口即未完成，這時 goal 可以結束但不符合歸檔條件）。
+
+v2 帳（`start --ledger-schema v2`）的席位用 direct seat 計入（子代理與 Web 席都可，不必先湊 CLI 失敗紀錄）：流程與信任邊界見 [direct-seat-v2.md](references/direct-seat-v2.md)。

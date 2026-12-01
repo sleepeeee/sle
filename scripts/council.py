@@ -1259,12 +1259,26 @@ def _self_check() -> int:
             sys.argv = [*base, "--policy-stage", "muse"]  # 階段與命令不符＝用法／政策錯誤
             assert main() == 2 and not logf.exists(), "用法／政策錯誤：exit 2 且不記帳"
             sle_policy.live_resource_observation = lambda *a, **k: {**_ok_obs, "cli": {**_ok_obs["cli"], "codex": {"status": "exhausted", "remaining": 0}}}
-            sys.argv = list(base)
+            sys.argv = [*base, "--change", "intended-change", "--round", "2"]
             assert main() == EXIT_UNAVAILABLE and last_row()["status"] == "unavailable" and last_row()["command"] == "review", \
                 "資源不可用：exit 3（臂故障碼，讓呼叫端補位）並記 unavailable"
+            assert last_row()["change"] == "intended-change" and last_row()["round"] == 2, "留痕要帶 --change／--round，v1 補位配對才認得"
             sle_policy.live_resource_observation = lambda *a, **k: {**_ok_obs, "hard_pauses": ["cli:gemini:pause"]}
-            assert main() == EXIT_PAUSE and last_row()["status"] == "blocked" and last_row()["blocked_reason"] == "policy_hard_pause", \
-                "硬煞車：EXIT_PAUSE 並記 blocked（同 run 持續生效）"
+            assert main() == EXIT_PAUSE and last_row()["status"] == "gate_paused", "硬煞車：EXIT_PAUSE，只留痕（gate_paused，不新寫 blocked）"
+            sle_policy.live_resource_observation = lambda *a, **k: {
+                **_ok_obs, "web": {**_ok_obs["web"], "chatgpt": {"bridge_status": "unavailable"}}}
+            os.environ["SLE_POLICY_SET"] = json.dumps({"council": {"seats": {"chatgpt": {"required": True}},
+                                                                    "dispatch": {"chatgpt": {"review": "split"}}}})
+            os.environ["SLE_POLICY_RUN_ID"] = "r13b"
+            _saved_pr = council_arms.POLICY_RESULT
+            try:
+                council_arms.POLICY_RESULT = sle_policy.resolve(td)  # main() 用已載入的政策；測試改成帶 required 的那份
+                sys.argv = [*base, "--policy-run-id", "r13b"]
+                assert main() == EXIT_PAUSE and last_row()["status"] == "gate_paused", "required Web 不可用：EXIT_PAUSE"
+            finally:
+                council_arms.POLICY_RESULT = _saved_pr
+                os.environ.pop("SLE_POLICY_SET", None)
+                os.environ.pop("SLE_POLICY_RUN_ID", None)
     finally:
         sle_policy.live_resource_observation = _probe_13b
         sys.argv = _argv_13b
@@ -4576,16 +4590,19 @@ def main() -> int:
         _why = f"政策無法解析：{e_}"
     if _why:
         print(f"[POLICY-DENIED] {a.arm}：{_why}", file=sys.stderr)
-        council_arms.COMMAND = a.command  # 下面的留痕要帶 command，同 run 的資源記憶才對得上
-        if _why.startswith("Council 派發暫停"):  # 硬煞車（pause／blocked／required 席不可用／log 無法確認）：留 blocked，同 run 持續生效
-            council_arms.log_blocked(cwd, a.arm, "policy_hard_pause", EXIT_PAUSE, _why)
+        _kind = getattr(_why, "kind", "usage")  # 結構化分類（sle_policy.Denial），不靠訊息字串
+        if _kind == "usage":
+            return 2  # 用法／政策錯誤：同 argparse 用法錯誤碼，不記帳、不補位；4 是已停用碼位
+        council_arms.COMMAND = a.command  # 留痕要帶 command／change／round，同 run 的資源記憶與 v1 補位配對才對得上
+        council_arms.DISPATCH.update(change=a.change, round=a.round)
+        _row = {"ts": datetime.now(timezone.utc).isoformat(), "arm": a.arm, "phase": "policy_gate", "elapsed_s": 0.0,
+                "stderr_head": _why[:300]}
+        if _kind == "pause":  # 硬煞車（同 run 的 pause／blocked／log 無法確認）或 required 席不可用：停研究。只留痕，不新寫硬煞車
+            council_arms._log(cwd, {**_row, "status": "gate_paused", "exit": EXIT_PAUSE, "blocked_reason": "policy_gate_pause"})
             return EXIT_PAUSE
-        if _why.startswith("dispatch-plan 未選擇"):  # 該臂此刻不可用（額度耗盡／探測不可用）：留 unavailable 讓同 run 規劃補位，回臂故障碼
-            council_arms._log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": a.arm, "status": "unavailable",
-                                    "phase": "policy_gate", "exit": EXIT_UNAVAILABLE, "elapsed_s": 0.0,
-                                    "turn_failed_reason": "resource_not_selected", "stderr_head": _why[:300]})
-            return EXIT_UNAVAILABLE
-        return 2  # 用法／政策錯誤：同 argparse 用法錯誤碼，不記帳、不補位；4 是已停用碼位
+        # unavailable：該臂此刻不可用（額度耗盡／探測明確不可用／同 run 重試上限）：記 unavailable 讓同 run 規劃補位，回臂故障碼
+        council_arms._log(cwd, {**_row, "status": "unavailable", "exit": EXIT_UNAVAILABLE, "turn_failed_reason": "resource_not_selected"})
+        return EXIT_UNAVAILABLE
     council_arms.COMMAND = a.command
     if a.command == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit

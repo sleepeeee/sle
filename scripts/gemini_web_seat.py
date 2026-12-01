@@ -96,7 +96,16 @@ try {
     const input = /textfield|textbox/.test(snap) && /Gemini|prompt|提示詞/i.test(snap);
     return {status: input ? "ready" : "ui_unavailable", url:current, title, model, snapshot:snap};
   };
-  const probe = await inspect();
+  let probe;
+  try { probe = await inspect(); }
+  catch (e) {
+    // 實測 2026-12-01：分頁 renderer 卡死時 evaluate 逾時，之後每次探測都會挑到它。關掉自己的卡死分頁、換新分頁重試一次。
+    if (!/did not answer|timed out|renderer/i.test(String(e?.message || e))) throw e;
+    try { await page.close(); } catch {}
+    page = await task.newPage();
+    await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
+    probe = await inspect();
+  }
   if (probe.status === "login_required" || probe.status === "human_verification") await task.handOff();
   if (p.action === "probe") { emit({ ...probe, taskspace_id: task.spaceId, page: page.label }); process.exit(0); }
   if (probe.status !== "ready") { emit({...probe, taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
