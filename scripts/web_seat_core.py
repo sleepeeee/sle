@@ -9,6 +9,7 @@ provider's credentials.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -66,6 +67,16 @@ def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: i
         record.setdefault("reads", read_stats.get("read", 0))
         record.setdefault("r429", read_stats.get("r429", 0))
     return record
+
+
+def input_digests(a) -> dict:
+    """本次派發實際送出的輸入檔（--attach／context／inventory）的 {絕對路徑: sha256}，記進 state：之後 direct seat 的證據 manifest
+    必須是它的子集，才能證明審查者收到的就是這個版本。"""
+    out = {}
+    for path in [*(getattr(a, "attach", None) or []), getattr(a, "context_file", None), getattr(a, "inventory_file", None)]:
+        if path and Path(path).is_file():
+            out[str(Path(path).resolve())] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return out
 
 
 def council_dir(cwd: Path) -> Path:

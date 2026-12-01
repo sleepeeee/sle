@@ -104,6 +104,7 @@ try {
     try { await page.close(); } catch {}
     page = await task.newPage();
     await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
+    url = await page.url();  // 換頁後以新頁網址為準，後面才會依 conv_url 導回原對話
     probe = await inspect();
   }
   if (probe.status === "login_required" || probe.status === "human_verification") await task.handOff();
@@ -417,7 +418,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     identity = _identity(a)
     evidence = _input_files(a)
     prompt = _prompt(identity, a, evidence)
-    state = {"request": identity, "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
+    state = {"request": identity, "input_digests": core.input_digests(a), "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
              "session": os.environ.get("SLE_SESSION_TAG", ""), "policy_sha": os.environ.get("SLE_POLICY_SHA") or None,
              "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
              "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,

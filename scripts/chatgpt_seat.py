@@ -1156,7 +1156,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
           "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN),
           "send_state": "intent", "read_stats": _zero_stats(), "continues": None, "successor": None, "prior_collected": [],
-          "chain_bytes": _send_bytes(prep["body"], attach)}
+          "chain_bytes": _send_bytes(prep["body"], attach), "input_digests": _web_core.input_digests(a)}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
     if xst is None:
