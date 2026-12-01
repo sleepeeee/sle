@@ -21,7 +21,9 @@
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。`/sle:autopilot` 是使用者離場時的託管入口（僅使用者顯式呼叫、僅 Claude Code；Git 動作依 `sle_policy.py git-check` 自主進行，歸檔只在驗收與放行閘門過後；花錢計算只在出發前簽好的條件式起跑單內），不改變上述流程本身。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊四份 `version` 與六處 description；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
+修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊四份 `version` 與六處 description；要指定更高的版號用 `bump --to X.Y.Z`，例如 0.8.x → 0.9.0；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
+
+審查席位怎麼選、怎麼計席的現行契約：`skills/about/references/policy.md`（資源調度與降級）與 `skills/research-run/references/direct-seat-v2.md`（子代理／Web 席直接計席、帳本與實跑教訓）；設計與驗收證據在 `C:/sle_speace/openspec/changes/archive/2026-12-01-adaptive-council-research-continuity/`。
 
 要真的發布到四宿主時讀 `RELEASE.md`（比 hash、各宿主快取與 staging、hook schema 分流都在那邊；本檔只留必須常駐的邊界）。
 
@@ -44,6 +46,8 @@ python scripts/qualification_records.py --self-check
 python scripts/direct_seat.py --self-check
 python scripts/web_seat.py --self-check
 python scripts/web_seat_core.py --self-check
+python scripts/gemini_web_seat.py --self-check
+python scripts/council_stats.py --self-check
 python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python hooks/test_openspec_scaffold_guard.py
