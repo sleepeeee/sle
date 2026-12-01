@@ -29,6 +29,8 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS_PATH = HERE / "sle_policy_defaults.json"
 SCHEMA_VERSION = 1
 STAGES = ("plan", "ship", "review", "drift_hunt", "muse")
+COMMANDS_BY_STAGE = {"plan": ("drift_hunt", "review"), "ship": ("review", "drift_hunt"),
+                     "review": ("review",), "drift_hunt": ("drift_hunt",), "muse": ("muse",)}
 import council_shared  # 席位名單的唯一正本；政策不再自己維護第二份
 
 _DEF_SEATS = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))["council"]["seats"]
@@ -428,17 +430,27 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
     from pathlib import Path
     if not Path(cwd).is_absolute():
         return {}, []
-    commands = {"plan": {"review", "drift_hunt"}, "ship": {"review", "drift_hunt"},
-                "review": {"review"}, "drift_hunt": {"drift_hunt"}, "muse": {"muse"}}[stage]
+    commands = COMMANDS_BY_STAGE[stage]
     recent, hard_pauses = {}, []
     root = Path(cwd) / ".rsx" / "run" / "council"
     for arm in council_shared.CLI_ARMS:
         path = root / f"log.{arm}.jsonl"
         try:
-            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            rows = []
+            for i, ln in enumerate(lines):
+                try:
+                    rows.append(json.loads(ln))
+                except ValueError:
+                    if i != len(lines) - 1:  # 只容忍「最後一行還沒寫完」（並行追加）；中間壞行＝無法確認有無硬煞車，fail-closed
+                        raise
         except FileNotFoundError:
             continue
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            hard_pauses.append(f"cli:{arm}:resource_log_unreadable:{type(exc).__name__}")
+            continue
+        if any(not isinstance(row, dict) for row in rows):
+            hard_pauses.append(f"cli:{arm}:resource_log_invalid_row")
             continue
         matches = [r for r in rows if r.get("policy_run_id") == run_id and r.get("command") in commands]
         if not matches:
@@ -585,7 +597,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         elif p == HOST_SELF_ARM[host]:
             off.append(p)  # 不自審
         else:
-            cli[p] = {"commands": {"plan": ["drift_hunt", "review"], "ship": ["review", "drift_hunt"]}.get(stage, [stage])}
+            cli[p] = {"commands": list(COMMANDS_BY_STAGE[stage])}
     required_missing = ([p for p in WEB_PROVIDERS if c["seats"][p]["required"] and p not in web]
                         if stage in ("plan", "ship", "review", "drift_hunt") else [])
     if required_missing:
@@ -659,7 +671,7 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
 
 
 def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | None = None,
-                       run_id: str | None = None, command: str | None = None,
+                       run_id: str | None = None, command: str | None = None, host: str | None = None,
                        resource_observation: dict | None = None) -> str | None:
     """council.py 派 CLI 臂前的機械檢查：席位被關、或該階段 dispatch=off 就拒絕（回原因）；未登記的臂不受管。
     stage 可為 plan／ship／review／drift_hunt／muse；council 的 --command drift-hunt 視同 drift_hunt。"""
@@ -669,24 +681,33 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     if st not in STAGES:
         return f"{arm}：階段 {stage!r} 不在 {STAGES}"
     actual_command = norm_command(command or stage or "")
-    allowed_commands = {"plan": {"review", "drift_hunt"}, "ship": {"review", "drift_hunt"},
-                        "review": {"review", "drift_hunt"}, "drift_hunt": {"drift_hunt"},
-                        "muse": {"muse"}}
-    if actual_command not in allowed_commands[st]:
+    if actual_command not in COMMANDS_BY_STAGE[st]:
         return f"{arm}：Council command {actual_command!r} 與 policy stage {st!r} 不相符"
     if not pol["council"]["seats"][arm]["enabled"]:
         return f"政策已關閉 {arm}（council.seats.{arm}.enabled=false）"
     if pol["council"]["dispatch"][arm][st] == "off":
         return f"政策在 {st} 階段關閉 {arm}（council.dispatch.{arm}.{st}=off）"
-    if st in ("plan", "ship", "review", "drift_hunt") and any(
-            pol["council"]["seats"][p]["required"] for p in WEB_PROVIDERS):
-        if resource_observation is None:
-            if not cwd:
-                return "required Web 席位需要派發時資源觀測；CLI dispatch 必須提供 cwd"
-            resource_observation = live_resource_observation(cwd, run_id, st)
-        block = _required_dispatch_pause(pol, st, "claude", resource_observation, run_id)
+    if host not in HOST_SELF_ARM:
+        return "CLI 派發必須以 --policy-host 指定目前主駕駛宿主"
+    required = (st in ("plan", "ship", "review", "drift_hunt")
+                and any(pol["council"]["seats"][p]["required"] for p in WEB_PROVIDERS))
+    if required and not run_id:
+        return "required Web 席位派發必須提供 policy-run-id"
+    if resource_observation is None:
+        if not cwd:
+            return "CLI dispatch 必須提供 cwd 以取得最新 Council 資源觀測"
+        resource_observation = live_resource_observation(cwd, run_id, st)
+    if required:
+        block = _required_dispatch_pause(pol, st, host, resource_observation, run_id)
         if block:
             return block
+    decision = dispatch_plan(pol, st, host, resource_observation)
+    if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource"):
+        reasons = decision.get("pause_reasons") or decision.get("resource_unknown") or decision.get("resource_excluded")
+        return f"Council 派發暫停：{reasons or 'no eligible resources'}"
+    allowed = decision.get("cli", {}).get(arm, {}).get("commands", [])
+    if actual_command not in allowed:
+        return f"dispatch-plan 未選擇 {arm}:{actual_command}（host={host}，允許：{allowed}）"
     return None
 
 
@@ -957,12 +978,22 @@ def self_check() -> int:
         # 6d CLI 臂強制、git 即時撤權、席位名單單一來源
         import council_shared
         assert set(PROVIDERS) == set(council_shared.CLI_ARMS) | set(council_shared.WEB_SEATS), "政策 provider 名單必須等於席位登記表（council_shared）"
-        assert check_cli_dispatch(defaults(), "codex", "review") is None and check_cli_dispatch(defaults(), "codex", "drift-hunt") is None
-        assert check_cli_dispatch(defaults(), "codex", "review", command="muse"), "CLI stage-command mismatch must be denied"
+        cli_resources = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS},
+                         "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}}
+        assert check_cli_dispatch(defaults(), "codex", "review", host="claude",
+                                  resource_observation=cli_resources) is None \
+            and check_cli_dispatch(defaults(), "codex", "drift-hunt", host="claude",
+                                   resource_observation=cli_resources) is None
+        assert check_cli_dispatch(defaults(), "codex", "review", command="muse", host="claude",
+                                  resource_observation=cli_resources), "CLI stage-command mismatch must be denied"
+        assert check_cli_dispatch(defaults(), "codex", "review", host="codex",
+                                  resource_observation=cli_resources), "dispatch-plan must exclude the active host's own CLI seat"
         pc = copy.deepcopy(defaults()); pc["council"]["seats"]["codex"]["enabled"] = False
-        assert check_cli_dispatch(pc, "codex", "review") and check_cli_dispatch(pc, "gemini", "review") is None
+        assert check_cli_dispatch(pc, "codex", "review", host="claude", resource_observation=cli_resources) \
+            and check_cli_dispatch(pc, "gemini", "review", host="claude", resource_observation=cli_resources) is None
         pc = copy.deepcopy(defaults()); pc["council"]["dispatch"]["gemini"]["muse"] = "off"
-        assert check_cli_dispatch(pc, "gemini", "muse") and check_cli_dispatch(pc, "gemini", "review") is None
+        assert check_cli_dispatch(pc, "gemini", "muse", host="claude", resource_observation=cli_resources) \
+            and check_cli_dispatch(pc, "gemini", "review", host="claude", resource_observation=cli_resources) is None
         cm = HERE / "council.py"
         pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(proj), "--command", "review"], capture_output=True, text=True, encoding="utf-8",
                             env={**os.environ, **G, "SLE_POLICY_SET": '{"council":{"seats":{"codex":{"enabled":false}}}}'})
@@ -1038,12 +1069,12 @@ def self_check() -> int:
         assert check_web_dispatch(required_policy, "chatgpt", "review+drift_hunt", False, "plan",
                                   resource_observation=direct_resources, run_id="direct-guard") \
             and check_cli_dispatch(required_policy, "codex", "plan", cwd=str(proj), run_id="direct-guard",
-                                   resource_observation=direct_resources), \
+                                   host="claude", resource_observation=direct_resources), \
             "Web 與 CLI 直接入口都必須消費同一 run-bound 必要席位停止決策"
         assert check_web_dispatch(required_policy, "chatgpt", "review+drift_hunt", False, "plan") \
-            and check_cli_dispatch(required_policy, "codex", "plan"), \
+            and check_cli_dispatch(required_policy, "codex", "plan", host="claude"), \
             "缺必要席位即時觀測及 cwd 時直接派發必須拒絕"
-        assert check_cli_dispatch(required_policy, "codex", "plan", cwd=str(proj),
+        assert check_cli_dispatch(required_policy, "codex", "plan", cwd=str(proj), host="claude",
                                   resource_observation=healthy_resources), \
             "required Web 派發不得缺 policy-run-id"
         gemini_required_policy = copy.deepcopy(pol)
@@ -1087,6 +1118,22 @@ def self_check() -> int:
         observed_failure, observed_pause = _run_resource_events(proj, "same-run", "review")
         assert observed_failure.get("gemini", {}).get("status") == "transport_fail" and not observed_pause, \
             "只讀取同 policy run 的 resource failure，不能讓舊 PAUSE 串帳"
+        (council_logs / "log.codex.jsonl").write_text(
+            json.dumps({"policy_run_id": "same-run", "command": "review", "status": "pause"}) + "\n{" ,
+            encoding="utf-8")
+        _, torn_tail = _run_resource_events(proj, "same-run", "review")
+        assert torn_tail == ["cli:codex:pause"], "未寫完的最後一行只被略過，先前合法的硬煞車事件仍要生效"
+        (council_logs / "log.codex.jsonl").write_text(
+            "{\n" + json.dumps({"policy_run_id": "same-run", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
+        _, corrupt_pause = _run_resource_events(proj, "same-run", "review")
+        assert any(item.startswith("cli:codex:resource_log_unreadable:") for item in corrupt_pause), \
+            "中間壞行＝無法確認有無硬煞車，必須 fail-closed"
+        (council_logs / "log.codex.jsonl").write_text("{", encoding="utf-8")
+        lone_fail, lone_pause = _run_resource_events(proj, "same-run", "review")
+        assert "codex" not in lone_fail and not any(p.startswith("cli:codex") for p in lone_pause), \
+            "只有一行未寫完的尾行＝尚無事件，不當成壞檔"
+        assert check_cli_dispatch(defaults(), "codex", "review", command="drift_hunt"), \
+            "review stage must not authorize a drift-hunt command"
     print("sle_policy self-check OK")
     return 0
 

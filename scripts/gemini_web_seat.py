@@ -636,13 +636,16 @@ def _dispatch_lock(cwd: Path, did: str):
 
 
 def cmd_dispatch(a):
+    a.policy_seat = "gemini_web"
+    why = core.authorize_dispatch(a, a.policy_seat)
+    if why:
+        return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
     cwd = Path(a.cwd)
     identity = _identity(a)
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
     # Build/validate input before creating state or touching the browser.
     _input_files(a)
-    a.policy_seat = "gemini_web"
     return core.run_dispatch(a, lock=lambda path,did: _new_dispatch_lock(path,did), holder_pid=lambda *_: None,
                              tracking=lambda *_: contextlib.nullcontext(), handler=lambda: _send(a))
 
@@ -720,11 +723,26 @@ def parser():
 
 
 def _self_check():
-    global _run_ego
+    global _run_ego, _identity, _input_files
+    from types import SimpleNamespace
     core.self_check()
     transport_calls = []
     real_transport = _run_ego
     real_dispatch_authorizer = core.authorize_dispatch
+    saved_policy_env = {k: os.environ.pop(k, None) for k in (
+        "SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
+        "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION")}
+    real_identity, real_inputs = _identity, _input_files
+    try:
+        _identity = lambda *_: (_ for _ in ()).throw(AssertionError("identity read before policy denial"))
+        _input_files = lambda *_: (_ for _ in ()).throw(AssertionError("inputs read before policy denial"))
+        denied, rc = cmd_dispatch(SimpleNamespace(cwd=str(Path(tempfile.gettempdir()).resolve()), command="review"))
+        assert rc == 4 and denied["outcome"] == "ERROR" and "scripts/web_seat.py" in denied["error"]
+    finally:
+        _identity, _input_files = real_identity, real_inputs
+        for key, value in saved_policy_env.items():
+            if value is not None:
+                os.environ[key] = value
     core.authorize_dispatch = lambda *_: None  # Transport lifecycle tests bypass the separately tested policy boundary.
     try:
         def flaky_transport(action, **kw):

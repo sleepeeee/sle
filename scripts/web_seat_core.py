@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -22,6 +23,18 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 _DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
+_gateway_dispatch = threading.local()
+
+
+@contextmanager
+def gateway_dispatch_context():
+    """Mark only the in-process provider call made by the policy gateway."""
+    previous = getattr(_gateway_dispatch, "active", False)
+    _gateway_dispatch.active = True
+    try:
+        yield
+    finally:
+        _gateway_dispatch.active = previous
 
 
 def invoke_transport(transport: Callable, argv: list[str], cwd: str, timeout_s: int) -> dict:
@@ -229,6 +242,8 @@ def run_dispatch(a, *, lock, holder_pid, tracking, handler):
 def authorize_dispatch(a, seat, env=None):
     """Recheck the gateway's policy receipt at the provider boundary."""
     import sle_policy
+    if not getattr(_gateway_dispatch, "active", False):
+        return "dispatch must be invoked in-process by scripts/web_seat.py"
     env = os.environ if env is None else env
     stage, command, host = (env.get("SLE_POLICY_STAGE"), env.get("SLE_POLICY_COMMAND"),
                             env.get("SLE_POLICY_HOST"))
@@ -239,16 +254,43 @@ def authorize_dispatch(a, seat, env=None):
         resolved = sle_policy.resolve(a.cwd, run_id=env.get("SLE_POLICY_RUN_ID") or None)
         if resolved["sha"] != policy_sha:
             return "dispatch authorization policy SHA is stale"
+        request_stage = sle_policy.norm_command(getattr(a, "stage", ""))
+        if request_stage != sle_policy.norm_command(stage):
+            return "dispatch authorization policy stage does not match Web request stage"
         if sle_policy.norm_command(command) != sle_policy.norm_command(getattr(a, "command", "")):
             return "dispatch authorization command does not match adapter request"
+        run_id = env.get("SLE_POLICY_RUN_ID") or None
+        mode = resolved["policy"]["council"]["dispatch"][seat][stage]
+        required = (stage in ("plan", "ship", "review", "drift_hunt")
+                    and any(resolved["policy"]["council"]["seats"][p]["required"]
+                            for p in sle_policy.WEB_PROVIDERS))
         raw_observation = env.get("SLE_RESOURCE_OBSERVATION")
         observation = json.loads(raw_observation) if raw_observation else None
         if raw_observation and not isinstance(observation, dict):
             return "dispatch authorization resource observation is invalid"
+        if mode == "fallback" or required:
+            if not run_id or not observation:
+                return "fallback/required Web dispatch needs a run-bound resource observation"
+            if observation.get("schema") != "sle-resource-observation/v1" or observation.get("policy_run_id") != run_id:
+                return "resource observation schema or policy run ID does not match dispatch"
+            try:
+                observed_at = datetime.fromisoformat(observation["observed_at"].replace("Z", "+00:00")).timestamp()
+                age_s = time.time() - observed_at
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return "resource observation timestamp is invalid"
+            if age_s < -5 or age_s > 30:
+                return f"resource observation is stale or from the future ({age_s:.1f}s)"
+            decision = observation.get("decision")
+            if not isinstance(decision, dict) or any(decision.get(key) != expected for key, expected in (
+                    ("host", host), ("stage", stage), ("policy_sha", policy_sha), ("policy_run_id", run_id))):
+                return "resource observation decision does not match host, stage, policy SHA, and run ID"
+            _, fresh_pauses = sle_policy._run_resource_events(a.cwd, run_id, stage)  # 送出前重讀：觀測之後才出現的硬煞車
+            if fresh_pauses:
+                return f"Council run gained a hard pause after observation: {fresh_pauses}"
         return sle_policy.check_web_dispatch(
             resolved["policy"], seat, command, getattr(a, "continue_from", None) is not None,
             stage, host=host, resource_observation=observation,
-            run_id=env.get("SLE_POLICY_RUN_ID") or None, cwd=a.cwd)
+            run_id=run_id, cwd=a.cwd)
     except Exception as exc:
         return f"dispatch authorization could not be verified: {exc}"
 
@@ -304,20 +346,51 @@ def self_check() -> None:
         denied, code = run_dispatch(SimpleNamespace(cwd="repo", dispatch_id="seat-0004", policy_seat=seat),
                                     lock=lambda *_: denied_calls.append("lock"), holder_pid=lambda *_: None,
                                     tracking=lambda *_: None, handler=lambda: denied_calls.append("send"))
-        assert code == 4 and "authorization is missing" in denied["error"] and not denied_calls, \
+        assert code == 4 and "scripts/web_seat.py" in denied["error"] and not denied_calls, \
             f"{seat} direct adapter dispatch must require the gateway policy receipt"
     import sle_policy
     from unittest.mock import patch
     with tempfile.TemporaryDirectory(prefix="sle-web-auth-") as temp, patch.object(
             sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": sle_policy.defaults()}):
-        a = SimpleNamespace(cwd=temp, command="review", continue_from=None)
+        a = SimpleNamespace(cwd=temp, command="review", stage="review", continue_from=None)
         receipt = {"SLE_POLICY_SHA": "policy-sha", "SLE_POLICY_STAGE": "review",
                    "SLE_POLICY_COMMAND": "review", "SLE_POLICY_HOST": "claude"}
-        assert authorize_dispatch(a, "chatgpt", receipt) is None, "valid gateway receipt should pass provider recheck"
-        assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_SHA": "stale"}), \
-            "stale gateway policy receipt must fail closed"
-        assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_COMMAND": "muse"}), \
-            "gateway command must match the provider request"
+        assert authorize_dispatch(a, "chatgpt", receipt), "a forged environment receipt without gateway context must fail"
+        with gateway_dispatch_context():
+            assert authorize_dispatch(a, "chatgpt", receipt) is None, "valid gateway context and receipt should pass"
+            assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_SHA": "stale"}), \
+                "stale gateway policy receipt must fail closed"
+            assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_COMMAND": "muse"}), \
+                "gateway command must match the provider request"
+            assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_STAGE": "ship"}), \
+                "policy stage must match the Web request stage"
+        fallback_policy = sle_policy.defaults()
+        fallback_policy["council"]["dispatch"]["chatgpt"]["review"] = "fallback"
+        with patch.object(sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": fallback_policy}):
+            fallback_env = {**receipt, "SLE_POLICY_RUN_ID": "run-1", "SLE_RESOURCE_OBSERVATION": json.dumps({
+                "schema": "sle-resource-observation/v1", "observed_at": "2000-01-01T00:00:00+00:00",
+                "policy_run_id": "run-1", "decision": {"host": "claude", "stage": "review",
+                "policy_sha": "policy-sha", "policy_run_id": "run-1"}})}
+            with gateway_dispatch_context():
+                assert "stale" in authorize_dispatch(a, "chatgpt", fallback_env), \
+                    "fallback resource observation freshness must be checked at the provider boundary"
+                fresh = json.loads(fallback_env["SLE_RESOURCE_OBSERVATION"])
+                fresh["observed_at"] = datetime.now().astimezone().isoformat()
+                fresh["decision"]["host"] = "codex"
+                assert "decision does not match" in authorize_dispatch(
+                    a, "chatgpt", {**fallback_env, "SLE_RESOURCE_OBSERVATION": json.dumps(fresh)}), \
+                    "fallback observation must be bound to the active host"
+                fresh["decision"]["host"] = "claude"
+                fresh["cli"] = {"codex": {"status": "exhausted"}}  # fallback 要有真實觸發原因才放行
+                fresh["web"] = {"chatgpt": {"bridge_status": "ready"}}
+                ok_env = {**fallback_env, "SLE_RESOURCE_OBSERVATION": json.dumps(fresh)}
+                assert authorize_dispatch(a, "chatgpt", ok_env) is None, "fresh, bound observation should pass"
+                log_dir = Path(temp) / ".rsx" / "run" / "council"
+                log_dir.mkdir(parents=True)
+                (log_dir / "log.codex.jsonl").write_text(
+                    json.dumps({"policy_run_id": "run-1", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
+                assert "hard pause" in authorize_dispatch(a, "chatgpt", ok_env), \
+                    "a hard pause logged after the observation must deny the send"
     with tempfile.TemporaryDirectory(prefix="sle-web-core-") as temp:
         cwd = Path(temp)
         state = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}

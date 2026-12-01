@@ -8,8 +8,8 @@ r"""web_seat.py — council 網頁席位的共同入口。
 
 用法：
   web_seat.py list                    列出登記的網頁席位、腳本是否存在、橋接是否可用（ready）
-  web_seat.py <seat> <子指令> [參數…]  轉給 scripts/<seat>_seat.py（約定子指令 dispatch／collect／supplement／
-                                      status／probe；輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
+  web_seat.py <seat> <子指令> [參數…]  dispatch 在本程序內授權後呼叫 adapter；collect／supplement／status／probe 轉給 provider CLI
+                                      （輸出一行 JSON，outcome 與退出碼照 chatgpt_seat.py 檔頭契約）
 政策檢查：dispatch 前依 sle_policy 檢查（席位啟閉、--command 形態、--continue-from）；不符回 4（policy_denied），必須帶 --policy-stage <plan|ship|review|drift_hunt|muse>，可帶 --policy-run-id 用該輪鎖定值。
 退出碼：照席位腳本原樣轉出（0／2／3／4，定義見 chatgpt_seat.py 檔頭）；入口自己的錯誤（席位未登記、腳本不存在）回 4（呼叫端錯，不降級）；沒給參數印用法回 2。
 """
@@ -24,6 +24,7 @@ from pathlib import Path
 
 import council_shared
 import sle_policy
+import web_seat_core
 
 HERE = Path(__file__).resolve().parent
 PROBE_TIMEOUT_S = 8
@@ -120,6 +121,8 @@ def main(argv: list[str]) -> int:
                                           for p in sle_policy.WEB_PROVIDERS))
                 if fallback_mode and not o.policy_host:
                     why = "條件式 fallback 派發必須帶 --policy-host，依該宿主排除自審席"
+                if fallback_mode and not o.policy_run_id:
+                    why = "條件式 fallback 派發必須帶 --policy-run-id，以綁定本輪資源觀測"
                 if required_guard and not o.policy_host:
                     why = "required Web 席位派發必須帶 --policy-host，以 run-bound 資源觀測檢查整輪資格"
                 if not why and (fallback_mode or required_guard):
@@ -149,8 +152,94 @@ def main(argv: list[str]) -> int:
             env["SLE_POLICY_RUN_ID"] = o.policy_run_id
         if _resources is not None:
             env["SLE_RESOURCE_OBSERVATION"] = json.dumps(_resources, ensure_ascii=False)
+    if rest and rest[0] == "dispatch" and seat in sle_policy.WEB_PROVIDERS:
+        import importlib
+        keys = ("SLE_POLICY_SHA", "SLE_POLICY_RUN_ID", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND",
+                "SLE_POLICY_HOST", "SLE_RESOURCE_OBSERVATION")
+        previous = {key: os.environ.get(key) for key in keys}
+        try:
+            for key in keys:
+                if key in env:
+                    os.environ[key] = env[key]
+                else:
+                    os.environ.pop(key, None)
+            with web_seat_core.gateway_dispatch_context():
+                return importlib.import_module(f"{seat}_seat").main(rest)
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
     return subprocess.call([sys.executable, str(_script(seat)), *rest], env=env)
 
 
+def _self_check() -> int:
+    """入口整合：真的走 main()→adapter→authorize_dispatch；只替換 adapter 的準備／冷卻／傳輸當觀察點（模擬，非真實派發）。"""
+    import contextlib
+    import io
+    import tempfile
+    import chatgpt_seat
+    import gemini_web_seat
+
+    class _Out(io.StringIO):
+        def reconfigure(self, **_):
+            pass
+
+    calls: list[str] = []
+    patched = [(chatgpt_seat, "_prep", lambda a: calls.append("prep") or {}),
+               (chatgpt_seat, "cooldown_gate", lambda: calls.append("cool") or None),
+               (web_seat_core, "run_dispatch", lambda a, **k: calls.append("run") or ({"outcome": "SENT"}, 0)),
+               (gemini_web_seat, "_identity", lambda a: calls.append("identity") or {}),
+               (gemini_web_seat, "_input_files", lambda a: calls.append("inputs") or [])]
+    saved = [(m, n, getattr(m, n)) for m, n, _ in patched]
+    env_keys = ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
+                "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION")
+    saved_env = {k: os.environ.pop(k, None) for k in env_keys}
+    base = ["--target-repo", "o/r", "--head-sha", "a" * 40, "--sle-sha", "b" * 40,
+            "--mission", "m", "--task", "t", "--focus", "f"]
+    try:
+        for m, n, v in patched:
+            setattr(m, n, v)
+        with tempfile.TemporaryDirectory(prefix="sle-web-entry-") as t:
+            def go(seat, *extra, stage="review", command="review"):
+                calls.clear()
+                out = _Out()
+                with contextlib.redirect_stdout(out):
+                    rc = main([seat, "dispatch", "--cwd", t, "--command", command, "--stage", stage,
+                               "--dispatch-id", "seat-0001", *base, *extra])
+                return rc, list(calls), out.getvalue()
+
+            rc, seen, _ = go("chatgpt", "--policy-stage", "review")
+            assert rc == 0 and seen == ["prep", "cool", "run"], "合法入口派發必須走完 adapter（正例）"
+            for label, args, kw in (("政策階段與請求階段不符", ("--policy-stage", "ship"), {}),
+                                    ("缺 --policy-stage", (), {}),
+                                    ("請求階段與政策階段不符", ("--policy-stage", "review"), {"stage": "ship"}),
+                                    ("command 與政策不符", ("--policy-stage", "review"), {"command": "muse"})):
+                rc, seen, out = go("chatgpt", *args, **kw)
+                assert rc == 4 and "policy_denied" in out and not seen, f"{label}：授權拒絕前不得有 git／冷卻／鎖／傳輸副作用：{rc} {seen} {out[:120]}"
+            # 直接呼叫 adapter + 自設環境變數（沒經過 gateway）：同樣要在任何副作用前被拒
+            os.environ.update({"SLE_POLICY_SHA": "x", "SLE_POLICY_STAGE": "review", "SLE_POLICY_COMMAND": "review",
+                               "SLE_POLICY_HOST": "claude"})
+            calls.clear()
+            direct = chatgpt_seat.main(["dispatch", "--cwd", t, "--command", "review", "--stage", "review",
+                                        "--dispatch-id", "seat-0002", *base])
+            assert not calls, f"自設環境變數的直接呼叫不得觸發任何副作用：{calls}"
+            for k in env_keys:
+                os.environ.pop(k, None)
+            rc, seen, out = go("gemini_web", "--policy-stage", "review", stage="ship")
+            assert rc == 4 and not seen, f"gemini_web 同樣要擋階段不符：{rc} {seen} {out[:120]}"
+    finally:
+        for m, n, v in saved:
+            setattr(m, n, v)
+        for k, v in saved_env.items():
+            if v is not None:
+                os.environ[k] = v
+    print("web_seat self-check OK")
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-check"]:
+        sys.exit(_self_check())
     sys.exit(main(sys.argv[1:]))

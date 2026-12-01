@@ -1690,12 +1690,15 @@ def _with_lock(fn):
     return run
 
 def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
+    a.policy_seat = "chatgpt"
+    why = _web_core.authorize_dispatch(a, a.policy_seat)
+    if why:
+        return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
     prep = _prep(a)  # 先驗證：沒推送、參數錯、cwd 不對都在這裡就停，不碰檔案系統
     cwd = Path(a.cwd)
     why = cooldown_gate()  # 所有 dispatch 的 send 都過冷卻；在建 state、寫 X.successor、寫 dispatch_start 之前檢查，冷卻中什麼都不建
     if why:
         return _later(a.dispatch_id, why), 3
-    a.policy_seat = "chatgpt"
     return _web_core.run_dispatch(a, lock=_locked, holder_pid=_holder_pid,
                                   tracking=_tracking_bridge, handler=lambda: _send(a, prep))
 
@@ -1725,7 +1728,7 @@ class _Boom(Exception):
 
 
 def _self_check() -> int:
-    global bridge, ensure_pushed, make_check_ref
+    global bridge, ensure_pushed, make_check_ref, _prep, cooldown_gate
     import shutil
     import tempfile
 
@@ -1741,6 +1744,20 @@ def _self_check() -> int:
 
     _probe_run, _probe_timeout = web_seat.subprocess.run, []
     _real_dispatch_authorizer = _web_core.authorize_dispatch
+    _saved_policy_env = {k: os.environ.pop(k, None) for k in (
+        "SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
+        "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION")}
+    _prep_before_auth, _cooldown_before_auth = _prep, cooldown_gate
+    try:
+        _prep = lambda *_: (_ for _ in ()).throw(AssertionError("_prep ran before policy denial"))
+        cooldown_gate = lambda: (_ for _ in ()).throw(AssertionError("cooldown ran before policy denial"))
+        denied, rc = cmd_dispatch(SimpleNamespace(cwd=str(Path(tempfile.gettempdir()).resolve()), command="review"))
+        assert rc == 4 and denied["outcome"] == "ERROR" and "scripts/web_seat.py" in denied["error"]
+    finally:
+        _prep, cooldown_gate = _prep_before_auth, _cooldown_before_auth
+        for _k, _v in _saved_policy_env.items():
+            if _v is not None:
+                os.environ[_k] = _v
     _web_core.authorize_dispatch = lambda *_: None  # Transport lifecycle tests bypass the separately tested policy boundary.
     try:
         def _slow_probe(*args, **kwargs):

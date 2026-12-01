@@ -84,9 +84,9 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
 `--command`/`--change`——合併邏輯只看每筆記錄自帶的 `command` 欄位，不需要知道 caller 是誰。
 
 ## 用法
-    python council.py --arm codex  --prompt-file PROMPT.md [--cwd DIR]
-    python council.py --arm gemini --prompt-file PROMPT.md [--cwd DIR]
-    python council.py --arm codex  --prompt-file MUSE.md --command muse
+    python council.py --arm codex  --prompt-file PROMPT.md --cwd DIR --policy-host HOST
+    python council.py --arm gemini --prompt-file PROMPT.md --cwd DIR --policy-host HOST
+    python council.py --arm codex  --prompt-file MUSE.md --command muse --policy-host HOST
     python council.py --merge-log [--cwd DIR]
     python council.py --quota                      # 唯讀列各臂剩餘額度與 suggest（不花額度）
     python council.py --arm codex --prompt-file PROMPT.md --tier {easy,normal,hard,saver}
@@ -481,7 +481,13 @@ def _merge_log(cwd: Path) -> int:
 def _self_check() -> int:
     """Inline tests，不調 real codex/agy。"""
     import tempfile
+    import sle_policy
     council_arms.GEMINI_AUTO_SWITCH = False  # 既有 fake 測試假設 gemini 單級；第 102 段才顯式開啟
+    # 離線確定性：main() 內的 check_cli_dispatch 會探測真實額度／橋接，self-check 一律改用「全部可用」的假觀測（模擬，非真實資源證據）
+    sle_policy.live_resource_observation = lambda *a, **k: {
+        "cli": {p: {"status": "available", "remaining": 1.0} for p in sle_policy.CLI_PROVIDERS},
+        "web": {p: {"bridge_status": "ready"} for p in sle_policy.WEB_PROVIDERS},
+    }
 
 
     # task 5.13 monkeypatch `_run_gemini` 較晚才需要，但 `_run_gemini` 在 case 6 已被
@@ -1220,6 +1226,7 @@ def _self_check() -> int:
                 seen.clear()
                 council_arms.MIN_VERDICT_CHARS, council_arms.EARLY_FAIL_S = _orig_min_chars2, _orig_early_fail2
                 sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td,
+                            "--policy-host", "claude",
                             *extra, "--command", "muse"]
                 rc = main()
                 assert rc == EXIT_OK, f"{label}：main() CLI 全鏈路 muse 呼叫應 EXIT_OK，got {rc}"
@@ -3404,7 +3411,8 @@ def _self_check() -> int:
             _pf = Path(td) / "prompt.md"
             # 邊界宣告是派發閘門（review 沒宣告直接 EXIT_PAUSE），這測的是閒置看門狗，先給合法 prompt
             _pf.write_text("SCAN_ROOTS：\n- C:/sle/scripts\n", encoding="utf-8")
-            sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--scan-root", "C:/sle/scripts", "--timeout", "1"]
+            sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td,
+                        "--policy-host", "claude", "--scan-root", "C:/sle/scripts", "--timeout", "1"]
             _err, _out = _gemini_io.StringIO(), _gemini_io.StringIO()
             _t0 = time.monotonic()
             with contextlib.redirect_stderr(_err), contextlib.redirect_stdout(_out):
@@ -3431,7 +3439,8 @@ def _self_check() -> int:
             with tempfile.TemporaryDirectory() as td:
                 _pf = Path(td) / "prompt.md"
                 _pf.write_text("SCAN_ROOTS：\n- C:/sle/scripts\n", encoding="utf-8")
-                sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td, "--scan-root", "C:/sle/scripts", *_argv_79b]
+                sys.argv = ["council.py", "--arm", "codex", "--prompt-file", str(_pf), "--cwd", td,
+                            "--policy-host", "claude", "--scan-root", "C:/sle/scripts", *_argv_79b]
                 _err, _out = _gemini_io.StringIO(), _gemini_io.StringIO()
                 _saved_env_79b = {k: os.environ.get(k) for k in _env_79b}
                 os.environ.update(_env_79b)
@@ -4245,7 +4254,8 @@ def _self_check() -> int:
         _hits_105 = []
         try:
             for _flag in ("--merge-log", "--live-arm"):
-                sys.argv = ["council.py", _flag, "--cwd", td, "--arm", "codex", "--prompt-file", str(_pf_105), "--scan-root", "C:/sle/scripts"]
+                sys.argv = ["council.py", _flag, "--cwd", td, "--policy-host", "claude", "--arm", "codex",
+                            "--prompt-file", str(_pf_105), "--scan-root", "C:/sle/scripts"]
                 _err_105 = io.StringIO()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(_err_105):
                     _rc_105 = main()
@@ -4274,6 +4284,11 @@ def _self_check() -> int:
     )
     _saved_106 = (council_arms.SCAN_ROOTS[:], dict(council_arms.DISPATCH), council_arms.COMMAND, globals()["run_arm"],
                   council_arms.announce_dispatch, dict(council_arms.ISOLATION_SEEN))
+    _resource_probe_106 = sle_policy.live_resource_observation
+    sle_policy.live_resource_observation = lambda *a, **k: {
+        "cli": {p: {"status": "available", "remaining": 1.0} for p in sle_policy.CLI_PROVIDERS},
+        "web": {p: {"bridge_status": "ready"} for p in sle_policy.WEB_PROVIDERS},
+    }
     _env_106 = {k: os.environ.get(k) for k in ("SLE_GEMINI_MODEL", "SLE_CODEX_MODEL", "SLE_ALLOW_PLACEHOLDER")}
     try:
         with tempfile.TemporaryDirectory() as td106:
@@ -4292,7 +4307,7 @@ def _self_check() -> int:
                 _pf.write_text(prompt, encoding="utf-8")
                 _saved_argv = sys.argv
                 sys.argv = ["council.py", "--arm", "gemini", "--tier", "normal", "--command", cmd, "--cwd", str(_cwd),
-                            "--prompt-file", str(_pf), *extra]
+                            "--policy-host", "claude", "--prompt-file", str(_pf), *extra]
                 _e = io.StringIO()
                 try:
                     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(_e):
@@ -4376,6 +4391,7 @@ def _self_check() -> int:
                 and _r["scope_enforced"] is False and {"SLE_CODEX_MODEL", "SLE_GEMINI_MODEL"} <= set(_r["ignored_env"]), f"106g：{_r}"
             assert "審查" not in json.dumps(_r, ensure_ascii=False), "106g：log 不得存 prompt 原文"
     finally:
+        sle_policy.live_resource_observation = _resource_probe_106
         council_arms.SCAN_ROOTS[:] = _saved_106[0]
         council_arms.DISPATCH.update(_saved_106[1])
         council_arms.COMMAND = _saved_106[2]
@@ -4457,6 +4473,7 @@ def main() -> int:
                          "prompt 內的 SCAN_ROOTS 文字不再解析")
     ap.add_argument("--change", default="", help="這次派發屬於哪個 change（寫進 log，量重複派臂用）")
     ap.add_argument("--policy-stage", default=None, choices=list(("plan", "ship", "review", "drift_hunt", "muse")), help="本次派發屬於哪個階段（政策檢查用；沒給就以 --command 當階段）")
+    ap.add_argument("--policy-host", default=None, choices=("claude", "codex", "gemini", "agy"), help="目前主駕駛宿主；CLI 派發以同一 dispatch-plan 排除自審與不合格席位")
     ap.add_argument("--policy-run-id", default=None, help="用該輪鎖定的政策（sle_policy.py lock）載入模型表；council.py 啟動前就已讀取，這裡只是讓 argparse 認得")
     ap.add_argument("--round", type=int, default=None, help="該 change 的審查輪次（寫進 log）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
@@ -4523,7 +4540,8 @@ def main() -> int:
         _pol = _res["policy"]
         os.environ["SLE_POLICY_SHA"] = _res["sha"]
         _why = sle_policy.check_cli_dispatch(_pol, a.arm, a.policy_stage or a.command, cwd=str(cwd),
-                                             run_id=os.environ.get("SLE_POLICY_RUN_ID"), command=a.command)
+                                             run_id=os.environ.get("SLE_POLICY_RUN_ID"), command=a.command,
+                                             host=a.policy_host or os.environ.get("SLE_POLICY_HOST"))
     except sle_policy.PolicyError as e_:
         _why = f"政策無法解析：{e_}"
     if _why:
