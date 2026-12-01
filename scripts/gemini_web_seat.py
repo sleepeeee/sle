@@ -92,7 +92,7 @@ try {
     const low = (current + "\n" + title + "\n" + text).toLowerCase();
     if (/accounts\.google\.com\/servicelogin|sign in to continue|登入以繼續|要求登入/.test(low)) return {status:"login_required", url:current, title};
     if (/captcha|人機驗證|驗證你是人類|unusual traffic|verify you are human/.test(low)) return {status:"human_verification", url:current, title};
-    const model = (snap.match(/button [^\n]*(?:Hydrogen|Argon|Flash|Pro|模式)[^\n]*/) || [""])[0].trim();
+    const model = (snap.match(/目前為「([^」\n]+)」/) || [])[1] || "";  // 模式挑選器的 aria-label：「開啟模式挑選器，目前為「X」模式」；取不到就空字串（reviewer.model 不猜）
     const input = /textfield|textbox/.test(snap) && /Gemini|prompt|提示詞/i.test(snap);
     return {status: input ? "ready" : "ui_unavailable", url:current, title, model, snapshot:snap};
   };
@@ -112,10 +112,16 @@ try {
       else { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
     }
     const box = 'loc=role:textbox[name*="Gemini"]';
-    await page.fill(box, p.prompt);
+    // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
+    await page.focus(box);
+    await page.keyboard.press("Control+a");
+    await page.keyboard.press("Delete");
+    await page.keyboard.paste(p.prompt);
     await page.press(box, "Enter");
     try { await page.waitForFunction((id) => (document.body?.innerText || "").includes(id), p.dispatch_id, {timeout:15000}); }
     catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
+    try { await page.waitForFunction(() => /^\/app\/[0-9a-zA-Z_-]{6,}/.test(location.pathname), {timeout:20000}); } catch {}
     emit({status:"sent",conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label,model:probe.model});
     process.exit(0);
   }
@@ -669,7 +675,7 @@ def cmd_status(a):
 
 
 def cmd_probe(_a):
-    result = _run_ego("probe", timeout_s=20)
+    result = _run_ego("probe", create_space=True, timeout_s=30)  # TaskSpace 是暫時的（agent 擁有，會消失）；沒有就建，不能因此判橋接不可用
     ready = result.get("status") == "ready"
     return {"outcome":"PROBE","seat":SEAT,"ready":ready,
             **({"model":result.get("model"),"taskspace_id":result.get("taskspace_id"),"page":result.get("page")} if ready else {"reason":result.get("status"),"error":result.get("error")})}, 0 if ready else 3

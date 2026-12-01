@@ -41,6 +41,9 @@ python scripts/wait_council.py --self-check
 python scripts/release.py --self-check
 python scripts/release_verify.py --self-check
 python scripts/qualification_records.py --self-check
+python scripts/direct_seat.py --self-check
+python scripts/web_seat.py --self-check
+python scripts/web_seat_core.py --self-check
 python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python hooks/test_openspec_scaffold_guard.py

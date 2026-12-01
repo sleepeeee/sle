@@ -1240,6 +1240,36 @@ def _self_check() -> int:
         council_arms.EARLY_FAIL_S = _orig_early_fail2
         council_arms.COMMAND = _orig_command2
 
+    # 13b. R8-M06：三類拒絕要有不同的退出碼與帳本記錄（用法／政策錯誤、資源不可用、硬煞車）
+    _probe_13b = sle_policy.live_resource_observation
+    _argv_13b = sys.argv
+    _ok_obs = {"cli": {p: {"status": "available", "remaining": 1.0} for p in sle_policy.CLI_PROVIDERS},
+               "web": {p: {"bridge_status": "ready"} for p in sle_policy.WEB_PROVIDERS}, "recent_cli_failures": {}, "hard_pauses": []}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            pf = Path(td) / "p.md"
+            pf.write_text("x", encoding="utf-8")
+            base = ["council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td, "--policy-host", "claude",
+                    "--command", "review", "--scan-root", td]
+            logf = Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl"
+
+            def last_row() -> dict:
+                return json.loads(logf.read_text(encoding="utf-8").strip().splitlines()[-1])
+
+            sys.argv = [*base, "--policy-stage", "muse"]  # 階段與命令不符＝用法／政策錯誤
+            assert main() == 2 and not logf.exists(), "用法／政策錯誤：exit 2 且不記帳"
+            sle_policy.live_resource_observation = lambda *a, **k: {**_ok_obs, "cli": {**_ok_obs["cli"], "codex": {"status": "exhausted", "remaining": 0}}}
+            sys.argv = list(base)
+            assert main() == EXIT_UNAVAILABLE and last_row()["status"] == "unavailable" and last_row()["command"] == "review", \
+                "資源不可用：exit 3（臂故障碼，讓呼叫端補位）並記 unavailable"
+            sle_policy.live_resource_observation = lambda *a, **k: {**_ok_obs, "hard_pauses": ["cli:gemini:pause"]}
+            assert main() == EXIT_PAUSE and last_row()["status"] == "blocked" and last_row()["blocked_reason"] == "policy_hard_pause", \
+                "硬煞車：EXIT_PAUSE 並記 blocked（同 run 持續生效）"
+    finally:
+        sle_policy.live_resource_observation = _probe_13b
+        sys.argv = _argv_13b
+        council_arms.COMMAND = _orig_command2
+
     # 14. codex env isolation：Claude/Anthropic proxy env 不可外洩到 Codex 子程序。
     _orig_auth = os.environ.get("ANTHROPIC_AUTH_TOKEN")
     _orig_base = os.environ.get("ANTHROPIC_BASE_URL")
@@ -4541,12 +4571,21 @@ def main() -> int:
         os.environ["SLE_POLICY_SHA"] = _res["sha"]
         _why = sle_policy.check_cli_dispatch(_pol, a.arm, a.policy_stage or a.command, cwd=str(cwd),
                                              run_id=os.environ.get("SLE_POLICY_RUN_ID"), command=a.command,
-                                             host=a.policy_host or os.environ.get("SLE_POLICY_HOST"))
+                                             host=a.policy_host)  # 只認顯式旗標：繼承來的環境變數不可悄悄決定自審排除範圍
     except sle_policy.PolicyError as e_:
         _why = f"政策無法解析：{e_}"
     if _why:
         print(f"[POLICY-DENIED] {a.arm}：{_why}", file=sys.stderr)
-        return 2  # 同 argparse 用法錯誤碼；4 是已停用碼位、3 會被當臂故障去補位
+        council_arms.COMMAND = a.command  # 下面的留痕要帶 command，同 run 的資源記憶才對得上
+        if _why.startswith("Council 派發暫停"):  # 硬煞車（pause／blocked／required 席不可用／log 無法確認）：留 blocked，同 run 持續生效
+            council_arms.log_blocked(cwd, a.arm, "policy_hard_pause", EXIT_PAUSE, _why)
+            return EXIT_PAUSE
+        if _why.startswith("dispatch-plan 未選擇"):  # 該臂此刻不可用（額度耗盡／探測不可用）：留 unavailable 讓同 run 規劃補位，回臂故障碼
+            council_arms._log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": a.arm, "status": "unavailable",
+                                    "phase": "policy_gate", "exit": EXIT_UNAVAILABLE, "elapsed_s": 0.0,
+                                    "turn_failed_reason": "resource_not_selected", "stderr_head": _why[:300]})
+            return EXIT_UNAVAILABLE
+        return 2  # 用法／政策錯誤：同 argparse 用法錯誤碼，不記帳、不補位；4 是已停用碼位
     council_arms.COMMAND = a.command
     if a.command == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit

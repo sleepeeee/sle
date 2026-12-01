@@ -589,6 +589,15 @@ def session_tag() -> str:
     return ""
 
 
+def _log_reviewer(st: dict, resp: dict | None) -> dict:
+    """Council log 的審查者身分：渠道（chatgpt.com）決定 host／family；model 是回程自報；context 取對話網址雜湊（獨立對話＝獨立 context）。"""
+    rv = (resp or {}).get("reviewer") or {}
+    url = st.get("conv_url") or ""
+    return {"host": "chatgpt-web", "model": rv.get("model") or "", "model_source": "self-reported", "model_family": "openai",
+            "independence": rv.get("independence", ""),
+            "context_id": ("chatgpt-web:conversation:" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]) if url else ""}
+
+
 def _build_row(st: dict, _dup: int = 0, **fields) -> dict:
     """Build a log row with shared timestamp and provider identity rules."""
     completed_at = now() if fields.get("status") != "dispatch_start" else ""
@@ -710,6 +719,7 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
                        rungs=[{"rung": 1, "model": model, "status": status, "exit": code}] if model and not cross else [],
                        model_source="self-reported" if model else "",
                        independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace,
+                       outcome=outcome, reviewer=_log_reviewer(st, resp),
                        **({"late": True} if (extra or {}).get("late") else {}))
     rec = recs[0]
     recs = (pre_rows or []) + recs  # 合併派發：本輪才完成、尚未寫 ok 列的 component 先寫（第一筆完成項不標 shared_row），再寫其餘項的終態列

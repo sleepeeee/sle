@@ -235,8 +235,22 @@ def run_dispatch(a, *, lock, holder_pid, tracking, handler):
             return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
                     "reason": "another_process_is_working_on_this_dispatch",
                     "holder_pid": holder_pid(cwd, a.dispatch_id)}, 3
+        pause = _hard_pause(a)  # 授權與取鎖之間（含等鎖期間）才出現的硬煞車；送出前最後一道
+        if pause:
+            return {"outcome": "ERROR", "error": f"policy_denied: {pause}"}, 4
         with tracking(cwd, a.dispatch_id):
             return handler()
+
+
+def _hard_pause(a, env=None):
+    """同一 policy run 的 Council log 已有硬煞車（pause／blocked／orphan_reap_failed）或 log 無法確認時回原因；與觀測模式無關。"""
+    import sle_policy
+    env = os.environ if env is None else env
+    run_id, stage = env.get("SLE_POLICY_RUN_ID"), sle_policy.norm_command(env.get("SLE_POLICY_STAGE") or "")
+    if not run_id or stage not in sle_policy.COMMANDS_BY_STAGE:
+        return None
+    _, pauses = sle_policy._run_resource_events(a.cwd, run_id, stage)
+    return f"Council run has a hard pause: {pauses}" if pauses else None
 
 
 def authorize_dispatch(a, seat, env=None):
@@ -284,9 +298,9 @@ def authorize_dispatch(a, seat, env=None):
             if not isinstance(decision, dict) or any(decision.get(key) != expected for key, expected in (
                     ("host", host), ("stage", stage), ("policy_sha", policy_sha), ("policy_run_id", run_id))):
                 return "resource observation decision does not match host, stage, policy SHA, and run ID"
-            _, fresh_pauses = sle_policy._run_resource_events(a.cwd, run_id, stage)  # 送出前重讀：觀測之後才出現的硬煞車
-            if fresh_pauses:
-                return f"Council run gained a hard pause after observation: {fresh_pauses}"
+        pause = _hard_pause(a, env)
+        if pause:
+            return pause
         return sle_policy.check_web_dispatch(
             resolved["policy"], seat, command, getattr(a, "continue_from", None) is not None,
             stage, host=host, resource_observation=observation,
@@ -391,6 +405,33 @@ def self_check() -> None:
                     json.dumps({"policy_run_id": "run-1", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
                 assert "hard pause" in authorize_dispatch(a, "chatgpt", ok_env), \
                     "a hard pause logged after the observation must deny the send"
+        # B01：一般（非 fallback／required）派發只要帶 run-id，同樣要查硬煞車
+        plain_env = {**receipt, "SLE_POLICY_RUN_ID": "run-1"}
+        with gateway_dispatch_context():
+            assert "hard pause" in authorize_dispatch(a, "chatgpt", plain_env), "optional Web 派發不得繞過同 run 的硬煞車"
+            assert authorize_dispatch(a, "chatgpt", {**plain_env, "SLE_POLICY_RUN_ID": "other-run"}) is None, "他 run 的 pause 不串帳"
+        # B02：授權通過後、取鎖之後才出現的硬煞車，送出前最後一道必須擋下（真實 run_dispatch，替身只在 lock／handler）
+        (log_dir / "log.codex.jsonl").unlink()
+        sent: list = []
+
+        @contextmanager
+        def lock_then_pause(cwd, did):
+            (log_dir / "log.codex.jsonl").write_text(
+                json.dumps({"policy_run_id": "run-1", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
+            yield True
+
+        b = SimpleNamespace(cwd=temp, command="review", stage="review", continue_from=None, dispatch_id="seat-0099",
+                            policy_seat="chatgpt")
+        saved_env = {k: os.environ.get(k) for k in plain_env}
+        os.environ.update(plain_env)
+        try:
+            with gateway_dispatch_context():
+                out, code = run_dispatch(b, lock=lock_then_pause, holder_pid=lambda *_: None,
+                                         tracking=lambda *_: contextlib.nullcontext(), handler=lambda: sent.append("send"))
+        finally:
+            for k, v in saved_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        assert code == 4 and "hard pause" in out["error"] and not sent, f"取鎖後才出現的硬煞車必須在送出前擋下：{out} {sent}"
     with tempfile.TemporaryDirectory(prefix="sle-web-core-") as temp:
         cwd = Path(temp)
         state = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}
@@ -405,3 +446,12 @@ def self_check() -> None:
         flush_log(cwd, state, "seat", save)
         rows = [json.loads(line) for line in (council_dir(cwd) / "log.seat.jsonl").read_text(encoding="utf-8").splitlines()]
         assert [row["event_id"] for row in rows] == ["event-a", "event-b"]
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-check"]:
+        self_check()
+        print("web_seat_core self-check OK")
+        sys.exit(0)
+    print("web_seat_core 是共用函式庫；只有 --self-check 可直接執行", file=sys.stderr)
+    sys.exit(2)
