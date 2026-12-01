@@ -236,12 +236,70 @@ def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
     return None
 
 
+REPORT_SEVERITIES = {"critical", "major", "minor", "blocking", "blocker"}
+BLOCKING_SEVERITIES = {"blocking", "blocker", "critical", "major"}
+
+
+def _report_json_objects(text: str) -> list:
+    """回覆裡所有能解析成 JSON 物件的候選：fenced 區塊（語言標記不分大小寫）、整段、第一個 { 到最後一個 }（無 fence 的 JSON）。"""
+    import re
+    cands = re.findall(r"```[^\n]*\n(.*?)\n[ \t]*```", text or "", re.S)
+    cands += [(text or "").strip()]
+    if "{" in (text or "") and "}" in text:
+        cands.append(text[text.index("{"): text.rindex("}") + 1])
+    out = []
+    for c in cands:
+        try:
+            o = json.loads(c)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(o, dict) and o not in out:  # 同一物件可能被 fence 與整段各解析一次
+            out.append(o)
+    return out
+
+
+def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
+    """從回程／報告原文取出全部 finding（頂層 findings＝單 command、analysis.findings＝Gemini、results.*.findings＝合併派發）。
+    產生端（direct_seat）與 gate 共用這一份；找不到任何結構化 findings、或有未知 severity，就 raise ValueError：未知不等於沒有。"""
+    found = None
+    for o in _report_json_objects(text):
+        if dispatch_id and o.get("dispatch_id") not in (None, dispatch_id):
+            continue  # 別的派發的範例／雜訊區塊
+        lists = [o["findings"]] if isinstance(o.get("findings"), list) else []
+        if isinstance(o.get("analysis"), dict) and isinstance(o["analysis"].get("findings"), list):
+            lists.append(o["analysis"]["findings"])
+        lists += [c["findings"] for c in (o.get("results") or {}).values() if isinstance(c, dict) and isinstance(c.get("findings"), list)]
+        if lists:
+            found = (found or []) + [f for lst in lists for f in lst]
+    if found is None:
+        raise ValueError("報告找不到結構化 findings（頂層／analysis／results.*）：無法確認有無 blocking finding")
+    for f in found:
+        if not isinstance(f, dict) or str(f.get("severity", "")).strip().lower() not in REPORT_SEVERITIES:
+            raise ValueError(f"finding 的 severity 不在 {sorted(REPORT_SEVERITIES)}：{str(f)[:120]}")
+    return found
+
+
+def blocking_findings(findings) -> list:
+    return [f for f in findings if isinstance(f, dict) and str(f.get("severity", "")).strip().lower() in BLOCKING_SEVERITIES
+            and str(f.get("status", "open")).strip().lower() not in ("resolved", "closed", "fixed")]
+
+
+# 席位身分登記表（唯一來源）：direct_seat.py 的 PROFILES 由它派生；gate 只承認登記表內的 (source, model_family)。新增宿主／模型來源在這裡加一列。
+SEAT_PROFILES = {
+    "school-agent": {"source": "school-agent-runtime", "family": "edu-main"},
+    "chatgpt-web": {"source": "chatgpt-web", "family": "openai"},
+    "gemini-web": {"source": "gemini-web", "family": "gemini"},
+}
+
+
 def _admission_quals(run: Path, start: dict) -> set:
     """admission artifact 宣告的合格 (source, model_family) 集合；讀不到＝空集合（所有席位都不合格，fail-closed）。"""
     try:
         obj = json.loads(Path(start["admission_artifact"]).read_text(encoding="utf-8"))
+        registry = {(p["source"], p["family"]) for p in SEAT_PROFILES.values()}
         return {(q["source"], q["model_family"]) for q in obj["seat_qualifications"]
-                if isinstance(q, dict) and q.get("evidence_level") == "runtime_attested" and q.get("source") and q.get("model_family")}
+                if isinstance(q, dict) and q.get("evidence_level") == "runtime_attested"
+                and (q.get("source"), q.get("model_family")) in registry}  # 手寫 admission 宣告登記表以外的組合不算
     except (OSError, ValueError, TypeError, KeyError):
         return set()
 
@@ -387,6 +445,14 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
                 problems.append(f"{label}: 資源觀測 freshness unknown")
         elif isinstance(resource, dict):
             problems.append(f"{label}: 資源觀測缺 fresh_until")
+        try:  # 第二道：不信任產生端寫的欄位，直接重解析報告原文（同一支 parse，fail-closed）
+            reparsed = blocking_findings(parse_report_findings(Path(event["report"]).read_text(encoding="utf-8", errors="replace"),
+                                                               event.get("dispatch_id")))
+        except (OSError, ValueError, KeyError) as exc:
+            problems.append(f"{label}: gate 無法從報告原文確認 finding 狀態（{exc}）")
+        else:
+            if reparsed:
+                problems.append(f"{label}: 報告原文含未解 blocking finding（gate 重解析，與產生端宣告無關）")
         findings = observed.get("unresolved_blocking_findings")
         if not isinstance(findings, list):
             problems.append(f"{label}: 結構化 blocking finding 狀態缺失")
@@ -1747,10 +1813,10 @@ def _self_check() -> int:
                      "project_id": str(project.resolve()), "policy_digest": policy_digest,
                      "resource_observation": {"status": "available", "observed_at": now.isoformat(),
                                               "fresh_until": (now + timedelta(hours=1)).isoformat()},
-                     "seat_qualifications": [{"source": "school-agent-runtime", "model_family": "qwen",
+                     "seat_qualifications": [{"source": "school-agent-runtime", "model_family": "edu-main",
                                               "evidence_level": "runtime_attested"},
                                              {"source": "chatgpt-web", "model_family": "openai", "evidence_level": "runtime_attested"},
-                                             {"source": "chatgpt-web", "model_family": "qwen", "evidence_level": "runtime_attested"}]}
+                                             {"source": "gemini-web", "model_family": "gemini", "evidence_level": "runtime_attested"}]}
         admission_path = council / "admission.json"
         admission_path.write_text(json.dumps(admission, ensure_ascii=False), encoding="utf-8")
         assert main(["start", "--run", str(run), "--ledger-schema", "v2", "--run-id", "v2-run-1",
@@ -1761,15 +1827,15 @@ def _self_check() -> int:
         records = []
         for kind in ("muse", "review", "drift"):
             for index, (seat, source, model, family) in enumerate((
-                    ("school-agent", "school-agent-runtime", "qwen-edu", "qwen"),
+                    ("school-agent", "school-agent-runtime", "qwen-edu", "edu-main"),
                     ("chatgpt-web", "chatgpt-web", "gpt-6.2", "openai")), 1):
                 if defect == "same-family":
-                    family = "qwen"
+                    family = "edu-main"
                 seq = len(records) + 2
                 event_id = uuid.uuid4().hex
                 context_id, dispatch_id, reply_id = (f"ctx-{kind}-{index}", f"dispatch-{kind}-{index}", f"reply-{kind}-{index}")
                 report = project / f"{kind}-{index}.md"
-                report.write_text(f"獨立審查 {kind} {index}\n", encoding="utf-8")
+                report.write_text(f"獨立審查 {kind} {index}\n" + chr(96) * 3 + "json\n" + json.dumps({"findings": []}) + "\n" + chr(96) * 3 + "\n", encoding="utf-8")
                 evidence_sha = _v2_manifest_digest(manifest)
                 source_event = f"runtime-event-{kind}-{index}"
                 merged_prior = None
@@ -1870,6 +1936,13 @@ def _self_check() -> int:
         unlisted = dict(next(r for r in parsed if r["event"] == "direct-seat"), model_family="mistral")
         assert any("不在 admission 宣告的合格清單" in p for p in _v2_seat_problems(run, start_event, [unlisted])), \
             "席位的 (source, model_family) 必須在 admission 宣告的合格清單內（不能憑空自稱）"
+        forged = Path(d) / "forged-admission.json"
+        forged.write_text(json.dumps({"seat_qualifications": [
+            {"source": "chatgpt-web", "model_family": "qwen", "evidence_level": "runtime_attested"},
+            {"source": "chatgpt-web", "model_family": "openai", "evidence_level": "runtime_attested"},
+            {"source": "chatgpt-web", "model_family": "openai", "evidence_level": "self-reported"}]}), encoding="utf-8")
+        assert _admission_quals(run, {"admission_artifact": str(forged)}) == {("chatgpt-web", "openai")}, \
+            "手寫 admission 宣告登記表以外的組合、或非 runtime_attested，不算合格"
         merged_run, _, _ = direct_scene(Path(d) / "merged-components", "merged-components")
         merged = [r for r in _ledger(merged_run) if r["event"] == "direct-seat"]
         assert len(merged) == 6 and not _v2_first_freeze_blockers(merged_run, _ledger(merged_run), datetime.now(timezone.utc)), \

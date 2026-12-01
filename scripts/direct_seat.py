@@ -6,8 +6,8 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 - `from-log` 只轉換 Council log 內「status=ok、outcome=COMPLETE」的來源列，並核對：來源列的 source 與登記表一致、
   發生在本 run 開始之後、報告原文的 sha256 出現在該派發的 state 檔裡、不是接續對話（接續＝看過前輪，不算盲審）、
   回程 JSON 內的 finding 嚴重度（有 Blocking／Critical／Major 即寫入 unresolved_blocking_findings，gate 會擋）。
-- `run` 真的跑一次獨立進程的子代理；blocking finding 無結構化來源，所以必須由呼叫端顯式 `--findings none|<json>`，
-  不給就拒絕（不預設「沒有」），並在 notes 標 attested-by-caller。
+- `run` 真的跑一次獨立進程的子代理，prompt 強制要求報告尾端附結構化 findings JSON；finding 一律從報告本身解析，
+  沒有 JSON、未知 severity、實際模型不在 profile 允許清單都整個拒絕（還沒寫任何檔）。沒有任何旗標可宣告「沒有 finding」。
 - `admit` 依登記表與非推論探測產生 admission；探測不過的 profile 不寫進合格清單。
 - gate（check_goal_ledger v2）另外要求每席的 (source, model_family) 在 admission 的合格清單內。
 這個腳本與 gate 仍在同一個本機信任域：它防的是錯配與誤用，不防同一 OS 帳號的惡意程序（威脅模型見 policy.md）。
@@ -15,7 +15,7 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 用法：
   direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --profile school-agent [--profile chatgpt-web …]
   direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile school-agent --kind muse|review|drift
-                          --prompt-file P.md --evidence F [F…] --findings none|<json 檔> [--stage design]
+                          --prompt-file P.md --evidence F [F…] [--stage design]
   direct_seat.py from-log --cwd <專案根> --run <帳本目錄> --profile chatgpt-web --dispatch-id ID
                           --kind muse|review|drift --report <回程原文檔> --evidence F [F…] [--stage design]
   direct_seat.py --self-check
@@ -41,12 +41,13 @@ import check_goal_ledger as ledger  # noqa: E402
 
 KINDS = ("muse", "review", "drift")
 FRESH = timedelta(hours=1)
-BLOCKING = {"blocking", "blocker", "critical", "major"}
-# 登記表：席位身分的唯一來源。family 是平台標示（不猜底層廠牌）：學校模型只知道 edu-main，所以 family 就是 edu-main。
+# 登記表：席位身分的唯一來源在 check_goal_ledger.SEAT_PROFILES（gate 也只承認它）；這裡只補產生端需要的欄位。
+# family 是平台標示（不猜底層廠牌）：學校模型只知道 edu-main，所以 family 就是 edu-main。
+_SP = ledger.SEAT_PROFILES
 PROFILES = {
-    "school-agent": {"type": "agent", "source": "school-agent-runtime", "family": "edu-main"},
-    "chatgpt-web": {"type": "web", "arm": "chatgpt", "source": "chatgpt-web", "family": "openai", "seat": "chatgpt"},
-    "gemini-web": {"type": "web", "arm": "gemini_web", "source": "gemini-web", "family": "gemini", "seat": "gemini_web"},
+    "school-agent": {**_SP["school-agent"], "type": "agent", "models": ("edu-main",)},
+    "chatgpt-web": {**_SP["chatgpt-web"], "type": "web", "arm": "chatgpt", "seat": "chatgpt"},
+    "gemini-web": {**_SP["gemini-web"], "type": "web", "arm": "gemini_web", "seat": "gemini_web"},
 }
 
 
@@ -90,17 +91,48 @@ def _hard_pause(project: Path, start: dict, kind: str) -> None:
     _, pauses = sle_policy._run_resource_events(str(project), start["run_id"], stage)
     if pauses:
         raise SystemExit(f"同 run 有硬煞車，不產生憑據：{pauses}")
+    # 派發時漏帶 --policy-run-id 的硬煞車列沒有 run 綁定，上面查不到：本 run 開始之後出現的未綁 run 硬煞車列一律當成有
+    for logf in (project / ".rsx" / "run" / "council").glob("log.*.jsonl"):
+        for ln in logf.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if (isinstance(r, dict) and r.get("status") in ("pause", "blocked", "orphan_reap_failed") and not r.get("policy_run_id")
+                    and str(r.get("ts") or "") >= str(start.get("ts") or "")):
+                raise SystemExit(f"{logf.name} 有未綁 run 的硬煞車列（{r.get('status')}，{r.get('ts')}）：派發時請帶 --policy-run-id；先排除再產生憑據")
 
 
 def _exposed_in_text(led: list, text: str) -> list:
-    """prompt／request 原文含已登記席位報告的路徑或 sha256＝已接觸他席結果。"""
+    """prompt／request／證據檔內容含已登記席位報告的路徑、檔名、sha256，或報告內文的長句（≥40 字）＝已接觸他席結果。"""
     hits = []
     for r in led:
-        if r["event"] == "direct-seat":
-            for needle in (str(Path(r["report"]).resolve()), r.get("report_sha256")):
-                if needle and needle in text:
-                    hits.append(needle)
+        if r["event"] != "direct-seat":
+            continue
+        report = Path(r["report"])
+        for needle in (str(report.resolve()), report.name, r.get("report_sha256")):
+            if needle and needle in text:
+                hits.append(needle)
+        try:
+            body = report.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in body.splitlines():
+            line = line.strip()
+            if len(line) >= 40 and line in text:
+                hits.append(line[:40] + "…")
+                break
     return hits
+
+
+def _evidence_text(paths) -> str:
+    out = []
+    for p in paths:
+        try:
+            out.append(Path(p).read_text(encoding="utf-8", errors="replace")[:2_000_000])
+        except OSError:
+            pass
+    return chr(10).join(out)
 
 
 def _manifest(a, led: list) -> tuple[dict, list]:
@@ -112,9 +144,18 @@ def _manifest(a, led: list) -> tuple[dict, list]:
     return {str(p): ledger._sha(p) for p in evidence}, [str(p) for p in evidence if str(p) in prior]
 
 
-def _blocking(findings) -> list:
-    return [f for f in findings if isinstance(f, dict) and str(f.get("severity", "")).lower() in BLOCKING
-            and str(f.get("status", "open")).lower() not in ("resolved", "closed", "fixed")]
+PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|-+|\?+)?\s*$", re.I)
+
+
+def parse_findings(text: str, dispatch_id: str | None = None) -> list:
+    """產生端用：gate 的解析器（唯一一份），解析不了就拒絕（SystemExit）。"""
+    try:
+        return ledger.parse_report_findings(text, dispatch_id)
+    except ValueError as e:
+        raise SystemExit(str(e))
+
+
+_blocking = ledger.blocking_findings
 
 
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
@@ -199,26 +240,22 @@ def _run_agent(prompt: str, timeout_s: int, cwd: Path) -> dict:
     return obj
 
 
-def _load_findings(spec: str) -> list:
-    if spec == "none":
-        return []
-    data = json.loads(Path(spec).read_text(encoding="utf-8"))
-    if not isinstance(data, list):
-        raise SystemExit("--findings 檔必須是 JSON 陣列（每項至少 severity）")
-    return data
+FINDINGS_INSTRUCTION = (
+    "\n\n【輸出格式要求】報告最後必須附一個 ```json 區塊，內容為 "
+    '{"findings": [{"id": "F1", "severity": "Critical|Major|Minor", "title": "…"}]}；沒有發現就給空陣列。'
+    "severity 只能是 Critical、Major、Minor；Critical／Major 視為會阻擋放行。沒有這個區塊的報告會被拒收。")
 
 
 def run(a, agent=_run_agent) -> dict:
     profile = PROFILES[a.profile]
     if profile["type"] != "agent":
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
-    findings = _load_findings(a.findings)
     project, led, start = _start(a)
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
-    prompt = a.prompt_file.read_text(encoding="utf-8") + "\n\n證據檔（唯讀）：\n" + "\n".join(manifest)
-    exposed += _exposed_in_text(led, prompt)
+    prompt = a.prompt_file.read_text(encoding="utf-8") + "\n\n證據檔（唯讀）：\n" + "\n".join(manifest) + FINDINGS_INSTRUCTION
+    exposed += _exposed_in_text(led, prompt) + _exposed_in_text(led, _evidence_text(manifest))
     occurred = datetime.now(timezone.utc)
     obj = agent(prompt, a.timeout_s, project)
     completed = datetime.now(timezone.utc)
@@ -226,6 +263,9 @@ def run(a, agent=_run_agent) -> dict:
     if len(models) != 1 or not obj.get("session_id"):
         raise RuntimeError(f"子代理沒有回報單一模型與 session_id：{models} {obj.get('session_id')}")
     model_id, context_id = models[0], obj["session_id"]
+    if model_id not in profile["models"]:
+        raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
+    findings = parse_findings(obj["result"])  # 報告本身的結構化 findings；解析不了就整個拒絕（還沒寫任何檔）
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
     dispatch_id = f"{a.profile}-{a.kind}-{uuid.uuid4().hex[:12]}"
@@ -249,29 +289,18 @@ def run(a, agent=_run_agent) -> dict:
                        "basis": "start.policy_digest 鎖定；子代理不是政策登記的 provider，無逐席 dispatch 閘門"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "本次子代理執行成功"},
-        notes={"model_id_basis": "agent-process-reported", "findings_basis": "attested-by-caller"})
+        notes={"model_id_basis": "agent-process-reported", "findings_basis": "parsed-from-report"})
 
 
 # ---------------------------------------------------------------- from-log (web)
 
-def _reply_hashes(state: dict) -> set:
-    out = set()
+def _reply_matches(state: dict, reply_id: str, sha: str) -> bool:
+    """該 sha 必須是「選定來源列的那個 reply_id」的回程：ChatGPT 的 replies[] 記 reply_id↔sha；Gemini 的 reply_id＝sha 前 16 碼。"""
     for r in state.get("replies") or []:
-        if isinstance(r, dict) and isinstance(r.get("sha256"), str):
-            out.add(r["sha256"])
-    for r in state.get("reply_hashes") or []:
-        out.add(r.get("sha256") if isinstance(r, dict) else r)
-    return {h for h in out if isinstance(h, str)}
-
-
-def _report_findings(text: str) -> list:
-    """Web 回程是 ```json 區塊（sle-council-web/v1）：取 results.*.findings。解析不了＝空（由 gate 的其他檢查與人讀報告把關）。"""
-    m = re.search(r"```json\s*(\{.*\})\s*```", text, re.S)
-    try:
-        results = json.loads(m.group(1)).get("results", {}) if m else {}
-    except ValueError:
-        return []
-    return [f for comp in results.values() if isinstance(comp, dict) for f in comp.get("findings", []) or []]
+        if isinstance(r, dict) and r.get("reply_id") == reply_id and r.get("sha256") == sha:
+            return True
+    hashes = [h.get("sha256") if isinstance(h, dict) else h for h in state.get("reply_hashes") or []]
+    return sha in hashes and sha[:16] == reply_id
 
 
 def from_log(a) -> dict:
@@ -282,6 +311,7 @@ def from_log(a) -> dict:
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
+    exposed += _exposed_in_text(led, _evidence_text(manifest))
     command = "drift_hunt" if a.kind == "drift" else a.kind
     council = project / ".rsx" / "run" / "council"
     logf = council / f"log.{profile['arm']}.jsonl"
@@ -298,7 +328,7 @@ def from_log(a) -> dict:
         raise SystemExit(f"來源列的 policy_run_id={row.get('policy_run_id')!r} 與本 run 的 {start['run_id']!r} 不符："
                          "派發時要帶 --policy-run-id <帳本 run-id>，沒綁 run 的派發不計入本 run")
     reviewer = row.get("reviewer") or {}
-    if not reviewer.get("model") or re.search(r"unreported|unknown|unidentified", str(reviewer.get("model")), re.I):
+    if PLACEHOLDER_MODEL.search(str(reviewer.get("model") or "")):
         raise SystemExit(f"reviewer.model 未回報或為占位值：{reviewer.get('model')!r}，不能當 runtime_attested")
     reply_id = row.get("reply_id") or row.get("shared_reply")
     if not (reply_id and reviewer.get("context_id") and reviewer.get("model") and row.get("event_id")):
@@ -313,8 +343,15 @@ def from_log(a) -> dict:
         raise SystemExit(f"找不到派發 state：{state_path}")
     # adapter 記的是「回程文字」的 sha256，存檔時 Windows 會把換行寫成 CRLF；所以讀回文字（換行還原）再雜湊，演算法與 persist_reply 相同
     report_sha = hashlib.sha256(a.report.read_text(encoding="utf-8", errors="replace").encode("utf-8", "replace")).hexdigest()
-    if report_sha not in _reply_hashes(json.loads(state_path.read_text(encoding="utf-8"))):
-        raise SystemExit("--report 的 sha256 不在該派發 state 記錄的回程裡：不是這次派發的原文")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not _reply_matches(state, reply_id, report_sha):
+        raise SystemExit(f"--report 不是來源列 reply_id={reply_id!r} 的回程原文（同一派發的其他回程不算）")
+    sent = state.get("input_digests")
+    if not isinstance(sent, dict) or not sent:
+        raise SystemExit("派發當時沒有記錄輸入檔雜湊（input_digests）：無法證明審查者收到的是這個版本的證據")
+    unsent = [p for p in manifest if sent.get(p) != manifest[p]]
+    if unsent:
+        raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     request_md = council / "web" / f"{a.dispatch_id}.request.md"
     if request_md.is_file():
@@ -323,7 +360,7 @@ def from_log(a) -> dict:
         project, start, a, profile, parents=parents, model_id=reviewer["model"], context_id=reviewer["context_id"],
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
         completed=completed, report=a.report, manifest=manifest, exposed=exposed, blind=not continued,
-        findings=_report_findings(a.report.read_text(encoding="utf-8", errors="replace")),
+        findings=parse_findings(a.report.read_text(encoding="utf-8", errors="replace"), a.dispatch_id),
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": f"Web 入口授權（Council 列 {row['event_id']} 已通過 web_seat.py 政策閘門）"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
@@ -352,7 +389,6 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--evidence", type=Path, nargs="+", required=True)
         if name == "run":
             p.add_argument("--prompt-file", type=Path, required=True)
-            p.add_argument("--findings", required=True, help="none＝呼叫端明確聲明報告沒有未解 blocking finding；否則 JSON 陣列檔")
             p.add_argument("--timeout-s", type=int, default=1800)
         else:
             p.add_argument("--dispatch-id", required=True)
@@ -389,21 +425,25 @@ def _self_check() -> int:
         prompt = project / "p.md"
         prompt.write_text("審查\n", encoding="utf-8")
         base = ["--cwd", str(project), "--run", str(run_dir)]
-        fake = lambda prompt, timeout, cwd: {"result": "報告正文", "session_id": "ctx-" + uuid.uuid4().hex[:8],
-                                         "modelUsage": {"edu-main": {}}, "terminal_reason": "completed"}
-        runargs = lambda kind, ev, findings="none": P(["run", *base, "--profile", "school-agent", "--kind", kind,
-                                                      "--prompt-file", str(prompt), "--evidence", *map(str, ev), "--findings", findings])
-        # 沒有 --findings 就拒絕（不預設「沒有」）；profile 不是旗標可自填
-        try:
-            P(["run", *base, "--profile", "school-agent", "--kind", "review", "--prompt-file", str(prompt), "--evidence", str(gold)])
-            raise AssertionError("缺 --findings 必須被 argparse 拒絕")
-        except SystemExit:
-            pass
-        for forbidden in ("--source", "--family", "--command", "--seat-id"):
+        fence = chr(96) * 3
+        LONG = "這是一段超過四十個字元的審查結論句子，用來測試內容級的曝光偵測是否成立，並且不含任何路徑。"
+
+        def report_with(findings, extra=LONG):
+            return extra + chr(10) + fence + "json" + chr(10) + json.dumps({"findings": findings}) + chr(10) + fence
+
+        def agent_returning(text, model="edu-main"):
+            return lambda prompt, timeout, cwd: {"result": text, "session_id": "ctx-" + uuid.uuid4().hex[:8],
+                                                  "modelUsage": {model: {}}, "terminal_reason": "completed"}
+
+        fake = agent_returning(report_with([]))
+        runargs = lambda kind, ev, stage="design": P(["run", *base, "--profile", "school-agent", "--kind", kind, "--stage", stage,
+                                                     "--prompt-file", str(prompt), "--evidence", *map(str, ev)])
+        # 席位身分與 finding 都不是旗標：這些旗標一律不存在
+        for forbidden in ("--source", "--family", "--command", "--seat-id", "--findings"):
             try:
                 P(["run", *base, "--profile", "school-agent", "--kind", "review", "--prompt-file", str(prompt),
-                   "--evidence", str(gold), "--findings", "none", forbidden, "x"])
-                raise AssertionError(f"{forbidden} 不得存在（席位身分只來自登記表）")
+                   "--evidence", str(gold), forbidden, "x"])
+                raise AssertionError(f"{forbidden} 不得存在（席位身分只來自登記表；finding 只來自報告本身）")
             except SystemExit:
                 pass
         out = run(runargs("review", [gold]), agent=fake)
@@ -412,92 +452,145 @@ def _self_check() -> int:
         seat = next(r for r in led if r["event"] == "direct-seat")
         assert seat["seat_id"] == "school-agent" and seat["model_family"] == "edu-main" and not ledger._v2_seat_problems(run_dir, led[0], [seat])
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out["artifact"]]) == 2, "同一 artifact 重複登記要被擋"
-        # 負例：evidence 含已登記席位報告 → exposed → gate 擋
+        # 曝光：evidence 是已登記席位的報告檔
         out2 = run(runargs("muse", [Path(out["report"])]), agent=fake)
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out2["artifact"]]) == 0
         exposed = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["kind"] == "muse")
         assert any("接觸其他席位" in p or "盲審" in p for p in ledger._v2_seat_problems(run_dir, led[0], [exposed])), "接觸他席報告必須被 gate 擋"
-        # 負例：呼叫端聲明的未解 blocking finding 進 artifact → gate 擋
-        fjson = project / "f.json"
-        fjson.write_text(json.dumps([{"id": "F1", "severity": "Blocking", "status": "open"}]), encoding="utf-8")
-        out3 = run(runargs("drift", [gold], str(fjson)), agent=fake)
+        # 曝光（R10-B3）：把他席報告「內容」複製進別的檔當證據，沒有路徑也沒有 sha，照樣要抓到
+        pasted = project / "notes.md"
+        pasted.write_text("前一席的結論：" + LONG + "\n", encoding="utf-8")
+        out_c = run(runargs("review", [pasted]), agent=agent_returning(report_with([], extra="另一席自己的結論，句子不同。")))
+        assert json.loads(Path(out_c["artifact"]).read_text(encoding="utf-8"))["prior_seat_exposure"] is True, "複製進證據檔的他席內容必須標 exposure"
+        # finding 來自報告本身（R10-C02）：報告內的 Blocking 進 artifact，gate 擋；報告沒有 findings JSON／未知 severity／模型不符一律拒絕且不留任何檔
+        out3 = run(runargs("drift", [gold]), agent=agent_returning(report_with([{"id": "F1", "severity": "Blocking"}])))
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out3["artifact"]]) == 0
         blocked = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["kind"] == "drift")
-        assert any("blocking finding" in p for p in ledger._v2_seat_problems(run_dir, led[0], [blocked])), "未解 blocking finding 必須被 gate 擋"
-        # 負例：子代理沒回 session_id → 不產生任何憑據
-        try:
-            run(runargs("review", [gold]), agent=lambda p, t, c: {"result": "x", "modelUsage": {"edu-main": {}}, "terminal_reason": "completed"})
-            raise AssertionError("缺 session_id 必須失敗")
-        except RuntimeError:
-            pass
-        # 階段：conclusion 需要先有 freeze；stage 與 kind 要對得上閘門（conclusion 只收 review、close 只收 drift）
+        assert any("blocking finding" in p for p in ledger._v2_seat_problems(run_dir, led[0], [blocked])), "報告內的 Blocking finding 必須被 gate 擋"
+        # gate 第二道（R11 建議）：產生端宣告「沒有 finding」但報告原文有 Blocking → gate 自己重解析報告，必須抓到
+        out_lie = run(runargs("drift", [gold]), agent=agent_returning(report_with([{"id": "F9", "severity": "Major"}])))
+        lie = json.loads(Path(out_lie["artifact"]).read_text(encoding="utf-8"))
+        lie["unresolved_blocking_findings"] = []  # 模擬產生端被改壞／說謊
+        Path(out_lie["artifact"]).write_text(json.dumps(lie, ensure_ascii=False), encoding="utf-8")
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out_lie["artifact"]]) == 0
+        liar = [r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["kind"] == "drift"][-1]
+        assert any("gate 重解析" in p for p in ledger._v2_seat_problems(run_dir, led[0], [liar])), "產生端宣告空 finding 不能騙過 gate：報告原文有 Major"
+        logf_school = council / "log.school-agent.jsonl"
+        rows_before = len(logf_school.read_text(encoding="utf-8").splitlines())
+        for label, ag, exc in (("報告沒有 findings JSON", agent_returning("只有文字結論"), SystemExit),
+                               ("未知 severity", agent_returning(report_with([{"severity": "High"}])), SystemExit),
+                               ("實際模型不在 profile 允許清單", agent_returning(report_with([]), model="other-model"), RuntimeError),
+                               ("缺 session_id", lambda p, t, c: {"result": report_with([]), "modelUsage": {"edu-main": {}}, "terminal_reason": "completed"}, RuntimeError)):
+            try:
+                run(runargs("review", [gold]), agent=ag)
+                raise AssertionError(f"必須拒絕：{label}")
+            except exc:
+                pass
+        assert len(logf_school.read_text(encoding="utf-8").splitlines()) == rows_before, "被拒絕的 run 不得留下 Council 列"
+        # 階段：沒有 freeze 時 conclusion／close 必拒；stage 與 kind 要對得上
         for stage, kind in (("conclusion", "review"), ("close", "drift"), ("conclusion", "muse")):
             try:
-                run(P(["run", *base, "--profile", "school-agent", "--kind", kind, "--stage", stage, "--prompt-file", str(prompt),
-                       "--evidence", str(gold), "--findings", "none"]), agent=fake)
+                run(runargs(kind, [gold], stage), agent=fake)
                 raise AssertionError(f"stage={stage} kind={kind} 在沒有 freeze 時必須拒絕")
             except SystemExit:
                 pass
-        # 同 run 有硬煞車（Council log）→ 不產生憑據
-        (council / "log.codex.jsonl").write_text(json.dumps({"policy_run_id": "r1", "command": "review", "status": "pause"}) + chr(10), encoding="utf-8")
-        try:
-            run(runargs("review", [gold]), agent=fake)
-            raise AssertionError("同 run 有硬煞車時 run 必須拒絕")
-        except SystemExit:
-            pass
+        # 同 run 有硬煞車（綁 run 或沒綁 run 但在本 run 開始之後）→ 不產生憑據
+        for pause_row in ({"policy_run_id": "r1", "command": "review", "status": "pause"},
+                          {"command": "review", "status": "blocked", "ts": datetime.now(timezone.utc).isoformat()}):
+            (council / "log.codex.jsonl").write_text(json.dumps(pause_row) + chr(10), encoding="utf-8")
+            try:
+                run(runargs("review", [gold]), agent=fake)
+                raise AssertionError(f"硬煞車列 {pause_row} 時 run 必須拒絕")
+            except SystemExit:
+                pass
         (council / "log.codex.jsonl").write_text("", encoding="utf-8")
         # prompt 內含已登記席位報告路徑＝已接觸他席結果
         leaky = project / "leaky.md"
         leaky.write_text("參考：" + out["report"], encoding="utf-8")
         leak_out = run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--prompt-file", str(leaky),
-                          "--evidence", str(gold), "--findings", "none"]), agent=fake)
+                          "--evidence", str(gold)]), agent=fake)
         assert json.loads(Path(leak_out["artifact"]).read_text(encoding="utf-8"))["prior_seat_exposure"] is True, "prompt 洩漏他席報告必須標 exposure"
+        # parse_findings：三種合法回程形狀、fence 語言標記大小寫、無 fence JSON；解析不了一律拒絕
+        top = fence + "JSON" + chr(10) + json.dumps({"dispatch_id": "d1", "findings": [{"severity": "Major"}]}) + chr(10) + fence
+        assert len(_blocking(parse_findings(top, "d1"))) == 1, "ChatGPT 單 command 的頂層 findings（```JSON 大寫）"
+        assert len(_blocking(parse_findings(json.dumps({"analysis": {"findings": [{"severity": "Critical"}]}})))) == 1, "Gemini 的 analysis.findings（無 fence）"
+        assert len(_blocking(parse_findings(report_with([{"severity": " Major "}])))) == 1, "上游驗證器會 strip，帶空白的 severity 是合法回程，不得漏掉"
+        noise = fence + "json" + chr(10) + json.dumps({"dispatch_id": "other", "findings": [{"severity": "Major"}]}) + chr(10) + fence
+        assert _blocking(parse_findings(noise + chr(10) + report_with([]), "mine")) == [], "別的派發的雜訊區塊不算"
+        for bad in ("沒有結構", fence + "json" + chr(10) + "{壞掉" + chr(10) + fence, json.dumps({"status": "COMPLETE"})):
+            try:
+                parse_findings(bad)
+                raise AssertionError(f"解析不了必須拒絕：{bad[:20]!r}")
+            except SystemExit:
+                pass
         # from-log：用真實的 ChatGPT 列產生器（chatgpt_seat._build_rows）做來源列，不手刻
         did = "web-0001"
         started = datetime.now(timezone.utc)  # 晚於本 run 的 start、早於列的 finished_at
-        reply_text = "```json\n" + json.dumps({"results": {"review": {"findings": []}}}) + "\n```"
+        reply_text = fence + "json" + chr(10) + json.dumps({"dispatch_id": did, "findings": []}) + chr(10) + fence
         reply = council / "web" / f"{did}.reply1.txt"
         reply.parent.mkdir(parents=True, exist_ok=True)
         reply.write_text(reply_text, encoding="utf-8")
+        sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
+        state_file = council / "web" / f"{did}.json"
+
+        def write_state(replies, digests="default"):
+            st_ = {"replies": replies}
+            if digests == "default":
+                st_["input_digests"] = {str(gold.resolve()): ledger._sha(gold)}
+            elif digests is not None:
+                st_["input_digests"] = digests
+            state_file.write_text(json.dumps(st_), encoding="utf-8")
+
+        write_state([{"reply_id": "rp-0", "sha256": sha("較早的 NEED_EVIDENCE 回程")}, {"reply_id": "rp-1", "sha256": sha(reply_text)}])
         st = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": did}, "started": _iso(started),
               "expected_phase": "independent", "conv_url": "https://chatgpt.com/c/abc", "row_n": 0, "session": "s", "policy_sha": digest,
               "policy_run_id": "r1"}
-        (council / "web" / f"{did}.json").write_text(json.dumps({"replies": [
-            {"reply_id": "rp-1", "sha256": hashlib.sha256(reply_text.encode()).hexdigest(), "saved": str(reply)}]}), encoding="utf-8")
         resp = {"reviewer": {"model": "GPT-6.2", "independence": "separate-conversation"}}
         row = chatgpt_seat._build_rows(st, reply_id="rp-1", status="ok", exit=0, elapsed_s=1.0, outcome="COMPLETE",
                                        reviewer=chatgpt_seat._log_reviewer(st, resp))[0]
         assert row["reply_id"] == "rp-1" and row["outcome"] == "COMPLETE" and row["reviewer"]["context_id"], "單 command 的真實 Web 列必須帶 reply_id／outcome／reviewer"
         logf = council / "log.chatgpt.jsonl"
         logf.write_text(json.dumps(row) + "\n", encoding="utf-8")
-        wargs = lambda kind="review", report=reply, profile="chatgpt-web": P(
-            ["from-log", *base, "--profile", profile, "--dispatch-id", did, "--kind", kind, "--report", str(report), "--evidence", str(gold)])
+        wargs = lambda kind="review", report=reply, profile="chatgpt-web", ev=gold: P(
+            ["from-log", *base, "--profile", profile, "--dispatch-id", did, "--kind", kind, "--report", str(report), "--evidence", str(ev)])
         wout = from_log(wargs())
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", wout["artifact"]]) == 0, "真實 Web 列轉出的 artifact 必須能 record-seat"
         wseat = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["seat_id"] == "chatgpt-web")
         assert wseat["model_family"] == "openai" and not ledger._v2_seat_problems(run_dir, led[0], [wseat]), ledger._v2_seat_problems(run_dir, led[0], [wseat])
-        for label, mutate, kw in (
+        other = reply.with_name("other.txt")
+        other.write_text("較早的 NEED_EVIDENCE 回程", encoding="utf-8")
+        elsewhere = project / "elsewhere.md"
+        elsewhere.write_text("沒送出去的證據\n", encoding="utf-8")
+        for label, setup, kw in (
                 ("command 不符", None, {"kind": "muse"}),
                 ("profile 與來源列 source 不符", None, {"profile": "gemini-web"}),
-                ("report 不是該派發的原文", lambda: reply.with_name("other.txt").write_text("別的檔", encoding="utf-8"), {"report": reply.with_name("other.txt")}),
-                ("來源列早於 run 開始", lambda: logf.write_text(json.dumps({**row, "started": "2000-01-01T00:00:00+00:00"}) + "\n", encoding="utf-8"), {}),
+                ("report 是同一派發的別次回程（R10-C03）", None, {"report": other}),
+                ("evidence 不是派發當時送出的版本（R10-C04）", None, {"ev": elsewhere}),
+                ("派發當時沒有記錄輸入雜湊", lambda: write_state([{"reply_id": "rp-1", "sha256": sha(reply_text)}], digests=None), {}),
+                ("回程沒有結構化 findings（R10-C01）", lambda: (reply.write_text("只有文字", encoding="utf-8"),
+                                                                  write_state([{"reply_id": "rp-1", "sha256": sha("只有文字")}])), {}),
+                ("來源列早於 run 開始", lambda: (reply.write_text(reply_text, encoding="utf-8"), write_state([{"reply_id": "rp-1", "sha256": sha(reply_text)}]),
+                                                  logf.write_text(json.dumps({**row, "started": "2000-01-01T00:00:00+00:00"}) + "\n", encoding="utf-8")), {}),
+                ("占位 model", lambda: logf.write_text(json.dumps({**row, "reviewer": {**row["reviewer"], "model": "N/A"}}) + "\n", encoding="utf-8"), {}),
                 ("缺 outcome", lambda: logf.write_text(json.dumps({k: v for k, v in row.items() if k != "outcome"}) + "\n", encoding="utf-8"), {})):
-            if mutate:
-                mutate()
+            if setup:
+                setup()
             try:
                 from_log(wargs(**kw))
                 raise AssertionError(f"from-log 必須拒絕：{label}")
             except SystemExit:
                 pass
         # 接續對話不算盲審；回程 JSON 有 Major finding → 寫進 unresolved_blocking_findings
+        reply.write_text(reply_text, encoding="utf-8")
+        write_state([{"reply_id": "rp-1", "sha256": sha(reply_text)}])
         logf.write_text(json.dumps({**row, "continuation": True}) + "\n", encoding="utf-8")
         cont = json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))
         assert cont["blind"] is False, "接續對話不得標盲審"
-        major_text = "```json\n" + json.dumps({"results": {"review": {"findings": [{"id": "M1", "severity": "Major"}]}}}) + "\n```"
+        major_text = fence + "json" + chr(10) + json.dumps({"dispatch_id": did, "findings": [{"id": "M1", "severity": "Major"}]}) + chr(10) + fence
         reply.write_text(major_text, encoding="utf-8")
-        (council / "web" / f"{did}.json").write_text(json.dumps({"replies": [{"sha256": hashlib.sha256(major_text.encode()).hexdigest()}]}), encoding="utf-8")
+        write_state([{"reply_id": "rp-1", "sha256": sha(major_text)}])
         logf.write_text(json.dumps(row) + "\n", encoding="utf-8")
-        assert json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))["unresolved_blocking_findings"], "回程 Major finding 必須進 unresolved_blocking_findings"
+        assert json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))["unresolved_blocking_findings"], "單 command 回程的頂層 Major finding 必須進 unresolved_blocking_findings"
     print("direct_seat self-check OK")
     return 0
 

@@ -457,7 +457,7 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
             hard_pauses.append(f"cli:{arm}:resource_log_invalid_row")
             continue
         paused: dict = {}  # command -> 目前仍有效的硬煞車列：只有同 command 後續的成功（status=ok）才解除；其他事件（含失敗、dispatch_start）都蓋不掉
-        failures: list = []
+        failures: dict = {}  # command -> 該 command 自上次成功以來的失敗列（同 command 後續 status=ok 就清掉）
         for r in rows:
             if r.get("policy_run_id") != run_id or r.get("command") not in commands:
                 continue
@@ -466,15 +466,19 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
                 paused[r["command"]] = status
             elif status == "ok":
                 paused.pop(r["command"], None)
+                failures.pop(r["command"], None)
             elif status in ("unavailable", "transport_fail", "rate_limit", "silent"):
-                failures.append(r)
+                failures.setdefault(r["command"], []).append(r)
         for status in paused.values():
             hard_pauses.append(f"cli:{arm}:{status}")
         if failures:
-            last = max(failures, key=lambda r: str(r.get("ts") or ""))  # 時間上最新的一筆（不是最後一個 command 的）
+            flat = [r for rs in failures.values() for r in rs]
+            last = max(flat, key=lambda r: str(r.get("ts") or ""))  # 時間上最新的一筆（不是最後一個 command 的）
+            by_command = {c: {"count": sum(1 for r in rs if r.get("phase") != "policy_gate"),  # 政策閘門自己的拒絕不算「嘗試過」
+                              "status": max(rs, key=lambda r: str(r.get("ts") or "")).get("status")} for c, rs in failures.items()}
             recent[arm] = {"status": last.get("status"), "command": last.get("command"), "ts": last.get("ts"),
                            "reason": last.get("turn_failed_reason") or last.get("blocked_reason"),
-                           "count": sum(1 for r in failures if r.get("phase") != "policy_gate")}  # 政策閘門自己的拒絕不算「嘗試過」
+                           "count": sum(v["count"] for v in by_command.values()), "by_command": by_command}
     return recent, hard_pauses
 
 
@@ -736,7 +740,11 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
             return Denial(block, "pause")
     # 這是「正在執行的那一次派發」本身：該臂在同 run 的舊失敗不能擋它自己的有限重試（council.md「普通失敗先原樣重試」）；
     # 舊失敗仍留在觀測裡，供規劃其他席位（fallback）使用。
+    if isinstance(resource_observation, dict) and resource_observation.get("hard_pauses"):  # 硬煞車優先於重試上限：停研究，不是補位
+        return Denial(f"Council 派發暫停：{resource_observation['hard_pauses']}", "pause")
     own_failure = (resource_observation or {}).get("recent_cli_failures", {}).get(arm) if isinstance(resource_observation, dict) else None
+    if own_failure and "by_command" in own_failure:  # 只看這次要派的那個 command 的失敗，不跨 command 聚合
+        own_failure = own_failure["by_command"].get(actual_command)
     if own_failure and (own_failure.get("count", 0) >= CLI_RETRY_LIMIT or own_failure.get("status") == "rate_limit"):
         # 「普通失敗先原樣重試一次」：同 run 已嘗試過上限次就不再放行，改走補位；額度牆（rate_limit）重試沒有意義，直接不放行
         return Denial(f"dispatch-plan 未選擇 {arm}:{actual_command}（同 run 該臂已失敗 {own_failure.get('count', 0)} 次、最近狀態 {own_failure.get('status')}；重試上限 {CLI_RETRY_LIMIT}，額度牆不重試）", "unavailable")
@@ -1210,6 +1218,16 @@ def self_check() -> int:
         (council_logs / "log.codex.jsonl").write_text("".join(json.dumps(r) + chr(10) for r in rows), encoding="utf-8")
         failed, _ = _run_resource_events(proj, "same-run", "ship")
         assert failed["codex"]["count"] == 2 and failed["codex"]["ts"].endswith("10:00:03+00:00"), failed
+        # R10-M01：同 command 後續 status=ok 清掉該 command 的失敗；重試計數按 command 分，不跨 command 聚合
+        rows.append({"policy_run_id": "same-run", "command": "review", "status": "ok", "ts": "2026-12-01T10:00:04+00:00"})
+        (council_logs / "log.codex.jsonl").write_text("".join(json.dumps(r) + chr(10) for r in rows), encoding="utf-8")
+        after_ok, _ = _run_resource_events(proj, "same-run", "ship")
+        assert set(after_ok["codex"]["by_command"]) == {"drift_hunt"} and after_ok["codex"]["count"] == 1, f"review 成功後只剩 drift_hunt 的失敗：{after_ok}"
+        # R10-M03：硬煞車優先於重試上限（兩者同時成立要回 pause，不是可補位的 unavailable）
+        both = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS}, "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS},
+                "hard_pauses": ["cli:gemini:pause"],
+                "recent_cli_failures": {"codex": {"status": "transport_fail", "count": 5, "by_command": {"review": {"count": 5, "status": "transport_fail"}}}}}
+        assert check_cli_dispatch(defaults(), "codex", "review", host="claude", resource_observation=both).kind == "pause"
         (council_logs / "log.codex.jsonl").unlink()
         # B05／B06：CLI 派發本身——自己的舊失敗不擋有限重試；unknown（如 Claude 無非推論探測）不等於耗盡；exhausted 照拒
         healthy = {"cli": {p: {"status": "available", "remaining": 1.0} for p in CLI_PROVIDERS},

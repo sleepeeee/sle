@@ -3553,6 +3553,10 @@ def _self_check() -> int:
             assert rc == EXIT_SILENT, f"83：claude 完全無輸出應 exit 7，got {rc}"
             assert "[ARM-IDLE: claude]" in _err.getvalue(), "83：應印 [ARM-IDLE: claude]"
             assert _rec["recovery"].get("cleanup") == "reaped", f"83：閒置中止後應收回 owned tree，got {_rec['recovery']}"
+            for _ in range(30):  # Windows 上程序收回後 PID 的釋放有短暫延遲（高負載下偶發誤報）；最多等 3 秒再判
+                if not _pid_alive(int(_rec["recovery"]["root_pid"])):
+                    break
+                time.sleep(0.1)
             assert not _pid_alive(int(_rec["recovery"]["root_pid"])), "83：閒置中止後 claude root 不得存活"
     finally:
         (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
