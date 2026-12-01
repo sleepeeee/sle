@@ -270,7 +270,7 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
         fails.pop(hit)
         cnt["補位"] += 1
         fb_lines.append(f"第 {f.get('_line', '?')} 行 {f['seat']} {f['kind']} ts={f['ts']}{_fb_tag(f)}（有效）")
-        recs.setdefault(f["kind"], []).append((t, t, f["seat"], MODEL_UNKNOWN_FB, []))
+        recs.setdefault(f["kind"], []).append((t, t, f["seat"], f.get("model") or MODEL_UNKNOWN_FB, []))
     return recs, cnt, fb_lines
 
 
@@ -1355,7 +1355,7 @@ def _self_check() -> int:
                       "sha": _sha(out)})  # 同一筆 gemini 失敗已被抵掉
         assert "補位無效=2" in check(run, cwd)[1]
         with quiet:
-            assert main(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini", str(out)]) == 0
+            assert main(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini", "--model", "m-x", str(out)]) == 0
     with tempfile.TemporaryDirectory() as d:
         # 9) 其他 command 不算席位，但照常計數
         rows = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5) \
@@ -1571,17 +1571,17 @@ def _self_check() -> int:
             assert code_of(["freeze", "--run", str(run), "--label", "預登記", str(gold_dir)]) == 0
             assert code_of(["freeze", "--run", str(run)]) == 2  # 沒給路徑
             assert code_of(["freeze", "--run", str(run), "--label", "x", str(cwd / "nope.md")]) == 2  # 路徑打錯
-            assert code_of(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini",
+            assert code_of(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini", "--model", "m-x",
                            str(cwd / "nope.md")]) == 2  # 補位檔不存在
             dispatch([("review", "codex"), ("review", "gemini"), ("drift_hunt", "codex"), ("drift_hunt", "gemini")])
             # 文件（skills/research-run/SKILL.md:47）教的是 `--kind review|drift|muse`，四個 choices 全部都要能登記
             # （寫進帳檔歸一成 drift）：漏一個鍵就是未捕獲 KeyError，見 KINDS 上方的註解與 gemini C-1。
-            assert code_of(["fallback", "--run", str(run), "--kind", "drift", "--seat", "gemini",
+            assert code_of(["fallback", "--run", str(run), "--kind", "drift", "--seat", "gemini", "--model", "m-x",
                             "--label", "補位備忘", str(rep)]) == 0
-            assert code_of(["fallback", "--run", str(run), "--kind", "drift_hunt", "--seat", "claude",
+            assert code_of(["fallback", "--run", str(run), "--kind", "drift_hunt", "--seat", "claude", "--model", "m-x",
                             str(rep)]) == 0
-            assert code_of(["fallback", "--run", str(run), "--kind", "muse", "--seat", "codex", str(rep)]) == 0
-            assert code_of(["fallback", "--run", str(run), "--kind", "review", "--seat", "codex", str(rep)]) == 0
+            assert code_of(["fallback", "--run", str(run), "--kind", "muse", "--seat", "codex", "--model", "m-x", str(rep)]) == 0
+            assert code_of(["fallback", "--run", str(run), "--kind", "review", "--seat", "codex", "--model", "m-x", str(rep)]) == 0
             assert code_of(["final-check", "--run", str(run), "--report", str(rep), "--final", str(deliv)]) == 2  # 回覆表還沒寫
             (run / "dispositions.md").write_text("## F-1 採納，改在 x.py:3\n", encoding="utf-8")
             assert code_of(["final-check", "--run", str(run), "--report", str(rep), "--final", str(deliv)]) == 0
@@ -2023,8 +2023,14 @@ def _self_check() -> int:
                     code, rep = _cc(*base, "--source-repo", own, "--source-commit", head,
                                     "--source-path", "docs/contract.md")
                     assert rep["source_status"] == "fail" and code != 0, rep
-                    assert rep["detail"] == "SELF_REPO", rep
-                    assert "自己核自己" in " ".join(rep["missing"]), rep["missing"]
+                    # D10：檢查器裝在「別的」git repo 裡（例如 ~/.claude 被版控、帶別的 origin 的外掛快取）時，
+                    # origin 比對先撞 ORIGIN_MISMATCH，SELF_REPO 分支走不到。這時仍必須 fail-closed（上一行已斷言），
+                    # 但要誠實印出該分支沒被驗，不得因環境不同就讓整支自檢紅。
+                    if rep["detail"] == "SELF_REPO":
+                        assert "自己核自己" in " ".join(rep["missing"]), rep["missing"]
+                    else:
+                        assert rep["detail"] == "ORIGIN_MISMATCH", rep
+                        print("check_goal_ledger self-check：SELF_REPO 分支未驗（檢查器所在 repo 的 origin 不是釘值）")
                 # pin 指向的 blob 與本機不同 → 必須擋（呼叫者換 commit 也過不了）
                 (repo / "docs" / "contract.md").write_text(body + "多一行\n", encoding="utf-8",
                                                             newline="\n")
@@ -2093,6 +2099,7 @@ def _self_check() -> int:
             def _gr(**over):
                 # expires_at 是必要欄（缺它等於永生）：基準fixture 要有它，各案例再自己拿掉當反例。
                 rec = {"scope": "唯讀研究 repo", "status": "granted", "granted_by": "使用者",
+                       "contract_id": _PROTOTYPE_CONTRACT_ID, "contract_version": _PROTOTYPE_VERSION,
                        "granted_at": "2026-11-29T00:00:00+00:00", "expires_at": FUTURE}
                 rec.update(over)
                 return _w("qual/grants/goal-x.json", {k: v for k, v in rec.items() if v is not None})
@@ -2225,7 +2232,7 @@ def _self_check() -> int:
             # 那是 unknown（另一種成因），就測不到缺件這條路了。
             NONE_SUP, NONE_REC = (str(QR / "support" / "no-such-record.json"),
                                   str(QR / "grants" / "no-such-grant.json"))
-            _REC_ARGS = ("--record-root", str(QR), "--grant-id", "goal-x", "--required-scope", "唯讀研究")
+            _REC_ARGS = ("--record-root", str(QR), "--grant-id", "goal-x", "--required-scope", "唯讀研究 repo")
             # 每列的紀錄檔用 callable 延到該列才寫：表列若直接呼叫 _sup()／_gr()，整張表會在進入
             # 迴圈前寫完同一個檔名，最後一列蓋掉前面全部，等於十三個案例驗同一份紀錄（假綠）。
             # （案例, 產紀錄, 問的宿主, 期望狀態, 該講到的詞, 不得出現的別態措辭）
@@ -2393,8 +2400,18 @@ def _self_check() -> int:
                     # 範圍比對要逐詞，不能用「逐字包含」：後者會讓 scope「不准跑GPU」被 required「GPU」命中。
                     ("範圍不含這件工作（子串陷阱）", lambda: _gr(scope="不准跑GPU"), "incompatible",
                      "範圍不含", ("--required-scope", "GPU")),
-                    ("範圍以整個詞命中（反向對照）", lambda: _gr(scope="唯讀研究 GPU"), "ok", "涵蓋",
+                    ("範圍以整條條款命中（反向對照）", lambda: _gr(scope="唯讀研究 GPU"), "ok", "涵蓋",
+                     ("--required-scope", "唯讀研究 GPU")),
+                    # D3 回歸：求權方只自填條款裡的一個通用詞，不得被放行
+                    ("只給條款裡的一個詞（D3）", lambda: _gr(scope="唯讀研究 GPU"), "incompatible", "範圍不含",
                      ("--required-scope", "GPU")),
+                    # D2 回歸：授權簽的是別的契約版本
+                    ("授權簽的是別的契約（D2）", lambda: _gr(contract_id="other-lifecycle/v9", contract_version="9.9.9"),
+                     "incompatible", "簽的是", ()),
+                    ("授權沒綁契約版本（D2）", lambda: _gr(contract_id=None), "unknown", "少了 contract_id", ()),
+                    # D4 回歸：「識別」含「別」不是否定詞
+                    ("條款含「識別」不是否定（D4）", lambda: _gr(scope="去識別化回歸資料 撰寫 允許"), "ok", "涵蓋",
+                     ("--required-scope", "去識別化回歸資料 撰寫 允許")),
                     ("範圍寫成清單也要命中（反向對照）", lambda: _gr(scope=["唯讀研究", "GPU"]), "ok", "涵蓋",
                      ("--required-scope", "GPU")),
                     # M-2（第 3 輪網頁席）：禁止條款不得被判成准許。上面那條用的是沒空白的
@@ -2403,7 +2420,7 @@ def _self_check() -> int:
                     ("範圍是禁止條款（有空白）", lambda: _gr(scope="不准跑 GPU"), "incompatible",
                      "帶否定詞", ("--required-scope", "GPU")),
                     ("准許條款照樣命中（M-2 的反向對照）", lambda: _gr(scope="准跑 GPU"), "ok", "涵蓋",
-                     ("--required-scope", "GPU")),
+                     ("--required-scope", "准跑 GPU")),
                     ("同一份裡另一條准許要命中（否定詞只否自己那條）",
                      lambda: _gr(scope="唯讀研究, 不准寫入"), "ok", "涵蓋",
                      ("--required-scope", "唯讀研究")),
@@ -2417,7 +2434,7 @@ def _self_check() -> int:
             code, rep = _cc(*base, "--record-root", str(QR), "--grant-id", "goal-x")
             assert rep["authorization_status"] == "unknown", ("不給 required_scope 就放行", rep)
             assert "沒給 required_scope" in rep["authorization_cause"], rep["authorization_cause"]
-            code, rep = _cc(*base, "--record-root", str(QR), "--required-scope", "唯讀研究")
+            code, rep = _cc(*base, "--record-root", str(QR), "--required-scope", "唯讀研究 repo")
             assert rep["authorization_status"] == "missing", ("沒給 grant_id 就查不到紀錄", rep)
             # 從受保護目錄外指進來：內容完全正確也不算資格（否則那座擋寫入的 hook 只是裝飾）。
             _sup()  # 先留一份合法的在正式位置，下面才分得出「擋的是路徑」而不是內容
@@ -2441,7 +2458,7 @@ def _self_check() -> int:
                 # 授權維一起清到零：它跟支援維共用同一個受保護根，只清一邊就測不到「授權那一維到底讀沙箱還是讀本機」。
                 (QR / "support" / "support-claude.json").unlink(missing_ok=True)  # 先清空，才測得到缺件
                 (QR / "grants" / "goal-x.json").unlink(missing_ok=True)
-                code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
+                code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究 repo")
                 assert rep["receiver_support_status"] == "missing", ("受保護目錄沒有紀錄時要判 missing", rep)
                 assert "要補的是" in rep["receiver_support_cause"], rep["receiver_support_cause"]
                 assert str(QR) in str(rep["support_record"]), ("缺件也要講得出那個正式位置", rep["support_record"])
@@ -2450,7 +2467,7 @@ def _self_check() -> int:
                 assert rep["records_authoritative"] is True, rep
                 _gr()  # 補一份合法授權進沙箱：授權維要因此轉 ok，證明它讀的是沙箱；跑去讀本機目錄時這條會停在 missing
                 _sup(file_sha256="0" * 64)  # 反方向：目錄裡有紀錄，但它簽的是別的位元組
-                code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究")
+                code, rep = _cc(*base, "--host", "claude", "--grant-id", "goal-x", "--required-scope", "唯讀研究 repo")
                 assert rep["receiver_support_status"] == "incompatible", (
                     "目錄裡有紀錄不等於合格：簽給別的檔的紀錄不能因為『剛好有一份』就判 ok", rep)
                 assert "摘要與現行檔不符" in rep["receiver_support_cause"], rep["receiver_support_cause"]
@@ -3208,6 +3225,7 @@ def _self_check() -> int:
                     p = qual46("grants", "goal-x.json")
                     p.write_text(json.dumps(
                         {"scope": "唯讀研究 repo", "status": "granted", "granted_by": "使用者",
+                         "contract_id": _PROTOTYPE_CONTRACT_ID, "contract_version": _PROTOTYPE_VERSION,
                          "granted_at": "2026-11-01T00:00:00+00:00",
                          "expires_at": "2000-01-01T00:00:00+00:00" if expired
                          else "2099-01-01T00:00:00+00:00"}, ensure_ascii=False), encoding="utf-8")
@@ -3246,7 +3264,7 @@ def _self_check() -> int:
                         _prototype_contract_check(cfile, _PROTOTYPE_CONTRACT_ID, _PROTOTYPE_VERSION,
                                                   None, src, chead, "docs/contract.md",
                                                   host="claude", grant_id="goal-x",
-                                                  required_scope="唯讀研究")
+                                                  required_scope="唯讀研究 repo")
                     return buf.getvalue()
 
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
@@ -3413,7 +3431,7 @@ def _self_check() -> int:
                             cp = json.loads(txt)
                             # 存檔要講得出「當時問的是哪家宿主、哪份授權、哪件工作」，重算才問得到同一件事。
                             cp.update({"receiver_support_host": "claude", "grant_id": "goal-x",
-                                       "required_scope": "唯讀研究", "record_root": str(_QUAL_ROOT)})
+                                       "required_scope": "唯讀研究 repo", "record_root": str(_QUAL_ROOT)})
                             if defect == "four_ok":
                                 # 正向對照：兩份紀錄齊備現行、存檔老實講 → 四維全進比對且仍 PASS。
                                 # 兩條路徑不傳給本入口，由它自己從受保護目錄導出（導不出來就是缺件）。
@@ -4401,9 +4419,16 @@ def _scope_clauses(scope) -> list[list[str]]:
             for p in parts if str(p).strip()]
 
 
+# 含「別／未」卻不是否定的常見詞：不先剝掉，「去識別化」「類別」會被當成禁止條款（D4 誤擋）。
+_NEG_SAFE_WORDS = ("識別", "辨別", "區別", "差別", "分別", "個別", "特別", "類別", "性別", "級別", "鑑別", "未來")
+
+
 def _scope_negated(clause: list[str]) -> bool:
     """這條條款帶否定詞嗎。中文查子串（「不准跑」是一個詞，只能查子串），拉丁文查整個詞。"""
-    return any(n in "".join(clause) for n in _CJK_NEG) or bool(set(clause) & _LATIN_NEG)
+    text = "".join(clause)
+    for w in _NEG_SAFE_WORDS:
+        text = text.replace(w, "")
+    return any(n in text for n in _CJK_NEG) or bool(set(clause) & _LATIN_NEG)
 
 
 def _scope_ok(scope, required) -> bool:
@@ -4412,8 +4437,10 @@ def _scope_ok(scope, required) -> bool:
     ponytail: 上限＝准許那條裡剛好出現否定字（例如「唯讀（不含寫入）」）會被整條否決，
               處置是請使用者把那條重寫清楚。走這個方向是故意的：誤擋看得見、誤放行看不見。
     """
-    want = str(required).strip().casefold()
-    return any(want in cl and not _scope_negated(cl) for cl in _scope_clauses(scope))
+    # D3：必須與簽署者寫下的**整條條款**一致（空白折疊、不分大小寫），不再是「條款裡任一個詞」。
+    # 否則求權方自填一個通用詞（「唯讀」）就能被任何含該詞的條款放行；多詞 required 也才有可能命中。
+    want = " ".join(str(required).split()).casefold()
+    return bool(want) and any(" ".join(cl) == want and not _scope_negated(cl) for cl in _scope_clauses(scope))
 
 
 def _read_baseline(fp: Path) -> tuple[str, bytes | None, str]:
@@ -4491,7 +4518,8 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
     # 而且 file 不是字串時 Path() 直接 TypeError，輸出連承諾的 unknown 都給不出來。
     # plugin_version／verified_commit 是「這次驗的是哪一版、哪一個 commit」：缺了它們，紀錄就無法
     # 對回任何一份碼（產生者 0.8.175 起會寫；它讀的是工作樹 HEAD，所以綁死 HEAD）。
-    need = (("scope", "granted_by", "granted_at", "status", "expires_at") if kind == "authorization"
+    need = (("scope", "granted_by", "granted_at", "status", "expires_at", "contract_id", "contract_version")
+            if kind == "authorization"
             else ("contract_id", "contract_version", "host", "file", "file_sha256",
                   "verify_command", "verified_at", "expires_at",
                   "plugin_version", "verified_commit"))
@@ -4537,11 +4565,16 @@ def _qualification(path: Path | None, kind: str, *, contract_id: str, version: s
         if rec["status"] != "granted":
             return "incompatible", (f"授權紀錄的 status 是 {str(rec['status'])[:40]}，不是 granted；"
                                     "處置是請使用者重新簽訂")
+        # D2：授權要綁契約版本，與支援維同一道比對；否則為舊版契約簽的授權會在新版契約上照樣 ok。
+        if rec["contract_id"] != contract_id or rec["contract_version"] != version:
+            return "incompatible", (f"{label}簽的是 {rec['contract_id']}/{rec['contract_version']}，"
+                                    f"現行契約是 {contract_id}/{version}；處置是請使用者就現行契約版本重簽")
         if not _scope_ok(rec["scope"], required_scope):
-            want = str(required_scope).strip().casefold()
+            want = str(required_scope).strip().casefold().split()
             # 命中但被否定詞否決，要單獨講出來：那種紀錄不是「範圍沒寫到」，是「寫了但不准」，
             # 處置完全不同（前者另簽一份就夠，後者要回去看使用者當初禁止的是什麼）。
-            neg = any(want in cl and _scope_negated(cl) for cl in _scope_clauses(rec["scope"]))
+            neg = any(bool(want) and all(t in cl for t in want) and _scope_negated(cl)
+                      for cl in _scope_clauses(rec["scope"]))
             return "incompatible", (f"授權紀錄的範圍不含這件工作要的「{required_scope}」"
                                     f"（紀錄範圍：{str(rec['scope'])[:60]}）；"
                                     + ("有條款提到它但帶否定詞，視為不准，不是沒寫到"
@@ -4655,7 +4688,8 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
                               host: str | None = None,
                               grant_id: str | None = None,
                               required_scope: str | None = None,
-                              record_root: Path | None = None) -> int:
+                              record_root: Path | None = None,
+                              require_authorization: bool = False) -> int:
     def report(status: str, why: str = '') -> int:
         # 內部狀態 → 四維。只在這張表推導一次，不在各個分支各寫一次 exit 碼。
         # 舊的 local_status／remote_ref_status／mechanical_gate_passed／formal_handoff_allowed 四個布林鍵
@@ -4709,6 +4743,10 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
         az, az_why = _qualification(gra_rec, "authorization", contract_id=contract_id,
                                     version=version, host=host, required_scope=required_scope,
                                     record_root=root)
+        # D5（選用）：--require-authorization 時把授權維折進 exit。revoked／expired／incompatible 是查明不符(1)，
+        # missing／unknown 是查不了(2)；已是 1 的不降級。預設關閉，保持 A1.1 的既有契約（exit 只看 content∧source）。
+        if require_authorization and az != "ok":
+            code = 1 if (az in ("revoked", "expired", "incompatible") or code == 1) else 2
         for dim, st, why in (("receiver_support_status", rs, rs_why), ("authorization_status", az, az_why)):
             if st != "ok":
                 missing.append(f"{dim}＝{st}：{why}")
@@ -4732,6 +4770,7 @@ def _prototype_contract_check(contract: Path, contract_id: str, version: str,
             'receiver_support_host': host,
             'authorization_status': az,
             'authorization_cause': az_why,
+            'exit_includes_authorization': require_authorization,
             # 記下這次是對哪兩份紀錄查的：第四關要照同樣的檔重算一次，缺這欄就無從重算。
             'support_record': str(sup_rec) if sup_rec is not None else None,
             'grant_record': str(gra_rec) if gra_rec is not None else None,
@@ -5576,9 +5615,9 @@ def _hypothesis_check(project: Path, exp_card: Path,
                 r.get("current_dependency_eligible") for r in refs),
             "formal_handoff_allowed": False,
             "enforcement_layer": "structure_only",
-            "exp_path": str(exp_card),
+            "exp_path": str(exp_card.resolve()),   # D9：存絕對路徑，比對不再依檢查時的 cwd
             "exp_sha256": _exp_sha,
-            "project": str(project),
+            "project": str(project.resolve()),
             "head": _head,
             "refs": refs,
             "mismatches": mismatches,
@@ -5830,6 +5869,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kind", required=True, choices=("muse", "review", "drift", "drift_hunt"),
                  help="補的是哪一種動作（drift_hunt 與 drift 同義，寫進帳檔時歸一成 drift）")
     p.add_argument("--seat", required=True, choices=ARMS, help="補的是哪一席")
+    p.add_argument("--model", required=True, help="實際做補位的模型名稱（原樣記進帳本；空白或 unknown 不收）")
     p.add_argument("--label", help="選填：人讀的備忘；帳本不解析內容、不做任何判定")
     p.add_argument("file", type=Path, help="補位輸出的檔案（帳本記它的 sha256）")
     p = sub.add_parser("final-check", help="登記一次終驗（全新 context 子代理跑完之後）")
@@ -5878,6 +5918,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--required-scope", metavar="範圍",
                    help="這件工作需要的授權範圍（例如「唯讀研究repo」，與紀錄的 scope 欄拆詞後逐詞比對）。"
                         "問授權維卻不帶它 → 該維判 unknown，不得看到一份 status=granted 就放行")
+    p.add_argument("--require-authorization", action="store_true",
+                   help="把授權維折進 exit：授權不是 ok 就不得 exit 0（revoked／expired／incompatible→1，missing／unknown→2）。"
+                        "不帶時 exit 只看 content∧source，消費端必須自己讀輸出的 authorization_status")
     p.add_argument("--record-root", type=Path, metavar="目錄",
                    help="覆寫紀錄根目錄，只供 self-check 與離線自測；非預設值時輸出 "
                         "records_authoritative=false，正式帳本第四關不得采信這種結果")
@@ -5922,7 +5965,8 @@ def main(argv: list[str] | None = None) -> int:
                                          support_record=ns.support_record, grant_record=ns.grant_record,
                                          host=ns.host, grant_id=ns.grant_id,
                                          required_scope=ns.required_scope,
-                                         record_root=ns.record_root)
+                                         record_root=ns.record_root,
+                                         require_authorization=ns.require_authorization)
     if ns.cmd == "hypothesis-check":
         # 印記只留在這裡（task 2.7）：第四關在 check() 內直接叫 _hypothesis_check，不會順帶印出 JSON。
         _code, _rep = _hypothesis_check(ns.project, ns.exp, tuple(ns.record_dir or ()))
@@ -5993,8 +6037,11 @@ def main(argv: list[str] | None = None) -> int:
         if not ns.file.is_file():
             print(f"[補位檔不存在] {ns.file}；補位要留下讀得到的輸出檔。", file=sys.stderr)
             return 2
+        if ns.model.strip().casefold() in ("", "unknown", "未知", "n/a", "none"):
+            print("[補位缺模型] --model 要填實際做補位的模型名稱；不收空白或 unknown。", file=sys.stderr)
+            return 2
         rec = {"event": "fallback", "ts": _now(), "kind": KINDS[ns.kind], "seat": ns.seat,
-               "file": str(ns.file.resolve()), "sha": _sha(ns.file)}
+               "model": ns.model.strip(), "file": str(ns.file.resolve()), "sha": _sha(ns.file)}
         if ns.label:
             rec["label"] = ns.label
         _append(ns.run, rec)
