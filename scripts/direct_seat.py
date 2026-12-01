@@ -135,7 +135,10 @@ def _exposed_in_text(led: list, text: str) -> list:
         lines = []
         for line in body.splitlines():
             line = line.strip()
-            if len(line) >= 4 and not line.startswith(("```", "{", "}", "[", "]", '"')) and line not in _ALL_INSTRUCTIONS and line not in lines:
+            structural = line in ("{", "}", "[", "]", "},", "],") or line.startswith("```")
+            jsonish = line.startswith(("{", "[", '"'))
+            if (not structural and len(line) >= (40 if jsonish else 4)  # JSON 風格的行要夠長才算內容（避免 {"findings": []} 這類共同骨架誤判）
+                    and line not in _ALL_INSTRUCTIONS and line not in lines):
                 lines.append(line)  # 排除 JSON／fence 結構行與本工具自己附的指令行（被前一席復述不算他席內容）
         found = [ln for ln in lines if ln in text]
         # 任一長句（≥40 字）整句出現就算；短報告（行少）要大半整句出現；一般報告要有 3 行以上且過半。避免常見短語造成誤判。
@@ -338,6 +341,8 @@ def from_host_agent(a) -> dict:
     if not a.report.is_file():
         raise SystemExit(f"報告檔不存在：{a.report}")
     report_text = a.report.read_text(encoding="utf-8", errors="replace")
+    if re.search(r"incomplete[-_ ]verification|驗證不完整|無法完成驗證", report_text, re.I):
+        raise SystemExit("報告自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
     findings = parse_findings(report_text)  # 報告必須附結構化 findings JSON；解析不了整個拒絕
     occurred = ledger._ts(a.started)
     completed = datetime.fromtimestamp(a.report.stat().st_mtime, timezone.utc)  # 完成時間取報告檔的實際 mtime，不自填
@@ -431,7 +436,11 @@ def from_log(a) -> dict:
     unsent = [p for p in manifest if sent.get(p) != manifest[p]]
     if unsent:
         raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
-    # 曝光要看審查者實際收到的「全部」輸入檔，不是 caller 挑的子集（挑子集就能把含他席內容的檔留在外面）
+    # 曝光要看審查者實際收到的「全部」輸入檔，不是 caller 挑的子集；且每個檔現在的內容必須等於派發當時的版本，
+    # 否則（派發後被改寫或清掉）無法證明送出時沒有曝光，整席拒絕
+    changed = [pth for pth, h in sent.items() if not Path(pth).is_file() or ledger._sha(Path(pth)) != h]
+    if changed:
+        raise SystemExit(f"派發時送出的輸入檔現在的內容與派發當時不同（或已不存在），無法證明當時沒有接觸他席報告：{changed}")
     exposed += _exposed_in_text(led, _evidence_text(list(sent)))
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     request_md = council / "web" / f"{a.dispatch_id}.request.md"
@@ -831,17 +840,48 @@ def _self_check() -> int:
     assert not rec_ok or blockers, f"同 context 的兩席不得計為獨立席位：{blockers} {info}"
     # 取代語意（R12-M01）：含未解 blocking finding 的席位被同 kind 之後的合格重審取代後，不再永久擋住整個 run；其他硬問題照擋
     lg = ledger
-    rows_x = [{"event_id": "a", "kind": "review", "stage": "design", "event_seq": 2}, {"event_id": "b", "kind": "review", "stage": "design", "event_seq": 5}]
+    def seat_row(eid, seq, occurred, completed, files):
+        return {"event_id": eid, "kind": "review", "stage": "design", "event_seq": seq, "occurred_at": occurred, "completed_at": completed,
+                "evidence_manifest": {f: "h" for f in files}}
+    blocked_row = seat_row("a", 2, "2026-12-01T10:00:00+00:00", "2026-12-01T10:05:00+00:00", ["x.md"])
+    rereview = seat_row("b", 5, "2026-12-01T10:30:00+00:00", "2026-12-01T10:40:00+00:00", ["x.md", "y.md"])  # 完成後才派、清單涵蓋原檔
+    parallel = seat_row("p", 6, "2026-12-01T10:01:00+00:00", "2026-12-01T10:04:00+00:00", ["x.md"])  # 與被擋席並行（開始在它完成之前）
+    narrow = seat_row("n", 7, "2026-12-01T10:30:00+00:00", "2026-12-01T10:40:00+00:00", ["z.md"])  # 完成後才派，但證據清單沒涵蓋 x.md
     probs_x = ["a: 報告原文含未解 blocking finding（gate 重解析）", "a: 重複報告 x", "c: 報告原文含未解 blocking finding"]
-    assert lg._drop_superseded(probs_x, rows_x, [rows_x[1]]) == ["a: 重複報告 x", "c: 報告原文含未解 blocking finding"], "只有 finding 問題且之後有合格重審才算被取代"
+    rows_x = [blocked_row, rereview]
+    assert lg._drop_superseded(probs_x, rows_x, [rereview]) == ["a: 重複報告 x", "c: 報告原文含未解 blocking finding"], "完成後才派、涵蓋原檔的合格重審才算取代；其他硬問題照擋"
     assert lg._drop_superseded(probs_x, rows_x, []) == probs_x, "沒有後續合格重審時全部保留"
+    assert lg._drop_superseded(probs_x, [blocked_row, parallel], [parallel]) == probs_x, "與被擋席並行的盲審不是重審，不能清掉它的 blocker（R13-B1）"
+    assert lg._drop_superseded(probs_x, [blocked_row, narrow], [narrow]) == probs_x, "證據清單沒涵蓋原檔的席位不能取代它"
     # Drift 原生格式（R12-D03）：沒有 severity，用 scope／verification
     drift_ok = {"findings": [{"id": "D1", "type": "contract", "scope": "unrelated", "title": "t", "verification": "真"},
                              {"id": "D2", "type": "literal", "scope": "current-change", "title": "t", "verification": "假：查無此事"}]}
     assert _blocking(parse_findings(json.dumps(drift_ok))) == [], "unrelated 與查證為假的 drift finding 不擋"
     drift_bad = {"findings": [{"id": "D3", "type": "contract", "scope": "current-change", "title": "t", "verification": "真：證據"},
                               {"id": "D4", "type": "contract", "scope": "unknown", "title": "t"}]}
-    assert len(_blocking(parse_findings(json.dumps(drift_bad)))) == 2, "current-change／unknown 且查證為真（或未查）的 drift finding 要擋"
+    assert len(_blocking(parse_findings(json.dumps(drift_bad)))) == 1, "current-change 且查證不是假的 drift finding 要擋；unknown 依主規格 drift-hunt 不阻擋"
+    # R13-school-B1：有 id 的本派發區塊＋沒 id 卻帶 findings 的區塊 → 不可靜默丟掉後者（可能含 Critical），整個拒絕
+    f3 = chr(96) * 3
+    mixed = (f3 + "json" + chr(10) + json.dumps({"dispatch_id": "mine", "findings": []}) + chr(10) + f3 + chr(10)
+             + f3 + "json" + chr(10) + json.dumps({"findings": [{"severity": "Critical", "title": "藏起來的"}]}) + chr(10) + f3)
+    try:
+        parse_findings(mixed, "mine")
+        raise AssertionError("無 id 卻帶 findings 的區塊不得被靜默丟棄")
+    except SystemExit:
+        pass
+    try:  # drift finding 要有實質欄位，只有合法 scope 不夠
+        parse_findings(json.dumps({"findings": [{"scope": "unrelated"}]}))
+        raise AssertionError("只有 scope 沒有實質欄位的 drift finding 必須拒絕")
+    except SystemExit:
+        pass
+    # R13-B3：pretty-printed JSON 報告整份被複製也要算曝光（JSON 內容行不能整批跳過）
+    jr = Path(tempfile.mkdtemp(prefix="sle-jr-")) / "json-report.md"
+    jr.write_text(json.dumps({"report_markdown": "前席的獨立結論：判準缺少失敗門檻，這份研究目前不能認定成功，請補上明確拒絕條件後再做正式審查。",
+                              "findings": []}, ensure_ascii=False, indent=2) + chr(10), encoding="utf-8")
+    assert _exposed_in_text([{"event": "direct-seat", "report": str(jr)}], jr.read_text(encoding="utf-8")), "整份 JSON 報告被複製必須算曝光"
+    assert not _exposed_in_text([{"event": "direct-seat", "report": str(jr)}], json.dumps({"findings": []}, indent=2)), "共同的 JSON 骨架不算曝光"
+    # R13-B3（from-log）：派發時送出的輸入檔，派發後被改寫就無法證明當時沒曝光 → 整席拒絕（實際檢查在 from_log；這裡驗雜湊比對用的 helper 行為）
+    assert ledger._diversity([]) == "無合格席位", "零席位不印「同源 0 席（）」"
     try:
         parse_findings(json.dumps({"findings": [{"id": "D5", "scope": "elsewhere", "title": "t"}]}))
         raise AssertionError("scope 不在枚舉內必須拒絕")
@@ -873,6 +913,16 @@ def _self_check() -> int:
                 raise AssertionError(f"agent id／model 占位必須拒絕：{bad_id!r} {bad_model!r}")
             except SystemExit:
                 pass
+        # R13-school-B2：報告自稱 incomplete-verification 不能登記成零 finding 的合格席
+        inc = proj / "inc.md"
+        inc.write_text("incomplete-verification：沒讀到證據" + chr(10) + fence + "json" + chr(10) + json.dumps({"findings": []}) + chr(10) + fence + chr(10), encoding="utf-8")
+        try:
+            from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                               "--prompt-file", str(pr), "--evidence", str(g), "--report", str(inc), "--agent-id", "inc-1", "--model", "claude-x",
+                               "--started", _iso(datetime.now(timezone.utc))]))
+            raise AssertionError("incomplete-verification 的報告必須拒絕")
+        except SystemExit:
+            pass
         rep.write_text("沒有 findings 的報告", encoding="utf-8")
         try:
             from_host_agent(P([*base_args, "--agent-id", "a4", "--model", "claude-x"]))

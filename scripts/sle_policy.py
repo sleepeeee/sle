@@ -481,7 +481,8 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
                 return max(real or rs, key=lambda r: str(r.get("ts") or "")).get("status")
 
             by_command = {c: {"count": sum(1 for r in rs if r.get("phase") != "policy_gate"),  # 政策閘門自己的拒絕不算「嘗試過」
-                              "status": _cmd_status(rs)} for c, rs in failures.items()}
+                              "status": _cmd_status(rs)} for c, rs in failures.items()
+                          if any(r.get("phase") != "policy_gate" for r in rs)}  # 只有閘門拒絕、沒真的嘗試過的 command 不列入
             recent[arm] = {"status": last.get("status"), "command": last.get("command"), "ts": last.get("ts"),
                            "reason": last.get("turn_failed_reason") or last.get("blocked_reason"),
                            "count": sum(v["count"] for v in by_command.values()), "by_command": by_command}
@@ -649,13 +650,13 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 "max_rounds": c["review"]["max_rounds"].get(stage)}
     has = lambda cmd: [f"web:{p}:{cmd}" for p, v in web.items() if cmd in v["commands"]]
     merged = [f"web:{p}:review+drift_hunt" for p, v in web.items() if "review+drift_hunt" in v["commands"]]
-    cl = lambda cmd: [f"cli:{p}:{cmd}" for p in cli]
+    cl = lambda cmd: [f"cli:{p}:{cmd}" for p in cli if cmd in cli[p]["commands"]]
     if stage == "plan":  # 先掃漂移（網頁合併派發與 CLI drift 並行），再 CLI review；review 讀本輪 CLI drift 報告
         order = [{"parallel": merged + has("drift_hunt") + cl("drift_hunt")}, {"then_parallel": has("review") + cl("review")}]
     elif stage == "ship":  # 實作完成後：審查（網頁合併派發與 CLI review 並行），再 drift
         order = [{"after": "implement"}, {"parallel": merged + has("review") + cl("review")}, {"then_parallel": has("drift_hunt") + cl("drift_hunt")}]
     else:
-        order = [{"parallel": [f"cli:{p}:{stage}" for p in cli] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
+        order = [{"parallel": [f"cli:{p}:{stage}" for p in cli if stage in cli[p]["commands"]] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
     dispatch_status = "degraded" if fallback_reasons else "normal"
     if not web and not cli:
         dispatch_status = "pause-no-eligible-resource"
@@ -1246,6 +1247,8 @@ def self_check() -> int:
                 "recent_cli_failures": {"codex": {"status": "transport_fail", "count": 1, "by_command": {"review": {"count": 1, "status": "transport_fail"}}}}}
         plan_part = dispatch_plan(defaults(), "ship", "claude", part)
         assert plan_part["cli"].get("codex", {}).get("commands") == ["drift_hunt"], plan_part["cli"]
+        flat_order = json.dumps(plan_part["order"])
+        assert "cli:codex:review" not in flat_order and "cli:codex:drift_hunt" in flat_order, f"order 也要按 command 過濾（R13-M1）：{plan_part['order']}"
         part["recent_cli_failures"]["codex"]["by_command"]["drift_hunt"] = {"count": 1, "status": "transport_fail"}
         assert "codex" not in dispatch_plan(defaults(), "ship", "claude", part)["cli"], "兩個 command 都失敗過才整臂排除"
         (council_logs / "log.codex.jsonl").unlink()

@@ -16,7 +16,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 ## 產生端與 gate 分別守什麼
 
 - 席位身分（seat_id／source／model_family）只來自 `check_goal_ledger.SEAT_PROFILES` 登記表；gate 也只承認登記表內、且 admission 以 runtime_attested 宣告的 (source, model_family)。新增宿主或模型來源在登記表加一列。
-- 子代理實際回報的模型必須在 profile 的允許清單內，否則整個拒絕。
+- 學校代理實際回報的模型必須在 profile 的允許清單內，否則整個拒絕；宿主子代理沒有外部進程可核，模型名是宿主回報值（`host-reported`），只擋占位值。重審取代舊 blocker 的條件：同階段同 kind、在被擋席位完成之後才開始、證據清單涵蓋原檔；並行席位與報告自稱已解決都不算。
 - `from-log` 核對：來源列 source 與 profile 一致、`policy_run_id` 等於帳本 run_id、發生在 run 開始之後、`--report` 是**來源列那個 reply_id** 的回程原文（同一派發的其他回程不算）、證據雜湊與派發當時送出的一致、model 不是占位值、非接續對話才算盲審。
 - finding 一律從報告解析（頂層 `findings`＝單 command、`analysis.findings`＝Gemini、`results.*.findings`＝合併派發；fence 語言標記不分大小寫、無 fence 的 JSON 也收；Web 格式回程只認同一個派發的區塊）；找不到結構化 findings 或格式不明就整個拒絕。review／muse 的 finding 用 severity（Critical／Major／Blocking 視為未解 blocking）；**Drift Hunt 的 finding 沒有 severity，用 `scope`**（`current-change`／`unknown` 且查證不是「假」視為未解，`unrelated` 不擋）。報告自稱 resolved／fixed 不算解決。
 - **解除語意**：含未解 blocking finding 的席位被同階段同 kind 之後的合格重審（新報告不再有該 finding）取代後，不再擋住整個 run；其他硬問題（偽造、重複、曝光、過期）永遠擋。未綁 run 的硬煞車列在其後同 command 出現成功列就視為解除。

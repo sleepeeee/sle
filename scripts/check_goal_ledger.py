@@ -270,6 +270,10 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
         return o.get("dispatch_id") or ident.get("dispatch_id")
 
     if dispatch_id and any(_did(o) for o in objs):  # Web 格式回程：只認同一個派發的區塊（缺 dispatch_id 的區塊也不收，不能拿它蓋掉別的）
+        dropped = [o for o in objs if _did(o) != dispatch_id and (not _did(o)) and any(
+            k in o for k in ("findings", "analysis", "results"))]
+        if dropped:  # 無 id 卻帶 findings 的區塊不能被靜默丟掉（它可能含 Critical）：整個拒絕
+            raise ValueError("回程同時有本派發的區塊與「沒有 dispatch_id 卻帶 findings」的區塊：無法判定哪個是正式回程")
         objs = [o for o in objs if _did(o) == dispatch_id]
     for o in objs:
         lists = [o["findings"]] if isinstance(o.get("findings"), list) else []
@@ -282,16 +286,17 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
         raise ValueError("報告找不到結構化 findings（頂層／analysis／results.*）：無法確認有無 blocking finding")
     for f in found:
         ok = isinstance(f, dict) and (str(f.get("severity", "")).strip().lower() in REPORT_SEVERITIES
-                                      or (not f.get("severity") and str(f.get("scope", "")).strip().lower() in DRIFT_SCOPES))
+                                      or (not f.get("severity") and str(f.get("scope", "")).strip().lower() in DRIFT_SCOPES
+                                          and any(str(f.get(k, "")).strip() for k in ("title", "why", "file"))))
         if not ok:
             raise ValueError(f"finding 既沒有合法 severity（{sorted(REPORT_SEVERITIES)}）也不是 Drift Hunt 的 scope（{sorted(DRIFT_SCOPES)}）：{str(f)[:120]}")
     return found
 
 
 def _drift_blocking(f: dict) -> bool:
-    """Drift Hunt 原生 finding：本次改動造成（current-change）或範圍不明（unknown）而且查證為真，就是要處理的阻擋項；
-    unrelated 是別條線的舊問題，不擋；查證結果寫「假」的不擋。"""
-    return (not f.get("severity") and str(f.get("scope", "")).strip().lower() in ("current-change", "unknown")
+    """Drift Hunt 原生 finding：本次改動造成（current-change）而且查證不是「假」，就是要處理的阻擋項；
+    unrelated 是別條線的舊問題，不擋；unknown（含佈局違規）依主規格 drift-hunt 不阻擋；查證結果寫「假」的不擋。"""
+    return (not f.get("severity") and str(f.get("scope", "")).strip().lower() == "current-change"
             and not str(f.get("verification", "")).strip().startswith("假"))
 
 
@@ -655,6 +660,8 @@ FINDING_PROBLEM = "blocking finding"
 def _diversity(rows: list) -> str:
     """每關席位的多樣性標示（使用者 2026-12-01 決定：異質從硬閘門降為標示，同源照放行但必須如實寫出，不得把同源寫成異質）。"""
     fam = Counter(r.get("model_family") for r in rows)
+    if not fam:
+        return "無合格席位"
     label = "異質" if len(fam) >= 2 else "同源"
     return f"{label} {len(rows)} 席（" + "、".join(f"{f}×{n}" for f, n in sorted(fam.items(), key=lambda x: str(x[0]))) + "）"
 
@@ -668,9 +675,18 @@ def _independent(rows: list) -> int:
 def _drop_superseded(problems: list, rows: list, valid: list) -> list:
     """席位自己的硬問題（偽造、重複、曝光、過期…）永遠是阻擋。只有「含未解 blocking finding」是一筆真實的審查結果：
     同階段同 kind 之後已有合格席位重審（新報告不再有該 finding），就視為已被取代，不再永久擋住整個 run。"""
-    superseded = {r.get("event_id") for r in rows
-                  if any(v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
-                         and v.get("event_seq", 0) > r.get("event_seq", 0) for v in valid)}
+    def _reviews(v: dict, r: dict) -> bool:
+        """v 是 r 的「重審」：同階段同 kind、登記在後，而且 v 在 r 完成之後才開始（並行派出的盲審不算），
+        證據清單涵蓋 r 看過的全部檔案（不是只看了別的東西）。"""
+        try:
+            started_after = _ts(v["occurred_at"]) >= _ts(r["completed_at"])
+        except (KeyError, ValueError, TypeError):
+            return False
+        return (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
+                and v.get("event_seq", 0) > r.get("event_seq", 0) and started_after
+                and set(r.get("evidence_manifest") or {}) <= set(v.get("evidence_manifest") or {}))
+
+    superseded = {r.get("event_id") for r in rows if any(_reviews(v, r) for v in valid)}
     return [p for p in problems if not (FINDING_PROBLEM in p and p.split(":", 1)[0] in superseded)]
 
 
