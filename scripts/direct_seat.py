@@ -120,17 +120,19 @@ def _hard_pause(project: Path, start: dict, kind: str) -> None:
 
 META_KEYS = ("dispatch_id", "head_sha", "base_sha", "sle_sha", "sle_repo", "target_repo", "protocol", "command", "phase", "stage", "change",
              "round", "status", "model", "host", "independence", "contract_repo", "contract_sha", "model_family", "context_id")
-_INCOMPLETE_WORDS = r"(?:incomplete[-_ ]verification|驗證不完整|無法完成驗證)"
+_INCOMPLETE_WORDS = r"(?:incomplete[-_ ]verification|驗證不完整|無法完成驗證|驗證未完成|未完成驗證)"
 INCOMPLETE_CLAIM = re.compile(
     r"^[\s>*\-]*(?:(?:status|狀態|結論|result|pause_reason|驗證狀態)\s*\*{0,2}\s*[:：=]\s*\*{0,2}\s*)?[\"']?" + _INCOMPLETE_WORDS + r"[\"']?\s*(?:[:：，,。.]|$)"
-    r"|^[\s>*\-]*[\"']?(?:status|狀態)[\"']?\s*\*{0,2}\s*[:：=]\s*\*{0,2}\s*[\"']?PAUSE\b"  # 正式停止格式：status PAUSE（review spec）
-    r"|[\"'](?:status|pause_reason)[\"']\s*:\s*[\"'](?:PAUSE|" + _INCOMPLETE_WORDS + r")[\"']", re.M | re.I)
+    r"|^[\s>*\-]*[\"']?(?:status|狀態|驗證狀態)[\"']?\s*[:：=]\s*[\"']?(?:PAUSE[D]?|NEEDS?[_ ]EVIDENCE|未完成)"  # 正式停止格式：status PAUSE／PAUSED（review spec）、GPT 的 NEED_EVIDENCE
+    r"|[\"'](?:status|pause_reason)[\"']\s*:\s*[\"'](?:PAUSE[D]?|NEEDS?[_ ]EVIDENCE|" + _INCOMPLETE_WORDS + r")[\"']", re.M | re.I)
 
 
 def _incomplete(text: str) -> bool:
     """報告在「狀態宣告」位置自稱 incomplete-verification（行首或 status 欄位），才算驗證不完整；
     一般文句裡討論這個名稱（例：已完整驗證，incomplete-verification 分支已修）不算。"""
-    return bool(INCOMPLETE_CLAIM.search(text or ""))
+    t = (text or "").replace("*", "").replace("`", "")  # 剝 Markdown 粗體與反引號
+    t = re.sub(r"(?m)^\s*\|\s*([^|\n]+?)\s*\|\s*", r"\1: ", t)  # 表格列「| status | PAUSE |」→「status: PAUSE |」
+    return bool(INCOMPLETE_CLAIM.search(t))
 
 
 _ID_TOKEN = re.compile(r"[A-Za-z0-9_./:+@\\-]{1,64}")  # 識別符樣式：sha、id、路徑、短代號；含空白或中文的敘述不是
@@ -157,15 +159,27 @@ def _leaves(o) -> list:
     return [o] if isinstance(o, str) else []
 
 
+def _nums(o) -> int:
+    if isinstance(o, dict):
+        return sum(_nums(v) for v in o.values())
+    if isinstance(o, list):
+        return sum(_nums(v) for v in o)
+    return 1 if isinstance(o, (int, float)) and not isinstance(o, bool) else 0
+
+
 def _canon_objects(text: str, min_len: int = 40) -> set:
     """文字裡所有能解析成 JSON 物件的區塊：去掉元資料後轉成正規化字串（鍵排序、無空白）。
-    實質內容太少的（字串葉子合計 <40 字，或葉子全是本工具附的指令範例）是共同骨架，不收。"""
+    共同骨架不收：正規化後 <40 字、或實質內容少（字串葉子合計 <20 字且數字 <6 個）、或葉子全是本工具附的指令範例。"""
     instr = _ALL_INSTRUCTIONS  # 字串（本工具附的全部指令文字）
     out = set()
     for o in ledger._report_json_objects(text):
         s = _strip_meta(o)
-        if sum(len(x) for x in _leaves(s) if x not in instr) >= min_len:
-            out.add(json.dumps(s, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        c = json.dumps(s, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        # 去元資料後正規化長度 ≥40、有實質內容，且至少有一個葉子不是本工具指令文字原樣（≥8 字才用子字串判，短的一律算內容）
+        lv = _leaves(s)
+        if (len(c) >= min_len and (sum(map(len, lv)) >= 20 or _nums(s) >= 6)
+                and any(not (len(x) >= 8 and x in instr) for x in lv)):
+            out.add(c)
     return out
 
 
@@ -331,7 +345,7 @@ FINDINGS_INSTRUCTION = (
 FINDINGS_INSTRUCTION_DRIFT = (
     "\n\n【輸出格式要求】報告最後必須附一個 JSON 程式碼區塊（用三個反引號加 json 圍起來），內容為 "
     '{"findings": [{"id": "D1", "type": "contract", "scope": "current-change", "title": "…", "verification": "真：證據"}]}；沒有發現就給空陣列。'
-    "Drift Hunt 的 finding 沒有 severity，用 scope（只能是 current-change、unrelated、unknown 其中之一）；"
+    "有明確的檔案就加 file 欄位（檔名或路徑）；Drift Hunt 的 finding 沒有 severity，用 scope（只能是 current-change、unrelated、unknown 其中之一）；"
     "current-change 且查證不是「假：…」的視為會阻擋放行；unrelated、unknown（依主規格不阻擋）與查證寫「假：理由」的不擋。沒有這個區塊的報告會被拒收。")
 _ALL_INSTRUCTIONS = FINDINGS_INSTRUCTION + FINDINGS_INSTRUCTION_DRIFT
 
@@ -962,6 +976,34 @@ def _self_check() -> int:
     assert lg._drop_superseded(probs_x, [blocked_row, parallel], [parallel]) == probs_x, "與被擋席並行的盲審不是重審，不能清掉它的 blocker（R13-B1）"
     narrow = seat_row("n", 10, LATE, LATE_END, {Z: "h"})  # 完成後才派，但證據清單沒涵蓋仍存在的 x.md
     assert lg._drop_superseded(probs_x, [blocked_row, narrow], [narrow]) == probs_x, "證據清單沒涵蓋原檔的席位不能取代它"
+    # R16：取代規則的反例（全刪光、逐條 finding、檔名邊界、只清兩種已知的 finding 問題）
+    all_gone = seat_row("ag", 11, T0, T1, {GONE: "h1"}, report_of("ag", "gone.md 整個模組有除以零"))
+    unrelated_seat = seat_row("ur", 12, LATE, LATE_END, {Z: "h"})
+    assert lg._drop_superseded(["ag: 尚有未解除 blocking finding"], [all_gone, unrelated_seat], [unrelated_seat]) == ["ag: 尚有未解除 blocking finding"],         "被擋席看過的檔案全被刪光時，任何無關席位都不能清帳（R16-B1）"
+    two_f = td / "two.json"
+    two_f.write_text(json.dumps({"dispatch_id": "tf", "findings": [
+        {"id": "F1", "severity": "Major", "title": "x.md 缺門檻"}, {"id": "F2", "severity": "Critical", "title": "整體預登記流程不可複現"}]}, ensure_ascii=False), encoding="utf-8")
+    seat_tf = seat_row("tf", 13, T0, T1, {X: "h1", Y: "h1"}, str(two_f))
+    assert lg._drop_superseded(["tf: 尚有未解除 blocking finding"], [seat_tf, fixed], [fixed]) == ["tf: 尚有未解除 blocking finding"],         "一席有兩條 blocking finding、只有一條點名檔案：另一條無法連結修正，整席不取代（R16-B2）"
+    idx = td / "index.md"
+    idx.write_text("i", encoding="utf-8")
+    seat_ix = seat_row("ix", 14, T0, T1, {X: "h1", str(idx): "h1"}, report_of("ix", "index.md 的索引缺項"))
+    fixed_x_only = seat_row("v3", 15, LATE, LATE_END, {X: "h2", str(idx): "h1"})
+    assert lg._drop_superseded(["ix: 尚有未解除 blocking finding"], [seat_ix, fixed_x_only], [fixed_x_only]) == ["ix: 尚有未解除 blocking finding"],         "finding 只點名 index.md 時，x.md 不得因為子字串而被當成點名檔案（R16-Major）"
+    fake_msg = ["a: severity 格式錯誤（finding 寫「blocking finding 尚未解決」未解）"]
+    assert lg._drop_superseded(fake_msg, [blocked_row, fixed], [fixed]) == fake_msg, "只清兩種已知的 finding 問題，不看訊息裡剛好有沒有關鍵字（R16-Major）"
+    # R16：短內容也要判曝光（正規化後 ≥60 字且不全是指令範例）
+    for label, body_obj in (("短句結論", {"verdict": "判準缺少失敗門檻，目前不能認定成功，需補上拒絕條件後再送審", "findings": []}),
+                            ("數字矩陣", {"verdict": "fail", "matrix": [[1, 2, 3], [4, 5, 6], [7, 8, 9]], "score": None, "findings": []})):
+        pr = td / f"prior-{label}.md"
+        pr.write_text(json.dumps(body_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        assert _exposed_in_text([{"event": "direct-seat", "report": str(pr)}], json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))), f"{label}整份複製必須判曝光（R16-B3）"
+    # R16：Drift 指令也要求 file；驗證未完成宣告的 Markdown 與 PAUSED／NEED_EVIDENCE 變體
+    assert "file 欄位" in FINDINGS_INSTRUCTION_DRIFT and "file 欄位" in FINDINGS_INSTRUCTION
+    for claim in ("**驗證不完整**", "> 結論：**無法完成驗證**", "| status | PAUSE |", "驗證狀態：未完成", "status: PAUSED", "status: NEED_EVIDENCE",
+                  json.dumps({"status": "NEED_EVIDENCE", "findings": []})):
+        assert _incomplete(claim), f"驗證未完成的宣告必須被擋：{claim!r}"
+    assert not _incomplete("status: COMPLETE" + chr(10) + "本輪已完整驗證。"), "COMPLETE 不是未完成"
     # R15：曝光比對的元資料略過只套在短值；物件比對去掉元資料後比實質內容
     long_conclusion = "前席的獨立結論：判準缺少失敗門檻，這份研究目前不能認定成功，請補上明確拒絕條件後再做正式審查。"
     pj = td / "prior.md"

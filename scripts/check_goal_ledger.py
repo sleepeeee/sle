@@ -681,14 +681,21 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
             return False
 
     def _cited(r: dict) -> list | None:
-        """被擋席的 blocking finding 點名的 manifest 檔案（以檔名出現在 finding 內容為準）；讀不到報告或沒點名任何檔案＝None。"""
+        """被擋席「每一條」blocking finding 各自點名的 manifest 檔案（檔名在路徑邊界上出現在該條 finding 內容裡才算，
+        x.md 不會因為 index.md 而被點名）；讀不到報告、沒有 blocking finding、或任何一條沒點名檔案＝None（無法連結修正，不取代）。"""
         try:
             fs = blocking_findings(parse_report_findings(Path(r["report"]).read_text(encoding="utf-8", errors="replace"), r.get("dispatch_id")))
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        blob = json.dumps(fs, ensure_ascii=False)
-        names = [n for n in (r.get("evidence_manifest") or {}) if Path(n).name and Path(n).name in blob]
-        return names or None
+        per = []
+        for f in fs:
+            blob = json.dumps(f, ensure_ascii=False)
+            names = [n for n in (r.get("evidence_manifest") or {})
+                     if Path(n).name and re.search(r"(?<![\w.\-])" + re.escape(Path(n).name) + r"(?![\w\-])", blob)]
+            if not names:
+                return None
+            per.append(names)
+        return per or None
 
     def _reviews(v: dict, r: dict) -> bool:
         """v 是 r 的「重審」：同階段同 kind、登記在後，而且 v 在 r 完成之後才開始（並行派出的盲審不算）；
@@ -701,15 +708,21 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
         rm, vm = r.get("evidence_manifest") or {}, v.get("evidence_manifest") or {}
         if not (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
                 and v.get("event_seq", 0) > r.get("event_seq", 0) and started_after
-                and all(n in vm or _gone(n) for n in rm)):
+                and all(n in vm or _gone(n) for n in rm)
+                and any(n in vm for n in rm)):  # 重審至少要看到被擋席看過的一個檔案；全部刪光再隨便派一席不算（R16-B1）
             return False
         cited = _cited(r)
-        return bool(cited) and all(vm.get(n) != rm[n] or (n not in vm and _gone(n)) for n in cited)
+        # 每一條 finding 點名的每個檔案：修正後的版本（在重審清單裡且雜湊不同），或已刪除（不在清單且確實不存在）
+        return bool(cited) and all((n in vm and vm[n] != rm[n]) or (n not in vm and _gone(n)) for names in cited for n in names)
 
     superseded = {r.get("event_id") for r in rows if any(_reviews(v, r) for v in valid)}
     # 被取代的席位：未解 finding 與「它看過的檔案後來被修正（manifest 過期）」都是歷史事實，不再永久阻擋（R14-B02）；
     # 該席報告與憑據仍留在帳上，沒有被改寫。
-    return [p for p in problems if not (((FINDING_PROBLEM in p and "未解" in p) or "evidence manifest 過期" in p) and p.split(":", 1)[0] in superseded)]
+    def _clearable(p: str) -> bool:
+        msg = p.split(":", 1)[-1].strip()
+        return msg.startswith(("尚有未解除 blocking finding", "報告原文含未解 blocking finding")) or msg.startswith("evidence manifest 過期")
+
+    return [p for p in problems if not (_clearable(p) and p.split(":", 1)[0] in superseded)]
 
 
 def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
