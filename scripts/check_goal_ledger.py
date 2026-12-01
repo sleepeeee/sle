@@ -270,10 +270,9 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
         return o.get("dispatch_id") or ident.get("dispatch_id")
 
     if dispatch_id and any(_did(o) for o in objs):  # Web 格式回程：只認同一個派發的區塊（缺 dispatch_id 的區塊也不收，不能拿它蓋掉別的）
-        dropped = [o for o in objs if _did(o) != dispatch_id and (not _did(o)) and any(
-            k in o for k in ("findings", "analysis", "results"))]
-        if dropped:  # 無 id 卻帶 findings 的區塊不能被靜默丟掉（它可能含 Critical）：整個拒絕
-            raise ValueError("回程同時有本派發的區塊與「沒有 dispatch_id 卻帶 findings」的區塊：無法判定哪個是正式回程")
+        dropped = [o for o in objs if _did(o) != dispatch_id and any(k in o for k in ("findings", "analysis", "results"))]
+        if dropped:  # 外來 id 或缺 id、卻帶 findings 的區塊不能被靜默丟掉（它可能含 Critical）：整個拒絕
+            raise ValueError("回程同時有本派發的區塊與「別的 dispatch_id 或沒有 dispatch_id、卻帶 findings」的區塊：無法判定哪個是正式回程")
         objs = [o for o in objs if _did(o) == dispatch_id]
     for o in objs:
         lists = [o["findings"]] if isinstance(o.get("findings"), list) else []
@@ -287,7 +286,7 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
     for f in found:
         ok = isinstance(f, dict) and (str(f.get("severity", "")).strip().lower() in REPORT_SEVERITIES
                                       or (not f.get("severity") and str(f.get("scope", "")).strip().lower() in DRIFT_SCOPES
-                                          and any(str(f.get(k, "")).strip() for k in ("title", "why", "file"))))
+                                          and any(isinstance(f.get(k), str) and f[k].strip() for k in ("title", "why", "file"))))
         if not ok:
             raise ValueError(f"finding 既沒有合法 severity（{sorted(REPORT_SEVERITIES)}）也不是 Drift Hunt 的 scope（{sorted(DRIFT_SCOPES)}）：{str(f)[:120]}")
     return found
@@ -297,7 +296,7 @@ def _drift_blocking(f: dict) -> bool:
     """Drift Hunt 原生 finding：本次改動造成（current-change）而且查證不是「假」，就是要處理的阻擋項；
     unrelated 是別條線的舊問題，不擋；unknown（含佈局違規）依主規格 drift-hunt 不阻擋；查證結果寫「假」的不擋。"""
     return (not f.get("severity") and str(f.get("scope", "")).strip().lower() == "current-change"
-            and not str(f.get("verification", "")).strip().startswith("假"))
+            and not re.match(r"\s*假\s*[：:]", str(f.get("verification", ""))))
 
 
 def blocking_findings(findings) -> list:
@@ -679,15 +678,20 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
         """v 是 r 的「重審」：同階段同 kind、登記在後，而且 v 在 r 完成之後才開始（並行派出的盲審不算），
         證據清單涵蓋 r 看過的全部檔案（不是只看了別的東西）。"""
         try:
-            started_after = _ts(v["occurred_at"]) >= _ts(r["completed_at"])
+            started_after = _ts(v["occurred_at"]) > _ts(r["completed_at"])
         except (KeyError, ValueError, TypeError):
             return False
         return (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
                 and v.get("event_seq", 0) > r.get("event_seq", 0) and started_after
-                and set(r.get("evidence_manifest") or {}) <= set(v.get("evidence_manifest") or {}))
+                and set(r.get("evidence_manifest") or {}) <= set(v.get("evidence_manifest") or {})
+                # 重審必須看到「修正過的版本」：被擋席看過的檔案至少有一個在重審的清單裡雜湊不同。
+                # 同一份內容、後席沒提到問題，只是兩個審查者意見不同，不等於問題已解決（R14-B01）。
+                and any((v.get("evidence_manifest") or {}).get(n) != d for n, d in (r.get("evidence_manifest") or {}).items()))
 
     superseded = {r.get("event_id") for r in rows if any(_reviews(v, r) for v in valid)}
-    return [p for p in problems if not (FINDING_PROBLEM in p and p.split(":", 1)[0] in superseded)]
+    # 被取代的席位：未解 finding 與「它看過的檔案後來被修正（manifest 過期）」都是歷史事實，不再永久阻擋（R14-B02）；
+    # 該席報告與憑據仍留在帳上，沒有被改寫。
+    return [p for p in problems if not ((FINDING_PROBLEM in p or "evidence manifest 過期" in p) and p.split(":", 1)[0] in superseded)]
 
 
 def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:

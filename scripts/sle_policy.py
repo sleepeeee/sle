@@ -483,9 +483,10 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
             by_command = {c: {"count": sum(1 for r in rs if r.get("phase") != "policy_gate"),  # 政策閘門自己的拒絕不算「嘗試過」
                               "status": _cmd_status(rs)} for c, rs in failures.items()
                           if any(r.get("phase") != "policy_gate" for r in rs)}  # 只有閘門拒絕、沒真的嘗試過的 command 不列入
-            recent[arm] = {"status": last.get("status"), "command": last.get("command"), "ts": last.get("ts"),
-                           "reason": last.get("turn_failed_reason") or last.get("blocked_reason"),
-                           "count": sum(v["count"] for v in by_command.values()), "by_command": by_command}
+            if by_command:  # 只有政策閘門自己的拒絕＝沒有真的失敗，不建立 recent（否則 fallback 會被誤觸發，R14-B05）
+                recent[arm] = {"status": last.get("status"), "command": last.get("command"), "ts": last.get("ts"),
+                               "reason": last.get("turn_failed_reason") or last.get("blocked_reason"),
+                               "count": sum(v["count"] for v in by_command.values()), "by_command": by_command}
     return recent, hard_pauses
 
 
