@@ -4491,6 +4491,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_UNAVAILABLE
+    council_arms.DISPATCH["dispatch_id"] = ""  # 每次 main() 一個新的派發身分（程式化重用同行程時不跨派發共用）
     ap = argparse.ArgumentParser(description="sle 雙臂對抗審查（harden v2）", allow_abbrev=False)  # 縮寫會繞過啟動前的政策旗標預掃
     ap.add_argument("--arm", choices=list(council_shared.CLI_ARMS))
     ap.add_argument("--prompt-file")

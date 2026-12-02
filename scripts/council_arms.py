@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -2046,7 +2047,7 @@ def session_tag() -> str:
     return ""
 
 
-DISPATCH: dict = {"prompt_hash": "", "change": "", "round": None}  # main() 填，比照 COMMAND
+DISPATCH: dict = {"prompt_hash": "", "change": "", "round": None, "dispatch_id": ""}  # main() 填，比照 COMMAND；dispatch_id 由 _log 首次寫列時產生
 
 
 def log_blocked(cwd: Path, arm: str, reason: str, exit_code: int, detail: str = "") -> None:
@@ -2069,6 +2070,14 @@ def _log(cwd: Path, rec: dict) -> None:
     arm = rec.get("arm", "unknown")
     rec.setdefault("command", COMMAND)
     rec.setdefault("session", session_tag())  # 查帳靠它分辨「哪個對話派的」，不再只靠時間窗
+    # 一個 council.py 行程＝一次派發：同一行程寫的每一列（preflight／dispatch_start／終態…）共用 dispatch_id，
+    # 等待器與帳才能把終態精確配回派發（2026-12-03：同 session／command／prompt_hash 的重派只靠時間窗配不準）；
+    # council_pid＝council.py 自己的行程，用來判斷「沒有終態」是還在跑還是已被殺（模型子行程的 pid 在 dispatch_start 的 pid 欄）。
+    if not DISPATCH.get("dispatch_id"):
+        DISPATCH["dispatch_id"] = uuid.uuid4().hex[:12]
+        print(f"[DISPATCH] dispatch_id={DISPATCH['dispatch_id']} council_pid={os.getpid()}（wait_council.py --dispatch-id 可精確等這一次）", file=sys.stderr)
+    rec.setdefault("dispatch_id", DISPATCH["dispatch_id"])
+    rec.setdefault("council_pid", os.getpid())
     # 成本可量測：提示雜湊（不存原文）、change、輪次；範圍與隔離分開記（scope 不強制、isolation 由 argv 推得）
     if os.environ.get("SLE_POLICY_SHA"):  # 本次派發實際採用的政策身分（council.py 解析後設定）；追溯用
         rec.setdefault("policy_sha", os.environ["SLE_POLICY_SHA"])
