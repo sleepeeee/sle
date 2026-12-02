@@ -1,0 +1,1 @@
+bypass=未經 /sle:review 異質審查；僅新增 consolidate 一份 SKILL.md（提示文字、無程式碼）並升版 0.9.1；已在研究專案實跑一輪並通過 release verify 四宿主 L1/L2；使用者 2026-12-02 選擇旁路。因 source 已是 target，release.py land 不寫留痕，依其訊息提示手動補; base=380846ffe46d9521126cd5493169c4145cb5dd25; source=e55ecd8
