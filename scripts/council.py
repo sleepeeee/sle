@@ -500,11 +500,12 @@ def _self_check() -> int:
             (Path(_h) / ".codex").mkdir()
             council_arms._safe_home = lambda: _h
             council_arms._resolve_trusted_binary = lambda n: None  # 不真呼 agy
-            for _bad in ("[]", '{"models":[{"slug":5,"visibility":"list"}]}', '{"models":7}'):
+            _fresh = datetime.now(timezone.utc).isoformat()  # 結構測例要帶「新鮮」時間戳，否則會在新鮮度檢查就提前結束、沒測到結構
+            for _bad in ("[]", json.dumps({"fetched_at": _fresh, "models": [{"slug": 5, "visibility": "list"}]}), json.dumps({"fetched_at": _fresh, "models": 7})):
                 (Path(_h) / ".codex" / "models_cache.json").write_text(_bad, encoding="utf-8")
                 assert council_arms._available_models()["codex"] == [], f"異常快取要當查不到：{_bad}"
             # 新鮮度：14 天內的快取採信、更舊的當查不到
-            for _ts, _want in (("2099-01-01T00:00:00Z", ["gpt-6.2-sol"]), ("2020-01-01T00:00:00Z", [])):
+            for _ts, _want in ((_fresh, ["gpt-6.2-sol"]), ("2020-01-01T00:00:00Z", []), ("2099-01-01T00:00:00Z", [])):  # 新鮮／過期／未來時鐘
                 (Path(_h) / ".codex" / "models_cache.json").write_text(
                     json.dumps({"fetched_at": _ts, "models": [{"slug": "gpt-6.2-sol", "visibility": "list"}]}), encoding="utf-8")
                 assert council_arms._available_models(("codex",))["codex"] == _want, f"快取新鮮度：{_ts}"
@@ -4242,7 +4243,7 @@ def _self_check() -> int:
         council_arms.CLI_MODEL_GEMINI = council_arms.CLI_MODEL_CODEX = ""  # 未重啟的視窗可能殘留舊 pin，不隔離會讓 104c 假紅
         council_arms.GEMINI_AUTO_SWITCH = True
         council_arms._quota_codex = lambda: {"remaining": 0.1, "age_s": 5}
-        council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra", "gpt-6-luna"], "gemini": []}
+        council_arms._available_models = lambda arms=("codex", "gemini"): {"codex": ["gpt-6.1-terra", "gpt-6-luna"], "gemini": []}
         council_arms.TIER = "normal"
         _buf = io.StringIO()
         with contextlib.redirect_stderr(_buf):
@@ -4256,7 +4257,7 @@ def _self_check() -> int:
         assert "[ANNOUNCE-FAILED]" in _buf.getvalue(), "104b：提示失敗要吞掉不擋派臂"
         # 104c：tier 表引用的 gemini 模型不在 agy 清單時要印 [MODEL-UNAVAILABLE]，不能被吞成 [ANNOUNCE-FAILED]
         council_arms._quota_agy = lambda: {"groups": []}
-        council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra"], "gemini": ["gemini-4-neon-high"]}
+        council_arms._available_models = lambda arms=("codex", "gemini"): {"codex": ["gpt-6.1-terra"], "gemini": ["gemini-4-neon-high"]}
         council_arms.TIER = "normal"
         _buf = io.StringIO()
         with contextlib.redirect_stderr(_buf):
@@ -4267,7 +4268,7 @@ def _self_check() -> int:
         assert any(x["model"] == council_arms.GEMINI_FALLBACK and x["status"] == "unavailable" for x in _rep["gemini"]) and "unavailable" in _rep["note"], f"104d：models_report，got {_rep}"
         assert _rep["codex"] and all(x["status"] != "unavailable" for x in _rep["codex"]), f"104d2：models_report 的 codex 不判 unavailable（清單裡沒有 luna 也只能是 older-generation），got {_rep['codex']}"
         # 104e：codex 臂的清單只含選單可見的模型，luna 缺席時不可印 [MODEL-UNAVAILABLE]
-        council_arms._available_models = lambda: {"codex": ["gpt-6.1-terra"], "gemini": []}
+        council_arms._available_models = lambda arms=("codex", "gemini"): {"codex": ["gpt-6.1-terra"], "gemini": []}
         council_arms._quota_codex = lambda: {"remaining": 0.9, "age_s": 5}
         _buf = io.StringIO()
         with contextlib.redirect_stderr(_buf):
@@ -4452,7 +4453,7 @@ def _self_check() -> int:
             council_arms.TIER = "normal"
             _q_106 = (council_arms._quota_agy, council_arms._available_models)  # 離線確定性：不真呼 agy
             council_arms._quota_agy = lambda: {"groups": [{"group": "Gemini Models", "remaining": 0.9}]}
-            council_arms._available_models = lambda: {}
+            council_arms._available_models = lambda arms=("codex", "gemini"): {}
             os.environ["SLE_GEMINI_MODEL"] = "stale-pin-x"
             os.environ["SLE_CODEX_MODEL"] = "stale-pin-y"
             assert council_arms.resolve_model("gemini").rungs[0][0] != "stale-pin-x" and council_arms.resolve_model("gemini").source == "tier", "106f：舊 env 不得影響路由"

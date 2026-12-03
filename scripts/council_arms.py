@@ -433,8 +433,9 @@ def _available_models(arms: tuple = ("codex", "gemini")) -> dict[str, list[str]]
         if "codex" not in arms:
             raise OSError
         d = json.loads((Path(_safe_home() or ".") / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
-        if time.time() - datetime.fromisoformat(str(d["fetched_at"]).replace("Z", "+00:00")).timestamp() > _CACHE_MAX_AGE_S:
-            raise ValueError("stale cache")  # 快取超過 14 天視為查不到（fail-safe：保留政策值）
+        _age = time.time() - datetime.fromisoformat(str(d["fetched_at"]).replace("Z", "+00:00")).timestamp()
+        if not -86400 <= _age <= _CACHE_MAX_AGE_S:
+            raise ValueError("stale cache")  # 超過 14 天或時間戳在未來（時鐘錯誤）都視為查不到（fail-safe：保留政策值）
         out["codex"] = [m["slug"] for m in d.get("models", []) if isinstance(m, dict) and m.get("visibility") == "list" and isinstance(m.get("slug"), str)]  # 只含互動選單可見的：不等於「所有可呼叫」，所以 codex 不做 unavailable 判斷
     except (OSError, ValueError, AttributeError, TypeError, KeyError):  # 快取結構異常（頂層非 dict 等）一律當查不到，不能讓派臂失敗
         pass
@@ -562,7 +563,7 @@ def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
         if low and (arm == "gemini" or TIER not in ("saver", "easy")):
             advice = "低額度提醒（用 --difficulty 派的非 easy 題，低於 saver 門檻已自動 saver）" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
             print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {(GEMINI_LOW_BELOW if arm == 'gemini' else QUOTA_SAVER_BELOW):.0%}：{advice}", file=sys.stderr)
-        av = _available_models().get("codex" if arm == "codex" else "gemini", []) if arm != "claude" else []
+        av = _available_models((arm,)).get(arm, []) if arm != "claude" else []
         for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av, check_unavailable=(arm == "gemini")):
             if item["status"] == "unavailable":
                 print(f"[MODEL-UNAVAILABLE] {item['model']} 已不在可用模型清單，請更新 TIERS／階梯", file=sys.stderr)
