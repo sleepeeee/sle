@@ -8,7 +8,15 @@
   python wait_council.py --self-check
 
 --since：ISO 時間，或「N 分鐘前」寫成 15m（要早於派發時間；council log 的 ts 是臂開始時間）。
-退出碼：0 所有臂都有終態紀錄；1 逾時；2 用法錯。終態＝status 屬於成功或失敗類（dispatch_start 不算）。
+退出碼：0 所有臂都有終態紀錄；1 逾時；2 用法錯；3 孤兒（還沒終態、但 council 行程與模型行程都已確認不在）。
+終態＝status 屬於成功或失敗類（dispatch_start 不算）。
+
+配對（2026-12-03 起）：council.py 每次派發的所有 log 列共用 `dispatch_id`、並記 `council_pid`。
+- 新紀錄：終態必須與「該臂最新一次 dispatch_start」同 dispatch_id 才算；較早那次派發晚到的終態不能結清重派。
+- `--dispatch-id <ID>`：只等那一次派發（跨臂找），不看時間窗與 command。
+- 舊紀錄（沒有 dispatch_id）照原本的時間窗＋command＋對話標記邏輯。
+- 沒終態時印行程存活判斷：council_pid／模型 pid 都確認不在 → 孤兒、提早以 3 結束；仍在 → 繼續等到逾時；
+  無法確認或舊紀錄沒有 council_pid → 當作未知、繼續等（不猜）。本工具永遠不殺任何行程、也不代表補位資格。
 """
 from __future__ import annotations
 
@@ -31,6 +39,43 @@ def _tag() -> str:
         if v:
             return v
     return ""
+
+
+def _alive(pid) -> "bool | None":
+    """行程是否存在：True／False；無法判斷回 None。不送任何訊號（Windows 的 os.kill 會終止行程，絕不用）。
+    shortcut: 不核對行程建立時間，PID 被重用時會把已死的臂報成「還活著」（只多等到逾時，不會誤殺）；要升級再加 process_started_at。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0 or pid >= 2 ** 32:  # 超出 32 位元 pid 會被 ctypes 靜默截斷成別的行程
+        return None
+    try:
+        if os.name == "nt":
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # get_last_error 只在這種載入方式下可靠（不混用 GetLastError）
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False if ctypes.get_last_error() == 87 else None  # 87＝參數錯＝沒有此 pid；5（拒絕存取）等一律未知
+            try:
+                code = ctypes.c_ulong(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return None
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return None
 
 
 def _since(s: str) -> datetime:
@@ -56,17 +101,22 @@ def _rows(cwd: Path, arm: str) -> list[dict]:
 
 def scan(cwd: Path, since: datetime, command: str, arms, tag: str):
     """回傳 (各臂最新終態紀錄 dict, 他線仍在跑的清單)。"""
-    mine, foreign = {}, []
+    mine, foreign, start_id, started, terms, start_pos, start_t = {}, [], {}, {}, {}, {}, {}
     for arm in ARMS:
         rows = [r for r in _rows(cwd, arm) if r["_t"] >= since]
-        for r in rows:
+        for pos, r in enumerate(rows):
             who = r.get("session") or ""
             if tag and who and who != tag:
                 continue
             if arm in arms and r.get("status") == "dispatch_start" and r.get("command", "review").replace("-", "_") == command.replace("-", "_"):
                 mine.pop(arm, None)  # 同臂較新的派發開始：舊終態（例如先前被 blocked）不再代表本次
+                start_id[arm] = r.get("dispatch_id")
+                started.setdefault(arm, set()).add(r.get("dispatch_id"))
+                start_pos[arm] = pos
+                start_t[arm] = r["_t"]
             if arm in arms and r.get("command", "review").replace("-", "_") == command.replace("-", "_") and r.get("status") in DONE:
                 mine[arm] = r
+                terms.setdefault(arm, []).append((pos, r))
         for r in rows:  # 他線：有 dispatch_start、之後同對話同臂沒有終態
             who = r.get("session") or ""
             if r.get("status") == "dispatch_start" and tag and who and who != tag:
@@ -75,7 +125,55 @@ def scan(cwd: Path, since: datetime, command: str, arms, tag: str):
                            and x.get("command", "review") == r.get("command", "review")
                            and x["_t"] + timedelta(seconds=float(x.get("elapsed_s") or 0)) >= r["_t"] for x in rows):
                     foreign.append(f"{arm}｜{r.get('command', '?')}｜對話 {who[:8]}｜自 {r['ts']}")
+    for arm in arms:  # 新紀錄（最新 dispatch_start 有 dispatch_id）：終態必須同 id；沒有自己 dispatch_start 的終態（blocked／unavailable…）是更新的一次派發，也算；
+        sid = start_id.get(arm)  # 沒有 id 的舊終態、或屬於較早那次派發（id 有自己的 dispatch_start 卻不是最新）的晚到終態，都不能結清最新這次。取符合者中檔案順序最後一筆。
+        if not sid:
+            continue
+        # 一律要求終態寫在最新 dispatch_start 之後（終態是行程收尾才寫，檔案順序必在所有 start 之後；同行程重試會有多筆同 id 的 start）：
+        # 同 id 的終態，或「沒有自己 dispatch_start 的終態（blocked／unavailable…）」＝更新的一次派發。寫在最新 start 之前的都是更早的東西，不能結清這次。
+        # 沒有自己 start 的終態另要求 ts（＝該派發開始時間）不早於最新 start：重疊的舊派發（preflight 先開始、晚點才失敗寫終態）ts 較早，不算（codex 第 3 輪 M2）。
+        ok = [t for pos_t, t in terms.get(arm, []) if t.get("dispatch_id") and pos_t > start_pos.get(arm, -1)
+              and (t["dispatch_id"] == sid or (t["dispatch_id"] not in started.get(arm, ()) and t["_t"] >= start_t.get(arm, t["_t"])))]
+        if ok:
+            mine[arm] = ok[-1]
+        else:
+            mine.pop(arm, None)
     return mine, foreign
+
+
+def pending_info(cwd: Path, since: datetime, command: str, arms, tag: str, mine: dict) -> dict:
+    """還沒終態的臂 → 最新一次 dispatch_start 與行程存活判斷。state：running／orphan／unknown。"""
+    out = {}
+    for arm in arms:
+        if arm in mine:
+            continue
+        start = None
+        for r in _rows(cwd, arm):
+            who = r.get("session") or ""
+            if r["_t"] < since or (tag and who and who != tag):
+                continue
+            if r.get("status") == "dispatch_start" and r.get("command", "review").replace("-", "_") == command.replace("-", "_"):
+                start = r
+        if start is None:
+            continue
+        cp, mp = start.get("council_pid"), start.get("pid")
+        st = _state(cp, mp)
+        out[arm] = {"state": st, "dispatch_id": start.get("dispatch_id"), "council_pid": cp, "pid": mp, "since": start.get("ts")}
+    return out
+
+
+def scan_id(cwd: Path, dispatch_id: str):
+    """--dispatch-id：回 (終態列或 None, 該派發的 dispatch_start 或 None)。跨臂找，不看時間窗。"""
+    term = start = None
+    for arm in ARMS:
+        for r in _rows(cwd, arm):
+            if r.get("dispatch_id") != dispatch_id:
+                continue
+            if r.get("status") == "dispatch_start":
+                start, term = r, None   # 同 id 又一筆 start（同行程重試）＝先前的中間終態作廢（codex 第 3 輪 M1）
+            elif r.get("status") in DONE:
+                term = r
+    return term, start
 
 
 def main(argv=None) -> int:
@@ -88,11 +186,12 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--interval", type=int, default=20)
     ap.add_argument("--foreign", action="store_true", help="只列別的對話還在跑的臂就結束")
+    ap.add_argument("--dispatch-id", default=None, help="只等這一次派發（council log 的 dispatch_id，跨臂找，不看 --since／--command）")
     ap.add_argument("--self-check", action="store_true")
     a = ap.parse_args(argv)
     if a.self_check:
         return _self_check()
-    if not a.cwd or not (a.foreign or a.since):
+    if not a.cwd or not (a.foreign or a.since or a.dispatch_id):
         ap.print_usage(sys.stderr)
         return 2
     tag = a.session if a.session is not None else _tag()
@@ -102,19 +201,71 @@ def main(argv=None) -> int:
         print("\n".join(foreign) if foreign else "無他線臂在跑")
         return 0
     end = time.time() + a.timeout
+    if a.dispatch_id:
+        while True:
+            term, start = scan_id(a.cwd, a.dispatch_id)
+            pend = {} if term else (_pend_of_start(start) if start else {})
+            if term or time.time() >= end or (pend and pend["state"] == "orphan"):
+                break
+            time.sleep(a.interval)
+        if not term and pend and pend["state"] == "orphan":  # 判孤兒前一律給一次寬限並重查（含逾時邊界），避免終態剛寫入的空窗誤報
+            time.sleep(min(a.interval, 2))
+            term, start = scan_id(a.cwd, a.dispatch_id)
+            pend = {} if term else (_pend_of_start(start) if start else {})
+        if term:
+            print(f"{term.get('arm')}: {term['status']} elapsed={term.get('elapsed_s')}s dispatch_id={a.dispatch_id} trace={term.get('trace_path')}")
+            return 0 if term["status"] != "blocked" else 1
+        if start is None:
+            print(f"找不到 dispatch_id={a.dispatch_id} 的 dispatch_start（逾時前沒出現）")
+            return 1
+        print(f"{start.get('arm')}: 尚無終態 dispatch_id={a.dispatch_id} 行程判斷={pend['state']}"
+              + ("（council 與模型行程都已不在，視為孤兒；不代表可補位，照 council.md 分診）" if pend["state"] == "orphan" else ""))
+        return 3 if pend["state"] == "orphan" else 1
+
+    def _all_orphan(mine_, pend_):  # 還沒終態的每一臂都必須有 start 且確認孤兒；沒有 start 的臂是未知，不能湊成孤兒
+        miss = [x for x in a.arms if x not in mine_]
+        return bool(miss) and all(pend_.get(x, {}).get("state") == "orphan" for x in miss)
+
     while True:
         mine, foreign = scan(a.cwd, since, a.command, a.arms, tag)
-        if all(x in mine for x in a.arms) or time.time() >= end:
+        pend = pending_info(a.cwd, since, a.command, a.arms, tag, mine)
+        if all(x in mine for x in a.arms) or time.time() >= end or _all_orphan(mine, pend):
             break
         time.sleep(a.interval)
+    if not all(x in mine for x in a.arms) and any(p_["state"] == "orphan" for p_ in pend.values()):
+        time.sleep(min(a.interval, 2))  # 同上：任何即將回 3 的路徑（含逾時邊界）都先寬限、重掃一次
+        mine, foreign = scan(a.cwd, since, a.command, a.arms, tag)
+        pend = pending_info(a.cwd, since, a.command, a.arms, tag, mine)
     for arm in a.arms:
         r = mine.get(arm)
         print(f"{arm}: {r['status']} elapsed={r.get('elapsed_s')}s trace={r.get('trace_path')}"
               + (f" blocked_reason={r.get('blocked_reason')}（本次沒派出）" if r and r["status"] == "blocked" else "")
               if r else f"{arm}: 未回（逾時）")
+    for arm, p_ in pend.items():
+        print(f"[未終態] {arm}｜dispatch_id={p_['dispatch_id']}｜行程判斷={p_['state']}（council_pid={p_['council_pid']}、模型 pid={p_['pid']}、自 {p_['since']}）"
+              + ("｜council 與模型行程都已不在＝孤兒；不代表可補位，照 council.md 分診" if p_["state"] == "orphan" else ""))
     for f in foreign:
         print(f"[提醒] 他線臂在跑（不算進本線）：{f}")
-    return 0 if all(x in mine and mine[x]["status"] != "blocked" for x in a.arms) else 1
+    if all(x in mine and mine[x]["status"] != "blocked" for x in a.arms):
+        return 0
+    if any(mine[x]["status"] == "blocked" for x in a.arms if x in mine):
+        return 1  # 有臂被擋（本次沒派出）時不報孤兒碼，免得呼叫端只看 exit code 漏掉 blocked
+    return 3 if _all_orphan(mine, pend) else 1
+
+
+def _state(cp, mp) -> str:
+    """running：council 或模型行程確認存活；orphan：council 行程確認不在，且模型 pid「沒記」或「確認不在」；其餘（含 pid 有記但查不出）一律 unknown。"""
+    a_c, a_m = _alive(cp), _alive(mp)
+    if a_c is True or a_m is True:
+        return "running"
+    if a_c is False and (mp in (None, "", 0) or a_m is False):
+        return "orphan"
+    return "unknown"
+
+
+def _pend_of_start(start: dict) -> dict:
+    cp, mp = start.get("council_pid"), start.get("pid")
+    return {"state": _state(cp, mp), "council_pid": cp, "pid": mp}
 
 
 def _self_check() -> int:
@@ -154,6 +305,131 @@ def _self_check() -> int:
         w("codex", status="dispatch_start", session="A", ago=0)
         assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0], "blocked 後重派（dispatch_start）仍在跑：不得回報舊 blocked"
         assert main(["--cwd", str(cwd), "--since", "10m", "--session", "A", "--arms", "codex", "--timeout", "1"]) == 1, "blocked 要 exit 1"
+    # --- 2026-12-03：dispatch_id 精確配對、孤兒、--dispatch-id、存活判斷 ---
+    import subprocess
+    assert _alive(os.getpid()) is True, "自己的行程要判存活"
+    _p = subprocess.Popen([sys.executable, "-c", "pass"]); _p.wait()
+    assert _alive(_p.pid) is False, "已結束的行程要判不存在"
+    assert _alive(None) is None and _alive(0) is None and _alive("x") is None, "無效 pid 判未知"
+    with tempfile.TemporaryDirectory() as td:
+        cwd = Path(td); d = cwd / ".rsx" / "run" / "council"; d.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+
+        def w2(ago, **k):
+            rec = {"ts": (now - timedelta(seconds=ago)).isoformat(), "arm": "codex", "command": "muse", "session": "A", **k}
+            with (d / "log.codex.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + chr(10))
+        since = now - timedelta(minutes=30)
+        # L01：同 session／command 派兩次；第一次（id1）晚到的終態出現在第二次（id2）dispatch_start 之後，不得結清第二次
+        w2(600, status="dispatch_start", dispatch_id="id1", council_pid=_p.pid)
+        w2(300, status="dispatch_start", dispatch_id="id2", council_pid=os.getpid())
+        w2(299, status="ok", dispatch_id="id1", elapsed_s=500)
+        mine, _ = scan(cwd, since, "muse", ("codex",), "A")
+        assert "codex" not in mine, "id1 的晚到終態不得結清 id2"
+        assert pending_info(cwd, since, "muse", ("codex",), "A", mine)["codex"]["state"] == "running", "id2 的 council 行程活著＝running"
+        w2(10, status="ok", dispatch_id="id2", elapsed_s=290)
+        mine, _ = scan(cwd, since, "muse", ("codex",), "A")
+        assert mine["codex"]["dispatch_id"] == "id2", "id2 自己的終態才算"
+        assert scan_id(cwd, "id1")[0]["status"] == "ok" and scan_id(cwd, "id2")[0]["status"] == "ok" and scan_id(cwd, "nope") == (None, None)
+        # 孤兒：council 行程已死、沒有終態 → 3；活著 → 等到逾時 1；舊紀錄（沒有 council_pid）→ unknown、不猜
+        w2(5, status="dispatch_start", dispatch_id="id3", council_pid=_p.pid, command="review")
+        assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--command", "review", "--arms", "codex", "--timeout", "30", "--interval", "1"]) == 3, "孤兒要提早 exit 3"
+        assert main(["--cwd", str(cwd), "--dispatch-id", "id3", "--timeout", "30", "--interval", "1"]) == 3
+        w2(4, status="dispatch_start", dispatch_id="id4", council_pid=os.getpid(), command="drift_hunt")
+        assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--command", "drift_hunt", "--arms", "codex", "--timeout", "1", "--interval", "1"]) == 1, "還活著：等到逾時 exit 1"
+        w2(3, status="dispatch_start", command="muse2")  # 舊格式：沒有 dispatch_id／council_pid
+        mine, _ = scan(cwd, since, "muse2", ("codex",), "A")
+        assert pending_info(cwd, since, "muse2", ("codex",), "A", mine)["codex"]["state"] == "unknown", "舊紀錄不得猜成孤兒"
+    with tempfile.TemporaryDirectory() as td:  # M1：完成後的重派在 dispatch_start 之前被擋（blocked，沒有 dispatch_start）→ 回報 blocked，不得報孤兒
+        cwd = Path(td); d = cwd / ".rsx" / "run" / "council"; d.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+
+        def w3(ago, **k):
+            rec = {"ts": (now - timedelta(seconds=ago)).isoformat(), "arm": "codex", "command": "review", "session": "A", **k}
+            with (d / "log.codex.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + chr(10))
+        w3(100, status="dispatch_start", dispatch_id="m1a", council_pid=_p.pid)
+        w3(99, status="ok", dispatch_id="m1a", elapsed_s=90)
+        w3(5, status="blocked", dispatch_id="m1b", council_pid=_p.pid, elapsed_s=0)
+        since = now - timedelta(minutes=30)
+        mine, _ = scan(cwd, since, "review", ("codex",), "A")
+        assert mine["codex"]["status"] == "blocked" and not pending_info(cwd, since, "review", ("codex",), "A", mine), "M1：blocked 要原樣回報，不得變孤兒"
+        assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "--timeout", "5", "--interval", "1"]) == 1
+    with tempfile.TemporaryDirectory() as td:  # codex M1：新舊混合與寫入順序
+        cwd = Path(td); d = cwd / ".rsx" / "run" / "council"; d.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+
+        def w4(ago, **k):
+            rec = {"ts": (now - timedelta(seconds=ago)).isoformat(), "arm": "codex", "command": "review", "session": "A", **k}
+            with (d / "log.codex.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + chr(10))
+        since = now - timedelta(minutes=30)
+        w4(50, status="dispatch_start", dispatch_id="n1", council_pid=os.getpid())
+        w4(40, status="ok", elapsed_s=30)                       # 沒有 dispatch_id 的舊格式終態，晚到：不能結清有 id 的 n1
+        assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0], "舊格式終態不得結清有 id 的派發"
+        w4(30, status="ok", dispatch_id="n1", elapsed_s=20)
+        w4(29, status="ok", dispatch_id="zzz-old", elapsed_s=1)  # 另一個沒有 start 在窗內的 id？→ 視為自己派發的終態，會被選為最後一筆（blocked 類語意）
+        assert scan(cwd, since, "review", ("codex",), "A")[0]["codex"]["dispatch_id"] == "zzz-old"
+    assert _state(_p.pid, 99999999) == "orphan" and _state(_p.pid, None) == "orphan" and _state(os.getpid(), None) == "running"
+    _real_alive = globals()["_alive"]
+    globals()["_alive"] = lambda pid: None if pid == 111 else _real_alive(pid)  # 模擬「pid 有記但查不出」（拒絕存取）
+    assert _state(_p.pid, 111) == "unknown", "有記 pid 但查不出不得判孤兒"
+    globals()["_alive"] = _real_alive
+    with tempfile.TemporaryDirectory() as td:  # codex 第 2 輪：順序條件、逾時邊界寬限、多臂回傳碼
+        cwd = Path(td); d = cwd / ".rsx" / "run" / "council"; d.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+
+        def w5(arm, ago, **k):
+            rec = {"ts": (now - timedelta(seconds=ago)).isoformat(), "arm": arm, "command": "review", "session": "A", **k}
+            with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + chr(10))
+        since = now - timedelta(minutes=30)
+        w5("codex", 90, status="blocked", dispatch_id="b0", elapsed_s=0)       # 較早、沒有自己 start 的終態，寫在最新 start 之前
+        w5("codex", 80, status="ok", dispatch_id="o0", elapsed_s=5)
+        w5("codex", 60, status="dispatch_start", dispatch_id="s1", council_pid=_p.pid)
+        assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0], "最新 start 之前沒有 start 的舊終態不得結清新派發（M1）"
+        w5("codex", 55, status="transport_fail", dispatch_id="s1", elapsed_s=3)          # 同行程重試：失敗終態寫在「又一筆同 id start」之前
+        w5("codex", 50, status="dispatch_start", dispatch_id="s1", council_pid=_p.pid)
+        assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0], "同 id 的中間終態寫在最新 start 之前不得結清"
+        # 多臂：codex 孤兒、gemini 完全沒有 start → 不能回 3（gemini 是未知）
+        assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "gemini", "--timeout", "0", "--interval", "1"]) == 1, "多臂：一臂孤兒、另一臂無 start → 1"
+        assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "--timeout", "0", "--interval", "1"]) == 3, "單臂孤兒逾時邊界 → 3"
+        # 逾時邊界的終態空窗：寬限（sleep）期間終態寫入 → 不得回 3
+        _real_sleep = time.sleep
+
+        def _sleep_and_finish(_x):
+            w5("codex", 0, status="ok", dispatch_id="s1", elapsed_s=50)
+        time.sleep = _sleep_and_finish
+        try:
+            assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "--timeout", "0", "--interval", "1"]) == 0, "寬限期間終態寫入要被重掃抓到（逾時邊界）"
+        finally:
+            time.sleep = _real_sleep
+    with tempfile.TemporaryDirectory() as td:  # codex 第 3 輪：scan_id 的中間終態、重疊 preflight 的舊派發晚寫終態
+        cwd = Path(td); d = cwd / ".rsx" / "run" / "council"; d.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+
+        def w6(ago, **k):
+            rec = {"ts": (now - timedelta(seconds=ago)).isoformat(), "arm": "codex", "command": "review", "session": "A", **k}
+            with (d / "log.codex.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + chr(10))
+        since = now - timedelta(minutes=30)
+        w6(60, status="dispatch_start", dispatch_id="q", council_pid=os.getpid())
+        w6(58, status="transport_fail", dispatch_id="q", elapsed_s=2)
+        w6(50, status="dispatch_start", dispatch_id="q", council_pid=os.getpid())
+        assert scan_id(cwd, "q")[0] is None, "scan_id：同 id 又一筆 start 之後，先前的中間終態不得結清"
+        assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0]
+        w6(80, status="pause", dispatch_id="old", elapsed_s=0)      # 舊派發 preflight 先開始（ts 較早），晚寫的失敗終態排在新 start 之後
+        assert "codex" not in scan(cwd, since, "review", ("codex",), "A")[0], "重疊 preflight 的舊派發終態（ts 早於最新 start）不得結清新派發"
+        w6(10, status="blocked", dispatch_id="newer", elapsed_s=0)  # 更新的一次派發在 start 前被擋：ts 晚於最新 start，算
+        assert scan(cwd, since, "review", ("codex",), "A")[0]["codex"]["status"] == "blocked"
+    assert _alive(2 ** 32 + os.getpid()) is None, "超出 32 位元的 pid 要判未知，不是被截斷成別的行程"
+    with tempfile.TemporaryDirectory() as td:  # codex=blocked＋gemini=孤兒：exit 1，不是 3
+        cwd = Path(td); d = cwd / ".rsx" / "run" / "council"; d.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+        for arm, rec in (("codex", {"status": "blocked", "dispatch_id": "x1", "elapsed_s": 0}), ("gemini", {"status": "dispatch_start", "dispatch_id": "x2", "council_pid": _p.pid})):
+            with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": (now - timedelta(seconds=5)).isoformat(), "arm": arm, "command": "review", "session": "A", **rec}) + chr(10))
+        assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "gemini", "--timeout", "0", "--interval", "1"]) == 1
     print("wait_council self-check OK")
     return 0
 
