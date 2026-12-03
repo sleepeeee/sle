@@ -426,15 +426,19 @@ def _parse_model(m: str):
     return x["vendor"], x["fam1"] or x["fam2"], tuple(int(n) for n in re.split(r"[.-]", x["v1"] or x["v2"]))
 
 
-def _available_models() -> dict[str, list[str]]:
+def _available_models(arms: tuple = ("codex", "gemini")) -> dict[str, list[str]]:
     """本機實際可用的模型代號：codex 讀 ~/.codex/models_cache.json（visibility=list），agy 跑 `agy models`。"""
     out: dict[str, list[str]] = {"codex": [], "gemini": []}
     try:
+        if "codex" not in arms:
+            raise OSError
         d = json.loads((Path(_safe_home() or ".") / ".codex" / "models_cache.json").read_text(encoding="utf-8"))
-        out["codex"] = [m["slug"] for m in d.get("models", []) if isinstance(m, dict) and m.get("visibility") == "list" and m.get("slug")]  # 只含互動選單可見的：不等於「所有可呼叫」，所以 codex 不做 unavailable 判斷
-    except (OSError, ValueError):
+        if time.time() - datetime.fromisoformat(str(d["fetched_at"]).replace("Z", "+00:00")).timestamp() > _CACHE_MAX_AGE_S:
+            raise ValueError("stale cache")  # 快取超過 14 天視為查不到（fail-safe：保留政策值）
+        out["codex"] = [m["slug"] for m in d.get("models", []) if isinstance(m, dict) and m.get("visibility") == "list" and isinstance(m.get("slug"), str)]  # 只含互動選單可見的：不等於「所有可呼叫」，所以 codex 不做 unavailable 判斷
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):  # 快取結構異常（頂層非 dict 等）一律當查不到，不能讓派臂失敗
         pass
-    agy = _resolve_trusted_binary("agy")
+    agy = _resolve_trusted_binary("agy") if "gemini" in arms else None
     if agy:
         try:
             cp = subprocess.run([agy, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
@@ -451,12 +455,14 @@ def _available_models() -> dict[str, list[str]]:
 
 _EFFORT_SUFFIX = ("low", "medium", "high", "xhigh", "max")
 AUTO_UPGRADE = True  # 設 False 可關閉派臂時的自動升版（自檢用）
-_AV_MEMO: dict[str, list[str]] | None = None
+_AV_MEMO: dict[str, list[str]] = {}  # 每臂各查一次：codex 臂不必等 agy
+_CACHE_MAX_AGE_S = 14 * 86400
 
 
 def _auto_newest(m: str, available: list[str]) -> str:
     """政策表寫的模型若同廠牌同系列有更新版（同思考後綴），就換成最新版；查不到清單或解析不了就原樣（fail-safe）。
     只用在 tier／預設階梯；`--model` 明指的 pin 不經過這裡。"""
+    # shortcut: 只信清單有列（codex 快取另有 14 天新鮮度）；模型被撤回但清單仍列時可能升到不可呼叫版，靠階梯第二級異模型備援兜底
     pm = _parse_model(m)
     if not pm or not available:
         return m
@@ -470,12 +476,11 @@ def _auto_newest(m: str, available: list[str]) -> str:
 
 
 def _upgraded(m: str, arm: str) -> str:
-    global _AV_MEMO
     if not AUTO_UPGRADE or not m or m == _AGY_DEFAULT_MARK:
         return m
-    if _AV_MEMO is None:
-        _AV_MEMO = _available_models()
-    return _auto_newest(m, _AV_MEMO.get(arm, []))
+    if arm not in _AV_MEMO:
+        _AV_MEMO[arm] = _available_models((arm,)).get(arm, [])
+    return _auto_newest(m, _AV_MEMO[arm])
 
 
 def models_check(used: list[str], available: list[str], check_unavailable: bool = True) -> list[dict]:
@@ -517,9 +522,9 @@ def models_report() -> dict:
 
 def tiers_report() -> dict:
     """`--quota` 附帶：各 tier 實際會派的模型（由 TIERS 直接算出；文件不抄模型名，一律指向這裡）。"""
-    return {tier: {"codex": [f"{m}/{e}" for m, e in (t["codex_ladder"] or DEFAULT_MODEL_LADDER)],
+    return {tier: {"codex": [f"{_upgraded(m, 'codex')}/{e}" for m, e in (t["codex_ladder"] or DEFAULT_MODEL_LADDER)],
                    "claude": "/".join(t["claude"] or (CLAUDE_ARM_MODEL, CLAUDE_ARM_EFFORT)),
-                   "gemini": [t["gemini"], GEMINI_FALLBACK]} for tier, t in TIERS.items()}
+                   "gemini": [_upgraded(t["gemini"], "gemini"), GEMINI_FALLBACK]} for tier, t in TIERS.items()}  # 顯示實際會派的（已升版）名字
 
 
 def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:

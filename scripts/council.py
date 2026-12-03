@@ -493,6 +493,34 @@ def _self_check() -> int:
     assert _an("gemini-4-hydrogen-high", _av_g) == "gemini-5-hydrogen-high", "gemini 升版要保留思考後綴與系列"
     assert _an("gemini-4-hydrogen-xhigh", _av_g) == "gemini-5-hydrogen-xhigh", "xhigh 後綴不能被換成 high"
     assert _an("gemini-4-neon-high", ["gemini-4-neon-high"]) == "gemini-4-neon-high"
+    # 快取結構異常（頂層陣列、slug 非字串）不得讓 _available_models 丟例外
+    _oh, _oa = council_arms._safe_home, council_arms._resolve_trusted_binary
+    try:
+        with tempfile.TemporaryDirectory() as _h:
+            (Path(_h) / ".codex").mkdir()
+            council_arms._safe_home = lambda: _h
+            council_arms._resolve_trusted_binary = lambda n: None  # 不真呼 agy
+            for _bad in ("[]", '{"models":[{"slug":5,"visibility":"list"}]}', '{"models":7}'):
+                (Path(_h) / ".codex" / "models_cache.json").write_text(_bad, encoding="utf-8")
+                assert council_arms._available_models()["codex"] == [], f"異常快取要當查不到：{_bad}"
+            # 新鮮度：14 天內的快取採信、更舊的當查不到
+            for _ts, _want in (("2099-01-01T00:00:00Z", ["gpt-6.2-sol"]), ("2020-01-01T00:00:00Z", [])):
+                (Path(_h) / ".codex" / "models_cache.json").write_text(
+                    json.dumps({"fetched_at": _ts, "models": [{"slug": "gpt-6.2-sol", "visibility": "list"}]}), encoding="utf-8")
+                assert council_arms._available_models(("codex",))["codex"] == _want, f"快取新鮮度：{_ts}"
+    finally:
+        council_arms._safe_home, council_arms._resolve_trusted_binary = _oh, _oa
+    # 接線：真的走 resolve_model（突變：拿掉 _upgraded 呼叫這裡會紅）；--model pin 不升版
+    _o_up, _o_av, _o_memo, _o_tier, _o_pin = council_arms.AUTO_UPGRADE, council_arms._available_models, council_arms._AV_MEMO, council_arms.TIER, council_arms.CLI_MODEL_CODEX
+    try:
+        council_arms.AUTO_UPGRADE, council_arms._AV_MEMO, council_arms.TIER, council_arms.CLI_MODEL_CODEX = True, {}, "hard", ""
+        council_arms._available_models = lambda arms=("codex", "gemini"): {"codex": ["gpt-6.2-sol", "gpt-6.1-terra"], "gemini": []}
+        _rg = council_arms.resolve_model("codex").rungs
+        assert [m for m, _ in _rg] == ["gpt-6.2-sol", "gpt-6.1-terra"], f"接線：hard 階梯第一級要升到 6.2-sol，got {_rg}"
+        council_arms.CLI_MODEL_CODEX = "gpt-6.1-sol"
+        assert council_arms.resolve_model("codex").rungs[0][0] == "gpt-6.1-sol", "--model 明指不得升版"
+    finally:
+        council_arms.AUTO_UPGRADE, council_arms._available_models, council_arms._AV_MEMO, council_arms.TIER, council_arms.CLI_MODEL_CODEX = _o_up, _o_av, _o_memo, _o_tier, _o_pin
     # 離線確定性：main() 內的 check_cli_dispatch 會探測真實額度／橋接，self-check 一律改用「全部可用」的假觀測（模擬，非真實資源證據）
     sle_policy.live_resource_observation = lambda *a, **k: {
         "cli": {p: {"status": "available", "remaining": 1.0} for p in sle_policy.CLI_PROVIDERS},
