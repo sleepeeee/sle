@@ -2730,6 +2730,10 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "phase": result.phase,
         "recovery": result.recovery,
         "rungs": rung_records,
+        # 頂層一眼可查：終態那一級的模型／思考程度，加提示字元數（耗時回歸用，比對題目大小）；明細仍在 rungs
+        "model": rung_records[-1]["model"] if rung_records else "",
+        "effort": rung_records[-1]["effort"] if rung_records else "",
+        "prompt_chars": len(prompt),
     }
     _log(cwd, rec)
     return exit_code

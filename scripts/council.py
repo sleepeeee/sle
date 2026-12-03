@@ -1931,6 +1931,7 @@ def _self_check() -> int:
             assert len(rec_last["rungs"]) == 2, f"5.21：log rec 應含兩級證據，got {len(rec_last['rungs'])}"
             assert rec_last["rungs"][0]["model"] == "model-a" and rec_last["rungs"][1]["model"] == "model-b", \
                 "5.21：逐級證據矩陣應依序記錄兩級的 model"
+            assert rec_last["model"] == "model-b" and rec_last["prompt_chars"] == 1,                 "頂層 model／effort／prompt_chars：取終態那一級（耗時統計不必展開 rungs）"
             assert rec_last["rungs"][0]["token_usage"] is None and rec_last["rungs"][1]["token_usage"] == {"input_tokens": 7, "output_tokens": 3},                 "5.21b：每級 token_usage 逐級留痕（失敗級缺值保持 None、成功級有值）"
     finally:
         council_arms.MODEL_LADDER = _orig_ladder
