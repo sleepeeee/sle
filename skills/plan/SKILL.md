@@ -33,8 +33,8 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    **昂貴計算**（觸發條件唯一定義在 `~/.agent-rules/shared/costly-run-preflight.md`，本檔不複製門檻；該檔不存在時用 `/sle:exp` 可偵測性段的備援）：把 `tasks.md` 拆成「建置＋先導」與「正式開跑閘門」兩類。
    - 先導照該檔的兩階設計跑：極小階只看 crash／NaN／OOM／判定程式直接吐 FAIL，過了才進統計階；跑到判定程式吐出結論並貼原始結論行；壓不下來 → `PAUSE`；修過程式或設定就重跑對應階。
    - 入口檢查屬建置 task：專案所有正式啟動方式先讀先導的判定值（不是 exit code），不合格就拒跑，並貼一次拒跑實測。閘門 task 只剩點頭後送出。
-   - 依賴正式結果的 task（收結果、分析）標「閘門後」；起跑單檔放 change 目錄，先導跑完後由主代理填好六題與先導原文。只有該檔判定為要簽的那種計算（燒使用者雲端點數）才等使用者點頭；免簽的那種把先導原文寫進 log 即放行。
-   - 交接 ship 前，只有 change 裡有要簽的那種計算時，才告知使用者「ship 會停在閘門等你點頭」；免簽的那種不打斷他。
+   - 依賴正式結果的 task（收結果、分析）標「閘門後」；起跑單檔放 change 目錄，先導跑完後由主代理填好六題與先導原文。目前沒有任何算力需要簽（2026-12-03：Colab 也直接調用）；先導原文寫進 log 即放行，不等使用者點頭。
+   - 交接 ship 前不必告知使用者「ship 會停在閘門」：現行沒有要簽的算力；日後正本若新增要簽的種類，才告知。
 
 3. **審查迴圈**（同一 change 累計最多三輪，全席 `PROCEED` 可提前結束；輪數上限與下文所有「三輪」都以政策為準：每輪開始先 `sle_policy.py lock --cwd <cwd> --run-id <change>-plan-r<N>` 鎖定政策，再 `dispatch-plan --stage plan --host <claude|codex|gemini|agy> --run-id <同 id>`；同一輪暫時性故障重試用 `lock ... --reuse` 沿用原鎖；這輪之後的 `council.py`／`web_seat.py` 呼叫都帶 `--policy-run-id <同 id>` 取 `max_rounds`、`web`、`order`，預設 3；設定中途改了，下一輪才生效）
    - 派發順序照 `order`：政策開網頁席位合併派發（預設）時，網頁席位的 `review+drift_hunt` 與 CLI drift-hunt 並行，收集可用漂移結果後再跑 CLI review（review 讀 CLI 這份 drift 報告）；沒有網頁席位就照下一條的先 drift-hunt 再 review。同一 change 後續輪網頁席位依政策帶 `--continue-from` 接續（延續審查，回報要標明）；重大使命、架構、策略或契約漂移必須進 review 裁決。

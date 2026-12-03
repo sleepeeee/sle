@@ -449,6 +449,35 @@ def _available_models() -> dict[str, list[str]]:
     return out
 
 
+_EFFORT_SUFFIX = ("low", "medium", "high", "xhigh", "max")
+AUTO_UPGRADE = True  # 設 False 可關閉派臂時的自動升版（自檢用）
+_AV_MEMO: dict[str, list[str]] | None = None
+
+
+def _auto_newest(m: str, available: list[str]) -> str:
+    """政策表寫的模型若同廠牌同系列有更新版（同思考後綴），就換成最新版；查不到清單或解析不了就原樣（fail-safe）。
+    只用在 tier／預設階梯；`--model` 明指的 pin 不經過這裡。"""
+    pm = _parse_model(m)
+    if not pm or not available:
+        return m
+    suf = m.rsplit("-", 1)[-1] if m.rsplit("-", 1)[-1] in _EFFORT_SUFFIX else ""
+    best, bv = m, pm[2]
+    for n in available:
+        pn = _parse_model(n)
+        if pn and pn[:2] == pm[:2] and pn[2] > bv and (n.rsplit("-", 1)[-1] if n.rsplit("-", 1)[-1] in _EFFORT_SUFFIX else "") == suf:
+            best, bv = n, pn[2]
+    return best
+
+
+def _upgraded(m: str, arm: str) -> str:
+    global _AV_MEMO
+    if not AUTO_UPGRADE or not m or m == _AGY_DEFAULT_MARK:
+        return m
+    if _AV_MEMO is None:
+        _AV_MEMO = _available_models()
+    return _auto_newest(m, _AV_MEMO.get(arm, []))
+
+
 def models_check(used: list[str], available: list[str], check_unavailable: bool = True) -> list[dict]:
     """對每個要用的模型：代號已不在清單＝unavailable（下架，tier 表要改）；同廠牌同系列有更高版本＝stale（該換）；
     同廠牌有更新一代但不同系列＝older-generation（提醒）。check_unavailable=False 時不判 unavailable（codex 的清單只含
@@ -2371,7 +2400,7 @@ class ModelDecision:
 
 
 def _gemini_primary() -> str:
-    return CLI_MODEL_GEMINI or TIERS[TIER]["gemini"] or _AGY_DEFAULT_MARK
+    return CLI_MODEL_GEMINI or _upgraded(TIERS[TIER]["gemini"], "gemini") or _AGY_DEFAULT_MARK
 
 
 def resolve_model(arm: str) -> ModelDecision:
@@ -2383,7 +2412,7 @@ def resolve_model(arm: str) -> ModelDecision:
         if CLI_MODEL_CODEX:
             return ModelDecision(arm, TIER, [(CLI_MODEL_CODEX, SLE_CODEX_REASONING_EFFORT)], "--model")
         eff = CODEX_CLI_EFFORT or (SLE_CODEX_REASONING_EFFORT if t["codex_ladder"] else "")
-        return ModelDecision(arm, TIER, [(m, eff or e) for m, e in (t["codex_ladder"] or MODEL_LADDER)], "tier")
+        return ModelDecision(arm, TIER, [(_upgraded(m, "codex"), eff or e) for m, e in (t["codex_ladder"] or MODEL_LADDER)], "tier")
     if arm == "claude":
         return ModelDecision(arm, TIER, [_claude_pin()], "--model" if CLAUDE_OVERRIDE_MODEL else "tier")
     if arm == "gemini":

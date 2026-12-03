@@ -483,6 +483,16 @@ def _self_check() -> int:
     import tempfile
     import sle_policy
     council_arms.GEMINI_AUTO_SWITCH = False  # 既有 fake 測試假設 gemini 單級；第 102 段才顯式開啟
+    council_arms.AUTO_UPGRADE = False  # 既有測試釘政策表原值；自動升版在下方單獨測（_auto_newest 純函式）
+    _an = council_arms._auto_newest
+    _av_c = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]
+    assert _an("gpt-6.1-sol", _av_c) == "gpt-6.2-sol", "自動升版：同系列有新版要換"
+    assert _an("gpt-6.1-terra", _av_c) == "gpt-6.1-terra" and _an("gpt-6-luna", _av_c) == "gpt-6-luna", "沒新版不動、不跨系列"
+    assert _an("gpt-6.1-sol", []) == "gpt-6.1-sol", "清單查不到時原樣（fail-safe）"
+    _av_g = ["gemini-5-hydrogen-high", "gemini-5-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-5-neon-high"]
+    assert _an("gemini-4-hydrogen-high", _av_g) == "gemini-5-hydrogen-high", "gemini 升版要保留思考後綴與系列"
+    assert _an("gemini-4-hydrogen-xhigh", _av_g) == "gemini-5-hydrogen-xhigh", "xhigh 後綴不能被換成 high"
+    assert _an("gemini-4-neon-high", ["gemini-4-neon-high"]) == "gemini-4-neon-high"
     # 離線確定性：main() 內的 check_cli_dispatch 會探測真實額度／橋接，self-check 一律改用「全部可用」的假觀測（模擬，非真實資源證據）
     sle_policy.live_resource_observation = lambda *a, **k: {
         "cli": {p: {"status": "available", "remaining": 1.0} for p in sle_policy.CLI_PROVIDERS},
