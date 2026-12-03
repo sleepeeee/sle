@@ -1,0 +1,1 @@
+bypass=三輪審查（codex 真臂＋同源補位席；review_pin 釘於第 3 輪內容）已用完；第 3 輪後只改 wait_council.py 兩處（scan_id 中間終態、重疊 preflight 舊終態 ts 條件），經全部 SLE 自檢與全新 context 驗證者 CONFIRMED（30 個反例），未再送審查臂；審後修訂不放寬任何閘門; base=e55ecd8acba101b1fcbd98b5a6bc3719c6780ac6; source=sle-dispatch-id
