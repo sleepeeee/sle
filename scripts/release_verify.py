@@ -481,14 +481,26 @@ def main(argv: list[str]) -> int:
         print("\n".join(status(cwd)))
         return 0
     if cmd == "l3":
-        base = opt("--from")
-        if not base:
-            print("[release] L3 是否必要：必須指定整合前基準 --from <REV>；不猜 HEAD~1，避免漏掉較早提交的必要實呼",
+        base_arg = opt("--from")
+        if not base_arg or base_arg.startswith("-"):
+            print("[release] L3 是否必要：必須以 --from 指定整合前 commit，不接受 Git 選項；不猜 HEAD~1，避免漏掉必要實呼",
                   file=sys.stderr)
             return 2
+        base_r = R.git("rev-parse", "--verify", "--end-of-options", f"{base_arg}^{{commit}}", cwd=cwd)
+        head_r = R.git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}", cwd=cwd)
+        if base_r.returncode != 0 or head_r.returncode != 0:
+            print("[release] L3 是否必要：無法判定（無法解析基準或 HEAD）；按「需要實呼」處理，先修讀取路徑或由使用者明確授權跳過",
+                  file=sys.stderr)
+            return 1
+        base, head = base_r.stdout.strip(), head_r.stdout.strip()
+        ancestor = R.git("merge-base", "--is-ancestor", base, head, cwd=cwd)
+        if ancestor.returncode != 0:
+            print("[release] L3 是否必要：無法判定（基準不是 HEAD 的祖先或 Git 無法確認）；按「需要實呼」處理",
+                  file=sys.stderr)
+            return 1
         # 讀取走共同事實並看 exit code（第 8 輪審查 R8-M03）：以前 `--from` 打錯或 git 失敗時清單是空的，
         # 空清單經 l3_required 就變成「不需要實呼，L1+L2 足夠」——查不了被講成不用做，正是要禁的假綠。
-        entries, cerr = R.change_set(cwd, base, "HEAD")
+        entries, cerr = R.change_set(cwd, base, head)
         if cerr:
             print(f"[release] L3 是否必要：無法判定（{cerr}）；按「需要實呼」處理，先修讀取路徑或由使用者明確授權跳過",
                   file=sys.stderr)

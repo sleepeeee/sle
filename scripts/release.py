@@ -12,7 +12,7 @@
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
                                               # （各 worktree 共用、不進版控；工作樹下的 .sle/release-state.json 是舊路徑殘留，沒人讀）
   python scripts/release.py status            # 已提交／遠端同步／已安裝（L1）／安裝結構核驗（L2）／已實呼（L3）
-  python scripts/release.py l3 --from REV     # 這次變更要不要實呼（只判斷；實呼需使用者授權）
+  python scripts/release.py l3 --from COMMIT  # 這次變更要不要實呼（只判斷；需祖先 commit；實呼需使用者授權）
   python scripts/release.py record-live HOST --evidence FILE   # 人工授權實呼後登記證據
   python scripts/release.py --self-check      # 暫存 git repo 故障注入＋歷史事故重播
 
@@ -401,9 +401,14 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
     if terr:
         out.append(f"讀不出 {rev[:7]} 的 .agents 追蹤清單：{terr}")
     else:
-        unexpected = [p for p in tracked if ".agents" in p.split("/")[:-1] and p != CODEX_MARKETPLACE]
+        unexpected = [p for p in tracked if ".agents" in p.split("/") and p != CODEX_MARKETPLACE]
         if unexpected:
             out.append(f".agents/ 只能追蹤 {CODEX_MARKETPLACE}：{unexpected[:5]}")
+        mode, mode_err = tree_mode(cwd, rev, CODEX_MARKETPLACE)
+        if mode_err:
+            out.append(f"無法確認 {CODEX_MARKETPLACE} 的 Git mode：{mode_err}")
+        elif mode != "100644":
+            out.append(f"{CODEX_MARKETPLACE} 必須是一般檔案（100644），目前為 {mode}")
     changed, err = changed_distributable_paths(cwd, base, rev)
     if err:
         out.append(f"讀不出 base..rev 的可分發變更集合：{err}（查不了就是查不了，不放行）")
@@ -833,14 +838,32 @@ def self_check() -> None:
         rogue_rev = gate("rev-parse", "HEAD").stdout.strip()
         assert any("只能追蹤" in p for p in tree_problems(gate_repo, rogue_rev, f"{rogue_rev}^")), \
             "S1h：強制追蹤的 .agents 殘留必須由 tree gate 擋"
+        gate("rm", "-q", "-f", ".agents/local.json")
+        gate("commit", "-q", "-m", "remove root agent residue")
+        gate_clean = gate("rev-parse", "HEAD").stdout.strip()
         nested_rogue = gate_repo / "skills" / "test" / ".agents" / "local.json"
         nested_rogue.parent.mkdir(parents=True, exist_ok=True)
         nested_rogue.write_text("{}", encoding="utf-8")
         gate("add", "-f", "skills/test/.agents/local.json")
         gate("commit", "-q", "-m", "force add nested agent residue")
         nested_rev = gate("rev-parse", "HEAD").stdout.strip()
-        assert any("只能追蹤" in p for p in tree_problems(gate_repo, nested_rev, f"{nested_rev}^")), \
+        nested_problems = tree_problems(gate_repo, nested_rev, gate_clean)
+        assert any("skills/test/.agents/local.json" in p for p in nested_problems), \
             "S1i：強制追蹤的巢狀 .agents 殘留必須由 tree gate 擋"
+        def mode_case(rel, mode, oid, label):
+            with tempfile.TemporaryDirectory() as index_dir:
+                env = {"GIT_INDEX_FILE": str(Path(index_dir) / "index")}
+                assert git("read-tree", gate_clean, cwd=gate_repo, env=env).returncode == 0
+                assert git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{rel}",
+                           cwd=gate_repo, env=env).returncode == 0
+                tree = git("write-tree", cwd=gate_repo, env=env).stdout.strip()
+            bad = git("commit-tree", tree, "-p", gate_clean, "-m", label, cwd=gate_repo).stdout.strip()
+            issues = tree_problems(gate_repo, bad, gate_clean)
+            assert any(rel in issue for issue in issues), f"{label}：tree gate 必須拒絕 {rel}（mode={mode}）：{issues}"
+        catalog_oid = hash_blob(gate_repo, canonical.encode("utf-8"))
+        mode_case(CODEX_MARKETPLACE, "120000", catalog_oid, "S1j：Codex catalog symlink mode")
+        mode_case("skills/test/.agents", "120000", catalog_oid, "S1k：末端 .agents symlink mode")
+        mode_case("skills/test/.agents", "160000", gate_clean, "S1l：末端 .agents gitlink mode")
         catalog_path = repo / CODEX_MARKETPLACE
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
         catalog["plugins"][0]["source"]["path"] = "../"
@@ -1725,7 +1748,16 @@ def fault_self_check() -> None:
 
             g("update-ref", "refs/heads/main", c_docs)
             rc, txt = run_l3("l3")
-            assert (rc == 2 and "必須指定整合前基準" in txt), f"T-R8-05 L3 缺 --from 必須拒絕：{rc}／{txt}"
+            assert (rc == 2 and "必須以 --from" in txt), f"T-R8-05 L3 缺 --from 必須拒絕：{rc}／{txt}"
+            for option in ("--cached", "--stat", "--quiet"):
+                rc, txt = run_l3("l3", "--from", option)
+                assert (rc == 2 and "不接受 Git 選項" in txt), f"T-R8-05 L3 不可把 {option} 當基準：{rc}／{txt}"
+            rc, txt = run_l3("l3", "--from", "missing-commit-reference")
+            assert (rc == 1 and "無法判定" in txt and "需要實呼" in txt), f"T-R8-05 L3 不存在的基準必須 fail closed：{rc}／{txt}"
+            orphan_tree = g("rev-parse", "HEAD^{tree}").stdout.strip()
+            orphan = git("commit-tree", orphan_tree, "-m", "unrelated L3 base", cwd=repo).stdout.strip()
+            rc, txt = run_l3("l3", "--from", orphan)
+            assert (rc == 1 and "不是 HEAD 的祖先" in txt and "需要實呼" in txt), f"T-R8-05 L3 非祖先基準必須拒絕：{rc}／{txt}"
             rc, txt = run_l3("l3", "--from", c_dist)
             assert rc == 0 and "不需要，L1+L2 足夠" in txt, f"T-R8-05 L3 正向對照（只動 docs/）：{rc}／{txt}"
             g("update-ref", "refs/heads/main", c_hook)
