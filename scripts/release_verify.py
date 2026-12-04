@@ -481,7 +481,11 @@ def main(argv: list[str]) -> int:
         print("\n".join(status(cwd)))
         return 0
     if cmd == "l3":
-        base = opt("--from", "HEAD~1")
+        base = opt("--from")
+        if not base:
+            print("[release] L3 是否必要：必須指定整合前基準 --from <REV>；不猜 HEAD~1，避免漏掉較早提交的必要實呼",
+                  file=sys.stderr)
+            return 2
         # 讀取走共同事實並看 exit code（第 8 輪審查 R8-M03）：以前 `--from` 打錯或 git 失敗時清單是空的，
         # 空清單經 l3_required 就變成「不需要實呼，L1+L2 足夠」——查不了被講成不用做，正是要禁的假綠。
         entries, cerr = R.change_set(cwd, base, "HEAD")

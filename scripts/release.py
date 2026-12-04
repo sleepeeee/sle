@@ -12,7 +12,7 @@
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
                                               # （各 worktree 共用、不進版控；工作樹下的 .sle/release-state.json 是舊路徑殘留，沒人讀）
   python scripts/release.py status            # 已提交／遠端同步／已安裝（L1）／安裝結構核驗（L2）／已實呼（L3）
-  python scripts/release.py l3 [--from REV]   # 這次變更要不要實呼（只判斷；實呼需使用者授權）
+  python scripts/release.py l3 --from REV     # 這次變更要不要實呼（只判斷；實呼需使用者授權）
   python scripts/release.py record-live HOST --evidence FILE   # 人工授權實呼後登記證據
   python scripts/release.py --self-check      # 暫存 git repo 故障注入＋歷史事故重播
 
@@ -401,7 +401,7 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
     if terr:
         out.append(f"讀不出 {rev[:7]} 的 .agents 追蹤清單：{terr}")
     else:
-        unexpected = [p for p in tracked if p.startswith(".agents/") and p != CODEX_MARKETPLACE]
+        unexpected = [p for p in tracked if ".agents" in p.split("/")[:-1] and p != CODEX_MARKETPLACE]
         if unexpected:
             out.append(f".agents/ 只能追蹤 {CODEX_MARKETPLACE}：{unexpected[:5]}")
     changed, err = changed_distributable_paths(cwd, base, rev)
@@ -438,7 +438,9 @@ def strict_json(text: str, where: str) -> dict:
                 raise ValueError(f"{where} 有重複鍵 {k}")
             seen.add(k)
         return dict(pairs)
-    return json.loads(text, object_pairs_hook=nodup)
+    def reject_constant(value):
+        raise ValueError(f"{where} 有非標準 JSON 常數 {value}")
+    return json.loads(text, object_pairs_hook=nodup, parse_constant=reject_constant)
 
 
 def same_json(a, b) -> bool:
@@ -831,6 +833,14 @@ def self_check() -> None:
         rogue_rev = gate("rev-parse", "HEAD").stdout.strip()
         assert any("只能追蹤" in p for p in tree_problems(gate_repo, rogue_rev, f"{rogue_rev}^")), \
             "S1h：強制追蹤的 .agents 殘留必須由 tree gate 擋"
+        nested_rogue = gate_repo / "skills" / "test" / ".agents" / "local.json"
+        nested_rogue.parent.mkdir(parents=True, exist_ok=True)
+        nested_rogue.write_text("{}", encoding="utf-8")
+        gate("add", "-f", "skills/test/.agents/local.json")
+        gate("commit", "-q", "-m", "force add nested agent residue")
+        nested_rev = gate("rev-parse", "HEAD").stdout.strip()
+        assert any("只能追蹤" in p for p in tree_problems(gate_repo, nested_rev, f"{nested_rev}^")), \
+            "S1i：強制追蹤的巢狀 .agents 殘留必須由 tree gate 擋"
         catalog_path = repo / CODEX_MARKETPLACE
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
         catalog["plugins"][0]["source"]["path"] = "../"
@@ -1589,6 +1599,8 @@ def land_self_check() -> None:
         assert json.loads('{"name": "sle", "name": "sle", "version": "1"}') == {"name": "sle", "version": "1"} \
             and not _dup_ok('{"name": "sle", "name": "sle"}'), \
             "T-R8-04 前提：重複鍵必須只有 strict_json 抓得到（json.loads 會自己蓋掉）"
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            assert not _dup_ok('{"value": ' + constant + '}'), f"T-R8-04：strict_json 必須拒絕非標準 JSON 常數 {constant}"
         r8_bump_case("manifest 的 mode 被改", "不准動檔案模式", inj={"mode_of": {VERSIONED[0]: "100755"}})
         r8_bump_case("布林被寫成整數", "動到 version／description 以外的欄位",
                      work_patch={"beta": True}, inj={"patch": {VERSIONED[0]: {"beta": 1}}}, ok_control=True)
@@ -1712,12 +1724,19 @@ def fault_self_check() -> None:
                 return rc, out.getvalue() + err.getvalue()
 
             g("update-ref", "refs/heads/main", c_docs)
+            rc, txt = run_l3("l3")
+            assert (rc == 2 and "必須指定整合前基準" in txt), f"T-R8-05 L3 缺 --from 必須拒絕：{rc}／{txt}"
             rc, txt = run_l3("l3", "--from", c_dist)
             assert rc == 0 and "不需要，L1+L2 足夠" in txt, f"T-R8-05 L3 正向對照（只動 docs/）：{rc}／{txt}"
             g("update-ref", "refs/heads/main", c_hook)
             rc, txt = run_l3("l3", "--from", c_docs)
             assert rc == 0 and "L3 實呼：需要" in txt and "hooks/x.json" in txt, \
                 f"T-R8-05 L3 正向對照（動到 hooks/）：要點名需要實呼的檔案：{rc}／{txt}"
+            c_market = cplumb("T-R8-05 marketplace 候選", c_hook, CODEX_MARKETPLACE, "{}\n")
+            c_market_docs = cplumb("T-R8-05 marketplace 後續文件提交", c_market, "docs/y.md", "y\n")
+            g("update-ref", "refs/heads/main", c_market_docs)
+            rc, txt = run_l3("l3", "--from", c_hook)
+            assert (rc == 0 and "L3 實呼：需要" in txt and CODEX_MARKETPLACE in txt), f"T-R8-05 L3 多提交範圍不可漏掉較早 marketplace 變更：{rc}／{txt}"
             with git_down():
                 assert getattr(release_verify.R, "git", None).__name__ == "down", \
                     "T-R8-05 L3：注入沒套到 release_verify 用的 release 副本（這關的綠是假的）"
