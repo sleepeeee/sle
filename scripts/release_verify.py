@@ -55,7 +55,7 @@ def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
 MCP_FILE = ".mcp.json"
 
 
-def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None) -> list[str]:
+def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None, host: str | None = None) -> list[str]:
     """L1 逐檔比對要看的來源檔清單。
 
     來源清單讀不出來就丟例外：把「查不了」當成「來源裡沒這些檔」，L1 會綠給你看（第 8 輪審查 R8-M03）。
@@ -76,6 +76,8 @@ def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None)
     if err:
         raise RuntimeError(f"{err}；讀不出來源清單就不做 L1 判定")
     out = [n for n in names if R.DIST_RE.match(n) or n in TOP_FILES]
+    if host in ("claude", "codex") and R.CODEX_MARKETPLACE in names:
+        out.append(R.CODEX_MARKETPLACE)
     if install_root is not None and MCP_FILE in names and (install_root / MCP_FILE).is_file():
         out.append(MCP_FILE)
     return sorted(out)
@@ -92,7 +94,7 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
         return {"status": "absent", **res, "detail": f"{root} 不存在"}
     over = OVERRIDES.get(host, {})
     try:
-        wanted = source_files(cwd, rev, install_root=root)
+        wanted = source_files(cwd, rev, install_root=root, host=host)
     except RuntimeError as e:
         return {"status": "fail", **res, "detail": str(e)}
     for rel in wanted:
@@ -115,7 +117,17 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
         got = tgt.read_bytes()
         if got != src:
             (res["eol_only"] if got.replace(b"\r\n", b"\n") == src.replace(b"\r\n", b"\n") else res["diff"]).append(rel)
-    res["junk"] = [j for j in JUNK_TOP if (root / j).exists()]
+    res["junk"] = []
+    for j in JUNK_TOP:
+        p = root / j
+        if not p.exists():
+            continue
+        if j == ".agents" and host in ("claude", "codex"):
+            allowed = {"plugins", f"plugins/{R.CODEX_MARKETPLACE.rsplit('/', 1)[-1]}"}
+            found = {x.relative_to(p).as_posix() for x in p.rglob("*")}
+            if (p / "plugins" / "marketplace.json").is_file() and found <= allowed:
+                continue
+        res["junk"].append(j)
     # 供應鏈溯源：宿主副本裡有「來源 commit 沒有」的原始碼檔＝未發布程式正在被載入（directory-source 整目錄複製工作樹會夾帶未追蹤檔）
     tracked_list, terr = R.gz_ok("ls-tree", "-r", "--name-only", rev, cwd=cwd)
     if terr:  # 來源追蹤清單讀不出來時，extra 檢查會把來源自己的檔唸成「宿主夾帶」，或反過來放過真的夾帶
@@ -557,13 +569,32 @@ def self_check() -> None:
                 tf.extractall(root)
             if h in OVERRIDES:  # 模擬 staging：hooks/hooks.json 換成 gemini 版
                 shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
+                shutil.rmtree(root / ".agents", ignore_errors=True)  # staging 不包含 Codex 專用 marketplace catalog
+        roots = host_roots(version, home, local)
         run = lambda **k: run_verify(cwd, "all", list(HOSTS), k.get("retry", False), home, local)  # noqa: E731
         r = run()
         assert all(v["status"] == "ok" for h, hr in r.items() if h not in ("source", "_meta") for v in hr.values()), f"V1 乾淨安裝應全過：{r}"
+        codex_catalog = R.CODEX_MARKETPLACE
+        assert codex_catalog in source_files(cwd, "HEAD", install_root=roots["codex"], host="codex"), \
+            "V1c Codex 安裝副本必須比對 marketplace catalog"
+        assert codex_catalog not in source_files(cwd, "HEAD", install_root=roots["agy"], host="agy"), \
+            "V1c Gemini／AGY 安裝副本不應要求 Codex marketplace catalog"
+        assert ".agents" not in l1("codex", roots["codex"], cwd, version)["junk"], \
+            "V1c Codex 正式 marketplace catalog 不得被誤列成殘留"
+        (roots["codex"] / codex_catalog).write_text("{}", encoding="utf-8")
+        changed_catalog = l1("codex", roots["codex"], cwd, version)
+        assert changed_catalog["status"] == "fail" and codex_catalog in changed_catalog["diff"], \
+            "V1c Codex marketplace catalog 被改必須讓 L1 失敗"
+        (roots["codex"] / codex_catalog).write_bytes(R.git_blob(cwd, f"HEAD:{codex_catalog}")[0])
+        (roots["codex"] / codex_catalog).unlink()
+        missing_catalog = l1("codex", roots["codex"], cwd, version)
+        assert missing_catalog["status"] == "fail" and codex_catalog in missing_catalog["missing"], \
+            "V1c Codex marketplace catalog 缺檔必須讓 L1 失敗"
+        (roots["codex"] / codex_catalog).parent.mkdir(parents=True, exist_ok=True)
+        (roots["codex"] / codex_catalog).write_bytes(R.git_blob(cwd, f"HEAD:{codex_catalog}")[0])
         # V1b 只守「run_verify 有沒有把來源長度契約原樣帶出來」（不另立輸出欄位）；rev 該不該是 HEAD 由 V12 守，別把這裡當成覆蓋
         src = length_contract_problems(cwd, rev="HEAD")
         assert r["source"]["length"]["status"] == ("fail" if src else "ok") and r["source"]["length"]["problems"] == src, f"V1b run_verify 要彙報來源樹長度契約：{r.get('source')}"
-        roots = host_roots(version, home, local)
         (roots["codex"] / "scripts/council.py").write_text("# 被改\n", encoding="utf-8")        # diff
         (roots["claude"] / "skills/ship/SKILL.md").unlink()                                       # 缺檔
         (roots["agy"] / "hooks.json").write_text("{}", encoding="utf-8")                          # hook 沒註冊
@@ -665,6 +696,7 @@ def self_check() -> None:
                     tf.extractall(root)
                 if h in OVERRIDES:
                     shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
+                    shutil.rmtree(root / ".agents", ignore_errors=True)
 
         def cli():
             buf = io.StringIO()

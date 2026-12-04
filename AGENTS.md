@@ -5,7 +5,7 @@
 - `C:\sle` 是可分發 plugin 的 source SSOT：`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/` 與四宿主 manifest 都在此維護。
 - `C:\sle_speace` 才是 SLE dogfood 的規格、變更與研究資料 SSOT；不要把 spec/change 或目標專案的 runtime 產物寫回本 repo。
 - 本 repo **不應該存在 `.rsx/`**。它一旦出現，代表某次呼叫把治理/執行期狀態寫錯地方了（見下方 `--cwd` 鐵則），應直接 `trash C:/sle/.rsx` 清掉，而不是留著或提交。`.gitignore` 只保證它不進 git，不代表它可以存在。
-- 同理，`.claude/`、`.agents/`（Codex marketplace 正本 `.agents/plugins/marketplace.json` 除外）、`.codex/`、`.playwright-mcp/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體（**清之前照下方收尾鐵則先查 `git worktree list`**，有活動 worktree 就整個留著）；本體維護四份宿主 manifest 與 Claude/Codex marketplace catalog。
+- 同理，`.claude/`、`.agents/`（只允許追蹤 Codex marketplace 正本 `.agents/plugins/marketplace.json`）、`.codex/`、`.playwright-mcp/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體（**清之前照下方收尾鐵則先查 `git worktree list`**，有活動 worktree 就整個留著）；本體維護四份宿主 manifest 與 Claude/Codex marketplace catalog。
 
 ## dogfood 呼叫 council.py 的 `--cwd` 鐵則
 
@@ -66,4 +66,4 @@ Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀
 
 - 不提交 plugin cache、`.env`、token、hook log、`.rsx/run/` 或其他生成物；Gemini 的 source 不可直接 link，必須依 `hooks/README.md` 的 staging 邊界驗證。
 - 開始前查看 `git status --short`，保留他人 dirty-tree 變更；完成前重讀修改檔並執行 `git diff --check`。
-- 收尾另外掃一次頂層 `ls -a`：`.rsx/`、`.claude/`、`.agents/`、`.codex/`、`__pycache__/` 都已被 ignore，**`git status` 乾淨不代表工作樹乾淨**——這幾個目錄只有肉眼掃頂層才看得到，發現就 `trash` 掉。**`trash` 前一律先跑 `git worktree list`**：`C:/sle/.claude/worktrees/` 底下掛著活動 worktree（`git branch -vv` 帶 `+` 前綴的分支就是）時，整個 `.claude/` 要留著，刪了會連那個 session 的工作一起毀掉（2026-10-25 實測）。
+- 收尾另外掃一次頂層 `ls -a`：`.rsx/`、`.claude/`、`.codex/`、`__pycache__/` 都已被 ignore，**`git status` 乾淨不代表工作樹乾淨**——這幾個目錄只有肉眼掃頂層才看得到，發現就 `trash` 掉。`.agents/` 是例外：保留來源檔 `.agents/plugins/marketplace.json`，其他殘留仍照清理規則處理。**`trash` 前一律先跑 `git worktree list`**：`C:/sle/.claude/worktrees/` 底下掛著活動 worktree（`git branch -vv` 帶 `+` 前綴的分支就是）時，整個 `.claude/` 要留著，刪了會連那個 session 的工作一起毀掉（2026-10-25 實測）。

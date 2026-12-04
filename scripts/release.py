@@ -256,6 +256,35 @@ def read_json(rel: str, cwd: Path, rev: str | None) -> dict:
     return json.loads(r.stdout)
 
 
+def codex_catalog_problems(data: object) -> list[str]:
+    if not isinstance(data, dict) or data.get("name") != "sle":
+        return ["頂層 name 必須是 sle"]
+    interface = data.get("interface")
+    if not isinstance(interface, dict) or interface.get("displayName") != "SLE":
+        return ["interface.displayName 必須是 SLE"]
+    plugins = data.get("plugins")
+    if not isinstance(plugins, list) or len(plugins) != 1 or not isinstance(plugins[0], dict):
+        return ["plugins 必須只包含一個 sle 項目"]
+    plugin = plugins[0]
+    problems = []
+    if plugin.get("name") != "sle":
+        problems.append("plugins[0].name 必須是 sle")
+    source = plugin.get("source")
+    if not isinstance(source, dict):
+        problems.append("plugins[0].source 必須是 object")
+    else:
+        if source.get("source") != "local":
+            problems.append("plugins[0].source.source 必須是 local")
+        if source.get("path") != "./":
+            problems.append('plugins[0].source.path 必須是 "./"')
+    policy = plugin.get("policy")
+    if not isinstance(policy, dict) or policy.get("installation") != "AVAILABLE" or policy.get("authentication") != "ON_INSTALL":
+        problems.append("plugins[0].policy 必須是 AVAILABLE／ON_INSTALL")
+    if plugin.get("category") != "Productivity":
+        problems.append("plugins[0].category 必須是 Productivity")
+    return problems
+
+
 def vtuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in v.split("."))
 
@@ -298,6 +327,11 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
             if d != describe(version):
                 out.append(f"{rel} 的 description 不是 release.py 生成的值（請跑 `python scripts/release.py bump`）")
                 break
+    try:
+        catalog = read_json(CODEX_MARKETPLACE, cwd, src)
+        out.extend(f"{CODEX_MARKETPLACE}：{p}" for p in codex_catalog_problems(catalog))
+    except (OSError, ValueError, SystemExit) as e:
+        out.append(f"{CODEX_MARKETPLACE} 讀取失敗：{type(e).__name__}: {str(e)[:120]}")
     # 工作樹／index 的狀態讀不出來就明講，不能默默當成「沒改分發檔所以版號不用動」（第 8 輪審查 R8-M03）。
     diff, e1 = gz_ok("diff", "--cached" if staged else "HEAD", "--name-only", "--no-renames", cwd=cwd)
     if e1:
@@ -345,6 +379,11 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
     for rel in VERSIONED + (MARKETPLACE,):
         if any(d != describe(version) for d in descriptions(rel, read_json(rel, cwd, rev))):
             out.append(f"{rel} 的 description 不是 release.py 生成的值")
+    try:
+        catalog = read_json(CODEX_MARKETPLACE, cwd, rev)
+        out.extend(f"{CODEX_MARKETPLACE}：{p}" for p in codex_catalog_problems(catalog))
+    except (OSError, ValueError, SystemExit) as e:
+        out.append(f"{CODEX_MARKETPLACE} 讀取失敗：{type(e).__name__}: {str(e)[:120]}")
     changed, err = changed_distributable_paths(cwd, base, rev)
     if err:
         out.append(f"讀不出 base..rev 的可分發變更集合：{err}（查不了就是查不了，不放行）")
@@ -724,9 +763,29 @@ def self_check() -> None:
         for rel in VERSIONED:
             (repo / rel).write_text(json.dumps({"name": "sle", "version": "0.1.0", "description": describe("0.1.0")}), encoding="utf-8")
         (repo / MARKETPLACE).write_text(json.dumps({"description": describe("0.1.0"), "plugins": [{"description": describe("0.1.0")}]}), encoding="utf-8")
+        (repo / CODEX_MARKETPLACE).parent.mkdir(parents=True)
+        (repo / CODEX_MARKETPLACE).write_text(json.dumps({"name": "sle", "interface": {"displayName": "SLE"},
+            "plugins": [{"name": "sle", "source": {"source": "local", "path": "./"},
+                         "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                         "category": "Productivity"}]}), encoding="utf-8")
         (repo / "skills/a.md").write_text("a", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "-m", "init")
         assert problems(repo) == [], f"S1：乾淨基線不該報錯：{problems(repo)}"
+        catalog_path = repo / CODEX_MARKETPLACE
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        catalog["plugins"][0]["source"]["path"] = "../"
+        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        assert any("source.path" in p for p in problems(repo)), "S1b：Codex marketplace 越界路徑必須擋"
+        catalog["plugins"][0]["source"]["path"] = "./"
+        catalog["plugins"][0]["name"] = "other"
+        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        assert any("plugins[0].name" in p for p in problems(repo)), "S1c：Codex marketplace plugin 名稱錯誤必須擋"
+        catalog["plugins"][0]["name"] = "sle"
+        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        catalog_path.unlink()
+        assert any(CODEX_MARKETPLACE in p for p in problems(repo)), "S1d：Codex marketplace 缺檔必須擋"
+        catalog_path.parent.mkdir(parents=True, exist_ok=True)
+        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
         (repo / "skills/a.md").write_text("b", encoding="utf-8")
         assert any("未高於 HEAD" in p for p in problems(repo)), "S2：改可分發檔沒升版必須擋"
         (repo / "README.md").write_text("doc", encoding="utf-8")
@@ -815,6 +874,11 @@ def _mkrepo(tmp: str, name: str = "main") -> Path:
     for rel in VERSIONED:
         (repo / rel).write_text(json.dumps({"name": "sle", "version": "0.1.0", "description": describe("0.1.0")}), encoding="utf-8")
     (repo / MARKETPLACE).write_text(json.dumps({"description": describe("0.1.0"), "plugins": [{"description": describe("0.1.0")}]}), encoding="utf-8")
+    codex_marketplace = {"name": "sle", "interface": {"displayName": "SLE"}, "plugins": [{
+        "name": "sle", "source": {"source": "local", "path": "./"},
+        "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}, "category": "Productivity"}]}
+    (repo / CODEX_MARKETPLACE).parent.mkdir(parents=True)
+    (repo / CODEX_MARKETPLACE).write_text(json.dumps(codex_marketplace), encoding="utf-8")
     (repo / "skills/a.md").write_text("a", encoding="utf-8")
     for rel, body in _min_skill_files().items():
         (repo / rel).parent.mkdir(exist_ok=True)

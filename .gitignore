@@ -6,7 +6,7 @@ __pycache__/
 # dogfood 治理污染（council --cwd 誤指本 repo 時會寫入；治理產物應落 C:/sle_speace）
 .rsx/
 
-# 本機 agent 工作目錄（worktree、local settings）；本體只維護 .claude-plugin/ 與 .codex-plugin/
+# 本機 agent 工作目錄（worktree、local settings）；例外只有 Codex marketplace catalog
 .claude/
 .agents/
 !.agents/
