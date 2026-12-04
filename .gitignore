@@ -10,6 +10,8 @@ __pycache__/
 .claude/
 .agents/
 !.agents/
+.agents/*
 !.agents/plugins/
+.agents/plugins/*
 !.agents/plugins/marketplace.json
 .codex/
