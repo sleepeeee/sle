@@ -256,6 +256,19 @@ def read_json(rel: str, cwd: Path, rev: str | None) -> dict:
     return json.loads(r.stdout)
 
 
+def read_codex_catalog(cwd: Path, rev: str | None) -> dict:
+    """Codex catalog 在工作樹、index 或 commit 都用 strict_json，拒絕重複鍵。"""
+    if rev is None:
+        text = (cwd / CODEX_MARKETPLACE).read_text(encoding="utf-8")
+    else:
+        spec = f":{CODEX_MARKETPLACE}" if rev == "" else f"{rev}:{CODEX_MARKETPLACE}"
+        r = git("show", spec, cwd=cwd)
+        if r.returncode != 0:
+            raise SystemExit(f"[release] 讀不到 {spec}：{r.stderr.strip()}")
+        text = r.stdout
+    return strict_json(text, CODEX_MARKETPLACE)
+
+
 def codex_catalog_problems(data: object) -> list[str]:
     if not isinstance(data, dict) or data.get("name") != "sle":
         return ["頂層 name 必須是 sle"]
@@ -328,7 +341,7 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
                 out.append(f"{rel} 的 description 不是 release.py 生成的值（請跑 `python scripts/release.py bump`）")
                 break
     try:
-        catalog = read_json(CODEX_MARKETPLACE, cwd, src)
+        catalog = read_codex_catalog(cwd, src)
         out.extend(f"{CODEX_MARKETPLACE}：{p}" for p in codex_catalog_problems(catalog))
     except (OSError, ValueError, SystemExit) as e:
         out.append(f"{CODEX_MARKETPLACE} 讀取失敗：{type(e).__name__}: {str(e)[:120]}")
@@ -380,10 +393,17 @@ def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
         if any(d != describe(version) for d in descriptions(rel, read_json(rel, cwd, rev))):
             out.append(f"{rel} 的 description 不是 release.py 生成的值")
     try:
-        catalog = read_json(CODEX_MARKETPLACE, cwd, rev)
+        catalog = read_codex_catalog(cwd, rev)
         out.extend(f"{CODEX_MARKETPLACE}：{p}" for p in codex_catalog_problems(catalog))
     except (OSError, ValueError, SystemExit) as e:
         out.append(f"{CODEX_MARKETPLACE} 讀取失敗：{type(e).__name__}: {str(e)[:120]}")
+    tracked, terr = gz_ok("ls-tree", "-r", "--name-only", rev, cwd=cwd)
+    if terr:
+        out.append(f"讀不出 {rev[:7]} 的 .agents 追蹤清單：{terr}")
+    else:
+        unexpected = [p for p in tracked if p.startswith(".agents/") and p != CODEX_MARKETPLACE]
+        if unexpected:
+            out.append(f".agents/ 只能追蹤 {CODEX_MARKETPLACE}：{unexpected[:5]}")
     changed, err = changed_distributable_paths(cwd, base, rev)
     if err:
         out.append(f"讀不出 base..rev 的可分發變更集合：{err}（查不了就是查不了，不放行）")
@@ -759,6 +779,7 @@ def self_check() -> None:
         repo = Path(tmp)
         g = lambda *a: git(*a, cwd=repo)  # noqa: E731
         g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
+        (repo / ".gitignore").write_bytes((ROOT / ".gitignore").read_bytes())
         (repo / ".claude-plugin").mkdir(); (repo / ".codex-plugin").mkdir(); (repo / "skills").mkdir()
         for rel in VERSIONED:
             (repo / rel).write_text(json.dumps({"name": "sle", "version": "0.1.0", "description": describe("0.1.0")}), encoding="utf-8")
@@ -771,6 +792,45 @@ def self_check() -> None:
         (repo / "skills/a.md").write_text("a", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "-m", "init")
         assert problems(repo) == [], f"S1：乾淨基線不該報錯：{problems(repo)}"
+        for rel, ignored in ((CODEX_MARKETPLACE, False), (".agents/local.json", True),
+                             ("skills/test/.agents/local.json", True),
+                             ("scripts/.agents/plugins/marketplace.json", True)):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if not p.exists():
+                p.write_text("{}", encoding="utf-8")
+            checked = g("check-ignore", "--no-index", "--quiet", rel)
+            assert (checked.returncode == 0) == ignored, f"S1a：.gitignore 對 {rel} 判定錯誤"
+        gate_repo = _mkrepo(tmp, "catalog-gates")
+        gate = lambda *a: git(*a, cwd=gate_repo)  # noqa: E731
+        dup_path = gate_repo / CODEX_MARKETPLACE
+        canonical = dup_path.read_text(encoding="utf-8")
+        duplicate = canonical.replace('"name": "sle"', '"name": "other", "name": "sle"', 1)
+        dup_path.write_text(duplicate, encoding="utf-8")
+        assert any("重複鍵" in p for p in problems(gate_repo)), "S1e：工作樹 catalog 重複鍵必須擋"
+        gate("add", CODEX_MARKETPLACE)
+        assert any("重複鍵" in p for p in problems(gate_repo, staged=True)), "S1f：index catalog 重複鍵必須擋"
+        gate("commit", "-q", "-m", "duplicate catalog key")
+        bad_rev = gate("rev-parse", "HEAD").stdout.strip()
+        assert any("重複鍵" in p for p in tree_problems(gate_repo, bad_rev, f"{bad_rev}^")), \
+            "S1g：commit catalog 重複鍵必須擋"
+        for key, replacement in (( '"source": "local"', '"source": "other", "source": "local"'),
+                                 ('"path": "./"', '"path": "../", "path": "./"')):
+            raw = canonical.replace(key, replacement, 1)
+            try:
+                strict_json(raw, CODEX_MARKETPLACE)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"S1g：catalog parser 應拒絕重複／歧義鍵 {key}")
+        rogue = gate_repo / ".agents" / "local.json"
+        rogue.parent.mkdir(parents=True, exist_ok=True)
+        rogue.write_text("{}", encoding="utf-8")
+        gate("add", "-f", ".agents/local.json")
+        gate("commit", "-q", "-m", "force add agent residue")
+        rogue_rev = gate("rev-parse", "HEAD").stdout.strip()
+        assert any("只能追蹤" in p for p in tree_problems(gate_repo, rogue_rev, f"{rogue_rev}^")), \
+            "S1h：強制追蹤的 .agents 殘留必須由 tree gate 擋"
         catalog_path = repo / CODEX_MARKETPLACE
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
         catalog["plugins"][0]["source"]["path"] = "../"
@@ -819,7 +879,7 @@ def self_check() -> None:
         assert any("description" in p for p in problems(repo)), "S6：marketplace plugins[0] 描述漂移必須擋"
         bump(repo)
         # S7 pre-commit 實際擋下：未升版的分發檔提交被拒、升版後放行；--only 路徑提交也走同一道
-        (repo / "scripts").mkdir()
+        (repo / "scripts").mkdir(exist_ok=True)
         (repo / "scripts/release.py").write_text(Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")
         g("add", "--", "scripts/release.py", *VERSIONED, MARKETPLACE)
         g("commit", "-q", "-m", "release", "--no-verify")

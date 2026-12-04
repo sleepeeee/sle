@@ -9,9 +9,9 @@ __pycache__/
 # 本機 agent 工作目錄（worktree、local settings）；例外只有 Codex marketplace catalog
 .claude/
 .agents/
-!.agents/
-.agents/*
-!.agents/plugins/
-.agents/plugins/*
-!.agents/plugins/marketplace.json
+!/.agents/
+/.agents/*
+!/.agents/plugins/
+/.agents/plugins/*
+!/.agents/plugins/marketplace.json
 .codex/

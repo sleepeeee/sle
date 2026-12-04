@@ -12,7 +12,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 ## 結構
 
-`skills/`（技能）、`scripts/`、`hooks/`、`prompts/`、`templates/`，加四宿主 manifest（`.claude-plugin/`、`.codex-plugin/`、`gemini-extension.json`、根 `plugin.json`）。檔案清單看檔案系統，不在這裡抄。
+`skills/`（技能）、`scripts/`、`hooks/`、`prompts/`、`templates/`，四宿主 manifest（`.claude-plugin/`、`.codex-plugin/`、`gemini-extension.json`、根 `plugin.json`），以及 Claude/Codex marketplace catalog（`.claude-plugin/marketplace.json`、`.agents/plugins/marketplace.json`）。檔案清單看檔案系統，不在這裡抄。
 
 `/sle:init` 會建立/保留 `AGENTS.md`，並讓 `CLAUDE.md` 匯入 `@AGENTS.md`；兩個宿主因此共用同一份專案規則。它也會建 `.rsx/` 5 個子目錄：`knowledge/` `decisions/` `findings/` `notes/` + `drift-hunts/`（每次漂移盤點一檔）。`notes/` 拆三檔（**契約 v0.1**）：`status.md`（當前狀態 marker、AI 主動載入）+ `log.md`（工作日誌 prepend、不主動載入、按需 grep）+ `BACKLOG.md`（5 區待辦）。Handoff（換視窗交接）= AI 把當下 session 精華塞 status.md「交接補充」段，MUST NOT 寫入 MISSION；內容依性質分流，不另建交接資料夾；交接內容 SHALL 自足（引用問題／結論／待辦／警告寫全文，MUST NOT 只寫「有 N 個問題」類代稱）；新視窗讀 status.md 即接續。drift-hunt 同一 change 多輪報告另寫 `.rsx/drift-hunts/<change-name>-INDEX.md`，只增不改。實驗目錄根目錄只允許正式 EXP、`probe-<slug>`、`shared/`、README 與工具鏈豁免；`.rsx/` 根目錄白名單由 drift-hunt 契約掃描。
 
@@ -32,14 +32,7 @@ codex plugin marketplace add sleepeeee/sle
 codex plugin add sle@sle
 ```
 
-既有安裝先更新 marketplace 再更新外掛：
-
-```bash
-codex plugin marketplace upgrade sle
-codex plugin add sle@sle
-```
-
-若使用非預設分支，marketplace 命令加上 `--ref <分支>`。
+既有安裝的更新方式（GitHub 或本機 marketplace）見 [RELEASE.md](RELEASE.md)。首次註冊非預設 GitHub 分支時，marketplace add 使用 `--ref <分支>`；後續 upgrade 沿用已註冊的 ref。
 
 裝完重啟 session（或 `/reload-plugins`）。**新專案先 `/sle:init`** 建 `.rsx/`，再 `/sle:explore`。
 （已有 `.rsx/`——例如 srsx 建的——可直接 `/sle:explore`。）
