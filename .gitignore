@@ -9,4 +9,7 @@ __pycache__/
 # 本機 agent 工作目錄（worktree、local settings）；本體只維護 .claude-plugin/ 與 .codex-plugin/
 .claude/
 .agents/
+!.agents/
+!.agents/plugins/
+!.agents/plugins/marketplace.json
 .codex/

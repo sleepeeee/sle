@@ -25,6 +25,15 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 /plugin install sle@sle
 ```
 
+Codex CLI（GitHub 儲存庫安裝）：
+
+```bash
+codex plugin marketplace add <GitHub-擁有者>/<儲存庫>
+codex plugin add sle@sle
+```
+
+若使用非預設分支，在 marketplace 命令加上 `--ref <分支>`。
+
 裝完重啟 session（或 `/reload-plugins`）。**新專案先 `/sle:init`** 建 `.rsx/`，再 `/sle:explore`。
 （已有 `.rsx/`——例如 srsx 建的——可直接 `/sle:explore`。）
 

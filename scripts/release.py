@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 VERSIONED = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-extension.json", "plugin.json")
 MARKETPLACE = ".claude-plugin/marketplace.json"
+CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
 # 改這些路徑就是改了會分發給宿主的內容；宿主拿版號當快取鍵，沒升版就拉不到（F117）。
 DIST_RE = re.compile(r"^((skills|scripts|hooks|prompts|templates|commands|agents)/|hooks\.json$)")
 SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，網頁 ChatGPT 席位依政策派發）、連帶影響掃描（drift-hunt）、"
@@ -43,7 +44,7 @@ SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，多席獨立審
 # 四份 manifest、marketplace 與 .mcp.json 也會被宿主載入，所以同屬「可分發變更」（第 7 輪審查 R7-C01：
 # 以前 land 只比 DIST_RE、pre-push 比的是寬集合，於是「只改 manifest」或「把腳本改名搬出 skills/」
 # 讓 land 認為沒動分發檔、不要求審查釘，而 pre-push 那邊才算它——同一件事兩套判準遲早漂）。
-DIST_EXTRA = VERSIONED + (MARKETPLACE, ".mcp.json")
+DIST_EXTRA = VERSIONED + (MARKETPLACE, CODEX_MARKETPLACE, ".mcp.json")
 
 
 def is_distributable(path: str) -> bool:
