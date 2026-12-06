@@ -261,12 +261,9 @@ def _drift_inventory(project: Path, kind: str, files: dict) -> str | None:
     return str(inventories[0])
 
 
-def _check_initial_input_versions(run: Path, start: dict, manifest: dict) -> None:
-    mismatched = [Path(name).name for name, digest in start["initial_evidence_manifest"].items()
-                  if name in manifest and manifest[name] != digest
-                  and ledger._v2_live_initial_paths(run, [Path(name)])]
-    if mismatched:
-        raise SystemExit("送出的作業檔與起帳版本不符，請傳具原雜湊的定版副本：" + "、".join(mismatched))
+def _check_initial_input_versions(start: dict, manifest: dict) -> None:
+    if problem := ledger._v2_initial_input_problem(start, manifest):
+        raise SystemExit(problem)
 
 
 def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
@@ -300,7 +297,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
             raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
-    _check_initial_input_versions(run, start, manifest)
+    _check_initial_input_versions(start, manifest)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
     exposed += _exposed_in_text(led, _evidence_text(manifest))
@@ -542,7 +539,7 @@ def from_host_agent(a) -> dict:
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
-    _check_initial_input_versions(a.run, start, manifest)
+    _check_initial_input_versions(start, manifest)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
     exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
@@ -648,7 +645,7 @@ def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, messag
     sent, messages = _web_inputs(state_path, state)
     if any(name in sent and sent[name] != digest for name, digest in inputs.items()):
         raise SystemExit("補件不能改用同一路徑的不同版本")
-    _check_initial_input_versions(run, start, {**sent, **inputs})
+    _check_initial_input_versions(start, {**sent, **inputs})
     _drift_inventory(project, kind, {**sent, **inputs})
     if _exposed_in_text(led, _evidence_text([*sent, *messages, *inputs]) + "\n" + message):
         raise SystemExit("補件含他席報告，不能送給獨立盲審席")
@@ -703,7 +700,7 @@ def from_log(a) -> dict:
     if reply is None:
         raise SystemExit(f"--report 不是來源列 reply_id={reply_id!r} 的回程原文（同一派發的其他回程不算）")
     sent, messages = _web_inputs(state_path, state, reply=reply)
-    _check_initial_input_versions(a.run, start, sent)
+    _check_initial_input_versions(start, sent)
     unsent = [p for p in manifest if sent.get(p) != manifest[p]]
     if unsent:
         raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")

@@ -412,6 +412,8 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
         else:
             if event.get("evidence_manifest_sha256") != _v2_manifest_digest(manifest):
                 problems.append(f"{label}: evidence manifest digest 不符")
+            if problem := _v2_initial_input_problem(start, manifest):
+                problems.append(f"{label}: {problem}")
             for name, digest in manifest.items():
                 path = Path(name)
                 try:
@@ -777,6 +779,38 @@ def _v2_initial_snapshot(run: Path, path: Path, digest: str) -> Path | None:
     snapshot = directory / f"{digest}{path.suffix}"
     if snapshot.resolve() == snapshot and snapshot.is_file() and _sha(snapshot) == digest:
         return snapshot
+    return None
+
+
+def _v2_initial_input_problem(start: dict, manifest: dict) -> str | None:
+    def file_id(path: Path) -> tuple[int, int] | None:
+        try:
+            info = path.stat()
+        except OSError:
+            return None  # 原件缺失時，原雜湊的獨立副本仍由起帳檢查驗證
+        return (info.st_dev, info.st_ino) if info.st_ino else None
+
+    locked = {}
+    locked_files = {}
+    for name, digest in start["initial_evidence_manifest"].items():
+        try:
+            path = Path(name).resolve()
+        except (OSError, RuntimeError):
+            return f"無法核對起帳證據路徑：{name}"
+        locked[path] = digest
+        if identity := file_id(path):
+            locked_files.setdefault(identity, set()).add(digest)
+    mismatched = []
+    for name, digest in manifest.items():
+        try:
+            path = Path(name).resolve()
+        except (OSError, RuntimeError):
+            return f"無法核對送出的證據路徑：{name}"
+        expected = locked_files.get(file_id(path), {digest})
+        if locked.get(path, digest) != digest or expected != {digest}:
+            mismatched.append(path.name)
+    if mismatched:
+        return "送出的證據與起帳版本不符，請傳具原雜湊的定版副本：" + "、".join(mismatched)
     return None
 
 
@@ -2158,6 +2192,34 @@ def _self_check() -> int:
         saved.write_bytes(original)
         assert not _v2_initial_evidence_problems(run, old_start)
         assert (run / "ledger.jsonl").read_bytes() == before
+        upgrade = run.with_name("resume-from-legacy")
+        old_start["initial_manifest_digest"] = _v2_manifest_digest(old_start["initial_evidence_manifest"])
+        _append(upgrade, old_start)
+        old_seat = next(r for r in parsed if r["event"] == "direct-seat" and r["seat_id"] == "school-agent")
+        artifact = json.loads(Path(old_seat["runtime_artifact"]).read_text(encoding="utf-8"))
+        artifact["evidence_manifest"] = {str(live_notes): _sha(live_notes)}
+        artifact["evidence_manifest_sha256"] = _v2_manifest_digest(artifact["evidence_manifest"])
+        bad = Path(old_seat["runtime_artifact"]).with_name("legacy-h1.json")
+        bad.write_text(json.dumps(artifact), encoding="utf-8")
+        previous = (upgrade / "ledger.jsonl").read_bytes()
+        assert main(["record-seat", "--run", str(upgrade), "--artifact", str(bad)]) == 2
+        assert (upgrade / "ledger.jsonl").read_bytes() == previous, "升級後拒絕舊 H1 憑據不得寫帳"
+        subdir = live_notes.with_name("path-alias")
+        subdir.mkdir()
+        hardlink = live_notes.with_name("hardlink.md")
+        os.link(live_notes, hardlink)
+        for alias in (subdir / ".." / live_notes.name, hardlink):
+            assert _v2_initial_input_problem(old_start, {str(alias): _sha(alias)})
+        historical = {**old_seat, "evidence_manifest": artifact["evidence_manifest"],
+                      "evidence_manifest_sha256": artifact["evidence_manifest_sha256"],
+                      "runtime_artifact": str(bad), "runtime_artifact_sha256": _sha(bad)}
+        assert any("與起帳版本不符" in p for p in _v2_seat_problems(upgrade, old_start, [historical]))
+        artifact["evidence_manifest"] = {str(saved): _sha(saved)}
+        artifact["evidence_manifest_sha256"] = _v2_manifest_digest(artifact["evidence_manifest"])
+        valid = bad.with_name("legacy-h0.json")
+        valid.write_text(json.dumps(artifact), encoding="utf-8")
+        assert main(["record-seat", "--run", str(upgrade), "--artifact", str(valid)]) == 0
+        assert not _v2_seat_problems(upgrade, old_start, _ledger(upgrade)[1:])
         unlisted = dict(next(r for r in parsed if r["event"] == "direct-seat"), model_family="mistral")
         assert any("不在 admission 宣告的合格清單" in p for p in _v2_seat_problems(run, start_event, [unlisted])), \
             "席位的 (source, model_family) 必須在 admission 宣告的合格清單內（不能憑空自稱）"
@@ -7035,6 +7097,13 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
                 if artifact.get("policy_digest") != start.get("policy_digest"):
                     print("[record-seat 拒絕] artifact policy digest 與 start lock 不符。", file=sys.stderr)
+                    return 2
+                manifest = artifact["evidence_manifest"]
+                if not isinstance(manifest, dict) or not manifest:
+                    print("[record-seat 拒絕] evidence manifest 缺失。", file=sys.stderr)
+                    return 2
+                if problem := _v2_initial_input_problem(start, manifest):
+                    print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
                     return 2
                 if _runtime_source_event(council_root, artifact) is None:
                     print("[record-seat 拒絕] source_event_id 未連回相同派發／回程的 Council runtime log。", file=sys.stderr)
