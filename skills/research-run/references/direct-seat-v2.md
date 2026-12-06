@@ -4,7 +4,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 ## 流程
 
-工具路徑從本文件所在的外掛副本解析。Windows PowerShell 可執行 `pwsh -File <外掛>/scripts/research_run.ps1 direct-seat|ledger|wait|policy ...`，以原生 Python 啟動並保留目前的專案目錄；其他 shell 用 `python3 <外掛>/scripts/<工具>.py`。
+工具路徑從本文件所在的外掛副本解析。Windows 可執行 `powershell.exe -File <外掛>/scripts/research_run.ps1 direct-seat|ledger|wait|policy ...`，已安裝 PowerShell 7 也可用 `pwsh -File`。啟動器使用原生 Python 並保留專案目錄。其他 shell 用 `python3 <外掛>/scripts/<工具>.py`。
 
 1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --profile school-agent --profile chatgpt-web …`：依登記表做非推論探測，只把探測過的 profile 寫進 admission 合格清單（`start --admission-artifact` 用它）。
 2. 獨立子代理：`direct_seat.py run --cwd … --run <帳本目錄> --profile school-agent --kind muse|review|drift --stage design|conclusion|close --prompt-file P --evidence F…`。真的跑一次獨立進程（學校 LLM `cc-sh -p`，唯讀工具）；prompt 會被強制附上「報告尾端必須有結構化 findings JSON」；finding 只從報告本身解析，沒有任何旗標可宣告「沒有 finding」。

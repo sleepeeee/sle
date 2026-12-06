@@ -261,6 +261,14 @@ def _drift_inventory(project: Path, kind: str, files: dict) -> str | None:
     return str(inventories[0])
 
 
+def _check_initial_input_versions(run: Path, start: dict, manifest: dict) -> None:
+    mismatched = [Path(name).name for name, digest in start["initial_evidence_manifest"].items()
+                  if name in manifest and manifest[name] != digest
+                  and ledger._v2_live_initial_paths(run, [Path(name)])]
+    if mismatched:
+        raise SystemExit("送出的作業檔與起帳版本不符，請傳具原雜湊的定版副本：" + "、".join(mismatched))
+
+
 def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
@@ -292,11 +300,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
             raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
-    mismatched = [Path(name).name for name, digest in start["initial_evidence_manifest"].items()
-                  if name in manifest and manifest[name] != digest
-                  and ledger._v2_live_initial_paths(run, [Path(name)])]
-    if mismatched:
-        raise SystemExit("送出的作業檔與起帳版本不符，請傳具原雜湊的定版副本：" + "、".join(mismatched))
+    _check_initial_input_versions(run, start, manifest)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
     exposed += _exposed_in_text(led, _evidence_text(manifest))
@@ -538,6 +542,7 @@ def from_host_agent(a) -> dict:
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
+    _check_initial_input_versions(a.run, start, manifest)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
     exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
@@ -582,7 +587,8 @@ def from_host_agent(a) -> dict:
 # ---------------------------------------------------------------- from-log (web)
 
 def _web_reply(state: dict, reply_id: str, sha: str) -> dict | None:
-    for reply in [*(state.get("replies") or []), *(state.get("reply_hashes") or [])]:
+    # Gemini 的原文收據含補件世代，優先於用於顯示的 replies 摘要。
+    for reply in [*(state.get("reply_hashes") or []), *(state.get("replies") or [])]:
         if isinstance(reply, dict) and reply.get("sha256") == sha and reply.get("reply_id", sha[:16]) == reply_id:
             return reply
     return None
@@ -599,10 +605,10 @@ def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None) -> 
     if (not isinstance(supplements, list) or state.get("transport_trace_incomplete")
             or state.get("supplement_rounds", len(supplements)) != len(supplements)):
         raise SystemExit("送件紀錄不全，無法驗證盲審曝光")
-    if reply is not None and supplements:
-        if "supplement_id" not in reply:
+    if reply is not None:
+        if supplements and "supplement_id" not in reply:
             raise SystemExit("此回程缺補件世代，無法確定當時收到的證據")
-        if generation := reply["supplement_id"]:
+        if generation := reply.get("supplement_id"):
             index = next((idx for idx, sup in enumerate(supplements)
                           if isinstance(sup, dict) and sup.get("supplement_id") == generation), None)
             if index is None:
@@ -642,6 +648,7 @@ def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, messag
     sent, messages = _web_inputs(state_path, state)
     if any(name in sent and sent[name] != digest for name, digest in inputs.items()):
         raise SystemExit("補件不能改用同一路徑的不同版本")
+    _check_initial_input_versions(run, start, {**sent, **inputs})
     _drift_inventory(project, kind, {**sent, **inputs})
     if _exposed_in_text(led, _evidence_text([*sent, *messages, *inputs]) + "\n" + message):
         raise SystemExit("補件含他席報告，不能送給獨立盲審席")
@@ -696,6 +703,7 @@ def from_log(a) -> dict:
     if reply is None:
         raise SystemExit(f"--report 不是來源列 reply_id={reply_id!r} 的回程原文（同一派發的其他回程不算）")
     sent, messages = _web_inputs(state_path, state, reply=reply)
+    _check_initial_input_versions(a.run, start, sent)
     unsent = [p for p in manifest if sent.get(p) != manifest[p]]
     if unsent:
         raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
@@ -1012,6 +1020,14 @@ def _self_check() -> int:
         wargs = lambda kind="review", report=reply, profile="chatgpt-web", ev=gold: P(
             ["from-log", *base, "--profile", profile, "--dispatch-id", did, "--kind", kind, "--report", str(report), "--evidence", str(ev)])
         wout = from_log(wargs())
+        receipts = Path(wout["artifact"])
+        missing = json.loads(receipts.read_text(encoding="utf-8"))
+        del missing["notes"]["transport_messages"]
+        incomplete = receipts.with_name("missing-transport-messages.json")
+        incomplete.write_text(json.dumps(missing), encoding="utf-8")
+        old_book = (run_dir / "ledger.jsonl").read_bytes()
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", str(incomplete)]) == 2
+        assert (run_dir / "ledger.jsonl").read_bytes() == old_book
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", wout["artifact"]]) == 0, "真實 Web 列轉出的 artifact 必須能 record-seat"
         wseat = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["seat_id"] == "chatgpt-web")
         assert wseat["model_family"] == "openai" and not ledger._v2_seat_problems(run_dir, led[0], [wseat]), ledger._v2_seat_problems(run_dir, led[0], [wseat])

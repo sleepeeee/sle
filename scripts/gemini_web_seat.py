@@ -679,6 +679,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     core.check_research_supplement(cwd, state, a, prompt, SeatError)
     msg = core.council_dir(cwd) / "web" / f"{rid}.supplement{state['supplement_rounds'] + 1}.md"
     msg.write_bytes(prompt.encode("utf-8"))
+    before_send = {key: state[key] for key in ("supplement_rounds", "supplement_id", "awaiting", "deadline")}
     state["supplements"].append({"kind": "evidence", "supplement_id": sid, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
                                  "input_digests": core.input_digests(a)})
     state["supplement_rounds"] += 1
@@ -689,6 +690,11 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
+        # 這三種是瀏覽器在碰輸入框前回報的狀態，其他失敗保留收件對帳。
+        if result.get("status") in ("login_required", "human_verification", "ui_unavailable"):
+            state["supplements"].pop()
+            state.update(before_send)
+            _save(cwd, state)
         return {"outcome":"UNAVAILABLE","dispatch_id":rid,"reason":result.get("status"),"error":result.get("error")},3
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
                  taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"), page_label=result.get("page") or state.get("page_label"))
@@ -803,6 +809,7 @@ def parser():
 
 def _self_check():
     global _run_ego, _identity, _input_files
+    from direct_seat import _web_inputs, _web_reply
     from types import SimpleNamespace
     core.self_check()
     # 派發必須在空白新對話：判斷看網址（裸 /app），不能只看整頁文字（舊對話頁也含 "Ask Gemini"，2026-12-01 實測會接在舊對話後面）
@@ -913,11 +920,13 @@ def _self_check():
                             "conv_url":"https://gemini.google.com/app/selfcheck","taskspace_id":5,"page":"p1","model":"Hydrogen"}
                 raise AssertionError(action)
             _run_ego = fake_transport
+            initial = root / "initial.md"
+            initial.write_text("initial input", encoding="utf-8")
             args = argparse.Namespace(cwd=str(root), repo_dir=str(root), sle_repo_dir=None, command="muse",
                 dispatch_id=dispatch_id, target_repo="local/fixture", head_sha="a"*40, base_sha=None,
                 sle_repo="sleepeeee/sle", sle_sha="b"*40, mission="smoke", task="transport check",
                 stage="review", change="selfcheck", round=1, focus="verify lifecycle", phase="independent",
-                authorized_repo=[], context_file=None, inventory_file=None, inventory_inline=False, attach=[], timeout_min=1)
+                authorized_repo=[], context_file=str(initial), inventory_file=None, inventory_inline=False, attach=[], timeout_min=1)
             sent, sent_code = cmd_dispatch(args)
             assert sent["outcome"] == "SENT" and sent_code == 0, sent
             state = _load(root, dispatch_id)
@@ -927,8 +936,15 @@ def _self_check():
             evidence.write_text("requested evidence", encoding="utf-8")
             attach = root / "annex.md"
             attach.write_text("supplement annex", encoding="utf-8")
-            supplemented, sup_code = _supplement(SimpleNamespace(cwd=str(root), dispatch_id=dispatch_id,
-                evidence_file=str(evidence), attach=[str(attach)], timeout_min=1))
+            supplement_args = SimpleNamespace(cwd=str(root), dispatch_id=dispatch_id,
+                evidence_file=str(evidence), attach=[str(attach)], timeout_min=1)
+            _run_ego = lambda *_args, **_kwargs: {"status": "ui_unavailable"}
+            failed, failed_code = _supplement(supplement_args)
+            after_failure = _load(root, dispatch_id)
+            assert failed["outcome"] == "UNAVAILABLE" and failed_code == 3
+            assert after_failure["awaiting"] == "evidence" and not after_failure["supplements"]
+            _run_ego = fake_transport
+            supplemented, sup_code = _supplement(supplement_args)
             assert supplemented["outcome"] == "SENT" and sup_code == 0
             receipt = _load(root, dispatch_id)["supplements"][0]
             assert "supplement annex" in Path(receipt["file"]).read_text(encoding="utf-8")
@@ -938,6 +954,11 @@ def _self_check():
             state = _load(root, dispatch_id)
             assert state["send_state"] == "sent" and Path(state["reply_file"]).is_file(), state
             assert state["request_sha256"] == hashlib.sha256(Path(state["request_file"]).read_bytes()).hexdigest()
+            reply_hash = state["reply_sha256"]
+            reply = _web_reply(state, reply_hash[:16], reply_hash)
+            assert reply["supplement_id"] == supplemented["supplement_id"]
+            inputs, _ = _web_inputs(_state_path(root, dispatch_id), state, reply=reply)
+            assert set(inputs) == {str(initial), str(evidence), str(attach)}
             rows = [json.loads(line) for line in (_cdir(root)/f"log.{SEAT}.jsonl").read_text(encoding="utf-8").splitlines()]
             assert [row["status"] for row in rows] == ["dispatch_start","ok"], rows
     finally:

@@ -342,10 +342,10 @@ def _admission_quals(run: Path, start: dict) -> set:
         return set()
 
 
-def _v2_web_messages_problem(artifact: dict, council_root: Path) -> str | None:
+def _v2_web_messages_problem(artifact: dict, council_root: Path, *, require: bool = False) -> str | None:
     notes = artifact.get("notes")
     if not isinstance(notes, dict) or "transport_messages" not in notes:
-        return None  # 既有已登記席位保留原憑據資格
+        return "Web 送件原文雜湊缺失" if require else None  # 既有已登記席位保留原憑據資格
     messages = notes["transport_messages"]
     if not isinstance(messages, dict) or not messages:
         return "Web 送件原文雜湊缺失"
@@ -849,6 +849,7 @@ def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list
         return []
     start = starts[0]
     blockers = _v2_admission_problems(run, start, _ts(start["ts"]))
+    blockers.extend(_v2_initial_evidence_problems(run, start))
     freezes = [r for r in led if r["event"] == "freeze" and r.get("ledger_schema") == LEDGER_V2]
     finals = [r for r in led if r["event"] == "final-check" and r.get("ledger_schema") == LEDGER_V2]
     seats = [r for r in led if r["event"] == "direct-seat"]
@@ -2074,6 +2075,11 @@ def _self_check() -> int:
                 artifact = {k: v for k, v in event.items() if k not in ("event", "ledger_schema", "event_seq", "observed_at")}
                 artifact.update(schema="sle-seat-runtime/v1", model_evidence_level="runtime_attested",
                                 unresolved_blocking_findings=[])
+                if seat in {"chatgpt-web", "gemini-web"}:
+                    message = council.parent / "web" / f"{dispatch_id}.request.md"
+                    message.parent.mkdir(exist_ok=True)
+                    message.write_text("隔離測試送件。", encoding="utf-8")
+                    artifact["notes"] = {"transport_messages": {str(message): _sha(message)}}
                 if defect == "unresolved-blocker" and not records:
                     artifact["unresolved_blocking_findings"] = ["finding-1"]
                     event["unresolved_blocking_findings"] = ["finding-1"]
@@ -7009,7 +7015,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
                     print("[record-seat 拒絕] runtime artifact schema unknown。", file=sys.stderr)
                     return 2
-                if problem := _v2_web_messages_problem(artifact, council_root):
+                require_messages = artifact.get("seat_id") in {"chatgpt-web", "gemini-web"}
+                if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages):
                     print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
                     return 2
                 if artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False:

@@ -1612,7 +1612,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             + "\n\n請在回程 JSON 原值回顯 supplement_id。" + scope + "\n\n補充資料：\n" + raw)
     if a.inventory_file:
         body += "\n\n" + _inv(a)
-    _web_core.check_research_supplement(cwd, st, a, body, SeatError)
+    if kind == "evidence":
+        _web_core.check_research_supplement(cwd, st, a, body, SeatError)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
     msg.write_text(body, encoding="utf-8", newline="\n")
     # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
