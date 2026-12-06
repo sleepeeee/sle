@@ -557,12 +557,15 @@ def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
     return reasons
 
 
-def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict | None = None) -> dict:
-    """某階段「派誰、怎麼派、什麼順序」的機械答案；技能照它做，不自己判斷。host 必填：宿主能力與不自審都依它。"""
+def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict | None = None,
+                  *, subagent_available: bool | None = None) -> dict:
+    """依政策選席與排程。host 排除同源臂，當前宿主回報子代理工具能力。"""
     if stage not in STAGES:
         raise PolicyError(f"stage 只能是 {STAGES}")
     if host not in HOST_SELF_ARM:
         raise PolicyError(f"host 必填且只能是 {tuple(HOST_SELF_ARM)}")
+    if subagent_available is None:
+        subagent_available = host == "claude"  # 舊呼叫端沿用既有預設
     c = pol["council"]
     fallback_reasons = _fallback_trigger(resource_observation, host)
     fallback_skip_reasons = []
@@ -632,9 +635,9 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
                       "invalid_redispatch": c["retry"]["invalid_redispatch"],
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
-                      "fallback": c["seats"][p]["fallback"] if host == "claude" else "absent",
+                      "fallback": c["seats"][p]["fallback"] if subagent_available and not c["seats"][p]["required"] else "absent",
                       "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
-                                        None if host == "claude" else f"{host} 宿主沒有 subagent 構造，失敗時直接缺席並揭露")}
+                                        None if subagent_available else "本次未確認可用的子代理工具，失敗時揭露缺席")}
         elif p == HOST_SELF_ARM[host]:
             off.append(p)  # 不自審
         else:
@@ -1121,6 +1124,11 @@ def self_check() -> int:
         required_policy["council"]["seats"]["chatgpt"]["required"] = True
         healthy_resources = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS},
                              "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}}
+        codex_with_tool = dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)
+        assert codex_with_tool["web"]["chatgpt"]["fallback"] == "subagent" and "codex" not in codex_with_tool["cli"]
+        assert dispatch_plan(pol, "ship", "codex", healthy_resources)["web"]["chatgpt"]["fallback"] == "absent"
+        assert dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)["web"]["chatgpt"]["fallback"] == "absent"
+        assert dispatch_plan(required_policy, "ship", "codex", healthy_resources, subagent_available=True)["web"]["chatgpt"]["fallback"] == "absent"
         muse_policy = copy.deepcopy(required_policy)
         muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
         assert dispatch_plan(muse_policy, "muse", "claude", healthy_resources)["dispatch_status"] == "normal", \
@@ -1332,6 +1340,8 @@ def main(argv=None) -> int:
     ap.add_argument("--run-id", "--policy-run-id", dest="run_id")
     ap.add_argument("--stage", default="plan")
     ap.add_argument("--host", default=None, choices=["claude", "codex", "gemini", "agy"], help="dispatch-plan 必填：目前主駕駛宿主")
+    ap.add_argument("--subagent-available", action=argparse.BooleanOptionalAction, default=None,
+                    help="dispatch-plan：回報本次宿主是否提供子代理工具")
     ap.add_argument("--purpose", default=None, choices=["release", "snapshot"], help="git-check --action push 必填：snapshot＝未放行的審查快照")
     ap.add_argument("--reuse", action="store_true", help="lock：同一輪重試沿用既有鎖")
     ap.add_argument("--action", default="commit")
@@ -1418,7 +1428,8 @@ def main(argv=None) -> int:
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
             observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage)
-            p = dispatch_plan(r["policy"], a.stage, a.host or "", observation)
+            p = dispatch_plan(r["policy"], a.stage, a.host or "", observation,
+                              subagent_available=a.subagent_available)
             p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]
             out(p); return 0
         if a.cmd == "git-check":

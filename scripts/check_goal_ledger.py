@@ -342,6 +342,25 @@ def _admission_quals(run: Path, start: dict) -> set:
         return set()
 
 
+def _v2_web_messages_problem(artifact: dict, council_root: Path) -> str | None:
+    notes = artifact.get("notes")
+    if not isinstance(notes, dict) or "transport_messages" not in notes:
+        return None  # 既有已登記席位保留原憑據資格
+    messages = notes["transport_messages"]
+    if not isinstance(messages, dict) or not messages:
+        return "Web 送件原文雜湊缺失"
+    for name, digest in messages.items():
+        path = Path(name)
+        try:
+            matches = (path.resolve().parent == council_root / "web" and isinstance(digest, str)
+                       and _SHA256.fullmatch(digest) and path.is_file() and _sha(path) == digest)
+        except OSError:
+            matches = False
+        if not matches:
+            return f"Web 送件原文缺失或雜湊不符 {path.name}"
+    return None
+
+
 def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: datetime | None = None,
                       upper: datetime | None = None, required_parents: set[str] | None = None) -> list[str]:
     """Cross-check direct-seat claims against a persisted caller-observed runtime artifact."""
@@ -444,6 +463,8 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
         if not isinstance(observed, dict) or observed.get("schema") != "sle-seat-runtime/v1":
             problems.append(f"{label}: runtime artifact schema 未知")
             continue
+        if problem := _v2_web_messages_problem(observed, council_root):
+            problems.append(f"{label}: {problem}")
         for key in ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id",
                     "model_family", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
                     "completed_at", "report", "report_sha256", "evidence_manifest_sha256", "policy_digest",
@@ -748,7 +769,18 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
     return [p for p in problems if not (_clearable(p) and p.split(":", 1)[0] in superseded)]
 
 
-def _v2_initial_evidence_problems(start: dict) -> list[str]:
+def _v2_initial_snapshot(run: Path, path: Path, digest: str) -> Path | None:
+    """只替舊帳已鎖的可變動作業檔找相同位元組，避免把會改寫的現況檔還原。"""
+    if not _SHA256.fullmatch(digest) or not _v2_live_initial_paths(run, [path]):
+        return None
+    directory = run.resolve().parent.parent / "evidence" / "initial-snapshots"
+    snapshot = directory / f"{digest}{path.suffix}"
+    if snapshot.resolve() == snapshot and snapshot.is_file() and _sha(snapshot) == digest:
+        return snapshot
+    return None
+
+
+def _v2_initial_evidence_problems(run: Path, start: dict) -> list[str]:
     problems = []
     for name, digest in start["initial_evidence_manifest"].items():
         path = Path(name)
@@ -757,6 +789,11 @@ def _v2_initial_evidence_problems(start: dict) -> list[str]:
         except OSError:
             current = False
         if not current:
+            try:
+                if _v2_initial_snapshot(run, path, digest):
+                    continue
+            except OSError:
+                pass
             problems.append(f"start evidence manifest 過期或檔案缺失 {path.name}")
     return problems
 
@@ -793,7 +830,7 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, i
     eligible = [event for event in events if not any(problem.startswith(f"{event['event_id']}: ") for problem in problems)]
     blockers = _drop_superseded(problems, events, eligible)
     blockers.extend(_v2_admission_problems(run, start, _ts(start["ts"])))
-    blockers.extend(_v2_initial_evidence_problems(start))
+    blockers.extend(_v2_initial_evidence_problems(run, start))
     if not events:
         blockers.append("缺少已核驗的 direct-seat 派發／回程憑據")
     for kind in ("muse", "review", "drift"):
@@ -2103,6 +2140,18 @@ def _self_check() -> int:
                      "--policy-digest", start_event["policy_digest"], "--initial-evidence", str(live_notes),
                      "--admission-artifact", start_event["admission_artifact"]]) == 2
         assert not (refused / "ledger.jsonl").exists()
+        original = live_notes.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        old_start = {**start_event, "initial_evidence_manifest": {str(live_notes): digest}}
+        live_notes.write_text("較新的即時狀態", encoding="utf-8")
+        assert _v2_initial_evidence_problems(run, old_start)
+        saved = project / ".rsx" / "evidence" / "initial-snapshots" / f"{digest}.md"
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(b"wrong bytes")
+        assert _v2_initial_evidence_problems(run, old_start)
+        saved.write_bytes(original)
+        assert not _v2_initial_evidence_problems(run, old_start)
+        assert (run / "ledger.jsonl").read_bytes() == before
         unlisted = dict(next(r for r in parsed if r["event"] == "direct-seat"), model_family="mistral")
         assert any("不在 admission 宣告的合格清單" in p for p in _v2_seat_problems(run, start_event, [unlisted])), \
             "席位的 (source, model_family) 必須在 admission 宣告的合格清單內（不能憑空自稱）"
@@ -6959,6 +7008,9 @@ def main(argv: list[str] | None = None) -> int:
                 artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
                 if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
                     print("[record-seat 拒絕] runtime artifact schema unknown。", file=sys.stderr)
+                    return 2
+                if problem := _v2_web_messages_problem(artifact, council_root):
+                    print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
                     return 2
                 if artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False:
                     # 帳本只增不改：把一張非盲審的席位寫進去，它的硬問題會永遠擋住整個 run（2026-12-01 實測，SiC 隔離 run sic3）。

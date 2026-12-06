@@ -34,6 +34,7 @@ import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -65,6 +66,8 @@ def _start(a) -> tuple[Path, list, dict]:
     start = next((r for r in led if r["event"] == "start" and r.get("ledger_schema") == ledger.LEDGER_V2), None)
     if not start:
         raise SystemExit("只支援已建立 v2 的 run（先 check_goal_ledger start --ledger-schema v2）")
+    if a.run.resolve().parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
+        raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
     return project, led, start
 
 
@@ -261,10 +264,8 @@ def _drift_inventory(project: Path, kind: str, files: dict) -> str | None:
 def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
-    if run.parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
-        raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
     problems = ledger._v2_admission_problems(run, start, ledger._ts(start["ts"]))
-    problems.extend(ledger._v2_initial_evidence_problems(start))
+    problems.extend(ledger._v2_initial_evidence_problems(run, start))
     profile = PROFILES[a.profile]
     if (profile["source"], profile["family"]) not in ledger._admission_quals(run, start):
         problems.append(f"{a.profile} 不在本 run 的 admission 合格清單")
@@ -291,6 +292,11 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
             raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
+    mismatched = [Path(name).name for name, digest in start["initial_evidence_manifest"].items()
+                  if name in manifest and manifest[name] != digest
+                  and ledger._v2_live_initial_paths(run, [Path(name)])]
+    if mismatched:
+        raise SystemExit("送出的作業檔與起帳版本不符，請傳具原雜湊的定版副本：" + "、".join(mismatched))
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
     exposed += _exposed_in_text(led, _evidence_text(manifest))
@@ -313,9 +319,7 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
 
 
 def inventory(a) -> dict:
-    project, led, start = _start(a)
-    if a.run.resolve().parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
-        raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
+    project, led, _ = _start(a)
     protected = {Path(row["report"]).resolve() for row in led if row["event"] == "direct-seat"}
     path = drift_inventory.build(project, protected)
     return {"inventory_file": str(path), "sha256": ledger._sha(path), "bytes": path.stat().st_size}
@@ -345,7 +349,7 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     if inventory_arg:
         args.append(f"--inventory-file={inventory_arg}")
     args.extend(["--attach", *(p for p in result["evidence_manifest"] if p != inventory_arg)])
-    return (dispatch or web_seat.main)(args)
+    return dispatch(args) if dispatch else web_seat.main(args, research_run=str(a.run.resolve()))
 
 
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
@@ -383,8 +387,15 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "unresolved_blocking_findings": _blocking(findings),
         "notes": {**notes, "exposed_reports": exposed},
     }
-    path = seat_dir / f"{source_event_id}.{a.kind}.json"
-    path.write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    path = seat_dir / f"{source_event_id}.{a.kind}.{digest[:16]}.json"
+    try:
+        with path.open("xb") as output:
+            output.write(payload)
+    except FileExistsError:
+        if path.read_bytes() != payload:
+            raise SystemExit(f"既有席位憑據無法核對：{path}")
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -480,6 +491,8 @@ def run(a, agent=_run_agent) -> dict:
     model_id, context_id = models[0], obj["session_id"]
     if model_id not in profile["models"]:
         raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
+    if _incomplete(obj["result"]):
+        raise SystemExit("學校席回程宣告驗證不完整，不能登記成合格席位")
     findings = parse_findings(obj["result"])  # 報告本身的結構化 findings；解析不了就整個拒絕（還沒寫任何檔）
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
@@ -568,13 +581,70 @@ def from_host_agent(a) -> dict:
 
 # ---------------------------------------------------------------- from-log (web)
 
-def _reply_matches(state: dict, reply_id: str, sha: str) -> bool:
-    """該 sha 必須是「選定來源列的那個 reply_id」的回程：ChatGPT 的 replies[] 記 reply_id↔sha；Gemini 的 reply_id＝sha 前 16 碼。"""
-    for r in state.get("replies") or []:
-        if isinstance(r, dict) and r.get("reply_id") == reply_id and r.get("sha256") == sha:
-            return True
-    hashes = [h.get("sha256") if isinstance(h, dict) else h for h in state.get("reply_hashes") or []]
-    return sha in hashes and sha[:16] == reply_id
+def _web_reply(state: dict, reply_id: str, sha: str) -> dict | None:
+    for reply in [*(state.get("replies") or []), *(state.get("reply_hashes") or [])]:
+        if isinstance(reply, dict) and reply.get("sha256") == sha and reply.get("reply_id", sha[:16]) == reply_id:
+            return reply
+    return None
+
+
+def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None) -> tuple[dict, dict]:
+    """重建這個回程前的實際送件。舊 state 缺快照時不能事後補造盲審憑據。"""
+    sent = state.get("input_digests")
+    if not isinstance(sent, dict) or not sent:
+        raise SystemExit("派發當時沒有記錄輸入檔雜湊（input_digests）")
+    sent = dict(sent)
+    messages = {str(state_path.with_suffix(".request.md")): state.get("request_sha256")}
+    supplements = state.get("supplements", [])
+    if (not isinstance(supplements, list) or state.get("transport_trace_incomplete")
+            or state.get("supplement_rounds", len(supplements)) != len(supplements)):
+        raise SystemExit("送件紀錄不全，無法驗證盲審曝光")
+    if reply is not None and supplements:
+        if "supplement_id" not in reply:
+            raise SystemExit("此回程缺補件世代，無法確定當時收到的證據")
+        if generation := reply["supplement_id"]:
+            index = next((idx for idx, sup in enumerate(supplements)
+                          if isinstance(sup, dict) and sup.get("supplement_id") == generation), None)
+            if index is None:
+                raise SystemExit("回程的補件世代不在派發紀錄")
+            supplements = supplements[:index + 1]
+        else:
+            supplements = []
+    for gen, supplement in enumerate(supplements, 1):
+        msg = str(state_path.with_suffix(f".supplement{gen}.md"))
+        if (not isinstance(supplement, dict) or supplement.get("file") != msg
+                or not isinstance(supplement.get("input_digests"), dict)):
+            raise SystemExit("補件缺送出原文或證據雜湊，無法驗證盲審曝光")
+        messages[msg] = supplement.get("sha256")
+        for name, digest in supplement["input_digests"].items():
+            if name in sent and sent[name] != digest:
+                raise SystemExit(f"補件引用同一路徑的不同版本：{name}")
+            sent[name] = digest
+    for name, digest in (*sent.items(), *messages.items()):
+        try:
+            matches = (isinstance(digest, str) and ledger._SHA256.fullmatch(digest)
+                       and Path(name).is_file() and ledger._sha(Path(name)) == digest)
+        except OSError:
+            matches = False
+        if not matches:
+            raise SystemExit(f"送件原文或證據已變更、缺檔或無派發雜湊：{name}")
+    return sent, messages
+
+
+def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, message: str) -> None:
+    project, led, start = _start(SimpleNamespace(cwd=cwd, run=run))
+    if state.get("policy_run_id") != start["run_id"] or state.get("policy_sha") != start["policy_digest"]:
+        raise SystemExit("補件的派發政策或 run 與原帳不符")
+    command = state["request"]["command"]
+    kind = "drift" if command == "drift_hunt" else command
+    _hard_pause(project, start, kind)
+    state_path = project / ".rsx" / "run" / "council" / "web" / (state["request"]["dispatch_id"] + ".json")
+    sent, messages = _web_inputs(state_path, state)
+    if any(name in sent and sent[name] != digest for name, digest in inputs.items()):
+        raise SystemExit("補件不能改用同一路徑的不同版本")
+    _drift_inventory(project, kind, {**sent, **inputs})
+    if _exposed_in_text(led, _evidence_text([*sent, *messages, *inputs]) + "\n" + message):
+        raise SystemExit("補件含他席報告，不能送給獨立盲審席")
 
 
 def from_log(a) -> dict:
@@ -585,13 +655,12 @@ def from_log(a) -> dict:
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
-    exposed += _exposed_in_text(led, _evidence_text(manifest))
     command = "drift_hunt" if a.kind == "drift" else a.kind
     council = project / ".rsx" / "run" / "council"
     logf = council / f"log.{profile['arm']}.jsonl"
     if not logf.is_file():
         raise SystemExit(f"找不到 {logf.name}")
-    rows = [json.loads(ln) for ln in logf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows = [json.loads(ln) for ln in logf.read_text(encoding="utf-8").split("\n") if ln.strip()]
     row = next((r for r in reversed(rows) if r.get("dispatch_id") == a.dispatch_id and r.get("command") == command
                 and r.get("status") == "ok" and r.get("outcome") == "COMPLETE"), None)
     if not row:
@@ -618,51 +687,35 @@ def from_log(a) -> dict:
     # adapter 記的是「回程文字」的 sha256，存檔時 Windows 會把換行寫成 CRLF；所以讀回文字（換行還原）再雜湊，演算法與 persist_reply 相同
     report_sha = hashlib.sha256(a.report.read_text(encoding="utf-8", errors="replace").encode("utf-8", "replace")).hexdigest()
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    if state.get("research_run") and Path(state["research_run"]).resolve() != a.run.resolve():
+        raise SystemExit("Web 派發綁定的帳本目錄與 --run 不符")
     policy_shas = {source["policy_sha"] for source in (row, state) if source.get("policy_sha")}
     if policy_shas != {start["policy_digest"]}:
         raise SystemExit("Web 原始事件缺派發政策 sha，或與帳本 start 不符")
-    if not _reply_matches(state, reply_id, report_sha):
+    reply = _web_reply(state, reply_id, report_sha)
+    if reply is None:
         raise SystemExit(f"--report 不是來源列 reply_id={reply_id!r} 的回程原文（同一派發的其他回程不算）")
-    sent = state.get("input_digests")
-    if not isinstance(sent, dict) or not sent:
-        raise SystemExit("派發當時沒有記錄輸入檔雜湊（input_digests）：無法證明審查者收到的是這個版本的證據")
+    sent, messages = _web_inputs(state_path, state, reply=reply)
     unsent = [p for p in manifest if sent.get(p) != manifest[p]]
     if unsent:
         raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
-    # 曝光要看審查者實際收到的「全部」輸入檔，不是 caller 挑的子集；且每個檔現在的內容必須等於派發當時的版本，
-    # 否則（派發後被改寫或清掉）無法證明送出時沒有曝光，整席拒絕
-    def _unchanged(pth: str, h: str) -> bool:
-        try:
-            return Path(pth).is_file() and ledger._sha(Path(pth)) == h
-        except OSError:  # 檔案被鎖等：無法確認＝視為已變（明確拒絕，不噴 traceback）
-            return False
-
-    changed = [pth for pth, h in sent.items() if not _unchanged(pth, h)]
-    if changed:
-        raise SystemExit(f"派發時送出的輸入檔現在的內容與派發當時不同（或已不存在），無法證明當時沒有接觸他席報告：{changed}")
-    if inventory_file := _drift_inventory(project, a.kind, sent):
-        manifest[inventory_file] = sent[inventory_file]
-    exposed += _exposed_in_text(led, _evidence_text(list(sent)))
+    _drift_inventory(project, a.kind, sent)
+    exposed += _exposed_in_text(led, _evidence_text([*sent, *messages]))
     if _incomplete(a.report.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
-    request_md = council / "web" / f"{a.dispatch_id}.request.md"
-    if request_md.is_file():
-        try:
-            exposed += _exposed_in_text(led, request_md.read_text(encoding="utf-8", errors="replace"))
-        except OSError as exc:
-            raise SystemExit(f"request.md 讀不到，無法檢查盲審曝光：{request_md}（{exc}）")
+    cross_review = row.get("phase") == "cross_review"
     return _write_artifact(
         project, start, a, profile, parents=parents, model_id=reviewer["model"], context_id=reviewer["context_id"],
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
-        completed=completed, report=a.report, manifest=manifest, exposed=exposed, blind=not continued,
+        completed=completed, report=a.report, manifest=sent, exposed=exposed, blind=not (continued or cross_review),
         findings=parse_findings(a.report.read_text(encoding="utf-8", errors="replace"), a.dispatch_id),
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": f"Web 入口授權（Council 列 {row['event_id']} 已通過 web_seat.py 政策閘門）"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "該 Council 列 status=ok、outcome=COMPLETE"},
         notes={"model_id_basis": row.get("model_source") or reviewer.get("model_source") or "reported-by-seat",
-               "continued_conversation": continued})
+               "continued_conversation": continued, "transport_messages": messages})
 
 
 # ---------------------------------------------------------------- CLI
@@ -934,9 +987,12 @@ def _self_check() -> int:
         reply.write_text(reply_text, encoding="utf-8")
         sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
         state_file = council / "web" / f"{did}.json"
+        request = state_file.with_suffix(".request.md")
+        original_request = "獨立檢查本案例的計算規格。\n"
+        request.write_text(original_request, encoding="utf-8")
 
         def write_state(replies, digests="default"):
-            st_ = {"replies": replies}
+            st_ = {"replies": replies, "request_sha256": ledger._sha(request)}
             if digests == "default":
                 st_["input_digests"] = {str(gold.resolve()): ledger._sha(gold)}
             elif digests is not None:
@@ -959,6 +1015,47 @@ def _self_check() -> int:
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", wout["artifact"]]) == 0, "真實 Web 列轉出的 artifact 必須能 record-seat"
         wseat = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["seat_id"] == "chatgpt-web")
         assert wseat["model_family"] == "openai" and not ledger._v2_seat_problems(run_dir, led[0], [wseat]), ledger._v2_seat_problems(run_dir, led[0], [wseat])
+        clean_state = state_file.read_bytes()
+        supplement_state = {**json.loads(clean_state), "policy_run_id": "r1", "policy_sha": digest,
+                            "request": {"dispatch_id": did, "command": "review"}}
+        check_web_supplement(project, run_dir, supplement_state, {}, "補充確認單位。")
+        try:
+            check_web_supplement(project, run_dir, supplement_state, {}, f"請讀他席報告 {reply.name}。")
+            raise AssertionError("送出前須拒絕已知他席曝光")
+        except SystemExit as exc:
+            assert "含他席報告" in str(exc)
+        msg = state_file.with_suffix(".supplement1.md")
+        msg.write_text("補充如何核對單位。\n", encoding="utf-8")
+        extra = project / "extra-evidence.md"
+        extra.write_text("確認輸入單位為公尺。\n", encoding="utf-8")
+        supplement = {"kind": "evidence", "supplement_id": did + "-s1", "file": str(msg), "sha256": ledger._sha(msg),
+                      "input_digests": {str(extra): ledger._sha(extra)}}
+        supplied = {**json.loads(clean_state), "supplements": [supplement]}
+        supplied["replies"][-1]["supplement_id"] = None
+        state_file.write_text(json.dumps(supplied), encoding="utf-8")
+        earlier = json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))
+        assert str(extra) not in earlier["evidence_manifest"], "較早回程不能聲稱審過後送補件"
+        supplied["replies"][-1]["supplement_id"] = supplement["supplement_id"]
+        state_file.write_text(json.dumps(supplied), encoding="utf-8")
+        packet = json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))
+        assert packet["blind"] and packet["evidence_manifest"][str(extra)] == ledger._sha(extra)
+        for artifact_path in (request, msg, extra):
+            original = artifact_path.read_bytes()
+            artifact_path.write_bytes(b"changed")
+            if artifact_path == request:
+                assert any("Web 送件原文缺失或雜湊不符" in p for p in ledger._v2_seat_problems(run_dir, led[0], [wseat]))
+            try:
+                from_log(wargs())
+                raise AssertionError(f"即使呼叫者沒列出也須驗證送件資料：{artifact_path}")
+            except SystemExit as exc:
+                assert "送件原文或證據已變更" in str(exc)
+            artifact_path.write_bytes(original)
+        msg.write_text(f"已補送他席報告 {reply.name}\n", encoding="utf-8")
+        supplement["sha256"] = ledger._sha(msg)
+        state_file.write_text(json.dumps(supplied), encoding="utf-8")
+        exposed_packet = json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))
+        assert not exposed_packet["blind"] and exposed_packet["prior_seat_exposure"]
+        state_file.write_bytes(clean_state)
         other = reply.with_name("other.txt")
         other.write_text("較早的 NEED_EVIDENCE 回程", encoding="utf-8")
         elsewhere = project / "elsewhere.md"
@@ -1026,6 +1123,8 @@ def _self_check() -> int:
                        if kind == "drift" else [{"id": "M0", "severity": "Minor", "title": "次要意見"}])
                 rep.write_text(f"{profile} 針對 {kind} 的獨特結論，這句話夠長且與其他席位的文字完全不同，編號 {stage}-{kind}-{tag}。\n"
                                + fence + "json\n" + json.dumps({"findings": fnd}) + "\n" + fence + "\n", encoding="utf-8")
+                finished = datetime.now(timezone.utc).timestamp()  # 模擬席瞬間回報，Windows 檔案時鐘可能落後
+                os.utime(rep, (finished, finished))
                 out = from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", profile, "--kind", kind, "--stage", stage,
                                          "--prompt-file", str(pr), "--evidence", *evidence, "--report", str(rep),
                                          "--agent-id", agent_id, "--model", "host-model-x", "--started", _iso(started)]))
@@ -1049,10 +1148,13 @@ def _self_check() -> int:
                 digests = {str(g.resolve()): ledger._sha(g)}
                 if sent_inventory:
                     digests[str(sent_inventory)] = ledger._sha(sent_inventory)
+                request = cdir / "web" / f"{did}.request.md"
+                request.write_text("這是一份盲審工作單。\n", encoding="utf-8")
+                request_sha = ledger._sha(request)
                 command = "drift_hunt" if kind == "drift" else kind
                 now_s = _iso(datetime.now(timezone.utc))
                 if second == "chatgpt-web":
-                    (cdir / "web" / f"{did}.json").write_text(json.dumps({"replies": [{"reply_id": f"rp-{stage}-{kind}", "sha256": h}], "input_digests": digests}), encoding="utf-8")
+                    (cdir / "web" / f"{did}.json").write_text(json.dumps({"replies": [{"reply_id": f"rp-{stage}-{kind}", "sha256": h}], "input_digests": digests, "request_sha256": request_sha}), encoding="utf-8")
                     st = {"request": {"command": command, "change": "c", "round": 1, "dispatch_id": did}, "started": now_s, "expected_phase": "independent",
                           "conv_url": f"https://chatgpt.com/c/{stage}-{kind}", "row_n": 0, "session": "s", "policy_sha": dg, "policy_run_id": "rp"}
                     row = chatgpt_seat._build_rows(st, reply_id=f"rp-{stage}-{kind}", status="ok", exit=0, elapsed_s=1.0, outcome="COMPLETE",
@@ -1060,7 +1162,7 @@ def _self_check() -> int:
                     arm = "chatgpt"
                 else:
                     (cdir / "web" / f"{did}.json").write_text(json.dumps({"reply_hashes": [{"sha256": h}], "input_digests": digests,
-                                                                         "policy_sha": dg}), encoding="utf-8")
+                                                                         "request_sha256": request_sha, "policy_sha": dg}), encoding="utf-8")
                     row = {"event_id": uuid.uuid4().hex, "ts": now_s, "started": now_s, "finished_at": now_s, "arm": "gemini_web", "source": "gemini-web",
                            "command": command, "dispatch_id": did, "reply_id": h[:16], "status": "ok", "outcome": "COMPLETE", "policy_run_id": "rp",
                            "reviewer": {"host": "google-gemini-web", "model": "Hydrogen", "model_family": "gemini", "context_id": f"taskspace:1/p1/conversation:{stage}-{kind}"}}
@@ -1313,6 +1415,8 @@ def _self_check() -> int:
         rep = proj / "r.md"
         sent_at = _iso(datetime.now(timezone.utc))
         rep.write_text("結論\n" + fence + "json\n" + json.dumps({"findings": []}) + "\n" + fence + "\n", encoding="utf-8")
+        finished = datetime.now(timezone.utc).timestamp()
+        os.utime(rep, (finished, finished))
         base_args = ["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review", "--prompt-file", str(pr),
                      "--evidence", str(g), "--report", str(rep), "--started", sent_at]
         ok_art = json.loads(Path(from_host_agent(P([*base_args, "--agent-id", "a1", "--model", "claude-x"]))["artifact"]).read_text(encoding="utf-8"))

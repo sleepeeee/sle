@@ -28,6 +28,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--workflow auto
 ## 技能怎麼用
 
 - 派審查席前跑 `dispatch-plan`，照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
+- `--host` 負責排除同源 CLI。當前對話確實提供子代理工具時帶 `--subagent-available`（例如 Codex `spawn_agent`），確定沒有時帶 `--no-subagent-available`。舊呼叫端省略時沿用原預設。此參數只影響可選網頁席失敗後的補位建議。
 - commit／push／archive 前跑 `git-check`；`allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
 - 每輪（plan 的一輪審查、ship 的審查階段）開始 `lock`，之後用 `--run-id` 讀；`git-check` 與 `hard_limits` 永遠讀即時政策（不吃鎖）：撤回授權要立刻生效；其他鍵才依輪鎖定。外掛升級後舊鎖若不再通過新版驗證會被拒（重新 `lock` 開新一輪即可）。鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。
 - 看實際生效值與來源：`explain <key>`；看哪些鍵由程式機械強制：`enforced`。

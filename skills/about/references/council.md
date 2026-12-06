@@ -196,7 +196,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：（補位方式以 `dispatch-plan` 輸出的 `web.<seat>.fallback` 為準：`subagent`＝補位並標明，`absent`＝直接缺席並揭露；宿主沒有 subagent 構造時恆為 absent）第三席失敗**不阻塞整輪**，也不計入 `PAUSE`（例外：政策把它設為 `required:true` 時，失敗回 `PAUSE`／`required-review-seats-unavailable`，不降級；`dispatch-plan` 的 `web.<seat>.required` 告訴你是哪一種）：Claude Code 開車時照下一節階梯補一個 subagent 席位並標明補位；**Codex 開車沒有 subagent 構造，就直接缺席**（回報寫「第三席缺席：<原因>」，其餘席位的結論照常有效，不假造補位）。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類**不原樣重派**（重派也一樣失敗，`handoff` 要請使用者處理）；`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。補位不冒充網頁席位，回報照實寫「第三席由 subagent 補位」。外部模型額度耗盡時其餘席位的降級機制不變。
+**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時回 `PAUSE`／`required-review-seats-unavailable`。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent`＝按下一節補位並標明來源，`absent`＝回報「第三席缺席」與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類不原樣重派。`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
@@ -225,9 +225,9 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 1. **一臂失敗** → 若是 Gemini 額度牆，預設由 `council.py` 自動切到尚未耗盡的不同額度池；候選都已嘗試時依額度牆規則補位，不重派已撞牆的池。只有關閉自動切換或尚有未嘗試候選時，才查 `--quota` 並明指候選模型。Codex／Claude 沒有同臂自動換池，依額度牆規則補位。其他失敗：主代理**先對該臂補跑一次真 CLI**（同一支指令原樣重跑），再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才派一個 subagent 補做同一席位：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
 2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才同規格派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 3. **subagent 機制本身也失敗** → 先查是什麼原因叫不起來、修好執行環境，再補回席位，回到原任務。這類修復不計入 review 輪次，也不是任務結束的理由，不能因為工具壞掉就把沒審過的東西當成審過。
-4. **Codex 開車時沒有 subagent 構造** → 這是環境限制不是故障，沒得修。雙 CLI 均失效就 fail-safe `PAUSE`，不假裝自審。
+4. **當前宿主沒有可用的子代理工具** → 雙 CLI 均失效時回 `PAUSE`。確認工具已提供的宿主使用當前工具及其回報的身分，例如 Codex 的 `spawn_agent`，並標明同源或補位。
 
-5. **第三席（網頁席位）失敗** → 依上一節「第三席」的降級規則：Claude Code 開車時，不可重派的類型直接補一個 subagent 席位（同上規格、標明補位），可重派的類型重派一次新對話；Codex 開車沒有 subagent 就缺席並揭露。第三席失敗不觸發 1–4，也不改變它們的判斷。
+5. **第三席（網頁席位）失敗** → 按上一節「第三席」的降級規則處理。
 
 補位只在本次 invocation 有效，下一次重新嘗試原本的外部臂，不保存失效狀態。補位過的席位要在回報中標明「由 subagent 補位」，**補位不冒充外部臂**，讓使用者知道這一輪獨立性的來源。
 

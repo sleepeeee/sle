@@ -28,14 +28,32 @@ _gateway_dispatch = threading.local()
 
 
 @contextmanager
-def gateway_dispatch_context():
+def gateway_dispatch_context(research_run: str | None = None):
     """Mark only the in-process provider call made by the policy gateway."""
     previous = getattr(_gateway_dispatch, "active", False)
+    previous_run = current_research_run()
     _gateway_dispatch.active = True
+    _gateway_dispatch.research_run = research_run
     try:
         yield
     finally:
         _gateway_dispatch.active = previous
+        _gateway_dispatch.research_run = previous_run
+
+
+def current_research_run() -> str | None:
+    return getattr(_gateway_dispatch, "research_run", None)
+
+
+def check_research_supplement(cwd: Path, state: dict, a, message: str, error_type: type[Exception]) -> None:
+    if not (run := state.get("research_run")):
+        return
+    from direct_seat import check_web_supplement
+
+    try:
+        check_web_supplement(cwd, Path(run), state, input_digests(a), message)
+    except SystemExit as exc:
+        raise error_type(str(exc)) from exc
 
 
 def invoke_transport(transport: Callable, argv: list[str], cwd: str, timeout_s: int) -> dict:
@@ -73,7 +91,8 @@ def input_digests(a) -> dict:
     """本次派發實際送出的輸入檔（--attach／context／inventory）的 {絕對路徑: sha256}，記進 state：之後 direct seat 的證據 manifest
     必須是它的子集，才能證明審查者收到的就是這個版本。"""
     out = {}
-    for path in [*(getattr(a, "attach", None) or []), getattr(a, "context_file", None), getattr(a, "inventory_file", None)]:
+    for path in [*(getattr(a, "attach", None) or []), getattr(a, "context_file", None),
+                 getattr(a, "inventory_file", None), getattr(a, "evidence_file", None)]:
         if path and Path(path).is_file():
             out[str(Path(path).resolve())] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
     return out

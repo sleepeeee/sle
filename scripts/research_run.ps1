@@ -14,7 +14,7 @@ $scriptPath = Join-Path $PSScriptRoot $scriptName
 $toolArgs = @($args | Select-Object -Skip 1)
 $env:PYTHONUTF8 = '1'
 $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($IsWindows -and $launcher) {
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and $launcher) {
     & $launcher.Source -3 $scriptPath @toolArgs
 } else {
     $python = Get-Command python3, python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1

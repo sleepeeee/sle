@@ -19,6 +19,8 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 席位的 `expires_at` 與 `fresh_until` 按該席回程時間核對。合法回程後即使等待超過觀測有效期，原席仍依報告、證據雜湊與因果順序核驗。新的派發依當下的資源與派發政策，後續研究操作另查當前授權。起帳只鎖不變的證據。`status.md`、索引、Council 日誌等工作中的正本需先擷取有來源的定版副本，日常指標更新不應牽動席位證據。
 
+舊帳起點已鎖工作中的正本時，可將該時版本逐位元組存成 `.rsx/evidence/initial-snapshots/<原 SHA-256><原副檔名>` 並記錄來源。起帳核驗僅承認與原帳完全相同的檔案。需要引用該版本的派發應直接附定版副本，原始帳本與現況檔保留。
+
 恢復或首次凍結前可用 `check_goal_ledger.py pre-freeze --run … [判準檔…]` 一次列出席位、證據及判準路徑缺口。它不寫入帳本。乾淨舊席的證據發生修改時，合格差分審查須覆蓋每份已改的原件，其他原件必須逐檔對回舊雜湊。此規則只消除舊席證據過期，席數下限與 blocking finding 的取代條件照舊。
 
 中斷時 `wait_council.py --cwd … --dispatch-id ID --status-only` 讀一次具名席位的狀態，按原等待器或宿主通知續接。`council_stats.py <專案根> --run-id R` 列同因重複失敗與重複派發。`pre-freeze` 的 20 分鐘提示只量帳本事件空窗，應先對照實際計算或審查狀態及科研進展再診斷。
@@ -27,7 +29,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 - 席位身分（seat_id／source／model_family）只來自 `check_goal_ledger.SEAT_PROFILES` 登記表；gate 也只承認登記表內、且 admission 以 runtime_attested 宣告的 (source, model_family)。新增宿主或模型來源在登記表加一列。
 - 學校代理實際回報的模型必須在 profile 的允許清單內，否則整個拒絕；宿主子代理沒有外部進程可核，模型名是宿主回報值（`host-reported`），只擋占位值。重審取代舊 blocker 的條件：同階段同 kind、在被擋席位完成之後才開始、證據清單涵蓋原檔、且被擋席的 blocking finding 點名的每個檔案（以檔名出現在 finding 內容為準）在重審裡是修正後的版本（雜湊不同，或已刪除且確實不存在；每一條 blocking finding 都要各自點名檔案，任何一條沒點名＝無法連結修正，整席不取代，要開新 run；review、muse、drift 三種席位的指令都要求填 file 欄位；重審至少要看到被擋席看過的一個檔案）（同一份內容、後席沒提到問題只是意見不同，不算解決）；並行席位與報告自稱已解決都不算。被取代席位看過的檔案後來被修正（manifest 過期）也不再阻擋，該席報告與憑據原樣留在帳上。run 起點 initial manifest 內的檔案整個 run 不可改，要改就開新 run。已知上限：盲審曝光比對是啟發式（解析後 JSON 物件相等＋長行比對），證據檔超過 200 萬字元直接拒絕。
-- `from-log` 核對：來源列 source 與 profile 一致、`policy_run_id` 和派發政策雜湊等於起帳鎖、發生在 run 開始之後、`--report` 是**來源列那個 reply_id** 的回程原文（同一派發的其他回程不算）、證據雜湊與派發當時送出的一致、model 不是占位值、非接續對話才算盲審。已送新版機械清單一律綁進 drift manifest，避免手動漏列。
+- `from-log` 核對來源列、起帳政策鎖、派發時間、模型及該 `reply_id` 的原文，逐份檢查首次送件與每次補件的訊息和證據雜湊。實際送過的證據全部計入 manifest，訊息雜湊另記在憑據。缺原文、含未記錄網頁插話或補件重送覆蓋紀錄的舊派發，不能新登記為盲審席。接續對話與 cross-review 也不算盲審。使用 `web-dispatch` 的研究派發，補件送出前也會核對原帳及已知他席曝光。
 - finding 一律從報告解析（頂層 `findings`＝單 command、`analysis.findings`＝Gemini、`results.*.findings`＝合併派發；fence 語言標記不分大小寫、無 fence 的 JSON 也收；Web 格式回程只認同一個派發的區塊）；找不到結構化 findings 或格式不明就整個拒絕。review／muse 的 finding 用 severity（Critical／Major／Blocking 視為未解 blocking）；**Drift Hunt 的 finding 沒有 severity，用 `scope`**（只有 `current-change` 且查證不是「假：…」才視為未解；`unrelated`、`unknown`〔依主規格 drift-hunt 不阻擋〕與查證寫「假：理由」的不擋）。報告自稱 resolved／fixed 不算解決。別的 dispatch_id 或缺 dispatch_id、卻帶 findings 的區塊一律整份拒絕，不靜默丟掉。報告只在「狀態宣告」位置（行首或 status 欄位）寫 incomplete-verification 才算驗證不完整。
 - **解除語意**：含未解 blocking finding 的席位被同階段同 kind 之後的合格重審（新報告不再有該 finding）取代後，不再擋住整個 run；其他硬問題（偽造、重複、曝光、過期；唯一例外是上一點：被取代席位看過的檔案後來被修正造成的 manifest 過期）永遠擋。未綁 run 的硬煞車列在其後同 command 出現成功列就視為解除。
 - gate 不信任產生端寫的 `unresolved_blocking_findings`：`_v2_seat_problems` 另外用同一支 `parse_report_findings` 直接重解析報告原文，解析不了或含 Critical／Major／Blocking 就擋（第二道，與產生端宣告無關）。

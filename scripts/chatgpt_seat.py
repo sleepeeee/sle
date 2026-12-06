@@ -671,7 +671,8 @@ def write_trace(cwd: Path, st: dict, reply_text: str, resp: dict | None) -> str:
 
 def persist_reply(cwd: Path, st: dict, rid: str, text: str, resp: dict | None) -> str:
     """回覆先落地再 ack：原文存 web/<id>.reply<N>.txt、結構化結果（若有）進 trace。逃生口關閉時只留 sha256。"""
-    rec = {"reply_id": rid, "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(), "chars": len(text), "saved": ""}
+    rec = {"reply_id": rid, "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(), "chars": len(text),
+           "saved": "", "supplement_id": (resp or {}).get("supplement_id")}
     if trace_enabled():
         p = cdir(cwd) / "web" / f"{st['request']['dispatch_id']}.reply{len(st['replies']) + 1}.txt"
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -1162,6 +1163,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
           "policy_sha": os.environ.get("SLE_POLICY_SHA") or None, "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
+          "research_run": _web_core.current_research_run(),
           "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
@@ -1174,7 +1176,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     if xst is None:
         create_state_exclusive(cwd, st)  # 排他＋完整內容一次落地：輸家不會碰到贏家的任何檔案，也不會留下空 state
     msg.parent.mkdir(parents=True, exist_ok=True)
-    msg.write_text(body, encoding="utf-8")
+    msg.write_text(body, encoding="utf-8", newline="\n")
+    st["request_sha256"] = hashlib.sha256(msg.read_bytes()).hexdigest()
     fb = [w for w in warnings if w.startswith("continue_fallback")]
     start = {"status": "dispatch_start", "phase": "dispatch", "chain_bytes": st["chain_bytes"], **({"continue_fallback": fb} if fb else {})}  # log 記每次檢查的 chain_bytes 與是否退回新對話
     if xst is None:
@@ -1410,10 +1413,16 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if humans and not a.ack_human:
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": humans,
                 "note": "使用者在網頁插話；先納入再帶 --ack-human 重跑 collect"}, 2
+    if humans or shape_bad:
+        st["transport_trace_incomplete"] = True
     ack = (rid, [h["id"] for h in humans] + mine)
     text = res.get("reply_text")
     text = text if isinstance(text, str) else ""
     exp = dict(req, phase=st["expected_phase"])
+    supplemental = [{"name": Path(path).name, "sha256": digest}
+                    for sup in st["supplements"] for path, digest in sup.get("input_digests", {}).items()]
+    if supplemental:
+        exp["attachments"] = [*(req.get("attachments") or []), *supplemental]
     resp, why = extract_response(text, req["dispatch_id"])
     resp = _clean(resp) if resp is not None else None
     warnings = ["late_reply"] if late else []
@@ -1462,7 +1471,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if "supplement_id" in resp and resp["supplement_id"] != gen:
             problems.append("supplement_generation_mismatch")
         elif "supplement_id" not in resp:
-            warnings.append("supplement_id_not_echoed")  # 席位沒回顯補證世代：無法證明它讀的是最新補證，揭露給主代理
+            st["transport_trace_incomplete"] = True
+            if st.get("research_run"):
+                problems.append("supplement_id_not_echoed")
+            else:
+                warnings.append("supplement_id_not_echoed")
     trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
     st["collected"].append(rid)
     st["send_uncertain"], st["pending"] = False, None
@@ -1555,6 +1568,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             return _later(a.dispatch_id, why, phase=st["expected_phase"]), 3
         gated = True
         st.update(**pend0["backup"])
+        st["transport_trace_incomplete"] = True  # 先前可能已送達，重送會覆蓋同世代的紀錄
         st["supplements"].pop()
         st["pending"] = None
         save_state(cwd, st)
@@ -1583,6 +1597,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_SUPPLEMENT", "dispatch_id": a.dispatch_id, "supplement_id": sid,
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
+    input_digests = _web_core.input_digests(a)
+    msg_obj["attachments"] = [{"name": Path(path).name, "sha256": digest} for path, digest in input_digests.items()]
     scope = ""
     if st["request"]["command"] == COMPOSITE:  # 合併派發：只要求指定的 component；其餘已收到或本次不處理
         rest = [n for n in COMPONENTS if n not in comps]
@@ -1596,8 +1612,9 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             + "\n\n請在回程 JSON 原值回顯 supplement_id。" + scope + "\n\n補充資料：\n" + raw)
     if a.inventory_file:
         body += "\n\n" + _inv(a)
+    _web_core.check_research_supplement(cwd, st, a, body, SeatError)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
-    msg.write_text(body, encoding="utf-8")
+    msg.write_text(body, encoding="utf-8", newline="\n")
     # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
     if kind == "cross_review":
         st["independent_finished"] = fin
@@ -1605,7 +1622,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
               "cross_used": st["cross_used"], "last_need": st["last_need"], "chain_bytes": st.get("chain_bytes")}
     if st.get("chain_bytes") is not None:  # 送出位元組累計（含附件）；送出失敗回滾時隨 backup 還原
         st["chain_bytes"] += _send_bytes(body, attach)
-    st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+    st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
+                              "input_digests": input_digests,
                               "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup,
                               **({"components": comps} if comps else {})})
     st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
@@ -2134,6 +2152,9 @@ def _self_check() -> int:
             st = load_state(cwd, did)
             assert out["outcome"] == "SENT" and out["send_unconfirmed"] and st["send_uncertain"] and len(st["supplements"]) == 1, out
             assert st["pending"]["send"] == "uncertain" and st["awaiting"] == "reply", "3e4 補證意圖要先落地"
+            receipt = st["supplements"][0]
+            assert receipt["sha256"] == hashlib.sha256(Path(receipt["file"]).read_bytes()).hexdigest()
+            assert receipt["input_digests"][str(evf.resolve())] == hashlib.sha256(evf.read_bytes()).hexdigest()
             try:
                 sup(did)
                 raise AssertionError("3e4 補證未收回前不得再補證")
@@ -2145,6 +2166,7 @@ def _self_check() -> int:
             assert out["outcome"] == "HUMAN_INPUT" and [h["id"] for h in out["human_turns"]] == ["hu1"], "3e4 提到 dispatch_id 的真人指令不能被吞"
             out, code = col(did, ack_human=True)
             assert out["outcome"] == "COMPLETE" and {"mine1", "hu1"} <= set(calls[-1]), calls[-1]
+            assert load_state(cwd, did)["transport_trace_incomplete"]
             # 3f 獨立首輪 COMPLETE 之後才能 cross_review（且只一次、不可倒退）、不覆寫首輪、列用獨立狀態
             did = started()
             for bad in ("cross_review",):
