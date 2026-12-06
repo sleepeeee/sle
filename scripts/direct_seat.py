@@ -38,6 +38,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import check_goal_ledger as ledger  # noqa: E402
+import drift_inventory  # noqa: E402
 
 KINDS = ("muse", "review", "drift")
 FRESH = timedelta(hours=1)
@@ -186,6 +187,7 @@ def _canon_objects(text: str, min_len: int = 40) -> set:
 def _exposed_in_text(led: list, text: str) -> list:
     """prompt／request／證據檔內容含已登記席位報告的路徑、檔名、sha256，或報告內文的長句（≥40 字）＝已接觸他席結果。"""
     hits = []
+    input_objects = None
     for r in led:
         if r["event"] != "direct-seat":
             continue
@@ -209,8 +211,11 @@ def _exposed_in_text(led: list, text: str) -> list:
                 lines.append(line)  # 排除 JSON／fence 結構行與本工具自己附的指令行（被前一席復述不算他席內容）
         # JSON 報告：按解析後的物件整個比對（縮排、空白、拆行都繞不過）；共同骨架（正規化後 <40 字）不算
         prior_objs = _canon_objects(body)
-        if prior_objs and prior_objs & _canon_objects(text):
-            hits.append("整份 JSON 報告（解析後相同）")
+        if prior_objs:
+            if input_objects is None:
+                input_objects = _canon_objects(text)
+            if prior_objs & input_objects:
+                hits.append("整份 JSON 報告（解析後相同）")
         found = [ln for ln in lines if ln in text]
         # 任一長句（≥40 字）整句出現就算；短報告（行少）要大半整句出現；一般報告要有 3 行以上且過半。避免常見短語造成誤判。
         if any(len(ln) >= 40 for ln in found) or (lines and len(found) / len(lines) >= 0.5 and len(found) >= (1 if len(lines) <= 2 else 3)):
@@ -222,11 +227,15 @@ def _evidence_text(paths) -> str:
     out = []
     for p in paths:
         try:
-            text = Path(p).read_text(encoding="utf-8", errors="replace")
-            if len(text) > 2_000_000:  # shortcut: 不做串流掃描，超過上限就拒絕而不是截斷後宣稱無曝光；要放大再改串流比對
+            path = Path(p)
+            if path.name.startswith("drift-inventory-") and path.suffix == ".jsonl":
+                out.append(drift_inventory.read_metadata(path))
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if len(text) > 2_000_000:  # 一般證據不做串流掃描，超出可完整比對的範圍則拒絕。
                 raise SystemExit(f"證據檔超過 200 萬字元，無法完整檢查盲審曝光（拒絕，不截斷）：{p}")
             out.append(text)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SystemExit(f"證據檔讀不到，無法檢查盲審曝光：{p}（{exc}）")
     return chr(10).join(out)
 
@@ -238,6 +247,99 @@ def _manifest(a, led: list) -> tuple[dict, list]:
     evidence = [p.resolve() for p in a.evidence]
     prior = {str(Path(r["report"]).resolve()) for r in led if r["event"] == "direct-seat" and r.get("report")}
     return {str(p): ledger._sha(p) for p in evidence}, [str(p) for p in evidence if str(p) in prior]
+
+
+def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
+    """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
+    run = a.run.resolve()
+    if run.parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
+        raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
+    problems = ledger._v2_admission_problems(run, start, ledger._ts(start["ts"]))
+    problems.extend(ledger._v2_initial_evidence_problems(start))
+    profile = PROFILES[a.profile]
+    if (profile["source"], profile["family"]) not in ledger._admission_quals(run, start):
+        problems.append(f"{a.profile} 不在本 run 的 admission 合格清單")
+    if profile["type"] == "web":
+        import sle_policy
+        try:
+            if sle_policy.resolve(str(project), run_id=start["run_id"])["sha"] != start["policy_digest"]:
+                problems.append("Web 派發政策 sha 與帳本 start 不符")
+        except sle_policy.PolicyError as exc:
+            problems.append(f"無法核對 Web 派發政策：{exc}")
+    if a.stage == "design" and any(row["event"] == "freeze" for row in led):
+        problems.append("已凍結，不能再派第一關席位")
+    if any(row["event"] == "final-check" for row in led):
+        problems.append("首次終驗已登記，不能再派 v2 席位")
+    if problems:
+        raise SystemExit("；".join(problems))
+    parents = _parents(led, start, a)
+    if a.stage == "close":
+        freeze = next(row for row in led if row["event"] == "freeze")
+        reviews = [row for row in led if row.get("stage") == "conclusion" and row.get("kind") == "review"]
+        eligible = [row for row in reviews if not ledger._v2_seat_problems(
+            run, start, [row], lower=ledger._ts(freeze["ts"]), required_parents={freeze["event_id"]})]
+        if ledger._independent(eligible) < ledger.SEATS:
+            raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
+    _hard_pause(project, start, a.kind)
+    manifest, exposed = _manifest(a, led)
+    if a.kind == "drift":
+        inventories = [Path(name) for name in manifest if drift_inventory.is_inventory(Path(name))]
+        if len(inventories) != 1 or inventories[0].parent != project / ".rsx" / "run" / "review":
+            raise SystemExit("正式漂移席位須附本專案的唯一機械清單，先執行 direct_seat.py inventory")
+    exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
+    exposed += _exposed_in_text(led, _evidence_text(manifest))
+    if exposed:
+        raise SystemExit(f"盲審輸入含已登記他席報告（{len(exposed)} 處）；未派發")
+    return manifest, parents
+
+
+def preflight(a, *, probe=None, extra_prompt="") -> dict:
+    project, led, start = _start(a)
+    prompt = a.prompt_file.read_text(encoding="utf-8") + "\n" + extra_prompt
+    manifest, _ = _dispatch_inputs(a, project, led, start, prompt)
+    ready, reason = (probe or _probe)(a.profile)
+    if not ready:
+        raise SystemExit(f"{a.profile} 不可派發：{reason}")
+    command = "drift_hunt" if a.kind == "drift" else a.kind
+    return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
+            "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
+            "evidence_manifest": manifest, "provider_probe": reason}
+
+
+def inventory(a) -> dict:
+    project, led, start = _start(a)
+    if a.run.resolve().parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
+        raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
+    protected = {Path(row["report"]).resolve() for row in led if row["event"] == "direct-seat"}
+    path = drift_inventory.build(project, protected)
+    return {"inventory_file": str(path), "sha256": ledger._sha(path), "bytes": path.stat().st_size}
+
+
+def web_dispatch(a, *, probe=None, dispatch=None) -> int:
+    """把帳本階段與 kind 轉為現有 Web gateway 的參數。"""
+    import web_seat
+
+    profile = PROFILES[a.profile]
+    if profile["type"] != "web":
+        raise SystemExit("web-dispatch 只接受 Web profile")
+    if a.kind == "drift" and not a.inventory_file:
+        raise SystemExit("網頁 drift 須帶 --inventory-file <機械清單>")
+    if a.inventory_file:
+        drift_inventory.read_metadata(a.inventory_file.resolve())
+        a.evidence = [*a.evidence, a.inventory_file]
+    result = preflight(a, probe=probe, extra_prompt="\n".join((a.mission, a.task, a.focus)))
+    stage = result["policy_stage"]
+    args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
+            "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
+            "--change", a.run.name, "--round", str(a.round), "--context-file", str(a.prompt_file.resolve())]
+    for name in ("target_repo", "head_sha", "base_sha", "sle_sha", "mission", "task", "focus", "dispatch_id"):
+        if value := getattr(a, name):
+            args.append(f"--{name.replace('_', '-')}={value}")
+    inventory_arg = str(a.inventory_file.resolve()) if a.inventory_file else None
+    if inventory_arg:
+        args.append(f"--inventory-file={inventory_arg}")
+    args.extend(["--attach", *(p for p in result["evidence_manifest"] if p != inventory_arg)])
+    return (dispatch or web_seat.main)(args)
 
 
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
@@ -300,6 +402,8 @@ def _probe(profile_name: str) -> tuple[bool, str]:
 
 
 def admit(a, probe=_probe) -> dict:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", a.run_id):
+        raise SystemExit("run-id 只能使用英數及 ._-")
     now = datetime.now(timezone.utc)
     quals, notes = [], {}
     for name in a.profile:
@@ -311,14 +415,16 @@ def admit(a, probe=_probe) -> dict:
     if not quals:
         raise SystemExit(f"沒有任何 profile 通過非推論探測，不寫 admission：{notes}")
     project = a.cwd.resolve()
-    path = project / ".rsx" / "run" / "council" / "direct-seat" / f"admission-{a.run_id}.json"
+    path = project / ".rsx" / "run" / "council" / "direct-seat" / f"admission-{a.run_id}-{uuid.uuid4().hex[:12]}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
+    value = {
         "schema": "sle-run-admission/v1", "status": "admitted", "run_id": a.run_id, "project_id": str(project),
         "policy_digest": a.policy_digest,
         "resource_observation": {"status": "available", "observed_at": _iso(now), "fresh_until": _iso(now + FRESH),
                                  "basis": "非推論探測", "probes": notes},
-        "seat_qualifications": quals}, ensure_ascii=False, indent=2), encoding="utf-8")
+        "seat_qualifications": quals}
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
     return {"admission": str(path), "qualified": [q["profile"] for q in quals], "probes": notes}
 
 
@@ -326,7 +432,8 @@ def admit(a, probe=_probe) -> dict:
 
 def _run_agent(prompt: str, timeout_s: int, cwd: Path) -> dict:
     """Run the school agent once (read-only tools); return the parsed `--output-format json` object."""
-    argv = ["pwsh", "-Command", "cc-sh -p $env:SLE_SUBAGENT_PROMPT --output-format json --allowedTools 'Read Grep Glob'"]
+    # 學校路由的模板支援 xhigh，兩個現行模型都拒絕某些宿主預設值。
+    argv = ["pwsh", "-Command", "cc-sh -p $env:SLE_SUBAGENT_PROMPT --effort xhigh --permission-mode plan --output-format json --allowedTools 'Read Grep Glob'"]
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                           timeout=timeout_s, cwd=str(cwd), env={**os.environ, "SLE_SUBAGENT_PROMPT": prompt})
     start = done.stdout.find("{")
@@ -334,7 +441,7 @@ def _run_agent(prompt: str, timeout_s: int, cwd: Path) -> dict:
         raise RuntimeError(f"子代理失敗 rc={done.returncode}: {(done.stderr or done.stdout)[-300:]}")
     obj = json.loads(done.stdout[start:])
     if obj.get("is_error") or obj.get("terminal_reason") != "completed" or not obj.get("result"):
-        raise RuntimeError(f"子代理未正常完成：{str(obj)[:300]}")
+        raise RuntimeError(f"子代理未正常完成：subtype={obj.get('subtype')} terminal_reason={obj.get('terminal_reason')} session_id={obj.get('session_id')}")
     return obj
 
 
@@ -355,11 +462,9 @@ def run(a, agent=_run_agent) -> dict:
     if profile["type"] != "agent":
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
     project, led, start = _start(a)
-    parents = _parents(led, start, a)
-    _hard_pause(project, start, a.kind)
-    manifest, exposed = _manifest(a, led)
-    prompt = a.prompt_file.read_text(encoding="utf-8") + "\n\n證據檔（唯讀）：\n" + "\n".join(manifest) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
-    exposed += _exposed_in_text(led, prompt) + _exposed_in_text(led, _evidence_text(manifest))
+    prompt = a.prompt_file.read_text(encoding="utf-8")
+    manifest, parents = _dispatch_inputs(a, project, led, start, prompt)
+    prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(manifest) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
     occurred = datetime.now(timezone.utc)
     obj = agent(prompt, a.timeout_s, project)
     completed = datetime.now(timezone.utc)
@@ -377,18 +482,22 @@ def run(a, agent=_run_agent) -> dict:
     report = council / "direct-seat" / f"{dispatch_id}.report.md"
     report.write_text(obj["result"], encoding="utf-8")
     source_event_id = uuid.uuid4().hex
+    usage = obj.get("usage")
+    token_usage = {key: usage[key] for key in ("input_tokens", "output_tokens")
+                   if isinstance(usage, dict) and type(usage.get(key)) is int and usage[key] >= 0}
     with (council / f"log.{a.profile}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps({
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
             "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
-            "policy_digest": start["policy_digest"], "report_sha256": ledger._sha(report),
+            "exit": 0, "elapsed_s": (completed - occurred).total_seconds(), "token_usage": token_usage,
+            "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"], "report_sha256": ledger._sha(report),
             "reviewer": {"host": profile["source"], "model": model_id, "context_id": context_id,
                          "independence": "separate-process"}}, ensure_ascii=False) + "\n")
     return _write_artifact(
         project, start, a, profile, parents=parents, model_id=model_id, context_id=context_id, dispatch_id=dispatch_id,
         reply_id=reply_id, source_event_id=source_event_id, occurred=occurred, completed=completed, report=report,
-        manifest=manifest, exposed=exposed, blind=True, findings=findings,
+        manifest=manifest, exposed=[], blind=True, findings=findings,
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": "start.policy_digest 鎖定；子代理不是政策登記的 provider，無逐席 dispatch 閘門"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
@@ -502,6 +611,9 @@ def from_log(a) -> dict:
     # adapter 記的是「回程文字」的 sha256，存檔時 Windows 會把換行寫成 CRLF；所以讀回文字（換行還原）再雜湊，演算法與 persist_reply 相同
     report_sha = hashlib.sha256(a.report.read_text(encoding="utf-8", errors="replace").encode("utf-8", "replace")).hexdigest()
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    policy_shas = {source["policy_sha"] for source in (row, state) if source.get("policy_sha")}
+    if policy_shas != {start["policy_digest"]}:
+        raise SystemExit("Web 原始事件缺派發政策 sha，或與帳本 start 不符")
     if not _reply_matches(state, reply_id, report_sha):
         raise SystemExit(f"--report 不是來源列 reply_id={reply_id!r} 的回程原文（同一派發的其他回程不算）")
     sent = state.get("input_digests")
@@ -521,6 +633,8 @@ def from_log(a) -> dict:
     changed = [pth for pth, h in sent.items() if not _unchanged(pth, h)]
     if changed:
         raise SystemExit(f"派發時送出的輸入檔現在的內容與派發當時不同（或已不存在），無法證明當時沒有接觸他席報告：{changed}")
+    if a.kind == "drift":
+        manifest.update({path: digest for path, digest in sent.items() if drift_inventory.is_inventory(Path(path))})
     exposed += _exposed_in_text(led, _evidence_text(list(sent)))
     if _incomplete(a.report.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
@@ -554,7 +668,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", required=True)
     p.add_argument("--policy-digest", required=True)
     p.add_argument("--profile", action="append", choices=sorted(PROFILES), required=True)
-    for name in ("run", "from-log", "from-host-agent"):
+    p = sub.add_parser("inventory")
+    p.add_argument("--cwd", type=Path, required=True)
+    p.add_argument("--run", type=Path, required=True)
+    for name in ("preflight", "web-dispatch", "run", "from-log", "from-host-agent"):
         p = sub.add_parser(name)
         p.add_argument("--cwd", type=Path, required=True)
         p.add_argument("--run", type=Path, required=True)
@@ -568,9 +685,18 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--agent-id", required=True, help="Agent 工具回報的 agent id")
             p.add_argument("--model", required=True, help="Agent 工具回報的實際模型名")
             p.add_argument("--started", required=True, help="子代理開始時間（ISO，含時區）")
-        elif name == "run":
+        elif name in ("preflight", "web-dispatch", "run"):
             p.add_argument("--prompt-file", type=Path, required=True)
-            p.add_argument("--timeout-s", type=int, default=1800)
+            if name == "run":
+                p.add_argument("--timeout-s", type=int, default=1800)
+            elif name == "web-dispatch":
+                p.add_argument("--host", choices=("claude", "codex", "gemini", "agy"), required=True)
+                for flag in ("--target-repo", "--head-sha", "--sle-sha", "--mission", "--task", "--focus"):
+                    p.add_argument(flag, required=True)
+                p.add_argument("--base-sha")
+                p.add_argument("--dispatch-id")
+                p.add_argument("--inventory-file", type=Path)
+                p.add_argument("--round", type=int, default=1)
         else:
             p.add_argument("--dispatch-id", required=True)
             p.add_argument("--report", type=Path, required=True)
@@ -632,26 +758,54 @@ def _self_check() -> int:
         led = ledger._ledger(run_dir)
         seat = next(r for r in led if r["event"] == "direct-seat")
         assert seat["seat_id"] == "school-agent" and seat["model_family"] == "edu-main" and not ledger._v2_seat_problems(run_dir, led[0], [seat])
+        old_admission = Path(led[0]["admission_artifact"])
+        original_bytes = old_admission.read_bytes()
+        refresh = admit(P(["admit", "--cwd", str(project), "--run-id", led[0]["run_id"], "--policy-digest", digest,
+                           "--profile", "school-agent"]), probe=lambda _: (True, "fixture"))
+        assert Path(refresh["admission"]) != old_admission and old_admission.read_bytes() == original_bytes
+        (project / ".rsx" / "行\u2028名.md").write_text("metadata fixture", encoding="utf-8")
+        inventory_path = Path(inventory(P(["inventory", *base]))["inventory_file"])
+        metadata = drift_inventory.read_metadata(inventory_path)
+        assert "[盲審保護]" in metadata and Path(out["report"]).name not in metadata and "行\u2028名.md" in metadata
+        assert not _exposed_in_text(led, metadata), "全量清單須保留檔案 metadata 且不揭露已登記他席原稿"
+        bad_inventory = inventory_path.with_name(f"drift-inventory-{uuid.uuid4().hex}.jsonl")
+        bad_inventory.write_text(json.dumps({"path": str(project / ".rsx" / "run"), "body": "不是 stat 資料"}), encoding="utf-8")
+        try:
+            _evidence_text([bad_inventory])
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("任意文字不能假裝是合格的機械清單")
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out["artifact"]]) == 2, "同一 artifact 重複登記要被擋"
-        # 曝光：evidence 是已登記席位的報告檔
-        out2 = run(runargs("muse", [Path(out["report"])]), agent=fake)
+        def cannot_dispatch(args, expected):
+            try:
+                run(args, agent=lambda *_: (_ for _ in ()).throw(AssertionError("不合規的輸入不得呼叫模型")))
+            except SystemExit as exc:
+                assert expected in str(exc), str(exc)
+            else:
+                raise AssertionError("不合規的輸入沒有被拒絕")
+
+        # 曝光：evidence 是已登記席位的報告檔；回程入口仍有自己的零寫入防線。
+        cannot_dispatch(runargs("muse", [Path(out["report"])]), "盲審輸入")
         n_seats = len(ledger._ledger(run_dir))
-        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out2["artifact"]]) == 2, "接觸他席報告的席位必須在登記門口就被拒（零寫入）"
+        exposed_artifact = Path(out["artifact"]).with_name("exposed-self-check.json")
+        exposed_artifact.write_text(json.dumps({**json.loads(Path(out["artifact"]).read_text(encoding="utf-8")),
+                                                "blind": False, "prior_seat_exposure": True}), encoding="utf-8")
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", str(exposed_artifact)]) == 2
         assert len(ledger._ledger(run_dir)) == n_seats
         exposed = {**seat, "kind": "muse", "blind": False, "prior_seat_exposure": True}  # gate 是第二道：就算有人繞過登記門口，帳上的曝光席位照樣被擋
         assert any("接觸其他席位" in p or "盲審" in p for p in ledger._v2_seat_problems(run_dir, led[0], [exposed])), "接觸他席報告必須被 gate 擋"
         # 曝光（R10-B3）：把他席報告「內容」複製進別的檔當證據，沒有路徑也沒有 sha，照樣要抓到
         pasted = project / "notes.md"
         pasted.write_text("前一席的結論：" + LONG + "\n", encoding="utf-8")
-        out_c = run(runargs("review", [pasted]), agent=agent_returning(report_with([], extra="另一席自己的結論，句子不同。")))
-        assert json.loads(Path(out_c["artifact"]).read_text(encoding="utf-8"))["prior_seat_exposure"] is True, "複製進證據檔的他席內容必須標 exposure"
+        cannot_dispatch(runargs("review", [pasted]), "盲審輸入")
         # finding 來自報告本身（R10-C02）：報告內的 Blocking 進 artifact，gate 擋；報告沒有 findings JSON／未知 severity／模型不符一律拒絕且不留任何檔
-        out3 = run(runargs("drift", [gold]), agent=agent_returning(report_with([{"id": "F1", "severity": "Blocking"}])))
+        out3 = run(runargs("drift", [gold, inventory_path]), agent=agent_returning(report_with([{"id": "F1", "severity": "Blocking"}])))
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out3["artifact"]]) == 0
         blocked = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["kind"] == "drift")
         assert any("blocking finding" in p for p in ledger._v2_seat_problems(run_dir, led[0], [blocked])), "報告內的 Blocking finding 必須被 gate 擋"
         # gate 第二道（R11 建議）：產生端宣告「沒有 finding」但報告原文有 Blocking → gate 自己重解析報告，必須抓到
-        out_lie = run(runargs("drift", [gold]), agent=agent_returning(report_with([{"id": "F9", "severity": "Major"}])))
+        out_lie = run(runargs("drift", [gold, inventory_path]), agent=agent_returning(report_with([{"id": "F9", "severity": "Major"}])))
         lie = json.loads(Path(out_lie["artifact"]).read_text(encoding="utf-8"))
         lie["unresolved_blocking_findings"] = []  # 模擬產生端被改壞／說謊
         Path(out_lie["artifact"]).write_text(json.dumps(lie, ensure_ascii=False), encoding="utf-8")
@@ -702,12 +856,16 @@ def _self_check() -> int:
         # prompt 內含已登記席位報告路徑＝已接觸他席結果
         leaky = project / "leaky.md"
         leaky.write_text("參考：" + out["report"], encoding="utf-8")
-        leak_out = run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--prompt-file", str(leaky),
-                          "--evidence", str(gold)]), agent=fake)
-        assert json.loads(Path(leak_out["artifact"]).read_text(encoding="utf-8"))["prior_seat_exposure"] is True, "prompt 洩漏他席報告必須標 exposure"
-        n_before = len(ledger._ledger(run_dir))
-        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", leak_out["artifact"]]) == 2, "非盲審席位必須在登記門口拒絕"
-        assert len(ledger._ledger(run_dir)) == n_before, "拒絕登記必須零寫入（否則這張席位會永遠毒死整個 run）"
+        cannot_dispatch(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--prompt-file", str(leaky),
+                           "--evidence", str(gold)]), "盲審輸入")
+        clean = runargs("muse", [gold])
+        assert preflight(clean, probe=lambda _: (True, "fixture"))["policy_stage"] == "muse"
+        try:
+            preflight(clean, probe=lambda _: (False, "fixture unavailable"))
+        except SystemExit as exc:
+            assert "fixture unavailable" in str(exc)
+        else:
+            raise AssertionError("不可用席位須在派發前被拒絕")
         # parse_findings：三種合法回程形狀、fence 語言標記大小寫、無 fence JSON；解析不了一律拒絕
         top = fence + "JSON" + chr(10) + json.dumps({"dispatch_id": "d1", "findings": [{"severity": "Major"}]}) + chr(10) + fence
         assert len(_blocking(parse_findings(top, "d1"))) == 1, "ChatGPT 單 command 的頂層 findings（```JSON 大寫）"
@@ -880,6 +1038,10 @@ def _self_check() -> int:
                 wrep = cdir / "web" / f"{did}.reply1.txt"
                 wrep.write_text(text, encoding="utf-8")
                 digests = {str(g.resolve()): ledger._sha(g)}
+                sent_inventory = None
+                if kind == "drift":
+                    sent_inventory = Path(inventory(P(["inventory", "--cwd", str(proj), "--run", str(rd)]))["inventory_file"])
+                    digests[str(sent_inventory)] = ledger._sha(sent_inventory)
                 command = "drift_hunt" if kind == "drift" else kind
                 now_s = _iso(datetime.now(timezone.utc))
                 if second == "chatgpt-web":
@@ -890,7 +1052,8 @@ def _self_check() -> int:
                                                    reviewer=chatgpt_seat._log_reviewer(st, {"reviewer": {"model": "GPT-6.2"}}))[0]
                     arm = "chatgpt"
                 else:
-                    (cdir / "web" / f"{did}.json").write_text(json.dumps({"reply_hashes": [{"sha256": h}], "input_digests": digests}), encoding="utf-8")
+                    (cdir / "web" / f"{did}.json").write_text(json.dumps({"reply_hashes": [{"sha256": h}], "input_digests": digests,
+                                                                         "policy_sha": dg}), encoding="utf-8")
                     row = {"event_id": uuid.uuid4().hex, "ts": now_s, "started": now_s, "finished_at": now_s, "arm": "gemini_web", "source": "gemini-web",
                            "command": command, "dispatch_id": did, "reply_id": h[:16], "status": "ok", "outcome": "COMPLETE", "policy_run_id": "rp",
                            "reviewer": {"host": "google-gemini-web", "model": "Hydrogen", "model_family": "gemini", "context_id": f"taskspace:1/p1/conversation:{stage}-{kind}"}}
@@ -899,6 +1062,9 @@ def _self_check() -> int:
                     f.write(json.dumps(row) + "\n")
                 wout = from_log(P(["from-log", "--cwd", str(proj), "--run", str(rd), "--profile", second, "--dispatch-id", did, "--kind", kind, "--stage", stage,
                                    "--report", str(wrep), "--evidence", str(g)]))
+                if sent_inventory:
+                    bound = json.loads(Path(wout["artifact"]).read_text(encoding="utf-8"))["evidence_manifest"]
+                    assert bound[str(sent_inventory)] == digests[str(sent_inventory)], "回程須將實際送出的清單綁入證據，即使呼叫者沒重複列出"
                 recorded = ledger.main(["record-seat", "--run", str(rd), "--artifact", wout["artifact"]]) == 0 and recorded
 
             for kind in ("muse", "review", "drift"):
@@ -916,7 +1082,7 @@ def _self_check() -> int:
             deliv.write_text("交付物"+chr(10), encoding="utf-8")
             (rd / "dispositions.md").write_text("逐條回覆表"+chr(10), encoding="utf-8")
             disp = proj / "dispositions.json"
-            disp.write_text(json.dumps({"F-1": {"status": "adopted", "where": "deliverable.md"}}), encoding="utf-8")
+            disp.write_text("{}", encoding="utf-8")  # 全部新席沒有 finding，仍保留結構化、可核對的處置表。
             assert ledger.main(["final-check", "--run", str(rd), "--report", str(final_rep), "--final", str(deliv), "--finding-dispositions", str(disp)]) == 0
             ok_, out_ = ledger.check(rd, proj)
             return ([] if ok_ else [out_]), {k.split("｜", 1)[-1]: v for k, v in (ln.split("：", 1) for ln in out_.splitlines() if ln.startswith("席位多樣性｜"))}, recorded
@@ -1005,6 +1171,11 @@ def _self_check() -> int:
     assert lg._drop_superseded(stale, [clean_old, fixed], [fixed]) == ["cl: 重複報告 zz"], "乾淨席位被修正後的重審取代：只清過期，其他硬問題照擋"
     assert lg._drop_superseded(stale, [clean_old, parallel], [parallel]) == stale, "並行席位不是重審"
     assert lg._drop_superseded(stale, [clean_old, narrow], [narrow]) == stale, "沒涵蓋它看過的檔案不算重審"
+    old_full = dict(clean_old, evidence_manifest={X: "h1", Y: lg._sha(Path(Y))})
+    delta = dict(fixed, evidence_manifest={X: "h2"})
+    assert lg._drop_superseded(stale, [old_full, delta], [delta]) == ["cl: 重複報告 zz"], "乾淨舊席仍可沿用雜湊未變的原件"
+    changed = dict(old_full, evidence_manifest={X: "h1", Y: "h-old"})
+    assert lg._drop_superseded(stale, [changed, delta], [delta]) == stale, "差分漏掉另一個改動就不能清過期"
     # R16：短內容也要判曝光（正規化後 ≥60 字且不全是指令範例）
     for label, body_obj in (("短句結論", {"verdict": "判準缺少失敗門檻，目前不能認定成功，需補上拒絕條件後再送審", "findings": []}),
                             ("數字矩陣", {"verdict": "fail", "matrix": [[1, 2, 3], [4, 5, 6], [7, 8, 9]], "score": None, "findings": []})):
@@ -1118,9 +1289,10 @@ def _self_check() -> int:
         pr = proj / "p.md"
         pr.write_text("審查\n", encoding="utf-8")
         rep = proj / "r.md"
+        sent_at = _iso(datetime.now(timezone.utc))
         rep.write_text("結論\n" + fence + "json\n" + json.dumps({"findings": []}) + "\n" + fence + "\n", encoding="utf-8")
         base_args = ["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review", "--prompt-file", str(pr),
-                     "--evidence", str(g), "--report", str(rep), "--started", _iso(datetime.now(timezone.utc))]
+                     "--evidence", str(g), "--report", str(rep), "--started", sent_at]
         ok_art = json.loads(Path(from_host_agent(P([*base_args, "--agent-id", "a1", "--model", "claude-x"]))["artifact"]).read_text(encoding="utf-8"))
         assert ok_art["notes"]["model_id_basis"] == "host-reported" and "可信度低於" in ok_art["notes"]["attestation"], "宿主子代理必須如實標 host-reported"
         for bad_id, bad_model in (("a2", "TBD"), ("  ", "claude-x"), ("a3", "N/A")):
@@ -1131,11 +1303,12 @@ def _self_check() -> int:
                 pass
         # R13-school-B2：報告自稱 incomplete-verification 不能登記成零 finding 的合格席
         inc = proj / "inc.md"
+        sent_at = _iso(datetime.now(timezone.utc))
         inc.write_text("incomplete-verification：沒讀到證據" + chr(10) + fence + "json" + chr(10) + json.dumps({"findings": []}) + chr(10) + fence + chr(10), encoding="utf-8")
         try:
             from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
                                "--prompt-file", str(pr), "--evidence", str(g), "--report", str(inc), "--agent-id", "inc-1", "--model", "claude-x",
-                               "--started", _iso(datetime.now(timezone.utc))]))
+                               "--started", sent_at]))
             raise AssertionError("incomplete-verification 的報告必須拒絕")
         except SystemExit:
             pass
@@ -1154,10 +1327,19 @@ def main(argv: list[str] | None = None) -> int:
     if argv == ["--self-check"]:
         return _self_check()
     a = _parser().parse_args(argv)
-    if a.cmd not in ("admit", "run", "from-log", "from-host-agent"):
+    commands = {"admit": admit, "inventory": inventory, "preflight": preflight, "web-dispatch": web_dispatch,
+                "run": run, "from-log": from_log, "from-host-agent": from_host_agent}
+    if a.cmd not in commands:
         _parser().print_help()
         return 2
-    print(json.dumps({"admit": admit, "run": run, "from-log": from_log, "from-host-agent": from_host_agent}[a.cmd](a), ensure_ascii=False, indent=2))
+    try:
+        result = commands[a.cmd](a)
+    except (OSError, ValueError) as exc:
+        print(f"{a.cmd} 失敗：{exc}", file=sys.stderr)
+        return 2
+    if a.cmd == "web-dispatch":
+        return result
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

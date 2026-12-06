@@ -204,11 +204,11 @@ def _v2_admission_problems(run: Path, rec: dict, at: datetime) -> list[str]:
     return problems
 
 
-def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
-    """Return the persisted Council event that backs a direct-seat artifact claim."""
-    source_id = artifact.get("source_event_id")
-    if not isinstance(source_id, str) or not source_id:
-        return None
+def _runtime_source_rows(council_root: Path, wanted: set[str]) -> dict[str, dict]:
+    """同一次帳本查驗只掃一次 Council 日誌，保留每個來源 ID 首次出現的列。"""
+    matches: dict[str, dict] = {}
+    if not wanted:
+        return matches
     for path in council_root.glob("log*.jsonl"):
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
@@ -219,20 +219,31 @@ def _runtime_source_event(council_root: Path, artifact: dict) -> dict | None:
                 row = json.loads(line)
             except ValueError:
                 continue
-            if row.get("event_id") != source_id:
-                continue
-            expected_command = {"drift": "drift_hunt", "drift_hunt": "drift_hunt"}.get(
-                artifact.get("kind"), artifact.get("kind"))
-            if (row.get("dispatch_id") == artifact.get("dispatch_id")
-                    and row.get("status") == "ok" and row.get("outcome") == "COMPLETE"
-                    and artifact.get("reply_id") in (row.get("reply_id"), row.get("shared_reply"))
-                    and row.get("source") == artifact.get("source")
-                    and (not isinstance(row.get("reviewer"), dict)
-                         or not row["reviewer"].get("context_id")
-                         or row["reviewer"].get("context_id") == artifact.get("context_id"))
-                    and row.get("command") in (expected_command, "review+drift_hunt")):
-                return row
-            return None
+            source_id = row.get("event_id") if isinstance(row, dict) else None
+            if isinstance(source_id, str) and source_id in wanted:
+                matches.setdefault(source_id, row)
+                if len(matches) == len(wanted):
+                    return matches
+    return matches
+
+
+def _runtime_source_event(council_root: Path, artifact: dict, rows: dict | None = None) -> dict | None:
+    """Return the persisted Council event that backs a direct-seat artifact claim."""
+    source_id = artifact.get("source_event_id")
+    if not isinstance(source_id, str) or not source_id:
+        return None
+    row = (_runtime_source_rows(council_root, {source_id}) if rows is None else rows).get(source_id)
+    kind = artifact.get("kind")
+    expected_command = "drift_hunt" if kind == "drift" else kind
+    if (row and row.get("dispatch_id") == artifact.get("dispatch_id")
+            and row.get("status") == "ok" and row.get("outcome") == "COMPLETE"
+            and artifact.get("reply_id") in (row.get("reply_id"), row.get("shared_reply"))
+            and row.get("source") == artifact.get("source")
+            and (not isinstance(row.get("reviewer"), dict)
+                 or not row["reviewer"].get("context_id")
+                 or row["reviewer"].get("context_id") == artifact.get("context_id"))
+            and row.get("command") in (expected_command, "review+drift_hunt")):
+        return row
     return None
 
 
@@ -316,6 +327,7 @@ SEAT_PROFILES = {
     "chatgpt-web": {"source": "chatgpt-web", "family": "openai"},
     "gemini-web": {"source": "gemini-web", "family": "gemini"},
 }
+DIRECT_SEAT_LOGS = tuple(name for name in SEAT_PROFILES if not name.endswith("-web"))
 
 
 def _admission_quals(run: Path, start: dict) -> set:
@@ -334,7 +346,7 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
                       upper: datetime | None = None, required_parents: set[str] | None = None) -> list[str]:
     """Cross-check direct-seat claims against a persisted caller-observed runtime artifact."""
     problems: list[str] = []
-    policy_check_time = upper or datetime.now(timezone.utc)
+    stage_end = upper or datetime.now(timezone.utc)
     seen_dispatch: set[tuple[str, str]] = set()
     seen_reply: set[tuple[str, str]] = set()
     seen_report: set[tuple[str, str]] = set()
@@ -342,6 +354,9 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
     run_id = start.get("run_id")
     project_id = start.get("project_id")
     quals = _admission_quals(run, start)
+    council_root = (run.parent.parent / "run" / "council").resolve()
+    source_rows = _runtime_source_rows(council_root, {e["source_event_id"] for e in events
+                                                     if isinstance(e.get("source_event_id"), str) and e["source_event_id"]})
     for event in events:
         label = str(event.get("event_id", "?"))
         if (event.get("source"), event.get("model_family")) not in quals:
@@ -355,7 +370,7 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
             continue
         try:
             occurred, completed = _ts(event["occurred_at"]), _ts(event["completed_at"])
-            if completed < occurred or (lower is not None and occurred < lower) or (upper is not None and completed > upper):
+            if completed < occurred or (lower is not None and occurred < lower) or completed > stage_end:
                 problems.append(f"{label}: 派發／回程時間不符合階段界線")
         except (ValueError, TypeError):
             problems.append(f"{label}: 外部事件時間無法解析")
@@ -409,8 +424,7 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
             problems.append(f"{label}: 獨立盲審狀態缺失或已接觸其他席位結果")
         artifact = event.get("runtime_artifact")
         artifact_sha = event.get("runtime_artifact_sha256")
-        council_root = (run.parent.parent / "run" / "council").resolve()
-        if _runtime_source_event(council_root, event) is None:
+        if _runtime_source_event(council_root, event, source_rows) is None:
             problems.append(f"{label}: source_event_id 無法連回相同派發／回程的 Council runtime log")
         if not isinstance(artifact, str) or not isinstance(artifact_sha, str) or not _SHA256.fullmatch(artifact_sha):
             problems.append(f"{label}: 缺 caller-observed runtime artifact")
@@ -443,30 +457,31 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
             problems.append(f"{label}: dispatch policy digest 不符 start 鎖")
         auth = observed.get("authorization")
         resource = observed.get("resource_observation")
-        if not isinstance(auth, dict) or auth.get("status") != "ok":
+        # 席位憑據記錄已完成的操作。後續執行的當前授權由 contract-check 查驗。
+        if not isinstance(auth, dict) or auth.get("status") != "ok" or auth.get("revoked_at"):
             problems.append(f"{label}: 授權狀態非有效")
         elif isinstance(auth.get("expires_at"), str):
             try:
-                if _ts(auth["expires_at"]) <= policy_check_time:
-                    problems.append(f"{label}: 授權於 freeze 前過期")
+                if _ts(auth["expires_at"]) <= completed:
+                    problems.append(f"{label}: 派發／回程時席位授權已過期")
             except (ValueError, TypeError):
                 problems.append(f"{label}: 授權到期時間 unknown")
         else:
-            problems.append(f"{label}: 授權缺 expires_at，當下有效性 unknown")
+            problems.append(f"{label}: 授權缺 expires_at，席位當時的有效性 unknown")
         if not isinstance(resource, dict) or resource.get("status") not in ("available", "degraded_allowed"):
             problems.append(f"{label}: 資源觀測 unknown 或不可用")
         elif not isinstance(resource.get("observed_at"), str):
             problems.append(f"{label}: 資源觀測缺時間")
         else:
             try:
-                if _ts(resource["observed_at"]) > policy_check_time:
-                    problems.append(f"{label}: 資源觀測晚於 freeze")
+                if _ts(resource["observed_at"]) > completed:
+                    problems.append(f"{label}: 資源觀測晚於席位回程")
             except (ValueError, TypeError):
                 problems.append(f"{label}: 資源觀測時間 unknown")
         if isinstance(resource, dict) and isinstance(resource.get("fresh_until"), str):
             try:
-                if _ts(resource["fresh_until"]) <= policy_check_time:
-                    problems.append(f"{label}: 資源觀測已過期")
+                if _ts(resource["fresh_until"]) <= completed:
+                    problems.append(f"{label}: 回程時資源觀測已過期")
             except (ValueError, TypeError):
                 problems.append(f"{label}: 資源觀測 freshness unknown")
         elif isinstance(resource, dict):
@@ -701,7 +716,8 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
 
     def _reviews(v: dict, r: dict) -> bool:
         """v 是 r 的「重審」：同階段同 kind、登記在後，而且 v 在 r 完成之後才開始（並行派出的盲審不算）；
-        v 的證據清單涵蓋 r 看過的全部檔案（已刪除的檔案不必涵蓋）；而且 r 的 finding 點名的每個檔案在 v 都是修正後的版本（雜湊不同或已刪除）。
+        有 blocking finding 時，重審須涵蓋原證據；乾淨的舊席可沿用雜湊未變的原件。
+        r 的 finding 點名的每個檔案在 v 都是修正後的版本（雜湊不同或已刪除）。
         同一份內容、後席沒提到問題，只是兩個審查者意見不同；只改了別的檔案也不等於 finding 已修（R14-B01、R15-B1）。"""
         try:
             started_after = _ts(v["occurred_at"]) > _ts(r["completed_at"])
@@ -710,13 +726,17 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
         rm, vm = r.get("evidence_manifest") or {}, v.get("evidence_manifest") or {}
         if not (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
                 and v.get("event_seq", 0) > r.get("event_seq", 0) and started_after
-                and all(n in vm or _gone(n) for n in rm)
                 and any(n in vm for n in rm)):  # 重審至少要看到被擋席看過的一個檔案；全部刪光再隨便派一席不算（R16-B1）
             return False
         cited = _cited(r)
-        # 每一條 finding 點名的每個檔案：修正後的版本（在重審清單裡且雜湊不同），或已刪除（不在清單且確實不存在）；
-        # 乾淨席位（cited == []）：只要重審涵蓋它看過的全部檔案即可，取代的只有「證據清單過期」這一類問題（沒有 finding 可清）
-        return cited is not None and all((n in vm and vm[n] != rm[n]) or (n not in vm and _gone(n)) for names in cited for n in names)
+        if cited == []:
+            # 差分只消除舊席證據過期。每個已變的原件仍需出現在合格的新席，其他原件逐檔重驗。
+            try:
+                return all(n in vm or _sha(Path(n)) == digest for n, digest in rm.items())
+            except OSError:
+                return False
+        return (cited is not None and all(n in vm or _gone(n) for n in rm)
+                and all((n in vm and vm[n] != rm[n]) or (n not in vm and _gone(n)) for names in cited for n in names))
 
     superseded = {r.get("event_id") for r in rows if any(_reviews(v, r) for v in valid)}
     # 被取代的席位：未解 finding 與「它看過的檔案後來被修正（manifest 過期）」都是歷史事實，不再永久阻擋（R14-B02）；
@@ -728,16 +748,8 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
     return [p for p in problems if not (_clearable(p) and p.split(":", 1)[0] in superseded)]
 
 
-def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
-    starts = [r for r in led if r["event"] == "start"]
-    if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
-        return []
-    start = starts[0]
-    events = [r for r in led if r["event"] == "direct-seat" and r.get("stage") == "design"]
-    eligible = [event for event in events if not _v2_seat_problems(
-        run, start, [event], upper=freeze_ts, required_parents={start["event_id"]})]
-    blockers = _drop_superseded(_v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]}), events, eligible)
-    blockers.extend(_v2_admission_problems(run, start, _ts(start["ts"])))
+def _v2_initial_evidence_problems(start: dict) -> list[str]:
+    problems = []
     for name, digest in start["initial_evidence_manifest"].items():
         path = Path(name)
         try:
@@ -745,7 +757,43 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, i
         except OSError:
             current = False
         if not current:
-            blockers.append(f"start evidence manifest 過期或檔案缺失 {path.name}")
+            problems.append(f"start evidence manifest 過期或檔案缺失 {path.name}")
+    return problems
+
+
+def _v2_live_initial_paths(run: Path, paths: list[Path]) -> list[Path]:
+    """拒收已知持續改寫的正本，保留另外保存的定版摘錄。"""
+    runtime = run.resolve().parent
+    notes = runtime.parent / "notes"
+    return [path for path in paths if runtime / "council" in path.parents
+            or (path.parent.parent == runtime and path.name in {"ledger.jsonl", "work-log.md", "dispositions.md"})
+            or (path.parent == notes and path.name in {"status.md", "INDEX.md", "log.md"})]
+
+
+def _freeze_files(run: Path, candidates: list[Path]) -> dict[str, str]:
+    paths = [p.resolve() for p in _expand(candidates)]
+    gone = _gone(paths)
+    if gone:
+        raise ValueError("凍結檔不存在：" + "、".join(str(p) for p in gone))
+    run_root = run.resolve()
+    if any(p == run_root or run_root in p.parents for p in paths):
+        raise ValueError(f"凍結檔越界：請把定版判準存放於 {run_root} 之外")
+    if not paths:
+        raise ValueError("凍結了空集合：檔案清單或資料夾沒有內容")
+    return {str(p): _sha(p) for p in paths}
+
+
+def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
+    starts = [r for r in led if r["event"] == "start"]
+    if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
+        return []
+    start = starts[0]
+    events = [r for r in led if r["event"] == "direct-seat" and r.get("stage") == "design"]
+    problems = _v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
+    eligible = [event for event in events if not any(problem.startswith(f"{event['event_id']}: ") for problem in problems)]
+    blockers = _drop_superseded(problems, events, eligible)
+    blockers.extend(_v2_admission_problems(run, start, _ts(start["ts"])))
+    blockers.extend(_v2_initial_evidence_problems(start))
     if not events:
         blockers.append("缺少已核驗的 direct-seat 派發／回程憑據")
     for kind in ("muse", "review", "drift"):
@@ -780,14 +828,9 @@ def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list
         rows = [r for r in seats if r.get("stage") == stage and r.get("kind") == kind
                 and r.get("event_seq", 0) > seq_after
                 and (seq_before is None or r.get("event_seq", 0) < seq_before)]
-        valid = [r for r in rows if not _v2_seat_problems(run, start, [r], lower=lower, upper=upper,
-                                                         required_parents=parents)]
-        for row in rows:
-            blockers.extend(_drop_superseded(_v2_seat_problems(run, start, [row], lower=lower, upper=upper,
-                                                               required_parents=parents), rows, valid))
-        for key in ("report_sha256", "context_id"):  # 逐筆驗證看不到「同一關的兩筆共用同一份報告／同一個 context」，這裡補查（R15-M5）
-            vals = [r.get(key) for r in valid]
-            blockers.extend(f"{stage}/{kind}: 重複 {key} {v}" for v in sorted({v for v in vals if v and vals.count(v) > 1}))
+        problems = _v2_seat_problems(run, start, rows, lower=lower, upper=upper, required_parents=parents)
+        valid = [r for r in rows if not any(problem.startswith(f"{r['event_id']}: ") for problem in problems)]
+        blockers.extend(_drop_superseded(problems, rows, valid))
         return valid
 
     design: dict[str, list[dict]] = {}
@@ -827,7 +870,7 @@ def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list
             or not close_ids.issubset(set(final.get("causation_ids", [])))):
         blockers.append("v2 final-check 未在收尾審查後登記或缺少因果 parent")
     for event in finals:
-        if not isinstance(event.get("files"), dict) or not event.get("finding_dispositions"):
+        if not isinstance(event.get("files"), dict) or not isinstance(event.get("finding_dispositions"), dict):
             blockers.append("v2 final-check 缺 manifest 或結構化 finding disposition")
         for finding_id, disposition in (event.get("finding_dispositions") or {}).items():
             if not isinstance(disposition, dict) or str(disposition.get("status", "")).casefold() in {
@@ -1965,7 +2008,7 @@ def _self_check() -> int:
                          "report_sha256": _sha(report), "policy_digest": policy_digest,
                          "round_policy_digest": hashlib.sha256(f"round-{kind}".encode()).hexdigest(),
                          "authorization": {"status": "ok", "expires_at": (now + timedelta(hours=1)).isoformat()},
-                         "resource_observation": {"status": "available", "observed_at": now.isoformat(),
+                         "resource_observation": {"status": "available", "observed_at": (now - timedelta(seconds=10)).isoformat(),
                                                   "fresh_until": (now + timedelta(hours=1)).isoformat()},
                          "blind": True, "prior_seat_exposure": False,
                          "model_evidence_level": "runtime_attested", "unresolved_blocking_findings": []}
@@ -1986,9 +2029,11 @@ def _self_check() -> int:
                 if defect == "bad-manifest-digest" and not records:
                     event["evidence_manifest_sha256"] = "0" * 64
                 if defect == "resource-stale":
-                    event["resource_observation"]["fresh_until"] = (now - timedelta(seconds=1)).isoformat()
+                    event["resource_observation"]["fresh_until"] = (now - timedelta(seconds=11)).isoformat()
                 if defect == "auth-expired":
-                    event["authorization"]["expires_at"] = (now - timedelta(seconds=1)).isoformat()
+                    event["authorization"]["expires_at"] = (now - timedelta(seconds=11)).isoformat()
+                if defect == "auth-revoked":
+                    event["authorization"]["revoked_at"] = event["occurred_at"]
                 artifact = {k: v for k, v in event.items() if k not in ("event", "ledger_schema", "event_seq", "observed_at")}
                 artifact.update(schema="sle-seat-runtime/v1", model_evidence_level="runtime_attested",
                                 unresolved_blocking_findings=[])
@@ -2043,6 +2088,21 @@ def _self_check() -> int:
             "v2 self-check：歷史 admission 的新鮮度會到期，但不應重驗成當下授權"
         assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
         assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
+        assert not _v2_first_freeze_blockers(run, parsed, start_time + timedelta(hours=2)), \
+            "席位回程當時有效，等待逾一小時不應造成證據失效"
+        before = (run / "ledger.jsonl").read_bytes()
+        assert main(["pre-freeze", "--run", str(run), str(gold)]) == 0
+        assert main(["pre-freeze", "--run", str(run), str(run / "ledger.jsonl")]) == 2
+        assert (run / "ledger.jsonl").read_bytes() == before
+        live_notes = project / ".rsx" / "notes" / "status.md"
+        live_notes.parent.mkdir(parents=True)
+        live_notes.write_text("即時狀態", encoding="utf-8")
+        refused = run.with_name("live-source-refused")
+        assert main(["start", "--run", str(refused), "--ledger-schema", "v2", "--run-id", start_event["run_id"],
+                     "--project-id", str(project.resolve()), "--contract-floor-digest", start_event["contract_floor_digest"],
+                     "--policy-digest", start_event["policy_digest"], "--initial-evidence", str(live_notes),
+                     "--admission-artifact", start_event["admission_artifact"]]) == 2
+        assert not (refused / "ledger.jsonl").exists()
         unlisted = dict(next(r for r in parsed if r["event"] == "direct-seat"), model_family="mistral")
         assert any("不在 admission 宣告的合格清單" in p for p in _v2_seat_problems(run, start_event, [unlisted])), \
             "席位的 (source, model_family) 必須在 admission 宣告的合格清單內（不能憑空自稱）"
@@ -2082,7 +2142,7 @@ def _self_check() -> int:
             "v2 正向：帳本不得退回 legacy timestamp gate 假 PASS；凍結後不得回填較早 occurred_at")
         for defect in ("unknown-model", "cross-run", "duplicate-report", "duplicate-context", "missing-source-event", "mismatched-source-event", "nonterminal-source-event", "late-reply",
                        "stale-manifest", "bad-manifest-digest", "unresolved-blocker",
-                       "resource-stale", "auth-expired"):
+                       "resource-stale", "auth-expired", "auth-revoked"):
             bad_run, _, bad_gold = direct_scene(Path(d) / defect, defect)
             original = (bad_run / "ledger.jsonl").read_bytes()
             code = main(["freeze", "--run", str(bad_run), "--label", "invalid v2", str(bad_gold)])
@@ -6757,6 +6817,9 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--label", help="選填：人讀的備忘（例：預登記 v1）；帳本不解析內容、不做任何判定")
     p.add_argument("paths", nargs="+", type=Path, help="判定標準檔或資料夾（結果檔不要凍結）")
+    p = sub.add_parser("pre-freeze", help="唯讀列出 v2 第一關缺件（可附判準檔；不登記 freeze）")
+    run_arg(p)
+    p.add_argument("paths", nargs="*", type=Path)
     p = sub.add_parser("fallback", help="登記一次子代理補位（外部席位掛掉時）")
     run_arg(p)
     p.add_argument("--kind", required=True, choices=("muse", "review", "drift", "drift_hunt"),
@@ -6958,6 +7021,11 @@ def main(argv: list[str] | None = None) -> int:
                     if any(r["event"] == "start" for r in led):
                         print("已開始，起點不變。")
                         return 0
+                    live_paths = _v2_live_initial_paths(ns.run, initial_paths)
+                    if live_paths:
+                        print("[v2 start 拒絕] 請提供定版證據或另存具來源的快照："
+                              + "、".join(str(p) for p in live_paths), file=sys.stderr)
+                        return 2
                     now = _now()
                     rec = {"event": "start", "ts": now, "goal": ns.run.name,
                            "ledger_schema": LEDGER_V2, "event_id": uuid.uuid4().hex,
@@ -6995,6 +7063,32 @@ def main(argv: list[str] | None = None) -> int:
         _append(ns.run, rec)
         print("起點已記。")
         return 0
+    if ns.cmd == "pre-freeze":
+        try:
+            led, code = _need_start()
+            if code:
+                return code
+            start = next(r for r in led if r["event"] == "start")
+            if start.get("ledger_schema") != LEDGER_V2 or any(r["event"] == "freeze" for r in led):
+                raise ValueError("只適用 v2 未凍結 run")
+            now = datetime.now(timezone.utc)
+            info: dict = {}
+            blockers = _v2_first_freeze_blockers(ns.run, led, now, info)
+            if ns.paths:
+                try:
+                    _freeze_files(ns.run, ns.paths)
+                except (OSError, ValueError) as exc:
+                    blockers.append(str(exc))
+            elapsed = round((now - _ts(start["ts"])).total_seconds())
+            ledger_idle = round((now - _ts(led[-1]["ts"])).total_seconds())
+            print(json.dumps({"run_id": start["run_id"], "ready": not blockers, "seats": info,
+                              "blockers": blockers, "last_ledger_event": led[-1]["ts"],
+                              "elapsed_s": elapsed, "ledger_idle_s": ledger_idle,
+                              "diagnose_no_ledger_event": ledger_idle >= 1200}, ensure_ascii=False))
+            return 0 if not blockers else 2
+        except (OSError, ValueError) as exc:
+            print(f"[pre-freeze 拒絕] {exc}", file=sys.stderr)
+            return 2
     if ns.cmd == "freeze":
         freeze_info: dict = {}
         try:
@@ -7003,20 +7097,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not any(r["event"] == "start" for r in led):
                     print("[沒先跑 start] 起點不明，登記無意義；先跑 start。", file=sys.stderr)
                     return 2
-                paths = [p.resolve() for p in _expand(ns.paths)]
-                gone = _gone(paths)
-                if gone:
-                    print(f"[凍結檔不存在] {'、'.join(str(p) for p in gone)}；凍結要逐檔都讀得到，路徑先在這裡確認。", file=sys.stderr)
-                    return 2
-                runr = ns.run.resolve()
-                if any(p == runr or runr in p.parents for p in paths):
-                    print(f"[凍結檔越界] 不要把 {runr} 底下的檔列為凍結標準（帳本與逐條回覆表會一直變，凍結後必 FAIL）",
-                          file=sys.stderr)
-                    return 2
-                files = {str(p): _sha(p) for p in paths}
-                if not files:
-                    print("[凍結了空集合] 路徑給錯或資料夾是空的，這種帳沒有意義。", file=sys.stderr)
-                    return 2
+                files = _freeze_files(ns.run, ns.paths)
                 now = _now()
                 start = next(r for r in led if r["event"] == "start")
                 if start.get("ledger_schema") == LEDGER_V2 and not any(r["event"] == "freeze" for r in led):
@@ -7101,10 +7182,10 @@ def main(argv: list[str] | None = None) -> int:
                         print("[v2 final-check 拒絕] 必須提供結構化 --finding-dispositions JSON。", file=sys.stderr)
                         return 2
                     findings = json.loads(ns.finding_dispositions.read_text(encoding="utf-8"))
-                    if not isinstance(findings, dict) or not findings or any(
+                    if not isinstance(findings, dict) or any(
                             not isinstance(k, str) or not isinstance(v, dict) or not isinstance(v.get("status"), str)
                             or not v["status"] for k, v in findings.items()):
-                        print("[v2 final-check 拒絕] finding disposition 必須是非空的 id→{status,...} JSON 物件。", file=sys.stderr)
+                        print("[v2 final-check 拒絕] finding disposition 必須是 id→{status,...} JSON 物件。", file=sys.stderr)
                         return 2
                     blockers = [b for b in _v2_stage_gate(ns.run, led) if b != "v2 尚無 final-check 登記"]
                     if blockers:

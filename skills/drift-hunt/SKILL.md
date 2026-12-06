@@ -22,58 +22,9 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
    `REVIEW_INPUT` **另附 `.rsx/` 完整機械清單檔案的絕對路徑**：清單含檔名＋bytes＋mtime，由主代理用 `ls`／`stat` 等級的指令產生，MUST NOT 由 LLM 摘要或挑重點。每次呼叫以唯一檔名放在 `<cwd>/.rsx/run/review/`，寫完才派工；將 `<cwd>` 列入 `SCAN_ROOTS`，所有席位與補位結束前不得移除或覆寫。席位讀不到清單時回 `incomplete-verification`。席位只拿改動檔時看不到專案級累積；清單存檔可避開派工長度上限。
 
-   把以下 Python 程式以 UTF-8 存在專案外的暫存檔（例如 `drift-inventory.py`），再以 `python "<暫存檔絕對路徑>" "<cwd>"` 執行；`<cwd>` 換成目標專案絕對路徑。這種檔案呼叫適用 Windows PowerShell 5.1、PowerShell 7、macOS 與 Linux shell，不依賴各 shell 對 Python 程式內引號的轉義。清單是 JSON Lines，包含目錄（含空目錄）及其他項目的 `path`、`type`、`bytes`、`mtime_ns`（Unix 時間的奈秒）；符號連結與 Windows 重解析點另記 `target`，無法讀取的非連結重解析點記 `target_error`。清單記錄連結及重解析點本身，不跟隨或展開其目標；掃描結果須明示目標未展開，不能聲稱已掃描目標內容。程式先完整列舉，再在同一目錄建立暫存檔並以硬連結發布，確保唯一、不覆寫且內容寫完才可見。輸出父目錄逐層拒絕既有連結與重解析點，但檢查與寫入間若有其他行程替換目錄，仍有競態，不能視為對抗惡意並行操作的防線。列舉、讀取 metadata、寫入或發布失敗時不派工；發布後若輸出路徑或暫存檔清理失敗，也不派工，已發布的完整檔可能留在原處；檔案系統不支援硬連結時須另用具相同保證的方式，不能退回覆寫。清單包含 `.rsx/run/` 的檔名及 metadata，但席位 **MUST NOT 打開清單中遭 deny 的 `run/council`、`run/tmp` 檔案**。
+   用外掛內的 `python <外掛>/scripts/drift_inventory.py --cwd <專案根>` 產生唯一清單。研究 v2 盲審用 `direct_seat.py inventory --cwd <專案根> --run <帳本目錄>`，輸出清單路徑、雜湊和 bytes。它保留每筆 metadata，對已登記的他席報告個別以代號代換其檔名，保留所在資料夾與副檔名。兩席共用同一份清單。
 
-   ```python
-   import json, os, pathlib, stat, sys, tempfile, uuid
-   cwd = pathlib.Path(os.path.abspath(sys.argv[1]))
-   cwd_info = cwd.lstat()
-   if stat.S_ISLNK(cwd_info.st_mode) or getattr(cwd_info, "st_file_attributes", 0) & 0x400:
-       raise SystemExit("cwd 是連結或重解析點，不能派工")
-   if not stat.S_ISDIR(cwd_info.st_mode): raise SystemExit("cwd 不是目錄，不能派工")
-   root = cwd / ".rsx"
-   root_info = root.lstat()
-   if stat.S_ISLNK(root_info.st_mode) or getattr(root_info, "st_file_attributes", 0) & 0x400:
-       raise SystemExit(".rsx 根是連結或重解析點，不能派工")
-   if not stat.S_ISDIR(root_info.st_mode): raise SystemExit(".rsx 不是目錄，不能派工")
-   def fail(error): raise error
-   records = []
-   for directory, directories, names in os.walk(root, onerror=fail, followlinks=False):
-       skip = []
-       for name in directories + names:
-           path = pathlib.Path(directory) / name
-           info = path.lstat()
-           symlink = stat.S_ISLNK(info.st_mode)
-           reparse = bool(getattr(info, "st_file_attributes", 0) & 0x400)
-           link = symlink or reparse
-           kind = "link" if symlink else "reparse" if reparse else "directory" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "other"
-           row = {"path": str(path), "type": kind, "bytes": info.st_size, "mtime_ns": info.st_mtime_ns}
-           if symlink: row["target"] = os.readlink(path)
-           elif reparse:
-               try: row["target"] = os.readlink(path)
-               except OSError as error: row["target_error"] = str(error)
-           records.append(row)
-           if link and name in directories: skip.append(name)
-       directories[:] = [name for name in directories if name not in skip]
-   output = root
-   for part in ("run", "review"):
-       output = output / part
-       try: output.mkdir()
-       except FileExistsError: pass
-       info = output.lstat()
-       if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-           raise SystemExit("清單輸出目錄是連結或重解析點，不能派工")
-       if not stat.S_ISDIR(info.st_mode): raise SystemExit("清單輸出路徑不是目錄，不能派工")
-   fd, tmp = tempfile.mkstemp(prefix=".inventory-", dir=output)
-   try:
-       with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-           for row in records: stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-       target = output / ("drift-inventory-" + uuid.uuid4().hex + ".jsonl")
-       os.link(tmp, target)
-       print(target)
-   finally:
-       os.unlink(tmp)
-   ```
+   清單記錄目錄、空目錄與其他檔案的 `path`、`type`、`bytes`、`mtime_ns`，含連結的 `target` 或 `target_error`。連結及重解析點只列本身，**不得展開其目標**。席位可以看 `run/council`、`run/tmp` 的 metadata，**不得開啟其內容**。唯一定版清單完整寫入才公開，生成失敗時不派工。
 
    派發單成形長這樣（每個根用 council.py 的 `--scan-root` 逐條宣告（可重複；下方 prompt 內的 `SCAN_ROOTS：` 行只是說明、不再解析）；白名單正本在 plugin 內，不列進席位就讀不到、只能回 `incomplete-verification`）：
 

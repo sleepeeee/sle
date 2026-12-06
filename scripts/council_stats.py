@@ -20,12 +20,15 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from council_shared import ALL_SEATS as ARMS  # 席位登記表唯一正本
+from council_shared import ALL_SEATS
+from check_goal_ledger import DIRECT_SEAT_LOGS
+
+ARMS = (*ALL_SEATS, *DIRECT_SEAT_LOGS)
 EXECUTED = {"ok", "ok_partial", "weak", "timeout", "transport_fail", "unavailable", "silent", "rate_limit", "pause", "orphan_reap_failed"}
 FAILED = EXECUTED - {"ok", "ok_partial"}
 
 
-def read_logs(cwd: Path, since: str = "") -> list[dict]:
+def read_logs(cwd: Path, since: str = "", run_id: str | None = None) -> list[dict]:
     recs: list[dict] = []
     for arm in ARMS:
         f = cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl"
@@ -36,7 +39,8 @@ def read_logs(cwd: Path, since: str = "") -> list[dict]:
                 r = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(r, dict) and str(r.get("ts", "")) >= since:
+            if (isinstance(r, dict) and str(r.get("ts", "")) >= since
+                    and (run_id is None or r.get("policy_run_id") == run_id)):
                 r.setdefault("arm", arm)
                 recs.append(r)
     return recs
@@ -65,10 +69,14 @@ def _tok(r: dict, key: str) -> int:
 
 def summarize(recs: list[dict]) -> dict:
     out: dict = {"calls": defaultdict(lambda: Counter()), "blocked": Counter(), "other_records": 0,
-                 "duplicates": [], "no_hash_calls": 0}
+                 "duplicates": [], "repeated_failures": [], "no_hash_calls": 0}
     seen: Counter = Counter()
+    failures: dict[tuple, set] = defaultdict(set)
     for r in recs:
         if r.get("shared_row"): continue  # 合併派發的第二筆列：同一次實體呼叫只計一次
+        if r.get("dispatch_id") and (is_call(r) and r["status"] in FAILED or r.get("status") == "blocked"):
+            cause = r.get("turn_failed_reason") or r.get("blocked_reason") or r["status"]
+            failures[(r["arm"], norm_command(r.get("command")), str(cause))].add(r["dispatch_id"])
         if r.get("status") == "blocked":
             out["blocked"][(r.get("arm"), r.get("blocked_reason", "unknown"))] += 1
             continue
@@ -101,6 +109,8 @@ def summarize(recs: list[dict]) -> dict:
         else:
             out["no_hash_calls"] += 1
     out["duplicates"] = [{"arm": a, "prompt_hash": h, "times": n} for (a, h), n in seen.items() if n > 1]
+    out["repeated_failures"] = [{"arm": a, "command": c, "reason": r, "dispatches": len(ids)}
+                               for (a, c, r), ids in sorted(failures.items()) if len(ids) >= 2]
     return out
 
 
@@ -111,6 +121,8 @@ def render(s: dict) -> str:
     L.append(f"\n過程紀錄（不算呼叫）：{s['other_records']}；沒有 prompt_hash 的呼叫：{s['no_hash_calls']}（舊 log，無法判重複）")
     L.append("被擋派發：" + ("、".join(f"{a}/{r}×{n}" for (a, r), n in sorted(s["blocked"].items())) or "無（新欄位上線前不留痕）"))
     L.append("重複派發（同 arm＋prompt_hash）：" + ("、".join(f"{d['arm']}:{d['prompt_hash']}×{d['times']}" for d in s["duplicates"]) or "無"))
+    L.append("同因重複失敗（建議重新選路）：" + ("、".join(
+        f"{d['arm']}/{d['command']}/{d['reason']}×{d['dispatches']}" for d in s["repeated_failures"]) or "無已辨認事件"))
     return "\n".join(L)
 
 
@@ -141,6 +153,10 @@ def self_check() -> None:
         t = summarize([{"arm": "gemini", "status": "ok", "exit": 0, "token_usage": {"total_tokens": 2}}])["calls"][("gemini", "none")]
         assert t["no_token"] == 1 and t["input"] == 0 and t["with_token"] == 0, "缺 input/output 欄不得算有 token"
         assert len(read_logs(Path(td), "2026-11-03")) == 3, "--since 過濾"
+        failed = {"arm": "codex", "status": "transport_fail", "exit": 3, "command": "review"}
+        assert not summarize([{**failed, "dispatch_id": "same"}] * 2)["repeated_failures"]
+        assert summarize([{**failed, "dispatch_id": f"dispatch-{i}"} for i in (1, 2)])["repeated_failures"][0]["dispatches"] == 2
+        assert read_logs(Path(td), run_id="other") == []
         assert [norm_command(x) for x in ("dh139", "p3rev2", "muse", "card138", None, "drift-hunt")] ==             ["drift_hunt", "review", "muse", "other", "none", "drift_hunt"]
     print("council_stats.py self-check OK")
 
@@ -149,6 +165,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("cwd", nargs="*")
     ap.add_argument("--since", default="")
+    ap.add_argument("--run-id", help="只採計持久綁定此 policy_run_id 的事件")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--self-check", action="store_true")
     a = ap.parse_args()
@@ -156,7 +173,7 @@ def main() -> int:
         self_check()
         return 0
     for c in a.cwd:
-        s = summarize(read_logs(Path(c), a.since))
+        s = summarize(read_logs(Path(c), a.since, a.run_id))
         if a.json:
             s["calls"] = {f"{k[0]}/{k[1]}": dict(v) for k, v in s["calls"].items()}
             s["blocked"] = {f"{k[0]}/{k[1]}": n for k, n in s["blocked"].items()}

@@ -4,20 +4,30 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 ## 流程
 
+工具路徑從本文件所在的外掛副本解析。Windows PowerShell 可執行 `pwsh -File <外掛>/scripts/research_run.ps1 direct-seat|ledger|wait|policy ...`，以原生 Python 啟動並保留目前的專案目錄；其他 shell 用 `python3 <外掛>/scripts/<工具>.py`。
+
 1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --profile school-agent --profile chatgpt-web …`：依登記表做非推論探測，只把探測過的 profile 寫進 admission 合格清單（`start --admission-artifact` 用它）。
 2. 獨立子代理：`direct_seat.py run --cwd … --run <帳本目錄> --profile school-agent --kind muse|review|drift --stage design|conclusion|close --prompt-file P --evidence F…`。真的跑一次獨立進程（學校 LLM `cc-sh -p`，唯讀工具）；prompt 會被強制附上「報告尾端必須有結構化 findings JSON」；finding 只從報告本身解析，沒有任何旗標可宣告「沒有 finding」。
 3. Web 回程：`direct_seat.py from-log --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --report <回程原文> --evidence F…`。派發時要帶 `--policy-run-id <帳本 run-id>`；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
 4. `check_goal_ledger.py record-seat --run <帳本目錄> --artifact <路徑>` 登記。第二關（stage=conclusion，只收 review）與第三關（stage=close，只收 drift）的因果 parent 由產生端依帳本的 freeze／conclusion 事件自動帶上。
 
+派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。學校席 `run` 自動預檢；網頁席的 `web-dispatch` 沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
+
 `freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **2 個合格的獨立席位**（以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。**首選配置**＝宿主子代理＋異質 Web 席（GPT 或 Gemini）。
 
-**異質是標示，不是硬閘門**（使用者 2026-12-01 取捨：不可因為湊不出異質就把研究擋死）：兩席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。仍然硬擋的不變：同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據過期、授權或資源過期、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
+**異質是標示，不是硬閘門**（使用者 2026-12-01 取捨：不可因為湊不出異質就把研究擋死）：兩席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。硬擋同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據變更或缺失、席位回程時授權或資源失效、撤銷、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
+
+席位的 `expires_at` 與 `fresh_until` 按該席回程時間核對。合法回程後即使等待超過觀測有效期，原席仍依報告、證據雜湊與因果順序核驗。新的派發依當下的資源與派發政策，後續研究操作另查當前授權。起帳只鎖不變的證據。`status.md`、索引、Council 日誌等工作中的正本需先擷取有來源的定版副本，日常指標更新不應牽動席位證據。
+
+恢復或首次凍結前可用 `check_goal_ledger.py pre-freeze --run … [判準檔…]` 一次列出席位、證據及判準路徑缺口。它不寫入帳本。乾淨舊席的證據發生修改時，合格差分審查須覆蓋每份已改的原件，其他原件必須逐檔對回舊雜湊。此規則只消除舊席證據過期，席數下限與 blocking finding 的取代條件照舊。
+
+中斷時 `wait_council.py --cwd … --dispatch-id ID --status-only` 讀一次具名席位的狀態，按原等待器或宿主通知續接。`council_stats.py <專案根> --run-id R` 列同因重複失敗與重複派發。`pre-freeze` 的 20 分鐘提示只量帳本事件空窗，應先對照實際計算或審查狀態及科研進展再診斷。
 
 ## 產生端與 gate 分別守什麼
 
 - 席位身分（seat_id／source／model_family）只來自 `check_goal_ledger.SEAT_PROFILES` 登記表；gate 也只承認登記表內、且 admission 以 runtime_attested 宣告的 (source, model_family)。新增宿主或模型來源在登記表加一列。
 - 學校代理實際回報的模型必須在 profile 的允許清單內，否則整個拒絕；宿主子代理沒有外部進程可核，模型名是宿主回報值（`host-reported`），只擋占位值。重審取代舊 blocker 的條件：同階段同 kind、在被擋席位完成之後才開始、證據清單涵蓋原檔、且被擋席的 blocking finding 點名的每個檔案（以檔名出現在 finding 內容為準）在重審裡是修正後的版本（雜湊不同，或已刪除且確實不存在；每一條 blocking finding 都要各自點名檔案，任何一條沒點名＝無法連結修正，整席不取代，要開新 run；review、muse、drift 三種席位的指令都要求填 file 欄位；重審至少要看到被擋席看過的一個檔案）（同一份內容、後席沒提到問題只是意見不同，不算解決）；並行席位與報告自稱已解決都不算。被取代席位看過的檔案後來被修正（manifest 過期）也不再阻擋，該席報告與憑據原樣留在帳上。run 起點 initial manifest 內的檔案整個 run 不可改，要改就開新 run。已知上限：盲審曝光比對是啟發式（解析後 JSON 物件相等＋長行比對），證據檔超過 200 萬字元直接拒絕。
-- `from-log` 核對：來源列 source 與 profile 一致、`policy_run_id` 等於帳本 run_id、發生在 run 開始之後、`--report` 是**來源列那個 reply_id** 的回程原文（同一派發的其他回程不算）、證據雜湊與派發當時送出的一致、model 不是占位值、非接續對話才算盲審。
+- `from-log` 核對：來源列 source 與 profile 一致、`policy_run_id` 和派發政策雜湊等於起帳鎖、發生在 run 開始之後、`--report` 是**來源列那個 reply_id** 的回程原文（同一派發的其他回程不算）、證據雜湊與派發當時送出的一致、model 不是占位值、非接續對話才算盲審。已送新版機械清單一律綁進 drift manifest，避免手動漏列。
 - finding 一律從報告解析（頂層 `findings`＝單 command、`analysis.findings`＝Gemini、`results.*.findings`＝合併派發；fence 語言標記不分大小寫、無 fence 的 JSON 也收；Web 格式回程只認同一個派發的區塊）；找不到結構化 findings 或格式不明就整個拒絕。review／muse 的 finding 用 severity（Critical／Major／Blocking 視為未解 blocking）；**Drift Hunt 的 finding 沒有 severity，用 `scope`**（只有 `current-change` 且查證不是「假：…」才視為未解；`unrelated`、`unknown`〔依主規格 drift-hunt 不阻擋〕與查證寫「假：理由」的不擋）。報告自稱 resolved／fixed 不算解決。別的 dispatch_id 或缺 dispatch_id、卻帶 findings 的區塊一律整份拒絕，不靜默丟掉。報告只在「狀態宣告」位置（行首或 status 欄位）寫 incomplete-verification 才算驗證不完整。
 - **解除語意**：含未解 blocking finding 的席位被同階段同 kind 之後的合格重審（新報告不再有該 finding）取代後，不再擋住整個 run；其他硬問題（偽造、重複、曝光、過期；唯一例外是上一點：被取代席位看過的檔案後來被修正造成的 manifest 過期）永遠擋。未綁 run 的硬煞車列在其後同 command 出現成功列就視為解除。
 - gate 不信任產生端寫的 `unresolved_blocking_findings`：`_v2_seat_problems` 另外用同一支 `parse_report_findings` 直接重解析報告原文，解析不了或含 Critical／Major／Blocking 就擋（第二道，與產生端宣告無關）。
@@ -36,7 +46,6 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 ## 實跑教訓（2026-12-01，SiC 隔離實跑揭露，皆已修並有回歸測試）
 
 - **非盲審的席位在登記門口就拒絕**（`record-seat` 零寫入）。帳本只增不改，寫進一張非盲審的席位，它的硬問題會永遠毒死整個 run。補救是重派一席沒看過他席結果的審查。
-- **乾淨席位的證據被合法修正**（審查通過後發現筆誤→修檔→重審）：舊席的「證據清單過期」可被後來、涵蓋同一批檔案的合格重審清掉，不必開新 run；帳上報告與憑據不改。有 blocking finding 的席位仍要求 finding 點名的檔案都已修正。
 - **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明（本實跑的第一個 drift 席就用錯了，改派新席，未登記）。
 - **Gemini Web**：每次派發都開新對話（網址不是裸 `/app` 就導回）；網址還沒變成對話 id 時 context_id 改用 dispatch_id；`--attach` 是 `nargs="*"`，多個檔要寫在同一個 `--attach` 後面。已知限制：長回覆時分頁可能卡住，卡死分頁恢復會換頁，此時若對話網址尚未解析，該對話找不回來——Gemini 派發請一次一席、收完再派下一席。
 - **ChatGPT Web**：附件證據必須寫 `source_type: uploaded_attachment`，否則協議判 INVALID；回程回顯的附件清單（name／sha256）不算他席內容。

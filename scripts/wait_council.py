@@ -31,6 +31,7 @@ from pathlib import Path
 
 DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
 from council_shared import ALL_SEATS as ARMS, CLI_ARMS  # 席位登記表唯一正本
+from check_goal_ledger import DIRECT_SEAT_LOGS
 
 
 def _tag() -> str:
@@ -165,7 +166,7 @@ def pending_info(cwd: Path, since: datetime, command: str, arms, tag: str, mine:
 def scan_id(cwd: Path, dispatch_id: str):
     """--dispatch-id：回 (終態列或 None, 該派發的 dispatch_start 或 None)。跨臂找，不看時間窗。"""
     term = start = None
-    for arm in ARMS:
+    for arm in (*ARMS, *DIRECT_SEAT_LOGS):
         for r in _rows(cwd, arm):
             if r.get("dispatch_id") != dispatch_id:
                 continue
@@ -187,6 +188,7 @@ def main(argv=None) -> int:
     ap.add_argument("--interval", type=int, default=20)
     ap.add_argument("--foreign", action="store_true", help="只列別的對話還在跑的臂就結束")
     ap.add_argument("--dispatch-id", default=None, help="只等這一次派發（council log 的 dispatch_id，跨臂找，不看 --since／--command）")
+    ap.add_argument("--status-only", action="store_true", help="與 --dispatch-id 合用，唯讀查一次，不等待")
     ap.add_argument("--self-check", action="store_true")
     a = ap.parse_args(argv)
     if a.self_check:
@@ -194,6 +196,16 @@ def main(argv=None) -> int:
     if not a.cwd or not (a.foreign or a.since or a.dispatch_id):
         ap.print_usage(sys.stderr)
         return 2
+    if a.status_only:
+        if not a.dispatch_id or a.foreign:
+            ap.error("--status-only 必須搭配 --dispatch-id，且不接受 --foreign")
+        term, start = scan_id(a.cwd, a.dispatch_id)
+        pending = _pend_of_start(start) if start and not term else None
+        print(json.dumps({"dispatch_id": a.dispatch_id, "status": term["status"] if term else (
+            pending["state"] if pending else "missing"), "terminal": term is not None,
+            "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None},
+            ensure_ascii=False))
+        return 0 if (term or start) else 1
     tag = a.session if a.session is not None else _tag()
     since = _since(a.since) if a.since else datetime.now(timezone.utc) - timedelta(hours=6)
     if a.foreign:
@@ -331,6 +343,10 @@ def _self_check() -> int:
         mine, _ = scan(cwd, since, "muse", ("codex",), "A")
         assert mine["codex"]["dispatch_id"] == "id2", "id2 自己的終態才算"
         assert scan_id(cwd, "id1")[0]["status"] == "ok" and scan_id(cwd, "id2")[0]["status"] == "ok" and scan_id(cwd, "nope") == (None, None)
+        direct = cwd / ".rsx" / "run" / "council" / "log.school-agent.jsonl"
+        direct.write_text(json.dumps({"dispatch_id": "school-isolated", "status": "ok", "outcome": "COMPLETE",
+                                      "ts": now.isoformat()}) + "\n", encoding="utf-8")
+        assert scan_id(cwd, "school-isolated")[0]["outcome"] == "COMPLETE"
         # 孤兒：council 行程已死、沒有終態 → 3；活著 → 等到逾時 1；舊紀錄（沒有 council_pid）→ unknown、不猜
         w2(5, status="dispatch_start", dispatch_id="id3", council_pid=_p.pid, command="review")
         assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--command", "review", "--arms", "codex", "--timeout", "30", "--interval", "1"]) == 3, "孤兒要提早 exit 3"
