@@ -249,6 +249,15 @@ def _manifest(a, led: list) -> tuple[dict, list]:
     return {str(p): ledger._sha(p) for p in evidence}, [str(p) for p in evidence if str(p) in prior]
 
 
+def _drift_inventory(project: Path, kind: str, files: dict) -> str | None:
+    if kind != "drift":
+        return None
+    inventories = [Path(name) for name in files if drift_inventory.is_inventory(Path(name))]
+    if len(inventories) != 1 or inventories[0].parent != project / ".rsx" / "run" / "review":
+        raise SystemExit("正式漂移席位須附本專案的唯一機械清單，先執行 direct_seat.py inventory")
+    return str(inventories[0])
+
+
 def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
@@ -282,10 +291,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
             raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
-    if a.kind == "drift":
-        inventories = [Path(name) for name in manifest if drift_inventory.is_inventory(Path(name))]
-        if len(inventories) != 1 or inventories[0].parent != project / ".rsx" / "run" / "review":
-            raise SystemExit("正式漂移席位須附本專案的唯一機械清單，先執行 direct_seat.py inventory")
+    _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
     exposed += _exposed_in_text(led, _evidence_text(manifest))
     if exposed:
@@ -519,6 +525,7 @@ def from_host_agent(a) -> dict:
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
+    _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
     exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
     if not a.report.is_file():
@@ -633,8 +640,8 @@ def from_log(a) -> dict:
     changed = [pth for pth, h in sent.items() if not _unchanged(pth, h)]
     if changed:
         raise SystemExit(f"派發時送出的輸入檔現在的內容與派發當時不同（或已不存在），無法證明當時沒有接觸他席報告：{changed}")
-    if a.kind == "drift":
-        manifest.update({path: digest for path, digest in sent.items() if drift_inventory.is_inventory(Path(path))})
+    if inventory_file := _drift_inventory(project, a.kind, sent):
+        manifest[inventory_file] = sent[inventory_file]
     exposed += _exposed_in_text(led, _evidence_text(list(sent)))
     if _incomplete(a.report.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
@@ -1009,10 +1016,9 @@ def _self_check() -> int:
                                 "--initial-evidence", str(g), "--admission-artifact", ad["admission"]]) == 0
             pr = proj / "p.md"
             pr.write_text("審查\n", encoding="utf-8")
-            t0 = datetime.now(timezone.utc)
             recorded = True
 
-            def host_seat(profile: str, kind: str, agent_id: str, tag: str, stage: str = "design", started: datetime | None = None) -> None:
+            def host_seat(profile: str, kind: str, agent_id: str, tag: str, stage: str, started: datetime, evidence: list[str]) -> None:
                 nonlocal recorded
                 rep = proj / f"{profile}-{stage}-{kind}-{tag}.md"
                 # Drift 用原生格式（scope／verification，沒有 severity）；其餘用 severity。兩者都是「沒有阻擋項」的合法回程。
@@ -1021,16 +1027,19 @@ def _self_check() -> int:
                 rep.write_text(f"{profile} 針對 {kind} 的獨特結論，這句話夠長且與其他席位的文字完全不同，編號 {stage}-{kind}-{tag}。\n"
                                + fence + "json\n" + json.dumps({"findings": fnd}) + "\n" + fence + "\n", encoding="utf-8")
                 out = from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", profile, "--kind", kind, "--stage", stage,
-                                         "--prompt-file", str(pr), "--evidence", str(g), "--report", str(rep),
-                                         "--agent-id", agent_id, "--model", "host-model-x", "--started", _iso(started or t0)]))
+                                         "--prompt-file", str(pr), "--evidence", *evidence, "--report", str(rep),
+                                         "--agent-id", agent_id, "--model", "host-model-x", "--started", _iso(started)]))
                 recorded = ledger.main(["record-seat", "--run", str(rd), "--artifact", out["artifact"]]) == 0 and recorded
 
             def pair(kind: str, stage: str) -> None:
                 nonlocal recorded
+                sent_inventory = (Path(inventory(P(["inventory", "--cwd", str(proj), "--run", str(rd)]))["inventory_file"])
+                                  if kind == "drift" else None)
+                evidence = [str(g)] + ([str(sent_inventory)] if sent_inventory else [])
                 started = datetime.now(timezone.utc)
-                host_seat(host_name, kind, f"agent-{stage}-{kind}-1", "a", stage, started)
+                host_seat(host_name, kind, f"agent-{stage}-{kind}-1", "a", stage, started, evidence)
                 if second in ("claude-subagent", "codex-subagent", "agy-subagent"):
-                    host_seat(second, kind, f"agent-{stage}-{kind}-1" if same_context else f"agent-{stage}-{kind}-2", "b", stage, started)
+                    host_seat(second, kind, f"agent-{stage}-{kind}-1" if same_context else f"agent-{stage}-{kind}-2", "b", stage, started, evidence)
                     return
                 did = f"web-{stage}-{kind}-0001"
                 text = fence + "json\n" + json.dumps({"dispatch_id": did, "findings": []}) + "\n" + fence + f"\n另一席針對 {kind} 的不同結論 {stage}-{kind}-web。\n"
@@ -1038,9 +1047,7 @@ def _self_check() -> int:
                 wrep = cdir / "web" / f"{did}.reply1.txt"
                 wrep.write_text(text, encoding="utf-8")
                 digests = {str(g.resolve()): ledger._sha(g)}
-                sent_inventory = None
-                if kind == "drift":
-                    sent_inventory = Path(inventory(P(["inventory", "--cwd", str(proj), "--run", str(rd)]))["inventory_file"])
+                if sent_inventory:
                     digests[str(sent_inventory)] = ledger._sha(sent_inventory)
                 command = "drift_hunt" if kind == "drift" else kind
                 now_s = _iso(datetime.now(timezone.utc))
@@ -1060,8 +1067,23 @@ def _self_check() -> int:
                     arm = "gemini_web"
                 with (cdir / f"log.{arm}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
                     f.write(json.dumps(row) + "\n")
-                wout = from_log(P(["from-log", "--cwd", str(proj), "--run", str(rd), "--profile", second, "--dispatch-id", did, "--kind", kind, "--stage", stage,
-                                   "--report", str(wrep), "--evidence", str(g)]))
+                args_web = P(["from-log", "--cwd", str(proj), "--run", str(rd), "--profile", second, "--dispatch-id", did, "--kind", kind, "--stage", stage,
+                              "--report", str(wrep), "--evidence", str(g)])
+                if sent_inventory and stage == "design":
+                    state_path = cdir / "web" / f"{did}.json"
+                    original = state_path.read_bytes()
+                    missing_metadata = json.loads(original)
+                    del missing_metadata["input_digests"][str(sent_inventory)]
+                    state_path.write_text(json.dumps(missing_metadata), encoding="utf-8")
+                    try:
+                        from_log(args_web)
+                    except SystemExit as exc:
+                        assert "唯一機械清單" in str(exc)
+                    else:
+                        raise AssertionError("舊 Web 入口沒送清單不能換成新直接席位憑據")
+                    finally:
+                        state_path.write_bytes(original)
+                wout = from_log(args_web)
                 if sent_inventory:
                     bound = json.loads(Path(wout["artifact"]).read_text(encoding="utf-8"))["evidence_manifest"]
                     assert bound[str(sent_inventory)] == digests[str(sent_inventory)], "回程須將實際送出的清單綁入證據，即使呼叫者沒重複列出"

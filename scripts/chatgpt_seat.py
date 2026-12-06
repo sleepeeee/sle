@@ -547,7 +547,7 @@ def inventory_block(path: str, inline: bool = True) -> str:
     完整檔 sha256 一併附上，讓人能對回原檔。inline=False 時不內嵌任何列，只留筆數與 sha256（原檔另以附件上傳）。
     """
     raw = Path(path).read_bytes()
-    rows = [r for r in (json.loads(l) for l in raw.decode("utf-8").splitlines() if l.strip()) if isinstance(r, dict)]
+    rows = [r for r in (json.loads(l) for l in raw.decode("utf-8").split("\n") if l.strip()) if isinstance(r, dict)]
     digest = hashlib.sha256(raw).hexdigest()
     if not inline:
         return (f"本機 .rsx 機械清單（原始 metadata，未摘要）已作為附件上傳：{Path(path).name}，總 {len(rows)} 行，"
@@ -1926,9 +1926,9 @@ def _self_check() -> int:
     assert validate(r, req, lambda repo, s, p, ln=None: None) == [], "2h7 查不了（非被審 repo）不算失敗"
     with tempfile.TemporaryDirectory() as itd:  # 2f 清單：內嵌（run/ 以外原文、run/ 只給筆數）與附件兩種模式
         inv = Path(itd) / "inv.jsonl"
-        rows_in = [{"path": "C:/p/.rsx/decisions/a.md", "bytes": 1}, {"path": "C:/p/.rsx/run/council/x.log", "bytes": 2},
+        rows_in = [{"path": "C:/p/.rsx/decisions/行\u2028名-a.md", "bytes": 1}, {"path": "C:/p/.rsx/run/council/x.log", "bytes": 2},
                    {"path": "C:\\p\\.rsx\\run\\council\\y.log", "bytes": 3}]  # 兩種斜線都要認得
-        inv.write_text("\n".join(json.dumps(x) for x in rows_in) + "\n", encoding="utf-8")
+        inv.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows_in) + "\n", encoding="utf-8")
         digest = hashlib.sha256(inv.read_bytes()).hexdigest()
         blk = inventory_block(str(inv))
         assert "a.md" in blk and "x.log" not in blk and '"council": 2' in blk and digest in blk, blk
