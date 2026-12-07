@@ -198,6 +198,8 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時回 `PAUSE`／`required-review-seats-unavailable`。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent`＝按下一節補位並標明來源，`absent`＝回報「第三席缺席」與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類不原樣重派。`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。
 
+接手、壓縮恢復或遇到 `INVALID`／等待異常時，先用 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <政策鎖 ID> --host <主駕駛>` 合併 Council、Web 與帳本狀態；多個政策鎖可重複帶 `--policy-run-id`。舊版 `--run-id` 僅在 ledger run 與 policy lock ID 相同時相容使用。`wait_council --status-only` 只用於 Council dispatch；若 ID 屬 Web，恢復器回 `CALLER_ERROR` 並給 `chatgpt_seat.py status` 的修正 action。Web `status` 若回 `unsettled` 且沒有待確認的人類插話，才列出 owner 的 `collect --replay` action；不得把 INVALID 當成功或重新派發已完成的 dispatch。所有補位仍經 `dispatch-plan`、Direct Seat admission 與 Ledger gate。
+
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
 **席位計數單位（查帳前先讀這段，2026-11-28 實測）**：帳本認的席位名取自 council log 的**檔名**（`log.<arm>.jsonl` 的 `<arm>`），計數走 set——同一個名字派一百次仍只算一席；補位要與**同名**的失敗紀錄配對才算那個臂。因此「我派過三個 agent」在帳本裡是 0 席：子代理不寫 council log，只有經 `council.py`／`web_seat.py` 真正落 log 的派發才計數。MUST NOT 以重派、多派或補位宣稱湊齊兩席。本機可取的席位名要實查，不要照範本假設：`ls <cwd>/.rsx/run/council/log.*.jsonl` 逐檔 `grep -c '"change": "<run 目錄名>"'`，實測某一輪只有 `chatgpt` 有列（16 列），`claude`／`codex`／`gemini` 各 0 列 → 可用席位名只有 1 個，該輪各關 2 席不可達，帳本不會 `LEDGER PASS`。這屬環境事實，不是補派就能解的缺口。

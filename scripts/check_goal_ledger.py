@@ -1951,6 +1951,47 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     return (not all_msgs or route_open), "\n".join([head] + body)
 
 
+def gap_plan(run: Path, cwd: Path) -> dict:
+    """唯讀產生指定 run 的帳本缺口；不替 Policy 或 Direct Seat 判資格。"""
+    ok, report = check(run, cwd)
+    lines = report.splitlines()
+    blockers = [line.removeprefix("阻擋：") for line in lines if line.startswith("阻擋：")]
+    if not blockers and not ok:
+        blockers = [line.removeprefix("LEDGER FAIL ") for line in lines if line.strip()]
+    actions = [{
+        "type": "LEDGER_RECHECK",
+        "owner": "check_goal_ledger",
+        "argv": [sys.executable, str(Path(__file__).resolve()), "check", "--run", str(run), "--cwd", str(cwd)],
+        "side_effect": False,
+        "preconditions": ["ledger and project evidence remain readable"],
+    }]
+    try:
+        records = _ledger(run)
+        start = next((row for row in records if row["event"] == "start"), None)
+    except (OSError, ValueError):
+        records, start = [], None
+    unfrozen_v2 = bool(start and start.get("ledger_schema") == LEDGER_V2
+                       and not any(row["event"] == "freeze" for row in records))
+    if unfrozen_v2:
+        actions.append({
+            "type": "PREFREEZE_DIAGNOSE",
+            "owner": "check_goal_ledger",
+            "argv": [sys.executable, str(Path(__file__).resolve()), "pre-freeze", "--run", str(run)],
+            "side_effect": False,
+            "preconditions": ["v2 run has started and is not frozen"],
+        })
+    return {
+        "schema": "sle-ledger-gap-plan/v1",
+        "scope": {"run": str(run.resolve()), "project": str(cwd.resolve())},
+        "status": "PASS" if ok else "GAPS",
+        "blockers": blockers,
+        "actions": actions,
+        "closure": "UNKNOWN" if not ok else "CLOSED",
+        "ledger_mutated": False,
+        "note": "席位資格與補位由既有 Policy/Direct Seat admission 判定；缺少上下文時不推論為沒有合法路徑。",
+    }
+
+
 # 舊帳檔的報告文字欄：本檔對已刪的格式判定設了「檔內零命中」的 grep 關卡（規格要求），而讀舊帳這條情境
 # 要造的正是帶那些欄位的帳檔——寫成字面量會讓驗收與測試互斥，所以用串接組成鍵名。
 GHOST = {"has" + "_verdict": True, "has" + "_evidence": True, "pass" + "ed": True,
@@ -1965,6 +2006,7 @@ def _self_check() -> int:
     global _PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH
     global _FIXED_SOURCE_ORIGIN_URL, _SHIPPED_CONTRACT, _REFUTED_STATUSES
     global _QUAL_ROOT  # 第四關 self-check 把它指到暫存盤來扮演受保護目錄（正式值不進 self-check）
+    global check  # gap-plan 自檢替換核帳結果，不碰正式 run
 
     t0 = datetime.now(timezone.utc) - timedelta(hours=10)
 
@@ -5367,6 +5409,27 @@ def _self_check() -> int:
         okR, msgR = check(runR, cwdR)
         assert okR and "EXP-24_x/notes.md" in msgR and "EXP-25_x/EXP-21.md" in msgR, (
             "待驗清單漏掉非卡檔名或與交付卡同檔名的卡（r2 Minor）", msgR)
+    before_check = check
+    try:
+        check = lambda _run, _cwd: (False, "LEDGER FAIL\n阻擋：review 合格獨立席位 1/2")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger_run = root / "run"
+            ledger_run.mkdir()
+            ledger_file = ledger_run / "ledger.jsonl"
+            ledger_file.write_text(json.dumps({"event": "start", "ledger_schema": LEDGER_V2,
+                                               "run_id": "r", "policy_digest": "a" * 64}) + "\n", encoding="utf-8")
+            before_bytes = ledger_file.read_bytes()
+            plan_doc = gap_plan(ledger_run, root)
+            assert plan_doc["schema"] == "sle-ledger-gap-plan/v1"
+            assert plan_doc["status"] == "GAPS" and plan_doc["closure"] == "UNKNOWN"
+            assert plan_doc["blockers"] == ["review 合格獨立席位 1/2"] and plan_doc["ledger_mutated"] is False
+            assert plan_doc["actions"][0]["argv"][2:3] == ["check"]
+            assert not any(a["owner"] == "direct_seat" for a in plan_doc["actions"]), \
+                "new admission artifacts cannot repair the start-anchored v2 admission"
+            assert ledger_file.read_bytes() == before_bytes
+    finally:
+        check = before_check
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
@@ -6954,6 +7017,9 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     p.add_argument("--save", action="store_true", help="把輸出另存成 <run>/check-NN.txt（自動編號、永不覆寫舊檔）")
+    p = sub.add_parser("gap-plan", help="唯讀輸出指定帳本的機器可讀缺口與安全診斷動作")
+    run_arg(p)
+    p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     p = sub.add_parser("contract-check",
                        help="核對隨版契約正本：內容對核准 digest，來源對本檔內建的固定 commit／path／origin"
                             "（含 blob 相同）。exit 只反映 content∧source 兩維；接收端支援與授權另列在輸出，"
@@ -7331,6 +7397,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已登記終驗：報告={ns.report.name} sha256={_sha(ns.report)[:7]} 交付檔={len(files)} 個（含逐條回覆表）"
               f"（帳本不讀報告內容，判定交給人與終驗子代理）")
         return 0
+    if ns.cmd == "gap-plan":
+        try:
+            result = gap_plan(ns.run, ns.cwd)
+        except (OSError, ValueError) as exc:
+            result = {"schema": "sle-ledger-gap-plan/v1", "status": "UNKNOWN",
+                      "closure": "UNKNOWN", "blockers": [str(exc)], "actions": [],
+                      "ledger_mutated": False}
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0 if result["status"] == "PASS" else 2
     ok, report = check(ns.run, ns.cwd)
     if ns.save:
         n = 1

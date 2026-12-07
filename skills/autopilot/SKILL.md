@@ -75,6 +75,8 @@ Git 動作一律先問政策：`sle_policy.py git-check --action <commit|push|ar
 
 ## 5. 卡住不停手，但沒事可試就停
 
+每個未完成目標以 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <policy lock ID> --host claude` 重建跨工具狀態；兩種 ID 可不同，多個 policy lock 可重複提供。再以 `watch` 對尚未終態的 Council/Web dispatch 做一次有期限、status-only 的進度快照；不得等待無期限，也不得由 watchdog 自行重派。遇到失敗或帳本缺口，依輸出的 Recovery action 與 `check_goal_ledger.py gap-plan` 繼續，只在 closure receipt 證明已列舉且無未知項時關閉該單一路線；`UNKNOWN` 留在待查狀態並繼續其他獨立且已授權目標。硬煞車、全域資源暫停、授權與預算限制優先；外部副作用狀態不明時標記未解，不自動重播。
+
 一次推一個目標，照清單順序；前一個未達判準也未窮盡路徑前，MUST NOT 跳去下一個。**降級門檻只有一個：同一目標連續 3 個完整輪次無實質改善**（計數單位是目標不是根因），門檻之前在同一路徑正常重試。「無實質改善」沿用 `ADR-21`，並以該目標的判準為尺：要有問題消除或 failure scenario 實質緩解的新證據，改 severity、挪證據定位、調措辭不算。判準達成 → 記核對證據，換下一個目標。
 
 達門檻後依序降級，不在同一層原地重試：① 換路徑（同目標、不同做法），計數歸零 ② 路徑窮盡 → 換下一個目標，原目標記「路徑已窮盡」＋判準卡在哪一條 ③ 全部達標或窮盡 → 停手，產出收尾報告。

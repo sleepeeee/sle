@@ -20,6 +20,10 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 
 ## 審查與路線關閉
 
+開工、對話壓縮或中斷恢復時，以一條命令重建跨工具狀態：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run 目錄或名稱> --policy-run-id <政策鎖 ID> --host <目前宿主>`。多個政策鎖可重複提供 `--policy-run-id`；舊版 `--run-id` 只供兩者確實相同時相容使用。工具依現存 event／dispatch ID 整合 Council/Web 狀態，並列出 Ledger gap-plan 命令；`plan` 子命令留給只處理單一 event 的情況。依 `actions[]` 的 argv 與 closure receipt 接續；`UNKNOWN` 代表尚未核對資格或工具能力，不能當成無路。網頁席位完成後以 `sle_recovery.py watch --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒>` 做有期限的 status-only 探測；不得用 CLI waiter 代替 Web 狀態。席位 INVALID 不計席，補位仍須通過既有 Policy、Direct Seat admission 與 Ledger 查帳。
+
+正式帳本的機器缺口讀取使用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py gap-plan --run <run> --cwd <目標專案>`；此命令唯讀且不改帳本。若回傳 `closure: UNKNOWN`，代表資格資訊尚未核對；接著依 Recovery Planner 提供的 Policy/host action 查證，不可推論 Goal 無合法路徑。
+
 1. **主張被依賴前先過 review。** 任何會被後續工作或他題依賴的主張，先跑 `/sle:review`，所有要求席位 `PROCEED` 且無未處置 blocking finding 才可用。`USER_FOCUS` 要寫明審的是科研主張不是程式 diff：量綱與邊界、機制到觀測量的映射、樣品 identity 與獨立 n、不確定度與統計規則、確認性資格、負控制資格、競爭假設有沒有被公平檢驗；並要求審查者實讀原始證據。沒帶這些的 `PROCEED` 不能放行科研結論。
    - **同題研究審查預算用完後**：已審過但未收斂的結果照下方「上限用完」以 exploratory 結論收尾。從未審過的新路線可以不經審查繼續探索，但產出只寫進 work log、標 exploratory（未審），**不算結論**、不輸出結果區塊、不被他題依賴，也不得改在他題名下重新送審；該題保持未完成（範圍型題以子題為單位，不影響其他子題）。這類路線跑完（不論成敗）也算關閉，關閉理由寫「無審查額度、無法放行」。這條防的是「把審查額度燒完換免審交卷」。
    - **主代理抽驗**：每席至少抽 1 條 finding，親自 `grep -n` 回原文。查證做法與 finding 分類的正本是 `C:/sle_speace/openspec/specs/review/spec.md` 的「特殊 finding 實證分類」情境與 `C:/碩班主題研究/.rsx/knowledge/REF-AdversarialReview-FalsePositive-Adjudication.md`，本檔只指路、不重寫內容。

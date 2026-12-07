@@ -30,6 +30,15 @@ CLI_RETRY_LIMIT = 2  # 同 run 同臂最多嘗試次數（首次＋原樣重試�
 DEFAULTS_PATH = HERE / "sle_policy_defaults.json"
 SCHEMA_VERSION = 1
 STAGES = ("plan", "ship", "review", "drift_hunt", "muse")
+CAPABILITY_TTL_S = 300
+RUNTIME_CAPABILITIES = {
+    "subagent": {
+        "codex": {"status": "supported", "tool": "functions.collaboration.spawn_agent"},
+        "claude": {"status": "unknown", "tool": "Agent"},
+        "gemini": {"status": "unknown", "tool": "host-adapter-required"},
+        "agy": {"status": "unknown", "tool": "host-adapter-required"},
+    }
+}
 COMMANDS_BY_STAGE = {"plan": ("drift_hunt", "review"), "ship": ("review", "drift_hunt"),
                      "review": ("review",), "drift_hunt": ("drift_hunt",), "muse": ("muse",)}
 import council_shared  # 席位名單的唯一正本；政策不再自己維護第二份
@@ -86,6 +95,125 @@ def project_root(cwd: str | Path) -> Path:
 
 def project_path(cwd: str | Path) -> Path:
     return project_root(cwd) / ".rsx" / "policy.json"
+
+
+def capability_path(cwd: str | Path, run_id: str) -> Path:
+    if not run_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in run_id):
+        raise PolicyError("capability run-id 只允許英數、點、底線與連字號")
+    return project_root(cwd) / ".rsx" / "run" / "capabilities" / f"{run_id}.json"
+
+
+def capability_probe_attempt(cwd: str | Path, run_id: str | None, host: str, capability: str) -> int | None:
+    """Allow one fresh probe after an explicit host-adapter failure; never replay an unresolved intent."""
+    if not run_id:
+        return 1
+    path = capability_path(cwd, run_id).parent.parent / "recovery" / run_id / "execution-state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 1
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get("schema") != "sle-recovery/v1" or not isinstance(state.get("actions"), dict):
+        return None
+    completed_probes = 0
+    for row in state["actions"].values():
+        if not isinstance(row, dict) or row.get("status") != "RECEIPTED":
+            continue
+        result, action_doc = row.get("result"), row.get("action")
+        if (isinstance(result, dict) and isinstance(action_doc, dict)
+                and result.get("status") in {"available", "unavailable", "failed"}
+                and action_doc.get("type") == "HOST_TOOL_PROBE" and action_doc.get("host") == host
+                and action_doc.get("capability") == capability):
+            completed_probes += 1
+    return completed_probes + 1 if completed_probes < 2 else None
+
+
+def read_capability_receipt(cwd: str | Path, run_id: str | None, host: str, capability: str = "subagent") -> dict:
+    """只接受同一 run/host 的新鮮觀測；registry 支援聲明不等於即時工具可用。"""
+    base = RUNTIME_CAPABILITIES.get(capability, {}).get(host, {"status": "unknown", "tool": "host-adapter-required"})
+    unknown = {"schema": "sle-runtime-capability/v1", "capability": capability, "host": host,
+               "registry_version": 1, "support": base["status"], "tool": base["tool"], "status": "unknown",
+               "source": None, "observed_at": None, "expires_at": None}
+    if not run_id:
+        return unknown
+    p = capability_path(cwd, run_id)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if (d.get("schema") != unknown["schema"] or d.get("capability") != capability or d.get("host") != host
+                or d.get("run_id") != run_id or d.get("registry_version") != 1
+                or d.get("status") not in ("available", "unavailable")):
+            return unknown
+        observed = float(d["observed_at_epoch"])
+        expires = float(d["expires_at_epoch"])
+        now = time.time()
+        if observed > now + 30 or expires <= now or expires - observed > CAPABILITY_TTL_S:
+            return unknown
+        return {**unknown, **d}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return unknown
+
+
+def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability: str,
+                             receipt_file: str | Path) -> dict:
+    if host not in HOST_SELF_ARM or capability not in RUNTIME_CAPABILITIES:
+        raise PolicyError("未知宿主或 capability")
+    base = RUNTIME_CAPABILITIES[capability][host]
+    if base["status"] != "supported":
+        raise PolicyError(f"{host} 尚無已驗證的 {capability} host adapter；維持 UNKNOWN")
+    receipt_path = Path(receipt_file).resolve()
+    receipt_root = project_root(cwd) / ".rsx" / "run" / "recovery" / run_id / "receipts"
+    if receipt_path.parent != receipt_root.resolve():
+        raise PolicyError("probe receipt 必須位於此 run 的 recovery/receipts 目錄")
+    try:
+        probe = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        state = json.loads((receipt_root.parent / "execution-state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PolicyError(f"probe receipt 或 execution state 缺失／損壞：{exc}")
+    if not isinstance(probe, dict):
+        raise PolicyError("probe receipt 頂層必須是物件")
+    if (not isinstance(state, dict) or state.get("schema") != "sle-recovery/v1" or not isinstance(state.get("actions"), dict)
+            or any(not isinstance(row, dict) for row in state["actions"].values())):
+        raise PolicyError("probe action execution state schema invalid")
+    if receipt_path.name != f"{probe.get('action_id')}.json":
+        raise PolicyError("probe receipt filename must match its action id")
+    action_rows = [row for row in state["actions"].values()
+                   if isinstance(row.get("action"), dict)
+                   and row["action"].get("action_id") == probe.get("action_id")]
+    action_doc = action_rows[0].get("action") if len(action_rows) == 1 else {}
+    action_result = action_rows[0].get("result") if len(action_rows) == 1 else {}
+    if not isinstance(action_doc, dict):
+        action_doc = {}
+    if not isinstance(action_result, dict):
+        action_result = {}
+    if (probe.get("schema") != "sle-host-action-receipt/v1"
+            or probe.get("run_id") != run_id or probe.get("host") != host
+            or probe.get("capability") != capability or probe.get("tool") != base["tool"]
+            or probe.get("status") not in {"available", "unavailable"}
+            or len(action_rows) != 1 or action_rows[0].get("status") != "RECEIPTED"
+            or action_doc.get("type") != "HOST_TOOL_PROBE"
+            or action_doc.get("owner") != "host-adapter"
+            or action_doc.get("host") != host
+            or action_doc.get("capability") != capability
+            or action_doc.get("tool") != base["tool"]
+            or action_result.get("receipt_sha256") != receipt_sha):
+        raise PolicyError("probe receipt 與 run/host/tool 或已登記 host action 不符")
+    now = time.time()
+    observed = float(probe.get("observed_at_epoch", 0))
+    if observed > now + 30 or now - observed > CAPABILITY_TTL_S:
+        raise PolicyError("probe receipt 已過期或時間在未來")
+    d = {"schema": "sle-runtime-capability/v1", "registry_version": 1, "run_id": run_id,
+         "capability": capability, "host": host, "support": base["status"], "tool": base["tool"],
+         "status": probe["status"], "source": "host-adapter-receipt", "probe_action_id": probe["action_id"],
+         "probe_receipt_sha256": receipt_sha, "observed_at_epoch": observed,
+         "expires_at_epoch": observed + CAPABILITY_TTL_S}
+    p = capability_path(cwd, run_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+    return d
 
 
 def _read_layer(path: Path) -> dict:
@@ -558,14 +686,23 @@ def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
 
 
 def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict | None = None,
-                  *, subagent_available: bool | None = None) -> dict:
+                  *, subagent_available: bool | None = None, capability_receipt: dict | None = None,
+                  probe_attempt: int | None = 1) -> dict:
     """依政策選席與排程。host 排除同源臂，當前宿主回報子代理工具能力。"""
     if stage not in STAGES:
         raise PolicyError(f"stage 只能是 {STAGES}")
     if host not in HOST_SELF_ARM:
         raise PolicyError(f"host 必填且只能是 {tuple(HOST_SELF_ARM)}")
-    if subagent_available is None:
-        subagent_available = host == "claude"  # 舊呼叫端沿用既有預設
+    capability = capability_receipt or {"status": "available" if subagent_available is True else
+                                         "unavailable" if subagent_available is False else "unknown",
+                                         "host": host, "capability": "subagent", "registry_version": 1,
+                                         "tool": RUNTIME_CAPABILITIES["subagent"][host]["tool"],
+                                         "source": "legacy-explicit-flag" if subagent_available is not None else None}
+    if capability.get("host") != host or capability.get("capability") != "subagent":
+        capability = {"status": "unknown", "host": host, "capability": "subagent", "registry_version": 1,
+                      "tool": RUNTIME_CAPABILITIES["subagent"][host]["tool"], "source": None}
+    subagent_status = capability.get("status")
+    subagent_available = subagent_status == "available"
     c = pol["council"]
     fallback_reasons = _fallback_trigger(resource_observation, host)
     fallback_skip_reasons = []
@@ -635,9 +772,11 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
                       "invalid_redispatch": c["retry"]["invalid_redispatch"],
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
-                      "fallback": c["seats"][p]["fallback"] if subagent_available and not c["seats"][p]["required"] else "absent",
+                      "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or subagent_status == "unavailable" else
+                                   c["seats"][p]["fallback"] if subagent_status == "available" else "unknown"),
                       "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
-                                        None if subagent_available else "本次未確認可用的子代理工具，失敗時揭露缺席")}
+                                        "host tool capability is unknown; run the listed HOST_TOOL_PROBE before fallback" if subagent_status == "unknown" and not c["seats"][p]["required"] else
+                                        None if subagent_status == "available" else "host tool unavailable or named seat required")}
         elif p == HOST_SELF_ARM[host]:
             off.append(p)  # 不自審
         else:
@@ -664,6 +803,17 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     dispatch_status = "degraded" if fallback_reasons else "normal"
     if not web and not cli:
         dispatch_status = "pause-no-eligible-resource"
+    actions = []
+    probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
+    if subagent_status == "unknown" and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
+                                               and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS):
+        probe = {"schema": "sle-recovery-action/v1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
+                 "host": host, "capability": "subagent", "tool": capability.get("tool"),
+                 "attempt": probe_attempt,
+                 "target_ids": [], "argv": [],
+                 "preconditions": ["current run policy locked", "host tool inventory available"]}
+        probe["action_id"] = hashlib.sha256(json.dumps(probe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        actions.append(probe)
     return {"stage": stage, "host": host, "web": web, "cli": cli, "off": off,
             "resource_observation": resource_observation,
             "fallback_reasons": fallback_reasons,
@@ -674,7 +824,11 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "max_rounds": c["review"]["max_rounds"].get(stage),
             "critical_drift_into_review_verdict": True,
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
-            "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話"}
+            "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
+            "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
+            "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
+            "capability_probe_unverified_host": subagent_status == "unknown" and not probe_supported,
+            "actions": actions}
 
 
 def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude",
@@ -944,7 +1098,7 @@ def self_check() -> int:
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, env=G); assert o["web"]["chatgpt"]["commands"] == ["review+drift_hunt"] and o["order"][0].get("parallel")
         rc, o = cli("dispatch-plan", "--stage", "muse", *C, env=G); assert o["web"]["chatgpt"]["fresh_conversation"] and not o["web"]["chatgpt"]["continue_within_change"]
         rc, o = cli("dispatch-plan", "--stage", "review", *C, env=G); assert o["web"]["chatgpt"]["commands"] == ["review"], "獨立呼叫預設只跑指定技能"
-        rc, o = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, env=G); assert o["web"]["chatgpt"]["fallback"] == "absent"
+        rc, o = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, env=G); assert o["web"]["chatgpt"]["fallback"] == "unknown" and o["actions"][0]["type"] == "HOST_TOOL_PROBE"
         for sets, check in (
             (["council.seats.chatgpt.enabled=false"], lambda o: "chatgpt" in o["off"] and not o["web"]),
             (['council.dispatch.chatgpt.plan="split"'], lambda o: o["web"]["chatgpt"]["commands"] == ["review", "drift_hunt"]),
@@ -1126,9 +1280,69 @@ def self_check() -> int:
                              "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}}
         codex_with_tool = dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)
         assert codex_with_tool["web"]["chatgpt"]["fallback"] == "subagent" and "codex" not in codex_with_tool["cli"]
-        assert dispatch_plan(pol, "ship", "codex", healthy_resources)["web"]["chatgpt"]["fallback"] == "absent"
+        assert dispatch_plan(pol, "ship", "codex", healthy_resources)["web"]["chatgpt"]["fallback"] == "unknown"
         assert dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)["web"]["chatgpt"]["fallback"] == "absent"
+        assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_unverified_host"]
+        assert not dispatch_plan(pol, "ship", "claude", healthy_resources)["actions"], "unverified hosts must not get an executable probe"
         assert dispatch_plan(required_policy, "ship", "codex", healthy_resources, subagent_available=True)["web"]["chatgpt"]["fallback"] == "absent"
+        with tempfile.TemporaryDirectory() as cap_td:
+            cap_cwd = Path(cap_td); (cap_cwd / ".rsx").mkdir()
+            rid = "r1"
+            receipt_root = cap_cwd / ".rsx" / "run" / "recovery" / rid / "receipts"
+            receipt_root.mkdir(parents=True)
+            receipt_file = receipt_root / "probe-1.json"
+            probe = {"schema": "sle-host-action-receipt/v1", "run_id": rid, "action_id": "probe-1",
+                     "host": "codex", "capability": "subagent", "tool": "functions.collaboration.spawn_agent",
+                     "status": "available", "observed_at_epoch": time.time()}
+            receipt_file.write_text(json.dumps(probe), encoding="utf-8")
+            receipt_hash = hashlib.sha256(receipt_file.read_bytes()).hexdigest()
+            state = {"schema": "sle-recovery/v1", "actions": {"key": {"status": "RECEIPTED",
+                     "action": {"action_id": "probe-1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
+                                "host": "codex", "capability": "subagent", "tool": "functions.collaboration.spawn_agent"},
+                     "result": {"receipt_sha256": receipt_hash}}}}
+            (receipt_root.parent / "execution-state.json").write_text(json.dumps(state), encoding="utf-8")
+            write_capability_receipt(cap_cwd, rid, "codex", "subagent", receipt_file)
+            receipt = read_capability_receipt(cap_cwd, "r1", "codex")
+            assert receipt["status"] == "available" and receipt["tool"] == "functions.collaboration.spawn_agent"
+            assert read_capability_receipt(cap_cwd, "r2", "codex")["status"] == "unknown"
+            assert read_capability_receipt(cap_cwd, "r1", "gemini")["status"] == "unknown"
+            saved = json.loads(capability_path(cap_cwd, "r1").read_text(encoding="utf-8"))
+            saved["observed_at_epoch"] -= CAPABILITY_TTL_S + 1
+            capability_path(cap_cwd, "r1").write_text(json.dumps(saved), encoding="utf-8")
+            assert read_capability_receipt(cap_cwd, "r1", "codex")["status"] == "unknown"
+            failed_state = {"schema": "sle-recovery/v1", "actions": {}}
+            for n in (1,):
+                failed_state["actions"][str(n)] = {"status": "RECEIPTED", "action": {
+                    "type": "HOST_TOOL_PROBE", "host": "codex", "capability": "subagent"},
+                    "result": {"status": "failed"}}
+            (receipt_root.parent / "execution-state.json").write_text(json.dumps(failed_state), encoding="utf-8")
+            assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") == 2
+            assert dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt=2)["actions"][0]["attempt"] == 2
+            failed_state["actions"]["2"] = failed_state["actions"]["1"]
+            (receipt_root.parent / "execution-state.json").write_text(json.dumps(failed_state), encoding="utf-8")
+            assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") is None
+            exhausted = dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt=None)
+            assert exhausted["capability_probe_exhausted"] and not exhausted["actions"]
+        rc, _ = cli("lock", *C, "--run-id", "caprun", "--host", "codex", "--stage", "plan", env=G)
+        assert rc == 0, "capability receipt requires a locked run"
+        rc, plan_before_probe = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun", env=G)
+        probe_action = plan_before_probe["actions"][0]
+        cap_root = Path(C[1]) / ".rsx" / "run" / "recovery" / "caprun" / "receipts"
+        cap_root.mkdir(parents=True, exist_ok=True)
+        probe_file = cap_root / f"{probe_action['action_id']}.json"
+        probe_receipt = {"schema": "sle-host-action-receipt/v1", "run_id": "caprun",
+                         "action_id": probe_action["action_id"], "host": "codex", "capability": "subagent",
+                         "tool": "functions.collaboration.spawn_agent", "status": "available",
+                         "observed_at_epoch": time.time()}
+        probe_file.write_text(json.dumps(probe_receipt), encoding="utf-8")
+        probe_hash = hashlib.sha256(probe_file.read_bytes()).hexdigest()
+        probe_state = {"schema": "sle-recovery/v1", "actions": {"probe": {"status": "RECEIPTED",
+                        "action": probe_action, "result": {"receipt_sha256": probe_hash}}}}
+        (cap_root.parent / "execution-state.json").write_text(json.dumps(probe_state), encoding="utf-8")
+        rc, observed = cli("capability-observe", *C, "--run-id", "caprun", "--host", "codex", "--probe-receipt", str(probe_file), env=G)
+        assert rc == 0 and observed["status"] == "available"
+        rc, observed_plan = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun", env=G)
+        assert rc == 0 and observed_plan["web"]["chatgpt"]["fallback"] == "subagent" and not observed_plan["actions"]
         muse_policy = copy.deepcopy(required_policy)
         muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
         assert dispatch_plan(muse_policy, "muse", "claude", healthy_resources)["dispatch_status"] == "normal", \
@@ -1331,7 +1545,7 @@ def main(argv=None) -> int:
         return self_check()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["show", "get", "explain", "set", "unset", "restore", "validate", "migrate", "lock",
-                                    "dispatch-plan", "git-check", "wizard", "enforced"])
+                                    "dispatch-plan", "capability-observe", "git-check", "wizard", "enforced"])
     ap.add_argument("key", nargs="?")
     ap.add_argument("value", nargs="?")
     ap.add_argument("--cwd")
@@ -1340,8 +1554,8 @@ def main(argv=None) -> int:
     ap.add_argument("--run-id", "--policy-run-id", dest="run_id")
     ap.add_argument("--stage", default="plan")
     ap.add_argument("--host", default=None, choices=["claude", "codex", "gemini", "agy"], help="dispatch-plan 必填：目前主駕駛宿主")
-    ap.add_argument("--subagent-available", action=argparse.BooleanOptionalAction, default=None,
-                    help="dispatch-plan：回報本次宿主是否提供子代理工具")
+    ap.add_argument("--capability", choices=tuple(RUNTIME_CAPABILITIES), default="subagent")
+    ap.add_argument("--probe-receipt", type=Path, help="capability-observe：同 run 已完成的宿主探測 receipt")
     ap.add_argument("--purpose", default=None, choices=["release", "snapshot"], help="git-check --action push 必填：snapshot＝未放行的審查快照")
     ap.add_argument("--reuse", action="store_true", help="lock：同一輪重試沿用既有鎖")
     ap.add_argument("--action", default="commit")
@@ -1428,10 +1642,22 @@ def main(argv=None) -> int:
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
             observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage)
+            cap = read_capability_receipt(a.cwd, a.run_id, a.host or "", a.capability)
+            if cap and cap.get("status") == "unknown":
+                cap = None
+            probe_attempt = capability_probe_attempt(a.cwd, a.run_id, a.host or "", a.capability)
             p = dispatch_plan(r["policy"], a.stage, a.host or "", observation,
-                              subagent_available=a.subagent_available)
+                              capability_receipt=cap, probe_attempt=probe_attempt)
+            for action in p.get("actions", []):
+                action["target_ids"] = [a.run_id] if a.run_id else []
+                action.pop("action_id", None)
+                action["action_id"] = hashlib.sha256(json.dumps(action, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]
             out(p); return 0
+        if a.cmd == "capability-observe":
+            if not a.cwd or not a.run_id or not a.host or not a.probe_receipt:
+                raise PolicyError("capability-observe 需要 --cwd、--run-id、--host 與 --probe-receipt")
+            out(write_capability_receipt(a.cwd, a.run_id, a.host, a.capability, a.probe_receipt)); return 0
         if a.cmd == "git-check":
             g = git_check(r["policy"], a.action, a.workflow, a.gates_passed, a.purpose)
             g["policy_sha"] = r["sha"]

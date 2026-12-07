@@ -47,6 +47,10 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 ## 實跑教訓（2026-12-01，SiC 隔離實跑揭露，皆已修並有回歸測試）
 
+### 故障恢復入口
+
+Direct Seat admission 與 v2 Ledger 仍是資格、盲審、因果與完整性的唯一裁決者。接手或壓縮恢復用 `sle_recovery.py resume` 盤點現有 dispatch/event 和 run 的帳本缺口；Policy host probe 的明確 `HOST_TOOL_PROBE` action 才能更新同 run 的工具能力觀測。`UNKNOWN` 不是拒絕資格；Recovery closure 只表示單一事件有可執行進度、診斷步驟、事件暫停或未知，不判整個 Goal 已無路。v2 start 已錨定 admission artifact 與 SHA 後，新 admission 檔不會改變該 run 的資格；保留 Ledger FAIL，勿覆寫或補簽原起帳證據。不得重算獨立席位或自動重播狀態不明的外部派發。宿主 action 先寫 execution intent，回程後以 receipt 關閉；意圖已存在卻缺回程時標 `UNRESOLVED_EXTERNAL_EFFECT`，須先對帳才可繼續。
+
 - **非盲審的席位在登記門口就拒絕**（`record-seat` 零寫入）。帳本只增不改，寫進一張非盲審的席位，它的硬問題會永遠毒死整個 run。補救是重派一席沒看過他席結果的審查。
 - **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明（本實跑的第一個 drift 席就用錯了，改派新席，未登記）。
 - **Gemini Web**：每次派發都開新對話（網址不是裸 `/app` 就導回）；網址還沒變成對話 id 時 context_id 改用 dispatch_id；`--attach` 是 `nargs="*"`，多個檔要寫在同一個 `--attach` 後面。已知限制：長回覆時分頁可能卡住，卡死分頁恢復會換頁，此時若對話網址尚未解析，該對話找不回來——Gemini 派發請一次一席、收完再派下一席。
