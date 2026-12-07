@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DONE = {"ok", "ok_partial", "weak", "invalid", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
+_READ_ERRORS = []
 from council_shared import ALL_SEATS as ARMS, CLI_ARMS  # 席位登記表唯一正本
 from check_goal_ledger import DIRECT_SEAT_LOGS
 
@@ -90,12 +91,23 @@ def _rows(cwd: Path, arm: str) -> list[dict]:
     p = cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl"
     out = []
     if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            _READ_ERRORS.append(f"{p.name}: {exc}")
+            return out
+        for line_no, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
             try:
                 r = json.loads(line)
+                if not isinstance(r, dict):
+                    _READ_ERRORS.append(f"{p.name}:{line_no}: non-object JSON row")
+                    continue
                 r["_t"] = datetime.fromisoformat(r["ts"])
                 out.append(r)
-            except (ValueError, KeyError):
+            except (ValueError, TypeError, KeyError):
+                _READ_ERRORS.append(f"{p.name}:{line_no}: malformed row")
                 continue
     return out
 
@@ -252,6 +264,7 @@ def web_owner_action(cwd: Path, dispatch_id: str, provider_hint: str | None = No
 
 
 def main(argv=None) -> int:
+    _READ_ERRORS.clear()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cwd", type=Path)
     ap.add_argument("--since")
@@ -270,6 +283,7 @@ def main(argv=None) -> int:
     if not a.cwd or not (a.foreign or a.since or a.dispatch_id):
         ap.print_usage(sys.stderr)
         return 2
+    a.cwd = a.cwd.resolve()
     if a.status_only:
         if not a.dispatch_id or a.foreign:
             ap.error("--status-only 必須搭配 --dispatch-id，且不接受 --foreign")
@@ -287,6 +301,11 @@ def main(argv=None) -> int:
                               "event_id": None, "next_action": web_next}, ensure_ascii=False))
             return 0
         term, start = scan_id(a.cwd, a.dispatch_id)
+        if _READ_ERRORS:
+            print(json.dumps({"dispatch_id": a.dispatch_id, "status": "UNKNOWN", "terminal": False,
+                              "failure_class": "UNKNOWN", "reason": "Council source log is malformed or unreadable",
+                              "source_errors": list(_READ_ERRORS)[:8], "next_action": None}, ensure_ascii=False))
+            return 2
         pending = _pend_of_start(start) if start and not term else None
         print(json.dumps({"dispatch_id": a.dispatch_id, "status": term["status"] if term else (
             pending["state"] if pending else "missing"), "terminal": term is not None,
@@ -295,6 +314,7 @@ def main(argv=None) -> int:
             "phase": (term or start or {}).get("phase"), "exit": (term or start or {}).get("exit"),
             "blocked_reason": (term or start or {}).get("blocked_reason"), "reason": (term or start or {}).get("reason"),
             "outcome": (term or start or {}).get("outcome"),
+            "hard_block": (term or start or {}).get("hard_block"),
             "next_action": None},
             ensure_ascii=False))
         return 0 if (term or start) else 1
@@ -653,6 +673,18 @@ def _self_check() -> int:
         with contextlib.redirect_stdout(output):
             assert main(["--cwd", str(cwd), "--dispatch-id", "invalid-web-utf8-and-cli", "--status-only"]) == 2
         assert json.loads(output.getvalue())["status"] == "OWNER_RECONCILIATION_REQUIRED"
+    with tempfile.TemporaryDirectory() as td:
+        import contextlib
+        import io
+        cwd = Path(td)
+        council = cwd / ".rsx" / "run" / "council"
+        council.mkdir(parents=True)
+        (council / "log.codex.jsonl").write_bytes(b"\xff\xfe\n[]\n\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "unknown-target", "--status-only"]) == 2
+        malformed = json.loads(output.getvalue())
+        assert malformed["status"] == "UNKNOWN" and malformed["failure_class"] == "UNKNOWN", malformed
     print("wait_council self-check OK")
     return 0
 

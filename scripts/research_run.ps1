@@ -1,14 +1,15 @@
 ﻿# 從目前外掛副本啟動研究工具，保留呼叫者的專案工作目錄。
 $ErrorActionPreference = 'Stop'
 $tool = $args | Select-Object -First 1
-if ($tool -notin @('direct-seat', 'ledger', 'wait', 'policy')) {
-    Write-Error '用法：research_run.ps1 direct-seat|ledger|wait|policy [參數]'
+if ($tool -notin @('direct-seat', 'ledger', 'wait', 'policy', 'recovery')) {
+    Write-Error '用法：research_run.ps1 direct-seat|ledger|wait|policy|recovery [參數]'
 }
 $scriptName = @{
     'direct-seat' = 'direct_seat.py'
     'ledger' = 'check_goal_ledger.py'
     'wait' = 'wait_council.py'
     'policy' = 'sle_policy.py'
+    'recovery' = 'sle_recovery.py'
 }[$tool]
 $scriptPath = Join-Path $PSScriptRoot $scriptName
 $toolArgs = @($args | Select-Object -Skip 1)

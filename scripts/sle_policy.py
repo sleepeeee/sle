@@ -20,6 +20,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -98,37 +99,42 @@ def project_path(cwd: str | Path) -> Path:
 
 
 def capability_path(cwd: str | Path, run_id: str, host: str = "codex", capability: str = "subagent") -> Path:
-    if not run_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in run_id):
-        raise PolicyError("capability run-id 只允許英數、點、底線與連字號")
+    _validate_run_id(run_id)
     if host not in HOST_SELF_ARM or capability not in RUNTIME_CAPABILITIES:
         raise PolicyError("未知宿主或 capability")
     return project_root(cwd) / ".rsx" / "run" / "capabilities" / run_id / host / f"{capability}.json"
+
+
+def _validate_run_id(run_id: str | None) -> None:
+    if (not isinstance(run_id, str) or not run_id or run_id.startswith(".")
+            or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in run_id)):
+        raise PolicyError(f"run-id 不合法：{run_id!r}")
 
 
 def capability_probe_attempt(cwd: str | Path, run_id: str | None, host: str, capability: str) -> int | str | None:
     """Allow one fresh probe after an explicit host-adapter failure; never replay an unresolved intent."""
     if not run_id:
         return 1
-    path = project_root(cwd) / ".rsx" / "run" / "recovery" / run_id / "execution-state.json"
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return 1
-    except (OSError, ValueError):
+        _validate_run_id(run_id)
+    except PolicyError:
         return "corrupt"
-    if not isinstance(state, dict) or state.get("schema") != "sle-recovery/v1" or not isinstance(state.get("actions"), dict):
+    path = project_root(cwd) / ".rsx" / "run" / "recovery" / run_id / "execution-state.json"
+    if not path.exists():
+        return 1
+    import sle_recovery
+    try:
+        state = sle_recovery.load_execution_journal(path)
+    except (OSError, ValueError, sle_recovery.RecoveryError):
         return "corrupt"
     completed_probes = 0
+    unresolved = False
     for row in state["actions"].values():
-        if not isinstance(row, dict):
-            return "corrupt"
         result, action_doc = row.get("result"), row.get("action")
-        if not isinstance(row.get("status"), str) or not isinstance(action_doc, dict):
-            return "corrupt"
         if (isinstance(action_doc, dict) and action_doc.get("type") == "HOST_TOOL_PROBE"
                 and action_doc.get("host") == host and action_doc.get("capability") == capability
                 and row.get("status") in {"INTENT", "UNRESOLVED_EXTERNAL_EFFECT"}):
-            return "unresolved"
+            unresolved = True
         if row.get("status") != "RECEIPTED":
             continue
         if (isinstance(result, dict) and isinstance(action_doc, dict)
@@ -136,6 +142,8 @@ def capability_probe_attempt(cwd: str | Path, run_id: str | None, host: str, cap
                 and action_doc.get("type") == "HOST_TOOL_PROBE" and action_doc.get("host") == host
                 and action_doc.get("capability") == capability):
             completed_probes += 1
+    if unresolved:
+        return "unresolved"
     return completed_probes + 1 if completed_probes < 2 else None
 
 
@@ -154,10 +162,13 @@ def read_capability_receipt(cwd: str | Path, run_id: str | None, host: str, capa
                 or d.get("run_id") != run_id or d.get("registry_version") != 1
                 or d.get("status") not in ("available", "unavailable")):
             return unknown
-        observed = float(d["observed_at_epoch"])
-        expires = float(d["expires_at_epoch"])
+        observed_raw, expires_raw = d["observed_at_epoch"], d["expires_at_epoch"]
+        if isinstance(observed_raw, bool) or isinstance(expires_raw, bool):
+            return unknown
+        observed, expires = float(observed_raw), float(expires_raw)
         now = time.time()
-        if observed > now + 30 or expires <= now or expires - observed > CAPABILITY_TTL_S:
+        if (not math.isfinite(observed) or not math.isfinite(expires) or observed > now + 30
+                or expires < observed or expires <= now or expires - observed > CAPABILITY_TTL_S):
             return unknown
         return {**unknown, **d}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -166,6 +177,7 @@ def read_capability_receipt(cwd: str | Path, run_id: str | None, host: str, capa
 
 def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability: str,
                              receipt_file: str | Path) -> dict:
+    _validate_run_id(run_id)
     if host not in HOST_SELF_ARM or capability not in RUNTIME_CAPABILITIES:
         raise PolicyError("未知宿主或 capability")
     base = RUNTIME_CAPABILITIES[capability][host]
@@ -175,17 +187,15 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
     receipt_root = project_root(cwd) / ".rsx" / "run" / "recovery" / run_id / "receipts"
     if receipt_path.parent != receipt_root.resolve():
         raise PolicyError("probe receipt 必須位於此 run 的 recovery/receipts 目錄")
+    import sle_recovery
     try:
         probe = json.loads(receipt_path.read_text(encoding="utf-8"))
         receipt_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
-        state = json.loads((receipt_root.parent / "execution-state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        state = sle_recovery.load_execution_journal(receipt_root.parent / "execution-state.json")
+    except (OSError, ValueError, sle_recovery.RecoveryError) as exc:
         raise PolicyError(f"probe receipt 或 execution state 缺失／損壞：{exc}")
     if not isinstance(probe, dict):
         raise PolicyError("probe receipt 頂層必須是物件")
-    if (not isinstance(state, dict) or state.get("schema") != "sle-recovery/v1" or not isinstance(state.get("actions"), dict)
-            or any(not isinstance(row, dict) for row in state["actions"].values())):
-        raise PolicyError("probe action execution state schema invalid")
     if receipt_path.name != f"{probe.get('action_id')}.json":
         raise PolicyError("probe receipt filename must match its action id")
     action_rows = [row for row in state["actions"].values()
@@ -210,8 +220,14 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
             or action_result.get("receipt_sha256") != receipt_sha):
         raise PolicyError("probe receipt 與 run/host/tool 或已登記 host action 不符")
     now = time.time()
-    observed = float(probe.get("observed_at_epoch", 0))
-    if observed > now + 30 or now - observed > CAPABILITY_TTL_S:
+    observed_raw = probe.get("observed_at_epoch", 0)
+    if isinstance(observed_raw, bool):
+        raise PolicyError("probe receipt 時間格式無效")
+    try:
+        observed = float(observed_raw)
+    except (TypeError, ValueError) as exc:
+        raise PolicyError("probe receipt 時間格式無效") from exc
+    if not math.isfinite(observed) or observed > now + 30 or now - observed > CAPABILITY_TTL_S:
         raise PolicyError("probe receipt 已過期或時間在未來")
     d = {"schema": "sle-runtime-capability/v1", "registry_version": 1, "run_id": run_id,
          "capability": capability, "host": host, "support": base["status"], "tool": base["tool"],
@@ -522,8 +538,7 @@ def read_lock(lp: Path) -> dict:
 
 
 def lock_path(cwd, run_id: str) -> Path:
-    if not run_id or any(c in run_id for c in "/\\:") or run_id.startswith("."):
-        raise PolicyError(f"run-id 不合法：{run_id!r}")
+    _validate_run_id(run_id)
     return project_root(cwd) / ".rsx" / "run" / "policy" / f"{run_id}.json"
 
 
@@ -566,9 +581,7 @@ def norm_command(c: str) -> str:
 def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, list[str]]:
     if not cwd or not run_id:
         return {}, []
-    from pathlib import Path
-    if not Path(cwd).is_absolute():
-        return {}, []
+    cwd = project_root(cwd)
     commands = COMMANDS_BY_STAGE[stage]
     recent, hard_pauses = {}, []
     root = Path(cwd) / ".rsx" / "run" / "council"
@@ -840,8 +853,9 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
                                        "UNRESOLVED_EXTERNAL_EFFECT" if probe_attempt == "unresolved" else
-                                       "EXHAUSTED" if subagent_status == "unknown" and probe_supported and probe_attempt is None else
-                                       "READY" if probe_attempt in {1, 2} else "UNVERIFIED" if not probe_supported else "OBSERVED"),
+                                       "OBSERVED" if subagent_status != "unknown" else
+                                       "UNVERIFIED" if not probe_supported else
+                                       "EXHAUSTED" if probe_attempt is None else "READY"),
             "capability_probe_unverified_host": subagent_status == "unknown" and not probe_supported,
             "actions": actions}
 
@@ -1298,25 +1312,40 @@ def self_check() -> int:
         assert dispatch_plan(pol, "ship", "codex", healthy_resources)["web"]["chatgpt"]["fallback"] == "unknown"
         assert dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)["web"]["chatgpt"]["fallback"] == "absent"
         assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_unverified_host"]
+        assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_state"] == "UNVERIFIED"
+        assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)["capability_probe_state"] == "OBSERVED"
         assert not dispatch_plan(pol, "ship", "claude", healthy_resources)["actions"], "unverified hosts must not get an executable probe"
         assert dispatch_plan(required_policy, "ship", "codex", healthy_resources, subagent_available=True)["web"]["chatgpt"]["fallback"] == "absent"
         with tempfile.TemporaryDirectory() as cap_td:
             cap_cwd = Path(cap_td); (cap_cwd / ".rsx").mkdir()
             rid = "r1"
+            import sle_recovery
+            def recovery_key(action_doc):
+                return sle_recovery.digest({"canonical_action": action_doc, "targets": action_doc.get("target_ids"),
+                                            "policy_digest": action_doc.get("policy_digest"),
+                                            "input_digest": action_doc.get("input_digest")})
             assert capability_path(cap_cwd, rid, "codex") != capability_path(cap_cwd, rid, "gemini"), \
                 "capability observations for different hosts must not overwrite one another"
+            assert capability_path(cap_cwd, "release.0.9.32", "codex").name == "subagent.json"
+            try:
+                capability_path(cap_cwd, "..", "codex")
+                raise AssertionError("path traversal run-id must be rejected")
+            except PolicyError:
+                pass
             receipt_root = cap_cwd / ".rsx" / "run" / "recovery" / rid / "receipts"
             receipt_root.mkdir(parents=True)
-            receipt_file = receipt_root / "probe-1.json"
-            probe = {"schema": "sle-host-action-receipt/v1", "run_id": rid, "action_id": "probe-1",
+            receipt_action = {"action_id": "probe-1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
+                              "host": "codex", "capability": "subagent", "tool": "functions.collaboration.spawn_agent"}
+            receipt_action.pop("action_id")
+            receipt_action["action_id"] = hashlib.sha256(json.dumps(receipt_action, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            receipt_file = receipt_root / f"{receipt_action['action_id']}.json"
+            probe = {"schema": "sle-host-action-receipt/v1", "run_id": rid, "action_id": receipt_action["action_id"],
                      "host": "codex", "capability": "subagent", "tool": "functions.collaboration.spawn_agent",
                      "status": "available", "observed_at_epoch": time.time()}
             receipt_file.write_text(json.dumps(probe), encoding="utf-8")
             receipt_hash = hashlib.sha256(receipt_file.read_bytes()).hexdigest()
-            state = {"schema": "sle-recovery/v1", "actions": {"key": {"status": "RECEIPTED",
-                     "action": {"action_id": "probe-1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
-                                "host": "codex", "capability": "subagent", "tool": "functions.collaboration.spawn_agent"},
-                     "result": {"receipt_sha256": receipt_hash}}}}
+            state = {"schema": "sle-recovery/v1", "actions": {recovery_key(receipt_action): {"status": "RECEIPTED",
+                     "action": receipt_action, "result": {"receipt_sha256": receipt_hash}}}}
             (receipt_root.parent / "execution-state.json").write_text(json.dumps(state), encoding="utf-8")
             write_capability_receipt(cap_cwd, rid, "codex", "subagent", receipt_file)
             receipt = read_capability_receipt(cap_cwd, "r1", "codex")
@@ -1324,25 +1353,33 @@ def self_check() -> int:
             assert read_capability_receipt(cap_cwd, "r2", "codex")["status"] == "unknown"
             assert read_capability_receipt(cap_cwd, "r1", "gemini")["status"] == "unknown"
             saved = json.loads(capability_path(cap_cwd, "r1").read_text(encoding="utf-8"))
+            saved["observed_at_epoch"], saved["expires_at_epoch"] = float("nan"), time.time() + 10
+            capability_path(cap_cwd, "r1").write_text(json.dumps(saved), encoding="utf-8")
+            assert read_capability_receipt(cap_cwd, "r1", "codex")["status"] == "unknown", \
+                "non-finite receipt timestamps must not be accepted"
+            saved["observed_at_epoch"], saved["expires_at_epoch"] = time.time(), time.time() + 10
+            capability_path(cap_cwd, "r1").write_text(json.dumps(saved), encoding="utf-8")
             saved["observed_at_epoch"] -= CAPABILITY_TTL_S + 1
             capability_path(cap_cwd, "r1").write_text(json.dumps(saved), encoding="utf-8")
             assert read_capability_receipt(cap_cwd, "r1", "codex")["status"] == "unknown"
             failed_state = {"schema": "sle-recovery/v1", "actions": {}}
             for n in (1,):
-                failed_state["actions"][str(n)] = {"status": "RECEIPTED", "action": {
-                    "type": "HOST_TOOL_PROBE", "host": "codex", "capability": "subagent"},
+                failed_action = {"type": "HOST_TOOL_PROBE", "host": "codex", "capability": "subagent"}
+                failed_state["actions"][recovery_key(failed_action)] = {"status": "RECEIPTED", "action": failed_action,
                     "result": {"status": "failed"}}
             (receipt_root.parent / "execution-state.json").write_text(json.dumps(failed_state), encoding="utf-8")
             assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") == 2
             assert dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt=2)["actions"][0]["attempt"] == 2
-            failed_state["actions"]["2"] = failed_state["actions"]["1"]
+            failed_action = {"type": "HOST_TOOL_PROBE", "host": "codex", "capability": "subagent", "attempt": 2}
+            failed_state["actions"][recovery_key(failed_action)] = {"status": "RECEIPTED", "action": failed_action,
+                "result": {"status": "failed"}}
             (receipt_root.parent / "execution-state.json").write_text(json.dumps(failed_state), encoding="utf-8")
             assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") is None
             exhausted = dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt=None)
             assert exhausted["capability_probe_exhausted"] and not exhausted["actions"]
-            unresolved_state = {"schema": "sle-recovery/v1", "actions": {"in-flight": {
-                "status": "UNRESOLVED_EXTERNAL_EFFECT", "action": {"type": "HOST_TOOL_PROBE",
-                "host": "codex", "capability": "subagent"}}}}
+            unresolved_action = {"type": "HOST_TOOL_PROBE", "host": "codex", "capability": "subagent"}
+            unresolved_state = {"schema": "sle-recovery/v1", "actions": {recovery_key(unresolved_action): {
+                "status": "UNRESOLVED_EXTERNAL_EFFECT", "action": unresolved_action}}}
             (receipt_root.parent / "execution-state.json").write_text(json.dumps(unresolved_state), encoding="utf-8")
             assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") == "unresolved", \
                 "uncertain host-tool calls must not open a parallel probe attempt"
@@ -1352,6 +1389,19 @@ def self_check() -> int:
             corrupt_plan = dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt="corrupt")
             assert corrupt_plan["capability_probe_state"] == "CORRUPT" \
                    and not corrupt_plan["capability_probe_exhausted"] and not corrupt_plan["actions"], corrupt_plan
+        with tempfile.TemporaryDirectory() as relative_td:
+            relative_root = Path(relative_td)
+            council = relative_root / ".rsx" / "run" / "council"
+            council.mkdir(parents=True)
+            (council / "log.codex.jsonl").write_text(json.dumps({
+                "policy_run_id": "relative-run", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(relative_root)
+                _, pauses = _run_resource_events(".", "relative-run", "review")
+                assert "cli:codex:pause" in pauses, "relative cwd must not hide a persisted hard pause"
+            finally:
+                os.chdir(old_cwd)
         rc, _ = cli("lock", *C, "--run-id", "caprun", "--host", "codex", "--stage", "plan", env=G)
         assert rc == 0, "capability receipt requires a locked run"
         rc, plan_before_probe = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun", env=G)
@@ -1365,7 +1415,7 @@ def self_check() -> int:
                          "observed_at_epoch": time.time()}
         probe_file.write_text(json.dumps(probe_receipt), encoding="utf-8")
         probe_hash = hashlib.sha256(probe_file.read_bytes()).hexdigest()
-        probe_state = {"schema": "sle-recovery/v1", "actions": {"probe": {"status": "RECEIPTED",
+        probe_state = {"schema": "sle-recovery/v1", "actions": {recovery_key(probe_action): {"status": "RECEIPTED",
                         "action": probe_action, "result": {"receipt_sha256": probe_hash}}}}
         (cap_root.parent / "execution-state.json").write_text(json.dumps(probe_state), encoding="utf-8")
         rc, observed = cli("capability-observe", *C, "--run-id", "caprun", "--host", "codex", "--probe-receipt", str(probe_file), env=G)

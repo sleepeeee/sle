@@ -146,16 +146,21 @@ def locate_event(cwd: Path, event_id: str):
     for path in sorted(root.glob("log*.jsonl")):
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             malformed.append(f"{path.name}: {exc}")
             continue
         for i, line in enumerate(lines, 1):
             try:
+                if not line.strip():
+                    continue
                 row = json.loads(line)
+                if not isinstance(row, dict):
+                    malformed.append(f"{path.name}:{i}: non-object JSON row")
+                    continue
             except json.JSONDecodeError:
                 malformed.append(f"{path.name}:{i}: malformed JSON")
                 continue
-            if isinstance(row, dict) and event_identity(row) == event_id:
+            if event_identity(row) == event_id:
                 matches.append((path, row))
     unique = {canonical(row): (path, row) for path, row in matches}
     conflicts = [f"event id has {len(unique)} conflicting payloads"] if len(unique) > 1 else []
@@ -171,11 +176,13 @@ def locate_dispatch(cwd: Path, dispatch_id: str):
             continue
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
                 row = json.loads(line)
                 if (isinstance(row, dict) and row.get("dispatch_id") == dispatch_id
                         and str(row.get("arm") or row.get("seat") or "").lower() not in {"chatgpt", "chatgpt_web", "gemini_web", "gemini-web"}):
                     return path, row
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             continue
     return None
 
@@ -188,15 +195,20 @@ def events_for_run(cwd: Path, run_id: str):
     for path in sorted(root.glob("log*.jsonl")):
         try:
             for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if not line.strip():
+                    continue
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     errors.append(f"{path.name}:{line_no}: malformed JSON")
                     continue
+                if not isinstance(row, dict):
+                    errors.append(f"{path.name}:{line_no}: non-object JSON row")
+                    continue
                 if isinstance(row, dict) and (row.get("policy_run_id") == run_id
                                                or (not row.get("policy_run_id") and row.get("change") == run_id)):
                     rows.append((path, row))
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             errors.append(f"{path.name}: {exc}")
     # The master log mirrors arm logs. Deduplicate identical event IDs, but
     # fail closed if the same ID names different evidence.
@@ -345,6 +357,10 @@ def web_status_action(cwd: Path, dispatch_id: str, observed, run_id: str | None 
         owner_state = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+    if not isinstance(owner_state, dict) or not isinstance(owner_state.get("request"), dict):
+        return None
+    if owner_state["request"].get("dispatch_id") != dispatch_id:
+        return None
     from web_seat_core import state_owner
     provider = state_owner(owner_state)
     if provider == "gemini_web":
@@ -353,15 +369,22 @@ def web_status_action(cwd: Path, dispatch_id: str, observed, run_id: str | None 
         action_type, owner, script = "READ_WEB_STATUS", "chatgpt_seat", "chatgpt_seat.py"
     else:
         return None
+    bound_run_id = run_id or owner_state.get("policy_run_id")
+    if not isinstance(bound_run_id, str) or not bound_run_id:
+        return None
     return action(action_type, owner, {"dispatch_id": dispatch_id},
                   [sys.executable, str(HERE / script), "status", "--cwd", str(cwd), "--dispatch-id", dispatch_id],
-                  ["dispatch id exists in the matching Web owner state"], policy_snapshot(cwd, run_id)[1], digest(observed), run_id)
+                  ["dispatch id exists in the matching Web owner state"], policy_snapshot(cwd, bound_run_id)[1], digest(observed), bound_run_id)
 
 
 def plan(cwd: Path, event_id: str, run_id: str | None = None, host: str = "codex"):
+    cwd = project_root(Path(cwd).resolve())
     pol, pdig = policy_snapshot(cwd, run_id)
     located, errors = locate_event(cwd, event_id)
-    if located is None:
+    if errors:
+        row, source_path = {}, None
+        failure = "UNKNOWN"
+    elif located is None:
         row, source_path = {}, None
         failure = "CALLER_ERROR" if any("matches" in e for e in errors) else "UNKNOWN"
     else:
@@ -414,6 +437,7 @@ def plan(cwd: Path, event_id: str, run_id: str | None = None, host: str = "codex
 
 
 def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None, host: str = "codex"):
+    cwd = project_root(Path(cwd).resolve())
     ledger_path = Path(ledger_run)
     if not ledger_path.is_absolute():
         ledger_path = project_root(cwd) / ".rsx" / "run" / ledger_path
@@ -477,6 +501,12 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
     ledger_gap_action = action("LEDGER_GAP_PLAN", "check_goal_ledger", {"ledger_run": str(ledger_path)},
                                ledger_command, ["read-only owner diagnostic"], ledger_policy_digest,
                                digest(ledger_bytes), ledger_policy_run)
+    try:
+        import check_goal_ledger
+        ledger_gap_plan = check_goal_ledger.gap_plan(ledger_path, cwd)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        ledger_gap_plan = {"schema": "sle-ledger-gap-plan/v1", "status": "UNKNOWN", "closure": "UNKNOWN",
+                           "blockers": [str(exc)], "actions": [], "evidence_routes": [], "ledger_mutated": False}
     execution_states = {run: reconcile_execution_state(cwd, run)
                         for run in dict.fromkeys([ledger_id, *policy_run_ids])}
     import sle_policy
@@ -502,21 +532,37 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
             "execution_states": execution_states,
             "hard_pauses": hard_pauses,
             "ledger_gap_action": ledger_gap_action,
+            "ledger_gap_plan": ledger_gap_plan,
+            "evidence_routes": ledger_gap_plan.get("evidence_routes", []),
             "closure": "UNKNOWN" if errors or any(state.get("status") == "STATE_CORRUPT"
                                                        for state in execution_states.values()) else closure,
             "reasons": errors if errors else ([] if rows else ["no Council events found for run; absence does not prove no legal operation"]) }
 
 
 def state_path(cwd: Path, run_id: str):
-    if not run_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in run_id):
+    if (not isinstance(run_id, str) or not run_id or run_id.startswith(".")
+            or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in run_id)):
         raise RecoveryError("run-id 必須是安全的路徑識別符")
     return project_root(cwd) / ".rsx" / "run" / "recovery" / run_id / "execution-state.json"
 
 
 def validate_execution_journal(state):
+    valid_statuses = {"INTENT", "RUNNING", "DONE", "OWNER_FAILED", "UNRESOLVED_EXTERNAL_EFFECT",
+                      "TRANSIENT", "RETRYABLE", "IN_PROGRESS", "RETRY_EXHAUSTED", "RECEIPTED",
+                      "LOCAL_UNRECOVERABLE", "HUMAN_ACK_REQUIRED", "HARD_BLOCK"}
     if (not isinstance(state, dict) or state.get("schema") != SCHEMA or not isinstance(state.get("actions"), dict)
             or any(not isinstance(key, str) or not isinstance(item, dict)
                    or not isinstance(item.get("action"), dict) or not isinstance(item.get("status"), str)
+                   or item.get("status") not in valid_statuses
+                   or ("result" in item and not isinstance(item["result"], dict))
+                   or ("attempt_count" in item and (isinstance(item["attempt_count"], bool)
+                       or not isinstance(item["attempt_count"], int) or not 0 <= item["attempt_count"] <= MAX_OWNER_RETRIES))
+                   or (item["action"].get("action_id") is not None and not isinstance(item["action"].get("action_id"), str))
+                   or (item["action"].get("action_id") is not None
+                       and digest({k: v for k, v in item["action"].items() if k != "action_id"}) != item["action"].get("action_id"))
+                   or key != digest({"canonical_action": item["action"], "targets": item["action"].get("target_ids"),
+                                     "policy_digest": item["action"].get("policy_digest"),
+                                     "input_digest": item["action"].get("input_digest")})
                    for key, item in state["actions"].items())):
         raise RecoveryError("execution state schema corrupt")
     return state
@@ -527,7 +573,7 @@ def load_execution_journal(path: Path, create: bool = False):
         return {"schema": SCHEMA, "actions": {}}
     try:
         return validate_execution_journal(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RecoveryError(f"execution state unreadable: {exc}") from exc
 
 
@@ -600,6 +646,15 @@ def reconcile_execution_state(cwd: Path, run_id: str):
                 observed = watch(cwd, "web", str(target_ids["dispatch_id"]), time.time() + 10, 5,
                                  action_doc.get("policy_run_id"))
             except (OSError, ValueError, KeyError, RecoveryError, RecoveryBusy, sle_policy.PolicyError):
+                continue
+            if observed.get("status") == "HARD_BLOCK" or observed.get("failure_class") == "HARD_BLOCK":
+                try:
+                    journal_finish(path, key, "HARD_BLOCK", {"owner_status": observed.get("status"),
+                        "failure_class": "HARD_BLOCK", "outcome": observed.get("outcome"),
+                        "reason": observed.get("reason") or "waiter reported a hard brake",
+                        "dispatch_id": target_ids["dispatch_id"], "observed_at_epoch": time.time()})
+                except (RecoveryBusy, RecoveryError, json.JSONDecodeError):
+                    pass
                 continue
             if observed.get("status") in {"COLLECT_REQUIRED", "COMPLETED", "INVALID", "INCOMPLETE", "TERMINAL"}:
                 outcome = execute(cwd, run_id, action_doc)
@@ -758,12 +813,31 @@ def saved_web_result(cwd: Path, dispatch_id: str, provider: str):
             or state.get("log_pending") or state.get("ack_pending")):
         return None
     final = state["final"]
+    if provider == "chatgpt" and state.get("last_final") == "cross":
+        final = state.get("cross_final")
     if (final.get("dispatch_id") not in {None, dispatch_id}
             or str(final.get("outcome") or "").upper() not in {
             "COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}):
         return None
-    return {"owner_outcome": str(final["outcome"]).upper(), "result": final,
-            "reply_sha256": final.get("reply_sha256") or state.get("reply_sha256")}
+    expected_hash = final.get("reply_sha256") or state.get("reply_sha256")
+    saved_file = final.get("reply_file") or state.get("reply_file")
+    if provider == "chatgpt":
+        replies = state.get("replies")
+        reply = replies[-1] if isinstance(replies, list) and replies else None
+        if not isinstance(reply, dict):
+            return None
+        expected_hash = reply.get("sha256")
+        saved_file = reply.get("saved")
+    if (not isinstance(expected_hash, str) or len(expected_hash) != 64 or not isinstance(saved_file, str)
+            or not Path(saved_file).is_file()):
+        return None
+    try:
+        actual_hash = hashlib.sha256(Path(saved_file).read_bytes()).hexdigest()
+    except OSError:
+        return None
+    if actual_hash != expected_hash:
+        return None
+    return {"owner_outcome": str(final["outcome"]).upper(), "result": final, "reply_sha256": expected_hash}
 
 
 def prepare_host_action(cwd: Path, run_id: str, action_obj):
@@ -824,6 +898,7 @@ def finish_host_action(cwd: Path, run_id: str, action_id: str, receipt_file: Pat
 
 
 def _execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
+    cwd = project_root(Path(cwd).resolve())
     if action_obj.get("type") == "HOST_TOOL_PROBE":
         try:
             target_ids = action_obj.get("target_ids")
@@ -1283,6 +1358,7 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
 
 
 def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout: float, run_id: str | None = None):
+    cwd = project_root(Path(cwd).resolve())
     if deadline <= time.time():
         return {"schema": SCHEMA, "operation": "watch", "status": "DEADLINE_EXPIRED", "target_id": target_id}
     if timeout <= 0:
@@ -1307,6 +1383,8 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
                   "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
         try:
             observed = json.loads(proc.stdout)
+            if not isinstance(observed, dict):
+                raise ValueError("status owner returned non-object JSON")
         except (ValueError, TypeError):
             return {**result, "status": "UNKNOWN", "reason": "status owner returned non-JSON output"}
         if target_type == "council":
@@ -1318,6 +1396,10 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
                                   reason="Web dispatch was sent to the Council waiter",
                                   next_action=next_action, actions=[next_action])
             elif observed.get("terminal"):
+                if observed.get("hard_block") or str(observed.get("outcome") or "").upper() == "HARD_BLOCK":
+                    result.update(status="HARD_BLOCK", failure_class="HARD_BLOCK", terminal_status=council_status.upper(),
+                                  outcome=observed.get("outcome"), hard_block=observed.get("hard_block", True))
+                    return result
                 failure_class = classify({"status": council_status, "phase": observed.get("phase"),
                                           "exit": observed.get("exit"),
                                           "reason": observed.get("reason") or observed.get("blocked_reason")})
@@ -1362,10 +1444,15 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
             else:
                 found = locate_dispatch(cwd, target_id)
                 if found:
+                    policy_run_id = found[1].get("policy_run_id")
+                    if not policy_run_id:
+                        return {**result, "status": "UNKNOWN", "failure_class": "UNKNOWN",
+                                "reason": "Council dispatch lacks explicit policy_run_id; refusing to infer lock identity from change"}
                     next_action = action("READ_COUNCIL_STATUS", "wait_council", {"dispatch_id": target_id},
                                          [sys.executable, str(HERE / "wait_council.py"), "--cwd", str(cwd),
                                           "--dispatch-id", target_id, "--status-only"],
-                                         ["dispatch id exists in Council event log"], policy_snapshot(cwd, None)[1], digest(observed))
+                                         ["dispatch id exists in Council event log"], policy_snapshot(cwd, policy_run_id)[1],
+                                         digest(observed), policy_run_id)
                     result.update(status="CALLER_ERROR", reason="Council dispatch was sent to the Web status owner",
                                   next_action=next_action, actions=[next_action])
                 else:
@@ -1381,6 +1468,12 @@ def self_check():
     import contextlib
     import io
     import tempfile
+    assert state_path(Path("."), "release.0.9.32").name == "execution-state.json"
+    try:
+        state_path(Path("."), "..")
+        raise AssertionError("path traversal run-id must be rejected")
+    except RecoveryError:
+        pass
     row = {"event_id": "x", "status": "weak", "outcome": "INVALID", "reason": "complete_without_contracts_read,review_score_invalid",
            "arm": "chatgpt", "dispatch_id": "d", "command": "review", "policy_run_id": "r"}
     assert classify(row) == "REPLACEABLE", "authoritative INVALID outcome must override the transport weak status"
@@ -1398,6 +1491,23 @@ def self_check():
     assert classify({"status": "weak", "exit": 8}) == "HARD_BLOCK"
     assert classify({"status": "gate_paused"}) == "HARD_BLOCK"
     assert classify({"status": "silent"}) == "LOCAL_UNRECOVERABLE"
+    schema_action = action("READ_COUNCIL_STATUS", "wait_council", {"dispatch_id": "d"},
+        [sys.executable, str(HERE / "wait_council.py"), "--cwd", ".", "--dispatch-id", "d", "--status-only"],
+        [], "p", "i", "r")
+    schema_key = digest({"canonical_action": schema_action, "targets": schema_action.get("target_ids"),
+                         "policy_digest": schema_action.get("policy_digest"), "input_digest": schema_action.get("input_digest")})
+    valid_journal = {"schema": SCHEMA, "actions": {schema_key: {"status": "INTENT", "action": schema_action, "attempt_count": 0}}}
+    assert validate_execution_journal(valid_journal) is valid_journal
+    for invalid_item in ({"status": [], "action": schema_action},
+                         {"status": "INTENT", "action": schema_action, "attempt_count": True},
+                         {"status": "INTENT", "action": schema_action, "attempt_count": MAX_OWNER_RETRIES + 1},
+                         {"status": "INTENT", "action": schema_action, "result": []}):
+        try:
+            validate_execution_journal({"schema": SCHEMA, "actions": {schema_key: invalid_item}})
+        except RecoveryError:
+            pass
+        else:
+            raise AssertionError(f"execution-state schema validator accepted malformed item: {invalid_item!r}")
     assert classify({"status": "blocked", "blocked_reason": "budget-hard-pause"}) == "HARD_BLOCK"
     assert classify({"status": "unavailable", "blocked_reason": "required-review-seats-unavailable"}) == "HARD_BLOCK"
     assert classify({"status": "blocked", "reason": "not a hard pause; local route can retry"}) == "HARD_BLOCK"
@@ -1444,7 +1554,7 @@ def self_check():
         cwd = Path(td)
         webdir = cwd / ".rsx" / "run" / "council" / "web"
         webdir.mkdir(parents=True)
-        (webdir / "web-1.json").write_text('{"provider":"chatgpt","policy_run_id":"watch-r","topic":"sle-web-1"}', encoding="utf-8")
+        (webdir / "web-1.json").write_text('{"provider":"chatgpt","policy_run_id":"watch-r","request":{"dispatch_id":"web-1"},"topic":"sle-web-1"}', encoding="utf-8")
         (webdir / "web-gemini.json").write_text('{"provider":"gemini_web","policy_run_id":"watch-r","request":{"dispatch_id":"web-gemini"}}', encoding="utf-8")
         (webdir / "web-0002.json").write_text(json.dumps({"provider": "chatgpt", "policy_run_id": "r",
             "request": {"dispatch_id": "web-0002", "stage": "review"}, "topic": "sle-web-0002"}), encoding="utf-8")
@@ -1645,6 +1755,8 @@ def self_check():
             resumed = resume(cwd, Path("r"), ["r"])
             assert resumed["operation"] == "resume" and len(resumed["event_plans"]) == 3
             assert resumed["actions"] and all("action_id" in item for item in resumed["actions"]), "resume actions must be CLI-consumable envelopes"
+            assert resumed["ledger_gap_plan"]["status"] == "GAPS" and resumed["ledger_gap_plan"]["ledger_mutated"] is False
+            assert resumed["evidence_routes"] == resumed["ledger_gap_plan"].get("evidence_routes", [])
             cli_plan = cwd / "resume-plan.json"
             cli_plan.write_text(json.dumps(resumed), encoding="utf-8")
             cli_action = next(a for a in resumed["actions"] if a["type"] == "READ_WEB_STATUS")
@@ -1918,13 +2030,20 @@ def self_check():
             second = execute(cwd, "owner-e2e-run", action_doc)
             assert first["status"] == "UNRESOLVED_EXTERNAL_EFFECT" and second["status"] == "UNRESOLVED_EXTERNAL_EFFECT", (first, second)
             saved_id = "web-saved-local"
+            saved_reply = web_dir / f"{saved_id}.reply.txt"
+            saved_reply.write_text("validated invalid review body", encoding="utf-8")
+            saved_reply_sha = hashlib.sha256(saved_reply.read_bytes()).hexdigest()
             saved_state = {"provider": "chatgpt", "policy_run_id": "saved-run",
                            "request": {"dispatch_id": saved_id},
                            "finished": {"status": "weak", "outcome": "INVALID"},
                            "final": {"status": "weak", "outcome": "INVALID", "log_status": "weak", "extra": {}, "code": 3},
-                           "log_pending": [], "ack_pending": None, "reply_sha256": "reply-hash"}
+                           "replies": [{"saved": str(saved_reply), "sha256": saved_reply_sha}],
+                           "log_pending": [], "ack_pending": None, "reply_sha256": saved_reply_sha}
             (web_dir / f"{saved_id}.json").write_text(json.dumps(saved_state), encoding="utf-8")
             assert saved_web_result(cwd, saved_id, "chatgpt")["owner_outcome"] == "INVALID"
+            saved_reply.write_text("tampered after receipt", encoding="utf-8")
+            assert saved_web_result(cwd, saved_id, "chatgpt") is None, "a saved report hash mismatch must not settle COMPLETE/INVALID"
+            saved_reply.write_text("validated invalid review body", encoding="utf-8")
             assert saved_web_result(cwd, "other-dispatch", "chatgpt") is None
             live = {"dispatches": [{"dispatch_id": saved_id, "provider": "chatgpt", "state": "finished:invalid",
                                      "terminal_outcome": "INVALID", "settlement_pending": False}]}
