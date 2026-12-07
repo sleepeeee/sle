@@ -177,15 +177,69 @@ def scan_id(cwd: Path, dispatch_id: str):
     return term, start
 
 
-def web_owner_action(cwd: Path, dispatch_id: str):
+def web_owner_from_log(cwd: Path, dispatch_id: str):
+    """Return Web provider matches and whether all provider logs were readable."""
+    root = Path(cwd) / ".rsx" / "run" / "council"
+    providers = set()
+    complete = True
+    for provider in ("chatgpt", "gemini_web"):
+        path = root / f"log.{provider}.jsonl"
+        try:
+            lines = path.read_bytes().splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            complete = False
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError):
+                complete = False
+                continue
+            if isinstance(row, dict) and row.get("dispatch_id") == dispatch_id:
+                providers.add(provider)
+                break
+    return providers, complete
+
+
+def web_state_exists(cwd: Path, dispatch_id: str) -> bool:
+    try:
+        from web_seat_core import state_path as web_state_path
+        return web_state_path(Path(cwd), dispatch_id, ValueError).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def web_owner_ambiguity(dispatch_id: str, providers: set[str]) -> int:
+    print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": dispatch_id,
+                      "status": "OWNER_AMBIGUOUS", "failure_class": "UNKNOWN",
+                      "providers": sorted(providers), "next_action": None,
+                      "reason": "dispatch id occurs in multiple provider logs; refusing to guess owner"},
+                     ensure_ascii=False))
+    return 2
+
+
+def web_owner_unknown(dispatch_id: str) -> int:
+    print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": dispatch_id,
+                      "status": "OWNER_RECONCILIATION_REQUIRED", "failure_class": "UNKNOWN",
+                      "next_action": None,
+                      "reason": "Web owner evidence is missing or corrupt; refusing cross-seat dispatch-id fallback"},
+                     ensure_ascii=False))
+    return 2
+
+
+def web_owner_action(cwd: Path, dispatch_id: str, provider_hint: str | None = None):
     """Route a Web dispatch by its persisted owner before interpreting Council log rows."""
     try:
         from web_seat_core import state_path as web_state_path, state_owner
         path = web_state_path(Path(cwd), dispatch_id, ValueError)
         state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except (OSError, ValueError, json.JSONDecodeError):
-        return None
+        state = {}
     provider = state_owner(state)
+    if provider not in {"chatgpt", "gemini_web"}:
+        provider = provider_hint
     if provider not in {"chatgpt", "gemini_web"}:
         return None
     script = "chatgpt_seat.py" if provider == "chatgpt" else "gemini_web_seat.py"
@@ -220,6 +274,14 @@ def main(argv=None) -> int:
         if not a.dispatch_id or a.foreign:
             ap.error("--status-only 必須搭配 --dispatch-id，且不接受 --foreign")
         web_next = web_owner_action(a.cwd, a.dispatch_id)
+        if not web_next:
+            providers, complete = web_owner_from_log(a.cwd, a.dispatch_id)
+            if len(providers) > 1:
+                return web_owner_ambiguity(a.dispatch_id, providers)
+            if providers:
+                web_next = web_owner_action(a.cwd, a.dispatch_id, next(iter(providers)))
+            elif not complete or web_state_exists(a.cwd, a.dispatch_id):
+                return web_owner_unknown(a.dispatch_id)
         if web_next:
             print(json.dumps({"dispatch_id": a.dispatch_id, "status": "web_owner", "terminal": False,
                               "event_id": None, "next_action": web_next}, ensure_ascii=False))
@@ -238,6 +300,14 @@ def main(argv=None) -> int:
         return 0 if (term or start) else 1
     if a.dispatch_id:
         web_next = web_owner_action(a.cwd, a.dispatch_id)
+        if not web_next:
+            providers, complete = web_owner_from_log(a.cwd, a.dispatch_id)
+            if len(providers) > 1:
+                return web_owner_ambiguity(a.dispatch_id, providers)
+            if providers:
+                web_next = web_owner_action(a.cwd, a.dispatch_id, next(iter(providers)))
+            elif not complete or web_state_exists(a.cwd, a.dispatch_id):
+                return web_owner_unknown(a.dispatch_id)
         if web_next:
             print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": a.dispatch_id,
                               "status": "CALLER_ERROR", "failure_class": "CALLER_ERROR",
@@ -512,13 +582,77 @@ def _self_check() -> int:
         with contextlib.redirect_stdout(output):
             assert main(["--cwd", str(cwd), "--dispatch-id", "web-gemini-0001", "--status-only"]) == 0
         assert json.loads(output.getvalue())["next_action"]["argv"][1].endswith("gemini_web_seat.py")
-        with (cwd / ".rsx" / "run" / "council" / "log.gemini_web.jsonl").open("a", encoding="utf-8") as stream:
+        with (cwd / ".rsx" / "run" / "council" / "log.codex.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"dispatch_id": "terminal-invalid", "status": "invalid", "outcome": "INVALID",
-                                     "ts": now.isoformat()}) + "\n")
+                                     "arm": "codex", "ts": now.isoformat()}) + "\n")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             assert main(["--cwd", str(cwd), "--dispatch-id", "terminal-invalid", "--status-only"]) == 0
         assert json.loads(output.getvalue())["status"] == "invalid" and json.loads(output.getvalue())["outcome"] == "INVALID"
+        missing_state_log = cwd / ".rsx" / "run" / "council" / "log.gemini_web.jsonl"
+        with missing_state_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "web-state-missing", "status": "dispatch_start",
+                                     "arm": "gemini_web", "command": "review", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-missing", "--status-only"]) == 0
+        missing_state_status = json.loads(output.getvalue())
+        assert missing_state_status["status"] == "web_owner" \
+               and missing_state_status["next_action"]["type"] == "READ_GEMINI_WEB_STATUS", missing_state_status
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-missing", "--timeout", "1"]) == 2
+        assert json.loads(output.getvalue())["status"] == "CALLER_ERROR"
+        (web_dir / "web-state-corrupt.json").write_text("{", encoding="utf-8")
+        with (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "web-state-corrupt", "status": "dispatch_start",
+                                     "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-corrupt", "--status-only"]) == 0
+        corrupt_state_status = json.loads(output.getvalue())
+        assert corrupt_state_status["status"] == "web_owner" \
+               and corrupt_state_status["next_action"]["type"] == "READ_WEB_STATUS", corrupt_state_status
+        chat_log = cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl"
+        with chat_log.open("a", encoding="utf-8") as stream:
+            stream.write("{malformed json\n")
+            stream.write(json.dumps({"dispatch_id": "malformed-before-valid", "status": "dispatch_start",
+                                     "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n")
+        assert web_owner_from_log(cwd, "malformed-before-valid") == ({"chatgpt"}, False), \
+            "a malformed row must not hide a later valid provider event"
+        with chat_log.open("ab") as stream:
+            stream.write(b"\xff\xfe\n" + (json.dumps({"dispatch_id": "invalid-utf8-before-valid", "status": "dispatch_start",
+                                                        "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n").encode())
+        assert web_owner_from_log(cwd, "invalid-utf8-before-valid") == ({"chatgpt"}, False), \
+            "invalid UTF-8 in one row must not hide a later valid provider event"
+        with (cwd / ".rsx" / "run" / "council" / "log.gemini_web.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "web-state-corrupt", "status": "dispatch_start",
+                                     "arm": "gemini_web", "command": "review", "ts": now.isoformat()}) + "\n")
+        assert web_owner_from_log(cwd, "web-state-corrupt")[0] == {"chatgpt", "gemini_web"}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-corrupt", "--status-only"]) == 2
+        assert json.loads(output.getvalue())["status"] == "OWNER_AMBIGUOUS"
+        (web_dir / "web-state-corrupt.json").unlink()
+        codex_log = cwd / ".rsx" / "run" / "council" / "log.codex.jsonl"
+        with codex_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "malformed-web-and-cli", "status": "ok", "arm": "codex",
+                                     "command": "review", "ts": now.isoformat()}) + "\n")
+        with (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write("{broken web row\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "malformed-web-and-cli", "--status-only"]) == 2
+        assert json.loads(output.getvalue())["status"] == "OWNER_RECONCILIATION_REQUIRED", \
+            "incomplete Web owner logs must not fall through to a same-ID Council arm"
+        (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").write_bytes(b"\xff\xfe\n")
+        with codex_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "invalid-web-utf8-and-cli", "status": "ok", "arm": "codex",
+                                     "command": "review", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "invalid-web-utf8-and-cli", "--status-only"]) == 2
+        assert json.loads(output.getvalue())["status"] == "OWNER_RECONCILIATION_REQUIRED"
     print("wait_council self-check OK")
     return 0
 

@@ -97,34 +97,38 @@ def project_path(cwd: str | Path) -> Path:
     return project_root(cwd) / ".rsx" / "policy.json"
 
 
-def capability_path(cwd: str | Path, run_id: str) -> Path:
+def capability_path(cwd: str | Path, run_id: str, host: str = "codex", capability: str = "subagent") -> Path:
     if not run_id or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in run_id):
         raise PolicyError("capability run-id 只允許英數、點、底線與連字號")
-    return project_root(cwd) / ".rsx" / "run" / "capabilities" / f"{run_id}.json"
+    if host not in HOST_SELF_ARM or capability not in RUNTIME_CAPABILITIES:
+        raise PolicyError("未知宿主或 capability")
+    return project_root(cwd) / ".rsx" / "run" / "capabilities" / run_id / host / f"{capability}.json"
 
 
-def capability_probe_attempt(cwd: str | Path, run_id: str | None, host: str, capability: str) -> int | None:
+def capability_probe_attempt(cwd: str | Path, run_id: str | None, host: str, capability: str) -> int | str | None:
     """Allow one fresh probe after an explicit host-adapter failure; never replay an unresolved intent."""
     if not run_id:
         return 1
-    path = capability_path(cwd, run_id).parent.parent / "recovery" / run_id / "execution-state.json"
+    path = project_root(cwd) / ".rsx" / "run" / "recovery" / run_id / "execution-state.json"
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return 1
     except (OSError, ValueError):
-        return None
+        return "corrupt"
     if not isinstance(state, dict) or state.get("schema") != "sle-recovery/v1" or not isinstance(state.get("actions"), dict):
-        return None
+        return "corrupt"
     completed_probes = 0
     for row in state["actions"].values():
         if not isinstance(row, dict):
-            continue
+            return "corrupt"
         result, action_doc = row.get("result"), row.get("action")
+        if not isinstance(row.get("status"), str) or not isinstance(action_doc, dict):
+            return "corrupt"
         if (isinstance(action_doc, dict) and action_doc.get("type") == "HOST_TOOL_PROBE"
                 and action_doc.get("host") == host and action_doc.get("capability") == capability
                 and row.get("status") in {"INTENT", "UNRESOLVED_EXTERNAL_EFFECT"}):
-            return None
+            return "unresolved"
         if row.get("status") != "RECEIPTED":
             continue
         if (isinstance(result, dict) and isinstance(action_doc, dict)
@@ -143,7 +147,7 @@ def read_capability_receipt(cwd: str | Path, run_id: str | None, host: str, capa
                "source": None, "observed_at": None, "expires_at": None}
     if not run_id:
         return unknown
-    p = capability_path(cwd, run_id)
+    p = capability_path(cwd, run_id, host, capability)
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         if (d.get("schema") != unknown["schema"] or d.get("capability") != capability or d.get("host") != host
@@ -214,7 +218,7 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
          "status": probe["status"], "source": "host-adapter-receipt", "probe_action_id": probe["action_id"],
          "probe_receipt_sha256": receipt_sha, "observed_at_epoch": observed,
          "expires_at_epoch": observed + CAPABILITY_TTL_S}
-    p = capability_path(cwd, run_id)
+    p = capability_path(cwd, run_id, host, capability)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
@@ -834,6 +838,10 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
             "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
+            "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
+                                       "UNRESOLVED_EXTERNAL_EFFECT" if probe_attempt == "unresolved" else
+                                       "EXHAUSTED" if subagent_status == "unknown" and probe_supported and probe_attempt is None else
+                                       "READY" if probe_attempt in {1, 2} else "UNVERIFIED" if not probe_supported else "OBSERVED"),
             "capability_probe_unverified_host": subagent_status == "unknown" and not probe_supported,
             "actions": actions}
 
@@ -1295,6 +1303,8 @@ def self_check() -> int:
         with tempfile.TemporaryDirectory() as cap_td:
             cap_cwd = Path(cap_td); (cap_cwd / ".rsx").mkdir()
             rid = "r1"
+            assert capability_path(cap_cwd, rid, "codex") != capability_path(cap_cwd, rid, "gemini"), \
+                "capability observations for different hosts must not overwrite one another"
             receipt_root = cap_cwd / ".rsx" / "run" / "recovery" / rid / "receipts"
             receipt_root.mkdir(parents=True)
             receipt_file = receipt_root / "probe-1.json"
@@ -1334,8 +1344,14 @@ def self_check() -> int:
                 "status": "UNRESOLVED_EXTERNAL_EFFECT", "action": {"type": "HOST_TOOL_PROBE",
                 "host": "codex", "capability": "subagent"}}}}
             (receipt_root.parent / "execution-state.json").write_text(json.dumps(unresolved_state), encoding="utf-8")
-            assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") is None, \
+            assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") == "unresolved", \
                 "uncertain host-tool calls must not open a parallel probe attempt"
+            (receipt_root.parent / "execution-state.json").write_text(json.dumps({
+                "schema": "sle-recovery/v1", "actions": {"broken": "not-an-action-record"}}), encoding="utf-8")
+            assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") == "corrupt"
+            corrupt_plan = dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt="corrupt")
+            assert corrupt_plan["capability_probe_state"] == "CORRUPT" \
+                   and not corrupt_plan["capability_probe_exhausted"] and not corrupt_plan["actions"], corrupt_plan
         rc, _ = cli("lock", *C, "--run-id", "caprun", "--host", "codex", "--stage", "plan", env=G)
         assert rc == 0, "capability receipt requires a locked run"
         rc, plan_before_probe = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun", env=G)

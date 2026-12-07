@@ -386,14 +386,15 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
                     if acquired:
                         send, finished = "not_sent", {"status": "not_sent"}
             label = (f"finished:{finished['status']}" if finished else "need_evidence" if state["awaiting"] == "evidence" else "pending")
-            if finished and (state.get("log_pending") or state.get("ack_pending")):
+            settlement_pending = bool(state.get("log_pending") or state.get("ack_pending"))
+            if settlement_pending:
                 label = "unsettled"
             rows.append({"dispatch_id": path.stem, "provider": state_owner(state), "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
                          "ack_pending": bool(state.get("ack_pending")), "send_uncertain": state["send_uncertain"], "send_state": send,
-                         "replay_available": bool(finished and state.get("final")
-                                                  and (state.get("log_pending") or state.get("ack_pending"))),
-                         "settlement_pending": bool(finished and (state.get("log_pending") or state.get("ack_pending"))),
-                         "terminal_outcome": (state.get("final") or {}).get("outcome") if finished else None,
+                         "replay_available": settlement_pending,
+                         "settlement_pending": settlement_pending,
+                         "terminal_outcome": ((state.get("final") or {}).get("outcome") if finished else
+                                              "NEED_EVIDENCE" if settlement_pending and state.get("awaiting") == "evidence" else None),
                          "continues": state.get("continues"), "read_stats": state["read_stats"], "started": state["started"],
                          "deadline_left_s": round(state["deadline"] - clock())})
         except Exception as exc:
@@ -519,6 +520,19 @@ def self_check() -> None:
         rows, open_ids = status_rows(cwd, load=lambda *_: gemini_state, send_state=lambda s:s.get("send_state"),
                                      lock=lambda *_: None, expected_seat="chatgpt")
         assert rows == [] and open_ids == [], "provider status must not expose or settle another provider's state"
+        evidence_state = {"provider": "chatgpt", "protocol": "sle-council-web/v1",
+                          "request": {"command": "review", "dispatch_id": "evidence-0001"},
+                          "expected_phase": "independent", "started": "2026-01-01T00:00:00+00:00",
+                          "finished": None, "last_need": {"outcome": "NEED_EVIDENCE"},
+                          "log_pending": [{"status": "need_evidence"}], "ack_pending": {"reply_id": "reply-1"},
+                          "send_uncertain": False, "send_state": "sent", "awaiting": "evidence",
+                          "read_stats": {}, "deadline": time.time() + 60}
+        (shared_dir / "evidence-0001.json").write_text(json.dumps(evidence_state), encoding="utf-8")
+        rows, open_ids = status_rows(cwd, load=lambda *_: evidence_state, send_state=lambda s: s.get("send_state"),
+                                     lock=lambda *_: None, expected_seat="chatgpt")
+        assert len(rows) == 1 and rows[0]["state"] == "unsettled" and rows[0]["replay_available"] \
+               and rows[0]["settlement_pending"] and rows[0]["terminal_outcome"] == "NEED_EVIDENCE", rows
+        assert open_ids == ["evidence-0001"], "NEED_EVIDENCE with pending acknowledgement remains open until owner settlement"
         state = {"provider": "chatgpt", "request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}
         def save(root: Path, value: dict) -> None:
             path = root / "state.json"
