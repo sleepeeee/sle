@@ -7,11 +7,13 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 工具路徑從本文件所在的外掛副本解析。Windows 可執行 `powershell.exe -File <外掛>/scripts/research_run.ps1 direct-seat|ledger|wait|policy ...`，已安裝 PowerShell 7 也可用 `pwsh -File`。啟動器使用原生 Python 並保留專案目錄。其他 shell 用 `python3 <外掛>/scripts/<工具>.py`。
 
 1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --profile school-agent --profile chatgpt-web …`：依登記表做非推論探測，只把探測過的 profile 寫進 admission 合格清單（`start --admission-artifact` 用它）。
-2. 獨立子代理：`direct_seat.py run --cwd … --run <帳本目錄> --profile school-agent --kind muse|review|drift --stage design|conclusion|close --prompt-file P --evidence F…`。真的跑一次獨立進程（學校 LLM `cc-sh -p`，唯讀工具）；prompt 會被強制附上「報告尾端必須有結構化 findings JSON」；finding 只從報告本身解析，沒有任何旗標可宣告「沒有 finding」。
-3. Web 回程：`direct_seat.py from-log --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --report <回程原文> --evidence F…`。派發時要帶 `--policy-run-id <帳本 run-id>`；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
+2. 獨立子代理：`direct_seat.py run --cwd … --run <帳本目錄> --profile school-agent --kind muse|review|drift --stage design|conclusion|close --prompt-file P [--evidence F…] [--evidence-revision <完整 commit>/<repo/path>#<SHA-256>]`。`--evidence-revision` 可重複；只接受本專案 Git repo 中精確的普通檔案 blob，commit 與內容 SHA 都要相符。派發前工具在 `.rsx/run/council/evidence-snapshots/<run-id>/` 建立 create-only 快照並把它當實際附件；已存在但缺 bytes 或被改的快照一律拒絕，不修補覆寫。`run` 自動預檢；宿主子代理須先跑 `preflight` 建快照，再把輸出的快照路徑交給子代理，`from-host-agent` 回程只核對既有快照。
+3. Web 回程：先用 `web-dispatch`（或 `preflight`）帶 `--evidence-revision <完整 commit>/<repo/path>#<SHA-256>` 派送。之後 `direct_seat.py from-log --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --report <回程原文> [--evidence F…] [--evidence-revision <同一完整 commit>/<repo/path>#<SHA-256>]`。派發時要帶 `--policy-run-id <帳本 run-id>`；回程必須使用派發時建立的同一個 Git 快照，檔案缺失、被改或 state 的 `input_digests` 不符都拒收；只轉 status=ok、outcome=COMPLETE 的來源列。
 4. `check_goal_ledger.py record-seat --run <帳本目錄> --artifact <路徑>` 登記。第二關（stage=conclusion，只收 review）與第三關（stage=close，只收 drift）的因果 parent 由產生端依帳本的 freeze／conclusion 事件自動帶上。
 
 派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。學校席 `run` 自動預檢；網頁席的 `web-dispatch` 沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
+
+`--evidence F…` 沿用既有 live-path 雜湊檢查。需要引用已變動或歷史版本時，用 `--evidence-revision` 指定完整 Git commit、repo 相對路徑及預先算好的 SHA-256；不得以目前工作樹內容代替 commit blob。runtime artifact 與帳本事件同時保存 path→revision manifest 及 digest，gate 每次重驗 Git blob、普通 evidence manifest、快照檔案 bytes 三者一致。此防線可抓錯誤綁定與缺件，不防同一 OS 帳號同時竄改 repo、帳本和 runtime evidence 的惡意行為。一般未改動的工作流程不必換用新旗標。
 
 `freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **2 個合格的獨立席位**（以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。**首選配置**＝宿主子代理＋異質 Web 席（GPT 或 Gemini）。
 

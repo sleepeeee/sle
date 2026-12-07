@@ -82,7 +82,7 @@ import re
 import sys
 import unicodedata
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -157,6 +157,8 @@ def _ledger_lock(run: Path):
 
 
 def _append_unlocked(run: Path, rec: dict) -> None:
+    if (run / "incomplete-closure.json").is_file():
+        raise ValueError("batch 已有 incomplete closure receipt；不得再追加舊批事件")
     with (run / "ledger.jsonl").open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -422,6 +424,10 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
                     matches = False
                 if not matches:
                     problems.append(f"{label}: evidence manifest 過期或檔案缺失 {path.name}")
+            if event.get("evidence_revision_manifest") is not None:
+                problems.extend(_v2_revision_manifest_problems(
+                    Path(project_id), manifest, event.get("evidence_revision_manifest"),
+                    event.get("evidence_revision_manifest_sha256"), label))
         report = event.get("report")
         report_sha = event.get("report_sha256")
         if not isinstance(report, str) or not isinstance(report_sha, str) or not _SHA256.fullmatch(report_sha):
@@ -471,7 +477,8 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
                     "model_family", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
                     "completed_at", "report", "report_sha256", "evidence_manifest_sha256", "policy_digest",
                     "round_policy_digest", "causation_ids", "blind", "prior_seat_exposure", "model_evidence_level",
-                    "authorization", "resource_observation", "unresolved_blocking_findings"):
+                    "authorization", "resource_observation", "unresolved_blocking_findings",
+                    "evidence_revision_manifest", "evidence_revision_manifest_sha256"):
             if observed.get(key) != event.get(key):
                 problems.append(f"{label}: runtime artifact 與席位憑據的 {key} 不一致")
         if observed.get("model_evidence_level") != "runtime_attested" or not observed.get("source") or not observed.get("model_family"):
@@ -609,6 +616,27 @@ def _ledger(run: Path) -> list[dict]:
                     if any(not Path(name).is_absolute() or not isinstance(digest, str)
                            or not _SHA256.fullmatch(digest) for name, digest in initial_manifest.items()):
                         raise ValueError
+                    if "goal_started_at" in r:
+                        goal_started = _ts(r["goal_started_at"])
+                        if goal_started > _ts(r["ts"]):
+                            raise ValueError
+                    if "goal" in r and (not isinstance(r["goal"], str) or not r["goal"]):
+                        raise ValueError
+                    if "batch_index" in r and (type(r["batch_index"]) is not int or r["batch_index"] < 1):
+                        raise ValueError
+                    if "review_budget_policy" in r and r["review_budget_policy"] != "per-proposition-cumulative":
+                        raise ValueError
+                    previous_batch = r.get("previous_batch")
+                    if previous_batch is not None:
+                        if (not isinstance(previous_batch, dict) or not isinstance(previous_batch.get("run"), str)
+                                or not isinstance(previous_batch.get("run_id"), str)
+                                or not _SHA256.fullmatch(previous_batch.get("ledger_sha256", ""))
+                                or previous_batch.get("outcome") not in ("LEDGER PASS", "未完成")):
+                            raise ValueError
+                        if previous_batch["outcome"] == "未完成" and (
+                                not isinstance(previous_batch.get("closure_receipt"), str)
+                                or not _SHA256.fullmatch(previous_batch.get("closure_sha256", ""))):
+                            raise ValueError
             elif ev == "freeze":
                 if not isinstance(r["files"], dict):
                     raise TypeError
@@ -645,6 +673,17 @@ def _ledger(run: Path) -> list[dict]:
                     raise ValueError
                 if any(not Path(name).is_absolute() or not isinstance(digest, str) or not _SHA256.fullmatch(digest)
                        for name, digest in r["evidence_manifest"].items()):
+                    raise ValueError
+                revision_manifest = r.get("evidence_revision_manifest")
+                revision_digest = r.get("evidence_revision_manifest_sha256")
+                if revision_manifest is not None:
+                    if (not isinstance(revision_manifest, dict) or not revision_manifest
+                            or revision_digest != _v2_manifest_digest(revision_manifest)):
+                        raise ValueError
+                    if any(not Path(name).is_absolute() or not isinstance(spec, str) or not spec
+                           for name, spec in revision_manifest.items()):
+                        raise ValueError
+                elif revision_digest is not None:
                     raise ValueError
                 _ts(r["occurred_at"]), _ts(r["completed_at"])
                 if (not isinstance(r.get("authorization"), dict) or not isinstance(r.get("resource_observation"), dict)
@@ -1742,6 +1781,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     if starts[0].get("ledger_schema") == LEDGER_V2:
         diversity: dict = {}
         bad = _v2_stage_gate(run, led, diversity)
+        bad.extend(_v2_previous_batch_problems(run, cwd, starts[0]))
         for freeze in freezes:
             for name, digest in freeze["files"].items():
                 path = Path(name)
@@ -1949,6 +1989,279 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
             body += detail
     # ok 的依據是「完整性缺口＋席位缺口」兩欄都空，或探索路由開著；只看 bad 會把席位缺口當不存在（C2 實測踩到）
     return (not all_msgs or route_open), "\n".join([head] + body)
+
+
+def _range_batch_info(run: Path) -> tuple[str, int]:
+    match = re.fullmatch(r"(.+)-b([2-9]|[1-9][0-9]+)", run.name)
+    return (match.group(1), int(match.group(2))) if match else (run.name, 1)
+
+
+def _range_previous_run(project: Path, run: Path) -> Path | None:
+    base, index = _range_batch_info(run)
+    if index <= 1:
+        return None
+    previous_name = base if index == 2 else f"{base}-b{index - 1}"
+    root = (project.resolve() / ".rsx" / "run").resolve()
+    candidate = root / previous_name
+    try:
+        if candidate.resolve().parent != root:
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return candidate if (candidate / "ledger.jsonl").is_file() else None
+
+
+def _range_goal_context(project: Path, source_run: Path) -> tuple[str, str]:
+    """Resolve stable Goal identity and original timer from the contiguous range's first batch."""
+    project, source_run = project.resolve(), source_run.resolve()
+    root = (project / ".rsx" / "run").resolve()
+    if source_run.parent != root:
+        raise ValueError("range batch 不在本專案 .rsx/run 直屬目錄")
+    base, batch_index = _range_batch_info(source_run)
+    first_run = root / base
+    try:
+        if first_run.resolve().parent != root:
+            raise ValueError("range batch base 路徑越界")
+    except (OSError, RuntimeError):
+        raise ValueError("range batch base 路徑無法解析") from None
+    first_ledger = _ledger(first_run)
+    first_start = next((event for event in first_ledger if event.get("event") == "start"), None)
+    if not first_start or first_start.get("ledger_schema") != LEDGER_V2:
+        raise ValueError("缺少 range 的第一批 v2 start；無法證明原 Goal 起點")
+    goal_id = first_start.get("goal", base)
+    goal_started_at = first_start.get("goal_started_at", first_start["ts"])
+    for index in range(1, batch_index):
+        prior = root / (base if index == 1 else f"{base}-b{index}")
+        try:
+            if prior.resolve().parent != root:
+                raise ValueError("range predecessor 路徑越界")
+        except (OSError, RuntimeError):
+            raise ValueError("range predecessor 路徑無法解析") from None
+        if not (prior / "ledger.jsonl").is_file():
+            raise ValueError(f"缺少連續的前置批次 {prior.name}；不可猜測 Goal 原始起點")
+        prior_ledger = _ledger(prior)
+        prior_start = next((event for event in prior_ledger if event.get("event") == "start"), None)
+        if not prior_start or prior_start.get("ledger_schema") != LEDGER_V2:
+            raise ValueError(f"前置批次 {prior.name} 缺少 v2 start")
+        next_run = source_run if index + 1 == batch_index else root / f"{base}-b{index + 1}"
+        if not (next_run / "ledger.jsonl").is_file():
+            raise ValueError(f"缺少連續的前置批次 {next_run.name}；不可猜測 Goal 原始起點")
+        next_start = next((event for event in _ledger(next_run) if event.get("event") == "start"), None)
+        if not next_start or next_start.get("ledger_schema") != LEDGER_V2:
+            raise ValueError(f"批次 {next_run.name} 缺少 v2 start")
+        prior_receipt = prior / "incomplete-closure.json"
+        if next_start and "batch_index" in next_start:
+            reference = next_start.get("previous_batch")
+            if (next_start.get("batch_index") != index + 1 or not isinstance(reference, dict)
+                    or reference.get("run") != str(prior.resolve())
+                    or reference.get("run_id") != prior_start.get("run_id")
+                    or reference.get("ledger_sha256") != _sha(prior / "ledger.jsonl")):
+                raise ValueError(f"批次 {next_run.name} 沒有可核對的立即前一批 lineage")
+            if prior_receipt.is_file():
+                if (reference.get("outcome") != "未完成"
+                        or reference.get("closure_receipt") != str(prior_receipt.resolve())
+                        or reference.get("closure_sha256") != _sha(prior_receipt)):
+                    raise ValueError(f"批次 {next_run.name} 沒有精確引用 {prior.name} 的未完成 receipt")
+                _validate_incomplete_receipt(project, prior_receipt, prior)
+            elif reference.get("outcome") != "LEDGER PASS":
+                raise ValueError(f"批次 {next_run.name} 前置帳本 outcome 與 receipt 狀態不符")
+        elif prior_receipt.is_file():
+            raise ValueError(f"批次 {next_run.name} 沒有 lineage 引用前置未完成 receipt")
+        # Legacy starts used each run-directory name as Goal identity. New starts carry the
+        # inherited identity and original start explicitly, which must agree with batch one.
+        if next_start and "batch_index" in next_start and (
+                next_start.get("goal") != goal_id
+                or next_start.get("goal_started_at") != goal_started_at):
+            raise ValueError(f"前置批次 {prior.name} 的 Goal identity／原始起點／batch index 漂移")
+    source_ledger = _ledger(source_run)
+    source_start = next((event for event in source_ledger if event.get("event") == "start"), None)
+    if not source_start or source_start.get("ledger_schema") != LEDGER_V2:
+        raise ValueError("source batch 缺少 v2 start")
+    if "batch_index" in source_start and (
+            source_start.get("goal") != goal_id
+            or source_start.get("goal_started_at") != goal_started_at
+            or source_start.get("batch_index") != batch_index):
+        raise ValueError("source batch 的 Goal identity／原始起點／batch index 與第一批不一致")
+    return goal_id, goal_started_at
+
+
+def _lock_runs(*runs: Path):
+    """Acquire a stable ordered set of per-run ledger locks."""
+    stack = ExitStack()
+    for run in sorted({path.resolve() for path in runs}, key=str):
+        stack.enter_context(_ledger_lock(run))
+    return stack
+
+
+def _batch_evidence_qualification(run: Path, led: list[dict], start: dict) -> list[dict]:
+    result = []
+    for event in led:
+        if event.get("event") != "direct-seat":
+            continue
+        blockers = _v2_seat_problems(run, start, [event])
+        result.append({
+            "event_id": event.get("event_id"), "stage": event.get("stage"), "kind": event.get("kind"),
+            "seat_id": event.get("seat_id"), "evidence_manifest": event.get("evidence_manifest"),
+            "evidence_manifest_sha256": event.get("evidence_manifest_sha256"),
+            "evidence_revision_manifest": event.get("evidence_revision_manifest", {}),
+            "evidence_revision_manifest_sha256": event.get("evidence_revision_manifest_sha256"),
+            "qualification": "qualified" if not blockers else "not-qualified", "blockers": blockers,
+        })
+    return result
+
+
+def _receipt_digest(receipt: dict) -> str:
+    return _v2_manifest_digest({key: value for key, value in receipt.items() if key != "receipt_sha256"})
+
+
+def _validate_incomplete_receipt(project: Path, receipt_path: Path,
+                                 expected_source: Path | None = None) -> tuple[dict, Path]:
+    project = project.resolve()
+    receipt_path = receipt_path.resolve()
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"incomplete closure receipt 無法讀取：{exc}") from None
+    if not isinstance(receipt, dict) or receipt.get("schema") != "sle-incomplete-batch-closure/v1":
+        raise ValueError("incomplete closure receipt schema unknown")
+    try:
+        source_run = Path(receipt["source_run"]).resolve()
+        source_ledger = source_run / "ledger.jsonl"
+        if (source_run.parent.resolve() != (project / ".rsx" / "run").resolve()
+                or receipt_path != (source_run / "incomplete-closure.json").resolve()
+                or (expected_source is not None and source_run != expected_source.resolve())):
+            raise ValueError("receipt/source run 不在本專案的預期 range-batch 位置")
+        if receipt.get("receipt_sha256") != _receipt_digest(receipt):
+            raise ValueError("receipt digest 不符")
+        if receipt.get("check_report_sha256") != hashlib.sha256(
+                str(receipt.get("check_report", "")).encode("utf-8")).hexdigest():
+            raise ValueError("receipt check-report digest 不符")
+        if receipt.get("workflow_outcome") != "未完成" or receipt.get("source_check_status") != "LEDGER FAIL":
+            raise ValueError("receipt 不是保留 FAIL 的未完成結案")
+        if not source_ledger.is_file() or _sha(source_ledger) != receipt.get("source_ledger_sha256"):
+            raise ValueError("source ledger 缺失或自 receipt 後 bytes 改變")
+        led = _ledger(source_run)
+        start = next((event for event in led if event.get("event") == "start"), None)
+        if not start or start.get("ledger_schema") != LEDGER_V2:
+            raise ValueError("receipt source 不是 v2 run")
+        passed, report = check(source_run, project)
+        if passed or not report.startswith("LEDGER FAIL") or report != receipt.get("check_report"):
+            raise ValueError("source ledger 不再是 receipt 記錄的相同 LEDGER FAIL")
+        missing_gates = [line[len("阻擋："):]
+                         for line in report.splitlines() if line.startswith("阻擋：")]
+        if missing_gates != receipt.get("missing_gates"):
+            raise ValueError("receipt missing-gate list 與原始 check output 不符")
+        if [event.get("event_id") for event in led] != receipt.get("source_event_ids"):
+            raise ValueError("receipt event identities 與 source ledger 不符")
+        if receipt.get("evidence_qualification") != _batch_evidence_qualification(source_run, led, start):
+            raise ValueError("receipt evidence qualification 與 source ledger 不符")
+        source_goal_start = start.get("goal_started_at", start["ts"])
+        source_goal_id = start.get("goal", source_run.name)
+        goal_id, original_start = _range_goal_context(project, source_run)
+        base, batch_index = _range_batch_info(source_run)
+        if (receipt.get("source_goal_id") != source_goal_id
+                or receipt.get("source_goal_started_at") != source_goal_start
+                or receipt.get("goal_id") != goal_id or receipt.get("goal_started_at") != original_start
+                or receipt.get("batch_base") != base or receipt.get("batch_index") != batch_index
+                or receipt.get("source_run_id") != start.get("run_id")):
+            raise ValueError("receipt 的 Goal identity、原始起點或 batch 身分與 source 不符")
+        if receipt.get("review_budget_policy") != "per-proposition-cumulative":
+            raise ValueError("receipt 缺既有的命題累計審查預算政策")
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(str(exc)) from None
+    return receipt, source_run
+
+
+def _v2_previous_batch_problems(run: Path, project: Path, start: dict) -> list[str]:
+    """Revalidate range lineage at every check; receipts and prior PASS ledgers remain evidence, not mutable labels."""
+    base, index = _range_batch_info(run)
+    # Preserve pre-lineage historical runs; enforce this contract only for runs created by the new start path.
+    if "batch_index" not in start and not start.get("previous_batch"):
+        return []
+    index = start.get("batch_index", index)
+    previous_path = _range_previous_run(project, run)
+    previous = start.get("previous_batch")
+    if index > 1 and previous_path is None:
+        return ["range batch 缺少立即前一批帳本；不可跳號或重開 Goal"]
+    if previous_path is None:
+        return ["start.previous_batch 宣稱前一批但實際帳本缺失"] if previous else []
+    if not previous:
+        return ["range batch start 缺少立即前一批 lineage"]
+    try:
+        previous_path = previous_path.resolve()
+        if previous.get("run") != str(previous_path):
+            return ["start.previous_batch 不是立即前一批"]
+        if _sha(previous_path / "ledger.jsonl") != previous.get("ledger_sha256"):
+            return ["立即前一批 ledger bytes 與 lineage SHA 不符"]
+        old_ledger = _ledger(previous_path)
+        old_start = next((event for event in old_ledger if event.get("event") == "start"), None)
+        if not old_start or old_start.get("run_id") != previous.get("run_id"):
+            return ["立即前一批與本批的 run/Goal identity 或原始起點不一致"]
+        if previous.get("outcome") == "未完成":
+            receipt_path = Path(previous.get("closure_receipt", ""))
+            if receipt_path.resolve() != (previous_path / "incomplete-closure.json").resolve():
+                return ["立即前一批 closure receipt path 不在其固定落點"]
+            if previous.get("closure_sha256") != _sha(receipt_path):
+                return ["立即前一批 incomplete closure receipt 缺失或已變更"]
+            receipt, source_run = _validate_incomplete_receipt(project, receipt_path, previous_path)
+            if source_run != previous_path:
+                return ["closure receipt source 不是立即前一批"]
+            stable_goal, original_start = receipt["goal_id"], receipt["goal_started_at"]
+        elif previous.get("outcome") == "LEDGER PASS":
+            if (previous_path / "incomplete-closure.json").exists() or not check(previous_path, project)[0]:
+                return ["立即前一批不再是記錄中的 LEDGER PASS"]
+            stable_goal, original_start = _range_goal_context(project, previous_path)
+        else:
+            return ["立即前一批 outcome 不在受支援範圍"]
+        if start.get("goal") != stable_goal or start.get("goal_started_at") != original_start:
+            return ["本批未沿用立即前一批鏈上的 stable Goal identity／原始起點"]
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        return [f"立即前一批 lineage 無法驗證：{exc}"]
+    return []
+
+
+def _close_incomplete(run: Path, project: Path) -> tuple[Path, dict]:
+    run, project = run.resolve(), project.resolve()
+    if run.parent != (project / ".rsx" / "run").resolve():
+        raise ValueError("只允許結案本專案 .rsx/run 下的 range-batch 目錄")
+    if (run / "incomplete-closure.json").exists():
+        raise ValueError("incomplete closure receipt 已存在；MUST NOT 覆寫")
+    led = _ledger(run)
+    start = next((event for event in led if event.get("event") == "start"), None)
+    if not start or start.get("ledger_schema") != LEDGER_V2:
+        raise ValueError("只支援既有 start 的 v2 research batch")
+    passed, report = check(run, project)
+    if passed or not report.startswith("LEDGER FAIL"):
+        raise ValueError("只有目前 LEDGER FAIL 的 batch 可結為未完成；PASS 不得轉成此 receipt")
+    missing_gates = [line[len("阻擋："):]
+                     for line in report.splitlines() if line.startswith("阻擋：")]
+    if not missing_gates:
+        raise ValueError("LEDGER FAIL 沒有可保存的機械缺口；拒絕產生空 closure")
+    goal_id, goal_started_at = _range_goal_context(project, run)
+    base, batch_index = _range_batch_info(run)
+    receipt = {
+        "schema": "sle-incomplete-batch-closure/v1", "source_run": str(run.resolve()),
+        "source_run_id": start.get("run_id"), "source_ledger_sha256": _sha(run / "ledger.jsonl"),
+        "source_goal_id": start.get("goal", run.name),
+        "source_goal_started_at": start.get("goal_started_at", start["ts"]),
+        "source_event_ids": [event.get("event_id") for event in led],
+        "source_check_status": "LEDGER FAIL", "check_report": report,
+        "check_report_sha256": hashlib.sha256(report.encode("utf-8")).hexdigest(),
+        "missing_gates": missing_gates,
+        "evidence_qualification": _batch_evidence_qualification(run, led, start),
+        "goal_id": goal_id, "goal_started_at": goal_started_at,
+        "batch_base": base, "batch_index": batch_index,
+        "review_budget_policy": "per-proposition-cumulative",
+        "workflow_outcome": "未完成", "created_at": _now(),
+    }
+    receipt["receipt_sha256"] = _receipt_digest(receipt)
+    path = run / "incomplete-closure.json"
+    with path.open("xb") as handle:
+        handle.write(json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    _validate_incomplete_receipt(project, path, run)
+    return path, receipt
 
 
 # 舊帳檔的報告文字欄：本檔對已刪的格式判定設了「檔內零命中」的 grep 關卡（規格要求），而讀舊帳這條情境
@@ -2159,11 +2472,150 @@ def _self_check() -> int:
         run, project, gold = direct_scene(Path(d) / "positive")
         parsed = _ledger(run)
         start_event = next(r for r in parsed if r["event"] == "start")
+        assert start_event["batch_index"] == 1 and start_event["goal_started_at"] == start_event["ts"] \
+            and start_event.get("previous_batch") is None, "ordinary first-batch start keeps its existing timer and no continuation lineage"
         start_time = datetime.fromisoformat(start_event["ts"])
         assert not _v2_admission_problems(run, start_event, start_time), "v2 admission 在 start 時有效"
         assert _v2_admission_problems(run, start_event, start_time + timedelta(hours=2)), \
             "v2 self-check：歷史 admission 的新鮮度會到期，但不應重驗成當下授權"
         assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
+        # Incomplete closure is a separate create-only receipt: it keeps the FAIL ledger byte-for-byte intact.
+        closure_run, closure_project, closure_gold = direct_scene(Path(d) / "incomplete-closure")
+        closure_start = _ledger(closure_run)[0]
+        old_goal_start = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        original_lines = (closure_run / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+        first = json.loads(original_lines[0])
+        first["goal"] = "goal-v2-b3"
+        first.pop("goal_started_at", None)
+        first.pop("batch_index", None)
+        first.pop("review_budget_policy", None)
+        first.pop("previous_batch", None)
+        old_run = closure_run
+        closure_run = old_run.with_name("goal-v2-b3")
+        old_run.rename(closure_run)
+        # Legacy batches had no stable Goal fields. The receipt must recover the original timer from
+        # the continuous range base rather than treating B3's own start as a fresh Goal.
+        for index, (name, when) in enumerate((
+                ("goal-v2", old_goal_start),
+                ("goal-v2-b2", (datetime.fromisoformat(old_goal_start) + timedelta(hours=1)).isoformat())), 1):
+            prior = closure_project / ".rsx" / "run" / name
+            prior_start = {**first, "goal": name, "ts": when, "event_id": uuid.uuid4().hex,
+                           "run_id": f"legacy-{index}"}
+            _append(prior, prior_start)
+        base_run = closure_project / ".rsx" / "run" / "goal-v2"
+        second_run = closure_project / ".rsx" / "run" / "goal-v2-b2"
+        moved_second = second_run.with_name("goal-v2-b2-temporary")
+        second_run.rename(moved_second)
+        try:
+            try:
+                _range_goal_context(closure_project, closure_run)
+                raise AssertionError("missing intermediate batch must not cause a guessed Goal timer")
+            except ValueError as exc:
+                assert "缺少連續的前置批次" in str(exc)
+        finally:
+            moved_second.rename(second_run)
+        stale_receipt = base_run / "incomplete-closure.json"
+        stale_receipt.write_text("not a linked receipt", encoding="utf-8")
+        try:
+            try:
+                _range_goal_context(closure_project, closure_run)
+                raise AssertionError("an unlinked legacy incomplete receipt must block range recovery")
+            except ValueError as exc:
+                assert "沒有 lineage 引用" in str(exc)
+        finally:
+            stale_receipt.unlink()
+        (closure_run / "ledger.jsonl").write_text(
+            "\n".join([json.dumps(first, ensure_ascii=False), *original_lines[1:]]) + "\n", encoding="utf-8")
+        closure_start = first
+        before_closure = (closure_run / "ledger.jsonl").read_bytes()
+        before_events = [event["event_id"] for event in _ledger(closure_run)]
+        source_pass, source_report = check(closure_run, closure_project)
+        assert not source_pass and source_report.startswith("LEDGER FAIL"), "fixture 必須是真正的 LEDGER FAIL"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert main(["close-incomplete", "--run", str(closure_run), "--cwd", str(closure_project)]) == 0
+        receipt_path = closure_run / "incomplete-closure.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert receipt["workflow_outcome"] == "未完成" and receipt["source_check_status"] == "LEDGER FAIL"
+        assert receipt["goal_id"] == "goal-v2" and receipt["goal_started_at"] == old_goal_start
+        assert receipt["source_goal_id"] == "goal-v2-b3"
+        assert receipt["missing_gates"] == [line[len("阻擋："):]
+                                               for line in source_report.splitlines() if line.startswith("阻擋：")]
+        assert receipt["check_report"] == source_report and receipt["check_report_sha256"] == hashlib.sha256(
+            source_report.encode("utf-8")).hexdigest()
+        assert len(receipt["evidence_qualification"]) == 6
+        assert (closure_run / "ledger.jsonl").read_bytes() == before_closure
+        assert [event["event_id"] for event in _ledger(closure_run)] == before_events
+        still_pass, still_report = check(closure_run, closure_project)
+        assert not still_pass and still_report == source_report, "receipt cannot upgrade or rewrite original FAIL"
+        # A PASS must never be closed as incomplete.
+        pass_run, pass_project, _ = direct_scene(Path(d) / "pass-cannot-close")
+        original_check = check
+        try:
+            globals()["check"] = lambda *_args, **_kwargs: (True, "LEDGER PASS fixture")
+            try:
+                _close_incomplete(pass_run, pass_project)
+                raise AssertionError("PASS must never get an incomplete closure receipt")
+            except ValueError as exc:
+                assert "只有目前 LEDGER FAIL" in str(exc)
+            assert not (pass_run / "incomplete-closure.json").exists()
+        finally:
+            globals()["check"] = original_check
+        # No receipt, missing/tampered receipt, or changed source ledger may start a continuation.
+        next_run = closure_run.with_name("goal-v2-b4")
+        base_start_args = ["start", "--run", str(next_run), "--ledger-schema", "v2", "--run-id", "v2-run-2",
+                           "--project-id", str(closure_project.resolve()), "--contract-floor-digest", hashlib.sha256(b"floor").hexdigest(),
+                           "--policy-digest", closure_start["policy_digest"], "--initial-evidence", str(closure_gold),
+                           "--admission-artifact", closure_start["admission_artifact"]]
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main(base_start_args) == 2, "同一範圍批次沒有 receipt 時不得續行"
+            assert main([*base_start_args, "--previous-closure", str(receipt_path.with_name("missing.json"))]) == 2
+        receipt_bytes = receipt_path.read_bytes()
+        receipt_path.write_text("{malformed", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main([*base_start_args, "--previous-closure", str(receipt_path)]) == 2, \
+                "malformed closure receipt 必須在建立新 ledger 前被拒絕"
+        receipt_path.write_bytes(receipt_bytes)
+        source_ledger = closure_run / "ledger.jsonl"
+        source_bytes = source_ledger.read_bytes()
+        source_ledger.write_bytes(source_bytes + b" ")
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert main([*base_start_args, "--previous-closure", str(receipt_path)]) == 2, \
+                    "來源 ledger 改動後 closure receipt 不得繼續使用"
+        finally:
+            source_ledger.write_bytes(source_bytes)
+        receipt["workflow_outcome"] = "PASS"
+        receipt["receipt_sha256"] = _receipt_digest(receipt)
+        receipt_path.write_text(json.dumps(receipt, ensure_ascii=False), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert main([*base_start_args, "--previous-closure", str(receipt_path)]) == 2, \
+                "workflow_outcome 被改成 PASS 必須拒收"
+        receipt_path.write_bytes(receipt_bytes)
+        new_admission = json.loads(Path(closure_start["admission_artifact"]).read_text(encoding="utf-8"))
+        new_admission["run_id"] = "v2-run-2"
+        new_admission["resource_observation"]["observed_at"] = _now()
+        new_admission["resource_observation"]["fresh_until"] = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        new_admission_path = closure_project / ".rsx" / "run" / "council" / "direct-seat" / "admission-v2-run-2.json"
+        new_admission_path.write_text(json.dumps(new_admission, ensure_ascii=False), encoding="utf-8")
+        base_start_args[base_start_args.index("--admission-artifact") + 1] = str(new_admission_path)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert main([*base_start_args, "--previous-closure", str(receipt_path)]) == 0, \
+                "只有驗證通過的 receipt 可以開同一 Goal 的下一批"
+        continued = _ledger(next_run)[0]
+        assert continued["goal"] == "goal-v2" and continued["goal"] != closure_start["goal"]
+        assert continued["goal_started_at"] == old_goal_start and continued["ts"] != old_goal_start
+        assert continued["review_budget_policy"] == "per-proposition-cumulative"
+        assert continued["previous_batch"]["outcome"] == "未完成"
+        pre_freeze_stdout = io.StringIO()
+        with contextlib.redirect_stdout(pre_freeze_stdout):
+            assert main(["pre-freeze", "--run", str(next_run)]) == 2
+        timer = json.loads(pre_freeze_stdout.getvalue())
+        assert timer["elapsed_s"] >= 7000 and timer["batch_elapsed_s"] < 300, \
+            "range continuation 的 Goal timer 應沿用原 start，並另列本批時間"
+        assert (closure_run / "ledger.jsonl").read_bytes() == before_closure, \
+            "closure 與 continuation 不得改寫來源批次帳本"
+        lineage_problems = _v2_previous_batch_problems(next_run, closure_project, continued)
+        assert not lineage_problems, f"receipt 與來源 ledger lineage 應在查帳時重新驗證：{lineage_problems}"
         assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
         assert not _v2_first_freeze_blockers(run, parsed, start_time + timedelta(hours=2)), \
             "席位回程當時有效，等待逾一小時不應造成證據失效"
@@ -6402,6 +6854,79 @@ def _git_blob(project: Path, commit: str, rel_path: str) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _read_git_revision_snapshot(project: Path, spec: str) -> tuple[tuple[str, str, str, bytes] | None, str | None]:
+    """讀 direct-seat 可附的 <full-commit>/<repo-path>#<sha256>，只接受本專案內追蹤的普通檔案。"""
+    match = _SNAPSHOT.fullmatch(spec)
+    if not match:
+        return None, "格式須為 <完整 commit>/<repo-relative path>#<SHA-256>"
+    commit, rel_path, claimed = match.groups()
+    if (rel_path.startswith(("/", "\\")) or "\\" in rel_path or ":" in rel_path
+            or ".." in Path(rel_path).parts or not rel_path):
+        return None, "path 不是安全的 repo 相對路徑"
+    try:
+        env = _git_read_env()
+        top = subprocess.run(["git", "-C", str(project), "rev-parse", "--show-toplevel"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, env=env)
+        if top.returncode != 0 or Path(top.stdout.decode("utf-8", "replace").strip()).resolve() != project.resolve():
+            return None, "Git top-level 與研究專案根目錄不符"
+        typ = subprocess.run(["git", "-C", str(project), "cat-file", "-t", commit],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, env=env)
+        if typ.returncode != 0 or typ.stdout.strip() != b"commit":
+            return None, "完整 Git commit 不存在或不是 commit object"
+        tree = subprocess.run(["git", "-C", str(project), "ls-tree", "-z", "--full-tree", commit, "--", rel_path],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, env=env)
+        entries = [item for item in tree.stdout.split(b"\0") if item]
+        if tree.returncode != 0 or len(entries) != 1 or b"\t" not in entries[0]:
+            return None, "Git revision 路徑不存在或不唯一"
+        metadata, path_bytes = entries[0].split(b"\t", 1)
+        fields = metadata.split()
+        if (len(fields) != 3 or fields[0] not in (b"100644", b"100755")
+                or fields[1] != b"blob" or path_bytes != rel_path.encode("utf-8")):
+            return None, "Git revision 不是精確的普通檔案 blob"
+        blob = _git_blob(project, commit, rel_path)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError):
+        return None, "Git revision snapshot 無法讀取"
+    if blob is None:
+        return None, "Git revision snapshot bytes 缺失"
+    actual = hashlib.sha256(blob).hexdigest()
+    if not hmac.compare_digest(actual, claimed):
+        return None, f"Git blob SHA-256 不符（實際 {actual}）"
+    return (commit, rel_path, actual, blob), None
+
+
+def _v2_revision_manifest_problems(project: Path, manifest: dict, revision_manifest, revision_digest,
+                                   label: str = "direct-seat") -> list[str]:
+    """重驗 Git 原件、create-only 複本與一般 evidence manifest 的相互綁定。"""
+    if not isinstance(revision_manifest, dict) or not revision_manifest:
+        return [f"{label}: Git revision manifest 缺失或格式錯誤"]
+    if revision_digest != _v2_manifest_digest(revision_manifest):
+        return [f"{label}: Git revision manifest digest 不符"]
+    snapshot_root = (project.resolve() / ".rsx" / "run" / "council" / "evidence-snapshots").resolve()
+    problems = []
+    for name, spec in revision_manifest.items():
+        path = Path(name)
+        try:
+            path.resolve().relative_to(snapshot_root)
+        except (OSError, ValueError):
+            problems.append(f"{label}: Git snapshot 不在 direct-seat snapshots 目錄：{path.name}")
+            continue
+        digest = manifest.get(name) if isinstance(manifest, dict) else None
+        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            problems.append(f"{label}: Git snapshot 未列於 evidence manifest：{path.name}")
+            continue
+        snap, issue = _read_git_revision_snapshot(project, spec)
+        if issue or snap is None:
+            problems.append(f"{label}: {issue or 'Git snapshot 無法核對'}：{path.name}")
+            continue
+        _commit, _rel_path, expected, blob = snap
+        try:
+            if not path.is_file() or _sha(path) != expected or digest != expected or path.read_bytes() != blob:
+                problems.append(f"{label}: Git snapshot 缺失或 bytes/digest 不符：{path.name}")
+        except OSError:
+            problems.append(f"{label}: Git snapshot 缺失或無法讀取：{path.name}")
+    return problems
+
+
 def _check_snapshot(project: Path, spec: str, bad: list[str], unknowns: list[str],
                     label: str) -> tuple[str, str, str] | None:
     """驗 <commit>/<path>#<sha>；回 (commit, path, sha)，不合格回 None。
@@ -6927,6 +7452,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--policy-digest")
     p.add_argument("--initial-evidence", nargs="+", type=Path)
     p.add_argument("--admission-artifact", type=Path)
+    p.add_argument("--goal-id", help="既有 Goal 的穩定識別；range batch 會沿用前一批，禁止以新 run ID 重置身分")
+    p.add_argument("--previous-closure", type=Path,
+                   help="下一個 range batch 的不可變 incomplete-closure.json；只接受其來源 ledger 仍為同一份 FAIL")
+    p = sub.add_parser("close-incomplete", help="將目前 v2 LEDGER FAIL 以獨立 receipt 結案為未完成；不修改原帳本")
+    run_arg(p)
+    p.add_argument("--cwd", required=True, type=Path, help="目標專案根（range batch 的 .rsx/run 所在專案）")
     p = sub.add_parser("record-seat", help="只追加 caller-observed runtime artifact 的 v2 席位憑據")
     run_arg(p)
     p.add_argument("--artifact", required=True, type=Path, help="Council 記錄目錄內既存的 sle-seat-runtime/v1 artifact")
@@ -7055,6 +7586,9 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(f"[帳本壞了] {e}；先修帳檔或換一個新的 --run 目錄", file=sys.stderr)
             return [], 2
+        if (ns.run / "incomplete-closure.json").is_file():
+            print("[batch 已結案] incomplete closure receipt 存在；不得再追加舊批事件。", file=sys.stderr)
+            return led, 2
         if not any(r["event"] == "start" for r in led):
             print("[沒先跑 start] 起點不明，登記無意義；先跑 start。", file=sys.stderr)
             return led, 2
@@ -7063,6 +7597,9 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "record-seat":
         try:
             with _ledger_lock(ns.run):
+                if (ns.run / "incomplete-closure.json").is_file():
+                    print("[record-seat 拒絕] batch 已有 incomplete closure receipt；不得再追加席位。", file=sys.stderr)
+                    return 2
                 led = _ledger(ns.run)
                 start = next((r for r in led if r["event"] == "start"), None)
                 if not start or start.get("ledger_schema") != LEDGER_V2:
@@ -7105,6 +7642,17 @@ def main(argv: list[str] | None = None) -> int:
                 if problem := _v2_initial_input_problem(start, manifest):
                     print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
                     return 2
+                revision_manifest = artifact.get("evidence_revision_manifest")
+                if revision_manifest is not None:
+                    issues = _v2_revision_manifest_problems(
+                        Path(start["project_id"]), manifest, revision_manifest,
+                        artifact.get("evidence_revision_manifest_sha256"), "record-seat")
+                    if issues:
+                        print("[record-seat 拒絕] " + "；".join(issues), file=sys.stderr)
+                        return 2
+                elif artifact.get("evidence_revision_manifest_sha256") is not None:
+                    print("[record-seat 拒絕] Git revision manifest digest 無對應內容。", file=sys.stderr)
+                    return 2
                 if _runtime_source_event(council_root, artifact) is None:
                     print("[record-seat 拒絕] source_event_id 未連回相同派發／回程的 Council runtime log。", file=sys.stderr)
                     return 2
@@ -7114,6 +7662,9 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"[record-seat 拒絕] 重複 {key}：{artifact.get(key)}", file=sys.stderr)
                         return 2
                 rec = {key: artifact[key] for key in fields}
+                for key in ("evidence_revision_manifest", "evidence_revision_manifest_sha256"):
+                    if key in artifact:
+                        rec[key] = artifact[key]
                 rec.update(event="direct-seat", ts=_now(), ledger_schema=LEDGER_V2,
                            event_id=uuid.uuid4().hex, event_seq=max(r.get("event_seq", 0) for r in led) + 1,
                            observed_at=_now(), runtime_artifact=str(artifact_path),
@@ -7126,12 +7677,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"direct-seat 憑據已追加：{rec['event_id']}（來源／模型資格仍由 gate 重驗）")
         return 0
 
+    if ns.cmd == "close-incomplete":
+        try:
+            project = ns.cwd.resolve()
+            with _ledger_lock(ns.run):
+                path, receipt = _close_incomplete(ns.run, project)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"[incomplete closure 拒絕] {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"receipt": str(path), "receipt_sha256": receipt["receipt_sha256"],
+                          "workflow_outcome": receipt["workflow_outcome"],
+                          "source_check_status": receipt["source_check_status"],
+                          "missing_gates": receipt["missing_gates"]}, ensure_ascii=False))
+        return 0
+
     if ns.cmd == "start":
         if ns.ledger_schema == "v2":
             required = (ns.run_id, ns.project_id, ns.contract_floor_digest, ns.policy_digest, ns.initial_evidence,
                         ns.admission_artifact)
             if not all(required) or not _SHA256.fullmatch(ns.contract_floor_digest or "") or not _SHA256.fullmatch(ns.policy_digest or ""):
                 print("[v2 start 缺件] run-id、project-id、兩個 digest、initial-evidence 與 admission-artifact 均必填。", file=sys.stderr)
+                return 2
+            project = Path(ns.project_id).resolve()
+            run_root = (project / ".rsx" / "run").resolve()
+            if (ns.run.parent.resolve() != run_root or ns.run.resolve().parent != run_root
+                    or project != ns.run.parent.parent.parent.resolve()):
+                print("[v2 start 拒絕] --run 與 --project-id 必須位於同一專案的 .rsx/run 直屬目錄。", file=sys.stderr)
+                return 2
+            if (ns.goal_id is not None and (not ns.goal_id or len(ns.goal_id) > 256
+                    or any(ord(char) < 32 for char in ns.goal_id))):
+                print("[v2 start 拒絕] --goal-id 必須是 1–256 個無控制字元的文字。", file=sys.stderr)
                 return 2
             initial_paths = [p.resolve() for p in _expand(ns.initial_evidence)]
             if not initial_paths or _gone(initial_paths):
@@ -7143,36 +7718,123 @@ def main(argv: list[str] | None = None) -> int:
                 print("[v2 start 拒絕] admission artifact 必須是 Council 記錄目錄內的既存檔案。", file=sys.stderr)
                 return 2
             manifest = {str(p): _sha(p) for p in initial_paths}
+            requested_closure = ns.previous_closure
+            source_run = None
+            if requested_closure is not None:
+                try:
+                    requested_closure = requested_closure.resolve()
+                    preliminary = json.loads(requested_closure.read_text(encoding="utf-8"))
+                    source_run = Path(preliminary["source_run"]).resolve()
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                    print("[v2 start 拒絕] --previous-closure 無法讀取或缺 source_run。", file=sys.stderr)
+                    return 2
+                if (source_run.parent.resolve() != run_root or requested_closure != (source_run / "incomplete-closure.json").resolve()
+                        or source_run == ns.run.resolve()):
+                    print("[v2 start 拒絕] closure source 必須是同專案的另一個 range-batch。", file=sys.stderr)
+                    return 2
+            prior_run = _range_previous_run(project, ns.run)
+            lock_targets = [ns.run]
+            if prior_run is not None:
+                lock_targets.append(prior_run)
+            if source_run is not None:
+                lock_targets.append(source_run)
             try:
-                with _ledger_lock(ns.run):
+                with _lock_runs(*lock_targets):
                     led = _ledger(ns.run)
                     if any(r["event"] == "start" for r in led):
+                        if (ns.run / "incomplete-closure.json").is_file():
+                            print("此 batch 已以 incomplete receipt 結案，不能重新起跑。", file=sys.stderr)
+                            return 2
                         print("已開始，起點不變。")
                         return 0
+                    previous = None
+                    inherited_goal = None
+                    inherited_start = None
+                    if requested_closure is not None:
+                        try:
+                            receipt, source_run = _validate_incomplete_receipt(project, requested_closure, source_run)
+                            source_base, source_index = _range_batch_info(source_run)
+                            target_base, target_index = _range_batch_info(ns.run)
+                            if target_base != source_base or target_index != source_index + 1:
+                                raise ValueError("continuation 目錄必須是同一 Goal 的下一個 range batch")
+                            if prior_run is None or prior_run.resolve() != source_run:
+                                raise ValueError("receipt 不是立即前一批；不可跳過 range batch")
+                            if ns.run_id == receipt.get("source_run_id"):
+                                raise ValueError("continuation 必須使用新的 run-id")
+                            inherited_goal = receipt["goal_id"]
+                            inherited_start = receipt["goal_started_at"]
+                            previous = {"run": str(source_run), "run_id": receipt["source_run_id"],
+                                        "ledger_sha256": receipt["source_ledger_sha256"], "outcome": "未完成",
+                                        "closure_receipt": str(requested_closure),
+                                        "closure_sha256": _sha(requested_closure)}
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            print(f"[v2 start 拒絕] {exc}", file=sys.stderr)
+                            return 2
+                    elif _range_batch_info(ns.run)[1] > 1 and prior_run is None:
+                        print("[v2 start 拒絕] range batch 缺少立即前一批帳本；不可跳號或重開 Goal。", file=sys.stderr)
+                        return 2
+                    elif prior_run is not None:
+                        try:
+                            previous_ledger = _ledger(prior_run)
+                            previous_start = next((event for event in previous_ledger if event.get("event") == "start"), None)
+                            if not previous_start:
+                                raise ValueError("立即前一批沒有 start，不能跳過或重設 Goal")
+                            if ns.run_id == previous_start.get("run_id"):
+                                raise ValueError("下一批必須使用與前一批不同的 run-id")
+                            previous_passed, previous_report = check(prior_run, project)
+                            if not previous_passed:
+                                raise ValueError("立即前一批仍是 LEDGER FAIL；必須先建立 incomplete closure receipt")
+                            if (prior_run / "incomplete-closure.json").exists():
+                                raise ValueError("前一批已有 closure receipt；續行必須明列該 receipt")
+                            inherited_goal = previous_start.get("goal", prior_run.name)
+                            inherited_start = previous_start.get("goal_started_at", previous_start["ts"])
+                            previous = {"run": str(prior_run.resolve()), "run_id": previous_start.get("run_id"),
+                                        "ledger_sha256": _sha(prior_run / "ledger.jsonl"), "outcome": "LEDGER PASS"}
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            print(f"[v2 start 拒絕] {exc}", file=sys.stderr)
+                            return 2
+                    goal_id = inherited_goal or ns.goal_id or ns.run.name
+                    goal_started_at = inherited_start or _now()
+                    if ns.goal_id is not None and ns.goal_id != goal_id:
+                        print("[v2 start 拒絕] --goal-id 不得改寫前一批的 stable Goal identity。", file=sys.stderr)
+                        return 2
+                    if (not isinstance(goal_id, str) or not goal_id or len(goal_id) > 256
+                    or any(ord(char) < 32 for char in goal_id)):
+                        print("[v2 start 拒絕] stable Goal identity 必須是 1–256 個無控制字元的文字。", file=sys.stderr)
+                        return 2
+                    now = _now()
+                    goal_started_at = inherited_start or now
                     live_paths = _v2_live_initial_paths(ns.run, initial_paths)
                     if live_paths:
                         print("[v2 start 拒絕] 請提供定版證據或另存具來源的快照："
                               + "、".join(str(p) for p in live_paths), file=sys.stderr)
                         return 2
-                    now = _now()
-                    rec = {"event": "start", "ts": now, "goal": ns.run.name,
+                    rec = {"event": "start", "ts": now, "goal": goal_id,
                            "ledger_schema": LEDGER_V2, "event_id": uuid.uuid4().hex,
                            "event_seq": 1, "observed_at": now, "run_id": ns.run_id,
                            "project_id": ns.project_id, "contract_floor_digest": ns.contract_floor_digest,
                            "policy_digest": ns.policy_digest, "initial_evidence_manifest": manifest,
                            "initial_manifest_digest": _v2_manifest_digest(manifest),
+                           "goal_started_at": goal_started_at,
+                           "batch_index": _range_batch_info(ns.run)[1],
+                           "review_budget_policy": "per-proposition-cumulative",
                            "admission_artifact": str(admission_path),
                            "admission_artifact_sha256": _sha(admission_path)}
+                    if previous is not None:
+                        rec["previous_batch"] = previous
                     blockers = _v2_admission_problems(ns.run, rec, _ts(now))
                     if blockers:
                         print("[v2 start 暫不准入] " + "；".join(blockers), file=sys.stderr)
                         return 2
                     ns.run.mkdir(parents=True, exist_ok=True)
                     _append_unlocked(ns.run, rec)
-            except (OSError, ValueError) as e:
+            except (OSError, RuntimeError, ValueError) as e:
                 print(f"[v2 start 拒絕] 帳本／artifact 讀取或互斥失敗：{e}", file=sys.stderr)
                 return 2
-            print("v2 run start 已記錄；後續派發須引用此 run 與 policy lock。")
+            print(json.dumps({"status": "v2 run start 已記錄", "run_id": ns.run_id, "goal_id": goal_id,
+                              "goal_started_at": goal_started_at, "batch_started_at": rec["ts"],
+                              "batch_index": rec["batch_index"], "previous_batch": rec.get("previous_batch")},
+                             ensure_ascii=False))
             return 0
         try:
             led = _ledger(ns.run)
@@ -7207,11 +7869,13 @@ def main(argv: list[str] | None = None) -> int:
                     _freeze_files(ns.run, ns.paths)
                 except (OSError, ValueError) as exc:
                     blockers.append(str(exc))
-            elapsed = round((now - _ts(start["ts"])).total_seconds())
+            goal_start = _ts(start.get("goal_started_at", start["ts"]))
+            elapsed = round((now - goal_start).total_seconds())
+            batch_elapsed = round((now - _ts(start["ts"])).total_seconds())
             ledger_idle = round((now - _ts(led[-1]["ts"])).total_seconds())
             print(json.dumps({"run_id": start["run_id"], "ready": not blockers, "seats": info,
                               "blockers": blockers, "last_ledger_event": led[-1]["ts"],
-                              "elapsed_s": elapsed, "ledger_idle_s": ledger_idle,
+                              "elapsed_s": elapsed, "batch_elapsed_s": batch_elapsed, "ledger_idle_s": ledger_idle,
                               "diagnose_no_ledger_event": ledger_idle >= 1200}, ensure_ascii=False))
             return 0 if not blockers else 2
         except (OSError, ValueError) as exc:

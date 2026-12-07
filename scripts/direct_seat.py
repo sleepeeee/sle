@@ -15,9 +15,9 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 用法：
   direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --profile school-agent [--profile chatgpt-web …]
   direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile school-agent --kind muse|review|drift
-                          --prompt-file P.md --evidence F [F…] [--stage design]
+                          --prompt-file P.md [--evidence F [F…]] [--evidence-revision <commit>/<path>#<sha256>] [--stage design]
   direct_seat.py from-log --cwd <專案根> --run <帳本目錄> --profile chatgpt-web --dispatch-id ID
-                          --kind muse|review|drift --report <回程原文檔> --evidence F [F…] [--stage design]
+                          --kind muse|review|drift --report <回程原文檔> [--evidence F [F…]] [--evidence-revision <commit>/<path>#<sha256>] [--stage design]
   direct_seat.py --self-check
 """
 from __future__ import annotations
@@ -68,6 +68,8 @@ def _start(a) -> tuple[Path, list, dict]:
         raise SystemExit("只支援已建立 v2 的 run（先 check_goal_ledger start --ledger-schema v2）")
     if a.run.resolve().parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
         raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
+    if (a.run / "incomplete-closure.json").is_file():
+        raise SystemExit("此 batch 已以未完成 receipt 結案；不得再派席或追加回程")
     return project, led, start
 
 
@@ -243,13 +245,62 @@ def _evidence_text(paths) -> str:
     return chr(10).join(out)
 
 
-def _manifest(a, led: list) -> tuple[dict, list]:
-    missing = [str(p) for p in a.evidence if not p.is_file()]
+def _revision_snapshot_path(project: Path, run_id: str, spec: str) -> Path:
+    match = ledger._SNAPSHOT.fullmatch(spec)
+    if not match:
+        raise SystemExit(f"Git evidence reference 格式須為 <完整 commit>/<repo-relative path>#<SHA-256>：{spec}")
+    _commit, rel_path, _claimed = match.groups()
+    suffix = Path(rel_path).suffix
+    suffix = suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", suffix) else ".snapshot"
+    key = hashlib.sha256(spec.encode("utf-8")).hexdigest()
+    return (project / ".rsx" / "run" / "council" / "evidence-snapshots" / run_id / f"{key}{suffix}")
+
+
+def _snapshot_revision(project: Path, run_id: str, spec: str, *, create: bool) -> Path:
+    snapshot, issue = ledger._read_git_revision_snapshot(project, spec)
+    if issue or snapshot is None:
+        raise SystemExit(f"Git evidence revision 無法驗證：{issue or spec}")
+    _commit, _rel_path, digest, blob = snapshot
+    path = _revision_snapshot_path(project, run_id, spec)
+    root = (project / ".rsx" / "run" / "council" / "evidence-snapshots").resolve()
+    try:
+        path.resolve().relative_to(root)
+    except (OSError, ValueError):
+        raise SystemExit(f"Git evidence snapshot 路徑越界：{path}") from None
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("xb") as stream:
+                stream.write(blob)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except FileExistsError:
+            # Existing snapshot is immutable: verify it, never repair or overwrite it.
+            pass
+    if not path.is_file() or ledger._sha(path) != digest or path.read_bytes() != blob:
+        raise SystemExit(f"Git evidence snapshot 缺失或 bytes 已改；拒絕重建／覆寫：{path}")
+    return path.resolve()
+
+
+def _manifest(a, led: list, project: Path, *, create_revisions: bool) -> tuple[dict, list, dict]:
+    paths = list(getattr(a, "evidence", None) or [])
+    revision_refs = list(getattr(a, "evidence_revision", None) or [])
+    if not paths and not revision_refs:
+        raise SystemExit("至少要提供 --evidence 或 --evidence-revision")
+    if len(revision_refs) != len(set(revision_refs)):
+        raise SystemExit("相同 --evidence-revision 不可重複")
+    revision_manifest = {}
+    for spec in revision_refs:
+        path = _snapshot_revision(project, led[0]["run_id"], spec, create=create_revisions)
+        paths.append(path)
+        revision_manifest[str(path)] = spec
+    missing = [str(p) for p in paths if not Path(p).is_file()]
     if missing:
         raise SystemExit(f"evidence 不存在：{missing}")
-    evidence = [p.resolve() for p in a.evidence]
+    evidence = [Path(p).resolve() for p in paths]
     prior = {str(Path(r["report"]).resolve()) for r in led if r["event"] == "direct-seat" and r.get("report")}
-    return {str(p): ledger._sha(p) for p in evidence}, [str(p) for p in evidence if str(p) in prior]
+    return ({str(p): ledger._sha(p) for p in evidence},
+            [str(p) for p in evidence if str(p) in prior], revision_manifest)
 
 
 def _drift_inventory(project: Path, kind: str, files: dict) -> str | None:
@@ -266,7 +317,7 @@ def _check_initial_input_versions(start: dict, manifest: dict) -> None:
         raise SystemExit(problem)
 
 
-def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
+def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list, dict]:
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
     problems = ledger._v2_admission_problems(run, start, ledger._ts(start["ts"]))
@@ -296,27 +347,28 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
         if ledger._independent(eligible) < ledger.SEATS:
             raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
     _hard_pause(project, start, a.kind)
-    manifest, exposed = _manifest(a, led)
+    manifest, exposed, revision_manifest = _manifest(a, led, project, create_revisions=True)
     _check_initial_input_versions(start, manifest)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
     exposed += _exposed_in_text(led, _evidence_text(manifest))
     if exposed:
         raise SystemExit(f"盲審輸入含已登記他席報告（{len(exposed)} 處）；未派發")
-    return manifest, parents
+    return manifest, parents, revision_manifest
 
 
 def preflight(a, *, probe=None, extra_prompt="") -> dict:
     project, led, start = _start(a)
     prompt = a.prompt_file.read_text(encoding="utf-8") + "\n" + extra_prompt
-    manifest, _ = _dispatch_inputs(a, project, led, start, prompt)
+    manifest, _, revision_manifest = _dispatch_inputs(a, project, led, start, prompt)
     ready, reason = (probe or _probe)(a.profile)
     if not ready:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
-    return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
+    return {"status": "preflight_pass", "run_id": start["run_id"], "goal_id": start.get("goal", a.run.name), "stage": a.stage,
             "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
-            "evidence_manifest": manifest, "provider_probe": reason}
+            "evidence_manifest": manifest, "evidence_revision_manifest": revision_manifest,
+            "provider_probe": reason}
 
 
 def inventory(a) -> dict:
@@ -342,7 +394,7 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     stage = result["policy_stage"]
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
-            "--change", a.run.name, "--round", str(a.round), "--context-file", str(a.prompt_file.resolve())]
+            "--change", result["goal_id"], "--round", str(a.round), "--context-file", str(a.prompt_file.resolve())]
     for name in ("target_repo", "head_sha", "base_sha", "sle_sha", "mission", "task", "focus", "dispatch_id"):
         if value := getattr(a, name):
             args.append(f"--{name.replace('_', '-')}={value}")
@@ -370,7 +422,7 @@ _blocking = ledger.blocking_findings
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
                     dispatch_id: str, reply_id: str, source_event_id: str, occurred: datetime, completed: datetime, report: Path,
                     manifest: dict, exposed: list, blind: bool, findings: list, authorization: dict, resource: dict,
-                    notes: dict) -> dict:
+                    notes: dict, revision_manifest: dict | None = None) -> dict:
     seat_dir = project / ".rsx" / "run" / "council" / "direct-seat"
     seat_dir.mkdir(parents=True, exist_ok=True)
     artifact = {
@@ -388,6 +440,9 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "unresolved_blocking_findings": _blocking(findings),
         "notes": {**notes, "exposed_reports": exposed},
     }
+    if revision_manifest:
+        artifact["evidence_revision_manifest"] = revision_manifest
+        artifact["evidence_revision_manifest_sha256"] = ledger._v2_manifest_digest(revision_manifest)
     payload = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
     path = seat_dir / f"{source_event_id}.{a.kind}.{digest[:16]}.json"
@@ -481,7 +536,7 @@ def run(a, agent=_run_agent) -> dict:
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
     project, led, start = _start(a)
     prompt = a.prompt_file.read_text(encoding="utf-8")
-    manifest, parents = _dispatch_inputs(a, project, led, start, prompt)
+    manifest, parents, revision_manifest = _dispatch_inputs(a, project, led, start, prompt)
     prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(manifest) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
     occurred = datetime.now(timezone.utc)
     obj = agent(prompt, a.timeout_s, project)
@@ -522,7 +577,8 @@ def run(a, agent=_run_agent) -> dict:
                        "basis": "start.policy_digest 鎖定；子代理不是政策登記的 provider，無逐席 dispatch 閘門"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "本次子代理執行成功"},
-        notes={"model_id_basis": "agent-process-reported", "findings_basis": "parsed-from-report"})
+        notes={"model_id_basis": "agent-process-reported", "findings_basis": "parsed-from-report"},
+        revision_manifest=revision_manifest)
 
 
 # ---------------------------------------------------------------- from-host-agent
@@ -538,7 +594,7 @@ def from_host_agent(a) -> dict:
     project, led, start = _start(a)
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
-    manifest, exposed = _manifest(a, led)
+    manifest, exposed, revision_manifest = _manifest(a, led, project, create_revisions=False)
     _check_initial_input_versions(start, manifest)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
@@ -578,7 +634,8 @@ def from_host_agent(a) -> dict:
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "宿主子代理已完成（宿主主代理自述）"},
         notes={"model_id_basis": "host-reported", "attestation": "host-subagent：沒有外部進程可核 model／session，可信度低於學校代理；"
-               "context_id 取 Agent 工具回報的 agent id", "findings_basis": "parsed-from-report"})
+               "context_id 取 Agent 工具回報的 agent id", "findings_basis": "parsed-from-report"},
+        revision_manifest=revision_manifest)
 
 
 # ---------------------------------------------------------------- from-log (web)
@@ -658,7 +715,7 @@ def from_log(a) -> dict:
     project, led, start = _start(a)
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
-    manifest, exposed = _manifest(a, led)
+    manifest, exposed, revision_manifest = _manifest(a, led, project, create_revisions=False)
     command = "drift_hunt" if a.kind == "drift" else a.kind
     council = project / ".rsx" / "run" / "council"
     logf = council / f"log.{profile['arm']}.jsonl"
@@ -720,7 +777,8 @@ def from_log(a) -> dict:
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "該 Council 列 status=ok、outcome=COMPLETE"},
         notes={"model_id_basis": row.get("model_source") or reviewer.get("model_source") or "reported-by-seat",
-               "continued_conversation": continued, "transport_messages": messages})
+               "continued_conversation": continued, "transport_messages": messages},
+        revision_manifest=revision_manifest)
 
 
 # ---------------------------------------------------------------- CLI
@@ -743,7 +801,9 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--profile", choices=sorted(PROFILES), required=True)
         p.add_argument("--kind", choices=KINDS, required=True)
         p.add_argument("--stage", choices=sorted(STAGE_KIND), default="design")
-        p.add_argument("--evidence", type=Path, nargs="+", required=True)
+        p.add_argument("--evidence", type=Path, nargs="+", default=[])
+        p.add_argument("--evidence-revision", action="append", default=[], metavar="COMMIT/PATH#SHA256",
+                       help="引用本專案 Git 追蹤檔的完整 commit/path/SHA-256；派發前建立 create-only 快照，回程時只讀既有快照")
         if name == "from-host-agent":
             p.add_argument("--prompt-file", type=Path, required=True)
             p.add_argument("--report", type=Path, required=True)
@@ -823,6 +883,65 @@ def _self_check() -> int:
         led = ledger._ledger(run_dir)
         seat = next(r for r in led if r["event"] == "direct-seat")
         assert seat["seat_id"] == "school-agent" and seat["model_family"] == "edu-main" and not ledger._v2_seat_problems(run_dir, led[0], [seat])
+        # A Git revision reference must use the committed bytes, not the changed working-tree bytes.
+        revision_file = project / "revision-evidence.md"
+        revision_bytes = b"committed evidence v1\n"
+        revision_file.write_bytes(revision_bytes)
+        subprocess.run(["git", "-C", str(project), "init", "--quiet"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(project), "-c", "user.name=SLE Self Check", "-c",
+                        "user.email=sle-self-check@example.invalid", "add", "--", str(revision_file)],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(project), "-c", "user.name=SLE Self Check", "-c",
+                        "user.email=sle-self-check@example.invalid", "commit", "--quiet", "-m", "evidence fixture"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        commit = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
+        revision_file.write_text("working-tree evidence v2\n", encoding="utf-8")
+        revision_spec = f"{commit}/revision-evidence.md#{hashlib.sha256(revision_bytes).hexdigest()}"
+        revision_prompt = {}
+        revision_agent = lambda text, timeout, cwd: (revision_prompt.update(prompt=text) or fake(text, timeout, cwd))
+        revision_args = P(["run", *base, "--profile", "school-agent", "--kind", "muse", "--stage", "design",
+                           "--prompt-file", str(prompt), "--evidence-revision", revision_spec])
+        revision_out = run(revision_args, agent=revision_agent)
+        revision_artifact = json.loads(Path(revision_out["artifact"]).read_text(encoding="utf-8"))
+        revision_snapshot = Path(next(iter(revision_artifact["evidence_revision_manifest"])))
+        assert revision_snapshot.read_bytes() == revision_bytes and revision_file.read_bytes() != revision_bytes
+        assert str(revision_snapshot) in revision_prompt["prompt"], "席位收到的 prompt 必須指向 Git blob 快照"
+        assert not ledger._v2_revision_manifest_problems(
+            project, revision_artifact["evidence_manifest"], revision_artifact["evidence_revision_manifest"],
+            revision_artifact["evidence_revision_manifest_sha256"]), \
+            "Git revision manifest 與 create-only snapshot 都須由 gate 重驗"
+        before_snapshot_record = (run_dir / "ledger.jsonl").read_bytes()
+        snapshot_bytes = revision_snapshot.read_bytes()
+        revision_snapshot.unlink()
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", revision_out["artifact"]]) == 2
+        assert (run_dir / "ledger.jsonl").read_bytes() == before_snapshot_record, "缺 snapshot 必須 fail-closed 且零寫入"
+        revision_snapshot.write_bytes(snapshot_bytes + b"tampered")
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", revision_out["artifact"]]) == 2
+        assert (run_dir / "ledger.jsonl").read_bytes() == before_snapshot_record, "tampered snapshot 必須 fail-closed 且零寫入"
+        revision_snapshot.write_bytes(snapshot_bytes)
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", revision_out["artifact"]]) == 0
+        revision_ledger = ledger._ledger(run_dir)
+        revision_seat = revision_ledger[-1]
+        assert not ledger._v2_seat_problems(run_dir, revision_ledger[0], [revision_seat])
+        revision_snapshot.write_bytes(snapshot_bytes + b"tampered-after-record")
+        assert any("snapshot" in problem and ("bytes/digest" in problem or "缺失" in problem)
+                   for problem in ledger._v2_seat_problems(run_dir, revision_ledger[0], [revision_seat])), \
+            "已登記 direct-seat 的後續 ledger check 也須抓到快照變更"
+        revision_snapshot.write_bytes(snapshot_bytes)
+        invalid_revisions = (
+            revision_spec[:-64] + ("0" * 64),
+            f"{'0' * len(commit)}/revision-evidence.md#{hashlib.sha256(revision_bytes).hexdigest()}",
+            f"{commit}/missing-evidence.md#{hashlib.sha256(revision_bytes).hexdigest()}",
+        )
+        for invalid_revision in invalid_revisions:
+            try:
+                run(P(["run", *base, "--profile", "school-agent", "--kind", "drift", "--stage", "design",
+                       "--prompt-file", str(prompt), "--evidence-revision", invalid_revision]),
+                    agent=lambda *_: (_ for _ in ()).throw(AssertionError("bad revision must fail before dispatch")))
+                raise AssertionError("missing commit/path or wrong Git blob SHA must be rejected before dispatch")
+            except SystemExit as exc:
+                assert "Git evidence revision" in str(exc)
         old_admission = Path(led[0]["admission_artifact"])
         original_bytes = old_admission.read_bytes()
         refresh = admit(P(["admit", "--cwd", str(project), "--run-id", led[0]["run_id"], "--policy-digest", digest,
