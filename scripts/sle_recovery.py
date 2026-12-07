@@ -25,6 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCHEMA = "sle-recovery/v1"
 MAX_OWNER_RETRIES = 3
+MAX_ACTION_TIMEOUT_S = 60
 REGISTRY_VERSION = 1
 
 # Each registered candidate is surfaced in every closure receipt, including
@@ -1568,8 +1569,11 @@ def _execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
 
 def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
     """Keep expected journal and policy failures machine-readable at the public boundary."""
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        return {"status": "CALLER_ERROR", "failure_class": "CALLER_ERROR",
+                "reason": "recovery action timeout must be a positive integer"}
     try:
-        return _execute(cwd, run_id, action_obj, timeout)
+        return _execute(cwd, run_id, action_obj, min(timeout, MAX_ACTION_TIMEOUT_S))
     except RecoveryBusy as exc:
         return {"status": "TRANSIENT", "failure_class": "TRANSIENT", "reason": str(exc),
                 "retry_after_seconds": 2, "retry_action": action_obj}
@@ -1863,10 +1867,15 @@ def self_check():
         policy_before_execute = policy_snapshot
         try:
             globals()["policy_snapshot"] = lambda *_: ({}, "policy")
+            import sle_policy
             replay_result = web_status_next({"dispatches": [{"dispatch_id": "web-0002", "provider": "chatgpt",
                 "state": "unsettled", "settlement_pending": True, "replay_available": True, "ack_pending": False}]},
                 "web-0002", cwd, "policy", "snapshot", "r")
             assert replay_result["status"] == "ACTION_AVAILABLE" and replay_result["action"]["type"] == "WEB_COLLECT_REPLAY"
+            with unittest.mock.patch("sle_policy._run_resource_events", return_value=([], ["authorization-hard-pause"])), unittest.mock.patch("subprocess.run") as blocked_owner:
+                hard_blocked = execute(cwd, "r", replay_result["action"])
+            assert hard_blocked["status"] == "HARD_BLOCK" and blocked_owner.call_count == 0, \
+                "a policy hard pause must block Web owner execution before any subprocess call"
             invalid_owner_status = {"outcome": "STATUS", "dispatches": [{"dispatch_id": "web-0002", "provider": "chatgpt",
                 "state": "unsettled", "settlement_pending": True, "replay_available": True, "ack_pending": False}]}
             def owner_call(argv, **_kwargs):
@@ -2035,6 +2044,20 @@ def self_check():
             assert repeated_timeout["status"] == "REPLAYED" and readonly_timeout.call_count == 1, \
                 "read-only timeout is recorded as transient, never unresolved external effect or unbounded same-action retry"
             corrupt_path.unlink()
+            stale_action = {**replan_action, "policy_digest": "stale-policy", "action_id": ""}
+            stale_action["action_id"] = digest({k: v for k, v in stale_action.items() if k != "action_id"})
+            with unittest.mock.patch(__name__ + ".policy_snapshot", return_value=({}, "policy")), unittest.mock.patch("subprocess.run") as stale_owner:
+                stale_result = execute(cwd, "r", stale_action)
+            assert stale_result["status"] == "STALE_POLICY" and stale_owner.call_count == 0
+            with unittest.mock.patch(__name__ + ".policy_snapshot", return_value=({}, "policy")), unittest.mock.patch("subprocess.run") as invalid_timeout_owner:
+                invalid_timeout = execute(cwd, "r", replan_action, timeout=0)
+            assert invalid_timeout["status"] == "CALLER_ERROR" and invalid_timeout_owner.call_count == 0
+            timeout_probe = {**replan_action, "timeout_probe": uuid.uuid4().hex, "action_id": ""}
+            timeout_probe["action_id"] = digest({k: v for k, v in timeout_probe.items() if k != "action_id"})
+            with unittest.mock.patch(__name__ + ".policy_snapshot", return_value=({}, "policy")), unittest.mock.patch(
+                    "subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as bounded_owner:
+                bounded = execute(cwd, "r", timeout_probe, timeout=MAX_ACTION_TIMEOUT_S + 10)
+            assert bounded["status"] == "DONE" and bounded_owner.call_args.kwargs["timeout"] == MAX_ACTION_TIMEOUT_S
         finally:
             globals()["policy_snapshot"] = policy_before_probe_cases
         active_start = {"event_id": "merged-active-start", "status": "dispatch_start", "arm": "chatgpt",
@@ -2334,10 +2357,18 @@ def self_check():
             import sle_policy
             (cwd / ".rsx").mkdir(exist_ok=True)
             locked = sle_policy.lock(cwd, "r")
-            host_action = next(item for item in sle_policy.dispatch_plan(locked["policy"], "plan", "codex",
-                capability_receipt=None, probe_attempt=1)["actions"] if item["type"] == "HOST_TOOL_PROBE")
-            host_action.update(target_ids=["r"], policy_run_id="r", policy_digest=locked["sha"])
-            host_action["action_id"] = digest({k: v for k, v in host_action.items() if k != "action_id"})
+            class PolicyOutput(io.StringIO):
+                def reconfigure(self, **_kwargs):
+                    pass
+            policy_output = PolicyOutput()
+            with unittest.mock.patch.dict(os.environ, {"SLE_POLICY_STATIC_RESOURCES": "1"}), contextlib.redirect_stdout(policy_output):
+                assert sle_policy.main(["dispatch-plan", "--stage", "plan", "--host", "codex",
+                                        "--cwd", str(cwd), "--run-id", "r"]) == 0
+            policy_plan = json.loads(policy_output.getvalue())
+            host_action = next(item for item in policy_plan["actions"] if item["type"] == "HOST_TOOL_PROBE")
+            assert host_action["target_ids"] == ["r"] and host_action["policy_run_id"] == "r" \
+                and host_action["policy_digest"] == locked["sha"], \
+                "the normal Policy CLI must emit a locked-run-bound host probe action"
             pause_log = cwd / ".rsx" / "run" / "council" / "log.codex.jsonl"
             pause_log.parent.mkdir(parents=True, exist_ok=True)
             pause_log.write_text(json.dumps({"policy_run_id": "r", "command": "review", "status": "pause"}) + "\n",

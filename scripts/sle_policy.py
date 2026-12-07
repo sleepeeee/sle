@@ -831,7 +831,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
                       "invalid_redispatch": c["retry"]["invalid_redispatch"],
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
-                      "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or subagent_status == "unavailable" else
+                      "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or subagent_status == "unavailable" or capability.get("declared_available") is False else
                                    c["seats"][p]["fallback"] if subagent_status == "available" else "unknown"),
                       "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
                                         "host tool capability is unknown; run the listed HOST_TOOL_PROBE before fallback" if subagent_status == "unknown" and not c["seats"][p]["required"] else
@@ -864,7 +864,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         dispatch_status = "pause-no-eligible-resource"
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
-    if subagent_status == "unknown" and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
+    if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
                                                and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS):
         probe = {"schema": "sle-recovery-action/v1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
                  "host": host, "capability": "subagent", "tool": capability.get("tool"),
@@ -889,6 +889,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
                                        "UNRESOLVED_EXTERNAL_EFFECT" if probe_attempt == "unresolved" else
+                                       "DECLARED_UNAVAILABLE" if capability.get("declared_available") is False else
                                        "PROBE_REQUIRED" if any(item.get("type") == "HOST_TOOL_PROBE" for item in actions) else
                                        "OBSERVED" if subagent_status != "unknown" else
                                        "UNVERIFIED" if not probe_supported else
@@ -1349,13 +1350,17 @@ def self_check() -> int:
         assert codex_with_tool["capabilities"]["subagent"]["declared_available"] is True
         assert codex_with_tool["capability_probe_state"] == "PROBE_REQUIRED" and codex_with_tool["actions"][0]["type"] == "HOST_TOOL_PROBE"
         assert dispatch_plan(pol, "ship", "codex", healthy_resources)["web"]["chatgpt"]["fallback"] == "unknown"
-        assert dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)["web"]["chatgpt"]["fallback"] == "unknown"
+        negative_declaration = dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)
+        assert negative_declaration["web"]["chatgpt"]["fallback"] == "absent"
+        assert negative_declaration["capability_probe_state"] == "DECLARED_UNAVAILABLE" and not negative_declaration["actions"]
         fresh_unavailable = {"host": "codex", "capability": "subagent", "status": "unavailable"}
         assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True,
                              capability_receipt=fresh_unavailable)["web"]["chatgpt"]["fallback"] == "absent", \
             "legacy positive flag must not override a fresh negative host receipt"
-        assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_unverified_host"]
-        assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_state"] == "UNVERIFIED"
+        for unverified_host in ("claude", "gemini", "agy"):
+            unverified = dispatch_plan(pol, "ship", unverified_host, healthy_resources)
+            assert unverified["capability_probe_unverified_host"] and unverified["capability_probe_state"] == "UNVERIFIED"
+            assert not unverified["actions"] and unverified["web"]["chatgpt"]["fallback"] == "unknown"
         assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)["capability_probe_state"] == "PROBE_REQUIRED"
         assert not dispatch_plan(pol, "ship", "claude", healthy_resources)["actions"], "unverified hosts must not get an executable probe"
         assert dispatch_plan(required_policy, "ship", "codex", healthy_resources, subagent_available=True)["web"]["chatgpt"]["fallback"] == "absent"
@@ -1473,8 +1478,8 @@ def self_check() -> int:
             and legacy_yes["capability_probe_state"] == "PROBE_REQUIRED" and legacy_yes["actions"][0]["type"] == "HOST_TOOL_PROBE"
         rc, legacy_no = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "legacy-run",
                             "--no-subagent-available", env=G)
-        assert rc == 0 and legacy_no["web"]["chatgpt"]["fallback"] == "unknown" \
-            and legacy_no["capability_probe_state"] == "PROBE_REQUIRED" and legacy_no["actions"][0]["type"] == "HOST_TOOL_PROBE"
+        assert rc == 0 and legacy_no["web"]["chatgpt"]["fallback"] == "absent" \
+            and legacy_no["capability_probe_state"] == "DECLARED_UNAVAILABLE" and not legacy_no["actions"]
         muse_policy = copy.deepcopy(required_policy)
         muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
         assert dispatch_plan(muse_policy, "muse", "claude", healthy_resources)["dispatch_status"] == "normal", \
