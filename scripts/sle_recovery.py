@@ -41,6 +41,10 @@ class RecoveryError(Exception):
     pass
 
 
+class RecoveryBusy(RecoveryError):
+    pass
+
+
 def canonical(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -210,17 +214,16 @@ def classify(row):
         exit_code = int(row.get("exit"))
     except (TypeError, ValueError):
         exit_code = None
-    if exit_code == 8 or phase == "PAUSE":
+    raw_status = str(row.get("status") or "").upper()
+    reason = str(row.get("reason") or row.get("error") or "").lower()
+    if exit_code == 8 or phase == "PAUSE" or raw_status in {
+            "BLOCKED", "PAUSED", "PAUSE", "GATE_PAUSED", "HARD_BLOCK", "DENIED", "ORPHAN_REAP_FAILED"} or any(
+            x in reason for x in ("authorization hard pause", "budget hard pause", "policy_gate_pause", "orphan_reap_failed")):
         return "HARD_BLOCK"
     outcome = str(row.get("outcome") or "").upper()
     status = outcome if outcome in {"INVALID", "INCOMPLETE", "WEAK", "OK_PARTIAL", "RETRY_LATER", "COOLDOWN", "RATE_LIMITED",
                                     "TIMEOUT", "TRANSPORT_ERROR", "UNAVAILABLE", "ERROR", "BLOCKED", "PAUSED", "HARD_BLOCK",
                                     "DENIED", "CALLER_ERROR", "BAD_ARGS", "INVALID_ARGUMENT", "PAUSE"} else str(row.get("status") or "").upper()
-    reason = str(row.get("reason") or row.get("error") or "").lower()
-    # Existing policy hard brakes dominate transport/review classifications.
-    if status in {"BLOCKED", "PAUSED", "PAUSE", "GATE_PAUSED", "HARD_BLOCK", "DENIED", "ORPHAN_REAP_FAILED"} or any(
-            x in reason for x in ("authorization", "budget", "hard pause", "required", "orphan_reap_failed")):
-        return "HARD_BLOCK"
     if status in {"INVALID", "INCOMPLETE", "WEAK", "OK_PARTIAL"}:
         return "REPLACEABLE" if status == "INVALID" else "LOCAL_UNRECOVERABLE"
     if status in {"RETRY_LATER", "COOLDOWN", "RATE_LIMITED", "RATE_LIMIT"}:
@@ -376,6 +379,8 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
     plans = []
     latest = {}
     for path, row in rows:
+        if str(row.get("status") or "").lower() in {"report60s", "arm_selfreport", "billing_telemetry", "telemetry", "progress"}:
+            continue
         # A merged Web dispatch can emit independent and cross-review rows under
         # one dispatch id; retain the latest row per run, component and phase.
         # Without a component label, keep each event rather than risk dropping a failure.
@@ -384,7 +389,10 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
         key = lifecycle_key(row) if run_key and component and row.get("dispatch_id") else (str(row.get("event_id")),)
         latest[key] = (path, row)
     for _path, row in latest.values():
-        if str(row.get("status") or "").lower() == "ok" and str(row.get("outcome") or "").upper() in {"COMPLETE", "OK", "PROCEED"}:
+        status = str(row.get("status") or "").lower()
+        if status in {"report60s", "arm_selfreport", "billing_telemetry", "telemetry", "progress"}:
+            continue
+        if status == "ok" and str(row.get("outcome") or "").upper() in {"", "COMPLETE", "OK", "PROCEED"}:
             continue
         event_id = row.get("event_id")
         if event_id:
@@ -435,7 +443,7 @@ def read_execution_state(path: Path):
     for key, item in state["actions"].items():
         row = {"action_key": key, "action_id": (item.get("action") or {}).get("action_id"),
                "type": (item.get("action") or {}).get("type"), "status": item.get("status")}
-        if row["status"] in {"INTENT", "RETRYABLE"}:
+        if row["status"] in {"INTENT", "TRANSIENT", "RETRYABLE", "IN_PROGRESS"}:
             pending.append(row)
         elif row["status"] == "UNRESOLVED_EXTERNAL_EFFECT":
             unresolved.append(row)
@@ -486,7 +494,8 @@ def reconcile_execution_state(cwd: Path, run_id: str):
                     reconciled.append(action_doc.get("action_id"))
         elif action_type == "WEB_COLLECT_REPLAY" and target_ids.get("dispatch_id"):
             try:
-                observed = watch(cwd, "web", str(target_ids["dispatch_id"]), time.time() + 10, 5)
+                observed = watch(cwd, "web", str(target_ids["dispatch_id"]), time.time() + 10, 5,
+                                 action_doc.get("policy_run_id"))
             except (OSError, ValueError, KeyError):
                 continue
             if observed.get("status") == "COMPLETED":
@@ -500,7 +509,7 @@ def journal_intent(path: Path, action_obj):
     lock = path.with_suffix(".lock")
     with file_lock(lock) as acquired:
         if not acquired:
-            raise RecoveryError("execution-state lock busy")
+            raise RecoveryBusy("execution-state lock busy")
         state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"schema": SCHEMA, "actions": {}}
         if (not isinstance(state, dict) or state.get("schema") != SCHEMA or not isinstance(state.get("actions"), dict)
                 or any(not isinstance(value, dict) for value in state["actions"].values())):
@@ -519,10 +528,39 @@ def journal_intent(path: Path, action_obj):
 def journal_finish(path: Path, key: str, status: str, result):
     with file_lock(path.with_suffix(".lock")) as acquired:
         if not acquired:
-            raise RecoveryError("execution-state lock busy")
+            raise RecoveryBusy("execution-state lock busy")
         state = json.loads(path.read_text(encoding="utf-8"))
         state["actions"][key].update({"status": status, "result": result, "updated_at": time.time()})
         atomic_json(path, state)
+
+
+def retry_epoch(result):
+    value = (result or {}).get("settlement", {}).get("retry_at")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def journal_retry(path: Path, key: str, action_obj):
+    """Reopen only an owner-declared cooldown retry, atomically and under the same action key."""
+    with file_lock(path.with_suffix(".lock")) as acquired:
+        if not acquired:
+            return False, None
+        state = json.loads(path.read_text(encoding="utf-8"))
+        item = state.get("actions", {}).get(key)
+        if not isinstance(item, dict) or item.get("status") not in {"TRANSIENT", "RETRYABLE"}:
+            return False, item
+        retry_at = retry_epoch(item.get("result"))
+        if retry_at is None or retry_at > time.time():
+            return False, item
+        item.update({"status": "INTENT", "action": action_obj, "updated_at": time.time()})
+        atomic_json(path, state)
+        return True, item
 
 
 def collected_result(proc, dispatch_id):
@@ -534,8 +572,9 @@ def collected_result(proc, dispatch_id):
     if not isinstance(doc, dict) or doc.get("dispatch_id") != dispatch_id:
         return "OWNER_FAILED", {"reason": "collect replay result is missing or bound to another dispatch"}
     outcome = str(doc.get("outcome") or "").upper()
-    if outcome == "PENDING":
-        return "RETRYABLE", {"owner_outcome": outcome, "retry_at": doc.get("retry_at"), "result": doc}
+    if outcome in {"PENDING", "RETRY_LATER", "COOLDOWN", "RATE_LIMITED"}:
+        return ("TRANSIENT" if doc.get("retry_at") else "IN_PROGRESS"), {
+            "owner_outcome": outcome, "retry_at": doc.get("retry_at"), "result": doc}
     if outcome in {"HUMAN_INPUT", "HUMAN_ACK_REQUIRED", "ACK_PENDING"}:
         return "HUMAN_ACK_REQUIRED", {"owner_outcome": outcome, "result": doc}
     if outcome == "RESULT_LOST":
@@ -556,8 +595,8 @@ def prepare_host_action(cwd: Path, run_id: str, action_obj):
     key, previous, fresh = journal_intent(path, action_obj)
     if not fresh:
         if previous.get("status") == "INTENT":
-            journal_finish(path, key, "UNRESOLVED_EXTERNAL_EFFECT", {"reason": "prior host invocation has no receipt; do not replay"})
-            return {"status": "UNRESOLVED_EXTERNAL_EFFECT", "action_key": key}
+            return {"status": "IN_PROGRESS", "action_key": key,
+                    "reason": "host action already reserved; reconcile its receipt before another probe"}
         return {"status": "REPLAYED", "action_key": key, "recorded_status": previous.get("status"), "result": previous.get("result")}
     return {"status": "HOST_TOOL_REQUIRED", "action_key": key, "action": action_obj}
 
@@ -632,10 +671,11 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
                              if item.get("type") == "HOST_TOOL_PROBE"), None)
             if not expected:
                 prior = read_execution_state(state_path(cwd, run_id))
-                if any(item.get("action_id") == action_obj.get("action_id")
-                       for item in prior.get("pending", []) + prior.get("unresolved", [])):
-                    return {"status": "UNRESOLVED_EXTERNAL_EFFECT", "action_id": action_obj["action_id"],
-                            "reason": "prior host invocation has no receipt; do not replay"}
+                existing = next((item for item in prior.get("pending", []) + prior.get("unresolved", [])
+                                 if item.get("action_id") == action_obj.get("action_id")), None)
+                if existing:
+                    return {"status": "IN_PROGRESS" if existing.get("status") == "INTENT" else "UNRESOLVED_EXTERNAL_EFFECT",
+                            "action_id": action_obj["action_id"], "reason": "prior host action has no receipt; reconcile before retry"}
                 return {"status": "DENIED", "reason": "current Policy no longer permits a host capability probe"}
             expected.update(target_ids=[run_id], policy_run_id=run_id, policy_digest=policy["sha"])
             expected["action_id"] = digest({k: v for k, v in expected.items() if k != "action_id"})
@@ -650,10 +690,12 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
                 unresolved = next((item for item in prior.get("unresolved", []) + prior.get("pending", [])
                                    if item.get("action_id") == action_obj.get("action_id")), None)
                 if unresolved:
-                    return {"status": "UNRESOLVED_EXTERNAL_EFFECT", "action_id": action_obj["action_id"],
-                            "reason": "prior host invocation has no receipt; do not replay"}
+                    return {"status": "IN_PROGRESS" if unresolved.get("status") == "INTENT" else "UNRESOLVED_EXTERNAL_EFFECT",
+                            "action_id": action_obj["action_id"], "reason": "prior host action has no receipt; reconcile before retry"}
                 return {"status": "DENIED", "reason": "host probe attempt is stale, out of order, or over the two-attempt limit"}
             return prepare_host_action(cwd, run_id, action_obj)
+        except RecoveryBusy as exc:
+            return {"status": "TRANSIENT", "reason": str(exc)}
         except (json.JSONDecodeError, RecoveryError):
             return {"status": "STATE_CORRUPT", "reason": "persistent action journal is unreadable"}
     if action_obj.get("owner") == "host-adapter":
@@ -694,6 +736,8 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         path = state_path(cwd, run_id)
         try:
             key, previous, fresh = journal_intent(path, action_obj)
+        except RecoveryBusy as exc:
+            return {"status": "TRANSIENT", "reason": str(exc)}
         except (json.JSONDecodeError, RecoveryError):
             return {"status": "STATE_CORRUPT", "reason": "persistent action journal is unreadable"}
         if not fresh:
@@ -751,15 +795,25 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         path = state_path(cwd, run_id)
         try:
             key, previous, fresh = journal_intent(path, action_obj)
+        except RecoveryBusy as exc:
+            return {"status": "TRANSIENT", "reason": str(exc)}
         except RecoveryError:
             return {"status": "STATE_CORRUPT", "reason": "persistent action journal is invalid"}
         if not fresh:
-            return {"status": "UNRESOLVED_EXTERNAL_EFFECT" if previous.get("status") == "INTENT" else "REPLAYED",
-                    "action_key": key, "recorded_status": previous.get("status")}
+            if previous.get("status") in {"TRANSIENT", "RETRYABLE"}:
+                retried, current = journal_retry(path, key, action_obj)
+                if not retried:
+                    retry_at = retry_epoch((current or {}).get("result"))
+                    return {"status": "TRANSIENT" if retry_at else "IN_PROGRESS", "action_key": key,
+                            "recorded_status": (current or {}).get("status"), "retry_at": retry_at}
+                fresh = True
+            else:
+                return {"status": "UNRESOLVED_EXTERNAL_EFFECT" if previous.get("status") == "INTENT" else "REPLAYED",
+                        "action_key": key, "recorded_status": previous.get("status"), "result": previous.get("result")}
         try:
             proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=min(timeout, 60), check=False, shell=False)
             result = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
-            status, settlement = collected_result(proc, str(dispatch_id)) if proc.returncode == 0 else ("OWNER_FAILED", {})
+            status, settlement = collected_result(proc, str(dispatch_id))
             result["settlement"] = settlement
             journal_finish(path, key, status, result)
             return {"status": status, "action_key": key, "result": result}
@@ -789,6 +843,8 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         path = state_path(cwd, run_id)
         try:
             key, previous, fresh = journal_intent(path, action_obj)
+        except RecoveryBusy as exc:
+            return {"status": "TRANSIENT", "reason": str(exc)}
         except (json.JSONDecodeError, RecoveryError):
             return {"status": "STATE_CORRUPT", "reason": "persistent action journal is unreadable"}
         if not fresh:
@@ -896,11 +952,22 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
             observed = json.loads(proc.stdout)
         except (ValueError, TypeError):
             return {**result, "status": "UNKNOWN", "reason": "status owner returned non-JSON output"}
-        if target_type == "council" and observed.get("status") == "missing":
-            next_action = web_status_action(cwd, target_id, observed, run_id)
-            if next_action:
-                result.update(status="CALLER_ERROR", reason="Web dispatch was sent to the Council waiter",
-                              next_action=next_action, actions=[next_action])
+        if target_type == "council":
+            council_status = str(observed.get("status") or "").lower()
+            if council_status == "missing":
+                next_action = web_status_action(cwd, target_id, observed, run_id)
+                if next_action:
+                    result.update(status="CALLER_ERROR", reason="Web dispatch was sent to the Council waiter",
+                                  next_action=next_action, actions=[next_action])
+            elif observed.get("terminal"):
+                failure_class = classify({"status": council_status, "phase": observed.get("phase"),
+                                          "exit": observed.get("exit"), "reason": observed.get("blocked_reason")})
+                result.update(status="COMPLETED" if council_status in {"ok", "complete", "proceed"} else failure_class,
+                              terminal_status=council_status.upper(), failure_class=failure_class)
+            elif council_status in {"active", "running", "pending", "in_progress"}:
+                result.update(status="IN_PROGRESS")
+            else:
+                result.update(status="UNKNOWN", reason="Council status does not establish a terminal or active dispatch state")
         elif target_type == "web":
             rows = observed.get("dispatches", [])
             if any(row.get("dispatch_id") == target_id for row in rows):
@@ -938,7 +1005,7 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
         result["observed_at_epoch"] = time.time()
         return result
     except subprocess.TimeoutExpired:
-        return {"schema": SCHEMA, "operation": "watch", "status": "PROBE_TIMEOUT", "target_id": target_id,
+        return {"schema": SCHEMA, "operation": "watch", "status": "OBSERVATION_TIMEOUT", "target_id": target_id,
                 "read_only": True, "timeout_s": probe_timeout}
 
 
@@ -949,6 +1016,10 @@ def self_check():
     row = {"event_id": "x", "status": "weak", "outcome": "INVALID", "reason": "complete_without_contracts_read,review_score_invalid",
            "arm": "chatgpt", "dispatch_id": "d", "command": "review", "policy_run_id": "r"}
     assert classify(row) == "REPLACEABLE", "authoritative INVALID outcome must override the transport weak status"
+    assert classify({"status": "blocked", "outcome": "INVALID"}) == "HARD_BLOCK", \
+        "raw policy hard brakes dominate contradictory review outcome fields"
+    assert classify({"status": "transport_fail", "reason": "missing_required_field"}) == "RETRYABLE", \
+        "a generic required-field diagnostic is not a policy hard brake"
     assert classify(row) == "REPLACEABLE"
     assert classify({"status": "RETRY_LATER"}) == "TRANSIENT"
     assert classify({"status": "rate_limit"}) == "TRANSIENT"
@@ -970,9 +1041,13 @@ def self_check():
                            "d", Path("."), "p", "i")["status"] == "IN_PROGRESS"
     assert web_status_next({"dispatches": [{"dispatch_id": "d", "state": "finished:ok"}]},
                            "d", Path("."), "p", "i")["terminal_status"] == "OK"
-    assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"PENDING","dispatch_id":"d","retry_at":123}', ""), "d")[0] == "RETRYABLE"
+    assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"PENDING","dispatch_id":"d","retry_at":123}', ""), "d")[0] == "TRANSIENT"
+    assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"PENDING","dispatch_id":"d"}', ""), "d")[0] == "IN_PROGRESS"
+    assert collected_result(subprocess.CompletedProcess([], 1, '{"outcome":"RETRY_LATER","dispatch_id":"d","retry_at":123}', ""), "d")[0] == "TRANSIENT"
     assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"COMPLETE","dispatch_id":"other"}', ""), "d")[0] == "OWNER_FAILED"
     assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"COMPLETE","dispatch_id":"d"}', ""), "d")[0] == "DONE"
+    assert collected_result(subprocess.CompletedProcess([], 1, '{"outcome":"INVALID","dispatch_id":"d"}', "validation failed"), "d")[0] == "DONE", \
+        "valid terminal Web payloads settle even when the owner uses nonzero for invalid review content"
     with tempfile.TemporaryDirectory() as td:
         executable_types = {name for name, meta in ACTION_REGISTRY.items() if "script" in meta}
         assert executable_types == {"READ_WEB_STATUS", "READ_GEMINI_WEB_STATUS", "READ_COUNCIL_STATUS", "REPLAN_DISPATCH",
@@ -996,6 +1071,16 @@ def self_check():
             globals()["policy_snapshot"] = policy_before_watch
         assert wrong["status"] == "CALLER_ERROR" and wrong["next_action"]["type"] == "READ_WEB_STATUS"
         assert wrong_gemini["actions"][0]["type"] == "READ_GEMINI_WEB_STATUS"
+        with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0,
+                '{"dispatch_id":"cli-done","status":"ok","terminal":true}', "")):
+            cli_done = watch(cwd, "council", "cli-done", time.time() + 10, 1)
+        with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0,
+                '{"dispatch_id":"cli-live","status":"active","terminal":false}', "")):
+            cli_live = watch(cwd, "council", "cli-live", time.time() + 10, 1)
+        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("wait_council", 1)):
+            cli_timeout = watch(cwd, "council", "cli-timeout", time.time() + 10, 1)
+        assert cli_done["status"] == "COMPLETED" and cli_live["status"] == "IN_PROGRESS"
+        assert cli_timeout["status"] == "OBSERVATION_TIMEOUT"
         policy_before_execute = policy_snapshot
         try:
             globals()["policy_snapshot"] = lambda *_: ({}, "policy")
@@ -1003,6 +1088,20 @@ def self_check():
                 "state": "finished:ok", "replay_available": True, "ack_pending": False}]},
                 "web-2", cwd, "policy", "snapshot", "r")
             assert replay_result["status"] == "ACTION_AVAILABLE" and replay_result["action"]["type"] == "WEB_COLLECT_REPLAY"
+            invalid_owner_status = {"outcome": "STATUS", "dispatches": [{"dispatch_id": "web-2", "provider": "chatgpt",
+                "state": "finished:ok", "replay_available": True, "ack_pending": False}]}
+            owner_calls = iter([
+                subprocess.CompletedProcess([], 0, json.dumps(invalid_owner_status), ""),
+                subprocess.CompletedProcess([], 1, '{"dispatch_id":"web-2","outcome":"INVALID"}', "invalid review payload"),
+                subprocess.CompletedProcess([], 0, json.dumps(invalid_owner_status), ""),
+            ])
+            with unittest.mock.patch("subprocess.run", side_effect=lambda *args, **kwargs: next(owner_calls)) as owner_mock:
+                collected = execute(cwd, "r", replay_result["action"])
+                replayed_collect = execute(cwd, "r", replay_result["action"])
+            assert collected["status"] == "DONE" and collected["result"]["settlement"]["owner_outcome"] == "INVALID", \
+                "collect exit status cannot discard a structured terminal result or count invalid review content as a valid seat"
+            assert owner_mock.call_count == 3 and replayed_collect["result"] == collected["result"], \
+                "replayed action returns its saved payload without re-running the collect operation"
             with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, '{"outcome":"STATUS"}', "")):
                 assert execute(cwd, "watch-r", wrong["next_action"])["status"] == "DONE"
                 assert execute(cwd, "watch-r", wrong_gemini["actions"][0])["status"] == "DONE"
@@ -1031,6 +1130,16 @@ def self_check():
         master.write_text(log.read_text(encoding="utf-8"), encoding="utf-8")
         duplicate_rows, duplicate_errors = events_for_run(cwd, "r")
         assert not duplicate_errors and len(duplicate_rows) == 1, "master/arm mirror rows must deduplicate by identical event ID"
+        state_fixture = state_path(cwd, "retry-fixture")
+        retry_action = action("WEB_COLLECT_REPLAY", "chatgpt_seat", {"dispatch_id": "retry-fixture"},
+            [sys.executable, str(HERE / "chatgpt_seat.py"), "collect", "--cwd", str(cwd), "--dispatch-id", "retry-fixture", "--replay"],
+            [], "p", "i", "retry-fixture")
+        retry_key, _, _ = journal_intent(state_fixture, retry_action)
+        future = time.time() + 60
+        journal_finish(state_fixture, retry_key, "TRANSIENT", {"settlement": {"retry_at": future}})
+        assert not journal_retry(state_fixture, retry_key, retry_action)[0], "cooldown prevents early replay"
+        journal_finish(state_fixture, retry_key, "TRANSIENT", {"settlement": {"retry_at": time.time() - 1}})
+        assert journal_retry(state_fixture, retry_key, retry_action)[0], "owner-declared expired cooldown permits one bounded retry"
         started = "2026-12-07T10:00:00+00:00"
         lifecycle = [
             {"event_id": "web-start", "ts": "2026-12-07T10:00:00.000001+00:00", "started": started,
@@ -1049,6 +1158,26 @@ def self_check():
             globals()["policy_snapshot"] = real_policy_snapshot
         assert [p["source"]["row"]["event_id"] for p in replayed["event_plans"]] == ["web-invalid-terminal"], \
             "finished_at/lifecycle ordering must retain INVALID over reverse-ts dispatch_start"
+        telemetry_and_cli = [
+            {"event_id": "cli-success-no-outcome", "ts": "2026-12-07T10:04:00+00:00", "status": "ok",
+             "arm": "claude", "dispatch_id": "cli-done", "command": "review", "policy_run_id": "r"},
+            {"event_id": "late-report", "ts": "2026-12-07T10:05:00+00:00", "status": "report60s",
+             "arm": "claude", "dispatch_id": "cli-done", "command": "review", "policy_run_id": "r"},
+            {"event_id": "real-cli-failure", "ts": "2026-12-07T10:01:00+00:00", "status": "transport_fail",
+             "arm": "gemini", "dispatch_id": "cli-fail", "command": "review", "policy_run_id": "r"},
+            {"event_id": "late-selfreport", "ts": "2026-12-07T10:06:00+00:00", "status": "arm_selfreport",
+             "arm": "gemini", "dispatch_id": "cli-fail", "command": "review", "policy_run_id": "r"},
+        ]
+        log.write_text("\n".join(json.dumps(item) for item in telemetry_and_cli) + "\n", encoding="utf-8")
+        master.write_text(log.read_text(encoding="utf-8"), encoding="utf-8")
+        real_policy_snapshot = policy_snapshot
+        try:
+            globals()["policy_snapshot"] = lambda *_: ({}, "policy")
+            telemetry_resume = resume(cwd, Path("r"), ["r"])
+        finally:
+            globals()["policy_snapshot"] = real_policy_snapshot
+        assert {p["source"]["row"]["event_id"] for p in telemetry_resume["event_plans"]} == {"real-cli-failure"}, \
+            "telemetry cannot overwrite a completed CLI result or mask an earlier failure"
         log.write_text(json.dumps(row) + "\n", encoding="utf-8")
         master.unlink()
         # Plan reads logs only and does not alter any source bytes.
@@ -1099,6 +1228,8 @@ def self_check():
                                    "--action-id", cli_action["action_id"]])
             assert cli_rc == 0 and json.loads(captured.getvalue())["status"] == "DONE", \
                 "resume top-level action must execute through the actual CLI path"
+            assert execute(cwd, "other-run", cli_action)["status"] == "CALLER_ERROR", \
+                "an action envelope cannot be replayed into another run's execution state"
             assert resumed["ledger_gap_action"]["argv"][2:3] == ["gap-plan"]
             assert resumed["ledger_gap_action"]["schema"] == "sle-recovery-action/v1"
             gap_action = resumed["ledger_gap_action"]
@@ -1138,13 +1269,27 @@ def self_check():
             log.write_text(json.dumps(blocked_log) + "\n", encoding="utf-8")
             blocked_resume = resume(cwd, Path("r"), ["r"])
             assert blocked_resume["closure"] == "EVENTS_BLOCKED", blocked_resume["closure"]
+            local_and_live = [
+                {"event_id": "local-incomplete", "status": "incomplete", "outcome": "INCOMPLETE", "arm": "chatgpt",
+                 "dispatch_id": "local-route", "command": "review", "policy_run_id": "r"},
+                {"event_id": "other-retryable", "status": "transport_fail", "arm": "gemini", "dispatch_id": "other-route",
+                 "command": "review", "policy_run_id": "r"},
+            ]
+            log.write_text("\n".join(json.dumps(item) for item in local_and_live) + "\n", encoding="utf-8")
+            local_resume = resume(cwd, Path("r"), ["r"])
+            assert local_resume["closure"] != "EVENTS_BLOCKED" and any(
+                action_doc["type"] == "REPLAN_DISPATCH" and action_doc["target_ids"]["event_id"] == "other-retryable"
+                for action_doc in local_resume["actions"]), \
+                "a route-local INCOMPLETE must not hide an independent route with policy replan available"
             collect_action = action("WEB_COLLECT_REPLAY", "chatgpt_seat", {"dispatch_id": "web-crash"},
                 [sys.executable, str(HERE / "chatgpt_seat.py"), "collect", "--cwd", str(cwd), "--dispatch-id", "web-crash", "--replay"],
                 [], "p", "i", "crash-run")
             collect_path = state_path(cwd, "crash-run")
             collect_key, _, _ = journal_intent(collect_path, collect_action)
-            with unittest.mock.patch(__name__ + ".watch", return_value={"status": "COMPLETED"}):
+            with unittest.mock.patch(__name__ + ".watch", return_value={"status": "COMPLETED"}) as watch_mock:
                 reconciled = reconcile_execution_state(cwd, "crash-run")
+                assert watch_mock.call_args.args[2] == "web-crash" and watch_mock.call_args.args[5] == "crash-run", \
+                    "Web intent reconciliation must query the named dispatch under its locked policy run"
             assert reconciled["unresolved"], "owner terminal status alone cannot prove the replay payload reached the caller"
             collect_state = json.loads(collect_path.read_text(encoding="utf-8"))
             assert collect_state["actions"][collect_key]["status"] == "UNRESOLVED_EXTERNAL_EFFECT"
@@ -1205,7 +1350,13 @@ def self_check():
             host_action["action_id"] = digest({k: v for k, v in host_action.items() if k != "action_id"})
             prepared = execute(cwd, "r", host_action)
             assert prepared["status"] == "HOST_TOOL_REQUIRED" and prepared["action_key"]
-            assert execute(cwd, "r", host_action)["status"] == "UNRESOLVED_EXTERNAL_EFFECT"
+            duplicate_host = execute(cwd, "r", host_action)
+            assert duplicate_host["status"] == "IN_PROGRESS", duplicate_host
+            host_state = json.loads(state_path(cwd, "r").read_text(encoding="utf-8"))
+            host_item = next(item for item in host_state["actions"].values()
+                             if item["action"].get("action_id") == host_action["action_id"])
+            assert host_item["status"] == "INTENT", \
+                "duplicate host probe must not convert a live intent into a false unresolved failure"
             host_action2 = {**host_action, "target_ids": ["r", "second"]}
             host_action2["action_id"] = digest({k: v for k, v in host_action2.items() if k != "action_id"})
             assert execute(cwd, "r", host_action2)["status"] == "CALLER_ERROR"
