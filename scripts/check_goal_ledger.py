@@ -1956,6 +1956,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
     ok, report = check(run, cwd)
     lines = report.splitlines()
     blockers = [line.removeprefix("阻擋：") for line in lines if line.startswith("阻擋：")]
+    blockers.extend(line[line.index("正式放行仍缺"):] for line in lines if "正式放行仍缺" in line)
     if not blockers and not ok:
         blockers = [line.removeprefix("LEDGER FAIL ") for line in lines if line.strip()]
     actions = [{
@@ -1980,13 +1981,15 @@ def gap_plan(run: Path, cwd: Path) -> dict:
             "side_effect": False,
             "preconditions": ["v2 run has started and is not frozen"],
         })
+    exploratory_only = bool(ok and "正式放行仍缺" in report)
     return {
         "schema": "sle-ledger-gap-plan/v1",
         "scope": {"run": str(run.resolve()), "project": str(cwd.resolve())},
-        "status": "PASS" if ok else "GAPS",
+        "status": "EXPLORATORY_PASS" if exploratory_only else "PASS" if ok else "GAPS",
+        "formal_status": "GAPS" if exploratory_only or not ok else "PASS",
         "blockers": blockers,
         "actions": actions,
-        "closure": "UNKNOWN" if not ok else "CLOSED",
+        "closure": "FORMAL_GAPS" if exploratory_only else "UNKNOWN" if not ok else "CLOSED",
         "ledger_mutated": False,
         "note": "席位資格與補位由既有 Policy/Direct Seat admission 判定；缺少上下文時不推論為沒有合法路徑。",
     }
@@ -5428,6 +5431,10 @@ def _self_check() -> int:
             assert not any(a["owner"] == "direct_seat" for a in plan_doc["actions"]), \
                 "new admission artifacts cannot repair the start-anchored v2 admission"
             assert ledger_file.read_bytes() == before_bytes
+            check = lambda _run, _cwd: (True, "LEDGER PASS（探索層：本結果不構成正式放行；正式放行仍缺 2 項）")
+            exploratory = gap_plan(ledger_run, root)
+            assert exploratory["status"] == "EXPLORATORY_PASS" and exploratory["formal_status"] == "GAPS"
+            assert exploratory["closure"] == "FORMAL_GAPS" and exploratory["blockers"]
     finally:
         check = before_check
     print("check_goal_ledger self-check：全部情境通過")

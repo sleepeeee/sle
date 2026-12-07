@@ -118,9 +118,15 @@ def capability_probe_attempt(cwd: str | Path, run_id: str | None, host: str, cap
         return None
     completed_probes = 0
     for row in state["actions"].values():
-        if not isinstance(row, dict) or row.get("status") != "RECEIPTED":
+        if not isinstance(row, dict):
             continue
         result, action_doc = row.get("result"), row.get("action")
+        if (isinstance(action_doc, dict) and action_doc.get("type") == "HOST_TOOL_PROBE"
+                and action_doc.get("host") == host and action_doc.get("capability") == capability
+                and row.get("status") in {"INTENT", "UNRESOLVED_EXTERNAL_EFFECT"}):
+            return None
+        if row.get("status") != "RECEIPTED":
+            continue
         if (isinstance(result, dict) and isinstance(action_doc, dict)
                 and result.get("status") in {"available", "unavailable", "failed"}
                 and action_doc.get("type") == "HOST_TOOL_PROBE" and action_doc.get("host") == host
@@ -1323,6 +1329,12 @@ def self_check() -> int:
             assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") is None
             exhausted = dispatch_plan(pol, "review", "codex", {"cli": {}, "web": {}}, probe_attempt=None)
             assert exhausted["capability_probe_exhausted"] and not exhausted["actions"]
+            unresolved_state = {"schema": "sle-recovery/v1", "actions": {"in-flight": {
+                "status": "UNRESOLVED_EXTERNAL_EFFECT", "action": {"type": "HOST_TOOL_PROBE",
+                "host": "codex", "capability": "subagent"}}}}
+            (receipt_root.parent / "execution-state.json").write_text(json.dumps(unresolved_state), encoding="utf-8")
+            assert capability_probe_attempt(cap_cwd, rid, "codex", "subagent") is None, \
+                "uncertain host-tool calls must not open a parallel probe attempt"
         rc, _ = cli("lock", *C, "--run-id", "caprun", "--host", "codex", "--stage", "plan", env=G)
         assert rc == 0, "capability receipt requires a locked run"
         rc, plan_before_probe = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun", env=G)
