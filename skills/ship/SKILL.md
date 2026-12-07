@@ -9,6 +9,8 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 > **Git 動作一律先問政策**：commit／push／archive 前跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action <commit|push|archive> --cwd <cwd>`（審查快照推送加 `--purpose snapshot`；autopilot 加 `--workflow autopilot`；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。autopilot 期間第 1–4 步照做，第 5、6、7 步只在 `git-check` 放行時才做，細則見 [autopilot](../autopilot/SKILL.md)。
 
+發現新未知可回 Explore 或使用已授權 probe；不因此更改凍結判準、核准 scope、既有 gate 或正式歸檔資格。交付用 [呈現契約](../explore/references/presentation.md) 使結果與限制可理解。
+
 ## 中心思想
 
 1. **別的模型看過才算做完。** 自己讀自己剛寫的程式，抓不到自己當初想錯的那個點；第 2、3 步不能默默略過，真判斷不適用就明說哪步、為什麼，讓使用者決定。

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "tech",
+    "name": "sle-tech",
+    "description": "技術與官方文件調查，現成工具及 prior art"
+  },
+  {
+    "id": "lit-light",
+    "name": "sle-lit-light",
+    "description": "學術文獻與摘要地圖，不冒充全文查證"
+  },
+  {
+    "id": "community",
+    "name": "sle-community",
+    "description": "真實使用者經驗、限制與踩坑"
+  },
+  {
+    "id": "video",
+    "name": "sle-video",
+    "description": "影片、演講、字幕及教學"
+  },
+  {
+    "id": "knowledge",
+    "name": "sle-knowledge",
+    "description": "本地既有研究、RAG、圖譜及原始證據"
+  },
+  {
+    "id": "theory",
+    "name": "sle-theory",
+    "description": "競爭物理解釋、解析推導、極限及反例"
+  }
+]

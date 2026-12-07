@@ -18,6 +18,10 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 
 形成正式交接、宣告重要假說結論或升格確認性主張前，SHALL 先讀 [references/hypothesis-lifecycle-ops.md](references/hypothesis-lifecycle-ops.md) 並照該檔第一節跑 `contract-check` 核對隨版契約正本；未讀該檔不得宣稱已遵循。四維取值、exit 只反映哪兩維、查不到時的處置與要帶的來源參數，都以該檔與 `check_goal_ledger.py` 模組開頭為正本，本檔不重抄（重抄過一次並寫錯）。本機 hash 或 `LEDGER PASS` 不證明獨立驗證了遠端、宿主支援、授權或科學正確。帶 `hypothesis_refs` 的卡由帳本第四關逐張重驗，回報檔要原樣存在 `experiments/EXP-*/hypothesis-check.txt`。一般工程與無新增語義的單純重現不受影響。
 
+## 自由探索與正式驗證
+
+開題或前一批完成後，依 [探索決策契約](../explore/references/decision-loop.md) 自主辨識未知並探索，使用既有 Probe／exploratory EXP；不必為每個暫時想法開正式批或完整 change。明確授權才可執行；維持算力、資料、凍結、留出、審查及既有路線關閉規則。探索只寫既有 work log 或探索容器，標未審且不計正式交付、不依賴未放行結論、不以新命題重置預算；上一批阻塞不得開下一個正式批，也不得藉 probe 繞過。要提出可依賴主張、進正式子題或確認性驗證前，回到本技能全部適用 gate。正式範圍型批的第一關 Muse 仍須在選定命題之前完成，探索材料只作動機，不能把已見結果追認成確認性；採用獨立驗證資料、判準與原契約資格。選題優先考慮哪項未知會改變使命層級判讀，而非追求 EXP 數量。
+
 ## 審查與路線關閉
 
 1. **主張被依賴前先過 review。** 任何會被後續工作或他題依賴的主張，先跑 `/sle:review`，所有要求席位 `PROCEED` 且無未處置 blocking finding 才可用。`USER_FOCUS` 要寫明審的是科研主張不是程式 diff：量綱與邊界、機制到觀測量的映射、樣品 identity 與獨立 n、不確定度與統計規則、確認性資格、負控制資格、競爭假設有沒有被公平檢驗；並要求審查者實讀原始證據。沒帶這些的 `PROCEED` 不能放行科研結論。
