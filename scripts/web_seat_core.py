@@ -136,6 +136,9 @@ def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception], expecte
     owner = state_owner(state)
     if expected_seat and owner != expected_seat:
         raise error_type(f"Web state owner mismatch: expected {expected_seat}, observed {owner or 'unknown'}")
+    if not isinstance(state.get("request"), dict) or state["request"].get("dispatch_id") != dispatch_id:
+        raise error_type(f"Web state dispatch mismatch: requested {dispatch_id}, observed "
+                         f"{(state.get('request') or {}).get('dispatch_id') if isinstance(state.get('request'), dict) else 'unknown'}")
     for key, value in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
                        ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
                        ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None),
@@ -517,6 +520,15 @@ def self_check() -> None:
             raise AssertionError("ChatGPT loader accepted Gemini-owned state")
         except RuntimeError as exc:
             assert "owner mismatch" in str(exc)
+        mismatched_dispatch = {**gemini_state, "provider": "chatgpt", "protocol": "sle-council-web/v1",
+                               "request": {**gemini_state["request"], "dispatch_id": "dispatch-B"}}
+        (shared_dir / "dispatch-A.json").write_text(json.dumps(mismatched_dispatch), encoding="utf-8")
+        try:
+            read_state(cwd, "dispatch-A", RuntimeError, expected_seat="chatgpt")
+            raise AssertionError("Web owner loader accepted an embedded dispatch id that differs from its filename")
+        except RuntimeError as exc:
+            assert "dispatch mismatch" in str(exc)
+        (shared_dir / "dispatch-A.json").unlink()
         rows, open_ids = status_rows(cwd, load=lambda *_: gemini_state, send_state=lambda s:s.get("send_state"),
                                      lock=lambda *_: None, expected_seat="chatgpt")
         assert rows == [] and open_ids == [], "provider status must not expose or settle another provider's state"

@@ -75,9 +75,11 @@ Git 動作一律先問政策：`sle_policy.py git-check --action <commit|push|ar
 
 ## 5. 卡住不停手，但沒事可試就停
 
-每個未完成目標以 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <policy lock ID> --host claude` 重建跨工具狀態；兩種 ID 可不同，多個 policy lock 可重複提供。再以 `watch` 對尚未終態的 Council/Web dispatch 做一次有期限、status-only 的進度快照；不得等待無期限，也不得由 watchdog 自行重派。遇到失敗或帳本缺口，依輸出的 Recovery action 與 `check_goal_ledger.py gap-plan` 繼續，只在 closure receipt 證明已列舉且無未知項時關閉該單一路線；`UNKNOWN` 留在待查狀態並繼續其他獨立且已授權目標。硬煞車、全域資源暫停、授權與預算限制優先；外部副作用狀態不明時標記未解，不自動重播。
+每個未完成目標以 `pwsh -NoProfile -File <plugin-root>/scripts/research_run.ps1 recovery resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <policy lock ID> --host claude` 重建跨工具狀態；兩種 ID 可不同，多個 policy lock 可重複提供。此入口輸出原始 machine-readable Recovery JSON。再以 `watch` 對尚未終態的 Council/Web dispatch 做一次有期限、status-only 的進度快照；不得等待無期限，也不得由 watchdog 自行重派。遇到失敗或帳本缺口，依輸出的 Recovery action 與 `check_goal_ledger.py gap-plan` 繼續，只在 closure receipt 證明已列舉且無未知項時關閉該單一路線；`UNKNOWN` 留在待查狀態並繼續其他獨立且已授權目標。硬煞車、全域資源暫停、授權與預算限制優先；外部副作用狀態不明時標記未解，不自動重播。
 
-一次推一個目標，照清單順序；前一個未達判準也未窮盡路徑前，MUST NOT 跳去下一個。**降級門檻只有一個：同一目標連續 3 個完整輪次無實質改善**（計數單位是目標不是根因），門檻之前在同一路徑正常重試。「無實質改善」沿用 `ADR-21`，並以該目標的判準為尺：要有問題消除或 failure scenario 實質緩解的新證據，改 severity、挪證據定位、調措辭不算。判準達成 → 記核對證據，換下一個目標。
+讀 JSON 時以 `event_plans[]` 的 `source.row.event_id` 綁定局部路線，以 `failure_class`、`actions[]` 與 `closure_receipt` 分別判斷失敗類型、可做步驟及掃描是否完整；`hard_pauses[]` 或 `closure=HARD_BLOCKED` 代表停止其明確影響範圍。`UNKNOWN` 只封住該路線的結論，只有另經核對不共享受阻資源、無科學依賴且有授權的目標才可續做。`execution_states` 是 action 執行帳本，不代表目標完成狀態。現有入口尚未提供獨立、機器可寫的 Autopilot 目標游標；恢復時必須重新讀凍結目標清單及逐項證據，不得聲稱已有程式級跨目標 watchdog 或自動排程。
+
+一次只執行一個目標，預設依清單順序。若 Recovery 證明眼前只有局部路線受阻，或狀態仍為 `UNKNOWN`，不得把它標完成；可以把該目標保留為未完成，經核對科學依賴、共享資源、授權與預算後，接續下一個明確獨立且可執行的目標。回來恢復時回到原目標清單重新核對，不得因跳過局部阻塞而改寫目標、重設輪數或把缺證據當窮盡。全域資源暫停、全域授權及預算硬煞車不得跳過；局部 `HARD_BLOCKED` 僅停止受影響範圍，其他目標須先確認獨立且合法。**降級門檻只有一個：同一目標連續 3 個完整輪次無實質改善**（計數單位是目標不是根因），門檻之前在同一路徑正常重試。「無實質改善」沿用 `ADR-21`，並以該目標的判準為尺：要有問題消除或 failure scenario 實質緩解的新證據，改 severity、挪證據定位、調措辭不算。判準達成 → 記核對證據，換下一個目標。
 
 達門檻後依序降級，不在同一層原地重試：① 換路徑（同目標、不同做法），計數歸零 ② 路徑窮盡 → 換下一個目標，原目標記「路徑已窮盡」＋判準卡在哪一條 ③ 全部達標或窮盡 → 停手，產出收尾報告。
 

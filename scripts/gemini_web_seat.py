@@ -559,6 +559,8 @@ def _persist_raw_reply(cwd: Path, state: dict, text: str) -> str:
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
+    if getattr(a, "recovery_action_id", None):
+        return _reconcile_recovery_collect(cwd, state, a)
     core.flush_log(cwd, state, SEAT, _save)
     if getattr(a, "give_up", False):
         state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
@@ -630,6 +632,73 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if status == "INCOMPLETE":
         return _finalize(cwd, state, status, "review_incomplete", result, 3, response=response, warnings=warnings)
     return _finalize(cwd, state, status, "", result, 0, response=response, warnings=warnings)
+
+
+def _reconcile_recovery_collect(cwd: Path, state: dict, a: argparse.Namespace):
+    """Recovery-ID collect only settles durable owner data; it never reads the browser."""
+    action_id = str(getattr(a, "recovery_action_id", ""))
+    payload_digest = str(getattr(a, "recovery_action_payload_digest", ""))
+    did = state["request"]["dispatch_id"]
+    if not getattr(a, "replay", False) or not re.fullmatch(r"[0-9a-f]{64}", action_id) or not re.fullmatch(r"[0-9a-f]{64}", payload_digest):
+        return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id or None,
+                "reason": "invalid_recovery_action_binding"}, 3
+    actions = state.setdefault("recovery_actions", {})
+    if not isinstance(actions, dict):
+        return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
+                "reason": "recovery_action_state_corrupt"}, 3
+    record = actions.get(action_id)
+    if record and record.get("payload_digest") != payload_digest:
+        return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
+                "reason": "recovery_action_payload_conflict"}, 3
+    if record and record.get("status") == "SETTLED" and isinstance(record.get("result"), dict):
+        return record["result"], int(record.get("exit_code", 0))
+    if not record:
+        if len(actions) >= 8:
+            return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
+                    "reason": "recovery_action_capacity_exhausted"}, 3
+        record = {"payload_digest": payload_digest, "status": "INTENT", "dispatch_id": did}
+        actions[action_id] = record
+        _save(cwd, state)
+    core.flush_log(cwd, state, SEAT, _save)
+    if state.get("log_pending") or state.get("ack_pending"):
+        return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
+                "recovery_action_status": "INTENT", "reason": "owner_settlement_not_durable"}, 3
+    saved = state.get("final")
+    if not isinstance(saved, dict) or str(saved.get("outcome") or "").upper() not in {
+            "COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}:
+        return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
+                "recovery_action_status": "INTENT", "reason": "no_persisted_owner_result_to_settle"}, 3
+    result = {**saved, "dispatch_id": did, "recovered": True, "recovery_action_id": action_id}
+    record.update(status="SETTLED", result=result, exit_code=int((state.get("finished") or {}).get("code", 0)))
+    _save(cwd, state)
+    return result, record["exit_code"]
+
+
+def _recovery_action_self_check():
+    from copy import deepcopy
+    from types import SimpleNamespace
+    real_save, real_flush = _save, core.flush_log
+    snapshots, flushes = [], []
+    try:
+        globals()["_save"] = lambda _cwd, state: snapshots.append(deepcopy(state))
+        core.flush_log = lambda _cwd, _state, _seat, _save_fn: flushes.append("flush")
+        state = {"request": {"dispatch_id": "recovery-gemini"}, "provider": SEAT,
+                 "finished": {"code": 0}, "final": {"outcome": "COMPLETE", "dispatch_id": "recovery-gemini"},
+                 "log_pending": None, "ack_pending": None}
+        args = SimpleNamespace(replay=True, recovery_action_id="a" * 64, recovery_action_payload_digest="b" * 64)
+        first, _ = _reconcile_recovery_collect(Path("."), state, args)
+        assert snapshots[0]["recovery_actions"][args.recovery_action_id]["status"] == "INTENT", \
+            "recovery intent must be durable before settlement"
+        accepted_snapshot = deepcopy(state)  # simulate process loss after owner acceptance, before controller finish
+        second, _ = _reconcile_recovery_collect(Path("."), accepted_snapshot, args)
+        assert first == second and len(flushes) == 1, "same action ID returns the durable settlement without duplicate log flush"
+        conflict = SimpleNamespace(replay=True, recovery_action_id=args.recovery_action_id,
+                                   recovery_action_payload_digest="c" * 64)
+        rejected, _ = _reconcile_recovery_collect(Path("."), accepted_snapshot, conflict)
+        assert rejected["reason"] == "recovery_action_payload_conflict", "same ID with another payload must be rejected"
+    finally:
+        globals()["_save"] = real_save
+        core.flush_log = real_flush
 
 
 def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_result: dict, code: int,
@@ -802,6 +871,7 @@ def parser():
     c.add_argument("--cwd",required=True); c.add_argument("--dispatch-id",required=True)
     c.add_argument("--wait-min",type=int,default=1); c.add_argument("--retry",action="store_true")
     c.add_argument("--replay",action="store_true"); c.add_argument("--give-up",action="store_true")
+    c.add_argument("--recovery-action-id"); c.add_argument("--recovery-action-payload-digest")
     c.add_argument("--ack-human",action="store_true")
     s=sub.add_parser("supplement")
     s.add_argument("--cwd",required=True); s.add_argument("--dispatch-id",required=True)
@@ -818,6 +888,7 @@ def _self_check():
     global _run_ego, _identity, _input_files
     from direct_seat import _web_inputs, _web_reply
     from types import SimpleNamespace
+    _recovery_action_self_check()
     core.self_check()
     # 派發必須在空白新對話：判斷看網址（裸 /app），不能只看整頁文字（舊對話頁也含 "Ask Gemini"，2026-12-01 實測會接在舊對話後面）
     # 裸 /app 的派發：不同 dispatch_id 必須得到不同 context_id（否則所有席位算成同一個 context）

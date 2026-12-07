@@ -22,6 +22,8 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 
 開工、對話壓縮或中斷恢復時，以一條命令重建跨工具狀態：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run 目錄或名稱> --policy-run-id <政策鎖 ID> --host <目前宿主>`。多個政策鎖可重複提供 `--policy-run-id`；舊版 `--run-id` 只供兩者確實相同時相容使用。工具依現存 event／dispatch ID 整合 Council/Web 狀態，並列出 Ledger gap-plan 命令；`plan` 子命令留給只處理單一 event 的情況。依 `actions[]` 的 argv 與 closure receipt 接續；`UNKNOWN` 代表尚未核對資格或工具能力，不能當成無路。網頁席位完成後以 `sle_recovery.py watch --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒>` 做有期限的 status-only 探測；不得用 CLI waiter 代替 Web 狀態。席位 INVALID 不計席，補位仍須通過既有 Policy、Direct Seat admission 與 Ledger 查帳。
 
+宿主已有 `research_run.ps1` 時，等價入口是 `pwsh -NoProfile -File <plugin-root>/scripts/research_run.ps1 recovery resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <政策鎖 ID> --host <目前宿主>`；它將原樣輸出 Recovery JSON，供接手者按欄位續跑。將 `event_plans[]` 視為局部路線狀態，`actions[]` 視為候選機械步驟，`closure_receipt` 是該 event 已列舉程度；`HARD_BLOCKED` 與 `hard_pauses[]` 優先停止受影響範圍，`UNKNOWN` 保持未決，兩者都不得改寫成完成或「無合法路徑」。只有 `resume` 的診斷與各目標授權／相依性核對完成後，接手者才可決定是否先推進獨立目標；Recovery 不會替科研目標判相依性，也不會自動派發或執行 action。
+
 正式帳本的機器缺口讀取使用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py gap-plan --run <run> --cwd <目標專案>`；此命令唯讀且不改帳本。若回傳 `closure: UNKNOWN`，代表資格資訊尚未核對；接著依 Recovery Planner 提供的 Policy/host action 查證，不可推論 Goal 無合法路徑。
 
 1. **主張被依賴前先過 review。** 任何會被後續工作或他題依賴的主張，先跑 `/sle:review`，所有要求席位 `PROCEED` 且無未處置 blocking finding 才可用。`USER_FOCUS` 要寫明審的是科研主張不是程式 diff：量綱與邊界、機制到觀測量的映射、樣品 identity 與獨立 n、不確定度與統計規則、確認性資格、負控制資格、競爭假設有沒有被公平檢驗；並要求審查者實讀原始證據。沒帶這些的 `PROCEED` 不能放行科研結論。
