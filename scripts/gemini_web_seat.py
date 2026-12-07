@@ -569,6 +569,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         core.flush_log(cwd, state, SEAT, _save)
         return state["final"], 3
     if state.get("finished"):
+        if getattr(a, "replay", False) and state.get("final"):
+            return {**state["final"], "recovered": True}, int(state["finished"].get("code", 0))
         if (state.get("send_state") == "intent" and state.get("reply_sha256") and state.get("conv_url")
                 and (state.get("final") or {}).get("outcome") in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID")):
             state["send_state"] = "sent"
@@ -956,6 +958,12 @@ def _self_check():
             assert set(receipt["input_digests"]) == {str(evidence.resolve()), str(attach.resolve())}
             out, code = _collect(argparse.Namespace(cwd=str(root), dispatch_id=dispatch_id, wait_min=0, give_up=False))
             assert out["outcome"] == "COMPLETE" and code == 0 and out["reply_sha256"], out
+            log_path = _cdir(root) / f"log.{SEAT}.jsonl"
+            calls_before_replay = len(log_path.read_text(encoding="utf-8").splitlines())
+            replayed, replay_code = _collect(argparse.Namespace(cwd=str(root), dispatch_id=dispatch_id,
+                                                               wait_min=0, give_up=False, replay=True))
+            assert replayed["outcome"] == "COMPLETE" and replayed["recovered"] and replay_code == 0
+            assert len(log_path.read_text(encoding="utf-8").splitlines()) == calls_before_replay
             state = _load(root, dispatch_id)
             assert state["send_state"] == "sent" and Path(state["reply_file"]).is_file(), state
             assert state["request_sha256"] == hashlib.sha256(Path(state["request_file"]).read_bytes()).hexdigest()

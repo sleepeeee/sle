@@ -201,11 +201,29 @@ def main(argv=None) -> int:
             ap.error("--status-only 必須搭配 --dispatch-id，且不接受 --foreign")
         term, start = scan_id(a.cwd, a.dispatch_id)
         pending = _pend_of_start(start) if start and not term else None
+        web_next = None
+        if not term and not start:
+            try:
+                from web_seat_core import state_path as web_state_path, state_owner
+                web_path = web_state_path(Path(a.cwd), a.dispatch_id, ValueError)
+                web_state = json.loads(web_path.read_text(encoding="utf-8")) if web_path.is_file() else {}
+                provider = state_owner(web_state)
+                if provider in {"chatgpt", "gemini_web"}:
+                    web_next = {"type": "READ_WEB_STATUS", "owner": provider,
+                                "argv": [sys.executable, str(Path(__file__).with_name("web_seat.py")), provider,
+                                         "status", "--cwd", str(Path(a.cwd).resolve()), "--dispatch-id", a.dispatch_id],
+                                "side_effect": False}
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
         print(json.dumps({"dispatch_id": a.dispatch_id, "status": term["status"] if term else (
-            pending["state"] if pending else "missing"), "terminal": term is not None,
-            "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None},
+            pending["state"] if pending else "web_owner" if web_next else "missing"), "terminal": term is not None,
+            "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None,
+            "event_id": (term or start or {}).get("event_id"), "arm": (term or start or {}).get("arm"),
+            "phase": (term or start or {}).get("phase"), "exit": (term or start or {}).get("exit"),
+            "blocked_reason": (term or start or {}).get("blocked_reason"), "reason": (term or start or {}).get("reason"),
+            "next_action": web_next},
             ensure_ascii=False))
-        return 0 if (term or start) else 1
+        return 0 if (term or start or web_next) else 1
     tag = a.session if a.session is not None else _tag()
     since = _since(a.since) if a.since else datetime.now(timezone.utc) - timedelta(hours=6)
     if a.foreign:
@@ -277,7 +295,7 @@ def _state(cp, mp) -> str:
 
 def _pend_of_start(start: dict) -> dict:
     cp, mp = start.get("council_pid"), start.get("pid")
-    return {"state": _state(cp, mp), "council_pid": cp, "pid": mp}
+    return {"state": _state(cp, mp), "council_pid": cp, "pid": mp, "event_id": start.get("event_id")}
 
 
 def _self_check() -> int:
@@ -446,6 +464,19 @@ def _self_check() -> int:
             with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": (now - timedelta(seconds=5)).isoformat(), "arm": arm, "command": "review", "session": "A", **rec}) + chr(10))
         assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "gemini", "--timeout", "0", "--interval", "1"]) == 1
+    with tempfile.TemporaryDirectory() as td:
+        import contextlib
+        import io
+        cwd = Path(td)
+        web_dir = cwd / ".rsx" / "run" / "council" / "web"
+        web_dir.mkdir(parents=True)
+        (web_dir / "web-fixture-0001.json").write_text(json.dumps({"provider": "chatgpt", "request": {}}), encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-fixture-0001", "--status-only"]) == 0
+        web_status = json.loads(output.getvalue())
+        assert web_status["status"] == "web_owner" and web_status["next_action"]["owner"] == "chatgpt"
+        assert web_status["next_action"]["side_effect"] is False
     print("wait_council self-check OK")
     return 0
 

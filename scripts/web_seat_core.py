@@ -390,7 +390,10 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
                 label = "unsettled"
             rows.append({"dispatch_id": path.stem, "provider": state_owner(state), "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
                          "ack_pending": bool(state.get("ack_pending")), "send_uncertain": state["send_uncertain"], "send_state": send,
-                         "replay_available": bool(finished and state.get("final") and not state.get("ack_pending")),
+                         "replay_available": bool(finished and state.get("final")
+                                                  and (state.get("log_pending") or state.get("ack_pending"))),
+                         "settlement_pending": bool(finished and (state.get("log_pending") or state.get("ack_pending"))),
+                         "terminal_outcome": (state.get("final") or {}).get("outcome") if finished else None,
                          "continues": state.get("continues"), "read_stats": state["read_stats"], "started": state["started"],
                          "deadline_left_s": round(state["deadline"] - clock())})
         except Exception as exc:

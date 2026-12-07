@@ -18,10 +18,12 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = "sle-recovery/v1"
+MAX_OWNER_RETRIES = 3
 REGISTRY_VERSION = 1
 
 # Each registered candidate is surfaced in every closure receipt, including
@@ -120,7 +122,10 @@ def project_root(cwd: Path) -> Path:
 
 def policy_snapshot(cwd: Path, run_id: str | None):
     import sle_policy
-    pol = sle_policy.resolve(cwd, run_id=run_id)
+    try:
+        pol = sle_policy.resolve(cwd, run_id=run_id)
+    except sle_policy.PolicyError as exc:
+        raise RecoveryError(f"locked policy unavailable: {exc}") from exc
     return pol, str(pol["sha"])
 
 
@@ -153,10 +158,13 @@ def locate_dispatch(cwd: Path, dispatch_id: str):
     if not root.is_dir():
         return None
     for path in sorted(root.glob("log*.jsonl")):
+        if path.name in {"log.chatgpt.jsonl", "log.gemini_web.jsonl"}:
+            continue
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
-                if isinstance(row, dict) and row.get("dispatch_id") == dispatch_id:
+                if (isinstance(row, dict) and row.get("dispatch_id") == dispatch_id
+                        and str(row.get("arm") or row.get("seat") or "").lower() not in {"chatgpt", "chatgpt_web", "gemini_web", "gemini-web"}):
                     return path, row
         except (OSError, json.JSONDecodeError):
             continue
@@ -215,10 +223,11 @@ def classify(row):
     except (TypeError, ValueError):
         exit_code = None
     raw_status = str(row.get("status") or "").upper()
-    reason = str(row.get("reason") or row.get("error") or "").lower()
+    reason = str(row.get("blocked_reason") or row.get("reason") or row.get("error") or "").lower()
     if exit_code == 8 or phase == "PAUSE" or raw_status in {
             "BLOCKED", "PAUSED", "PAUSE", "GATE_PAUSED", "HARD_BLOCK", "DENIED", "ORPHAN_REAP_FAILED"} or any(
-            x in reason for x in ("authorization hard pause", "budget hard pause", "policy_gate_pause", "orphan_reap_failed")):
+            x in reason for x in ("authorization hard pause", "budget hard pause", "policy_gate_pause", "orphan_reap_failed",
+                                  "hard pause", "required-seat-unavailable", "required-review-seats-unavailable")):
         return "HARD_BLOCK"
     outcome = str(row.get("outcome") or "").upper()
     status = outcome if outcome in {"INVALID", "INCOMPLETE", "WEAK", "OK_PARTIAL", "RETRY_LATER", "COOLDOWN", "RATE_LIMITED",
@@ -259,8 +268,6 @@ def web_status_next(status_doc, dispatch_id, cwd, policy_digest, input_digest, r
     finished = state.startswith("finished:")
     if state != "unsettled" and not finished:
         return {"status": "UNKNOWN", "observed_state": state}
-    if row.get("ack_pending"):
-        return {"status": "HUMAN_ACK_REQUIRED", "observed_state": "unsettled"}
     if row.get("provider") != "chatgpt":
         if finished:
             terminal = state.partition(":")[2].upper()
@@ -268,8 +275,8 @@ def web_status_next(status_doc, dispatch_id, cwd, policy_digest, input_digest, r
                     "failure_class": classify({"status": terminal})}
         return {"status": "OWNER_RECONCILIATION_REQUIRED", "observed_state": "unsettled",
                 "reason": "this Web provider has no registered recovery replay action"}
-    if finished and not row.get("replay_available"):
-        terminal = state.partition(":")[2].upper()
+    if finished and not row.get("settlement_pending"):
+        terminal = str(row.get("terminal_outcome") or state.partition(":")[2]).upper()
         return {"status": "NO_ACTION", "observed_state": state, "terminal_status": terminal,
                 "failure_class": classify({"status": terminal})}
     if not run_id:
@@ -277,7 +284,8 @@ def web_status_next(status_doc, dispatch_id, cwd, policy_digest, input_digest, r
                 "reason": "collect replay needs the dispatch's locked policy run"}
     argv = [sys.executable, str(HERE / "chatgpt_seat.py"), "collect", "--cwd", str(cwd),
             "--dispatch-id", dispatch_id, "--replay"]
-    state_digest = digest({key: row.get(key) for key in ("dispatch_id", "provider", "state", "ack_pending", "send_uncertain", "send_state", "replay_available")})
+    state_digest = digest({key: row.get(key) for key in ("dispatch_id", "provider", "state", "ack_pending", "send_uncertain",
+                                                         "send_state", "replay_available", "settlement_pending", "terminal_outcome")})
     return {"status": "ACTION_AVAILABLE", "action": action(
         "WEB_COLLECT_REPLAY", "chatgpt_seat", {"dispatch_id": dispatch_id}, argv,
         ["Web owner has a persisted result that can be replayed", "no human acknowledgement is pending"],
@@ -379,7 +387,8 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
     plans = []
     latest = {}
     for path, row in rows:
-        if str(row.get("status") or "").lower() in {"report60s", "arm_selfreport", "billing_telemetry", "telemetry", "progress"}:
+        if str(row.get("status") or "").lower() in {"report60s", "arm_selfreport", "billing_telemetry", "billing_mode",
+                                                       "live_arm_probe", "telemetry", "progress"}:
             continue
         # A merged Web dispatch can emit independent and cross-review rows under
         # one dispatch id; retain the latest row per run, component and phase.
@@ -390,9 +399,9 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
         latest[key] = (path, row)
     for _path, row in latest.values():
         status = str(row.get("status") or "").lower()
-        if status in {"report60s", "arm_selfreport", "billing_telemetry", "telemetry", "progress"}:
+        if status in {"report60s", "arm_selfreport", "billing_telemetry", "billing_mode", "live_arm_probe", "telemetry", "progress"}:
             continue
-        if status == "ok" and str(row.get("outcome") or "").upper() in {"", "COMPLETE", "OK", "PROCEED"}:
+        if status in {"ok", "cross_review_ok"} and str(row.get("outcome") or "").upper() in {"", "COMPLETE", "OK", "PROCEED"}:
             continue
         event_id = row.get("event_id")
         if event_id:
@@ -408,8 +417,9 @@ def resume(cwd: Path, ledger_run: Path, policy_run_ids: list[str] | None = None,
     execution_states = {run: reconcile_execution_state(cwd, run)
                         for run in dict.fromkeys([ledger_id, *policy_run_ids])}
     closure = ("PROGRESS_AVAILABLE" if any(p.get("closure_receipt", {}).get("closure") == "PROGRESS_AVAILABLE" for p in plans) else
+               "HARD_BLOCKED" if plans and all(p.get("failure_class") == "HARD_BLOCK" for p in plans) else
                "DIAGNOSTICS_AVAILABLE" if any(p.get("actions") for p in plans) else
-               "EVENTS_BLOCKED" if plans and all(p.get("failure_class") in {"HARD_BLOCK", "CALLER_ERROR"} for p in plans) else "UNKNOWN")
+               "CALLER_CORRECTION_REQUIRED" if plans and all(p.get("failure_class") == "CALLER_ERROR" for p in plans) else "UNKNOWN")
     actions = [a for p in plans for a in p.get("actions", [])]
     actions.append(ledger_gap_action)
     return {"schema": SCHEMA, "operation": "resume", "ledger_run": str(ledger_path),
@@ -498,10 +508,15 @@ def reconcile_execution_state(cwd: Path, run_id: str):
                                  action_doc.get("policy_run_id"))
             except (OSError, ValueError, KeyError):
                 continue
-            if observed.get("status") == "COMPLETED":
-                journal_finish(path, key, "UNRESOLVED_EXTERNAL_EFFECT", {"owner_status": "COMPLETED",
-                    "reason": "owner terminal status does not prove that the replay payload reached the caller",
-                    "dispatch_id": target_ids["dispatch_id"], "observed_at_epoch": time.time()})
+            if observed.get("status") in {"COLLECT_REQUIRED", "COMPLETED", "INVALID", "INCOMPLETE", "TERMINAL"}:
+                outcome = execute(cwd, run_id, action_doc)
+                if outcome.get("status") in {"DONE", "REPLAYED"}:
+                    reconciled.append(action_doc.get("action_id"))
+                elif outcome.get("status") not in {"TRANSIENT", "IN_PROGRESS", "RETRY_EXHAUSTED"}:
+                    journal_finish(path, key, "UNRESOLVED_EXTERNAL_EFFECT", {
+                        "owner_status": observed.get("status"), "recovery_status": outcome.get("status"),
+                        "reason": outcome.get("reason") or "owner replay could not prove the saved payload",
+                        "dispatch_id": target_ids["dispatch_id"], "observed_at_epoch": time.time()})
     return {**read_execution_state(path), "reconciled_action_ids": reconciled}
 
 
@@ -519,6 +534,15 @@ def journal_intent(path: Path, action_obj):
         previous = state["actions"].get(key)
         if previous:
             return key, previous, False
+        if action_obj.get("type") == "HOST_TOOL_PROBE":
+            host, capability = action_obj.get("host"), action_obj.get("capability")
+            if any(isinstance(value.get("action"), dict)
+                   and value["action"].get("type") == "HOST_TOOL_PROBE"
+                   and value["action"].get("host") == host
+                   and value["action"].get("capability") == capability
+                   and value.get("status") in {"INTENT", "UNRESOLVED_EXTERNAL_EFFECT"}
+                   for value in state["actions"].values()):
+                raise RecoveryBusy("a capability probe for this host/capability already has an open intent")
         intent = {"status": "INTENT", "action": action_obj, "updated_at": time.time()}
         state["actions"][key] = intent
         atomic_json(path, state)
@@ -534,6 +558,38 @@ def journal_finish(path: Path, key: str, status: str, result):
         atomic_json(path, state)
 
 
+def journal_get(path: Path, key: str):
+    """Read one action checkpoint under its owner lock without creating an intent."""
+    if not path.exists():
+        return None
+    with file_lock(path.with_suffix(".lock")) as acquired:
+        if not acquired:
+            raise RecoveryBusy("execution-state lock busy")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state.get("schema") != SCHEMA or not isinstance(state.get("actions"), dict):
+            raise RecoveryError("execution state schema corrupt")
+        return state["actions"].get(key)
+
+
+def journal_claim_intent(path: Path, key: str):
+    """Bound crash recovery for an owner action before invoking its idempotent replay."""
+    with file_lock(path.with_suffix(".lock")) as acquired:
+        if not acquired:
+            raise RecoveryBusy("execution-state lock busy")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        item = state.get("actions", {}).get(key)
+        if not isinstance(item, dict) or item.get("status") != "INTENT":
+            return False
+        attempts = int(item.get("attempt_count", 0))
+        if attempts >= MAX_OWNER_RETRIES:
+            item["status"] = "RETRY_EXHAUSTED"
+            atomic_json(path, state)
+            return False
+        item.update({"attempt_count": attempts + 1, "updated_at": time.time()})
+        atomic_json(path, state)
+        return True
+
+
 def retry_epoch(result):
     value = (result or {}).get("settlement", {}).get("retry_at")
     if isinstance(value, (int, float)):
@@ -547,18 +603,24 @@ def retry_epoch(result):
 
 
 def journal_retry(path: Path, key: str, action_obj):
-    """Reopen only an owner-declared cooldown retry, atomically and under the same action key."""
+    """Reopen an owner retry only after cooldown and within a fixed attempt bound."""
     with file_lock(path.with_suffix(".lock")) as acquired:
         if not acquired:
             return False, None
         state = json.loads(path.read_text(encoding="utf-8"))
         item = state.get("actions", {}).get(key)
-        if not isinstance(item, dict) or item.get("status") not in {"TRANSIENT", "RETRYABLE"}:
+        if not isinstance(item, dict) or item.get("status") not in {"TRANSIENT", "RETRYABLE", "IN_PROGRESS"}:
+            return False, item
+        attempts = int(item.get("attempt_count", 0))
+        if attempts >= MAX_OWNER_RETRIES:
+            item["status"] = "RETRY_EXHAUSTED"
+            atomic_json(path, state)
             return False, item
         retry_at = retry_epoch(item.get("result"))
         if retry_at is None or retry_at > time.time():
             return False, item
-        item.update({"status": "INTENT", "action": action_obj, "updated_at": time.time()})
+        item.update({"status": "INTENT", "action": action_obj, "attempt_count": attempts + 1,
+                     "updated_at": time.time()})
         atomic_json(path, state)
         return True, item
 
@@ -572,9 +634,9 @@ def collected_result(proc, dispatch_id):
     if not isinstance(doc, dict) or doc.get("dispatch_id") != dispatch_id:
         return "OWNER_FAILED", {"reason": "collect replay result is missing or bound to another dispatch"}
     outcome = str(doc.get("outcome") or "").upper()
-    if outcome in {"PENDING", "RETRY_LATER", "COOLDOWN", "RATE_LIMITED"}:
-        return ("TRANSIENT" if doc.get("retry_at") else "IN_PROGRESS"), {
-            "owner_outcome": outcome, "retry_at": doc.get("retry_at"), "result": doc}
+    if outcome in {"PENDING", "RETRY_LATER", "COOLDOWN", "RATE_LIMITED", "BUSY"}:
+        retry_at = doc.get("retry_at") or (time.time() + 2)
+        return "TRANSIENT", {"owner_outcome": outcome, "retry_at": retry_at, "result": doc}
     if outcome in {"HUMAN_INPUT", "HUMAN_ACK_REQUIRED", "ACK_PENDING"}:
         return "HUMAN_ACK_REQUIRED", {"owner_outcome": outcome, "result": doc}
     if outcome == "RESULT_LOST":
@@ -661,6 +723,12 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
             stage = action_obj.get("stage")
             if stage not in sle_policy.STAGES:
                 return {"status": "CALLER_ERROR", "reason": "host probe stage is missing or invalid"}
+            _, hard_pauses = sle_policy._run_resource_events(cwd, run_id, stage)
+            if hard_pauses:
+                return {"status": "HARD_BLOCK", "failure_class": "HARD_BLOCK", "hard_pauses": hard_pauses,
+                        "next_steps": [{"argv": [sys.executable, str(HERE / "sle_policy.py"), "show", "--cwd",
+                                                    str(cwd), "--run-id", run_id],
+                                        "side_effect": False, "reason": "inspect the locked policy and pause source"}]}
             capability = sle_policy.read_capability_receipt(cwd, run_id, action_obj.get("host"), action_obj.get("capability"))
             if capability.get("status") == "unknown":
                 capability = None
@@ -698,6 +766,8 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
             return {"status": "TRANSIENT", "reason": str(exc)}
         except (json.JSONDecodeError, RecoveryError):
             return {"status": "STATE_CORRUPT", "reason": "persistent action journal is unreadable"}
+        except sle_policy.PolicyError as exc:
+            return {"status": "CALLER_ERROR", "reason": f"policy rejected host probe: {exc}"}
     if action_obj.get("owner") == "host-adapter":
         return {"status": "DENIED", "reason": "unknown host action type"}
     action_type = action_obj.get("type")
@@ -762,6 +832,10 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
                         and diagnostic.get("status") in {"PASS", "EXPLORATORY_PASS", "GAPS", "UNKNOWN"}):
                     status = "DONE"
                     result["diagnostic_status"] = diagnostic["status"]
+                    result["diagnostic"] = diagnostic
+                    result["next_steps"] = [step for step in diagnostic.get("actions", [])
+                                            if isinstance(step, dict) and step.get("side_effect") is False
+                                            and isinstance(step.get("argv"), list)]
                 else:
                     status = "OWNER_FAILED"
             journal_finish(path, key, status, result)
@@ -778,6 +852,19 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         pol, pdig = policy_snapshot(cwd, action_obj.get("policy_run_id"))
         if action_obj.get("policy_digest") != pdig:
             return {"status": "STALE_POLICY", "reason": "policy digest changed"}
+        path = state_path(cwd, run_id)
+        key = digest({"canonical_action": action_obj, "targets": action_obj.get("target_ids"),
+                      "policy_digest": action_obj.get("policy_digest"), "input_digest": action_obj.get("input_digest")})
+        try:
+            previous = journal_get(path, key)
+        except RecoveryBusy as exc:
+            return {"status": "TRANSIENT", "reason": str(exc)}
+        except (RecoveryError, json.JSONDecodeError):
+            return {"status": "STATE_CORRUPT", "reason": "persistent action journal is invalid"}
+        fresh = previous is None
+        if not fresh and previous.get("status") not in {"INTENT", "TRANSIENT", "RETRYABLE", "IN_PROGRESS"}:
+            return {"status": "REPLAYED", "action_key": key, "recorded_status": previous.get("status"),
+                    "result": previous.get("result")}
         try:
             probe = subprocess.run([sys.executable, str(expected_script), "status", "--cwd", str(cwd),
                                     "--dispatch-id", str(dispatch_id)], cwd=cwd,
@@ -791,25 +878,47 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         current_payload = {k: v for k, v in current_action.items() if k not in {"action_id", "observation_id"}}
         submitted_payload = {k: v for k, v in action_obj.items() if k not in {"action_id", "observation_id"}}
         if current.get("status") != "ACTION_AVAILABLE" or current_payload != submitted_payload:
-            return {"status": "STALE_INPUT", "reason": "Web owner state changed before replay"}
-        path = state_path(cwd, run_id)
-        try:
-            key, previous, fresh = journal_intent(path, action_obj)
-        except RecoveryBusy as exc:
-            return {"status": "TRANSIENT", "reason": str(exc)}
-        except RecoveryError:
-            return {"status": "STATE_CORRUPT", "reason": "persistent action journal is invalid"}
+            if not fresh and previous.get("status") in {"INTENT", "TRANSIENT", "RETRYABLE", "IN_PROGRESS"} \
+                    and current.get("status") == "NO_ACTION":
+                # Owner has durably settled this exact dispatch; --replay returns its saved result.
+                pass
+            else:
+                return {"status": "STALE_INPUT", "reason": "Web owner state changed before replay"}
+        if fresh:
+            try:
+                key, previous, fresh = journal_intent(path, action_obj)
+            except RecoveryBusy as exc:
+                return {"status": "TRANSIENT", "reason": str(exc)}
+            except (RecoveryError, json.JSONDecodeError):
+                return {"status": "STATE_CORRUPT", "reason": "persistent action journal is invalid"}
         if not fresh:
-            if previous.get("status") in {"TRANSIENT", "RETRYABLE"}:
+            if previous.get("status") in {"TRANSIENT", "RETRYABLE", "IN_PROGRESS"}:
                 retried, current = journal_retry(path, key, action_obj)
                 if not retried:
                     retry_at = retry_epoch((current or {}).get("result"))
-                    return {"status": "TRANSIENT" if retry_at else "IN_PROGRESS", "action_key": key,
+                    return {"status": (current or {}).get("status") if (current or {}).get("status") == "RETRY_EXHAUSTED"
+                            else "TRANSIENT" if retry_at else "IN_PROGRESS", "action_key": key,
                             "recorded_status": (current or {}).get("status"), "retry_at": retry_at}
+                fresh = True
+            elif previous.get("status") == "INTENT":
+                try:
+                    if not journal_claim_intent(path, key):
+                        return {"status": "RETRY_EXHAUSTED", "action_key": key}
+                except (RecoveryBusy, RecoveryError, json.JSONDecodeError) as exc:
+                    return {"status": "TRANSIENT" if isinstance(exc, RecoveryBusy) else "STATE_CORRUPT",
+                            "reason": str(exc)}
                 fresh = True
             else:
                 return {"status": "UNRESOLVED_EXTERNAL_EFFECT" if previous.get("status") == "INTENT" else "REPLAYED",
                         "action_key": key, "recorded_status": previous.get("status"), "result": previous.get("result")}
+        else:
+            try:
+                key, previous, fresh = journal_intent(path, action_obj)
+                if not journal_claim_intent(path, key):
+                    return {"status": "RETRY_EXHAUSTED", "action_key": key}
+            except (RecoveryBusy, RecoveryError, json.JSONDecodeError) as exc:
+                return {"status": "TRANSIENT" if isinstance(exc, RecoveryBusy) else "STATE_CORRUPT",
+                        "reason": str(exc)}
         try:
             proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=min(timeout, 60), check=False, shell=False)
             result = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
@@ -848,7 +957,10 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         except (json.JSONDecodeError, RecoveryError):
             return {"status": "STATE_CORRUPT", "reason": "persistent action journal is unreadable"}
         if not fresh:
-            return {"status": "REPLAYED", "action_key": key, "result": previous.get("result")}
+            if previous.get("status") == "INTENT":
+                fresh = True  # read-only status owners are safe to rerun after a crash
+            else:
+                return {"status": "REPLAYED", "action_key": key, "result": previous.get("result")}
         try:
             proc = subprocess.run(action_obj["argv"], cwd=cwd, capture_output=True, text=True,
                                   timeout=timeout, check=False, shell=False)
@@ -896,14 +1008,20 @@ def execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
     path = state_path(cwd, run_id)
     try:
         key, previous, fresh = journal_intent(path, action_obj)
+    except RecoveryBusy as exc:
+        return {"status": "TRANSIENT", "reason": str(exc)}
     except (json.JSONDecodeError, RecoveryError):
         return {"status": "STATE_CORRUPT", "reason": "persistent action journal is unreadable; no owner call made"}
     if not fresh:
         status = previous.get("status")
         if status == "INTENT":
-            journal_finish(path, key, "UNRESOLVED_EXTERNAL_EFFECT", {"reason": "replay found intent without final receipt; no automatic replay"})
-            return {"status": "UNRESOLVED_EXTERNAL_EFFECT", "action_key": key}
-        return {"status": "REPLAYED", "action_key": key, "recorded_status": status, "result": previous.get("result")}
+            if ACTION_REGISTRY.get(action_obj.get("type"), {}).get("kind") == "readonly":
+                fresh = True
+            else:
+                return {"status": "UNRESOLVED_EXTERNAL_EFFECT", "action_key": key,
+                        "reason": "an external-effect intent has no final receipt"}
+        else:
+            return {"status": "REPLAYED", "action_key": key, "recorded_status": status, "result": previous.get("result")}
     try:
         proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False, shell=False)
         result = {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
@@ -954,10 +1072,11 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
             return {**result, "status": "UNKNOWN", "reason": "status owner returned non-JSON output"}
         if target_type == "council":
             council_status = str(observed.get("status") or "").lower()
-            if council_status == "missing":
+            if council_status in {"missing", "web_owner"}:
                 next_action = web_status_action(cwd, target_id, observed, run_id)
                 if next_action:
-                    result.update(status="CALLER_ERROR", reason="Web dispatch was sent to the Council waiter",
+                    result.update(status="OWNER_REDIRECT_REQUIRED", failure_class="CALLER_ERROR",
+                                  reason="Web dispatch was sent to the Council waiter",
                                   next_action=next_action, actions=[next_action])
             elif observed.get("terminal"):
                 failure_class = classify({"status": council_status, "phase": observed.get("phase"),
@@ -966,6 +1085,10 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
                               terminal_status=council_status.upper(), failure_class=failure_class)
             elif council_status in {"active", "running", "pending", "in_progress"}:
                 result.update(status="IN_PROGRESS")
+            elif council_status == "orphan":
+                recovery_plan = plan(cwd, str(observed.get("event_id") or ""), run_id)
+                result.update(status="ORPHANED", failure_class="RETRYABLE", recovery_plan=recovery_plan,
+                              actions=recovery_plan.get("actions", []), closure_receipt=recovery_plan.get("closure_receipt"))
             else:
                 result.update(status="UNKNOWN", reason="Council status does not establish a terminal or active dispatch state")
         elif target_type == "web":
@@ -1030,19 +1153,21 @@ def self_check():
     assert classify({"status": "gate_paused"}) == "HARD_BLOCK"
     assert classify({"status": "silent"}) == "LOCAL_UNRECOVERABLE"
     assert classify({"status": "blocked", "reason": "budget hard pause"}) == "HARD_BLOCK"
+    assert classify({"status": "unavailable", "blocked_reason": "required-review-seats-unavailable"}) == "HARD_BLOCK"
+    assert classify({"status": "weak", "reason": "hard pause"}) == "HARD_BLOCK"
     assert classify({"status": "??"}) == "UNKNOWN"
     assert web_status_next({"dispatches": [{"dispatch_id": "d", "provider": "chatgpt", "state": "unsettled", "ack_pending": False}]},
                            "d", Path("."), "p", "i")["status"] == "POLICY_RUN_REQUIRED"
     assert web_status_next({"dispatches": [{"dispatch_id": "d", "provider": "gemini_web", "state": "unsettled", "ack_pending": False}]},
                            "d", Path("."), "p", "i")["status"] == "OWNER_RECONCILIATION_REQUIRED"
-    assert web_status_next({"dispatches": [{"dispatch_id": "d", "state": "unsettled", "ack_pending": True}]},
-                           "d", Path("."), "p", "i")["status"] == "HUMAN_ACK_REQUIRED"
+    assert web_status_next({"dispatches": [{"dispatch_id": "d", "provider": "chatgpt", "state": "unsettled", "settlement_pending": True}]},
+                           "d", Path("."), "p", "i", "r")["status"] == "ACTION_AVAILABLE"
     assert web_status_next({"dispatches": [{"dispatch_id": "d", "state": "pending", "ack_pending": False}]},
                            "d", Path("."), "p", "i")["status"] == "IN_PROGRESS"
     assert web_status_next({"dispatches": [{"dispatch_id": "d", "state": "finished:ok"}]},
                            "d", Path("."), "p", "i")["terminal_status"] == "OK"
     assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"PENDING","dispatch_id":"d","retry_at":123}', ""), "d")[0] == "TRANSIENT"
-    assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"PENDING","dispatch_id":"d"}', ""), "d")[0] == "IN_PROGRESS"
+    assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"PENDING","dispatch_id":"d"}', ""), "d")[0] == "TRANSIENT"
     assert collected_result(subprocess.CompletedProcess([], 1, '{"outcome":"RETRY_LATER","dispatch_id":"d","retry_at":123}', ""), "d")[0] == "TRANSIENT"
     assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"COMPLETE","dispatch_id":"other"}', ""), "d")[0] == "OWNER_FAILED"
     assert collected_result(subprocess.CompletedProcess([], 0, '{"outcome":"COMPLETE","dispatch_id":"d"}', ""), "d")[0] == "DONE"
@@ -1069,7 +1194,7 @@ def self_check():
                 wrong_gemini = watch(cwd, "council", "web-gemini", time.time() + 10, 1)
         finally:
             globals()["policy_snapshot"] = policy_before_watch
-        assert wrong["status"] == "CALLER_ERROR" and wrong["next_action"]["type"] == "READ_WEB_STATUS"
+        assert wrong["status"] == "OWNER_REDIRECT_REQUIRED" and wrong["next_action"]["type"] == "READ_WEB_STATUS"
         assert wrong_gemini["actions"][0]["type"] == "READ_GEMINI_WEB_STATUS"
         with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0,
                 '{"dispatch_id":"cli-done","status":"ok","terminal":true}', "")):
@@ -1085,11 +1210,11 @@ def self_check():
         try:
             globals()["policy_snapshot"] = lambda *_: ({}, "policy")
             replay_result = web_status_next({"dispatches": [{"dispatch_id": "web-2", "provider": "chatgpt",
-                "state": "finished:ok", "replay_available": True, "ack_pending": False}]},
+                "state": "unsettled", "settlement_pending": True, "replay_available": True, "ack_pending": False}]},
                 "web-2", cwd, "policy", "snapshot", "r")
             assert replay_result["status"] == "ACTION_AVAILABLE" and replay_result["action"]["type"] == "WEB_COLLECT_REPLAY"
             invalid_owner_status = {"outcome": "STATUS", "dispatches": [{"dispatch_id": "web-2", "provider": "chatgpt",
-                "state": "finished:ok", "replay_available": True, "ack_pending": False}]}
+                "state": "unsettled", "settlement_pending": True, "replay_available": True, "ack_pending": False}]}
             owner_calls = iter([
                 subprocess.CompletedProcess([], 0, json.dumps(invalid_owner_status), ""),
                 subprocess.CompletedProcess([], 1, '{"dispatch_id":"web-2","outcome":"INVALID"}', "invalid review payload"),
@@ -1100,7 +1225,7 @@ def self_check():
                 replayed_collect = execute(cwd, "r", replay_result["action"])
             assert collected["status"] == "DONE" and collected["result"]["settlement"]["owner_outcome"] == "INVALID", \
                 "collect exit status cannot discard a structured terminal result or count invalid review content as a valid seat"
-            assert owner_mock.call_count == 3 and replayed_collect["result"] == collected["result"], \
+            assert owner_mock.call_count == 2 and replayed_collect["result"] == collected["result"], \
                 "replayed action returns its saved payload without re-running the collect operation"
             with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, '{"outcome":"STATUS"}', "")):
                 assert execute(cwd, "watch-r", wrong["next_action"])["status"] == "DONE"
@@ -1138,8 +1263,16 @@ def self_check():
         future = time.time() + 60
         journal_finish(state_fixture, retry_key, "TRANSIENT", {"settlement": {"retry_at": future}})
         assert not journal_retry(state_fixture, retry_key, retry_action)[0], "cooldown prevents early replay"
-        journal_finish(state_fixture, retry_key, "TRANSIENT", {"settlement": {"retry_at": time.time() - 1}})
+        iso_future = datetime.fromtimestamp(time.time() + 60).astimezone().isoformat()
+        journal_finish(state_fixture, retry_key, "TRANSIENT", {"settlement": {"retry_at": iso_future}})
+        assert not journal_retry(state_fixture, retry_key, retry_action)[0], "ISO-8601 owner retry_at prevents early replay"
+        iso_past = datetime.fromtimestamp(time.time() - 1).astimezone().isoformat()
+        journal_finish(state_fixture, retry_key, "TRANSIENT", {"settlement": {"retry_at": iso_past}})
         assert journal_retry(state_fixture, retry_key, retry_action)[0], "owner-declared expired cooldown permits one bounded retry"
+        for _ in range(MAX_OWNER_RETRIES - 1):
+            assert journal_claim_intent(state_fixture, retry_key), "recovered owner intent must have a finite attempt budget"
+        assert not journal_claim_intent(state_fixture, retry_key)
+        assert json.loads(state_fixture.read_text(encoding="utf-8"))["actions"][retry_key]["status"] == "RETRY_EXHAUSTED"
         started = "2026-12-07T10:00:00+00:00"
         lifecycle = [
             {"event_id": "web-start", "ts": "2026-12-07T10:00:00.000001+00:00", "started": started,
@@ -1233,10 +1366,16 @@ def self_check():
             assert resumed["ledger_gap_action"]["argv"][2:3] == ["gap-plan"]
             assert resumed["ledger_gap_action"]["schema"] == "sle-recovery-action/v1"
             gap_action = resumed["ledger_gap_action"]
-            gap_payload = '{"schema":"sle-ledger-gap-plan/v1","status":"GAPS","blockers":["missing row"]}'
+            gap_payload = ('{"schema":"sle-ledger-gap-plan/v1","status":"GAPS","formal_status":"GAPS",'
+                           '"blockers":["missing row"],"actions":[{"type":"LEDGER_RECHECK",'
+                           '"owner":"check_goal_ledger","argv":["python","check_goal_ledger.py","check"],"side_effect":false}]}')
             with unittest.mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(gap_action["argv"], 2, gap_payload, "")) as run_mock:
                 gap_result = execute(cwd, "r", gap_action)
             assert gap_result["status"] == "DONE" and gap_result["result"]["diagnostic_status"] == "GAPS"
+            assert {step["type"] for step in gap_result["result"]["next_steps"]} == {"LEDGER_RECHECK"}, \
+                "Ledger GAPS must surface exact safe owner diagnostics as machine-readable next steps"
+            assert gap_result["result"]["diagnostic"]["formal_status"] == "GAPS", \
+                "exploratory/read-only Ledger output cannot clear formal gate failures"
             assert execute(cwd, "r", gap_action)["result"]["stdout"] == gap_payload
             assert run_mock.call_count == 1, "completed read-only diagnosis replays its recorded result"
             pending_action = dict(gap_action, action_id="")
@@ -1265,10 +1404,10 @@ def self_check():
             merged_resume = resume(cwd, Path("r"), ["r", "r1", "r2"])
             assert {p["source"]["row"]["event_id"] for p in merged_resume["event_plans"]} == {"merged-invalid", "cross-run-invalid"}
             blocked_log = {"event_id": "blocked", "status": "BLOCKED", "reason": "budget hard pause",
-                           "arm": "chatgpt", "command": "review", "policy_run_id": "r"}
+                           "arm": "chatgpt", "command": "review", "dispatch_id": "blocked-dispatch", "policy_run_id": "r"}
             log.write_text(json.dumps(blocked_log) + "\n", encoding="utf-8")
             blocked_resume = resume(cwd, Path("r"), ["r"])
-            assert blocked_resume["closure"] == "EVENTS_BLOCKED", blocked_resume["closure"]
+            assert blocked_resume["closure"] == "HARD_BLOCKED", blocked_resume["closure"]
             local_and_live = [
                 {"event_id": "local-incomplete", "status": "incomplete", "outcome": "INCOMPLETE", "arm": "chatgpt",
                  "dispatch_id": "local-route", "command": "review", "policy_run_id": "r"},
@@ -1281,6 +1420,15 @@ def self_check():
                 action_doc["type"] == "REPLAN_DISPATCH" and action_doc["target_ids"]["event_id"] == "other-retryable"
                 for action_doc in local_resume["actions"]), \
                 "a route-local INCOMPLETE must not hide an independent route with policy replan available"
+            telemetry = [
+                {"event_id": "billing", "status": "billing_mode", "arm": "claude", "command": "review", "policy_run_id": "r"},
+                {"event_id": "probe", "status": "live_arm_probe", "arm": "codex", "command": "review", "policy_run_id": "r"},
+                {"event_id": "cross-ok", "status": "cross_review_ok", "outcome": "COMPLETE", "arm": "chatgpt",
+                 "command": "review", "policy_run_id": "r"},
+            ]
+            log.write_text("\n".join(json.dumps(item) for item in telemetry) + "\n", encoding="utf-8")
+            telemetry_resume = resume(cwd, Path("r"), ["r"])
+            assert not telemetry_resume["event_plans"], telemetry_resume["event_plans"]
             collect_action = action("WEB_COLLECT_REPLAY", "chatgpt_seat", {"dispatch_id": "web-crash"},
                 [sys.executable, str(HERE / "chatgpt_seat.py"), "collect", "--cwd", str(cwd), "--dispatch-id", "web-crash", "--replay"],
                 [], "p", "i", "crash-run")
@@ -1348,6 +1496,12 @@ def self_check():
                 capability_receipt=None, probe_attempt=1)["actions"] if item["type"] == "HOST_TOOL_PROBE")
             host_action.update(target_ids=["r"], policy_run_id="r", policy_digest=locked["sha"])
             host_action["action_id"] = digest({k: v for k, v in host_action.items() if k != "action_id"})
+            pause_log = cwd / ".rsx" / "run" / "council" / "log.codex.jsonl"
+            pause_log.parent.mkdir(parents=True, exist_ok=True)
+            pause_log.write_text(json.dumps({"policy_run_id": "r", "command": "review", "status": "pause"}) + "\n",
+                                 encoding="utf-8")
+            assert execute(cwd, "r", host_action)["status"] == "HARD_BLOCK"
+            pause_log.unlink()
             prepared = execute(cwd, "r", host_action)
             assert prepared["status"] == "HOST_TOOL_REQUIRED" and prepared["action_key"]
             duplicate_host = execute(cwd, "r", host_action)
@@ -1357,6 +1511,13 @@ def self_check():
                              if item["action"].get("action_id") == host_action["action_id"])
             assert host_item["status"] == "INTENT", \
                 "duplicate host probe must not convert a live intent into a false unresolved failure"
+            second_probe = {**host_action, "stage": "review", "action_id": ""}
+            second_probe["action_id"] = digest({k: v for k, v in second_probe.items() if k != "action_id"})
+            try:
+                journal_intent(state_path(cwd, "r"), second_probe)
+                raise AssertionError("overlapping capability probe was admitted")
+            except RecoveryBusy:
+                pass
             host_action2 = {**host_action, "target_ids": ["r", "second"]}
             host_action2["action_id"] = digest({k: v for k, v in host_action2.items() if k != "action_id"})
             assert execute(cwd, "r", host_action2)["status"] == "CALLER_ERROR"
@@ -1379,6 +1540,65 @@ def self_check():
             assert watch(cwd, "council", "d", time.time() - 1, 1)["status"] == "DEADLINE_EXPIRED"
         finally:
             globals()["policy_snapshot"] = original
+    with tempfile.TemporaryDirectory(prefix="sle-web-owner-e2e-") as td:
+        cwd = Path(td)
+        did = "web-fixture-0001"
+        web_dir = cwd / ".rsx" / "run" / "council" / "web"
+        web_dir.mkdir(parents=True)
+        owner_file = web_dir / f"{did}.json"
+        owner_state = {"provider": "chatgpt", "protocol": "sle-council-web/v1", "topic": f"sle-{did}",
+            "request": {"dispatch_id": did, "command": "review", "change": "fixture", "round": 1},
+            "started": datetime.now().astimezone().isoformat(), "expected_phase": "independent",
+            "deadline": time.time() + 300, "send_state": "sent", "send_uncertain": False,
+            "awaiting": "done", "finished": {"status": "weak", "outcome": "INVALID", "phase": "independent"},
+            "final": {"status": "weak", "outcome": "INVALID", "phase": "independent", "log_status": "weak",
+                      "reason": "required contract fields missing", "extra": {}, "code": 3},
+            "ack_pending": None, "log_pending": [{"event_id": "fixture-invalid", "status": "invalid",
+                "dispatch_id": did, "command": "review", "arm": "chatgpt", "phase": "independent"}],
+            "read_stats": {"read": 1, "r429": 0, "r5xx": 0, "timeout": 0, "waited_s": 0}}
+        owner_file.write_text(json.dumps(owner_state), encoding="utf-8")
+        status_argv = [sys.executable, str(HERE / "chatgpt_seat.py"), "status", "--cwd", str(cwd), "--dispatch-id", did]
+        owner_status = subprocess.run(status_argv, cwd=HERE.parent, capture_output=True, text=True, check=False, shell=False)
+        assert owner_status.returncode == 0
+        status_doc = json.loads(owner_status.stdout)
+        action_doc = web_status_next(status_doc, did, cwd, "policy", digest(status_doc), "owner-e2e-run")["action"]
+        original = policy_snapshot
+        try:
+            globals()["policy_snapshot"] = lambda *_: ({}, "policy")
+            action_key, _, fresh = journal_intent(state_path(cwd, "owner-e2e-run"), action_doc)
+            assert fresh
+            reconciled = reconcile_execution_state(cwd, "owner-e2e-run")
+            assert action_doc["action_id"] in reconciled["reconciled_action_ids"], (reconciled,
+                json.loads(state_path(cwd, "owner-e2e-run").read_text(encoding="utf-8"))["actions"])
+            checkpoint = json.loads(state_path(cwd, "owner-e2e-run").read_text(encoding="utf-8"))
+            first = {"status": checkpoint["actions"][action_key]["status"],
+                     "result": checkpoint["actions"][action_key]["result"]}
+            second = execute(cwd, "owner-e2e-run", action_doc)
+            assert first["status"] == "DONE" and first["result"]["settlement"]["owner_outcome"] == "INVALID", first
+            assert second["status"] == "REPLAYED" and second["result"] == first["result"], second
+            settled_status = json.loads(subprocess.run(status_argv, cwd=HERE.parent, capture_output=True,
+                                                       text=True, check=False, shell=False).stdout)
+            watch_result = watch(cwd, "web", did, time.time() + 10, 5, "owner-e2e-run")
+            assert watch_result["status"] == "INVALID", watch_result
+            rows = (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8")
+            assert '"status": "invalid"' in rows and settled_status["dispatches"][0]["settlement_pending"] is False
+        finally:
+            globals()["policy_snapshot"] = original
+    import contextlib
+    import io
+    original_resume = resume
+    try:
+        def busy_resume(*_args, **_kwargs):
+            raise RecoveryBusy("fixture journal lock contention")
+        globals()["resume"] = busy_resume
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            code = main(["resume", "--cwd", str(tempfile.gettempdir()), "--ledger-run", "busy-run"])
+        busy_result = json.loads(captured.getvalue())
+        assert code == 3 and busy_result["status"] == "TRANSIENT", busy_result
+        assert busy_result["next_steps"][0]["side_effect"] is False, busy_result
+    finally:
+        globals()["resume"] = original_resume
     print("sle_recovery self-check OK")
 
 
@@ -1435,8 +1655,26 @@ def main(argv=None):
             result = execute(a.cwd, a.run_id, matches[0], a.timeout) if len(matches) == 1 else {"status": "CALLER_ERROR", "reason": "action id not uniquely present in plan"}
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
+    except RecoveryBusy as exc:
+        next_argv = [sys.executable, str(HERE / "sle_recovery.py"), "resume", "--cwd", str(a.cwd)]
+        recovery_run_id = getattr(a, "run_id", None)
+        if recovery_run_id:
+            next_argv.extend(["--run-id", recovery_run_id])
+        print(json.dumps({"schema": SCHEMA, "status": "TRANSIENT", "failure_class": "TRANSIENT",
+                          "reason": str(exc), "next_steps": [{"argv": next_argv, "side_effect": False,
+                                                                  "reason": "reconcile the persisted action after the journal lock clears"}]},
+                         ensure_ascii=False))
+        return 3
     except (RecoveryError, OSError, ValueError, KeyError) as exc:
-        print(json.dumps({"schema": SCHEMA, "status": "CALLER_ERROR", "error": str(exc)}, ensure_ascii=False))
+        result = {"schema": SCHEMA, "status": "CALLER_ERROR", "failure_class": "CALLER_ERROR", "error": str(exc)}
+        if "locked policy unavailable" in str(exc):
+            policy_argv = [sys.executable, str(HERE / "sle_policy.py"), "show", "--cwd", str(a.cwd)]
+            policy_run_id = getattr(a, "run_id", None)
+            if policy_run_id:
+                policy_argv.extend(["--run-id", policy_run_id])
+            result["next_steps"] = [{"argv": policy_argv, "side_effect": False,
+                                     "reason": "inspect the exact policy lock before replanning"}]
+        print(json.dumps(result, ensure_ascii=False))
         return 2
 
 
