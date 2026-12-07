@@ -29,7 +29,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
+DONE = {"ok", "ok_partial", "weak", "invalid", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
 from council_shared import ALL_SEATS as ARMS, CLI_ARMS  # 席位登記表唯一正本
 from check_goal_ledger import DIRECT_SEAT_LOGS
 
@@ -177,6 +177,26 @@ def scan_id(cwd: Path, dispatch_id: str):
     return term, start
 
 
+def web_owner_action(cwd: Path, dispatch_id: str):
+    """Route a Web dispatch by its persisted owner before interpreting Council log rows."""
+    try:
+        from web_seat_core import state_path as web_state_path, state_owner
+        path = web_state_path(Path(cwd), dispatch_id, ValueError)
+        state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    provider = state_owner(state)
+    if provider not in {"chatgpt", "gemini_web"}:
+        return None
+    script = "chatgpt_seat.py" if provider == "chatgpt" else "gemini_web_seat.py"
+    owner = "chatgpt_seat" if provider == "chatgpt" else "gemini_web_seat"
+    return {"type": "READ_WEB_STATUS" if provider == "chatgpt" else "READ_GEMINI_WEB_STATUS",
+            "owner": owner,
+            "argv": [sys.executable, str(Path(__file__).with_name(script)), "status", "--cwd",
+                     str(Path(cwd).resolve()), "--dispatch-id", dispatch_id],
+            "side_effect": False}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cwd", type=Path)
@@ -199,31 +219,31 @@ def main(argv=None) -> int:
     if a.status_only:
         if not a.dispatch_id or a.foreign:
             ap.error("--status-only 必須搭配 --dispatch-id，且不接受 --foreign")
+        web_next = web_owner_action(a.cwd, a.dispatch_id)
+        if web_next:
+            print(json.dumps({"dispatch_id": a.dispatch_id, "status": "web_owner", "terminal": False,
+                              "event_id": None, "next_action": web_next}, ensure_ascii=False))
+            return 0
         term, start = scan_id(a.cwd, a.dispatch_id)
         pending = _pend_of_start(start) if start and not term else None
-        web_next = None
-        if not term and not start:
-            try:
-                from web_seat_core import state_path as web_state_path, state_owner
-                web_path = web_state_path(Path(a.cwd), a.dispatch_id, ValueError)
-                web_state = json.loads(web_path.read_text(encoding="utf-8")) if web_path.is_file() else {}
-                provider = state_owner(web_state)
-                if provider in {"chatgpt", "gemini_web"}:
-                    web_next = {"type": "READ_WEB_STATUS", "owner": provider,
-                                "argv": [sys.executable, str(Path(__file__).with_name("web_seat.py")), provider,
-                                         "status", "--cwd", str(Path(a.cwd).resolve()), "--dispatch-id", a.dispatch_id],
-                                "side_effect": False}
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
         print(json.dumps({"dispatch_id": a.dispatch_id, "status": term["status"] if term else (
-            pending["state"] if pending else "web_owner" if web_next else "missing"), "terminal": term is not None,
+            pending["state"] if pending else "missing"), "terminal": term is not None,
             "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None,
             "event_id": (term or start or {}).get("event_id"), "arm": (term or start or {}).get("arm"),
             "phase": (term or start or {}).get("phase"), "exit": (term or start or {}).get("exit"),
             "blocked_reason": (term or start or {}).get("blocked_reason"), "reason": (term or start or {}).get("reason"),
-            "next_action": web_next},
+            "outcome": (term or start or {}).get("outcome"),
+            "next_action": None},
             ensure_ascii=False))
-        return 0 if (term or start or web_next) else 1
+        return 0 if (term or start) else 1
+    if a.dispatch_id:
+        web_next = web_owner_action(a.cwd, a.dispatch_id)
+        if web_next:
+            print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": a.dispatch_id,
+                              "status": "CALLER_ERROR", "failure_class": "CALLER_ERROR",
+                              "reason": "Web dispatch must use its provider status/collect lifecycle",
+                              "next_action": web_next}, ensure_ascii=False))
+            return 2
     tag = a.session if a.session is not None else _tag()
     since = _since(a.since) if a.since else datetime.now(timezone.utc) - timedelta(hours=6)
     if a.foreign:
@@ -470,13 +490,35 @@ def _self_check() -> int:
         cwd = Path(td)
         web_dir = cwd / ".rsx" / "run" / "council" / "web"
         web_dir.mkdir(parents=True)
-        (web_dir / "web-fixture-0001.json").write_text(json.dumps({"provider": "chatgpt", "request": {}}), encoding="utf-8")
+        (web_dir / "web-fixture-0001.json").write_text(json.dumps({"provider": "chatgpt",
+            "request": {"dispatch_id": "web-fixture-0001"}}), encoding="utf-8")
+        (web_dir / "web-gemini-0001.json").write_text(json.dumps({"provider": "gemini_web",
+            "request": {"dispatch_id": "web-gemini-0001"}}), encoding="utf-8")
+        web_log = cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl"
+        web_log.write_text(json.dumps({"dispatch_id": "web-fixture-0001", "status": "dispatch_start",
+            "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n", encoding="utf-8")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             assert main(["--cwd", str(cwd), "--dispatch-id", "web-fixture-0001", "--status-only"]) == 0
         web_status = json.loads(output.getvalue())
-        assert web_status["status"] == "web_owner" and web_status["next_action"]["owner"] == "chatgpt"
+        assert web_status["status"] == "web_owner" and web_status["next_action"]["owner"] == "chatgpt_seat"
+        assert web_status["next_action"]["argv"][1].endswith("chatgpt_seat.py")
         assert web_status["next_action"]["side_effect"] is False
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-fixture-0001", "--timeout", "1"]) == 2
+        assert json.loads(output.getvalue())["status"] == "CALLER_ERROR"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-gemini-0001", "--status-only"]) == 0
+        assert json.loads(output.getvalue())["next_action"]["argv"][1].endswith("gemini_web_seat.py")
+        with (cwd / ".rsx" / "run" / "council" / "log.gemini_web.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "terminal-invalid", "status": "invalid", "outcome": "INVALID",
+                                     "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "terminal-invalid", "--status-only"]) == 0
+        assert json.loads(output.getvalue())["status"] == "invalid" and json.loads(output.getvalue())["outcome"] == "INVALID"
     print("wait_council self-check OK")
     return 0
 
