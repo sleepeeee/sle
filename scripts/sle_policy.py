@@ -662,14 +662,17 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
             continue
         paused: dict[str, str] = {}
         for row in rows:
-            command = row.get("command")
-            if row.get("policy_run_id") != run_id or command not in commands:
+            row_commands = {norm_command(part.strip()) for part in str(row.get("command") or "").split("+")
+                            if part.strip()}
+            matching_commands = [command for command in commands if command in row_commands]
+            if row.get("policy_run_id") != run_id or not matching_commands:
                 continue
             status = row.get("status")
-            if status in ("pause", "blocked", "orphan_reap_failed"):
-                paused[command] = status
-            elif status == "ok":
-                paused.pop(command, None)
+            for command in matching_commands:
+                if status in ("pause", "blocked", "orphan_reap_failed"):
+                    paused[command] = status
+                elif status == "ok":
+                    paused.pop(command, None)
         hard_pauses.extend(f"web:{provider}:{status}" for status in paused.values())
     return recent, hard_pauses
 
@@ -749,11 +752,11 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         raise PolicyError(f"stage 只能是 {STAGES}")
     if host not in HOST_SELF_ARM:
         raise PolicyError(f"host 必填且只能是 {tuple(HOST_SELF_ARM)}")
-    capability = capability_receipt or {"status": "available" if subagent_available is True else
-                                         "unavailable" if subagent_available is False else "unknown",
-                                         "host": host, "capability": "subagent", "registry_version": 1,
+    capability = capability_receipt or {"status": "unknown", "host": host, "capability": "subagent",
+                                         "registry_version": 1,
                                          "tool": RUNTIME_CAPABILITIES["subagent"][host]["tool"],
-                                         "source": "legacy-explicit-flag" if subagent_available is not None else None}
+                                         "source": "legacy-explicit-flag" if subagent_available is not None else None,
+                                         "declared_available": subagent_available}
     if capability.get("host") != host or capability.get("capability") != "subagent":
         capability = {"status": "unknown", "host": host, "capability": "subagent", "registry_version": 1,
                       "tool": RUNTIME_CAPABILITIES["subagent"][host]["tool"], "source": None}
@@ -886,6 +889,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
                                        "UNRESOLVED_EXTERNAL_EFFECT" if probe_attempt == "unresolved" else
+                                       "PROBE_REQUIRED" if any(item.get("type") == "HOST_TOOL_PROBE" for item in actions) else
                                        "OBSERVED" if subagent_status != "unknown" else
                                        "UNVERIFIED" if not probe_supported else
                                        "EXHAUSTED" if probe_attempt is None else "READY"),
@@ -1341,16 +1345,18 @@ def self_check() -> int:
         healthy_resources = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS},
                              "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}}
         codex_with_tool = dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)
-        assert codex_with_tool["web"]["chatgpt"]["fallback"] == "subagent" and "codex" not in codex_with_tool["cli"]
+        assert codex_with_tool["web"]["chatgpt"]["fallback"] == "unknown" and "codex" not in codex_with_tool["cli"]
+        assert codex_with_tool["capabilities"]["subagent"]["declared_available"] is True
+        assert codex_with_tool["capability_probe_state"] == "PROBE_REQUIRED" and codex_with_tool["actions"][0]["type"] == "HOST_TOOL_PROBE"
         assert dispatch_plan(pol, "ship", "codex", healthy_resources)["web"]["chatgpt"]["fallback"] == "unknown"
-        assert dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)["web"]["chatgpt"]["fallback"] == "absent"
+        assert dispatch_plan(pol, "ship", "claude", healthy_resources, subagent_available=False)["web"]["chatgpt"]["fallback"] == "unknown"
         fresh_unavailable = {"host": "codex", "capability": "subagent", "status": "unavailable"}
         assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True,
                              capability_receipt=fresh_unavailable)["web"]["chatgpt"]["fallback"] == "absent", \
             "legacy positive flag must not override a fresh negative host receipt"
         assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_unverified_host"]
         assert dispatch_plan(pol, "ship", "claude", healthy_resources)["capability_probe_state"] == "UNVERIFIED"
-        assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)["capability_probe_state"] == "OBSERVED"
+        assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True)["capability_probe_state"] == "PROBE_REQUIRED"
         assert not dispatch_plan(pol, "ship", "claude", healthy_resources)["actions"], "unverified hosts must not get an executable probe"
         assert dispatch_plan(required_policy, "ship", "codex", healthy_resources, subagent_available=True)["web"]["chatgpt"]["fallback"] == "absent"
         with tempfile.TemporaryDirectory() as cap_td:
@@ -1459,12 +1465,16 @@ def self_check() -> int:
         assert rc == 0 and observed["status"] == "available"
         rc, observed_plan = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun", env=G)
         assert rc == 0 and observed_plan["web"]["chatgpt"]["fallback"] == "subagent" and not observed_plan["actions"]
-        rc, legacy_yes = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun",
+        rc, legacy_lock = cli("lock", *C, "--run-id", "legacy-run", "--host", "codex", "--stage", "plan", env=G)
+        assert rc == 0
+        rc, legacy_yes = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "legacy-run",
                             "--subagent-available", env=G)
-        assert rc == 0 and legacy_yes["web"]["chatgpt"]["fallback"] == "subagent"
-        rc, legacy_no = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "caprun",
+        assert rc == 0 and legacy_yes["web"]["chatgpt"]["fallback"] == "unknown" \
+            and legacy_yes["capability_probe_state"] == "PROBE_REQUIRED" and legacy_yes["actions"][0]["type"] == "HOST_TOOL_PROBE"
+        rc, legacy_no = cli("dispatch-plan", "--stage", "plan", "--host", "codex", *C, "--run-id", "legacy-run",
                             "--no-subagent-available", env=G)
-        assert rc == 0 and legacy_no["web"]["chatgpt"]["fallback"] == "absent"
+        assert rc == 0 and legacy_no["web"]["chatgpt"]["fallback"] == "unknown" \
+            and legacy_no["capability_probe_state"] == "PROBE_REQUIRED" and legacy_no["actions"][0]["type"] == "HOST_TOOL_PROBE"
         muse_policy = copy.deepcopy(required_policy)
         muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
         assert dispatch_plan(muse_policy, "muse", "claude", healthy_resources)["dispatch_status"] == "normal", \
@@ -1546,11 +1556,12 @@ def self_check() -> int:
             f.write(json.dumps({"policy_run_id": "same-run", "command": "review", "status": "ok"}) + "\n")
         assert not any(item.startswith("web:chatgpt:") for item in _run_resource_events(proj, "same-run", "review")[1]), \
             "only a same-command Web success may clear that run's hard pause"
+        (council_logs / "log.chatgpt.jsonl").write_text("", encoding="utf-8")
         (council_logs / "log.codex.jsonl").write_text(
             json.dumps({"policy_run_id": "same-run", "command": "review", "status": "pause"}) + "\n{" ,
             encoding="utf-8")
         _, torn_tail = _run_resource_events(proj, "same-run", "review")
-        assert torn_tail == ["cli:codex:pause"], "未寫完的最後一行只被略過，先前合法的硬煞車事件仍要生效"
+        assert torn_tail == ["cli:codex:pause"], f"未寫完的最後一行只被略過，先前合法的硬煞車事件仍要生效：{torn_tail}"
         (council_logs / "log.codex.jsonl").write_text(
             "{\n" + json.dumps({"policy_run_id": "same-run", "command": "review", "status": "pause"}) + "\n", encoding="utf-8")
         _, corrupt_pause = _run_resource_events(proj, "same-run", "review")
@@ -1597,6 +1608,13 @@ def self_check() -> int:
         (council_logs / "log.codex.jsonl").write_text("".join(json.dumps(r) + chr(10) for r in rows), encoding="utf-8")
         after_ok, _ = _run_resource_events(proj, "same-run", "ship")
         assert set(after_ok["codex"]["by_command"]) == {"drift_hunt"} and after_ok["codex"]["count"] == 1, f"review 成功後只剩 drift_hunt 的失敗：{after_ok}"
+        (council_logs / "log.chatgpt.jsonl").write_text(
+            json.dumps({"policy_run_id": "same-run", "command": "review+drift_hunt", "status": "pause"}) + "\n",
+            encoding="utf-8")
+        assert "web:chatgpt:pause" in _run_resource_events(proj, "same-run", "review")[1]
+        assert "web:chatgpt:pause" in _run_resource_events(proj, "same-run", "drift_hunt")[1], \
+            "a composite Web review+drift_hunt hard pause must guard either individual stage"
+        (council_logs / "log.chatgpt.jsonl").write_text("", encoding="utf-8")
         # R10-M03：硬煞車優先於重試上限（兩者同時成立要回 pause，不是可補位的 unavailable）
         both = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS}, "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS},
                 "hard_pauses": ["cli:gemini:pause"],

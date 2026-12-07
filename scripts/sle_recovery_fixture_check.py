@@ -24,7 +24,7 @@ import chatgpt_seat
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = Path(r"C:\sle_speace\openspec\changes\autonomous-recovery-runtime\evidence\fixture-manifest.json")
-PINNED_MANIFEST_SHA256 = "2bfed72f50d6f9a7a9eb944f6ed93bd0fa84557e9aebc92276b414fd819e1236"
+PINNED_MANIFEST_SHA256 = "f2b10be2564635ad14dd7066f105c071ae218f4b48b2af3ae052f4749400d0cc"
 BASELINE_REPO = Path(r"C:\sle")
 BASELINE_REV = "de65d8d1105ce4b607a27e60ded93cb60086c1d5"
 REQUIRED_CASES = {
@@ -157,8 +157,7 @@ def observed_case(case_id: str, expected: dict) -> dict:
                                     "capability_probe_state": plan.get("capability_probe_state"), "actions": actions,
                                     "typed_actions": all(a.get("action_id") and a.get("tool") for a in plan.get("actions", []))}
                 out["actionable"] = bool(plan.get("actions"))
-                out["assessed"] = "PASS" if (plan.get("capability_probe_state") == "READY"
-                                                and expected["expected_class"] == "UNKNOWN"
+                out["assessed"] = "PASS" if (plan.get("capability_probe_state") == expected["expected_class"]
                                                 and set(expected["expected_actions"]) == set(actions)
                                                 and all(typed_action(a) for a in plan.get("actions", []))) else "FAIL"
             elif case_id == "WEB_COLLECT_GAP":

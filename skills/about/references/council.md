@@ -202,7 +202,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
 
-`INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。主代理若已確認本次 host 的 subagent 工具可用，傳 `--subagent-available`；只有確認不可用才傳 `--no-subagent-available`，未知能力依 Registry 的 probe action 處理，不猜旗標。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。任何 CLI／Web／Direct Seat replacement 都要再通過現有 Policy、必要的席位 admission、盲審獨立性、因果順序與 `check_goal_ledger.py`；硬煞車、required provider、retry 上限或 Ledger freeze 不可繞過。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
+`INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 `--subagent-available`／`--no-subagent-available` 只記錄呼叫端聲明，不證明能力可用或不可用；沒有新鮮 host receipt 時按 Registry 的 `HOST_TOOL_PROBE` action 執行探測。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。任何 CLI／Web／Direct Seat replacement 都要再通過現有 Policy、必要的席位 admission、盲審獨立性、因果順序與 `check_goal_ledger.py`；硬煞車、required provider、retry 上限或 Ledger freeze 不可繞過。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
@@ -220,7 +220,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **橋接限制**：橋接的 `threads.json`（綁定檔）寫入已加作業系統鎖，多個派發同時寫不會互蓋；但「父行程被強殺後，已經啟動的 ego-browser 子行程仍可能繼續執行」是橋接層本質限制，鎖釋放不等於上一個邏輯操作已結束——強殺後先 `collect` 對帳，不要假設上一則送出沒發生。SLE 把每次橋接呼叫的行程 pid 記在 `<id>.bridge`：`collect`（含 `--retry`）與 `supplement` 這類會呼叫橋接的操作，會先看上次留下的橋接行程還活不活，還活著就回 `BUSY`（`reason=orphan_bridge_still_running`，附 `holder_pid`；`holder_pid=-1` 表示橋接啟動中就被殺、pid 沒落地，30 分鐘內保守擋著），確認它結束再重跑；`status` 只讀本地狀態，不受影響；BUSY 時不會覆蓋或刪掉孤兒的標記。橋接的 `threads.json` 寫入採 patch 語意：每個操作只寫它自己改的欄位（`seen` 取聯集），在作業系統鎖內與最新紀錄合併，所以別的程序剛記下的 `last_done_id` 不會被舊快照蓋回；新對話綁定（含 `--rebind`）整筆取代、不繼承舊對話的紀錄；取鎖等不到 30 秒就失敗，不無鎖寫入；`done`／`read`／`send` 寫綁定時帶對話世代條件（`expect_conv`），對話已被改綁就拒絕寫入，舊操作污染不了新綁定；Windows 上讀檔與換檔互相被拒時短暫重試。若 `send` 已送出、卻因此沒能寫下 topic 綁定，橋接回 `error` 並帶 `conv_url`（`binding_not_saved`）：席位視同「送達未確認」，之後改用 `--conv <conv_url>` 讀取、ack 與補證（首讀帶 `--baseline-id <我方送出那則的 message_id>`，只把它之前的訊息當已讀，之後的使用者插話照常回 `HUMAN_INPUT`；送出未確認但綁定也寫不進去時同樣把 conv_url 交還），不會判死、不會留孤兒對話。
 
-**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；網頁席位的 JSON 不保證合法，所以一律過 `<seat>_seat.py` 的驗證；本輪該派哪些席位由 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>` 算出（含依宿主排除主駕駛自己的 CLI 臂）；若以宿主工具可用性決定 subagent fallback，必須傳入已觀測的 `--subagent-available`／`--no-subagent-available`，未知時照 Registry probe，不把省略當成 unavailable；派發仍是主代理照本節程序呼叫 `web_seat.py` 與各席位，`web_seat.py dispatch` 必須帶 `--policy-stage <階段>`。
+**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；網頁席位的 JSON 不保證合法，所以一律過 `<seat>_seat.py` 的驗證；本輪該派哪些席位由 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>` 算出（含依宿主排除主駕駛自己的 CLI 臂）；legacy subagent 旗標只記錄聲明，不作為可用性證據；未有同 run 新鮮 host receipt 時照 Registry `HOST_TOOL_PROBE` 執行探測；派發仍是主代理照本節程序呼叫 `web_seat.py` 與各席位，`web_seat.py dispatch` 必須帶 `--policy-stage <階段>`。
 
 ## 外部臂失敗的降級階梯
 

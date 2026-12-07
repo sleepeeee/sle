@@ -1262,7 +1262,8 @@ def _execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
             # The same ID was accepted by this owner; its recovery-only path can only
             # flush local evidence and settle the saved result, so do not require a
             # stale unsettled status row after a crash between flush and receipt.
-            current = {"status": "ACTION_AVAILABLE"}
+            current = {"status": "ACTION_AVAILABLE", "action": action_obj}
+            fresh = True
         else:
             try:
                 probe = subprocess.run([sys.executable, str(expected_script), "status", "--cwd", str(cwd),
@@ -1422,11 +1423,13 @@ def _execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
             return {"status": status, "action_key": key, "result": result}
         except (OSError, subprocess.TimeoutExpired) as exc:
             try:
-                journal_finish(path, key, "TRANSIENT", {"reason": str(exc), "read_only_owner_reconciliation": True})
+                journal_finish(path, key, "UNRESOLVED_EXTERNAL_EFFECT", {
+                    "reason": str(exc), "effect_uncertain": True, "dispatch_id": dispatch_id,
+                    "owner_action_id": action_id, "observed_at_epoch": time.time()})
             except (RecoveryBusy, RecoveryError, json.JSONDecodeError):
                 pass
-            return {"status": "TRANSIENT", "failure_class": "TRANSIENT", "action_key": key,
-                    "reason": "read-only owner reconciliation did not complete"}
+            return {"status": "UNRESOLVED_EXTERNAL_EFFECT", "failure_class": "UNKNOWN", "action_key": key,
+                    "reason": "Web owner replay may have persisted its result; reconcile owner state before any replacement"}
     if action_obj.get("type") in {"READ_WEB_STATUS", "READ_GEMINI_WEB_STATUS", "READ_COUNCIL_STATUS"} and not action_obj.get("target_ids", {}).get("event_id"):
         dispatch_id = action_obj.get("target_ids", {}).get("dispatch_id")
         if not dispatch_id:
@@ -2272,6 +2275,21 @@ def self_check():
             pending_actions = [item["type"] for item in pending_plan["actions"]]
             assert pending_actions == ["READ_WEB_STATUS"] and pending_plan["closure_receipt"]["closure"] == "UNKNOWN", \
                 "replacement planning must wait until accepted owner action is reconciled"
+            timeout_action = web_status_next(live_web, "web-crash", cwd, "policy", "timeout-snapshot", "crash-run")["action"]
+            timeout_results = iter([
+                subprocess.CompletedProcess([], 0, json.dumps(live_web), ""),
+                subprocess.TimeoutExpired(timeout_action["argv"], 1),
+            ])
+            with unittest.mock.patch("subprocess.run", side_effect=lambda *args, **kwargs: next(timeout_results)), \
+                 unittest.mock.patch(__name__ + ".policy_snapshot", return_value=({}, "policy")), \
+                 unittest.mock.patch("sle_policy._run_resource_events", return_value=([], [])):
+                timed_out = execute(cwd, "crash-run", timeout_action, timeout=1)
+            assert timed_out["status"] == "UNRESOLVED_EXTERNAL_EFFECT", timed_out
+            timeout_state = json.loads(state_path(cwd, "crash-run").read_text(encoding="utf-8"))
+            assert timeout_state["actions"][timed_out["action_key"]]["status"] == "UNRESOLVED_EXTERNAL_EFFECT"
+            timeout_plan = plan(cwd, "crash-invalid", "crash-run")
+            assert [item["type"] for item in timeout_plan["actions"]] == ["READ_WEB_STATUS"], \
+                "uncertain Web timeout must expose reconciliation only, never replacement"
             collect_path.write_text("{broken", encoding="utf-8")
             corrupt_plan = plan(cwd, "crash-invalid", "crash-run")
             assert [item["type"] for item in corrupt_plan["actions"]] == ["READ_WEB_STATUS"]
@@ -2462,6 +2480,38 @@ def self_check():
             assert settled["status"] == "DONE" and settled["result"]["settlement"]["owner_outcome"] == "INVALID"
             assert run_mock.call_count == 1 and reconcile_mock.call_count == 1, \
                 "checkpoint lock recovery reconciles from the owner without repeating collect"
+            intent_id = "web-owner-intent"
+            intent_run = "owner-intent-run"
+            intent_owner = {**saved_state, "policy_run_id": intent_run,
+                            "request": {"dispatch_id": intent_id, "stage": "review"},
+                            "recovery_actions": {}}
+            (web_dir / f"{intent_id}.json").write_text(json.dumps(intent_owner), encoding="utf-8")
+            intent_row = {**available_row, "dispatch_id": intent_id, "state": "unsettled",
+                          "terminal_outcome": None, "replay_available": True, "settlement_pending": True}
+            intent_action = web_status_next({"dispatches": [intent_row]}, intent_id, cwd,
+                                            "policy", "intent-input", intent_run)["action"]
+            intent_action_id = intent_action["action_id"]
+            intent_payload_digest = digest({k: v for k, v in intent_action.items() if k != "action_id"})
+            intent_owner["recovery_actions"][intent_action_id] = {
+                "payload_digest": intent_payload_digest, "status": "INTENT", "dispatch_id": intent_id}
+            (web_dir / f"{intent_id}.json").write_text(json.dumps(intent_owner), encoding="utf-8")
+            intent_key, _, _ = journal_intent(state_path(cwd, intent_run), intent_action)
+            settled_intent_result = {**intent_owner["final"], "dispatch_id": intent_id,
+                                     "recovered": True, "recovery_action_id": intent_action_id}
+            def settle_owner_intent(*args, **kwargs):
+                intent_owner["recovery_actions"][intent_action_id].update(
+                    status="SETTLED", result=settled_intent_result, exit_code=0)
+                (web_dir / f"{intent_id}.json").write_text(json.dumps(intent_owner), encoding="utf-8")
+                return subprocess.CompletedProcess([], 0, json.dumps(settled_intent_result), "")
+            with unittest.mock.patch(__name__ + ".policy_snapshot", return_value=({}, "policy")), \
+                 unittest.mock.patch("sle_policy._run_resource_events", return_value=([], [])), \
+                 unittest.mock.patch("subprocess.run", side_effect=settle_owner_intent) as intent_mock:
+                recovered_intent = execute(cwd, intent_run, intent_action)
+            assert recovered_intent["status"] == "DONE" and recovered_intent["result"]["settlement"]["owner_outcome"] == "INVALID", \
+                recovered_intent
+            assert intent_mock.call_count == 1 and json.loads(state_path(cwd, intent_run).read_text(encoding="utf-8"))[
+                "actions"][intent_key]["status"] == "DONE", \
+                "matching owner INTENT must resume the same idempotent action after the crash window"
         finally:
             globals()["policy_snapshot"] = original
     import contextlib
