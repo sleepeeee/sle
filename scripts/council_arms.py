@@ -2105,6 +2105,7 @@ def _log(cwd: Path, rec: dict) -> None:
     arm = rec.get("arm", "unknown")
     rec.setdefault("command", COMMAND)
     rec.setdefault("session", session_tag())  # 查帳靠它分辨「哪個對話派的」，不再只靠時間窗
+    rec.setdefault("event_id", uuid.uuid4().hex)
     # 一個 council.py 行程＝一次派發：同一行程寫的每一列（preflight／dispatch_start／終態…）共用 dispatch_id，
     # 等待器與帳才能把終態精確配回派發（2026-12-03：同 session／command／prompt_hash 的重派只靠時間窗配不準）；
     # council_pid＝council.py 自己的行程，用來判斷「沒有終態」是還在跑還是已被殺（模型子行程的 pid 在 dispatch_start 的 pid 欄）。

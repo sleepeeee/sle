@@ -582,14 +582,16 @@ def state_file(cwd: Path, did: str) -> Path:
 
 
 def load_state(cwd: Path, did: str) -> dict:
-    return _web_core.read_state(cwd, did, SeatError)
+    return _web_core.read_state(cwd, did, SeatError, expected_seat=SEAT)
 
 def create_state_exclusive(cwd: Path, st: dict) -> None:
     """Create a complete dispatch state atomically, refusing ID reuse."""
-    _web_core.create_state(cwd, st, SeatError)
+    st["provider"] = SEAT
+    _web_core.create_state(cwd, st, SeatError, expected_seat=SEAT)
 
 def save_state(cwd: Path, st: dict) -> None:
-    _web_core.write_state(cwd, st, SeatError)
+    st["provider"] = SEAT
+    _web_core.write_state(cwd, st, SeatError, expected_seat=SEAT)
 
 def session_tag() -> str:
     for k in ("SLE_SESSION_TAG", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
@@ -1751,7 +1753,10 @@ cmd_supplement = _with_lock(_supplement)
 
 def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
-    rows, open_ids = _web_core.status_rows(cwd, load=load_state, send_state=send_state_of, lock=_locked)
+    rows, open_ids = _web_core.status_rows(cwd, load=load_state, send_state=send_state_of, lock=_locked, expected_seat=SEAT)
+    if a.dispatch_id:
+        rows = [row for row in rows if row.get("dispatch_id") == a.dispatch_id]
+        open_ids = [dispatch_id for dispatch_id in open_ids if dispatch_id == a.dispatch_id]
     cool = _cool_load()
     return {"outcome": "STATUS", "dispatches": rows,
             "cooldown": {"next_read_at": _iso(_f(cool["next_read_at"])) if _f(cool.get("next_read_at")) else None,
@@ -3912,6 +3917,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout-min", type=int)
     st_ = sub.add_parser("status")
     st_.add_argument("--cwd", required=True)
+    st_.add_argument("--dispatch-id")
     sub.add_parser("probe")
     return ap
 

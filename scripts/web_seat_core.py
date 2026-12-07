@@ -108,7 +108,20 @@ def state_path(cwd: Path, dispatch_id: str, error_type: type[Exception]) -> Path
     return council_dir(cwd) / "web" / f"{dispatch_id}.json"
 
 
-def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception]) -> dict:
+def state_owner(state: dict) -> str | None:
+    """Identify persisted Web state without letting one provider load another's work."""
+    provider = state.get("provider")
+    if provider in {"chatgpt", "gemini_web"}:
+        return provider
+    protocol = state.get("protocol") or (state.get("request") or {}).get("protocol")
+    if protocol == "sle-council-gemini/v1":
+        return "gemini_web"
+    if protocol == "sle-council-web/v1" or "topic" in state:
+        return "chatgpt"
+    return None
+
+
+def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception], expected_seat: str | None = None) -> dict:
     path = state_path(cwd, dispatch_id, error_type)
     if not path.is_file():
         raise error_type(f"找不到派發狀態：{path}")
@@ -120,6 +133,9 @@ def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception]) -> dict
             if attempt == 7:
                 raise
             time.sleep(0.02 * (attempt + 1))
+    owner = state_owner(state)
+    if expected_seat and owner != expected_seat:
+        raise error_type(f"Web state owner mismatch: expected {expected_seat}, observed {owner or 'unknown'}")
     for key, value in (("collected", []), ("replies", []), ("supplements", []), ("send_uncertain", False), ("row_n", 0),
                        ("awaiting", "reply"), ("pending", None), ("ack_pending", None), ("last_need", None), ("final", None),
                        ("cross_used", False), ("session", ""), ("read_errors", 0), ("log_pending", None),
@@ -133,7 +149,9 @@ def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception]) -> dict
     return state
 
 
-def create_state(cwd: Path, state: dict, error_type: type[Exception]) -> None:
+def create_state(cwd: Path, state: dict, error_type: type[Exception], expected_seat: str | None = None) -> None:
+    if expected_seat and state_owner(state) != expected_seat:
+        raise error_type(f"Web state owner mismatch: expected {expected_seat}, observed {state_owner(state) or 'unknown'}")
     path = state_path(cwd, state["request"]["dispatch_id"], error_type)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f".new-{uuid.uuid4().hex}")
@@ -146,7 +164,9 @@ def create_state(cwd: Path, state: dict, error_type: type[Exception]) -> None:
         temp.unlink(missing_ok=True)
 
 
-def write_state(cwd: Path, state: dict, error_type: type[Exception]) -> None:
+def write_state(cwd: Path, state: dict, error_type: type[Exception], expected_seat: str | None = None) -> None:
+    if expected_seat and state_owner(state) != expected_seat:
+        raise error_type(f"Web state owner mismatch: expected {expected_seat}, observed {state_owner(state) or 'unknown'}")
     path = state_path(cwd, state["request"]["dispatch_id"], error_type)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
@@ -163,6 +183,8 @@ def write_state(cwd: Path, state: dict, error_type: type[Exception]) -> None:
 
 def flush_log(cwd: Path, state: dict, seat: str, save: Callable[[Path, dict], None]) -> None:
     """Idempotently finish a log write recorded in state before interruption."""
+    if state_owner(state) != seat:
+        raise ValueError(f"Web log owner mismatch: expected {seat}, observed {state_owner(state) or 'unknown'}")
     records = state.get("log_pending")
     if not records:
         return
@@ -339,13 +361,23 @@ def authorize_dispatch(a, seat, env=None):
         return f"dispatch authorization could not be verified: {exc}"
 
 
-def status_rows(cwd: Path, *, load, send_state, lock, clock=time.time) -> tuple[list[dict], list[str]]:
+def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None = None, clock=time.time) -> tuple[list[dict], list[str]]:
     rows = []
     directory = council_dir(cwd) / "web"
     for path in sorted(directory.glob("*.json")):
         if path.name.endswith(".request.json"):
             continue
         try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("request"), dict):
+                raise ValueError("state envelope/request is invalid")
+            owner = state_owner(raw) if isinstance(raw, dict) else None
+            if expected_seat and owner and owner != expected_seat:
+                continue
+            if expected_seat and owner is None:
+                rows.append({"dispatch_id": path.stem, "command": "?", "phase": "?", "state": "owner_unknown",
+                             "error": "provider identity is missing; refusing to expose this state to an adapter"})
+                continue
             state = load(cwd, path.stem)
             finished = state.get("finished")
             send = send_state(state)
@@ -356,8 +388,9 @@ def status_rows(cwd: Path, *, load, send_state, lock, clock=time.time) -> tuple[
             label = (f"finished:{finished['status']}" if finished else "need_evidence" if state["awaiting"] == "evidence" else "pending")
             if finished and (state.get("log_pending") or state.get("ack_pending")):
                 label = "unsettled"
-            rows.append({"dispatch_id": path.stem, "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
+            rows.append({"dispatch_id": path.stem, "provider": state_owner(state), "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
                          "ack_pending": bool(state.get("ack_pending")), "send_uncertain": state["send_uncertain"], "send_state": send,
+                         "replay_available": bool(finished and state.get("final") and not state.get("ack_pending")),
                          "continues": state.get("continues"), "read_stats": state["read_stats"], "started": state["started"],
                          "deadline_left_s": round(state["deadline"] - clock())})
         except Exception as exc:
@@ -374,6 +407,8 @@ def self_check() -> None:
     row = build_log_row(state, seat="independent-seat", source="web", now="done", status="ok", elapsed_s=1)
     assert row["arm"] == "independent-seat" and row["source"] == "web" and row["finished_at"] == "done"
     assert row["ts"] == "2025-12-31T23:59:59.999999+00:00" and row["reads"] == 2 and row["r429"] == 1
+    assert state_owner({"protocol": "sle-council-gemini/v1"}) == "gemini_web"
+    assert state_owner({"topic": "chatgpt", "request": {}}) == "chatgpt"
     seen = []
     assert invoke_transport(lambda argv, cwd, timeout: seen.append((argv, cwd, timeout)) or {"status": "ok"},
                             ["read"], "repo", 7) == {"status": "ok"}
@@ -464,17 +499,34 @@ def self_check() -> None:
         assert code == 4 and "hard pause" in out["error"] and not sent, f"取鎖後才出現的硬煞車必須在送出前擋下：{out} {sent}"
     with tempfile.TemporaryDirectory(prefix="sle-web-core-") as temp:
         cwd = Path(temp)
-        state = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}
+        shared_dir = council_dir(cwd) / "web"
+        shared_dir.mkdir(parents=True)
+        gemini_state = {"provider": "gemini_web", "protocol": "sle-council-gemini/v1",
+                        "request": {"command": "review", "dispatch_id": "gemini-0001"},
+                        "expected_phase": "independent", "started": "2026-01-01T00:00:00+00:00",
+                        "finished": {"status": "ok"}, "log_pending": [{"event_id": "pending"}],
+                        "ack_pending": None, "send_uncertain": False, "send_state": "sent",
+                        "awaiting": "reply", "read_stats": {}}
+        (shared_dir / "gemini-0001.json").write_text(json.dumps(gemini_state), encoding="utf-8")
+        try:
+            read_state(cwd, "gemini-0001", RuntimeError, expected_seat="chatgpt")
+            raise AssertionError("ChatGPT loader accepted Gemini-owned state")
+        except RuntimeError as exc:
+            assert "owner mismatch" in str(exc)
+        rows, open_ids = status_rows(cwd, load=lambda *_: gemini_state, send_state=lambda s:s.get("send_state"),
+                                     lock=lambda *_: None, expected_seat="chatgpt")
+        assert rows == [] and open_ids == [], "provider status must not expose or settle another provider's state"
+        state = {"provider": "chatgpt", "request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}
         def save(root: Path, value: dict) -> None:
             path = root / "state.json"
             path.write_text(json.dumps(value), encoding="utf-8")
         first = {"event_id": "event-a", "ts": "same", "status": "ok"}
         second = {"event_id": "event-b", "ts": "same", "status": "ok"}
         state["log_pending"] = [first, second]
-        flush_log(cwd, state, "seat", save)
+        flush_log(cwd, state, "chatgpt", save)
         state["log_pending"] = [first]
-        flush_log(cwd, state, "seat", save)
-        rows = [json.loads(line) for line in (council_dir(cwd) / "log.seat.jsonl").read_text(encoding="utf-8").splitlines()]
+        flush_log(cwd, state, "chatgpt", save)
+        rows = [json.loads(line) for line in (council_dir(cwd) / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()]
         assert [row["event_id"] for row in rows] == ["event-a", "event-b"]
 
 

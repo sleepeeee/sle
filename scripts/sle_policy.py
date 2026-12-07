@@ -815,6 +815,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                                                and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS):
         probe = {"schema": "sle-recovery-action/v1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
                  "host": host, "capability": "subagent", "tool": capability.get("tool"),
+                 "stage": stage,
                  "attempt": probe_attempt,
                  "target_ids": [], "argv": [],
                  "preconditions": ["current run policy locked", "host tool inventory available"]}
@@ -1662,6 +1663,8 @@ def main(argv=None) -> int:
                               capability_receipt=cap, probe_attempt=probe_attempt)
             for action in p.get("actions", []):
                 action["target_ids"] = [a.run_id] if a.run_id else []
+                action["policy_run_id"] = a.run_id
+                action["policy_digest"] = r["sha"]
                 action.pop("action_id", None)
                 action["action_id"] = hashlib.sha256(json.dumps(action, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]

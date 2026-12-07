@@ -260,11 +260,12 @@ def _state_path(cwd: Path, did: str) -> Path:
 
 
 def _save(cwd: Path, state: dict) -> None:
-    core.write_state(cwd, state, SeatError)
+    state["provider"] = SEAT
+    core.write_state(cwd, state, SeatError, expected_seat=SEAT)
 
 
 def _load(cwd: Path, did: str) -> dict:
-    return core.read_state(cwd, did, SeatError)
+    return core.read_state(cwd, did, SeatError, expected_seat=SEAT)
 
 
 def _log(cwd: Path, state: dict, **fields) -> None:
@@ -466,7 +467,8 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
              "log_pending": None, "request_file": str(msg), "request_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
              "reply_hashes": [], "warnings": [], "model": None, "taskspace_id": None, "page_label": None,
              "conv_url": None, "supplement_rounds": 0, "supplement_id": None}
-    core.create_state(cwd, state, SeatError)
+    state["provider"] = SEAT
+    core.create_state(cwd, state, SeatError, expected_seat=SEAT)
     msg.write_bytes(prompt.encode("utf-8"))
     _log(cwd, state, status="dispatch_start", phase="dispatch", dispatch_id=a.dispatch_id,
          prompt_sha256=state["request_sha256"], policy_sha=state.get("policy_sha"), policy_run_id=state.get("policy_run_id"))
@@ -749,7 +751,10 @@ cmd_supplement = _with_lock(_supplement)
 
 def cmd_status(a):
     cwd=Path(a.cwd)
-    rows, open_ids = core.status_rows(cwd, load=_load, send_state=lambda s:s.get("send_state"), lock=_dispatch_lock)
+    rows, open_ids = core.status_rows(cwd, load=_load, send_state=lambda s:s.get("send_state"), lock=_dispatch_lock, expected_seat=SEAT)
+    if a.dispatch_id:
+        rows = [row for row in rows if row.get("dispatch_id") == a.dispatch_id]
+        open_ids = [dispatch_id for dispatch_id in open_ids if dispatch_id == a.dispatch_id]
     return {"outcome":"STATUS","dispatches":rows,"open":open_ids},0
 
 
@@ -802,7 +807,7 @@ def parser():
     s.add_argument("--phase",choices=["independent","cross_review"]); s.add_argument("--component",action="append")
     s.add_argument("--inventory-file"); s.add_argument("--inventory-inline",action="store_true")
     s.add_argument("--attach",nargs="*"); s.add_argument("--ack-human",action="store_true"); s.add_argument("--resend",action="store_true")
-    st=sub.add_parser("status"); st.add_argument("--cwd",required=True)
+    st=sub.add_parser("status"); st.add_argument("--cwd",required=True); st.add_argument("--dispatch-id")
     sub.add_parser("probe")
     return ap
 
