@@ -760,6 +760,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     if capability.get("host") != host or capability.get("capability") != "subagent":
         capability = {"status": "unknown", "host": host, "capability": "subagent", "registry_version": 1,
                       "tool": RUNTIME_CAPABILITIES["subagent"][host]["tool"], "source": None}
+    if subagent_available is False:
+        capability = {**capability, "declared_available": False}
     subagent_status = capability.get("status")
     subagent_available = subagent_status == "available"
     c = pol["council"]
@@ -834,7 +836,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or subagent_status == "unavailable" or capability.get("declared_available") is False else
                                    c["seats"][p]["fallback"] if subagent_status == "available" else "unknown"),
                       "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
-                                        "caller declared host tool unavailable; fallback suppressed without a fresh receipt" if capability.get("declared_available") is False else
+                                        "caller declared host tool unavailable; this fallback is suppressed" if capability.get("declared_available") is False else
                                         "host tool capability is unknown; run the listed HOST_TOOL_PROBE before fallback" if subagent_status == "unknown" and not c["seats"][p]["required"] else
                                         None if subagent_status == "available" else "host tool unavailable or named seat required")}
         elif p == HOST_SELF_ARM[host]:
@@ -1355,7 +1357,13 @@ def self_check() -> int:
         assert negative_declaration["web"]["chatgpt"]["fallback"] == "absent"
         assert negative_declaration["capability_probe_state"] == "DECLARED_UNAVAILABLE" and not negative_declaration["actions"]
         assert negative_declaration["web"]["chatgpt"]["fallback_note"] == \
-            "caller declared host tool unavailable; fallback suppressed without a fresh receipt"
+            "caller declared host tool unavailable; this fallback is suppressed"
+        fresh_available = {"host": "codex", "capability": "subagent", "status": "available"}
+        fresh_and_declared_unavailable = dispatch_plan(pol, "ship", "codex", healthy_resources,
+                                                       subagent_available=False, capability_receipt=fresh_available)
+        assert fresh_and_declared_unavailable["web"]["chatgpt"]["fallback"] == "absent"
+        assert fresh_and_declared_unavailable["web"]["chatgpt"]["fallback_note"] == \
+            "caller declared host tool unavailable; this fallback is suppressed"
         fresh_unavailable = {"host": "codex", "capability": "subagent", "status": "unavailable"}
         assert dispatch_plan(pol, "ship", "codex", healthy_resources, subagent_available=True,
                              capability_receipt=fresh_unavailable)["web"]["chatgpt"]["fallback"] == "absent", \
@@ -1484,7 +1492,7 @@ def self_check() -> int:
         assert rc == 0 and legacy_no["web"]["chatgpt"]["fallback"] == "absent" \
             and legacy_no["capability_probe_state"] == "DECLARED_UNAVAILABLE" and not legacy_no["actions"] \
             and legacy_no["web"]["chatgpt"]["fallback_note"] == \
-                "caller declared host tool unavailable; fallback suppressed without a fresh receipt"
+                "caller declared host tool unavailable; this fallback is suppressed"
         muse_policy = copy.deepcopy(required_policy)
         muse_policy["council"]["dispatch"]["chatgpt"]["muse"] = "off"
         assert dispatch_plan(muse_policy, "muse", "claude", healthy_resources)["dispatch_status"] == "normal", \
