@@ -446,6 +446,11 @@ def _runtime_source_rows(council_root: Path, wanted: set[str]) -> dict[str, dict
     return matches
 
 
+def _run_start_ts(run: Path) -> str | None:
+    """The persisted run start every research hard-pause reading uses as its lower bound for unbound brakes."""
+    return next((row.get("ts") for row in _ledger(run) if row.get("event") == "start"), None)
+
+
 def _runtime_source_event(council_root: Path, artifact: dict, rows: dict | None = None) -> dict | None:
     """Return the persisted Council event that backs a direct-seat artifact claim."""
     source_id = artifact.get("source_event_id")
@@ -1008,6 +1013,7 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
             raise ValueError("ledger changed qualification after preflight; recalculate before dispatch")
         rows = authority.setdefault("reservations", {})
         existing = rows.get(dispatch_id)
+        purpose = _window_purpose(run, authority, dispatch_id)
         identity = {"dispatch_id": dispatch_id, "ledger_sha256": ledger_sha256,
                     "policy_digest": policy_digest, "packet_sha256": packet_sha256,
                     "generation": authority.get("generation", 0)}
@@ -1023,9 +1029,45 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
                 raise ValueError(f"dispatch reservation already settled: {existing.get('state')}")
             return existing
         lines = ledger_lines if ledger_lines is not None else len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
-        reservation = {**identity, "ledger_lines": lines, "state": "reserved", "components": [], "created_at": _now()}
+        reservation = {**identity, "ledger_lines": lines, "state": "reserved", "components": [], "created_at": _now(),
+                       **({"purpose": purpose} if purpose else {})}
         rows[dispatch_id] = reservation
         return reservation
+
+
+def _window_purpose(run: Path, authority: dict, dispatch_id: str) -> dict | None:
+    """Inside the successor-review window a dispatch may only be a closure-stage review whose sealed evidence holds this
+    closure's snapshot and a valid next revision of its pinned dependency manifest. Returns the purpose bound on the
+    reservation (None outside the window); raises before any provider call otherwise."""
+    if not getattr(authority, "review_window", False):
+        return None
+    try:
+        receipt = json.loads(Path(str(authority["closure_receipt_path"])).read_text(encoding="utf-8"))
+        packet = json.loads(_cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
+        goal_id, pinned = receipt["goal_id"], receipt["dependency_manifest"]
+        old_start = next(row for row in _ledger(run) if row.get("event") == "start")
+        old, old_sha = _read_dependency_manifest(Path(pinned["path"]), goal_id, expected_sha=pinned["sha256"],
+                                                 cas_run=run, cas_object=old_start.get("dependency_manifest_object"))
+    except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
+        raise ValueError(f"successor review window: closure receipt or dispatch packet unreadable ({exc})") from exc
+    if packet.get("dispatch_id") != dispatch_id or packet.get("purpose") != {"stage": "closure", "kind": "review"}:
+        raise ValueError("successor review window admits only closure-stage review dispatches")
+    objects = [o for o in packet.get("objects") or [] if isinstance(o, dict) and o.get("role") != "context" and _cas_verify(run, o)]
+    snapshot_sha = receipt.get("closure_snapshot_sha256")
+    if not any(o.get("sha256") == snapshot_sha for o in objects):
+        raise ValueError("successor review window: the dispatch does not carry the closure snapshot")
+    manifest_sha = None
+    for o in objects:
+        try:
+            manifest, sha = _read_dependency_manifest(Path(o["object_path"]), goal_id)
+        except (ValueError, KeyError):
+            continue
+        if manifest.get("parent_manifest_sha256") == old_sha and manifest.get("revision") == old["revision"] + 1:
+            manifest_sha = sha
+    if manifest_sha is None:
+        raise ValueError("successor review window: the dispatch does not carry the next dependency manifest revision")
+    return {"kind": "successor-review", "stage": "closure", "closure_receipt_sha256": authority.get("closure_receipt_sha256"),
+            "closure_snapshot_sha256": snapshot_sha, "dependency_manifest_sha256": manifest_sha}
 
 
 class SendRefused(ValueError):
@@ -1041,8 +1083,11 @@ def _refuse_on_hard_pause(pause_check) -> None:
         raise SendRefused("hard_pause", str(why))
 
 
-def claim_dispatch_send(run: Path, *, dispatch_id: str, pause_check=None) -> dict:
+def claim_dispatch_send(run: Path, *, dispatch_id: str, pause_check=None, recheck: bool = False) -> dict:
     """The initial-send token: reserved -> send_uncertain exactly once, under the Goal lock, right before the provider call.
+
+    `recheck=True` is the same gate for a later attempt of the SAME claim (a provider retry after the first attempt was
+    proven unsent): it needs the existing claim (send_uncertain), runs every check below, and changes nothing.
 
     Refused when a freeze/final-check/closing invalidated the reservation after preflight (parallel seats' direct-seat
     appends do not). An already-claimed or settled dispatch never gets a second send.
@@ -1056,10 +1101,13 @@ def claim_dispatch_send(run: Path, *, dispatch_id: str, pause_check=None) -> dic
             raise ValueError("dispatch reservation missing")
         if (not _ledger_prefix_ok(run, reservation) or reservation.get("generation", 0) != authority.get("generation", 0)):
             raise ValueError("dispatch reservation no longer admits a send (ledger or generation changed)")
-        if reservation.get("state") != "reserved":
-            raise ValueError(f"initial send already claimed or settled: {reservation.get('state')}")
+        if _window_purpose(run, authority, dispatch_id) != reservation.get("purpose"):
+            raise ValueError("successor review window: this reservation is not bound to the window's review authorization")
+        if reservation.get("state") != ("send_uncertain" if recheck else "reserved"):
+            raise ValueError(f"initial send {'not claimed' if recheck else 'already claimed'} or settled: {reservation.get('state')}")
         _refuse_on_hard_pause(pause_check)
-        reservation.update(state="send_uncertain", send_claimed_at=_now())
+        if not recheck:
+            reservation.update(state="send_uncertain", send_claimed_at=_now())
         return dict(reservation)
 
 
@@ -1500,9 +1548,10 @@ def _cas_packet_path(run: Path, dispatch_id: str) -> Path:
     return run.resolve().parent.parent / "evidence" / "dispatches" / f"{dispatch_id}.json"
 
 
-def _cas_write_packet(run: Path, dispatch_id: str, objects: list[dict]) -> Path:
+def _cas_write_packet(run: Path, dispatch_id: str, objects: list[dict], purpose: dict | None = None) -> Path:
     packet = {"schema": "sle-evidence-packet/cas-v1", "dispatch_id": dispatch_id,
-              "objects": objects, "manifest_sha256": _v2_manifest_digest(objects)}
+              "objects": objects, "manifest_sha256": _v2_manifest_digest(objects),
+              **({"purpose": purpose} if purpose else {})}
     path = _cas_packet_path(run, dispatch_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
@@ -3061,7 +3110,7 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
                 "state_sha256": None}
     files, issues, pauses, unsettled, legacy = [], [], [], {}, []
     try:
-        run_start_ts = next((row.get("ts") for row in _ledger(run) if row.get("event") == "start"), None)
+        run_start_ts = _run_start_ts(run)
     except (OSError, ValueError):
         run_start_ts = None
     authority_path = _ledger_lock_path(run).with_suffix(".json")
@@ -3315,7 +3364,14 @@ def _review_binding_problems(run: Path, start: dict, artifact: dict, artifact_sh
             problems.append("reservation was not created after the snapshot and before the review completed")
     except (KeyError, ValueError, TypeError):
         problems.append("reservation creation time unknown")
-    council_root = run.parent.parent / "run" / "council"
+    if problem := _owner_report_problem(run.parent.parent / "run" / "council", artifact):
+        problems.append(problem)
+    return problems
+
+
+def _owner_report_problem(council_root: Path, artifact: dict) -> str | None:
+    """The one place that compares an artifact's report with the bytes its reply's owner recorded (closure, successor
+    and `record-seat` for every Web seat all call it)."""
     owner = _owner_reply_digests(council_root, artifact)
     try:
         report = Path(artifact["report"])
@@ -3324,10 +3380,10 @@ def _review_binding_problems(run: Path, start: dict, artifact: dict, artifact_sh
     except (OSError, KeyError):
         text_sha = file_sha = ""
     if not owner:
-        problems.append("owner recorded no digest for the raw reply")
-    elif any(digest not in {file_sha, text_sha} for digest in owner) or artifact.get("report_sha256") not in {file_sha, text_sha}:
-        problems.append("report digest differs from the owner's raw reply digest")
-    return problems
+        return "owner recorded no digest for the raw reply"
+    if any(digest not in {file_sha, text_sha} for digest in owner) or artifact.get("report_sha256") not in {file_sha, text_sha}:
+        return "report digest differs from the owner's raw reply digest"
+    return None
 
 
 def _review_seats(run: Path, start: dict, admission_start: dict, rows: list, *, council_root: Path,
@@ -4146,6 +4202,7 @@ def _self_check() -> int:
                     merged_prior = next(r for r in records if r.get("kind") == "review" and r.get("seat_id") == "chatgpt-web")
                     context_id, dispatch_id, reply_id = (merged_prior[k] for k in ("context_id", "dispatch_id", "reply_id"))
                     source_event = merged_prior["source_event_id"]
+                    report = Path(merged_prior["report"])  # one reply serves both components: same raw reply, same report bytes
                 event = {"event": "direct-seat", "ts": now.isoformat(), "ledger_schema": LEDGER_V2, "event_id": event_id,
                          "event_seq": seq, "observed_at": now.isoformat(), "run_id": "v2-run-1",
                          "project_id": str(project.resolve()), "stage": "design", "kind": kind,
@@ -4171,6 +4228,7 @@ def _self_check() -> int:
                                                            "drift_hunt" if kind == "drift" else kind,
                                                 "dispatch_id": log_dispatch_id, "reply_id": reply_id,
                                                 **({"shared_reply": reply_id} if defect == "merged-components" and kind == "review" and index == 2 else {}),
+                                                "report_sha256": _sha(report),  # what the reply's owner recorded about the raw reply
                                                 "status": "need_evidence" if defect == "nonterminal-source-event" else "ok",
                                                 "outcome": "NEED_EVIDENCE" if defect == "nonterminal-source-event" else "COMPLETE",
                                                 "reviewer": {"context_id": context_id}}, ensure_ascii=False) + "\n")
@@ -9541,6 +9599,9 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
                 if _runtime_source_event(council_root, artifact) is None:
                     print("[record-seat 拒絕] source_event_id 未連回相同派發／回程的 Council runtime log。", file=sys.stderr)
+                    return 2
+                if require_messages and (problem := _owner_report_problem(council_root, artifact)):
+                    print(f"[record-seat 拒絕] {problem}；帳本與 reservation 零寫入。", file=sys.stderr)
                     return 2
                 prior = next((r for r in led if r.get("event") == "direct-seat" and r.get("kind") == artifact.get("kind")
                               and r.get("dispatch_id") == artifact.get("dispatch_id")

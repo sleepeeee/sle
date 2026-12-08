@@ -294,6 +294,10 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
         if not (result.get("status") == "error" and result.get("stage") == "pre_input"
                 and str(result.get("error", "")).startswith(_PAGE_INPUT_FAILED)):
             break
+        try:  # the previous page is proven unsent: the next page passes the same pre-send gate as the first claim
+            core.claim_research_dispatch_send(dispatch_id, recheck=True)
+        except (OSError, ValueError):
+            break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label=page_label,
                           new_page=True, timeout_s=150)
     return result
@@ -678,6 +682,15 @@ def _hold_unattributable(cwd: Path, state: dict, did: str, problem: str, late: b
     return {"outcome": "PENDING", "dispatch_id": did, "reason": f"unattributable_reply:{problem}"}, 0
 
 
+def _pending(cwd: Path, state: dict, did: str, result: dict) -> tuple[dict, int]:
+    """Every "nothing of this generation to read yet" answer shares one deadline rule: past it the caller gets a terminal
+    UNAVAILABLE. The unproven send is NOT settled either way (no inferred sent / not-sent); the operator exit is abandon-effect."""
+    if time.time() > state.get("deadline", 0):
+        return _finalize(cwd, state, "UNAVAILABLE", "timeout", result, 3)
+    _save(cwd, state)
+    return {"outcome": "PENDING", "dispatch_id": did}, 0
+
+
 def _settle_if_attributable(state: dict) -> str | None:
     """Settle finished_unrecorded only from a reply provably attributable to this dispatch; otherwise stay pending."""
     last = (state.get("reply_hashes") or [None])[-1]
@@ -692,9 +705,10 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
+        settle = bool(state["pending_receipt"].get("settle"))  # the first dispatch's own settlement retries but never hides its final answer
         why_receipt = core.flush_pending_receipt(state)
         _save(cwd, state)
-        if why_receipt:
+        if why_receipt and not settle:
             return {"outcome": "PENDING", "dispatch_id": did, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     if getattr(a, "recovery_action_id", None):
         return _reconcile_recovery_collect(cwd, state, a)
@@ -730,8 +744,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         state["send_state"] = "sent"
     state.setdefault("read_stats", {"read":0,"r429":0,"r5xx":0,"timeout":0,"waited_s":0})["read"] += 1
     if result.get("status") == "pending":
-        _save(cwd, state)
-        return {"outcome": "PENDING", "dispatch_id": did}, 0
+        return _pending(cwd, state, did, result)
     if result.get("status") != "ok":
         return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
     text = result.get("reply_text") or ""
@@ -749,8 +762,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         prior = [state["request"], *({**state["request"], "supplement_id": s["supplement_id"]}
                                     for s in state.get("supplements", [])[:-1])]
         if any(_parse_response(text, identity)[0] for identity in prior):
-            _save(cwd, state)
-            return {"outcome": "PENDING", "dispatch_id": did}, 0
+            return _pending(cwd, state, did, result)
     # identity 與（含補證世代的）expected 完全相符＝這份回覆屬於本派發；其餘問題碼代表串錯或根本不是結構化回程
     attributable = problem not in ("missing_or_duplicate_gemini_report", "identity_mismatch")
     reply_hash = _persist_raw_reply(cwd, state, text, attributable)
@@ -887,7 +899,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
     reply_hash = last_reply.get("sha256") if isinstance(last_reply, dict) else last_reply
     if outcome != "COMPLETE" and (why_pending := _settle_if_attributable(state)):
         result["goal_settlement_pending"] = why_pending
-    if state.get("research_run") and outcome in ("INCOMPLETE", "INVALID"):
+    if state.get("research_run") and outcome in ("INCOMPLETE", "INVALID", "UNAVAILABLE"):
         result["operator_hint"] = core.ABANDON_HINT
     state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
          reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,

@@ -209,7 +209,11 @@ class World:
             data.update(report=str(other), report_sha256=L._sha(other))
             altered = Path(artifact).with_name("altered-" + Path(artifact).name)
             altered.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            artifact = str(altered)
+            if record:  # record-seat itself now refuses the doctored file (test_phase2_batch2); settle with the genuine artifact
+                rc, out, err = self.record(artifact, run)
+                assert rc == 0, (out, err)
+                assert self.record(altered, run)[0] == 2
+            return str(altered)
         if record:
             rc, out, err = self.record(artifact, run)
             assert rc == 0, (out, err)
@@ -493,15 +497,13 @@ def test_successor_reviews_after_closure_and_public_successor_admit(prod):
     assert rc == 2 and out["status"] == "DENIED" and "attest" in out["reason"], out
 
 
-def test_successor_review_not_dispatched_with_the_manifest_is_denied(prod):
+def test_successor_review_not_dispatched_with_the_manifest_is_refused_at_dispatch(prod):
     w = prod
     snap, receipt, ext, adm = successor_world(w)
     w.mp.setenv("SLE_SUCCESSOR_REVIEW_CLOSURE", receipt)
-    arts = [w.review(f"nom-rev{i:03d}", route_attest(snap, ext, "route-b"), evidence=snap["snapshot_file"])  # no manifest
-            for i in (1, 2)]
-    w.mp.delenv("SLE_SUCCESSOR_REVIEW_CLOSURE")
-    rc, out, _ = cli(L, successor_args(w, receipt, ext, "route-b", adm, arts))
-    assert rc == 2 and out["status"] == "DENIED" and "bound input" in out["reason"], out
+    rc, out, err = w.dispatch("nom-rev001", "closure", snap["snapshot_file"])  # no manifest: not a successor review
+    assert rc != 0 and "next dependency manifest" in json.dumps(out), (out, err)
+    assert "nom-rev001" not in w.authority()["reservations"]
 
 
 def test_review_window_never_appends_to_the_closed_ledger(prod):

@@ -115,6 +115,11 @@ INCOMPLETE_CLAIM = re.compile(
     r"|[\"'](?:status|pause_reason)[\"']\s*:\s*[\"'](?:PAUSE[D]?|NEEDS?[_ ]EVIDENCE|" + _INCOMPLETE_WORDS + r")[\"']", re.M | re.I)
 
 
+def _report_text(raw: bytes) -> str:
+    """Report bytes as text exactly the way `Path.read_text` would give it (newlines normalised): the one decode every report check uses."""
+    return raw.decode("utf-8", errors="replace").replace(chr(13) + chr(10), chr(10)).replace(chr(13), chr(10))
+
+
 def _incomplete(text: str) -> bool:
     """報告在「狀態宣告」位置自稱 incomplete-verification（行首或 status 欄位），才算驗證不完整；
     一般文句裡討論這個名稱（例：已完整驗證，incomplete-verification 分支已修）不算。"""
@@ -359,7 +364,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if context:
         a._context_snapshot = context["object_path"]
     a._prompt_text = Path(context["object_path"]).read_text(encoding="utf-8") if context else ""
-    ledger._cas_write_packet(run, dispatch_id, a._evidence_snapshots)
+    ledger._cas_write_packet(run, dispatch_id, a._evidence_snapshots, {"stage": a.stage, "kind": a.kind})
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, a._prompt_text + chr(10) + extra_prompt + chr(10) + chr(10).join(manifest))
     exposed += _exposed_in_text(led, _sealed_text(snapshots))
@@ -437,10 +442,12 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     for name in ("target_repo", "head_sha", "base_sha", "sle_sha", "mission", "task", "focus", "dispatch_id"):
         if value := getattr(a, name):
             args.append(f"--{name.replace('_', '-')}={value}")
-    inventory_arg = str(a.inventory_file.resolve()) if a.inventory_file else None
-    if inventory_arg:
-        args.append(f"--inventory-file={inventory_arg}")
-    args.extend(["--attach", *(p for p in a._transport_evidence if p != inventory_arg)])
+    # the inventory travels once, as the sealed CAS object preflight already checked (name, digest and bytes from one descriptor)
+    sealed = None
+    if a.inventory_file:
+        sealed = next(row["object_path"] for row in a._evidence_snapshots if row.get("source_path") == str(a.inventory_file.resolve()))
+        args.append(f"--inventory-file={sealed}")
+    args.extend(["--attach", *(p for p in a._transport_evidence if p != sealed)])
     _verify_snapshots(a.run, a._evidence_snapshots)
     if dispatch is not None:
         return int(dispatch(args))
@@ -464,7 +471,7 @@ _blocking = ledger.blocking_findings
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
                     dispatch_id: str, reply_id: str, source_event_id: str, occurred: datetime, completed: datetime, report: Path,
                     manifest: dict, exposed: list, blind: bool, findings: list, authorization: dict, resource: dict,
-                    notes: dict) -> dict:
+                    notes: dict, report_sha256: str | None = None) -> dict:
     seat_dir = project / ".rsx" / "run" / "council" / "direct-seat"
     seat_dir.mkdir(parents=True, exist_ok=True)
     evidence_objects = getattr(a, "_evidence_snapshots", None)
@@ -490,7 +497,7 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "transport_manifest_sha256": ledger._v2_manifest_digest(
             {row["source_path"]: row["sha256"] for row in transport_objects}) if transport_objects else None,
         "transport_request_sha256": getattr(a, "_transport_request_sha256", None),
-        "report": str(report.resolve()), "report_sha256": ledger._sha(report), "policy_digest": start["policy_digest"],
+        "report": str(report.resolve()), "report_sha256": report_sha256 or ledger._sha(report), "policy_digest": start["policy_digest"],
         "round_policy_digest": hashlib.sha256(f"{start['policy_digest']}:{a.stage}:{a.kind}".encode()).hexdigest(),
         "authorization": authorization, "resource_observation": resource,
         "blind": blind and not exposed, "prior_seat_exposure": bool(exposed),
@@ -680,7 +687,8 @@ def from_host_agent(a) -> dict:
     exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
     if not a.report.is_file():
         raise SystemExit(f"報告檔不存在：{a.report}")
-    report_text = a.report.read_text(encoding="utf-8", errors="replace")
+    raw_report = a.report.read_bytes()  # 只讀一次：reply_id、完整摘要、findings 與憑據雜湊都從這份位元組來
+    report_text = _report_text(raw_report)
     if _incomplete(report_text):
         raise SystemExit("報告在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
     findings = parse_findings(report_text)  # 報告必須附結構化 findings JSON；解析不了整個拒絕
@@ -693,7 +701,9 @@ def from_host_agent(a) -> dict:
     context_id = f"{a.profile}:{a.agent_id.strip()}"
     # 截短只為了好讀；唯一性靠完整 agent id（連同 stage）的雜湊後綴——不能只截斷，兩個不同 agent 的長 id 前 24 字常相同
     dispatch_id = a.dispatch_id
-    reply_id = "reply-" + hashlib.sha256(report_text.encode("utf-8", "replace")).hexdigest()[:12]
+    reply_sha256 = hashlib.sha256(report_text.encode("utf-8", "replace")).hexdigest()
+    report_sha256 = hashlib.sha256(raw_report).hexdigest()
+    reply_id = "reply-" + reply_sha256[:12]
     source_event_id = uuid.uuid4().hex
     with (council / f"log.{a.profile}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps({
@@ -701,12 +711,13 @@ def from_host_agent(a) -> dict:
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
             "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"],
+            "reply_sha256": reply_sha256, "report_sha256": report_sha256,  # 完整摘要：closure／successor 回查用；身分證明等級仍是 host-reported
             "reviewer": {"host": profile["source"], "model": a.model, "context_id": context_id,
                          "independence": "host-subagent", "model_source": "host-reported"}}, ensure_ascii=False) + "\n")
     return _write_artifact(
         project, start, a, profile, parents=parents, model_id=a.model, context_id=context_id, dispatch_id=dispatch_id,
         reply_id=reply_id, source_event_id=source_event_id, occurred=occurred, completed=completed, report=a.report,
-        manifest=manifest, exposed=exposed, blind=True, findings=findings,
+        manifest=manifest, exposed=exposed, blind=True, findings=findings, report_sha256=report_sha256,
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": "start.policy_digest 鎖定；宿主子代理不是政策登記的 provider，無逐席 dispatch 閘門"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
@@ -785,12 +796,20 @@ def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None, run
                 raise SystemExit(f"補件引用同一路徑的不同版本：{name}")
             sent[name] = digest
     rows = _transport_rows(state) if run is not None and state.get("transport_evidence_objects") else None
+    inventories = {}  # sealed object path -> the mechanical inventory's working path (read by name, metadata only)
+    if rows is not None:
+        try:
+            packet = json.loads(ledger._cas_packet_path(run, state["request"]["dispatch_id"]).read_text(encoding="utf-8"))
+            inventories = {o["object_path"]: o["source_path"] for o in packet.get("objects", [])
+                           if isinstance(o, dict) and drift_inventory.is_inventory(Path(str(o.get("source_path", ""))))}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     for name, digest in (*sent.items(), *messages.items()):
         if rows is not None:
             matches = _attested(run, rows, digest, name=name, suffix=suffixes.get(name))
             if readable is not None and matches:
                 # shortcut: 機械清單依檔名由 _evidence_text 只讀 metadata，CAS 物件沒有檔名，所以清單仍讀原路徑
-                readable.append(name if Path(name).name.startswith("drift-inventory-") else matches["object_path"])
+                readable.append(inventories.get(matches["object_path"], matches["object_path"]))
         else:
             try:
                 matches = (isinstance(digest, str) and ledger._SHA256.fullmatch(digest)
@@ -863,8 +882,11 @@ def from_log(a) -> dict:
     state_path = council / "web" / f"{a.dispatch_id}.json"
     if not state_path.is_file():
         raise SystemExit(f"找不到派發 state：{state_path}")
-    # adapter 記的是「回程文字」的 sha256，存檔時 Windows 會把換行寫成 CRLF；所以讀回文字（換行還原）再雜湊，演算法與 persist_reply 相同
-    report_sha = hashlib.sha256(a.report.read_text(encoding="utf-8", errors="replace").encode("utf-8", "replace")).hexdigest()
+    # 報告只讀這一次：owner 對帳雜湊、incomplete 判斷、findings 與憑據雜湊都從這份位元組來（之後工作檔被改，record-seat 會對 owner 雜湊攔下）。
+    # adapter 記的是「回程文字」的 sha256，存檔時 Windows 會把換行寫成 CRLF；所以文字換行還原後再雜湊，演算法與 persist_reply 相同
+    raw_report = a.report.read_bytes()
+    report_text = _report_text(raw_report)
+    report_sha = hashlib.sha256(report_text.encode("utf-8", "replace")).hexdigest()
     state = json.loads(state_path.read_text(encoding="utf-8"))
     if state.get("research_run") and Path(state["research_run"]).resolve() != a.run.resolve():
         raise SystemExit("Web 派發綁定的帳本目錄與 --run 不符")
@@ -877,9 +899,6 @@ def from_log(a) -> dict:
     readable: list = []
     sent, messages = _web_inputs(state_path, state, reply=reply, run=a.run, readable=readable)
     _check_initial_input_versions(start, sent)
-    unsent = [p for p in manifest if sent.get(p) != manifest[p]]
-    if unsent:
-        raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
     if start.get("evidence_store") == "cas-v1":
         packet_path = ledger._cas_packet_path(a.run, a.dispatch_id)
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
@@ -921,9 +940,12 @@ def from_log(a) -> dict:
         a._transport_request_sha256 = state.get("request_sha256")
         _drift_inventory(project, a.kind, manifest)
     else:
+        unsent = [p for p in manifest if sent.get(p) != manifest[p]]
+        if unsent:
+            raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
         _drift_inventory(project, a.kind, sent)
     exposed += _exposed_in_text(led, _evidence_text(readable))
-    if _incomplete(a.report.read_text(encoding="utf-8", errors="replace")):
+    if _incomplete(report_text):
         raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     cross_review = row.get("phase") == "cross_review"
@@ -933,7 +955,7 @@ def from_log(a) -> dict:
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
         completed=completed, report=a.report, manifest=manifest if start.get("evidence_store") == "cas-v1" else sent,
         exposed=exposed, blind=not (continued or cross_review),
-        findings=parse_findings(a.report.read_text(encoding="utf-8", errors="replace"), a.dispatch_id),
+        findings=parse_findings(report_text, a.dispatch_id), report_sha256=hashlib.sha256(raw_report).hexdigest(),
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": f"Web 入口授權（Council 列 {row['event_id']} 已通過 web_seat.py 政策閘門）"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),

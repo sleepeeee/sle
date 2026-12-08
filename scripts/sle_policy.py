@@ -711,7 +711,8 @@ def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: 
     return recent, hard_pauses
 
 
-def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = "review", probe_cli=None, probe_web=None) -> dict:
+def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = "review", probe_cli=None, probe_web=None,
+                              unbound_since: str | None = None) -> dict:
     """Read fresh quota pools and adapter probes; missing/failed observations remain unknown.
     probe_cli：只探測這些 CLI 臂（codex／gemini；None＝全部）。沒探測的臂標 unknown/not_probed，不當可用也不當耗盡；
     probe_web 同理（None＝全部，與 CLI 探測並行；Gemini Web 暖機約 0.4 s、冷啟動分頁約 3.5 s）。
@@ -721,7 +722,7 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
     import web_seat
     from datetime import datetime, timezone
 
-    recent_failures, hard_pauses = _run_resource_events(cwd, run_id, stage)
+    recent_failures, hard_pauses = _run_resource_events(cwd, run_id, stage, unbound_since=unbound_since)
     with ThreadPoolExecutor(max_workers=4) as pool:
         want = {"codex", "gemini"} if probe_cli is None else set(probe_cli)
         codex_future = pool.submit(council_arms._quota_codex) if "codex" in want else None

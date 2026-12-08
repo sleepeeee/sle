@@ -1395,9 +1395,10 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if _web_core.research_abandoned(st):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0
     if st.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
+        settle = bool(st["pending_receipt"].get("settle"))  # the first dispatch's own settlement retries but never hides its final answer
         why_receipt = _web_core.flush_pending_receipt(st)
         save_state(cwd, st)
-        if why_receipt:
+        if why_receipt and not settle:
             return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     if recovery_action_id:
         return _reconcile_recovery_collect(cwd, st, a, SEAT)
@@ -1558,10 +1559,10 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if "supplement_id" in resp and resp["supplement_id"] != gen:
             problems.append("supplement_generation_mismatch")
         elif "supplement_id" not in resp:
-            st["transport_trace_incomplete"] = True
-            if st.get("research_run"):
+            if st.get("research_run"):  # an unattributable reply is audited on that reply (unqualified), never on the whole dispatch
                 problems.append("supplement_id_not_echoed")
             else:
+                st["transport_trace_incomplete"] = True
                 warnings.append("supplement_id_not_echoed")
     attributable = resp is not None and (not pend or resp.get("supplement_id") == pend["supplement_id"])
     if st.get("research_run") and not attributable and not late:

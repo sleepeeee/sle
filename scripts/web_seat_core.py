@@ -287,12 +287,13 @@ def send_pause_check(run_text: str, command: str | None) -> Callable[[], str | N
     return check
 
 
-def claim_research_dispatch_send(dispatch_id: str) -> None:
-    """The initial send token: refuses unless the preflight ledger prefix, lifecycle, generation and hard brake still hold."""
+def claim_research_dispatch_send(dispatch_id: str, recheck: bool = False) -> None:
+    """The initial send token: refuses unless the preflight ledger prefix, lifecycle, generation and hard brake still hold.
+    `recheck` runs the same gate again before a provider retry of the same claim (no new token)."""
     run_text = current_research_run()
     if run_text:
         import check_goal_ledger as ledger
-        ledger.claim_dispatch_send(Path(run_text).resolve(), dispatch_id=dispatch_id,
+        ledger.claim_dispatch_send(Path(run_text).resolve(), dispatch_id=dispatch_id, recheck=recheck,
                                    pause_check=send_pause_check(run_text, os.environ.get("SLE_POLICY_COMMAND")))
 
 
@@ -459,11 +460,14 @@ def flush_pending_receipt(state: dict) -> str | None:
     if not pending or not state.get("research_run"):
         return None
     try:
-        mark_research_supplement(state, {"effect_id": pending["supplement_id"], "attempt": pending.get("attempt", 1)},
-                                 "receipt_verified",
-                                 receipt={key: pending[key] for key in ("supplement_id", "reply_sha256", "provider", "dispatch_id")})
+        if pending.get("settle"):  # the first dispatch's own settlement (an observed reply that is not a recordable seat)
+            settle_research_dispatch(pending["dispatch_id"], pending["settle"], pending["reply_sha256"], state["research_run"])
+        else:
+            mark_research_supplement(state, {"effect_id": pending["supplement_id"], "attempt": pending.get("attempt", 1)},
+                                     "receipt_verified",
+                                     receipt={key: pending[key] for key in ("supplement_id", "reply_sha256", "provider", "dispatch_id")})
     except (OSError, ValueError, KeyError) as exc:
-        if research_abandoned(state) or research_abandoned(state, pending.get("supplement_id")):
+        if research_abandoned(state) or (not pending.get("settle") and research_abandoned(state, pending.get("supplement_id"))):
             state["pending_receipt"] = None  # abandoned is final: a late reply never back-fills a receipt
             return None
         return str(exc)
@@ -500,12 +504,10 @@ def settle_finished_unrecorded(state: dict, reply_sha256: str | None) -> str | N
     """A terminal non-COMPLETE outcome after an observed reply settles the dispatch; returns a pending reason."""
     if not state.get("research_run") or not reply_sha256:
         return None
-    try:
-        settle_research_dispatch(state["request"]["dispatch_id"], "finished_unrecorded", reply_sha256,
-                                 state["research_run"])
-    except (OSError, ValueError) as exc:
-        return str(exc)
-    return None
+    # the intent is persisted with the caller's next state save (same slot as a supplement receipt) and retried by every collect
+    state["pending_receipt"] = {"settle": "finished_unrecorded", "reply_sha256": reply_sha256,
+                                "dispatch_id": state["request"]["dispatch_id"]}
+    return flush_pending_receipt(state)
 
 
 def council_dir(cwd: Path) -> Path:

@@ -126,7 +126,10 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                 if required_guard and not o.policy_host:
                     why = "required Web 席位派發必須帶 --policy-host，以 run-bound 資源觀測檢查整輪資格"
                 if not why and (fallback_mode or required_guard):
-                    _resources = sle_policy.live_resource_observation(d.cwd, o.policy_run_id, o.policy_stage)
+                    # a research run reads unbound brakes from its persisted start, exactly like direct_seat and closure
+                    import check_goal_ledger
+                    since = check_goal_ledger._run_start_ts(Path(research_run)) if research_run else None
+                    _resources = sle_policy.live_resource_observation(d.cwd, o.policy_run_id, o.policy_stage, unbound_since=since)
                     _resources["decision"] = {"host": o.policy_host, "stage": o.policy_stage,
                                                "policy_sha": _res["sha"], "policy_run_id": o.policy_run_id,
                                                "fallback_reasons": sle_policy._fallback_trigger(_resources, o.policy_host)}
