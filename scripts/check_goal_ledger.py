@@ -915,7 +915,10 @@ def extend_dispatch_reservation(run: Path, *, dispatch_id: str, effect_id: str, 
 def claim_supplement_send(run: Path, *, dispatch_id: str, effect_id: str, attempt: int) -> dict:
     """The single at-most-once send token: reserved -> send_claimed happens once per attempt, under the Goal lock."""
     with _ledger_lock(run) as authority:
-        _, effect = _supplement_attempt(authority, dispatch_id, effect_id, attempt)
+        reservation, effect = _supplement_attempt(authority, dispatch_id, effect_id, attempt)
+        if (not _ledger_prefix_ok(run, reservation) or reservation.get("state") not in {"reserved", "send_uncertain"}
+                or reservation.get("generation", 0) != authority.get("generation", 0)):
+            raise ValueError("dispatch reservation no longer admits a send (ledger, state or generation changed)")
         if effect.get("state") != "reserved":
             raise ValueError(f"supplement send already claimed or settled: {effect.get('state')}")
         effect.update(state="send_claimed", claimed_at=_now())
