@@ -94,8 +94,92 @@ def input_digests(a) -> dict:
     for path in [*(getattr(a, "attach", None) or []), getattr(a, "context_file", None),
                  getattr(a, "inventory_file", None), getattr(a, "evidence_file", None)]:
         if path and Path(path).is_file():
-            out[str(Path(path).resolve())] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            resolved = Path(path).resolve()
+            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            if "cas-v1" in resolved.parts and resolved.name != digest:
+                raise ValueError(f"CAS input changed before dispatch: {resolved}")
+            out[str(resolved)] = digest
     return out
+
+
+def capture_transport(dispatch_id: str, payload: str, input_digests: dict, provider: str,
+                      payload_id: str = "request") -> list[dict]:
+    """Pin the exact Web request body and its attachments for new v2 research runs."""
+    run_text = current_research_run()
+    if not run_text:
+        return []
+    import check_goal_ledger as ledger
+    run = Path(run_text).resolve()
+    starts = [row for row in ledger._ledger(run) if row.get("event") == "start"]
+    if not starts or starts[0].get("evidence_store") != "cas-v1":
+        return []
+    parents = [starts[0].get("event_id", "")]
+    objects = [ledger._cas_capture_bytes(run, payload.encode("utf-8"),
+                source_path=f"transport://{provider}/{dispatch_id}/{payload_id}",
+                display_name=f"{dispatch_id}.{payload_id}.md", dispatch_id=dispatch_id, parents=parents)]
+    for path, expected in input_digests.items():
+        descriptor = ledger._cas_capture(run, Path(path), dispatch_id=dispatch_id, parents=parents)
+        if descriptor["sha256"] != expected:
+            raise ValueError(f"Web input changed while transport snapshot was captured: {path}")
+        objects.append(descriptor)
+    if any(not ledger._cas_verify(run, row) for row in objects):
+        raise ValueError("Web transport CAS verification failed before provider invocation")
+    return objects
+
+
+def verify_transport(dispatch_id: str, objects: list[dict]) -> None:
+    """Recheck immutable payload and live attachment sources at the provider boundary."""
+    run_text = current_research_run()
+    if not run_text or not objects:
+        return
+    import check_goal_ledger as ledger
+    run = Path(run_text).resolve()
+    for row in objects:
+        source = row.get("source_path", "")
+        if (row.get("dispatch_id") != dispatch_id or not ledger._cas_verify(run, row)
+                or (not str(source).startswith("transport://")
+                    and (not Path(source).is_file() or ledger._sha(Path(source)) != row.get("sha256")))):
+            raise ValueError(f"Web transport evidence changed before provider invocation: {source}")
+
+
+def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dict]) -> None:
+    """Reserve the exact Direct Seat packet after CAS verification and immediately before send."""
+    run_text = current_research_run()
+    if not run_text:
+        return
+    import check_goal_ledger as ledger
+    run = Path(run_text).resolve()
+    packet_path = ledger._cas_packet_path(run, dispatch_id)
+    packet = json.loads(packet_path.read_text(encoding="utf-8"))
+    if packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id:
+        raise ValueError("Direct Seat evidence packet missing or mismatched")
+    evidence_objects = packet.get("objects")
+    if not isinstance(evidence_objects, list) or not evidence_objects:
+        raise ValueError("Direct Seat evidence packet is empty")
+    evidence_manifest = {row["source_path"]: row["sha256"] for row in evidence_objects
+                         if isinstance(row, dict) and row.get("role") != "context"}
+    transport_manifest = {row["source_path"]: row["sha256"] for row in objects}
+    request_key = f"transport://{provider}/{dispatch_id}/request"
+    request = next((row for row in objects if row.get("source_path") == request_key), None)
+    if not evidence_manifest or not request:
+        raise ValueError("exact Web request or original evidence manifest missing")
+    start = next((row for row in ledger._ledger(run) if row.get("event") == "start"), None)
+    if not start or start.get("evidence_store") != "cas-v1":
+        raise ValueError("research dispatch reservation requires a v2 CAS start")
+    packet_row = {"evidence_manifest": evidence_manifest, "evidence_objects": evidence_objects,
+                  "transport_manifest": transport_manifest, "transport_evidence_objects": objects,
+                  "transport_request_sha256": request["sha256"]}
+    ledger.reserve_dispatch(run, dispatch_id=dispatch_id, ledger_sha256=ledger._sha(run / "ledger.jsonl"),
+                           policy_digest=start["policy_digest"],
+                           packet_sha256=ledger._seat_packet_digest(packet_row))
+
+
+def settle_research_dispatch(dispatch_id: str, state: str) -> None:
+    run_text = current_research_run()
+    if not run_text:
+        return
+    import check_goal_ledger as ledger
+    ledger.settle_dispatch(Path(run_text).resolve(), dispatch_id=dispatch_id, state=state)
 
 
 def council_dir(cwd: Path) -> Path:
@@ -557,6 +641,25 @@ def self_check() -> None:
         flush_log(cwd, state, "chatgpt", save)
         rows = [json.loads(line) for line in (council_dir(cwd) / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()]
         assert [row["event_id"] for row in rows] == ["event-a", "event-b"]
+    import check_goal_ledger as ledger
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory(prefix="sle-web-transport-cas-") as temp:
+        run = Path(temp) / ".rsx" / "run" / "goal"
+        source = Path(temp) / "criteria.md"
+        source.write_text("sent evidence", encoding="utf-8")
+        expected = {str(source.resolve()): ledger._sha(source)}
+        start = {"event": "start", "event_id": "start-event", "evidence_store": "cas-v1"}
+        with patch(__name__ + ".current_research_run", return_value=str(run)), \
+             patch.object(ledger, "_ledger", return_value=[start]):
+            objects = capture_transport("dispatch-cas-001", "exact request", expected, "chatgpt")
+            verify_transport("dispatch-cas-001", objects)
+            assert ledger._cas_path(run, objects[0]["sha256"]).read_bytes() == b"exact request"
+            source.write_text("mutated evidence", encoding="utf-8")
+            try:
+                verify_transport("dispatch-cas-001", objects)
+                raise AssertionError("changed attachment must be rejected immediately before provider send")
+            except ValueError as exc:
+                assert "changed before provider invocation" in str(exc)
 
 
 if __name__ == "__main__":

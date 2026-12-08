@@ -266,6 +266,58 @@ def _check_initial_input_versions(start: dict, manifest: dict) -> None:
         raise SystemExit(problem)
 
 
+def _verify_snapshots(run: Path, rows: list[dict]) -> None:
+    if any(not ledger._cas_verify(run, row) for row in rows):
+        raise SystemExit("派席 CAS 快照在傳輸前改變或缺失；未呼叫 provider，請重新 preflight")
+
+
+def _reservation_packet(manifest: dict, evidence_objects: list[dict], transport_objects: list[dict] | None = None,
+                        request_sha256: str | None = None) -> dict:
+    transport_objects = transport_objects or []
+    transport_manifest = {row["source_path"]: row["sha256"] for row in transport_objects}
+    return {"evidence_manifest": manifest, "evidence_objects": evidence_objects,
+            "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
+            "transport_request_sha256": request_sha256}
+
+
+def _reserve_dispatch(run: Path, start: dict, dispatch_id: str, packet: dict) -> dict:
+    return ledger.reserve_dispatch(run, dispatch_id=dispatch_id,
+                                   ledger_sha256=ledger._sha(run / "ledger.jsonl"),
+                                   policy_digest=start["policy_digest"],
+                                   packet_sha256=ledger._seat_packet_digest(packet))
+
+
+def _require_reservation(run: Path, start: dict, dispatch_id: str, packet: dict) -> dict:
+    expected = _reservation_packet(packet["evidence_manifest"], packet["evidence_objects"],
+                                   packet.get("transport_evidence_objects"), packet.get("transport_request_sha256"))
+    digest = ledger._seat_packet_digest(expected)
+    with ledger._ledger_lock(run) as authority:
+        reservation = authority.get("reservations", {}).get(dispatch_id)
+        if (not reservation or reservation.get("state") not in {"reserved", "send_uncertain", "recorded"}
+                or reservation.get("ledger_sha256") != ledger._sha(run / "ledger.jsonl")
+                or reservation.get("policy_digest") != start.get("policy_digest")
+                or reservation.get("packet_sha256") != digest):
+            raise SystemExit(f"預派送 reservation 缺失或與本次 CAS packet 不符：{dispatch_id} "
+                             f"state={reservation.get('state') if reservation else 'missing'} "
+                             f"packet={reservation.get('packet_sha256') if reservation else None} expected={digest}")
+        return reservation
+
+
+def _mark_send_uncertain(run: Path, dispatch_id: str) -> None:
+    with ledger._ledger_lock(run) as authority:
+        reservation = authority.get("reservations", {}).get(dispatch_id)
+        if not reservation:
+            raise SystemExit(f"provider invocation has no dispatch reservation: {dispatch_id}")
+        if reservation.get("state") == "recorded":
+            return
+    ledger.settle_dispatch(run, dispatch_id=dispatch_id, state="send_uncertain")
+
+
+def _host_dispatch_id(profile: str, kind: str, stage: str, agent_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id.strip())[:16]
+    return f"{profile}-{kind}-{safe}-{hashlib.sha256((stage + ':' + agent_id.strip()).encode()).hexdigest()[:10]}"
+
+
 def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> tuple[dict, list]:
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
@@ -298,6 +350,18 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
     _check_initial_input_versions(start, manifest)
+    dispatch_id = getattr(a, "dispatch_id", None) or f"direct-{uuid.uuid4().hex}"
+    a.dispatch_id = dispatch_id
+    snapshots = [ledger._cas_capture(run, Path(name), dispatch_id=dispatch_id, parents=parents)
+                 for name in manifest]
+    a._evidence_snapshots = snapshots
+    a._transport_evidence = [row["object_path"] for row in snapshots]
+    if getattr(a, "prompt_file", None):
+        context = ledger._cas_capture(run, a.prompt_file, dispatch_id=dispatch_id, parents=parents)
+        context["role"] = "context"
+        a._evidence_snapshots.append(context)
+        a._context_snapshot = context["object_path"]
+    ledger._cas_write_packet(run, dispatch_id, a._evidence_snapshots)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, prompt + "\n" + "\n".join(manifest))
     exposed += _exposed_in_text(led, _evidence_text(manifest))
@@ -314,9 +378,16 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
     if not ready:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
+    reservation = None
+    if PROFILES[a.profile]["type"] == "host":
+        _verify_snapshots(a.run, a._evidence_snapshots)
+        reservation = _reserve_dispatch(a.run, start, a.dispatch_id,
+                                       _reservation_packet(manifest, a._evidence_snapshots))
     return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
             "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
-            "evidence_manifest": manifest, "provider_probe": reason}
+            "evidence_manifest": manifest, "evidence_objects": a._evidence_snapshots,
+            "transport_evidence": a._transport_evidence, "context_file": a._context_snapshot,
+            "dispatch_id": a.dispatch_id, "reservation": reservation, "provider_probe": reason}
 
 
 def inventory(a) -> dict:
@@ -342,15 +413,18 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     stage = result["policy_stage"]
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
-            "--change", a.run.name, "--round", str(a.round), "--context-file", str(a.prompt_file.resolve())]
+            "--change", a.run.name, "--round", str(a.round), "--context-file", a._context_snapshot]
     for name in ("target_repo", "head_sha", "base_sha", "sle_sha", "mission", "task", "focus", "dispatch_id"):
         if value := getattr(a, name):
             args.append(f"--{name.replace('_', '-')}={value}")
     inventory_arg = str(a.inventory_file.resolve()) if a.inventory_file else None
     if inventory_arg:
         args.append(f"--inventory-file={inventory_arg}")
-    args.extend(["--attach", *(p for p in result["evidence_manifest"] if p != inventory_arg)])
-    return dispatch(args) if dispatch else web_seat.main(args, research_run=str(a.run.resolve()))
+    args.extend(["--attach", *(p for p in a._transport_evidence if p != inventory_arg)])
+    _verify_snapshots(a.run, a._evidence_snapshots)
+    if dispatch is not None:
+        return int(dispatch(args))
+    return int(web_seat.main(args, research_run=str(a.run.resolve())))
 
 
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
@@ -373,6 +447,15 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
                     notes: dict) -> dict:
     seat_dir = project / ".rsx" / "run" / "council" / "direct-seat"
     seat_dir.mkdir(parents=True, exist_ok=True)
+    evidence_objects = getattr(a, "_evidence_snapshots", None)
+    if evidence_objects is None and dispatch_id:
+        try:
+            packet = json.loads(ledger._cas_packet_path(a.run, dispatch_id).read_text(encoding="utf-8"))
+            if packet.get("schema") == "sle-evidence-packet/cas-v1" and packet.get("dispatch_id") == dispatch_id:
+                evidence_objects = packet.get("objects", [])
+        except (OSError, ValueError):
+            evidence_objects = []
+    transport_objects = getattr(a, "_transport_evidence_objects", [])
     artifact = {
         "schema": "sle-seat-runtime/v1", "run_id": start["run_id"], "project_id": start["project_id"],
         "stage": a.stage, "kind": a.kind, "seat_id": a.profile, "source": profile["source"], "model_id": model_id,
@@ -381,6 +464,12 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "occurred_at": _iso(occurred), "completed_at": _iso(completed),
         "causation_ids": [*parents, source_event_id],
         "evidence_manifest": manifest, "evidence_manifest_sha256": ledger._v2_manifest_digest(manifest),
+        "evidence_objects": evidence_objects or [],
+        "transport_evidence_objects": transport_objects,
+        "transport_manifest": {row["source_path"]: row["sha256"] for row in transport_objects},
+        "transport_manifest_sha256": ledger._v2_manifest_digest(
+            {row["source_path"]: row["sha256"] for row in transport_objects}) if transport_objects else None,
+        "transport_request_sha256": getattr(a, "_transport_request_sha256", None),
         "report": str(report.resolve()), "report_sha256": ledger._sha(report), "policy_digest": start["policy_digest"],
         "round_policy_digest": hashlib.sha256(f"{start['policy_digest']}:{a.stage}:{a.kind}".encode()).hexdigest(),
         "authorization": authorization, "resource_observation": resource,
@@ -482,9 +571,17 @@ def run(a, agent=_run_agent) -> dict:
     project, led, start = _start(a)
     prompt = a.prompt_file.read_text(encoding="utf-8")
     manifest, parents = _dispatch_inputs(a, project, led, start, prompt)
-    prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(manifest) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
+    prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(a._transport_evidence) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
     occurred = datetime.now(timezone.utc)
-    obj = agent(prompt, a.timeout_s, project)
+    _verify_snapshots(a.run, a._evidence_snapshots)
+    packet = _reservation_packet(manifest, a._evidence_snapshots)
+    _reserve_dispatch(a.run, start, a.dispatch_id, packet)
+    try:
+        obj = agent(prompt, a.timeout_s, project)
+    except BaseException:
+        _mark_send_uncertain(a.run, a.dispatch_id)
+        raise
+    _mark_send_uncertain(a.run, a.dispatch_id)
     completed = datetime.now(timezone.utc)
     models = list(obj.get("modelUsage") or {})
     if len(models) != 1 or not obj.get("session_id"):
@@ -497,7 +594,7 @@ def run(a, agent=_run_agent) -> dict:
     findings = parse_findings(obj["result"])  # 報告本身的結構化 findings；解析不了就整個拒絕（還沒寫任何檔）
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
-    dispatch_id = f"{a.profile}-{a.kind}-{uuid.uuid4().hex[:12]}"
+    dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     reply_id = f"reply-{uuid.uuid4().hex[:12]}"
     report = council / "direct-seat" / f"{dispatch_id}.report.md"
     report.write_text(obj["result"], encoding="utf-8")
@@ -533,6 +630,7 @@ def from_host_agent(a) -> dict:
     profile = PROFILES[a.profile]
     if profile["type"] != "host":
         raise SystemExit(f"{a.profile} 不是宿主子代理 profile")
+    a.dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     if not a.agent_id.strip() or PLACEHOLDER_MODEL.search(a.model or ""):
         raise SystemExit("agent id 與 model 必須是 Agent 工具回報的實際值（不可空白或占位）")
     project, led, start = _start(a)
@@ -540,6 +638,23 @@ def from_host_agent(a) -> dict:
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
     _check_initial_input_versions(start, manifest)
+    if start.get("evidence_store") == "cas-v1":
+        try:
+            packet = json.loads(ledger._cas_packet_path(a.run, a.dispatch_id).read_text(encoding="utf-8"))
+            objects = packet.get("objects", [])
+            if (packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != a.dispatch_id
+                    or packet.get("manifest_sha256") != ledger._v2_manifest_digest(objects)
+                    or any(not ledger._cas_verify(a.run, row) for row in objects)):
+                raise ValueError("invalid dispatch packet")
+            by_source = {row.get("source_path"): row for row in objects if isinstance(row, dict)}
+            if any(not by_source.get(name) or by_source[name].get("sha256") != digest for name, digest in manifest.items()):
+                raise ValueError("evidence does not match dispatch packet")
+            a._evidence_snapshots = objects
+        except (OSError, ValueError, TypeError) as exc:
+            raise SystemExit(f"宿主子代理缺少 preflight CAS packet；正式 v2 席位不登記：{exc}")
+    packet = _reservation_packet(manifest, getattr(a, "_evidence_snapshots", []))
+    _require_reservation(a.run, start, a.dispatch_id, packet)
+    _mark_send_uncertain(a.run, a.dispatch_id)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
     exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
@@ -557,8 +672,7 @@ def from_host_agent(a) -> dict:
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
     context_id = f"{a.profile}:{a.agent_id.strip()}"
     # 截短只為了好讀；唯一性靠完整 agent id（連同 stage）的雜湊後綴——不能只截斷，兩個不同 agent 的長 id 前 24 字常相同
-    dispatch_id = (f"{a.profile}-{a.kind}-{re.sub(r'[^A-Za-z0-9_.-]', '_', a.agent_id.strip())[:16]}-"
-                   f"{hashlib.sha256((a.stage + ':' + a.agent_id.strip()).encode()).hexdigest()[:10]}")
+    dispatch_id = a.dispatch_id
     reply_id = "reply-" + hashlib.sha256(report_text.encode("utf-8", "replace")).hexdigest()[:12]
     source_event_id = uuid.uuid4().hex
     with (council / f"log.{a.profile}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
@@ -674,6 +788,7 @@ def from_log(a) -> dict:
     if row.get("policy_run_id") != start["run_id"]:
         raise SystemExit(f"來源列的 policy_run_id={row.get('policy_run_id')!r} 與本 run 的 {start['run_id']!r} 不符："
                          "派發時要帶 --policy-run-id <帳本 run-id>，沒綁 run 的派發不計入本 run")
+    _mark_send_uncertain(a.run, a.dispatch_id)
     reviewer = row.get("reviewer") or {}
     if PLACEHOLDER_MODEL.search(str(reviewer.get("model") or "")):
         raise SystemExit(f"reviewer.model 未回報或為占位值：{reviewer.get('model')!r}，不能當 runtime_attested")
@@ -704,7 +819,53 @@ def from_log(a) -> dict:
     unsent = [p for p in manifest if sent.get(p) != manifest[p]]
     if unsent:
         raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
-    _drift_inventory(project, a.kind, sent)
+    if start.get("evidence_store") == "cas-v1":
+        packet_path = ledger._cas_packet_path(a.run, a.dispatch_id)
+        packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        objects = packet.get("objects") if packet.get("schema") == "sle-evidence-packet/cas-v1" else None
+        if (packet.get("dispatch_id") != a.dispatch_id or not isinstance(objects, list)
+                or packet.get("manifest_sha256") != ledger._v2_manifest_digest(objects)):
+            raise SystemExit("派發 CAS packet 缺失或 digest 不符；不能重建歷史證據")
+        evidence_objects = [obj for obj in objects if isinstance(obj, dict) and obj.get("role") != "context"]
+        for obj in objects:
+            if not ledger._cas_verify(a.run, obj) or sent.get(obj.get("object_path")) != obj.get("sha256"):
+                raise SystemExit(f"實際送件與 CAS packet 不符：{obj.get('display_name')}")
+        known_objects = {obj.get("object_path") for obj in objects}
+        for path, digest in sent.items():
+            if path in known_objects or Path(path).name.startswith(a.dispatch_id + ".request") or ".supplement" in Path(path).name:
+                continue
+            if not Path(path).is_file() or ledger._sha(Path(path)) != digest:
+                raise SystemExit(f"補件 evidence 無法依傳輸雜湊重建：{path}")
+            descriptor = ledger._cas_capture(a.run, Path(path), dispatch_id=a.dispatch_id, parents=parents)
+            descriptor["role"] = "supplement"
+            evidence_objects.append(descriptor)
+        requested = {Path(name).resolve(): digest for name, digest in manifest.items()}
+        selected = [obj for obj in evidence_objects
+                    if (obj.get("object_path") in sent and sent[obj["object_path"]] == obj.get("sha256"))
+                    or (obj.get("source_path") in sent and sent[obj["source_path"]] == obj.get("sha256"))]
+        requested_present = [obj for obj in selected
+                             if (Path(obj.get("object_path", "")).resolve() in requested
+                                 and requested[Path(obj["object_path"]).resolve()] == obj.get("sha256"))
+                             or (Path(obj.get("source_path", "")).resolve() in requested
+                                 and requested[Path(obj["source_path"]).resolve()] == obj.get("sha256"))]
+        if len(requested_present) != len(requested):
+            raise SystemExit("--evidence 未逐項對應這次派發封存的 CAS 證據")
+        manifest = {obj["source_path"]: obj["sha256"] for obj in selected}
+        a._evidence_snapshots = [*objects, *(obj for obj in evidence_objects if obj not in objects)]
+        transport_objects = list(state.get("transport_evidence_objects") or [])
+        for supplement in state.get("supplements") or []:
+            transport_objects.extend(supplement.get("transport_evidence_objects") or [])
+        request_objects = [obj for obj in transport_objects if isinstance(obj, dict)
+                           and str(obj.get("source_path", "")).endswith(f"/{a.dispatch_id}/request")]
+        if (not request_objects or not any(obj.get("sha256") == state.get("request_sha256") for obj in request_objects)
+                or any(obj.get("dispatch_id") != a.dispatch_id or not ledger._cas_verify(a.run, obj)
+                       for obj in transport_objects)):
+            raise SystemExit("Web transport body CAS missing, mismatched, or corrupt; historical request cannot be reconstructed")
+        a._transport_evidence_objects = transport_objects
+        a._transport_request_sha256 = state.get("request_sha256")
+        _drift_inventory(project, a.kind, manifest)
+    else:
+        _drift_inventory(project, a.kind, sent)
     exposed += _exposed_in_text(led, _evidence_text([*sent, *messages]))
     if _incomplete(a.report.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
@@ -713,7 +874,8 @@ def from_log(a) -> dict:
     return _write_artifact(
         project, start, a, profile, parents=parents, model_id=reviewer["model"], context_id=reviewer["context_id"],
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
-        completed=completed, report=a.report, manifest=sent, exposed=exposed, blind=not (continued or cross_review),
+        completed=completed, report=a.report, manifest=manifest if start.get("evidence_store") == "cas-v1" else sent,
+        exposed=exposed, blind=not (continued or cross_review),
         findings=parse_findings(a.report.read_text(encoding="utf-8", errors="replace"), a.dispatch_id),
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": f"Web 入口授權（Council 列 {row['event_id']} 已通過 web_seat.py 政策閘門）"},
@@ -745,6 +907,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--stage", choices=sorted(STAGE_KIND), default="design")
         p.add_argument("--evidence", type=Path, nargs="+", required=True)
         if name == "from-host-agent":
+            p.add_argument("--dispatch-id", required=True)
             p.add_argument("--prompt-file", type=Path, required=True)
             p.add_argument("--report", type=Path, required=True)
             p.add_argument("--agent-id", required=True, help="Agent 工具回報的 agent id")
@@ -752,6 +915,8 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--started", required=True, help="子代理開始時間（ISO，含時區）")
         elif name in ("preflight", "web-dispatch", "run"):
             p.add_argument("--prompt-file", type=Path, required=True)
+            if name == "preflight":
+                p.add_argument("--dispatch-id")
             if name == "run":
                 p.add_argument("--timeout-s", type=int, default=1800)
             elif name == "web-dispatch":
@@ -771,6 +936,7 @@ def _parser() -> argparse.ArgumentParser:
 def _self_check() -> int:
     """模擬（不呼叫任何模型）：產生端輸出必須通過 check_goal_ledger 的 record-seat 與 v2 席位驗證，且各種錯配都被擋。"""
     import chatgpt_seat
+    import web_seat_core
     with tempfile.TemporaryDirectory(prefix="sle-direct-seat-") as td:
         project = Path(td) / "project"
         council = project / ".rsx" / "run" / "council"
@@ -807,7 +973,11 @@ def _self_check() -> int:
             return lambda prompt, timeout, cwd: {"result": text, "session_id": "ctx-" + uuid.uuid4().hex[:8],
                                                   "modelUsage": {model: {}}, "terminal_reason": "completed"}
 
-        fake = agent_returning(report_with([]))
+        def fake(prompt_text, timeout_s, cwd):
+            with ledger._ledger_lock(run_dir) as authority:
+                assert any(row.get("state") == "reserved" for row in authority.get("reservations", {}).values()), \
+                    "run must reserve exact evidence packet before provider invocation"
+            return agent_returning(report_with([]))(prompt_text, timeout_s, cwd)
         runargs = lambda kind, ev, stage="design": P(["run", *base, "--profile", "school-agent", "--kind", kind, "--stage", stage,
                                                      "--prompt-file", str(prompt), "--evidence", *map(str, ev)])
         # 席位身分與 finding 都不是旗標：這些旗標一律不存在
@@ -819,10 +989,42 @@ def _self_check() -> int:
             except SystemExit:
                 pass
         out = run(runargs("review", [gold]), agent=fake)
+        with ledger._ledger_lock(run_dir) as authority:
+            assert authority["reservations"][json.loads(Path(out["artifact"]).read_text(encoding="utf-8"))["dispatch_id"]]["state"] == "send_uncertain"
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out["artifact"]]) == 0, "run 的 artifact 必須能 record-seat"
+        with ledger._ledger_lock(run_dir) as authority:
+            assert authority["reservations"][json.loads(Path(out["artifact"]).read_text(encoding="utf-8"))["dispatch_id"]]["state"] == "recorded"
         led = ledger._ledger(run_dir)
         seat = next(r for r in led if r["event"] == "direct-seat")
         assert seat["seat_id"] == "school-agent" and seat["model_family"] == "edu-main" and not ledger._v2_seat_problems(run_dir, led[0], [seat])
+        old_reservations = set(authority["reservations"])
+        try:
+            run(runargs("muse", [gold]), agent=lambda *_: (_ for _ in ()).throw(RuntimeError("provider interrupted")))
+            raise AssertionError("provider interruption fixture must raise")
+        except RuntimeError as exc:
+            assert "provider interrupted" in str(exc)
+        with ledger._ledger_lock(run_dir) as authority:
+            new_reservations = set(authority["reservations"]) - old_reservations
+            assert len(new_reservations) == 1 and authority["reservations"][new_reservations.pop()]["state"] == "send_uncertain", \
+                "provider exception cannot be misclassified as not_sent"
+        source_copy = gold.read_bytes()
+        descriptor = seat["evidence_objects"][0]
+        assert hashlib.sha256(Path(descriptor["object_path"]).read_bytes()).hexdigest() == descriptor["sha256"] == hashlib.sha256(source_copy).hexdigest()
+        cas_path = Path(descriptor["object_path"])
+        cas_bytes = cas_path.read_bytes()
+        cas_path.write_bytes(b"corrupt")
+        assert not ledger._cas_verify(run_dir, descriptor), "CAS corruption must be detected"
+        cas_path.write_bytes(cas_bytes)
+        gold.write_bytes(b"changed after dispatch")
+        assert ledger._v2_seat_problems(run_dir, led[0], [seat]), "source drift must affect present applicability while exact historical bytes remain stored"
+        gold.write_bytes(source_copy)
+        assert not ledger._v2_seat_problems(run_dir, led[0], [seat]), "restoring identical bytes may recover applicability only when the CAS object remains intact"
+        same_a, same_b = project / "left" / "same.md", project / "right" / "same.md"
+        same_a.parent.mkdir(); same_b.parent.mkdir()
+        same_a.write_bytes(b"one"); same_b.write_bytes(b"two")
+        obj_a = ledger._cas_capture(run_dir, same_a, dispatch_id="same-name-0001")
+        obj_b = ledger._cas_capture(run_dir, same_b, dispatch_id="same-name-0002")
+        assert obj_a["display_name"] == obj_b["display_name"] and obj_a["source_id"] != obj_b["source_id"] and obj_a["sha256"] != obj_b["sha256"]
         old_admission = Path(led[0]["admission_artifact"])
         original_bytes = old_admission.read_bytes()
         refresh = admit(P(["admit", "--cwd", str(project), "--run-id", led[0]["run_id"], "--policy-digest", digest,
@@ -995,11 +1197,18 @@ def _self_check() -> int:
         request = state_file.with_suffix(".request.md")
         original_request = "獨立檢查本案例的計算規格。\n"
         request.write_text(original_request, encoding="utf-8")
+        web_object = ledger._cas_capture(run_dir, gold, dispatch_id=did, parents=[led[0]["event_id"]])
+        ledger._cas_write_packet(run_dir, did, [web_object])
+        request_object = ledger._cas_capture_bytes(run_dir, request.read_bytes(), source_path=f"transport://chatgpt-web/{did}/request",
+            display_name=request.name, dispatch_id=did, parents=[led[0]["event_id"]])
+        web_transport_object = ledger._cas_capture(run_dir, Path(web_object["object_path"]), dispatch_id=did,
+            parents=[led[0]["event_id"]])
 
         def write_state(replies, digests="default"):
-            st_ = {"replies": replies, "request_sha256": ledger._sha(request)}
+            st_ = {"replies": replies, "request_sha256": ledger._sha(request),
+                   "transport_evidence_objects": [request_object, web_transport_object]}
             if digests == "default":
-                st_["input_digests"] = {str(gold.resolve()): ledger._sha(gold)}
+                st_["input_digests"] = {web_object["object_path"]: ledger._sha(Path(web_object["object_path"]))}
             elif digests is not None:
                 st_["input_digests"] = digests
             state_file.write_text(json.dumps(st_), encoding="utf-8")
@@ -1014,8 +1223,12 @@ def _self_check() -> int:
         assert row["reply_id"] == "rp-1" and row["outcome"] == "COMPLETE" and row["reviewer"]["context_id"], "單 command 的真實 Web 列必須帶 reply_id／outcome／reviewer"
         logf = council / "log.chatgpt.jsonl"
         logf.write_text(json.dumps(row) + "\n", encoding="utf-8")
-        wargs = lambda kind="review", report=reply, profile="chatgpt-web", ev=gold: P(
-            ["from-log", *base, "--profile", profile, "--dispatch-id", did, "--kind", kind, "--report", str(report), "--evidence", str(ev)])
+        with web_seat_core.gateway_dispatch_context(str(run_dir)):
+            web_seat_core.reserve_research_dispatch(did, "chatgpt-web", [request_object, web_transport_object])
+            web_seat_core.settle_research_dispatch(did, "send_uncertain")
+        wargs = lambda kind="review", report=reply, profile="chatgpt-web", ev=Path(web_object["object_path"]): P(
+            ["from-log", *base, "--profile", profile, "--dispatch-id", did, "--kind", kind, "--report", str(report),
+             "--evidence", str(ev)])
         wout = from_log(wargs())
         receipts = Path(wout["artifact"])
         missing = json.loads(receipts.read_text(encoding="utf-8"))
@@ -1025,9 +1238,15 @@ def _self_check() -> int:
         old_book = (run_dir / "ledger.jsonl").read_bytes()
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", str(incomplete)]) == 2
         assert (run_dir / "ledger.jsonl").read_bytes() == old_book
+        corrupt_transport = json.loads(receipts.read_text(encoding="utf-8"))
+        corrupt_transport["transport_evidence_objects"] = []
+        corrupt_transport_path = receipts.with_name("missing-transport-cas.json")
+        corrupt_transport_path.write_text(json.dumps(corrupt_transport), encoding="utf-8")
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", str(corrupt_transport_path)]) == 2
+        assert (run_dir / "ledger.jsonl").read_bytes() == old_book
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", wout["artifact"]]) == 0, "真實 Web 列轉出的 artifact 必須能 record-seat"
         wseat = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["seat_id"] == "chatgpt-web")
-        assert wseat["model_family"] == "openai" and not ledger._v2_seat_problems(run_dir, led[0], [wseat]), ledger._v2_seat_problems(run_dir, led[0], [wseat])
+        assert wseat["model_family"] == "openai" and not ledger._v2_seat_problems(run_dir, led[0], [wseat]), (ledger._v2_seat_problems(run_dir, led[0], [wseat]), wseat.get("transport_evidence_objects"), wseat.get("transport_manifest"), wseat.get("transport_manifest_sha256"), wseat.get("source"))
         clean_state = state_file.read_bytes()
         supplement_state = {**json.loads(clean_state), "policy_run_id": "r1", "policy_sha": digest,
                             "request": {"dispatch_id": did, "command": "review"}}
@@ -1042,7 +1261,12 @@ def _self_check() -> int:
         extra = project / "extra-evidence.md"
         extra.write_text("確認輸入單位為公尺。\n", encoding="utf-8")
         supplement = {"kind": "evidence", "supplement_id": did + "-s1", "file": str(msg), "sha256": ledger._sha(msg),
-                      "input_digests": {str(extra): ledger._sha(extra)}}
+                      "input_digests": {str(extra): ledger._sha(extra)},
+                      "transport_evidence_objects": [
+                          ledger._cas_capture_bytes(run_dir, msg.read_bytes(),
+                              source_path=f"transport://chatgpt-web/{did}/{did}-s1", display_name=msg.name,
+                              dispatch_id=did, parents=[led[0]["event_id"]]),
+                          ledger._cas_capture(run_dir, extra, dispatch_id=did, parents=[led[0]["event_id"]]) ]}
         supplied = {**json.loads(clean_state), "supplements": [supplement]}
         supplied["replies"][-1]["supplement_id"] = None
         state_file.write_text(json.dumps(supplied), encoding="utf-8")
@@ -1088,8 +1312,8 @@ def _self_check() -> int:
             if setup:
                 setup()
             try:
-                from_log(wargs(**kw))
-                raise AssertionError(f"from-log 必須拒絕：{label}")
+                unexpected = from_log(wargs(**kw))
+                raise AssertionError(f"from-log 必須拒絕：{label} result={unexpected}")
             except SystemExit:
                 pass
         # 接續對話不算盲審；回程 JSON 有 Major finding → 寫進 unresolved_blocking_findings
@@ -1127,6 +1351,7 @@ def _self_check() -> int:
             pr = proj / "p.md"
             pr.write_text("審查\n", encoding="utf-8")
             recorded = True
+            seen_host_dispatches = set()
 
             def host_seat(profile: str, kind: str, agent_id: str, tag: str, stage: str, started: datetime, evidence: list[str]) -> None:
                 nonlocal recorded
@@ -1138,8 +1363,16 @@ def _self_check() -> int:
                                + fence + "json\n" + json.dumps({"findings": fnd}) + "\n" + fence + "\n", encoding="utf-8")
                 finished = datetime.now(timezone.utc).timestamp()  # 模擬席瞬間回報，Windows 檔案時鐘可能落後
                 os.utime(rep, (finished, finished))
+                dispatch_id = _host_dispatch_id(profile, kind, stage, agent_id)
+                if dispatch_id in seen_host_dispatches:
+                    recorded = False
+                    return
+                seen_host_dispatches.add(dispatch_id)
+                preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", profile,
+                             "--kind", kind, "--stage", stage, "--prompt-file", str(pr), "--dispatch-id", dispatch_id,
+                             "--evidence", *evidence]))
                 out = from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", profile, "--kind", kind, "--stage", stage,
-                                         "--prompt-file", str(pr), "--evidence", *evidence, "--report", str(rep),
+                                         "--dispatch-id", dispatch_id, "--prompt-file", str(pr), "--evidence", *evidence, "--report", str(rep),
                                          "--agent-id", agent_id, "--model", "host-model-x", "--started", _iso(started)]))
                 recorded = ledger.main(["record-seat", "--run", str(rd), "--artifact", out["artifact"]]) == 0 and recorded
 
@@ -1158,42 +1391,54 @@ def _self_check() -> int:
                 h = hashlib.sha256(text.encode()).hexdigest()
                 wrep = cdir / "web" / f"{did}.reply1.txt"
                 wrep.write_text(text, encoding="utf-8")
-                digests = {str(g.resolve()): ledger._sha(g)}
-                if sent_inventory:
-                    digests[str(sent_inventory)] = ledger._sha(sent_inventory)
+                evidence_objects = [ledger._cas_capture(rd, Path(path), dispatch_id=did, parents=[ledger._ledger(rd)[0]["event_id"]])
+                                    for path in evidence]
+                ledger._cas_write_packet(rd, did, evidence_objects)
+                digests = {obj["object_path"]: obj["sha256"] for obj in evidence_objects}
                 request = cdir / "web" / f"{did}.request.md"
                 request.write_text("這是一份盲審工作單。\n", encoding="utf-8")
                 request_sha = ledger._sha(request)
+                transport_objects = [ledger._cas_capture_bytes(rd, request.read_bytes(),
+                    source_path=f"transport://{second}/{did}/request", display_name=request.name,
+                    dispatch_id=did, parents=[ledger._ledger(rd)[0]["event_id"]])]
+                transport_objects.extend(ledger._cas_capture(rd, Path(obj["object_path"]), dispatch_id=did,
+                    parents=[ledger._ledger(rd)[0]["event_id"]]) for obj in evidence_objects)
                 command = "drift_hunt" if kind == "drift" else kind
                 now_s = _iso(datetime.now(timezone.utc))
                 if second == "chatgpt-web":
-                    (cdir / "web" / f"{did}.json").write_text(json.dumps({"replies": [{"reply_id": f"rp-{stage}-{kind}", "sha256": h}], "input_digests": digests, "request_sha256": request_sha}), encoding="utf-8")
+                    (cdir / "web" / f"{did}.json").write_text(json.dumps({"replies": [{"reply_id": f"rp-{stage}-{kind}", "sha256": h}], "input_digests": digests, "request_sha256": request_sha,
+                        "transport_evidence_objects": transport_objects}), encoding="utf-8")
                     st = {"request": {"command": command, "change": "c", "round": 1, "dispatch_id": did}, "started": now_s, "expected_phase": "independent",
-                          "conv_url": f"https://chatgpt.com/c/{stage}-{kind}", "row_n": 0, "session": "s", "policy_sha": dg, "policy_run_id": "rp"}
+                          "conv_url": f"https://chatgpt.com/c/{stage}-{kind}", "row_n": 0, "session": "s", "policy_sha": dg, "policy_run_id": "rp",
+                          "request_sha256": request_sha, "transport_evidence_objects": transport_objects}
                     row = chatgpt_seat._build_rows(st, reply_id=f"rp-{stage}-{kind}", status="ok", exit=0, elapsed_s=1.0, outcome="COMPLETE",
                                                    reviewer=chatgpt_seat._log_reviewer(st, {"reviewer": {"model": "GPT-6.2"}}))[0]
                     arm = "chatgpt"
                 else:
                     (cdir / "web" / f"{did}.json").write_text(json.dumps({"reply_hashes": [{"sha256": h}], "input_digests": digests,
-                                                                         "request_sha256": request_sha, "policy_sha": dg}), encoding="utf-8")
+                                                                         "request_sha256": request_sha, "policy_sha": dg,
+                                                                         "transport_evidence_objects": transport_objects}), encoding="utf-8")
                     row = {"event_id": uuid.uuid4().hex, "ts": now_s, "started": now_s, "finished_at": now_s, "arm": "gemini_web", "source": "gemini-web",
                            "command": command, "dispatch_id": did, "reply_id": h[:16], "status": "ok", "outcome": "COMPLETE", "policy_run_id": "rp",
                            "reviewer": {"host": "google-gemini-web", "model": "Hydrogen", "model_family": "gemini", "context_id": f"taskspace:1/p1/conversation:{stage}-{kind}"}}
                     arm = "gemini_web"
                 with (cdir / f"log.{arm}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
                     f.write(json.dumps(row) + "\n")
+                _reserve_dispatch(rd, ledger._ledger(rd)[0], did,
+                                  _reservation_packet({obj["source_path"]: obj["sha256"] for obj in evidence_objects},
+                                                      evidence_objects, transport_objects, request_sha))
                 args_web = P(["from-log", "--cwd", str(proj), "--run", str(rd), "--profile", second, "--dispatch-id", did, "--kind", kind, "--stage", stage,
-                              "--report", str(wrep), "--evidence", str(g)])
+                              "--report", str(wrep), "--evidence", evidence_objects[0]["object_path"]])
                 if sent_inventory and stage == "design":
                     state_path = cdir / "web" / f"{did}.json"
                     original = state_path.read_bytes()
                     missing_metadata = json.loads(original)
-                    del missing_metadata["input_digests"][str(sent_inventory)]
+                    del missing_metadata["input_digests"][evidence_objects[1]["object_path"]]
                     state_path.write_text(json.dumps(missing_metadata), encoding="utf-8")
                     try:
                         from_log(args_web)
                     except SystemExit as exc:
-                        assert "唯一機械清單" in str(exc)
+                        assert "CAS packet" in str(exc) or "唯一機械清單" in str(exc)
                     else:
                         raise AssertionError("舊 Web 入口沒送清單不能換成新直接席位憑據")
                     finally:
@@ -1201,7 +1446,7 @@ def _self_check() -> int:
                 wout = from_log(args_web)
                 if sent_inventory:
                     bound = json.loads(Path(wout["artifact"]).read_text(encoding="utf-8"))["evidence_manifest"]
-                    assert bound[str(sent_inventory)] == digests[str(sent_inventory)], "回程須將實際送出的清單綁入證據，即使呼叫者沒重複列出"
+                    assert bound[str(sent_inventory)] == evidence_objects[1]["sha256"], "回程須將實際送出的清單綁入證據，即使呼叫者沒重複列出"
                 recorded = ledger.main(["record-seat", "--run", str(rd), "--artifact", wout["artifact"]]) == 0 and recorded
 
             for kind in ("muse", "review", "drift"):
@@ -1430,10 +1675,39 @@ def _self_check() -> int:
         rep.write_text("結論\n" + fence + "json\n" + json.dumps({"findings": []}) + "\n" + fence + "\n", encoding="utf-8")
         finished = datetime.now(timezone.utc).timestamp()
         os.utime(rep, (finished, finished))
-        base_args = ["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review", "--prompt-file", str(pr),
-                     "--evidence", str(g), "--report", str(rep), "--started", sent_at]
-        ok_art = json.loads(Path(from_host_agent(P([*base_args, "--agent-id", "a1", "--model", "claude-x"]))["artifact"]).read_text(encoding="utf-8"))
+        host_id = _host_dispatch_id("claude-subagent", "review", "design", "a1")
+        host_preflight = preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                                      "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", host_id, "--evidence", str(g)]))
+        assert host_preflight["reservation"]["state"] == "reserved", "宿主交接前必須先有 durable reservation"
+        host_packet = _reservation_packet(host_preflight["evidence_manifest"], host_preflight["evidence_objects"])
+        duplicate = _reserve_dispatch(rd, ledger._ledger(rd)[0], host_id, host_packet)
+        assert duplicate["dispatch_id"] == host_id, "相同輸入的 reservation 必須具冪等性"
+        try:
+            _reserve_dispatch(rd, ledger._ledger(rd)[0], host_id,
+                              _reservation_packet({str(g): "0" * 64}, []))
+            raise AssertionError("同 dispatch_id 不得改綁另一份 evidence packet")
+        except ValueError as exc:
+            assert "different inputs" in str(exc)
+        probe_failed_id = host_id + "-probe-failed"
+        try:
+            preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                         "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", probe_failed_id, "--evidence", str(g)]),
+                      probe=lambda _: (False, "probe failed"))
+            raise AssertionError("provider probe failure must stop before reservation")
+        except SystemExit as exc:
+            assert "probe failed" in str(exc)
+        with ledger._ledger_lock(rd) as authority:
+            assert probe_failed_id not in authority.get("reservations", {}), "probe fail cannot leave a dispatch reservation"
+        base_args = ["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                     "--dispatch-id", host_id, "--prompt-file", str(pr), "--evidence", str(g), "--report", str(rep), "--started", sent_at]
+        ok_result = from_host_agent(P([*base_args, "--agent-id", "a1", "--model", "claude-x"]))
+        ok_art = json.loads(Path(ok_result["artifact"]).read_text(encoding="utf-8"))
         assert ok_art["notes"]["model_id_basis"] == "host-reported" and "可信度低於" in ok_art["notes"]["attestation"], "宿主子代理必須如實標 host-reported"
+        with ledger._ledger_lock(rd) as authority:
+            assert authority["reservations"][host_id]["state"] == "send_uncertain", "外部呼叫回程尚未入帳時必須保留不確定狀態"
+        assert ledger.main(["record-seat", "--run", str(rd), "--artifact", ok_result["artifact"]]) == 0
+        with ledger._ledger_lock(rd) as authority:
+            assert authority["reservations"][host_id]["state"] == "recorded", "只有 record-seat append 後才能結算 recorded"
         for bad_id, bad_model in (("a2", "TBD"), ("  ", "claude-x"), ("a3", "N/A")):
             try:
                 from_host_agent(P([*base_args, "--agent-id", bad_id, "--model", bad_model]))
@@ -1444,9 +1718,12 @@ def _self_check() -> int:
         inc = proj / "inc.md"
         sent_at = _iso(datetime.now(timezone.utc))
         inc.write_text("incomplete-verification：沒讀到證據" + chr(10) + fence + "json" + chr(10) + json.dumps({"findings": []}) + chr(10) + fence + chr(10), encoding="utf-8")
+        inc_id = _host_dispatch_id("claude-subagent", "review", "design", "inc-1")
+        preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                     "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", inc_id, "--evidence", str(g)]))
         try:
             from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
-                               "--prompt-file", str(pr), "--evidence", str(g), "--report", str(inc), "--agent-id", "inc-1", "--model", "claude-x",
+                               "--dispatch-id", inc_id, "--prompt-file", str(pr), "--evidence", str(g), "--report", str(inc), "--agent-id", "inc-1", "--model", "claude-x",
                                "--started", sent_at]))
             raise AssertionError("incomplete-verification 的報告必須拒絕")
         except SystemExit:
@@ -1457,6 +1734,16 @@ def _self_check() -> int:
             raise AssertionError("沒有結構化 findings 的宿主子代理報告必須拒絕")
         except SystemExit:
             pass
+        ledger.begin_closing(rd)
+        fenced_id = host_id + "-after-close"
+        try:
+            preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                         "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", fenced_id, "--evidence", str(g)]))
+            raise AssertionError("CLOSING fence must reject a new host reservation")
+        except OSError as exc:
+            assert "fenced" in str(exc)
+        with ledger._ledger_lock(rd, allow_closing=True) as authority:
+            assert fenced_id not in authority.get("reservations", {}), "closure fence must prevent a new reservation"
     print("direct_seat self-check OK")
     return 0
 

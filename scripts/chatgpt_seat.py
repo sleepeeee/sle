@@ -1030,7 +1030,13 @@ def _mk_body(req: dict, tail: str) -> str:
 
 def _send_bytes(body: str, attach: list[str]) -> int:
     """一次送出的位元組：本文 UTF-8 加附件檔案大小（attach 是 ['--attach', 檔...] 或空）。"""
-    return len(body.encode("utf-8")) + sum(Path(f).stat().st_size for f in attach[1:])
+    total = len(body.encode("utf-8"))
+    for name in attach[1:]:
+        path = Path(name)
+        if "cas-v1" in path.parts and hashlib.sha256(path.read_bytes()).hexdigest() != path.name:
+            raise ValueError(f"CAS input changed at transport boundary: {path}")
+        total += path.stat().st_size
+    return total
 
 
 def send_state_of(st: dict) -> str:
@@ -1161,6 +1167,8 @@ def _rollback_successor(cwd: Path, xid: str, yid: str) -> None:
 def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     req, repo, warnings, attach = prep["req"], prep["repo"], prep["warnings"], prep["attach"]
+    input_digests = _web_core.input_digests(a)
+    transport_objects = _web_core.capture_transport(a.dispatch_id, prep["body"], input_digests, "chatgpt-web")
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
@@ -1172,7 +1180,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
           "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN),
           "send_state": "intent", "read_stats": _zero_stats(), "continues": None, "successor": None, "prior_collected": [],
-          "chain_bytes": _send_bytes(prep["body"], attach), "input_digests": _web_core.input_digests(a)}
+          "chain_bytes": _send_bytes(prep["body"], attach), "input_digests": input_digests,
+          "transport_evidence_objects": transport_objects}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
     if xst is None:
@@ -1188,10 +1197,20 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     st["send_state"], st["send_uncertain"] = "sending", True
     save_state(cwd, st)
     head = ["send", "--topic", st["topic"]] if xst else ["send", "--new", "--topic", topic]
+    try:
+        _web_core.verify_transport(a.dispatch_id, st["transport_evidence_objects"])
+    except (OSError, ValueError) as exc:
+        st["send_state"], st["send_uncertain"] = "not_sent", False
+        _not_sent(cwd, st, "EVIDENCE_CHANGED_BEFORE_SEND")
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
+    _web_core.reserve_research_dispatch(a.dispatch_id, "chatgpt-web", st["transport_evidence_objects"])
+    _web_core.settle_research_dispatch(a.dispatch_id, "send_uncertain")
     res = _clean(_transport_call([*head, "--message", str(msg), *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if res.get("status") == "error" and TRANSIENT.match(err) else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     if xst and res.get("status") == "human_input":  # 排在 conv_url 判斷之前：只認橋接回傳的 conv_url，不沿用 X 的；不送出、不留起始列
+        _web_core.settle_research_dispatch(a.dispatch_id, "not_sent")
         st["conv_url"] = res.get("conv_url")
         _not_sent(cwd, st, "HUMAN_INPUT")
         _rollback_successor(cwd, a.continue_from, a.dispatch_id)
@@ -1211,6 +1230,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
                     "send_unconfirmed": True, "note": "送達未確認；用 collect 對帳，不要重派", "warnings": warnings, **extra_out}, 0
+        _web_core.settle_research_dispatch(a.dispatch_id, "not_sent")
         st["send_state"], st["send_uncertain"] = "not_sent", False
         out_ = finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}", extra=cool or None)
         if xst:  # 先讓 Y 的 not_sent＋終態落盤，再回滾 X：反過來的話，兩步之間崩潰會讓磁碟上的 Y 還是 sending，X 永遠被鎖住
@@ -1694,6 +1714,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         _web_core.check_research_supplement(cwd, st, a, body, SeatError)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
     msg.write_text(body, encoding="utf-8", newline="\n")
+    supplement_objects = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web", sid)
     # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
     if kind == "cross_review":
         st["independent_finished"] = fin
@@ -1703,6 +1724,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         st["chain_bytes"] += _send_bytes(body, attach)
     st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
                               "input_digests": input_digests,
+                              "transport_evidence_objects": supplement_objects,
                               "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup,
                               **({"components": comps} if comps else {})})
     st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
@@ -1712,6 +1734,15 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     argv = ["send", *_ref(st), "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
+    try:
+        _web_core.verify_transport(a.dispatch_id, supplement_objects)
+    except (OSError, ValueError) as exc:
+        st.update(**backup)
+        st["supplements"].pop()
+        st["pending"] = None
+        save_state(cwd, st)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"evidence_changed_before_send: {exc}"}, 3
     res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻

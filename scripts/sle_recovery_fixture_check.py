@@ -23,7 +23,7 @@ import check_goal_ledger
 import chatgpt_seat
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MANIFEST = Path(r"C:\sle_speace\openspec\changes\autonomous-recovery-runtime\evidence\fixture-manifest.json")
+DEFAULT_MANIFEST = Path(r"C:\sle_speace\openspec\changes\archive\2026-12-08-autonomous-recovery-runtime\evidence\fixture-manifest.json")
 PINNED_MANIFEST_SHA256 = "f2b10be2564635ad14dd7066f105c071ae218f4b48b2af3ae052f4749400d0cc"
 BASELINE_REPO = Path(r"C:\sle")
 BASELINE_REV = "de65d8d1105ce4b607a27e60ded93cb60086c1d5"

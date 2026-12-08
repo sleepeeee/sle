@@ -289,17 +289,34 @@ def _read_text(path: str) -> str:
         raise SeatError(f"證據檔無法讀取或不是 UTF-8：{path}: {exc}")
 
 
-def _input_files(a: argparse.Namespace) -> str:
+def _input_files(a: argparse.Namespace) -> tuple[str, dict[str, str]]:
     chunks = []
+    digests = {}
     for name in ("context_file", "inventory_file"):
         path = getattr(a, name, None)
         if path:
-            chunks.append(f"\n\n--- 輸入證據：{Path(path).name} ---\n{_read_text(path)}")
+            resolved = Path(path).resolve()
+            raw = resolved.read_bytes()
+            if len(raw) > MAX_INPUT_BYTES:
+                raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{resolved}")
+            digest = hashlib.sha256(raw).hexdigest()
+            if "cas-v1" in resolved.parts and resolved.name != digest:
+                raise SeatError(f"CAS input changed before dispatch: {resolved}")
+            digests[str(resolved)] = digest
+            chunks.append(f"\n\n--- 輸入證據：{resolved.name} ---\n{raw.decode('utf-8-sig')}")
     for path in (getattr(a, "attach", None) or []):
-        chunks.append(f"\n\n--- 輸入證據：{Path(path).name}（sha256={hashlib.sha256(Path(path).read_bytes()).hexdigest()}）---\n{_read_text(path)}")
+        resolved = Path(path).resolve()
+        raw = resolved.read_bytes()
+        if len(raw) > MAX_INPUT_BYTES:
+            raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{resolved}")
+        digest = hashlib.sha256(raw).hexdigest()
+        if "cas-v1" in resolved.parts and resolved.name != digest:
+            raise SeatError(f"CAS input changed before dispatch: {resolved}")
+        digests[str(resolved)] = digest
+        chunks.append(f"\n\n--- 輸入證據：{resolved.name}（sha256={digest}）---\n{raw.decode('utf-8-sig')}")
     if sum(len(x.encode("utf-8")) for x in chunks) > MAX_INPUT_BYTES:
         raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
-    return "".join(chunks)
+    return "".join(chunks), digests
 
 
 def _identity(a: argparse.Namespace) -> dict:
@@ -451,10 +468,11 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
     identity = _identity(a)
-    evidence = _input_files(a)
+    evidence, input_digests = _input_files(a)
     prompt = _prompt(identity, a, evidence)
+    transport_objects = core.capture_transport(a.dispatch_id, prompt, input_digests, "gemini-web")
     msg = core.council_dir(cwd) / "web" / f"{a.dispatch_id}.request.md"
-    state = {"request": identity, "input_digests": core.input_digests(a), "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
+    state = {"request": identity, "input_digests": input_digests, "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
              "session": os.environ.get("SLE_SESSION_TAG", ""), "policy_sha": os.environ.get("SLE_POLICY_SHA") or None,
              "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
              "research_run": core.current_research_run(),
@@ -465,6 +483,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
              "cross_used": False, "row_n": 0, "deadline": time.time()+60*(a.timeout_min or DEFAULT_TIMEOUT_MIN),
              "send_state": "intent", "read_stats": {"read":0,"r429":0,"r5xx":0,"timeout":0,"waited_s":0},
              "log_pending": None, "request_file": str(msg), "request_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+             "transport_evidence_objects": transport_objects,
              "reply_hashes": [], "warnings": [], "model": None, "taskspace_id": None, "page_label": None,
              "conv_url": None, "supplement_rounds": 0, "supplement_id": None}
     state["provider"] = SEAT
@@ -472,11 +491,30 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     msg.write_bytes(prompt.encode("utf-8"))
     _log(cwd, state, status="dispatch_start", phase="dispatch", dispatch_id=a.dispatch_id,
          prompt_sha256=state["request_sha256"], policy_sha=state.get("policy_sha"), policy_run_id=state.get("policy_run_id"))
-    result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
-    if result.get("status") != "sent":
+    try:
+        core.verify_transport(a.dispatch_id, transport_objects)
+    except (OSError, ValueError) as exc:
         state["send_state"] = "not_sent"
         _save(cwd, state)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
+    core.reserve_research_dispatch(a.dispatch_id, "gemini-web", transport_objects)
+    core.settle_research_dispatch(a.dispatch_id, "send_uncertain")
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
+    if result.get("status") != "sent":
         status = result.get("status", "error")
+        definitely_not_sent = status in ("login_required", "human_verification") or (
+            status == "error" and "Input.insertText" in str(result.get("error", "")))
+        if definitely_not_sent:
+            core.settle_research_dispatch(a.dispatch_id, "not_sent")
+            state["send_state"] = "not_sent"
+        else:
+            state["send_state"], state["send_uncertain"] = "uncertain", True
+        _save(cwd, state)
+        if not definitely_not_sent:
+            return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "send_unconfirmed": True,
+                    "reason": status, "error": result.get("error"),
+                    "note": "送達未確認；先 collect 對帳，不要重派"}, 0
         return {"outcome": "HUMAN_INPUT" if status in ("login_required", "human_verification") else "UNAVAILABLE",
                 "dispatch_id": a.dispatch_id, "reason": status, "error": result.get("error"),
                 "handoff_required": status in ("login_required", "human_verification")}, 2 if status in ("login_required", "human_verification") else 3
@@ -734,9 +772,16 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if state.get("supplement_rounds", 0) >= 2:
         raise SeatError("同一派發補證已達 2 次；使用 collect --give-up 終結後降級")
     evidence_path = Path(a.evidence_file)
-    text = _read_text(a.evidence_file)
-    evidence = f"\n\n--- 輸入證據：{evidence_path.name}（sha256={hashlib.sha256(evidence_path.read_bytes()).hexdigest()}）---\n"
-    evidence += text + _input_files(a)
+    evidence_bytes = evidence_path.read_bytes()
+    if len(evidence_bytes) > MAX_INPUT_BYTES:
+        raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{evidence_path}")
+    evidence_digest = hashlib.sha256(evidence_bytes).hexdigest()
+    if "cas-v1" in evidence_path.resolve().parts and evidence_path.resolve().name != evidence_digest:
+        raise SeatError(f"CAS input changed before supplement: {evidence_path}")
+    text = evidence_bytes.decode("utf-8-sig")
+    evidence = f"\n\n--- 輸入證據：{evidence_path.name}（sha256={evidence_digest}）---\n"
+    extra_evidence, extra_digests = _input_files(a)
+    evidence += text + extra_evidence
     if len(evidence.encode("utf-8")) > MAX_INPUT_BYTES:
         raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
     rid = state["request"]["dispatch_id"]
@@ -749,17 +794,28 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
               "score":5 if ident["command"] == "review" else None,"recommendation":""}},
               ensure_ascii=False, indent=2) + "\n\n前次待補項目：\n" + json.dumps(state.get("last_need"), ensure_ascii=False)
               + "\n\n新證據：\n" + evidence)
+    supplement_inputs = {**extra_digests, str(evidence_path.resolve()): evidence_digest}
+    supplement_objects = core.capture_transport(rid, prompt, supplement_inputs, "gemini-web", sid)
     core.check_research_supplement(cwd, state, a, prompt, SeatError)
     msg = core.council_dir(cwd) / "web" / f"{rid}.supplement{state['supplement_rounds'] + 1}.md"
     msg.write_bytes(prompt.encode("utf-8"))
     before_send = {key: state[key] for key in ("supplement_rounds", "supplement_id", "awaiting", "deadline")}
     state["supplements"].append({"kind": "evidence", "supplement_id": sid, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
-                                 "input_digests": core.input_digests(a)})
+                                 "input_digests": supplement_inputs,
+                                 "transport_evidence_objects": supplement_objects})
     state["supplement_rounds"] += 1
     state["supplement_id"] = sid
     state["awaiting"] = "reply"
     state["deadline"] = time.time()+60*(getattr(a,"timeout_min",None) or DEFAULT_TIMEOUT_MIN)
     _save(cwd, state)
+    try:
+        core.verify_transport(rid, supplement_objects)
+    except (OSError, ValueError) as exc:
+        state["supplements"].pop()
+        state.update(before_send)
+        _save(cwd, state)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": rid,
+                "reason": f"evidence_changed_before_send: {exc}"}, 3
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
@@ -944,6 +1000,21 @@ def _self_check():
     assert _parse_response("```json\n"+json.dumps(bad)+"\n```",ident)[1]=="report_too_short"
     unframed = "Gemini 說了\nJSON\n" + json.dumps(good, ensure_ascii=False)
     assert _parse_response(unframed, ident)[1] == ""
+    with tempfile.TemporaryDirectory(prefix="sle-gemini-input-pin-") as temp:
+        root = Path(temp)
+        payload = b"exact input bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        cas = root / ".rsx" / "evidence" / "cas-v1" / digest[:2] / digest
+        cas.parent.mkdir(parents=True)
+        cas.write_bytes(payload)
+        body, pinned = _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
+        assert payload.decode() in body and pinned == {str(cas.resolve()): digest}
+        cas.write_bytes(b"mutated")
+        try:
+            _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
+            raise AssertionError("Gemini must reject a changed CAS object before provider invocation")
+        except SeatError as exc:
+            assert "CAS input changed" in str(exc)
     # 附件型證據（2026-12-01 真實 Gemini 往返：研究證據是內嵌的本地檔，不在授權 SHA 的倉庫裡，原驗證只認倉庫檔 → evidence_path_missing）
     att = {"source_type": "uploaded_attachment", "path": "C:/x/criteria.md", "sha256": "ab" * 32}
     with_att = {**good, "analysis": {**good["analysis"], "status": "COMPLETE", "findings": [
@@ -1008,6 +1079,8 @@ def _self_check():
             sent, sent_code = cmd_dispatch(args)
             assert sent["outcome"] == "SENT" and sent_code == 0, sent
             state = _load(root, dispatch_id)
+            assert state["input_digests"][str(initial.resolve())] == hashlib.sha256(initial.read_bytes()).hexdigest(), \
+                "Gemini dispatch must bind the exact bytes embedded in the transmitted prompt"
             state["awaiting"] = "evidence"
             _save(root, state)
             evidence = root / "requested.md"
