@@ -26,7 +26,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 1. **鎖與計畫。** 本輪由 plan／ship 呼叫就沿用它們的 run-id；獨立呼叫先 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py lock --cwd <cwd> --run-id <change>-<階段>-<序>`（同輪重試加 `--reuse`）。再跑 `sle_policy.py dispatch-plan --stage <plan|ship|review|drift_hunt|muse> --host <claude|codex|gemini|agy> --cwd <cwd> --run-id <同一個>`（`--host` 填目前主駕駛，輸出已排除同源 CLI 臂以免自審），照輸出的 `cli`／`web`／`order`／`max_rounds`／`fallback`／`actions` 做（`actions[]` 含 `HOST_TOOL_PROBE` 時，照下「網頁席位」末段的恢復步驟：`sle_recovery.py execute` 記意圖→探測→`finish-host-action` 對帳→`capability-observe --probe-receipt`→重跑 `dispatch-plan`；明確 `--no-subagent-available` 回 `DECLARED_UNAVAILABLE`）；輪數與輪次上限一律以政策值為準，技能不自己記數字（政策入口見 [policy.md](policy.md)）。輸出 `PAUSE` 或 `pause-no-eligible-resource` 就保存現場並停止，不得硬派。
 2. **難度。** 先判斷題目難度，派 CLI 臂帶 `--difficulty easy|normal|hard`（準則見下「選難度」）；額度門檻與 saver 由 `council.py` 自己套，不必先跑 `--quota`、不必記門檻。gemini 撞額度牆的處置與同源揭露只看下「撞額度牆時的處置」，不重抄、不為此改派子代理。
 3. **CLI 臂。** `council.py --arm <臂> --prompt-file <絕對路徑> --cwd <絕對路徑> --command review|drift_hunt|muse --policy-stage <plan|ship|review|drift_hunt|muse，與 dispatch-plan 同一個> --policy-host <目前宿主> --policy-run-id <本輪 run-id> --change <名> --round <N>`；`review`／`drift_hunt` 另必給 `--scan-root <絕對目錄>`（可重複；`muse` 不需要）。所有路徑一律絕對（Bash 工作目錄跨呼叫延續，相對路徑會漂）。多臂並行各發一個單臂呼叫（`council.py` 沒有 `--arm both`；`auto`／`both` 是技能層的雙臂意思）；當前景指令、工具參數 `run_in_background:true`，完成由 harness 通知，不 `nohup … &`、背景指令不接 `| tail`、不外層包 `timeout`。
-4. **網頁席位。** `dispatch-plan` 的 `web` 有席位才派，流程與結果處置見下「網頁席位」；它與 CLI 臂並行，各自收回。
+4. **網頁席位。** `dispatch-plan` 的 `web` 有席位才派，流程與結果處置見下「網頁席位」；已建鎖的輪次照樣帶同一個 `--policy-run-id`；它與 CLI 臂並行，各自收回。
 5. **等待。** `python ${CLAUDE_PLUGIN_ROOT}/scripts/wait_council.py --cwd <cwd> --since <派發前時間或 15m> --command <review|drift_hunt|muse>`（只認本對話、本 command 的紀錄，只等 CLI 臂；網頁席位用 `web_seat.py <seat> collect`，收尾前 `status` 確認沒有已派未收的）。不手寫 sleep 迴圈、不 fire-and-forget。
 6. **合併紀錄。** `python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --merge-log --cwd <cwd>`，不手動組 JSON。所有 log、trace、暫存 prompt 放目標專案 `.rsx/run/`。
 7. **出事了。** exit 非 0、掛住、沒進度 → [council-triage.md](council-triage.md) 的失敗分診表；要補位 → 下「外部臂失敗的降級階梯」；`exit=8`、`phase=PAUSE` 或 `orphan_reap_failed` 一律 `PAUSE`、不補位。
@@ -88,7 +88,7 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
 ```
-python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage <plan|ship|review|drift_hunt|muse> --policy-host <claude|codex|gemini|agy> [--policy-run-id <id>] --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
+python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage <plan|ship|review|drift_hunt|muse> --policy-host <claude|codex|gemini|agy> [--policy-run-id <id>（已建鎖的輪次必帶）] --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
   --command review|drift_hunt|review+drift_hunt|muse [--continue-from <前一個 dispatch_id> [--ack-human]] --target-repo <owner/name> --head-sha <40碼> [--base-sha <40碼>] --sle-sha <40碼> \
   --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
   [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>]
@@ -96,7 +96,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --di
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>                         # 還有哪些派發沒收完
 ```
 
-CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fallback` 或 `required` 時，Web 派發須帶 `--policy-host` 與 `--policy-run-id`；共同入口會以該鎖定 run 的即時資源觀測授權 CLI 與 Web 派發。`off`／一般 `optional` Web 席不需 run-id；`required` 的 run-id 義務只適用 plan／ship／review／drift_hunt，muse 不適用（muse 恆為新對話，不計入本輪放行）。
+CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fallback` 或 `required` 時，Web 派發須帶 `--policy-host` 與 `--policy-run-id`；共同入口會以該鎖定 run 的即時資源觀測授權 CLI 與 Web 派發。已建立政策鎖的輪次（派發卡第 1 點）所有 Web 派發（含一般 `optional` 席）一律帶同一個 `--policy-run-id`，否則送出前最後一次硬煞車檢查讀不到本輪事件；只有沒建鎖的獨立呼叫、且席位是 `off`／一般 `optional` 時可省略；`required` 的 run-id 義務只適用 plan／ship／review／drift_hunt，muse 不適用（muse 恆為新對話，不計入本輪放行）。
 
 每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
 

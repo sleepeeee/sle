@@ -1442,6 +1442,32 @@ def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], li
     return "formal", expl, names
 
 
+def _probe_only_root(exp_root: Path, deliver: set) -> bool:
+    """實驗根只剩 exp 技能允許的非卡內容（至少一個 probe-<slug>/，其餘只有 shared/、README.md、點開頭的版本控制檔），
+    且本批交付檔沒有放在 EXP-* 路徑底下（錯置的正式卡）：此時零卡是合法的純探針狀態，不是掃漏（審查 M-4／R2-C1）。
+    任何不明內容、根目錄裡的 EXP-* 檔、或交付了藏在探針裡的 EXP 卡，都回 False，維持原本「掃不到任何卡」的阻擋。"""
+    def is_probe(e: Path) -> bool:
+        return e.is_dir() and e.name.startswith("probe-") and len(e.name) > len("probe-")
+    try:
+        entries = list(exp_root.iterdir())
+        root = exp_root.resolve()
+    except OSError:
+        return False
+    if not any(is_probe(e) for e in entries):
+        return False
+    if not all(e.name.startswith(".") or e.name == "README.md" or (e.is_dir() and e.name == "shared") or is_probe(e)
+               for e in entries):
+        return False
+    for p in deliver:
+        try:
+            rel = Path(p).relative_to(root)
+        except ValueError:
+            continue
+        if any(part.upper().startswith("EXP-") for part in rel.parts):
+            return False
+    return True
+
+
 def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
                  disclose: list[str]) -> tuple[list[str], int]:
     """第 5 類旁證：假說卡的機械回報 ＋ run 層契約資格（specs/goal-review-ledger「假說與契約資格為放行的必要條件」）。
@@ -1513,8 +1539,7 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
         if not exp_root.is_dir():
             return [], 0
         # 只有合法探針容器 probe-<slug>/、沒有任何 EXP-* 目錄：探針結果只是候選假說，不進第四關，不阻擋純文獻或純推導交付。
-        _only_probes = (not any(p.is_dir() for p in exp_root.glob("EXP-*"))
-                        and any(p.is_dir() for p in exp_root.glob("probe-*")))
+        _only_probes = _probe_only_root(exp_root, deliver)
         if not candidates and not _only_probes:
             bad.append(f"第四關 無法判斷（原因：有實驗目錄 {exp_root.name}/ 但掃不到任何卡，"
                        "無法確認「沒有假說依賴」還是「卡不合慣例」）")
@@ -4827,6 +4852,24 @@ def _self_check() -> int:
                 (_probe / "README.md").write_text("Trigger: 自檢\nStatus: active\n", encoding="utf-8", newline="\n")
                 ok_, line_ = check(run0, cwd0)
                 assert ok_ and line_.startswith("LEDGER PASS") and "觸發卡 0 張" in line_, ("純探針根目錄被誤擋", line_.splitlines()[0])
+                # R2-C1 負例：probe 與不明目錄、與根目錄的 EXP 檔共存，都不得套用例外
+                (cwd0 / "experiments" / "stray").mkdir()
+                ok_, line_ = check(run0, cwd0)
+                assert (not ok_) and "掃不到任何卡" in line_, ("probe 與不明目錄共存仍須擋", line_.splitlines()[0])
+                (cwd0 / "experiments" / "stray").rmdir()
+                (cwd0 / "experiments" / "EXP-09.md").write_text("---\nid: EXP-09\nstatus: done\n---\n# EXP-09\n", encoding="utf-8", newline="\n")
+                ok_, line_ = check(run0, cwd0)
+                assert (not ok_) and "掃不到任何卡" in line_, ("probe 與根目錄的錯置 EXP 卡共存仍須擋", line_.splitlines()[0])
+                (cwd0 / "experiments" / "EXP-09.md").unlink()
+                # 交付檔藏在探針裡的 EXP 卡：直接呼叫第四關，必須列出缺口；沒交付時照舊放行
+                (_probe / "EXP-09.md").write_text("---\nid: EXP-09\nstatus: done\n---\n# EXP-09\n", encoding="utf-8", newline="\n")
+                _b46: list = []
+                _fourth_gate(cwd0, run0, [{"files": [str(_probe / "EXP-09.md")]}], _b46, [])
+                assert any("掃不到任何卡" in _m for _m in _b46), ("交付了藏在探針裡的 EXP 卡仍須擋", _b46)
+                _b46 = []
+                _fourth_gate(cwd0, run0, [], _b46, [])
+                assert not _b46, ("沒交付的探針內檔案不該擋", _b46)
+                (_probe / "EXP-09.md").unlink()
                 (_probe / "README.md").unlink(); _probe.rmdir()
                 (cwd0 / "experiments" / "stray").mkdir()
                 ok_, line_ = check(run0, cwd0)

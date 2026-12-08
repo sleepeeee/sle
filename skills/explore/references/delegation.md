@@ -35,7 +35,7 @@
 
 - 回程格式：結論｜證據（出處＋版本／日期）｜實際用的工具與通道｜失效通道｜限制｜影響哪個決定。失效通道與限制要原樣帶進 explore 出口，不丟。
 - 回程是線索，**不計入任何 Council 席位**；muse／review／drift-hunt 只經 council.py／direct seat。
-- **fallback 不繼承 tools 限制**：通用子代理只拿到角色本文，沒有 `falsifier` 的 `Read, Glob, Grep` 白名單；本文寫「不能寫檔」只是紀律。任務要求硬唯讀時，只用 Claude 原生 `sle:falsifier`；其他宿主由主代理在信封寫明禁止寫檔，回程後查 `git status`，確認不了就在探索出口標「唯讀未保證」。
+- **fallback 不繼承 tools 限制**：通用子代理只拿到角色本文，沒有 `falsifier` 的 `Read, Glob, Grep` 白名單；本文寫「不能寫檔」只是紀律。任務要求硬唯讀時，只用 Claude 原生 `sle:falsifier`；其他宿主由主代理在信封寫明禁止寫檔；`git status` 只當變更觀測、不是寫入隔離證明，探索出口一律標「唯讀未由工具保證」。
 - 唯讀是工作紀律：`prior-art`、`lit-scout`、`knowledge` 有 Bash，技術上能寫檔（`knowledge` 只擋 Write／Edit／NotebookEdit）；只有 `falsifier` 是 tools 硬唯讀。若要派會寫入的子代理，必須分到互不重疊的路徑或序列化。
 
 ## 記錄
