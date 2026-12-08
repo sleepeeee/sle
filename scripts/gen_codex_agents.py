@@ -82,7 +82,9 @@ def self_check():
             if fm["name"] == "falsifier":
                 tools = {x.strip() for x in fm.get("tools", "").split(",")}
                 assert tools and not tools & {"Bash", "Edit", "Write"}, tools
-    assert names == {"prior-art", "lit-scout", "falsifier"}, names
+            if fm["name"] == "knowledge":
+                assert {"Write", "Edit"} <= {x.strip() for x in fm.get("disallowedTools", "").split(",")}, fm
+    assert names == {"prior-art", "lit-scout", "falsifier", "knowledge"}, names
     print("gen_codex_agents self-check OK")
 
 

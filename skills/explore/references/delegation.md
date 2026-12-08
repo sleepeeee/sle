@@ -15,6 +15,7 @@
 | 教學影片、talk | `prior-art`（信封通道填 video，首選 `video-summarizer`） |
 | 學界做過沒、用什麼方法 | `lit-scout`（不下載不入庫；要深探走 `/sle:lit`，由主代理判斷是否提議） |
 | 主張或方案有沒有被忽略的致命傷（量綱、極限、守恆、競爭解釋） | `falsifier`（唯讀，只讀得到授權的路徑） |
+| 專案以前做過沒、舊結論還算不算數，且檢索結果量大 | `knowledge`（唯讀查 RAG／圖譜／卡片，回原件與版本；單筆查詢自己做） |
 | 單點查證、範圍窄 | 不派，主代理自己查 |
 
 沒有缺口就不派。同一則訊息內可並行派互不依賴的角色。interactive 模式下一次要派 ≥3 個，先講預估成本再派。
@@ -25,8 +26,8 @@
 
 ## 宿主可用性
 
-- **Claude Code**：plugin 自動發現，呼叫名 `sle:prior-art`、`sle:lit-scout`、`sle:falsifier`。
-- **Codex**：plugin 不攜帶角色，需先用 `python scripts/gen_codex_agents.py --dest <目錄>` 安裝成 `sle-<role>.toml`（安裝方式見 `RELEASE.md`）；未安裝視為不可用。
+- **Claude Code**：plugin 自動發現，呼叫名 `sle:prior-art`、`sle:lit-scout`、`sle:falsifier`、`sle:knowledge`（v2.1.337 實測：角色可發現、可按名派工、回程帶回、`falsifier` 無寫檔工具、`knowledge` 的 Write 被擋；證據在 `redesign-evidence/integration/host/`）。
+- **Codex**：plugin 不攜帶角色，需先用 `python scripts/gen_codex_agents.py --dest <目錄>` 安裝成 `sle-<role>.toml`（安裝方式見 `RELEASE.md`）；未安裝視為不可用。**codex-cli 0.174.0 的 `codex exec` 實測無法按專案 `.codex/agents` 名稱派工**（預設與 `multi_agent_v2` 兩次都只有通用角色），所以 Codex 上一律走下面的 fallback，不要宣稱原生派工成功。
 - **其他宿主**：fallback，讀 `agents/<role>.md` 本文當提示詞，交給宿主通用子代理，用同一信封，回報標 `fallback`。
 - **完全不可用**：主代理自己查，並說明少了哪一層（例如沒有獨立 context 的唯讀攻擊）。
 
@@ -34,7 +35,7 @@
 
 - 回程格式：結論｜證據（出處＋版本／日期）｜實際用的工具與通道｜失效通道｜限制｜影響哪個決定。失效通道與限制要原樣帶進 explore 出口，不丟。
 - 回程是線索，**不計入任何 Council 席位**；muse／review／drift-hunt 只經 council.py／direct seat。
-- 唯讀是工作紀律：`prior-art`、`lit-scout` 有 Bash，技術上能寫檔；只有 `falsifier` 是 tools 硬唯讀。若要派會寫入的子代理，必須分到互不重疊的路徑或序列化。
+- 唯讀是工作紀律：`prior-art`、`lit-scout`、`knowledge` 有 Bash，技術上能寫檔（`knowledge` 只擋 Write／Edit／NotebookEdit）；只有 `falsifier` 是 tools 硬唯讀。若要派會寫入的子代理，必須分到互不重疊的路徑或序列化。
 
 ## 記錄
 
