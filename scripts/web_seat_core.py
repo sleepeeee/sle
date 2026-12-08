@@ -220,10 +220,13 @@ def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
     packet_row = {"evidence_manifest": evidence_manifest, "evidence_objects": evidence_objects,
                   "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
                   "transport_request_sha256": initial_request["sha256"]}
-    return ledger.extend_dispatch_reservation(
+    effect = ledger.extend_dispatch_reservation(
         run, dispatch_id=dispatch_id, effect_id=supplement_id, effect_sha256=request["sha256"],
         ledger_sha256=ledger._sha(run / "ledger.jsonl"), policy_digest=start["policy_digest"],
         packet_sha256=ledger._seat_packet_digest(packet_row))
+    if not effect.pop("_new_effect", False):
+        raise ValueError("supplement reservation already exists; reconcile before another provider send")
+    return effect
 
 
 def rollback_research_supplement(state: dict, supplement_id: str, effect_sha256: str) -> None:
@@ -763,7 +766,14 @@ def self_check() -> None:
                         "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
                         "transport_request_sha256": initial_transport[0]["sha256"]}
             assert effect["packet_sha256"] == ledger._seat_packet_digest(expected), "supplement reservation must match the eventual Direct Seat packet"
-            assert reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport) == effect
+            try:
+                reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)
+                raise AssertionError("a duplicate uncertain reservation must not authorize another provider send")
+            except ValueError as exc:
+                assert "reconcile before another provider send" in str(exc)
+            rollback_research_supplement(state, "supplement-1", supplement_transport[0]["sha256"])
+            retried = reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)
+            assert retried["state"] == "send_uncertain"
             rollback_research_supplement(state, "supplement-1", supplement_transport[0]["sha256"])
             with ledger._ledger_lock(run) as authority:
                 assert authority["reservations"][dispatch_id]["packet_sha256"] == ledger._seat_packet_digest(

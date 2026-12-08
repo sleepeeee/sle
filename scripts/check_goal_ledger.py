@@ -843,15 +843,24 @@ def extend_dispatch_reservation(run: Path, *, dispatch_id: str, effect_id: str, 
         if existing:
             if (existing.get("effect_sha256") != effect_sha256
                     or existing.get("packet_sha256") != packet_sha256
-                    or reservation.get("packet_sha256") != packet_sha256):
+                    or existing.get("state") not in {"not_sent", "send_uncertain", "recorded"}):
                 raise ValueError("supplement id already reserved for different bytes")
-            return existing
+            if existing.get("state") == "not_sent":
+                if reservation.get("packet_sha256") != existing.get("previous_packet_sha256"):
+                    raise ValueError("not-sent supplement reservation no longer matches its prior packet")
+                existing.update(previous_packet_sha256=reservation.get("packet_sha256"),
+                                packet_sha256=packet_sha256, state="send_uncertain", created_at=_now())
+                reservation["packet_sha256"] = packet_sha256
+                return {**existing, "_new_effect": True}
+            if reservation.get("packet_sha256") != packet_sha256:
+                raise ValueError("supplement reservation packet has advanced; reconcile before retry")
+            return {**existing, "_new_effect": False}
         effect = {"effect_id": effect_id, "effect_sha256": effect_sha256,
                   "previous_packet_sha256": reservation.get("packet_sha256"),
                   "packet_sha256": packet_sha256, "state": "send_uncertain", "created_at": _now()}
         effects.append(effect)
         reservation["packet_sha256"] = packet_sha256
-        return effect
+        return {**effect, "_new_effect": True}
 
 
 def rollback_dispatch_supplement(run: Path, *, dispatch_id: str, effect_id: str,
@@ -3175,9 +3184,10 @@ def _self_check() -> int:
         with _ledger_lock(run) as authority:
             current = authority["reservations"]["d-1"]
         assert effect["state"] == "send_uncertain" and current["packet_sha256"] == extended_packet
-        assert extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                           effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
-                                           policy_digest=policy_digest, packet_sha256=extended_packet) == effect
+        replay = extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                             effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
+                                             policy_digest=policy_digest, packet_sha256=extended_packet)
+        assert replay["state"] == "send_uncertain" and replay["_new_effect"] is False
         try:
             extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
                                          effect_sha256=hashlib.sha256(b"other").hexdigest(),
@@ -3193,6 +3203,13 @@ def _self_check() -> int:
         assert rolled_back["state"] == "not_sent" and current["packet_sha256"] == packet_digest
         assert rollback_dispatch_supplement(run, dispatch_id="d-1", effect_id="d-1-s1",
                                             effect_sha256=supplement_digest) == rolled_back
+        retried = extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                              effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
+                                              policy_digest=policy_digest, packet_sha256=extended_packet)
+        with _ledger_lock(run) as authority:
+            current = authority["reservations"]["d-1"]
+        assert retried["_new_effect"] is True and retried["state"] == "send_uncertain"
+        assert current["packet_sha256"] == extended_packet, "retry after proven not-sent must rebind packet"
         extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s2",
                                     effect_sha256=hashlib.sha256(b"uncertain").hexdigest(),
                                     ledger_sha256=ledger_digest, policy_digest=policy_digest,
