@@ -3,7 +3,7 @@
 ## 白話總覽
 
 - **做了什麼**：把 Claude 候選與 GPT 候選合成一個整合版，放在分支 `redesign/autonomous-explore-integration`。
-- **整合版的發布版號**：0.9.436。
+- **整合版的發布版號**：0.9.437（0.9.436 之後只移除三份 prompts 的一句口號，見第 12 節）。
 - **能用嗎**：Claude Code 上能用，四個原生角色可以被發現、按名派工、有回程。Codex 上原生按名派工在 codex-cli 0.174.0 失敗，只能走備援。
 - **最大的限制**：真實模型行為每格只跑 1 次，只能看方向，不能當統計。研究效益沒有量到。
 - **沒動的東西**：main、兩份原候選、正在跑的研究、正式宿主安裝。
@@ -16,8 +16,9 @@
 | 共同基準（v0.9.43） | `de65d8d1105ce4b607a27e60ded93cb60086c1d5` | 三方比較起點 |
 | GPT 候選 | `cfba49d739114236312d047b242fbf5fcf1b4af4` | 原樣保留，遠端分支 `redesign/autonomous-explore-gpt` |
 | Claude 候選 | `d808b49646c79123ea5b15e02b9fbbbf12486a44` | 原樣保留，已推到 `redesign/autonomous-explore-claude` |
-| 整合版（可發布內容的最後一版） | `201bcc11a0dac62642464db0a9cbf9b79c781f51` | 0.9.436 |
-| 整合分支 HEAD | 以 `git rev-parse` 為準 | 201bcc1 之後只加 `redesign-evidence/`，不含可發布檔 |
+| 整合版（受測版，第 4 到 8 節實跑與 25 項自檢的對象） | `201bcc11a0dac62642464db0a9cbf9b79c781f51` | 0.9.436 |
+| 整合版（可發布內容的最後一版） | `607c0183d9695258788f875baf0f656bce5414cb` | 0.9.437，只比 201bcc1 少三句 prompts 文字 |
+| 整合分支 HEAD | 以 `git rev-parse` 為準 | 607c018 之後只加 `redesign-evidence/` |
 | main | `d21f3b9d7efef3e36e4c649a1f7ec58d5ca42c23` | 未動 |
 
 Codex 候選這次沒有取得，所以沒有第三方比較。
@@ -91,8 +92,8 @@ Codex 的結論只適用 codex-cli 0.174.0 的 `codex exec`，不適用其他版
 
 ## 6. 自檢與一致性
 
-- 在 201bcc1 重跑 25 條自檢與測試指令，退出碼全為 0。
-- 201bcc1 到分支 HEAD 的差異只有 `redesign-evidence/`，所以這輪結果適用最後的 HEAD。
+- 在 201bcc1 跑 25 條自檢與測試指令，退出碼全為 0。這份紀錄只屬於 201bcc1。
+- 0.9.437 的檢查另列在第 12 節。
 - `council.py --self-check` 曾有一次首跑失敗：Windows 暫存目錄清理時被占用（WinError 32）。之後連跑三次加最終全套都通過，重現不了。判定為環境競態，沒有改程式。
 - A01 盲評缺口：整合版 P4 從正常入口派出角色，補了一次真實證據。盲評打分本身沒有重做。
 
@@ -130,3 +131,23 @@ G02、G03、A02、A03、A04、A05、R02、R03、R05、R06、P01、P02、H03（Ge
 - 整合分支與 worktree 刪掉即可，不影響 main。
 - 基準 SHA 與兩份候選分支都沒動。
 - 沒有發布，沒有裝進正式宿主。
+
+## 12. 0.9.437 提交（607c018）：移除三句 ponytail 口號
+
+**改了什麼**：`prompts/adversarial_review.md`、`prompts/drift_hunt.md`、`prompts/muse.md` 各刪一句（共 5 行含空行）。沒有加替代文字，沒有動其他檔。另依發布規則 bump 到 0.9.437，改了五份版本檔。
+
+**新提交實際跑過的檢查**（對修改後的工作樹，提交前跑，退出碼全 0）：
+
+- 與 201bcc1 同一組 25 項：`gen_codex_agents`、`check_goal_ledger`、`release_verify`、`run_status`、`test_cl_status`、`sle_policy`、`sle_init`、`chatgpt_seat`、`lit_openalex`、`prepend_log`、`wait_council`、`release`、`qualification_records`、`direct_seat`、`web_seat`、`web_seat_core`、`gemini_web_seat`、`council_stats`、`review_pin`、`stage_gemini_extension`、`council` 的自檢，以及四支 hooks 測試。
+- `git diff --check`：乾淨。
+- `grep -i ponytail prompts/`：0 筆。
+- 這些檢查都是靜態與單元層。沒有任何宿主實呼。
+- 沒跑 `pointer_check.py`：沒改 pointer／routing。
+
+**L3 宿主實呼狀態：未做，待你授權。**
+- `python scripts/release.py l3 --from 201bcc1` 判定「需要」，觸發檔是 `gemini-extension.json` 與三份 prompts。
+- 實呼花額度。依專案規則須使用者授權後人工執行，再用 `record-live` 登記。本輪沒有授權，也沒有登記，所以狀態是「未驗證」。
+- 影響範圍：三句被刪的是給審查臂、漂移臂、muse 的提示詞尾句。council 的審查臂實際行為沒有重測。
+- 本輪沒有發布到宿主，所以這項不阻擋候選交付，但阻擋之後的正式發布。
+
+**這輪結束時的邊界**：未合併 main、未正式發布、未切換研究環境、未安裝到正式宿主。
