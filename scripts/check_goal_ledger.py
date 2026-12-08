@@ -82,6 +82,7 @@ import re
 import sys
 import unicodedata
 import uuid
+import tempfile
 from contextlib import contextmanager
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -856,7 +857,8 @@ def begin_closing(run: Path, *, resume: bool = False) -> int:
         return authority["generation"]
 
 
-def _finish_closing(run: Path, generation: int, receipt_sha256: str) -> None:
+def _finish_closing(run: Path, generation: int, receipt_sha256: str, *, receipt_path: Path | None = None,
+                    ledger_sha256: str | None = None, proof_sha256: str | None = None) -> None:
     with _ledger_lock(run, allow_closing=True) as authority:
         if authority.get("lifecycle") != "CLOSING" or authority.get("generation") != generation:
             raise ValueError("stale closure controller generation")
@@ -865,7 +867,10 @@ def _finish_closing(run: Path, generation: int, receipt_sha256: str) -> None:
         if active:
             raise ValueError("unsettled dispatch reservations: " + ", ".join(sorted(active)))
         authority.update(lifecycle="CLOSED_INCOMPLETE", closure_receipt_sha256=receipt_sha256,
+                         closure_receipt_path=str(receipt_path.resolve()) if receipt_path else None,
+                         closure_ledger_sha256=ledger_sha256, closure_proof_sha256=proof_sha256,
                          closed_at=_now())
+        authority.pop("pending_closure", None)
 
 
 FINDING_PROBLEM = "blocking finding"
@@ -2501,6 +2506,18 @@ def gap_plan(run: Path, cwd: Path) -> dict:
     owner_scan = _scan_owner_effects(run, cwd, start.get("run_id")) if start else {
         "complete": False, "files": [], "issues": ["v2 start missing"], "hard_pauses": [],
         "unsettled_dispatches": [], "sha256": None}
+    legal_side_effects = [row for row in actions if row.get("side_effect")]
+    hard_pause = bool(owner_scan["hard_pauses"] or owner_scan["unsettled_dispatches"]
+                      or any("授權" in x or "budget" in x.casefold() for x in gate_blockers))
+    if hard_pause:
+        failure_class = "HARD_PAUSE"
+    elif legal_side_effects:
+        failure_class = "RECOVERABLE"
+    elif (not ok and owner_scan["complete"] and not owner_scan["issues"] and freeze
+          and any(gap.get("status") == "CLOSED_BY_FREEZE" for gap in stage_gaps)):
+        failure_class = "LOCAL_UNRECOVERABLE"
+    else:
+        failure_class = "RECOVERABLE" if ok else "UNKNOWN"
     return {
         "schema": "sle-ledger-gap-plan/v1",
         "scope": {"run": str(run.resolve()), "project": str(cwd.resolve())},
@@ -2515,9 +2532,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
         "owner_scan": owner_scan,
         "owner_scan_sha256": owner_scan["sha256"],
         "closure": "FORMAL_GAPS" if exploratory_only else "UNKNOWN" if not ok else "CLOSED",
-        "failure_class": "RECOVERABLE" if ok else "HARD_PAUSE" if any("授權" in x or "budget" in x.casefold() for x in gate_blockers)
-                         else "LOCAL_UNRECOVERABLE" if freeze and any(gap.get("status") == "CLOSED_BY_FREEZE" for gap in stage_gaps)
-                         else "UNKNOWN",
+        "failure_class": failure_class,
         "affected_scope": ([gap["stage"] for gap in stage_gaps if gap.get("status") not in {"CLOSED_BY_FINAL_CHECK", "CLOSED_BY_FREEZE"}]
                            or (["batch"] if not ok else [])),
         "next_legal_operations": [{"owner": row.get("owner"), "type": row.get("type"), "argv": row.get("argv"),
@@ -2694,6 +2709,20 @@ def _read_dependency_manifest(path: Path, goal_id: str, *, expected_sha: str | N
             or any(not isinstance(row.get("depends_on"), list)
                    or any(not isinstance(dep, str) or dep not in ids for dep in row["depends_on"]) for row in routes)):
         raise ValueError("dependency manifest route identities or edges invalid")
+    route_map = {row["route_id"]: row for row in routes}
+    visiting, visited = set(), set()
+    def visit(route_id):
+        if route_id in visiting:
+            raise ValueError("dependency manifest contains a cycle")
+        if route_id in visited:
+            return
+        visiting.add(route_id)
+        for dependency in route_map[route_id]["depends_on"]:
+            visit(dependency)
+        visiting.remove(route_id)
+        visited.add(route_id)
+    for route_id in ids:
+        visit(route_id)
     return value, hashlib.sha256(raw).hexdigest()
 
 
@@ -2795,17 +2824,28 @@ def successor_admit(closure_path: Path, manifest_path: Path, route_id: str,
     if not route:
         raise ValueError("requested successor route is not in the reviewed dependency manifest")
     failed_ids = {closure.get("original_run_id"), closure.get("route_id"), predecessor_run.name, str(predecessor_run)}
-    if failed_ids.intersection(route["depends_on"]):
+    route_map = {row["route_id"]: row for row in manifest["routes"]}
+    ancestors, pending = set(), list(route["depends_on"])
+    while pending:
+        ancestor_id = pending.pop()
+        if ancestor_id in ancestors:
+            continue
+        ancestors.add(ancestor_id)
+        pending.extend(route_map[ancestor_id]["depends_on"])
+    if failed_ids.intersection(ancestors):
         return {"status": "DEPENDENT_BLOCKED", "scope": "route", "route_id": route_id,
                 "reason": "successor route depends on the incomplete predecessor", "next_legal_operations": []}
-    if route.get("dependency_status") == "unknown" or not isinstance(route.get("evidence"), list) or not route["evidence"]:
+    dependency_routes = [route, *(route_map[item] for item in ancestors)]
+    if any(item.get("dependency_status") != "known" or not isinstance(item.get("evidence"), list)
+           or not item["evidence"] for item in dependency_routes):
         return {"status": "DEPENDENCY_UNKNOWN", "scope": "route", "route_id": route_id,
                 "reason": "route dependency evidence is missing or disputed", "next_legal_operations": []}
-    for evidence in route["evidence"]:
-        if (not isinstance(evidence, dict) or not isinstance(evidence.get("path"), str)
-                or not _SHA256.fullmatch(str(evidence.get("sha256", "")))
-                or not Path(evidence["path"]).is_file() or _sha(Path(evidence["path"])) != evidence["sha256"]):
-            raise ValueError("successor route evidence is missing or does not match its pinned SHA-256")
+    for dependency_route in dependency_routes:
+        for evidence in dependency_route["evidence"]:
+            if (not isinstance(evidence, dict) or not isinstance(evidence.get("path"), str)
+                    or not _SHA256.fullmatch(str(evidence.get("sha256", "")))
+                    or not Path(evidence["path"]).is_file() or _sha(Path(evidence["path"])) != evidence["sha256"]):
+                raise ValueError("successor route evidence is missing or does not match its pinned SHA-256")
     try:
         authorization = json.loads(authorization_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -2841,11 +2881,34 @@ def successor_admit(closure_path: Path, manifest_path: Path, route_id: str,
         with dest.open("xb") as stream:
             stream.write(payload)
     except FileExistsError:
-        if dest.read_bytes() != payload:
+        existing = json.loads(dest.read_text(encoding="utf-8"))
+        if ({key: value for key, value in existing.items() if key != "created_at"}
+                != {key: value for key, value in receipt.items() if key != "created_at"}):
             raise ValueError("successor admission receipt collision; refusing overwrite")
+        receipt = existing
+        payload = dest.read_bytes()
     return {"status": "ADMITTED", "scope": "route", "route_id": route_id, "receipt": str(dest),
             "receipt_sha256": hashlib.sha256(payload).hexdigest(), "predecessor_remains_incomplete": True,
             "next_legal_operations": ["start successor with this admission receipt and preserved Goal identity"]}
+
+
+def _verify_successor_admission_file(path: Path, receipt: dict, cwd: Path) -> dict:
+    closure_path = Path(str(receipt.get("predecessor_closure", ""))).resolve()
+    goal_id, route_id = receipt.get("goal_id"), receipt.get("route_id")
+    manifest_sha = str(receipt.get("dependency_manifest_sha256", ""))
+    if (not isinstance(goal_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", goal_id)
+            or not isinstance(route_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", route_id)
+            or not _SHA256.fullmatch(manifest_sha)):
+        raise ValueError("successor admission identity invalid")
+    expected = (closure_path.parent.parent / "successor-admissions" / goal_id
+                / f"{route_id}-{manifest_sha[:16]}.json").resolve()
+    if path.resolve() != expected or not path.is_file():
+        raise ValueError("successor admission is not the canonical append-only receipt")
+    result = successor_admit(closure_path, Path(str(receipt["dependency_manifest"])), route_id,
+                             Path(str(receipt["authorization_artifact"])), receipt.get("reviews"), cwd)
+    if result.get("receipt") != str(path.resolve()) or result.get("receipt_sha256") != _sha(path):
+        raise ValueError("successor admission failed full dependency, authorization, and review revalidation")
+    return result
 
 
 def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = False) -> dict:
@@ -2859,6 +2922,25 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
     proof = json.loads(proof_path.read_text(encoding="utf-8"))
     if not isinstance(proof, dict):
         raise ValueError("closure proof must be a JSON object")
+    authority_path = _ledger_lock_path(run, start.get("goal_id", start.get("run_id"))).with_suffix(".json")
+    try:
+        authority = json.loads(authority_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("Goal authority state missing or unreadable") from exc
+    if authority.get("lifecycle") == "CLOSED_INCOMPLETE":
+        closed_path = Path(str(authority.get("closure_receipt_path", "")))
+        if (authority.get("closure_proof_sha256") != _sha(proof_path)
+                or authority.get("closure_ledger_sha256") != ledger_sha
+                or not closed_path.is_file() or _sha(closed_path) != authority.get("closure_receipt_sha256")):
+            raise ValueError("Goal is already closed with a different or unverifiable receipt")
+        closed = json.loads(closed_path.read_text(encoding="utf-8"))
+        if (closed.get("status") != "CLOSED_INCOMPLETE" or closed.get("ledger_sha256") != ledger_sha
+                or closed.get("proof_sha256") != _sha(proof_path)):
+            raise ValueError("registered closure receipt does not match the terminal Goal authority")
+        return {"status": "CLOSED_INCOMPLETE", "scope": "batch", "receipt": str(closed_path),
+                "receipt_sha256": authority["closure_receipt_sha256"], "ledger_sha256": ledger_sha,
+                "ledger_unchanged": True, "successor_allowed": False,
+                "next": "check dependency manifest and current authorization before any successor batch"}
     required = (proof.get("schema") == "sle-batch-closure-proof/v1" and proof.get("scope") == "batch"
                 and proof.get("failure_class") == "LOCAL_UNRECOVERABLE"
                 and proof.get("ledger_sha256") == ledger_sha)
@@ -2922,18 +3004,46 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
                "review_receipts": review_rows, "created_at": _now()}
     payload = json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    binding = {"ledger_sha256": ledger_sha, "proof_sha256": _sha(proof_path),
+               "gap_plan_sha256": gap_plan_sha, "owner_scan_sha256": owner_scan["sha256"]}
     with _ledger_lock(run, allow_closing=True) as authority:
         if authority.get("lifecycle") != "CLOSING" or authority.get("generation") != generation:
             raise ValueError("stale closure controller generation")
         if _sha(ledger_path) != ledger_sha:
             raise ValueError("ledger changed during closure; retry only after re-running owner reconciliation")
+        pending = authority.get("pending_closure")
+        if isinstance(pending, dict):
+            pending_path = Path(str(pending.get("path", "")))
+            if pending.get("binding") == binding:
+                destination = pending_path
+                receipt = pending.get("receipt")
+                payload = json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
+                if hashlib.sha256(payload).hexdigest() != pending.get("payload_sha256"):
+                    raise ValueError("persisted closure receipt payload is corrupt")
+            elif pending_path.exists():
+                raise ValueError("a persisted closure receipt exists for different evidence; reconcile before retry")
+            else:
+                authority.pop("pending_closure", None)
+        if not isinstance(authority.get("pending_closure"), dict):
+            authority["pending_closure"] = {"binding": binding, "path": str(destination.resolve()),
+                                              "receipt": receipt,
+                                              "payload_sha256": hashlib.sha256(payload).hexdigest()}
+    fd, temp_name = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
         try:
-            with destination.open("xb") as stream:
-                stream.write(payload)
+            os.link(temp_name, destination)
         except FileExistsError:
             if destination.read_bytes() != payload:
                 raise ValueError("closure receipt id collision with different bytes")
-    _finish_closing(run, generation, hashlib.sha256(payload).hexdigest())
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    _finish_closing(run, generation, hashlib.sha256(payload).hexdigest(), receipt_path=destination,
+                    ledger_sha256=ledger_sha, proof_sha256=_sha(proof_path))
     return {"status": "CLOSED_INCOMPLETE", "scope": "batch", "receipt": str(destination),
             "receipt_sha256": hashlib.sha256(payload).hexdigest(), "ledger_sha256": ledger_sha,
             "ledger_unchanged": True, "successor_allowed": False,
@@ -3113,7 +3223,7 @@ def _self_check() -> int:
             "goal_id": run.name, "revision": 1,
             "routes": [{"route_id": "v2-run-1", "depends_on": [], "dependency_status": "known",
                         "evidence": [{"path": str(gold.resolve()), "sha256": _sha(gold)}]},
-                       {"route_id": "baseline-route", "depends_on": [], "dependency_status": "known",
+                       {"route_id": "baseline-route", "depends_on": ["v2-run-1"], "dependency_status": "known",
                         "evidence": [{"path": str(gold.resolve()), "sha256": _sha(gold)}]}]}, ensure_ascii=False), encoding="utf-8")
         now = datetime.now(timezone.utc)
         start_id = uuid.uuid4().hex
@@ -3336,8 +3446,20 @@ def _self_check() -> int:
         except ValueError as exc:
             assert "owner scan" in str(exc)
         stale_owner_scan.unlink()
-        receipt = _closure_receipt(run, project, proof_path)
+        with unittest.mock.patch.object(sys.modules[__name__], "_finish_closing",
+                                        side_effect=RuntimeError("injected crash after receipt create")):
+            try:
+                _closure_receipt(run, project, proof_path)
+                raise AssertionError("closure crash injection did not interrupt after receipt create")
+            except RuntimeError as exc:
+                assert "injected crash" in str(exc)
+        assert json.loads(_ledger_lock_path(run, _ledger(run)[0]["goal_id"]).with_suffix(".json").read_text(
+            encoding="utf-8"))["lifecycle"] == "CLOSING"
+        receipt = _closure_receipt(run, project, proof_path, resume=True)
         assert receipt["status"] == "CLOSED_INCOMPLETE" and receipt["scope"] == "batch" and not receipt["successor_allowed"]
+        repeated_receipt = _closure_receipt(run, project, proof_path)
+        assert repeated_receipt["receipt_sha256"] == receipt["receipt_sha256"], "terminal closure retries must return the same receipt"
+        assert len(list((run.parent.parent / "evidence" / "closures" / run.name).glob("*.json"))) == 1
         closure_receipt = json.loads(Path(receipt["receipt"]).read_text(encoding="utf-8"))
         assert closure_receipt["goal_started_at"] == _ledger(run)[0]["ts"]
         assert closure_receipt["elapsed_seconds_at_close"] >= 0 and closure_receipt["review_event_count"] == sum(closure_receipt["seat_event_counts"].values())
@@ -3353,12 +3475,28 @@ def _self_check() -> int:
                                  "evidence": [{"path": str(independent_evidence.resolve()), "sha256": _sha(independent_evidence)}]},
                                 {"route_id": "successor-dependent", "depends_on": [closure_receipt["original_run_id"]],
                                  "dependency_status": "known",
+                                 "evidence": [{"path": str(independent_evidence.resolve()), "sha256": _sha(independent_evidence)}]},
+                                {"route_id": "successor-transitive-dependent", "depends_on": ["baseline-route"],
+                                 "dependency_status": "known",
                                  "evidence": [{"path": str(independent_evidence.resolve()), "sha256": _sha(independent_evidence)}]}]}
         extension_path = project / "goal-dependencies-r2.json"
         extension_path.write_text(json.dumps(extension, ensure_ascii=False), encoding="utf-8")
         dependent = successor_admit(Path(receipt["receipt"]), extension_path, "successor-dependent",
                                     project / "missing-authorization.json", [], project)
         assert dependent["status"] == "DEPENDENT_BLOCKED", dependent
+        transitive = successor_admit(Path(receipt["receipt"]), extension_path, "successor-transitive-dependent",
+                                     project / "missing-authorization.json", [], project)
+        assert transitive["status"] == "DEPENDENT_BLOCKED", transitive
+        cyclic = json.loads(extension_path.read_text(encoding="utf-8"))
+        next(row for row in cyclic["routes"] if row["route_id"] == "baseline-route")["depends_on"].append("successor-transitive-dependent")
+        cycle_path = project / "goal-dependencies-cycle.json"
+        cycle_path.write_text(json.dumps(cyclic, ensure_ascii=False), encoding="utf-8")
+        try:
+            successor_admit(Path(receipt["receipt"]), cycle_path, "successor-transitive-dependent",
+                            project / "missing-authorization.json", [], project)
+            raise AssertionError("cyclic dependency graphs must fail closed")
+        except ValueError as exc:
+            assert "cycle" in str(exc)
         next_run_id = "v2-successor-run"
         next_auth = {"schema": "sle-run-admission/v1", "status": "admitted", "run_id": next_run_id,
                      "project_id": str(project.resolve()), "policy_digest": _ledger(run)[0]["policy_digest"],
@@ -3400,20 +3538,29 @@ def _self_check() -> int:
                 "sha": next_auth["policy_digest"], "policy": sle_policy.defaults()}):
             allowed = successor_admit(Path(receipt["receipt"]), extension_path, "successor-independent",
                                        next_auth_path, successor_reviews, project)
+            replayed = successor_admit(Path(receipt["receipt"]), extension_path, "successor-independent",
+                                       next_auth_path, successor_reviews, project)
         old_manifest_path.write_bytes(original_manifest_bytes)
         assert allowed["status"] == "ADMITTED", "successor must recover the exact pinned manifest from CAS after source mutation"
+        assert replayed["receipt_sha256"] == allowed["receipt_sha256"], "same successor admission must replay its immutable receipt"
         assert allowed["status"] == "ADMITTED" and allowed["predecessor_remains_incomplete"], allowed
+        forged_successor = project / "forged-successor-admission.json"
+        forged_successor.write_bytes(Path(allowed["receipt"]).read_bytes())
         new_criteria = project / "successor-criteria.md"
         new_criteria.write_text(" successor criteria\n", encoding="utf-8")
         successor_run = run.parent / "goal-v2-successor"
         with unittest.mock.patch.object(sle_policy, "resolve", return_value={
                 "sha": next_auth["policy_digest"], "policy": sle_policy.defaults()}):
-            assert main(["start", "--run", str(successor_run), "--ledger-schema", "v2", "--run-id", next_run_id,
-                         "--project-id", str(project.resolve()), "--contract-floor-digest", _ledger(run)[0]["contract_floor_digest"],
-                         "--policy-digest", next_auth["policy_digest"], "--initial-evidence", str(new_criteria),
-                         "--admission-artifact", str(next_auth_path), "--goal-id", closure_receipt["goal_id"],
-                         "--route-id", "successor-independent", "--dependency-manifest", str(extension_path),
-                         "--successor-admission", allowed["receipt"]]) == 0
+            successor_start_args = ["start", "--run", str(successor_run), "--ledger-schema", "v2", "--run-id", next_run_id,
+                                    "--project-id", str(project.resolve()), "--contract-floor-digest", _ledger(run)[0]["contract_floor_digest"],
+                                    "--policy-digest", next_auth["policy_digest"], "--initial-evidence", str(new_criteria),
+                                    "--admission-artifact", str(next_auth_path), "--goal-id", closure_receipt["goal_id"],
+                                    "--route-id", "successor-independent", "--dependency-manifest", str(extension_path)]
+            assert main([*successor_start_args, "--successor-admission", str(forged_successor)]) == 2
+            assert not (successor_run / "ledger.jsonl").exists(), "a forged admission path must not activate the Goal"
+            authority = json.loads(_ledger_lock_path(run, closure_receipt["goal_id"]).with_suffix(".json").read_text(encoding="utf-8"))
+            assert authority["lifecycle"] == "CLOSED_INCOMPLETE", "forged admission must preserve predecessor closure"
+            assert main([*successor_start_args, "--successor-admission", allowed["receipt"]]) == 0
         successor_start = _ledger(successor_run)[0]
         assert successor_start["original_goal_started_at"] == closure_receipt["goal_started_at"]
         assert successor_start["predecessor_closure_sha256"] == _sha(Path(receipt["receipt"]))
@@ -6694,6 +6841,11 @@ def _self_check() -> int:
             assert frozen_plan["stage_gaps"][0]["status"] == "CLOSED_BY_FREEZE"
             assert frozen_plan["stage_gaps"][1]["status"] == "OPEN_AFTER_FREEZE"
             assert frozen_plan["stage_gaps"][2]["status"] == "BLOCKED_BY_CAUSAL_PARENT"
+            with unittest.mock.patch(__name__ + "._scan_owner_effects", return_value={
+                    "complete": True, "files": [], "issues": [], "hard_pauses": ["active authorization pause"],
+                    "unsettled_dispatches": [], "sha256": "c" * 64}):
+                paused_plan = gap_plan(ledger_run, project)
+            assert paused_plan["failure_class"] == "HARD_PAUSE", "owner hard pause must outrank frozen local gaps"
             assert not any("template" in key for route in frozen_plan["evidence_routes"] for key in route), \
                 "gap plan must not emit placeholder command templates"
             assert ledger_file.read_bytes() == frozen_bytes
@@ -8597,6 +8749,11 @@ def main(argv: list[str] | None = None) -> int:
                         or ns.route_id != successor.get("route_id")):
                     print("[v2 successor 拒絕] start 欄位與 successor admission／現行授權不匹配。", file=sys.stderr)
                     return 2
+                try:
+                    _verify_successor_admission_file(successor_path, successor, Path(ns.project_id))
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    print(f"[v2 successor 拒絕] admission receipt revalidation failed: {exc}", file=sys.stderr)
+                    return 2
             goal_id = (successor or {}).get("goal_id") or ns.goal_id or ns.run.name
             dependency_path = ns.dependency_manifest.resolve() if ns.dependency_manifest else None
             dependency = None
@@ -8625,6 +8782,16 @@ def main(argv: list[str] | None = None) -> int:
                     if any(r["event"] == "start" for r in led):
                         print("已開始，起點不變。")
                         return 0
+                    if successor:
+                        try:
+                            _verify_successor_admission_file(successor_path, successor, Path(ns.project_id))
+                        except (OSError, ValueError, TypeError, KeyError) as exc:
+                            print(f"[v2 successor 拒絕] admission changed under Goal lock: {exc}", file=sys.stderr)
+                            return 2
+                        if (authority.get("lifecycle") != "CLOSED_INCOMPLETE"
+                                or authority.get("closure_receipt_sha256") != successor.get("predecessor_closure_sha256")):
+                            print("[v2 successor 拒絕] shared Goal authority no longer matches the admitted predecessor.", file=sys.stderr)
+                            return 2
                     live_paths = _v2_live_initial_paths(ns.run, initial_paths)
                     if live_paths:
                         print("[v2 start 拒絕] 請提供定版證據或另存具來源的快照："

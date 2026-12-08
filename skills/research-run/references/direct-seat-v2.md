@@ -15,7 +15,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 ### 快照修復、批次收尾與 successor
 
-新 v2 起帳可帶 `--goal-id`、`--route-id`、`--dependency-manifest`。manifest 用 `sle-goal-dependency-manifest/v1`，內容含穩定 Goal ID、遞增 revision、route IDs、`depends_on` 與逐項 evidence SHA-256；起帳會將原 bytes 放入 create-only CAS。`restore-evidence --run … --cwd … --source-path … --sha256 … --output <新路徑>` 只還原到新路徑，保留原來源與雜湊，不改共享研究檔、席位資格或舊帳本。歷史完整性、席位是否仍合格、證據目前是否適用是不同判定。
+新 v2 起帳可帶 `--goal-id`、`--route-id`、`--dependency-manifest`。manifest 用 `sle-goal-dependency-manifest/v1`，內容含穩定 Goal ID、遞增 revision、route IDs、`depends_on` 與逐項 evidence SHA-256；起帳會將原 bytes 放入 create-only CAS。`restore-evidence --run … --cwd … --source-path … --sha256 …` 只還原到工具回報的 `restored_path`，保留原來源與雜湊，不改共享研究檔、席位資格或舊帳本。歷史完整性、席位是否仍合格、證據目前是否適用是不同判定。
 
 `gap-plan` 機器輸出 blocker、affected scope、evidence recovery、owner scan 與 `next_legal_operations`。`RECOVERABLE`、`HARD_PAUSE`、owner scan 不完整或未結算外部派送都不能收尾。只有 batch 已 `LOCAL_UNRECOVERABLE`、兩個政策合格且盲審獨立的 close review 同意，且帳本/owner scan 在收尾期間未變，才可用 `close-incomplete --run … --cwd … --proof <reviewed-proof.json>` 建立 append-only `CLOSED_INCOMPLETE` 收據；它不追加 PASS、不重設 Goal 計時或累計席位事件。中斷後只能以 `--resume` 接手 CLOSING fence 並重新掃描。
 
