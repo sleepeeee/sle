@@ -51,8 +51,8 @@ def test_C1_findings_and_artifact_hash_come_from_the_bytes_that_were_checked(w, 
     original = report.read_bytes()
     real = direct_seat.parse_findings
 
-    def swap_after_parse(text, dispatch_id=None):
-        result = real(text, dispatch_id)
+    def swap_after_parse(text, dispatch_id=None, recorded=None):
+        result = real(text, dispatch_id, recorded)
         report.write_bytes(original + b"\nswapped\n")
         return result
 

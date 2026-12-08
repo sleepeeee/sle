@@ -87,14 +87,15 @@ def is_inventory(path: Path) -> bool:
                 and path.parent.parent.parent.name == ".rsx")
 
 
-def read_metadata(path: Path) -> str:
-    """大型清單和一般證據分開限額，完整驗證每列，內容仍須做曝光比對。"""
+def read_metadata(path: Path, data: bytes | None = None) -> str:
+    """大型清單和一般證據分開限額，完整驗證每列，內容仍須做曝光比對。
+    `data`＝已驗證的封存位元組：給了就只拿 `path` 當邏輯來源（歸屬檢查），不再 stat／讀它。"""
     if not is_inventory(path):
         raise ValueError(f"清單檔位置或檔名不合：{path}")
     root = path.parent.parent.parent
-    if root.name != ".rsx" or path.stat().st_size > MAX_METADATA_BYTES:
+    if root.name != ".rsx" or (len(data) if data is not None else path.stat().st_size) > MAX_METADATA_BYTES:
         raise ValueError(f"清單範圍或大小不合：{path}")
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8") if data is None else data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     rows = text.removesuffix("\n").split("\n") if text else []
     if not rows:
         raise ValueError("機械清單無資料")

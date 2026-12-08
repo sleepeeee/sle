@@ -739,14 +739,16 @@ def test_T11b_claim_after_freeze_is_refused(tmp_path, monkeypatch):
 
 
 def test_T12_gemini_js_has_no_second_send_click_after_enter():
+    """A research dispatch (no `click_fallback`) answers send_unconfirmed before any further click or key press; the one
+    send-button click left in the script is the non-research d21f3b9 fallback (behaviour: test_phase2_batch4)."""
     js = gem._EGO_JS
     after = js.split('await page.press(box, "Enter");', 1)[1].split('emit({status:"sent"', 1)[0]
     code = "\n".join(line for line in after.splitlines() if not line.strip().startswith("//"))
-    assert not any(token in code for token in (".click(", "press(", "keyboard", "Enter")), \
-        "no second submit between Enter and the sent emit"
-    assert "send_unconfirmed" in code
+    guard = 'if (!p.click_fallback) { emit({status:"error",error:"send_unconfirmed"'
+    assert guard in code and code.index(guard) < code.index(".click("), "the research answer comes before any second submit"
+    assert not any(token in code for token in ("press(", "keyboard", "Enter")), "no second key press after Enter"
     clicks = [line for line in js.splitlines() if "page.click(" in line]
-    assert len(clicks) == 1 and "新對話" in clicks[0], clicks  # only the new-chat link is ever clicked
+    assert len(clicks) == 2 and "新對話" in clicks[0] and "傳送訊息" in clicks[1], clicks
     assert js.count('press(box, "Enter")') == 1
 
 

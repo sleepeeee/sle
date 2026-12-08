@@ -445,7 +445,8 @@ def receipt_research_supplement(state: dict, supplement: dict | None, provider: 
 
 ABANDON_HINT = ("研究批次 reservation 或補證嘗試無法再結清時，由操作者授權收掉："
                 "check_goal_ledger.py abandon-effect --run <run> --dispatch-id <id> [--effect-id <id>] --reason <原因> --actor <誰>"
-                "（不重送、不採用其結果、不放行任何審查）")
+                "（不重送、不採用其結果、不放行任何審查）；前批已結清（CLOSED_INCOMPLETE）時，只有後繼審查窗口內的派發／補證可收："
+                "先設 SLE_SUCCESSOR_REVIEW_CLOSURE=<前批 closure receipt>，不追加前批帳本列，記錄寫入 evidence/closures/<run>/window-abandons.jsonl")
 
 
 def research_abandoned(state: dict, effect_id: str | None = None) -> bool:

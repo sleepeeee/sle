@@ -16,6 +16,9 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
   direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --profile school-agent [--profile chatgpt-web …]
   關帳／後繼依賴審查席：先 check_goal_ledger closure-snapshot，再 `--stage closure --kind review`（報告須含
   sle-batch-closure-review/v2 或 sle-route-dependency-review/v2 欄位，且須是該席正式回程物件本身的欄位、綁快照雜湊；正文另貼的 JSON 不算）；產出後 record-seat 只結清預派送、不入帳。
+  同意欄位（schema、verdict、各雜湊、route_id）的位置：正式回程物件的頂層（ChatGPT），或 Gemini 模板定義的 analysis 內同名欄位；兩處都有時頂層為準。
+  正式回程物件＝Web provider 收件時記在 owner 狀態的那一個（from-log 帶進憑據的 formal_return）；findings 與同意都只讀它。
+  沒有 provider 記錄的來源（host／school agent、舊憑據）：正文中符合規則的物件必須唯一，多於一個就回報歧義、不取第一個。
   direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile school-agent --kind muse|review|drift
                           --prompt-file P.md --evidence F [F…] [--stage design]
   direct_seat.py from-log --cwd <專案根> --run <帳本目錄> --profile chatgpt-web --dispatch-id ID
@@ -219,9 +222,12 @@ def _evidence_text(paths) -> str:
     out = []
     for p in paths:
         try:
+            sealed = None
+            if isinstance(p, tuple):  # (logical source, sealed CAS object): the object's bytes are the content, the source only names it
+                p, sealed = p
             path = Path(p)
             if path.name.startswith("drift-inventory-") and path.suffix == ".jsonl":
-                out.append(drift_inventory.read_metadata(path))
+                out.append(drift_inventory.read_metadata(path, Path(sealed).read_bytes() if sealed else None))
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
             if len(text) > 2_000_000:  # 一般證據不做串流掃描，超出可完整比對的範圍則拒絕。
@@ -457,10 +463,10 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
 
 
-def parse_findings(text: str, dispatch_id: str | None = None) -> list:
-    """產生端用：gate 的解析器（唯一一份），解析不了就拒絕（SystemExit）。"""
+def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None) -> list:
+    """產生端用：gate 的解析器（唯一一份），解析不了就拒絕（SystemExit）。`recorded`＝Web provider 記下的正式回程物件。"""
     try:
-        return ledger.parse_report_findings(text, dispatch_id)
+        return ledger.parse_report_findings(text, dispatch_id, recorded)
     except ValueError as e:
         raise SystemExit(str(e))
 
@@ -471,7 +477,7 @@ _blocking = ledger.blocking_findings
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
                     dispatch_id: str, reply_id: str, source_event_id: str, occurred: datetime, completed: datetime, report: Path,
                     manifest: dict, exposed: list, blind: bool, findings: list, authorization: dict, resource: dict,
-                    notes: dict, report_sha256: str | None = None) -> dict:
+                    notes: dict, report_sha256: str | None = None, formal_return: dict | None = None) -> dict:
     seat_dir = project / ".rsx" / "run" / "council" / "direct-seat"
     seat_dir.mkdir(parents=True, exist_ok=True)
     evidence_objects = getattr(a, "_evidence_snapshots", None)
@@ -503,6 +509,7 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "blind": blind and not exposed, "prior_seat_exposure": bool(exposed),
         "unresolved_blocking_findings": _blocking(findings),
         "notes": {**notes, "exposed_reports": exposed},
+        **({"formal_return": formal_return} if formal_return is not None else {}),  # Web: the return the provider accepted, recorded at collect
     }
     payload = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
@@ -817,9 +824,9 @@ def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None, run
     for name, digest in (*sent.items(), *messages.items()):
         if rows is not None:
             matches = _attested(run, rows, digest, name=name, suffix=suffixes.get(name))
-            if readable is not None and matches:
-                # shortcut: 機械清單依檔名由 _evidence_text 只讀 metadata，CAS 物件沒有檔名，所以清單仍讀原路徑
-                readable.append(inventories.get(matches["object_path"], matches["object_path"]))
+            if readable is not None and matches:  # 機械清單：以封存物件的位元組為內容、邏輯來源路徑只作歸屬，不再碰原址
+                readable.append((inventories[matches["object_path"]], matches["object_path"]) if matches["object_path"] in inventories
+                                else matches["object_path"])
         else:
             try:
                 matches = (isinstance(digest, str) and ledger._SHA256.fullmatch(digest)
@@ -968,7 +975,8 @@ def from_log(a) -> dict:
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
         completed=completed, report=a.report, manifest=manifest if start.get("evidence_store") == "cas-v1" else sent,
         exposed=exposed, blind=not (continued or cross_review),
-        findings=parse_findings(report_text, a.dispatch_id), report_sha256=hashlib.sha256(raw_report).hexdigest(),
+        findings=parse_findings(report_text, a.dispatch_id, reply.get("formal_return")), report_sha256=hashlib.sha256(raw_report).hexdigest(),
+        formal_return=reply.get("formal_return"),
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
                        "basis": f"Web 入口授權（Council 列 {row['event_id']} 已通過 web_seat.py 政策閘門）"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),

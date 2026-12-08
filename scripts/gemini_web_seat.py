@@ -139,9 +139,14 @@ try {
     await page.press(box, "Enter");
     // 只認已送出的發言。補件用自己的世代 ID，避免把第一次送件當作本次已送。
     const submitted = () => page.waitForFunction((id) => [...document.querySelectorAll("user-query")].some((n) => (n.innerText || "").includes(id)), p.supplement_id || p.dispatch_id, {timeout: 8000});
-    // Enter 已可能送出：等不到 DOM 確認只能回報送達未確認，由 collect 唯讀對帳，絕不再按第二次送出
+    // 研究派發（p.click_fallback 為假）：Enter 已可能送出，等不到 DOM 確認只能回報送達未確認，由 collect 唯讀對帳，絕不再按第二次送出。
+    // 非研究派發（d21f3b9 行為）：Enter 沒送出時，再按一次送出鈕。
     try { await submitted(); }
-    catch { emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    catch {
+      if (!p.click_fallback) { emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+      try { await page.click('css=button[aria-label="傳送訊息"]', {label: "send Gemini message"}); await submitted(); }
+      catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    }
     // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
     for (let i = 0; i < 90; i++) {  // 輪詢 page.url()（實測 drift 這類長 prompt 要 >30 s 才變成 /app/<id>，等太短會留下裸 /app 而收錯對話）（waitForFunction 實測抓不到 SPA 的網址變化）；等不到就維持裸 /app，collect 不會據此導航
       if (/^https:\/\/gemini\.google\.com\/app\/[0-9a-zA-Z_-]{6,}/.test(await page.url())) break;
@@ -226,7 +231,7 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45) -> dict:
+             timeout_s: int = 45, click_fallback: bool = False) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
@@ -234,7 +239,7 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "url": GEMINI_URL,
                "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
                "conv_url": conv_url, "wait_ms": wait_ms,
-               "create_space": create_space}
+               "create_space": create_space, "click_fallback": click_fallback}
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
     # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
@@ -286,9 +291,9 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
     return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
 
 
-def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, research: bool = True) -> dict:
     result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, create_space=True,
-                      page_label="p1", new_page=False, timeout_s=150)
+                      page_label="p1", new_page=False, timeout_s=150, click_fallback=not research)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
         if not (result.get("status") == "error" and result.get("stage") == "pre_input"
@@ -299,7 +304,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
         except (OSError, ValueError):
             break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label=page_label,
-                          new_page=True, timeout_s=150)
+                          new_page=True, timeout_s=150, click_fallback=not research)
     return result
 
 
@@ -572,10 +577,12 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         _not_sent(cwd, state, f"dispatch_reservation_refused: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
+    research = bool(state.get("research_run"))
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, research)
     if result.get("status") != "sent":
         status = result.get("status", "error")
-        definitely_not_sent = _pre_input(result)  # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才算沒送出
+        # 型別化的失敗階段：研究派發只有可證明在碰輸入框前的失敗才算沒送出（其餘一律視同可能已送）；非研究維持 d21f3b9：失敗就是 UNAVAILABLE
+        definitely_not_sent = _pre_input(result) or not research
         if definitely_not_sent:
             core.settle_research_dispatch(a.dispatch_id, "not_sent")
             _not_sent(cwd, state, f"{status}:{result.get('error') or ''}")
@@ -799,6 +806,9 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     analysis = response["analysis"]
     status = analysis["status"]
     digest = reply_hash
+    for item in state.get("reply_hashes") or []:  # the one return the parser accepted, recorded next to the owner's reply
+        if isinstance(item, dict) and item.get("sha256") == digest:
+            item["formal_return"] = response
     state["replies"].append({"sha256": digest, "reply_id": digest[:16], "ts": now()})
     if status == "NEED_EVIDENCE":
         state.update(awaiting="evidence", last_need=analysis.get("evidence_requests"), finished=None)
@@ -1012,12 +1022,15 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     except (OSError, ValueError) as exc:
         undo()
         return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": f"goal_supplement_claim_failed:{exc}"}, 3
+    research = bool(state.get("research_run"))
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
-                      page_label=state.get("page_label") or "p1", timeout_s=60)
+                      page_label=state.get("page_label") or "p1", timeout_s=60, click_fallback=not research)
     if result.get("status") != "sent":
-        # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才退回，其他失敗保留收件對帳。
+        # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才退回，其他失敗保留收件對帳（非研究維持 d21f3b9：一律回 UNAVAILABLE、不報送達未確認）。
         if _pre_input(result):
             undo(f"browser_{result.get('status')}:{result.get('error') or ''}_before_input")
+            return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": result.get("status"), "error": result.get("error")}, 3
+        if not research:
             return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": result.get("status"), "error": result.get("error")}, 3
         core.mark_research_supplement(state, effect, "send_uncertain", reason=str(result.get("error") or result.get("status")))
         state["supplements"][-1]["send"] = "uncertain"

@@ -200,9 +200,13 @@ TRANSPORT = _chatgpt_transport
 _PRESEND_ERROR = re.compile(r"^(submit_not_enabled|bridge_not_found)$")
 
 
-def _presend(res: dict) -> bool:
-    """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達。"""
+def _presend(res: dict, research: bool = True) -> bool:
+    """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達。
+    只有研究派發適用這條「無法證明就當已送」的規則（一次送出權）；非研究維持 d21f3b9：只有帶 conv_url 的錯誤或逾時／無輸出這類
+    未知暫時性錯誤才可能已送達，其餘（login_required、attach_upload_failed、未知狀態…）都是 UNAVAILABLE。"""
     status, err = res.get("status"), str(res.get("error", ""))
+    if not research:
+        return status != "sent" and not (res.get("conv_url") or (bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)))
     # handoff（登入／驗證）：send 模式只在 chatgpt_page.mjs 開頁 gate 發出，早於任何輸入與送出（真瀏覽器注入 D1 實測）
     return status in ("human_input", "selector_missing", "handoff") or (status == "error" and (
         bool(_PRESEND_ERROR.match(err)) or (bool(re.match(r"http_(429|5\d\d)", err)) and not res.get("conv_url"))))
@@ -1275,7 +1279,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     extra_out = {"continuation": True, "continued_from": a.continue_from} if xst else {}
     if res.get("status") != "sent":
         # 只有送出前的 429／5xx（沒有 conv_url）算確定沒送出；未知錯誤、逾時、帶 conv_url 的錯誤都可能已送達
-        if not _presend(res) or st.get("transport_integrity_failed"):  # 橋接契約：先 read 對帳，不重派、不判死
+        if not _presend(res, bool(st.get("research_run"))) or st.get("transport_integrity_failed"):  # 橋接契約：先 read 對帳，不重派、不判死
             st["send_state"], st["send_uncertain"] = "uncertain", True
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
@@ -1513,6 +1517,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         exp["attachments"] = [*(req.get("attachments") or []), *supplemental]
     resp, why = extract_response(text, req["dispatch_id"])
     resp = _clean(resp) if resp is not None else None
+    formal = resp  # the one return the adapter accepted; `flatten` below returns a copy, so this object stays as received
     warnings = ["late_reply"] if late else []
     warnings += [w for w in (cool or {}).get("warnings", []) if w not in warnings]  # 冷卻檔寫不進去要讓主代理看得到，成功讀取路徑也一樣
     cdetail, info, partial = "", {}, None  # info＝合併派發已完成那些項的輸出欄位；partial＝(已完成, 要補證的) 才走 NEED_EVIDENCE 補證
@@ -1589,6 +1594,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
     st["replies"][-1]["attributable"] = attributable
+    if formal is not None and not problems:  # recorded next to the owner's reply: the ledger reads the decision from here, never from the prose
+        st["replies"][-1]["formal_return"] = formal
     st["collected"].append(rid)
     st["send_uncertain"], st["pending"] = False, None
     if st.get("chain_bytes") is not None:  # 單調累計：收回的回覆也算（未知＝舊 state，維持未知）
@@ -1883,7 +1890,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     # 只有橋接契約明示「送出前」的結果算沒送出：插話擋下、帶 http 429／5xx 且沒有 conv_url。其餘（含未知錯誤）一律視同可能已送達
-    presend = _presend(res)
+    presend = res.get("status") == "human_input" or _presend(res, research)  # d21f3b9: an interjection never sent the message
     if not presend or not intact:
         uncertain = res.get("status") != "sent" or not intact
         if uncertain:

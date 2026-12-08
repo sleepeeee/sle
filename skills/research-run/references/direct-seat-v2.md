@@ -20,7 +20,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 `gap-plan` 機器輸出 blocker、affected scope、evidence recovery、owner scan 與 `next_legal_operations`。`RECOVERABLE`、`HARD_PAUSE`、owner scan 不完整或未結算外部派送都不能收尾。只有 batch 已 `LOCAL_UNRECOVERABLE`、兩個政策合格且盲審獨立的 close review 同意，且帳本/owner scan 在收尾期間未變，才可用 `close-incomplete --run … --cwd … --proof <reviewed-proof.json>` 建立 append-only `CLOSED_INCOMPLETE` 收據；它不追加 PASS、不重設 Goal 計時或累計席位事件。中斷後只能以 `--resume` 接手 CLOSING fence 並重新掃描。
 
 `abandon-effect --run … --dispatch-id … [--effect-id …] --reason … --actor …` 是操作者授權的唯一「放棄」終態：give-up 之後仍無法結清的派發、卡住的 cross_review／補證嘗試、崩潰留下的孤兒 reservation，用它收掉；它只改 Goal authority 並追加一列 `abandon-effect` 帳本事件，不呼叫任何 provider。語意是「放棄這次嘗試、不採用其結果」：外部效果可能存在，所以永不重送，`abandoned` 也不是 receipt，不能變成 recorded，已 recorded／finished_unrecorded 的不可放棄。
-它不放行任何審查：被放棄的嘗試從未被驗證，`close-incomplete` 的收據會在 `abandoned_unverified` 列出，批次仍是不完整收尾。只給 `--effect-id` 時只收那個補證嘗試；派發本身沒有 receipt 時仍須不帶 `--effect-id` 放棄整個派發。
+它不放行任何審查：被放棄的嘗試從未被驗證，`close-incomplete` 的收據會在 `abandoned_unverified` 列出，批次仍是不完整收尾。只給 `--effect-id` 時只收那個補證嘗試；派發本身沒有 receipt 時仍須不帶 `--effect-id` 放棄整個派發。已結清（CLOSED_INCOMPLETE）的前批不再接受任何帳本列；只有它的後繼審查窗口內、永不回覆的派發／補證可以收：設 `SLE_SUCCESSOR_REVIEW_CLOSURE=<前批 closure receipt>` 再下同一個命令，不追加前批帳本列，決定（理由、操作者、原狀態、receipt 摘要、時間）寫進 `evidence/closures/<run>/window-abandons.jsonl`；非窗口的 reservation 一律拒絕，其他在途效果仍擋後繼 `start`。
 
 後續 route 須經 `successor-admit --closure … --dependency-manifest … --route-id … --authorization-artifact … --review-artifact <seat.json> --review-artifact <seat.json> --cwd …`。依賴前批或依賴未知時不放行；獨立 route 仍須有當前授權、append-only manifest extension、可驗證 evidence 及兩個符合目前 Policy 的盲審 runtime artifact。successor 起帳沿用同一 `--goal-id` 與原始計時/累計事件。legacy run 或缺少已釘選 dependency manifest 時，不接受呼叫端自行宣稱獨立。
 

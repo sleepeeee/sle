@@ -519,12 +519,35 @@ def _formal_returns(text: str, dispatch_id: str | None = None) -> list:
     return [o for o in objs if _findings_lists(o)]
 
 
-def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
+def _decision_return(recorded, text: str, dispatch_id: str | None) -> dict:
+    """The one object that is the seat's decision. A Web provider records the return it accepted next to the owner's reply
+    (`recorded`); that object is used as is. Without one (host/school agents, older credentials) the report must contain
+    exactly one object that qualifies as a formal return: more than one is ambiguous, never "take the first"."""
+    if isinstance(recorded, dict):
+        return recorded
+    returns = _formal_returns(text, dispatch_id)
+    if len(returns) != 1:
+        raise ValueError(f"the report holds {len(returns)} formal return objects; the seat's decision is absent or ambiguous")
+    return returns[0]
+
+
+def _recorded_return(row: dict):
+    """The formal return a Web provider recorded in the seat's runtime artifact (None for sources that record none).
+    `row` is a ledger seat row (`runtime_artifact`) or a verified review summary (`path`)."""
+    try:
+        return json.loads(Path(str(row.get("runtime_artifact") or row["path"])).read_text(encoding="utf-8")).get("formal_return")
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def parse_report_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None) -> list:
     """從回程／報告原文取出全部 finding（頂層 findings＝單 command、analysis.findings＝Gemini、results.*.findings＝合併派發）。
-    產生端（direct_seat）與 gate 共用這一份；找不到任何結構化 findings、或有未知 severity，就 raise ValueError：未知不等於沒有。"""
+    產生端（direct_seat）與 gate 共用這一份；找不到任何結構化 findings、或有未知 severity，就 raise ValueError：未知不等於沒有。
+    `recorded`＝Web provider 收件時記下的正式回程物件：有就只讀它，不再從原文猜。"""
     found = None
-    for o in _formal_returns(text, dispatch_id):
-        found = (found or []) + [f for lst in _findings_lists(o) for f in lst]
+    for o in [recorded] if isinstance(recorded, dict) else _formal_returns(text, dispatch_id):
+        if lists := _findings_lists(o):
+            found = (found or []) + [f for lst in lists for f in lst]
     if found is None:
         raise ValueError("報告找不到結構化 findings（頂層／analysis／results.*）：無法確認有無 blocking finding")
     for f in found:
@@ -790,7 +813,7 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
             problems.append(f"{label}: 資源觀測缺 fresh_until")
         try:  # 第二道：不信任產生端寫的欄位，直接重解析報告原文（同一支 parse，fail-closed）
             reparsed = blocking_findings(parse_report_findings(Path(event["report"]).read_text(encoding="utf-8", errors="replace"),
-                                                               event.get("dispatch_id")))
+                                                               event.get("dispatch_id"), observed.get("formal_return")))
         except (OSError, ValueError, KeyError) as exc:
             problems.append(f"{label}: gate 無法從報告原文確認 finding 狀態（{exc}）")
         else:
@@ -1260,20 +1283,39 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
     token stays spent: `abandoned` is never a receipt, never becomes recorded/finished_unrecorded, and nothing sends again.
     Without `effect_id` the reservation and every unfinished supplement attempt are abandoned; with it only that attempt.
     Recorded/settled work is refused; repeating the call is a no-op. The decision is stored on the object and appended
-    to the ledger as an `abandon-effect` row so an audit sees it; closure receipts list it as abandoned_unverified."""
+    to the ledger as an `abandon-effect` row so an audit sees it; closure receipts list it as abandoned_unverified.
+
+    A closed (CLOSED_INCOMPLETE) Goal never takes another ledger row. Its successor-review window can still hold a review
+    that will never answer and would block the hand-over for ever: that one reservation (or supplement attempt) can be
+    abandoned with the closure receipt named in SLE_SUCCESSOR_REVIEW_CLOSURE, and the decision goes to the closure
+    directory's `window-abandons.jsonl` instead of the ledger. Anything else of a closed Goal stays refused."""
     if not reason.strip() or not actor.strip():
         raise ValueError("abandoning an effect needs a written --reason and --actor")
     with _ledger_lock(run, allow_closing=True) as authority:
-        if authority.get("lifecycle") == "CLOSED_INCOMPLETE":
-            raise ValueError("the Goal is closed; effects can no longer be abandoned")
+        closed = authority.get("lifecycle") == "CLOSED_INCOMPLETE"
+        if closed and not _successor_review_window(authority):
+            raise ValueError("the Goal is closed; only a successor-review window dispatch can still be abandoned, "
+                             "with SLE_SUCCESSOR_REVIEW_CLOSURE set to the closure receipt")
         led = _ledger(run)
         if not any(r.get("event") == "start" and r.get("ledger_schema") == LEDGER_V2 for r in led):
             raise ValueError("only v2 goal batches have dispatch reservations")
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
         if not reservation:
             raise ValueError("dispatch reservation missing")
+        if closed and (reservation.get("purpose") or {}).get("closure_receipt_sha256") != authority.get("closure_receipt_sha256"):
+            raise ValueError("the closed Goal's reservation does not belong to its successor review window")
         effects = reservation.get("supplements", [])
         stamp = {"reason": reason.strip(), "actor": actor.strip(), "ts": _now()}
+
+        def window_audit(from_state) -> None:  # before any change: a failed write leaves the effect as it was
+            if closed:
+                audit = run.resolve().parent.parent / "evidence" / "closures" / run.name / "window-abandons.jsonl"
+                audit.parent.mkdir(parents=True, exist_ok=True)
+                with audit.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(json.dumps({**stamp, "dispatch_id": dispatch_id, "effect_id": effect_id, "from_state": from_state,
+                                             "closure_receipt_sha256": authority.get("closure_receipt_sha256"),
+                                             "closure_receipt_path": authority.get("closure_receipt_path")}, ensure_ascii=False) + "\n")
+
         if effect_id:
             attempts = [e for e in effects if e.get("effect_id") == effect_id]
             if not attempts:
@@ -1281,6 +1323,8 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
             if attempts[-1].get("state") not in {"reserved", *_EFFECT_OPEN, "abandoned"}:
                 raise ValueError(f"a {attempts[-1].get('state')} supplement attempt cannot be abandoned")
             targets = [e for e in attempts[-1:] if e.get("state") != "abandoned"]
+            if targets:
+                window_audit(targets[0].get("state"))
             for effect in targets:  # the attempt is not adopted: its packet leaves the reservation like a rolled-back one
                 if reservation.get("packet_sha256") == effect.get("packet_sha256") and effect.get("previous_packet_sha256"):
                     reservation["packet_sha256"] = effect["previous_packet_sha256"]
@@ -1290,13 +1334,15 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
                 raise ValueError(f"a {reservation.get('state')} dispatch cannot be abandoned")
             targets = [e for e in effects if e.get("state") in {"reserved", *_EFFECT_OPEN}]
             changed = reservation.get("state") != "abandoned"
+            if changed or targets:
+                window_audit(reservation.get("state"))
             if changed:
                 reservation.update(state="abandoned", abandoned={**stamp, "from_state": reservation.get("state")})
             changed = changed or bool(targets)
         for effect in targets:
             effect.update(abandoned={**stamp, "from_state": effect.get("state")}, state="abandoned")
-        if changed or not any(r.get("event") == "abandon-effect" and r.get("dispatch_id") == dispatch_id
-                              and r.get("effect_id") in (effect_id, None) for r in led):  # an interrupted call still gets its row
+        if not closed and (changed or not any(r.get("event") == "abandon-effect" and r.get("dispatch_id") == dispatch_id
+                                              and r.get("effect_id") in (effect_id, None) for r in led)):  # an interrupted call still gets its row
             now = _now()
             _append_unlocked(run, {"event": "abandon-effect", "ts": now, "ledger_schema": LEDGER_V2, "event_id": uuid.uuid4().hex,
                                    "event_seq": max(r.get("event_seq", 0) for r in led) + 1, "observed_at": now,
@@ -1304,6 +1350,7 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
                                    "reason": stamp["reason"], "actor": stamp["actor"]}, authority)
         return {"status": "ABANDONED" if changed else "ALREADY_ABANDONED", "dispatch_id": dispatch_id,
                 "effect_id": effect_id, "reservation_state": reservation.get("state"),
+                **({"audit": "window-abandons.jsonl (the closed ledger took no row)"} if closed else {}),
                 "note": "abandoned is not a receipt: the attempt is never resent and none of its results is adopted"}
 
 
@@ -1442,7 +1489,8 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
         """被擋席「每一條」blocking finding 各自點名的 manifest 檔案（檔名在路徑邊界上出現在該條 finding 內容裡才算，
         x.md 不會因為 index.md 而被點名）；沒有 blocking finding＝[]（乾淨席位）；讀不到報告、或任何一條沒點名檔案＝None（無法連結修正，不取代）。"""
         try:
-            fs = blocking_findings(parse_report_findings(Path(r["report"]).read_text(encoding="utf-8", errors="replace"), r.get("dispatch_id")))
+            fs = blocking_findings(parse_report_findings(Path(r["report"]).read_text(encoding="utf-8", errors="replace"), r.get("dispatch_id"),
+                                                         _recorded_return(r)))
         except (OSError, ValueError, KeyError, TypeError):
             return None
         if not fs:
@@ -3536,8 +3584,10 @@ def _record_seat_admission(run: Path, start: dict, led: list, authority: dict, a
 def _owner_report_problem(council_root: Path, artifact: dict, *, required: bool = True) -> str | None:
     """The one place that compares an artifact's report with the bytes its reply's owner recorded (closure, successor and
     `record-seat` for every source type call it). One read gives both digests: the credential's `report_sha256` is the
-    report's raw bytes and nothing else; the owner's own digest may be of the raw bytes or of the provider-normalised text.
-    `required=False` (older sub-agent rows that logged no digest) leaves such a report unverified instead of refusing it."""
+    report's raw bytes and nothing else, and it is checked for EVERY source; the owner's own digest may be of the raw bytes or
+    of the provider-normalised text. `required=False` (older sub-agent rows that logged no digest) leaves only that
+    independent owner corroboration unknown: such a report is still refused when its bytes no longer match the credential.
+    A formal return carried by the credential must be the one the provider recorded for that reply."""
     owner = _owner_reply_digests(council_root, artifact)
     try:
         raw = Path(artifact["report"]).read_bytes()
@@ -3546,10 +3596,27 @@ def _owner_report_problem(council_root: Path, artifact: dict, *, required: bool 
         text_sha = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
     except (OSError, KeyError):
         text_sha = file_sha = ""
+    if artifact.get("report_sha256") != file_sha:
+        return "report digest differs from the owner's raw reply digest"
     if not owner:
         return "owner recorded no digest for the raw reply" if required else None
-    if any(digest not in {file_sha, text_sha} for digest in owner) or artifact.get("report_sha256") != file_sha:
+    if any(digest not in {file_sha, text_sha} for digest in owner):
         return "report digest differs from the owner's raw reply digest"
+    if artifact.get("formal_return") is not None and artifact["formal_return"] != _owner_formal_return(council_root, artifact):
+        return "formal return differs from the one the owner recorded for this reply"
+    return None
+
+
+def _owner_formal_return(council_root: Path, artifact: dict):
+    """The formal return the Web provider recorded in its state next to this reply (None when it recorded none)."""
+    try:
+        state = json.loads((council_root / "web" / f"{artifact.get('dispatch_id')}.json").read_text(encoding="utf-8"))
+        for reply in [*(state.get("reply_hashes") or []), *(state.get("replies") or [])]:
+            if (isinstance(reply, dict) and reply.get("reply_id", str(reply.get("sha256", ""))[:16]) == artifact.get("reply_id")
+                    and isinstance(reply.get("formal_return"), dict)):
+                return reply["formal_return"]
+    except (OSError, ValueError, AttributeError):
+        pass
     return None
 
 
@@ -3604,14 +3671,17 @@ def _review_seats(run: Path, start: dict, admission_start: dict, rows: list, *, 
 
 
 def _review_attests(row: dict, schema: str, verdict: str, **claims) -> bool:
-    """The seat's consent is a field set of its formal return object (the first one the findings are read from), never of
-    some other JSON block in the report: an example quoted in the prose or a stray object is not a decision."""
+    """The seat's consent is a field set of its ONE formal return object (the provider-recorded one, else the report's only
+    qualifying object), never of some other JSON block in the report: an example quoted in the prose is not a decision.
+    A field is read at the top level of that object, or (Gemini template) inside its `analysis`; a top-level value wins."""
     try:
-        returns = _formal_returns(Path(str(row["report"])).read_text(encoding="utf-8", errors="replace"), row.get("dispatch_id"))
+        ret = _decision_return(_recorded_return(row), Path(str(row["report"])).read_text(encoding="utf-8", errors="replace"),
+                               row.get("dispatch_id"))
     except (OSError, ValueError):
         return False
-    return bool(returns) and returns[0].get("schema") == schema and returns[0].get("verdict") == verdict and all(
-        returns[0].get(key) == value for key, value in claims.items())
+    inner = ret.get("analysis") if isinstance(ret.get("analysis"), dict) else {}
+    field = lambda key: ret[key] if key in ret else inner.get(key)  # noqa: E731
+    return field("schema") == schema and field("verdict") == verdict and all(field(key) == value for key, value in claims.items())
 
 
 def _closure_reviews(run: Path, cwd: Path, start: dict, rows: list, *, snapshot: dict, snapshot_sha: str) -> list[dict]:

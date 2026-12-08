@@ -129,7 +129,8 @@ def test_F52_school_agent_report_edited_after_run_is_refused_and_a_row_without_d
     assert (ledger_bytes(w), w.res("school-des001")) == before
     report.write_bytes(original)
     assert w.record(artifact)[0] == 0 and w.res("school-des001")["state"] == "recorded"
-    # an older sub-agent row that logged no digest: nothing to compare, so no new refusal (and no claim of verification)
+    # an older sub-agent row that logged no digest: no independent owner corroboration (and no claim of verification), but a
+    # report that still equals the credential's digest records; one that changed does not (test_phase2_batch4, M4)
     legacy = w.school_seat("school-des002")
     log = w.council / "log.school-agent.jsonl"
     rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
@@ -137,7 +138,6 @@ def test_F52_school_agent_report_edited_after_run_is_refused_and_a_row_without_d
         if row["dispatch_id"] == "school-des002":
             row.pop("report_sha256", None)
     log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    Path(legacy["report"]).write_bytes(Path(legacy["report"]).read_bytes() + b"\nlate edit\n")
     rc, out, err = w.record(legacy["artifact"])
     assert rc == 0, (out, err)
 
