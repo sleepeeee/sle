@@ -137,11 +137,9 @@ try {
     await page.press(box, "Enter");
     // 只認已送出的發言。補件用自己的世代 ID，避免把第一次送件當作本次已送。
     const submitted = () => page.waitForFunction((id) => [...document.querySelectorAll("user-query")].some((n) => (n.innerText || "").includes(id)), p.supplement_id || p.dispatch_id, {timeout: 8000});
+    // Enter 已可能送出：等不到 DOM 確認只能回報送達未確認，由 collect 唯讀對帳，絕不再按第二次送出
     try { await submitted(); }
-    catch {
-      try { await page.click('css=button[aria-label="傳送訊息"]', {label: "send Gemini message"}); await submitted(); }  // Enter 沒送出時，再按一次送出鈕
-      catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
-    }
+    catch { emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
     // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
     for (let i = 0; i < 90; i++) {  // 輪詢 page.url()（實測 drift 這類長 prompt 要 >30 s 才變成 /app/<id>，等太短會留下裸 /app 而收錯對話）（waitForFunction 實測抓不到 SPA 的網址變化）；等不到就維持裸 /app，collect 不會據此導航
       if (/^https:\/\/gemini\.google\.com\/app\/[0-9a-zA-Z_-]{6,}/.test(await page.url())) break;
@@ -498,6 +496,8 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         _save(cwd, state)
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
+    if transport_objects:
+        prompt = core.transport_payload(transport_objects, f"transport://gemini-web/{a.dispatch_id}/request")
     core.reserve_research_dispatch(a.dispatch_id, "gemini-web", transport_objects)
     core.settle_research_dispatch(a.dispatch_id, "send_uncertain")
     result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
@@ -646,6 +646,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             _save(cwd, state)
             return {"outcome": "PENDING", "dispatch_id": did}, 0
     reply_hash = _persist_raw_reply(cwd, state, text)
+    sid = state.get("supplement_id")
+    if sid and response is not None and (response.get("identity") or {}).get("supplement_id") == sid:
+        try:  # 回顯本世代補證 ID 的回程＝該補證 attempt 的 receipt
+            core.receipt_research_supplement(state, next(x for x in reversed(state.get("supplements") or [])
+                                                         if x.get("supplement_id") == sid), "gemini-web", reply_hash)
+        except (OSError, ValueError, StopIteration) as exc:
+            state.setdefault("warnings", []).append(f"goal_receipt_failed:{exc}")
     if problem:
         return _finalize(cwd, state, "INVALID", problem, result, 3)
     try:
@@ -658,7 +665,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     state["replies"].append({"sha256": digest, "reply_id": digest[:16], "ts": now()})
     if status == "NEED_EVIDENCE":
         state.update(awaiting="evidence", last_need=analysis.get("evidence_requests"), finished=None)
-        final = {"outcome": status, "dispatch_id": did, "evidence_requests": analysis["evidence_requests"],
+        final = {"outcome": status, "dispatch_id": did, "supplement_id": state.get("supplement_id"),
+                 "evidence_requests": analysis["evidence_requests"],
                  "report_markdown": analysis["report_markdown"], "reviewer": _reviewer(state), "warnings": warnings}
         state["final"] = final
         state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="need_evidence",
@@ -702,6 +710,10 @@ def _reconcile_recovery_collect(cwd: Path, state: dict, a: argparse.Namespace):
         return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
                 "recovery_action_status": "INTENT", "reason": "owner_settlement_not_durable"}, 3
     saved = state.get("final")
+    if state.get("awaiting") == "reply" or (state.get("supplement_id") and isinstance(saved, dict)
+                                            and saved.get("supplement_id") != state.get("supplement_id")):
+        return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
+                "recovery_action_status": "INTENT", "reason": "collect_required_current_generation"}, 3
     if not isinstance(saved, dict) or str(saved.get("outcome") or "").upper() not in {
             "COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}:
         return {"outcome": "UNKNOWN", "dispatch_id": did, "recovery_action_id": action_id,
@@ -749,12 +761,14 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
               "score": analysis.get("score"), "recommendation": analysis.get("recommendation"),
               "coverage_checked": analysis.get("coverage_checked"), "findings": analysis.get("findings"),
               "reply_file": state.get("reply_file"), "reply_sha256": state.get("reply_sha256"),
-              "warnings": warnings or []}
+              "supplement_id": state.get("supplement_id"), "warnings": warnings or []}
     state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
     state["final"] = result
     state["awaiting"] = "done"
     last_reply = (state.get("reply_hashes") or [None])[-1]
     reply_hash = last_reply.get("sha256") if isinstance(last_reply, dict) else last_reply
+    if outcome != "COMPLETE" and (why_pending := core.settle_finished_unrecorded(state, reply_hash)):
+        result["goal_settlement_pending"] = why_pending
     state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
          reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
          phase=state["expected_phase"], elapsed_s=max(0, time.time()-datetime.fromisoformat(state["started"]).timestamp()),
@@ -767,6 +781,22 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
 def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
+    last = (state.get("supplements") or [None])[-1]
+    if last and last.get("send") == "intent" and last.get("backup") and state.get("awaiting") == "reply":
+        # 上次補證在送出途中中止。研究派發以 Goal authority 判斷：沒有送出權（無 attempt、reserved、not_sent）＝可證明沒送出才退回
+        attempt = core.supplement_attempt(state, last["supplement_id"]) if state.get("research_run") else None
+        if state.get("research_run") and (attempt is None or attempt.get("state") in ("reserved", "not_sent")):
+            if attempt and attempt.get("state") == "reserved":
+                core.mark_research_supplement(state, attempt, "not_sent", reason="restart_before_send_claim")
+            state["supplements"].pop()
+            state.update(last["backup"])
+            _save(cwd, state)
+        else:
+            last["send"] = "uncertain"
+            state["send_uncertain"] = True
+            _save(cwd, state)
+            return {"outcome": "SENT", "dispatch_id": did, "supplement_id": last["supplement_id"], "send_unconfirmed": True,
+                    "note": "上次補證可能已送達；先 collect 對帳，不要重送"}, 0
     if state.get("finished") or state.get("awaiting") != "evidence":
         raise SeatError("只有 NEED_EVIDENCE 派發可以補證")
     if state.get("supplement_rounds", 0) >= 2:
@@ -800,53 +830,63 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     core.check_research_supplement(cwd, state, a, prompt, SeatError)
     msg = core.council_dir(cwd) / "web" / f"{rid}.supplement{state['supplement_rounds'] + 1}.md"
     msg.write_bytes(prompt.encode("utf-8"))
-    before_send = {key: state[key] for key in ("supplement_rounds", "supplement_id", "awaiting", "deadline")}
+    before_send = {key: state.get(key) for key in ("supplement_rounds", "supplement_id", "awaiting", "deadline", "final")}
     state["supplements"].append({"kind": "evidence", "supplement_id": sid, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
                                  "input_digests": supplement_inputs,
-                                 "transport_evidence_objects": supplement_objects, "send": "intent"})
+                                 "transport_evidence_objects": supplement_objects, "send": "intent", "backup": before_send})
     state["supplement_rounds"] += 1
     state["supplement_id"] = sid
     state["awaiting"] = "reply"
+    state["final"] = None  # 上一世代的 NEED_EVIDENCE 不能被 recovery replay 當成本世代結果
     state["deadline"] = time.time()+60*(getattr(a,"timeout_min",None) or DEFAULT_TIMEOUT_MIN)
     _save(cwd, state)
-    request = next((row for row in supplement_objects
-                    if row.get("source_path") == f"transport://gemini-web/{rid}/{sid}"), None)
     effect = None
+
+    def undo(reason: str | None = None) -> None:
+        if effect:  # authority 先結，再退 owner
+            core.mark_research_supplement(state, effect, "not_sent", reason=reason)
+        state["supplements"].pop()
+        state.update(before_send)
+        _save(cwd, state)
+
     try:
         with core.gateway_dispatch_context(state.get("research_run")):
             effect = core.reserve_research_supplement(state, sid, "gemini-web", supplement_objects)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        state["supplements"].pop()
-        state.update(before_send)
-        _save(cwd, state)
+        undo()
         return {"outcome": "UNAVAILABLE", "dispatch_id": rid,
                 "reason": f"goal_supplement_reservation_failed:{exc}"}, 3
+    if effect:
+        state["supplements"][-1]["attempt"] = effect["attempt"]
+        _save(cwd, state)
     try:
         with core.gateway_dispatch_context(state.get("research_run")):
             core.verify_transport(rid, supplement_objects)
+            if supplement_objects:  # 送出的是 CAS 驗證過的位元組
+                prompt = core.transport_payload(supplement_objects, f"transport://gemini-web/{rid}/{sid}")
     except (OSError, ValueError) as exc:
-        if effect and request:
-            core.rollback_research_supplement(state, sid, request["sha256"])
-        state["supplements"].pop()
-        state.update(before_send)
-        _save(cwd, state)
+        undo()
         return {"outcome": "UNAVAILABLE", "dispatch_id": rid,
                 "reason": f"evidence_changed_before_send: {exc}"}, 3
+    try:
+        core.claim_research_supplement(state, effect)
+    except (OSError, ValueError) as exc:
+        undo()
+        return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": f"goal_supplement_claim_failed:{exc}"}, 3
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
         # 這三種是瀏覽器在碰輸入框前回報的狀態，其他失敗保留收件對帳。
         if result.get("status") in ("login_required", "human_verification", "ui_unavailable"):
-            if effect and request:
-                core.rollback_research_supplement(state, sid, request["sha256"])
-            state["supplements"].pop()
-            state.update(before_send)
-            _save(cwd, state)
-        else:
-            state["supplements"][-1]["send"] = "uncertain"
-            state["send_uncertain"] = True
-            _save(cwd, state)
-        return {"outcome":"UNAVAILABLE","dispatch_id":rid,"reason":result.get("status"),"error":result.get("error")},3
+            undo(f"browser_{result.get('status')}_before_input")
+            return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": result.get("status"), "error": result.get("error")}, 3
+        core.mark_research_supplement(state, effect, "send_uncertain", reason=str(result.get("error") or result.get("status")))
+        state["supplements"][-1]["send"] = "uncertain"
+        state["send_uncertain"] = True
+        _save(cwd, state)
+        return {"outcome": "SENT", "dispatch_id": rid, "supplement_id": sid, "send_unconfirmed": True,
+                "reason": result.get("status"), "error": result.get("error"),
+                "note": "送達未確認；先 collect 對帳，不要重送"}, 0
     state["supplements"][-1]["send"] = "sent"
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
                  taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"), page_label=result.get("page") or state.get("page_label"))

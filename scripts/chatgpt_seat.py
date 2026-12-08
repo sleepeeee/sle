@@ -196,6 +196,17 @@ def _chatgpt_transport(argv: list[str], cwd: str, timeout_s: int) -> dict:
 TRANSPORT = _chatgpt_transport
 
 
+# shortcut: 依外部橋接 chatgpt_page.mjs 的送出流程，這些結果都發生在按下送出鈕之前；橋接改流程時要重核這份清單。
+_PRESEND_ERROR = re.compile(r"^(submit_not_enabled|bridge_not_found)$")
+
+
+def _presend(res: dict) -> bool:
+    """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達。"""
+    status, err = res.get("status"), str(res.get("error", ""))
+    return status in ("human_input", "selector_missing") or (status == "error" and (
+        bool(_PRESEND_ERROR.match(err)) or (bool(re.match(r"http_(429|5\d\d)", err)) and not res.get("conv_url"))))
+
+
 def _transport_call(argv: list[str], cwd: str, timeout_s: int) -> dict:
     return _web_core.invoke_transport(TRANSPORT, argv, cwd, timeout_s)
 
@@ -735,6 +746,9 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
                        outcome=outcome, reviewer=_log_reviewer(st, resp),
                        **({"late": True} if (extra or {}).get("late") else {}))
     rec = recs[0]
+    if not cross and outcome != "COMPLETE" and st.get("replies"):
+        if why_pending := _web_core.settle_finished_unrecorded(st, st["replies"][-1].get("sha256")):
+            extra = {**(extra or {}), "goal_settlement_pending": why_pending}
     recs = (pre_rows or []) + recs  # 合併派發：本輪才完成、尚未寫 ok 列的 component 先寫（第一筆完成項不標 shared_row），再寫其餘項的終態列
     fin = {"ts": rec["ts"], "status": status, "outcome": outcome, "phase": st["expected_phase"], "log_status": log_status,
            "reason": reason, "code": code, "extra": extra or {}}
@@ -1168,7 +1182,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     req, repo, warnings, attach = prep["req"], prep["repo"], prep["warnings"], prep["attach"]
     input_digests = _web_core.input_digests(a)
-    transport_objects = _web_core.capture_transport(a.dispatch_id, prep["body"], input_digests, "chatgpt-web")
+    transport_objects: list[dict] = []  # 接續會改組 body，所以等 body 定稿才擷取
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
@@ -1184,6 +1198,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
           "transport_evidence_objects": transport_objects}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
+    st["transport_evidence_objects"] = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web")
     if xst is None:
         create_state_exclusive(cwd, st)  # 排他＋完整內容一次落地：輸家不會碰到贏家的任何檔案，也不會留下空 state
     msg.parent.mkdir(parents=True, exist_ok=True)
@@ -1199,6 +1214,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     head = ["send", "--topic", st["topic"]] if xst else ["send", "--new", "--topic", topic]
     try:
         _web_core.verify_transport(a.dispatch_id, st["transport_evidence_objects"])
+        staged = _web_core.stage_transport(a.dispatch_id, st["transport_evidence_objects"], "request")
     except (OSError, ValueError) as exc:
         st["send_state"], st["send_uncertain"] = "not_sent", False
         _not_sent(cwd, st, "EVIDENCE_CHANGED_BEFORE_SEND")
@@ -1206,7 +1222,13 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
                 "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     _web_core.reserve_research_dispatch(a.dispatch_id, "chatgpt-web", st["transport_evidence_objects"])
     _web_core.settle_research_dispatch(a.dispatch_id, "send_uncertain")
-    res = _clean(_transport_call([*head, "--message", str(msg), *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
+    message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/request", str(msg))
+    if staged:  # bridge 只讀 CAS 落出的唯讀副本
+        attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
+    res = _clean(_transport_call([*head, "--message", message, *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
+    if not _web_core.verify_staged(staged, st["transport_evidence_objects"]):
+        st["transport_integrity_failed"] = True
+        _web_core.flag_research_integrity(a.dispatch_id)
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if res.get("status") == "error" and TRANSIENT.match(err) else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     if xst and res.get("status") == "human_input":  # 排在 conv_url 判斷之前：只認橋接回傳的 conv_url，不沿用 X 的；不送出、不留起始列
@@ -1224,8 +1246,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
         st["send_message_id"] = res["message_id"]  # binding_not_saved 時橋接沒記到 seen：之後用 --conv 首讀要以它當基線，不吞插話
     extra_out = {"continuation": True, "continued_from": a.continue_from} if xst else {}
     if res.get("status") != "sent":
-        unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
-        if res_url or unknown:  # 橋接契約：帶 conv_url 的 error＝訊息可能已送出，先 read 對帳，不重派、不判死
+        # 只有送出前的 429／5xx（沒有 conv_url）算確定沒送出；未知錯誤、逾時、帶 conv_url 的錯誤都可能已送達
+        if not _presend(res) or st.get("transport_integrity_failed"):  # 橋接契約：先 read 對帳，不重派、不判死
             st["send_state"], st["send_uncertain"] = "uncertain", True
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
@@ -1502,6 +1524,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             else:
                 warnings.append("supplement_id_not_echoed")
     trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
+    if pend and resp is not None and resp.get("supplement_id") == pend["supplement_id"] and st.get("research_run"):
+        try:  # 回顯該補證 ID 的回程＝該補證 attempt 的 receipt；先結 authority 再推進 owner
+            _web_core.receipt_research_supplement(st, next(x for x in reversed(st["supplements"])
+                                                           if x.get("supplement_id") == pend["supplement_id"]),
+                                                  "chatgpt-web", st["replies"][-1]["sha256"])
+        except (OSError, ValueError, StopIteration) as exc:
+            warnings.append(f"goal_receipt_failed:{exc}")
     st["collected"].append(rid)
     st["send_uncertain"], st["pending"] = False, None
     if st.get("chain_bytes") is not None:  # 單調累計：收回的回覆也算（未知＝舊 state，維持未知）
@@ -1652,21 +1681,30 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         raise SeatError("這個派發已被後續派發接續（同一個對話），不能再補證或 cross_review；請對後續派發操作")
     gated = False  # --resend 路徑已先過冷卻閘就不重複預約
     pend0 = st.get("pending")
-    if pend0 and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup") and (pend0["send"] == "intent" or a.resend):
-        # 上次在「補證意圖已落地、橋接回覆還沒記下」時被殺：橋接可能已送出（橋接沒有以 supplement_id 去重）。
-        # 預設視同已送出未確認，由 collect 對帳；確定沒送出（等不到回覆）才加 --resend 退回該轉移重送。
-        if not a.resend:  # 只有 intent 會走到這：uncertain 且沒帶 --resend 不進這個區塊
+    research = bool(st.get("research_run"))
+    if pend0 and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup") and (
+            pend0["send"] == "intent" or a.resend or research):
+        # 上次在「補證意圖已落地、橋接回覆還沒記下」時被殺。研究派發以 Goal authority 對帳：authority 沒發出送出權（沒有 attempt、
+        # 或停在 reserved／not_sent）＝可證明沒送出，才退回重來；已發出送出權一律視同可能已送達，只能 collect，--resend 也不得再送。
+        # 非研究派發沒有 authority：intent 預設視同已送出，由操作者確定沒送出才加 --resend。
+        attempt = _web_core.supplement_attempt(st, pend0["supplement_id"]) if research else None
+        proven_unsent = research and (attempt is None or attempt.get("state") in ("reserved", "not_sent"))
+        if not proven_unsent and (research or not a.resend):
             st["supplements"][-1]["send"] = pend0["send"] = "uncertain"
             st["send_uncertain"] = True
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "send_unconfirmed": True,
-                    "note": "上次補證在送出途中被中斷，無法確定是否已送達；先 collect 對帳，等不到回覆再加 --resend 重送"}, 0
+                    "note": "上次補證可能已送達，先 collect 對帳" + ("；Goal authority 已發出送出權，研究派發不接受 --resend"
+                                                                    if research else "；確定沒送出才加 --resend")}, 0
         why = cooldown_gate()  # 還原 backup、刪舊補證紀錄之前先過冷卻：冷卻拒絕時 state 位元組不變，舊的 uncertain 對帳依據才不會被抹掉
         if why:
             return _later(a.dispatch_id, why, phase=st["expected_phase"]), 3
         gated = True
+        if attempt and attempt.get("state") == "reserved":  # 先結 authority 再改 owner：中途中止時重來仍可對帳
+            _web_core.mark_research_supplement(st, attempt, "not_sent", reason="restart_before_send_claim")
         st.update(**pend0["backup"])
-        st["transport_trace_incomplete"] = True  # 先前可能已送達，重送會覆蓋同世代的紀錄
+        if not proven_unsent:
+            st["transport_trace_incomplete"] = True  # 先前可能已送達，重送會覆蓋同世代的紀錄
         st["supplements"].pop()
         st["pending"] = None
         save_state(cwd, st)
@@ -1733,55 +1771,68 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
               deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
     save_state(cwd, st)
     effect = None
+
+    def undo(reason: str | None = None) -> None:
+        # authority 先結（未取得送出權不需理由；已取得送出權必須是可證明的送出前失敗），再退 owner 轉移
+        if effect:
+            _web_core.mark_research_supplement(st, effect, "not_sent", reason=reason)
+        st.update(**backup)
+        st["supplements"].pop()
+        st["pending"] = None
+        save_state(cwd, st)
+
     try:
         with _web_core.gateway_dispatch_context(st.get("research_run")):
             effect = _web_core.reserve_research_supplement(st, sid, "chatgpt-web", supplement_objects)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        st.update(**backup)
-        st["supplements"].pop()
-        st["pending"] = None
-        save_state(cwd, st)
+        undo()
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"goal_supplement_reservation_failed:{exc}"}, 3
-    argv = ["send", *_ref(st), "--message", str(msg), *attach, "--mention", PLUGIN]
-    if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
-        argv.append("--ack-human")
+    if effect:
+        st["supplements"][-1]["attempt"] = st["pending"]["attempt"] = effect["attempt"]
+        save_state(cwd, st)
     try:
         with _web_core.gateway_dispatch_context(st.get("research_run")):
             _web_core.verify_transport(a.dispatch_id, supplement_objects)
+            staged = _web_core.stage_transport(a.dispatch_id, supplement_objects, f"{sid}-a{effect['attempt']}" if effect else sid)
     except (OSError, ValueError) as exc:
-        if effect:
-            request = next(row for row in supplement_objects
-                           if row.get("source_path") == f"transport://chatgpt-web/{a.dispatch_id}/{sid}")
-            _web_core.rollback_research_supplement(st, sid, request["sha256"])
-        st.update(**backup)
-        st["supplements"].pop()
-        st["pending"] = None
-        save_state(cwd, st)
+        undo()
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"evidence_changed_before_send: {exc}"}, 3
+    message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/{sid}", str(msg))
+    if staged:  # bridge 只讀 CAS 落出的唯讀副本，不再開可變原路徑
+        attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
+    argv = ["send", *_ref(st), "--message", message, *attach, "--mention", PLUGIN]
+    if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
+        argv.append("--ack-human")
+    try:
+        _web_core.claim_research_supplement(st, effect)  # 唯一的送出權：同一 attempt 只發一次
+    except (OSError, ValueError) as exc:
+        undo()
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"goal_supplement_claim_failed:{exc}"}, 3
     res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
+    intact = _web_core.verify_staged(staged, supplement_objects)
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻
-    unknown = bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)  # 逾時、無輸出：訊息可能已送出
-    if res.get("status") == "sent" or (res.get("status") != "human_input" and (res.get("conv_url") or unknown)):
-        uncertain = res.get("status") != "sent"
+    # 只有橋接契約明示「送出前」的結果算沒送出：插話擋下、帶 http 429／5xx 且沒有 conv_url。其餘（含未知錯誤）一律視同可能已送達
+    presend = _presend(res)
+    if not presend or not intact:
+        uncertain = res.get("status") != "sent" or not intact
+        if uncertain:
+            _web_core.mark_research_supplement(st, effect, "send_uncertain", integrity_failed=not intact,
+                                               reason=None if intact else "staged_transport_bytes_changed")
         st["supplements"][-1]["send"] = st["pending"]["send"] = "uncertain" if uncertain else "sent"
         st["send_uncertain"] = st["send_uncertain"] or uncertain
         save_state(cwd, st)
         out = {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "kind": kind, "supplement_id": sid}
         if uncertain:
             out["send_unconfirmed"] = True
+        if not intact:
+            out["transport_integrity_failed"] = True
         return out, 0
-    # 明確沒送出（插話擋下或送出失敗）：把轉移整個退回，補證次數不算
-    st.update(**backup)
-    st["supplements"].pop()
-    st["pending"] = None
-    save_state(cwd, st)
-    if effect:
-        request = next(row for row in supplement_objects
-                       if row.get("source_path") == f"transport://chatgpt-web/{a.dispatch_id}/{sid}")
-        _web_core.rollback_research_supplement(st, sid, request["sha256"])
+    # 明確沒送出（插話擋下或送出前的 429／5xx）：把轉移整個退回，補證次數不算
+    undo(f"bridge_{res.get('status')}:{err}")
     if res.get("status") == "human_input":
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": res.get("human_turns"),
                 "note": "補證前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement"}, 2

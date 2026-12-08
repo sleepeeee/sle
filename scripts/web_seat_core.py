@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -142,6 +143,59 @@ def verify_transport(dispatch_id: str, objects: list[dict]) -> None:
             raise ValueError(f"Web transport evidence changed before provider invocation: {source}")
 
 
+def transport_payload(objects: list[dict], source_path: str) -> str:
+    """Read the exact request body back from its verified CAS object; the provider is sent these bytes."""
+    import check_goal_ledger as ledger
+    row = next((row for row in objects if row.get("source_path") == source_path), None)
+    run_text = current_research_run()
+    if not row or not run_text or not ledger._cas_verify(Path(run_text).resolve(), row):
+        raise ValueError(f"exact transport payload missing or corrupt: {source_path}")
+    return Path(row["object_path"]).read_bytes().decode("utf-8")
+
+
+def stage_transport(dispatch_id: str, objects: list[dict], attempt_key: str) -> dict[str, str]:
+    """Materialize verified CAS bytes into create-only, read-only files that a path-only bridge reads.
+
+    Returns {source_path: staged_path}. The bridge never opens the mutable source path; `verify_staged`
+    re-hashes these files after the provider call. shortcut: a write-and-restore of the private staging file
+    inside the send window is not detectable without a bridge-side digest receipt."""
+    run_text = current_research_run()
+    if not run_text or not objects:
+        return {}
+    import check_goal_ledger as ledger
+    run = Path(run_text).resolve()
+    root = run.parent.parent / "evidence" / "transport-staging" / dispatch_id / attempt_key
+    staged = {}
+    for index, row in enumerate(objects):
+        if row.get("dispatch_id") != dispatch_id or not ledger._cas_verify(run, row):
+            raise ValueError(f"Web transport CAS object missing or corrupt: {row.get('source_path')}")
+        name = Path(str(row.get("display_name") or "")).name
+        if not name:
+            raise ValueError("transport object has no display name")
+        target = root / f"{index:02d}" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = Path(row["object_path"]).read_bytes()
+        try:
+            with target.open("xb") as stream:
+                stream.write(payload)
+            os.chmod(target, stat.S_IREAD)
+        except FileExistsError:  # resumed unclaimed attempt: the staged copy must still be the same bytes
+            pass
+        if ledger._sha(target) != row["sha256"]:
+            raise ValueError(f"staged transport bytes do not match CAS: {target}")
+        staged[row["source_path"]] = str(target)
+    return staged
+
+
+def verify_staged(staged: dict[str, str], objects: list[dict]) -> bool:
+    import check_goal_ledger as ledger
+    digests = {row.get("source_path"): row.get("sha256") for row in objects}
+    try:
+        return all(ledger._sha(Path(path)) == digests.get(source) for source, path in staged.items())
+    except OSError:
+        return False
+
+
 def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dict]) -> None:
     """Reserve the exact Direct Seat packet after CAS verification and immediately before send."""
     run_text = current_research_run()
@@ -174,17 +228,13 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
                            packet_sha256=ledger._seat_packet_digest(packet_row))
 
 
-def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
-                                new_objects: list[dict]) -> dict | None:
-    """Extend the existing Goal reservation with exact supplement bytes before provider invocation."""
-    run_text = state.get("research_run")
-    if not run_text:
-        return None
+def _supplement_packet(run: Path, state: dict, provider: str, skip: str, extra: list[dict]) -> dict:
+    """Packet row for this dispatch plus every live supplement except `skip`, plus `extra`.
+
+    Physical CAS bytes may be shared; provenance stays keyed by (logical source, digest)."""
     import check_goal_ledger as ledger
-    run = Path(run_text).resolve()
     dispatch_id = state["request"]["dispatch_id"]
-    packet_path = ledger._cas_packet_path(run, dispatch_id)
-    packet = json.loads(packet_path.read_text(encoding="utf-8"))
+    packet = json.loads(ledger._cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
     if (packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id
             or not isinstance(packet.get("objects"), list)
             or packet.get("manifest_sha256") != ledger._v2_manifest_digest(packet["objects"])):
@@ -192,58 +242,131 @@ def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
     evidence_objects = list(packet.get("objects") or [])
     transport_objects = [*(state.get("transport_evidence_objects") or [])]
     for row in state.get("supplements") or []:
-        if row.get("supplement_id") == supplement_id:
-            continue
-        transport_objects.extend(row.get("transport_evidence_objects") or [])
-    transport_objects.extend(new_objects)
-    known = {row.get("object_path") for row in evidence_objects if isinstance(row, dict)}
+        if row.get("supplement_id") != skip:
+            transport_objects.extend(row.get("transport_evidence_objects") or [])
+    transport_objects.extend(extra)
+    known = {(row.get("source_path"), row.get("sha256")) for row in evidence_objects if isinstance(row, dict)}
     for row in transport_objects:
-        if (isinstance(row, dict) and not str(row.get("source_path", "")).startswith("transport://")
-                and row.get("object_path") not in known):
+        key = (row.get("source_path"), row.get("sha256")) if isinstance(row, dict) else None
+        if key and not str(key[0] or "").startswith("transport://") and key not in known:
             evidence_objects.append({**row, "role": "supplement"})
-            known.add(row.get("object_path"))
-    evidence_manifest = {row["source_path"]: row["sha256"] for row in evidence_objects
-                         if isinstance(row, dict) and row.get("role") != "context"}
-    transport_manifest = {row["source_path"]: row["sha256"] for row in transport_objects
-                          if isinstance(row, dict)}
-    request = next((row for row in new_objects
-                    if row.get("source_path") == f"transport://{provider}/{dispatch_id}/{supplement_id}"), None)
-    if not request or not evidence_manifest:
-        raise ValueError("supplement reservation requires exact request and evidence snapshots")
-    start = next((row for row in ledger._ledger(run) if row.get("event") == "start"), None)
-    if not start or start.get("evidence_store") != "cas-v1":
-        raise ValueError("supplement reservation requires a v2 CAS start")
+            known.add(key)
     initial_request = next((row for row in state.get("transport_evidence_objects") or []
                             if row.get("source_path") == f"transport://{provider}/{dispatch_id}/request"), None)
     if not initial_request:
         raise ValueError("supplement reservation requires the original Web request snapshot")
-    packet_row = {"evidence_manifest": evidence_manifest, "evidence_objects": evidence_objects,
-                  "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
-                  "transport_request_sha256": initial_request["sha256"]}
+    return {"evidence_manifest": {row["source_path"]: row["sha256"] for row in evidence_objects
+                                  if isinstance(row, dict) and row.get("role") != "context"},
+            "evidence_objects": evidence_objects,
+            "transport_manifest": {row["source_path"]: row["sha256"] for row in transport_objects if isinstance(row, dict)},
+            "transport_evidence_objects": transport_objects, "transport_request_sha256": initial_request["sha256"]}
+
+
+def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
+                                new_objects: list[dict]) -> dict | None:
+    """Reserve one supplement attempt (state `reserved`) bound to the previous and the new packet digest.
+
+    Only a fresh `RESERVED` attempt is returned; an open or settled effect raises so no caller can send again."""
+    run_text = state.get("research_run")
+    if not run_text:
+        return None
+    import check_goal_ledger as ledger
+    run = Path(run_text).resolve()
+    dispatch_id = state["request"]["dispatch_id"]
+    request = next((row for row in new_objects
+                    if row.get("source_path") == f"transport://{provider}/{dispatch_id}/{supplement_id}"), None)
+    start = next((row for row in ledger._ledger(run) if row.get("event") == "start"), None)
+    if not request or not start or start.get("evidence_store") != "cas-v1":
+        raise ValueError("supplement reservation requires the exact request snapshot and a v2 CAS start")
+    previous = _supplement_packet(run, state, provider, supplement_id, [])
+    current = _supplement_packet(run, state, provider, supplement_id, new_objects)
+    if not current["evidence_manifest"]:
+        raise ValueError("supplement reservation requires evidence snapshots")
     effect = ledger.extend_dispatch_reservation(
         run, dispatch_id=dispatch_id, effect_id=supplement_id, effect_sha256=request["sha256"],
         ledger_sha256=ledger._sha(run / "ledger.jsonl"), policy_digest=start["policy_digest"],
-        packet_sha256=ledger._seat_packet_digest(packet_row))
-    if not effect.pop("_new_effect", False):
-        raise ValueError("supplement reservation already exists; reconcile before another provider send")
+        packet_sha256=ledger._seat_packet_digest(current),
+        expected_previous_packet_sha256=ledger._seat_packet_digest(previous))
+    if effect.pop("authorization") != "RESERVED":
+        raise ValueError(f"supplement {supplement_id} already {effect.get('state')}; collect to reconcile, never send again")
     return effect
 
 
-def rollback_research_supplement(state: dict, supplement_id: str, effect_sha256: str) -> None:
+def supplement_attempt(state: dict, supplement_id: str) -> dict | None:
+    """Latest authority attempt for an owner-side supplement, for restart reconciliation (read-only)."""
+    run_text = state.get("research_run")
+    if not run_text:
+        return None
+    import check_goal_ledger as ledger
+    with ledger._ledger_lock(Path(run_text).resolve(), allow_closing=True) as authority:
+        reservation = authority.get("reservations", {}).get(state["request"]["dispatch_id"]) or {}
+        attempts = [dict(row) for row in reservation.get("supplements", []) if row.get("effect_id") == supplement_id]
+    return attempts[-1] if attempts else None
+
+
+def claim_research_supplement(state: dict, effect: dict | None) -> None:
+    if not effect:
+        return
+    import check_goal_ledger as ledger
+    ledger.claim_supplement_send(Path(state["research_run"]).resolve(), dispatch_id=state["request"]["dispatch_id"],
+                                 effect_id=effect["effect_id"], attempt=effect["attempt"])
+
+
+def mark_research_supplement(state: dict, effect: dict | None, outcome: str, *, receipt: dict | None = None,
+                             reason: str | None = None, integrity_failed: bool = False) -> None:
+    if not effect or not state.get("research_run"):
+        return
+    import check_goal_ledger as ledger
+    ledger.mark_supplement(Path(state["research_run"]).resolve(), dispatch_id=state["request"]["dispatch_id"],
+                           effect_id=effect["effect_id"], attempt=effect.get("attempt", 1), outcome=outcome,
+                           receipt=receipt, reason=reason, integrity_failed=integrity_failed)
+
+
+def receipt_research_supplement(state: dict, supplement: dict | None, provider: str, reply_sha256: str) -> None:
+    """The reply that echoed this supplement id is the owner-observed receipt for its latest attempt."""
+    if not supplement or not state.get("research_run"):
+        return
+    effect = {"effect_id": supplement["supplement_id"], "attempt": supplement.get("attempt", 1)}
+    mark_research_supplement(state, effect, "receipt_verified",
+                             receipt={"supplement_id": supplement["supplement_id"], "reply_sha256": reply_sha256,
+                                      "provider": provider, "dispatch_id": state["request"]["dispatch_id"]})
+
+
+def rollback_research_supplement(state: dict, supplement_id: str, effect_sha256: str, reason: str | None = None) -> None:
     run_text = state.get("research_run")
     if not run_text:
         return
     import check_goal_ledger as ledger
     ledger.rollback_dispatch_supplement(Path(run_text).resolve(), dispatch_id=state["request"]["dispatch_id"],
-                                        effect_id=supplement_id, effect_sha256=effect_sha256)
+                                        effect_id=supplement_id, effect_sha256=effect_sha256, reason=reason)
 
 
-def settle_research_dispatch(dispatch_id: str, state: str) -> None:
-    run_text = current_research_run()
+def settle_research_dispatch(dispatch_id: str, state: str, receipt_sha256: str | None = None,
+                             run_text: str | None = None) -> None:
+    run_text = run_text or current_research_run()
     if not run_text:
         return
     import check_goal_ledger as ledger
-    ledger.settle_dispatch(Path(run_text).resolve(), dispatch_id=dispatch_id, state=state)
+    ledger.settle_dispatch(Path(run_text).resolve(), dispatch_id=dispatch_id, state=state, receipt_sha256=receipt_sha256)
+
+
+def flag_research_integrity(dispatch_id: str) -> None:
+    run_text = current_research_run()
+    if run_text:
+        import check_goal_ledger as ledger
+        ledger.flag_transport_integrity(Path(run_text).resolve(), dispatch_id=dispatch_id)
+
+
+def settle_finished_unrecorded(state: dict, reply_sha256: str | None) -> str | None:
+    """A terminal non-COMPLETE outcome after an observed reply settles the dispatch; returns a pending reason."""
+    if not state.get("research_run") or not reply_sha256:
+        return None
+    try:
+        settle_research_dispatch(state["request"]["dispatch_id"], "finished_unrecorded", reply_sha256,
+                                 state["research_run"])
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 def council_dir(cwd: Path) -> Path:
@@ -757,7 +880,7 @@ def self_check() -> None:
                      "supplements": [{"supplement_id": "supplement-1",
                                       "transport_evidence_objects": supplement_transport}]}
             effect = reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)
-            assert effect["state"] == "send_uncertain"
+            assert effect["state"] == "reserved" and effect["attempt"] == 1
             evidence_objects = [evidence, {**supplement_transport[1], "role": "supplement"}]
             transport_objects = [*initial_transport, *supplement_transport]
             manifest = {row["source_path"]: row["sha256"] for row in evidence_objects}
@@ -766,15 +889,40 @@ def self_check() -> None:
                         "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
                         "transport_request_sha256": initial_transport[0]["sha256"]}
             assert effect["packet_sha256"] == ledger._seat_packet_digest(expected), "supplement reservation must match the eventual Direct Seat packet"
+            assert reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)["attempt"] == 1, \
+                "an unclaimed attempt is resumable after a crash"
+            claim_research_supplement(state, effect)
             try:
                 reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)
-                raise AssertionError("a duplicate uncertain reservation must not authorize another provider send")
+                raise AssertionError("a claimed supplement must not authorize another provider send")
             except ValueError as exc:
-                assert "reconcile before another provider send" in str(exc)
-            rollback_research_supplement(state, "supplement-1", supplement_transport[0]["sha256"])
+                assert "never send again" in str(exc)
+            mark_research_supplement(state, effect, "not_sent", reason="http_429_before_send")
             retried = reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)
-            assert retried["state"] == "send_uncertain"
+            assert retried["state"] == "reserved" and retried["attempt"] == 2
             rollback_research_supplement(state, "supplement-1", supplement_transport[0]["sha256"])
+            # M07: equal bytes under another logical source keep their own provenance entry
+            twin = Path(temp) / "twin" / "initial.md"
+            twin.parent.mkdir()
+            twin.write_bytes(source.read_bytes())
+            with gateway_dispatch_context(str(run)):
+                twin_transport = capture_transport(dispatch_id, "twin request",
+                    {str(twin.resolve()): ledger._sha(twin)}, "chatgpt-web", "supplement-2")
+            assert twin_transport[1]["object_path"] == evidence["object_path"], "CAS stores identical bytes once"
+            twin_packet = _supplement_packet(run, {**state, "supplements": []}, "chatgpt-web", "supplement-2", twin_transport)
+            assert {str(source.resolve()), str(twin.resolve())} <= set(twin_packet["evidence_manifest"]), \
+                "provenance must not be deduplicated by physical object path"
+            # C02: the bridge reads staged read-only copies of the verified CAS bytes, not the live source
+            with gateway_dispatch_context(str(run)):
+                staged = stage_transport(dispatch_id, supplement_transport, "supplement-1-a3")
+                extra.write_text("mutated after staging", encoding="utf-8")
+                staged_extra = Path(staged[str(extra.resolve())])
+                assert staged_extra.read_text(encoding="utf-8") == "supplement evidence"
+                assert verify_staged(staged, supplement_transport)
+                assert transport_payload(supplement_transport, supplement_transport[0]["source_path"]) == "supplement request"
+                os.chmod(staged_extra, stat.S_IWRITE | stat.S_IREAD)
+                staged_extra.write_text("tampered", encoding="utf-8")
+                assert not verify_staged(staged, supplement_transport), "a staged byte change must be detected after send"
             with ledger._ledger_lock(run) as authority:
                 assert authority["reservations"][dispatch_id]["packet_sha256"] == ledger._seat_packet_digest(
                     {"evidence_manifest": {evidence["source_path"]: evidence["sha256"]},

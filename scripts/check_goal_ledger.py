@@ -799,6 +799,34 @@ def _append(run: Path, rec: dict) -> None:
         _append_unlocked(run, rec)
 
 
+_DISPATCH_TERMINAL = {"not_sent", "recorded", "finished_unrecorded"}
+_EFFECT_TERMINAL = {"not_sent", "receipt_verified", "recorded"}
+_EFFECT_OPEN = {"send_claimed", "send_uncertain"}
+
+
+def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
+    """A reservation anchors the ledger prefix it was admitted on; later appends may only be seat records.
+
+    Freeze, final-check or any other qualification-changing event after the anchor invalidates the reservation."""
+    raw = (run / "ledger.jsonl").read_bytes()
+    lines = reservation.get("ledger_lines")
+    if not isinstance(lines, int):  # reservation written before anchors existed: exact digest only
+        return hashlib.sha256(raw).hexdigest() == reservation.get("ledger_sha256")
+    parts = raw.splitlines(keepends=True)
+    if len(parts) < lines or hashlib.sha256(b"".join(parts[:lines])).hexdigest() != reservation.get("ledger_sha256"):
+        return False
+    for line in parts[lines:]:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(row, dict) or row.get("event") != "direct-seat":
+            return False
+    return True
+
+
 def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
                      policy_digest: str, packet_sha256: str) -> dict:
     """Persist an idempotent reservation before any external provider call."""
@@ -813,96 +841,182 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
                     "policy_digest": policy_digest, "packet_sha256": packet_sha256,
                     "generation": authority.get("generation", 0)}
         if existing:
-            compare = ("dispatch_id", "policy_digest", "packet_sha256") if existing.get("state") == "recorded" else tuple(identity)
+            compare = ("dispatch_id", "policy_digest", "packet_sha256")
+            if existing.get("state") != "recorded":
+                compare += ("generation",)
+                if not _ledger_prefix_ok(run, existing):
+                    raise ValueError("dispatch id already reserved on a ledger that has since changed qualification")
             if any(existing.get(key) != identity[key] for key in compare):
                 raise ValueError("dispatch id already reserved for different inputs")
             if existing.get("state") not in {"reserved", "recorded"}:
                 raise ValueError(f"dispatch reservation already settled: {existing.get('state')}")
             return existing
-        reservation = {**identity, "state": "reserved", "components": [], "created_at": _now()}
+        lines = len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
+        reservation = {**identity, "ledger_lines": lines, "state": "reserved", "components": [], "created_at": _now()}
         rows[dispatch_id] = reservation
         return reservation
 
 
+def _supplement_attempt(authority: dict, dispatch_id: str, effect_id: str, attempt: int) -> tuple[dict, dict]:
+    reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+    effect = next((row for row in (reservation or {}).get("supplements", [])
+                   if row.get("effect_id") == effect_id and row.get("attempt", 1) == attempt), None)
+    if not reservation or not effect:
+        raise ValueError(f"supplement attempt is not reserved: {dispatch_id}/{effect_id}#{attempt}")
+    return reservation, effect
+
+
 def extend_dispatch_reservation(run: Path, *, dispatch_id: str, effect_id: str, effect_sha256: str,
-                                ledger_sha256: str, policy_digest: str, packet_sha256: str) -> dict:
-    """Bind a Web supplement to its existing dispatch before the additional provider send."""
+                                ledger_sha256: str, policy_digest: str, packet_sha256: str,
+                                expected_previous_packet_sha256: str) -> dict:
+    """Reserve one supplement attempt; only `authorization == RESERVED` may proceed to claim a send.
+
+    EXISTING_UNCERTAIN and ALREADY_SETTLED are returned, never upgraded into a new send. A new attempt of the same
+    logical supplement exists only after the previous attempt was proven not sent; earlier attempts stay recorded."""
     if (not effect_id or not all(_SHA256.fullmatch(str(x or "")) for x in
-                                 (effect_sha256, ledger_sha256, policy_digest, packet_sha256))):
+                                 (effect_sha256, ledger_sha256, policy_digest, packet_sha256,
+                                  expected_previous_packet_sha256))):
         raise ValueError("supplement reservation requires stable identity and valid SHA-256 values")
     with _ledger_lock(run) as authority:
         if _sha(run / "ledger.jsonl") != ledger_sha256:
             raise ValueError("ledger changed before supplement reservation")
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
-        if (not reservation or reservation.get("ledger_sha256") != ledger_sha256
+        if (not reservation or not _ledger_prefix_ok(run, reservation)
                 or reservation.get("policy_digest") != policy_digest
+                or reservation.get("generation", 0) != authority.get("generation", 0)
                 or reservation.get("state") not in {"reserved", "send_uncertain"}):
             raise ValueError("supplement requires the matching unsettled Goal dispatch reservation")
         effects = reservation.setdefault("supplements", [])
-        existing = next((row for row in effects if row.get("effect_id") == effect_id), None)
-        if existing:
-            if (existing.get("effect_sha256") != effect_sha256
-                    or existing.get("packet_sha256") != packet_sha256
-                    or existing.get("state") not in {"not_sent", "send_uncertain", "recorded"}):
-                raise ValueError("supplement id already reserved for different bytes")
-            if existing.get("state") == "not_sent":
-                if reservation.get("packet_sha256") != existing.get("previous_packet_sha256"):
-                    raise ValueError("not-sent supplement reservation no longer matches its prior packet")
-                existing.update(previous_packet_sha256=reservation.get("packet_sha256"),
-                                packet_sha256=packet_sha256, state="send_uncertain", created_at=_now())
-                reservation["packet_sha256"] = packet_sha256
-                return {**existing, "_new_effect": True}
-            if reservation.get("packet_sha256") != packet_sha256:
-                raise ValueError("supplement reservation packet has advanced; reconcile before retry")
-            return {**existing, "_new_effect": False}
-        effect = {"effect_id": effect_id, "effect_sha256": effect_sha256,
+        attempts = [row for row in effects if row.get("effect_id") == effect_id]
+        latest = attempts[-1] if attempts else None
+        if latest and latest.get("effect_sha256") != effect_sha256:
+            raise ValueError("supplement id already reserved for different bytes")
+        if latest and latest.get("state") == "reserved":
+            if latest.get("packet_sha256") != packet_sha256 or reservation.get("packet_sha256") != packet_sha256:
+                raise ValueError("reserved supplement attempt does not match this packet")
+            return {**latest, "authorization": "RESERVED"}
+        if latest and latest.get("state") in _EFFECT_OPEN:
+            return {**latest, "authorization": "EXISTING_UNCERTAIN"}
+        if latest and latest.get("state") != "not_sent":
+            return {**latest, "authorization": "ALREADY_SETTLED"}
+        if reservation.get("packet_sha256") != expected_previous_packet_sha256:
+            raise ValueError("supplement packet base changed; reconcile owner state before extending")
+        if open_attempts := [f"{row.get('effect_id')}#{row.get('attempt', 1)}" for row in effects
+                             if row.get("state") in {"reserved", *_EFFECT_OPEN}]:
+            raise ValueError("another supplement attempt is still open: " + ", ".join(open_attempts))
+        effect = {"effect_id": effect_id, "attempt": len(attempts) + 1, "effect_sha256": effect_sha256,
                   "previous_packet_sha256": reservation.get("packet_sha256"),
-                  "packet_sha256": packet_sha256, "state": "send_uncertain", "created_at": _now()}
+                  "packet_sha256": packet_sha256, "state": "reserved", "created_at": _now()}
         effects.append(effect)
         reservation["packet_sha256"] = packet_sha256
-        return {**effect, "_new_effect": True}
+        return {**effect, "authorization": "RESERVED"}
+
+
+def claim_supplement_send(run: Path, *, dispatch_id: str, effect_id: str, attempt: int) -> dict:
+    """The single at-most-once send token: reserved -> send_claimed happens once per attempt, under the Goal lock."""
+    with _ledger_lock(run) as authority:
+        _, effect = _supplement_attempt(authority, dispatch_id, effect_id, attempt)
+        if effect.get("state") != "reserved":
+            raise ValueError(f"supplement send already claimed or settled: {effect.get('state')}")
+        effect.update(state="send_claimed", claimed_at=_now())
+        return dict(effect)
+
+
+def mark_supplement(run: Path, *, dispatch_id: str, effect_id: str, attempt: int, outcome: str,
+                    receipt: dict | None = None, reason: str | None = None,
+                    integrity_failed: bool = False) -> dict:
+    """Record an owner observation for one supplement attempt.
+
+    not_sent after a claim needs an owner-proven pre-send reason; receipt_verified needs the reply that echoed this
+    supplement id. Lack of a reply is never evidence of non-delivery. Replays of the same observation are idempotent."""
+    if outcome not in {"not_sent", "send_uncertain", "receipt_verified"}:
+        raise ValueError("unknown supplement outcome")
+    with _ledger_lock(run, allow_closing=True) as authority:
+        reservation, effect = _supplement_attempt(authority, dispatch_id, effect_id, attempt)
+        if integrity_failed:
+            effect["transport_integrity"] = "failed"
+        state = effect.get("state")
+        if state == outcome and (outcome != "receipt_verified" or effect.get("receipt") == receipt):
+            return dict(effect)
+        if outcome == "not_sent":
+            if state == "send_claimed" and not reason:
+                raise ValueError("not_sent after a send claim requires an owner-proven pre-send reason")
+            if state not in {"reserved", "send_claimed"}:
+                raise ValueError("cannot mark an uncertain or settled supplement as not sent")
+            if reservation.get("packet_sha256") != effect.get("packet_sha256"):
+                raise ValueError("cannot roll back a superseded supplement reservation")
+            reservation["packet_sha256"] = effect["previous_packet_sha256"]
+            effect.update(state="not_sent", settled_at=_now(), not_sent_reason=reason or "send_not_claimed")
+        elif outcome == "send_uncertain":
+            if state != "send_claimed":
+                raise ValueError(f"only a claimed send can become uncertain: {state}")
+            effect.update(state="send_uncertain", uncertain_at=_now(), uncertain_reason=reason)
+        else:
+            if state not in _EFFECT_OPEN:
+                raise ValueError(f"a receipt requires a claimed send: {state}")
+            if (not isinstance(receipt, dict) or receipt.get("supplement_id") != effect_id
+                    or not _SHA256.fullmatch(str(receipt.get("reply_sha256", "")))):
+                raise ValueError("receipt must bind this supplement id and the reply SHA-256")
+            effect.update(state="receipt_verified", receipt=receipt, settled_at=_now())
+        return dict(effect)
 
 
 def rollback_dispatch_supplement(run: Path, *, dispatch_id: str, effect_id: str,
-                                 effect_sha256: str) -> dict:
-    """Undo only a supplement proven not sent; an uncertain provider effect stays fenced."""
-    with _ledger_lock(run) as authority:
+                                 effect_sha256: str, reason: str | None = None) -> dict:
+    """Undo only the latest attempt proven not sent; an uncertain provider effect stays fenced."""
+    with _ledger_lock(run, allow_closing=True) as authority:
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
-        effect = next((row for row in (reservation or {}).get("supplements", [])
-                      if row.get("effect_id") == effect_id), None)
-        if not reservation or not effect or effect.get("effect_sha256") != effect_sha256:
+        attempts = [row for row in (reservation or {}).get("supplements", []) if row.get("effect_id") == effect_id]
+        if not attempts or attempts[-1].get("effect_sha256") != effect_sha256:
             raise ValueError("supplement rollback does not match a persisted reservation")
-        if effect.get("state") == "not_sent":
-            return effect
-        if effect.get("state") != "send_uncertain" or reservation.get("packet_sha256") != effect.get("packet_sha256"):
-            raise ValueError("cannot roll back an uncertain or superseded supplement reservation")
-        reservation["packet_sha256"] = effect["previous_packet_sha256"]
-        effect.update(state="not_sent", settled_at=_now())
-        return effect
+        attempt = attempts[-1].get("attempt", 1)
+    return mark_supplement(run, dispatch_id=dispatch_id, effect_id=effect_id, attempt=attempt,
+                           outcome="not_sent", reason=reason)
 
 
-def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: str | None = None) -> dict:
-    """Settle a reserved effect; send uncertainty remains blocking until reconciliation."""
-    if state not in {"not_sent", "recorded", "send_uncertain"}:
-        raise ValueError("dispatch settlement state must be not_sent, recorded, or send_uncertain")
-    if receipt_sha256 is not None and not _SHA256.fullmatch(receipt_sha256):
-        raise ValueError("settlement receipt SHA-256 invalid")
+def flag_transport_integrity(run: Path, *, dispatch_id: str) -> None:
+    """Staged transport bytes changed during the provider call: the dispatch stays reconcilable but never recordable."""
     with _ledger_lock(run, allow_closing=True) as authority:
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
         if not reservation:
             raise ValueError("dispatch reservation missing")
+        reservation["transport_integrity"] = "failed"
+
+
+def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: str | None = None) -> dict:
+    """Settle a reserved effect; send uncertainty remains blocking until a receipt reconciles it.
+
+    recorded / finished_unrecorded require a receipt and every supplement attempt already terminal; this never
+    turns an uncertain supplement into a settled one."""
+    if state not in {"not_sent", "send_uncertain", "recorded", "finished_unrecorded"}:
+        raise ValueError("dispatch settlement state must be not_sent, send_uncertain, recorded, or finished_unrecorded")
+    if receipt_sha256 is not None and not _SHA256.fullmatch(receipt_sha256):
+        raise ValueError("settlement receipt SHA-256 invalid")
+    if state in {"recorded", "finished_unrecorded"} and receipt_sha256 is None:
+        raise ValueError(f"{state} settlement requires the owner-observed receipt SHA-256")
+    with _ledger_lock(run, allow_closing=True) as authority:
+        reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+        if not reservation:
+            raise ValueError("dispatch reservation missing")
+        effects = reservation.get("supplements", [])
         if reservation.get("state") not in {"reserved", "send_uncertain"}:
             if reservation.get("state") == state and reservation.get("receipt_sha256") == receipt_sha256:
                 return reservation
             raise ValueError("dispatch reservation is already terminal")
-        if state == "not_sent" and any(effect.get("state") == "send_uncertain"
-                                        for effect in reservation.get("supplements", [])):
-            raise ValueError("cannot settle dispatch while a supplement send is uncertain")
+        if state == "not_sent" and any(effect.get("state") != "not_sent" for effect in effects):
+            raise ValueError("cannot settle dispatch while a supplement send is uncertain or was received")
+        if state in {"recorded", "finished_unrecorded"}:
+            if open_effects := [f"{e.get('effect_id')}#{e.get('attempt', 1)}" for e in effects
+                                if e.get("state") not in _EFFECT_TERMINAL]:
+                raise ValueError("supplement send is uncertain without a receipt: " + ", ".join(open_effects))
+            if state == "recorded" and (reservation.get("transport_integrity") == "failed"
+                                        or any(e.get("transport_integrity") == "failed" for e in effects)):
+                raise ValueError("a supplement failed transport integrity; the seat cannot be recorded")
         reservation.update(state=state, settled_at=_now(), receipt_sha256=receipt_sha256)
         if state == "recorded":
-            for effect in reservation.get("supplements", []):
-                if effect.get("state") == "send_uncertain":
-                    effect.update(state="recorded", settled_at=_now())
+            for effect in effects:
+                if effect.get("state") == "receipt_verified":
+                    effect.update(state="recorded", recorded_at=_now())
         return reservation
 
 
@@ -927,7 +1041,8 @@ def _finish_closing(run: Path, generation: int, receipt_sha256: str, *, receipt_
         if authority.get("lifecycle") != "CLOSING" or authority.get("generation") != generation:
             raise ValueError("stale closure controller generation")
         active = [key for key, row in authority.get("reservations", {}).items()
-                  if row.get("state") not in {"not_sent", "recorded"}]
+                  if row.get("state") not in _DISPATCH_TERMINAL
+                  or any(e.get("state") not in _EFFECT_TERMINAL for e in row.get("supplements", []))]
         if active:
             raise ValueError("unsettled dispatch reservations: " + ", ".join(sorted(active)))
         authority.update(lifecycle="CLOSED_INCOMPLETE", closure_receipt_sha256=receipt_sha256,
@@ -2636,7 +2751,7 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str) -> dict:
         issues.append("Goal authority state missing or unreadable")
         reservations = {}
     for dispatch_id, reservation in reservations.items():
-        if reservation.get("state") not in {"not_sent", "recorded"}:
+        if reservation.get("state") not in _DISPATCH_TERMINAL:
             unsettled[f"reservation:{dispatch_id}"] = {"status": reservation.get("state"), "owner_log": "goal-authority"}
     paths = sorted(council.glob("log*.jsonl")) + sorted((council / "web").glob("*.json"))
     for path in paths:
@@ -3178,52 +3293,86 @@ def _self_check() -> int:
                                 policy_digest=policy_digest, packet_sha256=packet_digest) == reserved
         supplement_digest = hashlib.sha256(b"supplement").hexdigest()
         extended_packet = hashlib.sha256(b"extended packet").hexdigest()
-        effect = extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                             effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
-                                             policy_digest=policy_digest, packet_sha256=extended_packet)
-        with _ledger_lock(run) as authority:
-            current = authority["reservations"]["d-1"]
-        assert effect["state"] == "send_uncertain" and current["packet_sha256"] == extended_packet
-        replay = extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                             effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
-                                             policy_digest=policy_digest, packet_sha256=extended_packet)
-        assert replay["state"] == "send_uncertain" and replay["_new_effect"] is False
+        receipt = {"supplement_id": "d-1-s1", "reply_sha256": hashlib.sha256(b"reply").hexdigest()}
+
+        def extend(effect_id="d-1-s1", digest=supplement_digest, packet=extended_packet, previous=packet_digest):
+            return extend_dispatch_reservation(run, dispatch_id="d-1", effect_id=effect_id, effect_sha256=digest,
+                                               ledger_sha256=_sha(run / "ledger.jsonl"), policy_digest=policy_digest,
+                                               packet_sha256=packet, expected_previous_packet_sha256=previous)
+
+        def current():
+            with _ledger_lock(run, allow_closing=True) as authority:
+                return json.loads(json.dumps(authority["reservations"]["d-1"]))
+
+        try:  # M09: stale owner packet base is rejected before any attempt exists
+            extend(previous=hashlib.sha256(b"stale").hexdigest())
+            raise AssertionError("supplement extension must compare-and-swap the previous packet digest")
+        except ValueError as exc:
+            assert "packet base changed" in str(exc)
+        effect = extend()
+        assert effect["authorization"] == "RESERVED" and effect["state"] == "reserved" and effect["attempt"] == 1
+        assert extend()["authorization"] == "RESERVED", "an unclaimed reservation may be resumed after a crash"
+        claimed = claim_supplement_send(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=1)
+        assert claimed["state"] == "send_claimed" and current()["packet_sha256"] == extended_packet
+        try:  # T01: the same logical supplement never yields a second send claim
+            claim_supplement_send(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=1)
+            raise AssertionError("a send claim must be granted at most once per attempt")
+        except ValueError as exc:
+            assert "already claimed" in str(exc)
+        assert extend()["authorization"] == "EXISTING_UNCERTAIN", "an open send is reported, never re-authorized"
         try:
-            extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                         effect_sha256=hashlib.sha256(b"other").hexdigest(),
-                                         ledger_sha256=ledger_digest, policy_digest=policy_digest,
-                                         packet_sha256=extended_packet)
+            extend(digest=hashlib.sha256(b"other").hexdigest())
             raise AssertionError("supplement id must not be rebound to other bytes")
         except ValueError as exc:
             assert "different bytes" in str(exc)
-        rolled_back = rollback_dispatch_supplement(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                                   effect_sha256=supplement_digest)
-        with _ledger_lock(run) as authority:
-            current = authority["reservations"]["d-1"]
-        assert rolled_back["state"] == "not_sent" and current["packet_sha256"] == packet_digest
+        try:  # M04: no reply / unknown error is not a proof of non-delivery
+            mark_supplement(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=1, outcome="not_sent")
+            raise AssertionError("not_sent after a claim requires an owner-proven pre-send reason")
+        except ValueError as exc:
+            assert "pre-send reason" in str(exc)
+        rolled_back = mark_supplement(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=1, outcome="not_sent",
+                                      reason="http_429_before_send")
+        assert rolled_back["state"] == "not_sent" and current()["packet_sha256"] == packet_digest
         assert rollback_dispatch_supplement(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                            effect_sha256=supplement_digest) == rolled_back
-        retried = extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
-                                              effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
-                                              policy_digest=policy_digest, packet_sha256=extended_packet)
-        with _ledger_lock(run) as authority:
-            current = authority["reservations"]["d-1"]
-        assert retried["_new_effect"] is True and retried["state"] == "send_uncertain"
-        assert current["packet_sha256"] == extended_packet, "retry after proven not-sent must rebind packet"
-        extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s2",
-                                    effect_sha256=hashlib.sha256(b"uncertain").hexdigest(),
-                                    ledger_sha256=ledger_digest, policy_digest=policy_digest,
-                                    packet_sha256=extended_packet)
+                                            effect_sha256=supplement_digest)["state"] == "not_sent"
+        retried = extend()  # T06 / M01: proven not-sent allows a new attempt; history stays append-only
+        assert retried["authorization"] == "RESERVED" and retried["attempt"] == 2
+        assert [e["state"] for e in current()["supplements"]] == ["not_sent", "reserved"]
+        claim_supplement_send(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=2)
+        mark_supplement(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=2, outcome="send_uncertain",
+                        reason="bridge_timeout")
+        try:  # T15: settlement cannot clear an uncertain supplement without its own receipt
+            settle_dispatch(run, dispatch_id="d-1", state="recorded",
+                            receipt_sha256=hashlib.sha256(b"seat").hexdigest())
+            raise AssertionError("recorded settlement must not clear an uncertain supplement")
+        except ValueError as exc:
+            assert "without a receipt" in str(exc)
+        try:
+            settle_dispatch(run, dispatch_id="d-1", state="recorded")
+            raise AssertionError("recorded settlement requires a receipt")
+        except ValueError as exc:
+            assert "requires the owner-observed receipt" in str(exc)
         try:
             settle_dispatch(run, dispatch_id="d-1", state="not_sent")
-            raise AssertionError("uncertain supplement must prevent dispatch settlement")
+            raise AssertionError("uncertain supplement must prevent dispatch not_sent")
         except ValueError as exc:
             assert "supplement send is uncertain" in str(exc)
+        try:  # T09: a receipt for another supplement id cannot settle this attempt
+            mark_supplement(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=2, outcome="receipt_verified",
+                            receipt={**receipt, "supplement_id": "d-1-s9"})
+            raise AssertionError("receipt must bind this supplement id")
+        except ValueError as exc:
+            assert "bind this supplement id" in str(exc)
         generation = begin_closing(run)
         try:
-            reserve_dispatch(run, dispatch_id="d-2", ledger_sha256=ledger_digest,
+            reserve_dispatch(run, dispatch_id="d-2", ledger_sha256=_sha(run / "ledger.jsonl"),
                              policy_digest=policy_digest, packet_sha256=packet_digest)
             raise AssertionError("CLOSING must fence new provider dispatches")
+        except OSError as exc:
+            assert "fenced" in str(exc)
+        try:  # T10: closing fences new send claims
+            claim_supplement_send(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=2)
+            raise AssertionError("CLOSING must fence send claims")
         except OSError as exc:
             assert "fenced" in str(exc)
         try:
@@ -3231,9 +3380,13 @@ def _self_check() -> int:
             raise AssertionError("unsettled provider dispatch must prevent closure")
         except ValueError as exc:
             assert "unsettled" in str(exc)
-        settle_dispatch(run, dispatch_id="d-1", state="recorded")
-        with _ledger_lock(run, allow_closing=True) as authority:
-            assert authority["reservations"]["d-1"]["supplements"][-1]["state"] == "recorded"
+        mark_supplement(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=2, outcome="receipt_verified",
+                        receipt=receipt)
+        assert mark_supplement(run, dispatch_id="d-1", effect_id="d-1-s1", attempt=2, outcome="receipt_verified",
+                               receipt=receipt)["state"] == "receipt_verified", "receipt replay is idempotent"
+        settle_dispatch(run, dispatch_id="d-1", state="finished_unrecorded",
+                        receipt_sha256=receipt["reply_sha256"])
+        assert [e["state"] for e in current()["supplements"]] == ["not_sent", "receipt_verified"]
         _finish_closing(run, generation, hashlib.sha256(b"receipt").hexdigest())
         try:
             begin_closing(run)
@@ -3242,6 +3395,36 @@ def _self_check() -> int:
             pass
         saved = json.loads(_ledger_lock_path(run).with_suffix(".json").read_text(encoding="utf-8"))
         assert saved["lifecycle"] == "CLOSED_INCOMPLETE" and saved["generation"] == generation
+
+    with tempfile.TemporaryDirectory(prefix="sle-goal-anchor-") as temp:  # M02 / T11: parallel seats
+        run = Path(temp) / "repo" / ".rsx" / "run" / "goal"
+        run.mkdir(parents=True)
+        (run / "ledger.jsonl").write_text('{"event": "start"}\n', encoding="utf-8")
+        policy_digest = hashlib.sha256(b"policy").hexdigest()
+        packet_a, packet_b = hashlib.sha256(b"a").hexdigest(), hashlib.sha256(b"b").hexdigest()
+        reserve_dispatch(run, dispatch_id="seat-a", ledger_sha256=_sha(run / "ledger.jsonl"),
+                         policy_digest=policy_digest, packet_sha256=packet_a)
+        reserve_dispatch(run, dispatch_id="seat-b", ledger_sha256=_sha(run / "ledger.jsonl"),
+                         policy_digest=policy_digest, packet_sha256=packet_b)
+        with _ledger_lock(run) as authority:
+            _append_unlocked(run, {"event": "direct-seat", "dispatch_id": "seat-a"})
+            authority["reservations"]["seat-a"]["state"] = "recorded"
+        with _ledger_lock(run) as authority:
+            assert _ledger_prefix_ok(run, authority["reservations"]["seat-b"]), \
+                "another seat's legal append must not invalidate this seat"
+        extended = extend_dispatch_reservation(run, dispatch_id="seat-b", effect_id="seat-b-s1",
+                                               effect_sha256=hashlib.sha256(b"s").hexdigest(),
+                                               ledger_sha256=_sha(run / "ledger.jsonl"), policy_digest=policy_digest,
+                                               packet_sha256=hashlib.sha256(b"b2").hexdigest(),
+                                               expected_previous_packet_sha256=packet_b)
+        assert extended["authorization"] == "RESERVED"
+        with _ledger_lock(run) as authority:
+            _append_unlocked(run, {"event": "freeze", "files": {}})
+            assert not _ledger_prefix_ok(run, authority["reservations"]["seat-b"]), \
+                "a freeze after the anchor changes qualification and must invalidate the reservation"
+        with _ledger_lock(run) as authority:
+            (run / "ledger.jsonl").write_text('{"event": "start", "edited": true}\n', encoding="utf-8")
+            assert not _ledger_prefix_ok(run, authority["reservations"]["seat-b"]), "a rewritten prefix must be rejected"
 
     with tempfile.TemporaryDirectory(prefix="sle-evidence-restore-") as temp:
         repo = Path(temp) / "repo"
@@ -8793,10 +8976,20 @@ def main(argv: list[str] | None = None) -> int:
                                                         and row.get("kind") != artifact.get("kind") for row in led))
                 if start.get("evidence_store") == "cas-v1" and (
                         not reservation or reservation.get("state") not in {"reserved", "send_uncertain", "recorded"}
-                        or (not same_dispatch_component and reservation.get("ledger_sha256") != _sha(ns.run / "ledger.jsonl"))
+                        or (not same_dispatch_component and not _ledger_prefix_ok(ns.run, reservation))
                         or reservation.get("policy_digest") != start.get("policy_digest")
                         or reservation.get("packet_sha256") != packet_digest):
                     print("[record-seat 拒絕] 缺少或不匹配的預派送 reservation；帳本零寫入。", file=sys.stderr)
+                    return 2
+                effects = (reservation or {}).get("supplements", [])
+                if open_effects := [f"{e.get('effect_id')}#{e.get('attempt', 1)}:{e.get('state')}" for e in effects
+                                    if e.get("state") not in _EFFECT_TERMINAL]:
+                    print("[record-seat 拒絕] 補證送出效果未取得該補證回程 receipt（先 collect 對帳）："
+                          + "、".join(open_effects) + "；帳本零寫入。", file=sys.stderr)
+                    return 2
+                if (reservation or {}).get("transport_integrity") == "failed" or any(
+                        e.get("transport_integrity") == "failed" for e in effects):
+                    print("[record-seat 拒絕] 補證送出時暫存位元組被改動，該席不得登記；帳本零寫入。", file=sys.stderr)
                     return 2
                 ns.run.mkdir(parents=True, exist_ok=True)
                 _append_unlocked(ns.run, rec)
@@ -8804,10 +8997,9 @@ def main(argv: list[str] | None = None) -> int:
                     reservation.update(state="recorded", settled_at=_now(), event_id=rec["event_id"],
                                        receipt_sha256=_sha(ns.run / "ledger.jsonl"))
                     reservation.setdefault("components", []).append(artifact.get("kind"))
-                    if reservation.get("state") == "recorded":
-                        for effect in reservation.get("supplements", []):
-                            if effect.get("state") == "send_uncertain":
-                                effect.update(state="recorded", settled_at=_now())
+                    for effect in effects:  # 只結清已有該補證回程 receipt 的 attempt
+                        if effect.get("state") == "receipt_verified":
+                            effect.update(state="recorded", recorded_at=_now())
         except (OSError, ValueError, TypeError) as e:
             print(f"[record-seat 拒絕] runtime artifact／帳本無法解析：{e}", file=sys.stderr)
             return 2

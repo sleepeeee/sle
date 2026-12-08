@@ -294,7 +294,7 @@ def _require_reservation(run: Path, start: dict, dispatch_id: str, packet: dict)
     with ledger._ledger_lock(run) as authority:
         reservation = authority.get("reservations", {}).get(dispatch_id)
         if (not reservation or reservation.get("state") not in {"reserved", "send_uncertain", "recorded"}
-                or reservation.get("ledger_sha256") != ledger._sha(run / "ledger.jsonl")
+                or not ledger._ledger_prefix_ok(run, reservation)
                 or reservation.get("policy_digest") != start.get("policy_digest")
                 or reservation.get("packet_sha256") != digest):
             raise SystemExit(f"預派送 reservation 缺失或與本次 CAS packet 不符：{dispatch_id} "
