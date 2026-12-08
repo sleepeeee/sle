@@ -1578,6 +1578,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         sup = next((x for x in reversed(st["supplements"]) if x.get("supplement_id") == pend["supplement_id"]), None)
         why_receipt = _web_core.receipt_research_supplement(
             st, sup, "chatgpt-web", hashlib.sha256(text.encode("utf-8", "replace")).hexdigest())
+        if why_receipt == _web_core.RECEIPT_ABANDONED:  # the operator gave this effect up: the late reply is an audit record only
+            persist_reply(cwd, st, rid, text, None)
+            st["replies"][-1].update(attributable=False, unqualified=why_receipt)
+            st["collected"].append(rid)
+            save_state(cwd, st)
+            return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0
         if why_receipt:
             save_state(cwd, st)
             return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0

@@ -199,7 +199,7 @@ class World:
         rc, out, err = self.dispatch(did, stage, evidence, extra, run)
         assert rc == 0, (out, err)
         request = gpt.load_state(self.cwd, did)["request"]
-        text = reply_text(request) + "\n```json\n" + json.dumps(attest) + "\n```\n"
+        text = reply_text(request, **attest)  # the consent is a field of the formal return, not a second JSON block
         report = self.collect(did, text, "rid-" + did)
         artifact = self.from_log(did, stage, report, run)
         if doctor:  # a real source event, a settled reservation, but a DIFFERENT report than the owner received

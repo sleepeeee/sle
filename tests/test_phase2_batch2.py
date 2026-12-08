@@ -84,7 +84,7 @@ class WH(W):
         assert rc == 0, (out, err)
         started = L._now()
         report = self.docs / f"{did}.report.md"
-        report.write_text("host sub-agent closure review\n```json\n" + json.dumps(attest) + "\n```\n```json\n{\"findings\": []}\n```\n",
+        report.write_text("host sub-agent closure review\n```json\n" + json.dumps({**attest, "findings": []}) + "\n```\n",
                           encoding="utf-8")
         rc, out, err = cli(direct_seat, ["from-host-agent", *common, "--dispatch-id", did, "--prompt-file", str(self.prompt),
                                          "--report", str(report), "--agent-id", "agent-" + did, "--model", "claude-x", "--started", started])

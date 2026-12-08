@@ -15,7 +15,7 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 用法：
   direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --profile school-agent [--profile chatgpt-web …]
   關帳／後繼依賴審查席：先 check_goal_ledger closure-snapshot，再 `--stage closure --kind review`（報告須含
-  sle-batch-closure-review/v2 或 sle-route-dependency-review/v2 JSON，綁快照雜湊）；產出後 record-seat 只結清預派送、不入帳。
+  sle-batch-closure-review/v2 或 sle-route-dependency-review/v2 欄位，且須是該席正式回程物件本身的欄位、綁快照雜湊；正文另貼的 JSON 不算）；產出後 record-seat 只結清預派送、不入帳。
   direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile school-agent --kind muse|review|drift
                           --prompt-file P.md --evidence F [F…] [--stage design]
   direct_seat.py from-log --cwd <專案根> --run <帳本目錄> --profile chatgpt-web --dispatch-id ID
@@ -757,6 +757,20 @@ def _attested(run: Path, rows: list[dict], digest, *, name: str | None = None, s
     return None
 
 
+def _logical_sources(run: Path, dispatch_id: str) -> dict:
+    """sealed object path -> logical source path, from the dispatch's verified CAS packet (empty when it cannot be verified).
+    The sealed object is what was sent; its logical source is what it is (an inventory is recognised by this, not by where
+    the original file lives now)."""
+    try:
+        objects = json.loads(ledger._cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
+        packet, objects = objects, objects.get("objects", [])
+        if packet.get("manifest_sha256") != ledger._v2_manifest_digest(objects):
+            return {}
+        return {o["object_path"]: o["source_path"] for o in objects if isinstance(o, dict) and ledger._cas_verify(run, o)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None, run: Path | None = None,
                 readable: list | None = None) -> tuple[dict, dict]:
     """重建這個回程前的實際送件。舊 state 缺快照時不能事後補造盲審憑據。
@@ -798,12 +812,8 @@ def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None, run
     rows = _transport_rows(state) if run is not None and state.get("transport_evidence_objects") else None
     inventories = {}  # sealed object path -> the mechanical inventory's working path (read by name, metadata only)
     if rows is not None:
-        try:
-            packet = json.loads(ledger._cas_packet_path(run, state["request"]["dispatch_id"]).read_text(encoding="utf-8"))
-            inventories = {o["object_path"]: o["source_path"] for o in packet.get("objects", [])
-                           if isinstance(o, dict) and drift_inventory.is_inventory(Path(str(o.get("source_path", ""))))}
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        inventories = {obj: src for obj, src in _logical_sources(run, (state.get("request") or {}).get("dispatch_id")).items()
+                       if drift_inventory.is_inventory(Path(src))}
     for name, digest in (*sent.items(), *messages.items()):
         if rows is not None:
             matches = _attested(run, rows, digest, name=name, suffix=suffixes.get(name))
@@ -836,7 +846,8 @@ def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, messag
     if any(name in sent and sent[name] != digest for name, digest in inputs.items()):
         raise SystemExit("補件不能改用同一路徑的不同版本")
     _check_initial_input_versions(start, {**sent, **inputs})
-    _drift_inventory(project, kind, {**sent, **inputs})
+    logical = _logical_sources(run, state["request"]["dispatch_id"])
+    _drift_inventory(project, kind, {logical.get(name, name): digest for name, digest in {**sent, **inputs}.items()})
     if exposure and _exposed_in_text(led, _evidence_text([*readable, *inputs]) + "\n" + message):
         raise SystemExit("補件含他席報告，不能送給獨立盲審席")
 
@@ -848,6 +859,8 @@ def from_log(a) -> dict:
     project, led, start = _start(a)
     parents = _parents(led, start, a)
     _hard_pause(project, start, a.kind)
+    if problem := ledger._packet_purpose_problem(a.run, a.dispatch_id, a.stage, a.kind):
+        raise SystemExit(problem)  # before any settlement or ledger write
     manifest, exposed = _manifest(a, led)
     command = "drift_hunt" if a.kind == "drift" else a.kind
     council = project / ".rsx" / "run" / "council"

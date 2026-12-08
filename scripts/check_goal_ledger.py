@@ -494,10 +494,17 @@ def _report_json_objects(text: str) -> list:
     return out
 
 
-def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
-    """從回程／報告原文取出全部 finding（頂層 findings＝單 command、analysis.findings＝Gemini、results.*.findings＝合併派發）。
-    產生端（direct_seat）與 gate 共用這一份；找不到任何結構化 findings、或有未知 severity，就 raise ValueError：未知不等於沒有。"""
-    found = None
+def _findings_lists(o: dict) -> list:
+    lists = [o["findings"]] if isinstance(o.get("findings"), list) else []
+    if isinstance(o.get("analysis"), dict) and isinstance(o["analysis"].get("findings"), list):
+        lists.append(o["analysis"]["findings"])
+    return lists + [c["findings"] for c in (o.get("results") or {}).values() if isinstance(c, dict) and isinstance(c.get("findings"), list)]
+
+
+def _formal_returns(text: str, dispatch_id: str | None = None) -> list:
+    """The seat's formal return object(s): the JSON objects of the report that carry findings (top level, `analysis` or
+    `results`), after the Web dispatch-id filter. Findings and the closure/successor attestation are both read from these
+    and nowhere else, so a JSON example quoted in the prose is never a decision. Raises ValueError when the return is ambiguous."""
     objs = _report_json_objects(text)
 
     def _did(o):  # ChatGPT 回程頂層 dispatch_id；Gemini 回程在 identity.dispatch_id
@@ -509,13 +516,15 @@ def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
         if dropped:  # 外來 id 或缺 id、卻帶 findings 的區塊不能被靜默丟掉（它可能含 Critical）：整個拒絕
             raise ValueError("回程同時有本派發的區塊與「別的 dispatch_id 或沒有 dispatch_id、卻帶 findings」的區塊：無法判定哪個是正式回程")
         objs = [o for o in objs if _did(o) == dispatch_id]
-    for o in objs:
-        lists = [o["findings"]] if isinstance(o.get("findings"), list) else []
-        if isinstance(o.get("analysis"), dict) and isinstance(o["analysis"].get("findings"), list):
-            lists.append(o["analysis"]["findings"])
-        lists += [c["findings"] for c in (o.get("results") or {}).values() if isinstance(c, dict) and isinstance(c.get("findings"), list)]
-        if lists:
-            found = (found or []) + [f for lst in lists for f in lst]
+    return [o for o in objs if _findings_lists(o)]
+
+
+def parse_report_findings(text: str, dispatch_id: str | None = None) -> list:
+    """從回程／報告原文取出全部 finding（頂層 findings＝單 command、analysis.findings＝Gemini、results.*.findings＝合併派發）。
+    產生端（direct_seat）與 gate 共用這一份；找不到任何結構化 findings、或有未知 severity，就 raise ValueError：未知不等於沒有。"""
+    found = None
+    for o in _formal_returns(text, dispatch_id):
+        found = (found or []) + [f for lst in _findings_lists(o) for f in lst]
     if found is None:
         raise ValueError("報告找不到結構化 findings（頂層／analysis／results.*）：無法確認有無 blocking finding")
     for f in found:
@@ -1379,6 +1388,13 @@ def reopen_closure(run: Path, *, reason: str) -> dict:
                 "next": "take a new closure-snapshot and new closure reviews"}
 
 
+def _unsettled_reservations(authority: dict) -> list[str]:
+    """The one answer to "is any dispatch or supplement effect of this Goal still in flight" (closure and successor hand-over)."""
+    return sorted(key for key, row in authority.get("reservations", {}).items()
+                  if row.get("state") not in _DISPATCH_TERMINAL
+                  or any(e.get("state") not in _EFFECT_TERMINAL for e in row.get("supplements", [])))
+
+
 def _finish_closing(run: Path, generation: int, receipt_sha256: str, *, receipt_path: Path | None = None,
                     ledger_sha256: str | None = None, proof_sha256: str | None = None, verify=None) -> None:
     with _ledger_lock(run, allow_closing=True) as authority:
@@ -1386,10 +1402,7 @@ def _finish_closing(run: Path, generation: int, receipt_sha256: str, *, receipt_
             raise ValueError("stale closure controller generation")
         if verify is not None:
             verify()  # last check under the Goal lock, immediately before the terminal state is written
-        active = [key for key, row in authority.get("reservations", {}).items()
-                  if row.get("state") not in _DISPATCH_TERMINAL
-                  or any(e.get("state") not in _EFFECT_TERMINAL for e in row.get("supplements", []))]
-        if active:
+        if active := _unsettled_reservations(authority):
             raise ValueError("unsettled dispatch reservations: " + ", ".join(sorted(active)))
         authority.update(lifecycle="CLOSED_INCOMPLETE", closure_receipt_sha256=receipt_sha256,
                          closure_receipt_path=str(receipt_path.resolve()) if receipt_path else None,
@@ -1513,17 +1526,35 @@ def _cas_capture(run: Path, source: Path, *, dispatch_id: str = "", parents: lis
                               dispatch_id=dispatch_id, parents=parents)
 
 
+def _publish_create_only(target: Path, payload: bytes, *, replace: bool = False) -> None:
+    """The one way a CAS object or dispatch packet reaches its final name: same-directory temp file, fully written and
+    re-read, then published atomically and never over an existing name (`replace` is only for a proven-corrupt leftover).
+    A crash therefore leaves at most an unnamed temp file, never a partial object under a digest name.
+    shortcut: no fsync (safe against a killed process, not against power loss) and needs hard links (NTFS/POSIX)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("xb") as stream:
+            stream.write(payload)
+        if temp.read_bytes() != payload:
+            raise ValueError(f"temp object does not hold the bytes just written: {target.name}")
+        if replace:
+            os.replace(temp, target)
+        else:
+            try:
+                os.link(temp, target)
+            except FileExistsError:
+                pass
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _cas_capture_bytes(run: Path, payload: bytes, *, source_path: str, display_name: str,
-                       dispatch_id: str = "", parents: list[str] | None = None) -> dict:
+                       dispatch_id: str = "", parents: list[str] | None = None, replace_corrupt: bool = False) -> dict:
     """Store bytes already read for transport, so the recorded digest describes the sent payload."""
     before = hashlib.sha256(payload).hexdigest()
     target = _cas_path(run, before)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with target.open("xb") as stream:
-            stream.write(payload)
-    except FileExistsError:
-        pass
+    _publish_create_only(target, payload, replace=replace_corrupt and target.is_file() and _sha(target) != before)
     if _sha(target) != before:
         raise ValueError(f"CAS object failed verification: {before}")
     return {"source_id": hashlib.sha256(source_path.encode("utf-8")).hexdigest(),
@@ -1532,14 +1563,22 @@ def _cas_capture_bytes(run: Path, payload: bytes, *, source_path: str, display_n
             "causation_ids": list(parents or [])}
 
 
-def _cas_verify(run: Path, descriptor: dict) -> bool:
+def _cas_object_bytes(run: Path, descriptor: dict) -> bytes | None:
+    """The object's bytes if the descriptor names the canonical object for its digest and ONE read matches that digest.
+    Callers that deliver the bytes must deliver this buffer, never read the file again."""
     try:
         digest = descriptor["sha256"]
         obj = _cas_path(run, digest)
-        return (Path(descriptor["object_path"]).resolve() == obj.resolve()
-                and obj.is_file() and _sha(obj) == digest)
+        if Path(descriptor["object_path"]).resolve() != obj.resolve() or not obj.is_file():
+            return None
+        data = obj.read_bytes()
+        return data if hashlib.sha256(data).hexdigest() == digest else None
     except (KeyError, OSError, ValueError, TypeError):
-        return False
+        return None
+
+
+def _cas_verify(run: Path, descriptor: dict) -> bool:
+    return _cas_object_bytes(run, descriptor) is not None
 
 
 def _cas_packet_path(run: Path, dispatch_id: str) -> Path:
@@ -1553,14 +1592,10 @@ def _cas_write_packet(run: Path, dispatch_id: str, objects: list[dict], purpose:
               "objects": objects, "manifest_sha256": _v2_manifest_digest(objects),
               **({"purpose": purpose} if purpose else {})}
     path = _cas_packet_path(run, dispatch_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
-    try:
-        with path.open("xb") as stream:
-            stream.write(payload)
-    except FileExistsError:
-        if path.read_bytes() != payload:
-            raise ValueError(f"dispatch CAS packet already exists with different bytes: {dispatch_id}")
+    _publish_create_only(path, payload)
+    if path.read_bytes() != payload:
+        raise ValueError(f"dispatch CAS packet already exists with different bytes: {dispatch_id}")
     return path
 
 
@@ -1593,8 +1628,13 @@ def _restore_evidence(run: Path, cwd: Path, source_path: str, digest: str,
     except FileExistsError:
         if _sha(restored) != digest:
             raise ValueError("recovery destination exists with different bytes; refusing overwrite")
+    if original.is_file() and _sha(original) != digest:  # a torn leftover under the digest name: one audit row, then replace it
+        found = original.read_bytes()
+        with (root / "replaced-corrupt-objects.jsonl").open("a", encoding="utf-8", newline="\n") as audit:
+            audit.write(json.dumps({"ts": _now(), "object_path": str(original), "expected_sha256": digest, "source": source,
+                                    "found_sha256": hashlib.sha256(found).hexdigest(), "found_size": len(found)}) + "\n")
     obj = _cas_capture_bytes(run, payload, source_path=source_path, display_name=restored.name,
-                             dispatch_id=f"restore-{digest[:16]}")
+                             dispatch_id=f"restore-{digest[:16]}", replace_corrupt=True)
     return {"status": "RESTORED_EXACT_BYTES", "source": source, "source_path": source_path,
             "sha256": digest, "restored_path": str(restored.resolve()), "cas_object": obj,
             "ledger_mutated": False, "current_applicability": "MUST_RECHECK_AGAINST_CURRENT_SCIENTIFIC_SCOPE"}
@@ -3016,6 +3056,10 @@ def gap_plan(run: Path, cwd: Path) -> dict:
             allowed_stages.add("close")
         if unfrozen_v2:
             allowed_stages.add("design")
+        try:
+            authority_now = json.loads(_ledger_lock_path(run).with_suffix(".json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            authority_now = {}
         for path in sorted(seat_root.glob("*.json")) if seat_root.is_dir() else []:
             try:
                 artifact = json.loads(path.read_text(encoding="utf-8"))
@@ -3025,9 +3069,11 @@ def gap_plan(run: Path, cwd: Path) -> dict:
                         or artifact.get("run_id") != start.get("run_id")
                         or artifact.get("project_id") != start.get("project_id")
                         or artifact.get("stage") not in allowed_stages
-                        or str(resolved) in existing_artifacts):
+                        or str(resolved) in existing_artifacts
+                        # a legal operation is one `record-seat` would accept right now (abandoned, finished, unverifiable ones are not)
+                        or _record_seat_admission(run, start, records, authority_now, resolved)["problem"]):
                     continue
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, KeyError):
                 continue
             actions.append({
                 "type": "RECORD_SEAT",
@@ -3369,19 +3415,140 @@ def _review_binding_problems(run: Path, start: dict, artifact: dict, artifact_sh
     return problems
 
 
-def _owner_report_problem(council_root: Path, artifact: dict) -> str | None:
-    """The one place that compares an artifact's report with the bytes its reply's owner recorded (closure, successor
-    and `record-seat` for every Web seat all call it)."""
+_SEAT_BASE_FIELDS = ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id", "model_family",
+                     "model_evidence_level", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
+                     "completed_at", "causation_ids", "evidence_manifest", "evidence_manifest_sha256", "report",
+                     "report_sha256", "policy_digest", "round_policy_digest", "authorization", "resource_observation",
+                     "blind", "prior_seat_exposure", "unresolved_blocking_findings", "evidence_objects")
+_SEAT_TRANSPORT_FIELDS = ("transport_evidence_objects", "transport_manifest", "transport_manifest_sha256",
+                          "transport_request_sha256")
+
+
+def _packet_purpose_problem(run: Path, dispatch_id: str, stage: str, kind: str) -> str | None:
+    """The purpose sealed into the dispatch packet at preflight must be the stage/kind it is now settled as.
+    A packet without a purpose (older format) or an unreadable one has nothing to compare: the other checks decide."""
+    try:
+        purpose = json.loads(_cas_packet_path(run, dispatch_id).read_text(encoding="utf-8")).get("purpose")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(purpose, dict) and purpose != {"stage": stage, "kind": kind}:
+        return f"派發封存的用途是 {purpose}，與本次登記的 stage={stage} kind={kind} 不符；請依原階段登記（零寫入）。"
+    return None
+
+
+def _record_seat_admission(run: Path, start: dict, led: list, authority: dict, artifact_path: Path) -> dict:
+    """The one predicate for "may this runtime artifact be recorded right now" (record-seat and the gap plan both ask it).
+
+    Side-effect free. `problem` is the refusal text or None; `prior` is the ledger row of an earlier attempt of this same
+    artifact whose settlement is still open (the caller only completes that settlement)."""
+    verdict = {"problem": None, "artifact": None, "prior": None, "reservation": None}
+
+    def refuse(text: str) -> dict:
+        verdict["problem"] = text
+        return verdict
+
+    council_root = (run.parent.parent / "run" / "council").resolve()
+    if council_root not in artifact_path.parents or not artifact_path.is_file():
+        return refuse("runtime artifact 必須位於本專案 Council 記錄目錄。")
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
+        return refuse("runtime artifact schema unknown。")
+    verdict["artifact"] = artifact
+    require_messages = artifact.get("seat_id") in {"chatgpt-web", "gemini-web"}
+    if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages, run=run):
+        return refuse(problem)
+    if artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False:
+        # 帳本只增不改：把一張非盲審的席位寫進去，它的硬問題會永遠擋住整個 run（2026-12-01 實測，SiC 隔離 run sic3）。
+        # 所以在登記門口就拒絕、零寫入；補救是重派一席全新、沒看過他席結果的審查。
+        return refuse("席位非盲審或接觸過他席內容：不登記（零寫入）；請重派一席沒看過他席結果的審查。")
+    required_fields = _SEAT_BASE_FIELDS if start.get("evidence_store") == "cas-v1" else _SEAT_BASE_FIELDS[:-1]
+    if start.get("evidence_store") == "cas-v1" and str(artifact.get("source", "")).endswith("-web"):
+        required_fields += _SEAT_TRANSPORT_FIELDS
+    missing = [key for key in required_fields if key not in artifact]
+    if missing or artifact.get("run_id") != start.get("run_id") or artifact.get("project_id") != start.get("project_id"):
+        return refuse("artifact 缺欄或 project/run 身分不符：" + "、".join(missing))
+    if artifact.get("policy_digest") != start.get("policy_digest"):
+        return refuse("artifact policy digest 與 start lock 不符。")
+    manifest = artifact["evidence_manifest"]
+    if not isinstance(manifest, dict) or not manifest:
+        return refuse("evidence manifest 缺失。")
+    if start.get("evidence_store") == "cas-v1":
+        objects = artifact.get("evidence_objects")
+        by_source = {row.get("source_path"): row for row in objects if isinstance(row, dict)} if isinstance(objects, list) else {}
+        if any((row := by_source.get(name)) is None or row.get("sha256") != digest
+               or row.get("dispatch_id") != artifact.get("dispatch_id") or not _cas_verify(run, row)
+               for name, digest in manifest.items()):
+            return refuse("派席證據 CAS 快照缺漏、錯綁 dispatch 或雜湊不符。")
+        if str(artifact.get("source", "")).endswith("-web"):
+            transport = artifact.get("transport_evidence_objects")
+            transport_manifest = artifact.get("transport_manifest")
+            request = f"transport://{artifact['source']}/{artifact['dispatch_id']}/request"
+            by_transport = {row.get("source_path"): row for row in transport if isinstance(row, dict)} if isinstance(transport, list) else {}
+            if (not isinstance(transport_manifest, dict) or not transport
+                    or artifact.get("transport_manifest_sha256") != _v2_manifest_digest(transport_manifest)
+                    or not by_transport.get(request)
+                    or by_transport[request].get("sha256") != artifact.get("transport_request_sha256")
+                    or any((row := by_transport.get(name)) is None or row.get("sha256") != digest
+                           or row.get("dispatch_id") != artifact.get("dispatch_id") or not _cas_verify(run, row)
+                           for name, digest in transport_manifest.items())):
+                return refuse("Web transport body 或附件 CAS 缺漏、錯綁 dispatch 或雜湊不符。")
+        if problem := _packet_purpose_problem(run, str(artifact.get("dispatch_id")), str(artifact.get("stage")), str(artifact.get("kind"))):
+            return refuse(problem)
+    if problem := _v2_initial_input_problem(start, manifest):
+        return refuse(problem)
+    if _runtime_source_event(council_root, artifact) is None:
+        return refuse("source_event_id 未連回相同派發／回程的 Council runtime log。")
+    # 每種來源同一道檢查：owner 記下的原文雜湊 vs 現在的報告位元組。Web 一定有 owner 雜湊；沒有雜湊的舊子代理紀錄維持原樣（未驗證，不新增拒絕）
+    if problem := _owner_report_problem(council_root, artifact, required=require_messages):
+        return refuse(f"{problem}；帳本與 reservation 零寫入。")
+    reservation = authority.get("reservations", {}).get(artifact.get("dispatch_id"))
+    verdict["reservation"] = reservation
+    prior = next((r for r in led if r.get("event") == "direct-seat" and r.get("kind") == artifact.get("kind")
+                  and r.get("dispatch_id") == artifact.get("dispatch_id")
+                  and r.get("runtime_artifact_sha256") == _sha(artifact_path)), None)
+    verdict["prior"] = prior
+    if prior and (reservation or {}).get("state") in {"reserved", "send_uncertain"}:
+        return verdict  # 同一份 artifact 的重試：帳本列已在（崩潰前已追加）而 reservation 尚未結清；補完結清，不重複追加
+    for key in ("dispatch_id", "reply_id", "context_id", "report_sha256"):
+        if any(r.get(key) == artifact.get(key) and r.get("kind") == artifact.get("kind")
+               for r in led if r.get("event") == "direct-seat"):
+            return refuse(f"重複 {key}：{artifact.get(key)}")
+    same_dispatch_component = bool(reservation and reservation.get("state") == "recorded"
+                                    and any(row.get("event") == "direct-seat"
+                                            and row.get("dispatch_id") == artifact.get("dispatch_id")
+                                            and row.get("kind") != artifact.get("kind") for row in led))
+    if start.get("evidence_store") == "cas-v1" and (
+            not reservation or reservation.get("state") not in {"reserved", "send_uncertain", "recorded"}
+            or (not same_dispatch_component and not _ledger_prefix_ok(run, reservation))
+            or reservation.get("policy_digest") != start.get("policy_digest")
+            or reservation.get("packet_sha256") != _seat_packet_digest(artifact)):
+        return refuse("缺少或不匹配的預派送 reservation；帳本零寫入。")
+    effects = (reservation or {}).get("supplements", [])
+    if open_effects := [f"{e.get('effect_id')}#{e.get('attempt', 1)}:{e.get('state')}" for e in effects
+                        if e.get("state") not in _EFFECT_TERMINAL]:
+        return refuse("補證送出效果未取得該補證回程 receipt（先 collect 對帳）：" + "、".join(open_effects) + "；帳本零寫入。")
+    if (reservation or {}).get("transport_integrity") == "failed" or any(
+            e.get("transport_integrity") == "failed" for e in effects):
+        return refuse("補證送出時暫存位元組被改動，該席不得登記；帳本零寫入。")
+    return verdict
+
+
+def _owner_report_problem(council_root: Path, artifact: dict, *, required: bool = True) -> str | None:
+    """The one place that compares an artifact's report with the bytes its reply's owner recorded (closure, successor and
+    `record-seat` for every source type call it). One read gives both digests: the credential's `report_sha256` is the
+    report's raw bytes and nothing else; the owner's own digest may be of the raw bytes or of the provider-normalised text.
+    `required=False` (older sub-agent rows that logged no digest) leaves such a report unverified instead of refusing it."""
     owner = _owner_reply_digests(council_root, artifact)
     try:
-        report = Path(artifact["report"])
-        text_sha = hashlib.sha256(report.read_text(encoding="utf-8", errors="replace").encode("utf-8", "replace")).hexdigest()
-        file_sha = _sha(report)
+        raw = Path(artifact["report"]).read_bytes()
+        file_sha = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8", "replace").replace(chr(13) + chr(10), chr(10)).replace(chr(13), chr(10))
+        text_sha = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
     except (OSError, KeyError):
         text_sha = file_sha = ""
     if not owner:
-        return "owner recorded no digest for the raw reply"
-    if any(digest not in {file_sha, text_sha} for digest in owner) or artifact.get("report_sha256") not in {file_sha, text_sha}:
+        return "owner recorded no digest for the raw reply" if required else None
+    if any(digest not in {file_sha, text_sha} for digest in owner) or artifact.get("report_sha256") != file_sha:
         return "report digest differs from the owner's raw reply digest"
     return None
 
@@ -3437,12 +3604,14 @@ def _review_seats(run: Path, start: dict, admission_start: dict, rows: list, *, 
 
 
 def _review_attests(row: dict, schema: str, verdict: str, **claims) -> bool:
+    """The seat's consent is a field set of its formal return object (the first one the findings are read from), never of
+    some other JSON block in the report: an example quoted in the prose or a stray object is not a decision."""
     try:
-        objects = _report_json_objects(Path(str(row["report"])).read_text(encoding="utf-8", errors="replace"))
-    except OSError:
+        returns = _formal_returns(Path(str(row["report"])).read_text(encoding="utf-8", errors="replace"), row.get("dispatch_id"))
+    except (OSError, ValueError):
         return False
-    return any(obj.get("schema") == schema and obj.get("verdict") == verdict
-               and all(obj.get(key) == value for key, value in claims.items()) for obj in objects)
+    return bool(returns) and returns[0].get("schema") == schema and returns[0].get("verdict") == verdict and all(
+        returns[0].get(key) == value for key, value in claims.items())
 
 
 def _closure_reviews(run: Path, cwd: Path, start: dict, rows: list, *, snapshot: dict, snapshot_sha: str) -> list[dict]:
@@ -3824,8 +3993,8 @@ def _fixture_closure_seat(run: Path, project: Path, tag: str, source: str, famil
         evidence = project / f"{tag}-evidence.md"
         evidence.write_text(f"closure evidence {tag}\n", encoding="utf-8")
     report = project / f"{tag}-report.md"
-    report.write_text(f"closure review {tag}\n" + chr(96) * 3 + "json\n" + json.dumps(payload) + "\n" + chr(96) * 3 + "\n"
-                      + chr(96) * 3 + "json\n" + json.dumps({"findings": []}) + "\n" + chr(96) * 3 + "\n", encoding="utf-8")
+    report.write_text(f"closure review {tag}\n" + chr(96) * 3 + "json\n" + json.dumps({**payload, "findings": []}) + "\n" + chr(96) * 3 + "\n",
+                      encoding="utf-8")  # the consent lives in the formal return (the object that carries the findings)
     dispatch_id, reply_id, context_id, source_event = f"{tag}-dispatch", f"{tag}-reply", f"{tag}-context", f"{tag}-source"
     with (council / f"log.{tag}.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({"event_id": source_event, "arm": tag, "source": source, "command": "review",
@@ -9533,122 +9702,25 @@ def main(argv: list[str] | None = None) -> int:
                     print("[record-seat 拒絕] 只接受已建立 v2 的 run。", file=sys.stderr)
                     return 2
                 artifact_path = ns.artifact.resolve()
-                council_root = (ns.run.parent.parent / "run" / "council").resolve()
-                if council_root not in artifact_path.parents or not artifact_path.is_file():
-                    print("[record-seat 拒絕] runtime artifact 必須位於本專案 Council 記錄目錄。", file=sys.stderr)
+                verdict = _record_seat_admission(ns.run, start, led, authority, artifact_path)
+                if verdict["problem"]:
+                    print(f"[record-seat 拒絕] {verdict['problem']}", file=sys.stderr)
                     return 2
-                artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
-                if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
-                    print("[record-seat 拒絕] runtime artifact schema unknown。", file=sys.stderr)
-                    return 2
-                require_messages = artifact.get("seat_id") in {"chatgpt-web", "gemini-web"}
-                if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages, run=ns.run):
-                    print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
-                    return 2
-                if artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False:
-                    # 帳本只增不改：把一張非盲審的席位寫進去，它的硬問題會永遠擋住整個 run（2026-12-01 實測，SiC 隔離 run sic3）。
-                    # 所以在登記門口就拒絕、零寫入；補救是重派一席全新、沒看過他席結果的審查。
-                    print("[record-seat 拒絕] 席位非盲審或接觸過他席內容：不登記（零寫入）；請重派一席沒看過他席結果的審查。", file=sys.stderr)
-                    return 2
-                base_fields = ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id", "model_family",
-                          "model_evidence_level", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
-                          "completed_at", "causation_ids", "evidence_manifest", "evidence_manifest_sha256", "report",
-                          "report_sha256", "policy_digest", "round_policy_digest", "authorization", "resource_observation",
-                          "blind", "prior_seat_exposure", "unresolved_blocking_findings", "evidence_objects")
-                transport_fields = ("transport_evidence_objects", "transport_manifest", "transport_manifest_sha256",
-                                    "transport_request_sha256")
-                fields = (*base_fields, *transport_fields)
-                required_fields = base_fields if start.get("evidence_store") == "cas-v1" else base_fields[:-1]
-                if start.get("evidence_store") == "cas-v1" and str(artifact.get("source", "")).endswith("-web"):
-                    required_fields += transport_fields
-                missing = [key for key in required_fields if key not in artifact]
-                if missing or artifact.get("run_id") != start.get("run_id") or artifact.get("project_id") != start.get("project_id"):
-                    print("[record-seat 拒絕] artifact 缺欄或 project/run 身分不符：" + "、".join(missing), file=sys.stderr)
-                    return 2
-                if artifact.get("policy_digest") != start.get("policy_digest"):
-                    print("[record-seat 拒絕] artifact policy digest 與 start lock 不符。", file=sys.stderr)
-                    return 2
-                manifest = artifact["evidence_manifest"]
-                if not isinstance(manifest, dict) or not manifest:
-                    print("[record-seat 拒絕] evidence manifest 缺失。", file=sys.stderr)
-                    return 2
-                if start.get("evidence_store") == "cas-v1":
-                    objects = artifact.get("evidence_objects")
-                    by_source = {row.get("source_path"): row for row in objects if isinstance(row, dict)} if isinstance(objects, list) else {}
-                    if any((row := by_source.get(name)) is None or row.get("sha256") != digest
-                           or row.get("dispatch_id") != artifact.get("dispatch_id") or not _cas_verify(ns.run, row)
-                           for name, digest in manifest.items()):
-                        print("[record-seat 拒絕] 派席證據 CAS 快照缺漏、錯綁 dispatch 或雜湊不符。", file=sys.stderr)
-                        return 2
-                    if str(artifact.get("source", "")).endswith("-web"):
-                        transport = artifact.get("transport_evidence_objects")
-                        transport_manifest = artifact.get("transport_manifest")
-                        request = f"transport://{artifact['source']}/{artifact['dispatch_id']}/request"
-                        by_transport = {row.get("source_path"): row for row in transport if isinstance(row, dict)} if isinstance(transport, list) else {}
-                        if (not isinstance(transport_manifest, dict) or not transport
-                                or artifact.get("transport_manifest_sha256") != _v2_manifest_digest(transport_manifest)
-                                or not by_transport.get(request)
-                                or by_transport[request].get("sha256") != artifact.get("transport_request_sha256")
-                                or any((row := by_transport.get(name)) is None or row.get("sha256") != digest
-                                       or row.get("dispatch_id") != artifact.get("dispatch_id") or not _cas_verify(ns.run, row)
-                                       for name, digest in transport_manifest.items())):
-                            print("[record-seat 拒絕] Web transport body 或附件 CAS 缺漏、錯綁 dispatch 或雜湊不符。", file=sys.stderr)
-                            return 2
-                if problem := _v2_initial_input_problem(start, manifest):
-                    print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
-                    return 2
-                if _runtime_source_event(council_root, artifact) is None:
-                    print("[record-seat 拒絕] source_event_id 未連回相同派發／回程的 Council runtime log。", file=sys.stderr)
-                    return 2
-                if require_messages and (problem := _owner_report_problem(council_root, artifact)):
-                    print(f"[record-seat 拒絕] {problem}；帳本與 reservation 零寫入。", file=sys.stderr)
-                    return 2
-                prior = next((r for r in led if r.get("event") == "direct-seat" and r.get("kind") == artifact.get("kind")
-                              and r.get("dispatch_id") == artifact.get("dispatch_id")
-                              and r.get("runtime_artifact_sha256") == _sha(artifact_path)), None)
-                if prior and (authority.get("reservations", {}).get(artifact.get("dispatch_id")) or {}).get("state") in {
-                        "reserved", "send_uncertain"}:
+                artifact, prior, reservation = verdict["artifact"], verdict["prior"], verdict["reservation"]
+                if prior and (reservation or {}).get("state") in {"reserved", "send_uncertain"}:
                     # 同一份 artifact 的重試：帳本列已在（崩潰前已追加）而 reservation 尚未結清；補完結清，不重複追加。
-                    # reservation 已結清的重送仍照下方當重複拒絕。
+                    # reservation 已結清的重送仍照 _record_seat_admission 當重複拒絕。
                     _settle_seat(authority, {"dispatch_id": artifact.get("dispatch_id"), "kind": artifact.get("kind"),
                                              "event_id": prior["event_id"], "state": "recorded",
                                              "artifact_sha256": _sha(artifact_path),
                                              "report_sha256": artifact.get("report_sha256")}, _sha(ns.run / "ledger.jsonl"))
                     print(f"direct-seat 憑據早已在帳：{prior['event_id']}（重試只補完預派送結清）")
                     return 0
-                for key in ("dispatch_id", "reply_id", "context_id", "report_sha256"):
-                    if any(r.get(key) == artifact.get(key) and r.get("kind") == artifact.get("kind")
-                           for r in led if r.get("event") == "direct-seat"):
-                        print(f"[record-seat 拒絕] 重複 {key}：{artifact.get(key)}", file=sys.stderr)
-                        return 2
-                rec = {key: artifact[key] for key in fields if key in artifact}
+                rec = {key: artifact[key] for key in (*_SEAT_BASE_FIELDS, *_SEAT_TRANSPORT_FIELDS) if key in artifact}
                 rec.update(event="direct-seat", ts=_now(), ledger_schema=LEDGER_V2,
                            event_id=uuid.uuid4().hex, event_seq=max(r.get("event_seq", 0) for r in led) + 1,
                            observed_at=_now(), runtime_artifact=str(artifact_path),
                            runtime_artifact_sha256=_sha(artifact_path))
-                reservation = authority.setdefault("reservations", {}).get(artifact.get("dispatch_id"))
-                packet_digest = _seat_packet_digest(artifact)
-                same_dispatch_component = bool(reservation and reservation.get("state") == "recorded"
-                                                and any(row.get("event") == "direct-seat"
-                                                        and row.get("dispatch_id") == artifact.get("dispatch_id")
-                                                        and row.get("kind") != artifact.get("kind") for row in led))
-                if start.get("evidence_store") == "cas-v1" and (
-                        not reservation or reservation.get("state") not in {"reserved", "send_uncertain", "recorded"}
-                        or (not same_dispatch_component and not _ledger_prefix_ok(ns.run, reservation))
-                        or reservation.get("policy_digest") != start.get("policy_digest")
-                        or reservation.get("packet_sha256") != packet_digest):
-                    print("[record-seat 拒絕] 缺少或不匹配的預派送 reservation；帳本零寫入。", file=sys.stderr)
-                    return 2
-                effects = (reservation or {}).get("supplements", [])
-                if open_effects := [f"{e.get('effect_id')}#{e.get('attempt', 1)}:{e.get('state')}" for e in effects
-                                    if e.get("state") not in _EFFECT_TERMINAL]:
-                    print("[record-seat 拒絕] 補證送出效果未取得該補證回程 receipt（先 collect 對帳）："
-                          + "、".join(open_effects) + "；帳本零寫入。", file=sys.stderr)
-                    return 2
-                if (reservation or {}).get("transport_integrity") == "failed" or any(
-                        e.get("transport_integrity") == "failed" for e in effects):
-                    print("[record-seat 拒絕] 補證送出時暫存位元組被改動，該席不得登記；帳本零寫入。", file=sys.stderr)
-                    return 2
                 ns.run.mkdir(parents=True, exist_ok=True)
                 closure_seat = artifact.get("stage") == "closure"  # 關帳／後繼審查席：憑據有效但不入帳，帳本零寫入
                 post = {"dispatch_id": artifact.get("dispatch_id"), "kind": artifact.get("kind"), "event_id": rec["event_id"],
@@ -9742,6 +9814,9 @@ def main(argv: list[str] | None = None) -> int:
                         if (authority.get("lifecycle") != "CLOSED_INCOMPLETE"
                                 or authority.get("closure_receipt_sha256") != successor.get("predecessor_closure_sha256")):
                             print("[v2 successor 拒絕] shared Goal authority no longer matches the admitted predecessor.", file=sys.stderr)
+                            return 2
+                        if in_flight := _unsettled_reservations(authority):  # same predicate as closure: nobody may still be owed a reply
+                            print("[v2 successor 拒絕] 前批審查窗口仍有在途效果，先收件或結清再接手：" + "、".join(in_flight), file=sys.stderr)
                             return 2
                     live_paths = _v2_live_initial_paths(ns.run, initial_paths)
                     if live_paths:

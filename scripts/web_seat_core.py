@@ -171,13 +171,15 @@ def verify_transport(dispatch_id: str, objects: list[dict]) -> None:
 
 
 def transport_payload(objects: list[dict], source_path: str) -> str:
-    """Read the exact request body back from its verified CAS object; the provider is sent these bytes."""
+    """The exact request body: ONE read of its CAS object, digest-checked on that buffer, decoded from that same buffer,
+    so what is verified is what is delivered (a swap between a verify and a second read cannot reach the provider)."""
     import check_goal_ledger as ledger
     row = next((row for row in objects if row.get("source_path") == source_path), None)
     run_text = current_research_run()
-    if not row or not run_text or not ledger._cas_verify(Path(run_text).resolve(), row):
+    data = ledger._cas_object_bytes(Path(run_text).resolve(), row) if row and run_text else None
+    if data is None:
         raise ValueError(f"exact transport payload missing or corrupt: {source_path}")
-    return Path(row["object_path"]).read_bytes().decode("utf-8")
+    return data.decode("utf-8")
 
 
 def stage_transport(dispatch_id: str, objects: list[dict], attempt_key: str) -> dict[str, str]:
@@ -420,17 +422,25 @@ def mark_research_supplement(state: dict, effect: dict | None, outcome: str, *, 
                            receipt=receipt, reason=reason, integrity_failed=integrity_failed)
 
 
+RECEIPT_ABANDONED = "abandoned_by_operator"
+
+
 def receipt_research_supplement(state: dict, supplement: dict | None, provider: str, reply_sha256: str) -> str | None:
     """The reply that echoed this supplement id is the owner-observed receipt for its latest attempt.
 
     The receipt is written into owner state first (`pending_receipt`) and then pushed to the authority; a failed
-    push stays pending and is retried by `flush_pending_receipt`. Returns the failure text, or None when recorded."""
+    push stays pending and is retried by `flush_pending_receipt`. Three answers: None = receipt verified and recorded,
+    RECEIPT_ABANDONED = the operator abandoned this effect (the late reply is audit-only, never adopted), any other
+    text = still pending (the failure reason)."""
     if not supplement or not state.get("research_run"):
         return None
     state["pending_receipt"] = {"supplement_id": supplement["supplement_id"], "attempt": supplement.get("attempt", 1),
                                 "reply_sha256": reply_sha256, "provider": provider,
                                 "dispatch_id": state["request"]["dispatch_id"]}
-    return flush_pending_receipt(state)
+    why = flush_pending_receipt(state)
+    if why is None and (research_abandoned(state) or research_abandoned(state, supplement["supplement_id"])):
+        return RECEIPT_ABANDONED  # flush clears an abandoned receipt silently; a recorded receipt can never coexist with abandonment
+    return why
 
 
 ABANDON_HINT = ("研究批次 reservation 或補證嘗試無法再結清時，由操作者授權收掉："

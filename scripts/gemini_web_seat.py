@@ -683,9 +683,9 @@ def _hold_unattributable(cwd: Path, state: dict, did: str, problem: str, late: b
 
 
 def _pending(cwd: Path, state: dict, did: str, result: dict) -> tuple[dict, int]:
-    """Every "nothing of this generation to read yet" answer shares one deadline rule: past it the caller gets a terminal
+    """Every "nothing of this generation to read yet" answer shares one deadline rule: past it a research dispatch gets a terminal
     UNAVAILABLE. The unproven send is NOT settled either way (no inferred sent / not-sent); the operator exit is abandon-effect."""
-    if time.time() > state.get("deadline", 0):
+    if state.get("research_run") and time.time() > state.get("deadline", 0):  # non-research dispatches stay open: a late genuine reply is still COMPLETE
         return _finalize(cwd, state, "UNAVAILABLE", "timeout", result, 3)
     _save(cwd, state)
     return {"outcome": "PENDING", "dispatch_id": did}, 0
@@ -773,7 +773,14 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         # 傳輸身分（含本世代補證 ID）與報告資格分開：身分相符＝送達收據，即使報告之後因格式被判 INVALID。
         # 回顯本世代補證 ID 的回程＝該補證 attempt 的 receipt；寫不成就整輪留待，回覆仍在對話裡，下次重讀
         supplement = next((x for x in reversed(state.get("supplements") or []) if x.get("supplement_id") == sid), None)
-        if why_receipt := core.receipt_research_supplement(state, supplement, "gemini-web", reply_hash):
+        why_receipt = core.receipt_research_supplement(state, supplement, "gemini-web", reply_hash)
+        if why_receipt == core.RECEIPT_ABANDONED:  # the operator gave this effect up: the raw reply stays as audit, never adopted
+            for item in state.get("reply_hashes") or []:
+                if isinstance(item, dict) and item.get("sha256") == reply_hash:
+                    item["attributable"] = False
+            _save(cwd, state)
+            return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
+        if why_receipt:
             _save(cwd, state)
             return {"outcome": "PENDING", "dispatch_id": did, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     if attributable and state.get("send_uncertain"):  # 本派發自己的回覆已回來＝先前「送達未確認」已對帳完成
