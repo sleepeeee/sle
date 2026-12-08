@@ -746,7 +746,8 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
                        outcome=outcome, reviewer=_log_reviewer(st, resp),
                        **({"late": True} if (extra or {}).get("late") else {}))
     rec = recs[0]
-    if not cross and outcome != "COMPLETE" and st.get("replies"):
+    if not cross and outcome != "COMPLETE" and st.get("replies") and st["replies"][-1].get("attributable"):
+        # 只有可證明屬於本派發（dispatch_id 相符、補證世代回顯相符）的回覆才能結清；串錯／過期／無 JSON 的回覆一律留待
         if why_pending := _web_core.settle_finished_unrecorded(st, st["replies"][-1].get("sha256")):
             extra = {**(extra or {}), "goal_settlement_pending": why_pending}
     recs = (pre_rows or []) + recs  # 合併派發：本輪才完成、尚未寫 ok 列的 component 先寫（第一筆完成項不標 shared_row），再寫其餘項的終態列
@@ -1028,14 +1029,25 @@ def _prep(a: argparse.Namespace) -> dict:
     if a.dispatch_id.endswith((".request", ".lock", ".tmp")):
         raise SeatError("dispatch_id 不可以 .request／.lock／.tmp 結尾（會和暫存檔名混淆）")
     tail = ""
+    try:
+        digests = _web_core.input_digests(a)  # 每個輸入只讀這一次：內文、宣告的附件雜湊、CAS 與 transport 都用同一份位元組
+    except (OSError, ValueError) as exc:
+        raise SeatError(f"輸入檔無法讀取或 CAS 版本已變：{exc}")
     if a.context_file:
-        tail += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + _read_arg(a.context_file)
+        try:
+            raw_ctx = Path(a.context_file).read_bytes()
+            tail += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + raw_ctx.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:  # 打錯檔名是呼叫端的錯，不是席位故障，不該拖去降級
+            raise SeatError(f"讀不到參數檔 {a.context_file}：{exc}")
+        digests[str(Path(a.context_file).resolve())] = hashlib.sha256(raw_ctx).hexdigest()
     attach = _attachments(a)
     if attach:
-        req["attachments"] = [{"name": Path(f).name, "sha256": hashlib.sha256(Path(f).read_bytes()).hexdigest()} for f in attach[1:]]
+        req["attachments"] = [{"name": Path(f).name, "sha256": digests.get(f) or hashlib.sha256(Path(f).read_bytes()).hexdigest()}
+                              for f in attach[1:]]
     if a.inventory_file:
         tail += "\n\n" + _inv(a)
-    return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach}
+    return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach,
+            "input_digests": digests}
 
 
 def _mk_body(req: dict, tail: str) -> str:
@@ -1181,7 +1193,7 @@ def _rollback_successor(cwd: Path, xid: str, yid: str) -> None:
 def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     req, repo, warnings, attach = prep["req"], prep["repo"], prep["warnings"], prep["attach"]
-    input_digests = _web_core.input_digests(a)
+    input_digests = prep.get("input_digests") or _web_core.input_digests(a)
     transport_objects: list[dict] = []  # 接續會改組 body，所以等 body 定稿才擷取
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
@@ -1220,8 +1232,14 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
         _not_sent(cwd, st, "EVIDENCE_CHANGED_BEFORE_SEND")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    _web_core.reserve_research_dispatch(a.dispatch_id, "chatgpt-web", st["transport_evidence_objects"])
-    _web_core.settle_research_dispatch(a.dispatch_id, "send_uncertain")
+    try:  # 預檢帳本前綴仍成立才發出唯一的初次送出權；凍結／終驗／收尾之後一律拒絕
+        _web_core.reserve_and_claim_dispatch(a.dispatch_id, "chatgpt-web", st["transport_evidence_objects"])
+    except (OSError, ValueError) as exc:
+        _not_sent(cwd, st, "RESERVATION_REFUSED")
+        if xst:
+            _rollback_successor(cwd, a.continue_from, a.dispatch_id)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/request", str(msg))
     if staged:  # bridge 只讀 CAS 落出的唯讀副本
         attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
@@ -1364,6 +1382,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
     recovery_action_id = getattr(a, "recovery_action_id", None)
+    if st.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
+        why_receipt = _web_core.flush_pending_receipt(st)
+        save_state(cwd, st)
+        if why_receipt:
+            return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     if recovery_action_id:
         return _reconcile_recovery_collect(cwd, st, a, SEAT)
     _flush_log(cwd, st)  # 上次寫 log 前被中斷：補寫（以 ts 去重，冪等）
@@ -1523,14 +1546,17 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                 problems.append("supplement_id_not_echoed")
             else:
                 warnings.append("supplement_id_not_echoed")
-    trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
+    attributable = resp is not None and (not pend or resp.get("supplement_id") == pend["supplement_id"])
     if pend and resp is not None and resp.get("supplement_id") == pend["supplement_id"] and st.get("research_run"):
-        try:  # 回顯該補證 ID 的回程＝該補證 attempt 的 receipt；先結 authority 再推進 owner
-            _web_core.receipt_research_supplement(st, next(x for x in reversed(st["supplements"])
-                                                           if x.get("supplement_id") == pend["supplement_id"]),
-                                                  "chatgpt-web", st["replies"][-1]["sha256"])
-        except (OSError, ValueError, StopIteration) as exc:
-            warnings.append(f"goal_receipt_failed:{exc}")
+        # 回顯該補證 ID 的回程＝該補證 attempt 的 receipt；先結 authority 再推進 owner，寫不成就整輪留待（回覆仍在對話裡，下次重讀）
+        sup = next((x for x in reversed(st["supplements"]) if x.get("supplement_id") == pend["supplement_id"]), None)
+        why_receipt = _web_core.receipt_research_supplement(
+            st, sup, "chatgpt-web", hashlib.sha256(text.encode("utf-8", "replace")).hexdigest())
+        if why_receipt:
+            save_state(cwd, st)
+            return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
+    trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
+    st["replies"][-1]["attributable"] = attributable
     st["collected"].append(rid)
     st["send_uncertain"], st["pending"] = False, None
     if st.get("chain_bytes") is not None:  # 單調累計：收回的回覆也算（未知＝舊 state，維持未知）
@@ -1723,7 +1749,11 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             raise SeatError("cross_review 只能在獨立首輪 COMPLETE 之後開一次；不得在首輪完成前引入其他席位的意見")
     else:
         raise SeatError(f"不允許的 phase 轉移：{exp} → {a.phase}（只有 independent → cross_review 一個方向、一次）")
-    raw = _read_arg(a.evidence_file)
+    try:
+        raw_bytes = Path(a.evidence_file).read_bytes()
+        raw = raw_bytes.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:  # 打錯檔名是呼叫端的錯，不是席位故障
+        raise SeatError(f"讀不到參數檔 {a.evidence_file}：{exc}")
     attach = _attachments(a)
     why = None if gated else cooldown_gate()  # 先於寫訊息檔、pending、supplements 與 state 存檔：拒絕送出時不留下已補證的次數與意圖（--resend 路徑已在還原前過閘，不重複預約）
     if why:
@@ -1734,6 +1764,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
     input_digests = _web_core.input_digests(a)
+    input_digests[str(Path(a.evidence_file).resolve())] = hashlib.sha256(raw_bytes).hexdigest()  # 內文與宣告雜湊同一次讀取；來源之後變動由 capture_transport 擋下
     msg_obj["attachments"] = [{"name": Path(path).name, "sha256": digest} for path, digest in input_digests.items()]
     scope = ""
     if st["request"]["command"] == COMPOSITE:  # 合併派發：只要求指定的 component；其餘已收到或本次不處理
@@ -1748,12 +1779,15 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             + "\n\n請在回程 JSON 原值回顯 supplement_id。" + scope + "\n\n補充資料：\n" + raw)
     if a.inventory_file:
         body += "\n\n" + _inv(a)
-    if kind == "evidence":
-        _web_core.check_research_supplement(cwd, st, a, body, SeatError)
+    _web_core.check_research_supplement(cwd, st, a, body, SeatError, exposure=(kind == "evidence" and phase == "independent"))
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
     msg.write_text(body, encoding="utf-8", newline="\n")
-    with _web_core.gateway_dispatch_context(st.get("research_run")):
-        supplement_objects = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web", sid)
+    try:  # 讀進本文的位元組與宣告雜湊同一份；來源在 capture 時已變就整個不送（此時 state 與 authority 都還沒動）
+        with _web_core.gateway_dispatch_context(st.get("research_run")):
+            supplement_objects = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web", sid)
+    except (OSError, ValueError) as exc:
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider"}, 3
     # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
     if kind == "cross_review":
         st["independent_finished"] = fin

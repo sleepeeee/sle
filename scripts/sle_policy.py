@@ -578,6 +578,30 @@ def norm_command(c: str) -> str:
     return (c or "").replace("-", "_")
 
 
+HARD_PAUSE_STATUSES = ("pause", "blocked", "orphan_reap_failed")
+
+
+def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = False) -> dict[str, str]:
+    """One owner log's still-active hard brakes for one run, per command (component).
+
+    Only a later status=ok row for the same command in the SAME log clears it: the single derivation shared by
+    policy resolution and batch closure. split=True treats "a+b" as two components; commands=None keeps all."""
+    paused: dict[str, str] = {}
+    for row in rows:
+        if row.get("policy_run_id") != run_id:
+            continue
+        names = ({norm_command(part.strip()) for part in str(row.get("command") or "").split("+") if part.strip()}
+                 if split else {row.get("command")}) or {"unknown"}
+        for name in names:
+            if commands is not None and name not in commands:
+                continue
+            if row.get("status") in HARD_PAUSE_STATUSES:
+                paused[name] = row["status"]
+            elif row.get("status") == "ok":
+                paused.pop(name, None)
+    return paused
+
+
 def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, list[str]]:
     if not cwd or not run_id:
         return {}, []
@@ -607,16 +631,13 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
         if any(not isinstance(row, dict) for row in rows):
             hard_pauses.append(f"cli:{arm}:resource_log_invalid_row")
             continue
-        paused: dict = {}  # command -> 目前仍有效的硬煞車列：只有同 command 後續的成功（status=ok）才解除；其他事件（含失敗、dispatch_start）都蓋不掉
+        paused = active_hard_pauses(rows, run_id, commands)  # 只有同 log、同 command 後續的成功（status=ok）才解除
         failures: dict = {}  # command -> 該 command 自上次成功以來的失敗列（同 command 後續 status=ok 就清掉）
         for r in rows:
             if r.get("policy_run_id") != run_id or r.get("command") not in commands:
                 continue
             status = r.get("status")
-            if status in ("pause", "blocked", "orphan_reap_failed"):
-                paused[r["command"]] = status
-            elif status == "ok":
-                paused.pop(r["command"], None)
+            if status == "ok":
                 failures.pop(r["command"], None)
             elif status in ("unavailable", "transport_fail", "rate_limit", "silent"):
                 failures.setdefault(r["command"], []).append(r)
@@ -660,19 +681,7 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
         if any(not isinstance(row, dict) for row in rows):
             hard_pauses.append(f"web:{provider}:resource_log_invalid_row")
             continue
-        paused: dict[str, str] = {}
-        for row in rows:
-            row_commands = {norm_command(part.strip()) for part in str(row.get("command") or "").split("+")
-                            if part.strip()}
-            matching_commands = [command for command in commands if command in row_commands]
-            if row.get("policy_run_id") != run_id or not matching_commands:
-                continue
-            status = row.get("status")
-            for command in matching_commands:
-                if status in ("pause", "blocked", "orphan_reap_failed"):
-                    paused[command] = status
-                elif status == "ok":
-                    paused.pop(command, None)
+        paused = active_hard_pauses(rows, run_id, commands, split=True)
         hard_pauses.extend(f"web:{provider}:{status}" for status in paused.values())
     return recent, hard_pauses
 

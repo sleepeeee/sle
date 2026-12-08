@@ -29,30 +29,43 @@ _gateway_dispatch = threading.local()
 
 
 @contextmanager
-def gateway_dispatch_context(research_run: str | None = None):
-    """Mark only the in-process provider call made by the policy gateway."""
+def gateway_dispatch_context(research_run: str | None = None, ledger_anchor: dict | None = None):
+    """Mark only the in-process provider call made by the policy gateway.
+
+    `ledger_anchor` ({"sha256", "lines"}) is the ledger prefix that passed Direct Seat preflight; the initial
+    reservation binds to it, so a freeze/final-check between preflight and send refuses the send."""
     previous = getattr(_gateway_dispatch, "active", False)
     previous_run = current_research_run()
+    previous_anchor = getattr(_gateway_dispatch, "ledger_anchor", None)
     _gateway_dispatch.active = True
     _gateway_dispatch.research_run = research_run
+    _gateway_dispatch.ledger_anchor = ledger_anchor if research_run else None
     try:
         yield
     finally:
         _gateway_dispatch.active = previous
         _gateway_dispatch.research_run = previous_run
+        _gateway_dispatch.ledger_anchor = previous_anchor
 
 
 def current_research_run() -> str | None:
     return getattr(_gateway_dispatch, "research_run", None)
 
 
-def check_research_supplement(cwd: Path, state: dict, a, message: str, error_type: type[Exception]) -> None:
+def current_ledger_anchor() -> dict | None:
+    return getattr(_gateway_dispatch, "ledger_anchor", None)
+
+
+def check_research_supplement(cwd: Path, state: dict, a, message: str, error_type: type[Exception],
+                              exposure: bool = True) -> None:
+    """Policy, hard-brake and input-version checks for every research follow-up; `exposure` (blind-seat leak check
+    against other seats' reports) applies only to independent-phase evidence, never to a cross_review."""
     if not (run := state.get("research_run")):
         return
     from direct_seat import check_web_supplement
 
     try:
-        check_web_supplement(cwd, Path(run), state, input_digests(a), message)
+        check_web_supplement(cwd, Path(run), state, input_digests(a), message, exposure=exposure)
     except SystemExit as exc:
         raise error_type(str(exc)) from exc
 
@@ -223,9 +236,41 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
     packet_row = {"evidence_manifest": evidence_manifest, "evidence_objects": evidence_objects,
                   "transport_manifest": transport_manifest, "transport_evidence_objects": objects,
                   "transport_request_sha256": request["sha256"]}
-    ledger.reserve_dispatch(run, dispatch_id=dispatch_id, ledger_sha256=ledger._sha(run / "ledger.jsonl"),
+    anchor = current_ledger_anchor()
+    ledger.reserve_dispatch(run, dispatch_id=dispatch_id,
+                           ledger_sha256=anchor["sha256"] if anchor else ledger._sha(run / "ledger.jsonl"),
                            policy_digest=start["policy_digest"],
-                           packet_sha256=ledger._seat_packet_digest(packet_row))
+                           packet_sha256=ledger._seat_packet_digest(packet_row),
+                           ledger_lines=anchor["lines"] if anchor else None)
+
+
+def claim_research_dispatch_send(dispatch_id: str) -> None:
+    """The initial send token: refuses unless the preflight ledger prefix, lifecycle and generation still hold."""
+    run_text = current_research_run()
+    if run_text:
+        import check_goal_ledger as ledger
+        ledger.claim_dispatch_send(Path(run_text).resolve(), dispatch_id=dispatch_id)
+
+
+def reserve_and_claim_dispatch(dispatch_id: str, provider: str, objects: list[dict]) -> None:
+    """Reserve then claim the initial send; a refusal raises (OSError/ValueError) and nothing is sent.
+
+    A reservation that was admitted but whose claim was refused is settled `not_sent`, so it cannot block closure."""
+    reserve_research_dispatch(dispatch_id, provider, objects)
+    try:
+        claim_research_dispatch_send(dispatch_id)
+    except (OSError, ValueError):
+        run_text = current_research_run()
+        if run_text:
+            import check_goal_ledger as ledger
+            try:
+                with ledger._ledger_lock(Path(run_text).resolve(), allow_closing=True) as authority:
+                    still_reserved = (authority.get("reservations", {}).get(dispatch_id) or {}).get("state") == "reserved"
+                if still_reserved:
+                    settle_research_dispatch(dispatch_id, "not_sent")
+            except (OSError, ValueError):
+                pass
+        raise
 
 
 def _supplement_packet(run: Path, state: dict, provider: str, skip: str, extra: list[dict]) -> dict:
@@ -245,7 +290,10 @@ def _supplement_packet(run: Path, state: dict, provider: str, skip: str, extra: 
         if row.get("supplement_id") != skip:
             transport_objects.extend(row.get("transport_evidence_objects") or [])
     transport_objects.extend(extra)
-    known = {(row.get("source_path"), row.get("sha256")) for row in evidence_objects if isinstance(row, dict)}
+    # Production attaches the packet's own CAS objects, so a transport row's source_path is the packet object's
+    # object_path: that is the same object, never a new supplement. Equal bytes under another logical source stay.
+    known = {(row.get(field), row.get("sha256")) for row in evidence_objects if isinstance(row, dict)
+             for field in ("source_path", "object_path")}
     for row in transport_objects:
         key = (row.get("source_path"), row.get("sha256")) if isinstance(row, dict) else None
         if key and not str(key[0] or "").startswith("transport://") and key not in known:
@@ -322,14 +370,32 @@ def mark_research_supplement(state: dict, effect: dict | None, outcome: str, *, 
                            receipt=receipt, reason=reason, integrity_failed=integrity_failed)
 
 
-def receipt_research_supplement(state: dict, supplement: dict | None, provider: str, reply_sha256: str) -> None:
-    """The reply that echoed this supplement id is the owner-observed receipt for its latest attempt."""
+def receipt_research_supplement(state: dict, supplement: dict | None, provider: str, reply_sha256: str) -> str | None:
+    """The reply that echoed this supplement id is the owner-observed receipt for its latest attempt.
+
+    The receipt is written into owner state first (`pending_receipt`) and then pushed to the authority; a failed
+    push stays pending and is retried by `flush_pending_receipt`. Returns the failure text, or None when recorded."""
     if not supplement or not state.get("research_run"):
-        return
-    effect = {"effect_id": supplement["supplement_id"], "attempt": supplement.get("attempt", 1)}
-    mark_research_supplement(state, effect, "receipt_verified",
-                             receipt={"supplement_id": supplement["supplement_id"], "reply_sha256": reply_sha256,
-                                      "provider": provider, "dispatch_id": state["request"]["dispatch_id"]})
+        return None
+    state["pending_receipt"] = {"supplement_id": supplement["supplement_id"], "attempt": supplement.get("attempt", 1),
+                                "reply_sha256": reply_sha256, "provider": provider,
+                                "dispatch_id": state["request"]["dispatch_id"]}
+    return flush_pending_receipt(state)
+
+
+def flush_pending_receipt(state: dict) -> str | None:
+    """Idempotently push a persisted receipt to the Goal authority; returns an error text while it is still pending."""
+    pending = state.get("pending_receipt")
+    if not pending or not state.get("research_run"):
+        return None
+    try:
+        mark_research_supplement(state, {"effect_id": pending["supplement_id"], "attempt": pending.get("attempt", 1)},
+                                 "receipt_verified",
+                                 receipt={key: pending[key] for key in ("supplement_id", "reply_sha256", "provider", "dispatch_id")})
+    except (OSError, ValueError, KeyError) as exc:
+        return str(exc)
+    state["pending_receipt"] = None
+    return None
 
 
 def rollback_research_supplement(state: dict, supplement_id: str, effect_sha256: str, reason: str | None = None) -> None:

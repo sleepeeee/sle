@@ -164,6 +164,40 @@ def _ledger_lock_path(run: Path, goal_id: str | None = None) -> Path:
     return lock_root / f"{lock_key}.lock"
 
 
+class _Authority(dict):
+    """Goal authority state plus the file it persists to (the path is never serialised)."""
+    state_path: Path
+
+    def persist(self) -> None:
+        temporary = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(self, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, self.state_path)
+
+
+def _recover_interrupted_append(ledger_path: Path, authority: dict, current: str | None) -> bool:
+    """Adopt a ledger whose only difference from the authority is one fully matching, intended append.
+
+    The intent (written before the append) pins prefix digest/size, tail digest/size, event id and the
+    post-append digest; anything short of an exact match (torn tail, other writer, rewritten prefix) stays stale."""
+    intent = authority.get("append_intent")
+    if not isinstance(intent, dict) or current is None or not ledger_path.is_file():
+        return False
+    try:
+        raw = ledger_path.read_bytes()
+        size, tail_len = int(intent["base_size"]), int(intent["tail_len"])
+        tail = raw[size:]
+        ok = (len(raw) == size + tail_len and (hashlib.sha256(raw[:size]).hexdigest() if size else None) == intent["base_sha256"]
+              == authority.get("ledger_sha256") and hashlib.sha256(tail).hexdigest() == intent["tail_sha256"]
+              and hashlib.sha256(raw).hexdigest() == intent["expected_sha256"] == current
+              and str(intent["event_id"]).encode() in tail)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    if ok:
+        authority["ledger_sha256"] = current
+        authority.pop("append_intent", None)
+    return ok
+
+
 @contextmanager
 def _ledger_lock(run: Path, *, allow_closing: bool = False, goal_id: str | None = None):
     """Lock ledger read/append transactions; a damaged or unavailable lock fails closed."""
@@ -197,42 +231,60 @@ def _ledger_lock(run: Path, *, allow_closing: bool = False, goal_id: str | None 
             raise OSError("ledger lock timeout")
         ledger_path = run / "ledger.jsonl"
         current = _sha(ledger_path) if ledger_path.is_file() else None
-        authority = {"schema": "sle-goal-lock-state/v1", "ledger_sha256": current,
-                     "lifecycle": "ACTIVE", "generation": 0, "reservations": {}}
+        authority = _Authority({"schema": "sle-goal-lock-state/v1", "ledger_sha256": current,
+                                "lifecycle": "ACTIVE", "generation": 0, "reservations": {}})
+        authority.state_path = state_path
+        loaded = None
         if state_path.is_file():
             saved = json.loads(state_path.read_text(encoding="utf-8"))
             if not isinstance(saved, dict) or saved.get("schema") != "sle-goal-lock-state/v1":
                 raise OSError(f"Goal authority state malformed: {state_path}")
             authority.update(saved)
+            loaded = json.dumps(authority, ensure_ascii=False, sort_keys=True)
             if authority.get("ledger_sha256") != current and not (
-                    allow_closing and current is None and authority.get("lifecycle") == "CLOSED_INCOMPLETE"):
+                    allow_closing and current is None and authority.get("lifecycle") == "CLOSED_INCOMPLETE"
+                    ) and not _recover_interrupted_append(ledger_path, authority, current):
                 raise OSError(f"stale worktree ledger at {ledger_path}; authority={state_path}; shared={authority.get('ledger_sha256')} local={current}")
         if authority.get("lifecycle") in {"CLOSING", "CLOSED_INCOMPLETE", "HARD_PAUSE"} and not allow_closing:
             raise OSError(f"Goal authority is fenced: {authority.get('lifecycle')} generation={authority.get('generation')}")
         entered = True
         yield authority
     finally:
-        if entered:
-            ledger_path = run / "ledger.jsonl"
-            current = _sha(ledger_path) if ledger_path.is_file() else None
-            temporary = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
-            authority["ledger_sha256"] = current
-            temporary.write_text(json.dumps(authority, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-            os.replace(temporary, state_path)
-        if locked:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        try:
+            if entered:
+                ledger_path = run / "ledger.jsonl"
+                current = _sha(ledger_path) if ledger_path.is_file() else None
+                # A caller that never had a ledger of its own (a rejected successor start) must not move the shared anchor.
+                if current is not None:
+                    authority["ledger_sha256"] = current
+                    if authority.get("append_intent", {}).get("expected_sha256") == current:
+                        authority.pop("append_intent", None)
+                if loaded is None or json.dumps(authority, ensure_ascii=False, sort_keys=True) != loaded:
+                    authority.persist()
+        finally:  # a failed persist must still release the Goal lock
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
 
-def _append_unlocked(run: Path, rec: dict) -> None:
-    with (run / "ledger.jsonl").open("a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+def _append_unlocked(run: Path, rec: dict, authority: "_Authority | None" = None) -> None:
+    path = run / "ledger.jsonl"
+    tail = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    if authority is not None:  # durable intent first: a crash before the lock's final persist stays recoverable
+        base = path.read_bytes() if path.is_file() else b""
+        authority["append_intent"] = {"base_sha256": hashlib.sha256(base).hexdigest() if base else None,
+                                      "base_size": len(base), "tail_sha256": hashlib.sha256(tail).hexdigest(),
+                                      "tail_len": len(tail), "expected_sha256": hashlib.sha256(base + tail).hexdigest(),
+                                      "event_id": rec.get("event_id") or rec.get("event", "")}
+        authority.persist()
+    with path.open("ab") as f:
+        f.write(tail)
 
 
 def _v2_manifest_digest(manifest: dict) -> str:
@@ -795,8 +847,8 @@ def _v2_event_header(rec: dict, last_seq: int, event_ids: set[str]) -> None:
 
 def _append(run: Path, rec: dict) -> None:
     run.mkdir(parents=True, exist_ok=True)
-    with _ledger_lock(run):
-        _append_unlocked(run, rec)
+    with _ledger_lock(run) as authority:
+        _append_unlocked(run, rec, authority)
 
 
 _DISPATCH_TERMINAL = {"not_sent", "recorded", "finished_unrecorded"}
@@ -828,13 +880,20 @@ def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
 
 
 def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
-                     policy_digest: str, packet_sha256: str) -> dict:
-    """Persist an idempotent reservation before any external provider call."""
+                     policy_digest: str, packet_sha256: str, ledger_lines: int | None = None) -> dict:
+    """Persist an idempotent reservation before any external provider call.
+
+    With `ledger_lines` the reservation binds the preflight prefix (first N lines hash to `ledger_sha256`) and
+    tolerates only later direct-seat appends; without it the whole ledger must still match exactly."""
     if not dispatch_id or not all(_SHA256.fullmatch(str(x or "")) for x in (ledger_sha256, policy_digest, packet_sha256)):
         raise ValueError("reservation requires dispatch id and valid ledger/policy/packet SHA-256 values")
     with _ledger_lock(run) as authority:
-        if _sha(run / "ledger.jsonl") != ledger_sha256:
-            raise ValueError("ledger changed after preflight; recalculate before dispatch")
+        if ledger_lines is None:
+            if _sha(run / "ledger.jsonl") != ledger_sha256:
+                raise ValueError("ledger changed after preflight; recalculate before dispatch")
+        elif not isinstance(ledger_lines, int) or not _ledger_prefix_ok(
+                run, {"ledger_sha256": ledger_sha256, "ledger_lines": ledger_lines}):
+            raise ValueError("ledger changed qualification after preflight; recalculate before dispatch")
         rows = authority.setdefault("reservations", {})
         existing = rows.get(dispatch_id)
         identity = {"dispatch_id": dispatch_id, "ledger_sha256": ledger_sha256,
@@ -851,10 +910,27 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
             if existing.get("state") not in {"reserved", "recorded"}:
                 raise ValueError(f"dispatch reservation already settled: {existing.get('state')}")
             return existing
-        lines = len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
+        lines = ledger_lines if ledger_lines is not None else len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
         reservation = {**identity, "ledger_lines": lines, "state": "reserved", "components": [], "created_at": _now()}
         rows[dispatch_id] = reservation
         return reservation
+
+
+def claim_dispatch_send(run: Path, *, dispatch_id: str) -> dict:
+    """The initial-send token: reserved -> send_uncertain exactly once, under the Goal lock, right before the provider call.
+
+    Refused when a freeze/final-check/closing invalidated the reservation after preflight (parallel seats' direct-seat
+    appends do not). An already-claimed or settled dispatch never gets a second send."""
+    with _ledger_lock(run) as authority:
+        reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+        if not reservation:
+            raise ValueError("dispatch reservation missing")
+        if (not _ledger_prefix_ok(run, reservation) or reservation.get("generation", 0) != authority.get("generation", 0)):
+            raise ValueError("dispatch reservation no longer admits a send (ledger or generation changed)")
+        if reservation.get("state") != "reserved":
+            raise ValueError(f"initial send already claimed or settled: {reservation.get('state')}")
+        reservation.update(state="send_uncertain", send_claimed_at=_now())
+        return dict(reservation)
 
 
 def _supplement_attempt(authority: dict, dispatch_id: str, effect_id: str, attempt: int) -> tuple[dict, dict]:
@@ -1039,10 +1115,12 @@ def begin_closing(run: Path, *, resume: bool = False) -> int:
 
 
 def _finish_closing(run: Path, generation: int, receipt_sha256: str, *, receipt_path: Path | None = None,
-                    ledger_sha256: str | None = None, proof_sha256: str | None = None) -> None:
+                    ledger_sha256: str | None = None, proof_sha256: str | None = None, verify=None) -> None:
     with _ledger_lock(run, allow_closing=True) as authority:
         if authority.get("lifecycle") != "CLOSING" or authority.get("generation") != generation:
             raise ValueError("stale closure controller generation")
+        if verify is not None:
+            verify()  # last check under the Goal lock, immediately before the terminal state is written
         active = [key for key, row in authority.get("reservations", {}).items()
                   if row.get("state") not in _DISPATCH_TERMINAL
                   or any(e.get("state") not in _EFFECT_TERMINAL for e in row.get("supplements", []))]
@@ -2535,7 +2613,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
     freeze_ambiguous = len(freezes) > 1
     admission_fresh = admission_observation["status"] == "OBSERVED_FRESH"
     final = min(finals, key=lambda row: _ts(row["ts"])) if finals else None
-    stage_gaps = []
+    stage_gaps, irreparable = [], []
     if v2:
         stage_gaps = [
             {"stage": "design", "observed_qualified_seats_by_kind":
@@ -2606,6 +2684,17 @@ def gap_plan(run: Path, cwd: Path) -> dict:
             "close": {row["event_id"] for row in records if row.get("event") == "direct-seat" and row.get("stage") == "close"},
             "final-check": {row["event_id"] for row in records if row.get("event") == "final-check"},
         }
+        # LOCAL_UNRECOVERABLE needs a concrete blocker of a gate that is already closed by causality (the freeze or the
+        # first final-check), so no later legal seat can repair it. A stage that merely awaits input stays recoverable.
+        if freeze_ambiguous:
+            irreparable.append({"stage": "design", "blocker": "多筆首次 freeze，階段與因果錨點不唯一"})
+        elif freeze_exists:
+            irreparable.extend({"stage": "design", "blocker": b} for b in gate_blockers
+                               if "第一關" in b or b.startswith(("freeze CAS object", "freeze 後才", "v2 freeze 未連結")))
+        if final and not freeze_ambiguous:
+            irreparable.extend({"stage": gap["stage"], "blocker": b} for gap in stage_gaps[1:]
+                               if gap["status"] == "CLOSED_BY_FINAL_CHECK"
+                               for b in gap["blockers"] if not b.startswith("v2 final-check 交付物"))
         shared_reasons = [reason for reason in gate_blockers
                           if reason.startswith("v2 start") or "initial evidence" in reason
                           or "initial-evidence" in reason or "首次 freeze" in reason
@@ -2688,6 +2777,9 @@ def gap_plan(run: Path, cwd: Path) -> dict:
     owner_scan = _scan_owner_effects(run, cwd, start.get("run_id")) if start else {
         "complete": False, "files": [], "issues": ["v2 start missing"], "hard_pauses": [],
         "unsettled_dispatches": [], "sha256": None}
+    evidence_recovery.extend({"status": "LEGACY_SUPPLEMENT_UNVERIFIED", "effect": key,
+                              "recovery": "rebuild the per-supplement receipt from the owner's raw reply; never rewrite the old row"}
+                             for key in owner_scan.get("legacy_unverified", []))
     legal_side_effects = [row for row in actions if row.get("side_effect")]
     hard_pause = bool(owner_scan["hard_pauses"] or owner_scan["unsettled_dispatches"]
                       or any("授權" in x or "budget" in x.casefold() for x in gate_blockers))
@@ -2695,8 +2787,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
         failure_class = "HARD_PAUSE"
     elif legal_side_effects:
         failure_class = "RECOVERABLE"
-    elif (not ok and owner_scan["complete"] and not owner_scan["issues"] and freeze
-          and any(gap.get("status") == "CLOSED_BY_FREEZE" for gap in stage_gaps)):
+    elif not ok and owner_scan["complete"] and not owner_scan["issues"] and irreparable:
         failure_class = "LOCAL_UNRECOVERABLE"
     else:
         failure_class = "RECOVERABLE" if ok else "UNKNOWN"
@@ -2715,6 +2806,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
         "owner_scan_sha256": owner_scan["sha256"],
         "closure": "FORMAL_GAPS" if exploratory_only else "UNKNOWN" if not ok else "CLOSED",
         "failure_class": failure_class,
+        "irreparable_blockers": irreparable,
         "affected_scope": ([gap["stage"] for gap in stage_gaps if gap.get("status") not in {"CLOSED_BY_FINAL_CHECK", "CLOSED_BY_FREEZE"}]
                            or (["batch"] if not ok else [])),
         "next_legal_operations": [{"owner": row.get("owner"), "type": row.get("type"), "argv": row.get("argv"),
@@ -2732,35 +2824,59 @@ GHOST = {"has" + "_verdict": True, "has" + "_evidence": True, "pass" + "ed": Tru
          "unment" + "ioned": [], "verdict": "CONDITIONAL", "questions": [1]}
 
 
-def _scan_owner_effects(run: Path, cwd: Path, run_id: str) -> dict:
-    """Hash and reconcile the existing Council/Web owner records for this locked run."""
+def _valid_supplement_receipt(effect: dict) -> bool:
+    receipt = effect.get("receipt")
+    return (isinstance(receipt, dict) and receipt.get("supplement_id") == effect.get("effect_id")
+            and bool(_SHA256.fullmatch(str(receipt.get("reply_sha256", "")))))
+
+
+def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | set = frozenset()) -> dict:
+    """Hash and reconcile the existing Council/Web owner records for this locked run.
+
+    `allowed` are dispatch ids of the closure reviews themselves: their own rows and reservations are not
+    substantive owner state. `sha256` hashes every file (audit); `state_sha256` hashes only the substantive state
+    (what closure binds), so unrelated runs' log activity and the review events never invalidate a snapshot."""
+    import sle_policy
     council = cwd / ".rsx" / "run" / "council"
     if not council.is_dir():
         return {"complete": False, "issues": ["Council owner directory missing"], "files": [],
-                "hard_pauses": [], "unsettled_dispatches": [], "sha256": None}
-    files, issues, pauses, unsettled = [], [], {}, {}
+                "hard_pauses": [], "unsettled_dispatches": [], "legacy_unverified": [], "sha256": None,
+                "state_sha256": None}
+    files, issues, pauses, unsettled, legacy = [], [], [], {}, []
     authority_path = _ledger_lock_path(run).with_suffix(".json")
-    reservations = {}
+    reservations, authority_ledger = {}, None
     try:
         authority = json.loads(authority_path.read_text(encoding="utf-8"))
-        if authority.get("ledger_sha256") != _sha(run / "ledger.jsonl"):
+        authority_ledger = authority.get("ledger_sha256")
+        if authority_ledger != _sha(run / "ledger.jsonl"):
             issues.append("Goal authority ledger digest is stale")
         reservations = authority.get("reservations", {})
-        authority_digest = hashlib.sha256(json.dumps({"ledger_sha256": authority.get("ledger_sha256"),
+        authority_digest = hashlib.sha256(json.dumps({"ledger_sha256": authority_ledger,
                                                        "reservations": reservations}, sort_keys=True,
                                                       separators=(",", ":")).encode()).hexdigest()
         files.append({"path": str(authority_path.resolve()), "sha256": authority_digest})
     except (OSError, ValueError, TypeError, AttributeError):
         issues.append("Goal authority state missing or unreadable")
         reservations = {}
+    reservation_states = {}
     for dispatch_id, reservation in reservations.items():
+        if dispatch_id in allowed:
+            continue
+        reservation_states[dispatch_id] = reservation.get("state")
         if reservation.get("state") not in _DISPATCH_TERMINAL:
             unsettled[f"reservation:{dispatch_id}"] = {"status": reservation.get("state"), "owner_log": "goal-authority"}
+        for effect in reservation.get("supplements", []):
+            # Receipt semantics are versioned by shape: only per-supplement receipts bound to the supplement id and a
+            # reply digest verify an effect. Rows the pre-lifecycle code marked recorded stay blocking, unrewritten.
+            if effect.get("state") in {"recorded", "receipt_verified"} and not _valid_supplement_receipt(effect):
+                key = f"supplement:{dispatch_id}:{effect.get('effect_id')}#{effect.get('attempt', 1)}"
+                legacy.append(key)
+                unsettled[key] = {"status": "legacy_unverified", "owner_log": "goal-authority"}
     paths = sorted(council.glob("log*.jsonl")) + sorted((council / "web").glob("*.json"))
     for path in paths:
         try:
             raw = path.read_bytes()
-            files.append({"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest()})
+            files.append({"path": str(path.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)})
             if path.suffix == ".jsonl":
                 rows = []
                 for line_no, line in enumerate(raw.decode("utf-8").splitlines(), 1):
@@ -2775,16 +2891,15 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str) -> dict:
                         issues.append(f"non-object owner log row {path.name}:{line_no}")
                         continue
                     rows.append(row)
+                # per owner log, per component: the same derivation sle_policy uses for dispatch gating
+                for scope, owner_run in (("run", run_id), ("unbound", None)):
+                    for command, status in sle_policy.active_hard_pauses(rows, owner_run, split=True).items():
+                        pauses.append({"owner_log": path.name, "command": command, "status": status, "scope": scope})
                 for row in rows:
-                    if row.get("policy_run_id") != run_id and not (
-                            not row.get("policy_run_id") and row.get("status") in {"pause", "blocked", "orphan_reap_failed"}):
+                    if row.get("policy_run_id") != run_id:
                         continue
-                    command, dispatch_id, status = row.get("command") or "unknown", row.get("dispatch_id"), row.get("status")
-                    if status in {"pause", "blocked", "orphan_reap_failed"}:
-                        pauses[command] = {"owner_log": path.name, "status": status, "dispatch_id": dispatch_id}
-                    elif status == "ok":
-                        pauses.pop(command, None)
-                    if dispatch_id:
+                    dispatch_id, status = row.get("dispatch_id"), row.get("status")
+                    if dispatch_id and dispatch_id not in allowed:
                         if status in {"dispatch_start", "pending", "need_evidence"}:
                             unsettled[dispatch_id] = {"owner_log": path.name, "status": status}
                         else:
@@ -2796,68 +2911,167 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str) -> dict:
                     continue
                 belongs = state.get("research_run") and Path(state["research_run"]).resolve() == run.resolve()
                 belongs = belongs or (state.get("request") or {}).get("change") == run.name
-                if belongs and any(state.get(key) for key in ("ack_pending", "send_uncertain", "settlement_pending")):
+                if (belongs and path.stem not in allowed
+                        and any(state.get(key) for key in ("ack_pending", "send_uncertain", "settlement_pending"))):
                     unsettled[f"web:{path.stem}"] = {"owner_log": path.name, "status": "external-effect-pending"}
         except (OSError, UnicodeError, ValueError, TypeError) as exc:
             issues.append(f"owner state unreadable {path.name}: {exc}")
+    pauses.sort(key=lambda row: (row["owner_log"], row["command"], row["scope"]))
     snapshot = {"files": sorted(files, key=lambda row: row["path"]), "issues": issues,
-                "hard_pauses": list(pauses.values()), "unsettled_dispatches": unsettled}
+                "hard_pauses": pauses, "unsettled_dispatches": unsettled}
     digest = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"complete": not issues, **snapshot, "sha256": digest}
+    state = {"ledger_sha256": authority_ledger, "reservations": reservation_states, "issues": issues,
+             "hard_pauses": pauses, "unsettled": sorted(unsettled)}
+    state_digest = hashlib.sha256(json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"complete": not issues, **snapshot, "legacy_unverified": legacy, "sha256": digest, "state_sha256": state_digest}
 
 
-def _closure_reviews(run: Path, cwd: Path, start: dict, rows: list, *, ledger_sha: str,
-                     owner_scan_sha: str, gap_plan_sha: str) -> list[dict]:
-    council_root = (run.parent.parent / "run" / "council").resolve()
-    if not isinstance(rows, list) or len(rows) < 2:
-        raise ValueError("two policy-qualified closure review artifacts are required")
-    reviewers, contexts, families, verified = set(), set(), set(), []
+def _canon_sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _stable_plan_sha(plan: dict) -> str:
+    """The part of a gap plan a closure decision depends on; excludes owner-file hashes that move with every log append."""
+    return _canon_sha({key: plan.get(key) for key in ("schema", "formal_status", "failure_class", "blockers",
+                                                      "irreparable_blockers", "next_legal_operations")})
+
+
+def closure_snapshot(run: Path, cwd: Path) -> dict:
+    """Fix the batch's substantive owner state BEFORE any closure review is dispatched.
+
+    Reviews bind this snapshot's digest, so they never need a hash that includes their own completion events."""
+    start = next((row for row in _ledger(run) if row.get("event") == "start" and row.get("ledger_schema") == LEDGER_V2), None)
+    if not start:
+        raise ValueError("only v2 goal batches can be closed")
+    try:
+        authority = json.loads(_ledger_lock_path(run, start.get("goal_id", start.get("run_id"))).with_suffix(".json")
+                               .read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("Goal authority state missing or unreadable") from exc
+    if authority.get("lifecycle", "ACTIVE") != "ACTIVE":
+        raise ValueError(f"closure snapshot must be taken while the Goal is ACTIVE, not {authority.get('lifecycle')}")
+    plan = gap_plan(run, cwd)
+    if plan.get("formal_status") == "PASS" or plan.get("failure_class") != "LOCAL_UNRECOVERABLE" or plan.get("next_legal_operations"):
+        raise ValueError(f"batch is not mechanically LOCAL_UNRECOVERABLE with no legal operation: {plan.get('failure_class')}")
+    scan = _scan_owner_effects(run, cwd, start["run_id"])
+    if not scan["complete"] or scan["hard_pauses"] or scan["unsettled_dispatches"]:
+        raise ValueError("owner scan incomplete, paused, or unsettled; batch cannot close")
+    snapshot = {"schema": "sle-batch-closure-snapshot/v1", "run": str(run.resolve()), "run_id": start["run_id"],
+                "goal_id": start.get("goal_id", start["run_id"]), "project_id": start.get("project_id"),
+                "policy_digest": start.get("policy_digest"), "ledger_sha256": _sha(run / "ledger.jsonl"),
+                "gap_plan_sha256": _stable_plan_sha(plan), "owner_state_sha256": scan["state_sha256"],
+                "owner_files": [row for row in scan["files"] if "size" in row and row["path"].endswith(".jsonl")],
+                "created_at": _now()}
+    return {"closure_snapshot": snapshot, "closure_snapshot_sha256": _canon_sha(snapshot)}
+
+
+def _closure_state_check(run: Path, cwd: Path, start: dict, snapshot: dict, allowed: set) -> dict:
+    """The delta since the snapshot may only be append-only rows of other runs or of the closure reviews themselves;
+    the substantive owner state, the ledger and the stable gap plan must be unchanged and still unsettled-free."""
+    scan = _scan_owner_effects(run, cwd, start["run_id"], allowed)
+    if not scan["complete"] or scan["hard_pauses"] or scan["unsettled_dispatches"]:
+        raise ValueError("owner scan incomplete, paused, or unsettled; batch cannot close")
+    if _sha(run / "ledger.jsonl") != snapshot.get("ledger_sha256"):
+        raise ValueError("ledger changed since the closure snapshot; take a new snapshot and re-review")
+    if scan["state_sha256"] != snapshot.get("owner_state_sha256"):
+        raise ValueError("owner scan state changed since the closure snapshot; take a new snapshot and re-review")
+    known = {row["path"] for row in snapshot.get("owner_files", [])}
+    for row in snapshot.get("owner_files", []):
+        data = Path(row["path"]).read_bytes() if Path(row["path"]).is_file() else None
+        if data is None or len(data) < row["size"] or hashlib.sha256(data[:row["size"]]).hexdigest() != row["sha256"]:
+            raise ValueError(f"owner log {Path(row['path']).name} was rewritten or removed since the closure snapshot")
+    council = cwd / ".rsx" / "run" / "council"
+    for path in sorted(council.glob("log*.jsonl")):
+        resolved = str(path.resolve())
+        skip = next((row["size"] for row in snapshot.get("owner_files", []) if row["path"] == resolved), 0)
+        for line in path.read_bytes()[skip:].decode("utf-8").splitlines():
+            row = json.loads(line) if line.strip() else {}
+            if (row.get("policy_run_id") in (None, start["run_id"]) and row.get("dispatch_id") not in allowed):
+                raise ValueError(f"owner log {path.name} gained a row that is neither another run's nor a closure review's")
+    plan = gap_plan(run, cwd)
+    if (plan.get("formal_status") == "PASS" or plan.get("failure_class") != "LOCAL_UNRECOVERABLE"
+            or plan.get("next_legal_operations") or _stable_plan_sha(plan) != snapshot.get("gap_plan_sha256")):
+        raise ValueError("Ledger Gap Plan changed since the closure snapshot; a legal operation or new blocker appeared")
+    return scan
+
+
+def _required_seats_missing(policy: dict, sources: set) -> list[str]:
+    required_web = {"chatgpt": "chatgpt-web", "gemini_web": "gemini-web"}
+    return [required_web[name] for name, cfg in policy.get("council", {}).get("seats", {}).items()
+            if name in required_web and cfg.get("required")
+            and SEAT_PROFILES[required_web[name]]["source"] not in sources]
+
+
+def _review_seats(run: Path, start: dict, admission_start: dict, rows: list, *, council_root: Path,
+                  lower: datetime, label: str) -> list[dict]:
+    """Per-seat qualification shared by closure and successor admission: the ledger's own seat gate (admission list,
+    identity, source event, blind conditions, authorization, freshness, evidence, duplicates), plus the closure stage."""
+    if not isinstance(rows, list) or len(rows) < SEATS:
+        raise ValueError(f"two policy-qualified {label} review artifacts are required")
+    events, verified = [], []
     for item in rows:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not _SHA256.fullmatch(str(item.get("sha256", ""))):
-            raise ValueError("closure review artifacts require a path and SHA-256")
+            raise ValueError(f"{label} review artifacts require a path and SHA-256")
         path = Path(item["path"]).resolve()
-        if council_root not in path.parents or not path.is_file() or _sha(path) != item["sha256"]:
-            raise ValueError("closure review artifact is missing, changed, or outside Council records")
+        if council_root.resolve() not in path.parents or not path.is_file() or _sha(path) != item["sha256"]:
+            raise ValueError(f"{label} review artifact is missing, changed, or outside Council records")
         try:
             artifact = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError) as exc:
-            raise ValueError("closure review artifact unreadable") from exc
-        if (artifact.get("schema") != "sle-seat-runtime/v1" or artifact.get("run_id") != start.get("run_id")
-                or artifact.get("project_id") != start.get("project_id") or artifact.get("kind") != "review"
-                or artifact.get("stage") != "close" or artifact.get("policy_digest") != start.get("policy_digest")
-                or artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False
+            raise ValueError(f"{label} review artifact unreadable") from exc
+        if (not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1"
+                or artifact.get("stage") != "closure" or artifact.get("kind") != "review"
                 or artifact.get("model_evidence_level") != "runtime_attested"):
-            raise ValueError("closure review is not a blind, policy-bound runtime review")
-        source_row = _runtime_source_event(council_root, artifact)
-        if (source_row is None or source_row.get("policy_run_id") != start.get("run_id")
-                or source_row.get("policy_sha") != start.get("policy_digest")
-                or artifact.get("policy_run_id") not in (None, start.get("run_id"))):
-            raise ValueError("closure review lacks a matching terminal Council source event")
-        report_path = Path(str(artifact.get("report", "")))
-        try:
-            if not report_path.is_file() or _sha(report_path) != artifact.get("report_sha256"):
-                raise ValueError("closure review report is missing or changed")
-            report_objects = _report_json_objects(report_path.read_text(encoding="utf-8", errors="replace"))
-        except OSError as exc:
-            raise ValueError("closure review report unreadable") from exc
-        if not any(obj.get("schema") == "sle-batch-closure-review/v1"
-                   and obj.get("verdict") == "CLOSED_INCOMPLETE"
-                   and obj.get("ledger_sha256") == ledger_sha
-                   and obj.get("owner_scan_sha256") == owner_scan_sha
-                   and obj.get("gap_plan_sha256") == gap_plan_sha for obj in report_objects):
-            raise ValueError("closure review does not attest to the current ledger, owner scan, and gap plan")
-        source, context, family = artifact.get("source"), artifact.get("context_id"), artifact.get("model_family")
-        if ((source, family) not in {(row["source"], row["family"]) for row in SEAT_PROFILES.values()}
+            raise ValueError(f"{label} review is not a runtime-attested closure-stage review artifact")
+        events.append({**artifact, "runtime_artifact": str(path), "runtime_artifact_sha256": item["sha256"]})
+        verified.append((path, item["sha256"], artifact))
+    problems = _v2_seat_problems(run, admission_start, events, lower=lower, required_parents={start["event_id"]})
+    if problems:
+        raise ValueError(f"{label} review seat does not qualify: " + "；".join(problems[:6]))
+    ledger_seats = [row for row in _ledger(run) if row.get("event") == "direct-seat"]
+    for _, _, artifact in verified:
+        if any(artifact.get(key) == row.get(key) for row in ledger_seats
+               for key in ("dispatch_id", "reply_id", "context_id", "report_sha256")):
+            raise ValueError(f"{label} review reuses a dispatch, reply, context, or report of a ledger seat")
+    reviewers, contexts = set(), set()
+    for _, _, artifact in verified:
+        source, context = artifact.get("source"), artifact.get("context_id")
+        if ((source, artifact.get("model_family")) not in {(row["source"], row["family"]) for row in SEAT_PROFILES.values()}
                 or not context or source in reviewers or context in contexts):
-            raise ValueError("closure reviewers and contexts must be distinct and identified")
-        reviewers.add(source); contexts.add(context); families.add(family)
-        verified.append({"path": str(path), "sha256": item["sha256"], "source": source,
-                         "model_family": family, "context_id": context,
-                         "dispatch_id": artifact.get("dispatch_id"),
-                         "source_event_id": artifact.get("source_event_id"),
-                         "report_sha256": artifact.get("report_sha256")})
-    if len(families) < 2:
+            raise ValueError(f"{label} reviewers and contexts must be distinct and identified")
+        reviewers.add(source); contexts.add(context)
+    return [{"path": str(path), "sha256": digest, "source": artifact.get("source"),
+             "model_family": artifact.get("model_family"), "context_id": artifact.get("context_id"),
+             "dispatch_id": artifact.get("dispatch_id"), "source_event_id": artifact.get("source_event_id"),
+             "report_sha256": artifact.get("report_sha256"), "report": artifact.get("report")}
+            for path, digest, artifact in verified]
+
+
+def _review_attests(row: dict, schema: str, verdict: str, **claims) -> bool:
+    try:
+        objects = _report_json_objects(Path(str(row["report"])).read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+    return any(obj.get("schema") == schema and obj.get("verdict") == verdict
+               and all(obj.get(key) == value for key, value in claims.items()) for obj in objects)
+
+
+def _closure_reviews(run: Path, cwd: Path, start: dict, rows: list, *, snapshot: dict, snapshot_sha: str) -> list[dict]:
+    import sle_policy
+    resolved = sle_policy.resolve(str(cwd), run_id=start.get("run_id"))
+    if resolved["sha"] != start.get("policy_digest"):
+        raise ValueError("closure reviews require the policy locked at start; it is no longer current")
+    verified = _review_seats(run, start, start, rows, council_root=(run.parent.parent / "run" / "council"),
+                             lower=_ts(snapshot["created_at"]), label="closure")
+    for row in verified:
+        if not _review_attests(row, "sle-batch-closure-review/v2", "CLOSED_INCOMPLETE",
+                               ledger_sha256=snapshot["ledger_sha256"], closure_snapshot_sha256=snapshot_sha,
+                               gap_plan_sha256=snapshot["gap_plan_sha256"]):
+            raise ValueError("closure review does not attest to the closure snapshot, ledger, and gap plan")
+    if len({row["model_family"] for row in verified}) < 2:
         raise ValueError("closure reviews must use independent model families")
+    if missing := _required_seats_missing(resolved["policy"], {row["source"] for row in verified}):
+        raise ValueError("closure reviews omitted locked required seats: " + ", ".join(missing))
     return verified
 
 
@@ -2908,57 +3122,26 @@ def _read_dependency_manifest(path: Path, goal_id: str, *, expected_sha: str | N
     return value, hashlib.sha256(raw).hexdigest()
 
 
-def _successor_review_receipts(rows: list, *, council_root: Path, admission: dict,
-                               policy: dict, closure_sha: str, manifest_sha: str, route_id: str) -> list[dict]:
-    if not isinstance(rows, list) or len(rows) < SEATS:
-        raise ValueError("independent successor route requires two policy-bound reviews")
-    start = {"run_id": admission.get("run_id"), "project_id": admission.get("project_id"),
-             "policy_digest": admission.get("policy_digest")}
-    verified, sources, families, contexts = [], set(), set(), set()
-    for item in rows:
-        path = Path(str(item.get("path", ""))).resolve() if isinstance(item, dict) else Path()
-        expected = item.get("sha256") if isinstance(item, dict) else None
-        if (council_root.resolve() not in path.parents or not path.is_file()
-                or not isinstance(expected, str) or _sha(path) != expected):
-            raise ValueError("successor review artifact missing, changed, or outside Council records")
-        artifact = json.loads(path.read_text(encoding="utf-8"))
-        if (artifact.get("schema") != "sle-seat-runtime/v1" or artifact.get("run_id") != start["run_id"]
-                or artifact.get("project_id") != start["project_id"] or artifact.get("stage") != "close"
-                or artifact.get("kind") != "review" or artifact.get("policy_digest") != start["policy_digest"]
-                or artifact.get("model_evidence_level") != "runtime_attested" or artifact.get("blind") is not True
-                or artifact.get("prior_seat_exposure") is not False):
-            raise ValueError("successor review is not a blind, current-policy runtime review")
-        source_row = _runtime_source_event(council_root, artifact)
-        if (source_row is None or source_row.get("policy_run_id") != start["run_id"]
-                or source_row.get("policy_sha") != start["policy_digest"]):
-            raise ValueError("successor review lacks its matching current-policy Council event")
-        report = Path(str(artifact.get("report", "")))
-        if not report.is_file() or _sha(report) != artifact.get("report_sha256"):
-            raise ValueError("successor review report missing or changed")
-        payloads = _report_json_objects(report.read_text(encoding="utf-8", errors="replace"))
-        if not any(obj.get("schema") == "sle-route-dependency-review/v1"
-                   and obj.get("verdict") == "INDEPENDENT"
-                   and obj.get("closure_receipt_sha256") == closure_sha
-                   and obj.get("dependency_manifest_sha256") == manifest_sha
-                   and obj.get("route_id") == route_id for obj in payloads):
-            raise ValueError("review does not attest to this closure, manifest, and successor route")
-        source, family, context = artifact.get("source"), artifact.get("model_family"), artifact.get("context_id")
-        if (not source or not family or not context or source in sources or family in families or context in contexts):
-            raise ValueError("successor route reviews must have distinct source, model family, and context")
-        sources.add(source); families.add(family); contexts.add(context)
-        verified.append({"path": str(path), "sha256": expected, "source": source,
-                         "model_family": family, "context_id": context,
-                         "source_event_id": artifact.get("source_event_id"),
-                         "report_sha256": artifact.get("report_sha256")})
-    if len(verified) < SEATS or len(sources) < SEATS:
-        raise ValueError("successor route reviews do not meet the locked independent-seat floor")
-    required_web = {"chatgpt": "chatgpt-web", "gemini_web": "gemini-web"}
-    required_missing = [required_web[name] for name, cfg in policy.get("council", {}).get("seats", {}).items()
-                       if name in required_web and cfg.get("required")
-                       and not any(row["source"] == (SEAT_PROFILES[required_web[name]]["source"])
-                                   for row in verified)]
-    if required_missing:
-        raise ValueError("successor reviews omitted locked required seats: " + ", ".join(required_missing))
+def _successor_review_receipts(rows: list, *, run: Path, start: dict, authorization_path: Path, policy: dict,
+                               closure: dict, manifest_sha: str, route_id: str) -> list[dict]:
+    """Dependency reviews are closure-stage seats of the failed batch (dispatched while it was still ACTIVE, after its
+    closure snapshot); qualification is the same per-seat gate closure uses, with the CURRENT admission's seat list."""
+    snapshot_sha = closure.get("closure_snapshot_sha256")
+    if not isinstance(snapshot_sha, str) or not closure.get("closure_snapshot_created_at"):
+        raise ValueError("closure receipt carries no closure snapshot; dependency reviews cannot bind it")
+    admission_start = {**start, "admission_artifact": str(authorization_path)}
+    verified = _review_seats(run, start, admission_start, rows, council_root=(run.parent.parent / "run" / "council"),
+                             lower=_ts(closure["closure_snapshot_created_at"]), label="successor")
+    for row in verified:
+        if not _review_attests(row, "sle-route-dependency-review/v2", "INDEPENDENT",
+                               closure_snapshot_sha256=snapshot_sha, dependency_manifest_sha256=manifest_sha,
+                               route_id=route_id):
+            raise ValueError("review does not attest to this closure snapshot, manifest, and successor route")
+    if len(verified) < SEATS or len({row["source"] for row in verified}) < SEATS or len(
+            {row["model_family"] for row in verified}) < len(verified):
+        raise ValueError("successor route reviews must have distinct source, model family, and context")
+    if missing := _required_seats_missing(policy, {row["source"] for row in verified}):
+        raise ValueError("successor reviews omitted locked required seats: " + ", ".join(missing))
     return verified
 
 
@@ -3005,7 +3188,11 @@ def successor_admit(closure_path: Path, manifest_path: Path, route_id: str,
     route = new_routes.get(route_id)
     if not route:
         raise ValueError("requested successor route is not in the reviewed dependency manifest")
-    failed_ids = {closure.get("original_run_id"), closure.get("route_id"), predecessor_run.name, str(predecessor_run)}
+    failed_route = closure.get("route_id")
+    if not isinstance(failed_route, str) or not failed_route:
+        return {"status": "DEPENDENCY_UNKNOWN", "scope": "route", "route_id": route_id,
+                "reason": "the incomplete predecessor recorded no route identity; dependency cannot be decided",
+                "next_legal_operations": []}
     route_map = {row["route_id"]: row for row in manifest["routes"]}
     ancestors, pending = set(), list(route["depends_on"])
     while pending:
@@ -3014,9 +3201,9 @@ def successor_admit(closure_path: Path, manifest_path: Path, route_id: str,
             continue
         ancestors.add(ancestor_id)
         pending.extend(route_map[ancestor_id]["depends_on"])
-    if failed_ids.intersection(ancestors):
+    if failed_route == route_id or failed_route in ancestors:
         return {"status": "DEPENDENT_BLOCKED", "scope": "route", "route_id": route_id,
-                "reason": "successor route depends on the incomplete predecessor", "next_legal_operations": []}
+                "reason": "successor route is, or depends on, the incomplete predecessor route", "next_legal_operations": []}
     dependency_routes = [route, *(route_map[item] for item in ancestors)]
     if any(item.get("dependency_status") != "known" or not isinstance(item.get("evidence"), list)
            or not item["evidence"] for item in dependency_routes):
@@ -3042,10 +3229,9 @@ def successor_admit(closure_path: Path, manifest_path: Path, route_id: str,
     resolved = sle_policy.resolve(str(cwd), run_id=authorization.get("run_id"))
     if resolved["sha"] != authorization.get("policy_digest"):
         raise ValueError("successor authorization policy digest is no longer current")
-    verified_reviews = _successor_review_receipts(reviews, council_root=council_root, admission=authorization,
-                                                   policy=resolved["policy"],
-                                                   closure_sha=closure_sha, manifest_sha=manifest_sha,
-                                                   route_id=route_id)
+    verified_reviews = _successor_review_receipts(reviews, run=predecessor_run, start=predecessor_start,
+                                                   authorization_path=authorization_path, policy=resolved["policy"],
+                                                   closure=closure, manifest_sha=manifest_sha, route_id=route_id)
     event_counts = closure.get("seat_event_counts", {})
     receipt = {"schema": "sle-successor-admission/v1", "status": "ADMITTED", "goal_id": goal_id,
                "project_id": closure["project_id"], "predecessor_run": closure["run"],
@@ -3123,37 +3309,22 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
                 "receipt_sha256": authority["closure_receipt_sha256"], "ledger_sha256": ledger_sha,
                 "ledger_unchanged": True, "successor_allowed": False,
                 "next": "check dependency manifest and current authorization before any successor batch"}
-    required = (proof.get("schema") == "sle-batch-closure-proof/v1" and proof.get("scope") == "batch"
+    snapshot, snapshot_sha = proof.get("closure_snapshot"), proof.get("closure_snapshot_sha256")
+    required = (proof.get("schema") == "sle-batch-closure-proof/v2" and proof.get("scope") == "batch"
                 and proof.get("failure_class") == "LOCAL_UNRECOVERABLE"
-                and proof.get("ledger_sha256") == ledger_sha)
+                and proof.get("ledger_sha256") == ledger_sha
+                and isinstance(snapshot, dict) and _canon_sha(snapshot) == snapshot_sha
+                and snapshot.get("schema") == "sle-batch-closure-snapshot/v1"
+                and snapshot.get("ledger_sha256") == ledger_sha and snapshot.get("run_id") == start.get("run_id"))
     if not required:
-        raise ValueError("proof must bind this unchanged ledger, batch scope, and local unrecoverability classification")
-    plan = gap_plan(run, cwd)
-    if plan.get("formal_status") == "PASS":
-        raise ValueError("a passing batch cannot be closed as incomplete")
-    if plan.get("failure_class") != "LOCAL_UNRECOVERABLE":
-        raise ValueError("batch failure is not mechanically classified LOCAL_UNRECOVERABLE")
-    if plan.get("next_legal_operations"):
-        raise ValueError("Ledger Gap Planner still has a legal operation; batch cannot close")
-    gap_plan_sha = hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    owner_scan = _scan_owner_effects(run, cwd, start.get("run_id"))
-    if not owner_scan["complete"] or owner_scan["hard_pauses"] or owner_scan["unsettled_dispatches"]:
-        raise ValueError("owner scan incomplete, paused, or unsettled; batch cannot close")
-    if proof.get("owner_scan_sha256") != owner_scan["sha256"] or proof.get("gap_plan_sha256") != gap_plan_sha:
-        raise ValueError("proof does not bind the current machine-read owner scan and Ledger Gap Plan")
-    review_rows = _closure_reviews(run, cwd, start, proof.get("review_receipts"),
-                                   ledger_sha=ledger_sha, owner_scan_sha=owner_scan["sha256"],
-                                   gap_plan_sha=gap_plan_sha)
+        raise ValueError("proof must bind this unchanged ledger, batch scope, local unrecoverability, and a closure snapshot")
+    review_rows = _closure_reviews(run, cwd, start, proof.get("review_receipts"), snapshot=snapshot, snapshot_sha=snapshot_sha)
+    allowed = {row["dispatch_id"] for row in review_rows}
+    verify = lambda: _closure_state_check(run, cwd, start, snapshot, allowed)  # noqa: E731
+    verify()
+    gap_plan_sha = snapshot["gap_plan_sha256"]
     generation = begin_closing(run, resume=resume)
-    owner_scan = _scan_owner_effects(run, cwd, start.get("run_id"))
-    if not owner_scan["complete"]:
-        raise ValueError("owner scan is incomplete; Goal remains fenced in CLOSING for explicit reconciliation")
-    if owner_scan["hard_pauses"]:
-        raise ValueError("hard pause exists; Goal remains fenced in CLOSING")
-    if owner_scan["unsettled_dispatches"]:
-        raise ValueError("external dispatch effects remain unsettled; Goal remains fenced in CLOSING")
-    if proof.get("owner_scan_sha256") != owner_scan["sha256"]:
-        raise ValueError("closure proof does not bind the current machine-read owner scan; Goal remains fenced in CLOSING")
+    owner_scan = verify()
     settlement = {"status": "settled", "owner_scan_sha256": owner_scan["sha256"], "unsettled_effects": []}
     event_counts = dict(start.get("cumulative_review_events") or {})
     for row in led:
@@ -3178,7 +3349,8 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
                "original_run_id": start.get("run_id"),
                "policy_digest": start.get("policy_digest"), "seat_event_counts": event_counts,
                "closure_generation": generation,
-               "gap_plan_sha256": gap_plan_sha,
+               "gap_plan_sha256": gap_plan_sha, "closure_snapshot_sha256": snapshot_sha,
+               "closure_snapshot_created_at": snapshot["created_at"],
                "dependency_status": proof.get("dependency_status", "unresolved"),
                "dependency_manifest": dependency_manifest,
                "review_event_count": sum(event_counts.values()), "resource_settlement": settlement,
@@ -3187,12 +3359,13 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
     payload = json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
     destination.parent.mkdir(parents=True, exist_ok=True)
     binding = {"ledger_sha256": ledger_sha, "proof_sha256": _sha(proof_path),
-               "gap_plan_sha256": gap_plan_sha, "owner_scan_sha256": owner_scan["sha256"]}
+               "gap_plan_sha256": gap_plan_sha, "closure_snapshot_sha256": snapshot_sha}
     with _ledger_lock(run, allow_closing=True) as authority:
         if authority.get("lifecycle") != "CLOSING" or authority.get("generation") != generation:
             raise ValueError("stale closure controller generation")
         if _sha(ledger_path) != ledger_sha:
             raise ValueError("ledger changed during closure; retry only after re-running owner reconciliation")
+        verify()  # re-decide at the commit boundary: owner state may have moved since the last scan
         pending = authority.get("pending_closure")
         if isinstance(pending, dict):
             pending_path = Path(str(pending.get("path", "")))
@@ -3225,11 +3398,58 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
         if os.path.exists(temp_name):
             os.unlink(temp_name)
     _finish_closing(run, generation, hashlib.sha256(payload).hexdigest(), receipt_path=destination,
-                    ledger_sha256=ledger_sha, proof_sha256=_sha(proof_path))
+                    ledger_sha256=ledger_sha, proof_sha256=_sha(proof_path), verify=verify)
     return {"status": "CLOSED_INCOMPLETE", "scope": "batch", "receipt": str(destination),
             "receipt_sha256": hashlib.sha256(payload).hexdigest(), "ledger_sha256": ledger_sha,
             "ledger_unchanged": True, "successor_allowed": False,
             "next": "check dependency manifest and current authorization before any successor batch"}
+
+
+def _fixture_closure_seat(run: Path, project: Path, tag: str, source: str, family: str, payload: dict) -> dict:
+    """Self-check / test fixture: a complete closure-stage runtime artifact (what `direct_seat --stage closure` writes)."""
+    start = _ledger(run)[0]
+    council = project / ".rsx" / "run" / "council"
+    (council / "direct-seat").mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    evidence = project / f"{tag}-evidence.md"
+    evidence.write_text(f"closure evidence {tag}\n", encoding="utf-8")
+    report = project / f"{tag}-report.md"
+    report.write_text(f"closure review {tag}\n" + chr(96) * 3 + "json\n" + json.dumps(payload) + "\n" + chr(96) * 3 + "\n"
+                      + chr(96) * 3 + "json\n" + json.dumps({"findings": []}) + "\n" + chr(96) * 3 + "\n", encoding="utf-8")
+    dispatch_id, reply_id, context_id, source_event = f"{tag}-dispatch", f"{tag}-reply", f"{tag}-context", f"{tag}-source"
+    with (council / f"log.{tag}.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"event_id": source_event, "arm": tag, "source": source, "command": "review",
+                                 "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
+                                 "policy_run_id": start["run_id"], "policy_sha": start["policy_digest"],
+                                 "reviewer": {"context_id": context_id}}) + "\n")
+    manifest = {str(evidence.resolve()): _sha(evidence)}
+    artifact = {"schema": "sle-seat-runtime/v1", "run_id": start["run_id"], "project_id": start["project_id"],
+                "stage": "closure", "kind": "review", "seat_id": tag, "source": source, "model_id": f"model-{tag}",
+                "model_family": family, "model_evidence_level": "runtime_attested", "context_id": context_id,
+                "dispatch_id": dispatch_id, "reply_id": reply_id, "source_event_id": source_event,
+                "occurred_at": now.isoformat(), "completed_at": now.isoformat(),
+                "causation_ids": [start["event_id"], source_event], "evidence_manifest": manifest,
+                "evidence_manifest_sha256": _v2_manifest_digest(manifest),
+                "evidence_objects": [_cas_capture(run, evidence, dispatch_id=dispatch_id, parents=[start["event_id"]])],
+                "report": str(report.resolve()), "report_sha256": _sha(report), "policy_digest": start["policy_digest"],
+                "round_policy_digest": hashlib.sha256(f"{start['policy_digest']}:closure:review".encode()).hexdigest(),
+                "authorization": {"status": "ok", "expires_at": (now + timedelta(hours=1)).isoformat()},
+                "resource_observation": {"status": "available", "observed_at": now.isoformat(),
+                                         "fresh_until": (now + timedelta(hours=1)).isoformat()},
+                "blind": True, "prior_seat_exposure": False, "unresolved_blocking_findings": []}
+    if source.endswith("-web"):
+        message = council / "web" / f"{dispatch_id}.request.md"
+        message.parent.mkdir(exist_ok=True)
+        message.write_text("closure request\n", encoding="utf-8")
+        transport = _cas_capture_bytes(run, message.read_bytes(), source_path=f"transport://{source}/{dispatch_id}/request",
+                                       display_name=message.name, dispatch_id=dispatch_id, parents=[start["event_id"]])
+        artifact.update(notes={"transport_messages": {str(message): _sha(message)}}, transport_evidence_objects=[transport],
+                        transport_manifest={transport["source_path"]: transport["sha256"]},
+                        transport_manifest_sha256=_v2_manifest_digest({transport["source_path"]: transport["sha256"]}),
+                        transport_request_sha256=_sha(message))
+    path = council / "direct-seat" / f"{tag}.json"
+    path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+    return {"path": str(path), "sha256": _sha(path)}
 
 
 def _self_check() -> int:
@@ -3538,7 +3758,7 @@ def _self_check() -> int:
                      "--project-id", str(project.resolve()), "--contract-floor-digest", hashlib.sha256(b"floor").hexdigest(),
                      "--policy-digest", policy_digest, "--initial-evidence", str(gold),
                      "--admission-artifact", str(admission_path), "--goal-id", run.name,
-                     "--dependency-manifest", str(dependency_manifest)]) == 0, "v2 self-check fixture 建立 run 應走正式 start API"
+                     "--route-id", "v2-run-1", "--dependency-manifest", str(dependency_manifest)]) == 0, "v2 self-check fixture 建立 run 應走正式 start API"
         start_id = _ledger(run)[0]["event_id"]
         records = []
         for kind in ("muse", "review", "drift"):
@@ -3670,48 +3890,25 @@ def _self_check() -> int:
         council = project / ".rsx" / "run" / "council"
         direct_root = council / "direct-seat"
         direct_root.mkdir(exist_ok=True)
-        review_cases = []
-        for idx, (source, family) in enumerate((("school-agent-runtime", "edu-main"), ("chatgpt-web", "openai")), 1):
-            dispatch_id, reply_id, context_id = f"closure-dispatch-{idx}", f"closure-reply-{idx}", f"closure-context-{idx}"
-            source_event_id = f"closure-source-event-{idx}"
-            log_path = council / f"log.{source}.jsonl"
-            with log_path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"event_id": source_event_id, "dispatch_id": dispatch_id,
-                                        "reply_id": reply_id, "source": source, "command": "review",
-                                        "policy_run_id": _ledger(run)[0]["run_id"],
-                                        "policy_sha": _ledger(run)[0]["policy_digest"], "status": "ok",
-                                        "outcome": "COMPLETE", "reviewer": {"context_id": context_id}}) + "\n")
-            review_cases.append({"source": source, "family": family, "dispatch_id": dispatch_id,
-                                 "reply_id": reply_id, "context_id": context_id,
-                                 "source_event_id": source_event_id})
-        owner_scan = _scan_owner_effects(run, project, _ledger(run)[0]["run_id"])
-        plan = gap_plan(run, project)
-        gap_plan_sha = hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        reviews = []
-        for idx, case in enumerate(review_cases, 1):
-            report = project / f"closure-review-{idx}.json"
-            report.write_text(json.dumps({"schema": "sle-batch-closure-review/v1", "verdict": "CLOSED_INCOMPLETE",
-                                         "ledger_sha256": ledger_sha, "owner_scan_sha256": owner_scan["sha256"],
-                                         "gap_plan_sha256": gap_plan_sha}), encoding="utf-8")
-            artifact = {"schema": "sle-seat-runtime/v1", "run_id": _ledger(run)[0]["run_id"],
-                        "project_id": str(project.resolve()), "stage": "close", "kind": "review",
-                        "policy_digest": _ledger(run)[0]["policy_digest"],
-                        "source": case["source"], "model_family": case["family"], "context_id": case["context_id"],
-                        "dispatch_id": case["dispatch_id"], "reply_id": case["reply_id"],
-                        "source_event_id": case["source_event_id"], "report": str(report.resolve()),
-                        "report_sha256": _sha(report), "blind": True, "prior_seat_exposure": False,
-                        "model_evidence_level": "runtime_attested"}
-            artifact_path = direct_root / f"closure-review-{idx}.json"
-            artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
-            reviews.append({"path": str(artifact_path), "sha256": _sha(artifact_path)})
-        proof = {"schema": "sle-batch-closure-proof/v1", "scope": "batch", "failure_class": "LOCAL_UNRECOVERABLE",
-                 "ledger_sha256": ledger_sha, "owner_scan_sha256": owner_scan["sha256"],
-                 "gap_plan_sha256": gap_plan_sha, "review_receipts": reviews, "dependency_status": "unresolved"}
+        import sle_policy
+        policy_patch = unittest.mock.patch.object(sle_policy, "resolve", return_value={
+            "sha": _ledger(run)[0]["policy_digest"], "policy": sle_policy.defaults()})
+        policy_patch.start()
+        run_id = _ledger(run)[0]["run_id"]
+        snap = closure_snapshot(run, project)
+        snapshot, snapshot_sha = snap["closure_snapshot"], snap["closure_snapshot_sha256"]
+        reviews = [_fixture_closure_seat(run, project, f"closure-{idx}", source, family,
+                                         {"schema": "sle-batch-closure-review/v2", "verdict": "CLOSED_INCOMPLETE",
+                                          "ledger_sha256": ledger_sha, "closure_snapshot_sha256": snapshot_sha,
+                                          "gap_plan_sha256": snapshot["gap_plan_sha256"]})
+                   for idx, (source, family) in enumerate((("school-agent-runtime", "edu-main"), ("chatgpt-web", "openai")), 1)]
+        proof = {"schema": "sle-batch-closure-proof/v2", "scope": "batch", "failure_class": "LOCAL_UNRECOVERABLE",
+                 "ledger_sha256": ledger_sha, "closure_snapshot": snapshot, "closure_snapshot_sha256": snapshot_sha,
+                 "review_receipts": reviews, "dependency_status": "unresolved"}
         proof_path = project / "closure-proof.json"
         proof_path.write_text(json.dumps(proof), encoding="utf-8")
-        retryable = {**proof, "failure_class": "RETRYABLE"}
         retryable_path = project / "retryable-proof.json"
-        retryable_path.write_text(json.dumps(retryable), encoding="utf-8")
+        retryable_path.write_text(json.dumps({**proof, "failure_class": "RETRYABLE"}), encoding="utf-8")
         try:
             _closure_receipt(run, project, retryable_path)
             raise AssertionError("recoverable work cannot be closed as incomplete")
@@ -3724,23 +3921,27 @@ def _self_check() -> int:
             raise AssertionError("malformed unrecoverability evidence must fail closed")
         except ValueError:
             pass
-        pause_log = project / ".rsx" / "run" / "council" / "log.codex.jsonl"
-        pause_log.write_text(json.dumps({"status": "pause", "command": "review", "policy_run_id": _ledger(run)[0]["run_id"]}) + "\n", encoding="utf-8")
+        # one seat OK and another seat of the same command still paused: the pause is per owner log and component
+        pause_log = council / "log.codex.jsonl"
+        pause_log.write_text(json.dumps({"status": "pause", "command": "review", "policy_run_id": run_id}) + "\n", encoding="utf-8")
+        (council / "log.claude.jsonl").write_text(json.dumps({"status": "ok", "command": "review", "policy_run_id": run_id}) + "\n", encoding="utf-8")
         try:
             _closure_receipt(run, project, proof_path)
             raise AssertionError("a hard pause cannot be closed")
         except ValueError as exc:
-            assert "owner scan" in str(exc)
+            assert "owner scan" in str(exc), str(exc)
         pause_log.unlink()
-        stale_owner_scan = project / ".rsx" / "run" / "council" / "log.codex.jsonl"
-        stale_owner_scan.write_text(json.dumps({"status": "ok", "command": "review",
-                                                "policy_run_id": _ledger(run)[0]["run_id"]}) + "\n", encoding="utf-8")
+        (council / "log.claude.jsonl").unlink()
+        stale_owner_scan = council / "log.codex.jsonl"
+        stale_owner_scan.write_text(json.dumps({"status": "ok", "command": "review", "policy_run_id": run_id}) + "\n", encoding="utf-8")
         try:
             _closure_receipt(run, project, proof_path)
-            raise AssertionError("closure cannot use an owner scan that changed after review")
+            raise AssertionError("closure cannot use an owner scan that changed after the snapshot")
         except ValueError as exc:
-            assert "owner scan" in str(exc)
+            assert "gained a row" in str(exc), str(exc)
         stale_owner_scan.unlink()
+        (council / "log.unrelated.jsonl").write_text(json.dumps({"status": "ok", "command": "review", "policy_run_id": "other-run",
+                                                                   "dispatch_id": "other"}) + "\n", encoding="utf-8")
         with unittest.mock.patch.object(sys.modules[__name__], "_finish_closing",
                                         side_effect=RuntimeError("injected crash after receipt create")):
             try:
@@ -3803,29 +4004,13 @@ def _self_check() -> int:
                                                "evidence_level": "runtime_attested"}]}
         next_auth_path = council / "successor-admission.json"
         next_auth_path.write_text(json.dumps(next_auth), encoding="utf-8")
-        successor_reviews = []
-        for idx, (source, family) in enumerate((("school-agent-runtime", "edu-main"), ("chatgpt-web", "openai")), 1):
-            dispatch_id, reply_id, context_id = f"successor-review-{idx}", f"successor-reply-{idx}", f"successor-context-{idx}"
-            source_event = f"successor-source-event-{idx}"
-            source_log_row = {"event_id": source_event, "dispatch_id": dispatch_id, "reply_id": reply_id, "source": source,
-                              "command": "review", "policy_run_id": next_run_id, "policy_sha": next_auth["policy_digest"],
-                              "status": "ok", "outcome": "COMPLETE", "reviewer": {"context_id": context_id}}
-            with (council / f"log.{source}.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(source_log_row) + "\n")
-            report = project / f"successor-review-{idx}.json"
-            report.write_text(json.dumps({"schema": "sle-route-dependency-review/v1", "verdict": "INDEPENDENT",
-                "closure_receipt_sha256": _sha(Path(receipt["receipt"])),
-                "dependency_manifest_sha256": _sha(extension_path), "route_id": "successor-independent"}), encoding="utf-8")
-            artifact = {"schema": "sle-seat-runtime/v1", "run_id": next_run_id,
-                        "project_id": str(project.resolve()), "stage": "close", "kind": "review",
-                        "policy_digest": next_auth["policy_digest"], "source": source, "model_family": family,
-                        "context_id": context_id, "dispatch_id": dispatch_id, "reply_id": reply_id,
-                        "source_event_id": source_event, "report": str(report.resolve()),
-                        "report_sha256": _sha(report), "blind": True, "prior_seat_exposure": False,
-                        "model_evidence_level": "runtime_attested"}
-            artifact_path = direct_root / f"successor-review-{idx}.json"
-            artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
-            successor_reviews.append({"path": str(artifact_path), "sha256": _sha(artifact_path)})
+        policy_patch.stop()
+        successor_reviews = [_fixture_closure_seat(run, project, f"successor-{idx}", source, family,
+                                                   {"schema": "sle-route-dependency-review/v2", "verdict": "INDEPENDENT",
+                                                    "closure_snapshot_sha256": snapshot_sha,
+                                                    "dependency_manifest_sha256": _sha(extension_path),
+                                                    "route_id": "successor-independent"})
+                             for idx, (source, family) in enumerate((("school-agent-runtime", "edu-main"), ("chatgpt-web", "openai")), 1)]
         import sle_policy
         original_manifest_bytes = old_manifest_path.read_bytes()
         old_manifest_path.write_bytes(b'{"schema":"changed-after-freeze"}\n')
@@ -8767,6 +8952,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("gap-plan", help="唯讀輸出指定帳本的機器可讀缺口與安全診斷動作")
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
+    p = sub.add_parser("closure-snapshot", help="關帳前先固定 batch 的實質 owner 狀態；審查席綁這份快照，不綁含自己完成事件的雜湊")
+    run_arg(p)
+    p.add_argument("--cwd", required=True, type=Path)
     p = sub.add_parser("close-incomplete", help="建立 batch 範圍、append-only 的 CLOSED_INCOMPLETE 收據；不改帳本")
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path)
@@ -8995,10 +9183,13 @@ def main(argv: list[str] | None = None) -> int:
                     print("[record-seat 拒絕] 補證送出時暫存位元組被改動，該席不得登記；帳本零寫入。", file=sys.stderr)
                     return 2
                 ns.run.mkdir(parents=True, exist_ok=True)
-                _append_unlocked(ns.run, rec)
+                closure_seat = artifact.get("stage") == "closure"  # 關帳／後繼審查席：憑據有效但不入帳，帳本零寫入
+                if not closure_seat:
+                    _append_unlocked(ns.run, rec, authority)
                 if reservation:
-                    reservation.update(state="recorded", settled_at=_now(), event_id=rec["event_id"],
-                                       receipt_sha256=_sha(ns.run / "ledger.jsonl"))
+                    reservation.update(state="finished_unrecorded" if closure_seat else "recorded", settled_at=_now(),
+                                       event_id=rec["event_id"],
+                                       receipt_sha256=_sha(artifact_path) if closure_seat else _sha(ns.run / "ledger.jsonl"))
                     reservation.setdefault("components", []).append(artifact.get("kind"))
                     for effect in effects:  # 只結清已有該補證回程 receipt 的 attempt
                         if effect.get("state") == "receipt_verified":
@@ -9006,6 +9197,9 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, TypeError) as e:
             print(f"[record-seat 拒絕] runtime artifact／帳本無法解析：{e}", file=sys.stderr)
             return 2
+        if closure_seat:
+            print(f"closure 審查席憑據已結清預派送（不入帳）：{artifact_path}")
+            return 0
         print(f"direct-seat 憑據已追加：{rec['event_id']}（來源／模型資格仍由 gate 重驗）")
         return 0
 
@@ -9122,6 +9316,8 @@ def main(argv: list[str] | None = None) -> int:
                            "initial_evidence_objects": initial_objects,
                            "admission_artifact": str(admission_path),
                            "admission_artifact_sha256": _sha(admission_path)}
+                    if ns.route_id:  # validated against the manifest above; closure and successor admission compare it
+                        rec["route_id"] = ns.route_id
                     if dependency_path:
                         rec.update(dependency_manifest=str(dependency_path), dependency_manifest_sha256=dependency_sha,
                                    dependency_revision=dependency["revision"],
@@ -9144,8 +9340,8 @@ def main(argv: list[str] | None = None) -> int:
                         print("[v2 start 暫不准入] " + "；".join(blockers), file=sys.stderr)
                         return 2
                     ns.run.mkdir(parents=True, exist_ok=True)
-                    authority["lifecycle"] = "ACTIVE"
-                    _append_unlocked(ns.run, rec)
+                    _append_unlocked(ns.run, rec, authority)
+                    authority["lifecycle"] = "ACTIVE"  # hand-over only once the successor start is on disk
             except (OSError, ValueError) as e:
                 print(f"[v2 start 拒絕] 帳本／artifact 讀取或互斥失敗：{e}", file=sys.stderr)
                 return 2
@@ -9326,6 +9522,14 @@ def main(argv: list[str] | None = None) -> int:
                       "ledger_mutated": False}
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0 if result["status"] == "PASS" else 2
+    if ns.cmd == "closure-snapshot":
+        try:
+            print(json.dumps(closure_snapshot(ns.run, ns.cwd), ensure_ascii=False, sort_keys=True))
+            return 0
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(json.dumps({"status": "NO_SNAPSHOT", "scope": "batch", "reason": str(exc), "ledger_mutated": False},
+                             ensure_ascii=False))
+            return 2
     if ns.cmd == "close-incomplete":
         try:
             result = _closure_receipt(ns.run, ns.cwd, ns.proof, resume=ns.resume)

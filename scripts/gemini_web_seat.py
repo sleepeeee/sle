@@ -191,7 +191,32 @@ try {
 '''
 
 
-def _run_ego(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
+# 這些結果都發生在 JS 碰輸入框之前（或 ego 行程根本沒起來）：可證明沒送出。其餘錯誤（逾時、ego 結束碼、未知例外）一律視同可能已送出。
+_PRE_INPUT_STATUS = frozenset({"login_required", "human_verification", "ui_unavailable"})
+_PRE_INPUT_ERROR = re.compile(r"^(ego_browser_not_found|ego_start_failed.*|taskspace_missing|cannot_confirm_new_chat|"
+                              r"invalid_conversation_url)$|Input\.insertText")
+
+
+def _typed(result: dict) -> dict:
+    """Annotate a transport result with `stage: pre_input` when it provably happened before any text reached the page."""
+    if result.get("stage") != "pre_input" and (result.get("status") in _PRE_INPUT_STATUS or (
+            result.get("status") == "error" and _PRE_INPUT_ERROR.search(str(result.get("error", ""))))):
+        return {**result, "stage": "pre_input"}
+    return result
+
+
+def _pre_input(result: dict) -> bool:
+    return _typed(result).get("stage") == "pre_input"
+
+
+def _run_ego(*args, **kwargs) -> dict:
+    try:
+        return _typed(_ego_exec(*args, **kwargs))
+    except OSError as exc:  # 暫存模組寫不出或 ego 行程起不來：還沒碰任何頁面
+        return {"status": "error", "error": f"ego_start_failed:{type(exc).__name__}:{exc}", "stage": "pre_input"}
+
+
+def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
              timeout_s: int = 45) -> dict:
     cli = shutil.which("ego-browser")
@@ -498,16 +523,21 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                 "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     if transport_objects:
         prompt = core.transport_payload(transport_objects, f"transport://gemini-web/{a.dispatch_id}/request")
-    core.reserve_research_dispatch(a.dispatch_id, "gemini-web", transport_objects)
-    core.settle_research_dispatch(a.dispatch_id, "send_uncertain")
+    try:  # 預檢帳本前綴仍成立才發出唯一的初次送出權；凍結／終驗／收尾之後一律拒絕
+        core.reserve_and_claim_dispatch(a.dispatch_id, "gemini-web", transport_objects)
+    except (OSError, ValueError) as exc:
+        state["send_state"] = "not_sent"
+        _save(cwd, state)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
     if result.get("status") != "sent":
         status = result.get("status", "error")
-        definitely_not_sent = status in ("login_required", "human_verification") or (
-            status == "error" and "Input.insertText" in str(result.get("error", "")))
+        definitely_not_sent = _pre_input(result)  # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才算沒送出
         if definitely_not_sent:
             core.settle_research_dispatch(a.dispatch_id, "not_sent")
             state["send_state"] = "not_sent"
+            state["not_sent_reason"] = f"{status}:{result.get('error') or ''}"
         else:
             state["send_state"], state["send_uncertain"] = "uncertain", True
         _save(cwd, state)
@@ -574,7 +604,7 @@ def _verify_evidence(state: dict, response: dict) -> list[str]:
     return warnings
 
 
-def _persist_raw_reply(cwd: Path, state: dict, text: str) -> str:
+def _persist_raw_reply(cwd: Path, state: dict, text: str, attributable: bool = False) -> str:
     directory = _cdir(cwd) / "web"
     directory.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
@@ -591,18 +621,37 @@ def _persist_raw_reply(cwd: Path, state: dict, text: str) -> str:
     replies = state.setdefault("reply_hashes", [])
     if digest not in [item.get("sha256") if isinstance(item, dict) else item for item in replies]:
         replies.append({"sha256": digest, "path": str(path), "reply_id": digest[:16], "supplement_id": state.get("supplement_id")})
+    if attributable:  # 身分（含補證世代）與本派發完全相符的回覆：才可據以結清 Goal reservation
+        for item in replies:
+            if isinstance(item, dict) and item.get("sha256") == digest:
+                item["attributable"] = True
     return digest
+
+
+def _settle_if_attributable(state: dict) -> str | None:
+    """Settle finished_unrecorded only from a reply provably attributable to this dispatch; otherwise stay pending."""
+    last = (state.get("reply_hashes") or [None])[-1]
+    if isinstance(last, dict) and last.get("attributable"):
+        return core.settle_finished_unrecorded(state, last.get("sha256"))
+    return None
 
 
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
+    if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
+        why_receipt = core.flush_pending_receipt(state)
+        _save(cwd, state)
+        if why_receipt:
+            return {"outcome": "PENDING", "dispatch_id": did, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     if getattr(a, "recovery_action_id", None):
         return _reconcile_recovery_collect(cwd, state, a)
     core.flush_log(cwd, state, SEAT, _save)
     if getattr(a, "give_up", False):
         state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
         state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller"}
+        if why_pending := _settle_if_attributable(state):  # 與 _finalize 同一條規則：沒觀察到可歸屬的回覆就維持 pending
+            state["final"]["goal_settlement_pending"] = why_pending
         state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="incomplete",
              outcome="INCOMPLETE", reason="abandoned_by_caller", phase=state["expected_phase"])]
         _save(cwd, state)
@@ -633,7 +682,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
     text = result.get("reply_text") or ""
     if len(text) > MAX_REPORT_CHARS:
-        _persist_raw_reply(cwd, state, text)
+        _persist_raw_reply(cwd, state, text)  # 超長回覆無法解析身分：不算可歸屬
         return _finalize(cwd, state, "INVALID", "reply_too_large", result, 3)
     expected = dict(state["request"])
     if state.get("supplement_id"):
@@ -645,14 +694,23 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if any(_parse_response(text, identity)[0] for identity in prior):
             _save(cwd, state)
             return {"outcome": "PENDING", "dispatch_id": did}, 0
-    reply_hash = _persist_raw_reply(cwd, state, text)
+    # identity 與（含補證世代的）expected 完全相符＝這份回覆屬於本派發；其餘問題碼代表串錯或根本不是結構化回程
+    attributable = problem not in ("missing_or_duplicate_gemini_report", "identity_mismatch")
+    reply_hash = _persist_raw_reply(cwd, state, text, attributable)
     sid = state.get("supplement_id")
     if sid and response is not None and (response.get("identity") or {}).get("supplement_id") == sid:
-        try:  # 回顯本世代補證 ID 的回程＝該補證 attempt 的 receipt
-            core.receipt_research_supplement(state, next(x for x in reversed(state.get("supplements") or [])
-                                                         if x.get("supplement_id") == sid), "gemini-web", reply_hash)
-        except (OSError, ValueError, StopIteration) as exc:
-            state.setdefault("warnings", []).append(f"goal_receipt_failed:{exc}")
+        # 回顯本世代補證 ID 的回程＝該補證 attempt 的 receipt；寫不成就整輪留待，回覆仍在對話裡，下次重讀
+        supplement = next((x for x in reversed(state.get("supplements") or []) if x.get("supplement_id") == sid), None)
+        if why_receipt := core.receipt_research_supplement(state, supplement, "gemini-web", reply_hash):
+            _save(cwd, state)
+            return {"outcome": "PENDING", "dispatch_id": did, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
+    if attributable and state.get("send_uncertain"):  # 本派發自己的回覆已回來＝先前「送達未確認」已對帳完成
+        state["send_uncertain"] = False
+        if state.get("send_state") == "uncertain":
+            state["send_state"] = "sent"
+        for item in state.get("supplements") or []:
+            if item.get("send") == "uncertain" and item.get("supplement_id") == sid:
+                item["send"] = "sent"
     if problem:
         return _finalize(cwd, state, "INVALID", problem, result, 3)
     try:
@@ -767,7 +825,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
     state["awaiting"] = "done"
     last_reply = (state.get("reply_hashes") or [None])[-1]
     reply_hash = last_reply.get("sha256") if isinstance(last_reply, dict) else last_reply
-    if outcome != "COMPLETE" and (why_pending := core.settle_finished_unrecorded(state, reply_hash)):
+    if outcome != "COMPLETE" and (why_pending := _settle_if_attributable(state)):
         result["goal_settlement_pending"] = why_pending
     state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
          reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
@@ -827,7 +885,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     supplement_inputs = {**extra_digests, str(evidence_path.resolve()): evidence_digest}
     with core.gateway_dispatch_context(state.get("research_run")):
         supplement_objects = core.capture_transport(rid, prompt, supplement_inputs, "gemini-web", sid)
-    core.check_research_supplement(cwd, state, a, prompt, SeatError)
+    core.check_research_supplement(cwd, state, a, prompt, SeatError)  # 政策／硬煞車／來源版本；Gemini 只有獨立階段證據補證，一併檢查他席曝光
     msg = core.council_dir(cwd) / "web" / f"{rid}.supplement{state['supplement_rounds'] + 1}.md"
     msg.write_bytes(prompt.encode("utf-8"))
     before_send = {key: state.get(key) for key in ("supplement_rounds", "supplement_id", "awaiting", "deadline", "final")}
@@ -876,9 +934,9 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
-        # 這三種是瀏覽器在碰輸入框前回報的狀態，其他失敗保留收件對帳。
-        if result.get("status") in ("login_required", "human_verification", "ui_unavailable"):
-            undo(f"browser_{result.get('status')}_before_input")
+        # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才退回，其他失敗保留收件對帳。
+        if _pre_input(result):
+            undo(f"browser_{result.get('status')}:{result.get('error') or ''}_before_input")
             return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": result.get("status"), "error": result.get("error")}, 3
         core.mark_research_supplement(state, effect, "send_uncertain", reason=str(result.get("error") or result.get("status")))
         state["supplements"][-1]["send"] = "uncertain"

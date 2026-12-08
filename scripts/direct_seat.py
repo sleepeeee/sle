@@ -14,6 +14,8 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 
 用法：
   direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --profile school-agent [--profile chatgpt-web …]
+  關帳／後繼依賴審查席：先 check_goal_ledger closure-snapshot，再 `--stage closure --kind review`（報告須含
+  sle-batch-closure-review/v2 或 sle-route-dependency-review/v2 JSON，綁快照雜湊）；產出後 record-seat 只結清預派送、不入帳。
   direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile school-agent --kind muse|review|drift
                           --prompt-file P.md --evidence F [F…] [--stage design]
   direct_seat.py from-log --cwd <專案根> --run <帳本目錄> --profile chatgpt-web --dispatch-id ID
@@ -71,14 +73,16 @@ def _start(a) -> tuple[Path, list, dict]:
     return project, led, start
 
 
-STAGE_KIND = {"design": KINDS, "conclusion": ("review",), "close": ("drift",)}  # 第一關三類／第二關結論 review／第三關收尾 drift
+# 第一關三類／第二關結論 review／第三關收尾 drift；closure＝關帳與後繼依賴審查席（帳本零寫入，record-seat 只結清預派送），
+# 與科學第三關的 close／drift 義務分開，互不頂替。
+STAGE_KIND = {"design": KINDS, "conclusion": ("review",), "close": ("drift",), "closure": ("review",)}
 
 
 def _parents(led: list, start: dict, a) -> list:
     """閘門（_v2_stage_gate）要求的因果 parent：design＝start；conclusion＝freeze；close＝freeze＋全部 conclusion review。"""
     if a.kind not in STAGE_KIND[a.stage]:
         raise SystemExit(f"stage={a.stage} 只收 kind={STAGE_KIND[a.stage]}")
-    if a.stage == "design":
+    if a.stage in {"design", "closure"}:
         return [start["event_id"]]
     freezes = [r for r in led if r["event"] == "freeze" and r.get("ledger_schema") == ledger.LEDGER_V2]
     if not freezes:
@@ -310,7 +314,10 @@ def _mark_send_uncertain(run: Path, dispatch_id: str) -> None:
             raise SystemExit(f"provider invocation has no dispatch reservation: {dispatch_id}")
         if reservation.get("state") == "recorded":
             return
-    ledger.settle_dispatch(run, dispatch_id=dispatch_id, state="send_uncertain")
+    try:
+        ledger.settle_dispatch(run, dispatch_id=dispatch_id, state="send_uncertain")
+    except ValueError as exc:  # terminal reservation (not_sent / finished_unrecorded ...): refuse cleanly, not a traceback
+        raise SystemExit(f"dispatch reservation 已終結，不能轉為送出不確定：{dispatch_id}（{exc}）")
 
 
 def _host_dispatch_id(profile: str, kind: str, stage: str, agent_id: str) -> str:
@@ -335,7 +342,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
             problems.append(f"無法核對 Web 派發政策：{exc}")
     if a.stage == "design" and any(row["event"] == "freeze" for row in led):
         problems.append("已凍結，不能再派第一關席位")
-    if any(row["event"] == "final-check" for row in led):
+    if a.stage != "closure" and any(row["event"] == "final-check" for row in led):
         problems.append("首次終驗已登記，不能再派 v2 席位")
     if problems:
         raise SystemExit("；".join(problems))
@@ -370,7 +377,13 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, prompt: str) -> t
     return manifest, parents
 
 
+def _ledger_anchor(run: Path) -> dict:
+    raw = (run / "ledger.jsonl").read_bytes()
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "lines": len(raw.splitlines(keepends=True))}
+
+
 def preflight(a, *, probe=None, extra_prompt="") -> dict:
+    anchor = _ledger_anchor(a.run.resolve())  # read before any qualification check: a later freeze can only invalidate it
     project, led, start = _start(a)
     prompt = a.prompt_file.read_text(encoding="utf-8") + "\n" + extra_prompt
     manifest, _ = _dispatch_inputs(a, project, led, start, prompt)
@@ -387,7 +400,7 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
             "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
             "evidence_manifest": manifest, "evidence_objects": a._evidence_snapshots,
             "transport_evidence": a._transport_evidence, "context_file": a._context_snapshot,
-            "dispatch_id": a.dispatch_id, "reservation": reservation, "provider_probe": reason}
+            "dispatch_id": a.dispatch_id, "reservation": reservation, "provider_probe": reason, "ledger_anchor": anchor}
 
 
 def inventory(a) -> dict:
@@ -424,7 +437,7 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     _verify_snapshots(a.run, a._evidence_snapshots)
     if dispatch is not None:
         return int(dispatch(args))
-    return int(web_seat.main(args, research_run=str(a.run.resolve())))
+    return int(web_seat.main(args, research_run=str(a.run.resolve()), ledger_anchor=result.get("ledger_anchor")))
 
 
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
@@ -705,13 +718,39 @@ def _web_reply(state: dict, reply_id: str, sha: str) -> dict | None:
     return None
 
 
-def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None) -> tuple[dict, dict]:
-    """重建這個回程前的實際送件。舊 state 缺快照時不能事後補造盲審憑據。"""
+def _transport_rows(state: dict) -> list[dict]:
+    """Descriptors captured at send time (initial request plus every supplement), in capture order."""
+    rows = [*(state.get("transport_evidence_objects") or [])]
+    for supplement in state.get("supplements") or []:
+        if isinstance(supplement, dict):
+            rows.extend(supplement.get("transport_evidence_objects") or [])
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _attested(run: Path, rows: list[dict], digest, *, name: str | None = None, suffix: str | None = None) -> dict | None:
+    """The CAS-verified send-time descriptor that carries `digest` for this input (or this transport message), else None."""
+    if not isinstance(digest, str) or not ledger._SHA256.fullmatch(digest):
+        return None
+    for row in rows:
+        source = str(row.get("source_path", ""))
+        who = (source.startswith("transport://") and source.endswith(suffix)) if suffix else name in (source, row.get("object_path"))
+        if who and row.get("sha256") == digest and ledger._cas_verify(run, row):
+            return row
+    return None
+
+
+def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None, run: Path | None = None,
+                readable: list | None = None) -> tuple[dict, dict]:
+    """重建這個回程前的實際送件。舊 state 缺快照時不能事後補造盲審憑據。
+
+    CAS 研究派發（有 run 與 transport 描述）用送出當時的不可變描述核對「送了什麼」，不重讀可變的工作檔；
+    之後工作檔被改只影響「現在是否仍適用」的另行檢查。`readable`（輸出參數）收「要掃文字時該讀的路徑」：CAS 模式是不可變物件。"""
     sent = state.get("input_digests")
     if not isinstance(sent, dict) or not sent:
         raise SystemExit("派發當時沒有記錄輸入檔雜湊（input_digests）")
     sent = dict(sent)
     messages = {str(state_path.with_suffix(".request.md")): state.get("request_sha256")}
+    suffixes = {next(iter(messages)): "/request"}
     supplements = state.get("supplements", [])
     if (not isinstance(supplements, list) or state.get("transport_trace_incomplete")
             or state.get("supplement_rounds", len(supplements)) != len(supplements)):
@@ -733,22 +772,32 @@ def _web_inputs(state_path: Path, state: dict, *, reply: dict | None = None) -> 
                 or not isinstance(supplement.get("input_digests"), dict)):
             raise SystemExit("補件缺送出原文或證據雜湊，無法驗證盲審曝光")
         messages[msg] = supplement.get("sha256")
+        suffixes[msg] = "/" + str(supplement.get("supplement_id"))
         for name, digest in supplement["input_digests"].items():
             if name in sent and sent[name] != digest:
                 raise SystemExit(f"補件引用同一路徑的不同版本：{name}")
             sent[name] = digest
+    rows = _transport_rows(state) if run is not None and state.get("transport_evidence_objects") else None
     for name, digest in (*sent.items(), *messages.items()):
-        try:
-            matches = (isinstance(digest, str) and ledger._SHA256.fullmatch(digest)
-                       and Path(name).is_file() and ledger._sha(Path(name)) == digest)
-        except OSError:
-            matches = False
+        if rows is not None:
+            matches = _attested(run, rows, digest, name=name, suffix=suffixes.get(name))
+            if readable is not None and matches:
+                # shortcut: 機械清單依檔名由 _evidence_text 只讀 metadata，CAS 物件沒有檔名，所以清單仍讀原路徑
+                readable.append(name if Path(name).name.startswith("drift-inventory-") else matches["object_path"])
+        else:
+            try:
+                matches = (isinstance(digest, str) and ledger._SHA256.fullmatch(digest)
+                           and Path(name).is_file() and ledger._sha(Path(name)) == digest)
+            except OSError:
+                matches = False
+            if readable is not None:
+                readable.append(name)
         if not matches:
             raise SystemExit(f"送件原文或證據已變更、缺檔或無派發雜湊：{name}")
     return sent, messages
 
 
-def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, message: str) -> None:
+def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, message: str, exposure: bool = True) -> None:
     project, led, start = _start(SimpleNamespace(cwd=cwd, run=run))
     if state.get("policy_run_id") != start["run_id"] or state.get("policy_sha") != start["policy_digest"]:
         raise SystemExit("補件的派發政策或 run 與原帳不符")
@@ -756,12 +805,13 @@ def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, messag
     kind = "drift" if command == "drift_hunt" else command
     _hard_pause(project, start, kind)
     state_path = project / ".rsx" / "run" / "council" / "web" / (state["request"]["dispatch_id"] + ".json")
-    sent, messages = _web_inputs(state_path, state)
+    readable: list = []
+    sent, messages = _web_inputs(state_path, state, run=run, readable=readable)
     if any(name in sent and sent[name] != digest for name, digest in inputs.items()):
         raise SystemExit("補件不能改用同一路徑的不同版本")
     _check_initial_input_versions(start, {**sent, **inputs})
     _drift_inventory(project, kind, {**sent, **inputs})
-    if _exposed_in_text(led, _evidence_text([*sent, *messages, *inputs]) + "\n" + message):
+    if exposure and _exposed_in_text(led, _evidence_text([*readable, *inputs]) + "\n" + message):
         raise SystemExit("補件含他席報告，不能送給獨立盲審席")
 
 
@@ -788,7 +838,6 @@ def from_log(a) -> dict:
     if row.get("policy_run_id") != start["run_id"]:
         raise SystemExit(f"來源列的 policy_run_id={row.get('policy_run_id')!r} 與本 run 的 {start['run_id']!r} 不符："
                          "派發時要帶 --policy-run-id <帳本 run-id>，沒綁 run 的派發不計入本 run")
-    _mark_send_uncertain(a.run, a.dispatch_id)
     reviewer = row.get("reviewer") or {}
     if PLACEHOLDER_MODEL.search(str(reviewer.get("model") or "")):
         raise SystemExit(f"reviewer.model 未回報或為占位值：{reviewer.get('model')!r}，不能當 runtime_attested")
@@ -814,7 +863,8 @@ def from_log(a) -> dict:
     reply = _web_reply(state, reply_id, report_sha)
     if reply is None:
         raise SystemExit(f"--report 不是來源列 reply_id={reply_id!r} 的回程原文（同一派發的其他回程不算）")
-    sent, messages = _web_inputs(state_path, state, reply=reply)
+    readable: list = []
+    sent, messages = _web_inputs(state_path, state, reply=reply, run=a.run, readable=readable)
     _check_initial_input_versions(start, sent)
     unsent = [p for p in manifest if sent.get(p) != manifest[p]]
     if unsent:
@@ -831,23 +881,26 @@ def from_log(a) -> dict:
             if not ledger._cas_verify(a.run, obj) or sent.get(obj.get("object_path")) != obj.get("sha256"):
                 raise SystemExit(f"實際送件與 CAS packet 不符：{obj.get('display_name')}")
         known_objects = {obj.get("object_path") for obj in objects}
+        known_keys = {(obj.get(field), obj.get("sha256")) for obj in objects for field in ("source_path", "object_path")}
+        sent_rows = {(row["source_path"], row["sha256"]): row for row in _transport_rows(state)
+                     if not str(row.get("source_path", "")).startswith("transport://")}
         for path, digest in sent.items():
             if path in known_objects or Path(path).name.startswith(a.dispatch_id + ".request") or ".supplement" in Path(path).name:
                 continue
-            if not Path(path).is_file() or ledger._sha(Path(path)) != digest:
-                raise SystemExit(f"補件 evidence 無法依傳輸雜湊重建：{path}")
-            descriptor = ledger._cas_capture(a.run, Path(path), dispatch_id=a.dispatch_id, parents=parents)
-            descriptor["role"] = "supplement"
-            evidence_objects.append(descriptor)
+            sent_row = sent_rows.get((path, digest))
+            if sent_row is None:  # 補件的描述只認送出當時 capture 的那一份，不重讀可變路徑
+                raise SystemExit(f"補件 evidence 無法依傳輸描述重建：{path}")
+            if (sent_row["source_path"], digest) in known_keys:
+                continue
+            known_keys.add((sent_row["source_path"], digest))
+            evidence_objects.append({**sent_row, "role": "supplement"})
         requested = {Path(name).resolve(): digest for name, digest in manifest.items()}
         selected = [obj for obj in evidence_objects
                     if (obj.get("object_path") in sent and sent[obj["object_path"]] == obj.get("sha256"))
                     or (obj.get("source_path") in sent and sent[obj["source_path"]] == obj.get("sha256"))]
-        requested_present = [obj for obj in selected
-                             if (Path(obj.get("object_path", "")).resolve() in requested
-                                 and requested[Path(obj["object_path"]).resolve()] == obj.get("sha256"))
-                             or (Path(obj.get("source_path", "")).resolve() in requested
-                                 and requested[Path(obj["source_path"]).resolve()] == obj.get("sha256"))]
+        # 逐個被要求的路徑去對：同位元組、不同邏輯來源的補件共用同一個 CAS 物件，不能讓一個要求被數成兩次
+        requested_present = {key for obj in selected for field in ("object_path", "source_path")
+                             if obj.get(field) and requested.get((key := Path(obj[field]).resolve())) == obj.get("sha256")}
         if len(requested_present) != len(requested):
             raise SystemExit("--evidence 未逐項對應這次派發封存的 CAS 證據")
         manifest = {obj["source_path"]: obj["sha256"] for obj in selected}
@@ -866,11 +919,12 @@ def from_log(a) -> dict:
         _drift_inventory(project, a.kind, manifest)
     else:
         _drift_inventory(project, a.kind, sent)
-    exposed += _exposed_in_text(led, _evidence_text([*sent, *messages]))
+    exposed += _exposed_in_text(led, _evidence_text(readable))
     if _incomplete(a.report.read_text(encoding="utf-8", errors="replace")):
         raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     cross_review = row.get("phase") == "cross_review"
+    _mark_send_uncertain(a.run, a.dispatch_id)  # 所有驗證通過之後才動 authority
     return _write_artifact(
         project, start, a, profile, parents=parents, model_id=reviewer["model"], context_id=reviewer["context_id"],
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
@@ -1281,14 +1335,25 @@ def _self_check() -> int:
             artifact_path.write_bytes(b"changed")
             if artifact_path == request:
                 assert any("Web 送件原文缺失或雜湊不符" in p for p in ledger._v2_seat_problems(run_dir, led[0], [wseat]))
+            # 送了什麼由送出當時釘住的 CAS 描述證明；之後工作檔被改只影響「現在是否仍適用」，不改寫歷史
+            assert from_log(wargs())["artifact"], f"送出之後改動工作檔不應讓歷史憑據無法重建：{artifact_path}"
+            artifact_path.write_bytes(original)
+        for sent_row in supplement["transport_evidence_objects"]:
+            object_file = Path(sent_row["object_path"])
+            original = object_file.read_bytes()
+            object_file.write_bytes(b"cas changed")  # 不可變物件本身被動過：一律拒絕
             try:
                 from_log(wargs())
-                raise AssertionError(f"即使呼叫者沒列出也須驗證送件資料：{artifact_path}")
+                raise AssertionError(f"CAS 送件描述被改動須拒絕：{sent_row['source_path']}")
             except SystemExit as exc:
-                assert "送件原文或證據已變更" in str(exc)
-            artifact_path.write_bytes(original)
+                assert "送件原文或證據已變更" in str(exc), exc
+            finally:
+                object_file.write_bytes(original)
         msg.write_text(f"已補送他席報告 {reply.name}\n", encoding="utf-8")
         supplement["sha256"] = ledger._sha(msg)
+        supplement["transport_evidence_objects"][0] = ledger._cas_capture_bytes(  # 補件原文與它的 CAS 描述一起換成含曝光的版本
+            run_dir, msg.read_bytes(), source_path=f"transport://chatgpt-web/{did}/{did}-s1", display_name=msg.name,
+            dispatch_id=did, parents=[led[0]["event_id"]])
         state_file.write_text(json.dumps(supplied), encoding="utf-8")
         exposed_packet = json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))
         assert not exposed_packet["blind"] and exposed_packet["prior_seat_exposure"]

@@ -58,7 +58,7 @@ def _ready(script: Path) -> bool:
     return _probe(script)["status"] == "ready"
 
 
-def main(argv: list[str], *, research_run: str | None = None) -> int:
+def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dict | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -163,7 +163,7 @@ def main(argv: list[str], *, research_run: str | None = None) -> int:
                     os.environ[key] = env[key]
                 else:
                     os.environ.pop(key, None)
-            with web_seat_core.gateway_dispatch_context(research_run):
+            with web_seat_core.gateway_dispatch_context(research_run, ledger_anchor):
                 return importlib.import_module(f"{seat}_seat").main(rest)
         finally:
             for key, value in previous.items():

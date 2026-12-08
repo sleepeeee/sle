@@ -169,7 +169,8 @@ def gpt_world(tmp_path, monkeypatch, awaiting: str = "evidence", did: str = "rev
     st = {"request": req, "topic": f"sle-{did}", "started": gpt.now(), "bridge_cwd": str(w.cwd), "session": "s",
           "policy_sha": None, "policy_run_id": None, "research_run": str(w.run), "resource_observation": None,
           "collected": ["r1"] if first else [],
-          "replies": [{"reply_id": "r1", "sha256": sha(b"first reply"), "chars": 11, "saved": "", "supplement_id": None}] if first else [],
+          "replies": [{"reply_id": "r1", "sha256": sha(b"first reply"), "chars": 11, "saved": "", "supplement_id": None,
+                      "attributable": True}] if first else [],
           "supplements": [], "send_uncertain": False, "expected_phase": "independent", "awaiting": awaiting,
           "finished": None, "final": None, "pending": None, "ack_pending": None,
           "last_need": {"outcome": "NEED_EVIDENCE", "dispatch_id": did} if first else None,
@@ -890,8 +891,9 @@ def test_T16_fenced_authority_never_reaches_provider(tmp_path, monkeypatch, prov
 
 
 def test_L01_invalid_after_observed_reply_settles_finished_unrecorded_and_closure_allowed(tmp_path, monkeypatch):
-    w, br, _ = gpt_world(tmp_path, monkeypatch, awaiting="reply")
-    out, code = gpt_collect(w, br, "no json block here at all", rid="r1")
+    w, br, req = gpt_world(tmp_path, monkeypatch, awaiting="reply")
+    # this dispatch's own reply (right dispatch_id) that fails validation is provably attributable
+    out, code = gpt_collect(w, br, gpt_reply(req, score="not-a-score"), rid="r1")
     assert out["outcome"] == "INVALID" and code == 3, out
     res = w.res()
     assert res["state"] == "finished_unrecorded"
