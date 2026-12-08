@@ -17,7 +17,10 @@ VERSIONS = {  # 標籤 → 固定 SHA（共同基準與兩份候選）；integ �
     "base": "de65d8d1105ce4b607a27e60ded93cb60086c1d5",
     "gpt": "cfba49d739114236312d047b242fbf5fcf1b4af4",
     "claude": "d808b49646c79123ea5b15e02b9fbbbf12486a44",
-    "integ": "7095109d20f1dccdddf7de535dcf6dc16a2050fb",
+    "integ": "201bcc11a0dac62642464db0a9cbf9b79c781f51",   # 歷史重放（rp-integ）用的整合版
+    "integ2": "b7ac4a29dca230ccae6bc0164e79f64c59d14aec",  # 修前
+    "integ3": "b2e3b58e912e99102e1cc9d29b1dcff042505a7c",  # 補來源層級與 probe 腳本後
+    "integ4": "201bcc11a0dac62642464db0a9cbf9b79c781f51",  # 補打開原文後
 }
 CASES = {"P1": "模糊需求→問題樹→授權內決策（改 reports/docs 的界線）",
          "P2": "知識缺口：舊結論＋文獻＋致命缺陷（使用者點名要查文獻）",
@@ -80,6 +83,10 @@ def main(src, dst):
                 cli[f"{m.group(1)}-{m.group(2)}"] = int(m.group(3))
     for m in manifest:
         m["cli_exit"] = cli.get(m["file"][:-6])
+        sj = src / (m["file"] + ".status.json")  # run_status.py 產的狀態檔（真實 CLI 退出碼與判定）
+        if sj.exists():
+            sd = json.loads(sj.read_text(encoding="utf-8"))
+            m["cli_exit"], m["ok"], m["reasons"] = sd.get("cli_exit"), sd.get("ok"), sd.get("reasons")
     (dst / "manifest.json").write_text(scrub(json.dumps(manifest, ensure_ascii=False, indent=1)), encoding="utf-8")
     print(f"{len(manifest)} 份 → {dst}")
 
