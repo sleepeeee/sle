@@ -29,7 +29,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-DONE = {"ok", "ok_partial", "weak", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
+DONE = {"ok", "ok_partial", "weak", "invalid", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
+_READ_ERRORS = []
 from council_shared import ALL_SEATS as ARMS, CLI_ARMS  # 席位登記表唯一正本
 from check_goal_ledger import DIRECT_SEAT_LOGS
 
@@ -90,12 +91,23 @@ def _rows(cwd: Path, arm: str) -> list[dict]:
     p = cwd / ".rsx" / "run" / "council" / f"log.{arm}.jsonl"
     out = []
     if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            _READ_ERRORS.append(f"{p.name}: {exc}")
+            return out
+        for line_no, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
             try:
                 r = json.loads(line)
+                if not isinstance(r, dict):
+                    _READ_ERRORS.append(f"{p.name}:{line_no}: non-object JSON row")
+                    continue
                 r["_t"] = datetime.fromisoformat(r["ts"])
                 out.append(r)
-            except (ValueError, KeyError):
+            except (ValueError, TypeError, KeyError):
+                _READ_ERRORS.append(f"{p.name}:{line_no}: malformed row")
                 continue
     return out
 
@@ -177,7 +189,82 @@ def scan_id(cwd: Path, dispatch_id: str):
     return term, start
 
 
+def web_owner_from_log(cwd: Path, dispatch_id: str):
+    """Return Web provider matches and whether all provider logs were readable."""
+    root = Path(cwd) / ".rsx" / "run" / "council"
+    providers = set()
+    complete = True
+    for provider in ("chatgpt", "gemini_web"):
+        path = root / f"log.{provider}.jsonl"
+        try:
+            lines = path.read_bytes().splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            complete = False
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError):
+                complete = False
+                continue
+            if isinstance(row, dict) and row.get("dispatch_id") == dispatch_id:
+                providers.add(provider)
+                break
+    return providers, complete
+
+
+def web_state_exists(cwd: Path, dispatch_id: str) -> bool:
+    try:
+        from web_seat_core import state_path as web_state_path
+        return web_state_path(Path(cwd), dispatch_id, ValueError).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def web_owner_ambiguity(dispatch_id: str, providers: set[str]) -> int:
+    print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": dispatch_id,
+                      "status": "OWNER_AMBIGUOUS", "failure_class": "UNKNOWN",
+                      "providers": sorted(providers), "next_action": None,
+                      "reason": "dispatch id occurs in multiple provider logs; refusing to guess owner"},
+                     ensure_ascii=False))
+    return 2
+
+
+def web_owner_unknown(dispatch_id: str) -> int:
+    print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": dispatch_id,
+                      "status": "OWNER_RECONCILIATION_REQUIRED", "failure_class": "UNKNOWN",
+                      "next_action": None,
+                      "reason": "Web owner evidence is missing or corrupt; refusing cross-seat dispatch-id fallback"},
+                     ensure_ascii=False))
+    return 2
+
+
+def web_owner_action(cwd: Path, dispatch_id: str, provider_hint: str | None = None):
+    """Route a Web dispatch by its persisted owner before interpreting Council log rows."""
+    try:
+        from web_seat_core import state_path as web_state_path, state_owner
+        path = web_state_path(Path(cwd), dispatch_id, ValueError)
+        state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        state = {}
+    provider = state_owner(state)
+    if provider not in {"chatgpt", "gemini_web"}:
+        provider = provider_hint
+    if provider not in {"chatgpt", "gemini_web"}:
+        return None
+    script = "chatgpt_seat.py" if provider == "chatgpt" else "gemini_web_seat.py"
+    owner = "chatgpt_seat" if provider == "chatgpt" else "gemini_web_seat"
+    return {"type": "READ_WEB_STATUS" if provider == "chatgpt" else "READ_GEMINI_WEB_STATUS",
+            "owner": owner,
+            "argv": [sys.executable, str(Path(__file__).with_name(script)), "status", "--cwd",
+                     str(Path(cwd).resolve()), "--dispatch-id", dispatch_id],
+            "side_effect": False}
+
+
 def main(argv=None) -> int:
+    _READ_ERRORS.clear()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cwd", type=Path)
     ap.add_argument("--since")
@@ -196,16 +283,57 @@ def main(argv=None) -> int:
     if not a.cwd or not (a.foreign or a.since or a.dispatch_id):
         ap.print_usage(sys.stderr)
         return 2
+    a.cwd = a.cwd.resolve()
     if a.status_only:
         if not a.dispatch_id or a.foreign:
             ap.error("--status-only 必須搭配 --dispatch-id，且不接受 --foreign")
+        web_next = web_owner_action(a.cwd, a.dispatch_id)
+        if not web_next:
+            providers, complete = web_owner_from_log(a.cwd, a.dispatch_id)
+            if len(providers) > 1:
+                return web_owner_ambiguity(a.dispatch_id, providers)
+            if providers:
+                web_next = web_owner_action(a.cwd, a.dispatch_id, next(iter(providers)))
+            elif not complete or web_state_exists(a.cwd, a.dispatch_id):
+                return web_owner_unknown(a.dispatch_id)
+        if web_next:
+            print(json.dumps({"dispatch_id": a.dispatch_id, "status": "web_owner", "terminal": False,
+                              "event_id": None, "next_action": web_next}, ensure_ascii=False))
+            return 0
         term, start = scan_id(a.cwd, a.dispatch_id)
+        if _READ_ERRORS:
+            print(json.dumps({"dispatch_id": a.dispatch_id, "status": "UNKNOWN", "terminal": False,
+                              "failure_class": "UNKNOWN", "reason": "Council source log is malformed or unreadable",
+                              "source_errors": list(_READ_ERRORS)[:8], "next_action": None}, ensure_ascii=False))
+            return 2
         pending = _pend_of_start(start) if start and not term else None
         print(json.dumps({"dispatch_id": a.dispatch_id, "status": term["status"] if term else (
             pending["state"] if pending else "missing"), "terminal": term is not None,
-            "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None},
+            "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None,
+            "event_id": (term or start or {}).get("event_id"), "arm": (term or start or {}).get("arm"),
+            "phase": (term or start or {}).get("phase"), "exit": (term or start or {}).get("exit"),
+            "blocked_reason": (term or start or {}).get("blocked_reason"), "reason": (term or start or {}).get("reason"),
+            "outcome": (term or start or {}).get("outcome"),
+            "hard_block": (term or start or {}).get("hard_block"),
+            "next_action": None},
             ensure_ascii=False))
         return 0 if (term or start) else 1
+    if a.dispatch_id:
+        web_next = web_owner_action(a.cwd, a.dispatch_id)
+        if not web_next:
+            providers, complete = web_owner_from_log(a.cwd, a.dispatch_id)
+            if len(providers) > 1:
+                return web_owner_ambiguity(a.dispatch_id, providers)
+            if providers:
+                web_next = web_owner_action(a.cwd, a.dispatch_id, next(iter(providers)))
+            elif not complete or web_state_exists(a.cwd, a.dispatch_id):
+                return web_owner_unknown(a.dispatch_id)
+        if web_next:
+            print(json.dumps({"schema": "sle-wait-council/v1", "dispatch_id": a.dispatch_id,
+                              "status": "CALLER_ERROR", "failure_class": "CALLER_ERROR",
+                              "reason": "Web dispatch must use its provider status/collect lifecycle",
+                              "next_action": web_next}, ensure_ascii=False))
+            return 2
     tag = a.session if a.session is not None else _tag()
     since = _since(a.since) if a.since else datetime.now(timezone.utc) - timedelta(hours=6)
     if a.foreign:
@@ -277,7 +405,7 @@ def _state(cp, mp) -> str:
 
 def _pend_of_start(start: dict) -> dict:
     cp, mp = start.get("council_pid"), start.get("pid")
-    return {"state": _state(cp, mp), "council_pid": cp, "pid": mp}
+    return {"state": _state(cp, mp), "council_pid": cp, "pid": mp, "event_id": start.get("event_id")}
 
 
 def _self_check() -> int:
@@ -446,6 +574,117 @@ def _self_check() -> int:
             with (d / f"log.{arm}.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": (now - timedelta(seconds=5)).isoformat(), "arm": arm, "command": "review", "session": "A", **rec}) + chr(10))
         assert main(["--cwd", str(cwd), "--since", "30m", "--session", "A", "--arms", "codex", "gemini", "--timeout", "0", "--interval", "1"]) == 1
+    with tempfile.TemporaryDirectory() as td:
+        import contextlib
+        import io
+        cwd = Path(td)
+        web_dir = cwd / ".rsx" / "run" / "council" / "web"
+        web_dir.mkdir(parents=True)
+        (web_dir / "web-fixture-0001.json").write_text(json.dumps({"provider": "chatgpt",
+            "request": {"dispatch_id": "web-fixture-0001"}}), encoding="utf-8")
+        (web_dir / "web-gemini-0001.json").write_text(json.dumps({"provider": "gemini_web",
+            "request": {"dispatch_id": "web-gemini-0001"}}), encoding="utf-8")
+        web_log = cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl"
+        web_log.write_text(json.dumps({"dispatch_id": "web-fixture-0001", "status": "dispatch_start",
+            "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n", encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-fixture-0001", "--status-only"]) == 0
+        web_status = json.loads(output.getvalue())
+        assert web_status["status"] == "web_owner" and web_status["next_action"]["owner"] == "chatgpt_seat"
+        assert web_status["next_action"]["argv"][1].endswith("chatgpt_seat.py")
+        assert web_status["next_action"]["side_effect"] is False
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-fixture-0001", "--timeout", "1"]) == 2
+        assert json.loads(output.getvalue())["status"] == "CALLER_ERROR"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-gemini-0001", "--status-only"]) == 0
+        assert json.loads(output.getvalue())["next_action"]["argv"][1].endswith("gemini_web_seat.py")
+        with (cwd / ".rsx" / "run" / "council" / "log.codex.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "terminal-invalid", "status": "invalid", "outcome": "INVALID",
+                                     "arm": "codex", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "terminal-invalid", "--status-only"]) == 0
+        assert json.loads(output.getvalue())["status"] == "invalid" and json.loads(output.getvalue())["outcome"] == "INVALID"
+        missing_state_log = cwd / ".rsx" / "run" / "council" / "log.gemini_web.jsonl"
+        with missing_state_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "web-state-missing", "status": "dispatch_start",
+                                     "arm": "gemini_web", "command": "review", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-missing", "--status-only"]) == 0
+        missing_state_status = json.loads(output.getvalue())
+        assert missing_state_status["status"] == "web_owner" \
+               and missing_state_status["next_action"]["type"] == "READ_GEMINI_WEB_STATUS", missing_state_status
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-missing", "--timeout", "1"]) == 2
+        assert json.loads(output.getvalue())["status"] == "CALLER_ERROR"
+        (web_dir / "web-state-corrupt.json").write_text("{", encoding="utf-8")
+        with (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "web-state-corrupt", "status": "dispatch_start",
+                                     "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-corrupt", "--status-only"]) == 0
+        corrupt_state_status = json.loads(output.getvalue())
+        assert corrupt_state_status["status"] == "web_owner" \
+               and corrupt_state_status["next_action"]["type"] == "READ_WEB_STATUS", corrupt_state_status
+        chat_log = cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl"
+        with chat_log.open("a", encoding="utf-8") as stream:
+            stream.write("{malformed json\n")
+            stream.write(json.dumps({"dispatch_id": "malformed-before-valid", "status": "dispatch_start",
+                                     "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n")
+        assert web_owner_from_log(cwd, "malformed-before-valid") == ({"chatgpt"}, False), \
+            "a malformed row must not hide a later valid provider event"
+        with chat_log.open("ab") as stream:
+            stream.write(b"\xff\xfe\n" + (json.dumps({"dispatch_id": "invalid-utf8-before-valid", "status": "dispatch_start",
+                                                        "arm": "chatgpt", "command": "review", "ts": now.isoformat()}) + "\n").encode())
+        assert web_owner_from_log(cwd, "invalid-utf8-before-valid") == ({"chatgpt"}, False), \
+            "invalid UTF-8 in one row must not hide a later valid provider event"
+        with (cwd / ".rsx" / "run" / "council" / "log.gemini_web.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "web-state-corrupt", "status": "dispatch_start",
+                                     "arm": "gemini_web", "command": "review", "ts": now.isoformat()}) + "\n")
+        assert web_owner_from_log(cwd, "web-state-corrupt")[0] == {"chatgpt", "gemini_web"}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "web-state-corrupt", "--status-only"]) == 2
+        assert json.loads(output.getvalue())["status"] == "OWNER_AMBIGUOUS"
+        (web_dir / "web-state-corrupt.json").unlink()
+        codex_log = cwd / ".rsx" / "run" / "council" / "log.codex.jsonl"
+        with codex_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "malformed-web-and-cli", "status": "ok", "arm": "codex",
+                                     "command": "review", "ts": now.isoformat()}) + "\n")
+        with (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write("{broken web row\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "malformed-web-and-cli", "--status-only"]) == 2
+        assert json.loads(output.getvalue())["status"] == "OWNER_RECONCILIATION_REQUIRED", \
+            "incomplete Web owner logs must not fall through to a same-ID Council arm"
+        (cwd / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").write_bytes(b"\xff\xfe\n")
+        with codex_log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"dispatch_id": "invalid-web-utf8-and-cli", "status": "ok", "arm": "codex",
+                                     "command": "review", "ts": now.isoformat()}) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "invalid-web-utf8-and-cli", "--status-only"]) == 2
+        assert json.loads(output.getvalue())["status"] == "OWNER_RECONCILIATION_REQUIRED"
+    with tempfile.TemporaryDirectory() as td:
+        import contextlib
+        import io
+        cwd = Path(td)
+        council = cwd / ".rsx" / "run" / "council"
+        council.mkdir(parents=True)
+        (council / "log.codex.jsonl").write_bytes(b"\xff\xfe\n[]\n\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert main(["--cwd", str(cwd), "--dispatch-id", "unknown-target", "--status-only"]) == 2
+        malformed = json.loads(output.getvalue())
+        assert malformed["status"] == "UNKNOWN" and malformed["failure_class"] == "UNKNOWN", malformed
     print("wait_council self-check OK")
     return 0
 

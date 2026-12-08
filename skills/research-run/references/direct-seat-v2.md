@@ -47,6 +47,10 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 ## 實跑教訓（皆已修並有回歸測試；只留規則，案例敘述從略）
 
+### 故障恢復入口
+
+Direct Seat admission 與 v2 Ledger 是資格、盲審、因果與完整性的唯一裁決者。開工、壓縮或中斷後用 `research_run.ps1 recovery resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>` 重建狀態；多個鎖可重複傳 `--policy-run-id`，舊 `--run-id` 僅在兩者相同時相容。單一 event 可用 `sle_recovery.py plan --cwd <project> --event-id <event_id> --run-id <policy_run_id> --host <host>`。沒有宿主入口時用 `sle_recovery.py resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>`。event_plans[] 是局部路線，actions[] 是候選步驟，closure_receipt 只關閉所列 event。UNKNOWN 表示未核對，HARD_BLOCKED 只停受影響範圍；兩者都不能推論整個 Goal 無路。`hard_pauses[]` 優先停止受影響範圍。Recovery 不判科研目標相依性，也不自動派席或執行 action。Web dispatch 用 `sle_recovery.py watch --cwd <project> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <seconds> --run-id <policy_run_id>` 做有期限 status-only 探測，不用 CLI waiter。唯讀 `check_goal_ledger.py gap-plan --run <run> --cwd <project>` 的 `closure: UNKNOWN` 表示資格或能力未核對；依 Policy/Direct Seat 查證。INVALID 不計席，補位必須重新通過既有 Policy、admission 與 Ledger gate。v2 start 錨定 admission artifact 與 SHA 後不得改寫、補簽或重算；外部 action 先記 intent、再以綁定 receipt 對帳，未明結果不得重播。
+
 - **非盲審的席位在登記門口就拒絕**（`record-seat` 零寫入）。帳本只增不改，寫進一張非盲審的席位，它的硬問題會永遠毒死整個 run。補救是重派一席沒看過他席結果的審查。
 - **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明。
 - **Gemini Web**：每次派發都開新對話（網址不是裸 `/app` 就導回）；網址還沒變成對話 id 時 context_id 改用 dispatch_id；`--attach` 是 `nargs="*"`，多個檔要寫在同一個 `--attach` 後面。已知限制：長回覆時分頁可能卡住，卡死分頁恢復會換頁，此時若對話網址尚未解析，該對話找不回來——Gemini 派發請一次一席、收完再派下一席。

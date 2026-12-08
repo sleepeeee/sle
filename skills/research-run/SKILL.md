@@ -67,6 +67,8 @@ goal 把某題標為「範圍型」時才適用；固定題單的題不看這一
 
 ## 使用者不在場（autonomous 模式）
 
+恢復入口、Web status watch、Ledger gap-plan 與局部阻塞語意見 [Direct Seat v2 故障恢復入口](references/direct-seat-v2.md#故障恢復入口)；資格與帳本仍由 Policy、Direct Seat admission 和 Ledger 裁決。
+
 goal 是 autonomous 模式的授權載體：它寫明的範圍就是可代決的範圍，硬停與 AI-PROXY 格式以 [autonomy.md](../about/references/autonomy.md) 為正本，本檔不另寫一套。執行中不向使用者提問、不停下等回覆。
 
 - 原本會問使用者的岔路（goal 沒寫到的選擇、證據裁不出的取捨），可逆且在 goal 授權範圍內的：用 `/sle:muse` 把同一題問雙臂，主代理選推薦項，在 work log 寫一行 AI-PROXY（格式見 autonomy.md）；兩臂都叫不起來就選較保守、可逆的做法，AI-PROXY 的依據欄寫「本次無外部視角」。雙臂給意見，不是授權者。

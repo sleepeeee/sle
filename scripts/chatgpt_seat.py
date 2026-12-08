@@ -582,14 +582,16 @@ def state_file(cwd: Path, did: str) -> Path:
 
 
 def load_state(cwd: Path, did: str) -> dict:
-    return _web_core.read_state(cwd, did, SeatError)
+    return _web_core.read_state(cwd, did, SeatError, expected_seat=SEAT)
 
 def create_state_exclusive(cwd: Path, st: dict) -> None:
     """Create a complete dispatch state atomically, refusing ID reuse."""
-    _web_core.create_state(cwd, st, SeatError)
+    st["provider"] = SEAT
+    _web_core.create_state(cwd, st, SeatError, expected_seat=SEAT)
 
 def save_state(cwd: Path, st: dict) -> None:
-    _web_core.write_state(cwd, st, SeatError)
+    st["provider"] = SEAT
+    _web_core.write_state(cwd, st, SeatError, expected_seat=SEAT)
 
 def session_tag() -> str:
     for k in ("SLE_SESSION_TAG", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
@@ -1319,6 +1321,9 @@ def replay(st: dict) -> tuple[dict, int]:
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
+    recovery_action_id = getattr(a, "recovery_action_id", None)
+    if recovery_action_id:
+        return _reconcile_recovery_collect(cwd, st, a, SEAT)
     _flush_log(cwd, st)  # 上次寫 log 前被中斷：補寫（以 ts 去重，冪等）
     ap = st.get("ack_pending")
     if ap and not a.give_up:  # 上次已落地、ack 沒完成就中斷：先補 ack，再把當時的結論補發給主代理
@@ -1531,6 +1536,79 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if not _settle(cwd, st):  # 一律在落地（log／state／回覆原文）之後才 ack
         out_["ack_pending"] = True
     return out_, code
+
+
+def _reconcile_recovery_collect(cwd: Path, st: dict, a: argparse.Namespace, provider: str):
+    """Recovery-ID collect only settles durable owner data; it never reads or acknowledges the browser."""
+    action_id = str(getattr(a, "recovery_action_id", ""))
+    payload_digest = str(getattr(a, "recovery_action_payload_digest", ""))
+    if not getattr(a, "replay", False) or not re.fullmatch(r"[0-9a-f]{64}", action_id) or not re.fullmatch(r"[0-9a-f]{64}", payload_digest):
+        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                "recovery_action_id": action_id or None, "reason": "invalid_recovery_action_binding"}, 3
+    actions = st.setdefault("recovery_actions", {})
+    if not isinstance(actions, dict):
+        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                "recovery_action_id": action_id, "reason": "recovery_action_state_corrupt"}, 3
+    record = actions.get(action_id)
+    if record and record.get("payload_digest") != payload_digest:
+        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                "recovery_action_id": action_id, "reason": "recovery_action_payload_conflict"}, 3
+    if record and record.get("status") == "SETTLED" and isinstance(record.get("result"), dict):
+        return record["result"], int(record.get("exit_code", 0))
+    if not record:
+        if len(actions) >= 8:
+            return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                    "recovery_action_id": action_id, "reason": "recovery_action_capacity_exhausted"}, 3
+        record = {"payload_digest": payload_digest, "status": "INTENT", "dispatch_id": st["request"]["dispatch_id"]}
+        actions[action_id] = record
+        save_state(cwd, st)
+    # `done` is a bridge operation without proven idempotency. Never perform it in this recovery path.
+    if st.get("ack_pending"):
+        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                "recovery_action_id": action_id, "recovery_action_status": "INTENT",
+                "reason": "external_ack_pending_requires_owner_reconciliation"}, 3
+    _flush_log(cwd, st)
+    if st.get("ack_pending") or st.get("log_pending"):
+        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                "recovery_action_id": action_id, "recovery_action_status": "INTENT",
+                "reason": "owner_settlement_not_durable"}, 3
+    saved = st.get("final") if st.get("finished") else st.get("last_need")
+    if not isinstance(saved, dict) or str(saved.get("outcome") or "").upper() not in {
+            "COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}:
+        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
+                "recovery_action_id": action_id, "recovery_action_status": "INTENT",
+                "reason": "no_persisted_owner_result_to_settle"}, 3
+    result = {**saved, "dispatch_id": st["request"]["dispatch_id"],
+              "recovered": True, "recovery_action_id": action_id}
+    record.update(status="SETTLED", result=result, exit_code=int((st.get("finished") or {}).get("code", 0)))
+    save_state(cwd, st)
+    return result, record["exit_code"]
+
+
+def _recovery_action_self_check():
+    from copy import deepcopy
+    from types import SimpleNamespace
+    real_save, real_flush = save_state, _flush_log
+    snapshots, flushes = [], []
+    try:
+        globals()["save_state"] = lambda _cwd, state: snapshots.append(deepcopy(state))
+        globals()["_flush_log"] = lambda _cwd, _state: flushes.append("flush")
+        state = {"request": {"dispatch_id": "recovery-chatgpt"}, "provider": SEAT,
+                 "finished": {"code": 0}, "final": {"outcome": "COMPLETE", "dispatch_id": "recovery-chatgpt"},
+                 "ack_pending": None, "log_pending": None}
+        args = SimpleNamespace(replay=True, recovery_action_id="a" * 64, recovery_action_payload_digest="b" * 64)
+        first, _ = _reconcile_recovery_collect(Path("."), state, args, SEAT)
+        assert snapshots[0]["recovery_actions"][args.recovery_action_id]["status"] == "INTENT", \
+            "recovery intent must be durable before settlement"
+        accepted_snapshot = deepcopy(state)  # simulate process loss after owner acceptance, before controller finish
+        second, _ = _reconcile_recovery_collect(Path("."), accepted_snapshot, args, SEAT)
+        assert first == second and len(flushes) == 1, "same action ID returns the durable settlement without duplicate log flush"
+        conflict = SimpleNamespace(replay=True, recovery_action_id=args.recovery_action_id,
+                                   recovery_action_payload_digest="c" * 64)
+        rejected, _ = _reconcile_recovery_collect(Path("."), accepted_snapshot, conflict, SEAT)
+        assert rejected["reason"] == "recovery_action_payload_conflict", "same ID with another payload must be rejected"
+    finally:
+        globals()["save_state"], globals()["_flush_log"] = real_save, real_flush
 
 
 def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
@@ -1751,7 +1829,10 @@ cmd_supplement = _with_lock(_supplement)
 
 def cmd_status(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
-    rows, open_ids = _web_core.status_rows(cwd, load=load_state, send_state=send_state_of, lock=_locked)
+    rows, open_ids = _web_core.status_rows(cwd, load=load_state, send_state=send_state_of, lock=_locked, expected_seat=SEAT)
+    if a.dispatch_id:
+        rows = [row for row in rows if row.get("dispatch_id") == a.dispatch_id]
+        open_ids = [dispatch_id for dispatch_id in open_ids if dispatch_id == a.dispatch_id]
     cool = _cool_load()
     return {"outcome": "STATUS", "dispatches": rows,
             "cooldown": {"next_read_at": _iso(_f(cool["next_read_at"])) if _f(cool.get("next_read_at")) else None,
@@ -1780,6 +1861,7 @@ def _self_check() -> int:
     import council
     import council_stats
     import wait_council
+    _recovery_action_self_check()
     _web_core.self_check()
     import web_seat
     from types import SimpleNamespace
@@ -3898,6 +3980,8 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--retry", action="store_true", help="橋接暫時性故障（unavailable）後重新嘗試收回")
     c.add_argument("--replay", action="store_true", help="結論已落地但上次沒送到你手上（輸出前被中斷）：重播")
     c.add_argument("--give-up", action="store_true", help="不再等：把這次派發終結成 INCOMPLETE（走降級）")
+    c.add_argument("--recovery-action-id")
+    c.add_argument("--recovery-action-payload-digest")
     s = sub.add_parser("supplement")
     s.add_argument("--cwd", required=True)
     s.add_argument("--dispatch-id", required=True)
@@ -3912,6 +3996,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout-min", type=int)
     st_ = sub.add_parser("status")
     st_.add_argument("--cwd", required=True)
+    st_.add_argument("--dispatch-id")
     sub.add_parser("probe")
     return ap
 

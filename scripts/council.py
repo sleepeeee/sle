@@ -409,18 +409,23 @@ _MERGE_ARMS = council_shared.ALL_SEATS
 def _merge_log(cwd: Path) -> int:
     """把 per-arm log 合併進 master `.rsx/run/council/log.jsonl`，程式碼原生實作、不靠 AI 手動組 JSON。
 
-    跳過 `command == "muse"` 的行（防與 `/sle:muse` 並行跑時誤併）；以 `ts` 去重，只 append
-    本次真正新增的行。per-arm 檔或 master 檔不存在時視為 0 行 / 空去重集合，不 raise。
+    以 `event_id` 去重；舊列沒有 event_id 時才以 `ts` 相容去重。保留所有 command，
+    包括 muse；per-arm 檔或 master 檔不存在時視為 0 行 / 空去重集合，不 raise。
     """
     d = cwd / ".rsx" / "run" / "council"
     master = d / "log.jsonl"
-    seen_ts: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_legacy_ts: set[str] = set()
     if master.exists():
         for line in master.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             try:
-                seen_ts.add(json.loads(line).get("ts", ""))
+                row = json.loads(line)
+                if row.get("event_id"):
+                    seen_ids.add(row["event_id"])
+                else:
+                    seen_legacy_ts.add(row.get("ts", ""))
             except (json.JSONDecodeError, ValueError):
                 continue
     new_lines: list[str] = []
@@ -435,12 +440,16 @@ def _merge_log(cwd: Path) -> int:
                 rec = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue
-            if rec.get("command") == "muse":
-                continue
+            event_id = rec.get("event_id")
             ts = rec.get("ts", "")
-            if ts in seen_ts:
-                continue
-            seen_ts.add(ts)
+            if event_id:
+                if event_id in seen_ids:
+                    continue
+                seen_ids.add(event_id)
+            else:
+                if ts in seen_legacy_ts:
+                    continue
+                seen_legacy_ts.add(ts)
             new_lines.append(json.dumps(rec, ensure_ascii=False))
     if new_lines:
         d.mkdir(parents=True, exist_ok=True)
@@ -1556,7 +1565,7 @@ def _self_check() -> int:
     assert _claude_init_event("not json\n{}\n[]\n") == {}, "20g：沒有 init 事件時回空 dict，不 crash"
     assert _claude_init_event("") == {}, "20g：空輸出回空 dict"
 
-    # 21. --merge-log（cut-prompt-duplication-and-grill-explore）：固定枚舉、排除 muse、ts 去重、缺檔不 crash
+    # 21. --merge-log：固定枚舉、event_id 去重、保留 muse 與同時間不同事件、缺檔不 crash
     with tempfile.TemporaryDirectory() as td:
         council_dir = Path(td) / ".rsx" / "run" / "council"
         council_dir.mkdir(parents=True)
@@ -1564,9 +1573,9 @@ def _self_check() -> int:
         rc = _merge_log(Path(td))
         assert rc == 0, "merge-log：master/per-arm 皆不存在時應正常回 0，不 crash"
 
-        # (a)(b) 正常合併 + 排除 muse 行
-        codex_rec = {"ts": "2026-01-01T00:00:00.000001+00:00", "arm": "codex", "command": "review", "exit": 0}
-        muse_rec = {"ts": "2026-01-01T00:00:00.000002+00:00", "arm": "codex", "command": "muse", "exit": 0}
+        # (a)(b) 同 timestamp 不同事件皆保留，muse 也必須能進 master ledger。
+        codex_rec = {"event_id": "event-review", "ts": "2026-01-01T00:00:00+00:00", "arm": "codex", "command": "review", "exit": 0}
+        muse_rec = {"event_id": "event-muse", "ts": "2026-01-01T00:00:00+00:00", "arm": "codex", "command": "muse", "exit": 0}
         with (council_dir / "log.codex.jsonl").open("w", encoding="utf-8") as f:
             f.write(json.dumps(codex_rec) + "\n")
             f.write(json.dumps(muse_rec) + "\n")
@@ -1574,14 +1583,14 @@ def _self_check() -> int:
         rc = _merge_log(Path(td))
         assert rc == 0, "merge-log：單臂模式缺其他 arm per-arm 檔應正常回 0"
         master_lines = (council_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(master_lines) == 1, f"merge-log：應只合併 1 行（排除 muse），實際 {len(master_lines)}"
-        assert json.loads(master_lines[0])["command"] == "review", "merge-log：合併進主檔的應是 review 那行、非 muse"
+        assert len(master_lines) == 2, f"merge-log：不同 event_id（含 muse）都應合併，實際 {len(master_lines)}"
+        assert {json.loads(line)["event_id"] for line in master_lines} == {"event-review", "event-muse"}
 
-        # (c) 重複呼叫不重複合併（ts 去重）
+        # (c) 重複呼叫不重複合併（event_id 去重）
         rc = _merge_log(Path(td))
         assert rc == 0
         master_lines2 = (council_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(master_lines2) == 1, f"merge-log：重複呼叫不應重複合併，實際 {len(master_lines2)} 行"
+        assert len(master_lines2) == 2, f"merge-log：重複呼叫不應重複合併，實際 {len(master_lines2)} 行"
 
     # ---- surface-arm-failure-diagnosis: 2. 錯誤哨兵（tasks 2.6，四條）----
     _orig_run_one4 = council_arms._run_one

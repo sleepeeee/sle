@@ -107,7 +107,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
 | `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`（或 `supplement`）；使用者的話優先；只有真正由網頁使用者發的才算，我方自己送出但橋接沒記到的訊息，靠「開頭短短外掛提及＋我方標記行＋本次 dispatch_id」認出並濾掉（ChatGPT 網頁會改寫縮排、網址與外掛前綴，所以不比整則內容） |
-| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 走降級；**不得**當通過，也不得把殘缺回程裡的 findings 當 verdict |
+| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 先用 Recovery plan 分類；只有有界、Policy 允許且 admission／帳本可接受的替代路線才補位。**不得**當通過或把殘缺回程的 findings 當 verdict |
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
 | `RESULT_LOST`（exit 3） | 席位其實做完，但中斷後報告原文重建不了（`SLE_COUNCIL_TRACE=0` 且橋接已不回該則） | 當作第三席失敗，走降級或重派新對話；log 有終態紀錄但沒有可用結論 |
 | `RETRY_LATER`（exit 3） | 冷卻期內的 `dispatch`／`supplement`（什麼都沒送出也沒建立，附 `retry_at`）；或補證送出遇 HTTP 429／5xx（發生在橋接送出之前），什麼都沒送出，轉移已退回（逾時、無輸出這類「送出狀態未知」的錯誤改視同已送出未確認，回 `SENT`＋`send_unconfirmed`，不會要你原樣重跑） | 到 `retry_at` 之後把同一個 `dispatch`（用同一組參數與新的 dispatch_id）或 `supplement` 原樣重跑；派發沒有終結 |
@@ -119,7 +119,13 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時回 `PAUSE`／`required-review-seats-unavailable`。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent`＝按下一節補位並標明來源，`absent`＝回報「第三席缺席」與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）這幾類不原樣重派。`INVALID`／逾時可重派新對話（次數取 `dispatch-plan` 的 `invalid_redispatch`，預設 1）。
+**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派。`INVALID` 不計席；只有 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
+
+接手、壓縮恢復或遇到 `INVALID`／等待異常時，先執行唯讀 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <政策鎖 ID> --host <主駕駛>`；多個政策鎖可重複帶 `--policy-run-id`。依 `event_plans`、`actions`、`ledger_gap_plan` 與 `stage_gaps` 接續，不把 `UNKNOWN` 當成無路，也不把只列出的 Policy replan 當成已派出補位。舊版 `--run-id` 僅在 ledger run 與 policy lock ID 相同時相容使用。
+
+等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
+
+`INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 capability flags 只記錄呼叫端聲明；正向聲明不證明能力可用，明確 `--no-subagent-available` 則優先停用該次 fallback 並回 `DECLARED_UNAVAILABLE`，不代表取得新鮮 host receipt。沒有新鮮 receipt 且未明確宣告 unavailable 時，按 Registry 的 `HOST_TOOL_PROBE` action 執行探測。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。任何 CLI／Web／Direct Seat replacement 都要再通過現有 Policy、必要的席位 admission、盲審獨立性、因果順序與 `check_goal_ledger.py`；硬煞車、required provider、retry 上限或 Ledger freeze 不可繞過。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位，每關下限仍是兩席；它是追加席位，不提高下限。
 
@@ -131,7 +137,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **接續同一個對話（`--continue-from`）＝延續審查，不是盲審**：算同一席、照常擋放行與記分，但主代理寫報告時必須明寫「這一席是延續審查（看過上一輪結論）」，且不得當作獨立證據；要同一版本的獨立意見就不帶 `--continue-from`、另開新對話；`muse` 永不接續。資格檢查與退回開新對話的規則見 [council-web-ops.md](council-web-ops.md)「接續同一個對話」。
 
-**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；網頁席位的 JSON 不保證合法，所以一律過 `<seat>_seat.py` 的驗證；本輪該派哪些席位由 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>` 算出（含依宿主排除主駕駛自己的 CLI 臂）；派發仍是主代理照本節程序呼叫 `web_seat.py` 與各席位，`web_seat.py dispatch` 必須帶 `--policy-stage <階段>`。
+**已知限制**：自動操作訂閱帳號網頁，使用者已知情接受；網頁改版會讓橋接回 `selector_missing`；橋接綁定檔一次只讓一個 agent 寫；網頁席位的 JSON 不保證合法，所以一律過 `<seat>_seat.py` 的驗證；本輪該派哪些席位由 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>` 算出（含依宿主排除主駕駛自己的 CLI 臂）；明確 `--no-subagent-available` 使本次 fallback unavailable 並阻止 probe，但不建立新鮮能力 receipt；其他未有同 run 新鮮 host receipt 的情況照 Registry `HOST_TOOL_PROBE` 執行探測；派發仍是主代理照本節程序呼叫 `web_seat.py` 與各席位，`web_seat.py dispatch` 必須帶 `--policy-stage <階段>`。
 
 **其餘操作細節**（驗證與資料保存、暫時性橋接錯誤、交叉辯論、`RESULT_LOST` 與研究帳本、查網頁席位有沒有真的交付、讀取節流與冷卻、橋接限制）在 [council-web-ops.md](council-web-ops.md)，用到才讀。
 

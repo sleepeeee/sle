@@ -1951,6 +1951,226 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     return (not all_msgs or route_open), "\n".join([head] + body)
 
 
+def gap_plan(run: Path, cwd: Path) -> dict:
+    """唯讀列出指定 run 的帳本缺口與現存 admission；資格裁定仍由 Policy／Direct Seat owner 負責。"""
+    ok, report = check(run, cwd)
+    lines = report.splitlines()
+    blockers = [line.removeprefix("阻擋：") for line in lines if line.startswith("阻擋：")]
+    blockers.extend(line[line.index("正式放行仍缺"):] for line in lines if "正式放行仍缺" in line)
+    if not blockers and not ok:
+        blockers = [line.removeprefix("LEDGER FAIL ") for line in lines if line.strip()]
+    actions = [{
+        "type": "LEDGER_RECHECK",
+        "owner": "check_goal_ledger",
+        "argv": [sys.executable, str(Path(__file__).resolve()), "check", "--run", str(run), "--cwd", str(cwd)],
+        "side_effect": False,
+        "preconditions": ["ledger and project evidence remain readable"],
+    }]
+    try:
+        records = _ledger(run)
+        start = next((row for row in records if row["event"] == "start"), None)
+    except (OSError, ValueError):
+        records, start = [], None
+    admission_observation = {"status": "UNKNOWN", "qualified_profiles": [], "problems": ["v2 start is missing or unreadable"]}
+    if start and start.get("ledger_schema") == LEDGER_V2:
+        problems = _v2_admission_problems(run, start, _ts(_now()))
+        qualified = _admission_quals(run, start) if not problems else set()
+        import direct_seat
+        profiles = [name for name, profile in direct_seat.PROFILES.items()
+                    if (profile["source"], profile["family"]) in qualified]
+        admission_observation = {
+            "status": "OBSERVED_FRESH" if not problems else "STALE_OR_INVALID",
+            "artifact": start.get("admission_artifact"),
+            "artifact_sha256": start.get("admission_artifact_sha256"),
+            "qualified_profiles": profiles,
+            "problems": problems,
+        }
+    v2 = bool(start and start.get("ledger_schema") == LEDGER_V2)
+    freezes = [row for row in records if row.get("event") == "freeze" and row.get("ledger_schema") == LEDGER_V2]
+    finals = [row for row in records if row.get("event") == "final-check" and row.get("ledger_schema") == LEDGER_V2]
+    gate_info = {}
+    try:
+        gate_blockers = _v2_stage_gate(run, records, gate_info) if v2 else []
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        gate_blockers = [f"stage eligibility unknown: {exc}"]
+
+    def stage_count(key: str) -> int:
+        match = re.search(r"(\d+) 席", gate_info.get(key, ""))
+        return int(match.group(1)) if match else 0
+
+    conclusion_count = stage_count("第二關 review")
+    close_count = stage_count("第三關 drift-hunt")
+    freeze = freezes[0] if len(freezes) == 1 else None
+    freeze_exists = bool(freezes)
+    freeze_ambiguous = len(freezes) > 1
+    admission_fresh = admission_observation["status"] == "OBSERVED_FRESH"
+    final = min(finals, key=lambda row: _ts(row["ts"])) if finals else None
+    stage_gaps = []
+    if v2:
+        stage_gaps = [
+            {"stage": "design", "observed_qualified_seats_by_kind":
+             {kind: stage_count(f"第一關 {kind}") for kind in ("muse", "review", "drift")},
+             "required_seats_per_kind": SEATS,
+             "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
+                      "CLOSED_BY_FREEZE" if freeze_exists else
+                      "OPEN_BEFORE_FREEZE" if admission_fresh else "BLOCKED_BY_ADMISSION",
+             "blockers": [b for b in gate_blockers if "第一關" in b or "freeze" in b],
+             "legal_owner": "direct_seat" if not freeze_exists and admission_fresh else None,
+             "required_inputs": ["admission-qualified profile", "kind", "prompt file", "authorized evidence paths"]
+             if not freeze_exists and admission_fresh else [],
+             "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
+                       "首次 freeze 後禁止補登第一關席位，不能重開 freeze 或倒填審查。" if freeze_exists else
+                       "run admission 未通過即時完整性與有效期限核對。" if not admission_fresh else None},
+            {"stage": "conclusion", "observed_qualified_seats": conclusion_count, "required_seats": SEATS,
+             "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
+                      "BLOCKED_BY_CAUSAL_PARENT" if not freeze else "CLOSED_BY_FINAL_CHECK" if final else
+                      "OPEN_AFTER_FREEZE" if admission_fresh else "BLOCKED_BY_ADMISSION",
+             "required_causation_ids": [row["event_id"] for row in freezes],
+             "blockers": [b for b in gate_blockers if "第二關" in b or "conclusion" in b],
+             "legal_owner": "direct_seat" if freeze and not final and admission_fresh else None,
+             "required_inputs": ["admission-qualified profile", "review prompt", "authorized evidence paths"]
+             if freeze and not final and admission_fresh else [],
+             "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
+                       "需先有唯一首次 freeze。" if not freeze else
+                       "首次 final-check 後不能回填較早的 conclusion 階段。" if final else
+                       "run admission 未通過即時完整性與有效期限核對。" if not admission_fresh else None},
+            {"stage": "close", "observed_qualified_seats": close_count, "required_seats": SEATS,
+             "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
+                      "BLOCKED_BY_CAUSAL_PARENT" if not freeze or conclusion_count < SEATS else
+                      "CLOSED_BY_FINAL_CHECK" if final else
+                      "OPEN_AFTER_CONCLUSION" if admission_fresh else "BLOCKED_BY_ADMISSION",
+             "required_causation_ids": [row["event_id"] for row in freezes] +
+                                       [row["event_id"] for row in records
+                                        if row.get("event") == "direct-seat" and row.get("stage") == "conclusion"],
+             "blockers": [b for b in gate_blockers if "第三關" in b or "收尾" in b],
+             "legal_owner": "direct_seat" if freeze and conclusion_count >= SEATS and not final and admission_fresh else None,
+             "required_inputs": ["admission-qualified profile", "drift-hunt prompt", "authorized evidence paths"]
+             if freeze and conclusion_count >= SEATS and not final and admission_fresh else [],
+             "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
+                       "需先有兩席合格 conclusion review，並以其完成事件建立因果順序。"
+             if freeze and conclusion_count < SEATS else
+                      "首次 final-check 後不能回填較早的 close 階段。" if final else
+                      "run admission 未通過即時完整性與有效期限核對。" if freeze and not admission_fresh else None},
+            {"stage": "final-check", "observed_qualified_seats": len(finals), "required_seats": 1,
+             "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
+                      "BLOCKED_BY_CAUSAL_PARENT" if not freeze or conclusion_count < SEATS or close_count < SEATS
+                      else "CLOSED_BY_FINAL_CHECK" if final else
+                      "BLOCKED_BY_ADMISSION" if not admission_fresh else "OPEN_AFTER_CLOSE",
+             "required_causation_ids": [row["event_id"] for row in freezes] +
+                                       [row["event_id"] for row in records
+                                        if row.get("event") == "direct-seat" and row.get("stage") == "close"],
+             "blockers": [b for b in gate_blockers if "final-check" in b or "終驗" in b],
+             "legal_owner": "check_goal_ledger" if freeze and conclusion_count >= SEATS and close_count >= SEATS
+                           and not final and admission_fresh else None,
+             "required_inputs": ["final report", "deliverable paths", "finding disposition file"]
+             if freeze and conclusion_count >= SEATS and close_count >= SEATS and not final and admission_fresh else [],
+             "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
+                       "需先完成兩席 conclusion review 與兩席 close drift-hunt。"
+             if freeze and (conclusion_count < SEATS or close_count < SEATS) else
+                      "run admission 未通過即時完整性與有效期限核對。"
+             if not final and not admission_fresh else None},
+        ]
+        stage_event_ids = {
+            "design": {row["event_id"] for row in records if row.get("event") == "direct-seat" and row.get("stage") == "design"},
+            "conclusion": {row["event_id"] for row in records if row.get("event") == "direct-seat" and row.get("stage") == "conclusion"},
+            "close": {row["event_id"] for row in records if row.get("event") == "direct-seat" and row.get("stage") == "close"},
+            "final-check": {row["event_id"] for row in records if row.get("event") == "final-check"},
+        }
+        shared_reasons = [reason for reason in gate_blockers
+                          if reason.startswith("v2 start") or "initial evidence" in reason
+                          or "initial-evidence" in reason or "首次 freeze" in reason
+                          or "admission" in reason.casefold() or "授權" in reason]
+        for gap in stage_gaps:
+            event_reasons = [reason for reason in gate_blockers
+                             if any(reason.startswith(f"{event_id}: ") for event_id in stage_event_ids[gap["stage"]])]
+            gap["blockers"] = list(dict.fromkeys([*gap["blockers"], *shared_reasons, *event_reasons]))
+
+    unfrozen_v2 = bool(v2 and not freezes)
+    evidence_routes = []
+    if unfrozen_v2:
+        actions.append({
+            "type": "PREFREEZE_DIAGNOSE",
+            "owner": "check_goal_ledger",
+            "argv": [sys.executable, str(Path(__file__).resolve()), "pre-freeze", "--run", str(run)],
+            "side_effect": False,
+            "preconditions": ["v2 run has started and is not frozen"],
+        })
+        evidence_routes.append({
+            "type": "DIRECT_SEAT_EVIDENCE",
+            "owner": "direct_seat",
+            "status": "REQUIRES_RESEARCH_INPUTS",
+            "stage": "design",
+            "scope": {"run": str(run.resolve()), "project": str(cwd.resolve())},
+            "required_causation_ids": [start["event_id"]],
+            "admission_observation": admission_observation,
+            "executable": False,
+            "required_inputs": ["admission-qualified profile", "missing seat kind", "approved prompt file",
+                                "authorized evidence paths"],
+            "next_owner_operation": "direct_seat.py preflight, then run; record-seat after a matching runtime artifact exists",
+        })
+    elif v2:
+        evidence_routes.append({
+            "type": "DIRECT_SEAT_EVIDENCE",
+            "owner": "direct_seat",
+            "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else "CLOSED_BY_FREEZE",
+            "stage": "design",
+            "scope": {"run": str(run.resolve()), "project": str(cwd.resolve())},
+            "required_causation_ids": [freeze["event_id"]] if freeze else [],
+            "admission_observation": admission_observation,
+            "executable": False,
+            "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
+                      "首次 freeze 後不可補登第一關席位；不得改寫 freeze 或倒填 PASS。",
+            "next_scope": "依 stage_gaps 檢查仍開放的 conclusion、close 或 final-check 路線；另由其自身依賴與授權判斷。",
+        })
+    if v2 and admission_observation["status"] == "OBSERVED_FRESH":
+        seat_root = (run.parent.parent / "run" / "council" / "direct-seat").resolve()
+        existing_artifacts = {str(Path(row.get("runtime_artifact", "")).resolve())
+                              for row in records if row.get("event") == "direct-seat" and row.get("runtime_artifact")}
+        allowed_stages = {"conclusion"} if freeze and not final else set()
+        if freeze and not final and conclusion_count >= SEATS:
+            allowed_stages.add("close")
+        if unfrozen_v2:
+            allowed_stages.add("design")
+        for path in sorted(seat_root.glob("*.json")) if seat_root.is_dir() else []:
+            try:
+                artifact = json.loads(path.read_text(encoding="utf-8"))
+                resolved = path.resolve()
+                if (resolved.parent != seat_root or not isinstance(artifact, dict)
+                        or artifact.get("schema") != "sle-seat-runtime/v1"
+                        or artifact.get("run_id") != start.get("run_id")
+                        or artifact.get("project_id") != start.get("project_id")
+                        or artifact.get("stage") not in allowed_stages
+                        or str(resolved) in existing_artifacts):
+                    continue
+            except (OSError, ValueError, TypeError):
+                continue
+            actions.append({
+                "type": "RECORD_SEAT",
+                "owner": "check_goal_ledger",
+                "target": {"run": str(run.resolve()), "artifact": str(resolved),
+                           "stage": artifact["stage"], "kind": artifact.get("kind")},
+                "argv": [sys.executable, str(Path(__file__).resolve()), "record-seat", "--run",
+                         str(run.resolve()), "--artifact", str(resolved)],
+                "side_effect": True,
+                "preconditions": ["existing runtime artifact only; record-seat rechecks admission, identity, evidence hash, blind independence, and causal order"],
+            })
+    exploratory_only = bool(ok and "正式放行仍缺" in report)
+    return {
+        "schema": "sle-ledger-gap-plan/v1",
+        "scope": {"run": str(run.resolve()), "project": str(cwd.resolve())},
+        "status": "EXPLORATORY_PASS" if exploratory_only else "PASS" if ok else "GAPS",
+        "formal_status": "GAPS" if exploratory_only or not ok else "PASS",
+        "blockers": blockers,
+        "actions": actions,
+        "evidence_routes": evidence_routes,
+        "stage_gaps": stage_gaps,
+        "stage_gate_blockers": gate_blockers,
+        "closure": "FORMAL_GAPS" if exploratory_only else "UNKNOWN" if not ok else "CLOSED",
+        "ledger_mutated": False,
+        "note": "席位資格與補位由既有 Policy/Direct Seat admission 判定；缺少上下文時不推論為沒有合法路徑。",
+    }
+
+
 # 舊帳檔的報告文字欄：本檔對已刪的格式判定設了「檔內零命中」的 grep 關卡（規格要求），而讀舊帳這條情境
 # 要造的正是帶那些欄位的帳檔——寫成字面量會讓驗收與測試互斥，所以用串接組成鍵名。
 GHOST = {"has" + "_verdict": True, "has" + "_evidence": True, "pass" + "ed": True,
@@ -1962,9 +2182,11 @@ def _self_check() -> int:
     import io
     import subprocess
     import tempfile
+    import unittest.mock
     global _PROTOTYPE_SHA256, _FIXED_SOURCE_COMMIT, _FIXED_SOURCE_PATH
     global _FIXED_SOURCE_ORIGIN_URL, _SHIPPED_CONTRACT, _REFUTED_STATUSES
     global _QUAL_ROOT  # 第四關 self-check 把它指到暫存盤來扮演受保護目錄（正式值不進 self-check）
+    global check  # gap-plan 自檢替換核帳結果，不碰正式 run
 
     t0 = datetime.now(timezone.utc) - timedelta(hours=10)
 
@@ -5371,6 +5593,85 @@ def _self_check() -> int:
         okR, msgR = check(runR, cwdR)
         assert okR and "EXP-24_x/notes.md" in msgR and "EXP-25_x/EXP-21.md" in msgR, (
             "待驗清單漏掉非卡檔名或與交付卡同檔名的卡（r2 Minor）", msgR)
+    before_check = check
+    try:
+        check = lambda _run, _cwd: (False, "LEDGER FAIL\n阻擋：review 合格獨立席位 1/2")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            project = root / "project"
+            ledger_run = project / ".rsx" / "run" / "goal"
+            ledger_run.mkdir(parents=True)
+            ledger_file = ledger_run / "ledger.jsonl"
+            initial = root / "initial.md"
+            initial.write_text("fixed initial input", encoding="utf-8")
+            manifest = {str(initial.resolve()): _sha(initial)}
+            admission_path = project / ".rsx" / "run" / "council" / "direct-seat" / "admission-test.json"
+            admission_path.parent.mkdir(parents=True)
+            admission = {"schema": "sle-run-admission/v1", "status": "admitted", "run_id": "r",
+                         "project_id": str(project.resolve()), "policy_digest": "b" * 64,
+                         "resource_observation": {"status": "available", "observed_at": _now(),
+                                                   "fresh_until": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()},
+                         "seat_qualifications": [{"source": "school-agent-runtime", "model_family": "edu-main",
+                                                  "evidence_level": "runtime_attested", "profile": "school-agent"}]}
+            admission_path.write_text(json.dumps(admission), encoding="utf-8")
+            ledger_file.write_text(json.dumps({"event": "start", "ledger_schema": LEDGER_V2,
+                                               "event_id": "0" * 32, "event_seq": 1, "ts": _now(),
+                                               "observed_at": _now(), "run_id": "r", "project_id": str(project.resolve()),
+                                               "contract_floor_digest": "a" * 64, "policy_digest": "b" * 64,
+                                               "initial_evidence_manifest": manifest,
+                                               "initial_manifest_digest": _v2_manifest_digest(manifest),
+                                               "admission_artifact": str(admission_path.resolve()),
+                                               "admission_artifact_sha256": _sha(admission_path)}) + "\n", encoding="utf-8")
+            before_bytes = ledger_file.read_bytes()
+            plan_doc = gap_plan(ledger_run, project)
+            assert plan_doc["schema"] == "sle-ledger-gap-plan/v1"
+            assert plan_doc["status"] == "GAPS" and plan_doc["closure"] == "UNKNOWN"
+            assert plan_doc["blockers"] == ["review 合格獨立席位 1/2"] and plan_doc["ledger_mutated"] is False
+            assert plan_doc["actions"][0]["argv"][2:3] == ["check"]
+            route = plan_doc["evidence_routes"][0]
+            assert route["type"] == "DIRECT_SEAT_EVIDENCE" and route["status"] == "REQUIRES_RESEARCH_INPUTS"
+            assert route["admission_observation"]["status"] == "OBSERVED_FRESH"
+            assert route["admission_observation"]["qualified_profiles"] == ["school-agent"]
+            assert route["executable"] is False and route["required_inputs"]
+            assert not any("template" in key for key in route)
+            assert plan_doc["stage_gaps"][0]["status"] == "OPEN_BEFORE_FREEZE"
+            assert not any(a["owner"] == "direct_seat" for a in plan_doc["actions"]), \
+                "new admission artifacts cannot repair the start-anchored v2 admission"
+            assert ledger_file.read_bytes() == before_bytes
+            _append(ledger_run, {"event": "freeze", "ledger_schema": LEDGER_V2, "event_id": "1" * 32,
+                                 "event_seq": 2, "ts": _now(), "observed_at": _now(), "files": {},
+                                 "causation_ids": ["0" * 32]})
+            frozen_bytes = ledger_file.read_bytes()
+            frozen_plan = gap_plan(ledger_run, project)
+            assert frozen_plan["evidence_routes"][0]["status"] == "CLOSED_BY_FREEZE"
+            assert frozen_plan["stage_gaps"][0]["status"] == "CLOSED_BY_FREEZE"
+            assert frozen_plan["stage_gaps"][1]["status"] == "OPEN_AFTER_FREEZE"
+            assert frozen_plan["stage_gaps"][2]["status"] == "BLOCKED_BY_CAUSAL_PARENT"
+            assert not any("template" in key for route in frozen_plan["evidence_routes"] for key in route), \
+                "gap plan must not emit placeholder command templates"
+            assert ledger_file.read_bytes() == frozen_bytes
+            with unittest.mock.patch(__name__ + "._v2_admission_problems", return_value=["v2 start admission expired"]), \
+                    unittest.mock.patch(__name__ + "._v2_stage_gate", side_effect=lambda _r, _rows, info: (
+                        info.update({"第二關 review": "2 席", "第三關 drift-hunt": "2 席"}) or ["v2 start admission expired"])):
+                stale_final_plan = gap_plan(ledger_run, project)
+            stale_final = next(gap for gap in stale_final_plan["stage_gaps"] if gap["stage"] == "final-check")
+            assert stale_final["status"] == "BLOCKED_BY_ADMISSION" and stale_final["legal_owner"] is None
+            assert any("admission expired" in blocker for blocker in stale_final["blockers"])
+            _append(ledger_run, {"event": "freeze", "ledger_schema": LEDGER_V2, "event_id": "2" * 32,
+                                 "event_seq": 7, "ts": _now(), "observed_at": _now(), "files": {},
+                                 "causation_ids": ["0" * 32]})
+            ambiguous_bytes = ledger_file.read_bytes()
+            ambiguous_plan = gap_plan(ledger_run, project)
+            assert ambiguous_plan["evidence_routes"][0]["status"] == "INVALID_FREEZE_STATE"
+            assert all(gap["status"] == "INVALID_FREEZE_STATE" for gap in ambiguous_plan["stage_gaps"]), \
+                "duplicate freeze must invalidate every downstream stage route"
+            assert ledger_file.read_bytes() == ambiguous_bytes
+            check = lambda _run, _cwd: (True, "LEDGER PASS（探索層：本結果不構成正式放行；正式放行仍缺 2 項）")
+            exploratory = gap_plan(ledger_run, project)
+            assert exploratory["status"] == "EXPLORATORY_PASS" and exploratory["formal_status"] == "GAPS"
+            assert exploratory["closure"] == "FORMAL_GAPS" and exploratory["blockers"]
+    finally:
+        check = before_check
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
@@ -6958,6 +7259,9 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     p.add_argument("--save", action="store_true", help="把輸出另存成 <run>/check-NN.txt（自動編號、永不覆寫舊檔）")
+    p = sub.add_parser("gap-plan", help="唯讀輸出指定帳本的機器可讀缺口與安全診斷動作")
+    run_arg(p)
+    p.add_argument("--cwd", required=True, type=Path, help="目標專案根（council log 與交付檔所在）")
     p = sub.add_parser("contract-check",
                        help="核對隨版契約正本：內容對核准 digest，來源對本檔內建的固定 commit／path／origin"
                             "（含 blob 相同）。exit 只反映 content∧source 兩維；接收端支援與授權另列在輸出，"
@@ -7335,6 +7639,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已登記終驗：報告={ns.report.name} sha256={_sha(ns.report)[:7]} 交付檔={len(files)} 個（含逐條回覆表）"
               f"（帳本不讀報告內容，判定交給人與終驗子代理）")
         return 0
+    if ns.cmd == "gap-plan":
+        try:
+            result = gap_plan(ns.run, ns.cwd)
+        except (OSError, ValueError) as exc:
+            result = {"schema": "sle-ledger-gap-plan/v1", "status": "UNKNOWN",
+                      "closure": "UNKNOWN", "blockers": [str(exc)], "actions": [],
+                      "ledger_mutated": False}
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0 if result["status"] == "PASS" else 2
     ok, report = check(ns.run, ns.cwd)
     if ns.save:
         n = 1
