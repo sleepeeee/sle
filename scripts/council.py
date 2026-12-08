@@ -126,6 +126,8 @@ def _prescan(flag):
 if "--self-check" in sys.argv[1:]:
     os.environ["SLE_POLICY_GLOBAL"] = str(Path(__file__).with_name("_no_such_policy.json")); os.environ.pop("SLE_POLICY_SET", None)
     os.environ.pop("SLE_POLICY_CWD", None); os.environ.pop("SLE_POLICY_RUN_ID", None)
+    # 離線自檢不吃使用者環境的真實健康探針（本機設了就會每個失敗情境都真跑一次外部腳本 3–8 秒）；要驗探針的情境自己顯式設 HEALTH_PROBE_CMD
+    os.environ.pop("SLE_HEALTH_PROBE_CMD", None)
 else:
     for _f, _e in (("--cwd", "SLE_POLICY_CWD"), ("--policy-run-id", "SLE_POLICY_RUN_ID")):
         _v = _prescan(_f)
@@ -505,7 +507,7 @@ def _self_check() -> int:
     # 快取結構異常（頂層陣列、slug 非字串）不得讓 _available_models 丟例外
     _oh, _oa = council_arms._safe_home, council_arms._resolve_trusted_binary
     try:
-        with tempfile.TemporaryDirectory() as _h:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as _h:
             (Path(_h) / ".codex").mkdir()
             council_arms._safe_home = lambda: _h
             council_arms._resolve_trusted_binary = lambda n: None  # 不真呼 agy
@@ -542,7 +544,7 @@ def _self_check() -> int:
     # 呼叫（唯讀）——`global` 宣告 MUST 在函式內任何使用之前，故提前在此宣告一次。
 
     # 1. log per-arm 分流
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         cwd = Path(td)
         council_arms._log(cwd, {"ts": "t", "arm": "test", "status": "ok"})
         logf = cwd / ".rsx" / "run" / "council" / "log.test.jsonl"
@@ -582,7 +584,7 @@ def _self_check() -> int:
     assert not _is_rate_limited("normal output", "normal stderr"), "normal not flagged"
 
     # 5. 未知 arm → unavailable
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         assert run_arm("nonexistent-arm", "x", Path(td)) == EXIT_UNAVAILABLE, "unknown arm"
 
     # 6. gemini model pin 與 prompt 長度預檢
@@ -725,7 +727,7 @@ def _self_check() -> int:
     subprocess.Popen = _FakeGeminiProcess
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.exit == 0 and r.verdict_text == "GEMINI_STDLIB_OK", \
@@ -735,7 +737,7 @@ def _self_check() -> int:
         subprocess.Popen = _orig_gemini_popen
         shutil.which = _orig_gemini_which
 
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         long_prompt = "x" * (GEMINI_PROMPT_LIMIT + 100)
         # 直接呼 _run_gemini 拿 _ArmUnavailable
         try:
@@ -775,7 +777,7 @@ def _self_check() -> int:
             {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
         ])
         shutil.which = _fake_gemini_which
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             rc = run_arm("gemini", "prompt", Path(td))
             assert rc == EXIT_WEAK, \
                 f"Gemini 空的 final response 不得用長串流片段冒充成功，got {rc}"
@@ -799,7 +801,7 @@ def _self_check() -> int:
                 },
             },
         ])
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             rc = run_arm("gemini", "prompt", Path(td))
             assert rc == EXIT_UNAVAILABLE, \
                 f"Gemini sandbox 拒絕讀取時，即使 final response 非空也必須 fail closed，got {rc}"
@@ -814,7 +816,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed is True, "2.1：CANCELED + dict error 應標記 turn_failed"
@@ -841,7 +843,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed is False, \
@@ -865,7 +867,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed is True, \
@@ -888,7 +890,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed is True, \
@@ -903,7 +905,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed_reason == ("x" * 501)[:500], \
@@ -921,7 +923,7 @@ def _self_check() -> int:
         ])
         shutil.which = _fake_gemini_which
         try:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 r = _ArmResult()
                 council_arms._run_gemini("prompt", Path(td), r)
                 assert r.turn_failed_reason == "actual", \
@@ -936,7 +938,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed_reason == "ERROR", \
@@ -952,7 +954,7 @@ def _self_check() -> int:
         ])
         shutil.which = _fake_gemini_which
         try:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 r = _ArmResult()
                 council_arms._run_gemini("prompt", Path(td), r)
                 assert r.turn_failed_reason == "ERROR", \
@@ -968,7 +970,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             r = _ArmResult()
             council_arms._run_gemini("prompt", Path(td), r)
             assert r.turn_failed_reason == "actual result error", \
@@ -984,7 +986,7 @@ def _self_check() -> int:
         ])
         shutil.which = _fake_gemini_which
         try:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 r = _ArmResult()
                 council_arms._run_gemini("prompt", Path(td), r)
                 assert r.turn_failed is False, \
@@ -1007,7 +1009,7 @@ def _self_check() -> int:
     ])
     shutil.which = _fake_gemini_which
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             _stderr_buf = _gemini_io.StringIO()
             with contextlib.redirect_stderr(_stderr_buf):
                 rc = run_arm("gemini", "p", Path(td))
@@ -1052,7 +1054,7 @@ def _self_check() -> int:
                 _calls.append(1)
                 return _fake_gemini_events(_events)(*args, **kwargs)
             subprocess.Popen = _deny_popen
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 assert run_arm("gemini", "prompt", Path(td)) == EXIT_UNAVAILABLE and len(_calls) == 1, \
                     f"2.8：{_deny_source} 拒讀與 quota 錯誤並存不得換池"
                 _lines = (Path(td) / ".rsx" / "run" / "council" / "log.gemini.jsonl").read_text(encoding="utf-8").splitlines()
@@ -1065,7 +1067,7 @@ def _self_check() -> int:
                       [{"event": "result", "result": {"status": "SUCCESS", "response": "成功結果" * 30}}])
             return _fake_gemini_events(events)(*args, **kwargs)
         subprocess.Popen = _error_then_success
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             assert run_arm("gemini", "prompt", Path(td)) == EXIT_OK and len(_calls) == 2, \
                 "2.9：真正 parser 收到 exit 0 的 error 事件應換池"
 
@@ -1083,7 +1085,7 @@ def _self_check() -> int:
                                                               "error": "provider failure" if _event_case == "result_error" else "",
                                                               "response": _response}})
             subprocess.Popen = _fake_gemini_events(_events)
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 _buf = _gemini_io.StringIO()
                 with contextlib.redirect_stdout(_buf):
                     _rc = run_arm("gemini", "prompt", Path(td))
@@ -1100,7 +1102,7 @@ def _self_check() -> int:
                 self.returncode = 1
                 return 1
         subprocess.Popen = _PartialProcess
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             _buf = _gemini_io.StringIO()
             with contextlib.redirect_stdout(_buf):
                 _rc = run_arm("gemini", "prompt", Path(td))
@@ -1113,7 +1115,7 @@ def _self_check() -> int:
         shutil.which = _orig_gemini_which
 
     # 7. case A: stderr-only flood 200KB（防 Popen stderr deadlock、E-2 修法）
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         flood = Path(td) / "flood.py"
         flood.write_text(
             "import sys\n"
@@ -1158,7 +1160,7 @@ def _self_check() -> int:
     council_arms._run_one = _fake_run_one
     time.sleep = lambda _s: None  # type: ignore[assignment]
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             rc = run_arm("codex", "fake prompt", Path(td))
             assert rc == EXIT_RATE_LIMIT, f"rate-limit retry path: expected {EXIT_RATE_LIMIT}, got {rc}"
             assert call_count[0] == 4, f"expected Luna/Terra each initial + retry, got {call_count[0]}"
@@ -1173,7 +1175,7 @@ def _self_check() -> int:
         time.sleep = _orig_sleep  # type: ignore[assignment]
 
     # 9. live log file 命名（v0.7.0 改 `.rsx/run/council/live.<arm>.log`；functional-state-no-git）
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         fp_codex = _setup_live_log(Path(td), "codex")
         fp_codex.write("test"); fp_codex.close()
         assert (Path(td) / ".rsx" / "run" / "council" / "live.codex.log").exists(), "codex live log 落 .rsx/run/council/"
@@ -1185,7 +1187,7 @@ def _self_check() -> int:
     # 10. add-muse-command：--command 覆寫 live/trace 檔名、default 不變
     _orig_command = council_arms.COMMAND
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "muse"
             fp = _setup_live_log(Path(td), "codex")
             fp.write("x"); fp.close()
@@ -1199,7 +1201,7 @@ def _self_check() -> int:
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.musecheck.jsonl").read_text(encoding="utf-8")
             rec_log = json.loads(log_text.strip().splitlines()[-1])
             assert rec_log["command"] == "muse", "log rec 帶 command=muse"
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             fp = _setup_live_log(Path(td), "codex")
             fp.write("x"); fp.close()
@@ -1221,11 +1223,11 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_nonzero_with_output
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "muse"
             rc = run_arm("codex", "fake prompt", Path(td))
             assert rc == EXIT_OK, f"muse 非 0 exit + 有輸出應保全為 EXIT_OK，got {rc}"
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             rc = run_arm("codex", "fake prompt", Path(td))
             assert rc == EXIT_WEAK, f"review（預設）行為不變、非 0 exit + 有輸出仍應 EXIT_WEAK，got {rc}"
@@ -1253,6 +1255,8 @@ def _self_check() -> int:
     _orig_early_fail2 = council_arms.EARLY_FAIL_S
     _orig_command2 = council_arms.COMMAND
     _orig_run_one3 = council_arms._run_one
+    _orig_preflight_13 = council_arms._preflight_arm
+    council_arms._preflight_arm = lambda *_a, **_k: True  # 本格測旗標接線、不測 preflight；不假冒會真呼 pwsh 探測 headroom（每次 2–4s）
     seen: dict = {}
 
     def _fake_run_one2(arm: str, prompt: str, cwd: Path, result: _ArmResult, **_kw) -> None:
@@ -1265,7 +1269,7 @@ def _self_check() -> int:
     council_arms._run_one = _fake_run_one2
     _orig_argv = sys.argv
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             pf = Path(td) / "p.md"
             # 超過 8000 字預設上限：只傳 --command muse 也不該被 prompt gate 擋
             pf.write_text("dummy muse prompt " + "x" * 9000, encoding="utf-8")
@@ -1284,6 +1288,7 @@ def _self_check() -> int:
     finally:
         sys.argv = _orig_argv
         council_arms._run_one = _orig_run_one3
+        council_arms._preflight_arm = _orig_preflight_13
         council_arms.MIN_VERDICT_CHARS = _orig_min_chars2
         council_arms.EARLY_FAIL_S = _orig_early_fail2
         council_arms.COMMAND = _orig_command2
@@ -1294,7 +1299,7 @@ def _self_check() -> int:
     _ok_obs = {"cli": {p: {"status": "available", "remaining": 1.0} for p in sle_policy.CLI_PROVIDERS},
                "web": {p: {"bridge_status": "ready"} for p in sle_policy.WEB_PROVIDERS}, "recent_cli_failures": {}, "hard_pauses": []}
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             pf = Path(td) / "p.md"
             pf.write_text("x", encoding="utf-8")
             base = ["council.py", "--arm", "codex", "--prompt-file", str(pf), "--cwd", td, "--policy-host", "claude",
@@ -1566,7 +1571,7 @@ def _self_check() -> int:
     assert _claude_init_event("") == {}, "20g：空輸出回空 dict"
 
     # 21. --merge-log：固定枚舉、event_id 去重、保留 muse 與同時間不同事件、缺檔不 crash
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         council_dir = Path(td) / ".rsx" / "run" / "council"
         council_dir.mkdir(parents=True)
         # (e) master 與 per-arm 皆不存在時應正常回 0、不 crash（不預先建立任何檔案）
@@ -1607,7 +1612,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_sentinel_nonzero
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "muse"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"哨兵 22①：exit!=0+muse 應 EXIT_UNAVAILABLE，got {rc}"
@@ -1625,7 +1630,7 @@ def _self_check() -> int:
     council_arms._run_one = _fake_sentinel_zero
     _orig_min_chars3 = council_arms.MIN_VERDICT_CHARS
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "muse"
             council_arms.MIN_VERDICT_CHARS = 0
             rc = run_arm("codex", "p", Path(td))
@@ -1646,7 +1651,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_sentinel_substring
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"哨兵 25④：正文含哨兵子字串的合法長 verdict 不應被誤殺，got {rc}"
@@ -1708,7 +1713,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_idle_partial
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "muse"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_SILENT, f"idle 29④：idle_failed+muse+部分輸出應 EXIT_SILENT，got {rc}"
@@ -1733,7 +1738,7 @@ def _self_check() -> int:
     _orig_ladder30 = council_arms.MODEL_LADDER
     council_arms.MODEL_LADDER = []
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_SILENT, f"idle 30⑤：idle_failed 命中 rate-limit 樣式仍應 EXIT_SILENT，got {rc}"
@@ -1755,7 +1760,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_idle_stdout
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -1781,7 +1786,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_unavailable
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.HEALTH_PROBE_CMD = ""
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"probe 34①：未設探針時 exit 應維持 EXIT_UNAVAILABLE，got {rc}"
@@ -1795,7 +1800,7 @@ def _self_check() -> int:
     # 35. ② 設一個必定失敗的假指令時，臂的 exit code 不受影響、health_probe 記下失敗原因
     council_arms._run_one = _fake_unavailable
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_UNAVAILABLE, f"probe 35②：探針失敗 MUST NOT 影響臂的 exit code，got {rc}"
@@ -1830,7 +1835,7 @@ def _self_check() -> int:
     council_arms._run_one = _fake_turn_failed
     _orig_min_chars4 = council_arms.MIN_VERDICT_CHARS
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "muse"
             council_arms.MIN_VERDICT_CHARS = 0
             rc = run_arm("codex", "p", Path(td))
@@ -1854,7 +1859,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_unclassified_inflight
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_PAUSE, f"probe 38：未分類 in-flight 失敗應仍是 EXIT_PAUSE，got {rc}"
@@ -1877,7 +1882,7 @@ def _self_check() -> int:
 
     council_arms._run_one = _fake_preflight_pause
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_PAUSE, f"probe 39：Headroom preflight PAUSE 應維持 EXIT_PAUSE，got {rc}"
@@ -1969,7 +1974,7 @@ def _self_check() -> int:
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium")]
     council_arms._run_codex_json = _fake_ladder_switch
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.2：第一級失敗換到第二級成功應整體 EXIT_OK，got {rc}"
@@ -1998,7 +2003,7 @@ def _self_check() -> int:
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium")]
     council_arms._run_codex_json = _fake_pin_check
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             rc = run_arm("codex", "p", Path(td))
             assert rc == EXIT_OK, f"5.4：pin 生效時應正常成功，got {rc}"
@@ -2023,7 +2028,7 @@ def _self_check() -> int:
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium"), ("model-c", "low")]
     council_arms._run_codex_json = _fake_slow_fail45
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             _err45 = _gemini_io.StringIO()
             with contextlib.redirect_stderr(_err45):
@@ -2056,7 +2061,7 @@ def _self_check() -> int:
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium")]
     council_arms._run_codex_json = _fake_always_fail46
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             run_arm("codex", "p", Path(td))
             assert _probe_calls46[0] == 1, f"5.6：探針只應在階梯耗盡後跑一次，got {_probe_calls46[0]}"
@@ -2084,7 +2089,7 @@ def _self_check() -> int:
     council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium"), ("model-c", "low")]
     council_arms._run_codex_json = _fake_fail_all47
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.COMMAND = "review"
             run_arm("codex", "p", Path(td), enforce_recovery=True)
             assert _preflight_calls47[0] == 1, f"5.19：preflight 應只呼叫一次（迴圈外），got {_preflight_calls47[0]}"
@@ -2966,7 +2971,7 @@ def _self_check() -> int:
         _old_70b = Path(_td_70b) / "old_impl.py"
         _old_70b.write_text(
             "import subprocess, sys\n"
-            f"subprocess.run([sys.executable, r'{_fx_70b}'], capture_output=True, timeout=2)\n",
+            f"subprocess.run([sys.executable, r'{_fx_70b}'], capture_output=True, timeout=1)\n",
             encoding="utf-8",
         )
 
@@ -2977,9 +2982,9 @@ def _self_check() -> int:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
         )
         try:
-            _ctl_70b.wait(timeout=8)
+            _ctl_70b.wait(timeout=3)  # 舊實作 timeout=1：fixture 失效時約 1s 返回；真卡住則永遠不返回，等 3s 已有 2s 餘裕
             raise AssertionError(
-                "70b①-a：fixture 失效——舊 subprocess.run(capture_output,timeout=2) 竟在 8s 內返回，"
+                "70b①-a：fixture 失效——舊 subprocess.run(capture_output,timeout=2) 竟在 3s 內返回，"
                 "代表沒造出繼承 handle 的孫程序，本格測不到迴歸"
             )
         except subprocess.TimeoutExpired:
@@ -2991,7 +2996,7 @@ def _self_check() -> int:
         tempfile.gettempdir = lambda: str(_capture_temp_70b)  # type: ignore[assignment]
         _t0_70b = time.monotonic()
         try:
-            council_arms._run_capture([sys.executable, str(_fx_70b)], timeout=2)
+            council_arms._run_capture([sys.executable, str(_fx_70b)], timeout=1)
             raise AssertionError("70b①-b：逾時應拋 TimeoutExpired")
         except subprocess.TimeoutExpired:
             pass
@@ -3461,7 +3466,7 @@ def _self_check() -> int:
             assert COUNCIL_NESTED_ENV in child_78.stderr and "nested council invocation blocked" in child_78.stderr, "78：nested guard 訊息缺失"
 
     # 79-83. 沒有總時長上限（2026-09-29）：用真的子程序當假臂，走完整的 pipe → reader →
-    # 閒置看門狗 → 分類鏈。假臂讀完 stdin 後，silent 模式整段不出聲；其餘模式每 0.2 秒吐一個
+    # 閒置看門狗 → 分類鏈。假臂讀完 stdin 後，silent 模式整段不出聲；其餘模式每 0.1 秒吐一個
     # 事件、持續 secs 秒，最後吐 codex 的 item.completed 或 claude 的 result envelope。
     _fake_arm_src = (
         "import json, sys, time\n"
@@ -3471,7 +3476,7 @@ def _self_check() -> int:
         "    time.sleep(secs); sys.exit(0)\n"
         "end = time.monotonic() + secs\n"
         "while time.monotonic() < end:\n"
-        "    print(json.dumps({'type': 'item.started'}), flush=True); time.sleep(0.2)\n"
+        "    print(json.dumps({'type': 'item.started'}), flush=True); time.sleep(0.1)\n"
         "text = 'FAKE-ARM-VERDICT ' * 10\n"
         "if kind == 'codex':\n"
         "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}}), flush=True)\n"
@@ -3481,7 +3486,7 @@ def _self_check() -> int:
     _arm_plan: dict[str, tuple[str, str]] = {}
     _saved_79 = (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
                  council_arms.CLI_MODEL_CODEX, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv)
-    council_arms.IDLE_TIMEOUT_S = 1
+    council_arms.IDLE_TIMEOUT_S = 0.8      # 自檢用短閒置門檻（正式預設 600s）；各情境的時長／斷言下限都相對它設定
     council_arms.EARLY_FAIL_S = 0          # 隔離早夭，只驗閒置看門狗
     council_arms.COMMAND = "review"
     council_shared.ROUTE_SSOT = ""           # 不跑真的 Headroom preflight
@@ -3496,10 +3501,10 @@ def _self_check() -> int:
         return json.loads(_p.read_text(encoding="utf-8").strip().splitlines()[-1])
 
     try:
-        # 79. 有輸出就不截斷：假 codex 臂持續吐事件 3 秒（> 閒置門檻 1 秒），呼叫端還傳了舊的
+        # 79. 有輸出就不截斷：假 codex 臂持續吐事件 1.2 秒（> 閒置門檻 0.8 秒、> 舊 `--timeout 1`），呼叫端還傳了舊的
         #     `--timeout 1`——應跑到做完 exit 0，並明講 --timeout 已不生效。
         council_arms.MODEL_LADDER = []
-        _arm_plan[""] = ("codex", "3")
+        _arm_plan[""] = ("codex", "1.2")
         with tempfile.TemporaryDirectory() as td:
             _pf = Path(td) / "prompt.md"
             # 邊界宣告是派發閘門（review 沒宣告直接 EXIT_PAUSE），這測的是閒置看門狗，先給合法 prompt
@@ -3512,7 +3517,7 @@ def _self_check() -> int:
                 rc = main()
             _took = time.monotonic() - _t0
             assert rc == EXIT_OK, f"79：持續有輸出應跑完 exit 0，got {rc}；stderr={_err.getvalue()[-500:]!r}"
-            assert _took >= 2.5, f"79：應跑滿假臂的 3 秒，實際 {_took:.1f}s（被提早截斷？）"
+            assert _took >= 1.0, f"79：應跑滿假臂的 1.2 秒，實際 {_took:.1f}s（被提早截斷？）"
             assert "FAKE-ARM-VERDICT" in _out.getvalue(), "79：verdict 應印到 stdout"
             assert "[TIMEOUT-DEPRECATED]" in _err.getvalue() and "--timeout 1" in _err.getvalue(), \
                 "79：傳了 --timeout 應明講已不生效"
@@ -3562,7 +3567,7 @@ def _self_check() -> int:
             _took = time.monotonic() - _t0
             assert rc == EXIT_SILENT, f"80：完全無輸出應 exit 7，got {rc}"
             assert "[ARM-IDLE: codex]" in _err.getvalue(), "80：應印 [ARM-IDLE: codex]"
-            assert 0.9 <= _took < 10, f"80：應在閒置門檻（1s）後不久中止，實際 {_took:.1f}s"
+            assert 0.7 <= _took < 10, f"80：應在閒置門檻（0.8s）後不久中止，實際 {_took:.1f}s"
 
         # 81. 階梯第一級閒置 → 一定進第二級（不再有「預算不足跳過」）。
         council_arms.MODEL_LADDER = [("model-a", "max"), ("model-b", "max")]
@@ -3582,7 +3587,7 @@ def _self_check() -> int:
 
         # 82. claude 臂串流：持續吐事件 1.5 秒（> 閒置門檻）後吐 result envelope → exit 0，
         #     事件同步 tee 到 live log。走真的 owned process lease。
-        _arm_plan["claude"] = ("claude", "1.5")
+        _arm_plan["claude"] = ("claude", "1.0")
         with tempfile.TemporaryDirectory() as td:
             with contextlib.redirect_stderr(_gemini_io.StringIO()), contextlib.redirect_stdout(_gemini_io.StringIO()):
                 rc = run_arm("claude", "p", Path(td))

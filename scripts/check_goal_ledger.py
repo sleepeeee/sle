@@ -4114,7 +4114,128 @@ def _fixture_closure_seat(run: Path, project: Path, tag: str, source: str, famil
     return {"path": str(path), "sha256": _sha(path)}
 
 
+_GIT_READ_SUBCMDS = frozenset({"rev-parse", "cat-file", "for-each-ref", "merge-base", "config"})
+# 輸出會帶出倉庫絕對路徑的 rev-parse 旗標：快取鍵必須含路徑，不能跨倉庫共用。
+_GIT_PATH_FLAGS = ("--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--show-cdup",
+                   "--show-prefix", "--git-path", "--path-format", "--resolve-git-dir", "--git-dir=")
+
+
+class _GitReplay:
+    """自檢專用：重播已快取的唯讀 git 輸出，只實作 Popen／subprocess.run 用到的那幾個面。"""
+
+    def __init__(self, args, rc, out, err, want_out, want_err):
+        import io
+        self.args, self.returncode, self.pid = args, rc, 0
+        self._out, self._err = out if want_out else None, err if want_err else None
+        self.stdout = io.BytesIO(out) if want_out else None
+        self.stderr = io.BytesIO(err) if want_err else None
+        self.stdin = None
+
+    def communicate(self, input=None, timeout=None):
+        return self._out, self._err
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        pass
+
+    terminate = kill
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@contextmanager
+def _selfcheck_git_read_cache():
+    """自檢專用：唯讀 git 命令的輸出，在「答案不可能變」時只真的跑一次，其餘重播。
+
+    只處理 `git -C <含 .git 目錄的路徑> [-c k=v ...] rev-parse|cat-file|for-each-ref|merge-base|config --get*`
+    （無 text 模式、無 cwd／stdin）；init／add／commit／update-ref／remote／status 一律照常起行程。兩種鍵：
+      物件定址：`cat-file <完整 sha>[:path]`，且該 sha 的 loose 物件檔在本倉庫存在——內容由 sha 決定，
+                跨倉庫共用同一個答案（倉庫是複製出來的範本時才會命中）。
+      狀態定址：其餘命令以「HEAD／config／packed-refs／refs 全檔位元組」為指紋，換任何一個 ref 或設定
+                都會換鍵；輸出帶絕對路徑的旗標另把路徑放進鍵。GIT_* 環境也進鍵（K-10 靠它區分）。
+    自檢故意改動的 HEAD、refs、config、物件都會讓鍵換掉、不會讀到舊答案；這不放寬任何斷言，只省行程啟動。
+    ponytail: 指紋不含 index 與工作樹，所以不快取 status／diff／ls-files；`.git` 不是目錄（worktree 指標）不快取。
+    """
+    cache: dict = {}
+    real_popen = subprocess.Popen
+    sha_arg = re.compile(r"^[0-9a-f]{40}(:.+)?$")
+
+    def fingerprint(gd: Path):
+        h = hashlib.sha256()
+        for name in ("HEAD", "config", "packed-refs"):
+            try:
+                h.update(name.encode() + b"\0" + (gd / name).read_bytes() + b"\1")
+            except FileNotFoundError:
+                h.update(name.encode() + b"\2")
+        for root, dirs, files in os.walk(gd / "refs"):
+            dirs.sort()
+            for f in sorted(files):
+                h.update(str(Path(root, f).relative_to(gd)).encode() + b"\0" + Path(root, f).read_bytes() + b"\1")
+        return h.digest()
+
+    def replay(args, a, kw):
+        try:
+            if (a or not isinstance(args, (list, tuple)) or len(args) < 5 or args[1] != "-C"
+                    or Path(str(args[0])).stem.lower() != "git"
+                    or kw.keys() & {"text", "universal_newlines", "encoding", "errors", "cwd", "stdin", "shell"}):
+                return None
+            rest = [str(x) for x in args[3:]]
+            while len(rest) > 2 and rest[0] == "-c":
+                rest = rest[2:]
+            sub = rest[0]
+            if sub not in _GIT_READ_SUBCMDS or (sub == "config" and not any(x.startswith("--get") for x in rest)):
+                return None
+            gd = Path(str(args[2])) / ".git"
+            if not gd.is_dir():
+                return None
+            env = kw.get("env")
+            genv = tuple(sorted((k, v) for k, v in (os.environ if env is None else env).items()
+                                if k.upper().startswith("GIT_")))
+            last = rest[-1]
+            if sub == "cat-file" and sha_arg.match(last) and (gd / "objects" / last[:2] / last[2:40]).is_file():
+                key = ("obj", tuple(str(x) for x in args[1:2]) + tuple(rest), genv)   # 物件定址：不含路徑
+            elif rest == ["rev-parse", "--git-dir"] and (gd / "HEAD").is_file():
+                key = ("gitdir", genv)   # 輸出恆為 ".git"，只取決於 .git 目錄在不在、HEAD 在不在
+            else:
+                path_bound = any(x.startswith(_GIT_PATH_FLAGS) for x in rest)
+                key = ("state", tuple(rest), genv, str(args[2]) if path_bound else None, fingerprint(gd))
+            if key not in cache:
+                with real_popen(list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
+                    out, err = proc.communicate(timeout=60)
+                cache[key] = (proc.returncode, out, err)
+            rc, out, err = cache[key]
+            return _GitReplay(args, rc, out, err, kw.get("stdout") == subprocess.PIPE,
+                              kw.get("stderr") == subprocess.PIPE)
+        except OSError:
+            return None   # 指紋讀不到（檔案同時被改）→ 不快取，照常起行程
+
+    class CachedPopen(real_popen):  # 仍是 Popen 子類：asyncio 等會繼承 subprocess.Popen
+        def __new__(cls, args=None, *a, **kw):
+            hit = replay(args, a, kw)
+            return hit if hit is not None else super().__new__(cls)
+
+    subprocess.Popen = CachedPopen
+    try:
+        yield
+    finally:
+        subprocess.Popen = real_popen
+
+
 def _self_check() -> int:
+    with _selfcheck_git_read_cache():
+        return _self_check_body()
+
+
+def _self_check_body() -> int:
     import contextlib
     import io
     import subprocess
@@ -6892,6 +7013,39 @@ def _self_check() -> int:
                                                   required_scope="唯讀研究 repo")
                     return buf.getvalue()
 
+                tmpl46: dict = {}   # (rec_sub, born_refuted) -> (範本 repo 目錄, c1, blob)
+                snaps46: dict = {}  # 工作樹內容＋既有 ref 狀態的簽章 -> 該次 commit 之後的 .git 快照
+
+                def _keep_objects(src, dst):
+                    # 物件檔內容由名字決定且唯讀；已存在就跳過（Windows 上覆寫唯讀檔會 PermissionError）
+                    if not (os.sep + "objects" + os.sep in dst and os.path.exists(dst)):
+                        shutil.copy2(src, dst)
+
+                def commit46(repo, msg):
+                    """等同 `git add -A` ＋ `git commit -m msg`；同樣的工作樹內容、同樣的前一個 commit 只真的做一次，
+                    之後各案把當時的 .git 狀態（含同一個 commit 物件）還原過來，得到的 HEAD／blob 與現做的逐位元組相同。"""
+                    gd = repo / ".git"
+                    h = hashlib.sha256(msg.encode())
+                    for root, dirs, files in os.walk(repo):
+                        dirs[:] = sorted(x for x in dirs if x != ".git")
+                        for f in sorted(files):
+                            h.update(str(Path(root, f).relative_to(repo)).encode() + b"\0"
+                                     + Path(root, f).read_bytes() + b"\1")
+                    for name in ("HEAD", "config"):
+                        h.update((gd / name).read_bytes())
+                    for root, dirs, files in os.walk(gd / "refs"):
+                        dirs.sort()
+                        for f in sorted(files):
+                            h.update(Path(root, f).read_bytes())
+                    sig = h.hexdigest()
+                    if sig in snaps46:
+                        shutil.copytree(snaps46[sig], gd, dirs_exist_ok=True, copy_function=_keep_objects)
+                        return
+                    assert g4(repo, *ID46, "add", "-A").returncode == 0
+                    assert g4(repo, *ID46, "commit", "-q", "-m", msg).returncode == 0
+                    snaps46[sig] = d46 / f"_snap{len(snaps46)}"
+                    shutil.copytree(gd, snaps46[sig])
+
                 def gate46(tag, defect=None, deliver=True, extra_clean=False,
                            born_refuted=False, hist_only=False, no_exps=False,
                            drop_seat=False, rec_sub="findings", other_goal=False, other_card=False):
@@ -6921,12 +7075,22 @@ def _self_check() -> int:
                                    encoding="utf-8", newline="\n")
                     c1 = blob = None
                     if defect not in ("norepo", "zero_cards"):
-                        assert g4(cwd, "init", "-q").returncode == 0
-                        assert g4(cwd, *ID46, "add", "-A").returncode == 0
-                        assert g4(cwd, *ID46, "commit", "-q", "-m", "rec").returncode == 0
-                        c1 = g4(cwd, "rev-parse", "HEAD", out=True).stdout.decode().strip()
-                        blob = hashlib.sha256(
-                            g4(cwd, "cat-file", "blob", f"{c1}:{rel}", out=True).stdout).hexdigest()
+                        # 「rec」那個 commit 的內容只由 (rec_sub, born_refuted) 決定：每種只真的 init／add／commit
+                        # 一次，之後各案複製那顆 repo（含 .git）；c1、blob 與當場現算的值一致，其後 card commit 照舊逐案做。
+                        _tk = (rec_sub, born_refuted)
+                        if _tk in tmpl46:
+                            _tdir, c1, blob = tmpl46[_tk]
+                            shutil.copytree(_tdir, cwd, dirs_exist_ok=True)
+                        else:
+                            assert g4(cwd, "init", "-q", "--template=").returncode == 0   # 不複製 hooks 範例檔：這顆 repo 會被複製幾十次
+                            assert g4(cwd, *ID46, "add", "-A").returncode == 0
+                            assert g4(cwd, *ID46, "commit", "-q", "-m", "rec").returncode == 0
+                            c1 = g4(cwd, "rev-parse", "HEAD", out=True).stdout.decode().strip()
+                            blob = hashlib.sha256(
+                                g4(cwd, "cat-file", "blob", f"{c1}:{rel}", out=True).stdout).hexdigest()
+                            _tdir = d46 / f"_tmpl{len(tmpl46)}"
+                            shutil.copytree(cwd, _tdir)
+                            tmpl46[_tk] = (_tdir, c1, blob)
                     _dn = ("EXP-07_other_goal" if other_goal else
                            ("EXP-09_gate" if defect != "zero_cards" else "EXP-09_empty"))
                     _idn = "EXP-07" if other_goal else "EXP-09"
@@ -6956,8 +7120,7 @@ def _self_check() -> int:
                         if defect == "norepo":
                             pass   # 有意不 git init：要驗的是「不是 repo」那句話，不是「你沒 commit」
                         else:
-                            assert g4(cwd, *ID46, "add", "-A").returncode == 0
-                            assert g4(cwd, *ID46, "commit", "-q", "-m", "card").returncode == 0
+                            commit46(cwd, "card")
                             if defect not in ("no_report", "text_only", "parse_fail"):
                                 _c, rep0 = _hypothesis_check(cwd, card)
                                 (ed / _HYPOTHESIS_REPORT).write_text(
@@ -6975,8 +7138,7 @@ def _self_check() -> int:
                         delivered.write_text('---\nid: EXP-09\nstatus: done\nhypothesis_refs: []\n'
                                              'prereg_matrix_ref: ""\n---\n# EXP-09\n',
                                              encoding="utf-8", newline="\n")
-                        assert g4(cwd, *ID46, "add", "-A").returncode == 0
-                        assert g4(cwd, *ID46, "commit", "-q", "-m", "thisgoal").returncode == 0
+                        commit46(cwd, "thisgoal")
                     if other_card:
                         # 本 change（必達成果 1）：別的 Goal 留在同一個 experiments/ 下的卡，自己宣稱假說
                         # 依賴又沒有回報檔。正本說這種「沒列入本次交付的卡」不得阻擋本 Goal，只列出來給
@@ -6997,8 +7159,7 @@ def _self_check() -> int:
                         # 8.1 端到端反例：**只**改上游紀錄並提交，卡與回報檔逐位元組不動。
                         rec.write_text("---\nid: F001\nstatus: disproved\ntitle: 樣本假說\n---\n# F001\n正文\n",
                                        encoding="utf-8", newline="\n")
-                        assert g4(cwd, *ID46, "add", "-A").returncode == 0
-                        assert g4(cwd, *ID46, "commit", "-q", "-m", "refuted").returncode == 0
+                        commit46(cwd, "refuted")
                     if defect == "stale":
                         with card.open("a", encoding="utf-8") as fh:
                             fh.write("\n事後追加一行 → 卡摘要與回報不符\n")

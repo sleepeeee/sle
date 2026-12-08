@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,6 +181,272 @@ class git_down:
         for m, f in self.saved:
             m.git = f
         return False
+
+
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+
+
+class fast_reads:
+    """自檢專用：只換「怎麼取得同一個結果」，不改任何判定（Windows 上每個 git 子行程約 26–90 ms，自檢啟動數千個）。
+
+    - `git_blob`／`git show REV:path`／`git rev-parse --verify -q X`：每個 .git 目錄常駐一個 `git cat-file --batch`，
+      命中 blob／物件才用；missing、非 blob、含換行或 `:path`（index）一律原樣交回真的函式，錯誤訊息與 missing 語意不變。
+      只有 rev 是完整 40 位 sha 的 blob 成功結果才快取（不可變）；`HEAD:`／分支名每次都現讀。
+    - 完整 sha 的唯讀查詢（`ls-tree`、`diff --raw`、`merge-base --is-ancestor`）：結果只依物件內容，成功才快取；
+      `ls-tree` 一個 sha 只讀一次整棵樹，再導出 `-- rel`／`--name-only` 的輸出（只有 rel 在樹裡是檔案時才導出，否則交回真的）。
+    - `hash_blob`：本機直接寫 loose object（同 `git hash-object -w` 的位元組），寫不進去就交回真的。
+    帶 `input`／`env` 的呼叫、`git_down` 注入（它自己換掉 `git`）都不經這層。
+    """
+
+    def __enter__(self):
+        self.procs: dict[str, subprocess.Popen] = {}
+        self.cache: dict = {}
+        self.saved: list = []
+        # `git commit`／`merge` 結束時會多叫一個 `git maintenance run --auto` 子行程（暫存 repo 裡沒有東西可維護）；
+        # 關掉它不改任何結果，但每次省一個子行程。只在沒人用 GIT_CONFIG_COUNT 時設，離開時原樣拿掉。
+        self.cfg = "GIT_CONFIG_COUNT" not in os.environ
+        if self.cfg:
+            os.environ.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+                               "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0"})
+        for m in _module_copies():
+            self.saved.append((m, m.git, m.git_blob, m.hash_blob))
+            m.git, m.git_blob, m.hash_blob = self._wrap(m.git, m.git_blob, m.hash_blob)
+        return self
+
+    def __exit__(self, *a) -> bool:
+        for m, g, b, h in reversed(self.saved):
+            m.git, m.git_blob, m.hash_blob = g, b, h
+        for p in self.procs.values():
+            p.kill()
+            p.wait()
+        if self.cfg:
+            for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"):
+                os.environ.pop(k, None)
+        return False
+
+    def _wrap(self, real_git, real_blob, real_hash):
+        procs, cache = self.procs, self.cache
+        neutral = tempfile.gettempdir()  # 常駐程序不佔住任何 repo 的目錄，暫存 repo 才刪得掉
+
+        def gitdir(cwd) -> Path | None:
+            if any(k in os.environ for k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")):
+                return None
+            g = Path(cwd) / ".git"
+            try:
+                if g.is_dir():
+                    return g
+                m = re.match(r"gitdir:\s*(.+)", g.read_text(encoding="utf-8").strip()) if g.is_file() else None
+            except (OSError, ValueError):
+                return None
+            if not m:
+                return None
+            p = Path(m.group(1))
+            return p if p.is_absolute() else Path(cwd) / p
+
+        def batch(cwd, spec: str):
+            gd = gitdir(cwd)
+            if gd is None or spec.startswith(":") or "\n" in spec or "\0" in spec:
+                return None
+            p = procs.get(str(gd))
+            try:
+                if p is None or p.poll() is not None:
+                    p = procs[str(gd)] = subprocess.Popen(
+                        ["git", f"--git-dir={gd}", "cat-file", "--batch"], cwd=neutral,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                p.stdin.write(spec.encode("utf-8") + b"\n")
+                p.stdin.flush()
+                head = p.stdout.readline().split()
+                if len(head) == 3 and _SHA40.fullmatch(head[0].decode("ascii", "replace")) and head[2].isdigit():
+                    data = p.stdout.read(int(head[2]))
+                    p.stdout.read(1)
+                    return head[0].decode(), head[1].decode(), data
+                if head[-1:] == [b"missing"]:
+                    return "", "missing", b""
+                raise OSError("unexpected cat-file output")  # 程序狀態不可信，丟掉重開
+            except (OSError, ValueError):
+                p = procs.pop(str(gd), None)
+                if p is not None:
+                    p.kill()
+            return None
+
+        def listing(cwd, rev: str):
+            """完整 sha 的整棵樹：{path: (mode, type, oid)}，順序＝`git ls-tree -r`。讀不出來回 None（交回真的 git）。"""
+            try:
+                got = batch(cwd, f"{rev}^{{tree}}")  # 每次現解析 rev（HEAD／分支名會動）；清單依樹的 oid 快取（樹不可變）
+            except ValueError:
+                return None
+            if not (got and got[1] == "tree"):
+                return None
+            key = ("ls", str(cwd), got[0])
+            if key not in cache:
+                ent: dict | None = {}
+
+                def walk(prefix: str, raw: bytes) -> bool:
+                    i = 0
+                    while i < len(raw):
+                        sp, nul = raw.index(b" ", i), raw.index(b"\0", i)
+                        mode, name = raw[i:sp].decode("ascii"), raw[sp + 1:nul].decode("utf-8")
+                        oid = raw[nul + 1:nul + 21].hex()
+                        i = nul + 21
+                        if mode == "40000":
+                            sub = batch(cwd, oid)
+                            if not sub or sub[1] != "tree" or not walk(prefix + name + "/", sub[2]):
+                                return False
+                        else:
+                            ent[prefix + name] = (mode.zfill(6), "commit" if mode == "160000" else "blob", oid)
+                    return True
+
+                try:
+                    if not walk("", got[2]):
+                        ent = None
+                except (ValueError, UnicodeDecodeError):
+                    ent = None
+                if ent is not None:  # ls-tree -r 的順序＝完整路徑的位元組序
+                    ent = dict(sorted(ent.items(), key=lambda kv: kv[0].encode("utf-8")))
+                cache[key] = ent
+            return cache[key]
+
+        def raw_diff(cwd, a: str, b: str) -> str | None:
+            """`git diff -z --raw --abbrev=40 --no-renames a b` 的輸出，由兩棵樹的清單推出；任何一棵讀不出來回 None。"""
+            la, lb = listing(cwd, a), listing(cwd, b)
+            if la is None or lb is None:
+                return None
+            out = []
+            for path in sorted(set(la) | set(lb), key=lambda x: x.encode("utf-8")):
+                old, new = la.get(path), lb.get(path)
+                if old == new:
+                    continue
+                if old is None or new is None:
+                    status = "A" if old is None else "D"
+                else:
+                    status = "T" if int(old[0], 8) & 0o170000 != int(new[0], 8) & 0o170000 else "M"
+                out.append(f":{old[0] if old else '000000'} {new[0] if new else '000000'} "
+                           f"{old[2] if old else '0' * 40} {new[2] if new else '0' * 40} {status}\0{path}\0")
+            return "".join(out)
+
+        def is_ancestor(cwd, a: str, b: str) -> bool | None:
+            """`merge-base --is-ancestor a b`：沿 b 的 parent 往回找 a。解析不了或歷史太長回 None（交回真的 git）。"""
+            ga, gb = batch(cwd, f"{a}^{{commit}}"), batch(cwd, f"{b}^{{commit}}")
+            if not ga or not gb or ga[1] != "commit" or gb[1] != "commit":
+                return None
+            seen, todo = set(), [gb[0]]
+            while todo:
+                c = todo.pop()
+                if c == ga[0]:
+                    return True
+                if c in seen:
+                    continue
+                if len(seen) >= 3000:
+                    return None
+                seen.add(c)
+                if ("parents", str(cwd), c) not in cache:
+                    got = batch(cwd, c)
+                    if not got or got[1] != "commit":
+                        return None
+                    head = got[2].split(b"\n\n", 1)[0].decode("utf-8", "replace").split("\n")
+                    cache[("parents", str(cwd), c)] = [ln[7:] for ln in head if ln.startswith("parent ")]
+                todo.extend(cache[("parents", str(cwd), c)])
+            return False
+
+        def serve(args, cwd):
+            cp = lambda out: subprocess.CompletedProcess(["git", *args], 0, out, "")  # noqa: E731
+            if len(args) == 2 and args[0] == "show" and ":" in args[1]:
+                got = batch(cwd, args[1])
+                if got and got[1] == "blob":
+                    try:
+                        return cp(got[2].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+                    except UnicodeDecodeError:
+                        return None
+            elif len(args) == 4 and args[:3] == ("rev-parse", "--verify", "-q"):
+                got = batch(cwd, args[3])
+                if got and got[1] != "missing":
+                    return cp(got[0] + "\n")
+            elif len(args) == 4 and args[:2] == ("notes", "--ref=sle-land") and args[2] == "show":
+                oid = batch(cwd, args[3])  # 只服務「有留痕」的命中；沒有留痕的 rc／訊息交回真的 git
+                if oid and oid[1] != "missing":
+                    for path in (oid[0], oid[0][:2] + "/" + oid[0][2:]):
+                        note = batch(cwd, f"refs/notes/sle-land:{path}")
+                        if note and note[1] == "blob":
+                            try:
+                                return cp(note[2].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+                            except UnicodeDecodeError:
+                                return None
+            elif args[0] == "ls-tree":
+                if len(args) == 4 and args[2] == "--" and not args[1].startswith("-"):
+                    ent = listing(cwd, args[1])
+                    if ent and args[3] in ent and re.fullmatch(r"[A-Za-z0-9_./ -]+", args[3]):  # 其餘（非 ASCII）git 會加引號，交回真的
+                        mode, typ, oid = ent[args[3]]
+                        return cp(f"{mode} {typ} {oid}\t{args[3]}\n")
+                elif args[:4] == ("ls-tree", "-z", "-r", "--name-only") and len(args) in (5, 7) \
+                        and (len(args) == 5 or args[5] == "--"):
+                    ent = listing(cwd, args[4])
+                    if ent is not None:
+                        ps = args[6] if len(args) == 7 else None
+                        return cp("".join(p + "\0" for p in ent if ps is None or p == ps or p.startswith(ps + "/")))
+            elif args[0] == "diff" and len(args) == 7 and args[1:5] == ("-z", "--raw", "--abbrev=40", "--no-renames"):
+                out = raw_diff(cwd, args[5], args[6])
+                if out is not None:
+                    return cp(out)
+            elif args[0] == "merge-base" and len(args) == 4 and args[1] == "--is-ancestor":
+                hit = is_ancestor(cwd, args[2], args[3])
+                if hit is not None:
+                    return subprocess.CompletedProcess(["git", *args], 0 if hit else 1, "", "")
+            elif len(args) == 2 and args[0] == "rev-parse" and not args[1].startswith("-"):
+                got = batch(cwd, args[1])
+                if got and got[1] != "missing":
+                    return cp(got[0] + "\n")
+            elif len(args) == 3 and args[:2] == ("rev-parse", "--symbolic-full-name") and re.fullmatch(r"refs/heads/[\w./-]+", args[2]):
+                got = batch(cwd, args[2])  # 全名的本地分支存在就是它自己；短名可能是 tag 或多個 ref，交回真的 git 判
+                if got and got[1] == "commit":
+                    return cp(args[2] + "\n")
+            return None
+
+        def git(*args: str, cwd: Path, input: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+            if input is None and env is None:
+                r = serve(args, cwd)
+                if r is not None:
+                    return r
+            elif env is None and args == ("hash-object", "-w", "--stdin"):
+                # 真的 git() 用 text 模式送 stdin：Windows 會把 \n 轉成 os.linesep，這裡照做才是同一個 oid
+                return subprocess.CompletedProcess(["git", *args], 0, hash_blob(cwd, input.replace("\n", os.linesep).encode("utf-8")) + "\n", "")
+            return real_git(*args, cwd=cwd, input=input, env=env)
+
+        def git_blob(cwd: Path, spec: str) -> tuple[bytes | None, str | None]:
+            key = ("blob", str(cwd), spec)
+            if key in cache:
+                return cache[key], None
+            got = batch(cwd, spec)
+            if got and got[1] == "missing" and ":" in spec and not spec.startswith(":"):
+                # rev 能解析、只是路徑不在樹裡＝real 的 "does not exist"／"exists on disk, but not in"，都回 (None, None)；
+                # rev 本身解析不了（"invalid object name"）real 當讀取失敗，交回真的
+                tree = batch(cwd, spec.split(":", 1)[0] + "^{tree}")
+                if tree and tree[1] == "tree":
+                    return None, None
+            if got is None or got[1] != "blob":
+                return real_blob(cwd, spec)
+            if re.match(r"[0-9a-f]{40}:", spec):
+                cache[key] = got[2]
+            return got[2], None
+
+        def hash_blob(cwd: Path, data: bytes) -> str:
+            gd = gitdir(cwd)
+            try:
+                if gd is not None:
+                    common = (gd / "commondir")
+                    objs = ((gd / common.read_text(encoding="utf-8").strip()).resolve() if common.is_file() else gd) / "objects"
+                    oid = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+                    dest = objs / oid[:2] / oid[2:]
+                    if not dest.exists():
+                        dest.parent.mkdir(exist_ok=True)
+                        tmp = dest.parent / f"tmp_obj_{os.getpid()}_{oid[2:12]}"
+                        tmp.write_bytes(zlib.compress(b"blob %d\0" % len(data) + data))
+                        os.replace(tmp, dest)
+                    return oid
+            except OSError:
+                pass
+            return real_hash(cwd, data)
+
+        return git, git_blob, hash_blob
 
 
 def git_blob(cwd: Path, spec: str) -> tuple[bytes | None, str | None]:
@@ -477,6 +744,7 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
         if git("read-tree", parent, cwd=cwd, env=env).returncode != 0:
             raise SystemExit("[release] read-tree 失敗")
+        infos: list[str] = []  # 五顆一次 `update-index --index-info`（-z：text 模式 stdin 會把 \n 轉成 \r\n，進路徑）
         for rel in VERSIONED + (MARKETPLACE,):
             raw, rerr = git_blob(cwd, f"{parent}:{rel}")
             if rerr or raw is None:
@@ -493,8 +761,9 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
             if merr or mode is None:
                 raise SystemExit(f"[release] 查不到 {parent[:7]} 裡 {rel} 的檔案模式"
                                  f"（{merr or '該提交裡沒有這顆檔'}）；補版不得把模式改寫成猜的值")
-            if git("update-index", "--cacheinfo", f"{mode},{oid},{rel}", cwd=cwd, env=env).returncode != 0:
-                raise SystemExit(f"[release] update-index 失敗：{rel}")
+            infos.append(f"{mode} {oid}\t{rel}\0")
+        if git("update-index", "-z", "--index-info", cwd=cwd, env=env, input="".join(infos)).returncode != 0:
+            raise SystemExit("[release] update-index 失敗（補版五份 manifest）")
         tree = git("write-tree", cwd=cwd, env=env).stdout.strip()
     if not tree:
         raise SystemExit("[release] write-tree 失敗")
@@ -1532,6 +1801,7 @@ def land_self_check() -> None:
                 env = {"GIT_INDEX_FILE": str(Path(it) / "index")}
                 if git("read-tree", w, cwd=main, env=env).returncode != 0:
                     raise SystemExit(f"[release] {case}：注入補版 read-tree 失敗")
+                infos = []  # 五顆一次 `update-index -z --index-info`（同 _bump_commit）
                 for rel in VERSIONED + (MARKETPLACE,):
                     raw, rerr = git_blob(main, f"{w}:{rel}")
                     if rerr or raw is None:
@@ -1554,9 +1824,9 @@ def land_self_check() -> None:
                         if merr or mode is None:
                             raise SystemExit(f"[release] {case}：查不到 {rel} 的模式（{merr or '缺檔'}）")
                     oid = hash_blob(main, body.encode("utf-8"))
-                    if git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{rel}",
-                           cwd=main, env=env).returncode != 0:
-                        raise SystemExit(f"[release] {case}：注入補版 update-index 失敗：{rel}")
+                    infos.append(f"{mode} {oid}\t{rel}\0")
+                if git("update-index", "-z", "--index-info", cwd=main, env=env, input="".join(infos)).returncode != 0:
+                    raise SystemExit(f"[release] {case}：注入補版 update-index 失敗")
                 tree = git("write-tree", cwd=main, env=env).stdout.strip()
             c = git("commit-tree", tree, "-p", parent or w, "-m", case, cwd=main).stdout.strip()
             assert tree and c, f"[release] {case}：注入補版造不出來（tree={tree!r} commit={c!r}）"
@@ -1789,7 +2059,9 @@ def main(argv: list[str]) -> int:
         return 0
     cmd = argv[0]
     if cmd == "--self-check":
-        self_check()
+        import release_verify  # noqa: F401  讓 release_verify 用的那份 release 副本也進 _module_copies，fast_reads 才蓋得齊
+        with fast_reads():
+            self_check()
         return 0
     if cmd == "bump":
         to = argv[argv.index("--to") + 1] if "--to" in argv and argv.index("--to") + 1 < len(argv) else None

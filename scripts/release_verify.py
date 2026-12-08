@@ -912,4 +912,5 @@ def self_check() -> None:
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:
-    self_check()
+    with R.fast_reads():
+        self_check()

@@ -18,8 +18,10 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,8 @@ QUAL_ROOT = Path.home() / ".sle" / "qualification"   # 一個地方放兩類紀�
 SUPPORT_DIRNAME = "support"
 GRANTS_DIRNAME = "grants"                              # 使用者手簽區：本檔只讀不寫
 SUPPORT_TTL_DAYS = 14                                  # 安裝處會被升級與改快取，支援紀錄不能永生
-CONTRACT_REL = "skills/research-run/references/scientific-hypothesis-lifecycle-v1.md"
+_FULL_SHA = re.compile(r"[0-9a-f]{40}:")
+CONTRACT_REL ="skills/research-run/references/scientific-hypothesis-lifecycle-v1.md"
 
 
 def contract_bytes(cwd: Path, commit: str) -> tuple[bytes | None, str | None]:
@@ -281,9 +284,68 @@ def resign_hint(host: str, qual_dir: Path | None = None) -> str:
             + (f' --qual-dir "{Path(qual_dir).as_posix()}"' if qual_dir else ""))
 
 
+@contextlib.contextmanager
+def _fast_blobs():
+    """只在 self-check 期間把 R.git_blob 換成「完整 40 位 commit sha 才快取＋常駐 cat-file --batch」的版本。
+
+    只動讀取的取得方式：rev 是完整 sha 的 blob 內容不可變，才快取成功結果；`HEAD:`／分支名等可變 spec、
+    以及一切失敗（missing／錯誤）都原樣交回 R.git_blob，所以錯誤訊息與 missing 語意不變。
+    """
+    real, real_git, cache, procs = R.git_blob, R.git, {}, {}
+
+    def fast_git(*args, cwd, input=None, env=None):
+        # 同上：只快取「帶完整 sha、成功」的唯讀子命令（ls-tree／show／rev-parse <sha>）；HEAD 之類可變的一律現讀
+        if input is not None or env or args[0] not in ("ls-tree", "show", "rev-parse")                 or not any(re.fullmatch(r"[0-9a-f]{40}(:.*)?", a) for a in args):
+            return real_git(*args, cwd=cwd, input=input, env=env)
+        key = ("git", str(cwd), args)
+        if key not in cache:
+            r = real_git(*args, cwd=cwd)
+            if r.returncode != 0:
+                return r
+            cache[key] = r
+        return cache[key]
+
+    def batch(cwd, spec):
+        p = procs.get(cwd)
+        if p is None or p.poll() is not None:
+            p = procs[cwd] = subprocess.Popen(["git", "cat-file", "--batch"], cwd=cwd, stdin=subprocess.PIPE,
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p.stdin.write(spec.encode("utf-8") + b"\n")
+        p.stdin.flush()
+        head = p.stdout.readline().split()
+        if len(head) == 3 and head[1] == b"blob":
+            data = p.stdout.read(int(head[2]))
+            p.stdout.read(1)
+            return data
+        if head[-1:] != [b"missing"]:      # 非預期輸出：程序狀態不可信，丟掉重開
+            p.kill()
+            procs.pop(cwd, None)
+        return None
+
+    def fast(cwd, spec):
+        if cwd != R.ROOT or not _FULL_SHA.match(spec):   # 其他 cwd（臨時 repo）不留常駐程序，免得佔住暫存目錄
+            return real(cwd, spec)
+        key = (str(cwd), spec)
+        if key not in cache:
+            data = batch(cwd, spec)
+            if data is None:
+                return real(cwd, spec)
+            cache[key] = data
+        return cache[key], None
+
+    R.git_blob, R.git = fast, fast_git
+    try:
+        yield
+    finally:
+        R.git_blob, R.git = real, real_git
+        for p in procs.values():
+            p.kill()
+
+
 def main(argv: list[str]) -> int:
     if argv and argv[0] == "--self-check":
-        return self_check()
+        with _fast_blobs():
+            return self_check()
     hosts, qual_dir = None, None
     if "--hosts" in argv:
         hosts = [h for h in argv[argv.index("--hosts") + 1].split(",") if h]
