@@ -10,7 +10,6 @@
 ## 目錄
 
 - 第一節：監看、環境覆寫、十條失敗分診表、三個最有用的欄位
-- 政策閘門三類拒絕（exit 2／3／PAUSE）
 - 額度探測 `--quota` 細節
 - claude 臂：席位規格、錢包、`--live-arm`、成本
 - Headroom route SSOT 與 `--route-ssot`

@@ -1,6 +1,6 @@
 ---
 name: about
-description: SLE 的設計理念、品質把關方式、資產誕生時機的說明書，本身不做事。需要知道 sle 為什麼這樣設計、review 與 drift-hunt 怎麼分工、知識產出落在哪個階段、跟 srsx 怎麼相容時查閱；**外部審查臂（codex／gemini／claude）跑起來看不到進度、掛住、逾時、exit 非 0 時，失敗分診表也在這裡**（`references/council.md` 第一節）。
+description: SLE 的設計理念、品質把關方式、資產誕生時機的說明書，本身不做事。需要知道 sle 為什麼這樣設計、review 與 drift-hunt 怎麼分工、知識產出落在哪個階段、跟 srsx 怎麼相容時查閱；**外部審查臂（codex／gemini／claude）跑起來看不到進度、掛住、逾時、exit 非 0 時，失敗分診表也在這裡**（`references/council-triage.md` 第一節）。
 ---
 
 # sle / about：設計理念說明書

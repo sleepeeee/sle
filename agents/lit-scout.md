@@ -33,7 +33,7 @@ tools: Read, Glob, Grep, Bash, WebSearch, WebFetch
 
 ## 通道（先探測再用）
 
-先探測：`aero --help`（或 `aero search --help`）確認指令存在與可用旗標；不要假設旗標，以 `--help` 為準。找不到 `aero` 就回報「aero 不可用」並改用 WebSearch 搜學術來源，明寫這個降級。
+先探測：`aero --help`（或 `aero search --help`）確認指令存在與可用旗標；不要假設旗標，以 `--help` 為準。裸 `aero` 不在 PATH 時，改用專案／全域規則或信封記載的安裝路徑（同 `/sle:lit` 的 aero 入口）再探測；兩者都不可用才回報「aero 不可用」並改用 WebSearch 搜學術來源，明寫這個降級。
 
 aero 涵蓋 Semantic Scholar、OpenAlex、arXiv、Crossref、PubMed、CORE、OpenAIRE，**不含 Google Scholar**，需要它是另一條（瀏覽器）通道，別假設已涵蓋。來源會間歇失效（429、500）：輸出結尾若有 `source_failures:` 區塊，原樣抄進報告。
 

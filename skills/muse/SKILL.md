@@ -25,8 +25,8 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
    `${CLAUDE_PLUGIN_ROOT}` 字面未替換時照派發卡第 8 點先組出絕對路徑。
 
    ```
-   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse --policy-host <目前宿主> --difficulty <easy|normal|hard>
-   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse --policy-host <目前宿主> --difficulty <easy|normal|hard>
+   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm codex  --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse --policy-host <目前宿主> --policy-run-id <本輪 run-id> --difficulty <easy|normal|hard>
+   python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>/.rsx/run/tmp/muse-prompt.md --cwd <cwd> --command muse --policy-host <目前宿主> --policy-run-id <本輪 run-id> --difficulty <easy|normal|hard>
    ```
 
    先判斷難度再派，帶 `--difficulty easy|normal|hard`（準則、額度政策與 gemini 撞額度牆的處置只在 [council.md](../about/references/council.md)「選難度」「撞額度牆時的處置」；退到 claude 家族＝同源席位，回報須標明，Codex 開車時為雙席同源；不要因此改派子代理）。

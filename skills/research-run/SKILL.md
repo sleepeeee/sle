@@ -44,7 +44,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
    - 一臂掛掉**一定要**照 [council.md](../about/references/council.md) 處置並登記，不能只剩單臂就往下（額度牆不原樣重跑、其他失敗走降級階梯；補位的登記命令見 [ledger-ops.md](references/ledger-ops.md)）。
    - 已關閉的路線不必單獨送審；結論照常過第二關，審查者可順帶看已關閉路線欄的證據夠不夠。
 3. **審查帳用工具蓋章。** council.py 每次呼叫都會寫 `<cwd>/.rsx/run/council/log.<arm>.jsonl`；`check_goal_ledger.py` 只讀這份 log 與自己的凍結紀錄，接收者自己寫的字不算。計數單位是 log 的列與檔名（同名只算一席，子代理不計席）；湊不齊照實報，MUST NOT 用重派或補位宣稱兩席。它只判五類機器旁證（派發與回程、凍結檔 sha256、終驗報告 sha256 與登記時間、終驗後交付檔不得再改、交付卡的假說回報），席位報告與終驗報告的文字一律不讀不判。
-   - **席位只認 council.py／direct seat 的 muse／review／drift-hunt。** Scout 與原生角色（prior-art／lit-scout／falsifier）的回程是線索，**不計入任何席位**；各席 verdict 以該席報告原文為準，結果區塊照原值寫。
+   - **席位只認 council.py／direct seat 的 muse／review／drift-hunt。** Scout 與原生角色（prior-art／lit-scout／falsifier／knowledge）的回程是線索，**不計入任何席位**；各席 verdict 以該席報告原文為準，結果區塊照原值寫。
    - **開工第一件事**：`python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py start --run <cwd>/.rsx/run/<goal 名>`（壓縮或恢復後重跑不重設起點；沒 start 就 freeze 會被拒）。**最後一回合**：`… check --run <同上> --cwd <cwd>`，原始輸出貼進對話（範圍型題只對最後一批重跑）。派臂必帶參數、freeze／final-check／fallback 命令與逐關時序、輸出各行的讀法，登記或查帳前讀 [references/ledger-ops.md](references/ledger-ops.md)。
    - 判定標準與預登記寫在**獨立檔**再凍結，不凍結會寫入結果的實驗卡。凍結檔在凍結後被改：用到該判準的題，結論資格一律改標 post-hoc，之後改回原版也不能撤銷；**不換新 run 目錄、不重設帳本**。
    - FAIL 只在第一行頭（`LEDGER FAIL …`），照缺口補後重跑 check。補不了的缺口（臂與補位都叫不起來、研究審查預算已用完、自己的指令弄丟登記）列進總表，`workflow_outcome` 報未完成，**不擋 goal 結束**。

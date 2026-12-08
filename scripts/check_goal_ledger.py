@@ -1512,7 +1512,10 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
         # 有目錄零張卡、有卡但欄位解析失敗＝查不了，進 bad。
         if not exp_root.is_dir():
             return [], 0
-        if not candidates:
+        # 只有合法探針容器 probe-<slug>/、沒有任何 EXP-* 目錄：探針結果只是候選假說，不進第四關，不阻擋純文獻或純推導交付。
+        _only_probes = (not any(p.is_dir() for p in exp_root.glob("EXP-*"))
+                        and any(p.is_dir() for p in exp_root.glob("probe-*")))
+        if not candidates and not _only_probes:
             bad.append(f"第四關 無法判斷（原因：有實驗目錄 {exp_root.name}/ 但掃不到任何卡，"
                        "無法確認「沒有假說依賴」還是「卡不合慣例」）")
         elif parse_failed:
@@ -4817,6 +4820,18 @@ def _self_check() -> int:
                 ok_, line_ = check(run0, cwd0)
                 assert ok_ and line_.startswith("LEDGER PASS"), ("零卡觸發被誤擋", line_.splitlines()[0])
                 assert "觸發卡 0 張" in line_ and "契約回報缺件" not in line_, line_.splitlines()[0]
+                # 審查 M-4：實驗根只有合法探針容器 probe-<slug>/（沒有 EXP-*）時，不得被當成「掃不到卡」擋掉純文獻／純推導交付；
+                # 反向對照：根目錄有東西但既無 EXP-* 也無 probe-*，仍要擋（不是把這條檢查整個拿掉）。
+                _probe = cwd0 / "experiments" / "probe-x"
+                _probe.mkdir(parents=True)
+                (_probe / "README.md").write_text("Trigger: 自檢\nStatus: active\n", encoding="utf-8", newline="\n")
+                ok_, line_ = check(run0, cwd0)
+                assert ok_ and line_.startswith("LEDGER PASS") and "觸發卡 0 張" in line_, ("純探針根目錄被誤擋", line_.splitlines()[0])
+                (_probe / "README.md").unlink(); _probe.rmdir()
+                (cwd0 / "experiments" / "stray").mkdir()
+                ok_, line_ = check(run0, cwd0)
+                assert (not ok_) and "掃不到任何卡" in line_, ("不明內容的實驗根必須仍擋", line_.splitlines()[0])
+                (cwd0 / "experiments" / "stray").rmdir()
                 # 2.10 假綠對照組：上面那個 PASS 的 scene 抽掉第一關一個席位就必須轉 FAIL，
                 # 證明 PASS 是靠席位彈到閘門，不是因為閘門根本沒上彈（本 run 就是栽在這裡，D15）。
                 ok_, line_, _, _ = gate46("t_one_seat_short", drop_seat=True)
