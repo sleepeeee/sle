@@ -1442,30 +1442,43 @@ def _exploratory_lane(cwd: Path, finals: list[dict]) -> tuple[str, list[str], li
     return "formal", expl, names
 
 
+def _delivered_cards_outside_scan(exp_root: Path, deliver: set) -> list[str]:
+    """本批交付檔裡落在實驗根底下、判成「卡」（沿用 _is_card 唯一判準）、卻不在 EXP-* 子目錄內的檔：
+    第四關只掃 EXP-* 子目錄，這些卡不會被驗（審查 R3-C1，回歸案例同 case-21.md）。普通資料（共用設定 JSON、CSV）不算。"""
+    out: list[str] = []
+    try:
+        root = exp_root.resolve()
+    except OSError:
+        return out
+    for p in sorted(deliver):
+        pp = Path(p)
+        try:
+            rel = pp.relative_to(root)
+        except ValueError:
+            continue
+        if rel.parts and rel.parts[0].startswith("EXP-") and len(rel.parts) > 1:
+            continue  # 在 EXP-* 子目錄內，第四關掃得到
+        if _readable_card(pp, exp_root):
+            out.append(str(rel).replace("\\", "/"))
+    return out
+
+
 def _probe_only_root(exp_root: Path, deliver: set) -> bool:
-    """實驗根只剩 exp 技能允許的非卡內容（至少一個 probe-<slug>/，其餘只有 shared/、README.md、點開頭的版本控制檔），
-    且本批交付檔沒有放在 EXP-* 路徑底下（錯置的正式卡）：此時零卡是合法的純探針狀態，不是掃漏（審查 M-4／R2-C1）。
-    任何不明內容、根目錄裡的 EXP-* 檔、或交付了藏在探針裡的 EXP 卡，都回 False，維持原本「掃不到任何卡」的阻擋。"""
+    """實驗根只剩 exp 技能允許的非卡內容（至少一個 probe-<slug>/ 目錄；其餘只有 shared/ 目錄、README.md 檔、
+    點開頭的版本控制檔），且本批沒有交付落在掃描範圍外的卡：此時零卡是合法的純探針狀態，不是掃漏（審查 M-4／R2-C1／R3）。
+    任何不明內容、型別不符的同名項目、或交付了掃描範圍外的卡，都回 False，維持原本「掃不到任何卡」的阻擋。"""
     def is_probe(e: Path) -> bool:
         return e.is_dir() and e.name.startswith("probe-") and len(e.name) > len("probe-")
     try:
         entries = list(exp_root.iterdir())
-        root = exp_root.resolve()
     except OSError:
         return False
     if not any(is_probe(e) for e in entries):
         return False
-    if not all(e.name.startswith(".") or e.name == "README.md" or (e.is_dir() and e.name == "shared") or is_probe(e)
-               for e in entries):
+    if not all(is_probe(e) or (e.is_dir() and e.name in ("shared", ".git"))
+               or (e.is_file() and (e.name == "README.md" or e.name.startswith("."))) for e in entries):
         return False
-    for p in deliver:
-        try:
-            rel = Path(p).relative_to(root)
-        except ValueError:
-            continue
-        if any(part.upper().startswith("EXP-") for part in rel.parts):
-            return False
-    return True
+    return not _delivered_cards_outside_scan(exp_root, deliver)
 
 
 def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
@@ -1542,7 +1555,8 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
         _only_probes = _probe_only_root(exp_root, deliver)
         if not candidates and not _only_probes:
             bad.append(f"第四關 無法判斷（原因：有實驗目錄 {exp_root.name}/ 但掃不到任何卡，"
-                       "無法確認「沒有假說依賴」還是「卡不合慣例」）")
+                       "無法確認「沒有假說依賴」還是「卡不合慣例」）" + ("；已交付但不在 EXP-* 目錄內的卡：" + "、".join(_delivered_cards_outside_scan(exp_root, deliver))
+                       if _delivered_cards_outside_scan(exp_root, deliver) else ""))
         elif parse_failed:
             bad.append("第四關 無法判斷（原因：卡有 frontmatter 但 hypothesis_refs／prereg_matrix_ref "
                        "欄位解析失敗）：" + "、".join(rel(c) for c in parse_failed))
@@ -4863,12 +4877,36 @@ def _self_check() -> int:
                 (cwd0 / "experiments" / "EXP-09.md").unlink()
                 # 交付檔藏在探針裡的 EXP 卡：直接呼叫第四關，必須列出缺口；沒交付時照舊放行
                 (_probe / "EXP-09.md").write_text("---\nid: EXP-09\nstatus: done\n---\n# EXP-09\n", encoding="utf-8", newline="\n")
-                _b46: list = []
-                _fourth_gate(cwd0, run0, [{"files": [str(_probe / "EXP-09.md")]}], _b46, [])
-                assert any("掃不到任何卡" in _m for _m in _b46), ("交付了藏在探針裡的 EXP 卡仍須擋", _b46)
+                # R3-C1：改名的卡（沒有 EXP- 前綴、首行 frontmatter）交付時一樣要擋，並點名錯置路徑；未交付仍放行
+                (_probe / "case-21.md").write_text("---\nid: case-21\nstatus: done\nhypothesis_refs: []\n---\n# case-21\n", encoding="utf-8", newline="\n")
+                # R3-M1：共用設定 JSON、檔名帶 exp- 的普通資料不是卡，交付它不得擋純探針
+                (cwd0 / "experiments" / "shared").mkdir()
+                (cwd0 / "experiments" / "shared" / "exp-config.json").write_text("{}", encoding="utf-8", newline="\n")
+                # R3-m1：README.md 與點開頭檔必須是檔案（正例），同名目錄不算（負例，下面）
+                (cwd0 / "experiments" / "README.md").write_text("# experiments\n", encoding="utf-8", newline="\n")
+                (cwd0 / "experiments" / ".gitignore").write_text("*.tmp\n", encoding="utf-8", newline="\n")
+                for _name, _rel, _expect_block in (("EXP 卡藏在探針裡", "probe-x/EXP-09.md", True),
+                                                   ("改名卡藏在探針裡", "probe-x/case-21.md", True),
+                                                   ("共用設定 JSON", "shared/exp-config.json", False)):
+                    _b46 = []
+                    _fourth_gate(cwd0, run0, [{"files": [str(cwd0 / "experiments" / _rel)]}], _b46, [])
+                    _blocked = any("掃不到任何卡" in _m for _m in _b46)
+                    assert _blocked == _expect_block, (_name, "交付後的阻擋判定不對", _b46)
+                    if _expect_block:
+                        assert _rel in "".join(_b46), (_name, "訊息要點名錯置路徑", _b46)
                 _b46 = []
                 _fourth_gate(cwd0, run0, [], _b46, [])
-                assert not _b46, ("沒交付的探針內檔案不該擋", _b46)
+                assert not _b46, ("沒交付的探針內檔案與合法根目錄檔不該擋", _b46)
+                (cwd0 / "experiments" / "README.md").unlink()
+                (cwd0 / "experiments" / "README.md").mkdir()
+                _b46 = []
+                _fourth_gate(cwd0, run0, [], _b46, [])
+                assert any("掃不到任何卡" in _m for _m in _b46), ("README.md 變成目錄不是合法根項目", _b46)
+                (cwd0 / "experiments" / "README.md").rmdir()
+                (cwd0 / "experiments" / ".gitignore").unlink()
+                (cwd0 / "experiments" / "shared" / "exp-config.json").unlink()
+                (cwd0 / "experiments" / "shared").rmdir()
+                (_probe / "case-21.md").unlink()
                 (_probe / "EXP-09.md").unlink()
                 (_probe / "README.md").unlink(); _probe.rmdir()
                 (cwd0 / "experiments" / "stray").mkdir()
