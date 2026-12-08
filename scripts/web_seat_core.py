@@ -174,6 +174,67 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
                            packet_sha256=ledger._seat_packet_digest(packet_row))
 
 
+def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
+                                new_objects: list[dict]) -> dict | None:
+    """Extend the existing Goal reservation with exact supplement bytes before provider invocation."""
+    run_text = state.get("research_run")
+    if not run_text:
+        return None
+    import check_goal_ledger as ledger
+    run = Path(run_text).resolve()
+    dispatch_id = state["request"]["dispatch_id"]
+    packet_path = ledger._cas_packet_path(run, dispatch_id)
+    packet = json.loads(packet_path.read_text(encoding="utf-8"))
+    if (packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id
+            or not isinstance(packet.get("objects"), list)
+            or packet.get("manifest_sha256") != ledger._v2_manifest_digest(packet["objects"])):
+        raise ValueError("supplement reservation requires the matching immutable evidence packet")
+    evidence_objects = list(packet.get("objects") or [])
+    transport_objects = [*(state.get("transport_evidence_objects") or [])]
+    for row in state.get("supplements") or []:
+        if row.get("supplement_id") == supplement_id:
+            continue
+        transport_objects.extend(row.get("transport_evidence_objects") or [])
+    transport_objects.extend(new_objects)
+    known = {row.get("object_path") for row in evidence_objects if isinstance(row, dict)}
+    for row in transport_objects:
+        if (isinstance(row, dict) and not str(row.get("source_path", "")).startswith("transport://")
+                and row.get("object_path") not in known):
+            evidence_objects.append({**row, "role": "supplement"})
+            known.add(row.get("object_path"))
+    evidence_manifest = {row["source_path"]: row["sha256"] for row in evidence_objects
+                         if isinstance(row, dict) and row.get("role") != "context"}
+    transport_manifest = {row["source_path"]: row["sha256"] for row in transport_objects
+                          if isinstance(row, dict)}
+    request = next((row for row in new_objects
+                    if row.get("source_path") == f"transport://{provider}/{dispatch_id}/{supplement_id}"), None)
+    if not request or not evidence_manifest:
+        raise ValueError("supplement reservation requires exact request and evidence snapshots")
+    start = next((row for row in ledger._ledger(run) if row.get("event") == "start"), None)
+    if not start or start.get("evidence_store") != "cas-v1":
+        raise ValueError("supplement reservation requires a v2 CAS start")
+    initial_request = next((row for row in state.get("transport_evidence_objects") or []
+                            if row.get("source_path") == f"transport://{provider}/{dispatch_id}/request"), None)
+    if not initial_request:
+        raise ValueError("supplement reservation requires the original Web request snapshot")
+    packet_row = {"evidence_manifest": evidence_manifest, "evidence_objects": evidence_objects,
+                  "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
+                  "transport_request_sha256": initial_request["sha256"]}
+    return ledger.extend_dispatch_reservation(
+        run, dispatch_id=dispatch_id, effect_id=supplement_id, effect_sha256=request["sha256"],
+        ledger_sha256=ledger._sha(run / "ledger.jsonl"), policy_digest=start["policy_digest"],
+        packet_sha256=ledger._seat_packet_digest(packet_row))
+
+
+def rollback_research_supplement(state: dict, supplement_id: str, effect_sha256: str) -> None:
+    run_text = state.get("research_run")
+    if not run_text:
+        return
+    import check_goal_ledger as ledger
+    ledger.rollback_dispatch_supplement(Path(run_text).resolve(), dispatch_id=state["request"]["dispatch_id"],
+                                        effect_id=supplement_id, effect_sha256=effect_sha256)
+
+
 def settle_research_dispatch(dispatch_id: str, state: str) -> None:
     run_text = current_research_run()
     if not run_text:
@@ -660,6 +721,57 @@ def self_check() -> None:
                 raise AssertionError("changed attachment must be rejected immediately before provider send")
             except ValueError as exc:
                 assert "changed before provider invocation" in str(exc)
+    with tempfile.TemporaryDirectory(prefix="sle-web-supplement-reservation-") as temp:
+        run = Path(temp) / ".rsx" / "run" / "goal"
+        run.mkdir(parents=True)
+        (run / "ledger.jsonl").write_text("fixture-ledger\n", encoding="utf-8")
+        source = Path(temp) / "initial.md"
+        source.write_text("initial evidence", encoding="utf-8")
+        policy_digest = hashlib.sha256(b"policy").hexdigest()
+        start = {"event": "start", "event_id": "start-event", "evidence_store": "cas-v1",
+                 "policy_digest": policy_digest}
+        dispatch_id = "dispatch-supplement-001"
+        with patch.object(ledger, "_ledger", return_value=[start]):
+            with gateway_dispatch_context(str(run)):
+                initial_transport = capture_transport(dispatch_id, "initial request", {str(source.resolve()): ledger._sha(source)},
+                                                      "chatgpt-web")
+            evidence = ledger._cas_capture(run, source, dispatch_id=dispatch_id, parents=["start-event"])
+            evidence["role"] = "evidence"
+            packet = {"schema": "sle-evidence-packet/cas-v1", "dispatch_id": dispatch_id,
+                      "objects": [evidence], "manifest_sha256": ledger._v2_manifest_digest([evidence])}
+            packet_path = ledger._cas_packet_path(run, dispatch_id)
+            packet_path.parent.mkdir(parents=True, exist_ok=True)
+            packet_path.write_text(json.dumps(packet), encoding="utf-8")
+            with gateway_dispatch_context(str(run)):
+                reserve_research_dispatch(dispatch_id, "chatgpt-web", initial_transport)
+            extra = Path(temp) / "supplement.md"
+            extra.write_text("supplement evidence", encoding="utf-8")
+            with gateway_dispatch_context(str(run)):
+                supplement_transport = capture_transport(dispatch_id, "supplement request",
+                    {str(extra.resolve()): ledger._sha(extra)}, "chatgpt-web", "supplement-1")
+            state = {"research_run": str(run), "request": {"dispatch_id": dispatch_id},
+                     "transport_evidence_objects": initial_transport,
+                     "supplements": [{"supplement_id": "supplement-1",
+                                      "transport_evidence_objects": supplement_transport}]}
+            effect = reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)
+            assert effect["state"] == "send_uncertain"
+            evidence_objects = [evidence, {**supplement_transport[1], "role": "supplement"}]
+            transport_objects = [*initial_transport, *supplement_transport]
+            manifest = {row["source_path"]: row["sha256"] for row in evidence_objects}
+            transport_manifest = {row["source_path"]: row["sha256"] for row in transport_objects}
+            expected = {"evidence_manifest": manifest, "evidence_objects": evidence_objects,
+                        "transport_manifest": transport_manifest, "transport_evidence_objects": transport_objects,
+                        "transport_request_sha256": initial_transport[0]["sha256"]}
+            assert effect["packet_sha256"] == ledger._seat_packet_digest(expected), "supplement reservation must match the eventual Direct Seat packet"
+            assert reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport) == effect
+            rollback_research_supplement(state, "supplement-1", supplement_transport[0]["sha256"])
+            with ledger._ledger_lock(run) as authority:
+                assert authority["reservations"][dispatch_id]["packet_sha256"] == ledger._seat_packet_digest(
+                    {"evidence_manifest": {evidence["source_path"]: evidence["sha256"]},
+                     "evidence_objects": [evidence],
+                     "transport_manifest": {row["source_path"]: row["sha256"] for row in initial_transport},
+                     "transport_evidence_objects": initial_transport,
+                     "transport_request_sha256": initial_transport[0]["sha256"]})
 
 
 if __name__ == "__main__":

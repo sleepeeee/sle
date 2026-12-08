@@ -1714,7 +1714,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         _web_core.check_research_supplement(cwd, st, a, body, SeatError)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
     msg.write_text(body, encoding="utf-8", newline="\n")
-    supplement_objects = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web", sid)
+    with _web_core.gateway_dispatch_context(st.get("research_run")):
+        supplement_objects = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web", sid)
     # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
     if kind == "cross_review":
         st["independent_finished"] = fin
@@ -1731,12 +1732,28 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     st.update(finished=None, expected_phase=phase, awaiting="reply", last_need=None, cross_used=st["cross_used"] or kind == "cross_review",
               deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
     save_state(cwd, st)
+    effect = None
+    try:
+        with _web_core.gateway_dispatch_context(st.get("research_run")):
+            effect = _web_core.reserve_research_supplement(st, sid, "chatgpt-web", supplement_objects)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        st.update(**backup)
+        st["supplements"].pop()
+        st["pending"] = None
+        save_state(cwd, st)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
+                "reason": f"goal_supplement_reservation_failed:{exc}"}, 3
     argv = ["send", *_ref(st), "--message", str(msg), *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
     try:
-        _web_core.verify_transport(a.dispatch_id, supplement_objects)
+        with _web_core.gateway_dispatch_context(st.get("research_run")):
+            _web_core.verify_transport(a.dispatch_id, supplement_objects)
     except (OSError, ValueError) as exc:
+        if effect:
+            request = next(row for row in supplement_objects
+                           if row.get("source_path") == f"transport://chatgpt-web/{a.dispatch_id}/{sid}")
+            _web_core.rollback_research_supplement(st, sid, request["sha256"])
         st.update(**backup)
         st["supplements"].pop()
         st["pending"] = None
@@ -1761,6 +1778,10 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     st["supplements"].pop()
     st["pending"] = None
     save_state(cwd, st)
+    if effect:
+        request = next(row for row in supplement_objects
+                       if row.get("source_path") == f"transport://chatgpt-web/{a.dispatch_id}/{sid}")
+        _web_core.rollback_research_supplement(st, sid, request["sha256"])
     if res.get("status") == "human_input":
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": res.get("human_turns"),
                 "note": "補證前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement"}, 2

@@ -795,22 +795,38 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
               ensure_ascii=False, indent=2) + "\n\n前次待補項目：\n" + json.dumps(state.get("last_need"), ensure_ascii=False)
               + "\n\n新證據：\n" + evidence)
     supplement_inputs = {**extra_digests, str(evidence_path.resolve()): evidence_digest}
-    supplement_objects = core.capture_transport(rid, prompt, supplement_inputs, "gemini-web", sid)
+    with core.gateway_dispatch_context(state.get("research_run")):
+        supplement_objects = core.capture_transport(rid, prompt, supplement_inputs, "gemini-web", sid)
     core.check_research_supplement(cwd, state, a, prompt, SeatError)
     msg = core.council_dir(cwd) / "web" / f"{rid}.supplement{state['supplement_rounds'] + 1}.md"
     msg.write_bytes(prompt.encode("utf-8"))
     before_send = {key: state[key] for key in ("supplement_rounds", "supplement_id", "awaiting", "deadline")}
     state["supplements"].append({"kind": "evidence", "supplement_id": sid, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
                                  "input_digests": supplement_inputs,
-                                 "transport_evidence_objects": supplement_objects})
+                                 "transport_evidence_objects": supplement_objects, "send": "intent"})
     state["supplement_rounds"] += 1
     state["supplement_id"] = sid
     state["awaiting"] = "reply"
     state["deadline"] = time.time()+60*(getattr(a,"timeout_min",None) or DEFAULT_TIMEOUT_MIN)
     _save(cwd, state)
+    request = next((row for row in supplement_objects
+                    if row.get("source_path") == f"transport://gemini-web/{rid}/{sid}"), None)
+    effect = None
     try:
-        core.verify_transport(rid, supplement_objects)
+        with core.gateway_dispatch_context(state.get("research_run")):
+            effect = core.reserve_research_supplement(state, sid, "gemini-web", supplement_objects)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        state["supplements"].pop()
+        state.update(before_send)
+        _save(cwd, state)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": rid,
+                "reason": f"goal_supplement_reservation_failed:{exc}"}, 3
+    try:
+        with core.gateway_dispatch_context(state.get("research_run")):
+            core.verify_transport(rid, supplement_objects)
     except (OSError, ValueError) as exc:
+        if effect and request:
+            core.rollback_research_supplement(state, sid, request["sha256"])
         state["supplements"].pop()
         state.update(before_send)
         _save(cwd, state)
@@ -821,10 +837,17 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if result.get("status") != "sent":
         # 這三種是瀏覽器在碰輸入框前回報的狀態，其他失敗保留收件對帳。
         if result.get("status") in ("login_required", "human_verification", "ui_unavailable"):
+            if effect and request:
+                core.rollback_research_supplement(state, sid, request["sha256"])
             state["supplements"].pop()
             state.update(before_send)
             _save(cwd, state)
+        else:
+            state["supplements"][-1]["send"] = "uncertain"
+            state["send_uncertain"] = True
+            _save(cwd, state)
         return {"outcome":"UNAVAILABLE","dispatch_id":rid,"reason":result.get("status"),"error":result.get("error")},3
+    state["supplements"][-1]["send"] = "sent"
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
                  taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"), page_label=result.get("page") or state.get("page_label"))
     _save(cwd,state)

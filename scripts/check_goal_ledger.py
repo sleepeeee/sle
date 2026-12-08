@@ -824,6 +824,54 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
         return reservation
 
 
+def extend_dispatch_reservation(run: Path, *, dispatch_id: str, effect_id: str, effect_sha256: str,
+                                ledger_sha256: str, policy_digest: str, packet_sha256: str) -> dict:
+    """Bind a Web supplement to its existing dispatch before the additional provider send."""
+    if (not effect_id or not all(_SHA256.fullmatch(str(x or "")) for x in
+                                 (effect_sha256, ledger_sha256, policy_digest, packet_sha256))):
+        raise ValueError("supplement reservation requires stable identity and valid SHA-256 values")
+    with _ledger_lock(run) as authority:
+        if _sha(run / "ledger.jsonl") != ledger_sha256:
+            raise ValueError("ledger changed before supplement reservation")
+        reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+        if (not reservation or reservation.get("ledger_sha256") != ledger_sha256
+                or reservation.get("policy_digest") != policy_digest
+                or reservation.get("state") not in {"reserved", "send_uncertain"}):
+            raise ValueError("supplement requires the matching unsettled Goal dispatch reservation")
+        effects = reservation.setdefault("supplements", [])
+        existing = next((row for row in effects if row.get("effect_id") == effect_id), None)
+        if existing:
+            if (existing.get("effect_sha256") != effect_sha256
+                    or existing.get("packet_sha256") != packet_sha256
+                    or reservation.get("packet_sha256") != packet_sha256):
+                raise ValueError("supplement id already reserved for different bytes")
+            return existing
+        effect = {"effect_id": effect_id, "effect_sha256": effect_sha256,
+                  "previous_packet_sha256": reservation.get("packet_sha256"),
+                  "packet_sha256": packet_sha256, "state": "send_uncertain", "created_at": _now()}
+        effects.append(effect)
+        reservation["packet_sha256"] = packet_sha256
+        return effect
+
+
+def rollback_dispatch_supplement(run: Path, *, dispatch_id: str, effect_id: str,
+                                 effect_sha256: str) -> dict:
+    """Undo only a supplement proven not sent; an uncertain provider effect stays fenced."""
+    with _ledger_lock(run) as authority:
+        reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+        effect = next((row for row in (reservation or {}).get("supplements", [])
+                      if row.get("effect_id") == effect_id), None)
+        if not reservation or not effect or effect.get("effect_sha256") != effect_sha256:
+            raise ValueError("supplement rollback does not match a persisted reservation")
+        if effect.get("state") == "not_sent":
+            return effect
+        if effect.get("state") != "send_uncertain" or reservation.get("packet_sha256") != effect.get("packet_sha256"):
+            raise ValueError("cannot roll back an uncertain or superseded supplement reservation")
+        reservation["packet_sha256"] = effect["previous_packet_sha256"]
+        effect.update(state="not_sent", settled_at=_now())
+        return effect
+
+
 def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: str | None = None) -> dict:
     """Settle a reserved effect; send uncertainty remains blocking until reconciliation."""
     if state not in {"not_sent", "recorded", "send_uncertain"}:
@@ -838,7 +886,14 @@ def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: 
             if reservation.get("state") == state and reservation.get("receipt_sha256") == receipt_sha256:
                 return reservation
             raise ValueError("dispatch reservation is already terminal")
+        if state == "not_sent" and any(effect.get("state") == "send_uncertain"
+                                        for effect in reservation.get("supplements", [])):
+            raise ValueError("cannot settle dispatch while a supplement send is uncertain")
         reservation.update(state=state, settled_at=_now(), receipt_sha256=receipt_sha256)
+        if state == "recorded":
+            for effect in reservation.get("supplements", []):
+                if effect.get("state") == "send_uncertain":
+                    effect.update(state="recorded", settled_at=_now())
         return reservation
 
 
@@ -3112,6 +3167,41 @@ def _self_check() -> int:
         assert reserved["state"] == "reserved"
         assert reserve_dispatch(run, dispatch_id="d-1", ledger_sha256=ledger_digest,
                                 policy_digest=policy_digest, packet_sha256=packet_digest) == reserved
+        supplement_digest = hashlib.sha256(b"supplement").hexdigest()
+        extended_packet = hashlib.sha256(b"extended packet").hexdigest()
+        effect = extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                             effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
+                                             policy_digest=policy_digest, packet_sha256=extended_packet)
+        with _ledger_lock(run) as authority:
+            current = authority["reservations"]["d-1"]
+        assert effect["state"] == "send_uncertain" and current["packet_sha256"] == extended_packet
+        assert extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                           effect_sha256=supplement_digest, ledger_sha256=ledger_digest,
+                                           policy_digest=policy_digest, packet_sha256=extended_packet) == effect
+        try:
+            extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                         effect_sha256=hashlib.sha256(b"other").hexdigest(),
+                                         ledger_sha256=ledger_digest, policy_digest=policy_digest,
+                                         packet_sha256=extended_packet)
+            raise AssertionError("supplement id must not be rebound to other bytes")
+        except ValueError as exc:
+            assert "different bytes" in str(exc)
+        rolled_back = rollback_dispatch_supplement(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                                   effect_sha256=supplement_digest)
+        with _ledger_lock(run) as authority:
+            current = authority["reservations"]["d-1"]
+        assert rolled_back["state"] == "not_sent" and current["packet_sha256"] == packet_digest
+        assert rollback_dispatch_supplement(run, dispatch_id="d-1", effect_id="d-1-s1",
+                                            effect_sha256=supplement_digest) == rolled_back
+        extend_dispatch_reservation(run, dispatch_id="d-1", effect_id="d-1-s2",
+                                    effect_sha256=hashlib.sha256(b"uncertain").hexdigest(),
+                                    ledger_sha256=ledger_digest, policy_digest=policy_digest,
+                                    packet_sha256=extended_packet)
+        try:
+            settle_dispatch(run, dispatch_id="d-1", state="not_sent")
+            raise AssertionError("uncertain supplement must prevent dispatch settlement")
+        except ValueError as exc:
+            assert "supplement send is uncertain" in str(exc)
         generation = begin_closing(run)
         try:
             reserve_dispatch(run, dispatch_id="d-2", ledger_sha256=ledger_digest,
@@ -3124,7 +3214,9 @@ def _self_check() -> int:
             raise AssertionError("unsettled provider dispatch must prevent closure")
         except ValueError as exc:
             assert "unsettled" in str(exc)
-        settle_dispatch(run, dispatch_id="d-1", state="not_sent")
+        settle_dispatch(run, dispatch_id="d-1", state="recorded")
+        with _ledger_lock(run, allow_closing=True) as authority:
+            assert authority["reservations"]["d-1"]["supplements"][-1]["state"] == "recorded"
         _finish_closing(run, generation, hashlib.sha256(b"receipt").hexdigest())
         try:
             begin_closing(run)
@@ -8695,6 +8787,10 @@ def main(argv: list[str] | None = None) -> int:
                     reservation.update(state="recorded", settled_at=_now(), event_id=rec["event_id"],
                                        receipt_sha256=_sha(ns.run / "ledger.jsonl"))
                     reservation.setdefault("components", []).append(artifact.get("kind"))
+                    if reservation.get("state") == "recorded":
+                        for effect in reservation.get("supplements", []):
+                            if effect.get("state") == "send_uncertain":
+                                effect.update(state="recorded", settled_at=_now())
         except (OSError, ValueError, TypeError) as e:
             print(f"[record-seat 拒絕] runtime artifact／帳本無法解析：{e}", file=sys.stderr)
             return 2
