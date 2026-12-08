@@ -7,7 +7,7 @@ description: SLE 的設計理念、品質把關方式、資產誕生時機的說
 
 SLE 要解決的事：讓 AI 寫東西之前先想清楚、寫完有人從不同角度挑毛病、產出的知識留得下來。這份只講「為什麼這樣設計」，不做任何事。
 
-**正在跑 review／drift-hunt／muse 而臂沒有回應、逾時或 exit 非 0 → 直接看 [references/council.md](references/council.md) 第一節，不用讀完本檔。** 審查臂怎麼叫、怎麼看、壞了怎麼辦，只有那份手冊。
+**正在跑 review／drift-hunt／muse 而臂沒有回應、逾時或 exit 非 0 → 直接看 [references/council-triage.md](references/council-triage.md) 第一節，不用讀完本檔。** 審查臂怎麼叫看 [references/council.md](references/council.md)，壞了怎麼辦看 council-triage.md。
 
 ## 中心思想
 
@@ -17,6 +17,7 @@ SLE 要解決的事：讓 AI 寫東西之前先想清楚、寫完有人從不同
 4. **只有一道機械關卡。** `openspec validate --strict`（archive 前；openspec 不在則人工對齊，不死鎖）。另有一個提示層：算力（含 Colab）一律直接調用、不等使用者點頭（會超過平台硬上限或額外付費的除外），起跑單由代理自證寫進 log（定義見 `~/.agent-rules/shared/costly-run-preflight.md`）。其餘靠技能契約與既有 log／trace 回溯，不新增 workflow runner 或狀態機；研究 goal 的 `scripts/check_goal_ledger.py` 讀既有 council log、登記檔與交付卡片的假說回報，印一份人能逐行讀的清單／PASS 或 FAIL；它不是宿主層的硬擋（不跑它就只是沒有這層證據），但 ship 以 `LEDGER PASS` 作為放行條件之一（首行同時含固定句「探索層：本結果不構成正式放行」時**不算放行**，那只是探索層，見 `skills/research-run/references/hypothesis-lifecycle-ops.md`）；研究 goal 最後一回合要貼原始輸出（範圍型題每批一本帳，前面各批貼當時存下的那一份），FAIL 能補就補、補不了列缺口並讓流程報未完成，不擋 goal 結束。
 5. **打不通就留空值，不冒充過關。** 檢查、探測、審查遇到工具不可用、逾時或無法判定時，SHALL 記為未知／未查證，MUST NOT 用預設值或樂觀假設冒充已過關。
 6. **知識當下寫、依確定程度標記。** 達門檻就在發現的當下寫卡，不等收尾；Finding 先寫 `tentative`，由 ship 判定。各資產的 schema 與寫法在 explore／plan／ship／lit 各自檔內。
+7. **explore 是依缺口走的循環，不是固定六步。** 查得到的自己查、只問會改變決策的題；AI 能代決多少由使用者授權的模式決定，代決一律留 AI-PROXY 一行，唯一正本 [references/autonomy.md](references/autonomy.md)；對使用者呈現的方式（表、樹、圖、標示觀察／推論／候選）見 [references/presentation.md](references/presentation.md)。探索中的 probe 結果只是候選假說來源，不是確認證據。
 
 ## 產出時機地圖
 

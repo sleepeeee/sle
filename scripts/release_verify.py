@@ -34,7 +34,7 @@ SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council[^/]*\.md|hooks\.json|gemini-extension\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},

@@ -18,6 +18,16 @@
   - 更新後以 `codex plugin list --json` 核對版本與安裝目錄，再跑本文件下方的 L1／L2 驗證。
 - **AGY**：先 `trash ~/.gemini/config/plugins/sle` 再 `python scripts/stage_gemini_extension.py C:/Users/a2519/.gemini/config/plugins/sle`（staging 腳本要求 destination 不存在）。**備份不能留在 `~/.gemini/config/plugins/` 底下**：AGY 把該目錄裡每個子目錄都當外掛啟用（2026-12-01 L3 實呼實測：15 個 `_bak-*` 舊 SLE 備份各帶 16 技能＋1 hook，與新版並存，模型還挑到舊備份的技能路徑）。要備份就放到 `~/.gemini/config/` 的別的資料夾，部署後用 `agy plugin list` 確認只有一個 sle。Gemini CLI（`gemini`）客戶端已被 Google 停用（IneligibleTierError），其宿主實呼做不了。
 
+## Codex 角色安裝
+
+Claude 的原生角色（`agents/*.md`，呼叫名 `sle:<role>`）隨 plugin 自動載入。Codex plugin 不攜帶 agents，需另裝：
+
+```powershell
+python scripts/gen_codex_agents.py --dest <明確目錄>   # 產出 sle-<role>.toml；--dry-run 只印
+```
+
+`--dest` 必填，腳本不預設寫 `~/.codex/agents`（那是使用者全域設定，要寫須使用者當次授權；測試或專案用可指向專案的 `.codex/agents/` 或臨時目錄）。TOML 不含 `sandbox_mode`（Codex 不採用 agent 檔內的值）；要硬唯讀請以 `codex exec -s read-only` 啟動父 session。生成物不提交，改 `agents/*.md` 後重跑即可。
+
 ## hook schema 分流
 
 Claude/Codex 使用 `hooks/claude-codex-hooks.json`，Gemini 先由 `scripts/stage_gemini_extension.py` staging，AGY 使用根 `hooks.json`；不要直接改 plugin cache 或把不同宿主 schema 混用。staging 的細部步驟見 `hooks/README.md`。

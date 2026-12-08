@@ -31,12 +31,12 @@ status: pending                   # pending | running | done | failed | aborted
 mode: exploratory                 # exploratory | confirmatory —— 深度分級（六問全過或僅①②）見 skills/exp/SKILL.md 設計站
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
 supports_findings: []             # 佐證哪些 F-NNN；本專案沒有獨立的斷言層，Finding 即決策層；n<3（tentative）SHALL 為空
-hypothesis_refs: []               # 重要科學假說適用時 SHALL 填，每筆三欄（見下）；缺任欄或缺 prereg_matrix_ref → validator 回 unknown。validator 只回報資格（exit 0 合格／1 宣稱與實況不符／2 缺件或無法判斷），是否放行由呼叫端與審查席決定——本範本不宣稱它會阻止任何事（帳本第四關會重驗它並要求回報檔存在，但放行與否仍由第四關連同交付集合一起判）。沿用該專案**實際存在並被使用**的假說紀錄類型，MUST NOT 新建平行庫；專案標準文件定義了某層不代表它可用——目錄、實例、驗證器三者都實測存在才算，缺任一就改用實際承載假說的紀錄並在卡上寫明缺口。一般工程、只比較方法效能、未驗重要科學假說且不主張機制／因果的確認性實驗及純探索 SHALL 留空，並連同卡內「## 事前判別對照」段一起刪掉（該段只對重要科學假說適用；留著它等於宣稱有判別預測）（validator 回 not_applicable、exit 0；留空卻同時留著「## 事前判別對照」段或填了 prereg_matrix_ref → unknown，那代表你有判別預測卻沒有假說）。「該不該填」由審查席判，不是 validator 判。
+hypothesis_refs: []               # 重要科學假說適用時 SHALL 填，每筆三欄（見下）；缺任欄或缺 prereg_matrix_ref → validator 回 unknown。validator 只回報資格（exit 0 合格／1 宣稱與實況不符／2 缺件或無法判斷），是否放行由呼叫端與審查席決定——本範本不宣稱它會阻止任何事（帳本第四關會重驗它並要求回報檔存在，但放行與否仍由第四關連同交付集合一起判）。沿用該專案**實際存在並被使用**的假說紀錄類型，MUST NOT 新建平行庫；專案標準文件定義了某層不代表它可用——目錄、實例、驗證器三者都實測存在才算，缺任一就改用實際承載假說的紀錄並在卡上寫明缺口。一般工程、只比較方法效能、未驗重要科學假說且不主張機制／因果的確認性實驗及純探索 SHALL 留空，卡內也不帶「## 事前判別對照」段（預設卡就是這樣；validator 回 not_applicable、exit 0）。要加該段（見本檔「選用段」）就同時填本欄；留空卻帶著該段或填了 prereg_matrix_ref → unknown，那代表你有判別預測卻沒有假說。「該不該填」由審查席判，不是 validator 判。
   # - record_id: ""               # 上層紀錄的 ID（≤96 字元，無 / . 空白）：validator 找紀錄的目錄清單以 `skills/research-run/references/hypothesis-lifecycle-ops.md`「證據追溯與失效傳播」段為正本，本範本不重複那份清單（從前重複寫過一次，就漂移成「本專案沒有那層」與「去那層找」並存）。放在那些目錄之外的紀錄，預檢要帶 `hypothesis-check --record-dir <目錄>`（可重複）才找得到；這個旗標**只動預檢入口**，帳本第四關不認它，紀錄放三目錄外照樣判缺件不放行。與實際格式不符或查無此紀錄 → validator 回 unknown，等於自創平行編號
   #   revision_ref: ""            # 不可變快照：<完整 commit SHA>/<repo-relative path>#<blob SHA-256>；須能 checkout 回讀；填分支名或 HEAD 視為可變 → unknown
   #   status_ref: ""              # 同快照狀態：<與 revision_ref 同一 commit>/<同 path>#<blob SHA-256>/status；commit 不同即狀態與判讀不同源 → validator 回 mismatch（exit 1，不是 unknown）；快照還必須就是 record_id 那份紀錄本身，指到別的檔案會被擋
   #   historical_only: ""         # optional：填 true＝這筆只作歷史 as-run 佐證，不撐當前主張。快照與現行狀態不同時，只有填 true 才不擋（yes／1 不算，值域不比範本寬）；不填而狀態已變 → validator 回 mismatch（填了 hypothesis_refs 就是當前依賴）。不擋不等於合格：該筆的 current_dependency_eligible 仍是 false——歷史可重現與現行依賴合格是兩件事，別把 exit 0 讀成可以拿去撐當前主張。誰有資格這樣宣稱由審查席判定，validator 不驗其真偽（本機無可信時序來源可查），但它 SHALL 照常輸出兩個狀態讓審查者看得見。validator 也不判斷 status 本身是不是能支撐結論的狀態（各專案狀態詞表不同，無機械依據）——引用一個已反駁的假說對不對，屬審查席判定
-prereg_matrix_ref: ""             # 上方「事前判別對照」內嵌本卡時留空；另存於等效正式紀錄時引用其固定快照，格式同 revision_ref
+prereg_matrix_ref: ""             # 「選用段：事前判別對照」內嵌本卡時留空；另存於等效正式紀錄時引用其固定快照，格式同 revision_ref
 integrated_in: ""                 # optional：ship 收尾實驗彙整的幂等標記（AI 回寫，回填目標 change name；user 不用管）
 prereg:                           # mode: confirmatory 開卡時 SHALL 填齊三欄；缺任一 → 自動降 exploratory 並明示
   primary_metric: ""              # SHALL == 同資料夾 config.yaml 的 primary_metric
@@ -66,9 +66,6 @@ created: <YYYY-MM-DD>
 ## 設定（與 baseline 的 diff）
 <只寫差異；全 config 在同資料夾 config.yaml>
 
-## 事前判別對照（重要科學假說的確認性驗證或重要機制／因果驗證適用）
-<看結果前記在此處，或引用固定版本的等效正式紀錄；保留各假說在條件下的可測方向／範圍及假說關係、觀測與不確定度、最有辨識力的觀測、反例與負控制、結果→決策。列量測鏈、精度／噪聲、隨機與共同系統誤差、獨立單位／樣本數、檢定力及混淆；未知標 unknown。列實驗選擇的決策影響、資訊價值、可行性、成本／風險；所有規劃觀測均同預測或完整設計下不可測的差異標不可區分，另定實驗或保留邊界。看過結果才形成的預測標 exploratory，另立事前確認，不回填；本對照或引用隨 prereg 在**看結果前**固定並 commit（固定的是事前性，不是凍結欄位）；卡被回答後的凍結範圍以 `openspec/specs/sle-exp/spec.md`「已回答的卡凍結」為唯一正本，該正本列的是 `prereg` 三欄、同資料夾 `config.yaml` 與結果欄，**未列本判別段**，本範本不自加凍結欄位。看過結果才改寫判別預測屬回填問題，由本段「看過結果才形成的預測標 exploratory，不回填」那條管；固定版本與 commit 順序不單獨證明實際事前未看結果，須有可信時序證據，缺證標 unknown。一般工程、只比較方法效能、未檢驗重要科學假說且不主張機制／因果的確認性實驗及純探索可不填；不得用探索標籤規避重要機制／因果主張適用 gate；參見 sle:exp 設計站。>
-
 ## 結果（關鍵數字表）
 <mean±std（n≥3）+ confidence 標籤，**std 要註明 ddof=0 或 1**；引用 prereg 外指標必標 exploratory；n≤5 做成對比較時另列兩組原始點列與逐 seed 差值>
 
@@ -76,6 +73,15 @@ created: <YYYY-MM-DD>
 <失敗與異常照寫；訓練失敗照 `/sle:debug` 查根因，禁直覺調參>
 
 ## 下一步（建議，可空）
+```
+
+### 選用段：事前判別對照（預設不出現）
+
+**只有「重要科學假說的確認性驗證」或「重要機制／因果驗證」才加；加了就是確認級**：帳本認這一節本身（不看 `mode` 標籤），該卡回到完整閘門，且須同時填 `hypothesis_refs` 或 `prereg_matrix_ref`。探索、方法比較、一般工程、一般確認性實驗都不要加；探索結果之後想確認，開新卡再加。內容規則（對照表要列什麼、不可區分怎麼處理、事前性怎麼證明）只在 `skills/exp/SKILL.md` 設計站，本範本不重寫。加的時候把下面整段貼在「設定」與「結果」之間：
+
+```markdown
+## 事前判別對照（重要科學假說的確認性驗證或重要機制／因果驗證適用）
+<看結果前在此寫「假說 × 可觀測量」對照（或引用固定版本的等效正式紀錄）；列法見 skills/exp/SKILL.md 設計站>
 ```
 
 ### `config.yaml`（實驗執行參數；與 EXP-NN.md 分工——config 管參數、卡管記錄與紀律）

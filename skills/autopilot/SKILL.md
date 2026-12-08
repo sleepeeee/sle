@@ -12,7 +12,7 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 1. **使用者不在場，唯一能取代他當場點頭的是事先講定的判準。** 啟動前把未完成待辦逐項設成帶機械判準的目標，經使用者確認後凍結，離場期間不改。
 2. **存檔依政策，不繞閘門。** commit、push、archive 以 `git-check` 為準：commit／push 可在工作分支自主做（只含本 change 範圍內的檔案，先看 `git status` 與 diff、不提交秘密、不碰他線的檔）；`tasks.md` 只在該 task 的機械判準已有證據時打勾；`openspec archive` 只在 review 全席放行、drift 重大項已納入裁決、驗收與（動到可分發檔時）release land 都完成、沒有「閘門後」task 待裁定時，帶 `--gates-passed` 問過 `git-check` 才做。
-3. **顧問給意見，主代理拍板。** 另外兩個模型多給候選與反例，不是審查閘門；最終決定權在主代理，並把採納哪一方、依據、另一方異議記下來。
+3. **顧問給意見，主代理拍板。** 另外兩個模型多給候選與反例，不是審查閘門；最終決定權在主代理，並以 AI-PROXY 記下採納哪一方、依據、另一方異議。
 4. **花錢只在出發前簽好的條件式起跑單內。** 其餘情況一律停在閘門，雙臂不是核准者。
 5. **卡住不停手，但沒事可試就停。** 同一路徑正常重試，連續無進展才降級，全部達標或窮盡就收尾，繼續呼叫模型不是嘗試，是燒錢。
 
@@ -46,7 +46,7 @@ description: 僅使用者顯式呼叫。離場接管 plan/ship，待辦逐項設
 
 ## 2. 接管範圍
 
-只接 `plan` 續跑與 `ship`，MUST NOT 接 `explore`：待辦來自 `tasks.md`，方向本來就要使用者拍板；中途發現需要 explore 定案就停手，寫進收尾報告。plan 的席位補位與 ship 的實作派工（`verifier`／`executor`）維持原行為；為起跑單中途檢查排叫醒不在此限。
+autopilot 本身只接 `plan` 續跑與 `ship`，待辦只來自 `tasks.md`；MUST NOT 把「開始」當成探索授權。中途發現需要 explore 定案就停手，寫進收尾報告；除非使用者另外明示探索的自主範圍（見 [autonomy.md](../about/references/autonomy.md)），那時才可在該範圍內回 explore，並以 AI-PROXY 記錄、目標清單仍凍結。plan 的席位補位與 ship 的實作派工（`verifier`／`executor`）維持原行為；為起跑單中途檢查排叫醒不在此限。
 
 ## 3. 卡住時問 Codex / Gemini
 
@@ -63,7 +63,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --arm gemini --prompt-file <cwd>
 
 兩條先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節），帶 `--difficulty easy|normal|hard`；`council.py` 自己依額度套 saver，不必先跑 `--quota`、不必記門檻。（詳細見 council.md；gemini 臂撞額度牆 `council.py` 會自動換額度群組（後備只剩 claude 家族＝同源席位，回報須標明），不必改派子代理。）
 
-採納與否記三欄：採納哪一方 / 依據什麼證據 / 另一方的異議。兩臂都叫不起來就照降級階梯補位，補位也不行就記「本次無外部視角」自己決定，MUST NOT 寫成「已取得雙模型確認」。顧問建議改動使用者拍板的目標、不做項或權限邊界 → 記下來，維持原拍板。這些觸發條件沒有計數器，靠自律；失敗次數與根因判定要寫進收尾報告。
+採納與否以 AI-PROXY 一行記錄（格式見 [autonomy.md](../about/references/autonomy.md)：決定／依據／可逆／異議，等同原三欄）。兩臂都叫不起來就照降級階梯補位，補位也不行就記「本次無外部視角」自己決定，MUST NOT 寫成「已取得雙模型確認」。顧問建議改動使用者拍板的目標、不做項或權限邊界 → 記下來，維持原拍板。這些觸發條件沒有計數器，靠自律；失敗次數與根因判定要寫進收尾報告。
 
 ## 4. 權限
 

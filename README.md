@@ -8,7 +8,7 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 ## 技能入口（plugin skill，手動＋模型雙觸發；**`autopilot` 例外＝僅使用者顯式呼叫、僅 Claude Code**）
 
-技能清單與用途以各 `skills/<名>/SKILL.md` 的 `description` 為準（宿主自己會列出，不在這裡抄一份）。常用主線：`/sle:init`（新專案先跑）→ `/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 只列影響，`/sle:muse` 發想不放行；`/sle:autopilot` 僅使用者顯式呼叫、僅 Claude Code。
+技能清單與用途以各 `skills/<名>/SKILL.md` 的 `description` 為準（宿主自己會列出，不在這裡抄一份）。常用主線：`/sle:init`（新專案先跑）→ `/sle:explore`（依缺口走的循環：事實自己查、只問會改變決策的題；自主程度分 interactive／assisted／autonomous，預設 interactive，見 `skills/about/references/autonomy.md`）→ `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 只列影響，`/sle:muse` 發想不放行；`/sle:autopilot` 僅使用者顯式呼叫、僅 Claude Code。
 
 ## 結構
 
@@ -54,14 +54,14 @@ directory-source plugin 會把內容複製到各宿主 cache，且以 manifest �
 - **對抗審查**（`/sle:review`）：臂集合依主駕駛防自審路由，網頁席位 ChatGPT 由政策決定（預設派發、非必要席；入口 `scripts/sle_policy.py`，見 `skills/about/references/policy.md` 與 `council.md`「第三席」）。Gemini 臂走 `agy --output-format stream-json` + Python stdlib `subprocess`，不需要 `pywinpty`。外部臂失敗時維持席位數量——一臂掛先處置（額度牆時 Gemini 自動換池，其他處置見 council.md；其他失敗補跑一次真 CLI）、仍失敗才派一個 subagent 補位、兩臂都掛派兩個、subagent 也壞就先修執行環境再補回。三臂都沒有總時長上限，唯一的時間型截斷是閒置 watchdog（`SLE_IDLE_TIMEOUT_S`）。Claude 臂走 stream-json 串流並用 owned process lifecycle；閒置中止時無法證明收回則 `orphan_reap_failed`／`PAUSE`，不得同次 fallback。四種執行檔先走 bounded local resolver；外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 unavailable。主駕駛偵測、完整降級階梯與 exit code 分類以 `council-arm-routing` 與 `skills/about/references/council.md` 為準。
 - **漂移掃描**（`/sle:drift-hunt`）：依主駕駛序列選擇掃描臂，外部臂失敗時依 `council.md` 處置（額度牆時 Gemini 自動換池，其他處置見 council.md；其他失敗先補跑一次真 CLI），仍失敗才由等權 subagent 補位；只讀提供資訊、不阻擋 plan 或 ship。`REVIEW_INPUT` 必須列 `SCAN_ROOTS` 絕對路徑根目錄與用途；審查臂不得 `find /` 或從磁碟根遞迴掃描，缺根目錄就回 `incomplete-verification`／`PAUSE`。`--arm both` 是 skill 層旗標（主代理並行發兩個**單臂** `council.py` 呼叫），與 `council.py` 本身無 `--arm both` 選項是兩回事，不要混淆。
 - **底層**：`openspec` CLI（`opsx:*` 依賴）。
-- **`/sle:explore` 第 4 步 scout pool**：
-  - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 tech / community / video scout 的通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
-  - **aero**（學術文獻多源搜尋）：lit-scout-light 與 `/sle:lit` 的通道；本機入口 `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（裸 `aero` 不在 PATH）。`/sle:lit` 另用 OpenAlex 免費 API 補摘要（`scripts/lit_openalex.py`、免 key）。
-  - **video-summarizer skill**（YouTube/B站 + 字幕 + 留言）：video-scout 首選；不可用時降級 agent-reach。
+- **`/sle:explore` 的外部查證角色（`prior-art`／`lit-scout`／`falsifier`，依缺口才派，見 `skills/explore/references/delegation.md`）**：
+  - **Agent-Reach**（多平台搜尋路由）：`pipx install git+https://github.com/Panniantong/agent-reach.git` → `agent-reach install --env=auto`。提供 `prior-art` 的 tech / community / video 通道（Exa 語意 / GitHub / Jina / Reddit / Twitter / YouTube / B站 等）。`agent-reach doctor` 查當前通道後端。Cookie 配置 **user 自做、agent 不接觸**（嚴禁貼進對話 transcript）。
+  - **aero**（學術文獻多源搜尋）：`lit-scout` 與 `/sle:lit` 的通道；本機入口 `C:/aeroscholar-cli/.venv/Scripts/aero.exe`（裸 `aero` 不在 PATH）。`/sle:lit` 另用 OpenAlex 免費 API 補摘要（`scripts/lit_openalex.py`、免 key）。
+  - **video-summarizer skill**（YouTube/B站 + 字幕 + 留言）：`prior-art` 的 video 通道首選；不可用時降級 agent-reach。
 
 ## council.py 進階
 
-環境變數、CLI 覆寫、exit code、log／trace 位置、故障分診都在 [skills/about/references/council.md](skills/about/references/council.md)（唯一正本；模型與額度門檻在 `scripts/sle_policy_defaults.json`）。這裡不抄，抄了就會漂移。
+環境變數、CLI 覆寫、exit code、log／trace 位置、故障分診在 [skills/about/references/council-triage.md](skills/about/references/council-triage.md)，派發在 [council.md](skills/about/references/council.md)（唯一正本；模型與額度門檻在 `scripts/sle_policy_defaults.json`）。這裡不抄，抄了就會漂移。
 
 ## 與 rsx 的關係
 
