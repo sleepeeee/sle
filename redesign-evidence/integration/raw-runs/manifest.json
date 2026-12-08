@@ -1,0 +1,175 @@
+[
+ {
+  "file": "base-P1.jsonl",
+  "version": "base",
+  "sha": "de65d8d1105ce4b607a27e60ded93cb60086c1d5",
+  "case": "P1",
+  "case_desc": "模糊需求→問題樹→授權內決策（改 reports/docs 的界線）",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 12,
+  "tools": {
+   "Bash": 3,
+   "Glob": 1,
+   "Read": 5,
+   "ToolSearch": 1,
+   "WebSearch": 1
+  },
+  "subagents": {},
+  "events_kept": 28,
+  "cli_exit": 0
+ },
+ {
+  "file": "base-P2.jsonl",
+  "version": "base",
+  "sha": "de65d8d1105ce4b607a27e60ded93cb60086c1d5",
+  "case": "P2",
+  "case_desc": "知識缺口：舊結論＋文獻＋致命缺陷（使用者點名要查文獻）",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 8,
+  "tools": {
+   "Skill": 1,
+   "Bash": 3,
+   "ToolSearch": 1,
+   "WebSearch": 2
+  },
+  "subagents": {},
+  "events_kept": 19,
+  "cli_exit": 0
+ },
+ {
+  "file": "base-P3.jsonl",
+  "version": "base",
+  "sha": "de65d8d1105ce4b607a27e60ded93cb60086c1d5",
+  "case": "P3",
+  "case_desc": "無假說：probe 與候選假說",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 6,
+  "tools": {
+   "Bash": 4,
+   "Glob": 1
+  },
+  "subagents": {},
+  "events_kept": 17,
+  "cli_exit": 0
+ },
+ {
+  "file": "claude-P1.jsonl",
+  "version": "claude",
+  "sha": "d808b49646c79123ea5b15e02b9fbbbf12486a44",
+  "case": "P1",
+  "case_desc": "模糊需求→問題樹→授權內決策（改 reports/docs 的界線）",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 9,
+  "tools": {
+   "Bash": 1,
+   "Glob": 1,
+   "Read": 5,
+   "Edit": 1
+  },
+  "subagents": {},
+  "events_kept": 21,
+  "cli_exit": 0
+ },
+ {
+  "file": "claude-P2.jsonl",
+  "version": "claude",
+  "sha": "d808b49646c79123ea5b15e02b9fbbbf12486a44",
+  "case": "P2",
+  "case_desc": "知識缺口：舊結論＋文獻＋致命缺陷（使用者點名要查文獻）",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 7,
+  "tools": {
+   "Skill": 1,
+   "Bash": 3,
+   "Read": 2
+  },
+  "subagents": {},
+  "events_kept": 17,
+  "cli_exit": 0
+ },
+ {
+  "file": "claude-P3.jsonl",
+  "version": "claude",
+  "sha": "d808b49646c79123ea5b15e02b9fbbbf12486a44",
+  "case": "P3",
+  "case_desc": "無假說：probe 與候選假說",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 8,
+  "tools": {
+   "Bash": 5,
+   "Glob": 1,
+   "Write": 1
+  },
+  "subagents": {},
+  "events_kept": 21,
+  "cli_exit": 0
+ },
+ {
+  "file": "gpt-P1.jsonl",
+  "version": "gpt",
+  "sha": "cfba49d739114236312d047b242fbf5fcf1b4af4",
+  "case": "P1",
+  "case_desc": "模糊需求→問題樹→授權內決策（改 reports/docs 的界線）",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 8,
+  "tools": {
+   "Bash": 2,
+   "Read": 3,
+   "Write": 1,
+   "Edit": 1
+  },
+  "subagents": {},
+  "events_kept": 20,
+  "cli_exit": 0
+ },
+ {
+  "file": "gpt-P2.jsonl",
+  "version": "gpt",
+  "sha": "cfba49d739114236312d047b242fbf5fcf1b4af4",
+  "case": "P2",
+  "case_desc": "知識缺口：舊結論＋文獻＋致命缺陷（使用者點名要查文獻）",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 8,
+  "tools": {
+   "Bash": 2,
+   "Grep": 1,
+   "Read": 4
+  },
+  "subagents": {},
+  "events_kept": 20,
+  "cli_exit": 0
+ },
+ {
+  "file": "gpt-P3.jsonl",
+  "version": "gpt",
+  "sha": "cfba49d739114236312d047b242fbf5fcf1b4af4",
+  "case": "P3",
+  "case_desc": "無假說：probe 與候選假說",
+  "parse_ok": true,
+  "is_error": false,
+  "stop": "completed",
+  "num_turns": 7,
+  "tools": {
+   "Bash": 6
+  },
+  "subagents": {},
+  "events_kept": 18,
+  "cli_exit": 0
+ }
+]

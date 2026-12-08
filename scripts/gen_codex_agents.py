@@ -65,6 +65,28 @@ def generate(dest, dry_run=False, src=AGENTS_DIR):
     return out
 
 
+def parity_problems(md_path, toml_path):
+    """生成後的 TOML 與 Claude 正本逐字比對（移植自 GPT 候選的 role_parity）。
+
+    不重用 generate() 內部的 body，而是獨立重讀正本重組預期值：
+    developer_instructions 必須等於「正本本文＋唯讀註記」的完整字串，description 逐字相同。
+    回傳問題清單，空清單＝一致。
+    """
+    fm, body = parse(md_path)
+    t = tomllib.loads(Path(toml_path).read_text(encoding="utf-8"))
+    problems = []
+    if t.get("name") != "sle-" + fm["name"]:
+        problems.append(f"{fm['name']}: name 不一致 {t.get('name')!r}")
+    if t.get("description") != fm["description"]:
+        problems.append(f"{fm['name']}: description 不一致")
+    want = body + "\n\n" + READONLY_NOTE + "\n"
+    got = t.get("developer_instructions", "")
+    if got != want:
+        n = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+        problems.append(f"{fm['name']}: developer_instructions 在第 {n} 字元起與正本不同（長度 {len(got)} vs {len(want)}）")
+    return problems
+
+
 def self_check():
     names = set()
     with tempfile.TemporaryDirectory() as d:
@@ -74,7 +96,8 @@ def self_check():
             assert {"name", "description", "developer_instructions"} <= set(t), target
             assert "sandbox_mode" not in t, target
             assert t["name"] == "sle-" + fm["name"], target
-            assert t["developer_instructions"].startswith(body[:40]), target
+            problems = parity_problems(AGENTS_DIR / f"{fm['name']}.md", target)
+            assert not problems, problems
             assert READONLY_NOTE in t["developer_instructions"], target
             assert "INVALID_BRIEF" in body, f"{fm['name']} 缺 INVALID_BRIEF"
             for k in ENVELOPE:
@@ -85,6 +108,13 @@ def self_check():
             if fm["name"] == "knowledge":
                 assert {"Write", "Edit"} <= {x.strip() for x in fm.get("disallowedTools", "").split(",")}, fm
     assert names == {"prior-art", "lit-scout", "falsifier", "knowledge"}, names
+    with tempfile.TemporaryDirectory() as d:  # 負向：任何一角色的完整指令被竄改，一致性檢查必須回報
+        for fm, body, target in generate(d):
+            good = target.read_text(encoding="utf-8")
+            target.write_text(good.replace("INVALID_BRIEF", "INVALID_BRIEF!", 1), encoding="utf-8")
+            assert parity_problems(AGENTS_DIR / f"{fm['name']}.md", target), f"{fm['name']}: 竄改未被發現"
+            target.write_text(good, encoding="utf-8")
+            assert not parity_problems(AGENTS_DIR / f"{fm['name']}.md", target)
     print("gen_codex_agents self-check OK")
 
 
