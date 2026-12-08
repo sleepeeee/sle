@@ -130,10 +130,12 @@ try {
     }
     const box = 'loc=role:textbox[name*="Gemini"]';
     // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
-    await page.focus(box);
-    await page.keyboard.press("Control+a");
-    await page.keyboard.press("Delete");
-    await page.keyboard.paste(p.prompt);
+    try {
+      await page.focus(box);
+      await page.keyboard.press("Control+a");
+      await page.keyboard.press("Delete");
+      await page.keyboard.paste(p.prompt);
+    } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     await page.press(box, "Enter");
     // 只認已送出的發言。補件用自己的世代 ID，避免把第一次送件當作本次已送。
     const submitted = () => page.waitForFunction((id) => [...document.querySelectorAll("user-query")].some((n) => (n.innerText || "").includes(id)), p.supplement_id || p.dispatch_id, {timeout: 8000});
@@ -194,7 +196,9 @@ try {
 # 這些結果都發生在 JS 碰輸入框之前（或 ego 行程根本沒起來）：可證明沒送出。其餘錯誤（逾時、ego 結束碼、未知例外）一律視同可能已送出。
 _PRE_INPUT_STATUS = frozenset({"login_required", "human_verification", "ui_unavailable"})
 _PRE_INPUT_ERROR = re.compile(r"^(ego_browser_not_found|ego_start_failed.*|taskspace_missing|cannot_confirm_new_chat|"
-                              r"invalid_conversation_url)$|Input\.insertText")
+                              r"invalid_conversation_url)$")
+# JS 在按下 Enter 之前自己證明的頁面輸入失敗（focus／paste 丟例外）：由 JS 明確帶 stage，不靠錯誤文字比對。
+_PAGE_INPUT_FAILED = "page_input_failed"
 
 
 def _typed(result: dict) -> dict:
@@ -212,8 +216,12 @@ def _pre_input(result: dict) -> bool:
 def _run_ego(*args, **kwargs) -> dict:
     try:
         return _typed(_ego_exec(*args, **kwargs))
-    except OSError as exc:  # 暫存模組寫不出或 ego 行程起不來：還沒碰任何頁面
-        return {"status": "error", "error": f"ego_start_failed:{type(exc).__name__}:{exc}", "stage": "pre_input"}
+    except OSError as exc:  # _ego_exec 已自行把「行程啟動前」的失敗標成 pre_input；跑到這裡的例外發生在行程啟動之後或原因不明：視同可能已送出
+        return {"status": "error", "error": f"ego_post_start_oserror:{type(exc).__name__}:{exc}"}
+
+
+def _start_failed(exc: OSError) -> dict:
+    return {"status": "error", "error": f"ego_start_failed:{type(exc).__name__}:{exc}", "stage": "pre_input"}
 
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
@@ -229,15 +237,31 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "create_space": create_space}
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
-    with tempfile.TemporaryDirectory(prefix="sle-gemini-ego-") as tmp:
-        module = Path(tmp) / "run.mjs"
-        module.write_text(script, encoding="utf-8")
-        uri = module.as_uri()
-        try:
-            result = subprocess.run([cli, "nodejs", "-e", f"await import('{uri}')"], capture_output=True, text=True,
-                                    encoding="utf-8", errors="replace", timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            return {"status": "error", "error": "ego_timeout"}
+    # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
+    # 結果在 with 外面才處理：Windows 上暫存目錄清理的 PermissionError 不得改寫已經送出的結果。
+    result, early = None, None
+    try:
+        with tempfile.TemporaryDirectory(prefix="sle-gemini-ego-", ignore_cleanup_errors=True) as tmp:
+            module = Path(tmp) / "run.mjs"
+            try:
+                module.write_text(script, encoding="utf-8")
+                uri = module.as_uri()
+            except OSError as exc:
+                early = _start_failed(exc)
+            else:
+                try:  # subprocess.run 的 OSError 只來自行程起不來（找不到／拒絕執行）；通訊階段的失敗是 TimeoutExpired 或結束碼
+                    result = subprocess.run([cli, "nodejs", "-e", f"await import('{uri}')"], capture_output=True, text=True,
+                                            encoding="utf-8", errors="replace", timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    early = {"status": "error", "error": "ego_timeout"}
+                except OSError as exc:
+                    early = _start_failed(exc)
+    except OSError as exc:
+        if result is None and early is None:  # 連暫存目錄都建不出來：模組還沒寫
+            return _start_failed(exc)
+        # 否則是離開 with 時清理失敗：結果已定，不受影響
+    if early is not None:
+        return early
     if result.returncode:
         return {"status": "error", "error": f"ego_exit_{result.returncode}:{result.stderr[-1200:]}"}
     output = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -265,9 +289,10 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
 def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
     result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, create_space=True,
                       page_label="p1", new_page=False, timeout_s=150)
-    # `Input.insertText` fails before Enter can submit; open at most two fresh Pages in the same TaskSpace.
+    # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
-        if result.get("status") != "error" or "Input.insertText" not in str(result.get("error", "")):
+        if not (result.get("status") == "error" and result.get("stage") == "pre_input"
+                and str(result.get("error", "")).startswith(_PAGE_INPUT_FAILED)):
             break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label=page_label,
                           new_page=True, timeout_s=150)
@@ -312,7 +337,8 @@ def _read_text(path: str) -> str:
         raise SeatError(f"證據檔無法讀取或不是 UTF-8：{path}: {exc}")
 
 
-def _input_files(a: argparse.Namespace) -> tuple[str, dict[str, str]]:
+def _input_files(a: argparse.Namespace, run_text: str | None = None) -> tuple[str, dict[str, str]]:
+    run_text = run_text or core.current_research_run()  # CAS 根只由研究 run 決定；名為 cas-v1 的普通資料夾不算
     chunks = []
     digests = {}
     for name in ("context_file", "inventory_file"):
@@ -323,7 +349,7 @@ def _input_files(a: argparse.Namespace) -> tuple[str, dict[str, str]]:
             if len(raw) > MAX_INPUT_BYTES:
                 raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{resolved}")
             digest = hashlib.sha256(raw).hexdigest()
-            if "cas-v1" in resolved.parts and resolved.name != digest:
+            if core.is_cas_object(resolved, run_text) and resolved.name != digest:
                 raise SeatError(f"CAS input changed before dispatch: {resolved}")
             digests[str(resolved)] = digest
             chunks.append(f"\n\n--- 輸入證據：{resolved.name} ---\n{raw.decode('utf-8-sig')}")
@@ -333,7 +359,7 @@ def _input_files(a: argparse.Namespace) -> tuple[str, dict[str, str]]:
         if len(raw) > MAX_INPUT_BYTES:
             raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{resolved}")
         digest = hashlib.sha256(raw).hexdigest()
-        if "cas-v1" in resolved.parts and resolved.name != digest:
+        if core.is_cas_object(resolved, run_text) and resolved.name != digest:
             raise SeatError(f"CAS input changed before dispatch: {resolved}")
         digests[str(resolved)] = digest
         chunks.append(f"\n\n--- 輸入證據：{resolved.name}（sha256={digest}）---\n{raw.decode('utf-8-sig')}")
@@ -486,6 +512,20 @@ def _parse_response(text: str, expected: dict) -> tuple[dict | None, str]:
     return response, ""
 
 
+def _not_sent(cwd: Path, state: dict, reason: str) -> None:
+    """確定沒送出：同一次狀態轉換寫下終態與終態列（研究派發），dispatch_start 不會永遠懸著。"""
+    state.update(send_state="not_sent", send_uncertain=False, awaiting="done", not_sent_reason=reason,
+                 finished={"ts": now(), "status": "not_sent", "outcome": "UNAVAILABLE", "phase": state["expected_phase"], "code": 3},
+                 final={"outcome": "UNAVAILABLE", "dispatch_id": state["request"]["dispatch_id"], "reason": reason})
+    _save(cwd, state)
+    _not_sent_row(cwd, state)
+
+
+def _not_sent_row(cwd: Path, state: dict) -> None:
+    if (state.get("finished") or {}).get("status") == "not_sent":
+        core.ensure_not_sent_row(cwd, state, SEAT, SOURCE, now(), _save, str(state.get("not_sent_reason") or "not_sent"))
+
+
 def _send(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     if not cwd.is_absolute():
@@ -517,8 +557,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     try:
         core.verify_transport(a.dispatch_id, transport_objects)
     except (OSError, ValueError) as exc:
-        state["send_state"] = "not_sent"
-        _save(cwd, state)
+        _not_sent(cwd, state, f"evidence_changed_before_send: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     if transport_objects:
@@ -526,8 +565,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     try:  # 預檢帳本前綴仍成立才發出唯一的初次送出權；凍結／終驗／收尾之後一律拒絕
         core.reserve_and_claim_dispatch(a.dispatch_id, "gemini-web", transport_objects)
     except (OSError, ValueError) as exc:
-        state["send_state"] = "not_sent"
-        _save(cwd, state)
+        _not_sent(cwd, state, f"dispatch_reservation_refused: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
@@ -536,11 +574,10 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         definitely_not_sent = _pre_input(result)  # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才算沒送出
         if definitely_not_sent:
             core.settle_research_dispatch(a.dispatch_id, "not_sent")
-            state["send_state"] = "not_sent"
-            state["not_sent_reason"] = f"{status}:{result.get('error') or ''}"
+            _not_sent(cwd, state, f"{status}:{result.get('error') or ''}")
         else:
             state["send_state"], state["send_uncertain"] = "uncertain", True
-        _save(cwd, state)
+            _save(cwd, state)
         if not definitely_not_sent:
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "send_unconfirmed": True,
                     "reason": status, "error": result.get("error"),
@@ -628,6 +665,19 @@ def _persist_raw_reply(cwd: Path, state: dict, text: str, attributable: bool = F
     return digest
 
 
+def _hold_unattributable(cwd: Path, state: dict, did: str, problem: str, late: bool) -> tuple[dict, int] | None:
+    """研究派發收到身分對不上本派發＋世代的回覆：只留一份未驗證的稽核紀錄、保持唯讀對帳開著（真正的回覆可能稍後才到），
+    不終結也不結清。過了期限才照舊判 INVALID。非研究派發維持原行為。"""
+    if not state.get("research_run") or late:
+        return None
+    audit = state.setdefault("unqualified_replies", [])
+    if not any(item.get("sha256") == state.get("reply_sha256") for item in audit):
+        audit.append({"sha256": state.get("reply_sha256"), "problem": problem, "ts": now(),
+                      "supplement_id": state.get("supplement_id")})
+    _save(cwd, state)
+    return {"outcome": "PENDING", "dispatch_id": did, "reason": f"unattributable_reply:{problem}"}, 0
+
+
 def _settle_if_attributable(state: dict) -> str | None:
     """Settle finished_unrecorded only from a reply provably attributable to this dispatch; otherwise stay pending."""
     last = (state.get("reply_hashes") or [None])[-1]
@@ -647,7 +697,16 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if getattr(a, "recovery_action_id", None):
         return _reconcile_recovery_collect(cwd, state, a)
     core.flush_log(cwd, state, SEAT, _save)
-    if getattr(a, "give_up", False):
+    _not_sent_row(cwd, state)  # 確定未送出的研究派發若缺終態列（寫入前崩潰），在任何 collect／--give-up 路徑冪等補上
+    if state.get("finished"):  # 已終結的派發先於 --give-up：不得把已收妥的 COMPLETE 改寫成 INCOMPLETE，也不結清 reservation
+        if getattr(a, "replay", False) and state.get("final"):
+            return {**state["final"], "recovered": True}, int(state["finished"].get("code", 0))
+        if (state.get("send_state") == "intent" and state.get("reply_sha256") and state.get("conv_url")
+                and (state.get("final") or {}).get("outcome") in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID")):
+            state["send_state"] = "sent"
+            _save(cwd, state)
+        return {**(state.get("final") or {}), "outcome": "DUPLICATE", "reason": "already_finalized"}, 0
+    if getattr(a, "give_up", False):  # 只終結仍開著的派發（含停在 NEED_EVIDENCE 的當前世代）
         state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
         state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller"}
         if why_pending := _settle_if_attributable(state):  # 與 _finalize 同一條規則：沒觀察到可歸屬的回覆就維持 pending
@@ -657,14 +716,6 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         _save(cwd, state)
         core.flush_log(cwd, state, SEAT, _save)
         return state["final"], 3
-    if state.get("finished"):
-        if getattr(a, "replay", False) and state.get("final"):
-            return {**state["final"], "recovered": True}, int(state["finished"].get("code", 0))
-        if (state.get("send_state") == "intent" and state.get("reply_sha256") and state.get("conv_url")
-                and (state.get("final") or {}).get("outcome") in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID")):
-            state["send_state"] = "sent"
-            _save(cwd, state)
-        return {**(state.get("final") or {}), "outcome": "DUPLICATE", "reason": "already_finalized"}, 0
     wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
     result = _run_ego("collect", dispatch_id=did, supplement_id=state.get("supplement_id"), conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", wait_ms=wait_s*1000,
@@ -681,8 +732,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if result.get("status") != "ok":
         return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
     text = result.get("reply_text") or ""
+    late = time.time() > state.get("deadline", 0)
     if len(text) > MAX_REPORT_CHARS:
         _persist_raw_reply(cwd, state, text)  # 超長回覆無法解析身分：不算可歸屬
+        if held := _hold_unattributable(cwd, state, did, "reply_too_large", late):
+            return held
         return _finalize(cwd, state, "INVALID", "reply_too_large", result, 3)
     expected = dict(state["request"])
     if state.get("supplement_id"):
@@ -697,8 +751,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     # identity 與（含補證世代的）expected 完全相符＝這份回覆屬於本派發；其餘問題碼代表串錯或根本不是結構化回程
     attributable = problem not in ("missing_or_duplicate_gemini_report", "identity_mismatch")
     reply_hash = _persist_raw_reply(cwd, state, text, attributable)
+    if not attributable and (held := _hold_unattributable(cwd, state, did, problem, late)):
+        return held
     sid = state.get("supplement_id")
-    if sid and response is not None and (response.get("identity") or {}).get("supplement_id") == sid:
+    if sid and attributable:
+        # 傳輸身分（含本世代補證 ID）與報告資格分開：身分相符＝送達收據，即使報告之後因格式被判 INVALID。
         # 回顯本世代補證 ID 的回程＝該補證 attempt 的 receipt；寫不成就整輪留待，回覆仍在對話裡，下次重讀
         supplement = next((x for x in reversed(state.get("supplements") or []) if x.get("supplement_id") == sid), None)
         if why_receipt := core.receipt_research_supplement(state, supplement, "gemini-web", reply_hash):
@@ -864,11 +921,11 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if len(evidence_bytes) > MAX_INPUT_BYTES:
         raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{evidence_path}")
     evidence_digest = hashlib.sha256(evidence_bytes).hexdigest()
-    if "cas-v1" in evidence_path.resolve().parts and evidence_path.resolve().name != evidence_digest:
+    if core.is_cas_object(evidence_path, state.get("research_run")) and evidence_path.resolve().name != evidence_digest:
         raise SeatError(f"CAS input changed before supplement: {evidence_path}")
     text = evidence_bytes.decode("utf-8-sig")
     evidence = f"\n\n--- 輸入證據：{evidence_path.name}（sha256={evidence_digest}）---\n"
-    extra_evidence, extra_digests = _input_files(a)
+    extra_evidence, extra_digests = _input_files(a, state.get("research_run"))
     evidence += text + extra_evidence
     if len(evidence.encode("utf-8")) > MAX_INPUT_BYTES:
         raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
@@ -1096,7 +1153,7 @@ def _self_check():
         def flaky_transport(action, **kw):
             transport_calls.append((action, kw.get("page_label"), kw.get("new_page")))
             if len(transport_calls) < 3:
-                return {"status":"error", "error":"Input.insertText timeout"}
+                return {"status":"error", "error":"page_input_failed:Input.insertText timeout", "stage":"pre_input"}
             return {"status":"sent", "page":"p2"}
         _run_ego = flaky_transport
         assert _dispatch_with_page_recovery("fixture", "gemini-recovery-check")["status"] == "sent"
@@ -1128,14 +1185,16 @@ def _self_check():
         cas = root / ".rsx" / "evidence" / "cas-v1" / digest[:2] / digest
         cas.parent.mkdir(parents=True)
         cas.write_bytes(payload)
-        body, pinned = _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
-        assert payload.decode() in body and pinned == {str(cas.resolve()): digest}
-        cas.write_bytes(b"mutated")
-        try:
-            _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
-            raise AssertionError("Gemini must reject a changed CAS object before provider invocation")
-        except SeatError as exc:
-            assert "CAS input changed" in str(exc)
+        with core.gateway_dispatch_context(str(root / ".rsx" / "run" / "goal")):  # CAS 根由研究 run 決定
+            body, pinned = _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
+            assert payload.decode() in body and pinned == {str(cas.resolve()): digest}
+            cas.write_bytes(b"mutated")
+            try:
+                _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
+                raise AssertionError("Gemini must reject a changed CAS object before provider invocation")
+            except SeatError as exc:
+                assert "CAS input changed" in str(exc)
+        _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))  # 非研究派發：名為 cas-v1 的資料夾只是普通資料夾
     # 附件型證據（2026-12-01 真實 Gemini 往返：研究證據是內嵌的本地檔，不在授權 SHA 的倉庫裡，原驗證只認倉庫檔 → evidence_path_missing）
     att = {"source_type": "uploaded_attachment", "path": "C:/x/criteria.md", "sha256": "ab" * 32}
     with_att = {**good, "analysis": {**good["analysis"], "status": "COMPLETE", "findings": [

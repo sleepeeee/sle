@@ -24,6 +24,7 @@ import math
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -581,32 +582,57 @@ def norm_command(c: str) -> str:
 HARD_PAUSE_STATUSES = ("pause", "blocked", "orphan_reap_failed")
 
 
-def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = False) -> dict[str, str]:
-    """One owner log's still-active hard brakes for one run, per command (component).
+def _not_older(ts, since) -> bool:
+    """Is a log row's `ts` at or after `since`? A missing or unparseable time counts as "yes" (conservative)."""
+    try:
+        t, lo = datetime.fromisoformat(str(ts)), datetime.fromisoformat(str(since))
+    except ValueError:
+        return True
+    return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)) >= (lo if lo.tzinfo else lo.replace(tzinfo=timezone.utc))
 
-    Only a later status=ok row for the same command in the SAME log clears it: the single derivation shared by
-    policy resolution and batch closure. split=True treats "a+b" as two components; commands=None keeps all."""
-    paused: dict[str, str] = {}
+
+def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = False,
+                       unbound_since: str | None = None) -> dict[str, str]:
+    """One owner log's still-active hard brakes for one run, per command (component): the SINGLE rule.
+
+    Used by policy resolution (`_run_resource_events`), `direct_seat._hard_pause` and batch closure.
+    - A row bound to `run_id` is that run's brake; only a later status=ok of the SAME run in the SAME log clears it.
+    - A row bound to no run (the dispatch forgot --policy-run-id) counts only when `unbound_since` (the run's start
+      time) is given and the row is not older than it; any later ok row of that command in the same log, from any
+      run, clears it (the arm demonstrably recovered). A stale brake from before the run can never block it.
+    - Rows of other runs never count as brakes of this run, and only their `ok` can clear an UNBOUND brake.
+    split=True treats "a+b" as two components; commands=None keeps all."""
+    bound: dict[str, str] = {}
+    unbound: dict[str, str] = {}
     for row in rows:
-        if row.get("policy_run_id") != run_id:
-            continue
+        row_run, status = row.get("policy_run_id"), row.get("status")
         names = ({norm_command(part.strip()) for part in str(row.get("command") or "").split("+") if part.strip()}
                  if split else {row.get("command")}) or {"unknown"}
         for name in names:
             if commands is not None and name not in commands:
                 continue
-            if row.get("status") in HARD_PAUSE_STATUSES:
-                paused[name] = row["status"]
-            elif row.get("status") == "ok":
-                paused.pop(name, None)
-    return paused
+            if status == "ok":
+                unbound.pop(name, None)
+                if run_id and row_run == run_id:
+                    bound.pop(name, None)
+            elif status in HARD_PAUSE_STATUSES:
+                if run_id and row_run == run_id:
+                    bound[name] = status
+                elif not row_run and unbound_since is not None and _not_older(row.get("ts"), unbound_since):
+                    unbound[name] = status
+    return {**unbound, **bound}
 
 
-def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, list[str]]:
+def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: str | None = None) -> tuple[dict, list[str]]:
     if not cwd or not run_id:
         return {}, []
     cwd = project_root(cwd)
     commands = COMMANDS_BY_STAGE[stage]
+    if unbound_since is None:  # no explicit lower bound: the run's own policy lock time (same rule direct_seat/closure use)
+        try:
+            unbound_since = json.loads(lock_path(cwd, run_id).read_text(encoding="utf-8")).get("locked_at")
+        except (OSError, ValueError, AttributeError, PolicyError):
+            unbound_since = None
     recent, hard_pauses = {}, []
     root = Path(cwd) / ".rsx" / "run" / "council"
     for arm in council_shared.CLI_ARMS:
@@ -631,7 +657,7 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
         if any(not isinstance(row, dict) for row in rows):
             hard_pauses.append(f"cli:{arm}:resource_log_invalid_row")
             continue
-        paused = active_hard_pauses(rows, run_id, commands)  # 只有同 log、同 command 後續的成功（status=ok）才解除
+        paused = active_hard_pauses(rows, run_id, commands, unbound_since=unbound_since)  # 解除規則見 active_hard_pauses
         failures: dict = {}  # command -> 該 command 自上次成功以來的失敗列（同 command 後續 status=ok 就清掉）
         for r in rows:
             if r.get("policy_run_id") != run_id or r.get("command") not in commands:
@@ -681,7 +707,7 @@ def _run_resource_events(cwd, run_id: str | None, stage: str) -> tuple[dict, lis
         if any(not isinstance(row, dict) for row in rows):
             hard_pauses.append(f"web:{provider}:resource_log_invalid_row")
             continue
-        paused = active_hard_pauses(rows, run_id, commands, split=True)
+        paused = active_hard_pauses(rows, run_id, commands, split=True, unbound_since=unbound_since)
         hard_pauses.extend(f"web:{provider}:{status}" for status in paused.values())
     return recent, hard_pauses
 

@@ -65,7 +65,9 @@ def check_research_supplement(cwd: Path, state: dict, a, message: str, error_typ
     from direct_seat import check_web_supplement
 
     try:
-        check_web_supplement(cwd, Path(run), state, input_digests(a), message, exposure=exposure)
+        with gateway_dispatch_context(run):  # CAS 根由本派發的研究 run 決定
+            digests = input_digests(a)
+        check_web_supplement(cwd, Path(run), state, digests, message, exposure=exposure)
     except SystemExit as exc:
         raise error_type(str(exc)) from exc
 
@@ -101,6 +103,18 @@ def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: i
     return record
 
 
+def is_cas_object(path, run_text: str | None = None) -> bool:
+    """True only for a file under THIS research run's content-addressed store; a folder that is merely named cas-v1 is not."""
+    run_text = run_text or current_research_run()
+    if not run_text:
+        return False
+    try:
+        root = (Path(run_text).resolve().parent.parent / "evidence" / "cas-v1").resolve()
+        return root in Path(path).resolve().parents
+    except (OSError, ValueError):
+        return False
+
+
 def input_digests(a) -> dict:
     """本次派發實際送出的輸入檔（--attach／context／inventory）的 {絕對路徑: sha256}，記進 state：之後 direct seat 的證據 manifest
     必須是它的子集，才能證明審查者收到的就是這個版本。"""
@@ -110,7 +124,7 @@ def input_digests(a) -> dict:
         if path and Path(path).is_file():
             resolved = Path(path).resolve()
             digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
-            if "cas-v1" in resolved.parts and resolved.name != digest:
+            if is_cas_object(resolved) and resolved.name != digest:
                 raise ValueError(f"CAS input changed before dispatch: {resolved}")
             out[str(resolved)] = digest
     return out
@@ -244,12 +258,42 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
                            ledger_lines=anchor["lines"] if anchor else None)
 
 
+_KIND_OF_COMMAND = {"review": "review", "drift_hunt": "drift", "drift": "drift", "muse": "muse"}
+
+
+def send_pause_check(run_text: str, command: str | None) -> Callable[[], str | None]:
+    """Hard-brake re-evaluation handed to the Goal authority's send claim (it must not import provider code).
+
+    Same derivation as the dispatcher's preflight (`direct_seat._hard_pause`: bound rows via sle_policy.active_hard_pauses
+    plus unbound rows after the run start). Returns the refusal text, or None. Unreadable logs refuse (fail closed).
+    shortcut: Council log writers are not under the Goal lock, so a pause appended in the instant after this read still
+    cannot stop the send; the residual window is one read wide. Upgrade path: pause writers take the Goal lock."""
+    kinds = sorted({_KIND_OF_COMMAND[c] for c in str(command or "").split("+") if c in _KIND_OF_COMMAND}
+                   or set(_KIND_OF_COMMAND.values()))
+
+    def check() -> str | None:
+        try:
+            import check_goal_ledger as ledger
+            import direct_seat
+            run = Path(run_text).resolve()
+            start = next(row for row in ledger._ledger(run) if row.get("event") == "start")
+            for kind in kinds:
+                direct_seat._hard_pause(run.parent.parent.parent, start, kind)
+        except SystemExit as exc:
+            return str(exc)
+        except Exception as exc:  # noqa: BLE001 - an unreadable brake state must not allow a send
+            return f"hard pause state unreadable: {type(exc).__name__}: {exc}"
+        return None
+    return check
+
+
 def claim_research_dispatch_send(dispatch_id: str) -> None:
-    """The initial send token: refuses unless the preflight ledger prefix, lifecycle and generation still hold."""
+    """The initial send token: refuses unless the preflight ledger prefix, lifecycle, generation and hard brake still hold."""
     run_text = current_research_run()
     if run_text:
         import check_goal_ledger as ledger
-        ledger.claim_dispatch_send(Path(run_text).resolve(), dispatch_id=dispatch_id)
+        ledger.claim_dispatch_send(Path(run_text).resolve(), dispatch_id=dispatch_id,
+                                   pause_check=send_pause_check(run_text, os.environ.get("SLE_POLICY_COMMAND")))
 
 
 def reserve_and_claim_dispatch(dispatch_id: str, provider: str, objects: list[dict]) -> None:
@@ -287,7 +331,9 @@ def _supplement_packet(run: Path, state: dict, provider: str, skip: str, extra: 
     evidence_objects = list(packet.get("objects") or [])
     transport_objects = [*(state.get("transport_evidence_objects") or [])]
     for row in state.get("supplements") or []:
-        if row.get("supplement_id") != skip:
+        # a cross_review shows another seat's opinion to this seat: it is its own effect (own request bytes, own receipt)
+        # and never part of the independent seat's evidence packet, so the first reply stays recordable after it.
+        if row.get("supplement_id") != skip and row.get("kind") != "cross_review":
             transport_objects.extend(row.get("transport_evidence_objects") or [])
     transport_objects.extend(extra)
     # Production attaches the packet's own CAS objects, so a transport row's source_path is the packet object's
@@ -327,7 +373,9 @@ def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
     if not request or not start or start.get("evidence_store") != "cas-v1":
         raise ValueError("supplement reservation requires the exact request snapshot and a v2 CAS start")
     previous = _supplement_packet(run, state, provider, supplement_id, [])
-    current = _supplement_packet(run, state, provider, supplement_id, new_objects)
+    cross = any(row.get("supplement_id") == supplement_id and row.get("kind") == "cross_review"
+                for row in state.get("supplements") or [])
+    current = previous if cross else _supplement_packet(run, state, provider, supplement_id, new_objects)
     if not current["evidence_manifest"]:
         raise ValueError("supplement reservation requires evidence snapshots")
     effect = ledger.extend_dispatch_reservation(
@@ -357,7 +405,8 @@ def claim_research_supplement(state: dict, effect: dict | None) -> None:
         return
     import check_goal_ledger as ledger
     ledger.claim_supplement_send(Path(state["research_run"]).resolve(), dispatch_id=state["request"]["dispatch_id"],
-                                 effect_id=effect["effect_id"], attempt=effect["attempt"])
+                                 effect_id=effect["effect_id"], attempt=effect["attempt"],
+                                 pause_check=send_pause_check(state["research_run"], state["request"].get("command")))
 
 
 def mark_research_supplement(state: dict, effect: dict | None, outcome: str, *, receipt: dict | None = None,
@@ -553,6 +602,30 @@ def flush_log(cwd: Path, state: dict, seat: str, save: Callable[[Path, dict], No
                 stream.write(json.dumps(record, ensure_ascii=False) + "\n")
     state["log_pending"] = None
     save(cwd, state)
+
+
+def ensure_not_sent_row(cwd: Path, state: dict, seat: str, source: str, now: str, save: Callable[[Path, dict], None],
+                        reason: str) -> None:
+    """Idempotently give a definitely-not-sent research dispatch its terminal owner row (status `not_sent`).
+
+    The `dispatch_start` row alone reads as an unsettled external effect forever; this row (deterministic event id,
+    de-duplicated by flush_log) closes it. Callers write it in the same state transition that marks the dispatch not
+    sent; every later collect re-runs this to repair a crash between the two."""
+    if not state.get("research_run"):
+        return
+    event_id = f"{state['request']['dispatch_id']}:not_sent"
+    path = council_dir(cwd) / f"log.{seat}.jsonl"
+    if path.is_file() and event_id in path.read_text(encoding="utf-8"):
+        return
+    pending = state.get("log_pending") or []
+    if isinstance(pending, dict):
+        pending = [pending]
+    if not any(row.get("event_id") == event_id for row in pending):
+        pending = [*pending, build_log_row(state, seat=seat, source=source, now=now, status="not_sent",
+                                           outcome="UNAVAILABLE", reason=reason, event_id=event_id)]
+    state["log_pending"] = pending
+    save(cwd, state)
+    flush_log(cwd, state, seat, save)
 
 
 @contextmanager
@@ -920,7 +993,7 @@ def self_check() -> None:
         source = Path(temp) / "initial.md"
         source.write_text("initial evidence", encoding="utf-8")
         policy_digest = hashlib.sha256(b"policy").hexdigest()
-        start = {"event": "start", "event_id": "start-event", "evidence_store": "cas-v1",
+        start = {"event": "start", "event_id": "start-event", "evidence_store": "cas-v1", "run_id": "run-1",
                  "policy_digest": policy_digest}
         dispatch_id = "dispatch-supplement-001"
         with patch.object(ledger, "_ledger", return_value=[start]):
@@ -957,6 +1030,8 @@ def self_check() -> None:
             assert effect["packet_sha256"] == ledger._seat_packet_digest(expected), "supplement reservation must match the eventual Direct Seat packet"
             assert reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)["attempt"] == 1, \
                 "an unclaimed attempt is resumable after a crash"
+            assert is_cas_object(evidence["object_path"], str(run)) and not is_cas_object(source, str(run)),                 "CAS is decided by the run's own store, not by a folder name"
+            assert not is_cas_object(Path(temp) / "cas-v1" / "x", str(run)) and not is_cas_object(evidence["object_path"]),                 "a folder named cas-v1 (or no research run) is an ordinary path"
             claim_research_supplement(state, effect)
             try:
                 reserve_research_supplement(state, "supplement-1", "chatgpt-web", supplement_transport)

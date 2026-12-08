@@ -1054,12 +1054,12 @@ def _mk_body(req: dict, tail: str) -> str:
     return "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2) + tail
 
 
-def _send_bytes(body: str, attach: list[str]) -> int:
+def _send_bytes(body: str, attach: list[str], run_text: str | None = None) -> int:
     """一次送出的位元組：本文 UTF-8 加附件檔案大小（attach 是 ['--attach', 檔...] 或空）。"""
     total = len(body.encode("utf-8"))
     for name in attach[1:]:
         path = Path(name)
-        if "cas-v1" in path.parts and hashlib.sha256(path.read_bytes()).hexdigest() != path.name:
+        if _web_core.is_cas_object(path, run_text) and hashlib.sha256(path.read_bytes()).hexdigest() != path.name:
             raise ValueError(f"CAS input changed at transport boundary: {path}")
         total += path.stat().st_size
     return total
@@ -1078,6 +1078,13 @@ def _not_sent(cwd: Path, st: dict, outcome: str) -> None:
     st.update(send_state="not_sent", send_uncertain=False, awaiting="done",
               finished={"ts": now(), "status": "not_sent", "outcome": outcome, "phase": "dispatch"})
     save_state(cwd, st)
+    _not_sent_row(cwd, st)
+
+
+def _not_sent_row(cwd: Path, st: dict) -> None:
+    """研究派發的確定未送出必須有終態列，否則 dispatch_start 會永遠被當成未結清的外部效果。"""
+    if (st.get("finished") or {}).get("status") == "not_sent":
+        _web_core.ensure_not_sent_row(cwd, st, SEAT, "chatgpt-web", now(), save_state, str(st["finished"].get("outcome")))
 
 
 def _successors(cwd: Path, xid: str, xst: dict, converge: bool = False) -> list[str]:
@@ -1165,7 +1172,7 @@ def _claim_prior(cwd: Path, a: argparse.Namespace, prep: dict, st: dict) -> dict
             xst = load_state(cwd, xid)
             cand = dict(req, continuation=True, prior_dispatch_id=xid)  # 資格成立才真的採用；退回新對話不帶 continuation
             cbody = _mk_body(cand, prep["tail"])
-            sbytes = _send_bytes(cbody, prep["attach"])
+            sbytes = _send_bytes(cbody, prep["attach"], _web_core.current_research_run())
             why = _continue_why(cwd, req, xid, xst, sbytes)
         except (OSError, ValueError, KeyError, TypeError, SeatError):
             return fb("prior_unreadable")
@@ -1206,7 +1213,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
           "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN),
           "send_state": "intent", "read_stats": _zero_stats(), "continues": None, "successor": None, "prior_collected": [],
-          "chain_bytes": _send_bytes(prep["body"], attach), "input_digests": input_digests,
+          "chain_bytes": _send_bytes(prep["body"], attach, _web_core.current_research_run()), "input_digests": input_digests,
           "transport_evidence_objects": transport_objects}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
@@ -1390,6 +1397,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if recovery_action_id:
         return _reconcile_recovery_collect(cwd, st, a, SEAT)
     _flush_log(cwd, st)  # 上次寫 log 前被中斷：補寫（以 ts 去重，冪等）
+    _not_sent_row(cwd, st)  # 確定未送出的研究派發若缺終態列（寫入前崩潰），在任何 collect／--give-up 路徑冪等補上
     ap = st.get("ack_pending")
     if ap and not a.give_up:  # 上次已落地、ack 沒完成就中斷：先補 ack，再把當時的結論補發給主代理
         if not _settle(cwd, st):
@@ -1459,6 +1467,10 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     waiting = (s == "pending" or (s == "ok" and not res.get("fresh")) or (s == "ok" and rid in st["collected"] and st.get("pending"))
                or (s == "ok" and rid in st.get("prior_collected", [])))  # 最後一項：接續對話時橋接還回前一輪的舊回覆＝新回覆還沒來，不是 stale
     if s == "ok" and rid and rid in st["collected"] and not st.get("pending"):
+        last_reply = (st["replies"] or [{}])[-1]
+        if st.get("research_run") and late and not st.get("finished") and last_reply.get("attributable") is False:
+            # 研究派發曾留下「身分對不上」的未驗證回覆保持開著；期限已過仍沒有真回覆才照舊判 INVALID
+            return finish(cwd, st, "INVALID", 3, "weak", reason=str(last_reply.get("unqualified") or "unattributable_reply"))
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "reply_already_collected"}, 0
     if waiting:  # 補證已送出、橋接還回舊回覆＝新回覆還沒來，不是重複
         if late:
@@ -1547,6 +1559,14 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             else:
                 warnings.append("supplement_id_not_echoed")
     attributable = resp is not None and (not pend or resp.get("supplement_id") == pend["supplement_id"])
+    if st.get("research_run") and not attributable and not late:
+        # 傳輸身分與報告資格分開：身分（dispatch_id＋補證世代）對不上＝只留一份未驗證的稽核紀錄，不終結、不結清；
+        # 真正的回覆可能稍後才到，唯讀對帳保持開著（期限過了才判 INVALID，見上方 DUPLICATE 分支與下方 finish）
+        persist_reply(cwd, st, rid, text, None)
+        st["replies"][-1].update(attributable=False, unqualified=",".join(problems) or "unattributable_reply")
+        st["collected"].append(rid)
+        save_state(cwd, st)
+        return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"unattributable_reply:{st['replies'][-1]['unqualified']}"}, 0
     if pend and resp is not None and resp.get("supplement_id") == pend["supplement_id"] and st.get("research_run"):
         # 回顯該補證 ID 的回程＝該補證 attempt 的 receipt；先結 authority 再推進 owner，寫不成就整輪留待（回覆仍在對話裡，下次重讀）
         sup = next((x for x in reversed(st["supplements"]) if x.get("supplement_id") == pend["supplement_id"]), None)
@@ -1763,7 +1783,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_SUPPLEMENT", "dispatch_id": a.dispatch_id, "supplement_id": sid,
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
-    input_digests = _web_core.input_digests(a)
+    with _web_core.gateway_dispatch_context(st.get("research_run")):  # CAS 根由本派發的研究 run 決定
+        input_digests = _web_core.input_digests(a)
     input_digests[str(Path(a.evidence_file).resolve())] = hashlib.sha256(raw_bytes).hexdigest()  # 內文與宣告雜湊同一次讀取；來源之後變動由 capture_transport 擋下
     msg_obj["attachments"] = [{"name": Path(path).name, "sha256": digest} for path, digest in input_digests.items()]
     scope = ""
@@ -1794,7 +1815,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     backup = {"finished": fin, "expected_phase": exp, "awaiting": st["awaiting"], "deadline": st["deadline"],
               "cross_used": st["cross_used"], "last_need": st["last_need"], "chain_bytes": st.get("chain_bytes")}
     if st.get("chain_bytes") is not None:  # 送出位元組累計（含附件）；送出失敗回滾時隨 backup 還原
-        st["chain_bytes"] += _send_bytes(body, attach)
+        st["chain_bytes"] += _send_bytes(body, attach, st.get("research_run"))
     st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
                               "input_digests": input_digests,
                               "transport_evidence_objects": supplement_objects,
