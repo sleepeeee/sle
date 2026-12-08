@@ -542,7 +542,7 @@ def test_hard_pause_rule_is_one_answer_for_policy_direct_seat_and_closure(prod, 
     stamp = {"now": L._now(), "later": now_plus(1)}
     w.log("log.codex.jsonl", *[{**row, "ts": stamp.get(row["ts"], row["ts"]), **(
         {"policy_run_id": w.run_id} if row.get("policy_run_id") == "RUN" else {})} for row in rows])
-    policy_blocked = bool(sle_policy._run_resource_events(str(w.cwd), w.run_id, "review")[1])
+    policy_blocked = bool(sle_policy._run_resource_events(str(w.cwd), w.run_id, "review", unbound_since=w.start["ts"])[1])
     try:
         direct_seat._hard_pause(w.cwd, w.start, "review")
         direct_blocked = False

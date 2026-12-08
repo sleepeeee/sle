@@ -600,6 +600,8 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
     - A row bound to no run (the dispatch forgot --policy-run-id) counts only when `unbound_since` (the run's start
       time) is given and the row is not older than it; any later ok row of that command in the same log, from any
       run, clears it (the arm demonstrably recovered). A stale brake from before the run can never block it.
+      `unbound_since=None` is the legacy reading (unbound rows ignored): the only caller that omits it is the
+      non-research path, whose behaviour must stay what it was before research runs existed.
     - Rows of other runs never count as brakes of this run, and only their `ok` can clear an UNBOUND brake.
     split=True treats "a+b" as two components; commands=None keeps all."""
     bound: dict[str, str] = {}
@@ -624,15 +626,12 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
 
 
 def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: str | None = None) -> tuple[dict, list[str]]:
+    """Resource events of one run. Without `unbound_since` (every non-research caller) unbound rows never count, exactly
+    as before the research lifecycle; research dispatch and closure pass the run start and get the stricter reading."""
     if not cwd or not run_id:
         return {}, []
     cwd = project_root(cwd)
     commands = COMMANDS_BY_STAGE[stage]
-    if unbound_since is None:  # no explicit lower bound: the run's own policy lock time (same rule direct_seat/closure use)
-        try:
-            unbound_since = json.loads(lock_path(cwd, run_id).read_text(encoding="utf-8")).get("locked_at")
-        except (OSError, ValueError, AttributeError, PolicyError):
-            unbound_since = None
     recent, hard_pauses = {}, []
     root = Path(cwd) / ".rsx" / "run" / "council"
     for arm in council_shared.CLI_ARMS:

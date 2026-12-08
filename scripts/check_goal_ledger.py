@@ -69,6 +69,7 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
 from __future__ import annotations
 
 import argparse
+import base64
 import subprocess
 import threading
 import shutil
@@ -180,7 +181,7 @@ def _settle_seat(authority: dict, post: dict, ledger_sha256: str | None) -> None
     One function for the live path and for crash recovery, so both land on the same state. A reservation that is
     already settled is left alone (idempotent)."""
     reservation = authority.setdefault("reservations", {}).get(post.get("dispatch_id"))
-    if not reservation or reservation.get("state") == "not_sent" or (
+    if not reservation or reservation.get("state") in {"not_sent", "abandoned"} or (
             reservation.get("state") in {"recorded", "finished_unrecorded"}
             and post.get("kind") in reservation.get("components", [])):
         return
@@ -198,25 +199,33 @@ def _settle_seat(authority: dict, post: dict, ledger_sha256: str | None) -> None
 def _recover_interrupted_append(ledger_path: Path, authority: dict, current: str | None) -> bool:
     """Adopt a ledger whose only difference from the authority is one fully matching, intended append.
 
-    The intent (written before the append) pins prefix digest/size, tail digest/size, event id and the
-    post-append digest; anything short of an exact match (torn tail, other writer, rewritten prefix) stays stale.
-    The intent also carries the authority transition that belongs to the append (`post`); adopting the ledger
-    applies it, so a crash between the append and the final persist never leaves a recorded seat unsettled.
+    The intent (written before the append) pins prefix digest/size, the whole tail (bytes, digest, size), event id and the
+    post-append digest; anything short of an exact match (rewritten prefix, other writer, a tail that is not the intended
+    one) stays stale. The intent also carries the authority transition that belongs to the append (`post`); adopting the
+    ledger applies it, so a crash between the append and the final persist never leaves a recorded seat unsettled.
 
-    Torn tail (open item, deliberately NOT repaired here): a crash mid-write leaves a ledger that matches no
-    intent and stays fail-closed. Any `repair-tail` would rewrite history, so it may only exist as an operator-
-    authorized command that proves (a) the bytes before the tear hash to the authority's recorded prefix digest,
-    (b) the torn bytes are a strict prefix of the intent's tail (tail digest/length known), and (c) it writes a
-    visible repair row instead of truncating silently. Until the operator authorizes that, the run stays stopped."""
+    A ledger that is the intent's prefix plus a strict prefix of the intended tail (a crash mid-write) is completed with the
+    missing bytes: the fragment is provably part of the intended row, so nothing is rewritten or guessed.
+    A successor's first append (size 0) is judged against its own empty prefix: the shared authority still holds the
+    predecessor's ledger digest at that moment, which says nothing about the new ledger."""
     intent = authority.get("append_intent")
     if not isinstance(intent, dict) or current is None or not ledger_path.is_file():
         return False
     try:
         raw = ledger_path.read_bytes()
         size, tail_len = int(intent["base_size"]), int(intent["tail_len"])
+        own_prefix = (hashlib.sha256(raw[:size]).hexdigest() if size else None) == intent["base_sha256"]
+        anchored = size == 0 or intent["base_sha256"] == authority.get("ledger_sha256")
+        full = base64.b64decode(intent["tail_b64"]) if intent.get("tail_b64") else None
+        if (own_prefix and anchored and full is not None and len(full) == tail_len
+                and hashlib.sha256(full).hexdigest() == intent["tail_sha256"]
+                and size <= len(raw) < size + tail_len and raw[size:] == full[:len(raw) - size]):
+            with ledger_path.open("ab") as stream:  # torn tail: finish exactly the intended bytes
+                stream.write(full[len(raw) - size:])
+            raw = ledger_path.read_bytes()
+            current = hashlib.sha256(raw).hexdigest()
         tail = raw[size:]
-        ok = (len(raw) == size + tail_len and (hashlib.sha256(raw[:size]).hexdigest() if size else None) == intent["base_sha256"]
-              == authority.get("ledger_sha256") and hashlib.sha256(tail).hexdigest() == intent["tail_sha256"]
+        ok = (len(raw) == size + tail_len and own_prefix and anchored and hashlib.sha256(tail).hexdigest() == intent["tail_sha256"]
               and hashlib.sha256(raw).hexdigest() == intent["expected_sha256"] == current
               and str(intent["event_id"]).encode() in tail)
     except (OSError, KeyError, TypeError, ValueError):
@@ -226,6 +235,8 @@ def _recover_interrupted_append(ledger_path: Path, authority: dict, current: str
         authority.pop("append_intent", None)
         if isinstance(intent.get("post"), dict):
             _settle_seat(authority, intent["post"], current)
+            if intent["post"].get("lifecycle"):  # a successor start hands the Goal over together with its first row
+                authority["lifecycle"] = intent["post"]["lifecycle"]
     return ok
 
 
@@ -263,6 +274,7 @@ def _ledger_lock(run: Path, *, allow_closing: bool = False, goal_id: str | None 
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     locked = False
     entered = False
+    interrupted = False
     try:
         if os.name == "nt":
             import msvcrt
@@ -307,7 +319,11 @@ def _ledger_lock(run: Path, *, allow_closing: bool = False, goal_id: str | None 
                 raise OSError(f"Goal authority is fenced: {authority.get('lifecycle')} generation={authority.get('generation')}")
             window = authority.review_window = True  # 只准動 reservation；_append_unlocked 與退出檢查都認這個旗標
         entered = True
-        yield authority
+        try:
+            yield authority
+        except BaseException:
+            interrupted = True
+            raise
     finally:
         try:
             if entered:
@@ -316,9 +332,11 @@ def _ledger_lock(run: Path, *, allow_closing: bool = False, goal_id: str | None 
                 if window and (problem := _review_window_delta_problem(json.loads(loaded or "{}"), authority)):
                     raise OSError(problem)  # 不落盤：窗口內的越權改動整筆作廢
                 # A caller that never had a ledger of its own (a rejected successor start) must not move the shared anchor.
-                if current is not None:
+                intent_expected = authority.get("append_intent", {}).get("expected_sha256")
+                # an interrupted append (torn tail) must stay recoverable: never adopt a ledger that is not the intended one
+                if current is not None and not (interrupted and intent_expected and intent_expected != current):
                     authority["ledger_sha256"] = current
-                    if authority.get("append_intent", {}).get("expected_sha256") == current:
+                    if intent_expected == current:
                         authority.pop("append_intent", None)
                 if loaded is None or json.dumps(authority, ensure_ascii=False, sort_keys=True) != loaded:
                     authority.persist()
@@ -343,7 +361,8 @@ def _append_unlocked(run: Path, rec: dict, authority: "_Authority | None" = None
         base = path.read_bytes() if path.is_file() else b""
         authority["append_intent"] = {"base_sha256": hashlib.sha256(base).hexdigest() if base else None,
                                       "base_size": len(base), "tail_sha256": hashlib.sha256(tail).hexdigest(),
-                                      "tail_len": len(tail), "expected_sha256": hashlib.sha256(base + tail).hexdigest(),
+                                      "tail_len": len(tail), "tail_b64": base64.b64encode(tail).decode("ascii"),
+                                      "expected_sha256": hashlib.sha256(base + tail).hexdigest(),
                                       "event_id": rec.get("event_id") or rec.get("event", "")}
         if post:
             authority["append_intent"]["post"] = post
@@ -896,6 +915,13 @@ def _ledger(run: Path) -> list[dict]:
                 if (not isinstance(r.get("authorization"), dict) or not isinstance(r.get("resource_observation"), dict)
                         or not isinstance(r.get("unresolved_blocking_findings"), list)):
                     raise ValueError
+            elif ev == "abandon-effect":
+                if not v2_started:
+                    raise ValueError
+                _v2_event_header(r, last_seq, event_ids)
+                last_seq = r["event_seq"]
+                if any(not isinstance(r.get(key), str) or not r[key].strip() for key in ("dispatch_id", "reason", "actor")):
+                    raise ValueError
             elif ev == "fallback":
                 str(r["kind"]), str(r["seat"]), str(r["file"]), str(r["sha"])
                 if "label" in r:
@@ -937,8 +963,8 @@ def _append(run: Path, rec: dict) -> None:
         _append_unlocked(run, rec, authority)
 
 
-_DISPATCH_TERMINAL = {"not_sent", "recorded", "finished_unrecorded"}
-_EFFECT_TERMINAL = {"not_sent", "receipt_verified", "recorded"}
+_DISPATCH_TERMINAL = {"not_sent", "recorded", "finished_unrecorded", "abandoned"}
+_EFFECT_TERMINAL = {"not_sent", "receipt_verified", "recorded", "abandoned"}
 _EFFECT_OPEN = {"send_claimed", "send_uncertain"}
 
 
@@ -960,7 +986,7 @@ def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
             row = json.loads(line)
         except ValueError:
             return False
-        if not isinstance(row, dict) or row.get("event") != "direct-seat":
+        if not isinstance(row, dict) or row.get("event") not in {"direct-seat", "abandon-effect"}:  # abandon never changes qualification
             return False
     return True
 
@@ -1170,6 +1196,60 @@ def flag_transport_integrity(run: Path, *, dispatch_id: str) -> None:
         reservation["transport_integrity"] = "failed"
 
 
+def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effect_id: str | None = None) -> dict:
+    """The one operator-authorized terminal for an attempt nobody can prove either way (authority only, no provider call).
+
+    Meaning: "give this attempt up and adopt none of its results". The external effect may or may not exist, so the send
+    token stays spent: `abandoned` is never a receipt, never becomes recorded/finished_unrecorded, and nothing sends again.
+    Without `effect_id` the reservation and every unfinished supplement attempt are abandoned; with it only that attempt.
+    Recorded/settled work is refused; repeating the call is a no-op. The decision is stored on the object and appended
+    to the ledger as an `abandon-effect` row so an audit sees it; closure receipts list it as abandoned_unverified."""
+    if not reason.strip() or not actor.strip():
+        raise ValueError("abandoning an effect needs a written --reason and --actor")
+    with _ledger_lock(run, allow_closing=True) as authority:
+        if authority.get("lifecycle") == "CLOSED_INCOMPLETE":
+            raise ValueError("the Goal is closed; effects can no longer be abandoned")
+        led = _ledger(run)
+        if not any(r.get("event") == "start" and r.get("ledger_schema") == LEDGER_V2 for r in led):
+            raise ValueError("only v2 goal batches have dispatch reservations")
+        reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+        if not reservation:
+            raise ValueError("dispatch reservation missing")
+        effects = reservation.get("supplements", [])
+        stamp = {"reason": reason.strip(), "actor": actor.strip(), "ts": _now()}
+        if effect_id:
+            attempts = [e for e in effects if e.get("effect_id") == effect_id]
+            if not attempts:
+                raise ValueError(f"supplement {effect_id} is not reserved on {dispatch_id}")
+            if attempts[-1].get("state") not in {"reserved", *_EFFECT_OPEN, "abandoned"}:
+                raise ValueError(f"a {attempts[-1].get('state')} supplement attempt cannot be abandoned")
+            targets = [e for e in attempts[-1:] if e.get("state") != "abandoned"]
+            for effect in targets:  # the attempt is not adopted: its packet leaves the reservation like a rolled-back one
+                if reservation.get("packet_sha256") == effect.get("packet_sha256") and effect.get("previous_packet_sha256"):
+                    reservation["packet_sha256"] = effect["previous_packet_sha256"]
+            changed = bool(targets)
+        else:
+            if reservation.get("state") not in {"reserved", "send_uncertain", "abandoned"}:
+                raise ValueError(f"a {reservation.get('state')} dispatch cannot be abandoned")
+            targets = [e for e in effects if e.get("state") in {"reserved", *_EFFECT_OPEN}]
+            changed = reservation.get("state") != "abandoned"
+            if changed:
+                reservation.update(state="abandoned", abandoned={**stamp, "from_state": reservation.get("state")})
+            changed = changed or bool(targets)
+        for effect in targets:
+            effect.update(abandoned={**stamp, "from_state": effect.get("state")}, state="abandoned")
+        if changed or not any(r.get("event") == "abandon-effect" and r.get("dispatch_id") == dispatch_id
+                              and r.get("effect_id") in (effect_id, None) for r in led):  # an interrupted call still gets its row
+            now = _now()
+            _append_unlocked(run, {"event": "abandon-effect", "ts": now, "ledger_schema": LEDGER_V2, "event_id": uuid.uuid4().hex,
+                                   "event_seq": max(r.get("event_seq", 0) for r in led) + 1, "observed_at": now,
+                                   "dispatch_id": dispatch_id, **({"effect_id": effect_id} if effect_id else {}),
+                                   "reason": stamp["reason"], "actor": stamp["actor"]}, authority)
+        return {"status": "ABANDONED" if changed else "ALREADY_ABANDONED", "dispatch_id": dispatch_id,
+                "effect_id": effect_id, "reservation_state": reservation.get("state"),
+                "note": "abandoned is not a receipt: the attempt is never resent and none of its results is adopted"}
+
+
 def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: str | None = None) -> dict:
     """Settle a reserved effect; send uncertainty remains blocking until a receipt reconciles it.
 
@@ -1231,18 +1311,20 @@ def reopen_closure(run: Path, *, reason: str) -> dict:
     """Leave CLOSING for ACTIVE when evidence legitimately changed after the fence went up (brake released, a seat
     settled, ...). History is never rewritten: the abandoned attempt is appended to `closure_attempts`, the generation
     moves on so the old controller cannot finish, and the next closure needs a NEW snapshot and NEW reviews.
-    Refused once a receipt is prepared (`pending_closure`): that closure must be resumed, not abandoned."""
+    A prepared but uncommitted receipt (`pending_closure`) is abandoned with the attempt and recorded in it (the file, if
+    written, stays on disk unregistered); a committed closure is CLOSED_INCOMPLETE, not CLOSING, and is never reopened."""
     if not reason.strip():
         raise ValueError("reopening a closure needs a written reason")
     with _ledger_lock(run, allow_closing=True) as authority:
         if authority.get("lifecycle") != "CLOSING":
             raise ValueError(f"only a CLOSING Goal can be reopened, not {authority.get('lifecycle', 'ACTIVE')}")
-        if authority.get("pending_closure"):
-            raise ValueError("a closure receipt is already prepared; resume that closure instead of reopening")
         generation = int(authority.get("generation", 0))
+        pending = authority.pop("pending_closure", None)
         authority.setdefault("closure_attempts", []).append(
             {"generation": generation, "started_at": authority.get("closing_started_at"),
-             "reopened_at": _now(), "reason": reason.strip()})
+             "reopened_at": _now(), "reason": reason.strip(),
+             **({"abandoned_pending_closure": {"path": pending.get("path"), "payload_sha256": pending.get("payload_sha256")}}
+                if isinstance(pending, dict) else {})})
         authority.pop("closing_started_at", None)
         authority.update(lifecycle="ACTIVE", generation=generation + 1)
         return {"status": "REOPENED", "lifecycle": "ACTIVE", "generation": generation + 1,
@@ -2975,7 +3057,7 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
     council = cwd / ".rsx" / "run" / "council"
     if not council.is_dir():
         return {"complete": False, "issues": ["Council owner directory missing"], "files": [],
-                "hard_pauses": [], "unsettled_dispatches": [], "legacy_unverified": [], "sha256": None,
+                "hard_pauses": [], "unsettled_dispatches": [], "legacy_unverified": [], "abandoned": [], "sha256": None,
                 "state_sha256": None}
     files, issues, pauses, unsettled, legacy = [], [], [], {}, []
     try:
@@ -2997,11 +3079,21 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
     except (OSError, ValueError, TypeError, AttributeError):
         issues.append("Goal authority state missing or unreadable")
         reservations = {}
-    reservation_states = {}
+    reservation_states, abandoned, gone = {}, [], set()
     for dispatch_id, reservation in reservations.items():
         if dispatch_id in allowed:
             continue
         reservation_states[dispatch_id] = reservation.get("state")
+        # the authority is the one source of truth: an operator-abandoned attempt is no longer unsettled in any owner view
+        if reservation.get("state") == "abandoned":
+            gone.add(dispatch_id)
+            abandoned.append({"dispatch_id": dispatch_id, **(reservation.get("abandoned") or {})})
+        for effect in reservation.get("supplements", []):
+            if effect.get("state") == "abandoned":
+                abandoned.append({"dispatch_id": dispatch_id, "effect_id": effect.get("effect_id"), **(effect.get("abandoned") or {})})
+        if any(e.get("state") == "abandoned" for e in reservation.get("supplements", [])) and not any(
+                e.get("state") in {"reserved", *_EFFECT_OPEN} for e in reservation.get("supplements", [])):
+            gone.add(dispatch_id)
         if reservation.get("state") not in _DISPATCH_TERMINAL:
             unsettled[f"reservation:{dispatch_id}"] = {"status": reservation.get("state"), "owner_log": "goal-authority"}
         for effect in reservation.get("supplements", []):
@@ -3039,7 +3131,7 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
                     if row.get("policy_run_id") != run_id:
                         continue
                     dispatch_id, status = row.get("dispatch_id"), row.get("status")
-                    if dispatch_id and dispatch_id not in allowed:
+                    if dispatch_id and dispatch_id not in allowed and dispatch_id not in gone:
                         if status in {"dispatch_start", "pending", "need_evidence"}:
                             unsettled[dispatch_id] = {"owner_log": path.name, "status": status}
                         else:
@@ -3051,7 +3143,7 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
                     continue
                 belongs = state.get("research_run") and Path(state["research_run"]).resolve() == run.resolve()
                 belongs = belongs or (state.get("request") or {}).get("change") == run.name
-                if (belongs and path.stem not in allowed
+                if (belongs and path.stem not in allowed and path.stem not in gone
                         and any(state.get(key) for key in ("ack_pending", "send_uncertain", "settlement_pending"))):
                     unsettled[f"web:{path.stem}"] = {"owner_log": path.name, "status": "external-effect-pending"}
         except (OSError, UnicodeError, ValueError, TypeError) as exc:
@@ -3060,10 +3152,13 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
     snapshot = {"files": sorted(files, key=lambda row: row["path"]), "issues": issues,
                 "hard_pauses": pauses, "unsettled_dispatches": unsettled}
     digest = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    abandoned.sort(key=lambda row: (row["dispatch_id"], str(row.get("effect_id"))))
     state = {"ledger_sha256": authority_ledger, "reservations": reservation_states, "issues": issues,
-             "hard_pauses": pauses, "unsettled": sorted(unsettled)}
+             "hard_pauses": pauses, "unsettled": sorted(unsettled),
+             **({"abandoned": [[row["dispatch_id"], row.get("effect_id")] for row in abandoned]} if abandoned else {})}
     state_digest = hashlib.sha256(json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"complete": not issues, **snapshot, "legacy_unverified": legacy, "sha256": digest, "state_sha256": state_digest}
+    return {"complete": not issues, **snapshot, "legacy_unverified": legacy, "abandoned": abandoned,
+            "sha256": digest, "state_sha256": state_digest}
 
 
 def _canon_sha(obj) -> str:
@@ -3602,6 +3697,7 @@ def _closure_receipt(run: Path, cwd: Path, proof_path: Path, *, resume: bool = F
                "dependency_manifest": dependency_manifest,
                "review_event_count": sum(event_counts.values()), "resource_settlement": settlement,
                "owner_scan_sha256": owner_scan["sha256"], "owner_scan": owner_scan["files"],
+               "abandoned_unverified": owner_scan["abandoned"],  # operator-abandoned attempts: never verified, the batch closed incomplete
                "review_receipts": review_rows, "review_diversity": _diversity(review_rows),
                "input_set_sha256": _canon_sha({"proof": proof_sha, "snapshot": snapshot_sha,
                                                "reviews": [[row["sha256"], row["report_sha256"]] for row in review_rows]}),
@@ -9236,6 +9332,12 @@ def main(argv: list[str] | None = None) -> int:
     run_arg(p)
     p.add_argument("--cwd", type=Path)
     p.add_argument("--reason", required=True, help="為何放棄這次關帳嘗試（寫進 closure_attempts）")
+    p = sub.add_parser("abandon-effect", help="操作者授權：放棄一次無法證明有沒有送達的派發／補證嘗試（永不重送、不採用其結果、不放行任何審查）")
+    run_arg(p)
+    p.add_argument("--dispatch-id", required=True)
+    p.add_argument("--effect-id", help="只放棄這個補證嘗試；省略＝放棄整個派發與其未完成的補證")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--actor", required=True)
     p = sub.add_parser("restore-evidence", help="從 CAS 或固定 Git blob 還原精確 bytes 至新路徑，不改原始證據／帳本")
     run_arg(p)
     p.add_argument("--cwd", required=True, type=Path, help="Git repository root for an optional pinned blob lookup")
@@ -9626,8 +9728,8 @@ def main(argv: list[str] | None = None) -> int:
                         print("[v2 start 暫不准入] " + "；".join(blockers), file=sys.stderr)
                         return 2
                     ns.run.mkdir(parents=True, exist_ok=True)
-                    _append_unlocked(ns.run, rec, authority)
-                    authority["lifecycle"] = "ACTIVE"  # hand-over only once the successor start is on disk
+                    _append_unlocked(ns.run, rec, authority, post={"lifecycle": "ACTIVE"} if successor else None)
+                    authority["lifecycle"] = "ACTIVE"  # hand-over only once the successor start is on disk (recovery replays it)
             except (OSError, ValueError) as e:
                 print(f"[v2 start 拒絕] 帳本／artifact 讀取或互斥失敗：{e}", file=sys.stderr)
                 return 2
@@ -9833,6 +9935,14 @@ def main(argv: list[str] | None = None) -> int:
             code = 0
         except (OSError, ValueError) as exc:
             result, code = {"status": "NOT_REOPENED", "reason": str(exc)}, 2
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return code
+    if ns.cmd == "abandon-effect":
+        try:
+            result = abandon_effect(ns.run, dispatch_id=ns.dispatch_id, effect_id=ns.effect_id, reason=ns.reason, actor=ns.actor)
+            code = 0
+        except (OSError, ValueError) as exc:
+            result, code = {"status": "NOT_ABANDONED", "reason": str(exc)}, 2
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return code
     if ns.cmd == "restore-evidence":

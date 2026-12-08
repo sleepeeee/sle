@@ -689,6 +689,8 @@ def _settle_if_attributable(state: dict) -> str | None:
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
+    if core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
+        return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
         why_receipt = core.flush_pending_receipt(state)
         _save(cwd, state)
@@ -708,7 +710,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         return {**(state.get("final") or {}), "outcome": "DUPLICATE", "reason": "already_finalized"}, 0
     if getattr(a, "give_up", False):  # 只終結仍開著的派發（含停在 NEED_EVIDENCE 的當前世代）
         state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
-        state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller"}
+        state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller",
+                          **({"operator_hint": core.ABANDON_HINT} if state.get("research_run") else {})}
         if why_pending := _settle_if_attributable(state):  # 與 _finalize 同一條規則：沒觀察到可歸屬的回覆就維持 pending
             state["final"]["goal_settlement_pending"] = why_pending
         state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="incomplete",
@@ -884,6 +887,8 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
     reply_hash = last_reply.get("sha256") if isinstance(last_reply, dict) else last_reply
     if outcome != "COMPLETE" and (why_pending := _settle_if_attributable(state)):
         result["goal_settlement_pending"] = why_pending
+    if state.get("research_run") and outcome in ("INCOMPLETE", "INVALID"):
+        result["operator_hint"] = core.ABANDON_HINT
     state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
          reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
          phase=state["expected_phase"], elapsed_s=max(0, time.time()-datetime.fromisoformat(state["started"]).timestamp()),

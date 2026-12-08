@@ -203,7 +203,8 @@ _PRESEND_ERROR = re.compile(r"^(submit_not_enabled|bridge_not_found)$")
 def _presend(res: dict) -> bool:
     """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達。"""
     status, err = res.get("status"), str(res.get("error", ""))
-    return status in ("human_input", "selector_missing") or (status == "error" and (
+    # handoff（登入／驗證）：send 模式只在 chatgpt_page.mjs 開頁 gate 發出，早於任何輸入與送出（真瀏覽器注入 D1 實測）
+    return status in ("human_input", "selector_missing", "handoff") or (status == "error" and (
         bool(_PRESEND_ERROR.match(err)) or (bool(re.match(r"http_(429|5\d\d)", err)) and not res.get("conv_url"))))
 
 
@@ -735,6 +736,8 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
     """
     if outcome not in ("COMPLETE", "INVALID"):  # 補證後才中斷／用盡／放棄：已完成的 component 不丟（INVALID 不保留任何 component）
         extra = {**retained_info(st), **(extra or {})}
+    if st.get("research_run") and outcome in ("INCOMPLETE", "INVALID"):
+        extra = {**(extra or {}), "operator_hint": _web_core.ABANDON_HINT}
     cross = st["expected_phase"] == "cross_review"
     log_status = ("cross_review_ok" if status == "ok" else "cross_review_failed") if cross else status
     model = ((resp or {}).get("reviewer") or {}).get("model") or ""
@@ -1389,6 +1392,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
     recovery_action_id = getattr(a, "recovery_action_id", None)
+    if _web_core.research_abandoned(st):  # operator-abandoned in the Goal authority: terminal, never touched again
+        return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0
     if st.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
         why_receipt = _web_core.flush_pending_receipt(st)
         save_state(cwd, st)

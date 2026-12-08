@@ -432,6 +432,27 @@ def receipt_research_supplement(state: dict, supplement: dict | None, provider: 
     return flush_pending_receipt(state)
 
 
+ABANDON_HINT = ("研究批次 reservation 或補證嘗試無法再結清時，由操作者授權收掉："
+                "check_goal_ledger.py abandon-effect --run <run> --dispatch-id <id> [--effect-id <id>] --reason <原因> --actor <誰>"
+                "（不重送、不採用其結果、不放行任何審查）")
+
+
+def research_abandoned(state: dict, effect_id: str | None = None) -> bool:
+    """Did the Goal authority abandon this dispatch (or just this supplement attempt)? The authority is the only truth."""
+    if not state.get("research_run"):
+        return False
+    import check_goal_ledger as ledger
+    try:
+        with ledger._ledger_lock(Path(state["research_run"]).resolve(), allow_closing=True) as authority:
+            reservation = authority.get("reservations", {}).get(state["request"]["dispatch_id"]) or {}
+            if effect_id:
+                return any(e.get("effect_id") == effect_id and e.get("state") == "abandoned"
+                           for e in reservation.get("supplements", []))
+            return reservation.get("state") == "abandoned"
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 def flush_pending_receipt(state: dict) -> str | None:
     """Idempotently push a persisted receipt to the Goal authority; returns an error text while it is still pending."""
     pending = state.get("pending_receipt")
@@ -442,6 +463,9 @@ def flush_pending_receipt(state: dict) -> str | None:
                                  "receipt_verified",
                                  receipt={key: pending[key] for key in ("supplement_id", "reply_sha256", "provider", "dispatch_id")})
     except (OSError, ValueError, KeyError) as exc:
+        if research_abandoned(state) or research_abandoned(state, pending.get("supplement_id")):
+            state["pending_receipt"] = None  # abandoned is final: a late reply never back-fills a receipt
+            return None
         return str(exc)
     state["pending_receipt"] = None
     return None

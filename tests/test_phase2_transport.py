@@ -572,3 +572,12 @@ def test_F9_check_web_supplement_skips_only_the_exposure_scan(tmp_path, monkeypa
     assert hard == [1] and scanned == []
     direct_seat.check_web_supplement(w.cwd, w.run, state, {}, "m")
     assert hard == [1, 1] and scanned == [1]
+
+
+def test_D1_presend_covers_login_challenge_handoff_but_not_post_click_results():
+    # 真瀏覽器注入：handoff 只在開頁 gate 發出（早於輸入與送出）→ 可證明沒送出；點擊後的結果仍視同可能已送達。
+    assert gpt._presend({"status": "handoff", "error": "challenge"})
+    assert gpt._presend({"status": "handoff", "error": "login"})
+    assert not gpt._presend({"status": "error", "error": "sent_message_not_confirmed", "conv_url": CONV})
+    assert not gpt._presend({"status": "sent", "conv_url": CONV})
+    assert not gpt._presend({"status": "error", "error": "timeout"})
