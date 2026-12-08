@@ -52,8 +52,9 @@ def main(src, dst):
                     d = json.loads(line)
                 except ValueError:
                     continue
-                if d.get("type") in ("assistant", "user", "result"):
-                    ev.append(d)
+                keep_sys = d.get("type") == "system" and d.get("subtype") in ("task_started", "task_notification")
+                if d.get("type") in ("assistant", "user", "result") or keep_sys:
+                    ev.append(d)  # task_started／task_notification 保留：子代理的信封（prompt）與回程（summary）在這裡
         text = "\n".join(json.dumps(e, ensure_ascii=False) for e in ev)
         (dst / f.name).write_text(scrub(text) + "\n", encoding="utf-8")
         st = classify(None if False else 0, raw)  # 真實 CLI 退出碼在 _status 檔，下面覆寫
