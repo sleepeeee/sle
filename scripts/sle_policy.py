@@ -534,7 +534,8 @@ def read_lock(lp: Path) -> dict:
     if d.get("run_id") != lp.stem or not isinstance(d.get("sources"), dict) or not isinstance(d.get("provenance"), dict):
         raise PolicyError(f"鎖檔 {lp} 的 run_id／sources／provenance 與檔案不符或缺漏：拒絕採用")
     if want == d.get("sha"):
-        pol = d["policy"] = migrate_data(pol, lp)  # sha 驗原文；驗完才丟已移除的舊鍵，舊版鎖仍可 --reuse
+        # 回傳的 sha 對應鎖檔原文（遷移前），用來證明鎖沒被改；生效政策是原文丟掉已移除舊鍵後的結果
+        pol = d["policy"] = migrate_data(pol, lp)  # 舊版鎖仍可 --reuse
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
     d["locked"] = True
