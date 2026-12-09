@@ -575,7 +575,7 @@ def check(root: Path | str) -> list[str]:
     entries = {f"{k}:{p.relative_to(root).as_posix()}": _read_entry(root, k, p) for c, _s, k, p in snap}
     texts = render(root, entries, sources, snap)
     return [OUT[c].name + ("" if _owned(root / OUT[c]) else "（非 SLE 管理：移走或改名後才會由 SLE 生成）")
-            for c, t in texts.items() if not _owned(root / OUT[c]) or _text(root / OUT[c]) != t]
+            for c, t in texts.items() if not _owned(root / OUT[c]) or _text(root / OUT[c], -1) != t]  # 讀整檔：大專案目錄超過預設 20 萬字
 
 
 # ---------- 檢索 ----------
@@ -730,6 +730,15 @@ def _self_check() -> int:
         t("資料夾子檔過敏感檔名過濾", "憑證外洩標題" not in _doc_title(pk, r) and _doc_title(pk, r) == "公開標題")
         # 卡號貼著中文
         t("卡號貼著中文也直查得到", any("F-001" in h for h in query(r, "查F001")) and any("F-001" in h for h in query(r, "看一下F-001")))
+        # 目錄超過 20 萬字：check 仍要讀整檔比對
+        for i in range(2600):
+            (r / ".rsx" / "findings" / f"F-9{i:04d}.md").write_text(
+                f"---\nid: F-9{i:04d}\nstatus: ok\ntitle: 大型目錄壓力測試第{i}號，標題故意寫長一點好讓整份目錄超過二十萬字的上限\n---\n", encoding="utf-8")
+        ensure(r)
+        t("大目錄（>20 萬字）check 不誤報", len((r / OUT["index"]).read_text(encoding="utf-8")) > 200_000 and check(r) == [])
+        for i in range(2600):
+            (r / ".rsx" / "findings" / f"F-9{i:04d}.md").unlink()
+        ensure(r)
         # 搶鎖：殘留的鎖檔（沒人持有）可直接取得；持有期間另外 8 個搶都失敗；釋放後可再取得
         lk = r / RUN / "race.lock"
         lk.write_text("old", encoding="utf-8")
