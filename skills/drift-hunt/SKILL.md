@@ -26,7 +26,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
    清單記錄目錄、空目錄與其他檔案的 `path`、`type`、`bytes`、`mtime_ns`，含連結的 `target` 或 `target_error`。連結及重解析點只列本身，**不得展開其目標**。席位可以看 `run/council`、`run/tmp` 的 metadata，**不得開啟其內容**。唯一定版清單完整寫入才公開，生成失敗時不派工。
 
-   派發單成形長這樣（每個根用 council.py 的 `--scan-root` 逐條宣告（可重複；下方 prompt 內的 `SCAN_ROOTS：` 行只是說明、不再解析）；白名單正本在 plugin 內，不列進席位就讀不到、只能回 `incomplete-verification`）：
+   派發單成形長這樣（讀取範圍用 `--scan-root` 傳，見 council.md「派發閘門」；下方 `SCAN_ROOTS：` 行只是說明；plugin 根目錄也要列進去，白名單正本在那裡，不列席位就讀不到、只能回 `incomplete-verification`）：
 
    ```
    SCAN_ROOTS：C:/some/project
@@ -36,7 +36,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
    .rsx/ 完整機械清單（原始 metadata、未摘要）：C:/some/project/.rsx/run/review/<本輪唯一檔名>.jsonl
    清單中的 run/council、run/tmp 只看檔名與 metadata，不得開啟內容；必要證據不可讀時回 incomplete-verification。
    ```
-2. 用 `council.py` 派掃描臂，照 [council.md](../about/references/council.md)「派發卡」：先判斷難度再帶 `--difficulty easy|normal|hard`（準則與 gemini 撞額度牆的處置只在 council.md，不要因此改派子代理；後備退到 claude 家族＝同源席位，回報須標明，Codex 開車時為雙席同源）；每次 drift-hunt 均帶 `--command drift_hunt` 和 `--policy-host <目前宿主>`（研究 goal 接收模式另見 `sle:research-run`）。監看與故障分診看 [council-triage.md](../about/references/council-triage.md)。跑的期間看 live log，log 暫時不長不代表掛了，等 council 自己結束。
+2. 用 `council.py` 派掃描臂，照 [council.md](../about/references/council.md)「派發卡」：先判斷難度再帶 `--difficulty easy|normal|hard`（準則與撞額度牆的處置、同源揭露只在 council.md，不要因此改派子代理）；每次 drift-hunt 均帶 `--command drift_hunt` 和 `--policy-host <目前宿主>`（研究 goal 接收模式另見 `sle:research-run`）。監看與故障分診看 [council-triage.md](../about/references/council-triage.md)。跑的期間看 live log，log 暫時不長不代表掛了，等 council 自己結束。
    本輪政策鎖：被 plan／ship 呼叫時沿用它們那輪的 run-id；獨立呼叫的 run-id 用 `<change>-drift-<序>`，鎖與 `dispatch-plan` 照派發卡，之後 `council.py`／`web_seat.py` 都帶同一個 `--policy-run-id`。
    網頁席位依 `dispatch-plan` 的 `web` 派（形態通常是 `drift_hunt`，plan／ship 階段由政策決定是否併入 `review+drift_hunt`）：`web_seat.py <seat> dispatch --policy-stage <階段> --policy-host <目前宿主> --policy-run-id <本輪 run-id> --command drift_hunt --inventory-file <本輪清單>`，流程與降級只在 [council.md](../about/references/council.md)「網頁席位」一節；同一變更的後續輪可帶 `--continue-from`（延續審查，非盲審，須標明；見 council.md）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級、契約）以它回程的 `strategic_findings`／`findings` 為線索，**重大漂移必須納入 review 裁決**，不因 drift-hunt 本身不擋放行就忽略。
 3. 核實後照 [`templates/drift-hunt.md`](../../templates/drift-hunt.md) 落檔 `.rsx/drift-hunts/<change>.md`（獨立呼叫用 `adhoc-<YYYYMMDD-HHMM>.md`），重跑用 `<change>-2.md`、`-3.md`。

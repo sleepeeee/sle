@@ -16,7 +16,7 @@ goal 範圍內的事都走 SLE 既有入口，不另起爐灶：
 
 - 改 repo 的程式、腳本、設定 → `/sle:plan` 建或續 change → `/sle:ship`，不手刻 change；goal 禁止改程式就關閉需要改程式的那條路線（硬停，見 [autonomy.md](../../about/references/autonomy.md)），記「需使用者拍板」與理由，改走不需改程式的路線，該題仍未完成。
 - 實驗 → `/sle:exp` 開卡；只在對話裡跑一次不算證據。文獻 `/sle:lit`、查故障 `/sle:debug`、出圖 `/sle:fig`、卡住換方向 `/sle:muse`。
-- 昂貴計算：觸發條件與關卡的唯一定義在 `~/.agent-rules/shared/costly-run-preflight.md`（不存在時用 `/sle:exp` 的 [preflight-fallback.md](../../exp/references/preflight-fallback.md)），照該檔辦，先導證據寫進 log；goal 授權的簽核語句只在 goal 本文寫一次（見 `sle:research-goal`），這裡不重述。開跑條件：先導落在「明顯過」且之後沒改設定與判定程式（為速度改了就重跑先導、以新結果為準；改後的工作或參數超出單上所列就算單外）。單外、或先導落在中間／不過的不開跑，關閉該路線並附先導原始結論行，改走其他路線（同題或他題），該題仍未完成。在本對話直接做時照 plan→ship 的開跑閘門。
+- 昂貴計算：觸發條件、關卡與簽核只看 [exp](../../exp/SKILL.md)「可偵測性」及其正本（備援 [preflight-fallback.md](../../exp/references/preflight-fallback.md)），先導證據寫進 log；goal 授權的簽核語句只在 goal 本文寫一次（見 `sle:research-goal`）。開跑條件：先導落在「明顯過」且之後沒改設定與判定程式（為速度改了就重跑先導、以新結果為準；改後的工作或參數超出單上所列就算單外）。單外、或先導落在中間／不過的不開跑，關閉該路線並附先導原始結論行，改走其他路線（同題或他題），該題仍未完成。在本對話直接做時照 plan→ship 的開跑閘門。
 
 ## RAG 與圖譜票根
 

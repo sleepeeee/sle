@@ -2,7 +2,7 @@
 
 出門找別人做過沒有，雜訊留在子代理，主 context 只進結論。主代理幾個工具呼叫就能做完的單點查證自己做（那是換掉委派方式，不是省掉外部查證）。
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝explore 的 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
+> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../../about/references/council.md)「派發卡」第 8 點）。
 
 ## 角色與選法
 
@@ -22,7 +22,7 @@
 
 ## 信封
 
-派之前填六欄：問題｜why-now｜決策準則｜已知（本機已盤過、不要重找）｜授權邊界｜來源版本。`問題` 或 `決策準則` 空白不要派（角色會回 `INVALID_BRIEF`），先補或問使用者。
+信封六欄、`INVALID_BRIEF` 條件與回程格式以 `agents/<role>.md` 為準；`問題` 或 `決策準則` 空白不要派，先補或問使用者。
 
 ## 宿主可用性
 
@@ -33,7 +33,7 @@
 
 ## 回程怎麼用
 
-- 回程格式：結論｜證據（出處＋版本／日期）｜實際用的工具與通道｜失效通道｜限制｜影響哪個決定。失效通道與限制要原樣帶進 explore 出口，不丟。
+- 回程的失效通道與限制要原樣帶進 explore 出口，不丟。
 - 回程是線索，**不計入任何 Council 席位**；muse／review／drift-hunt 只經 council.py／direct seat。
 - **fallback 不繼承 tools 限制**：通用子代理只拿到角色本文，沒有 `falsifier` 的 `Read, Glob, Grep` 白名單；本文寫「不能寫檔」只是紀律。任務要求硬唯讀時，只用 Claude 原生 `sle:falsifier`；其他宿主由主代理在信封寫明禁止寫檔；`git status` 只當變更觀測、不是寫入隔離證明，探索出口一律標「唯讀未由工具保證」。
 - 唯讀是工作紀律：`prior-art`、`lit-scout`、`knowledge` 有 Bash，技術上能寫檔（`knowledge` 只擋 Write／Edit／NotebookEdit）；只有 `falsifier` 是 tools 硬唯讀。若要派會寫入的子代理，必須分到互不重疊的路徑或序列化。

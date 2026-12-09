@@ -36,13 +36,13 @@ sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一
 | `BACKLOG.md` | 待辦追蹤 SSOT（5 區，srsx 相容），角色是**索引** | 按需讀；`/sle:plan` 開場必讀，所以一格必須短 | ship parking + 使用者自己編 | 待辦三區 >30 列＝黃牌（照常寫回，把最舊 10 列攤給使用者看）；單格 >200 bytes＝紅牌，出口是拆明細檔、不是叫執行者刪內容；`Done`／`Closed-candidate` >30 列時，無明細關聯的列可自動搬 `log*.md` 並留佔位列；有明細或引用時保留原列與檔案、輸出 SKIP 等人工確認，不保證自動收斂；不同資料列的 ID 映射到同一明細檔、其他列引用同一檔，或目標明細已存在而歸屬無法確認時保留並提示，避免混寫 |
 | `notes/backlog/<ID>.md` | 一條待辦的全文明細 | **一次只開一個**，要明細才開 | 從 BACKLOG 那一格溢出 | 單檔 >30,000 bytes 且索引引用明確時，在 `notes/archive/backlog/` 建立逐 byte 相同的獨立快照並更新索引；原路徑保留作外部連結相容入口。活檔仍受整檔 Read guard 保護；引用不明或快照權限無法驗證時保留原狀並輸出 SKIP |
 
-`status.md` 內含 MISSION 與 TACTICAL 兩個 marker 區：ship 收尾不洗 MISSION、只覆寫 TACTICAL。覆寫前該內容要能在 `log*.md` 裡 grep 到，否則先補再刪（這是刪除安全閘，不是客套）。
+`status.md` 內含 MISSION 與 TACTICAL 兩個 marker 區：ship 收尾不洗 MISSION、只覆寫 TACTICAL。四個 marker（`<!-- MISSION_START -->`／`<!-- MISSION_END -->`／`<!-- TACTICAL_START -->`／`<!-- TACTICAL_END -->`）必須各出現一次、順序固定、不在 code fence 內，任一不滿足 fail loud 不寫回；TACTICAL 內容要自足（引用的問題、結論、待辦、警告寫全文，超長落 `findings/` 或 `backlog/<ID>.md`，此處只留一句話＋連結）。覆寫前該內容要能在 `log*.md` 裡 grep 到（含所有月檔：`grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`），查不到先補進 log 再刪、驗證不過就不刪（這是刪除安全閘，不是客套）。
 
 **讀取規則（索引→明細）**：`BACKLOG.md` 主檔只放一行式索引，一格一句話；細節寫進 `notes/backlog/<來源 ID>.md`，原列留 `[<ID>.md](backlog/<ID>.md)`。超過 30,000 bytes 的明細會在 `archive/backlog/` 留完整獨立快照，索引改指快照，舊路徑保留相容外部連結；兩份內容獨立，修改舊路徑不會改動快照。查歷史一律 `grep -rn --include="log*.md" "<關鍵字>" .rsx/notes` 跨所有月檔——只查 `log.md` 會漏掉月檔，把做過的事重做一遍。
 
 **職責分界**：歷史問 `log*.md`、待辦問 `BACKLOG.md`（它的明細問 `notes/backlog/`），其他不要來 status 攬。
 
-**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前兩處。
+**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前兩處。有 `AUTO` 項目就執行 `--fix-notes` 並重驗（避免 `Done`／明細封存只報不做）；非零 exit 不得繼續寫回 status／BACKLOG。**黃牌清單（哪區逾 30 列、最舊 10 列）SHALL 原帖在使用者可見的輸出裡**：上限靠攤出來才有效，默默跳過等於沒有。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替；寫 `log*.md` 一律用該腳本 prepend（`cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md`），不 Read 整檔再拼接寫回（大檔會被截斷、尾部歷史被靜默抹掉）。
 
 ## 與 SRSX 的已知分歧
 

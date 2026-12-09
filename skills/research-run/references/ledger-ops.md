@@ -4,7 +4,7 @@
 
 - drift-hunt 的臂要帶 `--command drift_hunt`，muse 帶 `--command muse`，review 用預設；其他 command 名不算。每個臂都加 `--change <帳本目錄名>`（goal 名＝`.rsx/run/<goal 名>/`；帳本靠它確定歸屬，同對話多個 goal、對話恢復都不會混帳；新帳本遇到既沒 change 也沒對話標記的派發會直接略過、不算席位）和 `--difficulty easy|normal|hard`：先判斷難度再派（準則與額度政策見 [council.md](../../about/references/council.md)「選難度」）。
 - 逐關、逐席位檢查（派發先後、平行派發都不影響；**不逐題**，報告有沒有寫題號也不影響計數）：以本輪**第一次** `freeze` 登記的時間為界——第一關的 muse、review、drift-hunt 要有兩席在該次凍結前**完成**（派得再早，沒回來就處置不了）；第二關的結論 review 要有兩席派在該次凍結**之後**；收尾 drift-hunt 要有兩席派在第二關結論 review 兩席都完成後（第一次終驗前就湊齊兩席時，終驗後補派的 delta review 不推遲這個時點；終驗前只有一席，事後補的那席也算，收尾 drift-hunt 要在它之後重跑，否則該關判席位不足）；終驗要有登記、晚於所有 review 與 drift-hunt 的完成，終驗後交付檔不得再改。每一次 `freeze` 與 `final-check` 登記、每一關派了哪些席位、每席實際跑的模型名，都由帳本逐行列出，要查涵蓋範圍就看那份清單。
-- 席位＝臂；一臂掛掉時登記過的補位算那個臂。
+- 席位＝臂；一臂掛掉時登記過的補位算那個臂。**計數單位**：v1 帳的席位名取自 council log 的**檔名**（`log.<arm>.jsonl` 的 `<arm>`），計數走 set，同名派一百次仍只算一席，補位要與**同名**的失敗紀錄配對才算那個臂；子代理不寫 council log，v1 帳不計席（v2 帳的子代理與 Web 席走 direct seat，見 [direct-seat-v2.md](direct-seat-v2.md)）。湊不齊照實報，MUST NOT 以重派、多派或補位宣稱兩席。本機可取的席位名要實查：`ls <cwd>/.rsx/run/council/log.*.jsonl`，逐檔 `grep -c '"change": "<run 目錄名>"'`；可用席位名不足兩個時各關 2 席不可達，屬環境事實、補派解不了。
 - 各席 verdict 以該席報告原文為準，結果區塊照原值寫，不自己改寫。
 - council.py 的讀取範圍只吃 `--scan-root <絕對目錄>`（可重複，review／drift_hunt 必給）；prompt 內的 `SCAN_ROOTS` 文字不再被解析。被擋下的指紋與處置以 [council.md](../../about/references/council.md)「派發閘門」為正本，本檔不重抄。
 - 開工第一件事：`python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py start --run <cwd>/.rsx/run/<goal 名>`（壓縮或恢復後重跑不會重設起點；沒 start 就 freeze 會被拒；範圍型題後續批次的目錄見「範圍型題」第 1 點）。`--questions <題數>` 是可選的人讀備註，帳本不對它做任何判定，要查哪一關派了哪些席位就看帳本列出的清單。

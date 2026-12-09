@@ -7,7 +7,7 @@ description: user 想在專案啟用 SLE 時可主動建議 — 初始化 .rsx/ 
 
 在還沒有 `.rsx/` 的專案一鍵建好知識與狀態的骨架，產出符合「sle↔srsx 交換契約 v0.1」，全自帶、不依賴 srsx。已有 `.rsx/sle.lock` 則跳過（除非 `--force`）。
 
-> `${CLAUDE_PLUGIN_ROOT}` 若以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層；先組出絕對路徑再執行，不把含未替換變數的命令原樣丟進 shell。
+> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
 
 ## 怎麼做
 

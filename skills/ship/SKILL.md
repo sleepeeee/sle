@@ -7,7 +7,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 照 `/sle:plan` 的待辦清單把東西做出來，請別的模型看成品、驗格式，然後歸檔並記下學到的東西，下次找得到。plan 已交接，使用者不需再次確認（例外：change 裡有要簽的那種計算時，第 4 步後要使用者點頭才開跑）。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先 `/sle:init`。
 
-> **Git 動作一律先問政策**：commit／push／archive 前跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action <commit|push|archive> --cwd <cwd>`（審查快照推送加 `--purpose snapshot`；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。
+> **Git 動作一律先問政策**：commit／push／archive 前跑 `sle_policy.py git-check`（旗標與 `--purpose` 見 [policy.md](../about/references/policy.md)；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。
 
 輪數與上限用完的出口見 [policy.md](../about/references/policy.md)「審查輪數的唯一語意」；沒有走 plan 的可逆小修不必跑本流程。
 
@@ -15,9 +15,9 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 1. **別的模型看過才算做完。** 自己讀自己剛寫的程式，抓不到自己當初想錯的那個點；第 2、3 步不能默默略過，真判斷不適用就明說哪步、為什麼，讓使用者決定。
 2. **放行看 review，drift-hunt 只提供資訊。**
-3. **花錢不在 ship 自己決定。** 正式開跑只有要簽的那種計算（定義見 `~/.agent-rules/shared/costly-run-preflight.md`）要使用者明確點頭；免簽的那種把先導原文寫進 log 即放行。先導不合格不為過關重跑。
+3. **花錢不在 ship 自己決定。** 要簽的那種計算要使用者明確點頭、免簽的把先導原文寫進 log 即放行（定義見 [exp](../exp/SKILL.md)「可偵測性」）。先導不合格不為過關重跑。
 4. **歸檔同時留下下次找得到的東西。** 達門檻的教訓寫卡、status.md 寫到新視窗只讀它就能接手、commit 訊息誠實。
-5. **不確定或不可逆就停。** 假設可能本身就錯：依模式回 `/sle:explore`（autonomous 且授權涵蓋該方向才可，並以 AI-PROXY 記下；其餘 PAUSE，規則見 [autonomy.md](../about/references/autonomy.md)）；後果涉及權限、秘密、資料破壞、對外契約、金錢或外部系統副作用、資安漏洞，列證據交給使用者，不自己硬闖；plan 已列、實際改動沒升級為安全類的同一已知風險照第 2 步記錄後繼續。
+5. **不確定或不可逆就停。** 假設可能本身就錯：依模式回 `/sle:explore`（[autonomy.md](../about/references/autonomy.md)「回 explore 的邊」）；後果屬 plan「收斂時的風險分流」`PAUSE` 清單的，列證據交給使用者，不自己硬闖；plan 已列、實際改動沒升級為安全類的同一已知風險照第 2 步記錄後繼續。
 
 | # | 步驟 | 完成條件 |
 |---|---|---|
@@ -29,7 +29,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 6 | **產出捕捉 + commit** | 先跑 notes 驗證器，Finding/ADR/REF、status.md、`log*.md` 寫完再 commit；commit／push 依 `git-check` 政策，落點照第 6 步檢查 |
 | 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
+> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
 
 ## 1. 實作
 
@@ -41,7 +41,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 **多檔一致**（版本號、描述、README、模板）動手前先列完整清單。**訓練／評估／數值實驗**走 `/sle:exp`。
 
-**本步不花錢**：explore 在授權內做過的 probe 結果只當候選輸入，不重跑、也不當放行證據。正式開跑閘門 task 與標「閘門後」的 task 一律不做（executor 與 `/sle:exp` 路徑同），只做建置與先導。入口檢查（讀先導判定值、不合格拒跑）屬建置，寫好並拿不合格判定檔實測一次拒跑；先導跑完後，由主代理把起跑單六題與先導原文填進 change 目錄的起跑單檔。
+**本步不花錢**：explore 在授權內做過的 probe 結果只當候選輸入，不重跑、也不當放行證據。正式開跑閘門 task 與標「閘門後」的 task 一律不做（executor 與 `/sle:exp` 路徑同），只做建置與先導（入口檢查拒跑實測與起跑單填寫照 plan 第 2 步）。
 
 ## 2. 審實作
 
@@ -53,13 +53,13 @@ mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
 git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 turn_failed fail closed（把它列進 SCAN_ROOTS：／--cwd 才是派發前就整席 exit 3）
 ```
 
-列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
+列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不計輪（policy.md 輪數語意）；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan §4。
 
-**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship --host <claude|codex|gemini|agy> --run-id <同 id>` 的 `max_rounds`，預設 2；**先 `lock` 再跑 dispatch-plan**（之後 `council.py`／`web_seat.py` 都帶 `--policy-run-id <同 id>`），並依 `order`（政策讓網頁席位合併派發時，`review+drift_hunt` 會早於第 3 步執行，需先備好 `.rsx` 機械清單）：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行；重審算在這兩輪內，兩輪用完後再改動只做測試與機械驗收、不再派實質審查）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘 `FAIL`、Critical/Major 先修能修的，修不掉的寫成已知風險（研究成果標 exploratory／未確認）後照常做第 3–4 步的機械驗收與交付，不開第三輪實質審查；只有涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ 只對受影響的操作 `PAUSE`，其餘照常。
+**輪數**：上限取自 `sle_policy.py dispatch-plan --stage ship` 的 `max_rounds`（run-id 用同一個，鎖與 `--policy-run-id` 照 [council.md](../about/references/council.md)「派發卡」；`order` 讓網頁席位合併派發時，`review+drift_hunt` 會早於第 3 步執行，需先備好 `.rsx` 機械清單）。第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為下一輪；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行；重審算在上限內，用完後再改動只做測試與機械驗收、不再派實質審查。全席 `PROCEED` 或輪數用完都不再問使用者，往下走。用完仍有 finding 時，歸檔前分流同 plan「收斂時的風險分流」：只剩 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文；實際改動已涉及安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘修不掉的寫成已知風險（研究成果標 exploratory／未確認）後照常做第 3–4 步，不再開實質審查；`PAUSE` 清單的事只停受影響的操作。
 
 ## 3. 漂移掃描
 
-跑 `/sle:drift-hunt` 找實際漂移（寫死的舊路徑、失效引用、新舊相容），重用第 2 步的 diff 暫存檔。第 2 步兩輪已用完時，drift-hunt 是連帶檢查不是新一輪：重大漂移由主代理裁決，能修就修並重跑測試，不再送 review；修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
+跑 `/sle:drift-hunt` 找實際漂移（寫死的舊路徑、失效引用、新舊相容），重用第 2 步的 diff 暫存檔。第 2 步輪數已用完時，drift-hunt 是連帶檢查不是新一輪：重大漂移由主代理裁決，能修就修並重跑測試，不再送 review；修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
 
 掃描觸及實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定為專案根 `experiments/`）的 `probe-<slug>/` 時，核實無未解的確認性宣稱或已完成升級，由 ship 主代理（不是 drift-hunt）寫回 `Reviewed: yes`；有未解宣稱就維持或補 `Reviewed: no` 並當成本步要處理的漂移。
 
@@ -67,63 +67,49 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 `openspec validate <change> --strict` 通過。openspec 不在或未配置 → 人工合規對齊。
 
-**正式開跑閘門**（change 有閘門 task 才做；起跑單正本 `~/.agent-rules/shared/costly-run-preflight.md`，不存在時用 `/sle:exp` 可偵測性段的備援）：本步通過後、第 5 步之前，
-- 這個閘門只在該檔判定為**要簽的那種計算**時存在：把起跑單（含先導原始結論行）連同第 2 步殘留的 finding 給使用者看，他明確回覆同意才開跑，原話記入起跑單檔；沉默與概括授權不算，沒點頭 → `PAUSE`，不進第 5 步。免簽的那種不打斷使用者：起跑單與先導原文寫進 log 即放行，直接進第 5 步。
-- 點頭後先記工作編號、排中途檢查才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task 再進第 5 步。恢復時先查起跑單已記的工作編號，不重送已送出的計算。
-- 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並呼叫異質雙臂裁決（**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度政策由 `council.py --difficulty` 自己套（見 council.md「選難度」），不必先查額度。見 `skills/about/references/council.md`）。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
+**正式開跑閘門**（change 有閘門 task 才做；起跑單與簽核定義見 [exp](../exp/SKILL.md)「可偵測性」及其引用的正本）：本步通過後、第 5 步之前，
+- 要簽的那種計算：把起跑單（含先導原始結論行）連同第 2 步殘留的 finding 給使用者看，**他明確回覆同意才開跑**，原話記入起跑單檔；沉默與概括授權不算，沒點頭 → `PAUSE`，不進第 5 步。免簽的那種不打斷使用者：起跑單與先導原文寫進 log 即放行，直接進第 5 步。
+- 開跑（點頭或免簽）後先記工作編號、排中途檢查才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task 再進第 5 步。恢復時先查起跑單已記的工作編號，不重送已送出的計算。
+- 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並呼叫異質雙臂裁決（先判斷難度再帶 `--difficulty`，準則見 council.md「選難度」）。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
 
 ## 5. 歸檔
 
-`opsx:sync`（套 spec delta）→ `opsx:archive`。（先 `git-check --action archive --gates-passed`；`allow:false` 就不歸檔。）
+`opsx:sync`（套 spec delta）→ `opsx:archive`（先照頂部 Git 規則跑 `git-check --action archive --gates-passed`）。
 
 歸檔前先 commit、再跑第 6 步的「commit 落點」檢查；不合格就不要歸檔。順序反了就會重演 F-042：spec 已標 Done、分發版卻停在舊內容，而失敗只表現在最後一行輸出上，沒有人擋得住。
 
 ## 6. 產出捕捉 + commit
 
 
-**覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：
-
-```bash
-python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>
-```
-
-紅牌不要你自己刪內容（那是資料遺失的開頭）：照它印出的出口跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --fix-notes <cwd>`；有 `AUTO` 項目也要跑此入口，完成 `Done`／明細封存，搬完重驗一次再寫回。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替。
+**覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
 
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」，普通完成摘要不入 Finding。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`；推翻原假設標 `status: disproved`，被取代的 ADR 標 `superseded`。寫卡門檻與卡型以 explore「知識錨定」為準。
 - **過程中寫的卡收尾判定**：`status: tentative` 的 Finding 依實測改 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了標 `deprecated`。已判定的不重寫。
 - **ADR / REF 兜底**：plan 階段沒記的架構級決策、實作中才學到的可重用知識，在這裡補（`templates/adr.md`、`templates/ref.md`）。ID 接該專案 `.rsx` 既有流水（max+1），不回填雙向 crossref。沒有符合門檻的發現就不寫檔。
 - **實驗彙整**（實驗目錄存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出死路清單（`failed`／`aborted`，或 `done` 但沒有 Finding 或 `next` 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`。結果落對話總結＋`log*.md`（含月檔）＋達門檻的 Finding，不另建檔、不改 EXP 卡的結果欄。
-- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（pipe table 一列；描述欄一句話 ≤200 bytes，寫不進一格代表它不是一列待辦、是要拆出去的明細 → 內容落 `notes/backlog/<來源 ID>.md`，原列留一句話＋`[<ID>.md](backlog/<ID>.md)`；該區 ≤30 列）。
-- **status.md**：切 MISSION 與 TACTICAL 段。四個 marker（`<!-- MISSION_START -->`／`<!-- MISSION_END -->`／`<!-- TACTICAL_START -->`／`<!-- TACTICAL_END -->`）必須各出現一次、順序固定、不在 code fence 內，任一不滿足就 fail loud 不寫回。MISSION 段原樣回寫（只有使用者這次定下或變更 milestone 才動），TACTICAL 段整段覆寫：整段 ≤2,000 bytes、只准三個 `###` 小節（現在在做什麼／進行中的 Changes／交接補充）、每節一行——多開一個 `###` 就是下次堆疊的開頭。內容要自足：引用的問題、結論、待辦、警告寫全文；超長全文落 `.rsx/findings/` 或 `notes/backlog/<ID>.md`，此處只留一句話＋連結。
-  **刪除是預期行為、不是資料遺失——前提是該內容能用 grep 在 `log*.md` 找到。** 所以覆寫前先逐條跑 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔，只查 `log.md` 會漏）；查得到的才刪，查不到的先補進 log 再刪，驗證不過就不要刪。
-- **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用腳本 prepend，不要 Read 整個 `log*.md`（含月檔）再拼接寫回（大檔會被工具截斷、尾部歷史被靜默抹掉）。跨月 rotate、單檔逾 200,000 bytes 切 `-pN`、逾 12 個月檔群移 `notes/archive/` 都由同一支腳本做（整群搬走、不刪），你不要自己搬：
-
-  ```bash
-  cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md
-  ```
-
-- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump。sle 自身在 `C:/sle` 跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，寫齊四份 version 與六處 description；pre-commit 會擋未升版的提交）。其他專案的版號同樣在 commit 當下讀 `git show HEAD:<manifest>` 再加 1，不沿用 plan 或實作時記下的號碼（他線可能已先用掉，2026-11-26 撞號實例）。
+- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（一格一句話；超長明細落 `notes/backlog/<來源 ID>.md`，格式與預算見 rsx-exchange.md）。
+- **status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
+- **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
+- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
 - **整合（sle 自身，有他線並行時）**：在工作 worktree 以 `SLE_RELEASE_DEFER=1` 提交內容，再從來源 repo 跑 `python scripts/release.py land --source <分支> [--review-pin <釘住檔>]`（動可分發檔時必填，旁路要 `--no-review-pin <理由>`）——版號由整合階段在 target 當下的舊值上 +1 並以 `update-ref` 帶舊值寫入，exit 3＝別線先到，rebase 後重跑。審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 釘住對象。單線作業沿用上一條 bump。
 - commit：只提交本 change 動到的明確路徑：`git add -- <路徑…> && git commit --only -m "sle ship: <change>" -- <路徑…>`。不用 `git add -A`：同 repo 其他對話的未審改動會一起被提交（2026-11-26 `a2417ee` 實例）。
-- **commit 落點**（commit 後必跑，結果要進出口那一句）：在剛 commit 的那個 repo 跑。先取分發分支的**實名**，再拿它去驗——不要寫死 `main`（本機預設可能叫 `master`）：
+- **commit 落點**（commit 後必跑，結果要進出口那一句）：先取分發分支的**實名**再驗，不要寫死 `main`（本機預設可能叫 `master`）：
 
   ```bash
-  git remote get-url origin                          # 空白輸出＋exit 2 = 純本地 repo，走下面「無遠端」那條
+  git remote get-url origin                          # 空白輸出＋exit 2 = 純本地 repo
   git symbolic-ref --short refs/remotes/origin/HEAD  # 例：origin/main → 分發分支就是 main
-  git rev-parse --verify origin/main                 # 印出 SHA = 本機知道遠端分支在哪（main 換成第二行取到的實名）
+  git rev-parse --verify origin/main                 # 印出 SHA = 本機知道遠端分支在哪（main 換成取到的實名）
   git merge-base --is-ancestor HEAD origin/main      # exit 0 = 遠端分發分支已拿到這次改動（同上換實名）
   ```
 
-  第四行 **exit 0 才算過**，不是 commit 成功就收工（F-042：曾有一次 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。exit 1 = 遠端還沒拿到（未合併或未推）；exit 128 = 那支 ref 不存在，走下面的降級條。第四行不要加 `&& echo ... || echo ...` 之類糖衣：尾部有 `||` 時 exit 恆為 0，判讀就廢了，而且 `&&`／`||` 在 Windows PowerShell 5.1 會直接 ParserError、整行不執行（ pwsh 7 與 Git Bash 才支援）。
-  它問的是「這次 commit 有沒有在**遠端那支** main 裡」，不是「我這個分支有沒有推上遠端」，所以一律綁 `origin/<分發分支>`，**不要用 `@{u}`**：`@{u}` 綁的是目前分支的 upstream，在 worktree 分支上施工再推同名遠端分支時它報 0，而遠端 main 仍是舊的（兩席審查各自實測重現）；`@{u}` 未加引號在 PowerShell 還會先被當成 hash literal 噴 ParserError，Codex／AGY 宿主預設就是 PowerShell。
-  拿不到綠燈的幾種狀況（exit 值與 fatal 訊息為實測）：
-  - 第一行空白輸出、exit 2（`error: No such remote 'origin'`）＝純本地 repo（治理 repo `C:/sle_speace` 就是這樣），後面三行必然全噴 fatal，**這不算失敗**；只驗在不在本機 main，出口照實寫「本 repo 無遠端」，不要拿別的 repo 的數字頂替。
-  - **有** origin，但第二行噴 `fatal: ref ... is not a symbolic ref`（exit 128）→ 依次改試 `origin/main`、`origin/master` 取實名；兩個都取不到就 fail loud，出口寫「取不到分發分支」，不憑印象猜一個名字。
-  - 有 origin 卻在第三行噴 `fatal: Needed a single revision`（exit 128）＝這分支从没推過或从没 fetch，**不是通過**；把上一條的「本 repo 無遠端」用在這裡就是不實聲明。
-  - 在 desktop app 的 worktree 分支上 ship 時第四行多半 exit 1 → 先走 app 的同步／合併流程把分支併回 main 再重驗，不自己硬 merge；重驗仍不過就 fail loud。detached HEAD 不影響這個檢查（`--is-ancestor` 比的是 commit，不是分支名）。
+  第四行 **exit 0 才算過**，不是 commit 成功就收工（F-042：曾有 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。第四行不要加 `&& echo … || echo …`（尾部 `||` 讓 exit 恆為 0，且 `&&`／`||` 在 Windows PowerShell 5.1 會 ParserError）；一律綁 `origin/<分發分支>`，不用 `@{u}`（在 worktree 分支上推同名遠端分支時它報 0，遠端 main 仍是舊的；未加引號在 PowerShell 還會先被當成 hash literal 噴 ParserError）。
+  拿不到綠燈時：
+  - 第一行空白輸出、exit 2＝純本地 repo（治理 repo `C:/sle_speace` 就是），後三行必然 fatal，**不算失敗**：只驗在不在本機 main，出口寫「本 repo 無遠端」，不拿別的 repo 的數字頂替。
+  - 有 origin 但第二行 `not a symbolic ref`（exit 128）→ 依次試 `origin/main`、`origin/master` 取實名；都取不到就 fail loud，出口寫「取不到分發分支」，不憑印象猜。
+  - 有 origin 卻在第三行 `Needed a single revision`（exit 128）＝這分支從沒推過或沒 fetch，**不是通過**，不得套用「本 repo 無遠端」。
+  - 第四行 exit 1＝遠端還沒拿到（未合併或未推）；desktop app 的 worktree 分支上多半如此 → 先走 app 的同步／合併流程併回 main 再重驗，不自己硬 merge，仍不過就 fail loud。exit 128＝ref 不存在，走上面的降級。detached HEAD 不影響（`--is-ancestor` 比的是 commit）。
 
-  要推的時候用 `git push origin HEAD:<分發分支>`（`git push -u origin HEAD` 只會推目前分支的同名遠端分支，不會更新遠端 main）。本 repo 沒有自動推送這回事（`.git/hooks/` 沒有 post-commit）。
-  這三行只證明 source 已進遠端的分發分支，**不等於「已發布」**：plugin 發布要看 `C:/sle/AGENTS.md` 的四宿主快取 hash 比對，沒做那段就不要在出口寫「已發布」。
+  推送用 `git push origin HEAD:<分發分支>`（`git push -u origin HEAD` 只推同名遠端分支，不更新遠端 main）；本 repo 沒有自動推送（`.git/hooks/` 沒有 post-commit）。這三行只證明 source 已進遠端分發分支，**不等於「已發布」**：發布要看 `C:/sle/AGENTS.md` 的四宿主快取 hash 比對，沒做就不要在出口寫「已發布」。
 
 ## 7. 兜底索引
 
