@@ -514,12 +514,9 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
     payload = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
     path = seat_dir / f"{source_event_id}.{a.kind}.{digest[:16]}.json"
-    try:
-        with path.open("xb") as output:
-            output.write(payload)
-    except FileExistsError:
-        if path.read_bytes() != payload:
-            raise SystemExit(f"既有席位憑據無法核對：{path}")
+    # same-directory temp -> verified -> atomic create-only; a half-written leftover of the old direct write is replaced (audited)
+    if not ledger._publish_replacing_torn(path, payload, seat_dir / "replaced-torn-artifacts.jsonl", ledger._unparseable_json_object):
+        raise SystemExit(f"既有席位憑據無法核對：{path}")
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 

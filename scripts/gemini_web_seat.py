@@ -571,6 +571,9 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                 "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     if transport_objects:
         prompt = core.transport_payload(transport_objects, f"transport://gemini-web/{a.dispatch_id}/request")
+    # 取送出權前先落盤 sending＋send_uncertain（同 ChatGPT）：只有 intent 能判確定沒送出；此後崩潰一律視同可能已送，status 不得收尾
+    state["send_state"], state["send_uncertain"] = "sending", True
+    _save(cwd, state)
     try:  # 預檢帳本前綴仍成立才發出唯一的初次送出權；凍結／終驗／收尾之後一律拒絕
         core.reserve_and_claim_dispatch(a.dispatch_id, "gemini-web", transport_objects)
     except (OSError, ValueError) as exc:
@@ -724,7 +727,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if state.get("finished"):  # 已終結的派發先於 --give-up：不得把已收妥的 COMPLETE 改寫成 INCOMPLETE，也不結清 reservation
         if getattr(a, "replay", False) and state.get("final"):
             return {**state["final"], "recovered": True}, int(state["finished"].get("code", 0))
-        if (state.get("send_state") == "intent" and state.get("reply_sha256") and state.get("conv_url")
+        if (state.get("send_state") in ("intent", "sending") and state.get("reply_sha256") and state.get("conv_url")
                 and (state.get("final") or {}).get("outcome") in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID")):
             state["send_state"] = "sent"
             _save(cwd, state)
@@ -747,7 +750,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
                  taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"),
                  page_label=result.get("page") or state.get("page_label"))
-    if result.get("status") == "ok" and state.get("send_state") == "intent":
+    if result.get("status") == "ok" and state.get("send_state") in ("intent", "sending"):
         state["send_state"] = "sent"
     state.setdefault("read_stats", {"read":0,"r429":0,"r5xx":0,"timeout":0,"waited_s":0})["read"] += 1
     if result.get("status") == "pending":
@@ -792,7 +795,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             return {"outcome": "PENDING", "dispatch_id": did, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     if attributable and state.get("send_uncertain"):  # 本派發自己的回覆已回來＝先前「送達未確認」已對帳完成
         state["send_uncertain"] = False
-        if state.get("send_state") == "uncertain":
+        if state.get("send_state") in ("sending", "uncertain"):
             state["send_state"] = "sent"
         for item in state.get("supplements") or []:
             if item.get("send") == "uncertain" and item.get("supplement_id") == sid:

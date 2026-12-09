@@ -443,7 +443,8 @@ def test_M6_killed_while_writing_a_cas_object_leaves_nothing_under_its_digest_an
     rc, out, err = cli(direct_seat, argv)  # the very same command, after the 'restart'
     assert rc == 0, (out, err)
     assert L._sha(L._cas_path(w.run, digest)) == digest
-    assert not [p for p in L._cas_path(w.run, digest).parent.iterdir() if p.name.endswith(".tmp")] or True
+    # a killed process may leave its unnamed temp file behind (the object is published only by the final atomic link), so no
+    # cleanup is asserted: what matters is the complete object under its digest name and the retry above
 
 
 def test_M6_restore_evidence_replaces_a_torn_object_from_exact_bytes_and_keeps_an_audit_row(ww):
@@ -505,10 +506,10 @@ def test_M7_gemini_initial_dispatch_delivers_the_verified_buffer(ww, monkeypatch
     SwapOnSecondRead(monkeypatch)
     rc, out = w.web_dispatch("gemini-web", "review", "design", did)
     delivered = [kw["prompt"] for _, kw in w.ego.sent()]
-    assert all("EVIL" not in prompt for prompt in delivered), "what was verified is what was delivered"
-    assert rc != 0 or len(delivered) == 1, out
-    if delivered:
-        assert hashlib.sha256(delivered[0].encode("utf-8")).hexdigest() == gem._load(w.cwd, did)["request_sha256"]
+    assert rc == 0, out  # the positive control: an untampered first send succeeds
+    assert len(delivered) == 1, "exactly one transport"
+    assert "EVIL" not in delivered[0], "what was verified is what was delivered"
+    assert hashlib.sha256(delivered[0].encode("utf-8")).hexdigest() == gem._load(w.cwd, did)["request_sha256"]
 
 
 def test_M7_gemini_supplement_delivers_the_verified_buffer(ww, monkeypatch):

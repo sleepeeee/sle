@@ -1597,6 +1597,32 @@ def _publish_create_only(target: Path, payload: bytes, *, replace: bool = False)
         temp.unlink(missing_ok=True)
 
 
+def _unparseable_json_object(found: bytes) -> bool:
+    try:
+        return not isinstance(json.loads(found.decode("utf-8")), dict)
+    except ValueError:
+        return True
+
+
+def _publish_replacing_torn(target: Path, payload: bytes, audit: Path, torn) -> bool:
+    """Create-only publish of a formal artifact whose name is fixed by its inputs. A leftover that `torn(found)` calls a
+    half-written file (an older direct `xb` write killed mid-way) is replaced atomically, and only after the replacement
+    verified is one audit row appended. True: the name now holds `payload`. False: it holds other, non-torn bytes."""
+    _publish_create_only(target, payload)
+    found = target.read_bytes()
+    if found == payload:
+        return True
+    if not torn(found):
+        return False
+    _publish_create_only(target, payload, replace=True)
+    if target.read_bytes() != payload:
+        raise ValueError(f"replacement of a torn leftover did not verify: {target.name}")
+    with audit.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps({"ts": _now(), "path": str(target), "expected_sha256": hashlib.sha256(payload).hexdigest(),
+                                 "found_sha256": hashlib.sha256(found).hexdigest(), "found_size": len(found)}) + "\n")
+    return True
+
+
 def _cas_capture_bytes(run: Path, payload: bytes, *, source_path: str, display_name: str,
                        dispatch_id: str = "", parents: list[str] | None = None, replace_corrupt: bool = False) -> dict:
     """Store bytes already read for transport, so the recorded digest describes the sent payload."""
@@ -1670,19 +1696,16 @@ def _restore_evidence(run: Path, cwd: Path, source_path: str, digest: str,
     root = run.resolve().parent.parent / "evidence" / "restored" / digest
     root.mkdir(parents=True, exist_ok=True)
     restored = root / (Path(source_path).name or "evidence.bin")
-    try:
-        with restored.open("xb") as stream:
-            stream.write(payload)
-    except FileExistsError:
-        if _sha(restored) != digest:
-            raise ValueError("recovery destination exists with different bytes; refusing overwrite")
-    if original.is_file() and _sha(original) != digest:  # a torn leftover under the digest name: one audit row, then replace it
-        found = original.read_bytes()
+    # a restored copy a killed process left half-written (a strict prefix of the exact bytes) is replaced, with an audit row
+    if not _publish_replacing_torn(restored, payload, root / "replaced-torn-copies.jsonl", payload.startswith):
+        raise ValueError("recovery destination exists with different bytes; refusing overwrite")
+    found = original.read_bytes() if original.is_file() and _sha(original) != digest else None
+    obj = _cas_capture_bytes(run, payload, source_path=source_path, display_name=restored.name,
+                             dispatch_id=f"restore-{digest[:16]}", replace_corrupt=True)
+    if found is not None:  # a torn leftover under the digest name: the audit row is written after the replacement verified
         with (root / "replaced-corrupt-objects.jsonl").open("a", encoding="utf-8", newline="\n") as audit:
             audit.write(json.dumps({"ts": _now(), "object_path": str(original), "expected_sha256": digest, "source": source,
                                     "found_sha256": hashlib.sha256(found).hexdigest(), "found_size": len(found)}) + "\n")
-    obj = _cas_capture_bytes(run, payload, source_path=source_path, display_name=restored.name,
-                             dispatch_id=f"restore-{digest[:16]}", replace_corrupt=True)
     return {"status": "RESTORED_EXACT_BYTES", "source": source, "source_path": source_path,
             "sha256": digest, "restored_path": str(restored.resolve()), "cas_object": obj,
             "ledger_mutated": False, "current_applicability": "MUST_RECHECK_AGAINST_CURRENT_SCIENTIFIC_SCOPE"}
@@ -3474,12 +3497,22 @@ _SEAT_TRANSPORT_FIELDS = ("transport_evidence_objects", "transport_manifest", "t
 
 def _packet_purpose_problem(run: Path, dispatch_id: str, stage: str, kind: str) -> str | None:
     """The purpose sealed into the dispatch packet at preflight must be the stage/kind it is now settled as.
-    A packet without a purpose (older format) or an unreadable one has nothing to compare: the other checks decide."""
+    A CAS credential's packet must still be readable: a missing, unparseable or non-object packet, or a purpose that is
+    not an object, leaves the binding unprovable and the credential is held (zero writes). Only a readable packet with no
+    `purpose` key at all is the historical format (written before the purpose existed): there is nothing to compare, and
+    that is the one case that passes on the other checks alone."""
     try:
-        purpose = json.loads(_cas_packet_path(run, dispatch_id).read_text(encoding="utf-8")).get("purpose")
-    except (OSError, ValueError, AttributeError):
-        return None
-    if isinstance(purpose, dict) and purpose != {"stage": stage, "kind": kind}:
+        packet = json.loads(_cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"派發封包無法讀取（{type(exc).__name__}），無法證明封存的用途；保留待核（零寫入）。"
+    if not isinstance(packet, dict):
+        return "派發封包不是 JSON 物件，無法證明封存的用途；保留待核（零寫入）。"
+    if "purpose" not in packet:
+        return None  # 歷史格式：封包無 purpose 欄位，可核實範圍僅限其他檢查
+    purpose = packet["purpose"]
+    if not isinstance(purpose, dict):
+        return "派發封包的 purpose 不是物件，無法證明封存的用途；保留待核（零寫入）。"
+    if purpose != {"stage": stage, "kind": kind}:
         return f"派發封存的用途是 {purpose}，與本次登記的 stage={stage} kind={kind} 不符；請依原階段登記（零寫入）。"
     return None
 
@@ -3489,19 +3522,22 @@ def _record_seat_admission(run: Path, start: dict, led: list, authority: dict, a
 
     Side-effect free. `problem` is the refusal text or None; `prior` is the ledger row of an earlier attempt of this same
     artifact whose settlement is still open (the caller only completes that settlement)."""
-    verdict = {"problem": None, "artifact": None, "prior": None, "reservation": None}
+    verdict = {"problem": None, "artifact": None, "artifact_sha256": None, "prior": None, "reservation": None}
 
     def refuse(text: str) -> dict:
         verdict["problem"] = text
         return verdict
 
+    if authority.get("lifecycle") in {"CLOSING", "CLOSED_INCOMPLETE", "HARD_PAUSE"} and not _successor_review_window(authority):
+        return refuse(f"Goal authority is fenced: {authority.get('lifecycle')}；不登記席位（零寫入）。")  # 同 _ledger_lock 的圍欄
     council_root = (run.parent.parent / "run" / "council").resolve()
     if council_root not in artifact_path.parents or not artifact_path.is_file():
         return refuse("runtime artifact 必須位於本專案 Council 記錄目錄。")
-    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    raw = artifact_path.read_bytes()  # the only read: parse, every digest and the ledger row/reservation below use this buffer
+    artifact = json.loads(raw.decode("utf-8"))
     if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
         return refuse("runtime artifact schema unknown。")
-    verdict["artifact"] = artifact
+    verdict["artifact"], verdict["artifact_sha256"] = artifact, hashlib.sha256(raw).hexdigest()
     require_messages = artifact.get("seat_id") in {"chatgpt-web", "gemini-web"}
     if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages, run=run):
         return refuse(problem)
@@ -3553,7 +3589,7 @@ def _record_seat_admission(run: Path, start: dict, led: list, authority: dict, a
     verdict["reservation"] = reservation
     prior = next((r for r in led if r.get("event") == "direct-seat" and r.get("kind") == artifact.get("kind")
                   and r.get("dispatch_id") == artifact.get("dispatch_id")
-                  and r.get("runtime_artifact_sha256") == _sha(artifact_path)), None)
+                  and r.get("runtime_artifact_sha256") == verdict["artifact_sha256"]), None)
     verdict["prior"] = prior
     if prior and (reservation or {}).get("state") in {"reserved", "send_uncertain"}:
         return verdict  # 同一份 artifact 的重試：帳本列已在（崩潰前已追加）而 reservation 尚未結清；補完結清，不重複追加
@@ -3874,10 +3910,7 @@ def successor_admit(closure_path: Path, manifest_path: Path, route_id: str,
     dest = closure_path.parent.parent / "successor-admissions" / goal_id / f"{route_id}-{manifest_sha[:16]}.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
-    try:
-        with dest.open("xb") as stream:
-            stream.write(payload)
-    except FileExistsError:
+    if not _publish_replacing_torn(dest, payload, dest.parent / "replaced-torn-receipts.jsonl", _unparseable_json_object):
         existing = json.loads(dest.read_text(encoding="utf-8"))
         if ({key: value for key, value in existing.items() if key != "created_at"}
                 != {key: value for key, value in receipt.items() if key != "created_at"}):
@@ -4101,6 +4134,7 @@ def _fixture_closure_seat(run: Path, project: Path, tag: str, source: str, famil
                         transport_request_sha256=_sha(message))
     path = council / "direct-seat" / f"{tag}.json"
     path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+    _cas_write_packet(run, dispatch_id, artifact.get("evidence_objects") or [])  # preflight always seals one; record-seat reads it
     if not settle:
         return {"path": str(path), "sha256": _sha(path)}
     with _ledger_lock(run, allow_closing=True) as authority:  # the reservation record-seat would have settled
@@ -4648,6 +4682,7 @@ def _self_check_body() -> int:
                 expected_reject = ((defect in ("cross-run", "missing-source-event", "mismatched-source-event", "nonterminal-source-event") and not records)
                                    or (defect in ("duplicate-context", "duplicate-report") and kind == "review" and index == 2))
                 if not expected_reject:
+                    _cas_write_packet(run, artifact["dispatch_id"], artifact.get("evidence_objects") or [])  # preflight always seals one
                     reserve_dispatch(run, dispatch_id=artifact["dispatch_id"], ledger_sha256=_sha(run / "ledger.jsonl"),
                                      policy_digest=_ledger(run)[0]["policy_digest"],
                                      packet_sha256=_seat_packet_digest(artifact))
@@ -9938,12 +9973,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[record-seat 拒絕] {verdict['problem']}", file=sys.stderr)
                     return 2
                 artifact, prior, reservation = verdict["artifact"], verdict["prior"], verdict["reservation"]
+                artifact_sha = verdict["artifact_sha256"]
                 if prior and (reservation or {}).get("state") in {"reserved", "send_uncertain"}:
                     # 同一份 artifact 的重試：帳本列已在（崩潰前已追加）而 reservation 尚未結清；補完結清，不重複追加。
                     # reservation 已結清的重送仍照 _record_seat_admission 當重複拒絕。
                     _settle_seat(authority, {"dispatch_id": artifact.get("dispatch_id"), "kind": artifact.get("kind"),
                                              "event_id": prior["event_id"], "state": "recorded",
-                                             "artifact_sha256": _sha(artifact_path),
+                                             "artifact_sha256": artifact_sha,
                                              "report_sha256": artifact.get("report_sha256")}, _sha(ns.run / "ledger.jsonl"))
                     print(f"direct-seat 憑據早已在帳：{prior['event_id']}（重試只補完預派送結清）")
                     return 0
@@ -9951,12 +9987,12 @@ def main(argv: list[str] | None = None) -> int:
                 rec.update(event="direct-seat", ts=_now(), ledger_schema=LEDGER_V2,
                            event_id=uuid.uuid4().hex, event_seq=max(r.get("event_seq", 0) for r in led) + 1,
                            observed_at=_now(), runtime_artifact=str(artifact_path),
-                           runtime_artifact_sha256=_sha(artifact_path))
+                           runtime_artifact_sha256=artifact_sha)
                 ns.run.mkdir(parents=True, exist_ok=True)
                 closure_seat = artifact.get("stage") == "closure"  # 關帳／後繼審查席：憑據有效但不入帳，帳本零寫入
                 post = {"dispatch_id": artifact.get("dispatch_id"), "kind": artifact.get("kind"), "event_id": rec["event_id"],
                         "state": "finished_unrecorded" if closure_seat else "recorded",
-                        "artifact_sha256": _sha(artifact_path), "report_sha256": artifact.get("report_sha256")}
+                        "artifact_sha256": artifact_sha, "report_sha256": artifact.get("report_sha256")}
                 if not closure_seat:  # post 進 intent：帳本列與 reservation 結清同生共死，崩潰後由恢復補完
                     _append_unlocked(ns.run, rec, authority, post=post)
                 _settle_seat(authority, post, _sha(ns.run / "ledger.jsonl"))

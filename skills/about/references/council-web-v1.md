@@ -68,7 +68,7 @@ caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單�
 | `score`、`verdict` | review 的 COMPLETE 必須有 0–10 的 `score`；drift_hunt／muse 的 `score`、`verdict` 必須是 null |
 | `findings` | 已核實發現陣列；每條有 `title`、`evidence`；review 另要 `severity`（`Critical`／`Major`／`Minor`，不分大小寫與前後空白） |
 | `strategic_findings` | drift_hunt 的高層漂移（使命、架構、策略、研究方向、證據層級）；COMPLETE 必須是 list |
-| `supplement_id` | 補證回程原值回顯；**不符判 `INVALID`；沒回顯不拒收，但回報的 `warnings` 必須帶 `supplement_id_not_echoed`**（無法證明它讀的是最新補證，由主代理判斷採信與否） |
+| `supplement_id` | 補證回程原值回顯；**不符判 `INVALID`；沒回顯不拒收，但回報的 `warnings` 必須帶 `supplement_id_not_echoed`**（無法證明它讀的是最新補證，由主代理判斷採信與否）；**正式 ChatGPT 研究派發缺 `supplement_id` 時視為無法歸屬，於期限內保存稽核資料並回 PENDING，不走此 warning 分支**，僅一般派發走 warning |
 
 `findings[].evidence` 是單一物件，或一條 finding 多處證據時的物件陣列；每個物件有 `repo`、`sha`、`path`（都是非空字串，且 `(repo, sha)` 在授權配對內，被審倉庫與本機有 git 的契約倉庫，`path` 要在該 SHA 是 blob，`lines` 不得超過檔案行數；查不到本機倉庫的標為未驗證），Critical／Major 另要 `lines`（行號或範圍，例如 `12-30`、`44`、`12-30、44`；整數也接受）。`contracts_read` 的 `path` 同樣要查得到。NEED_EVIDENCE／INCOMPLETE 的 findings 是暫定的，不進 verdict，不套這些證據規則。
 
