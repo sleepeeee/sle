@@ -59,7 +59,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 ## 3. 漂移掃描
 
-跑 `/sle:drift-hunt` 找實際漂移（寫死的舊路徑、失效引用、新舊相容），重用第 2 步的 diff 暫存檔。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
+跑 `/sle:drift-hunt` 找實際漂移（寫死的舊路徑、失效引用、新舊相容），重用第 2 步的 diff 暫存檔。第 2 步兩輪已用完時，drift-hunt 是連帶檢查不是新一輪：重大漂移由主代理裁決，能修就修並重跑測試，不再送 review；修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
 
 掃描觸及實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定為專案根 `experiments/`）的 `probe-<slug>/` 時，核實無未解的確認性宣稱或已完成升級，由 ship 主代理（不是 drift-hunt）寫回 `Reviewed: yes`；有未解宣稱就維持或補 `Reviewed: no` 並當成本步要處理的漂移。
 

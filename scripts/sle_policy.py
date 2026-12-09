@@ -533,6 +533,8 @@ def read_lock(lp: Path) -> dict:
         raise PolicyError(f"鎖檔損壞 {lp}：{e!r}")
     if d.get("run_id") != lp.stem or not isinstance(d.get("sources"), dict) or not isinstance(d.get("provenance"), dict):
         raise PolicyError(f"鎖檔 {lp} 的 run_id／sources／provenance 與檔案不符或缺漏：拒絕採用")
+    if want == d.get("sha"):
+        pol = d["policy"] = migrate_data(pol, lp)  # sha 驗原文；驗完才丟已移除的舊鍵，舊版鎖仍可 --reuse
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
     d["locked"] = True
@@ -1306,6 +1308,10 @@ def self_check() -> int:
         lk = proj / ".rsx" / "run" / "policy" / "r1.json"; raw = lk.read_text(encoding="utf-8"); lk.write_text(raw.replace('"max_rounds"', '"max_rounds"').replace('"plan": 3', '"plan": 9', 1), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
         lk.write_text(raw, encoding="utf-8")
+        old = json.loads(raw); old["policy"]["git"]["autopilot"] = {"commit": "inherit", "push": "inherit", "archive": "inherit"}
+        old["run_id"] = "rold"; old["sha"] = hashlib.sha256(json.dumps(old["policy"], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        (lk.parent / "rold.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "rold", env=G); assert rc == 0 and o["max_rounds"] == 3, ("0.9.66 以前的鎖含 git.autopilot 仍須可續用", o)
         rc, o = cli("enforced", env=G); assert "council.py" in json.dumps(o, ensure_ascii=False), "ENFORCED 必須涵蓋 council.py 的強制"
         gp = HERE / "sle_policy_defaults.json"; before = gp.read_bytes()
         rc, o = cli("set", "git.push", '"ask"', "--scope", "global", env={**G, "SLE_POLICY_GLOBAL": str(gp)}); assert rc == 2 and "plugin 本體" in o["error"] and gp.read_bytes() == before, "SLE_POLICY_GLOBAL 指到 plugin 本體也要擋"
