@@ -625,6 +625,23 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
     return {**unbound, **bound}
 
 
+WEB_CHANNEL_FAILURES = ("UNAVAILABLE", "ENV_ERROR", "RESULT_LOST")
+
+
+def _web_dispatch_failures(cwd, run_id: str | None) -> dict:
+    """同 run 已結清的 ChatGPT 渠道失敗：橋接 ready 仍可能登入或額度失敗。只認渠道不可用的 outcome，
+    呼叫端放棄、補證用完（INCOMPLETE）、INVALID 與硬煞車都不算；log 讀不到時 _run_resource_events 已另記硬煞車。"""
+    if not cwd or not run_id:
+        return {}
+    try:
+        lines = (Path(project_root(cwd)) / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()
+        rows = [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError):
+        return {}
+    hits = [r for r in rows if isinstance(r, dict) and r.get("policy_run_id") == run_id and r.get("outcome") in WEB_CHANNEL_FAILURES]
+    return {"chatgpt": {k: hits[-1].get(k) for k in ("outcome", "reason", "ts")}} if hits else {}
+
+
 def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: str | None = None) -> tuple[dict, list[str]]:
     """Resource events of one run. Without `unbound_since` (every non-research caller) unbound rows never count, exactly
     as before the research lifecycle; research dispatch and closure pass the run start and get the stricter reading."""
@@ -747,6 +764,7 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
     return {
         "schema": "sle-resource-observation/v1", "observed_at": observed_at,
         "policy_run_id": run_id, "recent_cli_failures": recent_failures, "hard_pauses": hard_pauses,
+        "recent_web_failures": _web_dispatch_failures(cwd, run_id),
         "cli": {
             "codex": {**codex, "status": codex_status},
             "gemini": {"status": gemini_status, "pool": "Gemini Models", "remaining": gemini_pool,
@@ -762,9 +780,15 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
 
 
 def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
-    """Web 備援只看 Web 渠道：ChatGPT 明確不可用才啟用 Gemini Web；CLI 額度與失敗不觸發（見 _cli_degraded）。"""
-    chatgpt = observation.get("web", {}).get("chatgpt", {}) if isinstance(observation, dict) else {}
-    return ["web:chatgpt:unavailable"] if isinstance(chatgpt, dict) and chatgpt.get("bridge_status") == "unavailable" else []
+    """Web 備援只看 Web 渠道：ChatGPT bridge 明確不可用、或同 run 已結清的派發回報渠道不可用，才啟用 Gemini Web；
+    CLI 額度與失敗不觸發（見 _cli_degraded）。"""
+    if not isinstance(observation, dict):
+        return []
+    chatgpt = observation.get("web", {}).get("chatgpt", {})
+    if isinstance(chatgpt, dict) and chatgpt.get("bridge_status") == "unavailable":
+        return ["web:chatgpt:unavailable"]
+    failed = observation.get("recent_web_failures", {}).get("chatgpt")
+    return [f"web:chatgpt:dispatch_{failed.get('outcome')}"] if isinstance(failed, dict) else []
 
 
 def _cli_degraded(observation: dict | None, host: str) -> list[str]:
@@ -908,7 +932,9 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         order = [{"parallel": [f"cli:{p}:{stage}" for p in cli if stage in cli[p]["commands"]] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
     dispatch_status = "degraded" if fallback_reasons or cli_degraded else "normal"
     if not web and not cli:
-        dispatch_status = "pause-no-eligible-resource"
+        # 直派席位全空：CLI 有明確失效證據就交給降級階梯（宿主子代理＋已 admission 的學校 LLM），不是硬停；
+        # 連失效證據都沒有（全 unknown）才暫停。真正硬煞車與 required 席位在上面已先回 PAUSE。
+        dispatch_status = "fallback-only" if cli_degraded else "pause-no-eligible-resource"
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
     if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
@@ -1604,6 +1630,23 @@ def self_check() -> int:
         recovered_plan = dispatch_plan(required_policy, "plan", "claude", recovered)
         assert recovered_plan["dispatch_status"] == "degraded" and recovered_plan["web"].get("chatgpt"), \
             "required Web 健康時不得因另一 CLI 耗盡而誤 PAUSE"
+        both_out = {"cli": {"codex": {"status": "exhausted"}, "gemini": {"status": "exhausted"}, "claude": {"status": "unknown"}},
+                    "web": {"chatgpt": {"bridge_status": "unknown"}, "gemini_web": {"bridge_status": "ready"}}}
+        assert dispatch_plan(pol, "review", "claude", both_out)["dispatch_status"] == "fallback-only", \
+            "兩臂明確耗盡：交給降級階梯（子代理＋學校 LLM），不得回 pause-no-eligible-resource"
+        web_failed = copy.deepcopy(both_out)
+        web_failed["web"]["chatgpt"] = {"bridge_status": "ready"}
+        web_failed["recent_web_failures"] = {"chatgpt": {"outcome": "UNAVAILABLE", "reason": "handoff"}}
+        assert "gemini_web" in dispatch_plan(pol, "review", "claude", web_failed)["web"], \
+            "ChatGPT 橋接 ready 但同 run 派發回報渠道不可用：改派 Gemini Web"
+        gpt_as_cli_backup = copy.deepcopy(pol)
+        gpt_as_cli_backup["council"]["dispatch"]["chatgpt"]["review"] = "fallback"
+        failed_once = {"cli": {"codex": {"status": "available"}, "gemini": {"status": "available"}, "claude": {"status": "unknown"}},
+                       "web": {"chatgpt": {"bridge_status": "ready"}},
+                       "recent_cli_failures": {"codex": {"status": "transport_fail", "count": 2}}}
+        assert "chatgpt" in dispatch_plan(gpt_as_cli_backup, "review", "claude", failed_once)["web"] \
+            and "chatgpt" not in dispatch_plan(gpt_as_cli_backup, "review", "claude", {**failed_once, "recent_cli_failures": {}})["web"], \
+            "自訂成 CLI 備援的 ChatGPT 只看 cli_degraded"
         empty_observation = dispatch_plan(pol, "plan", "claude", {})
         assert empty_observation["dispatch_status"] == "pause-no-eligible-resource" \
             and not empty_observation["web"] and not empty_observation["cli"], \
@@ -1689,6 +1732,13 @@ def self_check() -> int:
         assert "web:chatgpt:pause" in _run_resource_events(proj, "same-run", "review")[1]
         assert "web:chatgpt:pause" in _run_resource_events(proj, "same-run", "drift_hunt")[1], \
             "a composite Web review+drift_hunt hard pause must guard either individual stage"
+        (council_logs / "log.chatgpt.jsonl").write_text("\n".join(json.dumps(r) for r in (
+            {"policy_run_id": "same-run", "command": "review", "outcome": "INCOMPLETE", "reason": "abandoned_by_caller"},
+            {"policy_run_id": "other-run", "command": "review", "outcome": "UNAVAILABLE"})) + "\n", encoding="utf-8")
+        assert _web_dispatch_failures(proj, "same-run") == {}, "呼叫端放棄與他 run 的失敗不算 ChatGPT 渠道不可用"
+        with (council_logs / "log.chatgpt.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"policy_run_id": "same-run", "command": "review", "outcome": "UNAVAILABLE", "reason": "handoff"}) + "\n")
+        assert _web_dispatch_failures(proj, "same-run")["chatgpt"]["outcome"] == "UNAVAILABLE"
         (council_logs / "log.chatgpt.jsonl").write_text("", encoding="utf-8")
         # R10-M03：硬煞車優先於重試上限（兩者同時成立要回 pause，不是可補位的 unavailable）
         both = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS}, "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS},

@@ -2637,12 +2637,16 @@ def _run_rung(
 
 
 def model_family(arm: str, model: str) -> str:
-    """實際模型家族：Gemini 臂經 agy 換到 claude-* 時記 claude（同源要看得出來），沒有模型名才退回臂的預設家族。"""
+    """實際模型家族：照模型名判；Gemini 臂經 agy 換到 claude-* 記 claude（同源要看得出來）。
+    沒有任何一級執行（空字串）記 unknown；codex／claude CLI 只會跑自家模型，名字認不出仍記自家；
+    Gemini 臂認不出的名字（例如 agy 預設未回報）記 unknown，不猜。"""
     m = (model or "").lower()
+    if not m:
+        return "unknown"
     for prefix, family in (("claude", "claude"), ("gemini", "gemini"), ("gpt", "openai"), ("o3", "openai"), ("o4", "openai")):
         if m.startswith(prefix):
             return family
-    return {"codex": "openai", "claude": "claude", "gemini": "gemini"}.get(arm, "unknown")
+    return {"codex": "openai", "claude": "claude"}.get(arm, "unknown")
 
 
 def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) -> int:

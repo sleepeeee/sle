@@ -4243,7 +4243,8 @@ def _self_check() -> int:
     assert _mcd["gemini-4-gone-high"]["status"] == "unavailable", "103c：代號已不在清單＝unavailable（tier 表引用的模型下架）"
     assert council_arms.models_check(["gemini-4-gone-high"], []) == [], "103d：查不到清單時不誤報 unavailable"
     assert [council_arms.model_family(a, m) for a, m in (("gemini", "claude-sonnet-5-5"), ("gemini", "gemini-4-pro"),
-            ("codex", "gpt-6-luna"), ("codex", "(default)"), ("claude", ""))] == ["claude", "gemini", "openai", "openai", "claude"], \
+            ("codex", "gpt-6-luna"), ("codex", "(default)"), ("claude", ""), ("gemini", "(unknown:agy-default)"))] \
+            == ["claude", "gemini", "openai", "openai", "unknown", "unknown"], \
         "103f：model_family 照實際模型名判；Gemini 臂換到 claude-* 必須記 claude"
     assert council_arms._parse_model("gemini-legacy-preview") is None, "103e 前提：此代號解析不了"
     assert council_arms.models_check(["gemini-legacy-preview"], ["gemini-4-neon-high"]) == [{"model": "gemini-legacy-preview", "status": "unavailable"}], \
