@@ -951,7 +951,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     if not web and not cli:
         # 直派席位全空：CLI 有明確失效證據就交給降級階梯（宿主子代理＋已 admission 的學校 LLM），不是硬停；
         # 連失效證據都沒有（全 unknown）才暫停。真正硬煞車與 required 席位在上面已先回 PAUSE。
-        peers = [p for p in CLI_PROVIDERS if p != HOST_SELF_ARM[host] and c["seats"][p]["enabled"]]
+        peers = [p for p in CLI_PROVIDERS if p != HOST_SELF_ARM[host] and c["seats"][p]["enabled"]
+                 and c["dispatch"][p][stage] != "off"]
         spent = lambda v: not isinstance(v, dict) or v.get("status") == "rate_limit" or v.get("count", 0) >= CLI_RETRY_LIMIT
         # 只有每個非自審臂都明確失效、且沒有可重試次數時才算雙臂失效；還能重試或待探測的照舊暫停並由 council.py 顯式派
         dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
@@ -1663,6 +1664,10 @@ def self_check() -> int:
         assert dispatch_plan(pol, "review", "claude", half_out)["dispatch_status"] == "pause-no-eligible-resource" \
             and dispatch_plan(pol, "review", "claude", retryable)["dispatch_status"] == "pause-no-eligible-resource", \
             "一臂 unknown 或還有重試次數：不是雙臂失效，不得回 fallback-only"
+        gemini_off = copy.deepcopy(pol)
+        gemini_off["council"]["dispatch"]["gemini"]["review"] = "off"
+        assert dispatch_plan(gemini_off, "review", "claude", half_out)["dispatch_status"] == "fallback-only", \
+            "政策關掉的臂不算待補，另一臂耗盡就該進降級階梯"
         web_failed = copy.deepcopy(both_out)
         web_failed["web"]["chatgpt"] = {"bridge_status": "ready"}
         web_failed["recent_web_failures"] = {"chatgpt": {"outcome": "UNAVAILABLE", "reason": "handoff"}}
