@@ -6926,6 +6926,10 @@ def _self_check_body() -> int:
     _ls = (Path(__file__).resolve().parent.parent / "templates" / "exp.md").read_text(encoding="utf-8").splitlines()
     _s = next(i for i, _l in enumerate(_ls) if _l.strip() == "```markdown" and _ls[i + 1].strip() == "---")
     _e = next(i for i in range(_s, len(_ls)) if _ls[i].strip() == "```")
+    # 預設卡不得帶判別段（帶了就是確認級，見 templates/exp.md「選用段」）；選用段住在自己的 fence
+    assert not _has_causal_section("\n".join(_ls[_s + 1:_e])), "預設範本卡不得帶「事前判別對照」段"
+    _s = next(i for i, _l in enumerate(_ls) if _l.strip() == "```markdown" and _ls[i + 1].startswith("## 事前判別對照"))
+    _e = next(i for i in range(_s, len(_ls)) if _ls[i].strip() == "```")
     _pm = _matrix_content_problems("\n".join(_ls[_s + 1:_e]), "範本判別段")
     assert _pm and "占位符" in _pm[0], f"範本的佔位原文過了非空檢查：{_pm}"
     assert _matrix_content_problems(

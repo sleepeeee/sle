@@ -22,7 +22,7 @@ argument-hint: '[回看起點日期 YYYY-MM-DD，省略則讀游標]'
 2. **列對話**（專案名取目前資料夾名）：
 
    ```bash
-   AV="C:/Users/a2519/.agentsview/bin/agentsview.exe"
+   AV=agentsview   # 不在 PATH 就用該工具的安裝路徑，兩者都找不到見下一段的降級
    $AV session list --project "<專案名>" --date-from <游標日期> --format json --min-user-messages 3
    ```
 
@@ -30,10 +30,10 @@ argument-hint: '[回看起點日期 YYYY-MM-DD，省略則讀游標]'
    清單先去重：`first_message` 相同的是 fork／續跑，只掃其中訊息數最多的一個；開頭是 `Background (from the session`、`Task (from the session` 的是子任務，不另掃。
 3. **逐條掃**：用 `$AV session messages <id> --role user --limit 200 --format json` 只拉使用者自己的話，丟掉 `is_system`、`<side-sessions-event>`、`<pasted_content` 開頭的貼上內容，其餘截到 170 字閱讀。**不要用關鍵字搜「我說過／又忘了」**：實測使用者幾乎不這樣講，命中全是 Agent 回覆與工具輸出。重複糾正要靠讀使用者訊息、找「同一個主題換句話再問」。每條帶「日期＋session 短 id＋#ordinal」當來源。
 3b. **技能候選**：同一個流程或同一類繞路在 ≥3 個不同對話出現（記下對話 id），列成「技能候選」放進報告，一行寫觸發情境與每次浪費了什麼；先查本機 skill 清單與 `ASSETS.md` 有沒有已涵蓋的（有就改列「該 skill 沒被觸發的原因」）。只提案、不自己建 skill；使用者點頭才走 `skill-creator` 或專案的建 skill 流程。
-4. **先查再寫，預設更新舊卡**：每個候選都用「它的關鍵詞」查兩次，才准建新卡——先 `grep -i <詞> .rsx/notes/INDEX.md`，再 `python scripts/research_evidence.py query --mode exact --query "<詞>"`（專案路由表的盤點流程；沒有這兩個入口的專案改 grep `.rsx/`）。換兩組不同說法查（曾發生查「表面 SHG」沒查「球差」而重複發明 F099）。已涵蓋就更新原卡的證據與日期，不另建；新舊衝突看原始來源與日期，能判就回寫原卡，判不了列「待使用者確認」，不替使用者拍板。
+4. **先查再寫，預設更新舊卡**：每個候選都用「它的關鍵詞」查兩次，才准建新卡——先 `grep -i <詞> .rsx/notes/INDEX.md`，再 `python scripts/research_evidence.py query --mode exact --query "<詞>"`（依專案規則的盤點流程；沒有這兩個入口的專案改 grep `.rsx/`）。換兩組不同說法查（只查一種說法常漏掉同義詞，導致重複建卡）。已涵蓋就更新原卡的證據與日期，不另建；新舊衝突看原始來源與日期，能判就回寫原卡，判不了列「待使用者確認」，不替使用者拍板。
 5. **寫入**：照 `/sle:ship` 第 6 步與 explore「知識錨定」的卡型與門檻寫；`status.md` 的規則同 ship。卡的標題與 tags 要含「下次有人會用的說法」（含你實際用過的口語詞），因為找得到靠這些字。
-5b. **可被找到檢查**（寫完必做，不做不算沉澱）：跑 `python scripts/build_kb_index.py` 重生 `INDEX.md`（秒級；`--check` 驗最新），再用卡裡沒出現過的一句口語問法 grep `INDEX.md` 一次，要能命中新卡。命中不了就改標題或 tags。**`research_evidence` 是快照，不能拿來驗新卡**：2026-12-02 實測，用幾乎等於標題的問法查當天新卡 F532，它回的全是舊檔，`INDEX.md` 一次命中。所以只回報 `research_evidence.py status` 的 `live_corpus_audit`（`drifted` 就寫進報告「新卡尚未進檢索索引」），不自動重建（要 GPU，專案規則由自動更新或使用者觸發）。另判斷「不問就不會去查」的事（例如某工具不該重寫、某流程不該走）：要掛提示就加進既有 hook 的索引或 `ASSETS.md`，不是多寫一條文字規則（F127：文字路由 12/12 被忽略，工具訊號才有效）。**記憶只放指標**：偏好與回饋才進 memory；研究內容只在卡裡，memory 最多一行「見 <卡 ID>」，避免兩份正本漂移。
-5c. **偏好進記憶**：使用者對「Agent 該怎麼跟我工作」的長期要求（不是研究結論）才進偏好層。**先讀該專案 `MEMORY.md`，看偏好正本放哪**（碩班專案的合作約定正本在 `AGENTS.md`「與使用者的合作約定」，memory 只留指標，新偏好改進那裡，不在 memory 另開一份）；也先對照全域規則 `~/.agent-rules/shared/karpathy.md`，已涵蓋就不寫。要寫 memory 時：已有就更新該檔，沒有才新增並補索引一行，寫 `Why`（來源對話 id）與 `How to apply`。只出現一次、或只對單一任務成立的不寫。研究內容、決策與假說一律進卡，不進 memory。
+5b. **可被找到檢查**（寫完必做，不做不算沉澱）：跑 `專案提供的索引重生腳本（若有，如 `scripts/build_kb_index.py`）重生 `INDEX.md`（秒級；`--check` 驗最新），再用卡裡沒出現過的一句口語問法 grep `INDEX.md` 一次，要能命中新卡。命中不了就改標題或 tags。**`research_evidence` 這類快照式檢索不能拿來驗新卡**（建索引之後的新卡它查不到，`INDEX.md` 才即時）。所以只回報 `research_evidence.py status` 的 `live_corpus_audit`（`drifted` 就寫進報告「新卡尚未進檢索索引」），不自動重建（重建成本高，依專案規則由自動更新或使用者觸發）。另判斷「不問就不會去查」的事（例如某工具不該重寫、某流程不該走）：要掛提示就加進既有 hook 的索引或 `ASSETS.md`，不是多寫一條文字規則（只靠文字規則路由常被忽略，工具訊號才有效）。**記憶只放指標**：偏好與回饋才進 memory；研究內容只在卡裡，memory 最多一行「見 <卡 ID>」，避免兩份正本漂移。
+5c. **偏好進記憶**：使用者對「Agent 該怎麼跟我工作」的長期要求（不是研究結論）才進偏好層。**先讀該專案 `MEMORY.md`，看偏好正本放哪**（有些專案把合作約定放在 `AGENTS.md`，memory 只留指標，新偏好改進那裡，不另開一份）；也先對照使用者的全域規則，已涵蓋就不寫。要寫 memory 時：已有就更新該檔，沒有才新增並補索引一行，寫 `Why`（來源對話 id）與 `How to apply`。只出現一次、或只對單一任務成立的不寫。研究內容、決策與假說一律進卡，不進 memory。
 6. **寫回游標**（只有第 5 步成功才寫）：今天日期與 `git rev-parse HEAD`。有對話讀不到就在游標檔加一行 `gap: <session 短 id>`，下次優先補。
 7. **報告**（≤15 行）：回看範圍、掃了幾個對話、新增或更新哪些卡、重複糾正與根因、待使用者確認、讀不到的缺口、新游標。
 

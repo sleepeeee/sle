@@ -26,7 +26,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 `freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **2 個合格的獨立席位**（以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。**首選配置**＝宿主子代理＋異質 Web 席（GPT 或 Gemini）。
 
-**異質是標示，不是硬閘門**（使用者 2026-12-01 取捨：不可因為湊不出異質就把研究擋死）：兩席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。硬擋同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據變更或缺失、席位回程時授權或資源失效、撤銷、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
+**異質是標示，不是硬閘門**（使用者取捨：不因湊不出異質就把研究擋死）：兩席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。硬擋同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據變更或缺失、席位回程時授權或資源失效、撤銷、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
 
 席位的 `expires_at` 與 `fresh_until` 按該席回程時間核對。合法回程後即使等待超過觀測有效期，原席仍依報告、證據雜湊與因果順序核驗。新的派發依當下的資源與派發政策，後續研究操作另查當前授權。起帳只鎖不變的證據。`status.md`、索引、Council 日誌等工作中的正本需先擷取有來源的定版副本，日常指標更新不應牽動席位證據。
 
@@ -57,14 +57,14 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 - **異質看家族，不看有沒有 context 獨立**：宿主子代理 family 隨宿主（Claude→claude、Codex→openai、Antigravity→gemini）。想要異質：Codex 宿主的子代理配 Gemini Web、Claude 宿主的子代理配 ChatGPT 或 Gemini Web。配成同源（例如 Codex 子代理＋ChatGPT Web）也放行，但會標「同源」。
 - 驗收（模擬，用真實的 freeze／三關 gate／final-check／check）：claude 子代理＋Gemini Web、claude 子代理＋ChatGPT Web 完整生命週期 LEDGER PASS 且標異質；兩個 claude 子代理完整生命週期 PASS 且標同源；同 context 的兩席被擋。
 
-## 實跑教訓（2026-12-01，SiC 隔離實跑揭露，皆已修並有回歸測試）
+## 實跑教訓（皆已修並有回歸測試；只留規則，案例敘述從略）
 
 ### 故障恢復入口
 
 Direct Seat admission 與 v2 Ledger 是資格、盲審、因果與完整性的唯一裁決者。開工、壓縮或中斷後用 `research_run.ps1 recovery resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>` 重建狀態；多個鎖可重複傳 `--policy-run-id`，舊 `--run-id` 僅在兩者相同時相容。單一 event 可用 `sle_recovery.py plan --cwd <project> --event-id <event_id> --run-id <policy_run_id> --host <host>`。沒有宿主入口時用 `sle_recovery.py resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>`。event_plans[] 是局部路線，actions[] 是候選步驟，closure_receipt 只關閉所列 event。UNKNOWN 表示未核對，HARD_BLOCKED 只停受影響範圍；兩者都不能推論整個 Goal 無路。`hard_pauses[]` 優先停止受影響範圍。Recovery 不判科研目標相依性，也不自動派席或執行 action。Web dispatch 用 `sle_recovery.py watch --cwd <project> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <seconds> --run-id <policy_run_id>` 做有期限 status-only 探測，不用 CLI waiter。唯讀 `check_goal_ledger.py gap-plan --run <run> --cwd <project>` 的 `closure: UNKNOWN` 表示資格或能力未核對；依 Policy/Direct Seat 查證。INVALID 不計席，補位必須重新通過既有 Policy、admission 與 Ledger gate。v2 start 錨定 admission artifact 與 SHA 後不得改寫、補簽或重算；外部 action 先記 intent、再以綁定 receipt 對帳，未明結果不得重播。
 
 - **非盲審的席位在登記門口就拒絕**（`record-seat` 零寫入）。帳本只增不改，寫進一張非盲審的席位，它的硬問題會永遠毒死整個 run。補救是重派一席沒看過他席結果的審查。
-- **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明（本實跑的第一個 drift 席就用錯了，改派新席，未登記）。
+- **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明。
 - **Gemini Web**：每次派發都開新對話（網址不是裸 `/app` 就導回）；網址還沒變成對話 id 時 context_id 改用 dispatch_id；`--attach` 是 `nargs="*"`，多個檔要寫在同一個 `--attach` 後面。已知限制：長回覆時分頁可能卡住，卡死分頁恢復會換頁，此時若對話網址尚未解析，該對話找不回來——Gemini 派發請一次一席、收完再派下一席。
 - **ChatGPT Web**：附件證據必須寫 `source_type: uploaded_attachment`，否則協議判 INVALID；回程回顯的附件清單（name／sha256）不算他席內容。
 

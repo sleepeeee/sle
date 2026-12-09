@@ -50,6 +50,7 @@ python scripts/gemini_web_seat.py --self-check
 python scripts/council_stats.py --self-check
 python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
+python scripts/gen_codex_agents.py --self-check
 python hooks/test_openspec_scaffold_guard.py
 python hooks/test_post_tool_use_index.py
 python hooks/test_pre_tool_use_notes_guard.py

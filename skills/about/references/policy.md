@@ -27,7 +27,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--workflow auto
 
 ## 技能怎麼用
 
-- 派審查席前跑 `dispatch-plan`，照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
+- 派審查席前跑 `dispatch-plan`（完整派發順序只寫在 [council.md](council.md)「派發卡」），照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
 - `--host` 負責排除同源 CLI。CLI 保留 `--subagent-available`／`--no-subagent-available` 向下相容；這些舊式旗標只記錄呼叫端聲明，不構成觀測。沒有新鮮、同 run 的 host receipt 時，正向聲明仍回 `fallback: unknown` 與 `HOST_TOOL_PROBE` typed action；明確 `--no-subagent-available` 則優先停用該 fallback 並回 `DECLARED_UNAVAILABLE`，但不冒充新鮮 host receipt。Codex adapter 依 action 的 tool／host 執行探測；先用 `sle_recovery.py execute` 持久化 intent，再把同 run、action ID、host、capability、tool、status、`observed_at_epoch` 寫入 `recovery/<run-id>/receipts/<action-id>.json`，跑 `finish-host-action` 對帳，最後跑 `capability-observe --cwd <cwd> --run-id <同 id> --host codex --probe-receipt <receipt>` 建立不超過 5 分鐘的 receipt，再重跑 `dispatch-plan`。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗則標 probe budget exhausted 並維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。Direct Seat admission 仍是席位資格來源；host receipt 只證明當下工具清冊探測。
 - commit／push／archive 前跑 `git-check`；`allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
 - 每輪（plan 的一輪審查、ship 的審查階段）開始 `lock`，之後用 `--run-id` 讀；`git-check` 與 `hard_limits` 永遠讀即時政策（不吃鎖）：撤回授權要立刻生效；其他鍵才依輪鎖定。外掛升級後舊鎖若不再通過新版驗證會被拒（重新 `lock` 開新一輪即可）。鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。

@@ -34,7 +34,7 @@ SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council\.md|hooks\.json|gemini-extension\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council[^/]*\.md|hooks\.json|gemini-extension\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
@@ -687,6 +687,9 @@ def self_check() -> None:
         # V8 L3 只對模型路由／council／hook 類變更要求實呼
         assert l3_required(["skills/ship/SKILL.md", "scripts/council_arms.py"]) == ["scripts/council_arms.py"], "V8"
         assert l3_required([R.CODEX_MARKETPLACE]) == [R.CODEX_MARKETPLACE], "V8 Codex marketplace 必須要求實呼"
+        # 只改原生角色、Codex 角色產生器或拆出的 council 文件，也要實呼（審查 M-6：L1＋L2 看不到角色載入與工具權限）
+        for _p in ("agents/falsifier.md", "scripts/gen_codex_agents.py", "skills/about/references/council-triage.md"):
+            assert l3_required([_p]) == [_p], ("V8 角色／產生器／council 拆檔必須要求實呼", _p)
         assert not any("已實呼：" in x and "✓" in x for x in status(cwd)), "V9 未登記實呼不得顯示成功"
         # V10 舊證據（state 裡沒有 scope）不得被當成宿主內實呼；有 scope 時逐宿主顯示
         merge_state(version, R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip(), lambda s: s.setdefault("live", {}).update({"codex": {"evidence": "x", "sha256": "y", "at": "z"}}))

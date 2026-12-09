@@ -7,7 +7,7 @@ description: user 想在專案啟用 SLE 時可主動建議 — 初始化 .rsx/ 
 
 在還沒有 `.rsx/` 的專案一鍵建好知識與狀態的骨架，產出符合「sle↔srsx 交換契約 v0.1」，全自帶、不依賴 srsx。已有 `.rsx/sle.lock` 則跳過（除非 `--force`）。
 
-> 若 `${CLAUDE_PLUGIN_ROOT}` 以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層（本機即 `C:/sle`）；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。
+> `${CLAUDE_PLUGIN_ROOT}` 若以字面出現（未被替換）：plugin 根＝本 SKILL.md 所在目錄的上上層；先組出絕對路徑再執行，不把含未替換變數的命令原樣丟進 shell。
 
 ## 怎麼做
 
@@ -18,11 +18,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 - `--with-opsx`：專案無 `openspec/` 時順手 `openspec init`，讓「只裝 sle + opsx」就能單獨用。
 - `--force`：覆寫既有 `.rsx/`（既有 status／log／BACKLOG／REF 仍 skip-if-exists 保護）。
 - `--project-name N`／`--skip-gitignore`／`--no-bootstrap`：見 `sle_init.py --help`；要逐項確認就拿掉 `--no-input`。
-- 舊 `latest.md`（notes 單檔）專案**不會再自動搬家**（0.8.85 起拔除自動遷移）。重跑只会印一行提醒，
-  只有 `status.md` 與 `log.md` 兩檔要你自己建（`BACKLOG.md` 由 init 無條件補種，不用你刻五區表頭）：`.rsx/notes/status.md` 需要四個 marker 各一次且照序（`MISSION_START`／`MISSION_END`／
-  `TACTICAL_START`／`TACTICAL_END`，不能放在 code fence 內），`.rsx/notes/log*.md` 的活檔首行要寫
-  `# sle 工作日誌`。不想手刻就把那份單檔備份後刪掉、重跑 init 讓它種標準檔。
-  CLAUDE.md 的 awareness directive 已指向 `status.md`，所以這兩檔不建，新對話就找不到狀態檔。
+- 舊 `latest.md`（notes 單檔）專案不會自動搬家，重跑只印一行提醒：自己建 `.rsx/notes/status.md`（四個 marker `MISSION_START`／`MISSION_END`／`TACTICAL_START`／`TACTICAL_END` 各一次、照序、不在 code fence 內）與 `.rsx/notes/log.md`（活檔首行 `# sle 工作日誌`），或把單檔備份後刪掉、重跑 init 讓它種標準檔。CLAUDE.md 的 awareness directive 指向 `status.md`，這兩檔不建，新對話就找不到狀態檔。
 
 ## 產出
 

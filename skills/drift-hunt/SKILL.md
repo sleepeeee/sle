@@ -18,7 +18,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
 ## 怎麼跑
 
-1. 以 [`prompts/drift_hunt.md`](../../prompts/drift_hunt.md) 為範本組出給掃描臂的 prompt，填三個空格：`{{TARGET_LABEL}}`（change 名；plan 階段要標明）、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`（改動檔絕對路徑＋≤300 字摘要＋`SCAN_ROOTS`，不貼全文）。範本裡的 `${CLAUDE_PLUGIN_ROOT}` 也要由你在派發前換成 plugin 根**絕對路徑**——宿主只对 SKILL.md 做變數替換、不對 prompt 範本做，留字面進派發單等於給席位一條讀不到正本的斷頭路。
+1. 以 [`prompts/drift_hunt.md`](../../prompts/drift_hunt.md) 為範本組出給掃描臂的 prompt，填三個空格：`{{TARGET_LABEL}}`（change 名；plan 階段要標明）、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`（改動檔絕對路徑＋≤300 字摘要＋`SCAN_ROOTS`，不貼全文）。範本裡的 `${CLAUDE_PLUGIN_ROOT}` 派發前要由你換成 plugin 根絕對路徑（council.md「派發卡」第 8 點）。
 
    `REVIEW_INPUT` **另附 `.rsx/` 完整機械清單檔案的絕對路徑**：清單含檔名＋bytes＋mtime，由主代理用 `ls`／`stat` 等級的指令產生，MUST NOT 由 LLM 摘要或挑重點。每次呼叫以唯一檔名放在 `<cwd>/.rsx/run/review/`，寫完才派工；將 `<cwd>` 列入 `SCAN_ROOTS`，所有席位與補位結束前不得移除或覆寫。席位讀不到清單時回 `incomplete-verification`。席位只拿改動檔時看不到專案級累積；清單存檔可避開派工長度上限。
 
@@ -36,8 +36,8 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
    .rsx/ 完整機械清單（原始 metadata、未摘要）：C:/some/project/.rsx/run/review/<本輪唯一檔名>.jsonl
    清單中的 run/council、run/tmp 只看檔名與 metadata，不得開啟內容；必要證據不可讀時回 incomplete-verification。
    ```
-2. 用 `council.py` 派掃描臂（**先判斷難度再派（準則與額度政策只在 [council.md](../about/references/council.md)「選難度」一節），帶 `--difficulty easy|normal|hard`；`council.py` 自己依額度套 saver，不必先跑 `--quota`、不必記門檻。**gemini 臂撞額度牆時 `council.py` 會自動換下一個額度群組的模型（不含 gpt；現在後備只剩 claude 家族＝同源席位，回報須標明（Codex 開車時為雙席同源）），不必手動，也不要因此改派子代理。臂的選法、監看與故障處理照 [council.md](../about/references/council.md)（每次 drift-hunt 均帶 `--command drift_hunt` 和 `--policy-host <目前宿主>`；研究 goal 接收模式另見 `sle:research-run`）。跑的期間看 live log，log 暫時不長不代表掛了，等 council 自己結束。
-   本輪政策鎖：被 plan／ship 呼叫時沿用它們那輪的 run-id；獨立呼叫先 `sle_policy.py lock --cwd <cwd> --run-id <change>-drift-<序>`，之後 `council.py`／`web_seat.py` 都帶 `--policy-run-id <同 id>`。
-   網頁席位依政策派（先跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py dispatch-plan --stage <plan|ship|review|drift_hunt|muse> --host <claude|codex|gemini|agy> --cwd <cwd>`；輸出含即時資源狀態，若條件觸發才列 Gemini Web；形態通常是 `drift_hunt`，plan／ship 階段由政策決定是否併入 `review+drift_hunt`）：`web_seat.py <seat> dispatch --policy-stage <階段> --policy-host <目前宿主> --command drift_hunt --inventory-file <本輪清單>`，流程與降級只在 [council.md](../about/references/council.md)「網頁席位」一節；同一變更的後續輪可帶 `--continue-from` 接續同一個對話（見 council.md）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級、契約）以它回程的 `strategic_findings`／`findings` 為線索，**重大漂移必須納入 review 裁決**，不因 drift-hunt 本身不擋放行就忽略。
+2. 用 `council.py` 派掃描臂，照 [council.md](../about/references/council.md)「派發卡」：先判斷難度再帶 `--difficulty easy|normal|hard`（準則與 gemini 撞額度牆的處置只在 council.md，不要因此改派子代理；後備退到 claude 家族＝同源席位，回報須標明，Codex 開車時為雙席同源）；每次 drift-hunt 均帶 `--command drift_hunt` 和 `--policy-host <目前宿主>`（研究 goal 接收模式另見 `sle:research-run`）。監看與故障分診看 [council-triage.md](../about/references/council-triage.md)。跑的期間看 live log，log 暫時不長不代表掛了，等 council 自己結束。
+   本輪政策鎖：被 plan／ship 呼叫時沿用它們那輪的 run-id；獨立呼叫的 run-id 用 `<change>-drift-<序>`，鎖與 `dispatch-plan` 照派發卡，之後 `council.py`／`web_seat.py` 都帶同一個 `--policy-run-id`。
+   網頁席位依 `dispatch-plan` 的 `web` 派（形態通常是 `drift_hunt`，plan／ship 階段由政策決定是否併入 `review+drift_hunt`）：`web_seat.py <seat> dispatch --policy-stage <階段> --policy-host <目前宿主> --policy-run-id <本輪 run-id> --command drift_hunt --inventory-file <本輪清單>`，流程與降級只在 [council.md](../about/references/council.md)「網頁席位」一節；同一變更的後續輪可帶 `--continue-from`（延續審查，非盲審，須標明；見 council.md）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級、契約）以它回程的 `strategic_findings`／`findings` 為線索，**重大漂移必須納入 review 裁決**，不因 drift-hunt 本身不擋放行就忽略。
 3. 核實後照 [`templates/drift-hunt.md`](../../templates/drift-hunt.md) 落檔 `.rsx/drift-hunts/<change>.md`（獨立呼叫用 `adhoc-<YYYYMMDD-HHMM>.md`），重跑用 `<change>-2.md`、`-3.md`。
 4. 回給呼叫方：狀態（`COMPLETED`；沒掃完回 `PAUSE`＋原因，例如 `incomplete-verification`、`orphan_reap_failed`）、各席實際由誰執行、報告路徑、這次改動造成且還沒修的條目。
