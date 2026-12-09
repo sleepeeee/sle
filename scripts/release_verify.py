@@ -23,18 +23,19 @@ import release as R
 # shortcut: 狀態檔讀改寫無鎖（並行 verify 可能互蓋，原子 replace 只保證不留半截檔）；真的並行用時加 msvcrt/fcntl 鎖。
 # 放 git common dir：所有 worktree 共用一份（不受 .gitignore／清理 worktree 影響），不進版控
 STATE = Path(R.git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=R.ROOT).stdout.strip() or R.ROOT / ".git") / "sle-release-state.json"
-HOSTS = ("claude", "codex", "agy", "gemini")
+HOSTS = ("claude", "codex", "agy")
 TOP_FILES = R.VERSIONED + (R.MARKETPLACE, "hooks.json")
-# 該宿主安裝副本裡 hooks/hooks.json 內容 = 來源的哪個檔（stage_gemini_extension.py 的行為）
-OVERRIDES = {"agy": {"hooks/hooks.json": "hooks/gemini-hooks.json"}, "gemini": {"hooks/hooks.json": "hooks/gemini-hooks.json"}}
+# 該宿主安裝副本裡某檔內容 = 來源的哪個檔（目前沒有宿主需要覆寫：AGY staging 只是複製來源）
+OVERRIDES: dict[str, dict[str, str]] = {}
+HOOK_EVENTS = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "UserPromptSubmit", "PreCompact", "PreInvocation"}
 HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
-             "agy": "hooks.json", "gemini": "hooks/hooks.json"}
+             "agy": "hooks.json"}
 SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".bat", ".cmd", ".js", ".mjs", ".toml", ".yaml", ".yml")  # 比對時副檔名轉小寫
 SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node_modules", ".git", ".sle")  # .sle＝宿主複製時帶進來的發布狀態檔，不是原始碼
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council[^/]*\.md|hooks\.json|gemini-extension\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council[^/]*\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
@@ -48,7 +49,6 @@ def host_roots(version: str, home: Path, local: Path) -> dict[str, Path]:
         "claude": home / ".claude/plugins/cache/sle/sle" / version,
         "codex": home / ".codex/plugins/cache/sle/sle" / version,
         "agy": home / ".gemini/config/plugins/sle",
-        "gemini": local / "sle/gemini" / version,
     }
 
 
@@ -161,8 +161,8 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
         inst_v = None
     res["installed_version"] = inst_v
     # claude／codex 的快取是宿主 CLI 整目錄複製來源（含本機殘留如 .vscode），我們管不到：只回報不算失敗（SLE-143）；
-    # agy／gemini 走 stage_gemini_extension.py，夾帶就是我們的錯。
-    owned_junk = res["junk"] if host in ("agy", "gemini") else []
+    # agy 走 stage_gemini_extension.py，夾帶就是我們的錯。
+    owned_junk = res["junk"] if host == "agy" else []
     ok = not (res["missing"] or res["diff"] or res["extra"] or owned_junk) and inst_v == version
     return {"status": "ok" if ok else "fail", **res}
 
@@ -172,6 +172,43 @@ def _script_refs(cmd: str) -> list[str]:
     cmd = cmd.replace("\\", "/")
     refs = [f"hooks/{m}" for m in re.findall(r"""['"]hooks['"]\s*,\s*['"]([\w.-]+\.py)['"]""", cmd)]
     return refs + re.findall(r"((?:hooks|scripts)/[\w.-]+\.py)", cmd)
+
+
+def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
+    """逐事件節點核對鉤子註冊：知識鉤子掛對事件、守門鉤子掛對 matcher、向量索引鉤子不得預設註冊。"""
+    nodes: list[tuple[str, str, list[str]]] = []  # (事件, matcher, 該節點的 command 們)
+    def walk(x, key=None):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                walk(v, k if k in HOOK_EVENTS else key)
+        elif isinstance(x, list):
+            for v in x:
+                if key and isinstance(v, dict) and ("command" in v or "hooks" in v):
+                    hs = [v] + [h for h in v.get("hooks", []) if isinstance(h, dict)]
+                    nodes.append((key, str(v.get("matcher", "")), [h["command"] for h in hs if isinstance(h.get("command"), str)]))
+                else:
+                    walk(v, key)
+    walk(cfg)
+    f, probs = HOOK_FILE[host], []
+    def has(ev: str, script: str) -> list[str] | None:
+        return [m for e, m, cs in nodes if e == ev and any(script in c for c in cs)] or None
+    if any("post_tool_use_index.py" in c for _, _, cs in nodes for c in cs):
+        probs.append(f"{host}：{f} 註冊了 post_tool_use_index.py（向量索引鉤子不得預設註冊）")
+    if not has_kb:
+        return probs
+    kb_events = ("PreInvocation", "SessionStart", "PostToolUse") if host == "agy" else         ("UserPromptSubmit", "PreToolUse", "PostToolUse", "SessionStart")
+    for ev in kb_events:
+        if not has(ev, "kb_hooks.py"):
+            probs.append(f"{host}：{f} 的 {ev} 缺 kb_hooks.py 節點（知識鉤子會靜默失效）")
+    if not has("PreToolUse", "openspec_scaffold_guard.py"):
+        probs.append(f"{host}：{f} 的 PreToolUse 缺 openspec_scaffold_guard.py")
+    if host == "agy":
+        for ev, script, need in (("PostToolUse", "kb_hooks.py", ("write_file", "write_to_file", "run_command", "grep_search")),
+                                 ("PreToolUse", "openspec_scaffold_guard.py", ("write_file",))):
+            ms = has(ev, script)
+            if ms and not any(set(need) <= set(m.split("|")) for m in ms):
+                probs.append(f"{host}：{f} 的 {ev} {script} matcher 缺 {sorted(set(need) - {t for m in ms for t in m.split('|')})}")
+    return probs
 
 
 def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
@@ -212,8 +249,8 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
                 stack += list(x.values())
             elif isinstance(x, list):
                 stack += x
-        known = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent",
-                 "UserPromptSubmit", "PreCompact", "PreCompress", "PreInvocation"}
+        known = {"PreToolUse", "PostToolUse", "SessionStart", "Stop",
+                 "UserPromptSubmit", "PreCompact", "PreInvocation"}
         ev: set[str] = set()
         def walk(x, key=None):  # 收集「直接掛 command 的 hook 陣列」所屬的事件名
             if isinstance(x, dict):
@@ -225,15 +262,13 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
                 if key and any(isinstance(v, dict) and (isinstance(v.get("command"), str) or any(isinstance(h, dict) and "command" in h for h in v.get("hooks", []))) for v in x):
                     ev.add(key)
         walk(cfg)
-        want_ev = {"gemini": {"BeforeTool"}}.get(host, {"PreToolUse"})
+        want_ev = {"PreToolUse"}
         if cfg and not (ev & want_ev):
             probs.append(f"{HOOK_FILE[host]} 沒有在 {sorted(want_ev)} 事件下註冊 command（找到事件：{sorted(ev)}）")
         if not cmds:
             probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
-        # 安裝副本帶了知識鉤子，就必須真的註冊到該宿主的「新提問」事件（否則整組知識提示靜默失效，L2 也不會紅）
-        kb_ev = {"gemini": "BeforeAgent", "agy": "PreInvocation"}.get(host, "UserPromptSubmit")
-        if (root / "hooks" / "kb_hooks.py").is_file() and not (kb_ev in ev and any("kb_hooks.py" in c for c in cmds)):
-            probs.append(f"{HOOK_FILE[host]} 沒有在 {kb_ev} 註冊 kb_hooks.py（知識鉤子會靜默失效）")
+        # 安裝副本帶了知識鉤子，就必須逐事件真的註冊（否則整組知識提示靜默失效，L2 也不會紅）
+        probs += hook_registration_problems(host, cfg, (root / "hooks" / "kb_hooks.py").is_file())
         for c in cmds:
             if not _script_refs(c) and re.search(r"\.py", c):
                 probs.append(f"hook command 看得到 .py 卻抽不出腳本路徑（驗證空轉風險）：{c[:80]}")
@@ -557,7 +592,7 @@ def main(argv: list[str]) -> int:
 
 
 def self_check() -> None:
-    """故障注入：用 HEAD 的 git archive 偽造四宿主安裝副本，逐項破壞，確認 L1/L2 抓得到、部分失敗可只重試壞的。"""
+    """故障注入：用 HEAD 的 git archive 偽造三宿主安裝副本，逐項破壞，確認 L1/L2 抓得到、部分失敗可只重試壞的。"""
     import contextlib
     import io
     import shutil
@@ -604,8 +639,7 @@ def self_check() -> None:
             root.mkdir(parents=True)
             with tarfile.open(t / "a.tar") as tf:
                 tf.extractall(root)
-            if h in OVERRIDES:  # 模擬 staging：hooks/hooks.json 換成 gemini 版
-                shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
+            if h == "agy":  # 模擬 staging
                 shutil.rmtree(root / ".agents", ignore_errors=True)  # staging 不包含 Codex 專用 marketplace catalog
         roots = host_roots(version, home, local)
         run = lambda **k: run_verify(cwd, "all", list(HOSTS), k.get("retry", False), home, local)  # noqa: E731
@@ -617,7 +651,7 @@ def self_check() -> None:
         assert codex_catalog in source_files(cwd, "HEAD", install_root=roots["claude"], host="claude"), \
             "V1c Claude 安裝副本必須比對 marketplace catalog"
         assert codex_catalog not in source_files(cwd, "HEAD", install_root=roots["agy"], host="agy"), \
-            "V1c Gemini／AGY 安裝副本不應要求 Codex marketplace catalog"
+            "V1c AGY 安裝副本不應要求 Codex marketplace catalog"
         assert ".agents" not in l1("codex", roots["codex"], cwd, version)["junk"], \
             "V1c Codex 正式 marketplace catalog 不得被誤列成殘留"
         (roots["codex"] / codex_catalog).write_text("{}", encoding="utf-8")
@@ -631,7 +665,7 @@ def self_check() -> None:
             "V1c Codex marketplace catalog 缺檔必須讓 L1 失敗"
         (roots["codex"] / codex_catalog).parent.mkdir(parents=True, exist_ok=True)
         (roots["codex"] / codex_catalog).write_bytes(R.git_blob(cwd, f"HEAD:{codex_catalog}")[0])
-        for host in ("agy", "gemini"):
+        for host in ("agy",):
             unexpected_catalog = roots[host] / codex_catalog
             unexpected_catalog.parent.mkdir(parents=True, exist_ok=True)
             unexpected_catalog.write_bytes(R.git_blob(cwd, f"HEAD:{codex_catalog}")[0])
@@ -663,14 +697,14 @@ def self_check() -> None:
         (roots["codex"] / "scripts/council.py").write_text("# 被改\n", encoding="utf-8")        # diff
         (roots["claude"] / "skills/ship/SKILL.md").unlink()                                       # 缺檔
         (roots["agy"] / "hooks.json").write_text("{}", encoding="utf-8")                          # hook 沒註冊
-        (roots["gemini"] / ".rsx").mkdir()                                                        # 夾帶本機殘留
+        (roots["agy"] / ".rsx").mkdir()                                                           # 夾帶本機殘留
         (roots["claude"] / "scripts/rogue.py").write_text("print(1)", encoding="utf-8")   # 未追蹤的原始碼被複製進宿主
         (roots["claude"] / "scripts/.ruff_cache").mkdir(); (roots["claude"] / "scripts/.ruff_cache/x.json").write_text("{}", encoding="utf-8")  # 快取殘留不算
         r = run()
         assert "scripts/council.py" in r["codex"]["installed"]["diff"], "V2 內容被改要抓到"
         assert "skills/ship/SKILL.md" in r["claude"]["installed"]["missing"] and r["claude"]["loaded"]["status"] == "fail", "V3 缺檔要抓到、技能未被發現"
         assert r["agy"]["loaded"]["status"] == "fail", "V4 hook 沒註冊要抓到"
-        assert r["gemini"]["installed"]["junk"] == [".rsx"], "V5 夾帶殘留要抓到"
+        assert r["agy"]["installed"]["junk"] == [".rsx"], "V5 夾帶殘留要抓到"
         assert r["claude"]["installed"]["extra"] == ["scripts/rogue.py"] and r["claude"]["installed"]["status"] == "fail", f"V5b 未發布原始碼進宿主要失敗（快取目錄不算）：{r['claude']['installed']}"
         st = load_state()
         assert st["installed"]["claude"]["status"] == "fail", "V6 狀態要落盤"
@@ -754,7 +788,7 @@ def self_check() -> None:
         home2, local2 = t / "e_home", t / "e_local"
         RIGOR = e / "skills/rigor/SKILL.md"
 
-        def ship():  # 提交目前的工作樹，並把它重裝進四宿主位置：宿主副本永遠等於 HEAD，紅才只會來自長度契約
+        def ship():  # 提交目前的工作樹，並把它重裝進三宿主位置：宿主副本永遠等於 HEAD，紅才只會來自長度契約
             subprocess.run(["git", "add", "-A"], cwd=e, check=True)
             subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "t"], cwd=e, check=True)
             subprocess.run(["git", "archive", "-o", str(t / "e.tar"), "HEAD"], cwd=e, check=True)
@@ -763,8 +797,7 @@ def self_check() -> None:
                 root.mkdir(parents=True)
                 with tarfile.open(t / "e.tar") as tf:
                     tf.extractall(root)
-                if h in OVERRIDES:
-                    shutil.copy2(root / "hooks/gemini-hooks.json", root / "hooks/hooks.json")
+                if h == "agy":
                     shutil.rmtree(root / ".agents", ignore_errors=True)
 
         def cli():
@@ -784,18 +817,18 @@ def self_check() -> None:
             BLOAT = "\n## 附錄\n" + "y" * (LENGTH_CONTRACTS["rigor"]["full_max"] + 1)
             ship()
             rc, out = cli()
-            assert rc == 0, f"V13 基準：HEAD 合規、四宿主與 HEAD 一致時，正式入口必須 exit 0：{rc}\n{out}"
+            assert rc == 0, f"V13 基準：HEAD 合規、三宿主與 HEAD 一致時，正式入口必須 exit 0：{rc}\n{out}"
             # status 也要看得見來源維（R4-m01）：合規時打勾，超標時打叉——兩個方向都要，缺一邊都可能是永綠或永紅
             assert "✓ 來源長度契約" in " ".join(status(e)), f"V13 status 要報來源長度維合規：{status(e)}"
             RIGOR.write_text(REAL + BLOAT, encoding="utf-8", newline="\n")
             ship()
             rc, out = cli()
-            assert rc == 1, f"V13 四宿主全綠、唯獨來源長度紅時，正式入口必須 exit 1（main 忽略 source 的變異要在這裡紅）：{rc}\n{out}"
+            assert rc == 1, f"V13 三宿主全綠、唯獨來源長度紅時，正式入口必須 exit 1（main 忽略 source 的變異要在這裡紅）：{rc}\n{out}"
             assert "[release] source length: fail" in out, f"V13 來源長度要從正式入口報出來：{out}"
-            assert not [l for l in out.splitlines() if ": fail" in l and not l.startswith("[release] source")], f"V13 此時四宿主必須全綠，否則測不到 source 自己撐起 exit：{out}"
+            assert not [l for l in out.splitlines() if ": fail" in l and not l.startswith("[release] source")], f"V13 此時三宿主必須全綠，否則測不到 source 自己撐起 exit：{out}"
             stln = " ".join(status(e))
             assert "✗ 來源長度契約" in stln and "rigor" in stln, \
-                f"V13 來源超標時 status 必須打叉並講出是哪個技能（四宿主全綠不該掩住它）：{stln}"
+                f"V13 來源超標時 status 必須打叉並講出是哪個技能（三宿主全綠不該掩住它）：{stln}"
             RIGOR.write_text(REAL, encoding="utf-8", newline="\n")  # 工作樹改回合規，HEAD 仍超標
             rc, out = cli()
             assert rc == 1, f"V13 本機把工作樹改回合規，不得讓要發布的 commit 變綠（入口 rev 退回工作樹的變異要在這裡紅）：{rc}\n{out}"
@@ -867,7 +900,7 @@ def self_check() -> None:
                                      f"{r.stderr.decode(errors='replace').strip()}")
                 return r.stdout.decode().strip()
 
-            # 正向基準：來源有追蹤、四宿主都裝了這顆檔且內容一致 → 必須全綠（把它納入清單之後不能反過來誤殺）
+            # 正向基準：來源有追蹤、三宿主都裝了這顆檔且內容一致 → 必須全綠（把它納入清單之後不能反過來誤殺）
             plumb("read-tree", head0)
             plumb("update-index", "--add", "--cacheinfo", f"100644,{R.hash_blob(e, MCP_BYTES)},.mcp.json")
             head_mcp = plumb("commit-tree", plumb("write-tree"), "-p", head0, "-m", "V14")
@@ -916,7 +949,29 @@ def self_check() -> None:
             (roots2["codex"] / MCP_FILE).unlink()
         finally:
             R.ROOT = keep
-    print("[release_verify] self-check OK（V1–V14）")
+    # V15 L2 鉤子註冊逐事件核對：真實設定原版綠，五種突變各自紅（只在記憶體突變，不寫檔）
+    import copy
+    hs = {h: json.loads((R.ROOT / HOOK_FILE[h]).read_text(encoding="utf-8")) for h in ("claude", "agy")}
+    for h in hs:
+        assert not hook_registration_problems(h, hs[h], True), f"V15 原版 {h} 必須綠：{hook_registration_problems(h, hs[h], True)}"
+    def mut(h, fn):
+        c = copy.deepcopy(hs[h]); fn(c); return hook_registration_problems(h, c, True)
+    def drop(c, ev, script):
+        for g in ([c["hooks"]] if "hooks" in c else c.values()):
+            g[ev] = [n for n in g.get(ev, []) if script not in json.dumps(n)]
+    def move_kb(c):
+        n = c["hooks"].pop("UserPromptSubmit"); c["hooks"]["Stop"] = n
+    def add_idx(c):
+        c["hooks"]["PostToolUse"].append({"hooks": [{"type": "command", "command": "python hooks/post_tool_use_index.py"}]})
+    def strip_wf(c):
+        n = c["sle-kb-hooks"]["PostToolUse"][0]; n["matcher"] = "|".join(t for t in n["matcher"].split("|") if t != "write_file")
+    for name, h, fn in (("刪 claude PostToolUse kb", "claude", lambda c: drop(c, "PostToolUse", "kb_hooks.py")),
+                        ("kb 移離 UserPromptSubmit", "claude", move_kb),
+                        ("PostToolUse 加回 post_tool_use_index", "claude", add_idx),
+                        ("agy PostToolUse 拿掉 write_file", "agy", strip_wf),
+                        ("agy 刪 PreInvocation", "agy", lambda c: drop(c, "PreInvocation", "kb_hooks.py"))):
+        assert mut(h, fn), f"V15 突變「{name}」必須讓 L2 判紅"
+    print("[release_verify] self-check OK（V1–V15）")
 
 
 if __name__ == "__main__" and "--self-check" in sys.argv:

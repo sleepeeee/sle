@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -40,6 +41,13 @@ OUT = {"index": NOTES / "INDEX.md", "assets": NOTES / "ASSETS.md", "decisions": 
 # 知識入口一句話：sle_init 寫進 CLAUDE.md awareness 區塊與 AGENTS.md 標記區塊，唯一正本在這裡。
 KB_ENTRY = ("專案知識入口在 `.rsx/notes/`：`INDEX.md` 記既有知識與研究成果，`ASSETS.md` 記可重用工具與產物，"
             "`DECISIONS.md` 記使用者決策；按任務需要 grep 相關目錄再讀原件，不要整份載入。目錄列只是指針，不是證據。")
+KB_ENTRY_MARK = "`INDEX.md` 記既有知識"  # KB_ENTRY 的穩定片段：檔內有它就算已有入口句（措辭改了也不重複補）
+
+
+def has_kb_entry(text: str) -> bool:
+    """AGENTS.md 已有知識入口？只認 KB_ENTRY 的標記片段（關鍵字共現可能是否定或過時敘述，不可靠）。
+    sle_init 補寫與知識鉤子開場補注共用這一個判斷，兩邊結果一致。"""
+    return KB_ENTRY_MARK in text
 
 TOOL_EXT = (".py", ".sh", ".ps1", ".js", ".mjs")
 CARD_DIRS = (".rsx/findings", ".rsx/decisions", ".rsx/knowledge", ".rsx/literature", ".rsx/user-decisions")
@@ -113,10 +121,16 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
 _SENSITIVE_RE = re.compile(r"(secret|credential|token|passw|\.env$|\.env\.|\.pem$|\.key$|id_rsa)", re.IGNORECASE)
 
 
+@functools.lru_cache(maxsize=None)
+def _real(p: Path) -> Path:
+    """實際路徑。Windows 上 resolve 很慢（每次兩個系統呼叫），同一次 ensure 內同一路徑只解析一次；ensure 開頭清空，連結改了下一次就看得到。"""
+    return p.resolve()
+
+
 def inside(root: Path, p: Path) -> bool:
     """實際路徑（解析所有連結，含父目錄）在專案根內才 True。讀寫目錄、快取、鎖、狀態檔前都用這一個判準。"""
     try:
-        p.resolve().relative_to(root.resolve())
+        _real(p).relative_to(_real(root))
         return True
     except (OSError, ValueError):
         return False
@@ -125,7 +139,7 @@ def inside(root: Path, p: Path) -> bool:
 def _is_output(root: Path, p: Path) -> bool:
     """三份目錄自己不能被擴充 glob 收成來源（否則自引用、每次都重建）。"""
     try:
-        return any(p.resolve() == (root / f).resolve() for f in OUT.values())
+        return _real(p) in {_real(root / f) for f in OUT.values()}
     except OSError:
         return True
 
@@ -133,7 +147,7 @@ def _is_output(root: Path, p: Path) -> bool:
 def _unsafe(root: Path, p: Path) -> bool:
     """擴充 glob 是專案自己寫的：仍要擋連結跳出專案根、`.rsx/run` 執行期檔與敏感檔名（Q6：目錄隨專案同步）。"""
     try:
-        rel = p.resolve().relative_to(root.resolve()).as_posix()
+        rel = _real(p).relative_to(_real(root)).as_posix()
     except (OSError, ValueError):
         return True
     return (rel == ".rsx/run" or rel.startswith(".rsx/run/")
@@ -177,12 +191,12 @@ def _git_ignored(root: Path, paths: list[Path]) -> set[Path]:
     """被 .gitignore 排除的來源不進目錄（本機私有檔）。不是 git 專案或 git 不在就不過濾。"""
     if not paths:
         return set()
-    rr = root.resolve()
+    rr = _real(root)
     pairs = []
     for p in paths:
         raw = p.relative_to(root).as_posix()
         try:
-            real = p.resolve().relative_to(rr).as_posix()
+            real = _real(p).relative_to(rr).as_posix()
         except (OSError, ValueError):
             real = raw
         pairs.append((p, raw, real))
@@ -412,21 +426,36 @@ def render(root: Path, entries_by_path: dict[str, dict], sources, snapshot=None)
 
 # ---------- 增量、鎖、原子寫 ----------
 
-def _dir_docs(p: Path, root: Path) -> list[Path]:
-    """資料夾型文件只看第一層 md／html：實際路徑不能跳出資料夾，並過跟頂層來源同一套過濾（敏感檔名、執行期、gitignore）。"""
+_DIR_DOCS: dict[Path, list[Path]] = {}  # 同一次 ensure 內的資料夾子檔快取（ensure 開頭清空）
+
+
+def _dir_cands(p: Path, root: Path) -> list[Path]:
     try:
-        base = p.resolve()
-        cands = [f for f in sorted(p.glob("*.md")) + sorted(p.glob("*.html"))
-                 if f.is_file() and base in f.resolve().parents and not _unsafe(root, f)]
+        base = _real(p)
+        return [f for f in sorted(p.glob("*.md")) + sorted(p.glob("*.html"))
+                if f.is_file() and base in _real(f).parents and not _unsafe(root, f)]
     except OSError:
         return []
-    ignored = _git_ignored(root, cands)
-    return [f for f in cands if f not in ignored]
 
 
-def _stat_key(p: Path, root: Path | None = None) -> list[int]:
-    if p.is_dir() and root:  # 資料夾的 stat 不隨子檔內容變；改用（過濾後的）子檔 stat
-        return [x for f in _dir_docs(p, root) for x in (f.name, *_stat_key(f))]  # 帶子檔名：改名也要重建
+def _prefetch_dirs(root: Path, dirs: list[Path]) -> None:
+    """所有資料夾型來源的子檔一次問 git（每個資料夾各問一次在大專案要好幾秒）。"""
+    cands = {d: _dir_cands(d, root) for d in dirs}
+    ignored = _git_ignored(root, [f for fs in cands.values() for f in fs])
+    _DIR_DOCS.update({d: [f for f in fs if f not in ignored] for d, fs in cands.items()})
+
+
+def _dir_docs(p: Path, root: Path) -> list[Path]:
+    """資料夾型文件只看第一層 md／html：實際路徑不能跳出資料夾，並過跟頂層來源同一套過濾（敏感檔名、執行期、gitignore）。"""
+    if p not in _DIR_DOCS:
+        _prefetch_dirs(root, [p])
+    return _DIR_DOCS[p]
+
+
+def _stat_key(p: Path, root: Path | None = None) -> list:
+    """來源版本：檔案＝修改時間＋大小；資料夾＝過濾後子檔的名稱＋各自版本（改名、增刪、改內容都會變）。知識鉤子的去重鍵也用這一份。"""
+    if p.is_dir() and root:
+        return [x for f in _dir_docs(p, root) for x in (f.name, *_stat_key(f))]
     try:
         st = p.stat()
         return [st.st_mtime_ns, st.st_size]
@@ -501,6 +530,8 @@ def _atomic_write(path: Path, text: str, tmp_dir: Path | None = None) -> bool:
 def ensure(root: Path | str, force: bool = False) -> str:
     """需要時才重建三份目錄。回 'fresh'（沒變）／'built'／'busy'（別人在建）／'no-project'。永不拋例外以外的錯給呼叫端吞。"""
     root = Path(root)
+    _real.cache_clear()
+    _DIR_DOCS.clear()
     if not (root / ".rsx" / "sle.lock").is_file():
         return "no-project"
     run = root / RUN
@@ -508,6 +539,7 @@ def ensure(root: Path | str, force: bool = False) -> str:
         return "unsafe"  # notes／run 被換成連到專案外的連結：不讀不寫
     sources = _sources(root)
     expanded = _expand(root, sources)
+    _prefetch_dirs(root, [p for _c, _s, _k, p in expanded if p.is_dir()])
     src_stats = {p: _stat_key(p, root) for _c, _s, _k, p in expanded}
     sig = _signature(root, expanded, src_stats)
     cache_p = run / "cache.json"
@@ -525,7 +557,10 @@ def ensure(root: Path | str, force: bool = False) -> str:
         return "busy"
     try:
         # 取得鎖之後重拍快照：等鎖期間別人可能已重建、來源也可能又變
+        _real.cache_clear()
+        _DIR_DOCS.clear()
         expanded = _expand(root, sources)
+        _prefetch_dirs(root, [p for _c, _s, _k, p in expanded if p.is_dir()])
         src_stats = {p: _stat_key(p, root) for _c, _s, _k, p in expanded}
         old = cache.get("files", {}) if not force and cache.get("format") == KB_FORMAT else {}
         files, entries = {}, {}
@@ -568,6 +603,8 @@ def _owned(path: Path) -> bool:
 def check(root: Path | str) -> list[str]:
     """回傳過時的目錄名（不寫檔）。別人的同名檔不算 SLE 過時。"""
     root = Path(root)
+    _real.cache_clear()
+    _DIR_DOCS.clear()
     if not all(inside(root, root / f) for f in OUT.values()):
         return [f.name + "（連到專案外，不讀）" for f in OUT.values()]
     sources = _sources(root)

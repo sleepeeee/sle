@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SLE 知識鉤子：在新任務、搜尋後、提問／寫卡前、新建工具前，把三份知識目錄的相關列提示給 agent；有實質成果沒寫卡時輕量提醒。
+"""SLE 知識鉤子：在新任務、搜尋後、提問／寫卡前、新建工具前，把三份知識目錄的相關列提示給 agent；寫出成果檔時提醒寫卡。
 
-只提示、從不阻擋（不輸出 deny／block）。無命中、非 SLE 專案、審查臂內、任何例外 → 無輸出、exit 0。
-一支腳本服務四個宿主，依 payload 判斷宿主與事件：
-- Claude Code／Codex：UserPromptSubmit、PreToolUse、PostToolUse、SessionStart、Stop、PreCompact（hookSpecificOutput.additionalContext）
-- Gemini CLI：BeforeAgent、AfterTool、SessionStart、PreCompress（hookSpecificOutput.additionalContext）
+只提示、從不阻擋（不輸出 deny／block）。無命中、非 SLE 專案、審查臂或名單外子代理、任何例外 → 無輸出、exit 0。
+一支腳本服務三個宿主，依 payload 判斷宿主與事件：
+- Claude Code／Codex：UserPromptSubmit、PreToolUse、PostToolUse、SessionStart（hookSpecificOutput.additionalContext）
 - Antigravity：PreInvocation、SessionStart（injectSteps）；PostToolUse 不能注入，只記錄，等下一個 PreInvocation 補注
-去重：同一 session＋子代理身分，同一列文字只推一次；卡片改了列文字就變，會再推。狀態在 `.rsx/run/kb-hooks/`（不進 git）。
-change：sle-native-knowledge-index。測試：hooks/test_kb_hooks.py。
+去重：同一提問內、同一代理身分，同一列在來源檔沒改時只推一次；每個新提問重來。狀態在 `.rsx/run/kb-hooks/`（不進 git）。
+change：sle-native-knowledge-index、sle-kb-hardening-gemini-cli-retirement。測試：hooks/test_kb_hooks.py。
 """
 from __future__ import annotations
 
@@ -17,6 +16,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import shlex
 import sys
 from pathlib import Path
@@ -25,18 +25,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import kb_index as K  # noqa: E402
 
 NOTE = "[SLE 知識目錄] 以下是專案既有的相關條目（目錄列只是指針，不是證據；要引用或依賴前先開原檔讀）："
-SEDIMENT = ("[SLE 知識沉澱] 上一段工作有實質產出但沒寫卡。若有新發現、排除的路線、可重用方法或使用者定案，"
+SEDIMENT = ("[SLE 知識沉澱] 剛寫出報告或實驗結果。若有新發現、排除的路線、可重用方法或使用者定案，"
             "寫進對應卡片（`.rsx/findings`、`.rsx/decisions`、`.rsx/user-decisions` 等）；沒有值得記的就略過。")
-ENTRY_MARK = "`INDEX.md` 記既有知識"  # KB_ENTRY 的穩定片段；AGENTS.md 有這句就不補注
 SEDIMENT_DECISION = ("[SLE 知識沉澱] 使用者剛回答了選項或核准了計畫。若這是會影響之後工作的定案，"
                      "照 `templates/user-decision.md` 寫進 `.rsx/user-decisions/`（保留使用者原話）；只是一次性小事就略過。")
-SEDIMENT_AT = 3  # 自上次寫卡或提醒後，累積幾件實質動作才提醒
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
+# 普通工作子代理名單（Q12）：verifier、general-purpose 常被拿來當審查補位席，不放；-terra 是 Codex 同角色的另一模型
+WORK_AGENTS = {"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra",
+               "plan", "sle:knowledge", "sle:prior-art", "sle:lit-scout", "sle:falsifier"}
 
-WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "replace", "write_to_file",
+WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "write_to_file",
                "replace_file_content", "multi_replace_file_content", "notebookedit"}
-SHELL_TOOLS = {"bash", "powershell", "shell", "run_shell_command", "run_command", "exec_command"}
-GREP_TOOLS = {"grep", "grep_search", "search_file_content", "codebase_search"}
+SHELL_TOOLS = {"bash", "powershell", "shell", "run_command", "exec_command"}
+GREP_TOOLS = {"grep", "grep_search", "codebase_search"}
 ASK_TOOLS = {"askuserquestion", "exitplanmode"}
 _SEARCH_CMDS = {"grep", "rg", "egrep", "findstr", "ag", "ack", "git"}
 _NOTIFY_RE = re.compile(r"^\s*<(task-notification|side-sessions-event|ci-monitor-event|system-reminder)\b")
@@ -53,7 +54,7 @@ def normalize(p: dict) -> dict:
     nested = [(k, v) for k, v in p.items() if isinstance(v, dict) and k.replace("_", "").lower() in _AGY_ARGS]
     common = p.get("common") if isinstance(p.get("common"), dict) else None
     if not nested and not common:
-        return p
+        return _ids(p)
     flat = dict(p)
     for d in ([common] if common else []) + [v for _k, v in nested]:
         for k, v in d.items():
@@ -63,7 +64,16 @@ def normalize(p: dict) -> dict:
             flat.setdefault(re.sub(r"_(\w)", lambda m: m.group(1).upper(), k), v)
     if "hookEventName" not in flat and nested:
         flat["hookEventName"] = _AGY_ARGS[nested[0][0].replace("_", "").lower()]
-    return flat
+    return _ids(flat)
+
+
+def _ids(p: dict) -> dict:
+    """子代理身分欄位統一成 snake_case（agentId→agent_id）：判斷與狀態鍵只讀這一份，camelCase 的審查子代理才不會被當主代理。"""
+    out = dict(p)
+    for camel, snake in (("agentId", "agent_id"), ("agentType", "agent_type")):
+        if out.get(camel) and not out.get(snake):
+            out[snake] = out[camel]
+    return out
 
 
 def classify(p: dict) -> tuple[str, str]:
@@ -73,11 +83,8 @@ def classify(p: dict) -> tuple[str, str]:
         return "agy", {"PreInvocation": "prompt", "PostToolUse": "post_tool", "PreToolUse": "pre_tool",
                        "SessionStart": "session_start", "Stop": "stop"}.get(ev, "")
     ev = str(p.get("hook_event_name") or "")
-    if ev in ("BeforeAgent", "AfterTool", "BeforeTool", "PreCompress", "AfterAgent"):
-        return "gemini", {"BeforeAgent": "prompt", "AfterTool": "post_tool", "BeforeTool": "pre_tool",
-                          "PreCompress": "precompact", "AfterAgent": "stop"}[ev]
     return "claude", {"UserPromptSubmit": "prompt", "PreToolUse": "pre_tool", "PostToolUse": "post_tool",
-                      "SessionStart": "session_start", "Stop": "stop", "PreCompact": "precompact"}.get(ev, "")
+                      "SessionStart": "session_start"}.get(ev, "")
 
 
 def emit(host: str, p: dict, text: str) -> str:
@@ -103,8 +110,7 @@ def _paths(ti: dict) -> list[str]:
 
 def project_root(p: dict) -> Path | None:
     _, ti = _tool(p)
-    session = [p.get("cwd"), *((p.get("workspacePaths") or [])[:1]),
-               os.environ.get("CLAUDE_PROJECT_DIR"), os.environ.get("GEMINI_PROJECT_DIR")]
+    session = [p.get("cwd"), *((p.get("workspacePaths") or [])[:1]), os.environ.get("CLAUDE_PROJECT_DIR")]
     # 工具目標在另一個 SLE 專案時不能把鉤子切過去（只讀目前專案）；宿主沒給工作區才退用工具路徑
     cands = [c for c in session if c] or _paths(ti)
     for c in cands:
@@ -152,8 +158,37 @@ def _save(sp: Path | None, st: dict) -> None:
             os.unlink(tmp)
 
 
-def _h(row: str) -> str:
-    return hashlib.sha1(row.encode("utf-8")).hexdigest()[:12]
+def _lock(sp: Path | None) -> int | None:
+    """狀態交易鎖（每個狀態檔一把）：非阻塞鎖自己重試最多 2 秒；等不到回 None，呼叫端照常輸出但不去重、不寫狀態。"""
+    if sp is None:
+        return None
+    end = time.monotonic() + 2
+    while True:
+        fd = K._acquire(sp.with_suffix(".lock"))
+        if fd is not None or time.monotonic() > end:
+            return fd
+        time.sleep(0.05)
+
+
+def _sweep(root: Path) -> None:
+    """SessionStart 順手刪 7 天沒動的狀態檔：子代理各一份，不清會只增不減。"""
+    d = root / ".rsx" / "run" / "kb-hooks"
+    if not K.inside(root, d):
+        return
+    old = time.time() - 7 * 86400
+    for f in d.glob("*"):
+        try:
+            if f.suffix in (".json", ".lock") and f.stat().st_mtime < old:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def _h(root: Path, row: str) -> str:
+    """去重鍵＝列文字＋索引器的來源版本（大小、修改時間；資料夾含過濾後子檔）：正文改了、標題沒變，也會再推。"""
+    _head, sep, path = row.rpartition(" → `")
+    ver = K._stat_key(root / path.rstrip("`"), root) if sep else []
+    return hashlib.sha1(f"{row}\0{ver}".encode("utf-8")).hexdigest()[:12]
 
 
 # ---------- 文字擷取 ----------
@@ -210,23 +245,52 @@ def _content(ti: dict) -> str:
     return str(ti.get("content") or ti.get("new_string") or ti.get("CodeContent") or ti.get("ReplacementContent") or "")[:2500]
 
 
-def _rel(root: Path, raw: str) -> str | None:
+def _rel(root: Path, raw: str, cwd: str | None = None) -> str | None:
+    """相對路徑以宿主給的 cwd 為基準（不用鉤子行程自己的工作目錄）。"""
     try:
-        return Path(raw).resolve().relative_to(root).as_posix()
+        p = Path(raw)
+        if not p.is_absolute():
+            p = Path(cwd or root) / p
+        return p.resolve().relative_to(root.resolve()).as_posix()
     except (ValueError, OSError):
         return None
 
 
-def _is_card(rel: str) -> bool:
-    return any(rel.startswith(d + "/") for d in K.CARD_DIRS)
+def _is_card(root: Path, rel: str) -> bool:
+    """卡：CARD_DIRS 底下，或命中索引器的實驗卡來源（EXP-*.md、實驗 README）——和索引器用同一份規則。"""
+    if any(rel.startswith(d + "/") for d in K.CARD_DIRS):
+        return True
+    return any(Path(rel).match(g) for _t, gs, kind in K._sources(root)["index"] if kind == "exp" for g in gs)
 
 
-def _is_new_tool(root: Path, rel: str, raw: str | None) -> bool:
-    """raw=None 表示寫完才判斷（Gemini），不檢查檔案是否已存在。"""
-    if (raw is not None and Path(raw).exists()) or not rel.endswith(K.TOOL_EXT) or Path(rel).name.startswith("test_"):
+def _is_output(root: Path, rel: str) -> bool:
+    """成果檔：`reports/` 或實驗目錄底下、不是卡、不是工具腳本或測試（沉澱提醒的觸發點）。"""
+    ed = K._lock_keys(root).get("experiments_dir", "").strip("/\\")
+    dirs = {"reports", "experiments", ".rsx/experiments"} | ({ed} if ed else set())
+    name = Path(rel).name
+    return (any(rel.startswith(d.rstrip("/") + "/") for d in dirs) and not _is_card(root, rel)
+            and not rel.endswith(K.TOOL_EXT) and not name.startswith("test_"))
+
+
+def _is_new_tool(root: Path, rel: str, raw: str) -> bool:
+    if (root / rel).exists() or not rel.endswith(K.TOOL_EXT) or Path(rel).name.startswith("test_"):
         return False
     globs = [g for _t, gs, kind in K._sources(root)["assets"] if kind == "tool" for g in gs]
     return any(Path(rel).match(g) for g in globs)
+
+
+def _pick(root: Path, queries: list[tuple[str, str, int]], pushed: set[str]) -> list[str]:
+    """每個查詢只看前 k 名（推過的丟掉，不拿排名外的列遞補）；先輪流每個有命中的查詢各取一列，再依序補到 MAX_ROWS。"""
+    cands = []
+    for text, cat, k in queries:
+        if text.strip():
+            cands.append([r for r in K.query(root, text, cat, k) if _h(root, r) not in pushed])
+    rows: list[str] = []
+    for i in range(max((len(c) for c in cands), default=0)):
+        for c in cands:
+            if i < len(c) and c[i] not in rows and len(rows) < MAX_ROWS:
+                rows.append(c[i])
+    return rows
 
 
 # ---------- 主流程 ----------
@@ -235,106 +299,110 @@ def handle(p: dict) -> str:
     if os.environ.get("SLE_COUNCIL_NESTED") == "1":
         return ""
     p = normalize(p)
-    if p.get("agent_id") or p.get("agent_type"):
-        return ""  # 子代理（含 general-purpose 審查備援席）一律靜默、也不建目錄；主代理已拿到提示
+    aid, atype = str(p.get("agent_id") or ""), str(p.get("agent_type") or "").lower()
+    if (aid or atype) and not (aid and atype in WORK_AGENTS):
+        return ""  # 名單外、只有型別或只有 id 的子代理（含審查補位席）靜默、也不建目錄
     host, ev = classify(p)
     if not ev:
         return ""
     root = project_root(p)
     if not root:
         return ""
-    K.ensure(root)
-    sp = _state_path(root, p)
-    st = _load(sp)
-    pushed = set(st.get("pushed", []))
+    busy = K.ensure(root) == "busy"  # 別人正在重建：這次只更新狀態，不檢索、不輸出
     name, ti = _tool(p)
-    queries: list[tuple[str, str, int]] = []  # (文字, 目錄, 列數)
-    extra: list[str] = []
+    n = name.lower()
+    prompt = str(p.get("prompt") or p.get("lastUserInput") or "") if ev in ("prompt", "session_start") else ""
+    if _NOTIFY_RE.match(prompt):
+        return ""
+    if ev == "session_start":
+        _sweep(root)
 
-    if ev in ("prompt", "session_start"):
-        prompt = str(p.get("prompt") or p.get("lastUserInput") or "")
-        if _NOTIFY_RE.match(prompt):
-            return ""
-        if prompt:
-            queries += [(prompt, "index", 3), (prompt, "decisions", 2), (prompt, "assets", 2)]
-        for q in st.pop("queued", []):  # AGY：工具事件不能注入，留到這裡補（跟一般搜尋查同兩份）
-            queries += [(q, "index", 3), (q, "decisions", 1)]
-        pend = st.pop("pending", False)
-        if pend:
-            extra.append(SEDIMENT_DECISION if pend == "decision" else SEDIMENT)
-            st["act"] = 0
-        if ev == "session_start" and str(p.get("source") or "") in ("compact", "clear"):
-            pushed.clear()
-        if ev == "session_start" and not _has_entry(root):
-            extra.append("[SLE] " + K.KB_ENTRY)
-    elif ev == "pre_tool":
-        n = name.lower()
-        if n in ASK_TOOLS:
-            t = ask_text(name, ti)
-            queries += [(t, "decisions", 2), (t, "index", 2)]
-        elif n in WRITE_TOOLS:
-            for raw in _paths(ti):
-                rel = _rel(root, raw)
-                if not rel:
-                    continue
-                if _is_card(rel):
-                    t = Path(rel).stem + "\n" + _content(ti)
-                    queries += [(t, "decisions", 2), (t, "index", 2)]
-                elif _is_new_tool(root, rel, raw):
-                    queries.append((Path(rel).stem.replace("_", " ") + "\n" + _content(ti), "assets", 3))
-    elif ev == "post_tool":
-        n = name.lower()
-        if n in ASK_TOOLS:
-            st["pending"] = "decision"
-        s = search_text(name, ti)
-        if s:
-            if host == "agy":
-                st["queued"] = (st.get("queued", []) + [s[:500]])[-3:]  # 只留最近三次搜尋
-            else:
-                queries.append((s, "index", 3))
-                queries.append((s, "decisions", 1))
-        if n in WRITE_TOOLS:
-            for raw in _paths(ti):
-                rel = _rel(root, raw)
-                if not rel or rel.startswith(".rsx/notes/") or rel.startswith(".rsx/run/"):
-                    continue
-                if _is_card(rel):
-                    st["act"] = 0
-                    if st.get("pending") != "decision" or rel.startswith(".rsx/user-decisions/"):
-                        st["pending"] = False
+    sp = _state_path(root, p)
+    held = _lock(sp)
+    st = _load(sp) if held is not None else {}  # 等不到鎖：不去重、不寫狀態、不帶待辦提醒（避免重複消費）
+    try:
+        pushed = set(st.get("pushed", []))
+        queries: list[tuple[str, str, int]] = []  # (文字, 目錄, 列數)
+        extra: list[str] = []
+        sed_now = False
+
+        if ev in ("prompt", "session_start"):
+            if prompt:
+                queries += [(prompt, "index", 3), (prompt, "decisions", 2), (prompt, "assets", 2)]
+                if host == "agy":  # AGY 同一提問可能觸發多次 PreInvocation、沒有回合 id：用文字雜湊近似（已知風險 9）
+                    ph = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:12]
+                    new_turn = ph != st.get("prompt")
+                    st["prompt"] = ph
                 else:
-                    st["act"] = st.get("act", 0) + 1
-                    if host == "gemini" and n == "write_file" and _is_new_tool(root, rel, None):  # Gemini BeforeTool 不能注入，寫完再提示
+                    new_turn = ev == "prompt"  # Claude／Codex：每個提問事件都是新週期，文字相同也一樣
+                if new_turn:
+                    st["sed_done"] = False
+                    pushed.clear()
+            if ev == "session_start" and str(p.get("source") or "") in ("compact", "clear"):
+                pushed.clear()
+            if not busy and held is not None:
+                for q in st.pop("queued", [])[-1:]:  # AGY 延後搜尋：排在提問之後，有餘裕才補，補不到就算了
+                    queries += [(q, "index", 3), (q, "assets", 2), (q, "decisions", 1)]
+                if st.pop("pend_decision", False):
+                    extra.append(SEDIMENT_DECISION)
+                if st.pop("pend_output", False):
+                    extra.append(SEDIMENT)
+            if ev == "session_start" and not _has_entry(root):
+                extra.append("[SLE] " + K.KB_ENTRY)
+        elif ev == "pre_tool":
+            if n in ASK_TOOLS:
+                t = ask_text(name, ti)
+                queries += [(t, "decisions", 2), (t, "index", 2)]
+            elif n in WRITE_TOOLS:
+                for raw in _paths(ti):
+                    rel = _rel(root, raw, p.get("cwd"))
+                    if not rel:
+                        continue
+                    if _is_card(root, rel):
+                        t = Path(rel).stem + "\n" + _content(ti)
+                        queries += [(t, "decisions", 2), (t, "index", 2)]
+                    elif _is_new_tool(root, rel, raw):
                         queries.append((Path(rel).stem.replace("_", " ") + "\n" + _content(ti), "assets", 3))
-        elif n in SHELL_TOOLS and re.search(r"\b(python|pytest|node|Rscript|julia|bash)\b.*\.(py|js|mjs|r|jl|sh)\b|\bpytest\b",
-                                            str(ti.get("command") or ti.get("CommandLine") or "")):
-            st["act"] = st.get("act", 0) + 1
-        if st.get("act", 0) >= SEDIMENT_AT and not st.get("pending"):
-            st["pending"] = True
-    elif ev in ("stop", "precompact"):
-        if st.get("act", 0) >= SEDIMENT_AT:
-            st["pending"] = st.get("pending") or True  # 不擋、不在這裡輸出：下一次提問或 compact 後的 SessionStart 才注入
+        elif ev == "post_tool":
+            main_agent = not aid
+            if n in ASK_TOOLS and main_agent:
+                st["pend_decision"] = True
+            s = search_text(name, ti)
+            if s:
+                if host == "agy":
+                    st["queued"] = [s[:500]]  # 只留最近一次搜尋
+                else:
+                    queries += [(s, "index", 3), (s, "assets", 2), (s, "decisions", 1)]
+            if n in WRITE_TOOLS:
+                rels = [r for r in (_rel(root, raw, p.get("cwd")) for raw in _paths(ti)) if r]
+                cards = [r for r in rels if _is_card(root, r)]
+                if cards:  # 同一次呼叫有寫卡：已沉澱，不提醒成果
+                    st["pend_output"] = False
+                    if any(r.startswith(".rsx/user-decisions/") for r in cards):
+                        st["pend_decision"] = False
+                elif main_agent and not st.get("sed_done") and any(_is_output(root, r) for r in rels):
+                    if host == "agy":
+                        st["pend_output"] = True  # AGY 工具後不能注入：下一次提問補
+                        st["sed_done"] = True
+                    elif not busy:
+                        sed_now = True
 
-    rows: list[str] = []
-    for text, cat, k in queries:
-        if not text.strip():
-            continue
-        for r in [x for x in K.query(root, text, cat, k + len(pushed)) if _h(x) not in pushed][:k]:
-            if r not in rows and len(rows) < MAX_ROWS:
-                rows.append(r)
-    for r in rows:
-        pushed.add(_h(r))
-    st["pushed"] = sorted(pushed)[-2000:]
-    _save(sp, st)
+        rows = [] if busy else _pick(root, queries, pushed)
+        if sed_now:
+            extra.append(SEDIMENT)
+            st["sed_done"] = True  # 同一提問只提醒一次
+        if held is not None:
+            pushed.update(_h(root, r) for r in rows)
+            st["pushed"] = sorted(pushed)[-2000:]
+            _save(sp, st)
+    finally:
+        if held is not None:
+            K._release(held)
     body = []
     if rows:
         body += [NOTE, *(_short(r) for r in rows)]
     body += extra
     if not body or host == "agy" and ev not in ("prompt", "session_start"):
-        return ""
-    if host == "gemini" and ev not in ("prompt", "post_tool", "session_start"):
-        return ""
-    if host == "claude" and ev not in ("prompt", "pre_tool", "post_tool", "session_start"):
         return ""
     return emit(host, p, "\n".join(body))
 
@@ -348,9 +416,9 @@ def _short(row: str, limit: int = 240) -> str:
 
 
 def _has_entry(root: Path) -> bool:
-    """AGENTS.md（四宿主共讀的入口）已有知識入口句？init 只在新建 AGENTS.md 時寫入，既有檔不改，所以舊專案靠這裡補注。"""
+    """AGENTS.md（各宿主共讀的入口）已有知識入口或等價說明？判斷和升級補寫共用 kb_index.has_kb_entry。"""
     try:
-        return ENTRY_MARK in (root / "AGENTS.md").read_text(encoding="utf-8", errors="replace")
+        return K.has_kb_entry((root / "AGENTS.md").read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return False
 

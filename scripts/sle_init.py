@@ -430,11 +430,42 @@ def _kb_entry() -> str:
     return kb_index.KB_ENTRY
 
 
+def _append_kb_entry(agents: Path) -> None:
+    """既有 AGENTS.md 缺知識入口句時在檔尾補一句；原文逐位元組不動、換行沿用原檔、有標記就不再補。"""
+    import kb_index  # _kb_entry() 已把 scripts/ 放進 sys.path
+    entry = _kb_entry()
+    root = agents.parent
+    if not kb_index.inside(root, agents):
+        phase("  ! AGENTS.md 連到專案外，不補知識入口句")
+        return
+    fd = kb_index._acquire(root / kb_index.RUN / "agents.lock")
+    if fd is None:
+        phase("  ~ AGENTS.md（別的升級正在寫，這次不補）")
+        return
+    try:
+        data = agents.read_bytes()  # 鎖內重讀再判斷：兩個升級同時跑也只補一次
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            phase("  ! AGENTS.md 不是 UTF-8，不補知識入口句")
+            return
+        if kb_index.has_kb_entry(text):
+            phase("  ~ AGENTS.md（existing, 已有知識入口句）")
+            return
+        nl = b"\r\n" if b"\r\n" in data else b"\n"
+        lead = b"" if not data or data.endswith(b"\n") else nl  # 檔尾沒換行先補一個
+        agents.write_bytes(data + lead + (nl if data else b"") + entry.encode("utf-8") + nl)
+        phase("  ~ AGENTS.md（existing, 補上知識入口句）")
+    finally:
+        kb_index._release(fd)
+
+
 def write_agents_md(root: Path, project_name: str) -> None:
-    """建立 Codex 原生入口；既有專案規則永遠不覆寫。"""
+    """建立 Codex 原生入口；既有專案規則不覆寫，只在缺知識入口句時於檔尾補一句。"""
     agents = root / "AGENTS.md"
     if agents.exists():
-        phase("  ~ AGENTS.md（existing, skipped）")
+        if agents.is_file():
+            _append_kb_entry(agents)
         return
     agents.write_text(
         f"# {project_name} — 專案指令\n\n"
@@ -675,6 +706,10 @@ def ensure_upgrade_structure(root: Path) -> None:
     # 5) 三份知識目錄（INDEX／ASSETS／DECISIONS）：冪等、內容沒變不寫檔
     _build_kb(root)
 
+    # 6) 既有 AGENTS.md 缺知識入口句就補一句（冪等）；沒有 AGENTS.md 的舊專案不在升級時新建
+    if (root / "AGENTS.md").is_file():
+        _append_kb_entry(root / "AGENTS.md")
+
 
 def _build_kb(root: Path) -> None:
     """生成 `.rsx/notes/` 的三份機械目錄；失敗只提示，不擋 init（知識鉤子第一次觸發時也會補建）。"""
@@ -789,6 +824,33 @@ def _self_check() -> int:
             assert (root / rel).read_text(encoding="utf-8").splitlines()[0] == kb_index.MARK, f"{rel} 缺 SLE 所有權標記"
         assert kb_index.ensure(root) == "fresh", "init 後第二次 ensure 應為 fresh"
         assert kb_index.KB_ENTRY in (root / "AGENTS.md").read_text(encoding="utf-8"), "新建 AGENTS.md 缺知識入口句"
+        # 既有 AGENTS.md：升級補一句、原文逐位元組保留、CRLF 沿用、兩次升級只出現一次
+        _orig = (root / "AGENTS.md").read_bytes()
+        _old = b"# legacy\r\n\r\nrule one\r\n"
+        (root / "AGENTS.md").write_bytes(_old)
+        ensure_upgrade_structure(root)
+        ensure_upgrade_structure(root)
+        _new = (root / "AGENTS.md").read_bytes()
+        assert _new.startswith(_old), "升級改動了 AGENTS.md 原文"
+        assert _new.count(kb_index.KB_ENTRY_MARK.encode("utf-8")) == 1, "兩次升級後入口句不是剛好一次"
+        assert b"\n" not in _new.replace(b"\r\n", b""), "補句沒有沿用 CRLF"
+        assert _new == _old + b"\r\n" + kb_index.KB_ENTRY.encode("utf-8") + b"\r\n", "補句格式：原文＋空行＋入口句"
+        _bom = b"\xef\xbb\xbf# x\nno newline at end"  # BOM＋檔尾沒換行
+        (root / "AGENTS.md").write_bytes(_bom)
+        ensure_upgrade_structure(root)
+        assert (root / "AGENTS.md").read_bytes() == _bom + b"\n\n" + kb_index.KB_ENTRY.encode("utf-8") + b"\n", "BOM／檔尾無換行處理錯"
+        _bad = b"# \xff\xfe not utf-8\n"
+        (root / "AGENTS.md").write_bytes(_bad)
+        ensure_upgrade_structure(root)
+        assert (root / "AGENTS.md").read_bytes() == _bad, "非 UTF-8 的 AGENTS.md 不該被改"
+        (root / "AGENTS.md").write_bytes(_old)
+        _held = kb_index._acquire(root / kb_index.RUN / "agents.lock")
+        try:
+            ensure_upgrade_structure(root)
+            assert (root / "AGENTS.md").read_bytes() == _old, "鎖被占用時不該寫"
+        finally:
+            kb_index._release(_held)
+        (root / "AGENTS.md").write_bytes(_orig)
         # latest.md MUST NOT 存在
         assert not (root / ".rsx" / "notes" / "latest.md").exists(), "新 init 不應建 latest.md"
         # add-rsx-record-budget-and-lifecycle 7.2：建明細檔去處，但不預建溢出去處

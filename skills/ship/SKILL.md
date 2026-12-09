@@ -109,11 +109,11 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
   - 有 origin 卻在第三行 `Needed a single revision`（exit 128）＝這分支從沒推過或沒 fetch，**不是通過**，不得套用「本 repo 無遠端」。
   - 第四行 exit 1＝遠端還沒拿到（未合併或未推）；desktop app 的 worktree 分支上多半如此 → 先走 app 的同步／合併流程併回 main 再重驗，不自己硬 merge，仍不過就 fail loud。exit 128＝ref 不存在，走上面的降級。detached HEAD 不影響（`--is-ancestor` 比的是 commit）。
 
-  推送用 `git push origin HEAD:<分發分支>`（`git push -u origin HEAD` 只推同名遠端分支，不更新遠端 main）；本 repo 沒有自動推送（`.git/hooks/` 沒有 post-commit）。這三行只證明 source 已進遠端分發分支，**不等於「已發布」**：發布要看 `C:/sle/AGENTS.md` 的四宿主快取 hash 比對，沒做就不要在出口寫「已發布」。
+  推送用 `git push origin HEAD:<分發分支>`（`git push -u origin HEAD` 只推同名遠端分支，不更新遠端 main）；本 repo 沒有自動推送（`.git/hooks/` 沒有 post-commit）。這三行只證明 source 已進遠端分發分支，**不等於「已發布」**：發布要看 `C:/sle/AGENTS.md` 的各宿主快取 hash（宿主清單見 RELEASE.md） 比對，沒做就不要在出口寫「已發布」。
 
 ## 7. 兜底索引
 
-`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景增量索引；本步確保這次的所有卡（含批次回填 `integrated_in`）都進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
+向量索引鉤子不再預設註冊，知識卡寫入當下不會自動索引；本步把這次的所有卡（含批次回填 `integrated_in`）補進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
 
 ```bash
 python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
@@ -125,6 +125,6 @@ exit 3 = 撞上 hook 背景索引，等 60–90 秒重試一次；exit 0／1 = �
 
 ## 出口
 
-一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（照第 6 步的實際輸出寫：分發分支是哪一支、有沒有拿到這次改動、有沒有推上遠端；「已發布」只在比過四宿主快取 hash 之後才准寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
+一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（照第 6 步的實際輸出寫：分發分支是哪一支、有沒有拿到這次改動、有沒有推上遠端；「已發布」只在比過各宿主快取 hash（宿主清單見 RELEASE.md） 之後才准寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
 
 若第 5、6 步被政策或閘門擋下，這一格照實寫「未 commit、未歸檔（原因：<git-check 的 reason>），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。

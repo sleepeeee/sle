@@ -2,7 +2,7 @@
 
 為什麼要有這個檔案：`check_goal_ledger.py contract-check` 判「接收宿主支援」那一維時只讀一份 JSON。
 在那之前任何人都能自己寫一份說「支援」，讀取端查得出格式對不對，查不出有沒有人真的驗過。
-本檔把產生者收在一個地方：**只有四個宿主的 L1（逐檔 hash）與 L2（結構檢查：技能可被發現、hook 設定可解析
+本檔把產生者收在一個地方：**只有三個宿主的 L1（逐檔 hash）與 L2（結構檢查：技能可被發現、hook 設定可解析
 且引用的腳本可編譯——不證明宿主真的啟動過並載入這份外掛）真的跑過、而且安裝處那份
 契約檔與被驗 commit（必須就是工作樹 HEAD）逐位元組相同，才寫得出紀錄**。驗不過就不寫，並把該宿主
 那份還亮著的舊紀錄標撤回——留檔不刪（留證據），但留通行證更糟。
@@ -468,7 +468,7 @@ def self_check() -> int:
         before = json.loads(old.read_text(encoding="utf-8"))
         # 用紀錄自己的宿主讀（R3-m02）：以前這裡固定拿 claude 讀 Codex 那張，宿主那關等於沒走到
         assert reader(old, "codex")[0] == "ok", reader(old, "codex")
-        assert reader(old, "gemini")[0] != "ok", "拿別的宿主身份讀得到 ok——宿主比對沒生效"
+        assert reader(old, "claude")[0] != "ok", "拿別的宿主身份讀得到 ok——宿主比對沒生效"
         hint = resign_hint("codex", qual)                   # 補法要給兩條：重簽與查現況（R3-m03）
         assert "--hosts codex" in hint and f'--qual-dir "{qual.as_posix()}"' in hint, hint
         assert hint != readback_hint("codex", qual), "兩條命令同一條，使用者照做會原地打轉"
@@ -482,7 +482,7 @@ def self_check() -> int:
         assert old.is_file() and after["host"] == before["host"], "撤回把證據一起刪了"
         assert after["revoked_at"] and "L1=fail" in after["revoked_reason"], after
         assert reader(old, "codex")[0] == "revoked", reader(old, "codex")   # 讀取端真的把它當成撤回
-        # ②b 四宿主 L1／L2 全綠、唯獨來源長度契約紅 → 一樣不寫並撤回舊紀錄。
+        # ②b 三宿主 L1／L2 全綠、唯獨來源長度契約紅 → 一樣不寫並撤回舊紀錄。
         #      這份紀錄登記的 verify_command 是完整 verify，那個時候它會 exit 1（審查席 D-01 的口徑分離）。
         install("codex", want)
         res = _record_support(R.ROOT, version, commit, ["codex"], results(codex=good),
@@ -505,12 +505,12 @@ def self_check() -> int:
         assert res["agy"]["status"] == "not_written" and "位元組不同" in res["agy"]["why"], res
         assert not support_path("agy", qual).exists()
         # ④ 只跑過 L1（沒查載入）→ 不算通過，不寫
-        install("gemini", want)
-        res = _record_support(R.ROOT, version, commit, ["gemini"],
-                             results(gemini={"installed": {"status": "ok"}}),
+        install("agy", want)
+        res = _record_support(R.ROOT, version, commit, ["agy"],
+                             results(agy={"installed": {"status": "ok"}}),
                              tmp / home, tmp / local, qual)
-        assert res["gemini"]["status"] == "not_written" and "L2=None" in res["gemini"]["why"], res
-        assert not support_path("gemini", qual).exists()
+        assert res["agy"]["status"] == "not_written" and "L2=None" in res["agy"]["why"], res
+        assert not support_path("agy", qual).exists()
         # ⑤ 拿別的 commit 來簽 → 全不寫：L1／L2 讀的是工作樹 HEAD，替別的 rev 簽等於替沒驗過的碼背書
         # 身分欄要與傳進來的 commit 一致，否則先被 R4-M01 那道攔掉，就走不到這一關的「不是工作樹 HEAD」
         res = _record_support(R.ROOT, version, "1" * 40, ["claude"],

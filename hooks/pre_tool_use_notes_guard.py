@@ -17,9 +17,8 @@ Host coverage is honest: this guard is registered in ``claude-codex-hooks.json``
 Claude Code loads that file, so it is the only host with a green test. Codex points
 its own manifest (``.codex-plugin/plugin.json`` → ``hooks``) at the *same* file, so
 it is expected to load this guard too, but that has never been measured — do not
-claim Codex coverage until someone runs the check in hooks/README.md. AGY and Gemini
-read their own manifests (root ``hooks.json`` and ``hooks/gemini-hooks.json``),
-which deliberately do not list this guard.
+claim Codex coverage until someone runs the check in hooks/README.md. AGY reads
+its own manifest (root ``hooks.json``), which deliberately does not list this guard.
 """
 
 from __future__ import annotations
@@ -103,14 +102,7 @@ def evaluate(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def _uses_decision_output(payload: dict[str, Any]) -> bool:
-    return str(payload.get("hook_event_name", "")).lower() == "beforetool"
-
-
 def _emit_deny(payload: dict[str, Any], reason: str) -> None:
-    if _uses_decision_output(payload):
-        print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
-        return
     event = str(payload.get("hook_event_name") or "PreToolUse")
     print(
         json.dumps(

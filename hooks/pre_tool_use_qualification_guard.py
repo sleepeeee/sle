@@ -17,7 +17,7 @@ Honest limits (do not over-claim this in docs):
 
 Host coverage mirrors ``pre_tool_use_notes_guard.py``: registered in ``claude-codex-hooks.json``, so
 Claude Code is the only measured host. Codex points at the same file and is expected to load it, but
-that has never been measured; AGY/Gemini read their own manifests and deliberately do not list it.
+that has never been measured; AGY reads its own manifest and deliberately does not list it.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from typing import Any
 # 與 scripts/qualification_records.py 的 QUAL_ROOT 同數；動一邊必須連另一邊一起動（測試會擋住不同步）。
 QUAL_ROOT = os.path.join(os.path.expanduser("~"), ".sle", "qualification")
 _WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "create_file",
-                "edit_file", "replace", "search_replace", "str_replace_editor"}
+                "edit_file", "search_replace", "str_replace_editor"}
 _PATH_KEYS = ("file_path", "path", "target_file", "targetFile", "filename")
 # 像 apply_patch 這類工具的路徑在 patch 本文裡：照它的語法把目標抓出來（含 Move to 的目的地），
 # 抓不到目標時才退成「本文提到就警告」。
@@ -110,14 +110,7 @@ def evaluate(payload: dict[str, Any]) -> str | None:
     )
 
 
-def _uses_decision_output(payload: dict[str, Any]) -> bool:
-    return str(payload.get("hook_event_name", "")).lower() == "beforetool"
-
-
 def _emit_deny(payload: dict[str, Any], reason: str) -> None:
-    if _uses_decision_output(payload):
-        print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
-        return
     event = str(payload.get("hook_event_name") or "PreToolUse")
     print(
         json.dumps(

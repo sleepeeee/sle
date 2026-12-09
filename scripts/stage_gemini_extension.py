@@ -1,4 +1,8 @@
-"""Stage a Gemini-specific SLE package without cross-host hook events."""
+"""Stage the SLE package for Antigravity (AGY): copy the source tree minus local residue.
+
+AGY reads the root hooks.json; source hooks/hooks.json stays the empty placeholder.
+(File name kept for deploy scripts; the Gemini CLI host was retired 2026-12-10.)
+"""
 
 from __future__ import annotations
 
@@ -38,10 +42,6 @@ def stage(destination: Path, source: Path | None = None) -> Path:
         destination,
         ignore=shutil.ignore_patterns(*PACKAGE_IGNORES),
     )
-    shutil.copy2(
-        source / "hooks" / "gemini-hooks.json",
-        destination / "hooks" / "hooks.json",
-    )
     return destination
 
 
@@ -51,12 +51,12 @@ JUNK_DIRS = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx
 def self_check() -> None:
     with tempfile.TemporaryDirectory() as raw_temp:
         temp = Path(raw_temp)
-        destination = temp / "sle-gemini"
+        destination = temp / "sle-agy"
         staged = stage(destination)
-        assert (staged / "gemini-extension.json").is_file()
+        assert (staged / "hooks.json").read_bytes() == (PLUGIN_ROOT / "hooks.json").read_bytes()
         assert (staged / "skills" / "explore" / "SKILL.md").is_file()
         assert (staged / "hooks" / "hooks.json").read_bytes() == (
-            PLUGIN_ROOT / "hooks" / "gemini-hooks.json"
+            PLUGIN_ROOT / "hooks" / "hooks.json"
         ).read_bytes()
         # 真源碼這一輪確實存在 .claude/ 與 .vscode/，所以這幾條不是空轉；
         # 但源碼一旦被清乾淨它們就會變成恆真，所以下面另用假源碼做非空轉的檢查。
@@ -73,7 +73,8 @@ def self_check() -> None:
         (fake_src / ".codex-plugin" / "plugin.json").write_text(
             '{"version": "0.0.0-test"}', encoding="utf-8"
         )
-        (fake_src / "hooks" / "gemini-hooks.json").write_text('{"hooks": {}}', encoding="utf-8")
+        (fake_src / "hooks" / "hooks.json").write_text('{"hooks": {}}', encoding="utf-8")
+        (fake_src / "hooks.json").write_text('{"agy": 1}', encoding="utf-8")
         for junk in JUNK_DIRS:
             (fake_src / junk).mkdir()
             (fake_src / junk / "leftover.txt").write_text("session residue", encoding="utf-8")
@@ -85,8 +86,9 @@ def self_check() -> None:
             ".codex-plugin 與 .codex 只差一個後綴，同理不能被誤擋"
         )
         assert (fake_staged / "hooks" / "hooks.json").read_bytes() == (
-            fake_src / "hooks" / "gemini-hooks.json"
+            fake_src / "hooks" / "hooks.json"
         ).read_bytes()
+        assert (fake_staged / "hooks.json").read_bytes() == b'{"agy": 1}'
         for junk in JUNK_DIRS:
             assert not (fake_staged / junk).exists(), (
                 f"假源碼放了 {junk} 卻被帶進分發包，ignore 清單失效（SLE-143）"

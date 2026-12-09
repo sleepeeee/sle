@@ -35,7 +35,6 @@ _WRITE_TOOLS = {
     "apply_patch",
     "write_file",
     "write_to_file",
-    "replace",
     "replace_file_content",
     "multi_replace_file_content",
 }
@@ -115,7 +114,6 @@ def _resolve_path(raw_path: str, payload: dict[str, Any]) -> Path | None:
         base = (
             payload.get("cwd")
             or workspace_root
-            or os.environ.get("GEMINI_PROJECT_DIR")
             or os.getcwd()
         )
         candidate = Path(str(base)) / candidate
@@ -174,19 +172,12 @@ def evaluate(payload: dict[str, Any]) -> str | None:
 
 
 def _uses_decision_output(payload: dict[str, Any]) -> bool:
-    event = str(payload.get("hook_event_name", "")).lower()
-    return (
-        event == "beforetool"
-        or bool(_agy_tool_call(payload))
-        or _tool_name(payload).lower()
-        in {
-            "write_file",
-            "write_to_file",
-            "replace",
-            "replace_file_content",
-            "multi_replace_file_content",
-        }
-    )
+    return bool(_agy_tool_call(payload)) or _tool_name(payload).lower() in {
+        "write_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
 
 
 def _emit_deny(payload: dict[str, Any], reason: str) -> None:

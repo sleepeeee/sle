@@ -90,7 +90,7 @@ def _self_check() -> int:
     deny(_w(str(QR.support_path("claude"))), "拒絕寫入", "產生者的支援紀錄路徑")
     deny(_w(str(QR.grants_dir() / "x.json")), "拒絕寫入", "產生者的授權紀錄目錄")
 
-    # ⑦ 輸出協定：兩種宿主的拒絕協定都要照協定發
+    # ⑦ 輸出協定：拒絕協定要照協定發
     p = _w(root + "/grants/x.json")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -98,12 +98,6 @@ def _self_check() -> int:
     out = json.loads(buf.getvalue())
     if out.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
         fails.append(f"Claude 協定不對：{out}")
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        hook._emit_deny({**p, "hook_event_name": "BeforeTool"}, "R")
-    out = json.loads(buf.getvalue())
-    if (out.get("decision"), out.get("reason")) != ("deny", "R"):
-        fails.append(f"BeforeTool 協定不對：{out}")
 
     # ⑧ symlink／junction 繞路（2026-11-29 第 3 輪網頁席 M-6）：讀取端用 resolve() 認落點，
     #    守門若只看 abspath／normpath，經連結的路徑就放行，而那份檔還是會被讀成受保護目錄裡的紀錄。
@@ -142,7 +136,7 @@ def _self_check() -> int:
         return 1
     print("pre_tool_use_qualification_guard.py self_check OK（9 組：兩類紀錄四種寫法／多參數命中／"
           "apply_patch 本文／apply_patch 目標語法（含 Move to 與大小寫繞路，兩條反向對照）／"
-          "六條反向對照放行／fail-open／與產生者同目錄／兩種拒絕協定／"
+          "六條反向對照放行／fail-open／與產生者同目錄／拒絕協定／"
           "symlink 繞路（含寫到別處的反向對照））")
     return 0
 

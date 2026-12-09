@@ -2,10 +2,10 @@
 
 ## Source / spec 分界
 
-- `C:\sle` 是可分發 plugin 的 source SSOT：`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/` 與四宿主 manifest 都在此維護。
+- `C:\sle` 是可分發 plugin 的 source SSOT：`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/` 與三宿主 manifest 都在此維護。
 - `C:\sle_speace` 才是 SLE dogfood 的規格、變更與研究資料 SSOT；不要把 spec/change 或目標專案的 runtime 產物寫回本 repo。
 - 本 repo **不應該存在 `.rsx/`**。它一旦出現，代表某次呼叫把治理/執行期狀態寫錯地方了（見下方 `--cwd` 鐵則），應直接 `trash C:/sle/.rsx` 清掉，而不是留著或提交。`.gitignore` 只保證它不進 git，不代表它可以存在。
-- 同理，`.claude/`、`.agents/`（只允許追蹤 Codex marketplace 正本 `.agents/plugins/marketplace.json`）、`.codex/`、`.playwright-mcp/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體（**清之前照下方收尾鐵則先查 `git worktree list`**，有活動 worktree 就整個留著）；本體維護四份宿主 manifest 與 Claude/Codex marketplace catalog。
+- 同理，`.claude/`、`.agents/`（只允許追蹤 Codex marketplace 正本 `.agents/plugins/marketplace.json`）、`.codex/`、`.playwright-mcp/`、`__pycache__/` 是本機 agent 與執行環境的殘留，不屬於本體（**清之前照下方收尾鐵則先查 `git worktree list`**，有活動 worktree 就整個留著）；本體維護三份宿主 manifest 與 Claude/Codex marketplace catalog。
 
 ## dogfood 呼叫 council.py 的 `--cwd` 鐵則
 
@@ -21,11 +21,11 @@
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。自主執行是各階段原生能力（autonomy 模式＋Recovery），沒有另外的託管技能；Git 動作依 `sle_policy.py git-check`，歸檔只在驗收與放行閘門過後。審查輪數全專案統一：設計／計畫最多 3 輪、實作／成果最多 2 輪（政策 `max_rounds`）。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊四份 `version` 與六處 description；要指定更高的版號用 `bump --to X.Y.Z`，例如 0.8.x → 0.9.0；**使用者 2026-12-03 規定：之後每次只加最小刻度（0.9.3 → 0.9.31 → 0.9.32），不要用預設的 +1（會跳到 0.9.4），一律 `bump --to`**；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
+修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊三份 `version` 與五處 description；要指定更高的版號用 `bump --to X.Y.Z`，例如 0.8.x → 0.9.0；**使用者 2026-12-03 規定：之後每次只加最小刻度（0.9.3 → 0.9.31 → 0.9.32），不要用預設的 +1（會跳到 0.9.4），一律 `bump --to`**；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
 
 審查席位怎麼選、怎麼計席的現行契約：`skills/about/references/policy.md`（資源調度與降級）與 `skills/research-run/references/direct-seat-v2.md`（子代理／Web 席直接計席、帳本與實跑教訓）；設計與驗收證據在 `C:/sle_speace/openspec/changes/archive/2026-12-01-adaptive-council-research-continuity/`（先讀 `evidence/final-matrix-0.9.0.md`：情境矩陣、效能數據、殘餘風險）。
 
-要真的發布到四宿主時讀 `RELEASE.md`（比 hash、各宿主快取與 staging、hook schema 分流都在那邊；本檔只留必須常駐的邊界）。
+要真的發布到三宿主時讀 `RELEASE.md`（比 hash、各宿主快取與 staging、hook schema 分流都在那邊；本檔只留必須常駐的邊界）。
 
 ## 可跑的 self-check
 
@@ -68,6 +68,6 @@ Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀
 
 ## 資料、秘密與工作樹
 
-- 不提交 plugin cache、`.env`、token、hook log、`.rsx/run/` 或其他生成物；Gemini 的 source 不可直接 link，必須依 `hooks/README.md` 的 staging 邊界驗證。
+- 不提交 plugin cache、`.env`、token、hook log、`.rsx/run/` 或其他生成物；AGY 的 source 不可直接 link，必須依 `hooks/README.md` 的 staging 邊界驗證。
 - 開始前查看 `git status --short`，保留他人 dirty-tree 變更；完成前重讀修改檔並執行 `git diff --check`。
 - 收尾另外掃一次頂層 `ls -a`：`.rsx/`、`.claude/`、`.codex/`、`__pycache__/` 都已被 ignore，**`git status` 乾淨不代表工作樹乾淨**——這幾個目錄只有肉眼掃頂層才看得到，發現就 `trash` 掉。`.agents/` 是例外：保留來源檔 `.agents/plugins/marketplace.json`，其他殘留仍照清理規則處理。**`trash` 前一律先跑 `git worktree list`**：`C:/sle/.claude/worktrees/` 底下掛著活動 worktree（`git branch -vv` 帶 `+` 前綴的分支就是）時，整個 `.claude/` 要留著，刪了會連那個 session 的工作一起毀掉（2026-10-25 實測）。

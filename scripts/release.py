@@ -1,8 +1,8 @@
 """版號與 manifest 描述的唯一寫入口（取代「五份檔案手動一起改」）。
 
 用法（在 C:/sle 根目錄）：
-  python scripts/release.py bump [--to X.Y.Z] # 讀 HEAD 的版號 +1（或 --to 指定更高的版號，例 0.9.0），寫齊四份 version 與六處 description
-  python scripts/release.py check             # 工作樹：四份版號一致、描述正確、改了可分發檔就必須已升版
+  python scripts/release.py bump [--to X.Y.Z] # 讀 HEAD 的版號 +1（或 --to 指定更高的版號，例 0.9.0），寫齊三份 version 與五處 description
+  python scripts/release.py check             # 工作樹：三份版號一致、描述正確、改了可分發檔就必須已升版
   python scripts/release.py check --staged    # 同上但讀 git index（pre-commit hook 用）
   python scripts/release.py check-commit REV  # 重播單一歷史提交：改了可分發檔卻沒升版 → exit 1
   python scripts/release.py install-hook      # 在本 repo 安裝 pre-commit：python scripts/release.py check --staged
@@ -35,17 +35,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-VERSIONED = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "gemini-extension.json", "plugin.json")
+VERSIONED = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json")
 MARKETPLACE = ".claude-plugin/marketplace.json"
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
 # 改這些路徑就是改了會分發給宿主的內容；宿主拿版號當快取鍵，沒升版就拉不到（F117）。
 DIST_RE = re.compile(r"^((skills|scripts|hooks|prompts|templates|commands|agents)/|hooks\.json$)")
 SUMMARY = ("SLE 研發流程外掛：explore → plan → ship，多席獨立審查（review；外部臂，網頁 ChatGPT 席位依政策派發）、連帶影響掃描（drift-hunt）、"
            "實驗卡（exp）與 .rsx/ 知識資產。各版變更見 git log。")
-# 四份 manifest、marketplace 與 .mcp.json 也會被宿主載入，所以同屬「可分發變更」（第 7 輪審查 R7-C01：
+# 三份 manifest、marketplace 與 .mcp.json 也會被宿主載入，所以同屬「可分發變更」（第 7 輪審查 R7-C01：
 # 以前 land 只比 DIST_RE、pre-push 比的是寬集合，於是「只改 manifest」或「把腳本改名搬出 skills/」
 # 讓 land 認為沒動分發檔、不要求審查釘，而 pre-push 那邊才算它——同一件事兩套判準遲早漂）。
-DIST_EXTRA = VERSIONED + (MARKETPLACE, CODEX_MARKETPLACE, ".mcp.json")
+# 已退役的宿主 manifest（Gemini CLI，2026-12-10）：檔案被刪也是「宿主拿到的內容變了」，必須升版。
+RETIRED_DIST = ("gemini-extension.json",)
+DIST_EXTRA = VERSIONED + (MARKETPLACE, CODEX_MARKETPLACE, ".mcp.json") + RETIRED_DIST
 
 
 def is_distributable(path: str) -> bool:
@@ -600,7 +602,7 @@ def problems(cwd: Path = ROOT, staged: bool = False) -> list[str]:
     out: list[str] = []
     versions = {rel: read_json(rel, cwd, src)["version"] for rel in VERSIONED}
     if len(set(versions.values())) != 1:
-        out.append(f"四份版號不一致：{versions}")
+        out.append(f"三份版號不一致：{versions}")
     version = versions[VERSIONED[0]]
     for rel in VERSIONED + (MARKETPLACE,):
         for d in descriptions(rel, read_json(rel, cwd, src)):
@@ -650,11 +652,11 @@ def check_commit(rev: str, cwd: Path = ROOT) -> list[str]:
 
 
 def tree_problems(cwd: Path, rev: str, base: str) -> list[str]:
-    """對一個提交（不是工作樹）做 land 閘門檢查：四份版號一致、描述正確、base..rev 動了可分發檔就必須版號高於 base。"""
+    """對一個提交（不是工作樹）做 land 閘門檢查：三份版號一致、描述正確、base..rev 動了可分發檔就必須版號高於 base。"""
     out: list[str] = []
     versions = {rel: read_json(rel, cwd, rev)["version"] for rel in VERSIONED}
     if len(set(versions.values())) != 1:
-        out.append(f"四份版號不一致：{versions}")
+        out.append(f"三份版號不一致：{versions}")
     version = versions[VERSIONED[0]]
     for rel in VERSIONED + (MARKETPLACE,):
         if any(d != describe(version) for d in descriptions(rel, read_json(rel, cwd, rev))):
@@ -691,7 +693,7 @@ def tree_mode(cwd: Path, rev: str, rel: str) -> tuple[str | None, str | None]:
     """提交裡這顆檔的確切 Git mode（100644／100755／120000），並把「沒有這顆檔」與「查不了」分開回。
 
     第 8 輪審查 R8-M01／M03：`git ls-tree` 空輸出過去一律當成「不存在」，mode 綁不上也沒人知道；
-    自動補版又把五份 manifest 一律寫死 100644，等於把候補樹原本的 mode 蓋掉還聲稱綁住了。
+    自動補版又把四份 manifest 一律寫死 100644，等於把候補樹原本的 mode 蓋掉還聲稱綁住了。
     """
     r = git("ls-tree", rev, "--", rel, cwd=cwd)
     if r.returncode != 0:
@@ -744,7 +746,7 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
         if git("read-tree", parent, cwd=cwd, env=env).returncode != 0:
             raise SystemExit("[release] read-tree 失敗")
-        infos: list[str] = []  # 五顆一次 `update-index --index-info`（-z：text 模式 stdin 會把 \n 轉成 \r\n，進路徑）
+        infos: list[str] = []  # 四顆一次 `update-index --index-info`（-z：text 模式 stdin 會把 \n 轉成 \r\n，進路徑）
         for rel in VERSIONED + (MARKETPLACE,):
             raw, rerr = git_blob(cwd, f"{parent}:{rel}")
             if rerr or raw is None:
@@ -763,7 +765,7 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
                                  f"（{merr or '該提交裡沒有這顆檔'}）；補版不得把模式改寫成猜的值")
             infos.append(f"{mode} {oid}\t{rel}\0")
         if git("update-index", "-z", "--index-info", cwd=cwd, env=env, input="".join(infos)).returncode != 0:
-            raise SystemExit("[release] update-index 失敗（補版五份 manifest）")
+            raise SystemExit("[release] update-index 失敗（補版四份 manifest）")
         tree = git("write-tree", cwd=cwd, env=env).stdout.strip()
     if not tree:
         raise SystemExit("[release] write-tree 失敗")
@@ -777,7 +779,7 @@ def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
     """自動補版必須只是「形式轉換」——審查釘驗的是 work，補出來的 new 若還改了別的，等於未審內容搭這班車進 main。
 
     查兩件事（第 7 輪審查 R7-M05）：
-    ① `work..new` 只准出現四份 manifest 與 marketplace，別的路徑一個都不准出現；
+    ① `work..new` 只准出現三份 manifest 與 marketplace，別的路徑一個都不准出現；
     ② 每檔剥掉 `version`／`description`（marketplace 連 `plugins[*].description` 一起）後兩份 JSON 必須逐鍵相同。
     讀不起來也算問題：讀不到就不知道改了什麼，不能當成沒改（fail closed）。
     """
@@ -932,7 +934,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
 def _record_support_after_land(cwd: Path, commit: str) -> None:
     """整合成功後寫接收宿主支援紀錄（資格四維第三維的產生者，見 sle_speace 的 research-qualification-producers）。
 
-    寫之前真的把四個宿主的 L1∧L2 跑一遍，安裝處那份契約與被整合 commit 位元組不同就不寫——紀錄的內容不是自報出來的。
+    寫之前真的把三個宿主的 L1∧L2 跑一遍，安裝處那份契約與被整合 commit 位元組不同就不寫——紀錄的內容不是自報出來的。
     失敗只印 stderr：支援維只是四維之一，寫不成頂多保持缺件，不得讓已完成的整合回報成敗。
     shortcut: 核驗取 cwd 的 HEAD、紀錄綁 commit，兩者不同時（land 別的 rev）寧可不寫；要支援別的 rev 請在該工作樹重跑。
     """
@@ -1173,7 +1175,7 @@ def self_check() -> None:
         # S5 單份失同步
         d = json.loads((repo / VERSIONED[2]).read_text(encoding="utf-8")); d["version"] = "0.1.1"
         (repo / VERSIONED[2]).write_text(json.dumps(d), encoding="utf-8")
-        assert any("不一致" in p for p in problems(repo)), "S5：四份版號不一致必須擋"
+        assert any("不一致" in p for p in problems(repo)), "S5：三份版號不一致必須擋"
         bump(repo)
         # S6 marketplace 內層描述漂移（上一版真實漏改過 plugins[0]）
         d = json.loads((repo / MARKETPLACE).read_text(encoding="utf-8")); d["plugins"][0]["description"] = "v0.1.1：舊"
@@ -1700,6 +1702,7 @@ def land_self_check() -> None:
         assert naive.startswith('"') and "\\3" in naive and naive != f'"{zh}"', \
             f"T-R8-01 反例不成立：--name-only 沒把中文檔名轉義成八進位（得到 {naive!r}）；本機設定可能關掉了 quotePath"
         # 舊寫法把 git 吐出的整行（含引號）直接交給判準：開頭的引號讓 `^scripts/` 配不上 → 未審腳本被唸成沒變更。
+        assert is_distributable("gemini-extension.json"), "退役 manifest 被刪的 diff 仍須判為可分發變更"
         assert not is_distributable(naive), f"T-R8-01 反例不成立：轉義字串 {naive!r} 竟然還被判成分發檔"
         assert is_distributable(naive.strip('"')), \
             f"T-R8-01 反例的紅必須來自引號而不是路徑本身（剝掉引號後仍應算分發檔）：{naive!r}"
@@ -1801,7 +1804,7 @@ def land_self_check() -> None:
                 env = {"GIT_INDEX_FILE": str(Path(it) / "index")}
                 if git("read-tree", w, cwd=main, env=env).returncode != 0:
                     raise SystemExit(f"[release] {case}：注入補版 read-tree 失敗")
-                infos = []  # 五顆一次 `update-index -z --index-info`（同 _bump_commit）
+                infos = []  # 四顆一次 `update-index -z --index-info`（同 _bump_commit）
                 for rel in VERSIONED + (MARKETPLACE,):
                     raw, rerr = git_blob(main, f"{w}:{rel}")
                     if rerr or raw is None:
@@ -2065,7 +2068,7 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "bump":
         to = argv[argv.index("--to") + 1] if "--to" in argv and argv.index("--to") + 1 < len(argv) else None
-        print(f"[release] 版號 → {bump(to=to)}（四份 version 與六處 description 已寫齊）")
+        print(f"[release] 版號 → {bump(to=to)}（三份 version 與五處 description 已寫齊）")
         return 0
     if cmd == "check":
         errs = problems(staged="--staged" in argv)

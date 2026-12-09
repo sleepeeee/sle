@@ -74,14 +74,17 @@ def self_check() -> None:
         }
         assert evaluate(patch_payload)
 
-        gemini = _payload(
-            root,
-            "write_file",
-            "openspec/changes/gemini/proposal.md",
-            "BeforeTool",
-        )
-        stdout, _, code = _run(gemini)
+        # AGY 的 matcher 含 write_file：巢狀 toolCall 的 write_file 同樣擋非法 change、放行合法 change
+        def agy_write_file(rel: str) -> dict[str, object]:
+            return {
+                "common": {"workspacePaths": [str(root)]},
+                "preToolHookArgs": {"toolCall": {"name": "write_file", "args": {"path": rel}}},
+            }
+
+        stdout, _, code = _run(agy_write_file("openspec/changes/bare/proposal.md"))
         assert code == 0 and json.loads(stdout)["decision"] == "deny"
+        stdout, stderr, code = _run(agy_write_file("openspec/changes/demo/proposal.md"))
+        assert code == 0 and not stdout and not stderr
 
         agy = {
             "common": {"workspacePaths": [str(root)]},

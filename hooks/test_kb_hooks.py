@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,9 +60,24 @@ with tempfile.TemporaryDirectory() as td:
     out = H.handle(claude_prompt)
     t("Claude 新任務帶出既有卡", "F-001" in ctx(out) and "不是證據" in ctx(out))
     t("輸出是 additionalContext、不是 deny/block", out and "deny" not in out and '"block"' not in out)
-    t("同一 session 重複不推", H.handle(claude_prompt) == "")
-    t("子代理一律靜默（含 general-purpose 審查備援）",
-      H.handle({**claude_prompt, "session_id": "s60", "agent_id": "a1", "agent_type": "general-purpose"}) == "")
+    t("同文字再問一次（新提問）會重推", "F-001" in ctx(H.handle(claude_prompt)))
+    t("同一提問週期內的搜尋不重推已推過的列", "F-001" not in ctx(H.handle({**claude_prompt, "hook_event_name": "PostToolUse",
+                                                                 "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}})))
+    sub = {**base, "hook_event_name": "PostToolUse", "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}, "agent_id": "a1"}
+    t("名單內子代理（executor）搜尋有提示", "F-001" in ctx(H.handle({**sub, "session_id": "s61", "agent_type": "executor"})))
+    t("Codex 同角色 -terra 也在名單", "F-001" in ctx(H.handle({**sub, "session_id": "s62", "agent_type": "scout-terra"})))
+    t("general-purpose 子代理靜默", H.handle({**sub, "session_id": "s60", "agent_type": "general-purpose"}) == "")
+    t("型別不明的子代理靜默", H.handle({**sub, "session_id": "s63"}) == "")
+    t("未列名的子代理靜默", H.handle({**sub, "session_id": "s64", "agent_type": "security-executor"}) == "")
+    only_type = {k: v for k, v in sub.items() if k != "agent_id"}
+    t("只有型別、沒有 id 的子代理靜默", H.handle({**only_type, "session_id": "s65", "agent_type": "executor"}) == "")
+    t("頂層 camelCase 審查子代理靜默", H.handle({**only_type, "session_id": "s66", "agentId": "a9", "agentType": "verifier"}) == "")
+    t("頂層 camelCase 名單內子代理有提示", "F-001" in ctx(H.handle({**only_type, "session_id": "s67", "agentId": "a9", "agentType": "executor"})))
+    nested_sub = H.normalize({"common": {"workspacePaths": [str(r)], "agentId": "a1", "agentType": "verifier"},
+                              "preInvocationHookArgs": {"lastUserInput": "蝕刻坑壁角的定義"}})
+    t("巢狀 camelCase 身分欄位統一成 agent_id／agent_type", nested_sub.get("agent_id") == "a1" and nested_sub.get("agent_type") == "verifier")
+    t("巢狀 camelCase 審查子代理的提問靜默", H.handle({"common": {"workspacePaths": [str(r)], "conversationId": "c68", "agentId": "a1", "agentType": "verifier"},
+                                             "preInvocationHookArgs": {"lastUserInput": "蝕刻坑壁角的定義"}}) == "")
     nosid = {k: v for k, v in claude_prompt.items() if k != "session_id"}
     t("沒有 session id 不去重（每次都推、不落狀態檔）",
       "F-001" in ctx(H.handle(nosid)) and "F-001" in ctx(H.handle(nosid))
@@ -70,6 +86,9 @@ with tempfile.TemporaryDirectory() as td:
     f = r / ".rsx" / "findings" / "F-001.md"
     f.write_text("---\nid: F-001\nstatus: superseded\ntitle: 蝕刻坑壁角的定義與量測方法\n---\n", encoding="utf-8")
     t("卡片更新後再推", "superseded" in ctx(H.handle(claude_prompt)))
+    time.sleep(0.02)
+    f.write_text(f.read_text(encoding="utf-8") + "\n正文補一段\n", encoding="utf-8")
+    t("只改卡片正文（列文字不變）也再推", "F-001" in ctx(H.handle(claude_prompt)))
 
     t("無關提問無輸出", H.handle({**base, "session_id": "s2", "hook_event_name": "UserPromptSubmit", "prompt": "幫我寫一封請假信"}) == "")
     t("系統通知不檢索", H.handle({**base, "session_id": "s3", "hook_event_name": "UserPromptSubmit",
@@ -80,6 +99,17 @@ with tempfile.TemporaryDirectory() as td:
     bash = {**base, "session_id": "s5", "hook_event_name": "PostToolUse", "tool_name": "Bash",
             "tool_input": {"command": "cd x && rg -n '蝕刻坑壁角定義' .rsx | head"}}
     t("shell rg 後附目錄", "F-001" in ctx(H.handle(bash)))
+    t("同一提問內同一搜尋不重推", H.handle(grep) == "")
+    asked, real_q = [], H.K.query
+    H.K.query = lambda root, text, cat="index", k=5, exclude=None: asked.append(k) or real_q(root, text, cat, k)
+    H.handle(grep)  # 此時已推過幾列：舊版會改查 k + 已推數
+    H.K.query = real_q
+    t("不拿排名外的列遞補（只查前 k 名）", asked and max(asked) <= 3)
+    H.handle({**grep, "session_id": "s4c", "hook_event_name": "UserPromptSubmit", "prompt": "第一題"})
+    H.handle({**grep, "session_id": "s4c"})
+    H.handle({**grep, "session_id": "s4c", "hook_event_name": "UserPromptSubmit", "prompt": "第二題"})
+    t("換題後同卡再出現", "F-001" in ctx(H.handle({**grep, "session_id": "s4c"})))
+    t("搜尋後帶出工具（ASSETS）", "wait_arms.py" in ctx(H.handle({**grep, "session_id": "s4d", "tool_input": {"pattern": "等待審查臂完成 輪詢"}})))
     t("不同主題不同命中", H.handle({**grep, "session_id": "s6", "tool_input": {"pattern": "審查輪數上限設計"}}).find("UD-1") >= 0)
 
     ask = {**base, "session_id": "s7", "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
@@ -100,11 +130,7 @@ with tempfile.TemporaryDirectory() as td:
     t("審查型子代理靜默", H.handle({**grep, "session_id": "s11", "agent_type": "verifier"}) == "")
     t("非 SLE 專案靜默", H.handle({**claude_prompt, "session_id": "s12", "cwd": str(td)}) == "")
 
-    gem = {"session_id": "g1", "cwd": str(r), "hook_event_name": "BeforeAgent", "prompt": "蝕刻坑壁角的定義之前有做過嗎？"}
-    t("Gemini BeforeAgent 注入", "F-001" in ctx(H.handle(gem)))
-    gem_after = {"session_id": "g2", "cwd": str(r), "hook_event_name": "AfterTool", "tool_name": "grep_search",
-                 "tool_input": {"pattern": "蝕刻坑壁角定義"}}
-    t("Gemini AfterTool 注入", "F-001" in ctx(H.handle(gem_after)))
+    t("Gemini CLI 事件不再處理", H.handle({"session_id": "g1", "cwd": str(r), "hook_event_name": "BeforeAgent", "prompt": "蝕刻坑壁角的定義"}) == "")
 
     agy_post = {"hookEventName": "PostToolUse", "conversationId": "c1", "workspacePaths": [str(r)],
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "rg 蝕刻坑壁角定義 ."}}}
@@ -122,20 +148,47 @@ with tempfile.TemporaryDirectory() as td:
                   "preInvocationHookArgs": {"lastUserInput": "繼續"}})
     t("AGY 巢狀封包：延後搜尋在下一次 PreInvocation 補注", "injectSteps" in o and "F-001" in ctx(o))
 
-    # 沉澱：三件實質動作沒寫卡 → 下一次提問提醒一次；寫卡後歸零
+    # 沉澱：寫出成果檔當下提醒；同一提問一次；寫卡清除；新提問可再提醒
+    (r / "reports").mkdir(exist_ok=True)
     sed = {**base, "session_id": "s20", "hook_event_name": "PostToolUse", "tool_name": "Write"}
-    for i in range(3):
-        H.handle({**sed, "tool_input": {"file_path": str(r / f"src{i}.py"), "content": "x"}})
-    H.handle({**base, "session_id": "s20", "hook_event_name": "Stop"})
+    H.handle({**base, "session_id": "s20", "hook_event_name": "UserPromptSubmit", "prompt": "寫報告"})
+    t("改程式不提醒", "知識沉澱" not in ctx(H.handle({**sed, "tool_input": {"file_path": str(r / "src0.py"), "content": "x"}})))
+    t("寫出報告當下提醒", "知識沉澱" in ctx(H.handle({**sed, "tool_input": {"file_path": str(r / "reports" / "a.md"), "content": "x"}})))
+    t("同一提問寫第二個成果不再提醒", "知識沉澱" not in ctx(H.handle({**sed, "tool_input": {"file_path": str(r / "reports" / "b.md"), "content": "x"}})))
     t("Stop 不輸出、不擋", H.handle({**base, "session_id": "s20", "hook_event_name": "Stop"}) == "")
-    o = H.handle({**base, "session_id": "s20", "hook_event_name": "UserPromptSubmit", "prompt": "下一步"})
-    t("有實質成果沒寫卡 → 下一次提問提醒", "知識沉澱" in ctx(o))
-    t("提醒過就不重複", "知識沉澱" not in ctx(H.handle({**base, "session_id": "s20", "hook_event_name": "UserPromptSubmit", "prompt": "再下一步"})))
-    for i in range(3):
-        H.handle({**sed, "session_id": "s21", "tool_input": {"file_path": str(r / f"src{i}.py"), "content": "x"}})
-    H.handle({**sed, "session_id": "s21", "tool_input": {"file_path": str(r / ".rsx" / "findings" / "F-900.md"), "content": "x"}})
-    t("寫過卡就不提醒", "知識沉澱" not in ctx(H.handle({**base, "session_id": "s21", "hook_event_name": "UserPromptSubmit", "prompt": "下一步"})))
+    H.handle({**sed, "tool_input": {"file_path": str(r / ".rsx" / "findings" / "F-900.md"), "content": "x"}})
+    H.handle({**base, "session_id": "s20", "hook_event_name": "UserPromptSubmit", "prompt": "做實驗"})
+    t("寫卡後新提問的新成果再提醒", "知識沉澱" in ctx(H.handle({**sed, "tool_input": {"file_path": str(r / "experiments" / "e1" / "result.json"), "content": "x"}})))
     t("只讀檔不提醒", H.handle({**base, "session_id": "s22", "hook_event_name": "UserPromptSubmit", "prompt": "下一步"}) == "")
+    w = lambda sid, *paths, **kw: ctx(H.handle({**base, "session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "apply_patch",
+                                                 "tool_input": {"input": "".join(f"*** Add File: {x}\n" for x in paths)}, **kw}))
+    t("寫實驗卡 EXP-*.md 不算成果", "知識沉澱" not in w("s23", str(r / "experiments" / "e2" / "EXP-7.md")))
+    t("實驗目錄裡的工具腳本不算成果", "知識沉澱" not in w("s24", str(r / "experiments" / "e2" / "run.py")))
+    t(".rsx/experiments 的結果算成果", "知識沉澱" in w("s25", str(r / ".rsx" / "experiments" / "e3" / "out.csv")))
+    t("相對路徑以 payload cwd 解析", "知識沉澱" in w("s26", "reports/rel.md"))
+    t("同一次呼叫寫卡＋報告不提醒", "知識沉澱" not in w("s27", str(r / "reports" / "d.md"), str(r / ".rsx" / "findings" / "F-901.md")))
+    t("子代理寫成果不提醒", "知識沉澱" not in w("s28", str(r / "reports" / "e.md"), agent_id="a2", agent_type="executor"))
+    H.handle({**base, "session_id": "s29", "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {"questions": []}})
+    w("s29", str(r / "reports" / "f.md"))
+    o = ctx(H.handle({**base, "session_id": "s29", "hook_event_name": "UserPromptSubmit", "prompt": "繼續"}))
+    t("定案提醒在下一次提問輸出（報告當下已提醒過）", "user-decisions" in o)
+    t("提醒輸出即消費，不重複", "user-decisions" not in ctx(H.handle({**base, "session_id": "s29", "hook_event_name": "UserPromptSubmit", "prompt": "再繼續"})))
+    # busy：別人正在重建時只跳過檢索與輸出，提問重置照做、待辦提醒保留
+    H.handle({**claude_prompt, "session_id": "s32"})  # 第一題推過 F-001
+    H.handle({**base, "session_id": "s32", "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {"questions": []}})
+    real_ensure = H.K.ensure
+    H.K.ensure = lambda root, force=False: "busy"
+    t("busy 時提問不輸出", H.handle({**claude_prompt, "session_id": "s32"}) == "")
+    H.K.ensure = real_ensure
+    o = ctx(H.handle({**claude_prompt, "session_id": "s32", "hook_event_name": "PostToolUse", "tool_name": "Grep",
+                      "tool_input": {"pattern": "蝕刻坑壁角定義"}}))
+    t("busy 後同週期搜尋仍推（重置沒被跳過）", "F-001" in o)
+    t("busy 時待辦提醒保留到下次", "user-decisions" in ctx(H.handle({**claude_prompt, "session_id": "s32", "prompt": "下一題"})))
+    agy_w = {"hookEventName": "PostToolUse", "conversationId": "c30", "workspacePaths": [str(r)],
+             "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(r / "reports" / "c.md")}}}
+    t("AGY 寫成果當下不輸出", H.handle(agy_w) == "")
+    t("AGY 下一次提問補沉澱提醒", "知識沉澱" in ctx(H.handle({"hookEventName": "PreInvocation", "conversationId": "c30",
+                                                       "workspacePaths": [str(r)], "lastUserInput": "繼續"})))
 
     t("缺入口句的舊專案在 SessionStart 補一句", "INDEX.md" in ctx(H.handle({**base, "session_id": "s30", "hook_event_name": "SessionStart"})))
     (r / "AGENTS.md").write_text("# x\n\n" + H.K.KB_ENTRY + "\n", encoding="utf-8")
@@ -183,6 +236,32 @@ with tempfile.TemporaryDirectory() as td:
     cp = subprocess.run([sys.executable, str(HERE / "kb_hooks.py")],
                         input=json.dumps({**claude_prompt, "session_id": "s50"}, ensure_ascii=False).encode("utf-8"), capture_output=True)
     t("行程輸出 UTF-8 JSON", cp.returncode == 0 and "F-001" in json.loads(cp.stdout.decode("utf-8"))["hookSpecificOutput"]["additionalContext"])
+
+    # 併發：同一 session 8 個行程同時搜尋，狀態交易有鎖 → 同一列只輸出一次、狀態檔仍是合法 JSON
+    pay = json.dumps({**base, "session_id": "s99", "hook_event_name": "PostToolUse", "tool_name": "Grep",
+                      "tool_input": {"pattern": "蝕刻坑壁角定義"}}, ensure_ascii=False).encode("utf-8")
+    procs = [subprocess.Popen([sys.executable, str(HERE / "kb_hooks.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(8)]
+    outs = [p_.communicate(pay)[0].decode("utf-8") for p_ in procs]
+    t("8 行程同 session 同時搜尋：F-001 至多輸出一次（煙霧測試，時序不保證撞到）", sum("F-001" in o_ for o_ in outs) <= 1)
+    t("併發後狀態檔都是合法 JSON", all(json.loads(f_.read_text(encoding="utf-8")) is not None for f_ in (r / ".rsx" / "run" / "kb-hooks").glob("*.json")))
+    # 確定性的鎖測試：測試先占住 s97 的狀態鎖，鉤子要等滿 2 秒、逾時後照常輸出但不寫狀態
+    g97 = {**base, "session_id": "s97", "hook_event_name": "PostToolUse", "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}}
+    sp97 = H._state_path(r, g97)
+    held = H.K._acquire(sp97.with_suffix(".lock"))
+    t0 = time.monotonic()
+    o97 = H.handle(g97)
+    waited = time.monotonic() - t0
+    H.K._release(held)
+    t("狀態鎖被占用：等約 2 秒、照常輸出、不寫狀態", waited >= 1.9 and "F-001" in ctx(o97) and not sp97.exists())
+
+    # 7 天沒動的狀態檔在 SessionStart 清掉，新的留著
+    kd = r / ".rsx" / "run" / "kb-hooks"
+    stale, fresh = kd / "old.json", kd / "new.json"
+    stale.write_text("{}", encoding="utf-8")
+    fresh.write_text("{}", encoding="utf-8")
+    os.utime(stale, (time.time() - 8 * 86400,) * 2)
+    H.handle({**base, "session_id": "s98", "hook_event_name": "SessionStart"})
+    t("SessionStart 清掉 7 天前的狀態檔、留新的", not stale.exists() and fresh.exists())
 
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

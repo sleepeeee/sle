@@ -2195,7 +2195,7 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command_48b
     for _manifest_rel in (
         ".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
-        "gemini-extension.json", "plugin.json", ".claude-plugin/marketplace.json",
+        "plugin.json", ".claude-plugin/marketplace.json",
     ):
         _manifest_path = _repo_root / _manifest_rel
         if _manifest_path.exists():
