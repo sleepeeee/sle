@@ -132,7 +132,8 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                     _resources = sle_policy.live_resource_observation(d.cwd, o.policy_run_id, o.policy_stage, unbound_since=since)
                     _resources["decision"] = {"host": o.policy_host, "stage": o.policy_stage,
                                                "policy_sha": _res["sha"], "policy_run_id": o.policy_run_id,
-                                               "fallback_reasons": sle_policy._fallback_trigger(_resources, o.policy_host)}
+                                               "fallback_reasons": sle_policy._fallback_trigger(_resources, o.policy_host),
+                                               "cli_degraded": sle_policy._cli_degraded(_resources, o.policy_host)}
                 if not why:
                     why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None,
                                                         o.policy_stage, host=o.policy_host or "claude",

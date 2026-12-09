@@ -762,6 +762,13 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
 
 
 def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
+    """Web 備援只看 Web 渠道：ChatGPT 明確不可用才啟用 Gemini Web；CLI 額度與失敗不觸發（見 _cli_degraded）。"""
+    chatgpt = observation.get("web", {}).get("chatgpt", {}) if isinstance(observation, dict) else {}
+    return ["web:chatgpt:unavailable"] if isinstance(chatgpt, dict) and chatgpt.get("bridge_status") == "unavailable" else []
+
+
+def _cli_degraded(observation: dict | None, host: str) -> list[str]:
+    """非自審 CLI 臂的明確失效（耗盡／本輪失敗），只供報告與補位，不影響 Web 派席。"""
     if not isinstance(observation, dict):
         return []
     reasons = []
@@ -773,9 +780,6 @@ def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
             reason = f"cli:{arm}:{state['status']}"
             if reason not in reasons:
                 reasons.append(reason)
-    chatgpt = observation.get("web", {}).get("chatgpt", {})
-    if isinstance(chatgpt, dict) and chatgpt.get("bridge_status") == "unavailable":
-        reasons.append("web:chatgpt:unavailable")
     return reasons
 
 
@@ -801,6 +805,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     subagent_available = subagent_status == "available"
     c = pol["council"]
     fallback_reasons = _fallback_trigger(resource_observation, host)
+    cli_degraded = _cli_degraded(resource_observation, host)
     fallback_skip_reasons = []
     if resource_observation and resource_observation.get("hard_pauses"):
         return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS),
@@ -825,13 +830,16 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                     partial_failed[p] = stage_failed
                     prior_failure = None
             status = "unavailable" if prior_failure else resource_observation.get("cli", {}).get(p, {}).get("status", "unknown")
-            if status != "available":
+            if status in ("exhausted", "unavailable"):
                 off.append(p)
-                if status in ("exhausted", "unavailable"):
-                    resource_excluded[p] = prior_failure or status
-                else:
-                    resource_unknown.append(f"cli:{p}")
+                resource_excluded[p] = prior_failure or status
                 continue
+            if status != "available":
+                resource_unknown.append(f"cli:{p}")
+                if p != "claude":
+                    off.append(p)
+                    continue
+                # Claude 臂天生沒有非推論額度探測，unknown ≠ 耗盡：列入計畫、派發即探測（與 check_cli_dispatch 同規則），Codex／AGY 主代理才派得到它
         if resource_observation is not None and p in WEB_PROVIDERS:
             bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status", "unknown")
             if bridge != "ready" and mode != "fallback":
@@ -842,7 +850,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                     resource_unknown.append(f"web:{p}")
                 continue
         if mode == "fallback":
-            if not fallback_reasons:
+            # 每席看自己的觸發：Gemini Web 是 ChatGPT 的備援，只看 Web；ChatGPT 被自訂成 fallback 時才是 CLI 的備援
+            if not (fallback_reasons if p == "gemini_web" else cli_degraded):
                 off.append(p)
                 continue
             bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status") if resource_observation is not None else None
@@ -897,7 +906,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         order = [{"after": "implement"}, {"parallel": merged + has("review") + cl("review")}, {"then_parallel": has("drift_hunt") + cl("drift_hunt")}]
     else:
         order = [{"parallel": [f"cli:{p}:{stage}" for p in cli if stage in cli[p]["commands"]] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
-    dispatch_status = "degraded" if fallback_reasons else "normal"
+    dispatch_status = "degraded" if fallback_reasons or cli_degraded else "normal"
     if not web and not cli:
         dispatch_status = "pause-no-eligible-resource"
     actions = []
@@ -914,7 +923,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         actions.append(probe)
     return {"stage": stage, "host": host, "web": web, "cli": cli, "off": off,
             "resource_observation": resource_observation,
-            "fallback_reasons": fallback_reasons,
+            "fallback_reasons": fallback_reasons, "cli_degraded": cli_degraded,
             "fallback_skip_reasons": fallback_skip_reasons,
             "resource_excluded": resource_excluded, "resource_unknown": resource_unknown,
             "dispatch_status": dispatch_status,
@@ -1358,14 +1367,27 @@ def self_check() -> int:
         depleted_resources["cli"]["gemini"] = {"status": "exhausted", "remaining": 0}
         depleted_resources["web"]["gemini_web"] = {"bridge_status": "ready"}
         planned = dispatch_plan(pol, "plan", "claude", depleted_resources)
+        assert not planned["web"].get("gemini_web") and planned["fallback_reasons"] == [] \
+            and planned["cli_degraded"] == ["cli:gemini:exhausted"] and "gemini" not in planned["cli"], \
+            "CLI 耗盡不得觸發 Web 備援（Web 降級獨立於 CLI）"
+        probed = {"cli": {"codex": {"status": "available"}, "gemini": {"status": "available"},
+                          "claude": {"status": "unknown", "reason": "no non-inference probe"}},
+                  "web": {"chatgpt": {"bridge_status": "ready"}}}
+        for host, peers in (("claude", {"codex", "gemini"}), ("codex", {"claude", "gemini"}), ("agy", {"claude", "codex"})):
+            assert set(dispatch_plan(pol, "review", host, probed)["cli"]) == peers, \
+                f"宿主對稱：{host} 主代理要派 {peers}（Claude 臂 unknown 派發即探測）"
+        assert set(dispatch_plan(pol, "review", "codex", unknown_resources)["cli"]) == {"claude"}, \
+            "Codex／Gemini 的 unknown 是探測失敗，照舊不列入計畫"
+        depleted_resources["web"]["chatgpt"] = {"bridge_status": "unavailable"}
+        planned = dispatch_plan(pol, "plan", "claude", depleted_resources)
         assert planned["web"]["gemini_web"]["commands"] == ["review", "drift_hunt"] \
-            and planned["fallback_reasons"] == ["cli:gemini:exhausted"], planned
+            and planned["fallback_reasons"] == ["web:chatgpt:unavailable"], planned
         assert check_web_dispatch(pol, "gemini_web", "review+drift_hunt", False, "plan",
                                   resource_observation=depleted_resources), "Gemini adapter 不支援合併命令"
         assert check_web_dispatch(pol, "gemini_web", "review", False, "plan",
-                                  resource_observation=depleted_resources) is None, "明確耗盡允許 Gemini Web review fallback"
+                                  resource_observation=depleted_resources) is None, "ChatGPT 不可用允許 Gemini Web review fallback"
         assert check_web_dispatch(pol, "gemini_web", "drift_hunt", False, "plan",
-                                  resource_observation=depleted_resources) is None, "明確耗盡允許 Gemini Web drift fallback"
+                                  resource_observation=depleted_resources) is None, "ChatGPT 不可用允許 Gemini Web drift fallback"
         unknown_bridge = copy.deepcopy(depleted_resources)
         unknown_bridge["web"]["gemini_web"] = {"bridge_status": "unknown"}
         assert not dispatch_plan(pol, "plan", "claude", unknown_bridge)["web"].get("gemini_web"), \

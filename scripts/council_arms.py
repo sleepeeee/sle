@@ -2636,6 +2636,15 @@ def _run_rung(
     return result, result.exit, status
 
 
+def model_family(arm: str, model: str) -> str:
+    """實際模型家族：Gemini 臂經 agy 換到 claude-* 時記 claude（同源要看得出來），沒有模型名才退回臂的預設家族。"""
+    m = (model or "").lower()
+    for prefix, family in (("claude", "claude"), ("gemini", "gemini"), ("gpt", "openai"), ("o3", "openai"), ("o4", "openai")):
+        if m.startswith(prefix):
+            return family
+    return {"codex": "openai", "claude": "claude", "gemini": "gemini"}.get(arm, "unknown")
+
+
 def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) -> int:
     """design D2：Headroom preflight（迴圈外、只跑一次）→ 解析階梯 → 迴圈呼叫
     `_run_rung` → 依 exit_code 決定續下一級或結束 → 收尾（健康探針、log）。codex 依失敗
@@ -2768,6 +2777,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "rungs": rung_records,
         # 頂層一眼可查：終態那一級的模型／思考程度，加提示字元數（耗時回歸用，比對題目大小）；明細仍在 rungs
         "model": rung_records[-1]["model"] if rung_records else "",
+        "model_family": model_family(arm, rung_records[-1]["model"] if rung_records else ""),
         "effort": rung_records[-1]["effort"] if rung_records else "",
         "prompt_chars": len(prompt),
     }

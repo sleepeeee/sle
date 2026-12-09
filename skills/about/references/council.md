@@ -37,7 +37,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 
 `council-arm-routing` spec 是路由的唯一 SSOT，review／drift-hunt／muse／autopilot 都以「依 council-arm-routing」引用它。council.py 本身只管「能不能跑這個臂」，不偵測主駕駛；防自審的路由判斷住在技能層。
 
-**主駕駛偵測**：看 `CLAUDECODE` env 三態——有 ＝ Claude Code 開車（召 codex＋gemini）；無且確認是 Codex ＝ Codex 開車（召 claude＋gemini）；都無法確認則 fail loud，要求顯式 `--arm`。**只認 `CLAUDECODE` 這個確切變數，不用 `CLAUDE_CODE_*` 前綴判斷**，Codex 環境也帶那些變數，會誤判成同源而自審。
+**主駕駛偵測**：看 `CLAUDECODE` env 三態——有 ＝ Claude Code 開車（召 codex＋gemini）；無且確認是 Codex ＝ Codex 開車（召 claude＋gemini）；AGY 開車由技能層帶 `--policy-host agy`（召 claude＋codex）；都無法確認則 fail loud，要求顯式 `--arm`。**只認 `CLAUDECODE` 這個確切變數，不用 `CLAUDE_CODE_*` 前綴判斷**，Codex 環境也帶那些變數，會誤判成同源而自審。
 
 **席位規格與錢包不在這裡抄**：codex 自動降級階梯與模型來源、claude 臂的席位釘死規格（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`）、claude 臂錢包與成本，見 [council-triage.md](council-triage.md)「claude 臂」。獨立性提醒：claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
@@ -53,7 +53,7 @@ gemini 依題目難度明指模型。所有 `gemini-*` 共用 Gemini Models 一�
 
 **額度探測（選用）**：`python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota` 唯讀、不花推論額度，印各臂（agy 為各額度群組）剩餘額度、`suggest` 與生效的 `tiers`；`council.py` 派臂時會自己依額度套 saver，所以不是派臂前的必要步驟。`suggest` 各值的解讀（`by-difficulty`／`saver`／`exhausted`／`unknown`）與探測來源，見 [council-triage.md](council-triage.md)「額度探測」。
 
-**agy 的額度分兩個互相獨立的群組**：Gemini Models（所有 `gemini-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組；同一群組內的模型共用額度，所以同池換模型沒有意義。Gemini 席位先依難度選首選，已耗盡或撞額度牆才換其他群組；需要明指時用 `--model <代號>`（代號用 `agy models` 查）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」。**兩種開車情形都同源**：Claude 開車時它與主駕駛同源、不算獨立視角，不得當作異質席位放行依據；Codex 開車時另一席本來就是 claude 臂（sonnet），gemini 席退到 claude 後備就成了**雙席皆 Claude 家族**，同樣須標明「雙席同源」、不得宣稱異質雙臂，並做共享盲點自問、在交接揭露。
+**agy 的額度分兩個互相獨立的群組**：Gemini Models（所有 `gemini-*`）／Claude and GPT models（agy 內的 `claude-*`、`gpt-oss-*`）。一組用完不影響別組；同一群組內的模型共用額度，所以同池換模型沒有意義。Gemini 席位先依難度選首選，已耗盡或撞額度牆才換其他群組；需要明指時用 `--model <代號>`（代號用 `agy models` 查）。**使用者 2026-11-06 定案：gemini 席位其他群組用完時可以用 `claude-*`，不可以用 `gpt-*`**（`council.py` 對 `--arm gemini --model gpt-*` 直接拒絕、exit 3 不派臂）。用了 `claude-*` 就是同源席位：回報要標明「gemini 席由 agy 的 claude 模型執行」（log 的 `model_family` 會記 `claude`，以它為準）。**兩種開車情形都同源**：Claude 開車時它與主駕駛同源、不算獨立視角，不得當作異質席位放行依據；Codex 開車時另一席本來就是 claude 臂（sonnet），gemini 席退到 claude 後備就成了**雙席皆 Claude 家族**，同樣須標明「雙席同源」、不得宣稱異質雙臂，並做共享盲點自問、在交接揭露。
 
 **派臂時 `council.py` 會在 stderr 主動印出（不必記得先跑 `--quota`）**：`[TIER-DEFAULTED]`（你沒帶 `--tier`，附判斷準則）、`[PLAN: <arm> tier=…]`（這次實際會用的模型階梯）、`[QUOTA: …]`（該臂剩餘額度）、`[QUOTA-LOW]`（codex 低於 saver 門檻且 tier 不是 saver／easy 時建議 saver；gemini 同理，另在更低的提醒門檻印池名與百分比）、`[MODEL-STALE]`（同系列有更新版模型，請更新 `TIERS`）、`[MODEL-OLDGEN]`（同廠牌有更新一代；用在 saver 是刻意的）、`[MODEL-UNAVAILABLE]`（僅 Gemini 臂：tier 表或後備引用的模型已不在 `agy models` 清單，請更新 `TIERS`；codex 清單只含互動選單可見的模型，不判）。`--quota` 的 `models` 欄一次列出所有寫死模型的世代檢查（對照 `agy models` 與 `~/.codex/models_cache.json`）。**看到這些行就照做：`[TIER-DEFAULTED]` 要補判斷難度重派，`[MODEL-STALE]`、`[MODEL-UNAVAILABLE]` 要回報給使用者。**
 
@@ -79,7 +79,7 @@ prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--p
 
 Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼叫 provider adapter；adapter 只接受此共同入口建立的授權 context，直接執行 adapter CLI 即使自填政策環境變數也會在任何外部操作前拒絕。授權重驗核對政策 SHA、階段、命令與必要資源觀測。
 
-網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。Gemini Web 預設採政策 `fallback` 模式：`dispatch-plan` 每輪讀最新可得的 Codex／Gemini CLI 額度和網頁橋接狀態，只有非自審 CLI 明確耗盡／本輪失敗、ChatGPT 橋接明確不可用，且 Gemini Web bridge probe ready 時才列入；unknown 不當成 available 或 exhausted。CLI 派發失敗後，必須用相同 `--policy-run-id` 重跑 `dispatch-plan` 才能讓它讀到本輪 log 並更新備援名單。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。Gemini Web 預設採政策 `fallback` 模式：只有 ChatGPT 橋接明確不可用、且 Gemini Web bridge probe ready 時才列入；CLI 額度與失敗不牽動 Web（另列 `cli_degraded`）；unknown 不當成 available 或 exhausted。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
@@ -148,9 +148,9 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 使用者顯式指定單臂（例如 `--arm codex`）時不走本階梯：那臂壞了就回 `PAUSE`（`pause_reason: required-review-seats-unavailable`）並說明，建議改用 `--arm auto`。
 
 1. **一臂失敗** → 若是 Gemini 額度牆，預設由 `council.py` 自動切到尚未耗盡的不同額度池；候選都已嘗試時依額度牆規則補位，不重派已撞牆的池。只有關閉自動切換或尚有未嘗試候選時，才查 `--quota` 並明指候選模型。Codex／Claude 沒有同臂自動換池，依額度牆規則補位。其他失敗：主代理**先對該臂補跑一次真 CLI**（同一支指令原樣重跑），再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才派一個 subagent 補做同一席位：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
-2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才同規格派**兩個**獨立 subagent 補兩個席位。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
+2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才補兩席：一席宿主原生子代理（同上規格），一席學校 LLM（研究帳本用 `direct_seat.py run --profile school-agent`；一般審查直接跑 `cc-sh -p "<prompt>" --permission-mode plan --allowedTools 'Read Grep Glob'`），兩席的模型家族照實標。學校 LLM 不可用才改派第二個子代理。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 3. **subagent 機制本身也失敗** → 先查是什麼原因叫不起來、修好執行環境，再補回席位，回到原任務。這類修復不計入 review 輪次，也不是任務結束的理由，不能因為工具壞掉就把沒審過的東西當成審過。
-4. **當前宿主沒有可用的子代理工具** → 雙 CLI 均失效時回 `PAUSE`。確認工具已提供的宿主使用當前工具及其回報的身分，例如 Codex 的 `spawn_agent`，並標明同源或補位。
+4. **當前宿主沒有可用的子代理工具** → 雙 CLI 均失效時用學校 LLM 補一席；學校 LLM 也不可用才回 `PAUSE`。確認工具已提供的宿主使用當前工具及其回報的身分，例如 Codex 的 `spawn_agent`，並標明同源或補位。
 
 5. **第三席（網頁席位）失敗** → 按上面「網頁席位」節的降級規則處理。
 
