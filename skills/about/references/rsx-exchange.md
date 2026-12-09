@@ -73,7 +73,7 @@ AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子
 
 ### `notes/` 內部白名單（本節是唯一正本）
 
-`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。其他一律紅牌，孤兒明細檔（`backlog/` 裡沒有索引列指向它的）也算。
+`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（`/sle:consolidate` 的兩行游標 `date`／`commit`）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。其他一律紅牌，孤兒明細檔（`backlog/` 裡沒有索引列指向它的）也算。
 
 這一節是「規則早就存在、卻被 change 範圍的檢查器執行」問題的正本：規則在規格裡、執行者是 `scripts/sle_upgrade.py` 的佈局檢查，`prompts/drift_hunt.md` 與 `sle-state-locations` 規格都只放指針指回這裡。同義規則在兩個入口各寫一份，必然漂移成一邊真的、一邊假的。
 

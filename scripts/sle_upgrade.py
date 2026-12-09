@@ -506,12 +506,12 @@ def _layout_problems(notes, hints: list) -> list:
         if p.is_dir():
             if n not in ("backlog", "archive"):
                 reds.append(f"notes/ 內不得有子目錄 {n}/（白名單：status.md、log*.md、"
-                            "BACKLOG.md、INDEX.md、ASSETS.md、DECISIONS.md、backlog/、archive/）；出口：把內容依性質分流——"
+                            "BACKLOG.md、INDEX.md、ASSETS.md、DECISIONS.md、sediment-cursor.md、backlog/、archive/）；出口：把內容依性質分流——"
                             "長期結論進 .rsx/knowledge/、草稿進專案 draft/、流水帳進 log*.md，"
                             "整個目錄再走可還原路徑（trash）清掉")
             continue
         # INDEX／ASSETS／DECISIONS：SLE kb_index.py 機械生成的知識目錄（change sle-native-knowledge-index）
-        if n in ("status.md", "BACKLOG.md", "INDEX.md", "ASSETS.md", "DECISIONS.md") or _LOG_NAME.match(n):
+        if n in ("status.md", "BACKLOG.md", "INDEX.md", "ASSETS.md", "DECISIONS.md", "sediment-cursor.md") or _LOG_NAME.match(n):
             continue
         if n in owner:
             hints.append(f"notes/ 內非白名單檔 {n} 被專案自己的 hook／腳本／測試點名，產出者不是 AI；"
@@ -2070,6 +2070,12 @@ def self_check() -> int:
         r3c = res_of(Path(td) / "e3c")
         expect("E3c 三份知識目錄是白名單檔（不紅、不提示）",
                not [x for x in r3c["red"] if "非白名單檔" in x] and not [h for h in r3c["hint"] if ".md" in h], str(r3c)[:300])
+
+        p = seed(Path(td) / "e3d")
+        (p / "sediment-cursor.md").write_text("date: 2026-12-10\ncommit: abc\n", encoding="utf-8")
+        r3d = res_of(Path(td) / "e3d")
+        expect("E3d sediment-cursor.md 是白名單檔（consolidate 游標，不紅不提示）",
+               not [x for x in r3d["red"] if "非白名單檔" in x] and not r3d["hint"], str(r3d)[:300])
 
         # (L) 2026-11-10 對抗式審查補位席位 4 Critical／6 Major 的回歸防線。
         #     每一條都是**先在本機拿到可重現反例**、再修實作的；留在這裡是要讓同一條路徑
