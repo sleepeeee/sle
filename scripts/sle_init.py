@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -455,17 +456,25 @@ def _append_kb_entry(agents: Path) -> None:
             return
         nl = b"\r\n" if b"\r\n" in data else b"\n"
         lead = b"" if not data or data.endswith(b"\n") else nl  # 檔尾沒換行先補一個
-        tmp = agents.with_name(agents.name + ".sle-tmp")
-        try:  # 先寫暫存檔再整檔替換：寫到一半中斷也不會截斷使用者原檔
-            tmp.write_bytes(data + lead + (nl if data else b"") + entry.encode("utf-8") + nl)
-            shutil.copymode(agents, tmp)
-            os.replace(tmp, agents)
+        target = agents.resolve()  # 符號連結：替換它指向的真檔（已確認在專案內），連結本身保留
+        if not os.access(target, os.W_OK) or target.stat().st_nlink > 1:
+            phase("  ! AGENTS.md 唯讀或是硬連結，不補知識入口句")  # POSIX 的 replace 不看原檔權限；硬連結替換會切斷
+            return
+        tmp = None
+        try:  # 同目錄唯一暫存檔（排他建立）再整檔替換：寫到一半中斷也不會截斷使用者原檔
+            fd_t, name = tempfile.mkstemp(prefix=".AGENTS.", suffix=".sle-tmp", dir=target.parent)
+            tmp = Path(name)
+            with os.fdopen(fd_t, "wb") as fh:
+                fh.write(data + lead + (nl if data else b"") + entry.encode("utf-8") + nl)
+            shutil.copymode(target, tmp)
+            os.replace(tmp, target)
         except OSError as e:
-            try:  # copymode 可能已把暫存檔設成唯讀，先解開才刪得掉
-                os.chmod(tmp, 0o644)
-                tmp.unlink()
-            except OSError:
-                pass
+            if tmp is not None:
+                try:  # copymode 可能已把暫存檔設成唯讀，先解開才刪得掉
+                    os.chmod(tmp, 0o644)
+                    tmp.unlink()
+                except OSError:
+                    pass
             phase(f"  ! AGENTS.md 寫不進去（{e.__class__.__name__}），略過知識入口句")
             return
         phase("  ~ AGENTS.md（existing, 補上知識入口句）")
@@ -861,9 +870,30 @@ def _self_check() -> int:
         try:
             ensure_upgrade_structure(root)
             assert (root / "AGENTS.md").read_bytes() == _old, "唯讀 AGENTS.md 被改了"
-            assert not (root / "AGENTS.md.sle-tmp").exists(), "暫存檔沒清掉"
+            assert not list(root.glob(".AGENTS.*.sle-tmp")), "暫存檔沒清掉"
         finally:
             os.chmod(root / "AGENTS.md", 0o644)
+        # 硬連結：替換會切斷，跳過不寫
+        (root / "AGENTS.md").unlink()
+        (root / "SHARED.md").write_bytes(_old)
+        try:
+            os.link(root / "SHARED.md", root / "AGENTS.md")
+            ensure_upgrade_structure(root)
+            assert os.path.samefile(root / "SHARED.md", root / "AGENTS.md") and (root / "AGENTS.md").read_bytes() == _old, "硬連結被切斷或被改"
+        except (OSError, NotImplementedError):
+            pass  # 檔案系統不支援硬連結
+        (root / "AGENTS.md").unlink(missing_ok=True)
+        # 符號連結（指向專案內真檔）：補在真檔，連結保留
+        try:
+            os.symlink(root / "SHARED.md", root / "AGENTS.md")
+        except OSError:
+            (root / "AGENTS.md").write_bytes(_old)  # Windows 沒有建連結權限：略過這項
+        else:
+            ensure_upgrade_structure(root)
+            assert (root / "AGENTS.md").is_symlink() and kb_index.KB_ENTRY.encode("utf-8") in (root / "SHARED.md").read_bytes(), "符號連結被換成一般檔"
+            (root / "AGENTS.md").unlink()
+            (root / "AGENTS.md").write_bytes(_old)
+        (root / "SHARED.md").unlink(missing_ok=True)
         _held = kb_index._acquire(root / kb_index.RUN / "agents.lock")
         try:
             ensure_upgrade_structure(root)

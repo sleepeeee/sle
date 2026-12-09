@@ -191,7 +191,7 @@ COMMAND = "review"
 
 # 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
 # 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（CLI_MODEL_CODEX／
-# CLI_MODEL_GEMINI）＞ 本表 ＞ 階梯自帶值。模型名只放程式、五份 manifest 都不得含具體模型名。
+# CLI_MODEL_GEMINI）＞ 本表 ＞ 階梯自帶值。模型名只放程式、各宿主 manifest 都不得含具體模型名。
 # gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；tier 一律明指模型。
 # codex_ladder=None＝用 MODEL_LADDER（只有 normal）；claude=None＝用 CLAUDE_ARM_MODEL／CLAUDE_ARM_EFFORT 常數（normal）。
 # ponytail: 本表手維護，新模型上線要手改；gemini 名稱以 `agy models` 為準。

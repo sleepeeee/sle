@@ -68,7 +68,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 
 ## 宿主差異
 
-政策檔與解析程式四宿主共用（Claude Code、Codex、Gemini、Antigravity）。`--host` 只排除同源 CLI，不當作工具能力證據；只有新鮮 host-adapter receipt 才能把 subagent fallback 標為可用。未註冊或未觀測的宿主輸出 `unknown` 和 probe action，不能被採計為可用或不存在。plugin 載入方式與快取見 `RELEASE.md`。
+政策檔與解析程式由三個 plugin 宿主（Claude Code、Codex、Antigravity）共用；`--host gemini` 指 council 的 gemini 審查後端，不是 plugin 宿主（Gemini CLI 宿主已於 2026-12-10 退役）。`--host` 只排除同源 CLI，不當作工具能力證據；只有新鮮 host-adapter receipt 才能把 subagent fallback 標為可用。未註冊或未觀測的宿主輸出 `unknown` 和 probe action，不能被採計為可用或不存在。plugin 載入方式與快取見 `RELEASE.md`。
 
 ## 預設值（改前先 `show` 看生效值，這裡不抄）
 

@@ -36,6 +36,9 @@ HOOK_MATCHERS = {
     "claude": (("PostToolUse", "kb_hooks.py", ("Grep", "Bash", "shell", "exec_command", *_W, "AskUserQuestion", "ExitPlanMode")),
                ("PreToolUse", "kb_hooks.py", ("AskUserQuestion", *_W)),
                ("PreToolUse", "openspec_scaffold_guard.py", _W),
+               ("PreToolUse", "pre_tool_use_notes_guard.py", ("Read",)),
+               ("PreToolUse", "pre_tool_use_qualification_guard.py", _W),
+               ("PreToolUse", "council_dispatch_guard.py", ("Bash", "shell", "exec_command")),
                ("SessionStart", "kb_hooks.py", ("startup", "resume", "clear", "compact"))),
     "agy": (("PostToolUse", "kb_hooks.py", ("run_command", "grep_search", *_AW)),
             ("PreToolUse", "openspec_scaffold_guard.py", _AW)),
@@ -209,6 +212,10 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
     if not has_kb:
         return probs
     kb_events = ("PreInvocation", "SessionStart", "PostToolUse") if host == "agy" else         ("UserPromptSubmit", "PreToolUse", "PostToolUse", "SessionStart")
+    if host != "agy":
+        for g in ("pre_tool_use_notes_guard.py", "pre_tool_use_qualification_guard.py", "council_dispatch_guard.py"):
+            if not has("PreToolUse", g):
+                probs.append(f"{host}：{f} 的 PreToolUse 缺 {g}")
     for ev in kb_events:
         if not has(ev, "kb_hooks.py"):
             probs.append(f"{host}：{f} 的 {ev} 缺 kb_hooks.py 節點（知識鉤子會靜默失效）")
@@ -217,7 +224,7 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
     for ev, script, need in HOOK_MATCHERS["agy" if host == "agy" else "claude"]:
         ms = has(ev, script)
         got = {t for m in (ms or []) for t in m.split("|")}
-        if ms and "" not in ms and not set(need) <= got:  # 空 matcher＝全部工具
+        if ms and not {"", "*", ".*"} & set(ms) and not set(need) <= got:  # 空、*、.* 都＝全部工具
             probs.append(f"{host}：{f} 的 {ev} {script} matcher 缺 {sorted(set(need) - got)}")
     return probs
 
@@ -993,6 +1000,10 @@ def self_check() -> None:
                         ("agy 守門拿掉 replace_file_content", "agy", lambda c: set_m(c, "PreToolUse", "openspec_scaffold_guard.py",
                                                                                  "write_file|write_to_file|multi_replace_file_content"))):
         assert mut(h, fn), f"V15 突變「{name}」必須讓 L2 判紅"
+    for name, h, fn in (("刪 council 派發守門", "claude", lambda c: drop(c, "PreToolUse", "council_dispatch_guard.py")),
+                        ("notes 守門 matcher 改 Nothing", "claude", lambda c: set_m(c, "PreToolUse", "pre_tool_use_notes_guard.py", "Nothing"))):
+        assert mut(h, fn), f"V15 突變「{name}」必須讓 L2 判紅"
+    assert not mut("claude", lambda c: set_m(c, "PostToolUse", "kb_hooks.py", "*")), "V15 萬用 matcher * 應視為全部工具"
     # 經正式 l2() 入口：安裝副本的 matcher 被改壞要判 fail
     with tempfile.TemporaryDirectory() as td:
         inst = Path(td) / "inst"

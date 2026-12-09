@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""kb_hooks.py 的自檢：四宿主 payload、去重、更新後再推、靜默條件、從不阻擋、沉澱提醒。用法：python hooks/test_kb_hooks.py"""
+"""kb_hooks.py 的自檢：三宿主（Claude Code／Codex／AGY）payload、去重、更新後再推、靜默條件、從不阻擋、沉澱提醒。用法：python hooks/test_kb_hooks.py"""
 from __future__ import annotations
 
 import json
@@ -225,13 +225,13 @@ with tempfile.TemporaryDirectory() as td:
             return [row(f"P{cat}{i}") for i in range(k)][:k]
         if text.startswith("少"):
             return [row("P1")] if cat == "index" else []
-        return [row("Q1")] if cat == "index" else []
+        return [row(f"Q{i}") for i in range(1, 7)] if cat == "index" else []  # 延後搜尋命中很多：只能補到剩餘列數
     H.K.query = fake_q
     try:
         for cid, ptxt, want in (("c40", "滿額提問", False), ("c41", "少量提問", True)):
             agy(cid, "grep_search", {"Query": "舊搜尋"})
             o = ctx(H.handle({"hookEventName": "PreInvocation", "conversationId": cid, "workspacePaths": [str(r)], "lastUserInput": ptxt}))
-            t(f"AGY 延後搜尋{'補剩餘列' if want else '不擠掉當次提問'}", ("Q1" in o) == want and o.count("\n- `") <= H.MAX_ROWS)
+            t(f"AGY 延後搜尋{'補剩餘列' if want else '不擠掉當次提問'}", ("Q1" in o) == want and o.count("- `") == H.MAX_ROWS)
     finally:
         H.K.query = real_q
     # 鎖逾時：只輸出檢索列，不輸出寫不進狀態的沉澱提醒
