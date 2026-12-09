@@ -43,7 +43,7 @@ live log 檔名固定、每次 run 會被蓋掉，**下一次 run 會蓋掉失�
 env | grep ^SLE_ | sort
 ```
 
-`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。時間相關只剩 `SLE_IDLE_TIMEOUT_S`（預設 600；設 0＝完全不截斷）。`--timeout`、`SLE_CODEX_TIMEOUT_S`、`SLE_CODEX_MIN_RUNG_S` 仍接受但不生效，傳非零的 `--timeout`、或把環境變數設成非空且非 `0` 才印一行 `[TIMEOUT-DEPRECATED]`（傳 `0`、設 `0` 或空值都不印，別以為設 0 就收到警告）；看到提示就清掉。`SLE_CODEX_MODEL`（pin 單一模型）會停用自動階梯，MUST NOT 常駐。
+`SLE_*` 覆寫會靜默改變行為而呼叫端看不到。各變數與已退役清單（看到 `[ENV-IGNORED]`／`[TIMEOUT-DEPRECATED]` 就清掉）只看本檔「環境變數與 CLI 覆寫」表。
 
 ### 十條失敗分診表
 
@@ -58,7 +58,7 @@ env | grep ^SLE_ | sort
 | 5 | exit 7 | 早夭（60 秒 0 event）**或**啟動後閒置超過 `SLE_IDLE_TIMEOUT_S`，兩者同碼；閒置三臂都適用，60 秒早夭不套 claude 臂 | 看 live log 最後一次輸出時間分辨；確係啟動慢用 `--early-fail-s 0`；確係臂在跑長時間不出聲的工具，當次調大 `SLE_IDLE_TIMEOUT_S` |
 | 6 | 完全無輸出、連 live log 都沒建立、掛很久 | spawn 前卡死（binary resolver／Headroom preflight），閒置 watchdog 還沒開始計時 | 超過 `SLE_IDLE_TIMEOUT_S` 仍沒有 live log，就停掉該背景任務走降級；不要外層包固定秒數的 `timeout` |
 | 7 | 大面積 403/503、多席位同時掛 | 上游渠道熔斷，不是本機設定壞掉 | 照階梯退到第二級；同因連敗 ≥3 次直接換臂並在回報揭露獨立性偏差 |
-| 8 | 症狀像站方熔斷，但只有 codex 臂中招 | 設定檔殘留 `SLE_CODEX_MODEL` pin 打到已下線模型（pin 一設就停用階梯，沒有備援） | 查各層設定清掉殘留 |
+| 8 | 症狀像站方熔斷，但只有 codex 臂中招 | 以 `--model` 或政策 `council.models` 把 codex 釘在已下線模型（pin 就沒有階梯備援） | 查各層政策與 `council.py --quota` 的 `tiers`，拿掉 pin |
 | 9 | exit 8／`phase=PAUSE`／`status=orphan_reap_failed` | 不是可安全補位的普通 CLI failure；Headroom 類的 exit 8 代表 council 已自動修復＋複檢過一次仍不健康 | 回 `PAUSE` ＋ evidence，同次 invocation 不派替代臂、不換級；照 stderr「下一步」那行的指令修，回 `status=ok` 後原指令原樣重跑 |
 | 10 | gemini 席 exit 3、輸出檔 0 bytes，stderr 是 `jetski: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for` | 席位（agy，非 Gemini CLI）讀了 allow 規則以外的檔，headless 無人可答自動拒，整輪作廢；2026-11-02 起 allow 為 `read_file(*)`，不該再出現 | 若又出現，先看 `.rsx/run/council/traces/` 最後的 `read_file` 路徑；`council_arms._gemini_readonly_settings` 的 allow 是否被改窄、或命中 `.rsx/run/council`／`tmp` 的明確 deny（那條是 `turn_failed`，不是這個訊息）。**不要**用兜底 `read_file(*)` deny，deny 優先會連清單內一起擋 |
 
@@ -77,35 +77,28 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --quota
 ```
 
 唯讀、不花推論額度，印 JSON。agy 額度與模型清單探測各自最多等 8 秒，超時回 unknown／未確認，不以舊快取代替。每臂（agy 是每個額度群組）一筆 `remaining`（0–1）與 `suggest`：
-- `by-difficulty`：照上面的難度選 `--tier easy|normal|hard`。Gemini 池低於 saver 門檻時此建議變 `saver`。
-- `saver`（codex／gemini 剩餘低於 saver 門檻；claude 額度腳本查不到，要省時自己判斷）：帶 `--tier saver`（各臂實際值見 `--quota` 的 `tiers`）。**題目是 `easy` 就維持 `easy`**。Gemini 的 Gemini Models 池低於 saver 門檻時，用 `--difficulty` 派的非 easy 題由程式自動轉 saver（Claude and GPT models 池低不算）。
-- `exhausted`（≈0%）：這一組別用，換同臂別的群組（見 [council.md](council.md)「選難度」節的 agy 額度群組段）。
+- `by-difficulty`：照難度選 `--tier easy|normal|hard`（準則與自動轉 saver 的規則只看 [council.md](council.md)「選難度」）。
+- `saver`（codex／gemini 剩餘低於 saver 門檻；claude 額度腳本查不到，要省時自己判斷）：帶 `--tier saver`（各臂實際值見 `--quota` 的 `tiers`）。**題目是 `easy` 就維持 `easy`**。
+- `exhausted`（≈0%）：這一組別用，換同臂別的群組（council.md「撞額度牆時的處置」）。
 - `unknown`（查不到，claude 目前一律如此）：照難度，不當成沒額度。claude 臂的額度主代理可用 `get_usage` 工具自己查。
 
 來源與限制：codex 讀本機最新 session 的快照，取 primary／secondary 兩個視窗較緊的，視窗的 `resets_at` 已過就視為已重置；快照年齡超過 5 分鐘或時間異常回 unknown。agy 用 `agy -p "/quota" --output-format json`（在 **Git Bash 手打要加 `MSYS_NO_PATHCONV=1`**，否則 `/quota` 被改成 `C:/Program Files/Git/quota` 當一般文字送給模型）。
 ## claude 臂：席位規格、錢包、`--live-arm`、成本
 
-codex 臂未 pin 模型時走自動降級階梯（依 `--tier`，各級模型與 effort 見 `--quota` 的 `tiers`、權威在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）；使用者 2026-11-07 定案依難度分級，取代 9/19「一律 Luna」，第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
+codex 臂未 pin 模型時走自動降級階梯（依 `--tier`，各級模型與 effort 見 `--quota` 的 `tiers`、權威在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）；第一級閒置、不可用、限流或完全沒答出東西就換第二級，Headroom 造成的 PAUSE 不換級）；claude 臂會載入完整 sle plugin，獨立性不如不載 sle 的 codex／gemini，靠 `prompts/adversarial_review.md` 的中立聲明補強。
 
 **claude 臂的席位規格由 council 釘死**：`_claude_argv()` 預設（`--tier normal`）固定帶 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫） 的 `claude_default`（`CLAUDE_ARM_MODEL`／`CLAUDE_ARM_EFFORT`），`--tier easy|hard|saver` 或 `--model`／`--effort` 時換成明指或 `tiers` 的值（見 [council.md](council.md)「選難度」與難度分級段）。不釘就會吃駕駛 `~/.claude/settings.json` 的 model（本機是 opus）——席位該花多少、想多深，不能跟著駕駛自己的偏好漂移。用別名 `sonnet` 而非寫死型號，CLI 永遠解析成該家族最新版（實測解析為 `claude-sonnet-5-5`）；要降成本改政策：`sle_policy.py set council.models.claude_default '["sonnet","medium"]' --scope project|global`（effort 合法值 low/medium/high/xhigh/max，亂填會被 CLI 忽略並用預設；不要改 Python 常數）。
 
-**claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度（Max 5x 每月 US$100 促銷額度，2026-10-25 實測）：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
+**claude 臂的錢包**：預設走 shim＋訂閱 OAuth。設 `SLE_CLAUDE_ARM_API_KEY=<官方 key>` 就改吃訂閱附的 Claude Platform API 額度：council 注入 `ANTHROPIC_API_KEY`、把 `~/.local/shims` 從 PATH 與已知候選兩處都摘掉（程式不寫死 claude 路徑，改由過濾後的 PATH 用 `shutil.which` 找真 CLI）、跳過 claude 的 Headroom preflight 與修復，並在 log 記一筆 `status=billing_mode, billing=api_key` 當錢包證據——看到 `shim_oauth` 就是還在扣訂閱。**只認這個專屬變數，不直接放行 `ANTHROPIC_API_KEY`**：本機那個可能是駕駛自己的 proxy 憑證，放行等於把審查臂接回駕駛的後端＝自審。process env 查無該變數時仍會回查 User 層註冊表（下段；設成空字串是明言關掉、不回查），且 argv 照樣帶 `--model/--effort`——兩條路只差錢包與 PATH，argv 相同。
 
 **key 讀哪裡**：先看 process env，查無再讀 User 層註冊表 `HKCU\Environment`（`_claude_arm_key_from_registry`）。這一步是必需的：桌面 app（Code tab）在金鑰建立前就開著了，User 層環境變數進不到它、也進不到它之後開的每個 session，只讀 env 會判 `billing=shim_oauth` 照扣訂閱＝假綠。想暫時切回訂閱：把該變數設成**空字串**（明言關掉，此時不回查註冊表），不必重開 app。注意 cmd 的 `set X=` 是「刪除」而非設空字串，會落到註冊表——要關就在 PowerShell 用 `$env:X=""` 或乾脆把註冊表那條值刪掉。
 
-**錢包怎麼驗**：log 那筆 `billing=api_key` 只證明 council 自認在用 key（它是 spawn 前用自己的狀態算的，PATH 過濾壞了照樣寫 api_key）。第二筆 `status=arm_selfreport` 才是 CLI 自己的說法（init 事件裡的 `apiKeySource` 與 `model`）：宣告用 key 卻自報 `none`、或自報的 model 不含 pin 的家族名，stderr 會打 `[ARM-SELFREPORT-MISMATCH: claude]`。兩筆都不等於錢包真相——真正扣到哪個錢包要看 `platform.claude.com/settings/billing` 的餘額變化。`settings/usage` 那頁遲幾小時才更新（實測跑完仍顯示 0），不要用它判定。還有一個更早期的假綠來源：桌面 app 注入 `ANTHROPIC_BASE_URL=http://127.0.0.1:15722/claude-desktop`，臂會被送去 `~/Scripts/claude-school-relay.py`（校務 LiteLLM，模型一律改寫成 `edu-main`，你帶的 key 它看都不看——實測假 key 照樣 exit 0）；`_claude_env()` 剝 `ANTHROPIC_*`（含 `ANTHROPIC_BASE_URL`）就是在擋這個，而 **`arm_selfreport` 抓不到它**：那筆比對的是 CLI 自己 init 事件裡本地解析 `--model` 的結果，中繼站改的是送出去的 body，CLI 端沒有任何管道看得見——實測走中繼時自報仍是 `claude-sonnet-5-5`、`mismatch: null`。所以漏剝是**完全靜默的假綠**，唯一可靠的防線是剝乾淨，外加拿假鑰探一次（被退＝真的在用你的 key）。四個本地 port 的身分與這招驗法見 `~/.agent-rules/shared/agent-cli-headroom-routing.md` 的「錢包與本地中繼」段。實測 2026-10-25（桌面 app 內走正式臂路徑跑一句話）促銷額度 US$100.00 → 99.56、Console 把該筆記在金鑰名下 → **官方 FAQ 那句「桌面 app 發起的 Runs 也算 Claude Code 用量、even with `-p` 吃不到 API 額度」在帶 key 時不成立**；產出物只有當日 `claude -p --chrome` 讀 `platform.claude.com/settings/billing` 的目視記錄（未存圖、repo 內無 log），要重驗就重讀那頁——`total_cost_usd` 是 CLI 自估，不能當計費證據。
+**錢包怎麼驗**：log 那筆 `billing=api_key` 只證明 council 自認在用 key（它是 spawn 前用自己的狀態算的，PATH 過濾壞了照樣寫 api_key）。第二筆 `status=arm_selfreport` 才是 CLI 自己的說法（init 事件裡的 `apiKeySource` 與 `model`）：宣告用 key 卻自報 `none`、或自報的 model 不含 pin 的家族名，stderr 會打 `[ARM-SELFREPORT-MISMATCH: claude]`。兩筆都不等於錢包真相——真正扣到哪個錢包要看 `platform.claude.com/settings/billing` 的餘額變化。`settings/usage` 那頁遲幾小時才更新（實測跑完仍顯示 0），不要用它判定。還有一個更早期的假綠來源：桌面 app 注入 `ANTHROPIC_BASE_URL=http://127.0.0.1:15722/claude-desktop`，臂會被送去 `~/Scripts/claude-school-relay.py`（校務 LiteLLM，模型一律改寫成 `edu-main`，你帶的 key 它看都不看——實測假 key 照樣 exit 0）；`_claude_env()` 剝 `ANTHROPIC_*`（含 `ANTHROPIC_BASE_URL`）就是在擋這個，而 **`arm_selfreport` 抓不到它**：那筆比對的是 CLI 自己 init 事件裡本地解析 `--model` 的結果，中繼站改的是送出去的 body，CLI 端沒有任何管道看得見——實測走中繼時自報仍是 `claude-sonnet-5-5`、`mismatch: null`。所以漏剝是**完全靜默的假綠**，唯一可靠的防線是剝乾淨，外加拿假鑰探一次（被退＝真的在用你的 key）。四個本地 port 的身分與這招驗法見 `~/.agent-rules/shared/agent-cli-headroom-routing.md` 的「錢包與本地中繼」段。`total_cost_usd` 是 CLI 自估，不能當計費證據。
 
-**能不能 spawn、憑證哪來、plugin 有沒有載起來——這三項由 `--live-arm` 探針驗**：離線 `--self-check` 的 20b–20g 把 spawn 層 stub 掉了，這三項照樣綠不代表臂起得來。真呼要顯式喊：`python scripts/council.py --live-arm --cwd <cwd>`（**會花錢**，2026-10-25 實測 `total_cost_usd=0.4315`；促銷額度實扣約 US$0.44，8.4 秒）。它走派工時同一支 `_run_claude`（測的就是真路），拿 CLI 自報的 init 事件對帳三件事：設了 key 卻自報 `apiKeySource` 不是 `ANTHROPIC_API_KEY`、自報 `model` 不含 pin 的家族名、`plugins` 不是 list——任一命中就 exit 3，並在 log 記一筆 `status=live_arm_probe` 連實測數字。首次實跑：`apiKeySource=ANTHROPIC_API_KEY`、`model=claude-sonnet-5-5`、plugins 13 個含 `sle`、claude 2.1.310；同一支 CLI 在 v0.8.55 註冊表修正前的 log 是自報 `none`，兩相對照就是那筆修正生效的證據。探針的判斷層另有突變測試驗過（八種好壞情境該紅的都紅），spawn 層只能靠實跑——所以它需要一個不會被忘的顯式開關，而不是變成離線檢查。
+**能不能 spawn、憑證哪來、plugin 有沒有載起來——這三項由 `--live-arm` 探針驗**：離線 `--self-check` 的 20b–20g 把 spawn 層 stub 掉了，這三項照樣綠不代表臂起得來。真呼要顯式喊：`python scripts/council.py --live-arm --cwd <cwd>`（**會花錢**，單次約 US$0.44）。它走派工時同一支 `_run_claude`（測的就是真路），拿 CLI 自報的 init 事件對帳三件事：設了 key 卻自報 `apiKeySource` 不是 `ANTHROPIC_API_KEY`、自報 `model` 不含 pin 的家族名、`plugins` 不是 list——任一命中就 exit 3，並在 log 記一筆 `status=live_arm_probe` 連實測數字。spawn 層只能靠實跑，所以它需要一個不會被忘的顯式開關，而不是變成離線檢查。
 
-**一輪真審查落在 US$0.8–1.1，與回合數關係不大**（實測 2026-10-25 同機同設定，`sonnet`＋`xhigh`，trace 在 `<cwd>/.rsx/run/council/traces/`）：
+**claude 臂按 API 計費，一輪真審查約 US$1（與回合數關係不大），簽起跑單時照此估。**外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 exit 3，不會遞迴佔席位。
 
-| 臂的工作量 | 回合 | `total_cost_usd` | 耗時 | thinking token |
-|---|---|---|---|---|
-| 一句話探針（讀 2 個檔） | 3 | US$0.29 | 11s | 0 |
-| 真審查（讀完 council.py 全檔＋跑實驗） | 32 | US$1.00 | 621s | 25,407 |
-| 飄移掃描（掃兩 repo 十幾個檔） | 51 | US$1.09 | 228s | 11,225 |
-
-32 輪 $1.00 與 51 輪 $1.09 只差 9%，所以**不是按回合數計價**：用實測單價反推的構成是輸出（含 thinking）佔 27–57%、快取重讀只佔 6–31%，主因是固定啟動成本＋輸出量。這個拆解沒有逐項計價的對照實驗，只能當方向參考。**簽起跑單時用「一輪真審查 ≈US$1、三輪 ≈US$3」估**，別拿單輪探針那筆 $0.3 當基準（輸出只有 10 token 的極端值）。`xhigh` 的 thinking token 已含在上述數字內。**想省錢先自行量**：把 `CLAUDE_ARM_EFFORT` 暫時改成 `medium` 跑一輪同範圍的審查再決定——目前沒有任何不同 effort 的實測，「降 effort 比較省」是推論、不是事實。外部臂子程序繼承 `SLE_COUNCIL_NESTED=1`，再呼叫 council.py 會快速回 exit 3，不會遞迴佔席位。
 ## Headroom route SSOT 與 `--route-ssot`
 
 Headroom 是本機的路由層（把臂送出去的請求轉到對應 port）。council 派工前要先問它「這個 port 健康嗎」，不健康就請它修、修完複檢。問與修都要靠一支 PowerShell SSOT 腳本，`--route-ssot <絕對路徑>` 與環境變數 `SLE_HEADROOM_ROUTE_SSOT` 是同一件事的兩個入口，**CLI 直接覆寫 env**（`council.py` 的 `if a.route_ssot is not None:` 把值寫進 `council_shared.ROUTE_SSOT`）。
@@ -151,17 +144,13 @@ Gemini 唯讀席位**就地讀真實目錄**，且**不限制讀取範圍**（20
 | `SLE_RATE_LIMIT_RETRY_S` | `30` | 偵測到 rate-limit 時 sleep 多久 retry 1 次；設 0 關閉 retry、直接回 exit 6 |
 | `SLE_COUNCIL_TRACE` | `1` | 是否寫 structured trace；設 0 為**隱私逃生口**（trace 可能含 prompt 回顯 / model 內部訊息），非僅省 disk |
 | `SLE_GEMINI_PROMPT_LIMIT` | `16000` | gemini prompt 字元數物理 fail-safe（防 Windows ARG_MAX）；設 0 關預檢（spawn fail 仍走 exit 3） |
-| `SLE_GEMINI_MODEL` | 已退役 | 不再讀取、不影響路由；偵測到印 `[ENV-IGNORED]`，並從臂子程序 env 剝除。模型由 `--model`／`--tier` 決定 |
+| `SLE_GEMINI_MODEL`／`SLE_CODEX_MODEL`／`SLE_CODEX_REASONING_EFFORT`／`SLE_CODEX_MODEL_LADDER`／`SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S`、CLI `--timeout` | 已退役 | 不讀、不生效。模型、思考強度、額度門檻、備援的唯一權威是 `scripts/sle_policy_defaults.json`（實際生效值看 `council.py --quota` 的 `tiers`，這裡不抄值）；改模型用 `--model`／`--tier`，改 effort 用 `--effort`。殘留的模型或 effort 變數印 `[ENV-IGNORED]` 並從臂子程序 env 剝除；`--timeout` 非零或時間類變數設成非空且非 `0` 印 `[TIMEOUT-DEPRECATED]`（設 `0` 或空值不印）。 |
 | `SLE_PROMPT_LIMIT` | `8000` | sle 紀律 mechanical gate（file-path mode 後 prompt 該 ≤ 8000）；CLI `--prompt-limit N` 優先 > env > 8000；超 → exit 3 fail loud。**muse 例外**：`--command muse` 時自動關閉（非 file-path mode、`CURRENT_THINKING` 帶 context 易撞 8000） |
 | `SLE_GEMINI_EXTRA_DIRS` | `""` | agy 跨 root workspace：用 `os.pathsep` 分隔多個額外 dir、council.py 自動 `agy --add-dir <each>`。**只有可寫入的 agy 分支吃它**，而該分支（`WRITABLE_COMMANDS = {"ship"}`）目前不在 CLI `--command` 的 choices（只有 review／drift_hunt／muse）裡 → 現行没有任何 caller 拿得到它，留作保留介面。唯讀席位（review／drift-hunt／muse）一律忽略並印 `[EXTRA-DIRS-IGNORED: gemini]`，讀取範圍由派發單裡的 `SCAN_ROOTS：` 管——那是**讀取紀律、不是隔離牆**（agy 的 `permissions.allow` 只授權、不畫界；`permissions.deny` 真的會擋它點名的路徑，被擋的讀取直接讓席位 exit 3。見本檔「唯讀席位的實作細節」） |
 | `SLE_IDLE_TIMEOUT_S` | `600` | 距最後一次新輸出多久判定臂閒置卡死（exit 7 silent-arm，與 0-event 早夭同碼）；三臂都適用，是**唯一**的時間型截斷——有輸出就不截斷、沒有總時長上限。設 0 關閉＝完全不截斷 |
 | `SLE_HEALTH_PROBE_CMD` | `""`（未設） | 臂失敗（exit ≥ 3）時執行的健康探針指令，輸出攤到 stderr 的 `[HEALTH-PROBE: <arm>]` 區塊與 log。預設未設＝完全不執行，plugin 不假設任何機器特有工具存在。**必須是可直接執行的指令，不能是 shell 函式或 alias**（例如本機的 `hh` 是 bash 函式，要設成它底層的可執行檔） 。**參數不支援帶空格的引號化值**（如 `--config="C:/a b/x.json"` 會被切壞；整個路徑加引號可以） |
 | `SLE_HEALTH_PROBE_TIMEOUT_S` | `10` | 健康探針執行逾時 |
-| `SLE_CODEX_MODEL` | 已退役 | 同上；單模型驗證改用 `--model` |
 | `SLE_CODEX_PROFILE` | `""` | Codex 臂 profile 覆寫，會以 `codex exec --profile <值>` 傳入；空字串不傳，避免分發 plugin 綁死本機 profile |
-| `SLE_CODEX_REASONING_EFFORT` | 已退役 | 不讀；殘留會印 `[ENV-IGNORED]` 並從臂子程序 env 剝除。要改 effort 用 `--effort`，各 tier 的值在 `sle_policy.py` 解析的 `council.models`（預設檔 `sle_policy_defaults.json`，可由全域／專案層覆寫）。 |
-| `SLE_CODEX_MODEL_LADDER` | 已退役 | 0.8.85 起不再讀取，設了無效、也不提示。模型、思考強度、額度門檻、備援的唯一權威是 `scripts/sle_policy_defaults.json`；實際生效值用 `council.py --quota` 的 `tiers` 看，這裡不抄值（抄了就會漂移）。 |
-| `SLE_CODEX_TIMEOUT_S`／`SLE_CODEX_MIN_RUNG_S` | 已退役 | 2026-09-29 隨總時長上限與階梯預算一起移除；設了（非空且非 `0`）只印 `[TIMEOUT-DEPRECATED]`、不生效。CLI `--timeout` 同樣退役 |
 | `SLE_CLAUDE_ARM_API_KEY` | `""`（未設） | claude 臂改吃**訂閱附的 Claude Platform API 額度**：設了才注入 `ANTHROPIC_API_KEY`、把 shim 從 PATH 與已知候選摘掉、跳過 claude 臂的 Headroom 預檢（codex 臂不受影響）。process env 查無會回查 User 層註冊表（桌面 app 的 session 繼承不到 User 層 env，只設 env 會判成未設＝照扣訂閱）；設成**空字串**是明言關掉、不回查。未設時走訂閱 OAuth。席位用的模型與思考深度不吃這裡，由 council pin（見本檔「claude 臂」） |
 | `SLE_HEADROOM_ROUTE_SSOT` | `""` | Headroom route 的 PowerShell SSOT 絕對路徑；CLI `--route-ssot <絕對路徑>` 直接覆寫本變數。設定時 `run_arm` 在階梯迴圈外執行一次 preflight／必要時 repair，確認 codex／claude 臂的 Headroom port 健康（claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時跳過——那條路根本沒有 Headroom 可繞）；判定失敗回 `EXIT_PAUSE`（不觸發階梯換級、不觸發健康探針）。未設定時完全不執行 |
 

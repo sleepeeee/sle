@@ -57,7 +57,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 - **異質看家族，不看有沒有 context 獨立**：宿主子代理 family 隨宿主（Claude→claude、Codex→openai、Antigravity→gemini）。想要異質：Codex 宿主的子代理配 Gemini Web、Claude 宿主的子代理配 ChatGPT 或 Gemini Web。配成同源（例如 Codex 子代理＋ChatGPT Web）也放行，但會標「同源」。
 - 驗收（模擬，用真實的 freeze／三關 gate／final-check／check）：claude 子代理＋Gemini Web、claude 子代理＋ChatGPT Web 完整生命週期 LEDGER PASS 且標異質；兩個 claude 子代理完整生命週期 PASS 且標同源；同 context 的兩席被擋。
 
-## 實跑教訓（皆已修並有回歸測試；只留規則，案例敘述從略）
+## 席位實務規則
 
 ### 故障恢復入口
 
@@ -68,14 +68,10 @@ Direct Seat admission 與 v2 Ledger 是資格、盲審、因果與完整性的�
 - **Gemini Web**：每次派發都開新對話（網址不是裸 `/app` 就導回）；網址還沒變成對話 id 時 context_id 改用 dispatch_id；`--attach` 是 `nargs="*"`，多個檔要寫在同一個 `--attach` 後面。已知限制：長回覆時分頁可能卡住，卡死分頁恢復會換頁，此時若對話網址尚未解析，該對話找不回來——Gemini 派發請一次一席、收完再派下一席。
 - **ChatGPT Web**：附件證據必須寫 `source_type: uploaded_attachment`，否則協議判 INVALID；回程回顯的附件清單（name／sha256）不算他席內容。
 
-## 設計增補（Phase 2 round 4A，使用者看得到的行為變更）
+## 研究派發行為規則（送出權、`not_sent`、`cross_review` 與身分對不上的回覆見 [council-web-ops.md](../../about/references/council-web-ops.md)「研究派發的送出邊界」）
 
 - **送出的位元組就是被檢查的位元組**：`preflight` 先把證據與 prompt 封存進 CAS，再用封存後的同一批位元組做初始版本檢查、盲審曝光掃描、組 prompt 與預派送 reservation；封存之後工作檔被改只會讓 manifest 如實描述被送出的版本，不會讓檢查看到別的內容。
-- **送出權會重看硬煞車**：初次與補證的送出權在 Goal 鎖前後各查一次 Council 硬煞車，有就以 `hard_pause` 拒絕（reservation／補證 attempt 結成 `not_sent`）。Council log 寫入不在 Goal 鎖內，殘餘窗口是一次讀取的寬度。
-- **確定沒送出一定留終態列**：研究派發的 `not_sent` 結果同時寫下事件 id＝`<dispatch_id>:not_sent` 的 owner log 列，`collect`／`collect --give-up` 會補寫缺的列；不再有「只剩 `dispatch_start`、批次永遠無法收尾」的派發。
 - **`collect --give-up` 不改寫已終結的派發**：Gemini 與 ChatGPT 一致，已 `COMPLETE` 的派發回 `DUPLICATE`，原回覆、owner log 與 reservation 都不動。
-- **身分對不上的回覆不再終結派發**：dispatch_id 或補證世代對不上時只留未驗證稽核紀錄、`collect` 回 `PENDING`，過期限才判 `INVALID`；身分對得上但格式不合的回覆先記送達 receipt 再判 `INVALID`。
-- **`cross_review` 是獨立效果**：不進獨立席證據封包；先 `cross_review` 再登記首輪席位可行，先登記再開辯論被拒（不送出）。辯論回程不能登記為席位。
 - **訊息原文以 CAS 描述為準**：`record-seat` 與 gate 用送出當時的 CAS transport 描述驗證 `request`／`supplementN` 的雜湊；之後工作檔被改寫（CRLF、編輯器）不影響已送達席位，CAS 物件損毀仍一律拒絕。
 - **CAS 只認該 run 自己的內容定址倉**：名為 `cas-v1` 的普通資料夾不再被當成 CAS 而擋下非研究派發。
 
