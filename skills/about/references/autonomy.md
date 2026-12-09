@@ -1,6 +1,6 @@
 # 自主程度與代決（唯一正本）
 
-explore、plan、ship、autopilot、research-goal／research-run 遇到「誰能替使用者決定」都引用這份，不各寫一套。
+explore、plan、ship、research-goal／research-run 遇到「誰能替使用者決定」都引用這份，不各寫一套。
 
 ## 三種模式
 
@@ -8,11 +8,10 @@ explore、plan、ship、autopilot、research-goal／research-run 遇到「誰能
 |---|---|---|---|
 | interactive（預設） | 不用給 | 查事實、挑戰假設、提推薦 | 偏好與取捨由使用者答；方向核准不等於執行授權 |
 | assisted | 使用者原話列出可委派的類別 | 該類別內的可逆事項 | 其他取捨問人 |
-| autonomous | 使用者原話、goal 固定句、autopilot「開始」、專案常設決策；須寫明範圍 | 範圍內選推薦項 | 硬停清單 |
+| autonomous | 使用者原話、goal 固定句、專案常設決策；須寫明範圍 | 範圍內選推薦項 | 硬停清單 |
 
 - 切換只能由使用者授權。AI 不自升級；沒回應不是同意；AI 代決不是使用者批准。
 - 授權要寫範圍（哪些類別、到什麼為止）。沒寫範圍的「你決定」只當 assisted 的「可逆小事」。
-- autopilot 本身只跑 plan／ship 的 `tasks.md`；要它連探索也自主，使用者須另外明示探索範圍，不能從「開始」推出。
 
 ## 硬停清單（任何模式都停）
 
@@ -20,7 +19,7 @@ explore、plan、ship、autopilot、research-goal／research-run 遇到「誰能
 
 ## AI-PROXY 紀錄
 
-AI 替使用者決定時，在該階段原本的紀錄處（explore 出口、design 的審查處置、autopilot 交接、research work log）寫一行，不建新帳本：
+AI 替使用者決定時，在該階段原本的紀錄處（explore 出口、design 的審查處置、research work log）寫一行，不建新帳本：
 
 `AI-PROXY｜YYYY-MM-DD｜模式｜決定：…｜依據：…｜可逆：是｜異議／被放棄的選項：…`
 

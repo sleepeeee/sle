@@ -57,9 +57,6 @@ ENUMS = {
     "council.seats.gemini_web.fallback": ("subagent", "absent"),
     "git.commit": ("auto", "ask", "never"),
     "git.push": ("auto", "ask", "never"),
-    "git.autopilot.commit": ("inherit", "auto", "ask", "never"),
-    "git.autopilot.push": ("inherit", "auto", "ask", "never"),
-    "git.autopilot.archive": ("inherit", "auto", "never"),
 }
 for _p in PROVIDERS:
     for _s in STAGES:
@@ -70,7 +67,7 @@ ENFORCED = {
     "council.dispatch.*": "web_seat.py 與 web_seat_core.py 派發前檢查 --policy-stage／--command、policy SHA 及 required Web 的 run-bound 資源觀測；council.py 檢查 CLI 臂啟閉、階段／命令一致及 required Web 授權；dispatch-plan 給順序",
     "council.conversation.continue_within_change": "web_seat.py 拒絕 --continue-from（設為 false 時）",
     "council.models": "council_arms.py 載入；council.py 啟動前預掃 --cwd／--policy-run-id 設環境變數供它讀（專案層與鎖定值）",
-    "git.*": "git-check 回 allow/deny；技能與 autopilot 必須先問它",
+    "git.*": "git-check 回 allow/deny；技能必須先問它",
     "council.review.max_rounds": "dispatch-plan 輸出；plan／ship 技能照它計輪",
 }
 
@@ -264,6 +261,10 @@ def migrate_data(d: dict, path: Path | None = None) -> dict:
     if v > SCHEMA_VERSION:
         raise PolicyError(f"{path or '設定'} 是 schema v{v}，本版只懂到 v{SCHEMA_VERSION}；請升級 SLE，不默默忽略")
     out = copy.deepcopy(d)
+    if isinstance(out.get("git"), dict):
+        out["git"].pop("autopilot", None)  # 已移除的舊鍵：讀得進來、不報未知鍵，也不再生效
+        if not out["git"]:
+            out.pop("git")  # 只剩舊鍵時別留下空物件，否則 validate 會把空 git 當未知葉子
     while v < SCHEMA_VERSION:
         out = MIGRATIONS[v](out)
         v += 1
@@ -1118,24 +1119,19 @@ def _required_dispatch_pause(pol: dict, stage: str, host: str, observation: dict
     return None
 
 
-def git_check(pol: dict, action: str, workflow: str = "default", gates_passed: bool = False, purpose: str | None = None) -> dict:
+def git_check(pol: dict, action: str, gates_passed: bool = False, purpose: str | None = None) -> dict:
     g = pol["git"]
     if action not in ("commit", "push", "archive"):
         raise PolicyError("action 只能是 commit／push／archive")
     if action == "push" and purpose not in ("snapshot", "release"):
         raise PolicyError("git-check --action push 必須明確帶 --purpose snapshot（未放行的審查快照）或 release（正式放行後）")
-    key = "archive" if action == "archive" else action
     mode = g[action] if action != "archive" else ("auto" if g["archive_after_release"] else "never")
-    if workflow == "autopilot":
-        o = g["autopilot"][key]
-        if o != "inherit":
-            mode = o
     allow, reason = mode == "auto", f"policy {action}={mode}"
     if action == "archive" and allow and not gates_passed:
         allow, reason = False, "歸檔只在審查／驗收／release land 閘門全過後才放行（--gates-passed）"
     if action == "push" and allow and purpose == "snapshot" and not g["push_review_snapshots"]:
         allow, reason = False, "git.push_review_snapshots=false：未放行的審查快照不推（正式放行後用 --purpose release）"
-    return {"action": action, "workflow": workflow, "purpose": purpose, "mode": mode, "allow": allow, "reason": reason,
+    return {"action": action, "purpose": purpose, "mode": mode, "allow": allow, "reason": reason,
             "hard_limits": list(HARD_LIMITS), "note": "allow 只代表政策不擋；專案硬性限制與 hard_limits 仍適用"}
 
 
@@ -1272,10 +1268,10 @@ def self_check() -> int:
         rc, o = cli("get", "council.models.tiers.hard.claude", *C, "--set", 'council.models.tiers.hard.claude=["sonnet","max"]', env=G); assert o == ["sonnet", "max"], "模型與思考強度可由設定切換"
         rc, o = cli("get", "council.models.tiers", *C, "--set", 'council.models.tiers.easy.claude=["x"]', env=G); assert rc == 2, "壞模型表必須被拒"
         # 4 Git 政策
-        rc, o = cli("git-check", "--action", "commit", "--workflow", "autopilot", *C, env=G); assert rc == 0 and o["allow"] and "force_push" in o["hard_limits"]
-        rc, o = cli("git-check", "--action", "archive", "--workflow", "autopilot", *C, env=G); assert rc == 1 and "閘門" in o["reason"], "沒過閘門不得歸檔"
-        rc, o = cli("git-check", "--action", "archive", "--workflow", "autopilot", "--gates-passed", *C, env=G); assert rc == 0
-        rc, o = cli("git-check", "--action", "commit", "--workflow", "autopilot", *C, "--set", 'git.autopilot.commit="never"', env=G); assert rc == 1
+        rc, o = cli("git-check", "--action", "commit", *C, env=G); assert rc == 0 and o["allow"] and "force_push" in o["hard_limits"]
+        rc, o = cli("git-check", "--action", "archive", *C, env=G); assert rc == 1 and "閘門" in o["reason"], "沒過閘門不得歸檔"
+        rc, o = cli("git-check", "--action", "archive", "--gates-passed", *C, env=G); assert rc == 0
+        rc, o = cli("git-check", "--action", "commit", *C, "--set", 'git.commit="never"', env=G); assert rc == 1
         rc, o = cli("git-check", "--action", "commit", *C, "--set", 'git.commit="never"', env=G); assert rc == 1
         # 5 鎖定：本輪不變、下一輪生效
         rc, o = cli("lock", *C, "--run-id", "r1", env=G); assert rc == 0
@@ -1857,6 +1853,8 @@ def self_check() -> int:
             assert all(v["bridge_status"] == "unknown" and v["reason"] == "not_probed" for v in fast_obs["web"].values()), fast_obs["web"]
         finally:
             council_arms._quota_codex, council_arms._quota_agy, web_seat._probe = saved_probe
+    assert "autopilot" not in migrate_data({"git": {"autopilot": {"commit": "never"}, "commit": "auto"}})["git"], "舊 git.autopilot 鍵應被丟棄且不報未知鍵"
+    assert "git" not in migrate_data({"git": {"autopilot": {"commit": "never"}}}), "只剩舊鍵時不得留下空 git"
     print("sle_policy self-check OK")
     return 0
 
@@ -1885,7 +1883,6 @@ def main(argv=None) -> int:
     ap.add_argument("--purpose", default=None, choices=["release", "snapshot"], help="git-check --action push 必填：snapshot＝未放行的審查快照")
     ap.add_argument("--reuse", action="store_true", help="lock：同一輪重試沿用既有鎖")
     ap.add_argument("--action", default="commit")
-    ap.add_argument("--workflow", default="default", choices=["default", "autopilot"])
     ap.add_argument("--gates-passed", action="store_true")
     a = ap.parse_args(argv)
     out = lambda o: print(json.dumps(o, ensure_ascii=False, indent=1))
@@ -1989,7 +1986,7 @@ def main(argv=None) -> int:
                 raise PolicyError("capability-observe 需要 --cwd、--run-id、--host 與 --probe-receipt")
             out(write_capability_receipt(a.cwd, a.run_id, a.host, a.capability, a.probe_receipt)); return 0
         if a.cmd == "git-check":
-            g = git_check(r["policy"], a.action, a.workflow, a.gates_passed, a.purpose)
+            g = git_check(r["policy"], a.action, a.gates_passed, a.purpose)
             g["policy_sha"] = r["sha"]
             out(g); return 0 if g["allow"] else 1
     except PolicyError as e:

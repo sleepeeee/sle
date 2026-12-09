@@ -30,7 +30,7 @@ SLE 要解決的事：讓 AI 寫東西之前先想清楚、寫完有人從不同
 | EXP 卡 | `/sle:exp` | 開實驗就開卡，過程層永不刪 |
 | 圖與產生它的腳本 | `/sle:fig` | 有東西要畫才產 |
 
-研究情境的交接與執行見 [`/sle:research-goal`](../research-goal/SKILL.md)、[`/sle:research-run`](../research-run/SKILL.md)；思考素養見 [`/sle:rigor`](../rigor/SKILL.md)；外部文章〈Claude-shaped science〉與 SLE 的對照（支持與挑戰）見 [references/claude-shaped-science.md](references/claude-shaped-science.md)。其餘工具型技能（muse、lit、exp、fig、autopilot、debug）各自的說明看它們自己的 SKILL.md。
+研究情境的交接與執行見 [`/sle:research-goal`](../research-goal/SKILL.md)、[`/sle:research-run`](../research-run/SKILL.md)；思考素養見 [`/sle:rigor`](../rigor/SKILL.md)；外部文章〈Claude-shaped science〉與 SLE 的對照（支持與挑戰）見 [references/claude-shaped-science.md](references/claude-shaped-science.md)。其餘工具型技能（muse、lit、exp、fig、debug）各自的說明看它們自己的 SKILL.md。
 
 ## sle ↔ srsx 交換契約
 

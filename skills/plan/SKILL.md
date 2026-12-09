@@ -7,6 +7,8 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 把 `/sle:explore` 想清楚的方向寫成照著做的待辦清單，並請別的模型先挑毛病，免得做到一半才發現方向錯。使用者輸入一次後多半已離席，所以 plan 要自己把計畫、審查與 ship 交接走完。
 
+可逆小修、一般除錯、低風險探索不必開 change 或送審；輪數與上限用完的出口只有一份正本：[policy.md](../about/references/policy.md)「審查輪數的唯一語意」。
+
 ## 中心思想
 
 1. **方向錯要在動手前抓到。** 計畫寫完一定過 `/sle:review`（兩個外部模型挑毛病），不自己讀自己寫的就算過。
@@ -41,14 +43,13 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
    - 每輪先 `/sle:drift-hunt`、再 `/sle:review`，focus 是挑計畫毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。`REVIEW_INPUT` 列讀取範圍（council.py 以 `--scan-root` 傳）、`proposal.md`、`tasks.md`、`design.md`（若有）、全部 spec delta、本輪 drift-hunt 報告路徑，與已完成輪次清單。
    - 非 `PROCEED` 就修計畫檔與必要 spec 再開下一輪；動手修正前載入 `sle:rigor`，把該輪處置摘要寫進 `design.md`（沒有就 `proposal.md`）的「審查處置」段，寫明這次是補丁還是方向問題與理由；檔一改上一份 drift-hunt 報告就過期，所以下一輪要重跑。第二輪起另附上一輪的 finding 與處置摘要，要求審查席先驗證「處置是否解決原問題、有無引入新不一致」，再找新問題。
    - drift-hunt 或 review 回 `PAUSE`、`incomplete-verification`、`orphan_reap_failed`，都是產物不完整：不計輪次、不得據以修正計畫或當成 `PROCEED`，保留 root PID／trace evidence，下一次 invocation 再重試原席位。
-   - 輪數按同一 change 累計，重開 invocation 或改名都不歸零：開場先讀 `proposal.md` 的「plan 審查已用輪數：N／3」，每輪結束更新；沒有這行時，這次新建的 change 從 0 起，接續既有 change 就數「審查處置」段已記的完整輪次並補上；autopilot 期間照實記；輪數行與處置段不一致取較大者並更正；重開時附上前幾輪 drift-hunt 報告與「審查處置」段；使用者明說要再審、或為解決安全類 `PAUSE` 重寫計畫，才加輪。已 `PROCEED` 的席位後續輪次預設不再叫；修正若動到它審過的決策、範圍或驗收條件，把變更摘要送回做 delta review。
+   - 輪數按同一 change 累計，重開 invocation 或改名都不歸零：開場先讀 `proposal.md` 的「plan 審查已用輪數：N／3」，每輪結束更新；沒有這行時，這次新建的 change 從 0 起，接續既有 change 就數「審查處置」段已記的完整輪次並補上；輪數行與處置段不一致取較大者並更正；重開時附上前幾輪 drift-hunt 報告與「審查處置」段；只有使用者明說要再審才加輪。已 `PROCEED` 的席位後續輪次預設不再叫；修正若動到它審過的決策、範圍或驗收條件，把變更摘要送回它重看，算在下一輪內、不另計輪；第三輪處置完就不再派實質審查，也不再送回。
    - 審查中冒出工具或世界的事實（別的 change 也會踩到），照 explore「知識錨定」寫卡；只關乎這份計畫措辭的留在 design。
-   - autopilot 期間三輪上限不適用，改由 autopilot 的降級階梯控制；第 4 點的風險分流判準不變，只是觸發點改成達到降級門檻，需要使用者拍板的分歧記進收尾報告、該目標停下待裁定。見 [autopilot](../autopilot/SKILL.md)。
 
 4. **收斂時的風險分流**（三輪用完、或有殘項時）
    - **寫進 `tasks.md` 後接 ship**：只剩 `CONDITIONAL` 的 Minor，且每項具體、局部、可逆、能寫成明確 task 與驗收條件；記下來源席位、finding、修正方式與驗收條件。
    - **三輪用完仍有 `FAIL`、Critical/Major（含前輪修法新引入的）、方向不明、必要假設未驗證或與核心目標衝突**：一次補丁就能解的先補、不開下一輪；補不掉的照計畫往下，每條寫進 `tasks.md` 的「已知風險」段（來源席位、finding、為什麼不再修；與核心目標衝突的列最前）並放進回報，這個 change 產出的研究結果標 exploratory。修法會違反使用者固定底線（範圍、資源、安全、授權）或 proposal 明確不動項時不套用，finding 照列已知風險。
-   - **`PAUSE`**（列 evidence、已試的修正與需要的決策）：涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓）（即使標成 Minor）；缺使用者專屬資訊。與上一條都符合時照本條停。
+   - **`PAUSE`**（只停受影響的操作，不依賴它的工作照分流繼續；列 evidence、已試的修正與需要的決策）：涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓）（即使標成 Minor）；缺使用者專屬資訊。與上一條都符合時照本條停。
 
 5. **完成**：核心目標不自行更改，其餘自己修，不逐輪回頭問使用者；審查顯示核心方向本身可能錯時回 `/sle:explore`（互動與 assisted 超出授權類別就問，autonomous 且授權涵蓋才 AI-PROXY 後回去，否則 PAUSE；規則見 autonomy.md）。架構級決策（多決策／不可逆／跨模組）才照 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN-<topic>.md`。全席 `PROCEED` 或分流結果是往下就呼叫 `/sle:ship`；殘項與已知風險都列給 ship，不豁免 ship 對實作的完整 review。
 

@@ -26,7 +26,7 @@
 tail -f "<cwd>/.rsx/run/council/live.<arm>.log"
 ```
 
-檔名規則 `live.[<command>.]<arm>.log`：`--command review`（預設值；autopilot 目前使用）不帶前綴 → `live.codex.log`；`--command muse` → `live.muse.codex.log`。drift-hunt 一律帶 `--command drift_hunt`，live 檔是 `live.drift_hunt.<arm>.log`；研究帳本也依此分類。三臂（codex／gemini／claude）都有。
+檔名規則 `live.[<command>.]<arm>.log`：`--command review`（預設值）不帶前綴 → `live.codex.log`；`--command muse` → `live.muse.codex.log`。drift-hunt 一律帶 `--command drift_hunt`，live 檔是 `live.drift_hunt.<arm>.log`；研究帳本也依此分類。三臂（codex／gemini／claude）都有。
 
 紀律（每一條都曾造成誤判）：
 

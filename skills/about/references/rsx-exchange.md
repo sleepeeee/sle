@@ -42,7 +42,7 @@ sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一
 
 **職責分界**：歷史問 `log*.md`、待辦問 `BACKLOG.md`（它的明細問 `notes/backlog/`），其他不要來 status 攬。
 
-**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前、`/sle:autopilot` 出發前三處。
+**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前兩處。
 
 ## 與 SRSX 的已知分歧
 
@@ -52,7 +52,6 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 ## Handoff 流程（換視窗交接）
 
-> handoff MUST NOT 啟動 autopilot；autopilot 的權限見 `skills/autopilot/SKILL.md`。
 
 使用者喊「換視窗 / 寫交接 / 存狀態」等自然語觸發詞，或說「寫交接到 status」這個備援句（一律觸發 handoff，不做意圖判讀）→ 主代理：
 

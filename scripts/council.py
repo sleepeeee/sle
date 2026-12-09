@@ -93,7 +93,7 @@ skills/review/SKILL.md 教 AI 手動讀寫組 JSON 的做法。`--merge-log` 只
     python council.py --arm gemini --prompt-file PROMPT.md --model <agy 代號>   # 明指，優先於環境變數與 tier
     python council.py --self-check
 
-主代理在 skills/{review,drift-hunt,muse,autopilot}/SKILL.md 內派發（autopilot 為決策諮詢、沿用 --command review，已知限制＝trace 身分與一般 review 混用）；雙臂並行用 background Bash + TaskOutput
+主代理在 skills/{review,drift-hunt,muse}/SKILL.md 內派發；雙臂並行用 background Bash + TaskOutput
 block=true 收尾（ADR-01）；mid-run 用 TaskOutput block=false 看 .rsx/run/council/live.<arm>.log。
 """
 from __future__ import annotations

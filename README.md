@@ -6,9 +6,9 @@ rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`op
 
 設計理念與中心思想 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
-## 技能入口（plugin skill，手動＋模型雙觸發；**`autopilot` 例外＝僅使用者顯式呼叫、僅 Claude Code**）
+## 技能入口（plugin skill，手動＋模型雙觸發）
 
-技能清單與用途以各 `skills/<名>/SKILL.md` 的 `description` 為準（宿主自己會列出，不在這裡抄一份）。常用主線：`/sle:init`（新專案先跑）→ `/sle:explore`（依缺口走的循環：事實自己查、只問會改變決策的題；自主程度分 interactive／assisted／autonomous，預設 interactive，見 `skills/about/references/autonomy.md`）→ `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 只列影響，`/sle:muse` 發想不放行；`/sle:autopilot` 僅使用者顯式呼叫、僅 Claude Code。
+技能清單與用途以各 `skills/<名>/SKILL.md` 的 `description` 為準（宿主自己會列出，不在這裡抄一份）。常用主線：`/sle:init`（新專案先跑）→ `/sle:explore`（依缺口走的循環：事實自己查、只問會改變決策的題；自主程度分 interactive／assisted／autonomous，預設 interactive，見 `skills/about/references/autonomy.md`）→ `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 只列影響，`/sle:muse` 發想不放行。
 
 ## 結構
 

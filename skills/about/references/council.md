@@ -1,6 +1,6 @@
 # 審查臂操作手冊（派發版）：council.py 怎麼叫、結果怎麼收
 
-review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemini／claude）時，**派發與收結果只讀本檔**；各技能只留一句指過來。分三檔，按需要讀：
+review、drift-hunt、muse、plan、ship 叫外部審查臂（codex／gemini／claude）時，**派發與收結果只讀本檔**；各技能只留一句指過來。分三檔，按需要讀：
 
 - 本檔：派發卡、選難度與額度牆處置、exit code、網頁席位的派發與結果處置、降級補位階梯、派發閘門。
 - [council-triage.md](council-triage.md)：**exit 非 0、掛住、看不到進度才讀**——監看 live log、十條失敗分診表、環境覆寫與環境變數表、claude 臂席位規格／錢包／成本、Headroom、健康探針、唯讀席位實作細節、log 與 trace 位置。
@@ -35,7 +35,7 @@ review、drift-hunt、muse、plan、autopilot 叫外部審查臂（codex／gemin
 
 ## 臂路由與 exit code
 
-`council-arm-routing` spec 是路由的唯一 SSOT，review／drift-hunt／muse／autopilot 都以「依 council-arm-routing」引用它。council.py 本身只管「能不能跑這個臂」，不偵測主駕駛；防自審的路由判斷住在技能層。
+`council-arm-routing` spec 是路由的唯一 SSOT，review／drift-hunt／muse 都以「依 council-arm-routing」引用它。council.py 本身只管「能不能跑這個臂」，不偵測主駕駛；防自審的路由判斷住在技能層。
 
 **主駕駛偵測**：看 `CLAUDECODE` env 三態——有 ＝ Claude Code 開車（召 codex＋gemini）；無且確認是 Codex ＝ Codex 開車（召 claude＋gemini）；AGY 開車由技能層帶 `--policy-host agy`（召 claude＋codex）；都無法確認則 fail loud，要求顯式 `--arm`。**只認 `CLAUDECODE` 這個確切變數，不用 `CLAUDE_CODE_*` 前綴判斷**，Codex 環境也帶那些變數，會誤判成同源而自審。
 
@@ -143,7 +143,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 ## 外部臂失敗的降級階梯
 
-所有 caller（review、drift-hunt、muse、autopilot、plan、ship）共用。目標是**維持席位數量與獨立視角**，不是減少工作量。
+所有 caller（review、drift-hunt、muse、plan、ship）共用。目標是**維持席位數量與獨立視角**，不是減少工作量。
 
 使用者顯式指定單臂（例如 `--arm codex`）時不走本階梯：那臂壞了就回 `PAUSE`（`pause_reason: required-review-seats-unavailable`）並說明，建議改用 `--arm auto`。
 
@@ -160,7 +160,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 `review` 與 `drift-hunt` 採 file-path mode：`REVIEW_INPUT` 是路徑清單＋摘要＋focus，審查者自己讀檔，不貼全文進 prompt。它 SHALL 明列本次需要讀取的**絕對路徑根目錄**與每個根的用途，並以 `--scan-root` 傳給 council.py（見「派發閘門」）；多根建議以分號分隔，逗號只在說明文字開始前分根，說明開始後的逗號視為說明內容。說明用 em dash、en dash 或 `|`，路徑本身含空格、括號或空格連字號時可保留原樣。審查臂以這些根為任務範圍（讀取不強制隔離，見 [council-triage.md](council-triage.md)「唯讀席位的實作細節」）；根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`／`PAUSE`，不得把「全機掃描」當補救。
 
-`review`、`drift_hunt`（接受 `drift-hunt`）與 `muse` 是唯一有效的 council caller。CLI 會先正規化命令並拒絕未知值，避免拼錯後落入可寫分支。三種 caller 的 Codex 使用 `--sandbox read-only`，Claude Code 使用 `--permission-mode plan`；`plan`、`autopilot` 與 `ship` 是主代理工作流程，不是 council 的 caller。`autopilot` 目前以 `--command review` 呼叫 council，因此該次呼叫走 review 唯讀分支。新增或調整 argv 時，必須同步更新 `council.py --self-check`。
+`review`、`drift_hunt`（接受 `drift-hunt`）與 `muse` 是唯一有效的 council caller。CLI 會先正規化命令並拒絕未知值，避免拼錯後落入可寫分支。三種 caller 的 Codex 使用 `--sandbox read-only`，Claude Code 使用 `--permission-mode plan`；`plan` 與 `ship` 是主代理工作流程，不是 council 的 caller。新增或調整 argv 時，必須同步更新 `council.py --self-check`。
 
 禁止 `find /`、`find C:\`、`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。這是**讀取紀律與資源上限，不是隔離牆**（席位技術上仍可讀到範圍外的檔，見 [council-triage.md](council-triage.md)「唯讀席位的實作細節」）；需要更多範圍時由主代理擴充 `SCAN_ROOTS` 後重新派發。
 

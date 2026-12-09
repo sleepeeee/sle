@@ -1,13 +1,15 @@
 ---
 name: ship
-description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引（autopilot 期間第 5–7 步只在政策與閘門放行時才做）。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
+description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
 ---
 
 # sle / ship — 做 + 收尾
 
 照 `/sle:plan` 的待辦清單把東西做出來，請別的模型看成品、驗格式，然後歸檔並記下學到的東西，下次找得到。plan 已交接，使用者不需再次確認（例外：change 裡有要簽的那種計算時，第 4 步後要使用者點頭才開跑）。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先 `/sle:init`。
 
-> **Git 動作一律先問政策**：commit／push／archive 前跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action <commit|push|archive> --cwd <cwd>`（審查快照推送加 `--purpose snapshot`；autopilot 加 `--workflow autopilot`；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。autopilot 期間第 1–4 步照做，第 5、6、7 步只在 `git-check` 放行時才做，細則見 [autopilot](../autopilot/SKILL.md)。
+> **Git 動作一律先問政策**：commit／push／archive 前跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py git-check --action <commit|push|archive> --cwd <cwd>`（審查快照推送加 `--purpose snapshot`；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。
+
+輪數與上限用完的出口見 [policy.md](../about/references/policy.md)「審查輪數的唯一語意」；沒有走 plan 的可逆小修不必跑本流程。
 
 ## 中心思想
 
@@ -31,9 +33,9 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 ## 1. 實作
 
-`opsx:apply` 照 `tasks.md` 做。實作中冒出可跨 change 重用的發現，當下照 explore「知識錨定」寫卡（autopilot 期間不落檔，記進收尾報告）。卡住時按順序查根因：重現 → 最小化 → 看中間輸出 → 對齊文件 → 回 `.rsx/knowledge/` 既有 REF。plan 帶進來的低風險 `CONDITIONAL` 殘項照一般 task 做並驗收，「已知風險」段不是待辦、照抄進第 6 步的 log，不豁免第 2 步。
+`opsx:apply` 照 `tasks.md` 做。實作中冒出可跨 change 重用的發現，當下照 explore「知識錨定」寫卡。卡住時按順序查根因：重現 → 最小化 → 看中間輸出 → 對齊文件 → 回 `.rsx/knowledge/` 既有 REF。plan 帶進來的低風險 `CONDITIONAL` 殘項照一般 task 做並驗收，「已知風險」段不是待辦、照抄進第 6 步的 log，不豁免第 2 步。
 
-**FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參，列「假設 vs 實測」衝突表，派子代理多角度驗證後才改 spec 或實作；驗證後確認是方向錯而非實作錯，照中心思想第 5 點回 explore 或 PAUSE。ship 內替使用者做的可逆決定用 AI-PROXY 一行記進收尾 log。autopilot 期間改為「記錄後再試」。
+**FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參，列「假設 vs 實測」衝突表，派子代理多角度驗證後才改 spec 或實作；驗證後確認是方向錯而非實作錯，照中心思想第 5 點回 explore 或 PAUSE。ship 內替使用者做的可逆決定用 AI-PROXY 一行記進收尾 log。
 
 **派工**：預設 `Agent(subagent_type="executor")` 照 `tasks.md` 做（顯式帶名稱才吃到綁定的便宜模型，別落到 `general-purpose`），主代理驗收 diff、把關測試。單檔無分支的小修、派發失敗、涉及架構級判斷或高風險、executor 測試失敗且不是單純語法修復，就收回自己做。派發 prompt 要寫明「測試失敗即停、回報而非自行多輪試錯」。第 2 步之後一律主代理執行。
 
@@ -46,14 +48,14 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 跑 `/sle:review`，`{{USER_FOCUS}}` =「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。`REVIEW_INPUT` 走 file-path mode：
 
 ```bash
-git add -N <untracked-in-scope>        # 讓新檔出現在 diff（autopilot 期間不做：規格禁止它寫 index，改用絕對路徑清單傳給審查臂）
+git add -N <untracked-in-scope>        # 讓新檔出現在 diff
 mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
 git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 turn_failed fail closed（把它列進 SCAN_ROOTS：／--cwd 才是派發前就整席 exit 3）
 ```
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 代表審查沒真的執行，先修環境再重跑，不算一輪；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan。
 
-**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship --host <claude|codex|gemini|agy> --run-id <同 id>` 的 `max_rounds`，預設 2；**先 `lock` 再跑 dispatch-plan**（之後 `council.py`／`web_seat.py` 都帶 `--policy-run-id <同 id>`），並依 `order`（政策讓網頁席位合併派發時，`review+drift_hunt` 會早於第 3 步執行，需先備好 `.rsx` 機械清單）：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘任一 `FAIL`、Critical/Major，或涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ `PAUSE`。（autopilot 期間兩輪上限不適用，改由 autopilot 的降級階梯控制；分流判準不變，需要使用者拍板的記進收尾報告。）
+**最多兩輪**（上限取自 `sle_policy.py dispatch-plan --stage ship --host <claude|codex|gemini|agy> --run-id <同 id>` 的 `max_rounds`，預設 2；**先 `lock` 再跑 dispatch-plan**（之後 `council.py`／`web_seat.py` 都帶 `--policy-run-id <同 id>`），並依 `order`（政策讓網頁席位合併派發時，`review+drift_hunt` 會早於第 3 步執行，需先備好 `.rsx` 機械清單）：政策開網頁席位合併派發時，實作完成後網頁 `review+drift_hunt` 與 CLI review 並行，再跑 CLI drift-hunt；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行；重審算在這兩輪內，兩輪用完後再改動只做測試與機械驗收、不再派實質審查）：第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為第二輪。兩輪內全席 `PROCEED`、或兩輪用完，都不再問使用者，往下走。兩輪用完仍有 finding 時，歸檔前分流：只剩具體、局部、可逆且不涉及下列安全類的 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文，實際改動已涉及下列安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘 `FAIL`、Critical/Major 先修能修的，修不掉的寫成已知風險（研究成果標 exploratory／未確認）後照常做第 3–4 步的機械驗收與交付，不開第三輪實質審查；只有涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓；即使標成 Minor）→ 只對受影響的操作 `PAUSE`，其餘照常。
 
 ## 3. 漂移掃描
 
@@ -69,17 +71,15 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 - 這個閘門只在該檔判定為**要簽的那種計算**時存在：把起跑單（含先導原始結論行）連同第 2 步殘留的 finding 給使用者看，他明確回覆同意才開跑，原話記入起跑單檔；沉默與概括授權不算，沒點頭 → `PAUSE`，不進第 5 步。免簽的那種不打斷使用者：起跑單與先導原文寫進 log 即放行，直接進第 5 步。
 - 點頭後先記工作編號、排中途檢查才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task 再進第 5 步。恢復時先查起跑單已記的工作編號，不重送已送出的計算。
 - 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並呼叫異質雙臂裁決（**先判斷難度再派，不要預設 normal**：碰設計取捨／跨多檔或跨模組／安全或資料遺失／上一輪被打回 → `hard`；單檔小改／文件／純確認事實 → `easy`；其餘 `normal`。額度政策由 `council.py --difficulty` 自己套（見 council.md「選難度」），不必先查額度。見 `skills/about/references/council.md`）。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
-- autopilot 期間只在出發前簽好的條件式起跑單範圍內開跑，否則停在閘門；閘門停等不適用「記錄後再試」。
 
 ## 5. 歸檔
 
-`opsx:sync`（套 spec delta）→ `opsx:archive`。（先 `git-check --action archive --gates-passed`；`allow:false` 就不歸檔。autopilot 期間同樣只在放行時才做。）
+`opsx:sync`（套 spec delta）→ `opsx:archive`。（先 `git-check --action archive --gates-passed`；`allow:false` 就不歸檔。）
 
 歸檔前先 commit、再跑第 6 步的「commit 落點」檢查；不合格就不要歸檔。順序反了就會重演 F-042：spec 已標 Done、分發版卻停在舊內容，而失敗只表現在最後一行輸出上，沒有人擋得住。
 
 ## 6. 產出捕捉 + commit
 
-（autopilot 期間照 `git-check --workflow autopilot` 的結果；不允許時該記的進收尾報告，不落檔、不 commit。）
 
 **覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：
 
@@ -127,7 +127,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>
 
 ## 7. 兜底索引
 
-（autopilot 期間隨第 5 步放行才做。）`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景增量索引；本步確保這次的所有卡（含批次回填 `integrated_in`）都進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
+`hooks/post_tool_use_index.py` 已在知識卡寫入當下背景增量索引；本步確保這次的所有卡（含批次回填 `integrated_in`）都進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
 
 ```bash
 python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
@@ -141,4 +141,4 @@ exit 3 = 撞上 hook 背景索引，等 60–90 秒重試一次；exit 0／1 = �
 
 一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（照第 6 步的實際輸出寫：分發分支是哪一支、有沒有拿到這次改動、有沒有推上遠端；「已發布」只在比過四宿主快取 hash 之後才准寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
 
-autopilot 期間若第 5、6 步被政策或閘門擋下，這一格照實寫「未 commit、未歸檔（原因：<git-check 的 reason>），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。
+若第 5、6 步被政策或閘門擋下，這一格照實寫「未 commit、未歸檔（原因：<git-check 的 reason>），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。

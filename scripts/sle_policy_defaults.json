@@ -156,11 +156,6 @@
   "commit": "auto",
   "push": "auto",
   "push_review_snapshots": true,
-  "archive_after_release": true,
-  "autopilot": {
-   "commit": "inherit",
-   "push": "inherit",
-   "archive": "inherit"
-  }
+  "archive_after_release": true
  }
 }
