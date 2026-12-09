@@ -625,21 +625,34 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
     return {**unbound, **bound}
 
 
-WEB_CHANNEL_FAILURES = ("UNAVAILABLE", "ENV_ERROR", "RESULT_LOST")
-
-
-def _web_dispatch_failures(cwd, run_id: str | None) -> dict:
-    """同 run 已結清的 ChatGPT 渠道失敗：橋接 ready 仍可能登入或額度失敗。只認渠道不可用的 outcome，
-    呼叫端放棄、補證用完（INCOMPLETE）、INVALID 與硬煞車都不算；log 讀不到時 _run_resource_events 已另記硬煞車。"""
+def _web_dispatch_failures(cwd, run_id: str | None, commands=None) -> dict:
+    """同 run、同階段命令的 ChatGPT 最新結清結果是 UNAVAILABLE（橋接 ready 仍可能登入或額度失敗）才算渠道不可用；
+    之後同命令成功就清除。呼叫端放棄、補證用完（INCOMPLETE）、INVALID 與硬煞車都不算；log 讀不到時
+    _run_resource_events 已另記硬煞車。
+    shortcut: ENV_ERROR／RESULT_LOST 目前只出現在命令輸出、不寫成 log 列，偵測不到；要涵蓋得由 adapter 寫事件列。"""
     if not cwd or not run_id:
         return {}
     try:
-        lines = (Path(project_root(cwd)) / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()
-        rows = [json.loads(line) for line in lines if line.strip()]
-    except (OSError, ValueError):
+        parts = (Path(project_root(cwd)) / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").split("\n")
+    except OSError:
         return {}
-    hits = [r for r in rows if isinstance(r, dict) and r.get("policy_run_id") == run_id and r.get("outcome") in WEB_CHANNEL_FAILURES]
-    return {"chatgpt": {k: hits[-1].get(k) for k in ("outcome", "reason", "ts")}} if hits else {}
+    rows = []
+    for i, part in enumerate(parts):
+        if part.strip():
+            try:
+                rows.append(json.loads(part))
+            except ValueError:
+                if i != len(parts) - 1:  # 只容忍還沒寫完的最後一行，與 _run_resource_events 同規則
+                    return {}
+    latest = {}
+    for r in rows:
+        # not_sent＝本地證據或 reservation 拒絕、provider 根本沒被呼叫；cross_review 失敗時首輪結果仍有效：都不是渠道不可用
+        if isinstance(r, dict) and r.get("policy_run_id") == run_id and r.get("outcome") \
+                and r.get("status") not in ("not_sent", "cross_review_failed") and r.get("phase") != "cross_review" \
+                and (commands is None or r.get("command") in commands):
+            latest[r.get("command")] = r
+    failed = [r for r in latest.values() if r.get("outcome") == "UNAVAILABLE"]
+    return {"chatgpt": {k: failed[-1].get(k) for k in ("outcome", "reason", "ts", "command")}} if failed else {}
 
 
 def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: str | None = None) -> tuple[dict, list[str]]:
@@ -764,7 +777,7 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
     return {
         "schema": "sle-resource-observation/v1", "observed_at": observed_at,
         "policy_run_id": run_id, "recent_cli_failures": recent_failures, "hard_pauses": hard_pauses,
-        "recent_web_failures": _web_dispatch_failures(cwd, run_id),
+        "recent_web_failures": _web_dispatch_failures(cwd, run_id, COMMANDS_BY_STAGE[stage]),
         "cli": {
             "codex": {**codex, "status": codex_status},
             "gemini": {"status": gemini_status, "pool": "Gemini Models", "remaining": gemini_pool,
@@ -866,6 +879,10 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 # Claude 臂天生沒有非推論額度探測，unknown ≠ 耗盡：列入計畫、派發即探測（與 check_cli_dispatch 同規則），Codex／AGY 主代理才派得到它
         if resource_observation is not None and p in WEB_PROVIDERS:
             bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status", "unknown")
+            if p == "chatgpt" and isinstance(resource_observation.get("recent_web_failures", {}).get("chatgpt"), dict):
+                off.append(p)  # 本輪實際派發已回渠道不可用：不再列為可派（required 時由下方照常 PAUSE）
+                resource_excluded[p] = "dispatch_unavailable"
+                continue
             if bridge != "ready" and mode != "fallback":
                 off.append(p)
                 if bridge == "unavailable":
@@ -934,7 +951,11 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     if not web and not cli:
         # 直派席位全空：CLI 有明確失效證據就交給降級階梯（宿主子代理＋已 admission 的學校 LLM），不是硬停；
         # 連失效證據都沒有（全 unknown）才暫停。真正硬煞車與 required 席位在上面已先回 PAUSE。
-        dispatch_status = "fallback-only" if cli_degraded else "pause-no-eligible-resource"
+        peers = [p for p in CLI_PROVIDERS if p != HOST_SELF_ARM[host] and c["seats"][p]["enabled"]]
+        spent = lambda v: not isinstance(v, dict) or v.get("status") == "rate_limit" or v.get("count", 0) >= CLI_RETRY_LIMIT
+        # 只有每個非自審臂都明確失效、且沒有可重試次數時才算雙臂失效；還能重試或待探測的照舊暫停並由 council.py 顯式派
+        dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
+                           else "pause-no-eligible-resource")
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
     if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
@@ -1634,6 +1655,14 @@ def self_check() -> int:
                     "web": {"chatgpt": {"bridge_status": "unknown"}, "gemini_web": {"bridge_status": "ready"}}}
         assert dispatch_plan(pol, "review", "claude", both_out)["dispatch_status"] == "fallback-only", \
             "兩臂明確耗盡：交給降級階梯（子代理＋學校 LLM），不得回 pause-no-eligible-resource"
+        half_out = copy.deepcopy(both_out)
+        half_out["cli"]["gemini"] = {"status": "unknown"}
+        retryable = copy.deepcopy(both_out)
+        retryable["cli"]["codex"] = {"status": "available"}
+        retryable["recent_cli_failures"] = {"codex": {"status": "transport_fail", "count": 1}}
+        assert dispatch_plan(pol, "review", "claude", half_out)["dispatch_status"] == "pause-no-eligible-resource" \
+            and dispatch_plan(pol, "review", "claude", retryable)["dispatch_status"] == "pause-no-eligible-resource", \
+            "一臂 unknown 或還有重試次數：不是雙臂失效，不得回 fallback-only"
         web_failed = copy.deepcopy(both_out)
         web_failed["web"]["chatgpt"] = {"bridge_status": "ready"}
         web_failed["recent_web_failures"] = {"chatgpt": {"outcome": "UNAVAILABLE", "reason": "handoff"}}
@@ -1739,6 +1768,14 @@ def self_check() -> int:
         with (council_logs / "log.chatgpt.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"policy_run_id": "same-run", "command": "review", "outcome": "UNAVAILABLE", "reason": "handoff"}) + "\n")
         assert _web_dispatch_failures(proj, "same-run")["chatgpt"]["outcome"] == "UNAVAILABLE"
+        assert _web_dispatch_failures(proj, "same-run", ["muse"]) == {}, "別的命令的失敗不得觸發本階段補位"
+        with (council_logs / "log.chatgpt.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"policy_run_id": "same-run", "command": "review", "outcome": "COMPLETE", "status": "ok"}) + "\n{\"torn")
+        assert _web_dispatch_failures(proj, "same-run") == {}, "同命令後續成功清除失敗；未寫完的最後一行被容忍"
+        (council_logs / "log.chatgpt.jsonl").write_text(json.dumps(
+            {"policy_run_id": "same-run", "command": "review", "outcome": "UNAVAILABLE", "status": "not_sent",
+             "reason": "EVIDENCE_CHANGED_BEFORE_SEND"}) + "\n", encoding="utf-8")
+        assert _web_dispatch_failures(proj, "same-run") == {}, "not_sent（provider 沒被呼叫）不算渠道不可用"
         (council_logs / "log.chatgpt.jsonl").write_text("", encoding="utf-8")
         # R10-M03：硬煞車優先於重試上限（兩者同時成立要回 pause，不是可補位的 unavailable）
         both = {"cli": {p: {"status": "available"} for p in CLI_PROVIDERS}, "web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS},
