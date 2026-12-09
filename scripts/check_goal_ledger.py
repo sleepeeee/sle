@@ -477,13 +477,34 @@ def _admission_quals(run: Path, start: dict) -> set:
         return set()
 
 
-def _v2_web_messages_problem(artifact: dict, council_root: Path, *, require: bool = False) -> str | None:
+_WEB_MESSAGE_NAME = re.compile(r"(?P<did>.+)\.(?:request|supplement(?P<n>\d+))\.md")
+
+
+def _v2_web_messages_problem(artifact: dict, council_root: Path, *, require: bool = False, run: Path | None = None) -> str | None:
+    """Judge the delivered Web messages by the immutable CAS transport descriptors bound to this dispatch and
+    generation (`<did>.request.md` <-> `transport://<source>/<did>/request`, `<did>.supplementN.md` <-> `.../<did>-sN`),
+    never by re-reading the mutable `council/web/*.md` working files: rewriting a delivered message afterwards (CRLF,
+    editor) does not change what was sent. CAS corruption, a missing descriptor or a digest mismatch is still refused.
+    Artifacts without CAS descriptors (no `run`, pre-CAS rows) keep the file-based check."""
     notes = artifact.get("notes")
     if not isinstance(notes, dict) or "transport_messages" not in notes:
         return "Web 送件原文雜湊缺失" if require else None  # 既有已登記席位保留原憑據資格
     messages = notes["transport_messages"]
     if not isinstance(messages, dict) or not messages:
         return "Web 送件原文雜湊缺失"
+    descriptors = artifact.get("transport_evidence_objects")
+    if run is not None and isinstance(descriptors, list) and descriptors:
+        by_source = {row.get("source_path"): row for row in descriptors if isinstance(row, dict)}
+        did = artifact.get("dispatch_id")
+        for name, digest in messages.items():
+            shape = _WEB_MESSAGE_NAME.fullmatch(Path(name).name)
+            if not shape or shape["did"] != did or not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+                return f"Web 送件原文缺失或雜湊不符 {Path(name).name}"
+            tail = "request" if shape["n"] is None else f"{did}-s{shape['n']}"
+            row = by_source.get(f"transport://{artifact.get('source')}/{did}/{tail}")
+            if not row or row.get("sha256") != digest or row.get("dispatch_id") != did or not _cas_verify(run, row):
+                return f"Web 送件原文缺失或雜湊不符 {Path(name).name}"
+        return None
     for name, digest in messages.items():
         path = Path(name)
         try:
@@ -625,7 +646,7 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
         if not isinstance(observed, dict) or observed.get("schema") != "sle-seat-runtime/v1":
             problems.append(f"{label}: runtime artifact schema 未知")
             continue
-        if problem := _v2_web_messages_problem(observed, council_root):
+        if problem := _v2_web_messages_problem(observed, council_root, run=run):
             problems.append(f"{label}: {problem}")
         for key in ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id",
                     "model_family", "context_id", "dispatch_id", "reply_id", "source_event_id", "occurred_at",
@@ -916,11 +937,28 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
         return reservation
 
 
-def claim_dispatch_send(run: Path, *, dispatch_id: str) -> dict:
+class SendRefused(ValueError):
+    """A send claim was refused for a typed reason (`reason`), never an unknown one."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def _refuse_on_hard_pause(pause_check) -> None:
+    if pause_check and (why := pause_check()):
+        raise SendRefused("hard_pause", str(why))
+
+
+def claim_dispatch_send(run: Path, *, dispatch_id: str, pause_check=None) -> dict:
     """The initial-send token: reserved -> send_uncertain exactly once, under the Goal lock, right before the provider call.
 
     Refused when a freeze/final-check/closing invalidated the reservation after preflight (parallel seats' direct-seat
-    appends do not). An already-claimed or settled dispatch never gets a second send."""
+    appends do not). An already-claimed or settled dispatch never gets a second send.
+    `pause_check` (supplied by the web owner) re-evaluates the Council hard brake: once before taking the lock and once
+    inside it. Council log writers are not under the Goal lock, so the check narrows the window to one read wide; it
+    cannot close it."""
+    _refuse_on_hard_pause(pause_check)
     with _ledger_lock(run) as authority:
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
         if not reservation:
@@ -929,6 +967,7 @@ def claim_dispatch_send(run: Path, *, dispatch_id: str) -> dict:
             raise ValueError("dispatch reservation no longer admits a send (ledger or generation changed)")
         if reservation.get("state") != "reserved":
             raise ValueError(f"initial send already claimed or settled: {reservation.get('state')}")
+        _refuse_on_hard_pause(pause_check)
         reservation.update(state="send_uncertain", send_claimed_at=_now())
         return dict(reservation)
 
@@ -988,8 +1027,11 @@ def extend_dispatch_reservation(run: Path, *, dispatch_id: str, effect_id: str, 
         return {**effect, "authorization": "RESERVED"}
 
 
-def claim_supplement_send(run: Path, *, dispatch_id: str, effect_id: str, attempt: int) -> dict:
-    """The single at-most-once send token: reserved -> send_claimed happens once per attempt, under the Goal lock."""
+def claim_supplement_send(run: Path, *, dispatch_id: str, effect_id: str, attempt: int, pause_check=None) -> dict:
+    """The single at-most-once send token: reserved -> send_claimed happens once per attempt, under the Goal lock.
+
+    `pause_check`: same hard-brake re-evaluation (and the same residual window) as `claim_dispatch_send`."""
+    _refuse_on_hard_pause(pause_check)
     with _ledger_lock(run) as authority:
         reservation, effect = _supplement_attempt(authority, dispatch_id, effect_id, attempt)
         if (not _ledger_prefix_ok(run, reservation) or reservation.get("state") not in {"reserved", "send_uncertain"}
@@ -997,6 +1039,7 @@ def claim_supplement_send(run: Path, *, dispatch_id: str, effect_id: str, attemp
             raise ValueError("dispatch reservation no longer admits a send (ledger, state or generation changed)")
         if effect.get("state") != "reserved":
             raise ValueError(f"supplement send already claimed or settled: {effect.get('state')}")
+        _refuse_on_hard_pause(pause_check)
         effect.update(state="send_claimed", claimed_at=_now())
         return dict(effect)
 
@@ -9091,7 +9134,7 @@ def main(argv: list[str] | None = None) -> int:
                     print("[record-seat 拒絕] runtime artifact schema unknown。", file=sys.stderr)
                     return 2
                 require_messages = artifact.get("seat_id") in {"chatgpt-web", "gemini-web"}
-                if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages):
+                if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages, run=ns.run):
                     print(f"[record-seat 拒絕] {problem}", file=sys.stderr)
                     return 2
                 if artifact.get("blind") is not True or artifact.get("prior_seat_exposure") is not False:

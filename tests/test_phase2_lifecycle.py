@@ -81,7 +81,7 @@ class World:
 def make_world(tmp: Path, monkeypatch, provider: str = "chatgpt-web", did: str = "review-aaaa0001") -> World:
     w = World(tmp, did, provider)
     w.run.mkdir(parents=True)
-    start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00",
+    start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00", "run_id": "run-1",
              "evidence_store": "cas-v1", "policy_digest": w.policy}
     (w.run / "ledger.jsonl").write_bytes((json.dumps(start) + "\n").encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: [start])
@@ -637,10 +637,11 @@ def test_T09_no_receipt_without_the_matching_supplement_echo(tmp_path, monkeypat
         assert out["outcome"] == "PENDING", out
     elif variant == "missing_supplement_id":
         out, _ = gpt_collect(w, br, gpt_reply(req))
-        assert out["outcome"] == "INVALID" and "supplement_id_not_echoed" in json.dumps(out), out
+        # transport identity of this generation is missing: unqualified audit record, reconciliation stays open
+        assert out["outcome"] == "PENDING" and "supplement_id_not_echoed" in json.dumps(out), out
     else:
         out, _ = gpt_collect(w, br, gpt_reply(req, supplement_id="review-aaaa0001-s9"))
-        assert out["outcome"] == "INVALID", out
+        assert out["outcome"] == "PENDING" and "supplement_generation_mismatch" in json.dumps(out), out
     attempt = w.attempts()[0]
     assert attempt["state"] == "send_claimed" and "receipt" not in attempt
     assert w.res()["state"] == "send_uncertain", "an unreceipted supplement keeps the dispatch open"

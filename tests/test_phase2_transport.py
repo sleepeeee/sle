@@ -193,7 +193,7 @@ def test_F3_reservation_binds_preflight_anchor_and_send_claim_refuses_after_free
     w = base.World(tmp_path, "review-dddd0001", "chatgpt-web")
     w.run.mkdir(parents=True)
     start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00",
-             "evidence_store": "cas-v1", "policy_digest": w.policy}
+             "run_id": "run-1", "evidence_store": "cas-v1", "policy_digest": w.policy}
     (w.run / "ledger.jsonl").write_bytes((json.dumps(start) + "\n").encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: [start])
     w.src.parent.mkdir(parents=True)
@@ -229,7 +229,7 @@ def test_F3_claim_after_freeze_settles_the_admitted_reservation_not_sent(tmp_pat
     w = base.World(tmp_path, "review-eeee0001", "chatgpt-web")
     w.run.mkdir(parents=True)
     start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00",
-             "evidence_store": "cas-v1", "policy_digest": w.policy}
+             "run_id": "run-1", "evidence_store": "cas-v1", "policy_digest": w.policy}
     (w.run / "ledger.jsonl").write_bytes((json.dumps(start) + "\n").encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: [start])
     w.src.parent.mkdir(parents=True)
@@ -254,7 +254,7 @@ def test_F3_gemini_send_refuses_without_calling_the_browser_after_a_freeze(tmp_p
     w = base.World(tmp_path, "gemini-ffff0001", "gemini-web")
     w.run.mkdir(parents=True)
     start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00",
-             "evidence_store": "cas-v1", "policy_digest": w.policy}
+             "run_id": "run-1", "evidence_store": "cas-v1", "policy_digest": w.policy}
     (w.run / "ledger.jsonl").write_bytes((json.dumps(start) + "\n").encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: [start])
     anchor = direct_seat._ledger_anchor(w.run)
@@ -287,7 +287,7 @@ def test_F4_chatgpt_foreign_dispatch_reply_never_settles_the_unknown_first_send(
     w, br, req = gpt_world(tmp_path, monkeypatch, awaiting="reply")
     foreign = gpt_reply(req, dispatch_id="review-zzzz9999")
     out, code = gpt_collect(w, br, foreign, rid="r9")
-    assert out["outcome"] == "INVALID" and "stale_dispatch_id" in out["reason"], out
+    assert out["outcome"] == "PENDING" and "stale_dispatch_id" in out["reason"], out  # audit record only; collect stays open
     assert w.res()["state"] == "send_uncertain", "an unattributable reply must leave the reservation pending"
     gen = ledger.begin_closing(w.run)
     with pytest.raises(ValueError, match="unsettled"):
@@ -297,7 +297,8 @@ def test_F4_chatgpt_foreign_dispatch_reply_never_settles_the_unknown_first_send(
 def test_F4_chatgpt_reply_with_no_json_is_not_attributable_but_own_invalid_reply_is(tmp_path, monkeypatch):
     w, br, req = gpt_world(tmp_path, monkeypatch, awaiting="reply")
     out, _ = gpt_collect(w, br, "no json block here at all", rid="r1")
-    assert out["outcome"] == "INVALID" and w.res()["state"] == "send_uncertain"
+    assert out["outcome"] == "PENDING" and w.res()["state"] == "send_uncertain"
+    assert not gpt.load_state(w.cwd, w.did).get("finished")
     w2, br2, req2 = gpt_world(tmp_path / "second", monkeypatch, awaiting="reply", did="review-aaaa0002")
     out, _ = gpt_collect(w2, br2, gpt_reply(req2, score="bad"), rid="r1")
     assert out["outcome"] == "INVALID" and w2.res()["state"] == "finished_unrecorded"
@@ -325,9 +326,15 @@ def test_F4_F6_gemini_attribution_and_give_up_follow_the_same_settlement_rule(tm
     out, code = gem.cmd_collect(argparse.Namespace(cwd=str(w.cwd), dispatch_id=w.did, wait_min=0, give_up=True,
                                                    replay=False, retry=False))
     assert out["outcome"] == "INCOMPLETE" and w.res()["state"] == "send_uncertain"
-    # identity of another dispatch -> INVALID, never settled
+    # identity of another dispatch -> unqualified audit record only: reconciliation stays open (never settled)
     w2, ego2 = gem_world(tmp_path / "b", monkeypatch, did="gemini-aaaa0002")
     state = gem._load(w2.cwd, w2.did)
+    out, _ = gem_collect(w2, ego2, gem_reply(state, dispatch_id="gemini-zzzz9999"))
+    assert out["outcome"] == "PENDING" and w2.res()["state"] == "send_uncertain"
+    assert not gem._load(w2.cwd, w2.did).get("finished")
+    state = gem._load(w2.cwd, w2.did)
+    state["deadline"] = 0  # past the deadline the unattributable reply ends the collect as before
+    gem._save(w2.cwd, state)
     out, _ = gem_collect(w2, ego2, gem_reply(state, dispatch_id="gemini-zzzz9999"))
     assert out["outcome"] == "INVALID" and w2.res()["state"] == "send_uncertain"
     # the dispatch's own reply that fails validation is attributable -> settles
@@ -478,7 +485,7 @@ def test_F7_gemini_initial_dispatch_pre_input_failure_is_not_sent_unavailable(tm
     w = base.World(tmp_path, "gemini-gggg0001", "gemini-web")
     w.run.mkdir(parents=True)
     start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00",
-             "evidence_store": "cas-v1", "policy_digest": w.policy}
+             "run_id": "run-1", "evidence_store": "cas-v1", "policy_digest": w.policy}
     (w.run / "ledger.jsonl").write_bytes((json.dumps(start) + "\n").encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: [start])
     evidence = ledger._cas_capture(w.run, _write(tmp_path / "src" / "e.md", b"evidence"), dispatch_id=w.did,
