@@ -25,6 +25,7 @@ disallowedTools: Write, Edit, NotebookEdit
 
 ## 怎麼查
 
+0. 先 grep 三份機械目錄（`.rsx/notes/INDEX.md` 知識、`ASSETS.md` 工具與文件、`DECISIONS.md` 使用者定案）找候選，換兩種說法；目錄列只是指針，命中後開原檔。
 1. `mcall doctor` 通 → `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`；專案有 `.rsx/literature/` 另查 `--source-type literature`，換至少兩種措辭。專案另有自己的檢索入口（例如 `research_evidence`、圖譜 wrapper）就**照專案規則用它**，不自己拼指令。
 2. 補 grep：`.rsx/knowledge/`、既有 EXP 卡標題與 `primary_metric`（實驗目錄見 `.rsx/sle.lock` 的 `experiments_dir`，未設為 `experiments/`）。
 3. 命中後**回原始來源與固定版本核對**，不把檢索摘要當答案。區分：已知（原件讀過）／矛盾（兩處說法不同）／過期（來源早於後來的決定）／未知（沒查到）／不可讀。

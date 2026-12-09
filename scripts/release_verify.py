@@ -212,7 +212,8 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
                 stack += list(x.values())
             elif isinstance(x, list):
                 stack += x
-        known = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"}
+        known = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent",
+                 "UserPromptSubmit", "PreCompact", "PreCompress", "PreInvocation"}
         ev: set[str] = set()
         def walk(x, key=None):  # 收集「直接掛 command 的 hook 陣列」所屬的事件名
             if isinstance(x, dict):
@@ -229,6 +230,10 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
             probs.append(f"{HOOK_FILE[host]} 沒有在 {sorted(want_ev)} 事件下註冊 command（找到事件：{sorted(ev)}）")
         if not cmds:
             probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
+        # 安裝副本帶了知識鉤子，就必須真的註冊到該宿主的「新提問」事件（否則整組知識提示靜默失效，L2 也不會紅）
+        kb_ev = {"gemini": "BeforeAgent", "agy": "PreInvocation"}.get(host, "UserPromptSubmit")
+        if (root / "hooks" / "kb_hooks.py").is_file() and not (kb_ev in ev and any("kb_hooks.py" in c for c in cmds)):
+            probs.append(f"{HOOK_FILE[host]} 沒有在 {kb_ev} 註冊 kb_hooks.py（知識鉤子會靜默失效）")
         for c in cmds:
             if not _script_refs(c) and re.search(r"\.py", c):
                 probs.append(f"hook command 看得到 .py 卻抽不出腳本路徑（驗證空轉風險）：{c[:80]}")

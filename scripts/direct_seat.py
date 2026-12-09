@@ -589,7 +589,9 @@ def _run_agent(prompt: str, timeout_s: int, cwd: Path) -> dict:
     # 學校路由的模板支援 xhigh，兩個現行模型都拒絕某些宿主預設值。
     argv = ["pwsh", "-Command", "cc-sh -p $env:SLE_SUBAGENT_PROMPT --effort xhigh --permission-mode plan --output-format json --allowedTools 'Read Grep Glob'"]
     done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout_s, cwd=str(cwd), env={**os.environ, "SLE_SUBAGENT_PROMPT": prompt})
+                          timeout=timeout_s, cwd=str(cwd),
+                          # SLE_COUNCIL_NESTED：審查席內 SLE 知識鉤子靜默、也不可再呼叫 council（與 council 臂同一個旗標）
+                          env={**os.environ, "SLE_SUBAGENT_PROMPT": prompt, "SLE_COUNCIL_NESTED": "1"})
     start = done.stdout.find("{")
     if done.returncode or start < 0:
         raise RuntimeError(f"子代理失敗 rc={done.returncode}: {(done.stderr or done.stdout)[-300:]}")

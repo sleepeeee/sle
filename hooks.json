@@ -12,5 +12,33 @@
         ]
       }
     ]
+  },
+  "sle-kb-hooks": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -c \"import os,runpy,sys;p=os.getenv('CLAUDE_PLUGIN_ROOT') or os.getenv('PLUGIN_ROOT') or os.getcwd();f=os.path.join(p,'hooks','kb_hooks.py');runpy.run_path(f,run_name='__main__') if os.path.isfile(f) else sys.stderr.write('[sle-kb-hooks] WARNING: hook not found at %s; skipping\\n' % f)\"",
+        "timeout": 30
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -c \"import os,runpy,sys;p=os.getenv('CLAUDE_PLUGIN_ROOT') or os.getenv('PLUGIN_ROOT') or os.getcwd();f=os.path.join(p,'hooks','kb_hooks.py');runpy.run_path(f,run_name='__main__') if os.path.isfile(f) else sys.stderr.write('[sle-kb-hooks] WARNING: hook not found at %s; skipping\\n' % f)\"",
+        "timeout": 30
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|grep_search|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import os,runpy,sys;p=os.getenv('CLAUDE_PLUGIN_ROOT') or os.getenv('PLUGIN_ROOT') or os.getcwd();f=os.path.join(p,'hooks','kb_hooks.py');runpy.run_path(f,run_name='__main__') if os.path.isfile(f) else sys.stderr.write('[sle-kb-hooks] WARNING: hook not found at %s; skipping\\n' % f)\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
   }
 }

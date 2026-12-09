@@ -355,6 +355,7 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 - REF 知識點 → `.rsx/knowledge/`；ADR → `.rsx/decisions/`；Finding → `.rsx/findings/`
 - LIT 文獻卡 + RUN log → `.rsx/literature/`（`/sle:lit` 產；PDF 快取在其 `pdfs/`、gitignore）
 - EXP 實驗卡 → {exp_card}（`/sle:exp` 產；`results/` 重產物 gitignore、卡本體進 git）
+- 知識目錄（機械生成、可重建）→ `.rsx/notes/INDEX.md`（知識）、`ASSETS.md`（可重用工具與文件）、`DECISIONS.md`（使用者定案，來源 `.rsx/user-decisions/`）；按需 grep 再讀原件，不整份載入
 - 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log*.md`（按月分檔、不主動載、要查就 grep）
 - 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區、每區 ≤30 列；明細在 `backlog/<ID>.md`）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
   `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
@@ -422,6 +423,13 @@ def write_claude_md(root: Path, project_name: str, ver: str) -> None:
     _write_awareness(root / "CLAUDE.md", _awareness_block(ver, _experiments_dir(root)), project_name)
 
 
+def _kb_entry() -> str:
+    """知識入口一句話，正本在 kb_index.KB_ENTRY（hooks/kb_hooks.py 在舊專案缺這句時也用同一句補注）。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import kb_index
+    return kb_index.KB_ENTRY
+
+
 def write_agents_md(root: Path, project_name: str) -> None:
     """建立 Codex 原生入口；既有專案規則永遠不覆寫。"""
     agents = root / "AGENTS.md"
@@ -436,7 +444,8 @@ def write_agents_md(root: Path, project_name: str) -> None:
         "`.rsx/` 是 SLE 狀態與知識資料目錄，"
         "不是另一套工作流程入口。\n\n"
         "新對話先讀 `AGENTS.md`，再視需要讀 `.rsx/notes/status.md` 與 `BACKLOG.md`；"
-        "歷史日誌 `.rsx/notes/log*.md`（按月分檔）僅按需 grep，MUST NOT 整檔讀。\n",
+        "歷史日誌 `.rsx/notes/log*.md`（按月分檔）僅按需 grep，MUST NOT 整檔讀。\n\n"
+        f"{_kb_entry()}\n",
         encoding="utf-8",
     )
     phase("  + AGENTS.md")
@@ -610,12 +619,12 @@ def ensure_upgrade_structure(root: Path) -> None:
     # 0) 補建缺失目錄（v0.7.0：移除 guard/council、不建 run/——run 由 writer mkdir-safe 自舉；
     # functional-state-no-git、ADR-08）
     # archive/ 由 sle_upgrade --fix-notes 需要時才建，init MUST NOT 預建（預建＝承諾一個不會有的去處）
-    for sub in ("knowledge", "decisions", "findings", "notes", "notes/backlog", "drift-hunts"):
+    for sub in ("knowledge", "decisions", "findings", "notes", "notes/backlog", "drift-hunts", "user-decisions"):
         d = rsx / sub
         if not d.exists():
             d.mkdir(parents=True, exist_ok=True)
             phase(f"  + .rsx/{sub}/ (升級補建)")
-        if sub in ("decisions", "findings", "drift-hunts", "notes/backlog"):
+        if sub in ("decisions", "findings", "drift-hunts", "notes/backlog", "user-decisions"):
             gk = d / ".gitkeep"
             if not gk.exists():
                 gk.write_text("", encoding="utf-8")
@@ -663,15 +672,28 @@ def ensure_upgrade_structure(root: Path) -> None:
     # 4) 升 sle.lock contract（v0 → v0.1）
     write_lock(root, _sle_version())
 
+    # 5) 三份知識目錄（INDEX／ASSETS／DECISIONS）：冪等、內容沒變不寫檔
+    _build_kb(root)
+
+
+def _build_kb(root: Path) -> None:
+    """生成 `.rsx/notes/` 的三份機械目錄；失敗只提示，不擋 init（知識鉤子第一次觸發時也會補建）。"""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import kb_index
+        phase(f"  ~ 知識目錄 INDEX／ASSETS／DECISIONS：{kb_index.ensure(root)}")
+    except Exception as exc:  # noqa: BLE001 — init 不因目錄生成失敗而中斷
+        phase(f"  ! 知識目錄生成失敗（{type(exc).__name__}: {exc}）；之後任一知識鉤子觸發時會再試")
+
 
 def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bool) -> None:
     rsx = root / ".rsx"
     phase("建立 .rsx/ 結構...")
     # v0.7.0：只建知識 + 工作流目錄；run/ 由 writer mkdir-safe 自舉（functional-state-no-git）
     # archive/ 不預建：它是 --fix-notes 溢出時才出現的去處（同 ensure_upgrade_structure）
-    for sub in ("knowledge", "decisions", "findings", "notes", "notes/backlog", "drift-hunts"):
+    for sub in ("knowledge", "decisions", "findings", "notes", "notes/backlog", "drift-hunts", "user-decisions"):
         (rsx / sub).mkdir(parents=True, exist_ok=True)
-    for sub in ("decisions", "findings", "drift-hunts", "notes/backlog"):
+    for sub in ("decisions", "findings", "drift-hunts", "notes/backlog", "user-decisions"):
         gk = rsx / sub / ".gitkeep"
         if not gk.exists():
             gk.write_text("", encoding="utf-8")
@@ -691,6 +713,7 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
     _write_if_absent(rsx / "notes" / "BACKLOG.md", _backlog_md(date), ".rsx/notes/BACKLOG.md")
     phase("  + .rsx/decisions/ (空)  + .rsx/findings/ (空)  + .rsx/drift-hunts/ (空)")
     write_lock(root, ver)
+    _build_kb(root)
     phase("寫 AGENTS.md 與 CLAUDE.md...")
     write_agents_md(root, project_name)
     write_claude_md(root, project_name, ver)
@@ -756,9 +779,16 @@ def _self_check() -> int:
 
         must = [".rsx/knowledge/REF-001-why-sle.md",
                 ".rsx/notes/status.md", ".rsx/notes/log.md",
-                ".rsx/notes/BACKLOG.md", ".rsx/sle.lock", "AGENTS.md", "CLAUDE.md"]
+                ".rsx/notes/BACKLOG.md", ".rsx/sle.lock", "AGENTS.md", "CLAUDE.md",
+                ".rsx/user-decisions/.gitkeep",
+                ".rsx/notes/INDEX.md", ".rsx/notes/ASSETS.md", ".rsx/notes/DECISIONS.md"]
         for rel in must:
             assert (root / rel).exists(), f"契約檔缺失: {rel}"
+        import kb_index
+        for rel in (".rsx/notes/INDEX.md", ".rsx/notes/ASSETS.md", ".rsx/notes/DECISIONS.md"):
+            assert (root / rel).read_text(encoding="utf-8").splitlines()[0] == kb_index.MARK, f"{rel} 缺 SLE 所有權標記"
+        assert kb_index.ensure(root) == "fresh", "init 後第二次 ensure 應為 fresh"
+        assert kb_index.KB_ENTRY in (root / "AGENTS.md").read_text(encoding="utf-8"), "新建 AGENTS.md 缺知識入口句"
         # latest.md MUST NOT 存在
         assert not (root / ".rsx" / "notes" / "latest.md").exists(), "新 init 不應建 latest.md"
         # add-rsx-record-budget-and-lifecycle 7.2：建明細檔去處，但不預建溢出去處

@@ -506,11 +506,12 @@ def _layout_problems(notes, hints: list) -> list:
         if p.is_dir():
             if n not in ("backlog", "archive"):
                 reds.append(f"notes/ 內不得有子目錄 {n}/（白名單：status.md、log*.md、"
-                            "BACKLOG.md、backlog/、archive/）；出口：把內容依性質分流——"
+                            "BACKLOG.md、INDEX.md、ASSETS.md、DECISIONS.md、backlog/、archive/）；出口：把內容依性質分流——"
                             "長期結論進 .rsx/knowledge/、草稿進專案 draft/、流水帳進 log*.md，"
                             "整個目錄再走可還原路徑（trash）清掉")
             continue
-        if n in ("status.md", "BACKLOG.md") or _LOG_NAME.match(n):
+        # INDEX／ASSETS／DECISIONS：SLE kb_index.py 機械生成的知識目錄（change sle-native-knowledge-index）
+        if n in ("status.md", "BACKLOG.md", "INDEX.md", "ASSETS.md", "DECISIONS.md") or _LOG_NAME.match(n):
             continue
         if n in owner:
             hints.append(f"notes/ 內非白名單檔 {n} 被專案自己的 hook／腳本／測試點名，產出者不是 AI；"
@@ -2049,19 +2050,26 @@ def self_check() -> int:
         # (E3) 產出者不是 AI 的檔＝提示級。碩班實測指紋：`INDEX.md` 是 `.rsx/scripts/hooks/*.py`
         #      與 `scripts/build_kb_index.py` 產生、被 `.claude/settings.json` 掛進 hook，判紅等於
         #      叫使用者改壞自己的守門 hook（那幾支 guard 是 fail-safe 靜默放行型）。
+        #      INDEX.md 自 change sle-native-knowledge-index 起是 SLE 自己的白名單檔，fixture 改用另一個碩班指紋 PROJECT_MAP.md。
         p = seed(Path(td) / "e3")
-        (p / "INDEX.md").write_text("x", encoding="utf-8")
+        (p / "PROJECT_MAP.md").write_text("x", encoding="utf-8")
         sb = p.parent.parent / "scripts"
         sb.mkdir(parents=True, exist_ok=True)
-        (sb / "build_kb_index.py").write_text("OUT = 'INDEX.md'\n", encoding="utf-8")
+        (sb / "build_map.py").write_text("OUT = 'PROJECT_MAP.md'\n", encoding="utf-8")
         r3 = res_of(Path(td) / "e3")
         expect("E3 專案點名的檔只列提示、不判紅",
                not [x for x in r3["red"] if "非白名單檔" in x]
-               and any("INDEX.md" in h for h in r3["hint"]), str(r3)[:300])
+               and any("PROJECT_MAP.md" in h for h in r3["hint"]), str(r3)[:300])
         p = seed(Path(td) / "e3b")
-        (p / "INDEX.md").write_text("x", encoding="utf-8")
+        (p / "PROJECT_MAP.md").write_text("x", encoding="utf-8")
         expect("E3b 沒人點名就照樣判紅",
-               any("非白名單檔：INDEX.md" in x for x in res_of(Path(td) / "e3b")["red"]), "")
+               any("非白名單檔：PROJECT_MAP.md" in x for x in res_of(Path(td) / "e3b")["red"]), "")
+        p = seed(Path(td) / "e3c")
+        for n in ("INDEX.md", "ASSETS.md", "DECISIONS.md"):
+            (p / n).write_text("x", encoding="utf-8")
+        r3c = res_of(Path(td) / "e3c")
+        expect("E3c 三份知識目錄是白名單檔（不紅、不提示）",
+               not [x for x in r3c["red"] if "非白名單檔" in x] and not [h for h in r3c["hint"] if ".md" in h], str(r3c)[:300])
 
         # (L) 2026-11-10 對抗式審查補位席位 4 Critical／6 Major 的回歸防線。
         #     每一條都是**先在本機拿到可重現反例**、再修實作的；留在這裡是要讓同一條路徑

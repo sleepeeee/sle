@@ -18,9 +18,12 @@ gemini extensions link $stage
 | Hook | matcher | 做什麼 |
 |---|---|---|
 | `post_tool_use_index.py` | `Edit\|Write\|MultiEdit`（PostToolUse） | 知識卡寫入即自動向量索引（best-effort 即時增量）——三重 guard（工具名 / 知識卡路徑 / sle 專案）皆滿足才 spawn `_run_index.py` 背景執行；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入 |
-| `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY／Gemini 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
+| `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。三份知識目錄刻意不守（Q2 只提示不阻擋；目錄靠 grep 按需讀）。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY／Gemini 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
 
 | `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY／Gemini 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
+| `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；有實質成果沒寫卡時下一次提問輕量提醒。**只提示、從不阻擋** |
+| `council_dispatch_guard.py` | `Bash\|PowerShell`（PreToolUse） | 擋派／等 council 臂的四種壞寫法（二次背景化、輸出接 tail/head、全機行程名當完成條件、無逾時等待迴圈）。2026-12-09 自碩班專案整合；只掛 Claude／Codex |
+
 `post_tool_use_index.py` 的背景索引邏輯（鎖協定、collection 範圍、standalone 模式供
 `/sle:ship` 第 7 步前景呼叫）全在 `_run_index.py`；細節見該檔 docstring。
 
@@ -131,3 +134,45 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 `Read` 整檔事件；只有事件被 guard 拒絕才算通過。指定 offset／limit 的部分讀取本來就放行，
 不能作為拒絕測試。沒有 `Read` 事件或沒有警告，均不足以證明 matcher 已載入或生效。
 若出現 hook 載入錯誤或警告，再依 tasks 6.5 處理。
+
+## 知識鉤子（`kb_hooks.py`）
+
+給 AI 看的：每個 SLE 專案的 `.rsx/notes/` 有三份機械生成的目錄（`scripts/kb_index.py`）：
+`INDEX.md`（知識卡）、`ASSETS.md`（可重用工具與文件）、`DECISIONS.md`（使用者定案，來源 `.rsx/user-decisions/`）。
+這支 hook 在下列時機拿當下文字去比對目錄，命中就把少量列（含來源路徑）注入上下文；列只是指針，不是證據：
+
+標記：**原生**＝事件當下注入；**事後**＝動作完成後才提示；**部分**＝延到下一次提問補注；**不支援**＝宿主沒有能注入的事件。
+
+| 行為 | Claude Code | Codex | Gemini CLI | Antigravity |
+|---|---|---|---|---|
+| 新提問檢索 | 原生（`UserPromptSubmit`） | 原生（同一份註冊） | 原生（`BeforeAgent`） | 原生（`PreInvocation` 的 `injectSteps`） |
+| 搜尋後附目錄 | 原生（Grep、shell 內 grep/rg/findstr/Select-String） | 原生，只有 shell 搜尋（Codex 沒有 Grep 工具） | 原生（`AfterTool`） | 部分（`PostToolUse` 只記錄，下一次 `PreInvocation` 補注） |
+| 提問使用者／寫卡前查定案 | 原生（`PreToolUse` 的 AskUserQuestion、ExitPlanMode、寫卡） | 只有寫卡前（沒有 AskUserQuestion） | 不支援（`BeforeTool` 不能注入） | 不支援 |
+| 新建工具檔前查資產 | 原生（Write 新檔到工具目錄） | 原生（apply_patch 新檔） | 事後（`write_file` 之後，無法確知是否新建） | 不支援 |
+| 使用者定案後提醒寫 UD 卡 | 原生（AskUserQuestion／ExitPlanMode 之後，下一次提問注入） | 不支援（沒有對應工具） | 不支援 | 不支援 |
+| 實質產出沒寫卡的提醒 | 工具活動計數，下一次提問或 compact 後注入 | 同 Claude | 同（`BeforeAgent`） | 同（`PreInvocation`） |
+| 目錄新鮮度 | 每次觸發先 `kb_index.ensure`（簽章沒變就秒回） | 同 | 同 | 同 |
+
+規則：只用 additionalContext／injectSteps，**從不** deny／block；無命中、非 SLE 專案、`SLE_COUNCIL_NESTED=1`（審查臂與 direct seat）、任何子代理（payload 帶 agent_id／agent_type，含 general-purpose 審查備援席）、
+任何例外 → 無輸出、exit 0。
+同一 session 的同一列只推一次（狀態在 `.rsx/run/kb-hooks/`；沒有 session id 就不去重）；卡片改了列文字就變，會再推；compact／clear 後重置。每次最多 5 列。
+舊專案的 AGENTS.md 沒有知識入口句時，`SessionStart` 補注一句（`kb_index.KB_ENTRY`）；init 不改既有 AGENTS.md。
+
+已知上限：工作型子代理也拿不到提示（為了不破審查盲審）；檢索是字面比對（相對 idf），
+同義詞撞不到；第一次在大型專案建目錄約 10 秒（之後秒回），timeout 設 30 秒。
+
+手動 self-check：
+
+```bash
+python C:/sle/hooks/test_kb_hooks.py
+python C:/sle/scripts/kb_index.py --self-check
+```
+
+### 宿主載入實測（誠實標，未測前不得宣稱多宿主）
+
+| 宿主 | manifest | 狀態 |
+|---|---|---|
+| Claude Code | `hooks/claude-codex-hooks.json` | 測試檔綠；真實 session 觸發**待驗收** |
+| Codex | 同上 | **未驗證** |
+| Gemini CLI | `hooks/gemini-hooks.json`（staging 後） | **未驗證** |
+| AGY | 根目錄 `hooks.json` 的 `sle-kb-hooks` | **未驗證** |

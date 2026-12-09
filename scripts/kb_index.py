@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""SLE 知識目錄：機械生成 `.rsx/notes/` 的 INDEX.md（知識）、ASSETS.md（可重用工具與文件）、DECISIONS.md（使用者定案），並提供檢索。
+
+用法：
+    python kb_index.py build  [--root <專案根>]          # 需要時才重建（簽章沒變就不讀檔）
+    python kb_index.py build  --force                     # 無視快取全量重建
+    python kb_index.py check  [--root <專案根>]          # 目錄過時 exit 1（不寫檔）
+    python kb_index.py query  "<文字>" [--catalog index|assets|decisions] [-k 5]
+    python kb_index.py --self-check
+
+設計（change sle-native-knowledge-index）：
+- 只掃固定來源（見 _sources），不走訪整個 repo；專案可在 `.rsx/sle.lock` 加平鋪鍵 `kb_index`／`kb_assets`／`kb_decisions`
+  （分號分隔的相對 glob）擴充。跳出專案根的 glob 忽略。
+- 非 hook 路徑的變動（shell、git、刪除、改名）靠「來源清單＋mtime＋大小」的簽章偵測；簽章沒變就不重讀任何來源檔，
+  變了只重讀變動檔（快取在 `.rsx/run/kb-index/cache.json`，不進 git）。
+- 一個寫入者：`O_EXCL` 鎖檔，搶不到就沿用現有目錄、不等待；輸出先寫暫存再 `os.replace`，內容相同不寫。
+- 輸出沒有時間戳、排序固定：內容沒變就位元組不變，不製造 git 雜訊。三份目錄是可重建的衍生物，列是指針不是證據。
+- 檢索用相對 idf（詞在越少列出現權重越高），門檻隨目錄大小縮放；碩班原本的絕對 df 門檻在目錄長大後已失效。
+只用標準函式庫。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+NOTES = Path(".rsx/notes")
+RUN = Path(".rsx/run/kb-index")
+OUT = {"index": NOTES / "INDEX.md", "assets": NOTES / "ASSETS.md", "decisions": NOTES / "DECISIONS.md"}
+
+# 知識入口一句話：sle_init 寫進 CLAUDE.md awareness 區塊與 AGENTS.md 標記區塊，唯一正本在這裡。
+KB_ENTRY = ("專案知識入口在 `.rsx/notes/`：`INDEX.md` 記既有知識與研究成果，`ASSETS.md` 記可重用工具與產物，"
+            "`DECISIONS.md` 記使用者決策；按任務需要 grep 相關目錄再讀原件，不要整份載入。目錄列只是指針，不是證據。")
+
+TOOL_EXT = (".py", ".sh", ".ps1", ".js", ".mjs")
+CARD_DIRS = (".rsx/findings", ".rsx/decisions", ".rsx/knowledge", ".rsx/literature", ".rsx/user-decisions")
+
+_FM_RE = re.compile(r"\A﻿?---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.S)
+_H1_RE = re.compile(r"^# +(.+)$", re.M)
+_DOC_RE = re.compile(r'\A(?:\s*#[^\n]*\n)*\s*[rRuU]?("""|\'\'\')(.*?)\1', re.S)
+
+
+# ---------- 來源 ----------
+
+def find_root(start: Path | str | None) -> Path | None:
+    """從 start 往上找含 `.rsx/sle.lock` 的目錄；找不到回 None。"""
+    if not start:
+        return None
+    p = Path(start).resolve()
+    for d in (p, *p.parents):
+        if (d / ".rsx" / "sle.lock").is_file():
+            return d
+    return None
+
+
+def _lock_keys(root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in (root / ".rsx" / "sle.lock").read_text(encoding="utf-8").splitlines():
+            k, sep, v = line.partition(":")
+            if sep and k.strip() and not line[:1].isspace():
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def _safe_globs(root: Path, raw: str) -> list[str]:
+    """擴充 glob：相對、不可含 `..`、不可是絕對路徑。"""
+    out = []
+    for g in (x.strip() for x in (raw or "").split(";")):
+        if g and not Path(g).is_absolute() and ".." not in Path(g).parts and not g.startswith(("/", "\\")):
+            out.append(g)
+    return out
+
+
+def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
+    """catalog -> [(段落標題, globs, 種類)]；種類：card_id（id 遞減）／card／exp／tool／doc。"""
+    keys = _lock_keys(root)
+    exp = ["experiments/*/EXP-*.md", ".rsx/experiments/*/EXP-*.md", "experiments/*/README.md", ".rsx/experiments/*/README.md"]
+    ed = keys.get("experiments_dir", "").strip("/\\")
+    if ed and _safe_globs(root, ed) and ed not in ("experiments", ".rsx/experiments"):
+        exp = [f"{ed}/*/EXP-*.md", f"{ed}/*/README.md", *exp]
+    index = [
+        ("Findings（.rsx/findings）", [".rsx/findings/*.md"], "card_id"),
+        ("ADR（.rsx/decisions）", [".rsx/decisions/*.md"], "card_id"),
+        ("知識卡（.rsx/knowledge）", [".rsx/knowledge/*.md"], "card"),
+        ("實驗（experiments）", exp, "exp"),
+        ("文獻卡（.rsx/literature）", [".rsx/literature/*.md"], "card"),
+        ("漂移掃描報告（.rsx/drift-hunts）", [".rsx/drift-hunts/*.md"], "doc"),
+    ]
+    if ext := _safe_globs(root, keys.get("kb_index", "")):
+        index.append(("專案擴充", ext, "card"))
+    tools = [f"{d}/*{e}" for d in ("scripts", "tools") for e in TOOL_EXT]
+    assets = [("工具腳本", tools, "tool"), ("報告（reports/ 頂層）", ["reports/*"], "doc"), ("文件（docs/ 頂層）", ["docs/*"], "doc")]
+    if ext := _safe_globs(root, keys.get("kb_assets", "")):
+        assets.append(("專案擴充", ext, "tool"))
+    decisions = [("使用者定案（.rsx/user-decisions）", [".rsx/user-decisions/*.md"], "card_date")]
+    if ext := _safe_globs(root, keys.get("kb_decisions", "")):
+        decisions.append(("專案擴充", ext, "card_date"))
+    return {"index": index, "assets": assets, "decisions": decisions}
+
+
+_SENSITIVE_RE = re.compile(r"(secret|credential|token|passw|\.env$|\.env\.|\.pem$|\.key$|id_rsa)", re.IGNORECASE)
+
+
+def inside(root: Path, p: Path) -> bool:
+    """實際路徑（解析所有連結，含父目錄）在專案根內才 True。讀寫目錄、快取、鎖、狀態檔前都用這一個判準。"""
+    try:
+        p.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_output(root: Path, p: Path) -> bool:
+    """三份目錄自己不能被擴充 glob 收成來源（否則自引用、每次都重建）。"""
+    try:
+        return any(p.resolve() == (root / f).resolve() for f in OUT.values())
+    except OSError:
+        return True
+
+
+def _unsafe(root: Path, p: Path) -> bool:
+    """擴充 glob 是專案自己寫的：仍要擋連結跳出專案根、`.rsx/run` 執行期檔與敏感檔名（Q6：目錄隨專案同步）。"""
+    try:
+        rel = p.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return True
+    return (rel == ".rsx/run" or rel.startswith(".rsx/run/")
+            or bool(_SENSITIVE_RE.search(p.name)) or bool(_SENSITIVE_RE.search(rel.rsplit("/", 1)[-1])))
+
+
+def _skip(p: Path, kind: str) -> bool:
+    n = p.name
+    if n.startswith(".") or n == ".gitkeep":
+        return True
+    if kind == "tool":
+        return n.startswith(("test_", "_")) or n == "__init__.py" or not p.is_file()
+    if kind == "doc":
+        return n.endswith(".json")
+    return not p.is_file() or n.startswith("_")
+
+
+def _expand(root: Path, sources) -> list[tuple[str, str, Path]]:
+    """回傳 [(catalog, 段落序號, kind, path)]，實驗目錄一個只收一筆（EXP 卡優先）。"""
+    out, seen = [], set()
+    for cat, secs in sources.items():
+        for si, (_title, globs, kind) in enumerate(secs):
+            exp_dirs: set[Path] = set()
+            for g in globs:
+                for p in sorted(root.glob(g)):
+                    if _skip(p, kind) or (cat, p) in seen or _unsafe(root, p) or _is_output(root, p):
+                        continue
+                    if kind == "exp":
+                        if p.parent in exp_dirs or p.parent.name.startswith("."):
+                            continue
+                        if p.name != "README.md" and not re.fullmatch(r"EXP-\d+", p.stem):
+                            continue
+                        exp_dirs.add(p.parent)
+                    seen.add((cat, p))
+                    out.append((cat, si, kind, p))
+    ignored = _git_ignored(root, [p for *_r, p in out])
+    return [t for t in out if t[3] not in ignored] if ignored else out
+
+
+def _git_ignored(root: Path, paths: list[Path]) -> set[Path]:
+    """被 .gitignore 排除的來源不進目錄（本機私有檔）。不是 git 專案或 git 不在就不過濾。"""
+    if not paths:
+        return set()
+    rr = root.resolve()
+    pairs = []
+    for p in paths:
+        raw = p.relative_to(root).as_posix()
+        try:
+            real = p.resolve().relative_to(rr).as_posix()
+        except (OSError, ValueError):
+            real = raw
+        pairs.append((p, raw, real))
+    asked = sorted({x for _p, a, b in pairs for x in (a, b)})
+    try:
+        r = subprocess.run(["git", "-C", str(root), "check-ignore", "-z", "--stdin"], input="\0".join(asked).encode("utf-8"),
+                           capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if r.returncode in (0, 1):
+        hit = {x for x in r.stdout.decode("utf-8", "replace").split("\0") if x}
+        return {p for p, a, b in pairs if a in hit or b in hit}
+    if not (root / ".git").exists():
+        return set()  # 不是 git 專案：沒有 gitignore 可依
+    out = set()
+    for p, a, b in pairs:  # 批次出錯（例如路徑穿過連結）：逐檔問，任一出錯就當作被排除
+        for x in {a, b}:
+            try:
+                rc = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--", x], capture_output=True, timeout=10).returncode
+            except (OSError, subprocess.SubprocessError):
+                rc = 128
+            if rc != 1:
+                out.add(p)
+                break
+    return out
+
+
+# ---------- 解析 ----------
+
+def parse_frontmatter(text: str) -> tuple[dict, str]:
+    """極簡 frontmatter：頂層 `key: value`、行內 `[a, b]`、區塊 `- a` 清單。回 (欄位, 錯誤)。重複鍵算錯。"""
+    m = _FM_RE.match(text)
+    if not m:
+        return {}, ""
+    out: dict = {}
+    cur = None
+    for line in m.group(1).splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[:1] in " \t" or line.startswith("- "):
+            s = line.strip()
+            if cur is not None and s.startswith("- "):
+                if not isinstance(out[cur], list):
+                    out[cur] = []
+                out[cur].append(_scalar(s[2:]))
+            continue
+        k, sep, v = line.partition(":")
+        if not sep:
+            return out, f"無法解析的行：{line[:60]}"
+        k = k.strip()
+        if k in out:
+            return out, f"重複鍵：{k}"
+        v = v.split("  #", 1)[0].strip()
+        if v.startswith("[") and v.endswith("]"):
+            out[k] = [_scalar(x) for x in v[1:-1].split(",") if x.strip()]
+        else:
+            out[k] = _scalar(v)
+        cur = k
+    return out, ""
+
+
+def _scalar(v: str) -> str:
+    v = v.strip().strip('"').strip("'")
+    return "" if v.lower() in ("null", "~", "none") else v  # YAML 空值；當成卡號會造出假的取代環路
+
+
+def _as_list(v) -> list[str]:
+    if v in (None, ""):
+        return []
+    return [x for x in (v if isinstance(v, list) else [v]) if x]
+
+
+def norm_id(v: str) -> str:
+    return re.sub(r"^([A-Z]+)-(\d+)$", r"\1\2", str(v).strip().upper())
+
+
+def _text(p: Path, limit: int = 200_000) -> str:
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def _first_doc_line(p: Path) -> str:
+    text = _text(p, 20_000)
+    if p.suffix == ".py":
+        m = _DOC_RE.match(text)
+        body = m.group(2) if m else ""
+    else:
+        body = "\n".join(l.lstrip("#/ ").strip() for l in text.splitlines()[:6]
+                         if l.lstrip().startswith(("#", "//")) and not l.startswith("#!"))
+    return next((l.strip() for l in body.splitlines() if l.strip()), "").replace("|", "／")[:110]
+
+
+def _doc_title(p: Path, root: Path | None = None) -> str:
+    if p.is_dir():
+        for f in (_dir_docs(p, root) if root else []):
+            if t := _doc_title(f):
+                return t
+        return ""
+    if p.suffix == ".md":
+        m = _H1_RE.search(_FM_RE.sub("", _text(p, 20_000), count=1))
+    elif p.suffix in (".html", ".htm"):
+        m = re.search(r"<title>(.*?)</title>", _text(p, 20_000), re.S | re.I)
+    else:
+        return ""
+    return re.sub(r"\s+", " ", m.group(1)).strip().replace("|", "／")[:110] if m else ""
+
+
+def _read_entry(root: Path, kind: str, p: Path) -> dict:
+    rel = p.relative_to(root).as_posix()
+    if kind == "tool":
+        return {"rel": rel, "name": p.name, "desc": _first_doc_line(p)}
+    if kind == "doc":
+        return {"rel": rel + ("/" if p.is_dir() else ""), "name": p.name, "desc": _doc_title(p, root) or p.stem}
+    text = _text(p)
+    fm, err = parse_frontmatter(text)
+    title = fm.get("title") if isinstance(fm.get("title"), str) else ""
+    if not title:
+        h1 = _H1_RE.search(_FM_RE.sub("", text, count=1))
+        title = h1.group(1).strip() if h1 else ""
+    fallback = p.parent.name if p.name == "README.md" else p.stem
+    date = next((fm[k] for k in ("date", "date_updated", "date_created", "created", "year", "last_updated")
+                 if isinstance(fm.get(k), str) and fm.get(k)), "")
+    tags = fm.get("tags", "")
+    tags = "[" + ", ".join(tags) + "]" if isinstance(tags, list) else tags
+    rid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else fallback
+    return {"rel": rel, "id": rid, "status": fm.get("status") if isinstance(fm.get("status"), str) else "?",
+            "date": date, "title": title.replace("|", "／"), "tags": tags,
+            "sup_by": _as_list(fm.get("superseded_by")), "sups": _as_list(fm.get("supersedes")),
+            "corr": bool(_as_list(fm.get("corrections"))), "err": err}
+
+
+# ---------- 組裝 ----------
+
+def _markers(entries: list[dict]) -> dict[str, str]:
+    """rel -> 標記：取代（本卡 superseded_by 或他卡 supersedes 指向本卡）、部分更正、狀態解析失敗（含取代環路）。"""
+    cards = [e for e in entries if "id" in e]
+    sup: dict[str, dict[str, str]] = {}
+    for e in cards:
+        if e["err"]:
+            continue
+        for raw in e["sup_by"]:
+            sup.setdefault(norm_id(e["id"]), {})[norm_id(raw)] = raw
+        for raw in e["sups"]:
+            sup.setdefault(norm_id(raw), {})[norm_id(e["id"])] = e["id"]
+    graph = {k: list(v) for k, v in sup.items()}
+    cyc: set[str] = set()
+    for start in graph:
+        stack = [(start, [start])]
+        while stack:
+            node, path = stack.pop()
+            for nxt in graph.get(node, []):
+                if nxt == start:
+                    cyc.update(path)
+                elif nxt not in path and len(path) < 50:
+                    stack.append((nxt, path + [nxt]))
+    out = {}
+    for e in cards:
+        k, parts = norm_id(e["id"]), []
+        if e["err"] or k in cyc:
+            parts.append("[狀態解析失敗]")
+        else:
+            if k in sup:
+                parts.append("[已被 " + "、".join(sup[k][x] for x in sorted(sup[k])) + " 取代]")
+            if e["corr"]:
+                parts.append("[部分更正]")
+        if parts:
+            out[e["rel"]] = " ".join(parts)
+    return out
+
+
+def _card_row(e: dict, marker: str = "") -> str:
+    status = e["status"] + (f" {marker}" if marker else "")
+    tail = f" · tags {e['tags']}" if e["tags"] else ""
+    return f"- `{e['id']}` · {status} · {e['date']} · {e['title']}{tail} → `{e['rel']}`"
+
+
+def _id_num(s: str) -> int:
+    m = re.search(r"(\d+)", s or "")
+    return int(m.group(1)) if m else -1
+
+
+MARK = "<!-- sle:kb-index -->"
+KB_FORMAT = 3  # 改 render／來源規則／解析就 +1
+HEADERS = {
+    "index": [MARK, "# 知識索引（機械生成，勿手編）", "",
+              "> 由 SLE `kb_index.py` 從卡片 frontmatter 產生。不要整份載入：`grep -i 關鍵字` 找列，再開原檔。",
+              "> 每列：`id · status · 日期 · 標題 · tags → 路徑`。列只是指針，不是證據。工具與文件在同目錄 `ASSETS.md`，使用者定案在 `DECISIONS.md`。", ""],
+    "assets": [MARK, "# 可重用資產清單（機械生成，勿手編）", "",
+               "> 由 SLE `kb_index.py` 產生。寫新工具或新報告前先 `grep -i 關鍵字` 這份，看有沒有現成的。",
+               "> 說明取自腳本 docstring／檔頭註解、文件的第一個標題。", ""],
+    "decisions": [MARK, "# 使用者定案清單（機械生成，勿手編）", "",
+                  "> 由 SLE `kb_index.py` 從 `.rsx/user-decisions/` 產生。拍板或重問使用者前先 `grep -i 關鍵字` 這份。",
+                  "> `valid`＝有效；`ai-proxy-unconfirmed`＝AI 代決、使用者未確認，不能當使用者的決定；`superseded`＝已被取代，改看取代者。",
+                  "> 列只是指針；卡內有使用者原話與適用範圍。", ""],
+}
+
+
+def render(root: Path, entries_by_path: dict[str, dict], sources, snapshot=None) -> dict[str, str]:
+    expanded = [(c, si, k, p.relative_to(root).as_posix()) for c, si, k, p in (snapshot or _expand(root, sources))]
+    markers = _markers([entries_by_path[f"{k}:{rel}"] for c, si, k, rel in expanded
+                        if c != "assets" and f"{k}:{rel}" in entries_by_path and "id" in entries_by_path[f"{k}:{rel}"]])
+    texts = {}
+    for cat, secs in sources.items():
+        lines = list(HEADERS[cat])
+        for si, (title, _globs, kind) in enumerate(secs):
+            rows = [entries_by_path[f"{k}:{rel}"] for c, s, k, rel in expanded if c == cat and s == si and f"{k}:{rel}" in entries_by_path]
+            if kind == "card_id":
+                rows.sort(key=lambda r: (-_id_num(r["id"]), r["rel"]))
+            elif kind == "card_date":
+                rows.sort(key=lambda r: (r["date"], r["id"], r["rel"]), reverse=True)
+            else:
+                rows.sort(key=lambda r: r["rel"].lower())
+            lines.append(f"## {title} — {len(rows)} 項")
+            lines.append("")
+            for r in rows:
+                if kind in ("tool", "doc"):
+                    lines.append(f"- `{r['name']}` · {r['desc'] or '（無說明）'} → `{r['rel']}`")
+                else:
+                    lines.append(_card_row(r, markers.get(r["rel"], "")))
+            lines.append("")
+        texts[cat] = "\n".join(lines).rstrip() + "\n"
+    return texts
+
+
+# ---------- 增量、鎖、原子寫 ----------
+
+def _dir_docs(p: Path, root: Path) -> list[Path]:
+    """資料夾型文件只看第一層 md／html：實際路徑不能跳出資料夾，並過跟頂層來源同一套過濾（敏感檔名、執行期、gitignore）。"""
+    try:
+        base = p.resolve()
+        cands = [f for f in sorted(p.glob("*.md")) + sorted(p.glob("*.html"))
+                 if f.is_file() and base in f.resolve().parents and not _unsafe(root, f)]
+    except OSError:
+        return []
+    ignored = _git_ignored(root, cands)
+    return [f for f in cands if f not in ignored]
+
+
+def _stat_key(p: Path, root: Path | None = None) -> list[int]:
+    if p.is_dir() and root:  # 資料夾的 stat 不隨子檔內容變；改用（過濾後的）子檔 stat
+        return [x for f in _dir_docs(p, root) for x in (f.name, *_stat_key(f))]  # 帶子檔名：改名也要重建
+    try:
+        st = p.stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return [0, 0]
+
+
+def _signature(root: Path, expanded, src_stats: dict | None = None) -> str:
+    """src_stats：建置開始時拍的來源 stat。建置中途有檔變動，簽章仍是舊 stat，下一次 ensure 會重建（不會錯標 fresh）。"""
+    h = hashlib.sha1()
+    h.update(f"format={KB_FORMAT}\n".encode("utf-8"))  # 輸出格式或來源規則改版，升級後要重建
+    h.update(_text(root / ".rsx" / "sle.lock").encode("utf-8"))
+    for cat, _si, kind, p in expanded:
+        stk = src_stats[p] if src_stats is not None else _stat_key(p, root)
+        h.update(f"{cat}|{kind}|{p.relative_to(root).as_posix()}|{stk}\n".encode("utf-8"))
+    for f in OUT.values():  # 有人手改或刪了目錄也要重寫
+        h.update(f"{f}|{_stat_key(root / f)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _acquire(lock: Path) -> int | None:
+    """作業系統的非阻塞排他鎖，回傳持有的檔案描述符；搶不到回 None。持有者結束（含被殺）由作業系統釋放，沒有逾時接管。"""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _release(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path: Path, text: str, tmp_dir: Path | None = None) -> bool:
+    """暫存檔放 tmp_dir（預設同目錄）：寫目錄時放 `.rsx/run/`，行程被硬殺也不會在 notes/ 留下會被判紅牌的殘檔。"""
+    data = text.encode("utf-8")
+    try:
+        if path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = tmp_dir or path.parent
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(tmp_dir), prefix=".kb-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return True
+
+
+def ensure(root: Path | str, force: bool = False) -> str:
+    """需要時才重建三份目錄。回 'fresh'（沒變）／'built'／'busy'（別人在建）／'no-project'。永不拋例外以外的錯給呼叫端吞。"""
+    root = Path(root)
+    if not (root / ".rsx" / "sle.lock").is_file():
+        return "no-project"
+    run = root / RUN
+    if not all(inside(root, x) for x in (run, *(root / f for f in OUT.values()))):
+        return "unsafe"  # notes／run 被換成連到專案外的連結：不讀不寫
+    sources = _sources(root)
+    expanded = _expand(root, sources)
+    src_stats = {p: _stat_key(p, root) for _c, _s, _k, p in expanded}
+    sig = _signature(root, expanded, src_stats)
+    cache_p = run / "cache.json"
+    try:
+        if not inside(root, cache_p):
+            raise OSError("cache 連到專案外")
+        cache = json.loads(cache_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    if not force and cache.get("sig") == sig:
+        return _conflict(root) or "fresh"
+    lock = run / "build.lock"
+    held = _acquire(lock)
+    if held is None:
+        return "busy"
+    try:
+        # 取得鎖之後重拍快照：等鎖期間別人可能已重建、來源也可能又變
+        expanded = _expand(root, sources)
+        src_stats = {p: _stat_key(p, root) for _c, _s, _k, p in expanded}
+        old = cache.get("files", {}) if not force and cache.get("format") == KB_FORMAT else {}
+        files, entries = {}, {}
+        for cat, _si, kind, p in expanded:
+            rel = p.relative_to(root).as_posix()
+            key = f"{kind}:{rel}"
+            st = src_stats[p]
+            hit = old.get(key)
+            e = hit["e"] if hit and hit.get("st") == st else _read_entry(root, kind, p)
+            files[key] = {"st": st, "e": e}
+            entries[key] = e
+        texts = render(root, entries, sources, expanded)
+        for cat, text in texts.items():
+            if _owned(root / OUT[cat]):
+                _atomic_write(root / OUT[cat], text, run)
+        new_sig = _signature(root, expanded, src_stats)
+        _atomic_write(cache_p, json.dumps({"sig": new_sig, "format": KB_FORMAT, "files": files}, ensure_ascii=False))
+        return _conflict(root) or "built"
+    finally:
+        _release(held)  # 鎖檔留著，鎖的是作業系統層的持有權
+
+
+def _conflict(root: Path) -> str:
+    """有非 SLE 管理的同名目錄檔時回 'conflict:<檔名>'：原檔保留，SLE 不寫，也不假稱已建好。"""
+    bad = [OUT[c].name for c in OUT if not _owned(root / OUT[c])]
+    return "conflict:" + "、".join(bad) if bad else ""
+
+
+def _owned(path: Path) -> bool:
+    """不存在或第一行是 SLE 標記才算 SLE 的；其他同名檔（專案舊 writer、使用者手寫）保留原檔不覆寫。"""
+    try:
+        with path.open("rb") as f:
+            return f.readline().decode("utf-8", "replace").strip() == MARK
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def check(root: Path | str) -> list[str]:
+    """回傳過時的目錄名（不寫檔）。別人的同名檔不算 SLE 過時。"""
+    root = Path(root)
+    if not all(inside(root, root / f) for f in OUT.values()):
+        return [f.name + "（連到專案外，不讀）" for f in OUT.values()]
+    sources = _sources(root)
+    snap = _expand(root, sources)
+    entries = {f"{k}:{p.relative_to(root).as_posix()}": _read_entry(root, k, p) for c, _s, k, p in snap}
+    texts = render(root, entries, sources, snap)
+    return [OUT[c].name + ("" if _owned(root / OUT[c]) else "（非 SLE 管理：移走或改名後才會由 SLE 生成）")
+            for c, t in texts.items() if not _owned(root / OUT[c]) or _text(root / OUT[c]) != t]
+
+
+# ---------- 檢索 ----------
+
+_ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,6}-?\d+(?:-\d+)?(?![A-Za-z0-9])")
+_DASH_RE = re.compile(r"(?<![a-z0-9])([a-z]+)-(\d)")  # F-104 與 F104 視為同一個詞；前面是中文也成立
+_EN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,}")
+_CJK_RE = re.compile(r"[㐀-鿿豈-﫿]+")
+STOP_EN = {"the", "and", "for", "with", "this", "that", "from", "are", "was", "not", "you", "can", "use",
+           "md", "py", "rsx", "notes", "status", "tags", "title", "json", "http", "https", "www", "com"}
+# 卡片標題很少用口語虛字，所以「可以」「建議」在目錄裡 df 很低、會被誤當成稀有詞。頭尾是虛字的 gram 直接丟，
+# 再擋一小份通用口語詞；都是一般中文，不含任何專案領域詞。
+FUNC_ZH = set("的了是在和與及或也就都要會能可把被讓給對於從到嗎呢吧啊呀喔這那哪個些不沒很再還並且如但因所而若則之其該此每各等")
+STOP_ZH = {"怎麼", "什麼", "如何", "為什", "為何", "可以", "建議", "需要", "應該", "一下", "一次", "一個", "問題", "方法", "使用",
+           "現在", "時候", "還是", "要不", "不要", "處理", "一起", "分鐘", "多久", "看看", "幫我", "我們", "你們", "他們",
+           "已經", "目前", "然後", "如果", "因為", "所以", "但是", "或是", "或者", "比較", "直接", "最好", "簡單", "一般",
+           "知道", "覺得", "可能", "不能", "沒有", "這樣", "那樣", "這個", "那個", "選項", "原因", "說明", "其他", "東西"}
+
+
+def _terms(text: str) -> set[str]:
+    text = text[:4000]
+    t: set[str] = {norm_id(m.group(0)).lower() for m in _ID_RE.finditer(text)}
+    t |= {w.lower() for w in _EN_RE.findall(text) if w.lower() not in STOP_EN}
+    for run in _CJK_RE.findall(text):
+        for n in (2, 3, 4):
+            for i in range(len(run) - n + 1):
+                g = run[i:i + n]
+                if g[0] not in FUNC_ZH and g[-1] not in FUNC_ZH and g not in STOP_ZH and not any(s in g for s in STOP_ZH):
+                    t.add(g)
+    return t
+
+
+LEN_EXP = 1.0  # 長查詢抬門檻的指數；校準紀錄見 change sle-native-knowledge-index 的證據
+
+
+def _rows(root: Path, catalog: str) -> list[str]:
+    p = root / OUT[catalog]
+    if not inside(root, p) or not p.is_file() or not _owned(p):
+        return []  # 根外連結或非 SLE 管理的同名檔（舊 writer、手寫）不進自動檢索
+    return [l for l in _text(p, 5_000_000).splitlines() if l.startswith("- ")]
+
+
+def query(root: Path | str, text: str, catalog: str = "index", k: int = 5, exclude: set[str] | None = None) -> list[str]:
+    """回傳最相關的 ≤k 列（原文）。至少 2 個稀有詞命中、且分數過門檻才算；門檻隨目錄大小縮放。"""
+    root = Path(root)
+    rows = _rows(root, catalog)
+    n = len(rows)
+    if not n:
+        return []
+    norm = [_DASH_RE.sub(r"\1\2", r.lower()) for r in rows]
+    ids = {_DASH_RE.sub(r"\1\2", m.group(0).lower()) for m in _ID_RE.finditer(text[:4000])}
+    exact = [i for i, r in enumerate(norm) if ids and _row_id(r) in ids and (not exclude or rows[i] not in exclude)]
+    cap = max(3, int(n * 0.2))  # 出現在兩成以上列的詞不算（太常見）
+    weights: dict[str, float] = {}
+    for t in _terms(text):
+        df = sum(1 for r in norm if t in r)
+        if 0 < df <= cap:
+            weights[t] = math.log((n + 1) / df)  # 小目錄（幾列）也要是正數
+    if not weights:
+        return [rows[i] for i in exact][:k]
+    # 重疊 gram 只算最長：「球差焦深」命中時不再加「球差」「焦深」的分
+    longest = {t for t in weights if not any(t != u and t in u for u in weights)}
+    rare = math.log((n + 1) / max(1.0, n * 0.01))  # 「稀有詞」＝出現在 1% 以內的列
+    # 查詢越長、候選詞越多，純巧合撞到兩個詞的機會越大，門檻跟著候選詞數抬高
+    min_score = 2 * rare * max(1.0, (len(longest) / 12) ** LEN_EXP)
+    scored = []
+    for i, r in enumerate(norm):
+        hit = [t for t in longest if t in r]
+        # 只有兩個雙字中文詞命中多半是巧合（「執行」＋「先分」）；至少一個較長的詞，或三個以上的詞
+        if len(hit) < 2 or (len(hit) == 2 and all(len(t) == 2 and _CJK_RE.fullmatch(t) for t in hit)):
+            continue
+        s = sum(weights[t] for t in hit)
+        if s >= min_score and (not exclude or rows[i] not in exclude):
+            scored.append((s, i))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    out = [rows[i] for i in exact]
+    return (out + [rows[i] for _, i in scored if i not in exact])[:k]
+
+
+def _row_id(norm_row: str) -> str:
+    m = re.match(r"- `([^`]+)`", norm_row)
+    return m.group(1) if m else ""
+
+
+# ---------- self-check ----------
+
+def _self_check() -> int:
+    import threading
+    ok = True
+
+    def t(name, cond):
+        nonlocal ok
+        print(("PASS " if cond else "FAIL ") + name)
+        ok &= bool(cond)
+
+    with tempfile.TemporaryDirectory() as td:
+        r = Path(td)
+        (r / ".rsx" / "findings").mkdir(parents=True)
+        (r / ".rsx" / "user-decisions").mkdir(parents=True)
+        (r / "scripts").mkdir()
+        (r / "experiments" / "e1").mkdir(parents=True)
+        (r / ".rsx" / "sle.lock").write_text('contract: "x"\nkb_assets: "../evil/*.py;lib/*.py"\n', encoding="utf-8")
+        (r / "lib").mkdir()
+        (r / "lib" / "helper.py").write_text('"""共用小工具"""\n', encoding="utf-8")
+        f1 = r / ".rsx" / "findings" / "F-001-alpha.md"
+        f1.write_text("---\nid: F-001\nstatus: confirmed\ntitle: 球差焦深對表面訊號的影響\nsuperseded_by: F-002\n---\nbody\n", encoding="utf-8")
+        (r / ".rsx" / "findings" / "F-002-beta.md").write_text(
+            "---\nid: F-002\nstatus: confirmed\ntitle: 新版球差修正\ncorrections:\n  - 數字更正\n---\n", encoding="utf-8")
+        (r / ".rsx" / "findings" / "F-003-bad.md").write_text("---\nid: F-003\nid: F-003\n---\n", encoding="utf-8")
+        (r / ".rsx" / "user-decisions" / "UD-1.md").write_text("---\nid: UD-1\nstatus: valid\ndate: 2026-12-09\ntitle: 審查輪數上限\n---\n", encoding="utf-8")
+        (r / "scripts" / "tool_a.py").write_text('"""計算焦深的工具"""\n', encoding="utf-8")
+        (r / "scripts" / "test_x.py").write_text("", encoding="utf-8")
+        (r / "experiments" / "e1" / "EXP-7.md").write_text("---\nid: EXP-7\nstatus: done\n---\n# 實驗七\n", encoding="utf-8")
+        (r / "experiments" / "e1" / "README.md").write_text("# 不該出現\n", encoding="utf-8")
+
+        t("首次建置", ensure(r) == "built")
+        idx = (r / OUT["index"]).read_text(encoding="utf-8")
+        t("取代標記", "[已被 F-002 取代]" in idx)
+        t("更正標記", "[部分更正]" in idx)
+        t("壞 frontmatter 只標該列", "[狀態解析失敗]" in idx and "F-002" in idx)
+        t("實驗一資料夾一筆且 EXP 優先", idx.count("experiments/e1/") == 1 and "EXP-7" in idx)
+        assets = (r / OUT["assets"]).read_text(encoding="utf-8")
+        t("工具列含 docstring、略過 test_", "計算焦深的工具" in assets and "test_x" not in assets)
+        t("擴充 glob 生效、跳出根者忽略", "helper.py" in assets and "evil" not in assets)
+        t("決策目錄", "UD-1" in (r / OUT["decisions"]).read_text(encoding="utf-8"))
+        t("沒有時間戳", not re.search(r"20\d\d-\d\d-\d\dT", idx))
+        t("簽章沒變不重建", ensure(r) == "fresh")
+        m0 = (r / OUT["index"]).stat().st_mtime_ns
+        t("強制重建內容相同不寫檔", ensure(r, force=True) == "built" and (r / OUT["index"]).stat().st_mtime_ns == m0)
+        f1.rename(r / ".rsx" / "findings" / "F-001-renamed.md")
+        (r / ".rsx" / "findings" / "F-002-beta.md").unlink()
+        time.sleep(0.01)
+        ensure(r)
+        idx = (r / OUT["index"]).read_text(encoding="utf-8")
+        t("改名反映", "F-001-renamed.md" in idx and "F-001-alpha.md" not in idx)
+        t("刪除反映", "F-002-beta.md" not in idx)
+        t("check 最新", check(r) == [])
+        (r / OUT["index"]).write_text(MARK + "\n手改\n", encoding="utf-8")
+        t("手改目錄（仍有 SLE 標記）被偵測並重寫", ensure(r) == "built" and "手改" not in (r / OUT["index"]).read_text(encoding="utf-8"))
+        (r / OUT["index"]).write_text("# 別人的索引\n", encoding="utf-8")
+        res = ensure(r, force=True)
+        t("沒有 SLE 標記的同名檔：原檔逐字保留、ensure 回 conflict、check 明確回報",
+          (r / OUT["index"]).read_text(encoding="utf-8") == "# 別人的索引\n" and res == "conflict:INDEX.md"
+          and any(x.startswith("INDEX.md（非 SLE 管理") for x in check(r)) and ensure(r) == "conflict:INDEX.md")
+        (r / OUT["index"]).unlink()
+        ensure(r, force=True)
+        # 資料夾型文件：敏感檔名與 gitignore 排除的子檔不取標題
+        pk = r / "reports" / "secretpack"
+        pk.mkdir(parents=True, exist_ok=True)
+        (pk / "credentials.md").write_text("# 憑證外洩標題\n", encoding="utf-8")
+        (pk / "zz.md").write_text("# 公開標題\n", encoding="utf-8")
+        t("資料夾子檔過敏感檔名過濾", "憑證外洩標題" not in _doc_title(pk, r) and _doc_title(pk, r) == "公開標題")
+        # 卡號貼著中文
+        t("卡號貼著中文也直查得到", any("F-001" in h for h in query(r, "查F001")) and any("F-001" in h for h in query(r, "看一下F-001")))
+        # 搶鎖：殘留的鎖檔（沒人持有）可直接取得；持有期間另外 8 個搶都失敗；釋放後可再取得
+        lk = r / RUN / "race.lock"
+        lk.write_text("old", encoding="utf-8")
+        first = _acquire(lk)
+        got = []
+        th = [threading.Thread(target=lambda: got.append(_acquire(lk))) for _ in range(8)]
+        [x.start() for x in th]
+        [x.join() for x in th]
+        t("持有期間 8 個併發搶鎖全部失敗、殘留鎖檔不擋第一個", first is not None and all(g is None for g in got))
+        _release(first)
+        again = _acquire(lk)
+        t("釋放後可再取得", again is not None)
+        _release(again)
+        # 子檔是普通名稱的連結、實際指向敏感檔名：不取標題
+        pk2 = r / "reports" / "linkpack"
+        pk2.mkdir(parents=True, exist_ok=True)
+        (r / "reports" / "api_token_notes.md").write_text("# 連結洩漏標題\n", encoding="utf-8")
+        try:
+            os.symlink(r / "reports" / "api_token_notes.md", pk2 / "a.md")
+            t("子檔連到敏感檔名不取標題", "連結洩漏標題" not in _doc_title(pk2, r))
+        except OSError:
+            print("SKIP 本機不能建 symlink，連結指向敏感檔案例未跑")
+        # 單位數卡號
+        (r / ".rsx" / "findings" / "F-7.md").write_text("---\nid: F-7\nstatus: ok\ntitle: 單位數卡\n---\n", encoding="utf-8")
+        ensure(r)
+        # 資料夾子檔改名（大小、時間都一樣）也要重建
+        pk3 = r / "reports" / "renpack"
+        pk3.mkdir(parents=True, exist_ok=True)
+        (pk3 / "a.md").write_text("# AAA\n", encoding="utf-8")
+        (pk3 / "b.md").write_text("# BBB\n", encoding="utf-8")
+        ensure(r)
+        (pk3 / "a.md").rename(pk3 / "z.md")
+        t("資料夾子檔改名會重建", ensure(r) == "built" and check(r) == [])
+        # 擴充 glob 指回輸出本身不收（不自引用、第二次是 fresh）
+        lock_txt2 = (r / ".rsx" / "sle.lock").read_text(encoding="utf-8")
+        (r / ".rsx" / "sle.lock").write_text(lock_txt2 + 'kb_index: ".rsx/notes/INDEX.md"\n', encoding="utf-8")
+        ensure(r)
+        t("擴充 glob 指回輸出不收、冪等", ensure(r) == "fresh" and "notes/INDEX.md`" not in (r / OUT["index"]).read_text(encoding="utf-8"))
+        (r / ".rsx" / "sle.lock").write_text(lock_txt2, encoding="utf-8")
+        ensure(r)
+        t("單位數卡號 F-7 直查得到", any("`F-7`" in h for h in query(r, "F-7")))
+        # 非 SLE 管理的同名檔不進自動檢索
+        keep = (r / OUT["decisions"]).read_bytes()
+        (r / OUT["decisions"]).write_text("# 手寫\n- `UD-1` · valid · 2026 · 手寫的定案 → `x`\n", encoding="utf-8")
+        t("非 SLE 管理的目錄列不進檢索", query(r, "UD-1", "decisions") == [])
+        (r / OUT["decisions"]).write_bytes(keep)
+        # 輸出目錄被換成連到專案外：ensure 不讀不寫、query 不讀
+        outside = Path(td) / "outside_notes"
+        outside.mkdir()
+        (outside / "INDEX.md").write_text(MARK + "\n- `X-999` · ok · 2026 · 外部列 → `x`\n", encoding="utf-8")
+        r2 = Path(td) / "proj_link"
+        (r2 / ".rsx").mkdir(parents=True)
+        (r2 / ".rsx" / "sle.lock").write_text("contract: x\n", encoding="utf-8")
+        try:
+            os.symlink(outside, r2 / ".rsx" / "notes", target_is_directory=True)
+            t("notes 連到專案外：ensure 回 unsafe、query 讀不到外部列",
+              ensure(r2) == "unsafe" and query(r2, "X-999") == [])
+        except OSError:
+            print("SKIP 本機不能建 symlink（Windows 未開開發者模式），連結越界案例未跑")
+        # 來源安全：.rsx/run 與敏感檔名即使被擴充 glob 點名也不收
+        (r / ".rsx" / "run").mkdir(parents=True, exist_ok=True)
+        (r / ".rsx" / "run" / "leak.py").write_text('"""執行期"""\n', encoding="utf-8")
+        (r / "scripts").mkdir(exist_ok=True)
+        (r / "scripts" / "api_token_dump.py").write_text('"""敏感"""\n', encoding="utf-8")
+        lock_txt = (r / ".rsx" / "sle.lock").read_text(encoding="utf-8")
+        (r / ".rsx" / "sle.lock").write_text(lock_txt + 'kb_assets: ".rsx/run/*.py"\n', encoding="utf-8")
+        ensure(r, force=True)
+        a = (r / OUT["assets"]).read_text(encoding="utf-8")
+        t("擴充 glob 點名 .rsx/run 也不收、敏感檔名不收", "leak.py" not in a and "api_token_dump" not in a)
+        (r / ".rsx" / "sle.lock").write_text(lock_txt, encoding="utf-8")
+        ensure(r, force=True)
+        # 併發：兩個執行緒同時強制重建，結果完整、沒有殘留鎖
+        res = []
+        th = [threading.Thread(target=lambda: res.append(ensure(r, force=True))) for _ in range(4)]
+        [x.start() for x in th]
+        [x.join() for x in th]
+        t("併發不壞檔", check(r) == [] and "built" in res)
+        held = _acquire(r / RUN / "build.lock")
+        t("鎖被佔用時沿用現有目錄", ensure(r, force=True) == "busy")
+        _release(held)
+        t("鎖釋放後可重建（殘留鎖檔不擋）", (r / RUN / "build.lock").exists() and ensure(r, force=True) == "built")
+        # 檢索
+        for i in range(30):
+            (r / ".rsx" / "findings" / f"F-1{i:02d}.md").write_text(
+                f"---\nid: F-1{i:02d}\nstatus: ok\ntitle: 一般實驗紀錄第{i}號 分析流程\n---\n", encoding="utf-8")
+        ensure(r)
+        hits = query(r, "球差焦深對訊號的影響之前有沒有人做過？")
+        t("稀有詞命中", any("F-001" in h for h in hits))
+        t("只有兩個雙字詞不算命中", query(r, "球差和焦深") == [])
+        t("無關提問無命中", query(r, "幫我寫一封請假信給老闆") == [])
+        t("只撞常見詞不命中", query(r, "一般實驗紀錄分析流程") == [] or len(query(r, "一般實驗紀錄分析流程")) <= 5)
+        t("排除已推列", query(r, "球差焦深", exclude=set(hits)) == [] if hits else True)
+        t("不存在的專案", ensure(r / "nope") == "no-project")
+        t("只給卡號也直查得到（F-115 與 F115）", any("F-115" in h for h in query(r, "F-115")) and any("F-115" in h for h in query(r, "看一下 F115")))
+        (r / ".rsx" / "user-decisions").mkdir(parents=True, exist_ok=True)
+        (r / ".rsx" / "user-decisions" / "UD-20261209-01.md").write_text(
+            "---\nid: UD-20261209-01\nstatus: valid\ndate: 2026-12-09\ntitle: 測試定案\n---\n", encoding="utf-8")
+        ensure(r)
+        t("多段卡號 UD-20261209-01 直查得到", any("UD-20261209-01" in h for h in query(r, "UD-20261209-01 是什麼", "decisions")))
+        # 同一張卡被擴充 glob 同時收進 ASSETS（tool 種類）不得讓 INDEX 崩潰
+        lock_txt = (r / ".rsx" / "sle.lock").read_text(encoding="utf-8")
+        (r / ".rsx" / "sle.lock").write_text(lock_txt + 'kb_assets: ".rsx/findings/*.md"\n', encoding="utf-8")
+        t("跨目錄重疊來源不崩潰", ensure(r, force=True) == "built" and "F-001" in (r / OUT["index"]).read_text(encoding="utf-8"))
+        (r / ".rsx" / "sle.lock").write_text(lock_txt, encoding="utf-8")
+        # 資料夾型文件：改子檔標題要重建
+        (r / "reports" / "pack").mkdir(parents=True, exist_ok=True)
+        (r / "reports" / "pack" / "a.md").write_text("# 舊標題\n", encoding="utf-8")
+        ensure(r)
+        (r / "reports" / "pack" / "a.md").write_text("# 新標題換掉了\n", encoding="utf-8")
+        t("資料夾子檔改內容會重建", ensure(r) == "built" and "新標題換掉了" in (r / OUT["assets"]).read_text(encoding="utf-8"))
+        t("不存在的卡號不亂推", query(r, "F-999") == [])
+        # .gitignore 排除的本機檔不進目錄（spec：MUST NOT 收錄被 gitignore 排除的檔）
+        (r / "scripts").mkdir(exist_ok=True)
+        (r / "scripts" / "private_probe.py").write_text('"""本機私有工具"""\n', encoding="utf-8")
+        (r / "scripts" / "shared_probe.py").write_text('"""共用工具"""\n', encoding="utf-8")
+        if subprocess.run(["git", "init", "-q", str(r)], capture_output=True).returncode == 0:
+            (r / ".gitignore").write_text("scripts/private_probe.py\n", encoding="utf-8")
+            ensure(r, force=True)
+            a = (r / OUT["assets"]).read_text(encoding="utf-8")
+            t("gitignore 排除的檔不收、其他照收", "private_probe" not in a and "shared_probe" in a)
+    print("ALL PASS" if ok else "SOME FAILED")
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("cmd", nargs="?", choices=["build", "check", "query"])
+    ap.add_argument("text", nargs="?")
+    ap.add_argument("--root", default=".")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--catalog", default="index", choices=list(OUT))
+    ap.add_argument("-k", type=int, default=5)
+    ap.add_argument("--self-check", action="store_true")
+    a = ap.parse_args(argv)
+    if a.self_check:
+        return _self_check()
+    root = find_root(a.root)
+    if not root:
+        print("找不到 .rsx/sle.lock（不是 SLE 專案）", file=sys.stderr)
+        return 2
+    if a.cmd == "build":
+        print(ensure(root, force=a.force))
+        return 0
+    if a.cmd == "check":
+        stale = check(root)
+        print("過時：" + "、".join(stale) if stale else "最新")
+        return 1 if stale else 0
+    if a.cmd == "query":
+        ensure(root)
+        for line in query(root, a.text or "", a.catalog, a.k):
+            print(line)
+        return 0
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,8 +13,10 @@
 
 `/sle:init` 產出 `.rsx/` 最小骨架：
 
-- `{knowledge,decisions,findings,notes,drift-hunts}/` + 資產 schema
+- `{knowledge,decisions,findings,notes,drift-hunts,user-decisions}/` + 資產 schema
 - `notes/{status,log,BACKLOG}.md` + 空的 `notes/backlog/`（待辦明細的去處；`notes/archive/` 不預建，由驗證器溢出時才建）
+- `notes/{INDEX,ASSETS,DECISIONS}.md`（`kb_index.py` 機械生成；之後知識鉤子觸發時依來源變動自動更新）
+- 新建的 AGENTS.md 帶一句知識入口（既有 AGENTS.md 不改；缺這句的專案由 SessionStart 鉤子補注）
 - REF-001
 - 專案 CLAUDE.md 的 `sle:awareness` 區塊
 - `.rsx/sle.lock`（`contract: sle-rsx-exchange-v0.1` / `generator: sle@ver`）
@@ -65,13 +67,13 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 ## `.rsx/` 根目錄白名單
 
-只允許：`knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。
+只允許：`knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`user-decisions/`（使用者定案卡，模板 `templates/user-decision.md`，DECISIONS.md 的來源）、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。
 
 AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子目錄，不散落專案根，也不另創 `.rsx/` 子目錄。這條是 AI-only 規則：使用者個人檔案與專案既有工具／設定檔不在管轄範圍；產出者不明時只列非阻擋 warning。
 
 ### `notes/` 內部白名單（本節是唯一正本）
 
-`notes/` 底下只准：`status.md`、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。其他一律紅牌，孤兒明細檔（`backlog/` 裡沒有索引列指向它的）也算。
+`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。其他一律紅牌，孤兒明細檔（`backlog/` 裡沒有索引列指向它的）也算。
 
 這一節是「規則早就存在、卻被 change 範圍的檢查器執行」問題的正本：規則在規格裡、執行者是 `scripts/sle_upgrade.py` 的佈局檢查，`prompts/drift_hunt.md` 與 `sle-state-locations` 規格都只放指針指回這裡。同義規則在兩個入口各寫一份，必然漂移成一邊真的、一邊假的。
 

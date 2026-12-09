@@ -22,16 +22,19 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 
 ## 產出
 
+完整清單與白名單正本是 [rsx-exchange.md](../about/references/rsx-exchange.md)「init 產出什麼」；下面是速覽。
+
 ```
 .rsx/
 ├── knowledge/REF-001-why-sle.md          # 歷史錨點
-├── decisions/  findings/  drift-hunts/   # 空，待 ADR／Finding／drift hunt
+├── decisions/  findings/  drift-hunts/  user-decisions/   # 空，待 ADR／Finding／drift hunt／使用者定案卡
 ├── notes/status.md                       # 當前狀態（MISSION + TACTICAL marker），AI 主動載入
 ├── notes/log*.md                         # 工作日誌（prepend，不主動載入、按需 grep；從單檔起步，跨月自動 rotate 出 log-YYYY-MM.md 月檔）
 ├── notes/BACKLOG.md                      # 待辦 SSOT（5 區、每區 ≤30 列，srsx 相容）
 ├── notes/backlog/                        # 待辦明細（單格 >200 bytes 的內容落這裡，一次只開一個 <ID>.md）
+├── notes/{INDEX,ASSETS,DECISIONS}.md      # 知識／工具／使用者定案三份目錄（kb_index.py 機械生成，按需 grep，列只是指針）
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
-AGENTS.md   # Codex 原生共同規則入口（不存在時建立、既有保留）
+AGENTS.md   # Codex 原生共同規則入口（不存在時建立並帶一句知識入口；既有保留不改）
 CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
 .gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* 與 `.rsx/run/` 等已 ignore
 ```

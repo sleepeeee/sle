@@ -55,6 +55,9 @@ python hooks/test_openspec_scaffold_guard.py
 python hooks/test_post_tool_use_index.py
 python hooks/test_pre_tool_use_notes_guard.py
 python hooks/test_qualification_guard.py
+python scripts/kb_index.py --self-check
+python hooks/test_kb_hooks.py
+python hooks/test_council_dispatch_guard.py
 ```
 
 Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀檢查；只有輸出 `AUTO` 項目或紅牌需修復時，才執行明確變更入口 `--fix-notes <root>`，然後重跑唯讀檢查。一般 `prepend_log.py <log.md>` 寫入後會自動執行日誌三層輪替。
