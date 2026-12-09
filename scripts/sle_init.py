@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -435,8 +436,8 @@ def _append_kb_entry(agents: Path) -> None:
     import kb_index  # _kb_entry() 已把 scripts/ 放進 sys.path
     entry = _kb_entry()
     root = agents.parent
-    if not kb_index.inside(root, agents):
-        phase("  ! AGENTS.md 連到專案外，不補知識入口句")
+    if not kb_index.inside(root, agents) or not kb_index.inside(root, root / kb_index.RUN):
+        phase("  ! AGENTS.md 或 .rsx/run 連到專案外，不補知識入口句")
         return
     fd = kb_index._acquire(root / kb_index.RUN / "agents.lock")
     if fd is None:
@@ -454,7 +455,19 @@ def _append_kb_entry(agents: Path) -> None:
             return
         nl = b"\r\n" if b"\r\n" in data else b"\n"
         lead = b"" if not data or data.endswith(b"\n") else nl  # 檔尾沒換行先補一個
-        agents.write_bytes(data + lead + (nl if data else b"") + entry.encode("utf-8") + nl)
+        tmp = agents.with_name(agents.name + ".sle-tmp")
+        try:  # 先寫暫存檔再整檔替換：寫到一半中斷也不會截斷使用者原檔
+            tmp.write_bytes(data + lead + (nl if data else b"") + entry.encode("utf-8") + nl)
+            shutil.copymode(agents, tmp)
+            os.replace(tmp, agents)
+        except OSError as e:
+            try:  # copymode 可能已把暫存檔設成唯讀，先解開才刪得掉
+                os.chmod(tmp, 0o644)
+                tmp.unlink()
+            except OSError:
+                pass
+            phase(f"  ! AGENTS.md 寫不進去（{e.__class__.__name__}），略過知識入口句")
+            return
         phase("  ~ AGENTS.md（existing, 補上知識入口句）")
     finally:
         kb_index._release(fd)
@@ -844,6 +857,13 @@ def _self_check() -> int:
         ensure_upgrade_structure(root)
         assert (root / "AGENTS.md").read_bytes() == _bad, "非 UTF-8 的 AGENTS.md 不該被改"
         (root / "AGENTS.md").write_bytes(_old)
+        os.chmod(root / "AGENTS.md", 0o444)  # 唯讀：升級不可崩潰、原檔不變
+        try:
+            ensure_upgrade_structure(root)
+            assert (root / "AGENTS.md").read_bytes() == _old, "唯讀 AGENTS.md 被改了"
+            assert not (root / "AGENTS.md.sle-tmp").exists(), "暫存檔沒清掉"
+        finally:
+            os.chmod(root / "AGENTS.md", 0o644)
         _held = kb_index._acquire(root / kb_index.RUN / "agents.lock")
         try:
             ensure_upgrade_structure(root)

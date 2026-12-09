@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -28,6 +29,17 @@ TOP_FILES = R.VERSIONED + (R.MARKETPLACE, "hooks.json")
 # 該宿主安裝副本裡某檔內容 = 來源的哪個檔（目前沒有宿主需要覆寫：AGY staging 只是複製來源）
 OVERRIDES: dict[str, dict[str, str]] = {}
 HOOK_EVENTS = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "UserPromptSubmit", "PreCompact", "PreInvocation"}
+_W = ("Write", "Edit", "MultiEdit", "apply_patch")
+_AW = ("write_file", "write_to_file", "replace_file_content", "multi_replace_file_content")
+# 每個鉤子腳本在各事件至少要涵蓋的工具（matcher 以 | 分隔；多了可以，少了就判紅）
+HOOK_MATCHERS = {
+    "claude": (("PostToolUse", "kb_hooks.py", ("Grep", "Bash", "shell", "exec_command", *_W, "AskUserQuestion", "ExitPlanMode")),
+               ("PreToolUse", "kb_hooks.py", ("AskUserQuestion", *_W)),
+               ("PreToolUse", "openspec_scaffold_guard.py", _W),
+               ("SessionStart", "kb_hooks.py", ("startup", "resume", "clear", "compact"))),
+    "agy": (("PostToolUse", "kb_hooks.py", ("run_command", "grep_search", *_AW)),
+            ("PreToolUse", "openspec_scaffold_guard.py", _AW)),
+}
 HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
              "agy": "hooks.json"}
 SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".bat", ".cmd", ".js", ".mjs", ".toml", ".yaml", ".yml")  # 比對時副檔名轉小寫
@@ -180,7 +192,7 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
     def walk(x, key=None):
         if isinstance(x, dict):
             for k, v in x.items():
-                walk(v, k if k in HOOK_EVENTS else key)
+                walk(v, k if k in HOOK_EVENTS or re.fullmatch(r"[A-Z][A-Za-z]+", k) else key)  # 未知事件名也收：掛錯事件才看得到
         elif isinstance(x, list):
             for v in x:
                 if key and isinstance(v, dict) and ("command" in v or "hooks" in v):
@@ -202,12 +214,11 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
             probs.append(f"{host}：{f} 的 {ev} 缺 kb_hooks.py 節點（知識鉤子會靜默失效）")
     if not has("PreToolUse", "openspec_scaffold_guard.py"):
         probs.append(f"{host}：{f} 的 PreToolUse 缺 openspec_scaffold_guard.py")
-    if host == "agy":
-        for ev, script, need in (("PostToolUse", "kb_hooks.py", ("write_file", "write_to_file", "run_command", "grep_search")),
-                                 ("PreToolUse", "openspec_scaffold_guard.py", ("write_file",))):
-            ms = has(ev, script)
-            if ms and not any(set(need) <= set(m.split("|")) for m in ms):
-                probs.append(f"{host}：{f} 的 {ev} {script} matcher 缺 {sorted(set(need) - {t for m in ms for t in m.split('|')})}")
+    for ev, script, need in HOOK_MATCHERS["agy" if host == "agy" else "claude"]:
+        ms = has(ev, script)
+        got = {t for m in (ms or []) for t in m.split("|")}
+        if ms and "" not in ms and not set(need) <= got:  # 空 matcher＝全部工具
+            probs.append(f"{host}：{f} 的 {ev} {script} matcher 缺 {sorted(set(need) - got)}")
     return probs
 
 
@@ -959,6 +970,11 @@ def self_check() -> None:
     def drop(c, ev, script):
         for g in ([c["hooks"]] if "hooks" in c else c.values()):
             g[ev] = [n for n in g.get(ev, []) if script not in json.dumps(n)]
+    def set_m(c, ev, script, m):
+        for g in ([c["hooks"]] if "hooks" in c else c.values()):
+            for n in g.get(ev, []):
+                if script in json.dumps(n):
+                    n["matcher"] = m
     def move_kb(c):
         n = c["hooks"].pop("UserPromptSubmit"); c["hooks"]["Stop"] = n
     def add_idx(c):
@@ -969,8 +985,22 @@ def self_check() -> None:
                         ("kb 移離 UserPromptSubmit", "claude", move_kb),
                         ("PostToolUse 加回 post_tool_use_index", "claude", add_idx),
                         ("agy PostToolUse 拿掉 write_file", "agy", strip_wf),
-                        ("agy 刪 PreInvocation", "agy", lambda c: drop(c, "PreInvocation", "kb_hooks.py"))):
+                        ("agy 刪 PreInvocation", "agy", lambda c: drop(c, "PreInvocation", "kb_hooks.py")),
+                        ("kb PostToolUse matcher 改 NeverMatch", "claude", lambda c: set_m(c, "PostToolUse", "kb_hooks.py", "NeverMatch")),
+                        ("openspec 守門 matcher 改 Nothing", "claude", lambda c: set_m(c, "PreToolUse", "openspec_scaffold_guard.py", "Nothing")),
+                        ("向量鉤子掛在 PostToolUseFailure", "claude", lambda c: c["hooks"].setdefault("PostToolUseFailure", []).append(
+                            {"hooks": [{"type": "command", "command": "python hooks/post_tool_use_index.py"}]})),
+                        ("agy 守門拿掉 replace_file_content", "agy", lambda c: set_m(c, "PreToolUse", "openspec_scaffold_guard.py",
+                                                                                 "write_file|write_to_file|multi_replace_file_content"))):
         assert mut(h, fn), f"V15 突變「{name}」必須讓 L2 判紅"
+    # 經正式 l2() 入口：安裝副本的 matcher 被改壞要判 fail
+    with tempfile.TemporaryDirectory() as td:
+        inst = Path(td) / "inst"
+        shutil.copytree(R.ROOT, inst, ignore=shutil.ignore_patterns(".git", "__pycache__", ".rsx", ".claude", ".codex", ".agents"))
+        assert l2("claude", inst, R.ROOT)["status"] == "ok", f"V15 l2 原版副本應 ok：{l2('claude', inst, R.ROOT)}"
+        c = copy.deepcopy(hs["claude"]); set_m(c, "PostToolUse", "kb_hooks.py", "NeverMatch")
+        (inst / HOOK_FILE["claude"]).write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+        assert l2("claude", inst, R.ROOT)["status"] != "ok", "V15 l2 入口：matcher 改壞仍判 ok"
     print("[release_verify] self-check OK（V1–V15）")
 
 

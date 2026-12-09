@@ -2,7 +2,7 @@
 
 rsx 的極簡替身，做成可分發的 Claude Code plugin。以 OpenSpec（`opsx:*`）為底層、
 砍掉繁重儀式——**異質模型對抗審查**（`review`，唯一阻擋點）配上**漂移掃描**（`drift-hunt`，只提供資訊），其餘交給 LLM 判斷。**80% 想清楚，20% 做。**
-知識卡寫入即自動向量索引（`post_tool_use_index.py`，引擎選配——不裝一切照常、grep 兜底）。
+向量索引不再於寫卡時自動觸發，由 `/sle:ship` 第 7 步兜底或手動執行（引擎選配——不裝一切照常、grep 兜底）。
 
 設計理念與中心思想 / sle↔srsx 交換契約 / 產出時機地圖 → `/sle:about`（跨切設計參考；sle 無中央 SOP 檔，各 skill 自包含）。
 
@@ -43,7 +43,7 @@ directory-source plugin 會把內容複製到各宿主 cache，且以 manifest �
 
 ## 前置（選配）
 
-- **向量索引引擎**（`post_tool_use_index.py` 自動索引 + `/sle:ship` 第 7 步兜底）：
+- **向量索引引擎**（寫卡時不自動觸發；`/sle:ship` 第 7 步兜底或手動執行 `hooks/_run_index.py`）：
   不裝一切照常——知識仍可 grep，ship 收尾的索引步驟自動略過、不卡收尾。要開語意搜尋，
   推薦裝法：PATH 上放一支 `mcall`（或設 `RSX_MCALL_PATH` env 指到它），底層需要
   Python venv + `sentence-transformers` + `chromadb` + `BAAI/bge-m3` 權重（約 2GB）。

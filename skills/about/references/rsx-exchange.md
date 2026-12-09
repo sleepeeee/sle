@@ -16,7 +16,7 @@
 - `{knowledge,decisions,findings,notes,drift-hunts,user-decisions}/` + 資產 schema
 - `notes/{status,log,BACKLOG}.md` + 空的 `notes/backlog/`（待辦明細的去處；`notes/archive/` 不預建，由驗證器溢出時才建）
 - `notes/{INDEX,ASSETS,DECISIONS}.md`（`kb_index.py` 機械生成；之後知識鉤子觸發時依來源變動自動更新）
-- 新建的 AGENTS.md 帶一句知識入口（既有 AGENTS.md 不改；缺這句的專案由 SessionStart 鉤子補注）
+- 新建的 AGENTS.md 帶一句知識入口（既有 AGENTS.md 保留原文，缺這句時 init／升級只在檔尾補一句；沒升級的專案由 SessionStart 鉤子補注）
 - REF-001
 - 專案 CLAUDE.md 的 `sle:awareness` 區塊
 - `.rsx/sle.lock`（`contract: sle-rsx-exchange-v0.1` / `generator: sle@ver`）

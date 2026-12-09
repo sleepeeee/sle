@@ -1,7 +1,7 @@
 # SLE source 發布驗收
 
 從 `AGENTS.md` 搬來（該檔只留一行指標，這段不必每次開 session 都常駐）。
-改動邊界與「要 bump 哪五份版本號」仍以 `AGENTS.md` 為準，本檔只講發布與驗收。
+改動邊界與「要 bump 哪些版本號」仍以 `AGENTS.md` 為準，本檔只講發布與驗收。
 
 ## 驗收看 hash 不看版本號
 

@@ -9,11 +9,11 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 
 | Hook | matcher | 做什麼 |
 |---|---|---|
-| `post_tool_use_index.py` | `Edit\|Write\|MultiEdit`（PostToolUse） | 知識卡寫入即自動向量索引（best-effort 即時增量）——三重 guard（工具名 / 知識卡路徑 / sle 專案）皆滿足才 spawn `_run_index.py` 背景執行；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入 |
+| `post_tool_use_index.py` | `Edit\|Write\|MultiEdit`（PostToolUse） | **不預設註冊**（手動或專案自行掛載；ship 第 7 步兜底）；掛載後為知識卡寫入即向量索引（best-effort 即時增量）——三重 guard（工具名 / 知識卡路徑 / sle 專案）皆滿足才 spawn `_run_index.py` 背景執行；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入 |
 | `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。三份知識目錄刻意不守（Q2 只提示不阻擋；目錄靠 grep 按需讀）。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
 
 | `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
-| `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；有實質成果沒寫卡時下一次提問輕量提醒。**只提示、從不阻擋** |
+| `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；主代理寫出 `reports/` 或實驗目錄成果的當下提醒寫卡（Claude／Codex 當下、AGY 下一次提問；同一提問一次）。**只提示、從不阻擋** |
 | `council_dispatch_guard.py` | `Bash\|PowerShell`（PreToolUse） | 擋派／等 council 臂的四種壞寫法（二次背景化、輸出接 tail/head、全機行程名當完成條件、無逾時等待迴圈）。2026-12-09 自碩班專案整合；只掛 Claude／Codex |
 
 `post_tool_use_index.py` 的背景索引邏輯（鎖協定、collection 範圍、standalone 模式供
@@ -30,7 +30,7 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 （或重啟 session）。發布一個版本要動**四份檔、五處**：三份有 `version` 欄的宿主 manifest
 （`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、根目錄 `plugin.json`）
 一起 bump 到同一版號，加上 `.claude-plugin/marketplace.json` 的**兩個 description 欄**
-（頂層 `description` 與 `plugins[0].description`；那檔沒有 `version` 欄，不是第五份版號來源）。
+（頂層 `description` 與 `plugins[0].description`；那檔沒有 `version` 欄，不是版號來源）。
 directory-source plugin 靠 version 變化才更新 cache，漏一份該宿主就繼續跑舊版；marketplace 那兩欄沒同步，
 `codex plugin list` 就會講出錯的版號。正本見根目錄 `AGENTS.md`。
 

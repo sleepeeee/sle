@@ -527,11 +527,24 @@ def _atomic_write(path: Path, text: str, tmp_dir: Path | None = None) -> bool:
     return True
 
 
+def _scoped(fn):
+    """路徑與子檔快取只活在一次 ensure／check／query 裡：進出都清，別的呼叫不會沿用過時的實際路徑。"""
+    @functools.wraps(fn)
+    def run(*a, **kw):
+        _real.cache_clear()
+        _DIR_DOCS.clear()
+        try:
+            return fn(*a, **kw)
+        finally:
+            _real.cache_clear()
+            _DIR_DOCS.clear()
+    return run
+
+
+@_scoped
 def ensure(root: Path | str, force: bool = False) -> str:
     """需要時才重建三份目錄。回 'fresh'（沒變）／'built'／'busy'（別人在建）／'no-project'。永不拋例外以外的錯給呼叫端吞。"""
     root = Path(root)
-    _real.cache_clear()
-    _DIR_DOCS.clear()
     if not (root / ".rsx" / "sle.lock").is_file():
         return "no-project"
     run = root / RUN
@@ -600,11 +613,10 @@ def _owned(path: Path) -> bool:
         return False
 
 
+@_scoped
 def check(root: Path | str) -> list[str]:
     """回傳過時的目錄名（不寫檔）。別人的同名檔不算 SLE 過時。"""
     root = Path(root)
-    _real.cache_clear()
-    _DIR_DOCS.clear()
     if not all(inside(root, root / f) for f in OUT.values()):
         return [f.name + "（連到專案外，不讀）" for f in OUT.values()]
     sources = _sources(root)
@@ -655,6 +667,7 @@ def _rows(root: Path, catalog: str) -> list[str]:
     return [l for l in _text(p, 5_000_000).splitlines() if l.startswith("- ")]
 
 
+@_scoped
 def query(root: Path | str, text: str, catalog: str = "index", k: int = 5, exclude: set[str] | None = None) -> list[str]:
     """回傳最相關的 ≤k 列（原文）。至少 2 個稀有詞命中、且分數過門檻才算；門檻隨目錄大小縮放。"""
     root = Path(root)
@@ -896,6 +909,19 @@ def _self_check() -> int:
             ensure(r, force=True)
             a = (r / OUT["assets"]).read_text(encoding="utf-8")
             t("gitignore 排除的檔不收、其他照收", "private_probe" not in a and "shared_probe" in a)
+            # 資料夾型來源的子檔也要過 gitignore（走 _prefetch_dirs 的批次路徑）
+            (r / "reports" / "pack" / "a.md").write_text("# 公開子檔標題\n", encoding="utf-8")
+            (r / "reports" / "pack" / "0private.md").write_text("# 私有子檔標題\n", encoding="utf-8")
+            with (r / ".gitignore").open("a", encoding="utf-8") as fh:
+                fh.write("reports/pack/0private.md\n")
+            ensure(r, force=True)
+            a = (r / OUT["assets"]).read_text(encoding="utf-8")
+            t("資料夾子檔被 gitignore 排除就不取標題", "私有子檔標題" not in a and "公開子檔標題" in a)
+            # 快取只活在一次呼叫：上一次 query 解析過的路徑，換掉後下一次 query 要重新解析
+            q1 = query(r, "蝕刻坑壁角定義")
+            _real(r / OUT["index"])
+            t("query 結束後路徑快取已清空", _real.cache_info().currsize == 1 and query(r, "蝕刻坑壁角定義") == q1
+              and _real.cache_info().currsize == 0)
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 

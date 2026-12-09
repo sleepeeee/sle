@@ -30,9 +30,9 @@ SEDIMENT = ("[SLE 知識沉澱] 剛寫出報告或實驗結果。若有新發現
 SEDIMENT_DECISION = ("[SLE 知識沉澱] 使用者剛回答了選項或核准了計畫。若這是會影響之後工作的定案，"
                      "照 `templates/user-decision.md` 寫進 `.rsx/user-decisions/`（保留使用者原話）；只是一次性小事就略過。")
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
-# 普通工作子代理名單（Q12）：verifier、general-purpose 常被拿來當審查補位席，不放；-terra 是 Codex 同角色的另一模型
-WORK_AGENTS = {"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra",
-               "plan", "sle:knowledge", "sle:prior-art", "sle:lit-scout", "sle:falsifier"}
+# 普通工作子代理名單（Q12）：只放實作與查找；verifier、general-purpose（審查補位席）與任何評估、挑錯、證偽角色
+# （plan、sle:falsifier 等）都不放。-terra 是 Codex 同角色的另一模型。
+WORK_AGENTS = frozenset({"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra"})
 
 WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "write_to_file",
                "replace_file_content", "multi_replace_file_content", "notebookedit"}
@@ -71,8 +71,12 @@ def _ids(p: dict) -> dict:
     """子代理身分欄位統一成 snake_case（agentId→agent_id）：判斷與狀態鍵只讀這一份，camelCase 的審查子代理才不會被當主代理。"""
     out = dict(p)
     for camel, snake in (("agentId", "agent_id"), ("agentType", "agent_type")):
-        if out.get(camel) and not out.get(snake):
-            out[snake] = out[camel]
+        a, b = out.get(camel), out.get(snake)
+        if a and b and str(a) != str(b):  # 兩種寫法互相矛盾：身分不明，當成名單外子代理（靜默）
+            out["agent_id"], out["agent_type"] = out.get("agent_id") or out.get("agentId") or "?", "?conflict"
+            return out
+        if a and not b:
+            out[snake] = a
     return out
 
 
@@ -104,7 +108,7 @@ def _paths(ti: dict) -> list[str]:
     out = [str(ti[k]) for k in ("file_path", "path", "TargetFile", "target_file", "filePath", "absolute_path") if isinstance(ti.get(k), str)]
     patch = ti.get("patch") or ti.get("input") or ti.get("command") or ""
     if isinstance(patch, str):
-        out += re.findall(r"^\*\*\* (?:Add|Update) File: (.+)$", patch, re.M)
+        out += [x.rstrip("\r") for x in re.findall(r"^\*\*\* (?:Add|Update) File: (.+)$", patch, re.M)]  # CRLF 的 patch
     return out
 
 
@@ -171,15 +175,24 @@ def _lock(sp: Path | None) -> int | None:
 
 
 def _sweep(root: Path) -> None:
-    """SessionStart 順手刪 7 天沒動的狀態檔：子代理各一份，不清會只增不減。"""
+    """SessionStart 順手刪 7 天沒動的狀態檔：子代理各一份，不清會只增不減。
+    只刪 .json，而且要先拿到它的鎖、在鎖內重查時間；鎖檔本身不刪（刪了別人手上的鎖會失去互斥）。"""
     d = root / ".rsx" / "run" / "kb-hooks"
     if not K.inside(root, d):
         return
     old = time.time() - 7 * 86400
-    for f in d.glob("*"):
+    for f in d.glob("*.json"):
         try:
-            if f.suffix in (".json", ".lock") and f.stat().st_mtime < old:
-                f.unlink()
+            if f.stat().st_mtime >= old:
+                continue
+            fd = K._acquire(f.with_suffix(".lock"))
+            if fd is None:
+                continue
+            try:
+                if f.stat().st_mtime < old:
+                    f.unlink()
+            finally:
+                K._release(fd)
         except OSError:
             pass
 
@@ -279,7 +292,7 @@ def _is_new_tool(root: Path, rel: str, raw: str) -> bool:
     return any(Path(rel).match(g) for g in globs)
 
 
-def _pick(root: Path, queries: list[tuple[str, str, int]], pushed: set[str]) -> list[str]:
+def _pick(root: Path, queries: list[tuple[str, str, int]], pushed: set[str], limit: int = MAX_ROWS) -> list[str]:
     """每個查詢只看前 k 名（推過的丟掉，不拿排名外的列遞補）；先輪流每個有命中的查詢各取一列，再依序補到 MAX_ROWS。"""
     cands = []
     for text, cat, k in queries:
@@ -288,7 +301,7 @@ def _pick(root: Path, queries: list[tuple[str, str, int]], pushed: set[str]) -> 
     rows: list[str] = []
     for i in range(max((len(c) for c in cands), default=0)):
         for c in cands:
-            if i < len(c) and c[i] not in rows and len(rows) < MAX_ROWS:
+            if i < len(c) and c[i] not in rows and len(rows) < limit:
                 rows.append(c[i])
     return rows
 
@@ -323,6 +336,7 @@ def handle(p: dict) -> str:
     try:
         pushed = set(st.get("pushed", []))
         queries: list[tuple[str, str, int]] = []  # (文字, 目錄, 列數)
+        later: list[tuple[str, str, int]] = []  # AGY 延後搜尋：當次提問選完後才用剩餘列數
         extra: list[str] = []
         sed_now = False
 
@@ -342,12 +356,12 @@ def handle(p: dict) -> str:
                 pushed.clear()
             if not busy and held is not None:
                 for q in st.pop("queued", [])[-1:]:  # AGY 延後搜尋：排在提問之後，有餘裕才補，補不到就算了
-                    queries += [(q, "index", 3), (q, "assets", 2), (q, "decisions", 1)]
+                    later += [(q, "index", 3), (q, "assets", 2), (q, "decisions", 1)]
                 if st.pop("pend_decision", False):
                     extra.append(SEDIMENT_DECISION)
                 if st.pop("pend_output", False):
                     extra.append(SEDIMENT)
-            if ev == "session_start" and not _has_entry(root):
+            if ev == "session_start" and not busy and not _has_entry(root):
                 extra.append("[SLE] " + K.KB_ENTRY)
         elif ev == "pre_tool":
             if n in ASK_TOOLS:
@@ -384,10 +398,15 @@ def handle(p: dict) -> str:
                     if host == "agy":
                         st["pend_output"] = True  # AGY 工具後不能注入：下一次提問補
                         st["sed_done"] = True
-                    elif not busy:
+                    elif busy:
+                        st["pend_output"] = True  # 忙碌時不輸出：留到下一次提問補（鎖逾時則不寫狀態，見已知風險 11）
+                        st["sed_done"] = True
+                    elif held is not None:  # 鎖逾時：只輸出檢索列，不輸出無法記錄的提醒
                         sed_now = True
 
         rows = [] if busy else _pick(root, queries, pushed)
+        if later and not busy and len(rows) < MAX_ROWS:
+            rows += _pick(root, later, pushed | {_h(root, r) for r in rows}, MAX_ROWS - len(rows))
         if sed_now:
             extra.append(SEDIMENT)
             st["sed_done"] = True  # 同一提問只提醒一次

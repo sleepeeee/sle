@@ -34,7 +34,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 ├── notes/backlog/                        # 待辦明細（單格 >200 bytes 的內容落這裡，一次只開一個 <ID>.md）
 ├── notes/{INDEX,ASSETS,DECISIONS}.md      # 知識／工具／使用者定案三份目錄（kb_index.py 機械生成，按需 grep，列只是指針）
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver
-AGENTS.md   # Codex 原生共同規則入口（不存在時建立並帶一句知識入口；既有保留不改）
+AGENTS.md   # Codex 原生共同規則入口（不存在時建立並帶一句知識入口；既有 AGENTS.md 保留原文，缺知識入口句時只在檔尾補一句）
 CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
 .gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* 與 `.rsx/run/` 等已 ignore
 ```
