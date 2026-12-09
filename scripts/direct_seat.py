@@ -99,31 +99,10 @@ def _hard_pause(project: Path, start: dict, kind: str) -> None:
     """送出／轉換前查同 run 的 Council 硬煞車（pause／blocked／orphan_reap_failed、log 無法確認）；有就拒絕。"""
     import sle_policy
     stage = {"muse": "muse", "review": "review", "drift": "drift_hunt"}[kind]
-    _, pauses = sle_policy._run_resource_events(str(project), start["run_id"], stage)
+    # 派發時漏帶 --policy-run-id 的硬煞車列沒有 run 綁定：以本 run 開始時間為下界一併納入；規則只在 sle_policy.active_hard_pauses 一處
+    _, pauses = sle_policy._run_resource_events(str(project), start["run_id"], stage, unbound_since=start.get("ts"))
     if pauses:
-        raise SystemExit(f"同 run 有硬煞車，不產生憑據：{pauses}")
-    # 派發時漏帶 --policy-run-id 的硬煞車列沒有 run 綁定，上面查不到：本 run 開始之後出現的未綁 run 硬煞車列一律當成有
-    for logf in (project / ".rsx" / "run" / "council").glob("log.*.jsonl"):
-        parts = logf.read_text(encoding="utf-8", errors="replace").split(chr(10))
-        open_pauses: dict = {}  # command -> 目前仍有效的未綁 run 硬煞車列；解除條件：該列之後同 command 出現 status=ok（任何 run 的成功都算，代表該臂已恢復）
-        for i, ln in enumerate(parts):
-            if not ln.strip():
-                continue
-            try:
-                r = json.loads(ln)
-            except ValueError:
-                if i != len(parts) - 1:  # 只容忍沒有結尾換行、還沒寫完的最後一段；其他壞行＝無法確認有無硬煞車
-                    raise SystemExit(f"{logf.name} 第 {i + 1} 行無法解析：無法確認有無硬煞車，拒絕產生憑據")
-                continue
-            if not isinstance(r, dict):
-                continue
-            if (r.get("status") in ("pause", "blocked", "orphan_reap_failed") and not r.get("policy_run_id")
-                    and (not r.get("ts") or str(r.get("ts")) >= str(start.get("ts") or ""))):  # 缺 ts 當作有（保守）
-                open_pauses[r.get("command")] = r
-            elif r.get("status") == "ok":
-                open_pauses.pop(r.get("command"), None)
-        for r in open_pauses.values():
-            raise SystemExit(f"{logf.name} 有未綁 run 的硬煞車列（{r.get('status')}，{r.get('ts')}）且之後沒有同 command 的成功列：派發時請帶 --policy-run-id；先排除再產生憑據")
+        raise SystemExit(f"同 run 有硬煞車（含未綁 run 的新列），不產生憑據：{pauses}；派發時請帶 --policy-run-id，先排除再產生憑據")
 
 
 META_KEYS = ("dispatch_id", "head_sha", "base_sha", "sle_sha", "sle_repo", "target_repo", "protocol", "command", "phase", "stage", "change",

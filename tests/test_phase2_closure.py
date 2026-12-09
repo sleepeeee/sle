@@ -194,7 +194,7 @@ def test_generator_accepts_closure_stage_and_keeps_scientific_close_duties(scene
 def test_record_seat_settles_closure_seat_without_touching_the_ledger(scene):
     snap = L.closure_snapshot(scene.run, scene.project)
     seat = L._fixture_closure_seat(scene.run, scene.project, "settle", "school-agent-runtime", "edu-main",
-                                   {"schema": "sle-batch-closure-review/v2"})
+                                   {"schema": "sle-batch-closure-review/v2"}, settle=False)
     artifact = json.loads(Path(seat["path"]).read_text())
     L.reserve_dispatch(scene.run, dispatch_id=artifact["dispatch_id"], ledger_sha256=L._sha(scene.run / "ledger.jsonl"),
                        policy_digest=POLICY, packet_sha256=L._seat_packet_digest(artifact))
@@ -294,7 +294,8 @@ def _admit_successor(scene, receipt, snap, route="route-new", depends=()):
     reviews = [L._fixture_closure_seat(scene.run, scene.project, f"succ-{route}-{i}", s, f,
                                        {"schema": "sle-route-dependency-review/v2", "verdict": "INDEPENDENT",
                                         "closure_snapshot_sha256": snap["closure_snapshot_sha256"],
-                                        "dependency_manifest_sha256": L._sha(ext_path), "route_id": route})
+                                        "dependency_manifest_sha256": L._sha(ext_path), "route_id": route},
+                                       extra_evidence=(ext_path,))
                for i, (s, f) in enumerate(SEATS, 1)]
     return ext_path, auth_path, reviews
 
