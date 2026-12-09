@@ -68,7 +68,7 @@ ENFORCED = {
     "council.conversation.continue_within_change": "web_seat.py 拒絕 --continue-from（設為 false 時）",
     "council.models": "council_arms.py 載入；council.py 啟動前預掃 --cwd／--policy-run-id 設環境變數供它讀（專案層與鎖定值）",
     "git.*": "git-check 回 allow/deny；技能必須先問它",
-    "council.review.max_rounds": "dispatch-plan 輸出；plan／ship 技能照它計輪",
+    "council.review.max_rounds": "check_round_budget：council.py／web_seat.py／direct_seat.py 派發前依 --change／--round 擋超額輪與同席重派；政策層只能調低，加輪只認使用者手簽 grants",
 }
 
 
@@ -329,11 +329,17 @@ def _set(d: dict, key: str, val) -> None:
 def _del(d: dict, key: str) -> bool:
     parts = key.split(".")
     cur = d
+    chain = [d]
     for part in parts[:-1]:
         cur = cur.get(part)
         if not isinstance(cur, dict):
             return False
-    return cur.pop(parts[-1], _MISSING) is not _MISSING
+        chain.append(cur)
+    hit = cur.pop(parts[-1], _MISSING) is not _MISSING
+    for parent, part, child in reversed(list(zip(chain, parts, chain[1:]))):  # 刪空的上層，免得留下空物件被當未知鍵
+        if not child:
+            parent.pop(part, None)
+    return hit
 
 
 _MISSING = object()
@@ -855,7 +861,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 "resource_unknown": [], "dispatch_status": "PAUSE",
                 "pause_reasons": resource_observation["hard_pauses"],
                 "excluded_self": HOST_SELF_ARM[host], "order": [],
-                "max_rounds": c["review"]["max_rounds"].get(stage)}
+                "max_rounds": _eff_rounds(c, stage)}
     web, cli, off = {}, {}, []
     resource_excluded = {}
     resource_unknown = []
@@ -941,7 +947,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 "resource_unknown": resource_unknown, "dispatch_status": "PAUSE",
                 "pause_reasons": [f"required-seat-unavailable:{p}" for p in required_missing],
                 "excluded_self": HOST_SELF_ARM[host], "order": [],
-                "max_rounds": c["review"]["max_rounds"].get(stage)}
+                "max_rounds": _eff_rounds(c, stage)}
     has = lambda cmd: [f"web:{p}:{cmd}" for p, v in web.items() if cmd in v["commands"]]
     merged = [f"web:{p}:review+drift_hunt" for p, v in web.items() if "review+drift_hunt" in v["commands"]]
     cl = lambda cmd: [f"cli:{p}:{cmd}" for p in cli if cmd in cli[p]["commands"]]
@@ -980,7 +986,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "resource_excluded": resource_excluded, "resource_unknown": resource_unknown,
             "dispatch_status": dispatch_status,
             "excluded_self": HOST_SELF_ARM[host], "order": [o for o in order if any(o.values()) or "after" in o],
-            "max_rounds": c["review"]["max_rounds"].get(stage),
+            "max_rounds": _eff_rounds(c, stage),
             "critical_drift_into_review_verdict": True,
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
@@ -1043,6 +1049,158 @@ class Denial(str):
         obj = super().__new__(cls, text)
         obj.kind = kind
         return obj
+
+
+ROUND_PHASES = ("plan", "ship")  # 設計審查、成果審查；其餘 stage 依同一工作單位最近的實質階段計
+ROUND_LEDGER = Path(".rsx") / "run" / "review_rounds.jsonl"
+GRANTS_DIR = Path.home() / ".sle" / "qualification" / "grants"  # 使用者手簽區（hook 擋代理寫檔工具）；格式見 policy.md
+
+
+def _eff_rounds(c: dict, stage: str):
+    """dispatch-plan 輸出的實際上限：政策層只能調低隨版預設，調高要走使用者手簽加輪（round_cap）。"""
+    v = c["review"]["max_rounds"].get(stage)
+    d = defaults()["council"]["review"]["max_rounds"].get(stage)
+    return v if v is None or d is None else min(v, d)
+
+
+def round_cap(pol: dict, phase: str, change: str, grants_dir: Path | None = None, cwd=None) -> int:
+    """實際上限＝各層（預設、全域、專案、單次、本次解析值）裡最小的那個 + 使用者手簽加輪。
+    任何一層調低都生效、沒有一層能調高：代理 set 高的值不生效，也蓋不掉使用者在別層調低的值。"""
+    vals = [pol["council"]["review"]["max_rounds"][phase]]
+    for _n, _src, layer in layers(cwd):
+        v = layer
+        for k in ("council", "review", "max_rounds", phase):
+            v = v.get(k) if isinstance(v, dict) else None
+        if type(v) is int:
+            vals.append(v)
+    base = min(int(v) for v in vals)
+    root = str(project_root(cwd)).casefold() if cwd is not None else None
+    seen: dict = {}
+    for p in sorted((grants_dir or GRANTS_DIR).glob("rounds-*.json")):
+        try:
+            g = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(g, dict) or type(g.get("extra")) is not int or g["extra"] <= 0:
+            continue
+        quote = g.get("user_quote")
+        if not (isinstance(quote, str) and quote.strip() and isinstance(g.get("change"), str)
+                and isinstance(g.get("project"), str)):
+            continue
+        if _unit_key(g["change"]) != _unit_key(change) or g.get("phase") != phase:
+            continue
+        if not Path(g["project"]).is_absolute() or (root is not None and str(Path(g["project"]).resolve()).casefold() != root):
+            continue
+        q = quote.strip()
+        seen[q] = max(seen.get(q, 0), g["extra"])  # 同一句授權只算一次；數字不同取大的，不疊加
+    return base + sum(seen.values())
+
+
+def _unit_key(x) -> str:
+    """工作單位／席位／命令的比對鍵：NFKC、去掉格式字元（零寬等）、去頭尾空白與斜線、不分大小寫。寫帳與比對共用。"""
+    import unicodedata
+    t = unicodedata.normalize("NFKC", str(x or ""))
+    return "".join(ch for ch in t if unicodedata.category(ch) != "Cf").strip().strip("/\\").strip().casefold()
+
+
+class _RoundLock:
+    """輪數帳的跨程序鎖：作業系統檔案鎖（持有行程死掉就自動釋放，不靠「看過期就刪」）。讀、判、寫都在鎖內。"""
+    def __init__(self, path: Path):
+        self.path = path.with_suffix(".lock")
+
+    def __enter__(self):
+        self.fh = open(self.path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.time() + 30
+            while True:
+                try:
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    return self
+                except OSError:
+                    if time.time() > deadline:
+                        self.fh.close()
+                        raise PolicyError(f"輪數帳鎖逾時（30s，另一個派發持鎖中）：{self.path}")
+                    time.sleep(0.05)
+        import fcntl
+        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.fh.seek(0)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            self.fh.close()
+
+
+def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, round_no: int | None,
+                       seat: str, command: str, *, grants_dir: Path | None = None) -> str | None:
+    """審查輪數的程式上限（每個入口派發前呼叫；通過就記一筆 admission）。
+
+    同一工作單位（--change，大小寫不分）同一實質階段：每席每個 command（合併派發拆開計）每一輪最多
+    CLI_RETRY_LIMIT 次，輪號不得超過 round_cap。帳上已有 ship 就不能再以 plan 派。
+    review／drift_hunt／muse 帶已有紀錄的 change 時：帳上有 ship 就算 ship，否則算 plan。
+    沒帶 change 的 review／drift_hunt／muse 不受管（模型遵守範圍，見 policy.md）。"""
+    st = norm_command(stage or "")
+    if st not in ROUND_PHASES and not change:
+        return None
+    path = project_root(cwd) / ROUND_LEDGER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = _unit_key(change)
+    seat_k = _unit_key(seat)
+    try:
+        lk = _RoundLock(path).__enter__()
+    except PolicyError as exc:
+        return Denial(str(exc), "pause")
+    try:
+        try:
+            rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        except FileNotFoundError:
+            rows = []
+        except (OSError, ValueError) as exc:
+            return Denial(f"輪數帳無法讀取（{type(exc).__name__}），不派實質審查；修好或移走壞行再派：{path}", "pause")
+        if any(not isinstance(r, dict) for r in rows):
+            return Denial(f"輪數帳有非物件列，不派實質審查；修好或移走壞行再派：{path}", "pause")
+        if any(not isinstance(r.get(f), (str, int, type(None))) for r in rows for f in ("change", "phase", "round", "seat", "command")):
+            return Denial(f"輪數帳有型別錯誤的欄位，不派實質審查；修好或移走壞行再派：{path}", "pause")
+        mine = [r for r in rows if _unit_key(r.get("change")) == key]
+        phases = {r.get("phase") for r in mine}
+        if st in ROUND_PHASES:
+            phase = st
+            if phase == "plan" and "ship" in phases:
+                return Denial(f"[ROUND-CAP] {change} 已進入成果審查，不得再以 plan 階段派發", "exhausted")
+        else:
+            phase = "ship" if "ship" in phases else ("plan" if "plan" in phases else None)
+        if phase is None:
+            return None
+        if not key:
+            return Denial(f"{st} 階段派發必須帶 --change（工作單位），輪數上限才算得出來")
+        if type(round_no) is not int or round_no < 1:
+            return Denial(f"{change} 已在 {phase} 審查計輪：派發必須帶 --round N（N≥1）")
+        cap = round_cap(pol, phase, change, grants_dir, cwd)
+        if round_no > cap:
+            return Denial(f"[ROUND-CAP] {change} 的 {phase} 審查上限 {cap} 輪已用完（要求第 {round_no} 輪）："
+                          f"只能處置既有 finding、測試、驗證與收尾；加輪只認使用者手簽 {GRANTS_DIR / 'rounds-<名>.json'}",
+                          "exhausted")
+        parts = [norm_command(_unit_key(c)) for c in str(command).split("+") if _unit_key(c)] or [""]
+        for cmd in parts:
+            n = sum(1 for r in mine if r.get("phase") == phase and r.get("round") == round_no
+                    and _unit_key(r.get("seat")) == seat_k and r.get("command") == cmd)
+            if n >= CLI_RETRY_LIMIT:
+                return Denial(f"[ROUND-CAP] {change} {phase} 第 {round_no} 輪 {seat}:{cmd} 已派 {n} 次"
+                              f"（上限 {CLI_RETRY_LIMIT}，含重試）；改派其他席或進處置收尾", "exhausted")
+        now = datetime.now(timezone.utc).isoformat()
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            for cmd in parts:
+                fh.write(json.dumps({"ts": now, "change": key, "phase": phase, "round": round_no,
+                                     "seat": seat_k, "command": cmd, "stage": st}, ensure_ascii=False) + "\n")
+    finally:
+        lk.__exit__(None, None, None)
+    return None
 
 
 def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | None = None,
@@ -1243,6 +1401,60 @@ def self_check() -> int:
         G = {"SLE_POLICY_GLOBAL": str(td / "g.json"), "SLE_POLICY_SET": ""}
         C = ["--cwd", str(proj)]
         assert validate(defaults()) == [], "預設層必須有效"
+        # 0 審查輪數程式上限（check_round_budget）
+        gd = td / "grants"; gd.mkdir()
+        P = defaults()
+        rb = lambda st, ch, n, seat="codex", cmd="review", pol=P: check_round_budget(pol, proj, st, ch, n, seat, cmd, grants_dir=gd)
+        assert rb("plan", "c1", 1) is None and rb("plan", "c1", 1, cmd="drift_hunt") is None and rb("plan", "c1", 1, seat="gemini") is None, "同輪多席＋漂移檢查放行"
+        assert rb("plan", "c1", 1) is None, "同席同輪可重試一次"
+        assert getattr(rb("plan", "c1", 1), "kind", None) == "exhausted", "同席同輪第三次＝變相加輪"
+        assert rb("plan", "c1", 3) is None and getattr(rb("plan", "c1", 4), "kind", None) == "exhausted", "設計第四輪不派"
+        assert rb("ship", "c1", 2) is None and getattr(rb("ship", "c1", 3), "kind", None) == "exhausted", "成果第三輪不派"
+        assert getattr(rb("drift_hunt", "c1", 3, cmd="drift_hunt"), "kind", None) == "exhausted", "換技能名仍依該 change 的實質階段計"
+        assert getattr(rb("review", "c1", 3), "kind", None) == "exhausted" and getattr(rb("muse", "c1", 3, cmd="muse"), "kind", None) == "exhausted"
+        assert rb("review", "adhoc", None) is None, "沒有紀錄的 change／獨立 review 不受管（模型遵守範圍）"
+        assert rb("ship", "", 1) and rb("ship", "c2", None), "實質階段必須帶 change 與 round"
+        hi = copy.deepcopy(P); hi["council"]["review"]["max_rounds"]["ship"] = 9
+        assert getattr(rb("ship", "c1", 3, pol=hi), "kind", None) == "exhausted", "代理自行調高 max_rounds 不生效"
+        (gd / "rounds-c1.json").write_text(json.dumps({"change": "c1", "phase": "ship", "extra": 1}), encoding="utf-8")
+        assert getattr(rb("ship", "c1", 3), "kind", None) == "exhausted", "沒有使用者原話的加輪不算"
+        (gd / "rounds-c1.json").write_text(json.dumps({"change": "c1", "phase": "ship", "extra": 1, "user_quote": "成果審查多給一輪",
+                                                       "project": str(td / "別的專案")}), encoding="utf-8")
+        assert getattr(rb("ship", "c1", 3), "kind", None) == "exhausted", "手簽綁專案：別專案的授權不算"
+        (gd / "rounds-c1.json").write_text(json.dumps({"change": "c1", "phase": "ship", "extra": True, "user_quote": "x",
+                                                       "project": str(proj)}), encoding="utf-8")
+        assert getattr(rb("ship", "c1", 3), "kind", None) == "exhausted", "extra:true 不是整數"
+        grant = {"change": "C1", "phase": "ship", "extra": 1, "user_quote": "成果審查多給一輪", "project": str(proj)}
+        (gd / "rounds-c1.json").write_text(json.dumps(grant), encoding="utf-8")
+        (gd / "rounds-c1-copy.json").write_text(json.dumps(grant), encoding="utf-8")
+        assert rb("ship", "c1", 3) is None and getattr(rb("ship", "c1", 4), "kind", None) == "exhausted", "手簽加輪只加一次（複製不重複加）"
+        assert getattr(rb("plan", "c1", 1, seat="claude"), "kind", None) == "exhausted", "已進成果審查不得退回 plan 派"
+        assert rb("ship", "C1", 3) is None and getattr(rb("ship", "c1", 3), "kind", None) == "exhausted", "change 大小寫不分（同一槽第三次）"
+        assert rb("ship", "c4", True), "布林不是輪號"
+        for alias in ("c1 ", " C1/", "c1\u200b", "ｃ１"):
+            assert getattr(rb("plan", alias, 1, seat="gemini"), "kind", None) == "exhausted", ("拼字變體不得拿到新額度", alias)
+        assert getattr(rb("ship", "c1", 3, seat=" CODEX"), "kind", None) == "exhausted", "席位名也正規化"
+        assert rb("ship", "c4", 1, cmd="review+drift_hunt") is None and rb("ship", "c4", 1, cmd="review") is None
+        assert getattr(rb("ship", "c4", 1, cmd="review+drift_hunt"), "kind", None) == "exhausted", "合併派發按項目拆開計（review 已兩次）"
+        low = copy.deepcopy(P); low["council"]["review"]["max_rounds"]["plan"] = 1
+        assert getattr(rb("plan", "c5", 2, pol=low), "kind", None) == "exhausted", "任一層調低就生效"
+        (proj / ROUND_LEDGER).write_text("{壞行\n", encoding="utf-8")
+        assert getattr(rb("plan", "c3", 1), "kind", None) == "pause", "輪數帳壞掉 fail-closed"
+        assert rb("review", "", None) is None, "不受管的派發不讀帳，壞帳不凍結它"
+        (proj / ROUND_LEDGER).write_text('{"change": "x", "phase": ["a"]}\n', encoding="utf-8")
+        assert getattr(rb("plan", "x", 1), "kind", None) == "pause", "欄位型別錯 fail-closed、不崩潰"
+        (proj / ROUND_LEDGER).write_text("null\n", encoding="utf-8")
+        assert getattr(rb("plan", "c3", 1), "kind", None) == "pause", "非物件列 fail-closed、不崩潰"
+        (proj / ROUND_LEDGER).unlink()
+        import threading
+        res = []
+        ths = [threading.Thread(target=lambda: res.append(rb("ship", "race", 1))) for _ in range(8)]
+        [t.start() for t in ths]; [t.join() for t in ths]
+        assert sum(r is None for r in res) == CLI_RETRY_LIMIT, ("並行派發不得超派", res)
+        rc, o = cli("set", "council.review.max_rounds.ship", "5", "--scope", "project", *C, env=G)
+        assert rc == 0 and "不生效" in o.get("warning", ""), ("調高輪數要明說不生效", o)
+        rc, o = cli("set", "council.review.max_rounds.ship", "1", "--scope", "project", *C, env=G); assert "warning" not in o
+        rc, _ = cli("unset", "council.review.max_rounds.ship", "--scope", "project", *C, env=G); assert rc == 0
         # 1 層級優先序與來源
         rc, _ = cli("set", "git.push", '"ask"', "--scope", "global", env=G); assert rc == 0
         rc, o = cli("explain", "git.push", *C, env=G); assert o["effective"] == "ask" and o["from"] == "global"
@@ -1264,7 +1476,8 @@ def self_check() -> int:
             (["council.seats.chatgpt.enabled=false"], lambda o: "chatgpt" in o["off"] and not o["web"]),
             (['council.dispatch.chatgpt.plan="split"'], lambda o: o["web"]["chatgpt"]["commands"] == ["review", "drift_hunt"]),
             (["council.conversation.continue_within_change=false"], lambda o: not o["web"]["chatgpt"]["continue_within_change"]),
-            (["council.review.max_rounds.plan=5"], lambda o: o["max_rounds"] == 5),
+            (["council.review.max_rounds.plan=5"], lambda o: o["max_rounds"] == 3),  # 代理自行調高不生效
+            (["council.review.max_rounds.plan=2"], lambda o: o["max_rounds"] == 2),
             (['council.dispatch.gemini.plan="off"'], lambda o: "gemini" in o["off"] and "gemini" not in o["cli"]),
             (['council.seats.chatgpt.fallback="absent"'], lambda o: o["web"]["chatgpt"]["fallback"] == "absent")):
             rc, o = cli("dispatch-plan", "--stage", "plan", *C, *[x for kv in sets for x in ("--set", kv)], env=G); assert rc == 0 and check(o), sets
@@ -1278,11 +1491,11 @@ def self_check() -> int:
         rc, o = cli("git-check", "--action", "commit", *C, "--set", 'git.commit="never"', env=G); assert rc == 1
         # 5 鎖定：本輪不變、下一輪生效
         rc, o = cli("lock", *C, "--run-id", "r1", env=G); assert rc == 0
-        rc, _ = cli("set", "council.review.max_rounds.plan", "4", "--scope", "project", *C, env=G); assert rc == 0
+        rc, _ = cli("set", "council.review.max_rounds.plan", "2", "--scope", "project", *C, env=G); assert rc == 0
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert o["max_rounds"] == 3 and o["locked"], "本輪鎖定值不被中途改動影響"
-        rc, o = cli("dispatch-plan", "--stage", "plan", *C, env=G); assert o["max_rounds"] == 4
+        rc, o = cli("dispatch-plan", "--stage", "plan", *C, env=G); assert o["max_rounds"] == 2
         rc, _ = cli("lock", *C, "--run-id", "r1", env=G); assert rc == 2, "同輪鎖不可覆寫"
-        rc, _ = cli("lock", *C, "--run-id", "r2", env=G); rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert o["max_rounds"] == 4, "下一輪生效"
+        rc, _ = cli("lock", *C, "--run-id", "r2", env=G); rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r2", env=G); assert o["max_rounds"] == 2, "下一輪生效"
         # 6 還原與遷移
         rc, _ = cli("restore", "--scope", "project", *C, env=G); assert rc == 0
         rc, o = cli("get", "council.review.max_rounds.plan", *C, env=G); assert o == 3
@@ -1905,7 +2118,12 @@ def main(argv=None) -> int:
                 val = json.loads(a.value)
             except ValueError:
                 val = a.value
-            out(_edit(a.scope, a.cwd, lambda d: _set(d, a.key, val))); return 0
+            r = _edit(a.scope, a.cwd, lambda d: _set(d, a.key, val))
+            if a.key.startswith("council.review.max_rounds") and isinstance(val, int):
+                dv = _get(defaults(), a.key) if a.key.count(".") == 3 else None
+                if isinstance(dv, int) and val > dv:
+                    r["warning"] = f"已寫入但不生效：審查輪數只能調低（隨版預設 {dv}）；加輪只認使用者手簽 grants（policy.md）"
+            out(r); return 0
         if a.cmd == "unset":
             if not a.key:
                 raise PolicyError("unset 需要 key")

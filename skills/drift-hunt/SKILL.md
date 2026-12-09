@@ -13,7 +13,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 1. **只看不動。** 只列出漂移，不改任何檔案（包含 `Reviewed` 欄）。
 2. **寧可多報，但每條都核實。** 外部臂會湊數：主代理逐條驗證、刪掉假的；`literal` 找不到的，先想是不是 `contract` 再刪。
 3. **沒掃完不等於沒漂移。** 臂掛了、超出範圍、輸出是空的，都照實回報「沒掃完」和原因，不當成零漂移。
-4. **只提供資訊，不擋路。** 能不能放行由 `/sle:review` 決定。這次改動造成的，主代理修掉或寫進 tasks；以前就有的記下來就好。
+4. **只提供資訊，不擋路。** 能不能放行由 `/sle:review` 決定。模型席算在呼叫方當輪裡（帶同一個 `--change`／`--round`），不是額外一輪。這次改動造成的，主代理修掉或寫進 tasks；以前就有的記下來就好。
 5. **報告只代表掃描當下。** 東西改了就過期；重跑另開新檔，不覆寫舊的。
 
 ## 怎麼跑
@@ -38,6 +38,6 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
    ```
 2. 用 `council.py` 派掃描臂，照 [council.md](../about/references/council.md)「派發卡」：先判斷難度再帶 `--difficulty easy|normal|hard`（準則與撞額度牆的處置、同源揭露只在 council.md，不要因此改派子代理）；每次 drift-hunt 均帶 `--command drift_hunt` 和 `--policy-host <目前宿主>`（研究 goal 接收模式另見 `sle:research-run`）。監看與故障分診看 [council-triage.md](../about/references/council-triage.md)。跑的期間看 live log，log 暫時不長不代表掛了，等 council 自己結束。
    本輪政策鎖：被 plan／ship 呼叫時沿用它們那輪的 run-id；獨立呼叫的 run-id 用 `<change>-drift-<序>`，鎖與 `dispatch-plan` 照派發卡，之後 `council.py`／`web_seat.py` 都帶同一個 `--policy-run-id`。
-   網頁席位依 `dispatch-plan` 的 `web` 派（形態通常是 `drift_hunt`，plan／ship 階段由政策決定是否併入 `review+drift_hunt`）：`web_seat.py <seat> dispatch --policy-stage <階段> --policy-host <目前宿主> --policy-run-id <本輪 run-id> --command drift_hunt --inventory-file <本輪清單>`，流程與降級只在 [council.md](../about/references/council.md)「網頁席位」一節；同一變更的後續輪可帶 `--continue-from`（延續審查，非盲審，須標明；見 council.md）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級、契約）以它回程的 `strategic_findings`／`findings` 為線索，**重大漂移必須納入 review 裁決**，不因 drift-hunt 本身不擋放行就忽略。
+   網頁席位依 `dispatch-plan` 的 `web` 派（形態通常是 `drift_hunt`，plan／ship 階段由政策決定是否併入 `review+drift_hunt`）：`web_seat.py <seat> dispatch --policy-stage <階段> --policy-host <目前宿主> --policy-run-id <本輪 run-id> --command drift_hunt --inventory-file <本輪清單>`，流程與降級只在 [council.md](../about/references/council.md)「網頁席位」一節；同一變更的後續輪可帶 `--continue-from`（延續審查，非盲審，須標明；見 council.md）；它與其他臂同樣是「列出來給主代理逐條核實」，高層漂移（使命、架構、策略、研究方向、證據層級、契約）以它回程的 `strategic_findings`／`findings` 為線索，重大漂移不因 drift-hunt 不擋放行就忽略：交回呼叫方，輪數還有剩就進 review，用完就由主代理處置（policy.md「審查輪數的唯一語意」）。
 3. 核實後照 [`templates/drift-hunt.md`](../../templates/drift-hunt.md) 落檔 `.rsx/drift-hunts/<change>.md`（獨立呼叫用 `adhoc-<YYYYMMDD-HHMM>.md`），重跑用 `<change>-2.md`、`-3.md`。
 4. 回給呼叫方：狀態（`COMPLETED`；沒掃完回 `PAUSE`＋原因，例如 `incomplete-verification`、`orphan_reap_failed`）、各席實際由誰執行、報告路徑、這次改動造成且還沒修的條目。

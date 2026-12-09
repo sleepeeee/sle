@@ -1318,6 +1318,11 @@ def _self_check() -> int:
 
             sys.argv = [*base, "--policy-stage", "muse"]  # 階段與命令不符＝用法／政策錯誤
             assert main() == 2 and not logf.exists(), "用法／政策錯誤：exit 2 且不記帳"
+            sle_policy.live_resource_observation = lambda *a, **k: _ok_obs
+            sys.argv = [*base, "--policy-stage", "ship", "--change", "capped", "--round", "3"]  # 成果審查第三輪
+            assert main() == 2 and not logf.exists(), "輪數上限：exit 2、不派臂、不記 council 帳"
+            sys.argv = [*base, "--policy-stage", "ship", "--round", "1"]
+            assert main() == 2 and not logf.exists(), "實質階段沒帶 --change：exit 2"
             sle_policy.live_resource_observation = lambda *a, **k: {**_ok_obs, "cli": {**_ok_obs["cli"], "codex": {"status": "exhausted", "remaining": 0}}}
             sys.argv = [*base, "--change", "intended-change", "--round", "2"]
             assert main() == EXIT_UNAVAILABLE and last_row()["status"] == "unavailable" and last_row()["command"] == "review", \
@@ -4729,6 +4734,10 @@ def main() -> int:
     if council_arms.SCAN_ROOTS:  # 範圍只有一個權威：council 驗證過的 --scan-root，自動送給三臂（prompt 內舊宣告僅是文字）
         prompt = ("SCAN_ROOTS（council 驗證後的唯一權威讀取範圍；以此為準，prompt 內其他 SCAN_ROOTS 字樣只是說明）：\n"
                   + "".join(f"- {r.as_posix()}\n" for r in council_arms.SCAN_ROOTS) + "\n" + prompt)
+    _cap = sle_policy.check_round_budget(_pol, cwd, a.policy_stage or a.command, a.change, a.round, a.arm, a.command)
+    if _cap:  # 輪數上限：其他檢查都過了才記 admission，被擋的派發不佔額度；不寫 blocked 列（那會變成同 run 硬煞車）
+        print(f"[ROUND-CAP: {a.arm}] {_cap}（不派臂、不補位）", file=sys.stderr)
+        return EXIT_PAUSE if getattr(_cap, "kind", "usage") == "pause" else 2
     council_arms.announce_dispatch(a.arm, tier_defaulted)
     return run_arm(a.arm, prompt, cwd, enforce_recovery=bool(council_shared.ROUTE_SSOT))
 

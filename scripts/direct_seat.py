@@ -66,6 +66,21 @@ def _iso(t: datetime) -> str:
     return t.astimezone(timezone.utc).isoformat()
 
 
+ROUND_PHASE = {"design": "plan", "conclusion": "ship", "close": "ship"}  # 第一關＝設計、第二關與第三關收尾 drift＝成果；closure 關帳席不計輪
+
+
+def _round_gate(a, project: Path) -> None:
+    """研究審查席與 plan／ship 共用 sle_policy.check_round_budget：同一 run 目錄、同關、每席每輪有界。"""
+    if a.stage not in ROUND_PHASE:
+        return
+    import sle_policy
+    unit = a.run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")  # 同一 run 多題各自計輪時用 --unit 分開
+    why = sle_policy.check_round_budget(sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage],
+                                        unit, getattr(a, "round", 1), a.profile, {"drift": "drift_hunt"}.get(a.kind, a.kind))
+    if why:
+        raise SystemExit(str(why))
+
+
 def _start(a) -> tuple[Path, list, dict]:
     project = a.cwd.resolve()
     led = ledger._ledger(a.run)
@@ -441,6 +456,7 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
         drift_inventory.read_metadata(a.inventory_file.resolve())
         a.evidence = [*a.evidence, a.inventory_file]
     result = preflight(a, probe=probe, extra_prompt="\n".join((a.mission, a.task, a.focus)))
+    _round_gate(a, a.cwd.resolve())
     stage = result["policy_stage"]
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
@@ -601,6 +617,7 @@ def run(a, agent=_run_agent) -> dict:
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
     project, led, start = _start(a)
     manifest, parents = _dispatch_inputs(a, project, led, start)
+    _round_gate(a, project)  # 輸入驗證過才記 admission：打錯參數不佔額度
     prompt = a._prompt_text  # 封存後的位元組；不再讀工作檔
     prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(a._transport_evidence) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
     occurred = datetime.now(timezone.utc)
@@ -669,6 +686,7 @@ def from_host_agent(a) -> dict:
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
     _check_initial_input_versions(start, manifest)
+    _round_gate(a, project)
     if start.get("evidence_store") == "cas-v1":
         try:
             packet = json.loads(ledger._cas_packet_path(a.run, a.dispatch_id).read_text(encoding="utf-8"))
@@ -1003,6 +1021,9 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--kind", choices=KINDS, required=True)
         p.add_argument("--stage", choices=sorted(STAGE_KIND), default="design")
         p.add_argument("--evidence", type=Path, nargs="+", required=True)
+        if name in ("from-host-agent", "run", "web-dispatch"):
+            p.add_argument("--round", type=int, default=1, help="該關第幾輪審查（輪數上限按 --run 目錄與關別計）")
+            p.add_argument("--unit", default=None, help="同一 run 多個命題各自計輪時的命題代號（輪數帳鍵＝<run>/<unit>）")
         if name == "from-host-agent":
             p.add_argument("--dispatch-id", required=True)
             p.add_argument("--prompt-file", type=Path, required=True)
@@ -1023,7 +1044,6 @@ def _parser() -> argparse.ArgumentParser:
                 p.add_argument("--base-sha")
                 p.add_argument("--dispatch-id")
                 p.add_argument("--inventory-file", type=Path)
-                p.add_argument("--round", type=int, default=1)
         else:
             p.add_argument("--dispatch-id", required=True)
             p.add_argument("--report", type=Path, required=True)
@@ -1034,6 +1054,39 @@ def _self_check() -> int:
     """模擬（不呼叫任何模型）：產生端輸出必須通過 check_goal_ledger 的 record-seat 與 v2 席位驗證，且各種錯配都被擋。"""
     import chatgpt_seat
     import web_seat_core
+    global _round_gate
+    real_gate, _round_gate = _round_gate, lambda a, project: None  # 舊夾具同席多次派發；輪數閘門另在檔尾單獨驗
+    try:
+        _self_check_body(chatgpt_seat, web_seat_core)
+    finally:
+        _round_gate = real_gate
+    with tempfile.TemporaryDirectory(prefix="sle-direct-gate-") as td:
+        import types
+        proj = Path(td)
+        (proj / ".rsx" / "run").mkdir(parents=True)
+        ok = lambda stage, n, kind="review": _round_gate(types.SimpleNamespace(kind=kind, stage=stage, run=proj / ".rsx" / "run" / "g1",
+                                                                             round=n, profile="school-agent"), proj)
+        ok("design", 3); ok("design", 3); ok("closure", 9)
+        for kind in ("muse", "drift"):
+            try:
+                ok("design", 9, kind)
+                raise AssertionError(f"設計關 {kind} 也算輪")
+            except SystemExit as exc:
+                assert "ROUND-CAP" in str(exc)
+        for stage, n in (("design", 4), ("conclusion", 3), ("design", 3)):
+            try:
+                ok(stage, n)
+                raise AssertionError(f"{stage} 第 {n} 輪必須被輪數上限擋下")
+            except SystemExit as exc:
+                assert "ROUND-CAP" in str(exc)
+        ok("conclusion", 2)
+        _round_gate(types.SimpleNamespace(kind="review", stage="design", run=proj / ".rsx" / "run" / "g1", round=1,
+                                          profile="school-agent", unit="q2"), proj)  # 另一個命題各自計輪
+    print("direct_seat self-check OK")
+    return 0
+
+
+def _self_check_body(chatgpt_seat, web_seat_core) -> None:
     with tempfile.TemporaryDirectory(prefix="sle-direct-seat-") as td:
         project = Path(td) / "project"
         council = project / ".rsx" / "run" / "council"
@@ -1854,7 +1907,6 @@ def _self_check() -> int:
             assert "fenced" in str(exc)
         with ledger._ledger_lock(rd, allow_closing=True) as authority:
             assert fenced_id not in authority.get("reservations", {}), "closure fence must prevent a new reservation"
-    print("direct_seat self-check OK")
     return 0
 
 

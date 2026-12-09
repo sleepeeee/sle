@@ -42,8 +42,28 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 - `sle_policy.py` 所有寫入（lock／set／unset／restore／migrate）最後都經 `_guard_dest` 拒絕落在 plugin 本體內的目的檔（含 `SLE_POLICY_GLOBAL` 指過去）。
 - 已知限制：merged 階段允許單項 `review`／`drift_hunt` 補派（缺項重派），`web_seat.py` 不驗前次派發狀態，「確實是缺項」屬技能層規則；`policy_sha`（及有鎖時的 `policy_run_id`）會寫進 CLI 臂 log 與網頁席位 dispatch state／dispatch 起始列，後續的 collect／supplement 列沿用 state 裡的值。
 - `council_arms.py`：模型、思考強度、額度門檻、備援讀 `council.models`（含專案層）。
-- **審查輪數的唯一語意**（plan、ship、research-run、自身改造、有沒有開 change 都一樣）：設計／計畫審查最多 `max_rounds.plan`（3）輪，實作／成果審查最多 `max_rounds.ship`（2）輪；是上限不是下限，全席 `PROCEED` 就停。按「實質審查階段」計：同輪可含多席、review、drift-hunt；補位、傳輸恢復、終驗、核對原始資料、重跑測試、v2 帳的 close-incomplete／successor-admit 收尾席（不放行任何主張）不算一輪；審查回 `PAUSE`、`incomplete-verification`、`orphan_reap_failed` 是產物不完整，同樣不計輪、不得據以修正或當成 `PROCEED`，保留 root PID／trace evidence，下次 invocation 重試原席位；delta review、補充審查、改名、重開 change／invocation、換代理角色都不重置也不另計。上限用完：處置最後一批有效 finding，修不掉的寫已知風險後繼續（設計）或驗收收尾（成果）；研究資格不足就關閉該正式路線、成果標 exploratory；碰授權、資安、資料破壞、預算、不可逆副作用只停受影響的操作。用完不是 PASS。低風險探索、文獻、既有資料分析、可逆小修與一般除錯不必啟動正式審查或開 change。只有使用者明說才可加輪；`max_rounds` 設定歸使用者，agent 不得自行調高。在途 Goal／change 沿用已記的輪數，已超過新上限的不再派實質審查、直接進處置收尾；歷史輪數查不到就照實寫「無法核實」，不歸零也不補造。
-- 其餘鍵（輪數、順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行，沒有程式替它擋；`enforced` 子命令列出哪些有。
+- **審查輪數的唯一語意**（plan、ship、research-run、自身改造、有沒有開 change 都一樣）：設計／計畫審查最多 `max_rounds.plan`（3）輪，實作／成果審查最多 `max_rounds.ship`（2）輪；是上限不是下限，全席 `PROCEED` 就停。
+  - **看工作內容不看名稱**：要模型開放式挑錯、重新評估設計、研究主張、策略或成果有效性的呼叫，不論叫 review、drift-hunt、verifier、muse、delta review 或補充審查，都算在當前階段的某一輪裡。同一輪可以有多席，也可以有 review＋drift-hunt（drift-hunt 帶同一個 `--round`）。改名、重開 change／invocation、換代理角色、拆子題都不重置也不另計。
+  - **不算一輪的**：補位、傳輸恢復、重試原席位（同席同輪最多 2 次）、核對既有 finding 是否照改、核對數字與原始輸出、跑測試、確定性漂移檢查（`drift_inventory.py`、grep、hash 比對）、機械驗收、v2 帳的 close-incomplete／successor-admit 收尾席（不放行任何主張）。審查回 `PAUSE`、`incomplete-verification`、`orphan_reap_failed` 是產物不完整，不得據以修正或當成 `PROCEED`。
+  - **上限用完**：只做上面「不算一輪的」事，加上處置最後一批有效 finding。修不掉的寫已知風險後繼續（設計）或收尾（成果）。最後修正若帶進沒被審過的新主張，該主張標「未審」，不得算確認性資格；研究資格不足就關閉該正式路線、成果標 exploratory。碰授權、資安、資料破壞、預算、不可逆副作用只停受影響的操作。用完不是 PASS，也不擋交付。
+  - **不必審的事**：低風險探索、文獻、既有資料分析、可逆小修與一般除錯不必啟動正式審查或開 change。
+  - **加輪**：只認使用者手簽檔 `~/.sle/qualification/grants/rounds-<任意名>.json`，內容 `{"project": "<專案根絕對路徑>", "change": "<工作單位>", "phase": "plan|ship", "extra": <正整數>, "user_quote": "<使用者原話>"}`；同一句原話只算一次（數字不同取大的）；`project` 必須是絕對路徑。政策各層的 `max_rounds` 取最小值：任一層調低都生效、沒有一層能調高；`set` 調高會寫入但回 `warning` 說明不生效。`dispatch-plan` 的 `max_rounds` 不含加輪，加輪後以閘門回應為準。
+  - **在途 Goal／change** 沿用已記的輪數；已超過上限的不再派實質審查，直接處置收尾；歷史輪數查不到就照實寫「無法核實」，不歸零也不補造。新帳只從 0.9.70 起記，舊輪數不會自動算進去，所以在途工作續派時 `--round` 要填實際的輪號（例如已審兩輪就從 3 起），程式才擋得準。
+  - **程式強制範圍**（`sle_policy.check_round_budget`，帳在 `<專案根>/.rsx/run/review_rounds.jsonl`，讀判寫在同一把跨程序鎖裡）：`council.py`（拒絕 exit 2，帳壞 `EXIT_PAUSE`）、`web_seat.py dispatch`（`policy_denied` exit 4）、`direct_seat.py run／web-dispatch／from-host-agent`（`SystemExit` exit 1，訊息含 `[ROUND-CAP]`）派發或登記前檢查。
+    - plan／ship 階段必須帶 `--change` 與 `--round`；輪號超過上限，或同席同 command 同輪已派 2 次（合併派發 `review+drift_hunt` 拆成兩項各自計），就拒絕。
+    - change 大小寫不分；帳上已有 ship 就不能再以 plan 派。帶了已有紀錄的 `--change` 時，review／drift_hunt／muse 有 ship 紀錄就算 ship、否則算 plan，換技能名繞不過。
+    - 研究帳本：第一關（muse／review／drift）記 plan、第二關 review 與第三關收尾 drift 記 ship，工作單位＝`--run` 目錄；同一 run 多個命題各自計輪時加 `--unit <命題代號>`。關帳／後繼依賴席（closure）不計。
+  - **仍靠模型遵守的範圍**（程式擋不到，照實列出）：
+    - 不帶 `--change` 的獨立 review／muse，或第一次就用 review／drift_hunt 階段派一個新 change 名。
+    - 換新 change 名或新 `--unit` 審同一件事。
+    - 主代理直接開、沒經 `direct_seat.py from-host-agent` 登記的原生子代理。
+    - 網頁席 `supplement` 的 `cross_review`（讓席位讀他席意見再評估）不經閘門。
+    - Web 閘門在 adapter 驗參數前記 admission，參數錯或 `RETRY_LATER` 也佔一次（每槽 2 次封頂）。
+    - 手簽檔的守門 hook（`pre_tool_use_qualification_guard`）只在 Claude Code 實測；Codex 指向同一份但未實測；AGY／Gemini 沒掛。任何宿主都擋不住 shell 重定向偽造，所以手簽檔防的是誤操作，不是蓄意偽造。
+    - `--cwd` 指到沒有 `.rsx`／`openspec` 的目錄時，專案根會往上找到祖先，帳記到那裡。
+    - 宿主原生子代理（`direct_seat.py from-host-agent`）是跑完才登記：閘門擋得住「登記成席」，擋不住已花掉的那次模型呼叫。
+    - 閘門每次讀即時政策各層的最小值，不吃 run 鎖：中途調低會立刻變嚴；`dispatch-plan` 顯示的是解析後的值，兩者不同時以閘門為準。
+- 其餘鍵（順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行；`enforced` 子命令列出哪些有程式強制。
 - 不支援的組合會被拒絕並說明（例如 CLI 席位設 `merged`：只有網頁席位能合併派發；muse 沒有可合併的對象）。
 
 ## 宿主差異

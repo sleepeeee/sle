@@ -21,7 +21,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
 ## 怎麼做
 
-1. 先告知即將呼叫審查臂。建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`；`REVIEW_INPUT` 必須列讀取範圍（絕對路徑根目錄＋用途）、檔案絕對路徑、改動摘要與 focus，沒有範圍不得派發；範圍用 `--scan-root` 傳、可另帶 `--change <名> --round <N>` 供成本量測（規則見 council.md「file-path mode 的掃描邊界」「派發閘門」）。根目錄缺失或需越界時回 `incomplete-verification`，由主代理補根目錄重派，不把空結果當沒問題。
+1. 先告知即將呼叫審查臂。建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`；`REVIEW_INPUT` 必須列讀取範圍（絕對路徑根目錄＋用途）、檔案絕對路徑、改動摘要與 focus，沒有範圍不得派發；範圍用 `--scan-root` 傳；被 plan／ship 呼叫時必帶 `--change <名> --round <N>`，輪數上限由程式依它擋（policy.md「審查輪數的唯一語意」）（規則見 council.md「file-path mode 的掃描邊界」「派發閘門」）。根目錄缺失或需越界時回 `incomplete-verification`，由主代理補根目錄重派，不把空結果當沒問題。
 2. 並行發要求席位，**照 [council.md](../about/references/council.md)「派發卡」**（鎖、`dispatch-plan`、同一個 `--policy-run-id`、`--policy-host`、`--command review`、等待與 `wait_council.py`）。含政策開啟的網頁席位：照 council.md「網頁席位」（含 push snapshot 的 `git-check` 前置）。等所有已發出的工作完成才算一輪，網頁席位用 `collect` 收回、收尾前 `status` 確認沒有已派未收的，不 fire-and-forget。
 3. exit 非 0 的失敗分診與監看看 [council-triage.md](../about/references/council-triage.md)；降級補位階梯看 council.md「外部臂失敗的降級階梯」。
 4. 例外：council 回報 `status=orphan_reap_failed`、`exit=8`，或 `phase=PAUSE` 且 recovery cleanup failed，不是可補位的普通故障。立即回 `status: PAUSE`、`failed_arm`、root PID／trace evidence 與 `pause_reason: required-review-seats-unavailable`；不派替代臂、不產生該席 `PROCEED`、不計輪（policy.md）。

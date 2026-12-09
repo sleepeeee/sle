@@ -97,6 +97,8 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
         sp = argparse.ArgumentParser(add_help=False, exit_on_error=False)
         for f in ("--cwd", "--command", "--continue-from"):
             sp.add_argument(f, default=None)
+        sp.add_argument("--change", default=None)
+        sp.add_argument("--round", type=int, default=None)
         try:
             d, _ = sp.parse_known_args(rest[1:])
         except (argparse.ArgumentError, SystemExit) as e:
@@ -139,6 +141,8 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                                                         o.policy_stage, host=o.policy_host or "claude",
                                                         resource_observation=_resources, run_id=o.policy_run_id,
                                                         cwd=d.cwd)
+                if not why and seat in sle_policy.WEB_PROVIDERS and not research_run:  # 輪數上限（研究走 direct_seat，已在那裡記過一次）與 CLI 同一套（同 change、同實質階段、每席每輪有界）
+                    why = sle_policy.check_round_budget(pol, d.cwd, o.policy_stage, d.change, d.round, seat, d.command or "")
             except sle_policy.PolicyError as e:
                 why = f"政策無法解析：{e}"
         if why:

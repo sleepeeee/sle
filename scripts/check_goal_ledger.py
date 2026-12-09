@@ -2450,6 +2450,19 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
                 continue
             candidates.append((card, text))
 
+    # 交付清單裡認得出的卡，不論放在哪都算候選：把 EXP 卡搬出實驗目錄不能免驗。
+    _seen = {str(c.resolve()) for c, _ in candidates}
+    for f in sorted(deliver):
+        fp = Path(f)
+        if f in _seen or not fp.is_file() or fp.suffix != ".md":
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        # 檔名像卡，或首行是 frontmatter（內容辨識的卡改名搬走也認得；沒有假說欄位的純推導報告不會被觸發）
+        if _is_card(fp, text, exp_root) or text.lstrip("\ufeff").startswith("---"):
+            candidates.append((fp, text))
     triggered: list[tuple[Path, list[dict], str]] = []
     for card, text in candidates:
         refs, prereg, problems = _hypothesis_refs(text)
@@ -2465,8 +2478,11 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
         # 有目錄零張卡、有卡但欄位解析失敗＝查不了，進 bad。
         if not exp_root.is_dir():
             return [], 0
-        if not candidates:
-            bad.append(f"第四關 無法判斷（原因：有實驗目錄 {exp_root.name}/ 但掃不到任何卡，"
+        # 純推導／純文獻研究不必造 EXP 卡：交付檔沒有任何一份在實驗目錄下，就是「這批不碰 EXP」，不擋。
+        # 交付了實驗目錄下的檔卻認不出卡，才是「卡不合慣例」查不了。
+        _er = exp_root.resolve()
+        if not candidates and any(Path(p).is_relative_to(_er) for p in deliver):
+            bad.append(f"第四關 無法判斷（原因：交付了實驗目錄 {exp_root.name}/ 下的檔但掃不到任何卡，"
                        "無法確認「沒有假說依賴」還是「卡不合慣例」）")
         elif parse_failed:
             bad.append("第四關 無法判斷（原因：卡有 frontmatter 但 hypothesis_refs／prereg_matrix_ref "
@@ -7113,7 +7129,7 @@ def _self_check_body() -> int:
                                    f"\ntitle: 樣本假說\nreferenced_by: []\n---\n# F001\n正文\n",
                                    encoding="utf-8", newline="\n")
                     c1 = blob = None
-                    if defect not in ("norepo", "zero_cards"):
+                    if defect != "norepo" and not str(defect).startswith("zero_cards"):
                         # 「rec」那個 commit 的內容只由 (rec_sub, born_refuted) 決定：每種只真的 init／add／commit
                         # 一次，之後各案複製那顆 repo（含 .git）；c1、blob 與當場現算的值一致，其後 card commit 照舊逐案做。
                         _tk = (rec_sub, born_refuted)
@@ -7131,14 +7147,17 @@ def _self_check_body() -> int:
                             shutil.copytree(cwd, _tdir)
                             tmpl46[_tk] = (_tdir, c1, blob)
                     _dn = ("EXP-07_other_goal" if other_goal else
-                           ("EXP-09_gate" if defect != "zero_cards" else "EXP-09_empty"))
+                           ("EXP-09_gate" if not str(defect).startswith("zero_cards") else "EXP-09_empty"))
                     _idn = "EXP-07" if other_goal else "EXP-09"
                     ed = cwd / "experiments" / _dn
                     card = ed / (_idn + ".md")
                     delivered = card
                     if not no_exps:
                         ed.mkdir(parents=True)
-                    if defect != "zero_cards" and not no_exps:
+                    if defect == "zero_cards_delivered":  # 交付了實驗目錄下的檔卻不是卡：仍查不了
+                        delivered = ed / "notes.md"
+                        delivered.write_text("隨手筆記，不是卡\n", encoding="utf-8", newline="\n")
+                    if not str(defect).startswith("zero_cards") and not no_exps:
                         # defect=unknown：故意漏掉 status_ref 子欄 → 驗證器回 UNKNOWN（缺欄，不是反證）
                         sr = ("" if defect == "unknown"
                               else f"    status_ref: {c1}/{rel}#{blob}/status\n")
@@ -7160,10 +7179,15 @@ def _self_check_body() -> int:
                             pass   # 有意不 git init：要驗的是「不是 repo」那句話，不是「你沒 commit」
                         else:
                             commit46(cwd, "card")
-                            if defect not in ("no_report", "text_only", "parse_fail"):
+                            if defect not in ("no_report", "text_only", "parse_fail", "moved_out"):
                                 _c, rep0 = _hypothesis_check(cwd, card)
                                 (ed / _HYPOTHESIS_REPORT).write_text(
                                     json.dumps(rep0, ensure_ascii=False), encoding="utf-8", newline="\n")
+                    if defect == "moved_out":  # 把帶假說欄位的卡搬出實驗目錄再交付：仍要驗
+                        (cwd / "reports").mkdir()
+                        delivered = cwd / "reports" / "card.md"  # 連檔名一起改：只剩內容能認出它是卡
+                        card.replace(delivered)
+                        commit46(cwd, "move")
                     if extra_clean:  # 2.2：剛建立、mtime 全都一樣，只有帶 refs 的那張進集合
                         (cwd / "experiments" / "EXP-10_clean").mkdir(parents=True)
                         (cwd / "experiments" / "EXP-10_clean" / "EXP-10.md").write_text(
@@ -7432,7 +7456,7 @@ def _self_check_body() -> int:
                 # 每種第四關缺陷要說的話術（task 2.3：缺件／過期／不合格分開列，不得混成一句「不合格」）
                 GATE46 = {"no_report": "回報缺件", "stale": "回報過期", "bad_verdict": "回報不合格",
                           "identity": "不可對稱查證", "unknown": "無法判斷", "parse_fail": "無法判斷",
-                          "zero_cards": "掃不到任何卡", "norepo": "不是 git repo",
+                          "zero_cards_delivered": "掃不到任何卡", "moved_out": "回報缺件", "norepo": "不是 git repo",
                           "no_contract": "契約回報缺件", "stale_contract": "契約回報過期",
                           "bad_contract": "契約回報不合格",
                           # 本 change task 1.4：存檔不可自證，消費點要重算。
@@ -7448,6 +7472,9 @@ def _self_check_body() -> int:
                           "non_dict_report": "頂層不是 JSON 物件",
                           # 殭屍座標不得把該維降成「沒有產生者」：它必須還是被比對、還是被擋
                           "grant_phantom_id": "authorization_status＝missing（有產生者且非 ok）"}
+                # 純推導／純文獻：有空的實驗目錄、交付檔都不在裡面 → 不因沒有 EXP 卡被擋（GATE46 的 zero_cards_delivered 是反向對照）
+                ok_, line_, _, _ = gate46("t_zero_cards", defect="zero_cards")
+                assert ok_ and line_.startswith("LEDGER PASS") and "掃不到任何卡" not in line_, line_.splitlines()[0]
                 for bad_defect, needle in GATE46.items():
                     ok_, line_, _, _ = gate46("t_" + bad_defect, defect=bad_defect)
                     assert not ok_ and line_.startswith("LEDGER FAIL"), (bad_defect, line_.splitlines()[0])
