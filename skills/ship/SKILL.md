@@ -41,7 +41,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 **多檔一致**（版本號、描述、README、模板）動手前先列完整清單。**訓練／評估／數值實驗**走 `/sle:exp`。
 
-**本步不花錢**：explore 在授權內做過的 probe 結果只當候選輸入，不重跑、也不當放行證據。正式開跑閘門 task 與標「閘門後」的 task 一律不做（executor 與 `/sle:exp` 路徑同），只做建置與先導（入口檢查拒跑實測與起跑單填寫照 plan 第 2 步）。
+**本步不花錢**：explore 在授權內做過的 probe 結果只當候選輸入，不重跑、也不當放行證據。正式開跑閘門 task 與標「閘門後」的 task 一律不做（executor 與 `/sle:exp` 路徑同），只做建置與先導（起跑單與先導照 [exp](../exp/SKILL.md)「可偵測性」段，入口檢查拒跑實測照 plan 第 2 步）。
 
 ## 2. 審實作
 
@@ -90,7 +90,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 - **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（一格一句話；超長明細落 `notes/backlog/<來源 ID>.md`，格式與預算見 rsx-exchange.md）。
 - **status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
 - **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
-- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
+- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則（沒有規則就在 HEAD 版號上加最小一號）；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
 - **整合（sle 自身，有他線並行時）**：在工作 worktree 以 `SLE_RELEASE_DEFER=1` 提交內容，再從來源 repo 跑 `python scripts/release.py land --source <分支> [--review-pin <釘住檔>]`（動可分發檔時必填，旁路要 `--no-review-pin <理由>`）——版號由整合階段在 target 當下的舊值上 +1 並以 `update-ref` 帶舊值寫入，exit 3＝別線先到，rebase 後重跑。審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 釘住對象。單線作業沿用上一條 bump。
 - commit：只提交本 change 動到的明確路徑：`git add -- <路徑…> && git commit --only -m "sle ship: <change>" -- <路徑…>`。不用 `git add -A`：同 repo 其他對話的未審改動會一起被提交（2026-11-26 `a2417ee` 實例）。
 - **commit 落點**（commit 後必跑，結果要進出口那一句）：先取分發分支的**實名**再驗，不要寫死 `main`（本機預設可能叫 `master`）：
