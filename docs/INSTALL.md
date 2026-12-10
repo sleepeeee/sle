@@ -73,13 +73,24 @@ python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> 
 
 `dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。若是 `subagent-only` 且 `baseline_must_probe:true`，還要先完成宿主子代理探測（`actions` 內的 `HOST_TOOL_PROBE`），沒通過就**不算**可用。`baseline_try_spawn:true`（Claude／AGY 宿主，沒有探測通道）則由你直接試派一個宿主子代理，派得出來才算可用，派不出就回 `PAUSE` 並告訴使用者。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
 
+**標準配備（非阻斷）**：Ego Browser、Google Docs 歷史、提示詞架構師、生產力外掛不影響核心。逐項問使用者「要裝／先略過」；略過就記下受影響功能（見 dependencies.json 的 `affects`），不卡後面的步驟。提示詞架構師與生產力外掛目前尚未隨本倉庫分發，見 [PLUGINS.md](PLUGINS.md)，一律標「未交付」。
+
+**run-bound 驗證**（要驗宿主子代理探測時）：先 `sle_policy.py lock --cwd <專案> --run-id install-check-1`，再 `dispatch-plan ... --run-id install-check-1`，照 `actions` 的 `HOST_TOOL_PROBE` 做並寫 receipt，重跑 `dispatch-plan` 確認 `capability_probe_state` 變成已觀測。
+
 ## 7. 新專案
 
 在專案目錄跑 `/sle:init`。專案繼承全域設定；**init 完成後由你（Agent）把該專案的審查配置展示給使用者確認，允許覆寫**（`--scope project`）。
 
 ## 重跑、修復、更新
 
-整份流程可重跑：探測 → 只補缺 → 不覆寫既有 `~/.sle/policy.json`。更新看 [RELEASE.md](../RELEASE.md)。
+整份流程可重跑：探測 → 只補缺 → 不覆寫既有 `~/.sle/policy.json`。
+
+**一般使用者更新**（從 GitHub 安裝的）：
+- Claude Code：`claude plugin marketplace update sle`，再 `claude plugin update sle@sle`，重啟宿主。
+- Codex：`codex plugin marketplace upgrade sle`，再 `codex plugin add sle@sle`。
+- AGY：重新 clone 或 pull 後，照第 3 步的 staging 指令（目的地先移走）。
+
+[RELEASE.md](../RELEASE.md) 是**維護者**的發布與部署流程，一般使用者不必看。
 
 ## 選配環境變數
 

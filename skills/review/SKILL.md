@@ -10,7 +10,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
 ## 中心思想
 
-1. **不自審**：審查臂必須是主代理以外的兩個不同來源（**唯一例外**：`dispatch-plan` 回 `subagent-only`＝使用者沒有任何異質席位，此時派一個同源獨立子代理並標「同源、非異質」；研究帳本不適用這個例外，詳見 council.md 派發卡）（依 `council-arm-routing` 選）。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫（`council.py` 本身沒有 `--arm both`）。
+1. **不自審**：審查臂必須是主代理以外的兩個不同來源（只有一個異質 CLI 席位時：該席加上一個同源獨立子代理，共兩席，同源那席標「同源」；**唯一的單席例外**：`dispatch-plan` 回 `subagent-only`＝使用者沒有任何異質席位，此時派一個同源獨立子代理並標「同源、非異質」；研究帳本不適用這個例外，詳見 council.md 派發卡）（依 `council-arm-routing` 選）。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫（`council.py` 本身沒有 `--arm both`）。
 1a. **網頁席位（ChatGPT 等）由政策決定**：派不派、派哪種形態（單派 `review`／合併 `review+drift_hunt`）、是否接續同一對話，一律照 [council.md](../about/references/council.md)「派發卡」先跑 `dispatch-plan`，照輸出的 `web`／`cli`／`order`／`fallback`／`actions` 做（含 `HOST_TOOL_PROBE` 的恢復鏈，見 council.md「網頁席位」節「`INVALID`／逾時後」段），技能不自己判斷預設（政策入口見 [policy.md](../about/references/policy.md)）。它是追加席位、不是必要席（`council.seats.<seat>.required` 預設 false）：`required:true` 的席位失敗回 `PAUSE`（`required-review-seats-unavailable`），不降級；`required:false` 失敗走降級。出席時與其他席同等效力：Critical 一樣擋放行，`verdicts` 多一列該席位名。延續同一對話（`--continue-from`）是延續審查，不是盲審，必須在回報標明。顯式指定單臂時不派網頁席位（`--arm <網頁席位名>` 例外：只派該席，做單席重審）。
 1b. **依額度與難度選模型**：先判斷難度再派，帶 `--difficulty easy|normal|hard`；準則、額度政策與撞額度牆的處置只看 [council.md](../about/references/council.md)「選難度」「撞額度牆時的處置」。
 2. **讓審查者自己讀檔**：給絕對路徑清單、改動摘要與 focus，不貼全文；每席附 Critical／Major／Minor 與可查證 `file:line`（每個 Critical／Major 至少一個）與「整體」評分（建議格式在 [`prompts/adversarial_review.md`](../../prompts/adversarial_review.md)，那是便於歸類的建議、不是通過條件）。席位沒照格式、沒有 `Verdict:` 行，主代理與腳本都不得因體例差異判該席未產出；**三值由主代理照該席「整體」評分歸類**：≥7 `PROCEED`、5–6 `CONDITIONAL`、<5 `FAIL`（評分缺失時讀「一句話理由」自己判並在回報標明是推斷）。要查該席有沒有真讀檔，抽一條 finding 自己 `grep -n` 回原文。

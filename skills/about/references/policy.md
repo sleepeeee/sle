@@ -22,7 +22,7 @@ python .../sle_policy.py unset <key> --scope ...      restore --scope ...（回�
 python .../sle_policy.py validate|migrate --cwd <cwd>
 python .../sle_policy.py lock --cwd <cwd> --run-id <id> [--reuse]     # 每輪開始鎖定；設定中途改，到下一次 lock 才生效；同輪重試加 --reuse 沿用原鎖
 python .../sle_policy.py dispatch-plan --stage plan|ship|review|drift_hunt|muse --host claude|codex|gemini|agy --cwd <cwd> [--run-id <id>]   # --host 必填，輸出排除主駕駛同源臂（不自審）
-python .../sle_policy.py git-check --action commit|push|archive   # 回 allow／ask_user；ask_user=true 才可問使用者 [--gates-passed] [--purpose snapshot|release] --cwd <cwd>   # push 必帶 --purpose；snapshot＝未放行的審查快照，受 git.push_review_snapshots 約束
+python .../sle_policy.py git-check --action commit|push|archive [--gates-passed] [--purpose snapshot|release] --cwd <cwd>   # 回 allow／ask_user（ask_user=true 才可問使用者）；push 必帶 --purpose；snapshot＝未放行的審查快照，受 git.push_review_snapshots 約束
 ```
 
 ## 技能怎麼用

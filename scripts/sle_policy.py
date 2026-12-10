@@ -755,6 +755,14 @@ def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: 
     return recent, hard_pauses
 
 
+def probe_scope(pol: dict, stage: str) -> tuple[list, list]:
+    """只探測政策真的會用到的席位：關閉或該階段 off 的不啟動外部程式；網頁席還要首次設定已確認（未同意就不碰網頁橋接）。"""
+    c = pol["council"]
+    cli = [p for p in ("codex", "gemini") if c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off"]
+    web = [p for p in WEB_PROVIDERS if pol["setup"]["confirmed"] and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off"]
+    return cli, web
+
+
 def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = "review", probe_cli=None, probe_web=None,
                               unbound_since: str | None = None) -> dict:
     """Read fresh quota pools and adapter probes; missing/failed observations remain unknown.
@@ -972,7 +980,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
                            else "pause-no-eligible-resource")
         # 沒有任何已啟用的異質席位（單一訂閱使用者）：保底是同源獨立子代理，如實標「同源、非異質」；子代理能力明確不可用才維持暫停
-        web_peers = [p for p in WEB_PROVIDERS if c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
+        web_peers = [p for p in WEB_PROVIDERS if pol["setup"]["confirmed"] and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
         if not peers and not web_peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
             dispatch_status = "subagent-only"
     actions = []
@@ -2016,6 +2024,10 @@ def self_check() -> int:
         for _p in CLI_PROVIDERS:
             web_unknown["council"]["seats"][_p]["enabled"] = False
         assert dispatch_plan(web_unknown, "review", "claude", {})["dispatch_status"] == "pause-no-eligible-resource", "已啟用網頁席位橋接 unknown：不得靜默降成同源子代理"
+        _cli, _web = probe_scope(solo, "review")
+        assert _cli == [] and _web == [], "全部席位關閉：不得啟動任何外部探測"
+        _on = copy.deepcopy(pol); _on["setup"]["confirmed"] = False
+        assert probe_scope(_on, "review")[1] == [], "首次設定未確認：不探測網頁橋接"
         solo_plan = dispatch_plan(solo, "review", "claude", {})
         assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
             "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"
@@ -2323,7 +2335,7 @@ def main(argv=None) -> int:
             out({"key": a.key, "effective": _get(r["policy"], a.key), "from": r["provenance"].get(a.key, "defaults"),
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
-            observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage)
+            observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage, probe_cli=probe_scope(r["policy"], a.stage)[0], probe_web=probe_scope(r["policy"], a.stage)[1])
             cap = read_capability_receipt(a.cwd, a.run_id, a.host or "", a.capability)
             if cap and cap.get("status") == "unknown":
                 cap = None
