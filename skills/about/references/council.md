@@ -106,7 +106,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 | `PENDING` | 還在想 | 再 `collect`，不重派 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
-| `NEED_FORMAT`（exit 0） | 回覆身分對得上，但格式不合（白名單內：缺 `results` 包裝、缺欄位、欄位值不合法等）；附 `format_problems`，非終態、不計席、不進 verdict | 跑 `supplement --format-repair`（不需證據檔），在同一對話請它照原內容重排格式；再 `collect`。每派發 1 次，不佔補證額度、不算新一輪；修正後仍不合格或改了 status／verdict／score／finding 數就 `INVALID`。研究派發（direct seat）不進格式修正，照舊 `INVALID` |
+| `NEED_FORMAT`（exit 0） | 回覆身分對得上，但格式不合（白名單內：缺 `results` 包裝、ECHO 與 `status` 以外的欄位缺漏、行號格式等；Gemini Web 只對應少數碼）；附 `format_problems`，非終態、不計席、不進 verdict | 跑 `supplement --format-repair`（不需證據檔），在同一對話請它照原內容重排格式；再 `collect`。每派發 1 次，不佔補證額度、不算新一輪；修正後仍不合格或改了 status／verdict／score／finding 數就 `INVALID`。研究派發（direct seat）不進格式修正，照舊 `INVALID` |
 | `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`（或 `supplement`）；使用者的話優先；只有真正由網頁使用者發的才算，我方自己送出但橋接沒記到的訊息，靠「開頭短短外掛提及＋我方標記行＋本次 dispatch_id」認出並濾掉（ChatGPT 網頁會改寫縮排、網址與外掛前綴，所以不比整則內容） |
 | `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 先用 Recovery plan 分類；只有有界、Policy 允許且 admission／帳本可接受的替代路線才補位。**不得**當通過或把殘缺回程的 findings 當 verdict |
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |

@@ -511,12 +511,11 @@ def check_response(resp: dict, req: dict, check_ref=None, skip: tuple = ()) -> l
 
 # 格式類白名單（只有這些問題碼能換一次格式修正；白名單外一律照舊 INVALID，不用「剩下的都算格式類」）。
 # 身分類（echo_mismatch、missing:<ECHO>、continuation_*、independence_*、supplement 世代、no_response_json 等）一律不在內。
+# finding_severity_invalid／score_conflicts_critical 也不在內：前者 baseline 不記不合法嚴重度、無法防降級，後者修了必被 baseline 擋。
 FORMAT_CODES = frozenset({
     "missing:results",                  # 合併派發缺 results 包裝
     "reviewer_model_missing",
-    "finding_severity_invalid",
     "finding_evidence_lines_invalid",   # Critical／Major 缺合法行號
-    "score_conflicts_critical",
     "drift_without_strategic_findings",
     "need_evidence_without_requests"})
 
@@ -530,14 +529,14 @@ def is_format_problem(p: str) -> bool:
     if q == "missing_component":
         return comp
     if q.startswith("missing:"):
-        return q[len("missing:"):] not in ECHO
+        return q[len("missing:"):] not in ECHO + ("status",)  # status 缺漏＝整個結論不明，修了必被 baseline（status）擋，不白耗一次來回
     return q in FORMAT_CODES
 
 
 # 欄位整個缺席時 validate() 會連帶報的衍生問題碼：與該欄位的 `missing:<欄位>` 同屬一個格式問題，補上欄位就一併消失
 DERIVED = {"report_markdown": ("report_empty", "report_too_short"), "coverage": ("complete_without_coverage",),
            "contracts_read": ("complete_without_contracts_read",), "findings": ("findings_not_list",),
-           "score": ("review_score_invalid",), "status": ("bad_status",)}
+           "score": ("review_score_invalid",)}
 
 
 def only_format_problems(problems: list[str]) -> bool:
@@ -4096,11 +4095,34 @@ def _self_check() -> int:
                 need_format("rf6b", d_, only(comp_resp(d_, supplement_id=f"{d_}-s1"), "review"))
                 frp(d_)
                 expect_invalid("rf6c", d_, only(comp_resp(d_, **kw), "drift_hunt"), tag)
+            # F6b 世代不符「同時」缺 component：身分類先於格式類，直接 INVALID（不得 NEED_FORMAT）
+            d_ = started(command="review+drift_hunt")
+            rd("rf6d", d_, text=comp_resp(d_, dh=ne_dh))
+            col(d_)
+            sup(d_, component="drift_hunt")
+            expect_invalid("rf6e", d_, only(comp_resp(d_, supplement_id="other-s9"), "review"), "supplement_generation_mismatch")
+            # F6c 研究派發遇白名單格式問題照舊 INVALID，不進 NEED_FORMAT
+            d_ = started(command="review+drift_hunt")
+            st_ = load_state(cwd, d_)
+            st_["research_run"] = str(Path(cwd) / ".rsx" / "run" / "rr-selfcheck")  # 絕對路徑：相對路徑會讓 Goal 鎖檔落到呼叫端的工作目錄
+            save_state(cwd, st_)
+            rd("rf6f", d_, text=reply(rq(d_)))
+            out_, code_ = col(d_)
+            assert out_["outcome"] != "NEED_FORMAT" and "format_repair" not in load_state(cwd, d_), out_
+            # F6d 修正回程把頂層 status 改掉（兩個方向）→ INVALID repair_changed_content
+            d_ = started(command="review+drift_hunt")
+            need_format("rf6g", d_, reply(rq(d_)))  # 攤平、頂層 COMPLETE
+            frp(d_)
+            expect_invalid("rf6h", d_, comp_resp(d_, status="NEED_EVIDENCE"), "repair_changed_content")
+            d_ = started(command="review+drift_hunt")
+            need_format("rf6i", d_, reply(rq(d_), status="NEED_EVIDENCE", score=None, evidence_requests=[{"request": "r", "reason": "x"}]))  # 攤平、頂層 NEED_EVIDENCE
+            frp(d_)
+            expect_invalid("rf6j", d_, comp_resp(d_), "repair_changed_content")
             # F7 白名單逐碼歸類：只有明列的才是格式類，ECHO 缺漏、回顯、延續、世代、解析類一律不是
             for code_, want in (("missing:results", True), ("review:missing_component", True), ("drift_hunt:missing_component", True), ("missing_component", False),
-                                ("missing:coverage", True), ("review:missing:report_markdown", True), ("missing:status", True),
-                                ("reviewer_model_missing", True), ("finding_severity_invalid", True), ("review:finding_severity_invalid", True),
-                                ("finding_evidence_lines_invalid", True), ("score_conflicts_critical", True), ("drift_hunt:drift_without_strategic_findings", True),
+                                ("missing:coverage", True), ("review:missing:report_markdown", True), ("missing:status", False), ("review:missing:status", False),
+                                ("reviewer_model_missing", True), ("finding_severity_invalid", False), ("review:finding_severity_invalid", False),
+                                ("finding_evidence_lines_invalid", True), ("score_conflicts_critical", False), ("drift_hunt:drift_without_strategic_findings", True),
                                 ("need_evidence_without_requests", True), ("review:need_evidence_without_requests", True),
                                 ("echo_mismatch:head_sha", False), ("bad_status", False), ("continuation_not_echoed", False), ("independence_not_continued", False),
                                 ("continuation_claimed_without_request", False), ("supplement_generation_mismatch", False), ("supplement_id_not_echoed", False),
@@ -4124,12 +4146,16 @@ def _self_check() -> int:
             rd("rf8b", d_)
             out, _ = col(d_)
             assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True, out
+            # 不合法嚴重度（baseline 不記、無法防降級）、Critical 與高分並存、缺 status 都不給修正：直接 INVALID
             d_ = started()
-            need_format("rf8c", d_, reply(rq(d_), findings=[good_finding(severity="blocker")]))
-            frp(d_)
-            rd("rf8d", d_, findings=[good_finding(severity="Major")])  # 把不合法的嚴重度改成合法值是修正本身，不算改內容
-            out, _ = col(d_)
-            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True, out
+            expect_invalid("rf8c", d_, reply(rq(d_), findings=[good_finding(severity="blocker")]), "finding_severity_invalid")
+            assert not load_state(cwd, d_).get("format_repair")
+            d_ = started()
+            expect_invalid("rf8c2", d_, reply(rq(d_), findings=[good_finding(severity="Critical")], score=8), "score_conflicts_critical")
+            d_ = started(command="review+drift_hunt")
+            o_ = json.loads(comp_resp(d_).split("```json\n")[1].rsplit("\n```", 1)[0])
+            del o_["results"]["review"]["status"]
+            expect_invalid("rf8c3", d_, jtxt(o_), "review:missing:status")
             d_ = started()
             o_ = flat_obj(d_)
             del o_["coverage"]

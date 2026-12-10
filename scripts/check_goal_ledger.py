@@ -2030,6 +2030,7 @@ _SEAT_CAUSE: dict[str, tuple[str, str]] = {
     'TIMEOUT': ("TIMEOUT_LIMIT", "該臂回報 timeout：舊版 --timeout 的總時長上限開火（現行由看門狗記 watchdog_fired）"
                                "——不是沒派，是派了沒在期限內回，查 log 的 phase 與 elapsed_s"),
     'NEED_EVIDENCE': ("NEED_EVIDENCE", "網頁席回 NEED_EVIDENCE：它要更多證據才給結論，這輪不計席"),
+    'NEED_FORMAT': ("NEED_FORMAT", "網頁席回 NEED_FORMAT：回覆格式不合、等主代理 supplement --format-repair 補一次，這輪暫不計席"),
     'ORPHAN': ("ORPHAN_REAP_FAILED", "孤兒行程收不掉，該席的完成狀態不可信"),
 }
 
@@ -2108,6 +2109,8 @@ def _seat_causes(cwd: Path, kind: str, keep, have=frozenset()) -> str:
             # 真實網頁席（chatgpt_seat.py:1549）寫的是 status="need_evidence"；原本只比 outcome，
             # 而三份真實 log 的每一列都沒有 outcome 欄——那 25 列全部掉進兜底句，等於沒這條成因。
             key = 'NEED_EVIDENCE'
+        elif str(st or "").lower() == "need_format":
+            key = 'NEED_FORMAT'
         elif st == "timeout":
             key = 'TIMEOUT'
         elif st == "rate_limit":
@@ -2782,7 +2785,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         # 第一次終驗前**已經**湊齊兩席時才排除——那時終驗後的 review 是 delta 補審，不該推遲錨點（合法返工）。
         # 終驗前沒湊齊兩席時，事後補的那席屬補足結論審查，一律計入錨點，逼它後面再跑一次收尾 drift-hunt，
         # 否則第三關判 0 席。這樣同時擋掉「單席就終驗、事後補一席湊滿兩席、收尾 drift 只等那一席」的縫
-        # （ship 第 2 輪 gemini F-2→C-2：上一版把兩席要求也綁死 anchor_src，把 skills/research-run/SKILL.md:29
+        # （ship 第 2 輪 gemini F-2→C-2：上一版把兩席要求也綁死 anchor_src，把 skills/research-run/SKILL.md「審查與路線關閉」第 4 條終驗
         # 明文的「FAIL 就修完重驗」一起鎖成無法救回的死帳，屬於用誤殺合法返工換一條縫）。
         pre_fc = [r for r in post if fc_cut is None or r[0] < fc_cut]
         n2_pre = len(_seats(pre_fc, lambda t, d: True))
@@ -2799,7 +2802,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
                 _seat_causes(cwd, "review", keep_post, s2))
         # 不另設「結論 review 全派在終驗之後就不算審過」那條（ship 第 2 輪 claude F1）：它和下面
         # 「終驗之後才完成 review 或 drift-hunt」重疊（該條比完成時間，全晚派必然也全晚回），而它唯一的額外
-        # 效果是把 research-run SKILL.md:29 明文的「FAIL 就修完重驗」鎖成救不回來的死帳——第二關缺席一定在
+        # 效果是把 research-run SKILL.md「審查與路線關閉」第 4 條終驗明文的「FAIL 就修完重驗」鎖成救不回來的死帳——第二關缺席一定在
         # 第一次終驗後才被發現，照帳本提示重跑終驗反而永遠 FAIL。晚到那席已被算進錨點（anchor_src 取 post），
         # 後面必須再跑一次收尾 drift-hunt，縫沒有開。
         anchor = max((r[1] for r in anchor_src), default=None)  # 完成時間，不是派出時間（D7）
@@ -3314,7 +3317,7 @@ def _scan_owner_effects(run: Path, cwd: Path, run_id: str, allowed: frozenset | 
                         continue
                     dispatch_id, status = row.get("dispatch_id"), row.get("status")
                     if dispatch_id and dispatch_id not in allowed and dispatch_id not in gone:
-                        if status in {"dispatch_start", "pending", "need_evidence"}:
+                        if status in {"dispatch_start", "pending", "need_evidence", "need_format"}:
                             unsettled[dispatch_id] = {"owner_log": path.name, "status": status}
                         else:
                             unsettled.pop(dispatch_id, None)
@@ -5371,7 +5374,7 @@ def _self_check_body() -> int:
             assert code_of(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini", "--model", "m-x",
                            str(cwd / "nope.md")]) == 2  # 補位檔不存在
             dispatch([("review", "codex"), ("review", "gemini"), ("drift_hunt", "codex"), ("drift_hunt", "gemini")])
-            # 文件（skills/research-run/SKILL.md:47）教的是 `--kind review|drift|muse`，四個 choices 全部都要能登記
+            # 文件（skills/research-run/references/ledger-ops.md 的 --kind 說明）教的是 `--kind review|drift|muse`，四個 choices 全部都要能登記
             # （寫進帳檔歸一成 drift）：漏一個鍵就是未捕獲 KeyError，見 KINDS 上方的註解與 gemini C-1。
             assert code_of(["fallback", "--run", str(run), "--kind", "drift", "--seat", "gemini", "--model", "m-x",
                             "--label", "補位備忘", str(rep)]) == 0
@@ -7933,6 +7936,10 @@ def _self_check_body() -> int:
             ("timeout 要自成一句，不得借用看門狗那句（兩者是不同的列）", causes6[6])
         assert "NEED_EVIDENCE" in causes6[7], \
             ("真實 status=need_evidence（無 outcome 欄）必須講得出「要更多證據」", causes6[7])
+        r_nf = row("codex", "drift_hunt", 6)
+        r_nf["status"] = "need_format"
+        runNF, cwdNF, _cNF = case48("f-need_format", rows=both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5) + [r_nf])
+        assert "NEED_FORMAT" in _seat_causes(cwdNF, "drift", lambda t, d: True), "status=need_format 要講得出「等格式修正」、不得掉進兜底句"
         # 反向對照：真實存在、但刻意不映射的狀態要照原值走兜底，不得被近似成因吞掉
         rwsU = both("muse", 0.5) + both("review", 1) + both("drift_hunt", 1.3) + both("review", 5) \
             + [dict(row("codex", "drift_hunt", 6), status="snapshot_coverage_incomplete")]

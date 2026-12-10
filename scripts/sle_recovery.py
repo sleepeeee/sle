@@ -324,7 +324,7 @@ def classify(row):
         return "REPLACEABLE" if status == "INVALID" else "LOCAL_UNRECOVERABLE"
     if status in {"RETRY_LATER", "COOLDOWN", "RATE_LIMITED", "RATE_LIMIT"}:
         return "TRANSIENT"
-    if status in {"NEED_EVIDENCE", "PENDING"}:
+    if status in {"NEED_EVIDENCE", "NEED_FORMAT", "PENDING"}:
         return "TRANSIENT"
     if status == "DISPATCH_START":
         return "TRANSIENT"
@@ -390,7 +390,7 @@ def web_status_next(status_doc, dispatch_id, cwd, policy_digest, input_digest, r
         return {"status": "UNKNOWN", "reason": "Web dispatch missing or ambiguous"}
     row = matches[0]
     state = str(row.get("state") or "")
-    if state in {"pending", "need_evidence"}:
+    if state in {"pending", "need_evidence", "need_format"}:
         return {"status": "IN_PROGRESS", "observed_state": state, "deadline_left_s": row.get("deadline_left_s")}
     finished = state.startswith("finished:")
     if state != "unsettled" and not finished:
@@ -927,7 +927,7 @@ def collected_result(proc, dispatch_id):
         return "HUMAN_ACK_REQUIRED", {"owner_outcome": outcome, "result": doc}
     if outcome == "RESULT_LOST":
         return "LOCAL_UNRECOVERABLE", {"owner_outcome": outcome, "result": doc}
-    if outcome not in {"COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}:
+    if outcome not in {"COMPLETE", "NEED_EVIDENCE", "NEED_FORMAT", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}:
         return "OWNER_FAILED", {"owner_outcome": outcome or "missing", "result": doc}
     return "DONE", {"owner_outcome": outcome, "result": doc}
 
@@ -948,7 +948,7 @@ def saved_web_result(cwd: Path, dispatch_id: str, provider: str):
         final = state.get("cross_final")
     if (final.get("dispatch_id") not in {None, dispatch_id}
             or str(final.get("outcome") or "").upper() not in {
-            "COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}):
+            "COMPLETE", "NEED_EVIDENCE", "NEED_FORMAT", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}):
         return None
     expected_hash = final.get("reply_sha256") or state.get("reply_sha256")
     saved_file = final.get("reply_file") or state.get("reply_file")
@@ -1749,6 +1749,7 @@ def self_check():
     assert classify(row) == "REPLACEABLE"
     assert classify({"status": "RETRY_LATER"}) == "TRANSIENT"
     assert classify({"status": "need_evidence"}) == "TRANSIENT"
+    assert classify({"status": "need_format"}) == "TRANSIENT", "NEED_FORMAT 是非終態（主代理要 supplement --format-repair）"
     assert classify({"status": "rate_limit"}) == "TRANSIENT"
     assert classify({"status": "transport_fail"}) == "RETRYABLE"
     assert classify({"status": "orphan_reap_failed"}) == "HARD_BLOCK"

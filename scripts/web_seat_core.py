@@ -835,7 +835,7 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
                 with lock(cwd, path.stem) as acquired:
                     if acquired:
                         send, finished = "not_sent", {"status": "not_sent"}
-            label = (f"finished:{finished['status']}" if finished else "need_evidence" if state["awaiting"] == "evidence" else "pending")
+            label = (f"finished:{finished['status']}" if finished else "need_evidence" if state["awaiting"] == "evidence" else "need_format" if state["awaiting"] == "format" else "pending")
             settlement_pending = bool(state.get("log_pending") or state.get("ack_pending"))
             if settlement_pending:
                 label = "unsettled"
@@ -844,7 +844,8 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
                          "replay_available": settlement_pending,
                          "settlement_pending": settlement_pending,
                          "terminal_outcome": ((state.get("final") or {}).get("outcome") if finished else
-                                              "NEED_EVIDENCE" if settlement_pending and state.get("awaiting") == "evidence" else None),
+                                              "NEED_EVIDENCE" if settlement_pending and state.get("awaiting") == "evidence" else
+                                              "NEED_FORMAT" if settlement_pending and state.get("awaiting") == "format" else None),
                          "continues": state.get("continues"), "read_stats": state["read_stats"], "started": state["started"],
                          "deadline_left_s": round(state["deadline"] - clock())})
         except Exception as exc:
@@ -992,6 +993,12 @@ def self_check() -> None:
         assert len(rows) == 1 and rows[0]["state"] == "unsettled" and rows[0]["replay_available"] \
                and rows[0]["settlement_pending"] and rows[0]["terminal_outcome"] == "NEED_EVIDENCE", rows
         assert open_ids == ["evidence-0001"], "NEED_EVIDENCE with pending acknowledgement remains open until owner settlement"
+        format_state = {**evidence_state, "request": {"command": "review", "dispatch_id": "format-0001"}, "awaiting": "format",
+                        "last_need": {"outcome": "NEED_FORMAT"}, "log_pending": None, "ack_pending": None}
+        (shared_dir / "format-0001.json").write_text(json.dumps(format_state), encoding="utf-8")
+        rows, _ = status_rows(cwd, load=lambda *_: format_state, send_state=lambda s: s.get("send_state"),
+                              lock=lambda *_: None, expected_seat="chatgpt")
+        assert any(r["dispatch_id"] == "format-0001" and r["state"] == "need_format" for r in rows), ("awaiting=format 要顯示 need_format、不是 pending", rows)
         state = {"provider": "chatgpt", "request": {"command": "review", "change": "c", "round": 1, "dispatch_id": "seat-0002"}}
         def save(root: Path, value: dict) -> None:
             path = root / "state.json"

@@ -765,7 +765,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     fr = state.get("format_repair")
     if state.get("awaiting") == "format" and isinstance(state.get("final"), dict):  # 修正訊息還沒送：瀏覽器不會有新回覆，直接重述 NEED_FORMAT
         return {**state["final"], "recovered": True}, 0
-    repairing = bool(fr and fr.get("used") == 1 and state.get("awaiting") == "reply")  # 這一則是格式修正的回程
+    repairing = bool(fr and fr.get("used") == 1 and not fr.get("collected") and state.get("awaiting") == "reply")  # 這一則是格式修正的回程（收過一次就不再是：之後的一般補證回程不得沿用修正代號）
     wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
     result = _run_ego("collect", dispatch_id=did, supplement_id=fr["fid"] if repairing else state.get("supplement_id"), conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", wait_ms=wait_s*1000,
@@ -807,6 +807,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     reply_hash = _persist_raw_reply(cwd, state, text, attributable)
     if not attributable and (held := _hold_unattributable(cwd, state, did, problem, late)):
         return held
+    if repairing:
+        fr["collected"] = True  # 修正回程已收；後續存檔落地（NEED_EVIDENCE／INVALID／終態都會 _save）
     sid = state.get("supplement_id")
     if sid and attributable:
         # 傳輸身分（含本世代補證 ID）與報告資格分開：身分相符＝送達收據，即使報告之後因格式被判 INVALID。
@@ -1448,7 +1450,7 @@ def _self_check():
             rows = [json.loads(line) for line in (_cdir(root)/f"log.{SEAT}.jsonl").read_text(encoding="utf-8").splitlines()]
             assert [row["status"] for row in rows] == ["dispatch_start","ok"], rows
             # --- 格式容錯（design 決策 6）：身分先驗、白名單、一次修正、baseline、NEED_FORMAT ---
-            for code_, want in (("analysis_missing", True), ("findings_missing", True), ("finding_severity_invalid", True), ("evidence_requests_missing", True),
+            for code_, want in (("analysis_missing", True), ("findings_missing", True), ("finding_severity_invalid", False), ("evidence_requests_missing", True),
                                 ("identity_mismatch", False), ("missing_or_duplicate_gemini_report", False), ("report_too_short", False), ("coverage_missing", False),
                                 ("review_score_invalid", False), ("invalid_status", False), ("evidence_reference_invalid", False), ("repair_changed_content", False),
                                 ("format_repair_id_not_echoed", False), ("reply_too_large", False)):
@@ -1532,22 +1534,39 @@ def _self_check():
                     gscript["reply"] = greply(d2, limitations=[f"{d2}-f1"])
                 out, code = gcol(d2)
                 assert out["outcome"] == "INVALID" and code == 3 and tag in out["reason"] and not out.get("format_repaired"), (label, out)
-            # G3 baseline 有 finding 數：不合法嚴重度改成合法值不算改內容，多一條 finding 才算
+            # G3 baseline 有 finding 數：修正多一條 finding 算改內容；不合法嚴重度不給修正（baseline 防不了降級），直接 INVALID
             d3 = mk("gemini-fmt-000003")
-            gscript["reply"] = greply(d3, findings=[fnd("blocker")])
+            gscript["reply"] = greply(d3, status="NEED_EVIDENCE", evidence_requests=[], findings=[fnd()])
             out, _ = gcol(d3)
-            assert out["format_problems"] == ["finding_severity_invalid"] and _load(root, d3)["format_repair"]["baseline"]["top"]["findings"] == 1, out
+            assert out["format_problems"] == ["evidence_requests_missing"] and _load(root, d3)["format_repair"]["baseline"]["top"]["findings"] == 1, out
             gfix(d3)
-            gscript["reply"] = greply(d3, fid=f"{d3}-f1", findings=[fnd("Major"), fnd("Minor", "t2")])
+            gscript["reply"] = greply(d3, fid=f"{d3}-f1", status="NEED_EVIDENCE", evidence_requests=["提供 council.md"], findings=[fnd(), fnd("Minor", "t2")])
             out, _ = gcol(d3)
             assert out["outcome"] == "INVALID" and "repair_changed_content" in out["reason"], out
             d3 = mk("gemini-fmt-000033")
             gscript["reply"] = greply(d3, findings=[fnd("blocker")])
+            out, _ = gcol(d3)
+            assert out["outcome"] == "INVALID" and "finding_severity_invalid" in out["reason"] and not _load(root, d3).get("format_repair"), out
+            # G3b 修正回程把 status 從 COMPLETE 改 NEED_EVIDENCE → INVALID repair_changed_content
+            d3 = mk("gemini-fmt-000034")
+            gscript["reply"] = greply(d3, drop=("findings",))
             gcol(d3)
             gfix(d3)
-            gscript["reply"] = greply(d3, fid=f"{d3}-f1", findings=[fnd("Major")])
+            gscript["reply"] = greply(d3, fid=f"{d3}-f1", status="NEED_EVIDENCE", evidence_requests=["提供 council.md"])
             out, _ = gcol(d3)
-            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True, out
+            assert out["outcome"] == "INVALID" and "repair_changed_content" in out["reason"], out
+            # G3c（M-1）修正回程本身是 NEED_EVIDENCE：之後一般補證的回程不得再被當成修正回程（否則永遠 PENDING）
+            d3 = mk("gemini-fmt-000035")
+            gscript["reply"] = greply(d3, status="NEED_EVIDENCE", evidence_requests=[], findings=[fnd()])
+            gcol(d3)
+            gfix(d3)
+            gscript["reply"] = greply(d3, fid=f"{d3}-f1", status="NEED_EVIDENCE", evidence_requests=["提供 council.md"], findings=[fnd()])
+            out, _ = gcol(d3)
+            assert out["outcome"] == "NEED_EVIDENCE" and out["format_repaired"] is True and _load(root, d3)["format_repair"]["collected"], out
+            sid3 = _supplement(argparse.Namespace(cwd=str(root), dispatch_id=d3, evidence_file=str(evidence), attach=[], timeout_min=1))[0]["supplement_id"]
+            gscript["reply"] = greply(d3, sid=sid3)
+            out, _ = gcol(d3)
+            assert out["outcome"] == "COMPLETE" and out.get("supplement_id") == sid3, out
             # G4 身分不過、非白名單問題一律直接 INVALID，不留格式修正狀態
             d4 = mk("gemini-fmt-000004")
             gscript["reply"] = greply(d4, drop=("findings",)).replace(d4, "gemini-other-000099")

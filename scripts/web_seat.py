@@ -62,7 +62,8 @@ def _ready(script: Path) -> bool:
 
 
 def new_dispatch_id(command: str | None) -> str:
-    """與 chatgpt_seat._prep 同一規則：合併派發 review-drift-<12 hex>，否則 <command>-<12 hex>。"""
+    """與 chatgpt_seat._prep 同一規則：合併派發 review-drift-<12 hex>，否則 <command>-<12 hex>。
+    Gemini 原本自產 gemini-<12 hex>；經閘門統一用 command 前綴（gemini_web_seat 的 DID 只驗 [A-Za-z0-9_.-]{8,64}，兩種都收）。"""
     cmd = (command or "").strip().replace("-", "_")
     return f"{'review-drift' if cmd == 'review+drift_hunt' else (cmd or 'dispatch')}-{uuid.uuid4().hex[:12]}"
 
@@ -197,8 +198,11 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                                                         resource_observation=_resources, run_id=o.policy_run_id,
                                                         cwd=d.cwd)
                 if not why and seat in sle_policy.WEB_PROVIDERS and not research_run:  # 輪數上限（研究走 direct_seat，已在那裡記過一次）與 CLI 同一套（同 change、同實質階段、每席每輪有界）
+                    resolved: dict = {}
                     why = sle_policy.check_round_budget(pol, d.cwd, o.policy_stage, d.change, d.round, seat, d.command or "",
-                                                     admitted=admitted)
+                                                     admitted=admitted, resolved=resolved)
+                    if not why and d.round is None and "round" in resolved:  # adapter 預設第 1 輪：閘門解析出的輪號要明確傳下去，log 才與輪數帳一致
+                        rest = [*rest, "--round", str(resolved["round"])]
             except sle_policy.PolicyError as e:
                 why = f"政策無法解析：{e}"
         if why:
@@ -347,6 +351,12 @@ def _self_check() -> int:
                 chatgpt_seat.main = fake_main("intent", 3)
                 rc, seen, out = go("chatgpt", *rnd2, "--dispatch-id", "intent-state-001")
                 assert eff() == 4, f"intent 照計：{eff()}"
+                # 輪號回顯：帳上第 2 輪、未帶 --round，adapter 收到的必須是 2（否則 adapter 預設第 1 輪、log 與輪數帳不一致）
+                sle_policy.check_round_budget(sle_policy.resolve(t)["policy"], t, "plan", "c-rnd", 2, "chatgpt", "review")
+                got_argv: list = []
+                chatgpt_seat.main = lambda argv: got_argv.append(list(argv)) or 0
+                rc, seen, out = go("chatgpt", "--policy-stage", "plan", "--change", "c-rnd", "--dispatch-id", "round-echo-001", stage="plan")
+                assert rc == 0 and got_argv and got_argv[0][got_argv[0].index("--round") + 1] == "2", f"未帶 --round 時要傳解析後的輪號：{rc} {got_argv}"
             finally:
                 chatgpt_seat.main = saved_main
             assert not_sent(t, "chatgpt", "none-such-0001", 4, "{}", existed_before=True) is False, "重用舊 dispatch_id：派發前已有狀態檔就不作廢"

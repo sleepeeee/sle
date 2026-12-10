@@ -78,11 +78,14 @@ def _round_gate(a, project: Path) -> list:
     import sle_policy
     unit = a.run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")  # 同一 run 多題各自計輪時用 --unit 分開
     admitted: list = []
+    resolved: dict = {}
     why = sle_policy.check_round_budget(sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage],
                                         unit, getattr(a, "round", None), a.profile, {"drift": "drift_hunt"}.get(a.kind, a.kind),
-                                        admitted=admitted)
+                                        admitted=admitted, resolved=resolved)
     if why:
         raise SystemExit(str(why))
+    if "round" in resolved:
+        a.round = resolved["round"]  # 閘門解析後的輪號回填：下游（--round 傳給 adapter）與輪數帳同一個數
     return admitted
 
 
@@ -489,8 +492,9 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
         drift_inventory.read_metadata(a.inventory_file.resolve())
         a.evidence = [*a.evidence, a.inventory_file]
     result = preflight(a, probe=probe, extra_prompt="\n".join((a.mission, a.task, a.focus)))
-    admitted = _round_gate(a, a.cwd.resolve()) or []
     stage = result["policy_stage"]
+    _verify_snapshots(a.run, a._evidence_snapshots)
+    admitted = _round_gate(a, a.cwd.resolve()) or []  # 驗證都過、呼叫 provider 前才記 admission（與 run 一致）；閘門回填 a.round，args 在此之後組
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
             "--change", a.run.name, *(("--round", str(a.round)) if getattr(a, "round", None) is not None else ()),
@@ -504,7 +508,6 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
         sealed = next(row["object_path"] for row in a._evidence_snapshots if row.get("source_path") == str(a.inventory_file.resolve()))
         args.append(f"--inventory-file={sealed}")
     args.extend(["--attach", *(p for p in a._transport_evidence if p != sealed)])
-    _verify_snapshots(a.run, a._evidence_snapshots)
     call = (lambda: int(dispatch(args))) if dispatch is not None else (
         lambda: int(web_seat.main(args, research_run=str(a.run.resolve()), ledger_anchor=result.get("ledger_anchor"))))
     if not admitted:
@@ -726,9 +729,9 @@ def from_host_agent(a) -> dict:
         raise SystemExit(f"{a.profile} 不是宿主子代理 profile")
     import kb_index
     agent_type = (a.agent_type or "").strip().lower()
-    if not agent_type or agent_type == "fork" or agent_type in kb_index.WORK_AGENTS:
+    if not agent_type or agent_type == "fork" or agent_type.startswith("sle:") or agent_type in kb_index.WORK_AGENTS:
         raise SystemExit(f"--agent-type {a.agent_type!r} 不可當審查席：正式審查席必須是全新 context 的評估型代理（例如 verifier、general-purpose），"
-                         "不得 fork、不得用會注入知識的工作代理")
+                         "不得 fork、不得用會注入知識的工作代理、不得用 sle: 原生角色（回程只是線索、不計席）")
     a.dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     if not a.agent_id.strip() or PLACEHOLDER_MODEL.search(a.model or ""):
         raise SystemExit("agent id 與 model 必須是 Agent 工具回報的實際值（不可空白或占位）")
@@ -1368,6 +1371,31 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                 assert _effective_rounds(project) == n1, "web-dispatch 冷卻未送出後有效次數不得增加"
                 assert web_dispatch(P(web_args), probe=lambda _p: (True, "x"), dispatch=unavailable) == 3
                 assert _effective_rounds(project) == n1 + 1, "狀態檔不存在且結果不是送出前那幾種：照計"
+                # M-2：快照驗證失敗（還沒呼叫 provider）不佔額度
+                n2 = _effective_rounds(project)
+                real_verify = globals()["_verify_snapshots"]
+                globals()["_verify_snapshots"] = lambda *a_, **k_: (_ for _ in ()).throw(SystemExit("快照驗證失敗（模擬）"))
+                try:
+                    for _ in range(3):
+                        try:
+                            web_dispatch(P([*web_args[:-1], "void-snap"]), probe=lambda _p: (True, "x"), dispatch=cooldown)
+                            raise AssertionError("快照驗證失敗必須拒絕")
+                        except SystemExit as exc:
+                            assert "快照驗證失敗" in str(exc), exc
+                finally:
+                    globals()["_verify_snapshots"] = real_verify
+                assert _effective_rounds(project) == n2, "web-dispatch 快照驗證失敗後有效次數不得增加"
+                # 輪號回顯：帳上第 2 輪、未帶 --round，傳給 adapter 的必須是 2
+                import sle_policy as _sp
+                _sp.check_round_budget(_sp.resolve(project)["policy"], project, "plan", P(web_args).run.name + "/void-rnd", 2, "chatgpt-web", "review")
+                seen_args: list = []
+
+                def capture(args_):
+                    seen_args.append(list(args_))
+                    print(json.dumps({"outcome": "SENT"}))
+                    return 0
+                web_dispatch(P([*web_args[:-1], "void-rnd"]), probe=lambda _p: (True, "x"), dispatch=capture)
+                assert seen_args and seen_args[0][seen_args[0].index("--round") + 1] == "2", ("adapter 要收到解析後的輪號", seen_args)
             finally:
                 sle_policy.resolve = real_resolve
         # 報告自稱 resolved 不算解決（R12-B1）；本工具自己附的指令行被前一席復述，不算曝光（R12-B2）
@@ -2003,7 +2031,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         except SystemExit:
             pass
         # --agent-type：空值、fork（含空白大小寫）、工作代理拒絕，verifier 放行（base_args 已帶 verifier 且成功過）
-        for bad_type in (" Fork ", "executor", "", "  ", "Scout"):
+        for bad_type in (" Fork ", "executor", "", "  ", "Scout", "sle:prior-art", " SLE:falsifier "):
             try:
                 from_host_agent(P([*base_args, "--agent-type", bad_type, "--agent-id", "a5", "--model", "claude-x"]))
                 raise AssertionError(f"--agent-type {bad_type!r} 必須拒絕")

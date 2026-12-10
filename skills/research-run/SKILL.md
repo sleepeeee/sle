@@ -26,7 +26,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
 
 ## 審查與路線關閉
 
-1. **主張被依賴前先過 review。** 會被後續工作或他題依賴的主張，先跑 `/sle:review`，所有要求席位 `PROCEED` 且無未處置 blocking finding 才可用。`USER_FOCUS` 寫明審的是科研主張：量綱與邊界、機制到觀測量的映射、樣品 identity 與獨立 n、不確定度與統計規則、確認性資格、負控制資格、競爭假設有沒有被公平檢驗；要求審查者實讀原始證據。沒帶這些的 `PROCEED` 不能放行科研結論。主代理每席至少抽 1 條 finding，親自 `grep -n` 回原文。
+1. **主張被依賴前先過 review。** 會被後續工作或他題依賴的主張，先跑 `/sle:review`，所有要求席位 `PROCEED` 且無未處置 blocking finding 才可用。`USER_FOCUS` 寫明審的是科研主張：量綱與邊界、機制到觀測量的映射、樣品 identity 與獨立 n、不確定度與統計規則、確認性資格、負控制資格、競爭假設有沒有被公平檢驗；要求審查者實讀原始證據。沒帶這些的 `PROCEED` 不能放行科研結論。主代理每席至少抽 1 條 finding，親自 `grep -n` 回原文；finding 的實證分類依目標專案的審查判別紀錄（有就讀，沒有就以原文為準）。
 2. **三關，每關做完才往下。** 「題目原文＋各關已用輪數」寫進 log 固定位置，開題先讀；一輪同時審幾題就各題都記一輪；拆子題、改名、重開 invocation 都不重置（範圍型題命題不同的子題各自計）。
 
    | 關 | 時點 | muse | review | drift-hunt |
@@ -40,7 +40,7 @@ description: 執行 research-goal 的研究時載入——SLE 路由、審查輪
    - 逐條回覆表 `<run>/dispositions.md`：每條 finding 一行，寫來源席位與輪次、題號、採納或否決、改在哪（file:line）或否決理由。
    - muse 只給角度、不放行；帶本 run 的 `--change` 時算在當前階段的輪裡。輪數用完後 muse 只當線索，不得據以改定稿結論。
    - 一臂掛掉**一定要**照 [council.md](../about/references/council.md) 處置並登記，不能只剩單臂就往下（額度牆不原樣重跑，其他失敗走降級階梯）。
-3. **輪數用完。** 不再開輪。已審過但未收斂的結果寫進已知風險，以 exploratory 結論收尾（verdict 照結果方向填，exploratory 是資格標籤）。之後才開始的新路線可以做，但只算未審探索：寫進 work log、標 exploratory（未審），不算結論、不輸出結果區塊、不被他題依賴、不得改在他題名下重新送審；跑完以「無審查額度、無法放行」關閉。這條防的是燒完額度換免審交卷。審查臂常報 Critical，「零 Critical」不是停止條件；收斂由主代理逐條判「新的、成立的、會改結論的」。
+3. **輪數用完。** 不再開輪。已審過但未收斂的結果寫進已知風險，以 exploratory 結論收尾（verdict 照結果方向填，exploratory 是資格標籤）。之後才開始的新路線可以做，但只算未審探索：寫進 work log、標 exploratory（未審），不算結論、不輸出結果區塊、不被他題依賴、不得改在他題名下重新送審；跑完以「無審查額度、無法放行」關閉，該題保持未完成（範圍型題以子題為單位）。這條防的是燒完額度換免審交卷。審查臂常報 Critical，「零 Critical」不是停止條件；收斂由主代理逐條判「新的、成立的、會改結論的」。
 4. **終驗**（第三關最後一步）。收尾 drift-hunt 處置完後，派一個沒寫過結論的全新 context 子代理（優先 `verifier`，不得用 fork），給它逐條回覆表、交付檔與原始輸出路徑，要它：①逐條確認採納的 finding 真的照寫的改了；②逐條拿交付檔數字對原始輸出；③列出外部臂沒審過的新宣稱；④對照 run log 自報輪數與 `council/log.*.jsonl` 事件數，對不上寫「無法驗證」。終驗只登記不判定，不算一輪。FAIL 就修完重驗，**最多重驗一次**；仍 FAIL 就把對不上的項目寫進 `<run>/known-risks.md`、相關主張不算確認性，照常收尾。有沒審過的新宣稱，刪出交付檔、移到 work log 標未審後再終驗，不另開審查輪。登記 PASS 後交付檔不再改，之後的發現只寫 `known-risks.md`。登記命令與之後的漂移檢查見 [ledger-ops.md](references/ledger-ops.md)。
 5. **正式資格失效就關閉這條正式路線。** 觸發（任一）：第一關輪數用完仍有 blocking finding 沒被之後的合格席重審；`freeze` 被拒，且 `pre-freeze`／`gap-plan` 顯示剩餘輪數內補不齊（`RECOVERABLE` 這類可修缺口先照 `next_legal_operations` 修，不算失效）；需要的席位走完降級階梯仍湊不齊。關閉時把 `gap-plan` 與理由寫進 work log，當下 `check --save` 存 `check-NN.txt`；之後不再派這條路線的第二、三關與終驗，它的 LEDGER FAIL 是預期的，收尾貼這份檔。已產出的結果拿不到 confirmatory 資格。MUST NOT 換名、重開相同命題、事後凍結或補造紀錄取得資格。v2 帳要在同一 goal 開下一批，照 [direct-seat-v2.md](references/direct-seat-v2.md) 的 `close-incomplete`／`successor-admit`；拿不到收據就不硬試，範圍型題直接交付、該題記受阻。
 6. **審查帳用工具蓋章。** `check_goal_ledger.py` 只讀 council log 與自己的凍結紀錄，接收者自己寫的字不算。席位只認 council.py／direct seat 的 muse／review／drift-hunt；Scout 與原生角色（prior-art、lit-scout、falsifier、knowledge）的回程是線索，不計席。登記、凍結、補位、查帳前讀 [ledger-ops.md](references/ledger-ops.md)；v2 帳的子代理與 Web 席見 [direct-seat-v2.md](references/direct-seat-v2.md)。已關閉的路線不必單獨送審。

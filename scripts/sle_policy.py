@@ -1175,7 +1175,7 @@ def void_round_admission(cwd, ids) -> bool:
 
 def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, round_no: int | None,
                        seat: str, command: str, *, grants_dir: Path | None = None,
-                       admitted: list | None = None) -> str | None:
+                       admitted: list | None = None, resolved: dict | None = None) -> str | None:
     """審查輪數的程式上限（每個入口派發前呼叫；通過就記一筆 admission，id 放進 admitted）。
 
     登記是送出前的最後一關：登記之後確定沒送出（參數錯、冷卻、預約失敗）的派發，入口必須用
@@ -1184,7 +1184,8 @@ def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, ro
     CLI_RETRY_LIMIT 次，輪號不得超過 round_cap。輪號單向推進：帳上已有該階段紀錄時只能是目前輪
     （最大輪號）或下一輪；未帶輪號就當目前輪（沒紀錄則第 1 輪）。帳上已有 ship 就不能再以 plan 派。
     review／drift_hunt／muse 帶已有紀錄的 change 時：帳上有 ship 就算 ship，否則算 plan。
-    沒帶 change 的 review／drift_hunt／muse 不受管（模型遵守範圍，見 policy.md）。"""
+    沒帶 change 的 review／drift_hunt／muse 不受管（模型遵守範圍，見 policy.md）。
+    resolved 不為 None 時，通過後寫入 resolved["round"]＝實際採用的輪號，入口要原樣傳給 adapter／寫進紀錄。"""
     st = norm_command(stage or "")
     if st not in ROUND_PHASES and not change:
         return None
@@ -1205,6 +1206,8 @@ def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, ro
             return Denial(f"輪數帳有非物件列，不派實質審查；修好或移走壞行再派：{path}", "pause")
         if any(not isinstance(r.get(f), (str, int, type(None))) for r in rows for f in ("change", "phase", "round", "seat", "command")):
             return Denial(f"輪數帳有型別錯誤的欄位，不派實質審查；修好或移走壞行再派：{path}", "pause")
+        if any(not isinstance(r.get("id"), (str, type(None))) for r in rows):
+            return Denial(f"輪數帳有型別錯誤的 id，不派實質審查；修好或移走壞行再派：{path}", "pause")
         mine = [r for r in rows if _unit_key(r.get("change")) == key and r.get("id") not in voided]
         phases = {r.get("phase") for r in mine}
         if st in ROUND_PHASES:
@@ -1241,6 +1244,8 @@ def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, ro
             if n >= CLI_RETRY_LIMIT:
                 return Denial(f"[ROUND-CAP] {change} {phase} 第 {round_no} 輪 {seat}:{cmd} 已派 {n} 次"
                               f"（上限 {CLI_RETRY_LIMIT}，含重試）；改派其他席或進處置收尾", "exhausted")
+        if resolved is not None:
+            resolved["round"] = round_no
         now = datetime.now(timezone.utc).isoformat()
         with path.open("a", encoding="utf-8", newline="\n") as fh:
             for cmd in parts:
@@ -1502,6 +1507,16 @@ def self_check() -> int:
         assert getattr(rb("plan", "x", 1), "kind", None) == "pause", "欄位型別錯 fail-closed、不崩潰"
         (proj / ROUND_LEDGER).write_text("null\n", encoding="utf-8")
         assert getattr(rb("plan", "c3", 1), "kind", None) == "pause", "非物件列 fail-closed、不崩潰"
+        for bad_id in (["a"], {"a": 1}, 7):
+            (proj / ROUND_LEDGER).write_text(json.dumps({"change": "x", "phase": "plan", "round": 1, "seat": "codex", "command": "review", "id": bad_id}) + "\n", encoding="utf-8")
+            assert getattr(rb("plan", "x", 1), "kind", None) == "pause", ("id 型別錯 fail-closed、不崩潰", bad_id)
+        (proj / ROUND_LEDGER).unlink()
+        # resolved：未帶輪號時回報實際採用的輪號（帳上第 2 輪 → 2；帳空 → 1）
+        got = {}
+        assert check_round_budget(P, proj, "plan", "rz", None, "codex", "review", grants_dir=gd, resolved=got) is None and got["round"] == 1
+        assert check_round_budget(P, proj, "plan", "rz", 2, "codex", "review", grants_dir=gd) is None
+        got = {}
+        assert check_round_budget(P, proj, "plan", "rz", None, "gemini", "review", grants_dir=gd, resolved=got) is None and got["round"] == 2
         (proj / ROUND_LEDGER).unlink()
         # 0b 作廢沒送出的登記；帳空時的輪號；型別怪異列
         ids = []

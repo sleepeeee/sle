@@ -564,7 +564,7 @@ def ensure(root: Path | str, force: bool = False) -> str:
     root = Path(root)
     stamp = root / RUN / "ignore-unverified"
     try:
-        if time.time() - stamp.stat().st_mtime < 60:
+        if 0 <= time.time() - stamp.stat().st_mtime < 60:  # 戳記在未來（時鐘回撥、同步搬機）不算冷卻
             return "unverified"
     except OSError:
         pass
@@ -974,6 +974,7 @@ def _self_check() -> int:
 
 
 def _self_check_unverified(td: Path, t) -> None:
+    t("KB_FORMAT＝4：0.9.732 升版強制重建一次，清掉舊版失敗開放可能收進的列", KB_FORMAT == 4)
     """gitignore 無法核實時失敗關閉：用假 subprocess.run 模擬逾時、git 起不來、git 壞掉。"""
     def mk(path: Path) -> Path:
         (path / ".rsx" / "findings").mkdir(parents=True)
@@ -1022,8 +1023,8 @@ def _self_check_unverified(td: Path, t) -> None:
         finally:
             subprocess.run = real_run
         t("冷卻 60 秒內第二次 ensure 不呼叫 subprocess", res == "unverified" and calls == [])
-        os.utime(stamp, (time.time() - 120,) * 2)
-        t("冷卻過後 git 恢復：重建、私有檔不收、戳記清掉",
+        os.utime(stamp, (time.time() + 3.2e7,) * 2)
+        t("戳記在未來（時鐘回撥）不算冷卻；git 恢復：重建、私有檔不收、戳記清掉",
           ensure(pg) in ("built", "fresh") and "private_new" not in (pg / OUT["assets"]).read_text(encoding="utf-8") and not stamp.exists())
         # 逐檔部分 128、部分 1：只排除 128 的
         subprocess.run = fake("partial", calls)
@@ -1073,7 +1074,11 @@ def main(argv=None) -> int:
         print("找不到 .rsx/sle.lock（不是 SLE 專案）", file=sys.stderr)
         return 2
     if a.cmd == "build":
-        print(ensure(root, force=a.force))
+        res = ensure(root, force=a.force)
+        print(res)
+        if res == "unverified":
+            print("gitignore 無法核實（git 逾時、起不來或整個出錯），目錄未重建；60 秒冷卻內 --force 也不會重跑 git", file=sys.stderr)
+            return 3
         return 0
     if a.cmd == "check":
         stale = check(root)

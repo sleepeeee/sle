@@ -61,6 +61,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
     - 主代理直接開、沒經 `direct_seat.py from-host-agent` 登記的原生子代理。
     - 網頁席 `supplement` 的 `cross_review`（讓席位讀他席意見再評估）不經閘門。
     - 作廢會讓目前輪號退回；並行時另一個派發可能在作廢前被較高的目前輪號擋下，重試即可。
+    - 知識目錄的 gitignore 過濾在 git 工作樹內查不到答案時改為不重建、不提示（失敗關閉）；宿主 hook 環境 PATH 沒有 git 就會一直靜默，程式擋不到、只靠 `kb_index.py check` 的說明。
     - 帳上還沒紀錄時第一次就填錯輪號（例如新工作直接填 3），之後只能停在那輪或往下，第 1、2 輪回不去；stderr 有警示。
     - 手簽檔的守門 hook（`pre_tool_use_qualification_guard`）只在 Claude Code 實測；Codex 指向同一份但未實測；AGY／Gemini 沒掛。任何宿主都擋不住 shell 重定向偽造，所以手簽檔防的是誤操作，不是蓄意偽造。
     - `--cwd` 指到沒有 `.rsx`／`openspec` 的目錄時，專案根會往上找到祖先，帳記到那裡。
