@@ -970,7 +970,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
                            else "pause-no-eligible-resource")
         # 沒有任何已啟用的異質席位（單一訂閱使用者）：保底是同源獨立子代理，如實標「同源、非異質」；子代理能力明確不可用才維持暫停
-        if not peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
+        web_peers = [p for p in WEB_PROVIDERS if c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
+        if not peers and not web_peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
             dispatch_status = "subagent-only"
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
@@ -1353,7 +1354,7 @@ def git_check(pol: dict, action: str, gates_passed: bool = False, purpose: str |
         allow, reason = False, "歸檔只在審查／驗收／release land 閘門全過後才放行（--gates-passed）"
     if action == "push" and allow and purpose == "snapshot" and not g["push_review_snapshots"]:
         allow, reason = False, "git.push_review_snapshots=false：未放行的審查快照不推（正式放行後用 --purpose release）"
-    return {"action": action, "purpose": purpose, "mode": mode, "allow": allow, "reason": reason,
+    return {"action": action, "purpose": purpose, "mode": mode, "allow": allow, "ask_user": mode == "ask", "reason": reason,
             "hard_limits": list(HARD_LIMITS), "note": "allow 只代表政策不擋；專案硬性限制與 hard_limits 仍適用"}
 
 
@@ -2000,6 +2001,10 @@ def self_check() -> int:
         solo = json.loads(json.dumps(pol))
         for _p in PROVIDERS:
             solo["council"]["seats"][_p]["enabled"] = False
+        web_unknown = json.loads(json.dumps(pol))
+        for _p in CLI_PROVIDERS:
+            web_unknown["council"]["seats"][_p]["enabled"] = False
+        assert dispatch_plan(web_unknown, "review", "claude", {})["dispatch_status"] == "pause-no-eligible-resource", "已啟用網頁席位橋接 unknown：不得靜默降成同源子代理"
         solo_plan = dispatch_plan(solo, "review", "claude", {})
         assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
             "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"

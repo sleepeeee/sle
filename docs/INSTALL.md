@@ -40,7 +40,7 @@ python scripts/sle_doctor.py
 
 **審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**（`dispatch-plan` 回 `subagent-only`、標「同源、非異質」）。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
 
-寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。做完設 `setup.confirmed=true`，之後不再重問。
+寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。做完設 `setup.confirmed=true`。之後開工前你（Agent）先 `get setup.confirmed`，是 true 就不再重問。
 
 ## 5. Google Docs 歷史紀錄（標準配備）
 
@@ -57,7 +57,7 @@ python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> 
 
 ## 7. 新專案
 
-在專案目錄跑 `/sle:init`。它會繼承全域設定，**並要向使用者展示該專案的審查配置，允許覆寫**。
+在專案目錄跑 `/sle:init`。專案繼承全域設定；**init 完成後由你（Agent）把該專案的審查配置展示給使用者確認，允許覆寫**（`--scope project`）。
 
 ## 重跑、修復、更新
 

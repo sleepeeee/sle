@@ -30,7 +30,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 - 派審查席前跑 `dispatch-plan`（完整派發順序只寫在 [council.md](council.md)「派發卡」），照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
 - **單一訂閱保底**：異質席位全沒有（全關或使用者只有一種訂閱）時 `dispatch-plan` 回 `dispatch_status: subagent-only` 與 `baseline_seat`（`origin: same-host`、`heterogeneous: false`）：派一個同源獨立子代理審查，結論與帳本照實標「同源」。子代理能力明確不可用才維持暫停，不偽造席位、不拿主代理自審冒充。
 - `--host` 負責排除同源 CLI。CLI 保留 `--subagent-available`／`--no-subagent-available` 向下相容；這些舊式旗標只記錄呼叫端聲明，不構成觀測。沒有新鮮、同 run 的 host receipt 時，正向聲明仍回 `fallback: unknown` 與 `HOST_TOOL_PROBE` typed action（恢復鏈只在 [council.md](council.md)「INVALID／逾時後…」段）；明確 `--no-subagent-available` 則優先停用該 fallback 並回 `DECLARED_UNAVAILABLE`，但不冒充新鮮 host receipt。Direct Seat admission 仍是席位資格來源；host receipt 只證明當下工具清冊探測。
-- commit／push／archive 前跑 `git-check`；`allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
+- commit／push／archive 前跑 `git-check`；`allow:false` 且 `ask_user:true`（政策 ask）就問使用者，同意才做（只限這一次）；其他 `allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
 - 每輪開始 `lock`（步驟照 council.md「派發卡」）；`git-check` 與 `hard_limits` 永遠讀即時政策（不吃鎖）：撤回授權要立刻生效；其他鍵才依輪鎖定。外掛升級後舊鎖若不再通過新版驗證會被拒（重新 `lock` 開新一輪即可）。鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。
 - 看實際生效值與來源：`explain <key>`；看哪些鍵由程式機械強制：`enforced`。
 

@@ -7,7 +7,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 照 `/sle:plan` 的待辦清單把東西做出來，請別的模型看成品、驗格式，然後歸檔並記下學到的東西，下次找得到。plan 已交接，使用者不需再次確認（例外：change 裡有要簽的那種計算時，第 4 步後要使用者點頭才開跑）。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先 `/sle:init`。
 
-> **Git 動作一律先問政策**：commit／push／archive 前跑 `sle_policy.py git-check`（旗標與 `--purpose` 見 [policy.md](../about/references/policy.md)；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 就不做、照實寫進收尾。
+> **Git 動作一律先問政策**：commit／push／archive 前跑 `sle_policy.py git-check`（旗標與 `--purpose` 見 [policy.md](../about/references/policy.md)；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 且 `ask_user:true`（政策 ask）就問使用者，同意才做、同意只限這一次；`allow:false` 且非 ask 就不做；照實寫進收尾。
 
 輪數與上限用完的出口見 [policy.md](../about/references/policy.md)「審查輪數的唯一語意」；沒有走 plan 的可逆小修不必跑本流程。
 

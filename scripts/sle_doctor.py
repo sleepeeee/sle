@@ -13,6 +13,8 @@ def probe(item: dict) -> dict:
     cmds = item.get("probe") or []
     if not cmds:
         return {"status": "manual", "detail": "無法用指令探測，需使用者確認"}
+    if item["id"] == "python" and sys.version_info < tuple(int(x) for x in item.get("min", "0").split(".")):
+        return {"status": "too_old", "version": sys.version.split()[0]}
     for c in cmds:
         path = shutil.which(c)
         if path:
