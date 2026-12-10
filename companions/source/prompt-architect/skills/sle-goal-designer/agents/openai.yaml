@@ -1,0 +1,6 @@
+interface:
+  display_name: SLE Goal Designer
+  short_description: SLE 研究 Goal 契約與交付
+  default_prompt: 核對有效 SLE 契約、已批准使命與授權，依設計角色和實際入口交付可驗長的完整 Goal；接收端執行資格待其核實。
+policy:
+  allow_implicit_invocation: true

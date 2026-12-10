@@ -1,0 +1,31 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "author": {
+    "name": "sleepeeee"
+  },
+  "description": "SLE Council 的獨立網頁版 ChatGPT 審查席：Review、Drift Hunt、Muse，唯讀自主取證與結構化回程。",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "capabilities": [
+          "Interactive"
+        ],
+        "category": "Productivity",
+        "defaultPrompt": "依 SLE Council Reviewer 技能執行這次派發；先核對 repository、base/head SHA、SLE 契約版本，再獨立取證。",
+        "developerName": "sleepeeee",
+        "displayName": "SLE Council Reviewer",
+        "longDescription": "透過已連接的 GitHub 與指定版本的 SLE 契約執行全面獨立審查、漂移掃描、發想；支援外部主代理派發、補證與回程。唯讀，不代替 SLE 調度器。",
+        "shortDescription": "Independent SLE review seat"
+      }
+    }
+  },
+  "name": "sle-council-reviewer",
+  "version": "0.1.1",
+  "license": "MIT",
+  "keywords": [
+    "sle",
+    "review",
+    "council",
+    "drift-hunt"
+  ]
+}

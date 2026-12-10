@@ -44,7 +44,7 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 
 ## 必要與選配
 
-必要：git、Python ≥ 3.11、一個宿主、OpenSpec。其他（Ego Browser、Google Docs 歷史、提示詞架構師、Agent-Reach、RAG…）依用途選配，**缺了不擋核心**。完整分級：[docs/dependencies.json](docs/dependencies.json)；探測：`python scripts/sle_doctor.py`。
+核心必要：git、Python ≥ 3.11、一個宿主、OpenSpec。完整首次安裝另需：Ego Browser、Google Docs 歷史、提示詞架構師與生產力外掛（`companions/` 有各平台安裝包）；缺了不擋核心，但 `sle_doctor.py` 會標「完整設定未完成」。Agent-Reach、RAG 等為選配。完整分級：[docs/dependencies.json](docs/dependencies.json)；探測：`python scripts/sle_doctor.py`。
 
 ## 個人化累積
 

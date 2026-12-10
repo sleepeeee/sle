@@ -39,8 +39,11 @@ python scripts/sle_doctor.py
 | 審查偏好：同源子代理／一個異質／兩個異質／加網頁席 | `council.dispatch.*` |
 | 可以自動 commit 嗎？ | `git.commit`：ask／auto／never |
 | 可以自動 push 嗎？ | `git.push`：ask／auto／never |
-| 可以把內容送到網頁 GPT／Gemini 嗎？ | `council.seats.chatgpt／gemini_web.enabled` |
-| 自主程度 | 見 skills/about/references/autonomy.md |
+| 可以把內容送到網頁 GPT／Gemini 嗎？ | `consent.web_transfer`：allow／deny（沒問過是 `unasked`） |
+| 可以用付費資源嗎（API 額度、雲端算力）？ | `consent.paid_resources`（技能層級約定：程式未強制，花錢前 Agent 照它問） |
+| 異質席耗盡時，可以降級用同源子代理嗎？ | `consent.cli_fallback`（沒 allow 時 `dispatch-plan` 回 `PAUSE`） |
+| 自主程度 | `autonomy.mode`：interactive／assisted／autonomous（見 skills/about/references/autonomy.md） |
+| 研究帳本要幾席？（新帳本） | `research.min_seats`：1–3，預設 2；舊帳本不變 |
 | 要不要綁 Google Docs 歷史紀錄？ | `history.doc_url`、`history.write` |
 
 **審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**（`dispatch-plan` 回 `subagent-only`、標「同源、非異質」）。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
@@ -52,13 +55,13 @@ python scripts/sle_doctor.py
 | 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（宿主自己的席位本來就不會被派；其他三個是避免派到你沒有訂閱的臂）；`dispatch-plan` 回 `subagent-only` |
 | 一個異質 CLI | 只留 codex 或 gemini 的 `enabled=true`，其餘 false |
 | 兩個異質 CLI | codex 與 gemini 都 `true`（預設） |
-| 網頁席 | `setup.confirmed` 不是 `true` 時程式一律拒派網頁席；使用者同意送網頁後才設 `true`。使用者**不同意**時，把 `council.seats.chatgpt／gemini_web.enabled` 設 `false` |
+| 網頁席 | `consent.web_transfer` 不是 `allow` 時程式一律拒派網頁席。使用者**不同意**時設 `deny`（並可把 `council.seats.chatgpt／gemini_web.enabled` 設 `false`） |
 | 某階段不用某席 | `council.dispatch.<席>.<plan／ship／review／drift_hunt／muse>` 設 `off`（`merged`／`fallback` 只限網頁席） |
 | 網頁席不可用時 | `council.seats.<網頁席>.fallback`：`subagent`（降同源子代理）或 `absent`（不補） |
 
 Review 與 Drift Hunt 的保底席位不能被關掉；同一項設定也可只對單次覆寫：`--set key=JSON`。
 
-寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。做完設 `setup.confirmed=true`。之後開工前你（Agent）先 `get setup.confirmed`，是 true 就不再重問。
+寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。每一項授權逐項寫入；三個 `consent.*` 都問完才把 `setup.confirmed` 設成 `true`（它只是「首次設定已跑過」的紀錄，不代表任何授權）。舊版只設了 `setup.confirmed=true` 的使用者：三項授權會是 `unasked`，網頁席暫時不派，補問即可。全域 `deny` 不能被專案層推翻。之後開工前你（Agent）先讀對應鍵，已是 `allow`／`deny` 就不再重問。專案層的確認由 `/sle:init` 在初始化時展示並存檔。
 
 ## 5. Google Docs 歷史紀錄（標準配備）
 
@@ -73,7 +76,13 @@ python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> 
 
 `dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。若是 `subagent-only`（單一訂閱保底），不需要另外探測：各宿主都能派原生子代理，這是基本能力；實際派不出去時才回 `PAUSE` 並告訴使用者，不得改由主 Agent 自審。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
 
-**標準配備（非阻斷）**：Ego Browser、Google Docs 歷史、提示詞架構師、生產力外掛不影響核心。逐項問使用者「要裝／先略過」；略過就記下受影響功能（見 dependencies.json 的 `affects`），不卡後面的步驟。提示詞架構師與生產力外掛目前尚未隨本倉庫分發，見 [PLUGINS.md](PLUGINS.md)，一律標「未交付」。
+**完整安裝必備（`full_install`）**：Ego Browser、Google Docs 歷史、提示詞架構師、生產力外掛。它們不是核心執行必要，但完整首次安裝要逐項完成：
+
+- Ego Browser：Windows 到 https://lite.ego.app/ 下載安裝程式並執行，開啟 ego lite 完成 onboarding，再開新終端機讓 PATH 生效。
+- Google Docs 歷史：照 [history-template.md](history-template.md) 建自己的文件，設 `history.doc_url`。
+- 兩個外掛：見 [PLUGINS.md](PLUGINS.md)；無法探測，使用者明說裝好才記進 `setup.acknowledged`。
+
+使用者拒絕或無法授權時，不冒稱完成：`sle_doctor.py` 會回 `full_ok:false` 與 `incomplete_full`，你要對使用者寫「完整設定尚未完成」及受影響能力（`affects`）。核心工作（`core_ok:true`）照常，不被擋。執行期的局部故障（Docs 暫時連不上）不等於安裝未完成。
 
 ## 7. 新專案
 

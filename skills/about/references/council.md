@@ -83,7 +83,7 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 
 **席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
-**首次同意（程式強制）**：`setup.confirmed` 不是 `true`（使用者還沒做過首次設定）時，`web_seat.py dispatch` 直接拒派（`policy_denied`）。要用網頁席：先問使用者「可以把審查內容送到網頁 GPT／Gemini 嗎」，同意才在 INSTALL 第 4 步設 `setup.confirmed=true`。
+**首次同意（程式強制）**：`consent.web_transfer` 不是 `allow`（沒問過是 `unasked`，拒絕是 `deny`）時，`dispatch-plan` 不排網頁席，`web_seat.py dispatch` 與補件（supplement）也都拒送（`policy_denied`）。要用網頁席：先問使用者「可以把審查內容送到網頁 GPT／Gemini 嗎」，同意才設 `consent.web_transfer=allow`。全域層的 `deny` 不能被專案層改成 `allow`。`consent.cli_fallback` 不是 `allow` 時，不得降級改派同源子代理（單臂失效、網頁席降級、全數耗盡都一樣）；`consent.paid_resources` 目前是技能層級的約定（程式未強制），付費動作前仍要照它問。
 
 **何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>`，`web` 有該席位就派、在 `off` 就不派，**不是必要席**（`required` 預設 false）——既有的席位要求（review 的兩席、研究帳本的每關兩席）不變；它出席時與其他席同等效力，缺席時照實揭露，不阻塞也不冒充。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push --purpose snapshot --cwd <被審專案>` 回 `allow:false`：`ask_user:true` 時問使用者一次（同意只限這次推送），同意才派、拒絕就不派；`ask_user:false`（政策 never 或 `push_review_snapshots=false`）直接不派——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 同時輸出舊欄位 `ready` 及 `resource_status=ready|unavailable|unknown`：`ready` 只代表本機橋接可回應，不代表已登入或實際模型可派；timeout、壞回應或探測異常是 `unknown`，不得當成耗盡或可用，重試/重新探測後再決策。`unavailable` 只表示席位探測明確回報未就緒或 adapter 缺失。
 
@@ -147,6 +147,8 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 ## 外部臂失敗的降級階梯
 
 所有 caller（review、drift-hunt、muse、plan、ship）共用。目標是**維持席位數量與獨立視角**，不是減少工作量。
+
+**下面每一步補位都先要 `consent.cli_fallback=allow`**：不是 allow 就停下問使用者，不自行降級。
 
 使用者顯式指定單臂（例如 `--arm codex`）時不走本階梯：那臂壞了就回 `PAUSE`（`pause_reason: required-review-seats-unavailable`）並說明，建議改用 `--arm auto`。
 

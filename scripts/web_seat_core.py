@@ -60,6 +60,13 @@ def check_research_supplement(cwd: Path, state: dict, a, message: str, error_typ
                               exposure: bool = True) -> None:
     """Policy, hard-brake and input-version checks for every research follow-up; `exposure` (blind-seat leak check
     against other seats' reports) applies only to independent-phase evidence, never to a cross_review."""
+    import sle_policy
+    try:  # 補件也是把內容送出去：每次重驗現行的傳輸同意（使用者撤回後，先前派發的後續補件也要擋）
+        consent = sle_policy.resolve(str(cwd))["policy"]["consent"]["web_transfer"]
+    except sle_policy.PolicyError as exc:
+        raise error_type(f"policy_denied: 讀不到政策，無法確認網頁傳輸同意：{exc}") from exc
+    if consent != "allow":
+        raise error_type(f"policy_denied: consent.web_transfer={consent}：未獲同意，不送出補件")
     if not (run := state.get("research_run")):
         return
     from direct_seat import check_web_supplement
@@ -885,7 +892,7 @@ def self_check() -> None:
     import sle_policy
     from unittest.mock import patch
     with tempfile.TemporaryDirectory(prefix="sle-web-auth-") as temp, patch.object(
-            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
+            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}}):
         a = SimpleNamespace(cwd=temp, command="review", stage="review", continue_from=None)
         receipt = {"SLE_POLICY_SHA": "policy-sha", "SLE_POLICY_STAGE": "review",
                    "SLE_POLICY_COMMAND": "review", "SLE_POLICY_HOST": "claude"}
@@ -899,7 +906,7 @@ def self_check() -> None:
             assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_STAGE": "ship"}), \
                 "policy stage must match the Web request stage"
         fallback_policy = sle_policy.defaults()
-        fallback_policy["setup"]["confirmed"] = True
+        fallback_policy["setup"]["confirmed"] = True; fallback_policy["consent"] = {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}
         fallback_policy["council"]["dispatch"]["chatgpt"]["review"] = "fallback"
         with patch.object(sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": fallback_policy}):
             fallback_env = {**receipt, "SLE_POLICY_RUN_ID": "run-1", "SLE_RESOURCE_OBSERVATION": json.dumps({

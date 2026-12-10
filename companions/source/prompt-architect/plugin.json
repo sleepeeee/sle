@@ -1,0 +1,36 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "prompt-architect",
+  "version": "0.14.2",
+  "description": "根據任務、證據與適用專案規範設計提示詞、SLE 研究 Goal；使用者自訂歷史與專案設定。",
+  "author": {
+    "name": "SLE contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "productivity",
+    "agent-skills",
+    "SLE",
+    "prompt-design",
+    "research"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "提示詞架構師",
+        "shortDescription": "提示詞與 SLE 研究目標設計",
+        "longDescription": "根據任務、證據與適用專案規範設計提示詞、SLE 研究 Goal；使用者自訂歷史與專案設定。",
+        "developerName": "SLE contributors",
+        "category": "Productivity",
+        "capabilities": [
+          "Interactive"
+        ],
+        "defaultPrompt": [
+          "請將我的需求設計成可貼給原 Agent 的提示詞；先補足盲點，再讓它根據專案規範評估是否需要走 SLE、接續或開新的 Change，不要機械套流程。",
+          "把已核准的研究方向設計成符合現行 SLE 的統一研究 Goal，Claude／Codex 共用較嚴格的 Claude 輸出格式；執行流程由 SLE 正本負責。",
+          "我會提供原對話與目標，沿用已決定事項，能查就查，僅問真正重要的問題；複雜任務特別注意工作流、授權及 Change 是否必要。"
+        ]
+      }
+    }
+  }
+}

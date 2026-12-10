@@ -108,7 +108,21 @@ except ImportError as _e:
 # skills/research-run/SKILL.md 教的就是 --kind drift，而自查只測過 drift_hunt，所以整批沒發現）。
 KINDS = {"muse": "muse", "drift": "drift", "drift_hunt": "drift", "drift-hunt": "drift", "review": "review"}
 FALLBACK_WINDOW = timedelta(hours=3)  # 補位要對得上同席位在這段時間內的失敗紀錄
-SEATS = 2  # 每一關、每一個 command 都要的席位下限（使用者 2026-11-08 拍板：每關加起來兩席，不逐題）
+SEATS = 2  # 每一關、每一個 command 都要的席位下限（使用者 2026-11-08 拍板：每關加起來兩席，不逐題）；未標註的舊帳本一律照這個值，不溯及既往
+
+
+def _led_seats(led: list) -> int:
+    """這本帳本的席位下限：只認起帳時寫進 start 事件的 required_seats（1–3，來自當時鎖定的 research.min_seats）；沒有就是 SEATS。"""
+    start = next((r for r in led if isinstance(r, dict) and r.get("event") == "start"), {})
+    v = start.get("required_seats")
+    return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 3 else SEATS
+
+
+def _run_seats(run: Path) -> int:
+    try:
+        return _led_seats(_ledger(run))
+    except (ValueError, OSError):  # 壞帳本交給原本的錯誤路徑報，不在這裡放寬
+        return SEATS
 MODEL_UNKNOWN_FB = "模型未知（補位紀錄未記主駕駛）"
 MODEL_UNKNOWN_LOG = "模型未知（log 未記型號）"
 LEDGER_V2 = "sle-goal-ledger/v2"
@@ -1791,6 +1805,7 @@ def _freeze_files(run: Path, candidates: list[Path]) -> dict[str, str]:
 
 
 def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
+    SEATS = _led_seats(led)
     starts = [r for r in led if r["event"] == "start"]
     if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
         return []
@@ -1814,6 +1829,7 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, i
 
 def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list[str]:
     """Apply one source-linked stage order to design, conclusion, close and final-check events."""
+    SEATS = _led_seats(led)
     starts = [r for r in led if r["event"] == "start"]
     if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
         return []
@@ -2697,6 +2713,7 @@ def _fourth_gate(cwd: Path, run: Path, finals: list[dict], bad: list[str],
 
 
 def check(run: Path, cwd: Path) -> tuple[bool, str]:
+    SEATS = _run_seats(run)
     run = _resolve_run(run, cwd)
     if not (run / "ledger.jsonl").exists():
         return False, (f"LEDGER FAIL 帳本不存在：{run / 'ledger.jsonl'}"
@@ -2925,6 +2942,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
 
 def gap_plan(run: Path, cwd: Path) -> dict:
     """唯讀列出指定 run 的帳本缺口與現存 admission；資格裁定仍由 Policy／Direct Seat owner 負責。"""
+    SEATS = _run_seats(run)
     ok, report = check(run, cwd)
     lines = report.splitlines()
     blockers = [line.removeprefix("阻擋：") for line in lines if line.startswith("阻擋：")]
@@ -3679,8 +3697,9 @@ def _review_seats(run: Path, start: dict, admission_start: dict, rows: list, *, 
                   lower: datetime, label: str, binding: dict | None = None) -> list[dict]:
     """Per-seat qualification shared by closure and successor admission: the ledger's own seat gate (admission list,
     identity, source event, blind conditions, authorization, freshness, evidence, duplicates), plus the closure stage."""
-    if not isinstance(rows, list) or len(rows) < SEATS:
-        raise ValueError(f"two policy-qualified {label} review artifacts are required")
+    need = _led_seats([admission_start])  # 這個帳本起帳時定的席數；沒標註＝2
+    if not isinstance(rows, list) or len(rows) < need:
+        raise ValueError(f"{need} policy-qualified {label} review artifacts are required")
     events, verified = [], []
     for item in rows:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not _SHA256.fullmatch(str(item.get("sha256", ""))):
@@ -3821,7 +3840,7 @@ def _successor_review_receipts(rows: list, *, run: Path, start: dict, authorizat
                                closure_snapshot_sha256=snapshot_sha, dependency_manifest_sha256=manifest_sha,
                                route_id=route_id):
             raise ValueError("review does not attest to this closure snapshot, manifest, and successor route")
-    if len(verified) < SEATS or len({row["context_id"] for row in verified}) < len(verified):
+    if len(verified) < _led_seats([admission_start]) or len({row["context_id"] for row in verified}) < len(verified):
         raise ValueError("successor route reviews must have distinct contexts")
     if missing := _required_seats_missing(policy, {row["source"] for row in verified}):
         raise ValueError("successor reviews omitted locked required seats: " + ", ".join(missing))
@@ -4731,7 +4750,7 @@ def _self_check_body() -> int:
         direct_root.mkdir(exist_ok=True)
         import sle_policy
         policy_patch = unittest.mock.patch.object(sle_policy, "resolve", return_value={
-            "sha": _ledger(run)[0]["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}})
+            "sha": _ledger(run)[0]["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}})
         policy_patch.start()
         run_id = _ledger(run)[0]["run_id"]
         snap = closure_snapshot(run, project)
@@ -4855,7 +4874,7 @@ def _self_check_body() -> int:
         original_manifest_bytes = old_manifest_path.read_bytes()
         old_manifest_path.write_bytes(b'{"schema":"changed-after-freeze"}\n')
         with unittest.mock.patch.object(sle_policy, "resolve", return_value={
-                "sha": next_auth["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
+                "sha": next_auth["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}}):
             allowed = successor_admit(Path(receipt["receipt"]), extension_path, "successor-independent",
                                        next_auth_path, successor_reviews, project)
             replayed = successor_admit(Path(receipt["receipt"]), extension_path, "successor-independent",
@@ -4870,7 +4889,7 @@ def _self_check_body() -> int:
         new_criteria.write_text(" successor criteria\n", encoding="utf-8")
         successor_run = run.parent / "goal-v2-successor"
         with unittest.mock.patch.object(sle_policy, "resolve", return_value={
-                "sha": next_auth["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
+                "sha": next_auth["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}}):
             successor_start_args = ["start", "--run", str(successor_run), "--ledger-schema", "v2", "--run-id", next_run_id,
                                     "--project-id", str(project.resolve()), "--contract-floor-digest", _ledger(run)[0]["contract_floor_digest"],
                                     "--policy-digest", next_auth["policy_digest"], "--initial-evidence", str(new_criteria),
@@ -8250,6 +8269,10 @@ def _self_check_body() -> int:
             assert exploratory["closure"] == "FORMAL_GAPS" and exploratory["blockers"]
     finally:
         check = before_check
+    assert _led_seats([]) == 2 and _led_seats([{"event": "start"}]) == 2, "舊帳本沒標註：維持兩席，不溯及既往"
+    assert _led_seats([{"event": "start", "required_seats": 1}]) == 1 and _led_seats([{"event": "start", "required_seats": 3}]) == 3
+    assert all(_led_seats([{"event": "start", "required_seats": v}]) == 2 for v in (0, 4, True, "1", None)), "非法值一律退回兩席，不放寬"
+
     print("check_goal_ledger self-check：全部情境通過")
     return 0
 
@@ -9804,6 +9827,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--questions", type=int, help="選填：本輪題數，只寫進帳檔給人讀，帳本不對它做任何判定")
     p.add_argument("--session", help="選填：本 goal 的對話標記（預設取環境的 session id）；派發沒帶 --change 時，查帳只算這個標記派的席位")
     p.add_argument("--ledger-schema", choices=("v2",), help="建立新版 run；需同時提供 run/project/floor/policy、初始證據與准入 artifact")
+    p.add_argument("--cwd", type=Path, help="專案根：用來讀本輪鎖定政策的 research.min_seats；省略時席位下限固定 2")
+    p.add_argument("--required-seats", type=int, choices=(1, 2, 3), help="新建帳本的席位下限（來自鎖定的 research.min_seats）；省略＝2；寫進 start 事件後不可改")
     p.add_argument("--run-id")
     p.add_argument("--project-id")
     p.add_argument("--contract-floor-digest")
@@ -10145,6 +10170,18 @@ def main(argv: list[str] | None = None) -> int:
                            "initial_evidence_objects": initial_objects,
                            "admission_artifact": str(admission_path),
                            "admission_artifact_sha256": _sha(admission_path)}
+                    import sle_policy  # 席數綁鎖定政策：省略＝取政策 research.min_seats；明示值不得低於它（agent 不能自己降門檻）
+                    try:
+                        floor = sle_policy.resolve(str(ns.cwd), run_id=ns.run_id)["policy"]["research"]["min_seats"] if ns.cwd else SEATS
+                    except sle_policy.PolicyError as exc:
+                        print(f"[v2 start 拒絕] 讀不到本輪鎖定政策，無法決定席位下限：{exc}", file=sys.stderr)
+                        return 2
+                    if ns.required_seats and ns.required_seats < floor:
+                        print(f"[v2 start 拒絕] --required-seats {ns.required_seats} 低於鎖定政策 research.min_seats={floor}", file=sys.stderr)
+                        return 2
+                    seats_n = ns.required_seats or floor
+                    if seats_n != SEATS:
+                        rec["required_seats"] = seats_n
                     if ns.route_id:  # validated against the manifest above; closure and successor admission compare it
                         rec["route_id"] = ns.route_id
                     if dependency_path:
@@ -10185,6 +10222,8 @@ def main(argv: list[str] | None = None) -> int:
             print("已開始，起點不變。")
             return 0
         rec = {"event": "start", "ts": _now(), "goal": ns.run.name}  # goal 名＝派發時 --change 要帶的值
+        if ns.required_seats:
+            rec["required_seats"] = ns.required_seats
         tag = ns.session or _session_tag()
         if tag:
             rec["session"] = tag  # 之後只認這個對話派的席位；跨對話接手時用 --session 指定

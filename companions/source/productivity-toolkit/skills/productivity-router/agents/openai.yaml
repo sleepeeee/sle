@@ -1,0 +1,6 @@
+interface:
+  display_name: productivity-router
+  short_description: "Select the right productivity skill"
+  default_prompt: "Help me choose and use the relevant productivity skill for my goal. Do not auto-run manual-only skills."
+policy:
+  allow_implicit_invocation: true

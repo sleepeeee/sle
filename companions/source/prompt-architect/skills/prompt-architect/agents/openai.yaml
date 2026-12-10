@@ -1,0 +1,6 @@
+interface:
+  display_name: 提示詞架構師
+  short_description: 策略、研究目標與高自主提示詞
+  default_prompt: 核對已知證據與決策，主動挑戰前提，推薦最值得執行的策略；按任務風險交付最小充分提示詞。
+policy:
+  allow_implicit_invocation: true

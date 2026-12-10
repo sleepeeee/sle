@@ -394,8 +394,8 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
         reviews = [row for row in led if row.get("stage") == "conclusion" and row.get("kind") == "review"]
         eligible = [row for row in reviews if not ledger._v2_seat_problems(
             run, start, [row], lower=ledger._ts(freeze["ts"]), required_parents={freeze["event_id"]})]
-        if ledger._independent(eligible) < ledger.SEATS:
-            raise SystemExit("收尾派發須等兩個獨立合格的結論 review 回程並登記")
+        if ledger._independent(eligible) < ledger._led_seats(led):
+            raise SystemExit("收尾派發須等本帳本要求席數的獨立合格結論 review 回程並登記")
     _hard_pause(project, start, a.kind)
     # 先封存、再檢查：版本檢查、盲審曝光掃描、prompt 與 reservation 全部用封存後的同一批位元組（CAS 物件），
     # 不再各自重讀可變的工作檔。檢查不過就在呼叫任何 provider 之前拒絕。

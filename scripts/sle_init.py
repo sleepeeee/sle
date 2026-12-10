@@ -588,14 +588,60 @@ def maybe_init_opsx(root: Path, with_opsx: bool) -> None:
     if exe is None:
         phase("  WARN: openspec CLI 不在 PATH；跳過自動 init（手動 `openspec init`）")
         return
-    phase("Running: openspec init --tools claude ...")
+    tools = _opsx_tools(exe)
+    phase(f"Running: openspec init --tools {tools} ...")
+    r = None
+    for t in (tools, "none") if tools != "none" else ("none",):  # 宿主整合不支援時退回 none：init 本身仍要成功
+        try:
+            r = subprocess.run([exe, "init", "--tools", t], cwd=str(root), capture_output=True, text=True, timeout=60, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:  # 逾時可能留下半成品：不盲目重試，請使用者檢查 openspec/ 後手動補
+            phase(f"  WARN: openspec init 失敗（{exc}）；檢查 openspec/ 是否有半成品，再手動 `openspec init`，或重跑本入口 --with-opsx")
+            return
+        if r.returncode == 0:
+            break
+        phase(f"  WARN: openspec init --tools {t} exit {r.returncode}")
+    phase("openspec init 完成" if r and r.returncode == 0 else "  WARN: openspec init 未完成；手動 `openspec init`")
+
+
+_OPSX_HOSTS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}  # 宿主執行檔 → OpenSpec 的工具名
+
+
+def _parse_opsx_supported(help_text: str) -> set:
+    m = re.search(r"list of:(.*?)(?:Also accepted|\n\s*--)", help_text, re.S)
+    return set(re.findall(r"[a-z0-9-]+", m.group(1))) if m else set()
+
+
+def _opsx_tools(exe: str) -> str:
+    """依本機實際裝了哪些宿主，且 OpenSpec 自己的 --help 列得出的工具名，組出 --tools 參數；對不上就是 none。"""
     try:
-        r = subprocess.run([exe, "init", "--tools", "claude"], cwd=str(root),
-                           capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        phase(f"  WARN: openspec init 失敗（{exc}）；手動 `openspec init`")
-        return
-    phase("openspec init 完成" if r.returncode == 0 else f"  WARN: openspec init exit {r.returncode}")
+        h = subprocess.run([exe, "init", "--help"], capture_output=True, text=True, timeout=30, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "none"
+    supported = _parse_opsx_supported(h)
+    picked = [t for exe_name, t in _OPSX_HOSTS.items() if shutil.which(exe_name) and t in supported]
+    return ",".join(picked) or "none"
+
+
+def policy_confirm_summary(root: Path) -> list[str]:
+    """init 的原生確認步：列出此專案的有效審查配置與尚未問過的授權，並給存檔指令；實際詢問由 /sle:init 技能做。"""
+    try:
+        import sle_policy
+        pol = sle_policy.resolve(str(root))["policy"]
+    except Exception as exc:  # noqa: BLE001  政策讀不到不擋初始化，但要明說
+        return [f"[CONFIRM-POLICY] 無法讀取政策（{exc}）；請手動跑 sle_policy.py show --cwd {root}"]
+    web_ok = pol["consent"]["web_transfer"] == "allow"
+    seats = [k + ("（網頁席，尚未獲傳輸同意，目前不會派）" if k in ("chatgpt", "gemini_web") and not web_ok else "")
+             for k, v in pol["council"]["seats"].items() if v["enabled"]]
+    out = ["[CONFIRM-POLICY] 此專案的有效設定（繼承全域；請向使用者展示並確認，可覆寫）：",
+           f"  審查席位（啟用）：{', '.join(seats) or '無（只有同源子代理保底）'}",
+           f"  git：commit={pol['git']['commit']}、push={pol['git']['push']}；自主程度：{pol['autonomy']['mode']}",
+           f"  研究帳本席位下限（新帳本）：{pol['research']['min_seats']}"]
+    out.append("  授權：" + "、".join(f"{k}={v}" for k, v in pol["consent"].items()))
+    unasked = [k for k, v in pol["consent"].items() if v == "unasked"]
+    if unasked:
+        out.append("  [待確認] 尚未問過使用者：" + "、".join(f"consent.{k}" for k in unasked) + "（未確認前相關動作一律不做）")
+    out.append(f"  存檔：python <plugin>/scripts/sle_policy.py set <鍵> <JSON> --scope project --cwd \"{root.as_posix()}\"")
+    return out
 
 
 # ───── 主流程 ─────────────────────────────────────────────────────
@@ -803,6 +849,9 @@ def main(argv: list[str] | None = None) -> int:
         # ship drift verify Drift 1 採納：升級路徑也須觸發 update_gitignore、否則 .sle/ + .sle.bak-*/ 補不到
         update_gitignore(root, a.skip_gitignore)
         phase("已偵測既有 .rsx/ 初始化（sle.lock 存在）。--force 才覆寫；升級補建已執行。")
+        maybe_init_opsx(root, a.with_opsx)  # 上次 OpenSpec 沒做完時，重跑同一個入口就能補上（已有 openspec/ 會直接略過）
+        for line in policy_confirm_summary(root):
+            phase(line)
         return 0
 
     project_name = detect_project_name(root, a.project_name)
@@ -812,13 +861,19 @@ def main(argv: list[str] | None = None) -> int:
     maybe_init_opsx(root, a.with_opsx)
 
     phase(f"Done. sle {ver} 初始化於 {(root / '.rsx').as_posix()}")
-    phase("下一步：`/sle:explore <主題>` 開始第一個 change。")
+    for line in policy_confirm_summary(root):
+        phase(line)
+    if a.with_opsx and not (root / "openspec").exists():
+        phase("[未完成] OpenSpec 尚未初始化：SLE 骨架已建，但 /sle:plan、/sle:ship 需要它；請處理上面的 WARN 後重跑本入口 --with-opsx")
+    phase("下一步：先確認上面的政策，再 `/sle:explore <主題>` 開始第一個 change。")
     return 0
 
 
 # ───── self-check ─────────────────────────────────────────────────
 
 def _self_check() -> int:
+    assert _parse_opsx_supported("--tools <tools>  list of: amazon-q,\n  claude, codex, antigravity.\n  Also accepted: windsurf") == {"amazon-q", "claude", "codex", "antigravity"}, "從 OpenSpec help 解析支援的工具名"
+    assert _parse_opsx_supported("沒有這段") == set(), "解析不到就空集合（呼叫端退回 none）"
     import tempfile
 
     # 0) 零 srsx 依賴

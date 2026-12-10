@@ -7,6 +7,7 @@
 - 席位＝臂；一臂掛掉時登記過的補位算那個臂。**計數單位**：v1 帳的席位名取自 council log 的**檔名**（`log.<arm>.jsonl` 的 `<arm>`），計數走 set，同名派一百次仍只算一席，補位要與**同名**的失敗紀錄配對才算那個臂；子代理不寫 council log，v1 帳不計席（v2 帳的子代理與 Web 席走 direct seat，見 [direct-seat-v2.md](direct-seat-v2.md)）。湊不齊照實報，MUST NOT 以重派、多派或補位宣稱兩席。本機可取的席位名要實查：`ls <cwd>/.rsx/run/council/log.*.jsonl`，逐檔 `grep -c '"change": "<run 目錄名>"'`；可用席位名不足兩個時各關 2 席不可達，屬環境事實、補派解不了。
 - 各席 verdict 以該席報告原文為準，結果區塊照原值寫，不自己改寫。
 - council.py 的讀取範圍只吃 `--scan-root <絕對目錄>`（可重複，review／drift_hunt 必給）；prompt 內的 `SCAN_ROOTS` 文字不再被解析。被擋下的指紋與處置以 [council.md](../../about/references/council.md)「派發閘門」為正本，本檔不重抄。
+- **席位數**：新帳本的席位下限來自鎖定政策 `research.min_seats`（1–3，預設 2）。v2 `start` 要帶 `--cwd <專案根>`，程式從本輪鎖定政策取值並寫進帳本；`--required-seats` 只能不低於它（agent 不能自己降）。舊帳本沒有這欄一律兩席，不溯及既往；收尾派發與 closure／successor 也跟帳本的席數走。
 - 開工第一件事：`python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py start --run <cwd>/.rsx/run/<goal 名>`（壓縮或恢復後重跑不會重設起點；沒 start 就 freeze 會被拒；範圍型題後續批次的目錄見[scope-batches.md](scope-batches.md) 第 1 點）。`--questions <題數>` 是可選的人讀備註，帳本不對它做任何判定，要查哪一關派了哪些席位就看帳本列出的清單。
 - 凍結判定標準時：`… freeze --run <同上> --label <人讀備忘，例：預登記 v1> <判定標準檔或資料夾…>`。**判定標準與預登記要寫在獨立的檔**（例如 `experiments/EXP-NN_*/PREREG.md`），凍結只鎖它；結果與觀察寫別的檔。不要凍結會寫入結果的實驗卡（同卡寫結果會讓雜湊永遠報「凍結後被改」）。
 - 終驗報告存檔後：先寫 `<run>/dispositions.md`（每條 finding 的來源與處置，無 finding 時註明），再 `… final-check --run <同上> --report <終驗報告> --final <結果檔與本次新建或更新的卡…>`。v2 一律加 `--finding-dispositions <處置 JSON>`，無 finding 時給 `{}`。回覆表會列入交付檔，後續改動須連同新版終驗報告重新登記。逐條回覆表自動列入交付檔，`<run>` 底下其他檔不要列。終驗後若又改了別的文件，不再派模型 drift-hunt，只跑確定性漂移檢查（`drift_inventory.py`、grep、hash）。

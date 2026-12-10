@@ -1,0 +1,39 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "productivity-toolkit",
+  "version": "0.1.5",
+  "description": "Seven independent productivity workflows, a lightweight router, and user-configured interview history. MIT adaptation of Matt Pocock skills.",
+  "author": {
+    "name": "SLE contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "productivity",
+    "agent-skills",
+    "interview",
+    "handoff",
+    "learning",
+    "prompt-design"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "生產力工具箱",
+        "shortDescription": "7 AI productivity skills",
+        "longDescription": "Seven independent productivity workflows, a lightweight router, and user-configured interview history. MIT adaptation of Matt Pocock skills.",
+        "developerName": "SLE contributors",
+        "category": "Productivity",
+        "capabilities": [
+          "Interactive"
+        ],
+        "defaultPrompt": [
+          "Which Productivity Toolkit skill should I use for my task? Don't start manual-only skills unless I ask.",
+          "Use grill-me to challenge this idea and uncover the decisions I still need to make.",
+          "Use handoff to prepare a portable summary for a different agent or conversation."
+        ]
+      }
+    }
+  },
+  "homepage": "https://github.com/mattpocock/skills/tree/main/skills/productivity",
+  "repository": "https://github.com/mattpocock/skills"
+}

@@ -15,3 +15,6 @@ __pycache__/
 /.agents/plugins/*
 !/.agents/plugins/marketplace.json
 .codex/
+
+# 外掛建包暫存
+companions/staging/

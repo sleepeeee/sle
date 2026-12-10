@@ -1,0 +1,6 @@
+interface:
+  display_name: teach
+  short_description: "Sourced long-term learning"
+  default_prompt: "Use teach to design an ongoing learning track, check my level, and keep an evidence-based record without pretending unsaved state persists."
+policy:
+  allow_implicit_invocation: false

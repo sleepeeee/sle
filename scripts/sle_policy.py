@@ -59,6 +59,10 @@ ENUMS = {
     "git.commit": ("auto", "ask", "never"),
     "git.push": ("auto", "ask", "never"),
     "history.write": ("ask", "auto", "never"),
+    "consent.web_transfer": ("unasked", "allow", "deny"),
+    "consent.paid_resources": ("unasked", "allow", "deny"),
+    "consent.cli_fallback": ("unasked", "allow", "deny"),
+    "autonomy.mode": ("interactive", "assisted", "autonomous"),
 }
 for _p in PROVIDERS:
     for _s in STAGES:
@@ -410,6 +414,10 @@ def validate(eff: dict) -> list[str]:
         for p in PROVIDERS:
             if c["dispatch"][p][s] == "merged":
                 errs.append(f"council.dispatch.{p}.{s}=merged 不支援：{s} 階段只有單一 command，沒有可合併的對象（合併只屬於 plan／ship）")
+    if not all(isinstance(x, str) for x in eff["setup"]["acknowledged"]):
+        errs.append("setup.acknowledged 只能是字串清單")
+    if not 1 <= eff["research"]["min_seats"] <= 3:
+        errs.append("research.min_seats 只能是 1–3（只影響新建研究帳本，已凍結的不溯及既往）")
     for p in WEB_PROVIDERS:
         if c["seats"][p]["required"] and not c["seats"][p]["enabled"]:
             errs.append(f"council.seats.{p}.required=true 但 enabled=false：必要席不能同時關閉")
@@ -511,6 +519,11 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
             if k != "_doc" and k != "schema_version":
                 prov[k] = name
         _merge(eff, content)
+    gdeny = [k for k, v in (snap[1][2].get("consent") or {}).items() if v == "deny"]  # 全域層的拒絕不能被專案層（隨 repo 帶來）改成同意；要改只能改全域或本次 --set
+    run_c = snap[-1][2].get("consent") or {}
+    for k in gdeny:
+        if isinstance(eff.get("consent"), dict) and k not in run_c:
+            eff["consent"][k] = "deny"
     for name, src, content in snap:
         if name != "defaults" and content:
             bad = validate_layer(content)
@@ -544,8 +557,10 @@ def read_lock(lp: Path) -> dict:
     if want == d.get("sha"):
         # 回傳的 sha 對應鎖檔原文（遷移前），用來證明鎖沒被改；生效政策是原文丟掉已移除舊鍵後的結果
         pol = d["policy"] = migrate_data(pol, lp)  # 舊版鎖仍可 --reuse
-        for sec in ("history", "setup"):  # 0.9.733 新增的區段：舊鎖沒有就補預設，鎖雜湊仍以原文為準
-            pol.setdefault(sec, copy.deepcopy(defaults()[sec]))
+        for sec in ("history", "setup", "consent", "autonomy", "research"):  # 0.9.733 新增的區段：舊鎖沒有就補預設，鎖雜湊仍以原文為準
+            cur = pol.setdefault(sec, {})
+            for k, v in defaults()[sec].items():  # 逐鍵補：舊鎖有 setup 但沒有 setup.acknowledged 也要能續用
+                cur.setdefault(k, copy.deepcopy(v))
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
     d["locked"] = True
@@ -759,7 +774,7 @@ def probe_scope(pol: dict, stage: str) -> tuple[list, list]:
     """只探測政策真的會用到的席位：關閉或該階段 off 的不啟動外部程式；網頁席還要首次設定已確認（未同意就不碰網頁橋接）。"""
     c = pol["council"]
     cli = [p for p in ("codex", "gemini") if c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off"]
-    web = [p for p in WEB_PROVIDERS if pol["setup"]["confirmed"] and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off"]
+    web = [p for p in WEB_PROVIDERS if pol["consent"]["web_transfer"] == "allow" and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off"]
     return cli, web
 
 
@@ -924,8 +939,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 continue
             # Only ChatGPT currently implements the merged review+drift protocol; keep other web adapters on the supported single-command path.
             mode = "merged" if p == "chatgpt" and stage in ("plan", "ship") else "split"
-        if not c["seats"][p]["enabled"] or mode == "off":
-            off.append(p)
+        if not c["seats"][p]["enabled"] or mode == "off" or (p in WEB_PROVIDERS and pol["consent"]["web_transfer"] != "allow"):
+            off.append(p)  # 網頁席沒有「允許傳送」就不排進計畫：計畫與實際派發閘門同一個條件
             continue
         if p in WEB_PROVIDERS:
             if stage == "muse":
@@ -940,7 +955,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "continue_within_change": c["conversation"]["continue_within_change"] and stage != "muse",
                       "invalid_redispatch": c["retry"]["invalid_redispatch"],
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
-                      "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or subagent_status == "unavailable" or capability.get("declared_available") is False else
+                      "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or pol["consent"]["cli_fallback"] != "allow" or subagent_status == "unavailable" or capability.get("declared_available") is False else
                                    c["seats"][p]["fallback"] if subagent_status == "available" else "unknown"),
                       "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
                                         "caller declared host tool unavailable; this fallback is suppressed" if capability.get("declared_available") is False else
@@ -980,9 +995,15 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
                            else "pause-no-eligible-resource")
         # 沒有任何已啟用的異質席位（單一訂閱使用者）：保底是同源獨立子代理，如實標「同源、非異質」；子代理能力明確不可用才維持暫停
-        web_peers = [p for p in WEB_PROVIDERS if pol["setup"]["confirmed"] and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
+        web_peers = [p for p in WEB_PROVIDERS if pol["consent"]["web_transfer"] == "allow" and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
         if not peers and not web_peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
             dispatch_status = "subagent-only"
+        if dispatch_status == "fallback-only" and pol["consent"]["cli_fallback"] != "allow":
+            # 異質臂都耗盡時改派同源子代理／學校 LLM 要使用者事先同意；沒同意就暫停等人決定，不自行降級
+            return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS), "resource_observation": resource_observation,
+                    "fallback_reasons": fallback_reasons, "fallback_skip_reasons": fallback_skip_reasons, "resource_excluded": resource_excluded,
+                    "resource_unknown": resource_unknown, "dispatch_status": "PAUSE", "pause_reasons": ["cli-fallback-consent-required"],
+                    "excluded_self": HOST_SELF_ARM[host], "order": [], "max_rounds": _eff_rounds(c, stage)}
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
     if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
@@ -1029,8 +1050,8 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
     if stage not in STAGES:
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
-    if not pol["setup"]["confirmed"]:
-        return "首次設定尚未確認（setup.confirmed=false）：網頁席位不送出任何內容；先跑 INSTALL 第 4 步，使用者同意後設 true"
+    if pol["consent"]["web_transfer"] != "allow":
+        return f"使用者尚未同意網頁資料傳輸（consent.web_transfer={pol['consent']['web_transfer']}）：網頁席位不送出任何內容；先問使用者，同意才設 allow"
     if not pol["council"]["seats"][seat]["enabled"]:
         return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
     if pol["council"]["dispatch"][seat][stage] == "fallback" and resource_observation is not None:
@@ -1474,7 +1495,7 @@ def self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         td = Path(td); proj = td / "proj"; (proj / ".rsx").mkdir(parents=True)
         # 公開預設網頁席位關閉（未經使用者同意不送內容）；本自檢大多驗網頁席位行為，所以測試環境先「同意」
-        WEB_ON = json.dumps({"setup": {"confirmed": True}, "council": {"seats": {"chatgpt": {"enabled": True}, "gemini_web": {"enabled": True}}}})
+        WEB_ON = json.dumps({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}, "council": {"seats": {"chatgpt": {"enabled": True}, "gemini_web": {"enabled": True}}}})
         (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         G = {"SLE_POLICY_GLOBAL": str(td / "g.json"), "SLE_POLICY_SET": ""}
         C = ["--cwd", str(proj)]
@@ -1725,7 +1746,7 @@ def self_check() -> int:
         assert lg.returncode == 0 and '"policy_sha": "abc123"' in lg.stdout, lg.stdout + lg.stderr[-300:]
         # 7 web_seat 派發前檢查
         pol = defaults()
-        pol["council"]["seats"]["chatgpt"]["enabled"] = pol["council"]["seats"]["gemini_web"]["enabled"] = True; pol["setup"]["confirmed"] = True
+        pol["council"]["seats"]["chatgpt"]["enabled"] = pol["council"]["seats"]["gemini_web"]["enabled"] = True; pol["setup"]["confirmed"] = True; pol["consent"] = {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
         assert check_web_dispatch(pol, "chatgpt", "muse", True, "muse") and check_web_dispatch(pol, "nope", "review", False, None) is None
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "review"), "獨立 review 階段預設 split，不准合併"
@@ -2011,6 +2032,9 @@ def self_check() -> int:
         assert "chatgpt" in dispatch_plan(gpt_as_cli_backup, "review", "claude", failed_once)["web"] \
             and "chatgpt" not in dispatch_plan(gpt_as_cli_backup, "review", "claude", {**failed_once, "recent_cli_failures": {}})["web"], \
             "自訂成 CLI 備援的 ChatGPT 只看 cli_degraded"
+        _nf = copy.deepcopy(pol); _nf["consent"]["cli_fallback"] = "unasked"
+        _r = dispatch_plan(_nf, "review", "claude", both_out)
+        assert _r["dispatch_status"] == "PAUSE" and _r["pause_reasons"] == ["cli-fallback-consent-required"], "未同意降級：異質臂耗盡時不得自行改派同源／學校 LLM"
         empty_observation = dispatch_plan(pol, "plan", "claude", {})
         assert empty_observation["dispatch_status"] == "pause-no-eligible-resource" \
             and not empty_observation["web"] and not empty_observation["cli"], \
@@ -2024,8 +2048,8 @@ def self_check() -> int:
         assert dispatch_plan(web_unknown, "review", "claude", {})["dispatch_status"] == "pause-no-eligible-resource", "已啟用網頁席位橋接 unknown：不得靜默降成同源子代理"
         _cli, _web = probe_scope(solo, "review")
         assert _cli == [] and _web == [], "全部席位關閉：不得啟動任何外部探測"
-        _on = copy.deepcopy(pol); _on["setup"]["confirmed"] = False
-        assert probe_scope(_on, "review")[1] == [], "首次設定未確認：不探測網頁橋接"
+        _on = copy.deepcopy(pol); _on["consent"]["web_transfer"] = "unasked"; _on["setup"]["confirmed"] = False
+        assert probe_scope(_on, "review")[1] == [], "尚未同意網頁傳輸：不探測網頁橋接"
         solo_plan = dispatch_plan(solo, "review", "claude", {})
         assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
             "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"

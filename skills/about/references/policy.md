@@ -77,4 +77,4 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 
 ## 預設值（改前先 `show` 看生效值，這裡不抄）
 
-預設意圖：ChatGPT 網頁席位預設派發（非必要席）；plan／ship 合併派發 review＋drift_hunt、獨立 review／drift-hunt 只跑指定技能；muse 派 GPT 並開新對話；同一 change 預設接續同一對話（延續審查不是盲審）；Git 預設是 commit／push 都先問（`ask`）；要自主就在自己的全域政策設 `auto`。網頁席位另需 `setup.confirmed=true` 才派。
+預設意圖：ChatGPT 網頁席位預設派發（非必要席）；plan／ship 合併派發 review＋drift_hunt、獨立 review／drift-hunt 只跑指定技能；muse 派 GPT 並開新對話；同一 change 預設接續同一對話（延續審查不是盲審）；Git 預設是 commit／push 都先問（`ask`）；要自主就在自己的全域政策設 `auto`。網頁席位另需 `consent.web_transfer=allow` 才派；降級補位另需 `consent.cli_fallback=allow`。

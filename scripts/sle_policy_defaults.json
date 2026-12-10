@@ -163,6 +163,18 @@
     "write": "ask"
   },
   "setup": {
-    "confirmed": false
+    "confirmed": false,
+    "acknowledged": []
+  },
+  "consent": {
+    "web_transfer": "unasked",
+    "paid_resources": "unasked",
+    "cli_fallback": "unasked"
+  },
+  "autonomy": {
+    "mode": "interactive"
+  },
+  "research": {
+    "min_seats": 2
   }
 }

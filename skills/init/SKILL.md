@@ -39,6 +39,15 @@ CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
 .gitignore  # .rsx/ 刻意不 ignore；latest.md.bak-* 與 `.rsx/run/` 等已 ignore
 ```
 
+## 政策確認（init 的一部分，不可省）
+
+`sle_init.py` 結尾會印 `[CONFIRM-POLICY]`：此專案繼承全域後的有效設定與 `[待確認]` 的授權。你要：
+
+1. 把那段原樣展示給使用者，問「沿用還是調整」：審查席位來源與數量、git commit／push、自主程度、網頁資料傳輸、付費資源、異質席耗盡時可否降級。一次用可點選的問題集中問，附後果與建議。
+2. 使用者選的用 `sle_policy.py set <鍵> <JSON> --scope project --cwd <專案>` 存進專案層；沿用全域的不重複寫。已經是 `allow`／`deny` 的授權不再重問。
+3. 使用者沒回答的項目維持 `unasked`，相關動作（送網頁、降級、付費）一律不做，並在收尾寫「待確認」。
+4. 非互動（`--no-input`）或升級路徑：只印不問，同樣列待確認，不阻擋初始化。
+
 ## 出口
 
 - 印出產出清單給使用者掃一眼。

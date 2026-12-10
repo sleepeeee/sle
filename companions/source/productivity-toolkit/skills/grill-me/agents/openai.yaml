@@ -1,0 +1,6 @@
+interface:
+  display_name: grill-me
+  short_description: "Interview a loose idea"
+  default_prompt: "Use grill-me to interrogate my idea in rounds, with recommendations, before we commit to a plan."
+policy:
+  allow_implicit_invocation: false

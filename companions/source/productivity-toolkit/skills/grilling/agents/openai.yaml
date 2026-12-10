@@ -1,0 +1,6 @@
+interface:
+  display_name: grilling
+  short_description: "Stress-test decisions through rounds"
+  default_prompt: "Use grilling to stress-test this plan. Ask a round of independent, decision-focused questions and do not implement yet."
+policy:
+  allow_implicit_invocation: true
