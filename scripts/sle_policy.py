@@ -985,8 +985,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             dispatch_status = "subagent-only"
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
-    if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and (dispatch_status == "subagent-only" or any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
-                                               and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS)):
+    if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
+                                               and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS):
         probe = {"schema": "sle-recovery-action/v1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
                  "host": host, "capability": "subagent", "tool": capability.get("tool"),
                  "stage": stage,
@@ -1007,8 +1007,6 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
             "baseline_seat": ({"kind": "subagent", "origin": "same-host", "heterogeneous": False} if dispatch_status == "subagent-only" and stage != "muse" else None),
-            "baseline_must_probe": dispatch_status == "subagent-only" and subagent_status != "available" and RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported",
-            "baseline_try_spawn": dispatch_status == "subagent-only" and subagent_status != "available" and RUNTIME_CAPABILITIES["subagent"][host]["status"] != "supported",
             "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
@@ -2031,10 +2029,9 @@ def self_check() -> int:
         solo_plan = dispatch_plan(solo, "review", "claude", {})
         assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
             "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"
-        assert solo_plan["baseline_must_probe"] is False and solo_plan["baseline_try_spawn"] is True, "Claude 宿主沒有探測通道：改標直接試派"
-        assert dispatch_plan(solo, "review", "codex", {})["baseline_must_probe"] is True, "Codex 宿主有探測通道：必須先探測"
+        assert "baseline_must_probe" not in solo_plan, "子代理是各宿主的基本能力：保底席位不另設探測前置"
         assert dispatch_plan(solo, "muse", "claude", {})["baseline_seat"] is None, "muse 不補單席"
-        assert any(x["type"] == "HOST_TOOL_PROBE" for x in dispatch_plan(solo, "review", "codex", {})["actions"]), "宿主支援探測時 subagent-only 要發 HOST_TOOL_PROBE"
+        assert not dispatch_plan(solo, "review", "codex", {})["actions"], "subagent-only 不發探測動作"
         snap = copy.deepcopy(defaults()); snap["git"]["push_review_snapshots"] = False
         for _m in ("ask", "auto"):
             snap["git"]["push"] = _m
