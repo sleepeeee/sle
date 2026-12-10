@@ -4,6 +4,11 @@
 
 支援宿主：Windows 上的 Claude Code、Codex、Antigravity（AGY）。
 
+## 0. 先決條件（Agent 先確認）
+
+- 需要 git 與 Python ≥ 3.11 才能取得並執行本倉庫；缺哪個先問使用者要不要裝。
+- 取得來源：`git clone https://github.com/sleepeeee/sle.git`，之後所有指令都在該目錄下執行。
+
 ## 1. 探測
 
 ```powershell
@@ -14,13 +19,13 @@ python scripts/sle_doctor.py
 
 ## 2. 補核心依賴
 
-只補 `missing_core`：git、python ≥ 3.10、至少一個宿主、openspec。每一項先告訴使用者要裝什麼，取得同意再裝。
+只補 `missing_core`：git、python ≥ 3.11、至少一個宿主、openspec。每一項先告訴使用者要裝什麼，取得同意再裝。
 
 ## 3. 安裝 SLE 外掛
 
 - Claude Code：`/plugin marketplace add sleepeeee/sle` 然後 `/plugin install sle@sle`
 - Codex：`codex plugin marketplace add sleepeeee/sle` 然後 `codex plugin add sle@sle`
-- AGY：照 [hooks/README.md](../hooks/README.md) 的 staging 邊界。
+- AGY：在 clone 的目錄跑 `python scripts/stage_gemini_extension.py <你的使用者目錄>/.gemini/config/plugins/sle`（目的地必須不存在；舊版先移到 `plugins/` 以外再裝）。細節與邊界見 [hooks/README.md](../hooks/README.md)。
 
 裝完重啟宿主，確認技能清單看得到 `sle:*`。
 
@@ -47,7 +52,7 @@ python scripts/sle_doctor.py
 | 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（含你自己宿主的那個，否則另一個沒訂閱的臂會被派）；`dispatch-plan` 回 `subagent-only` |
 | 一個異質 CLI | 只留 codex 或 gemini 的 `enabled=true`，其餘 false |
 | 兩個異質 CLI | codex 與 gemini 都 `true`（預設） |
-| 加網頁席 | `council.seats.chatgpt.enabled=true`，需先確認「網頁資料傳輸」同意 |
+| 網頁席 | 預設值是「啟用」，但實際派發要先過 `git-check --action push --purpose snapshot`（預設 ask）與橋接就緒，所以沒設定好的人不會被送出內容。使用者**不同意**送網頁時，把 `council.seats.chatgpt／gemini_web.enabled` 設 `false` |
 | 某階段不用某席 | `council.dispatch.<席>.<plan／ship／review／drift_hunt／muse>` 設 `off`（`merged`／`fallback` 只限網頁席） |
 | 網頁席不可用時 | `council.seats.<網頁席>.fallback`：`subagent`（降同源子代理）或 `absent`（不補） |
 
@@ -66,7 +71,7 @@ python scripts/sle_doctor.py
 python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> --cwd <專案>
 ```
 
-`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。
+`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。若是 `subagent-only` 且 `baseline_must_probe:true`，還要先完成宿主子代理探測（`actions` 內的 `HOST_TOOL_PROBE`），沒通過就**不算**可用。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
 
 ## 7. 新專案
 
@@ -75,6 +80,10 @@ python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> 
 ## 重跑、修復、更新
 
 整份流程可重跑：探測 → 只補缺 → 不覆寫既有 `~/.sle/policy.json`。更新看 [RELEASE.md](../RELEASE.md)。
+
+## 選配環境變數
+
+`SLE_CONTACT_EMAIL`：給 OpenAlex 文獻搜尋提高速率的聯絡信箱，使用者自己設，沒設也能用。
 
 ## 不要做的事
 

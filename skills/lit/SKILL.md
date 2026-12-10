@@ -24,6 +24,8 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 **專案規則優先**：目標專案若已規定文獻入口（自有的文獻流程、轉檔入口，或明文禁用本技能），照專案規則，本技能不執行、不另拼步驟。
 
+（選配）OpenAlex 補摘要預設不帶聯絡信箱；要用 polite pool 提高速率，使用者自己設環境變數 `SLE_CONTACT_EMAIL`。
+
 aero 入口：先探測（`aero --help` 或專案／全域規則記載的安裝路徑）；找不到就明說「需安裝 aeroscholar-cli」，不猜替代路徑。下文以 `aero` 代稱該入口。首跑先 `mkdir -p <cwd>/.rsx/literature/pdfs`。
 
 ### 1. 搜尋

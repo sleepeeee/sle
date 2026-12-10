@@ -15,7 +15,7 @@
   - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。
   - 本機 directory marketplace（`C:\sle`）：跑 `codex plugin add sle@sle` 建立新版本快取。
   - 更新後以 `codex plugin list --json` 核對版本與安裝目錄，再跑本文件下方的 L1／L2 驗證。
-- **AGY**：先 `trash ~/.gemini/config/plugins/sle` 再 `python scripts/stage_gemini_extension.py C:/Users/a2519/.gemini/config/plugins/sle`（staging 腳本要求 destination 不存在）。**備份不能留在 `~/.gemini/config/plugins/` 底下**：AGY 把該目錄裡每個子目錄都當外掛啟用（2026-12-01 L3 實呼實測：15 個 `_bak-*` 舊 SLE 備份各帶 16 技能＋1 hook，與新版並存，模型還挑到舊備份的技能路徑）。要備份就放到 `~/.gemini/config/` 的別的資料夾，部署後用 `agy plugin list` 確認只有一個 sle。Gemini CLI 宿主已於 2026-12-10 退役（客戶端停用），SLE 不再提供其擴充。
+- **AGY**：先 `trash ~/.gemini/config/plugins/sle` 再 `python scripts/stage_gemini_extension.py <你的使用者目錄>/.gemini/config/plugins/sle`（staging 腳本要求 destination 不存在）。**備份不能留在 `~/.gemini/config/plugins/` 底下**：AGY 把該目錄裡每個子目錄都當外掛啟用（2026-12-01 L3 實呼實測：15 個 `_bak-*` 舊 SLE 備份各帶 16 技能＋1 hook，與新版並存，模型還挑到舊備份的技能路徑）。要備份就放到 `~/.gemini/config/` 的別的資料夾，部署後用 `agy plugin list` 確認只有一個 sle。Gemini CLI 宿主已於 2026-12-10 退役（客戶端停用），SLE 不再提供其擴充。
 
 ## Codex 角色安裝
 

@@ -17,8 +17,8 @@
    "probe": [
     "python"
    ],
-   "min": "3.10",
-   "affects": "所有 scripts／hooks",
+   "min": "3.11",
+   "affects": "所有 scripts／hooks（gen_codex_agents 用 tomllib，需 3.11+）",
    "install": "https://www.python.org/downloads/"
   },
   {

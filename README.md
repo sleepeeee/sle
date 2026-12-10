@@ -40,11 +40,11 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 
 ## 只有一種 AI 訂閱也能用
 
-審查至少要一個**獨立**席位。只有 Claude？主 Agent 工作，另開一個 Claude 子代理審查——報告會標「同源、非異質」，不會假裝是別家模型。有 Codex、AGY 或網頁 GPT／Gemini，可再加異質席位。設定見 [docs/INSTALL.md](docs/INSTALL.md) 第 4 步；全域、專案、單次三層都能覆寫。
+審查至少要一個**獨立**席位。只有 Claude？主 Agent 工作，另開一個 Claude 子代理審查——報告會標「同源、非異質」，不會假裝是別家模型。一般開發審查可這樣用；正式研究的證據帳本仍要兩個獨立對話，也可都是同源，如實標示。有 Codex、AGY 或網頁 GPT／Gemini，可再加異質席位。設定見 [docs/INSTALL.md](docs/INSTALL.md) 第 4 步；全域、專案、單次三層都能覆寫。
 
 ## 必要與選配
 
-必要：git、Python ≥ 3.10、一個宿主、OpenSpec。其他（Ego Browser、Google Docs 歷史、提示詞架構師、Agent-Reach、RAG…）依用途選配，**缺了不擋核心**。完整分級：[docs/dependencies.json](docs/dependencies.json)；探測：`python scripts/sle_doctor.py`。
+必要：git、Python ≥ 3.11、一個宿主、OpenSpec。其他（Ego Browser、Google Docs 歷史、提示詞架構師、Agent-Reach、RAG…）依用途選配，**缺了不擋核心**。完整分級：[docs/dependencies.json](docs/dependencies.json)；探測：`python scripts/sle_doctor.py`。
 
 ## 個人化累積
 

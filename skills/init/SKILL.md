@@ -43,4 +43,4 @@ CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
 
 - 印出產出清單給使用者掃一眼。
 - 接著 `/sle:explore <主題>` 進第一階段。
-- commit：只提交 init 這次產出或改動、且實際存在的路徑（對照上面「產出」清單，例：`git add -- .rsx AGENTS.md CLAUDE.md .gitignore && git commit --only -m "sle init: scaffold .rsx/" -- .rsx AGENTS.md CLAUDE.md .gitignore`；有跑 `--with-opsx` 再加 `openspec`）。不用 `git add -A`：同 repo 其他對話的未提交改動會一起被提交。
+- commit：先跑 `sle_policy.py git-check --action commit`：`allow:true` 才做；`ask_user:true` 先問使用者；其餘不 commit、照實寫進收尾。只提交 init 這次產出或改動、且實際存在的路徑（對照上面「產出」清單，例：`git add -- .rsx AGENTS.md CLAUDE.md .gitignore && git commit --only -m "sle init: scaffold .rsx/" -- .rsx AGENTS.md CLAUDE.md .gitignore`；有跑 `--with-opsx` 再加 `openspec`）。不用 `git add -A`：同 repo 其他對話的未提交改動會一起被提交。

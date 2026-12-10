@@ -544,6 +544,8 @@ def read_lock(lp: Path) -> dict:
     if want == d.get("sha"):
         # 回傳的 sha 對應鎖檔原文（遷移前），用來證明鎖沒被改；生效政策是原文丟掉已移除舊鍵後的結果
         pol = d["policy"] = migrate_data(pol, lp)  # 舊版鎖仍可 --reuse
+        for sec in ("history", "setup"):  # 0.9.733 新增的區段：舊鎖沒有就補預設，鎖雜湊仍以原文為準
+            pol.setdefault(sec, copy.deepcopy(defaults()[sec]))
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
     d["locked"] = True
@@ -975,8 +977,8 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             dispatch_status = "subagent-only"
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
-    if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
-                                               and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS):
+    if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and (dispatch_status == "subagent-only" or any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
+                                               and c["seats"][p]["fallback"] != "absent" for p in WEB_PROVIDERS)):
         probe = {"schema": "sle-recovery-action/v1", "type": "HOST_TOOL_PROBE", "owner": "host-adapter",
                  "host": host, "capability": "subagent", "tool": capability.get("tool"),
                  "stage": stage,
@@ -997,6 +999,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
             "baseline_seat": ({"kind": "subagent", "origin": "same-host", "heterogeneous": False} if dispatch_status == "subagent-only" else None),
+            "baseline_must_probe": dispatch_status == "subagent-only" and subagent_status != "available",
             "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
@@ -1352,9 +1355,10 @@ def git_check(pol: dict, action: str, gates_passed: bool = False, purpose: str |
     allow, reason = mode == "auto", f"policy {action}={mode}"
     if action == "archive" and allow and not gates_passed:
         allow, reason = False, "歸檔只在審查／驗收／release land 閘門全過後才放行（--gates-passed）"
-    if action == "push" and allow and purpose == "snapshot" and not g["push_review_snapshots"]:
-        allow, reason = False, "git.push_review_snapshots=false：未放行的審查快照不推（正式放行後用 --purpose release）"
-    return {"action": action, "purpose": purpose, "mode": mode, "allow": allow, "ask_user": mode == "ask", "reason": reason,
+    ask = mode == "ask"
+    if action == "push" and purpose == "snapshot" and not g["push_review_snapshots"] and mode != "never":
+        allow, ask, reason = False, False, "git.push_review_snapshots=false：未放行的審查快照不推，也不可用一次同意繞過（正式放行後用 --purpose release）"
+    return {"action": action, "purpose": purpose, "mode": mode, "allow": allow, "ask_user": ask, "reason": reason,
             "hard_limits": list(HARD_LIMITS), "note": "allow 只代表政策不擋；專案硬性限制與 hard_limits 仍適用"}
 
 
@@ -1460,6 +1464,9 @@ def self_check() -> int:
         return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None)
     with tempfile.TemporaryDirectory() as td:
         td = Path(td); proj = td / "proj"; (proj / ".rsx").mkdir(parents=True)
+        # 公開預設網頁席位關閉（未經使用者同意不送內容）；本自檢大多驗網頁席位行為，所以測試環境先「同意」
+        WEB_ON = json.dumps({"council": {"seats": {"chatgpt": {"enabled": True}, "gemini_web": {"enabled": True}}}})
+        (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         G = {"SLE_POLICY_GLOBAL": str(td / "g.json"), "SLE_POLICY_SET": ""}
         C = ["--cwd", str(proj)]
         assert validate(defaults()) == [], "預設層必須有效"
@@ -1601,7 +1608,7 @@ def self_check() -> int:
         assert json.loads((td / "g.json").read_text(encoding="utf-8")) == {"git": {"push": "ask"}, "schema_version": 1}, "遷移保留偏好"
         (td / "g.json").write_text(json.dumps({"schema_version": 99}), encoding="utf-8")
         rc, o = cli("validate", *C, env=G); assert rc == 2 and "99" in o["error"], "比現行新的設定檔必須拒收"
-        (td / "g.json").write_text("{}", encoding="utf-8")
+        (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         # 6b 互動精靈：第一項（claude 席）改成 false，其餘跳過
         w = subprocess.run([sys.executable, str(Path(__file__)), "wizard", "--scope", "project", *C], input="false\nq\n", capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})
         assert w.returncode == 0, w.stderr
@@ -1628,19 +1635,19 @@ def self_check() -> int:
         rc, o = cli("set", "git.push", '"ask"', "--scope", "global", env={**G, "SLE_POLICY_GLOBAL": str(gp)}); assert rc == 2 and "plugin 本體" in o["error"] and gp.read_bytes() == before, "SLE_POLICY_GLOBAL 指到 plugin 本體也要擋"
         (td / "g.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
         rc, o = cli("validate", *C, "--set", 'git.commit="auto"', env=G); assert rc == 2 and "global" in o["error"], "低層壞值不可被高層合法值掩蓋"
-        (td / "g.json").write_text("{}", encoding="utf-8")
+        (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         (td / "g.json").write_text('{"council": {"models": {"claude_default": 5}}}', encoding="utf-8")
         rc, o = cli("validate", *C, "--set", 'council.models.claude_default=["sonnet","high"]', env=G); assert rc == 2 and "global" in o["error"], "低層壞的 models 不可被高層合法值掩蓋"
         (td / "g.json").write_text('{"council": {"review": {"max_rounds": {"plan": -1}}}}', encoding="utf-8")
         rc, o = cli("validate", *C, "--set", "council.review.max_rounds.plan=3", env=G); assert rc == 2 and "負數" in o["error"]
-        (td / "g.json").write_text("{}", encoding="utf-8")
+        (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         rc, o = cli("validate", *C, "--set", "council.models=123", env=G); assert rc == 2 and "traceback" not in (o if isinstance(o, str) else json.dumps(o)).lower(), "council.models 非物件要 exit 2 而不是崩潰"
         rc, o = cli("validate", *C, env={**G, "SLE_POLICY_SET": '{"council":{"models":[]}}'}); assert rc == 2
         cli("set", "git.commit", '"auto"', "--scope", "project", *C, env=G)
         rc, o = cli("set", "git.commit", '"maybe"', "--scope", "global", *C, env=G); assert rc == 2 and not (td / "g.json").read_text(encoding="utf-8").count("maybe"), "被高層蓋住的壞值也不可寫進全域檔"
         (td / "g.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
         rc, o = cli("set", "git.push", '"ask"', "--scope", "project", *C, env=G); assert rc == 2 and "global" in o["error"], "別層本來就壞時，改這層也要拒（否則寫了之後 resolve 全拒）"
-        (td / "g.json").write_text("{}", encoding="utf-8")
+        (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         sl = td / "linkproj"; (sl / ".rsx" / "run" / "policy").mkdir(parents=True); target = td / "victim.txt"; target.write_text("keep", encoding="utf-8")
         try:
             os.symlink(target, sl / ".rsx" / "run" / "policy" / "policy.json.prev"); can_link = True
@@ -1709,6 +1716,7 @@ def self_check() -> int:
         assert lg.returncode == 0 and '"policy_sha": "abc123"' in lg.stdout, lg.stdout + lg.stderr[-300:]
         # 7 web_seat 派發前檢查
         pol = defaults()
+        pol["council"]["seats"]["chatgpt"]["enabled"] = pol["council"]["seats"]["gemini_web"]["enabled"] = True
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
         assert check_web_dispatch(pol, "chatgpt", "muse", True, "muse") and check_web_dispatch(pol, "nope", "review", False, None) is None
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "review"), "獨立 review 階段預設 split，不准合併"
@@ -2008,6 +2016,18 @@ def self_check() -> int:
         solo_plan = dispatch_plan(solo, "review", "claude", {})
         assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
             "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"
+        assert solo_plan["baseline_must_probe"] is True, "子代理能力未驗證：subagent-only 必須標 baseline_must_probe"
+        assert any(x["type"] == "HOST_TOOL_PROBE" for x in dispatch_plan(solo, "review", "codex", {})["actions"]), "宿主支援探測時 subagent-only 要發 HOST_TOOL_PROBE"
+        snap = copy.deepcopy(defaults()); snap["git"]["push_review_snapshots"] = False
+        for _m in ("ask", "auto"):
+            snap["git"]["push"] = _m
+            _g = git_check(snap, "push", purpose="snapshot")
+            assert _g["allow"] is False and _g["ask_user"] is False, f"快照禁令在 push={_m} 下不可被一次同意繞過"
+        _old = copy.deepcopy(defaults()); _old.pop("history"); _old.pop("setup")
+        _lp = proj / ".rsx" / "run" / "policy" / "old-lock.json"; _lp.parent.mkdir(parents=True, exist_ok=True)
+        _lp.write_text(json.dumps({"run_id": "old-lock", "policy": _old, "sources": {}, "provenance": {},
+                                   "sha": hashlib.sha256(json.dumps(_old, sort_keys=True, ensure_ascii=False).encode()).hexdigest()}), encoding="utf-8")
+        assert read_lock(_lp)["policy"]["setup"]["confirmed"] is False, "0.9.733 前建立的鎖升級後仍要能續用"
         assert dispatch_plan(solo, "review", "claude", {}, subagent_available=False)["dispatch_status"] == "pause-no-eligible-resource", \
             "子代理明確不可用：不得偽造席位"
         council_logs = proj / ".rsx" / "run" / "council"

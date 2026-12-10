@@ -9,20 +9,32 @@ from pathlib import Path
 DEPS = Path(__file__).resolve().parent.parent / "docs" / "dependencies.json"
 
 
-def probe(item: dict) -> dict:
+def _ver(t: str):
+    import re
+    m = re.search(r"(\d+)\.(\d+)", t or "")
+    return (int(m[1]), int(m[2])) if m else None
+
+
+def probe(item: dict, run=subprocess.run, which=shutil.which) -> dict:
     cmds = item.get("probe") or []
     if not cmds:
         return {"status": "manual", "detail": "無法用指令探測，需使用者確認"}
-    if item["id"] == "python" and sys.version_info < tuple(int(x) for x in item.get("min", "0").split(".")):
-        return {"status": "too_old", "version": sys.version.split()[0]}
     for c in cmds:
-        path = shutil.which(c)
-        if path:
-            try:
-                v = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
-            except (OSError, subprocess.SubprocessError):
-                v = []
-            return {"status": "ok", "path": path, "version": v[0] if v else None}
+        path = which(c)
+        if not path:
+            continue
+        try:  # 找到不等於能用：真的跑一次 --version，非零或逾時都不算 ok
+            r = run([path, "--version"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as e:
+            return {"status": "broken", "path": path, "detail": f"無法執行：{type(e).__name__}"}
+        out = (r.stdout or r.stderr or "").strip().splitlines()
+        if r.returncode != 0:
+            return {"status": "broken", "path": path, "detail": f"--version 退出碼 {r.returncode}"}
+        v = out[0] if out else None
+        need = item.get("min")  # 最低版本驗的是 PATH 上的這支，不是跑 doctor 的這支
+        if need and (_ver(v) is None or _ver(v) < tuple(int(x) for x in need.split("."))):
+            return {"status": "too_old", "path": path, "version": v}
+        return {"status": "ok", "path": path, "version": v}
     return {"status": "missing"}
 
 
@@ -42,6 +54,14 @@ def self_check() -> int:
     assert not r["core_ok"] and "git" in r["missing_core"] and any("host" in m for m in r["missing_core"]) and r["hosts"] == []
     r = report(deps, lambda i: {"status": "ok"} if i["id"] != "opt" else {"status": "missing"})
     assert r["core_ok"] and r["hosts"] == ["host.a"], "選配缺件不得擋核心"
+    R = lambda rc, out="x 3.11.2": (lambda *a, **k: type("R", (), {"returncode": rc, "stdout": out, "stderr": ""})())
+    W = lambda c: "C:/fake/" + c
+    assert probe({"probe": ["x"]}, R(0), W)["status"] == "ok"
+    assert probe({"probe": ["x"]}, R(127), W)["status"] == "broken", "非零退出不得判 ok"
+    assert probe({"probe": ["x"]}, lambda *a, **k: (_ for _ in ()).throw(OSError("boom")), W)["status"] == "broken"
+    assert probe({"probe": ["x"]}, R(0), lambda c: None)["status"] == "missing"
+    assert probe({"probe": ["x"], "min": "3.11"}, R(0, "Python 3.10.4"), W)["status"] == "too_old"
+    assert probe({"probe": ["x"], "min": "3.11"}, R(0, "Python 3.12.1"), W)["status"] == "ok"
     json.loads(DEPS.read_text(encoding="utf-8"))
     print("sle_doctor self-check OK")
     return 0
