@@ -19,7 +19,7 @@ goal 評估器看到背景工作就延後評估。技能教訓第 b 條早就寫
 限制（不是安全邊界）：這是正規式檢查，擋「正常 agent 無意重犯」，擋不了刻意繞過、經由腳本檔間接執行、
 或編碼過的指令；`bash -c "…"`／`powershell -Command "…"` 的字串內容會另外檢查一層。
 fail-safe：任何例外一律放行（exit 0、無輸出）。不 spawn 子行程。
-測試：python hooks/test_council_dispatch_guard.py（2026-12-09 自研究專案專案整合進 SLE，change sle-native-knowledge-index）
+測試：python hooks/test_council_dispatch_guard.py（2026-12-09 自研究專案整合進 SLE，change sle-native-knowledge-index）
 """
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ MSG_LOOP = ("[council 等待守門] 手寫 until／while＋sleep 等 codex／gem
             "改用 `python C:/sle/scripts/wait_council.py … --timeout <秒>`；或直接把臂當 run_in_background 前景任務，結束時 harness 會通知。")
 
 
-# 訊息裡的等待器路徑指向本外掛自己的 scripts/（原本在研究專案專案寫死 C:/sle）
+# 訊息裡的等待器路徑指向本外掛自己的 scripts/（原本在研究專案寫死 C:/sle）
 _WAIT = (Path(__file__).resolve().parents[1] / "scripts" / "wait_council.py").as_posix()
 MSG_NEST, MSG_PROC, MSG_LOOP = (m.replace("<SLE 外掛>/scripts/wait_council.py", _WAIT).replace("C:/sle/scripts/wait_council.py", _WAIT) for m in (MSG_NEST, MSG_PROC, MSG_LOOP))
 

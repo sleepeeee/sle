@@ -14,7 +14,7 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 
 | `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
 | `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；主代理寫出 `reports/` 或實驗目錄成果的當下提醒寫卡（Claude／Codex 當下、AGY 下一次提問；同一提問一次）。**只提示、從不阻擋** |
-| `council_dispatch_guard.py` | `Bash\|PowerShell`（PreToolUse） | 擋派／等 council 臂的四種壞寫法（二次背景化、輸出接 tail/head、全機行程名當完成條件、無逾時等待迴圈）。2026-12-09 自研究專案專案整合；只掛 Claude／Codex |
+| `council_dispatch_guard.py` | `Bash\|PowerShell`（PreToolUse） | 擋派／等 council 臂的四種壞寫法（二次背景化、輸出接 tail/head、全機行程名當完成條件、無逾時等待迴圈）。2026-12-09 自研究專案整合；只掛 Claude／Codex |
 
 `post_tool_use_index.py` 的背景索引邏輯（鎖協定、collection 範圍、standalone 模式供
 `/sle:ship` 第 7 步前景呼叫）全在 `_run_index.py`；細節見該檔 docstring。

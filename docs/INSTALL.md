@@ -44,7 +44,7 @@ python scripts/sle_doctor.py
 
 | 情境 | 做法 |
 |---|---|
-| 只有一種訂閱（同源子代理保底） | 把 `council.seats.codex／gemini／chatgpt／gemini_web.enabled` 都設 `false`；`dispatch-plan` 回 `subagent-only` |
+| 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（含你自己宿主的那個，否則另一個沒訂閱的臂會被派）；`dispatch-plan` 回 `subagent-only` |
 | 一個異質 CLI | 只留 codex 或 gemini 的 `enabled=true`，其餘 false |
 | 兩個異質 CLI | codex 與 gemini 都 `true`（預設） |
 | 加網頁席 | `council.seats.chatgpt.enabled=true`，需先確認「網頁資料傳輸」同意 |

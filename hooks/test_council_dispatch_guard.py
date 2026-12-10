@@ -1,5 +1,5 @@
 """council_dispatch_guard 自檢：事故當時的真實指令必須被擋；正常研究／council 用法必須放行。
-執行：python hooks/test_council_dispatch_guard.py（案例搬自研究專案專案，2026-12-09 整合進 SLE）"""
+執行：python hooks/test_council_dispatch_guard.py（案例搬自研究專案，2026-12-09 整合進 SLE）"""
 import sys
 from pathlib import Path
 

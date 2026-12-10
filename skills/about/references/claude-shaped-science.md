@@ -69,4 +69,4 @@
 
 ## 已借、不借
 
-規則已落在 `/sle:exp`（預登記、`shared/` 複用、起跑單的更省做法一問）與 `/sle:research-goal`（AI 可從專案現有工具反推候選題、使用者拍板）。不借：勾選清單與失敗模式長清單、master session 多專案編排、請模型打分或判斷有不有趣（原文自己說不可信）。逐條沿革、拍板紀錄與研究專案專案的對應實例見 `C:/sle_speace` 的 ADR-34 與 change `bootloops-reuse-tools-and-ai-proposed-questions`。
+規則已落在 `/sle:exp`（預登記、`shared/` 複用、起跑單的更省做法一問）與 `/sle:research-goal`（AI 可從專案現有工具反推候選題、使用者拍板）。不借：勾選清單與失敗模式長清單、master session 多專案編排、請模型打分或判斷有不有趣（原文自己說不可信）。逐條沿革、拍板紀錄與研究專案的對應實例見 `C:/sle_speace` 的 ADR-34 與 change `bootloops-reuse-tools-and-ai-proposed-questions`。
