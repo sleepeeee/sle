@@ -150,6 +150,9 @@
     },
     "retry": {
       "invalid_redispatch": 1
+    },
+    "fallback": {
+      "custom_backends": []
     }
   },
   "git": {

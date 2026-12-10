@@ -44,6 +44,7 @@ python scripts/sle_doctor.py
 | 異質席耗盡時，可以降級用同源子代理嗎？ | `consent.cli_fallback`（沒 allow 時 `dispatch-plan` 回 `PAUSE`） |
 | 自主程度 | `autonomy.mode`：interactive／assisted／autonomous（見 skills/about/references/autonomy.md） |
 | 研究帳本要幾席？（新帳本） | `research.min_seats`：1–3，預設 2；舊帳本不變 |
+| 有自備的降級後端嗎？（多數人沒有，留空） | `council.fallback.custom_backends`：目前只認 `school-agent`；沒列就不探測、不呼叫 |
 | 要不要綁 Google Docs 歷史紀錄？ | `history.doc_url`、`history.write` |
 
 **審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**（`dispatch-plan` 回 `subagent-only`、標「同源、非異質」）。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
@@ -74,7 +75,7 @@ python scripts/sle_doctor.py
 python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> --cwd <專案>
 ```
 
-`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。若是 `subagent-only`（單一訂閱保底），不需要另外探測：各宿主都能派原生子代理，這是基本能力；實際派不出去時才回 `PAUSE` 並告訴使用者，不得改由主 Agent 自審。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
+`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。`fallback-only` 只在 `fallback_ladder` 不為空時可用（程式在空階梯時已改回 `PAUSE`）。若是 `subagent-only`（單一訂閱保底），不需要另外探測：各宿主都能派原生子代理，這是基本能力；實際派不出去時才回 `PAUSE` 並告訴使用者，不得改由主 Agent 自審。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
 
 **完整安裝必備（`full_install`）**：Ego Browser、Google Docs 歷史、提示詞架構師、生產力外掛。它們不是核心執行必要，但完整首次安裝要逐項完成：
 

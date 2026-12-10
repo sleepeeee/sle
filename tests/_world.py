@@ -103,7 +103,7 @@ class World:
         self.council.mkdir(parents=True)
         self.run.mkdir(parents=True)
         self.run_id = "run-prod-1"
-        (tmp / "_none.json").write_text('{"setup": {"confirmed": true}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}', encoding="utf-8")
+        (tmp / "_none.json").write_text('{"setup": {"confirmed": true}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}, "council": {"fallback": {"custom_backends": ["school-agent"]}}}', encoding="utf-8")
         mp.setenv("SLE_POLICY_GLOBAL", str(tmp / "_none.json"))
         for k in ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST", "SLE_POLICY_RUN_ID",
                   "SLE_RESOURCE_OBSERVATION"):

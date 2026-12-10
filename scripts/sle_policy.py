@@ -53,6 +53,7 @@ PROVIDERS = tuple(p for p in tuple(council_shared.CLI_ARMS) + tuple(council_shar
 HARD_LIMITS = ("force_push", "history_rewrite", "delete_remote_branch", "commit_out_of_scope_files",
                "commit_or_push_secrets", "bypass_review_release_land_or_ledger", "unauthorized_remote")
 # 不是政策鍵：任何層都放寬不了。git-check 會原樣回報，呼叫端不得因政策 allow 就略過。
+CUSTOM_BACKENDS = ("school-agent",)  # 使用者自備的降級後端（direct_seat profile 名）；沒列進 council.fallback.custom_backends 的一律不探測、不呼叫
 ENUMS = {
     "council.seats.chatgpt.fallback": ("subagent", "absent"),
     "council.seats.gemini_web.fallback": ("subagent", "absent"),
@@ -414,6 +415,9 @@ def validate(eff: dict) -> list[str]:
         for p in PROVIDERS:
             if c["dispatch"][p][s] == "merged":
                 errs.append(f"council.dispatch.{p}.{s}=merged 不支援：{s} 階段只有單一 command，沒有可合併的對象（合併只屬於 plan／ship）")
+    bad_be = [x for x in eff["council"]["fallback"]["custom_backends"] if x not in CUSTOM_BACKENDS]
+    if bad_be:
+        errs.append(f"council.fallback.custom_backends 只能列 {CUSTOM_BACKENDS}，收到 {bad_be!r}")
     if not all(isinstance(x, str) for x in eff["setup"]["acknowledged"]):
         errs.append("setup.acknowledged 只能是字串清單")
     if not 1 <= eff["research"]["min_seats"] <= 3:
@@ -542,6 +546,16 @@ def models(cwd=None, run_id: str | None = None) -> dict:
     return resolve(cwd, run_id=run_id)["policy"]["council"]["models"]
 
 
+def _fill_missing(dst: dict, src: dict) -> None:
+    for k, v in src.items():
+        if k == "_doc":
+            continue
+        if k not in dst:
+            dst[k] = copy.deepcopy(v)
+        elif isinstance(v, dict) and isinstance(dst[k], dict) and not _is_models(k):
+            _fill_missing(dst[k], v)
+
+
 def read_lock(lp: Path) -> dict:
     """讀鎖檔並驗 sha 與結構；任何不符都拒絕（不降級讀未鎖定政策）。"""
     try:
@@ -557,10 +571,7 @@ def read_lock(lp: Path) -> dict:
     if want == d.get("sha"):
         # 回傳的 sha 對應鎖檔原文（遷移前），用來證明鎖沒被改；生效政策是原文丟掉已移除舊鍵後的結果
         pol = d["policy"] = migrate_data(pol, lp)  # 舊版鎖仍可 --reuse
-        for sec in ("history", "setup", "consent", "autonomy", "research"):  # 0.9.733 新增的區段：舊鎖沒有就補預設，鎖雜湊仍以原文為準
-            cur = pol.setdefault(sec, {})
-            for k, v in defaults()[sec].items():  # 逐鍵補：舊鎖有 setup 但沒有 setup.acknowledged 也要能續用
-                cur.setdefault(k, copy.deepcopy(v))
+        _fill_missing(pol, defaults())  # 之後版本新增的鍵（任何深度）：舊鎖沒有就補預設，已有的值一律不動；鎖雜湊仍以原文為準
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
     d["locked"] = True
@@ -972,7 +983,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 "resource_observation": resource_observation, "fallback_reasons": fallback_reasons,
                 "fallback_skip_reasons": fallback_skip_reasons, "resource_excluded": resource_excluded,
                 "resource_unknown": resource_unknown, "dispatch_status": "PAUSE",
-                "pause_reasons": [f"required-seat-unavailable:{p}" for p in required_missing],
+                "pause_reasons": [f"required-seat-unavailable:{p}" for p in required_missing], "fallback_ladder": [],
                 "excluded_self": HOST_SELF_ARM[host], "order": [],
                 "max_rounds": _eff_rounds(c, stage)}
     has = lambda cmd: [f"web:{p}:{cmd}" for p, v in web.items() if cmd in v["commands"]]
@@ -986,7 +997,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         order = [{"parallel": [f"cli:{p}:{stage}" for p in cli if stage in cli[p]["commands"]] + [f"web:{p}:{cm}" for p, v in web.items() for cm in v["commands"]]}]
     dispatch_status = "degraded" if fallback_reasons or cli_degraded else "normal"
     if not web and not cli:
-        # 直派席位全空：CLI 有明確失效證據就交給降級階梯（宿主子代理＋已 admission 的學校 LLM），不是硬停；
+        # 直派席位全空：CLI 有明確失效證據就交給降級階梯（fallback_ladder：宿主子代理＋使用者自備的後端），不是硬停；
         # 連失效證據都沒有（全 unknown）才暫停。真正硬煞車與 required 席位在上面已先回 PAUSE。
         peers = [p for p in CLI_PROVIDERS if p != HOST_SELF_ARM[host] and c["seats"][p]["enabled"]
                  and c["dispatch"][p][stage] != "off"]
@@ -998,11 +1009,18 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         web_peers = [p for p in WEB_PROVIDERS if pol["consent"]["web_transfer"] == "allow" and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
         if not peers and not web_peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
             dispatch_status = "subagent-only"
-        if dispatch_status == "fallback-only" and pol["consent"]["cli_fallback"] != "allow":
-            # 異質臂都耗盡時改派同源子代理／學校 LLM 要使用者事先同意；沒同意就暫停等人決定，不自行降級
+        elif not peers and not web_peers and pol["consent"]["cli_fallback"] == "allow" and pol["council"]["fallback"]["custom_backends"]:
+            dispatch_status = "fallback-only"  # 宿主子代理不可用，但使用者登記了自備後端：照階梯補，不是無席可派
+        if dispatch_status == "fallback-only" and pol["consent"]["cli_fallback"] == "allow" and not fallback_ladder(pol, subagent_status, capability):
             return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS), "resource_observation": resource_observation,
                     "fallback_reasons": fallback_reasons, "fallback_skip_reasons": fallback_skip_reasons, "resource_excluded": resource_excluded,
-                    "resource_unknown": resource_unknown, "dispatch_status": "PAUSE", "pause_reasons": ["cli-fallback-consent-required"],
+                    "resource_unknown": resource_unknown, "dispatch_status": "PAUSE", "pause_reasons": ["no-fallback-source"],
+                    "excluded_self": HOST_SELF_ARM[host], "order": [], "max_rounds": _eff_rounds(c, stage), "fallback_ladder": []}
+        if dispatch_status == "fallback-only" and pol["consent"]["cli_fallback"] != "allow":
+            # 異質臂都耗盡時改派降級來源要使用者事先同意；沒同意就暫停等人決定，不自行降級
+            return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS), "resource_observation": resource_observation,
+                    "fallback_reasons": fallback_reasons, "fallback_skip_reasons": fallback_skip_reasons, "resource_excluded": resource_excluded,
+                    "resource_unknown": resource_unknown, "dispatch_status": "PAUSE", "pause_reasons": ["cli-fallback-consent-required"], "fallback_ladder": [],
                     "excluded_self": HOST_SELF_ARM[host], "order": [], "max_rounds": _eff_rounds(c, stage)}
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
@@ -1028,6 +1046,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
             "baseline_seat": ({"kind": "subagent", "origin": "same-host", "heterogeneous": False} if dispatch_status == "subagent-only" and stage != "muse" else None),
+            "fallback_ladder": fallback_ladder(pol, subagent_status, capability),
             "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
@@ -1039,6 +1058,15 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                                        "EXHAUSTED" if probe_attempt is None else "READY"),
             "capability_probe_unverified_host": subagent_status == "unknown" and not probe_supported,
             "actions": actions}
+
+
+def fallback_ladder(pol: dict, subagent_status: str = "available", capability: dict | None = None) -> list[str]:
+    """失效席位的補位來源，依序試；空清單＝不得降級（沒同意或沒有可用來源），照 PAUSE／終態契約處理。
+    宿主子代理是各宿主的基本能力；自訂後端（學校 LLM 等）只有使用者列進 custom_backends 才會出現。"""
+    if pol["consent"]["cli_fallback"] != "allow":
+        return []
+    host_ok = subagent_status != "unavailable" and (capability or {}).get("declared_available") is not False
+    return (["host-subagent"] if host_ok else []) + list(pol["council"]["fallback"]["custom_backends"])
 
 
 def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude",
@@ -2032,6 +2060,12 @@ def self_check() -> int:
         assert "chatgpt" in dispatch_plan(gpt_as_cli_backup, "review", "claude", failed_once)["web"] \
             and "chatgpt" not in dispatch_plan(gpt_as_cli_backup, "review", "claude", {**failed_once, "recent_cli_failures": {}})["web"], \
             "自訂成 CLI 備援的 ChatGPT 只看 cli_degraded"
+        _lp = copy.deepcopy(pol); _lp["consent"]["cli_fallback"] = "allow"; _lp["council"]["fallback"]["custom_backends"] = []
+        assert fallback_ladder(_lp) == ["host-subagent"], "沒配置自訂後端：降級只有宿主子代理，不碰學校 LLM"
+        _lp["council"]["fallback"]["custom_backends"] = ["school-agent"]
+        assert fallback_ladder(_lp) == ["host-subagent", "school-agent"] and fallback_ladder(_lp, "unavailable") == ["school-agent"]
+        _lp["consent"]["cli_fallback"] = "deny"; assert fallback_ladder(_lp) == [], "沒同意降級：空階梯"
+        _bad = copy.deepcopy(pol); _bad["council"]["fallback"]["custom_backends"] = ["cc-sh-random"]; assert validate(_bad), "未知後端名要被拒"
         _nf = copy.deepcopy(pol); _nf["consent"]["cli_fallback"] = "unasked"
         _r = dispatch_plan(_nf, "review", "claude", both_out)
         assert _r["dispatch_status"] == "PAUSE" and _r["pause_reasons"] == ["cli-fallback-consent-required"], "未同意降級：異質臂耗盡時不得自行改派同源／學校 LLM"

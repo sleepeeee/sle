@@ -98,7 +98,9 @@ class Scene:
 
 @pytest.fixture(autouse=True)
 def policy():
-    with mock.patch.object(sle_policy, "resolve", return_value={"sha": POLICY, "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}}):
+    pol = {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}
+    pol["council"] = {**pol["council"], "fallback": {"custom_backends": ["school-agent"]}}
+    with mock.patch.object(sle_policy, "resolve", return_value={"sha": POLICY, "policy": pol}):
         yield
 
 

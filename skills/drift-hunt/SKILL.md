@@ -22,7 +22,7 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
    `REVIEW_INPUT` **另附 `.rsx/` 完整機械清單檔案的絕對路徑**：清單含檔名＋bytes＋mtime，由主代理用 `ls`／`stat` 等級的指令產生，MUST NOT 由 LLM 摘要或挑重點。每次呼叫以唯一檔名放在 `<cwd>/.rsx/run/review/`，寫完才派工；將 `<cwd>` 列入 `SCAN_ROOTS`，所有席位與補位結束前不得移除或覆寫。席位讀不到清單時回 `incomplete-verification`。席位只拿改動檔時看不到專案級累積；清單存檔可避開派工長度上限。
 
-   用外掛內的 `python <外掛>/scripts/drift_inventory.py --cwd <專案根>` 產生唯一清單。研究 v2 盲審用 `direct_seat.py inventory --cwd <專案根> --run <帳本目錄>`，輸出清單路徑、雜湊和 bytes。它保留每筆 metadata，對已登記的他席報告個別以代號代換其檔名，保留所在資料夾與副檔名。兩席共用同一份清單。
+   用外掛內的 `python <外掛>/scripts/drift_inventory.py --cwd <專案根>` 產生唯一清單。研究 v2 盲審用 `direct_seat.py inventory --cwd <專案根> --run <帳本目錄>`，輸出清單路徑、雜湊和 bytes。它保留每筆 metadata，對已登記的他席報告個別以代號代換其檔名，保留所在資料夾與副檔名。各席共用同一份清單。
 
    清單記錄目錄、空目錄與其他檔案的 `path`、`type`、`bytes`、`mtime_ns`，含連結的 `target` 或 `target_error`。連結及重解析點只列本身，**不得展開其目標**。席位可以看 `run/council`、`run/tmp` 的 metadata，**不得開啟其內容**。唯一定版清單完整寫入才公開，生成失敗時不派工。
 

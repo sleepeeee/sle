@@ -47,9 +47,9 @@ description: 要把一輪研究交給新對話執行時用——先討論定案�
 4. **研究專屬固定句（逐字）**：下方固定文字原樣貼入（貼入時不含外圍 code fence），不超過 1200 碼元（不含結尾換行），其餘留給題目；固定句改長時先回來檢查這個預算。`sle:rigor` 核心不貼全文：接收者開工就載入，自動壓縮後已呼叫的技能會補回（ADR-33 查的官方行為），固定句只留七步一行當保險。
 
 ```text
-接收者任務：執行以下已核准研究，不是再次設計提示詞。每輪在對話呈現實際查驗摘要、原始證據路徑、各席 verdict、已關閉哪些路線、正在攻哪條；只寫「已完成」不算。每輪另報「工作時間 已用／目標」，超過不停。使用者不在場，不向他提問；岔路代決並記 AI-PROXY（依 sle:research-run）。開工、每題開工、對話壓縮或中斷恢復後，用 Skill 載入 sle:rigor 與 sle:research-run；任一載入失敗即 PAUSE 並回報；開工先跑 check_goal_ledger start。思考照 sle:rigor 核心七步：定義問題→攤開問題空間→至少兩個競爭解釋→先用已知排除→挑最能區分的檢驗→攻擊自己→結論只到證據允許的那一層。改程式走 /sle:plan→/sle:ship、實驗走 /sle:exp 開卡、雙臂（muse、review、drift-hunt）依 sle:research-run 使用，都限於本 goal 核准的範圍。
+接收者任務：執行以下已核准研究，不是再次設計提示詞。每輪在對話呈現實際查驗摘要、原始證據路徑、各席 verdict、已關閉哪些路線、正在攻哪條；只寫「已完成」不算。每輪另報「工作時間 已用／目標」，超過不停。使用者不在場，不向他提問；岔路代決並記 AI-PROXY（依 sle:research-run）。開工、每題開工、對話壓縮或中斷恢復後，用 Skill 載入 sle:rigor 與 sle:research-run；任一載入失敗即 PAUSE 並回報；開工先跑 check_goal_ledger start（帶 --cwd 專案根，席數取自專案政策）。思考照 sle:rigor 核心七步：定義問題→攤開問題空間→至少兩個競爭解釋→先用已知排除→挑最能區分的檢驗→攻擊自己→結論只到證據允許的那一層。改程式走 /sle:plan→/sle:ship、實驗走 /sle:exp 開卡、雙臂（muse、review、drift-hunt）依 sle:research-run 使用，都限於本 goal 核准的範圍。
 做不到只關閉那條路線、換實質不同方法續攻；正式資格失效與題目終態依 sle:research-run。
-審查分三關，輪數上限與指令見 sle:research-run：①開跑前：muse、review 審題目與判定標準、drift-hunt（每一關加起來兩席、不逐題計數），處置完才用 check_goal_ledger 凍結判定標準；②結果出來後：review 審結論，有採納修改再一輪專驗修法；③卡片與文件寫完後：drift-hunt 一輪，再派全新子代理終驗（對照逐條回覆表與原始輸出），PASS 後交付檔不再改。
+審查分三關，輪數上限與指令見 sle:research-run：①開跑前：muse、review 審題目與判定標準、drift-hunt（每一關每個動作的席數＝帳本鎖定的 `research.min_seats`，舊帳本 2；不逐題計數），處置完才用 check_goal_ledger 凍結判定標準；②結果出來後：review 審結論，有採納修改再一輪專驗修法；③卡片與文件寫完後：drift-hunt 一輪，再派全新子代理終驗（對照逐條回覆表與原始輸出），PASS 後交付檔不再改。
 取得結論的題輸出「## 題 N 結果」，依序六欄：
 1. verdict（支持／反駁／判準事先定義的不可判定結果）＋資格標籤（confirmatory／exploratory／post-hoc）與理由
 2. 考慮過的競爭假設（至少兩個）與各自被排除或保留的理由

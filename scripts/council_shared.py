@@ -760,5 +760,6 @@ def selfcheck_global_policy() -> str:
     import json, tempfile
     fd, p = tempfile.mkstemp(suffix=".json", prefix="sle_selfcheck_policy_")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}, f)
+        json.dump({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"},
+                   "council": {"fallback": {"custom_backends": ["school-agent"]}}}, f)
     return p

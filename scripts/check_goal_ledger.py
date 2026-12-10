@@ -17,23 +17,23 @@ muse 一次沒跑、review 在 gold 凍結且結果跑完後才回來、第 2 �
 - 假說與契約旁證（第四關）：觸發卡各張的 `hypothesis-check.txt` 存在、摘要未過期、判定合格、
   現行重驗與存下的回報一致，外加 run 層 `contract-check.txt` 的 content∧source 兩維合格。
 席位要求是 **per-command 逐關**（muse／review／drift_hunt 各自算，不得互相抵銷），不逐題：
-- 第一關：凍結前審完的 muse、review、drift-hunt 各兩席；
-- 第二關：凍結後的結論 review 兩席（含終驗之後補派的那幾席，席位數不挑時間）。
+- 第一關：凍結前審完的 muse、review、drift-hunt 各 N 席（N＝起帳時鎖定的 research.min_seats，沒標註的舊帳本 2）；
+- 第二關：凍結後的結論 review N 席（含終驗之後補派的那幾席，席位數不挑時間）。
   「排除終驗後的 review」只作用在第三關的錨點，而且只在第一次終驗**前**已湊齊兩席時才排除：那時晚到的是
   delta 補審，不該推遲錨點；終驗前沒湊齊時，晚到那席屬補足結論審查，一律計入錨點，逼它後面再跑收尾 drift。
   晚到的審查本身另有代價：它在終驗之後才完成的話，被上面「終驗之後才完成的 review 一律擋」那條抓到，
   所以不需要再加一條「全派在終驗之後就不算審過」（那條救不回來，見 `check()` 內的 F1 註解）。
-- 第三關：結論 review 完成後的收尾 drift-hunt 兩席，且終驗登記至少一次。
+- 第三關：結論 review 完成後的收尾 drift-hunt N 席，且終驗登記至少一次。
 終驗報告的內容（結論怎麼寫、宣稱讀過什麼）不由本帳判定：判定交給人讀報告、主代理逐席抽驗，
 以及終驗本身用全新 context 的子代理。本帳只逐行列出每一次 final-check 登記（幾點、報告、報告 sha、第幾次）。
 
 限制：只證明「派過、回來了、相對凍結與終驗的順序對」；不證明主代理讀了、結果何時算出、
 卡片何時寫完，也不偵測凍結資料夾之後新增的檔。log、本帳、補位檔與終驗報告都是接收者寫得到的檔，
 評估器也只讀對話，貼一行假的 PASS 擋不住。席位計數是記帳不是防偽：`_collect()` 的補位配對只查
-席位／命令／時間窗／臂完成次序，不查兩筆補位是不是同一份報告（見該處 shortcut 註解）。
+席位／命令／時間窗／臂完成次序，同一份報告（同 sha）只能替一個席位補位；不同報告是否真的獨立，v1 帳證明不了（見該處註解）。
 
 用法（<run>＝目標專案 .rsx/run/<goal 名>/，每個 goal 一個新目錄；<cwd>＝目標專案根）：
-    python check_goal_ledger.py start       --run <run>
+    python check_goal_ledger.py start       --run <run> --cwd <cwd>
     python check_goal_ledger.py freeze      --run <run> --label "預登記" <gold.json 或資料夾…>
     python check_goal_ledger.py fallback    --run <run> --kind review --seat gemini <補位輸出.md>
     python check_goal_ledger.py final-check --run <run> --report <終驗報告.md> --final <結果檔> <新卡…>
@@ -108,7 +108,7 @@ except ImportError as _e:
 # skills/research-run/SKILL.md 教的就是 --kind drift，而自查只測過 drift_hunt，所以整批沒發現）。
 KINDS = {"muse": "muse", "drift": "drift", "drift_hunt": "drift", "drift-hunt": "drift", "review": "review"}
 FALLBACK_WINDOW = timedelta(hours=3)  # 補位要對得上同席位在這段時間內的失敗紀錄
-SEATS = 2  # 每一關、每一個 command 都要的席位下限（使用者 2026-11-08 拍板：每關加起來兩席，不逐題）；未標註的舊帳本一律照這個值，不溯及既往
+SEATS = 2  # 回退值：帳本沒有有效 required_seats（舊帳本）時每關每個 command 的席位下限（使用者 2026-11-08 拍板的兩席）；新帳本讀起帳鎖定的 N
 
 
 def _led_seats(led: list) -> int:
@@ -116,6 +116,45 @@ def _led_seats(led: list) -> int:
     start = next((r for r in led if isinstance(r, dict) and r.get("event") == "start"), {})
     v = start.get("required_seats")
     return v if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 3 else SEATS
+
+
+def _start_seats(ns, run_id: str | None, policy_digest: str | None = None) -> int | None:
+    """起帳的席數：省略＝取政策 research.min_seats（v2 讀本輪鎖並核對 policy_digest，v1 讀現行政策）；明示值不得低於它
+    （agent 不能自己降門檻）。專案根取 --cwd；沒給就從 <專案>/.rsx/run/<goal> 的帳本路徑推回，兩者不一致就拒絕。
+    推不出專案根（帳本不在 .rsx/run 底下）才退回 SEATS。回 None＝拒絕（原因已印到 stderr）。"""
+    run = ns.run.resolve()
+    derived = run.parent.parent.parent if run.parent.name == "run" and run.parent.parent.name == ".rsx" else None
+    cwd = Path(ns.cwd).resolve() if ns.cwd else derived
+    if ns.cwd and derived and cwd != derived:
+        print(f"[start 拒絕] --cwd {cwd} 與帳本所在專案 {derived} 不一致", file=sys.stderr)
+        return None
+    if cwd is None:
+        if ns.required_seats and ns.required_seats < SEATS:
+            print(f"[start 拒絕] --required-seats {ns.required_seats} 需要能讀到專案政策（帳本放在 <專案>/.rsx/run/ 底下或帶 --cwd）", file=sys.stderr)
+            return None
+        return ns.required_seats or SEATS
+    import sle_policy
+    locked = bool(run_id)
+    try:
+        res = sle_policy.resolve(str(cwd), run_id=run_id)
+    except sle_policy.PolicyError as exc:
+        if run_id and sle_policy.lock_path(str(cwd), run_id).is_file():  # 鎖在但壞掉／無效：拒絕，不能退回現行政策（可能比鎖寬鬆）
+            print(f"[start 拒絕] 本輪政策鎖存在但無效，不能改用現行政策決定席數：{exc}", file=sys.stderr)
+            return None
+        locked = False  # 這個 run-id 根本沒有鎖（無鎖舊流程）：退回現行政策取下限
+        try:
+            res = sle_policy.resolve(str(cwd))
+        except sle_policy.PolicyError as exc:
+            print(f"[start 拒絕] 讀不到政策，無法決定席位下限：{exc}", file=sys.stderr)
+            return None
+    if locked and policy_digest and res["sha"] != policy_digest:
+        print("[start 拒絕] 本輪政策鎖的 sha 與 --policy-digest 不符：席位下限必須取自同一把鎖", file=sys.stderr)
+        return None
+    floor = res["policy"]["research"]["min_seats"]
+    if ns.required_seats and ns.required_seats < floor:
+        print(f"[start 拒絕] --required-seats {ns.required_seats} 低於政策 research.min_seats={floor}", file=sys.stderr)
+        return None
+    return ns.required_seats or floor
 
 
 def _run_seats(run: Path) -> int:
@@ -1979,6 +2018,7 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
                 cnt["log 壞行"] += 1
                 continue
             recs.setdefault(kind, []).append((t, done, arm, model, detail))
+    used_reports: dict = {}
     for f in fallbacks:  # 子代理補位：登記時間當派發也當完成，算被補的那個臂；一筆失敗只抵一次補位
         t, p = _ts(f["ts"]), Path(f["file"])
         if t < since:
@@ -1987,16 +2027,18 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
                     if a == f["seat"] and k == f["kind"] and t - FALLBACK_WINDOW <= ft <= t
                     # 失敗紀錄的 ts 是臂「開始」時間：臂還沒跑完就登記補位，等於搶在失敗之前作弊
                     and fdone <= t), None)
-        # shortcut: 補位配對不再查題號互斥。同一份報告以兩個**不同席位名**登記可湊滿兩席；同一席位名登記兩次
-        #           仍只算一席（席位計數走 set，見 _seats）——「同一席補兩次」湊不到兩席、「換個席位名補」湊得到。
+        # 補位配對不查題號互斥；但同一份報告（同 sha）在同一動作只能補一個席位，換席位名重登記也不算第二席。同一席位名登記兩次
+        #           仍只算一席（席位計數走 set，見 _seats）。不同報告是否真的獨立，v1 帳無派發憑證可證，要證明請用 v2。
         #           升級路徑＝要真的擋需在 council log 側取派發憑證，屬更大的機器，使用者 2026-11-08 已否決。
         #           代償：報告把補位逐筆列出行號、席位、ts 與補位檔 sha，兩席是否同源由讀清單的人自己判斷。
         # 保留的這四項條件判的是時間與身分（機器事實）；status 由 council 自寫，本帳未交叉驗證子程序的 exit（D10）。
-        if hit is None or not (p.is_file() and _sha(p) == f["sha"]):
+        dup = used_reports.get((f["kind"], f.get("sha")), f["seat"]) != f["seat"]  # 同一份報告不能替兩個不同席位補位：重複派遣不能冒充獨立
+        if hit is None or dup or not (p.is_file() and _sha(p) == f["sha"]):
             cnt["補位無效"] += 1
             fb_lines.append(f"第 {f.get('_line', '?')} 行 {f['seat']} {f['kind']} ts={f['ts']}{_fb_tag(f)}（無效）")
             continue
         fails.pop(hit)
+        used_reports[(f["kind"], f.get("sha"))] = f["seat"]
         cnt["補位"] += 1
         fb_lines.append(f"第 {f.get('_line', '?')} 行 {f['seat']} {f['kind']} ts={f['ts']}{_fb_tag(f)}（有效）")
         recs.setdefault(f["kind"], []).append((t, t, f["seat"], f.get("model") or MODEL_UNKNOWN_FB, []))
@@ -2004,8 +2046,8 @@ def _collect(cwd: Path, since: datetime, fallbacks: list[dict], session: str = "
 
 
 def _fb_tag(f: dict) -> str:
-    """補位列印檔名與 sha256 前 7 碼：補位不查兩筆是不是同一份報告（見上面 shortcut），代償就是同一份報告登記
-    兩次要在清單上認得出來——只印行號與 ts 認不出，那個代償等於沒付（ship 第 2 輪 claude 席位 M-1）。"""
+    """補位列印檔名與 sha256 前 7 碼：同一份報告（同 sha）已擋住替兩個不同席位補位；印 sha 讓同一份報告的重複登記
+    在清單上認得出來——只印行號與 ts 認不出，那個代償等於沒付（ship 第 2 輪 claude 席位 M-1）。"""
     fn, sh = f.get("file"), f.get("sha")
     return f" 檔={Path(fn).name} sha256={sh[:7]}" if fn and sh else " 檔=（未記）"
 
@@ -2061,7 +2103,7 @@ _NON_REPORT = {"dispatch_start", "report60s", "preflight_start", "preflight_done
 def _seat_causes(cwd: Path, kind: str, keep, have=frozenset()) -> str:
     """逐臂講出「這一關這個 command 為什麼少一席」，讀的是 council log 既有欄位。
 
-    呼叫端只在該關該 command 不足 SEATS 時叫它，所以印出來的都是「凑不满兩席時，各臂各自卡在哪」。
+    呼叫端只在該關該 command 不足 SEATS 時叫它，所以印出來的都是「湊不滿 N 席時，各臂各自卡在哪」。
     `have`＝這一關**已經計進席位**的席位名：它們不屬於缺口，印出來會與上面的席位行互相矛盾
     （實測過「第三關：1／2 席（codex=…）」旁邊跟著「codex＝未計進本關席位」）。
     同一臂有多列時看最後一列（重派後的最後一次才是這關的現況）。
@@ -2828,7 +2870,7 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
         n_close = len(s_close)
         if anchor is not None and n_close < SEATS:
             gap("第三關：結論 review 完成後的收尾 drift-hunt 只有 " + str(n_close) + " 個席位"
-                + ("（終驗前沒湊齊兩席，事後補審的那席也算錨點，收尾 drift 要在它之後重跑）"
+                + (f"（終驗前沒湊齊 {SEATS} 席，事後補審的那席也算錨點，收尾 drift 要在它之後重跑）"
                    if not full_before and pre_fc else ""),
                 True, _seat_causes(cwd, "drift", keep_close, s_close))
     if not finals:
@@ -3069,7 +3111,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
              "required_inputs": ["admission-qualified profile", "drift-hunt prompt", "authorized evidence paths"]
              if freeze and conclusion_count >= SEATS and not final and admission_fresh else [],
              "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
-                       "需先有兩席合格 conclusion review，並以其完成事件建立因果順序。"
+                       f"需先有 {SEATS} 席合格 conclusion review，並以其完成事件建立因果順序。"
              if freeze and conclusion_count < SEATS else
                       "首次 final-check 後不能回填較早的 close 階段。" if final else
                       "run admission 未通過即時完整性與有效期限核對。" if freeze and not admission_fresh else None},
@@ -3087,7 +3129,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
              "required_inputs": ["final report", "deliverable paths", "finding disposition file"]
              if freeze and conclusion_count >= SEATS and close_count >= SEATS and not final and admission_fresh else [],
              "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
-                       "需先完成兩席 conclusion review 與兩席 close drift-hunt。"
+                       f"需先完成 {SEATS} 席 conclusion review 與 {SEATS} 席 close drift-hunt。"
              if freeze and (conclusion_count < SEATS or close_count < SEATS) else
                       "run admission 未通過即時完整性與有效期限核對。"
              if not final and not admission_fresh else None},
@@ -5162,17 +5204,22 @@ def _self_check_body() -> int:
                           "sha": _sha(out)})
         ok, line = check(run, cwd)
         assert ok and "補位=5" in line and "第 4 行 gemini muse" in line, line  # 補位逐筆列出行號、ts、檔名與 sha
+        _append(run, {"event": "fallback", "ts": at(1.35), "kind": "review", "seat": "codex", "file": str(out), "sha": _sha(out)})
+        with (cwd / ".rsx" / "run" / "council" / "log.codex.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row("codex", "review", 1.0, "rate_limit")) + "\n")  # 讓 codex 也有一筆可被補位的失敗
+        line = check(run, cwd)[1]
+        assert "（無效）" in line[line.find("第 9 行 codex review"):][:160] and "第 9 行 codex review" in line, "同一份報告不能再替另一個席位補位：" + line[line.find("第 9 行"):line.find("第 9 行") + 160]
         assert "檔=fb.md" in line, line  # 少了檔名就認不出兩筆補位是不是同一份報告（gemini 第 2 輪突變 2）
         assert line.count("sha256=") >= 5, line  # 每筆補位都帶 sha，同一份報告登記兩次才認得出來
         assert MODEL_UNKNOWN_FB in line  # 補位席顯示模型未知（補位紀錄未記主駕駛）
         _append(run, {"event": "fallback", "ts": at(6.5), "kind": "review", "seat": "claude", "file": str(out),
                       "sha": _sha(out)})
-        assert "補位無效=1" in check(run, cwd)[1]
+        assert "補位無效=2" in check(run, cwd)[1]
         # 5.4 晚於 4.95 那筆失敗的完成時間（4.95＋900s＝5.2），時序與 3 小時窗都過，只剩「同一筆失敗已抵過」
         # 能擋：把 fails.pop(hit) 拿掉這筆就變有效（ship 第 2 輪 claude 席位 M-2 的 C2 突變）。
         _append(run, {"event": "fallback", "ts": at(5.4), "kind": "review", "seat": "gemini", "file": str(out),
                       "sha": _sha(out)})  # 同一筆 gemini 失敗已被抵掉
-        assert "補位無效=2" in check(run, cwd)[1]
+        assert "補位無效=3" in check(run, cwd)[1]
         with quiet:
             assert main(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini", "--model", "m-x", str(out)]) == 0
     with tempfile.TemporaryDirectory() as d:
@@ -9827,8 +9874,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--questions", type=int, help="選填：本輪題數，只寫進帳檔給人讀，帳本不對它做任何判定")
     p.add_argument("--session", help="選填：本 goal 的對話標記（預設取環境的 session id）；派發沒帶 --change 時，查帳只算這個標記派的席位")
     p.add_argument("--ledger-schema", choices=("v2",), help="建立新版 run；需同時提供 run/project/floor/policy、初始證據與准入 artifact")
-    p.add_argument("--cwd", type=Path, help="專案根：用來讀本輪鎖定政策的 research.min_seats；省略時席位下限固定 2")
-    p.add_argument("--required-seats", type=int, choices=(1, 2, 3), help="新建帳本的席位下限（來自鎖定的 research.min_seats）；省略＝2；寫進 start 事件後不可改")
+    p.add_argument("--cwd", type=Path, help="專案根：用來讀政策的 research.min_seats；省略時從 <專案>/.rsx/run/<goal> 推回，推不出才固定 2")
+    p.add_argument("--required-seats", type=int, choices=(1, 2, 3), help="新建帳本的席位下限；省略＝取政策 research.min_seats；明示值不得低於政策；寫進 start 事件後不可改")
     p.add_argument("--run-id")
     p.add_argument("--project-id")
     p.add_argument("--contract-floor-digest")
@@ -9844,7 +9891,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dependency-manifest", required=True, type=Path)
     p.add_argument("--route-id", required=True)
     p.add_argument("--authorization-artifact", required=True, type=Path)
-    p.add_argument("--review-artifact", required=True, action="append", help="runtime seat artifact；至少兩個異質來源")
+    p.add_argument("--review-artifact", required=True, action="append", help="runtime seat artifact；份數＝前批帳本鎖定的席數（舊帳本 2），各自獨立 context；家族照實標同源或異質")
     p.add_argument("--cwd", required=True, type=Path)
     p = sub.add_parser("record-seat", help="只追加 caller-observed runtime artifact 的 v2 席位憑據")
     run_arg(p)
@@ -10170,16 +10217,9 @@ def main(argv: list[str] | None = None) -> int:
                            "initial_evidence_objects": initial_objects,
                            "admission_artifact": str(admission_path),
                            "admission_artifact_sha256": _sha(admission_path)}
-                    import sle_policy  # 席數綁鎖定政策：省略＝取政策 research.min_seats；明示值不得低於它（agent 不能自己降門檻）
-                    try:
-                        floor = sle_policy.resolve(str(ns.cwd), run_id=ns.run_id)["policy"]["research"]["min_seats"] if ns.cwd else SEATS
-                    except sle_policy.PolicyError as exc:
-                        print(f"[v2 start 拒絕] 讀不到本輪鎖定政策，無法決定席位下限：{exc}", file=sys.stderr)
+                    seats_n = _start_seats(ns, ns.run_id, ns.policy_digest)
+                    if seats_n is None:
                         return 2
-                    if ns.required_seats and ns.required_seats < floor:
-                        print(f"[v2 start 拒絕] --required-seats {ns.required_seats} 低於鎖定政策 research.min_seats={floor}", file=sys.stderr)
-                        return 2
-                    seats_n = ns.required_seats or floor
                     if seats_n != SEATS:
                         rec["required_seats"] = seats_n
                     if ns.route_id:  # validated against the manifest above; closure and successor admission compare it
@@ -10193,6 +10233,9 @@ def main(argv: list[str] | None = None) -> int:
                         if not closure_path.is_file() or _sha(closure_path) != successor.get("predecessor_closure_sha256"):
                             print("[v2 successor 拒絕] predecessor closure changed after admission.", file=sys.stderr)
                             return 2
+                        pred_n = _run_seats(Path(successor["predecessor_run"]))  # 同一個 Goal 的後批不得少於前批的席數
+                        if pred_n > _led_seats([rec]):
+                            rec["required_seats"] = pred_n
                         rec.update(original_goal_started_at=successor["original_goal_started_at"],
                                    predecessor_run=successor["predecessor_run"],
                                    predecessor_closure=str(closure_path),
@@ -10222,8 +10265,11 @@ def main(argv: list[str] | None = None) -> int:
             print("已開始，起點不變。")
             return 0
         rec = {"event": "start", "ts": _now(), "goal": ns.run.name}  # goal 名＝派發時 --change 要帶的值
-        if ns.required_seats:
-            rec["required_seats"] = ns.required_seats
+        seats_n = _start_seats(ns, None)
+        if seats_n is None:
+            return 2
+        if seats_n != SEATS:
+            rec["required_seats"] = seats_n
         tag = ns.session or _session_tag()
         if tag:
             rec["session"] = tag  # 之後只認這個對話派的席位；跨對話接手時用 --session 指定

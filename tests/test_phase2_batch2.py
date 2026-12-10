@@ -97,7 +97,7 @@ def wh(tmp_path, monkeypatch):
     for key in ("SLE_POLICY_SET", "SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
                 "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION", "SLE_SUCCESSOR_REVIEW_CLOSURE"):
         monkeypatch.delenv(key, raising=False)
-    (tmp_path / "_none.json").write_text('{"setup": {"confirmed": true}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}', encoding="utf-8")
+    (tmp_path / "_none.json").write_text('{"setup": {"confirmed": true}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}, "council": {"fallback": {"custom_backends": ["school-agent"]}}}', encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(tmp_path / "_none.json"))
     monkeypatch.setenv("SLE_WEB_COOLDOWN_DIR", str(tmp_path / "cool"))
     bridge = P.Bridge()

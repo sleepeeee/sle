@@ -78,9 +78,11 @@ def _round_gate(a, project: Path) -> list:
     import sle_policy
     unit = a.run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")  # 同一 run 多題各自計輪時用 --unit 分開
     admitted: list = []
+    # 宿主子代理每個獨立 context 是一個席位：輪數帳按「profile:agent_id」計，N=3 時三個獨立子代理才湊得滿；同一 context 重試仍受上限
+    seat_key = f"{a.profile}:{a.agent_id.strip()}" if PROFILES[a.profile]["type"] == "host" and (getattr(a, "agent_id", "") or "").strip() else a.profile
     resolved: dict = {}
     why = sle_policy.check_round_budget(sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage],
-                                        unit, getattr(a, "round", None), a.profile, {"drift": "drift_hunt"}.get(a.kind, a.kind),
+                                        unit, getattr(a, "round", None), seat_key, {"drift": "drift_hunt"}.get(a.kind, a.kind),
                                         admitted=admitted, resolved=resolved)
     if why:
         raise SystemExit(str(why))
@@ -367,9 +369,18 @@ def _host_dispatch_id(profile: str, kind: str, stage: str, agent_id: str) -> str
     return f"{profile}-{kind}-{safe}-{hashlib.sha256((stage + ':' + agent_id.strip()).encode()).hexdigest()[:10]}"
 
 
+def _require_registered_backend(project: Path, name: str) -> None:
+    if PROFILES[name]["type"] != "agent":
+        return
+    import sle_policy
+    if name not in sle_policy.resolve(str(project))["policy"]["council"]["fallback"]["custom_backends"]:
+        raise SystemExit(f"{name} 是使用者自備後端，未列在 council.fallback.custom_backends：此環境沒有配置它，不探測、不呼叫")
+
+
 def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str = "") -> tuple[dict, list]:
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
+    _require_registered_backend(project, a.profile)  # 探測與呼叫前都先看現行政策：撤銷登記立即生效，舊 admission 也不能繞過
     problems = ledger._v2_admission_problems(run, start, ledger._ts(start["ts"]))
     problems.extend(ledger._v2_initial_evidence_problems(run, start))
     profile = PROFILES[a.profile]
@@ -603,7 +614,22 @@ def admit(a, probe=_probe) -> dict:
         raise SystemExit("run-id 只能使用英數及 ._-")
     now = datetime.now(timezone.utc)
     quals, notes = [], {}
+    import sle_policy
+    try:  # 有本輪鎖就用鎖，且 --policy-digest 必須是那把鎖；沒鎖（舊流程）才讀現行政策
+        res = sle_policy.resolve(str(a.cwd), run_id=a.run_id)
+        if res["sha"] != a.policy_digest:
+            raise SystemExit("--policy-digest 與本輪政策鎖不符：admission 必須記同一把鎖")
+    except sle_policy.PolicyError as exc:
+        if sle_policy.lock_path(str(a.cwd), a.run_id).is_file():  # 鎖在但無效：拒絕，不退回現行政策
+            raise SystemExit(f"本輪政策鎖存在但無效，不寫 admission：{exc}")
+        res = sle_policy.resolve(str(a.cwd))
+    backends = res["policy"]["council"]["fallback"]["custom_backends"]
+    current = sle_policy.resolve(str(a.cwd))["policy"]["council"]["fallback"]["custom_backends"]
+    backends = [b for b in backends if b in current]  # 鎖有、但使用者之後撤銷登記的也不用
     for name in a.profile:
+        if PROFILES[name]["type"] == "agent" and name not in backends:  # 個人自備後端：沒在政策登記就不探測、不呼叫
+            notes[name] = "未列在 council.fallback.custom_backends：此環境沒有配置這個後端，不探測、不使用"
+            continue
         ok, why = probe(name)
         notes[name] = why
         if ok:
@@ -1108,6 +1134,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _self_check() -> int:
     """模擬（不呼叫任何模型）：產生端輸出必須通過 check_goal_ledger 的 record-seat 與 v2 席位驗證，且各種錯配都被擋。"""
+    os.environ["SLE_POLICY_GLOBAL"] = __import__("council_shared").selfcheck_global_policy(); os.environ.pop("SLE_POLICY_SET", None)  # 不讀使用者自己的 ~/.sle
     import chatgpt_seat
     import web_seat_core
     global _round_gate, _REAL_GATE
