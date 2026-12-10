@@ -46,6 +46,22 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 
 核心必要：git、Python ≥ 3.11、一個宿主、OpenSpec。完整首次安裝另需：Ego Browser、Google Docs 歷史、提示詞架構師與生產力外掛（`companions/` 有各平台安裝包）；缺了不擋核心，但 `sle_doctor.py` 會標「完整設定未完成」。Agent-Reach、RAG 等為選配。完整分級：[docs/dependencies.json](docs/dependencies.json)；探測：`python scripts/sle_doctor.py`。
 
+## 安裝配套外掛（完整首次安裝必備）
+
+三個外掛的原始碼和各平台安裝包都在本倉庫的 [`companions/`](companions/)：
+
+| 外掛 | 做什麼 |
+|---|---|
+| 提示詞架構師 | 設計可直接貼上的提示詞與研究 Goal，查證後再交付 |
+| 生產力外掛 | 訪談、交接、教學、寫給 Agent 看的文件等一組工作流 |
+| Council Reviewer | ChatGPT 網頁版的獨立審查席（Review、Drift Hunt、Muse） |
+
+1. 打開 [`companions/exports/`](companions/exports/)，依平台選 ZIP：ChatGPT／Codex 選 `*-chatgpt-codex.zip`，Claude 選 `*-claude.zip`，Gemini 選 `gemini-<技能>-<版本>.zip`（一次只能上傳一個）。
+2. 照 [docs/PLUGINS.md](docs/PLUGINS.md) 的步驟上傳。
+3. 建自己的 Google Docs 歷史文件，網址交給 Agent（見 [history-template.md](docs/history-template.md)）。
+
+沒裝這些外掛，SLE 的核心照常運作，但 `python scripts/sle_doctor.py` 會標「完整設定未完成」。Gemini 版 Council Reviewer 只供閱讀，不要當審查席用。這些 ZIP 尚未在真實平台上傳驗證。
+
 ## 個人化累積
 
 [Google Docs 歷史紀錄範本](docs/history-template.md)：你的偏好、決策、訪談紀錄只追加不覆寫；AI 的建議不會被當成你的決定，歷史偏好也不會自動擴大權限。
