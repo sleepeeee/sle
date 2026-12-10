@@ -40,6 +40,19 @@ python scripts/sle_doctor.py
 
 **審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**（`dispatch-plan` 回 `subagent-only`、標「同源、非異質」）。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
 
+**審查配置配方**（`--scope global` 是全域，`--scope project --cwd <專案>` 是只改這個專案；`<宿主>` 是你目前用的宿主）：
+
+| 情境 | 做法 |
+|---|---|
+| 只有一種訂閱（同源子代理保底） | 把 `council.seats.codex／gemini／chatgpt／gemini_web.enabled` 都設 `false`；`dispatch-plan` 回 `subagent-only` |
+| 一個異質 CLI | 只留 codex 或 gemini 的 `enabled=true`，其餘 false |
+| 兩個異質 CLI | codex 與 gemini 都 `true`（預設） |
+| 加網頁席 | `council.seats.chatgpt.enabled=true`，需先確認「網頁資料傳輸」同意 |
+| 某階段不用某席 | `council.dispatch.<席>.<plan／ship／review／drift_hunt／muse>` 設 `off`（`merged`／`fallback` 只限網頁席） |
+| 網頁席不可用時 | `council.seats.<網頁席>.fallback`：`subagent`（降同源子代理）或 `absent`（不補） |
+
+Review 與 Drift Hunt 的保底席位不能被關掉；同一項設定也可只對單次覆寫：`--set key=JSON`。
+
 寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。做完設 `setup.confirmed=true`。之後開工前你（Agent）先 `get setup.confirmed`，是 true 就不再重問。
 
 ## 5. Google Docs 歷史紀錄（標準配備）

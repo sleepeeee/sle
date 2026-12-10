@@ -55,14 +55,16 @@
     "openspec"
    ],
    "affects": "/sle:plan、/sle:ship 的 change 流程（opsx:*）",
-   "install": "npm install -g @fission-ai/openspec  # unverified: 以 openspec 官方文件為準"
+   "install": "npm install -g @fission-ai/openspec（npm 套件已核實，MIT，2026-12-11 查得 2.3.0）"
   },
   {
    "id": "ego-browser",
    "tier": "standard",
-   "probe": [],
+   "probe": [
+    "ego-browser"
+   ],
    "affects": "網頁席位（GPT／Gemini Web）、需登入網站的操作",
-   "install": "unverified: 依 Ego 官方安裝說明",
+   "install": "unverified: 依 Ego 官方安裝說明；安裝後 ego-browser 應在 PATH（本機實測 0.6.4）",
    "note": "安裝 Ego 不等於有 AI 訂閱"
   },
   {
@@ -143,7 +145,7 @@
    "probe": [
     "cc-sh"
    ],
-   "affects": "direct_seat 的 school-agent 檔位；公開使用者不需要"
+   "affects": "direct_seat 的 school-agent 檔位；公開使用者不需要，缺了會回報「cc-sh 不存在」而不是壞掉"
   },
   {
    "id": "sle_speace",

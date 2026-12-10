@@ -1,5 +1,5 @@
 """council_dispatch_guard 自檢：事故當時的真實指令必須被擋；正常研究／council 用法必須放行。
-執行：python hooks/test_council_dispatch_guard.py（案例搬自碩班專案，2026-12-09 整合進 SLE）"""
+執行：python hooks/test_council_dispatch_guard.py（案例搬自研究專案專案，2026-12-09 整合進 SLE）"""
 import sys
 from pathlib import Path
 
@@ -11,7 +11,7 @@ def d(cmd, tool="Bash"):
     return G.decide({"tool_name": tool, "tool_input": {"command": cmd}})
 
 
-COUNCIL = "python C:/sle/scripts/council.py --arm codex --policy-host claude --prompt-file C:/x/p.md --cwd C:/碩班主題研究 --command muse --change b4"
+COUNCIL = "python C:/sle/scripts/council.py --arm codex --policy-host claude --prompt-file C:/x/p.md --cwd C:/proj --command muse --change b4"
 
 DENY = {
     "PowerShell 管線 Select-Object -Last": f"{COUNCIL} 2>&1 | Select-Object -Last 5",
@@ -31,10 +31,10 @@ DENY = {
 ALLOW = {
     "前景派臂（run_in_background 由工具參數決定）": f"{COUNCIL} > g1-muse-codex.txt 2> g1-muse-codex.err",
     "2>&1 重導不是背景符號": f"{COUNCIL} > a.txt 2>&1",
-    "&& 串接": f"cd C:/碩班主題研究 && {COUNCIL} > a.txt",
+    "&& 串接": f"cd C:/proj && {COUNCIL} > a.txt",
     "council 自檢": "python C:/sle/scripts/council.py --self-check",
-    "wait_council 帶逾時": "python C:/sle/scripts/wait_council.py --cwd C:/碩班主題研究 --since 60m --command muse --arms codex --timeout 1500",
-    "wait_council --foreign": "python C:/sle/scripts/wait_council.py --cwd C:/碩班主題研究 --foreign",
+    "wait_council 帶逾時": "python C:/sle/scripts/wait_council.py --cwd C:/proj --since 60m --command muse --arms codex --timeout 1500",
+    "wait_council --foreign": "python C:/sle/scripts/wait_council.py --cwd C:/proj --foreign",
     "只查行程（沒有迴圈）": "powershell -NoProfile -Command \"Get-CimInstance Win32_Process | Where-Object {$_.CommandLine -match 'council.py'}\"",
     "一般 KMC 背景工作": "nohup python run363.py run rows.jsonl out.jsonl > log 2>&1 &",
     "等學校主機旗標（單引號 ssh，無 codex）": "ssh ubuntu@h 'until [ -f GO_x_DONE ]; do sleep 15; done; cat GO_x_DONE'",

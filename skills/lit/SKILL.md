@@ -93,7 +93,7 @@ aero 入口：先探測（`aero --help` 或專案／全域規則記載的安裝�
   **對帳等式**：`N = F + A + E + irrelevant + duplicate`。
 
 ### 7. 索引與總結
-- 專案有 `scripts/rag_profiles.py`（如碩班主題研究）就索引三個 profile：
+- 專案有 `scripts/rag_profiles.py`（如研究專案）就索引三個 profile：
   ```
   python scripts/rag_profiles.py index literature_cards
   python scripts/rag_profiles.py index literature_fulltext

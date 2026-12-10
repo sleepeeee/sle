@@ -1099,7 +1099,7 @@ def _prep(a: argparse.Namespace) -> dict:
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
     if cwd.resolve() == PLUGIN_ROOT or PLUGIN_ROOT in cwd.resolve().parents or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
-        raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；dogfood 請指 C:/sle_speace")
+        raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；請指向目標專案目錄")
     a.dispatch_id = a.dispatch_id or f"{'review-drift' if COMMANDS[a.command] == COMPOSITE else COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"  # + 不在 DID 允許字元內
     if not DID.fullmatch(a.dispatch_id):
         raise SeatError("dispatch_id 只可含英數與 ._-，長度 8–64")

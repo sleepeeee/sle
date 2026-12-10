@@ -559,7 +559,7 @@ def _guard_plugin_root(cwd) -> None:
     root = project_root(cwd)
     here = Path(cwd).resolve()  # 也直接檢查傳入的 cwd：project_root 可能往上爬到無關祖先（例如家目錄的 .rsx），那時只看 root 會漏
     if root == HERE.parent or HERE.parent in root.parents or here == HERE.parent or HERE.parent in here.parents or (root / "scripts" / "sle_policy.py").is_file():
-        raise PolicyError(f"--cwd 指到 plugin 本體 {root}：政策檔與鎖不可寫進 source repo（dogfood 指 C:/sle_speace，見 AGENTS.md）")
+        raise PolicyError(f"--cwd 指到 plugin 本體 {root}：政策檔與鎖不可寫進 source repo（指向目標專案目錄，見 AGENTS.md）")
 
 
 def lock(cwd, run_id: str, sets=None, reuse: bool = False) -> dict:

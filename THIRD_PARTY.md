@@ -4,7 +4,7 @@ SLE 本體以 MIT 授權（見 LICENSE）。下列工具**不隨 SLE 分發**，
 
 | 工具 | SLE 怎麼用 | 授權 |
 |---|---|---|
-| OpenSpec | change 流程（opsx:*） | 以其官方倉庫為準（未在此核實） |
+| OpenSpec（`@fission-ai/openspec`） | change 流程（opsx:*） | MIT（npm 中繼資料，2026-12-11 核實） |
 | Ego Browser | 網頁席位與登入網站操作 | 以其官方條款為準（未核實） |
 | Agent-Reach | 外部搜尋通道 | 以其官方倉庫為準（未核實） |
 | aeroscholar／aero | 學術搜尋 | 未核實 |

@@ -7208,7 +7208,7 @@ def _self_check_body() -> int:
                     if other_card:
                         # 本 change（必達成果 1）：別的 Goal 留在同一個 experiments/ 下的卡，自己宣稱假說
                         # 依賴又沒有回報檔。正本說這種「沒列入本次交付的卡」不得阻擋本 Goal，只列出來給
-                        # 終驗席看見；舊實作照樣報「回報缺件」擋整批（等於 PLM 的舊卡擋掉蝕刻坑那輪）。
+                        # 終驗席看見；舊實作照樣報「回報缺件」擋整批（等於舊卡擋掉整輪）。
                         od = cwd / "experiments" / "EXP-08_other_goal"
                         od.mkdir(parents=True)
                         (od / "EXP-08.md").write_text(

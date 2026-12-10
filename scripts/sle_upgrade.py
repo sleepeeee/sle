@@ -219,7 +219,7 @@ def _backlog_zones(text: str) -> dict:
 def _unknown_zones(text: str) -> list:
     """回 [(區名, 起行, 迄行)]：五區以外的 `## ` 區段（迄行＝下一個 `## `，最後一区到檔尾）。
 
-    五區預算對這些區段完全透明。碩班實測 495,220 bytes 裡有 348,926（70%）落在 43 個這種區，
+    五區預算對這些區段完全透明。研究專案實測 495,220 bytes 裡有 348,926（70%）落在 43 個這種區，
     區名一律是「2026-xx-xx 追加（append-only，未改本檔任何既有行）」——AI 為了遵守
     「別動既有行」就另開一區，於是主檔永不縮小；跟 status.md 的「### 上一輪存檔」同一病灶。
     """
@@ -470,7 +470,7 @@ def _owner_corpus(notes) -> set:
     點名了哪些檔名。白名單正本 rsx-exchange.md 的 AI-only 限定：產出者不是 AI 時
     只列非阻擋提示，不判紅。
 
-    碩班實測指紋：`INDEX.md`、`PROJECT_MAP.md`、`audit-batch-ledger.md`、
+    研究專案實測指紋：`INDEX.md`、`PROJECT_MAP.md`、`audit-batch-ledger.md`、
     `change-evidence-ledger.md` 四個被判紅，實況是 `.rsx/scripts/hooks/*.py` 與
     `scripts/build_kb_index.py` 產生、被 `.claude/settings.json` 掛進 PreToolUse hook。
     判紅等於叫使用者改壞自己的守門 hook（那五支 guard 是 fail-safe 靜默放行型）。
@@ -711,7 +711,7 @@ def check_notes(root) -> dict:
     # 報出來是要讓 AI 知道「該跑了」，不是要它自己想辦法縮檔。
     month_re = re.compile(r"\Alog-(\d{4})-(\d{2})(?:-p\d+)?\.md\Z")
     # 一群＝同月的所有 -pN（照 prepend_log.rotate_notes 第三層的算法）。實測指紋：這裡原本用
-    # group(0) 數「檔名」，碩班 5 個月被唸成 14 群 > 12，而 --fix-notes 照群數判、永遠不動它
+    # group(0) 數「檔名」，研究專案 5 個月被唸成 14 群 > 12，而 --fix-notes 照群數判、永遠不動它
     # ＝自動出口報了卻不會收斂（AI 會一直看到一條搬不掉的 AUTO）。
     months = {f"{m.group(1)}-{m.group(2)}" for p in notes.glob("log*.md")
               if (m := month_re.match(p.name))}
@@ -970,7 +970,7 @@ def _split_oversized_cells(notes, bp, protected_names: set[str]) -> list:
             # ID 被反引號包起來（Dbug／aeroscholar 現況慣例：`` `xxx/yyy` ``）或被劃掉（`~~ID~~`）是
             # 正常 markdown，不是髒字串；不去掉它們會一直 SKIP，紅牌沒有出口＝AI 死迴圈
             # 實況第一格不只放 ID：`` ~~id~~（**2026-08-15 補完…** ``、`` `id` ``、
-            # ``id ✅ **DONE 2026-07-24** `` 都是四專案的正常寫法（碩班 Active 實測 18 列）。
+            # ``id ✅ **DONE 2026-07-24** `` 都是四專案的正常寫法（研究專案 Active 實測 18 列）。
             # 只取開頭的 ID 本體，尾巴的狀態註解丟掉；cap 64 讓超長 ID 截斷而不是 SKIP。
             # 顯示 ID 與檔名一次拿到，且與封存端走**同一支**（見 _detail_name docstring 的實測分岔）。
             # 64 而非 40：實況最長的來源 ID 是 52 字元（Dbug `extend-hh-known-fault-coverage/council-py-integration`），
@@ -998,7 +998,7 @@ def _split_oversized_cells(notes, bp, protected_names: set[str]) -> list:
                 actions.append(f"SKIP {zone} 第 {idx + 1} 列：明細歸屬不明（{reason}），請人工確認")
                 continue
             if len(cells) != cols:
-                # 欄數不符＝儲存格內有未跳脫的裸 `|`，欄位邊界已經不可信（碩班實測 18 列卡在這裡：
+                # 欄數不符＝儲存格內有未跳脫的裸 `|`，欄位邊界已經不可信（研究專案實測 18 列卡在這裡：
                 # 既有紅牌沒有出口，AI 反覆跑 --fix-notes 都 SKIP＝死迴圈）。不猜欄位語義：
                 # 整列原文逐字進明細檔，索引列只留 ID 與連結，空出來的欄位用「—」明講是缺的
                 blocks = [f"# {ident}（自 BACKLOG「{zone}」拆出的整列原文）", "",
@@ -1759,7 +1759,7 @@ def self_check() -> int:
                not any("p10" in x for x in gap_result["auto_log"])
                and any("p10" in x and "順序" in x for x in gap_result["hint"]), str(gap_result)[:300])
 
-        # (B3b) 月檔群上限要數「群」不是數「檔」：同月 13 個 -pN 是一群（碩班實測 5 個月被
+        # (B3b) 月檔群上限要數「群」不是數「檔」：同月 13 個 -pN 是一群（研究專案實測 5 個月被
         #       數成 14 群，而 --fix-notes 照群判永遠不動它＝報了卻收斂不了的幽靈 AUTO）
         p3b = seed(Path(td) / "b3b")
         for k in range(1, 14):
@@ -1813,7 +1813,7 @@ def self_check() -> int:
                not [x for x in r6["red"] if "儲存格" in x or "孤兒" in x], str(r6["red"]))
 
         # (B7) 五區以外自創區段：AI 為遵守「別動既有行」另開「## 2026-xx-xx 追加（append-only）」，
-        #      五區預算對它全盲。碩班實測 495,220 bytes 裡 348,926（70%）落在 43 個這種區，
+        #      五區預算對它全盲。研究專案實測 495,220 bytes 裡 348,926（70%）落在 43 個這種區，
         #      不擋不搬的話 plan 每輪照樣讀滿——使用者最初的痛就在這裡
         b7 = Path(td) / "b7"
         seed(b7, {"Active": [row("Active", 1)]})
@@ -2001,7 +2001,7 @@ def self_check() -> int:
         expect("B7e 重複區名不改寫表頭", duplicate_bp.read_bytes() == original
                and any("重複區名" in a for a in duplicate_actions), str(duplicate_actions))
 
-        # (B8) 儲存格含裸 | 讓欄數失真：舊實作一律 SKIP（紅牌沒有出口＝AI 死迴圈，碩班卡了 18 列）。
+        # (B8) 儲存格含裸 | 讓欄數失真：舊實作一律 SKIP（紅牌沒有出口＝AI 死迴圈，研究專案卡了 18 列）。
         #      現在整列原文進明細檔，索引列用「—」補欄數——不替任何人代填優先度或證據
         b8 = Path(td) / "b8"
         seed(b8, {"Active": ['| B-090 | 高 | 用 `grep -r "a|b" .` 掃過 | 證據 |']})
@@ -2047,10 +2047,10 @@ def self_check() -> int:
         p = seed(Path(td) / "e2")
         (p / "backlog" / "README.md").write_text("說明", encoding="utf-8")
         expect("E2 豁免確切檔名", not res_of(Path(td) / "e2")["red"], str(res_of(Path(td) / "e2")["red"]))
-        # (E3) 產出者不是 AI 的檔＝提示級。碩班實測指紋：`INDEX.md` 是 `.rsx/scripts/hooks/*.py`
+        # (E3) 產出者不是 AI 的檔＝提示級。研究專案實測指紋：`INDEX.md` 是 `.rsx/scripts/hooks/*.py`
         #      與 `scripts/build_kb_index.py` 產生、被 `.claude/settings.json` 掛進 hook，判紅等於
         #      叫使用者改壞自己的守門 hook（那幾支 guard 是 fail-safe 靜默放行型）。
-        #      INDEX.md 自 change sle-native-knowledge-index 起是 SLE 自己的白名單檔，fixture 改用另一個碩班指紋 PROJECT_MAP.md。
+        #      INDEX.md 自 change sle-native-knowledge-index 起是 SLE 自己的白名單檔，fixture 改用另一個研究專案指紋 PROJECT_MAP.md。
         p = seed(Path(td) / "e3")
         (p / "PROJECT_MAP.md").write_text("x", encoding="utf-8")
         sb = p.parent.parent / "scripts"
