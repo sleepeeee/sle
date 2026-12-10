@@ -187,8 +187,17 @@ def _expand(root: Path, sources) -> list[tuple[str, str, Path]]:
     return [t for t in out if t[3] not in ignored] if ignored else out
 
 
+class IgnoreUnverified(Exception):
+    """git 專案裡 gitignore 查不出來（逾時、git 起不來、壞掉）：不能當作沒有排除，呼叫端要失敗關閉。"""
+
+
+def _in_git(root: Path) -> bool:
+    """根或任一上層有 .git（gitfile，或含 HEAD 的目錄），與 git 自身語意一致：沒有 HEAD 的雜散 .git 目錄（如 C:\\.git）git 自己也不認。"""
+    return any((d / ".git").is_file() or (d / ".git" / "HEAD").exists() for d in (root, *root.parents))
+
+
 def _git_ignored(root: Path, paths: list[Path]) -> set[Path]:
-    """被 .gitignore 排除的來源不進目錄（本機私有檔）。不是 git 專案或 git 不在就不過濾。"""
+    """被 .gitignore 排除的來源不進目錄（本機私有檔）。不是 git 專案就不過濾；git 專案內查不出來拋 IgnoreUnverified。"""
     if not paths:
         return set()
     rr = _real(root)
@@ -201,26 +210,32 @@ def _git_ignored(root: Path, paths: list[Path]) -> set[Path]:
             real = raw
         pairs.append((p, raw, real))
     asked = sorted({x for _p, a, b in pairs for x in (a, b)})
+    in_git = _in_git(root)
     try:
         r = subprocess.run(["git", "-C", str(root), "check-ignore", "-z", "--stdin"], input="\0".join(asked).encode("utf-8"),
                            capture_output=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        if in_git:
+            raise IgnoreUnverified(str(e)) from e
         return set()
     if r.returncode in (0, 1):
         hit = {x for x in r.stdout.decode("utf-8", "replace").split("\0") if x}
         return {p for p, a, b in pairs if a in hit or b in hit}
-    if not (root / ".git").exists():
+    if not in_git:
         return set()  # 不是 git 專案：沒有 gitignore 可依
-    out = set()
-    for p, a, b in pairs:  # 批次出錯（例如路徑穿過連結）：逐檔問，任一出錯就當作被排除
+    out, answered = set(), False
+    for p, a, b in pairs:  # 批次出錯（例如路徑穿過連結）：逐檔問；個別檔回 0／1 以外當作被排除，逾時或起不來整批無法核實
         for x in {a, b}:
             try:
                 rc = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--", x], capture_output=True, timeout=10).returncode
-            except (OSError, subprocess.SubprocessError):
-                rc = 128
+            except (OSError, subprocess.SubprocessError) as e:
+                raise IgnoreUnverified(str(e)) from e
+            answered |= rc in (0, 1)
             if rc != 1:
                 out.add(p)
                 break
+    if not answered:
+        raise IgnoreUnverified("git check-ignore 全部回非 0／1")  # git 整個壞掉（例如 dubious ownership）
     return out
 
 
@@ -382,7 +397,9 @@ def _id_num(s: str) -> int:
 
 
 MARK = "<!-- sle:kb-index -->"
-KB_FORMAT = 3  # 改 render／來源規則／解析就 +1
+KB_FORMAT = 4  # 改 render／來源規則／解析就 +1
+# 知識 hook 會注入知識的子代理型別（只含實作與查找類）。會注入知識的代理不得當正式審查席（direct_seat from-host-agent 據此拒絕）。
+WORK_AGENTS = frozenset({"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra"})
 HEADERS = {
     "index": [MARK, "# 知識索引（機械生成，勿手編）", "",
               "> 由 SLE `kb_index.py` 從卡片 frontmatter 產生。不要整份載入：`grep -i 關鍵字` 找列，再開原檔。",
@@ -543,8 +560,34 @@ def _scoped(fn):
 
 @_scoped
 def ensure(root: Path | str, force: bool = False) -> str:
-    """需要時才重建三份目錄。回 'fresh'（沒變）／'built'／'busy'（別人在建）／'no-project'。永不拋例外以外的錯給呼叫端吞。"""
+    """需要時才重建三份目錄。回 'fresh'（沒變）／'built'／'busy'（別人在建）／'no-project'／'unverified'（gitignore 查不出來：不寫任何目錄，60 秒內不再問 git）。"""
     root = Path(root)
+    stamp = root / RUN / "ignore-unverified"
+    try:
+        if time.time() - stamp.stat().st_mtime < 60:
+            return "unverified"
+    except OSError:
+        pass
+    try:
+        res = _ensure(root, force)
+    except IgnoreUnverified:
+        try:
+            if inside(root, stamp):
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.touch()
+        except OSError:
+            pass
+        return "unverified"
+    if res in ("fresh", "built"):
+        try:
+            if inside(root, stamp):
+                stamp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return res
+
+
+def _ensure(root: Path, force: bool) -> str:
     if not (root / ".rsx" / "sle.lock").is_file():
         return "no-project"
     run = root / RUN
@@ -620,9 +663,12 @@ def check(root: Path | str) -> list[str]:
     if not all(inside(root, root / f) for f in OUT.values()):
         return [f.name + "（連到專案外，不讀）" for f in OUT.values()]
     sources = _sources(root)
-    snap = _expand(root, sources)
-    entries = {f"{k}:{p.relative_to(root).as_posix()}": _read_entry(root, k, p) for c, _s, k, p in snap}
-    texts = render(root, entries, sources, snap)
+    try:
+        snap = _expand(root, sources)
+        entries = {f"{k}:{p.relative_to(root).as_posix()}": _read_entry(root, k, p) for c, _s, k, p in snap}
+        texts = render(root, entries, sources, snap)
+    except IgnoreUnverified:
+        return ["（gitignore 無法核實，目錄未檢查）"]
     return [OUT[c].name + ("" if _owned(root / OUT[c]) else "（非 SLE 管理：移走或改名後才會由 SLE 生成）")
             for c, t in texts.items() if not _owned(root / OUT[c]) or _text(root / OUT[c], -1) != t]  # 讀整檔：大專案目錄超過預設 20 萬字
 
@@ -922,8 +968,92 @@ def _self_check() -> int:
             _real(r / OUT["index"])
             t("query 結束後路徑快取已清空", _real.cache_info().currsize == 1 and query(r, "蝕刻坑壁角定義") == q1
               and _real.cache_info().currsize == 0)
+        _self_check_unverified(Path(td), t)
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
+
+
+def _self_check_unverified(td: Path, t) -> None:
+    """gitignore 無法核實時失敗關閉：用假 subprocess.run 模擬逾時、git 起不來、git 壞掉。"""
+    def mk(path: Path) -> Path:
+        (path / ".rsx" / "findings").mkdir(parents=True)
+        (path / "scripts").mkdir()
+        (path / ".rsx" / "sle.lock").write_text("contract: x\n", encoding="utf-8")
+        (path / "scripts" / "public_probe.py").write_text('"""公開工具"""\n', encoding="utf-8")
+        return path
+
+    def fake(mode: str, calls: list):
+        def run(*a, **kw):
+            calls.append(a)
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(a[0], 1)
+            if mode == "oserror":
+                raise FileNotFoundError("git")
+            rc = 128
+            if mode == "partial" and "--stdin" not in a[0]:
+                rc = 128 if "bad" in a[0][-1] else 1
+            return subprocess.CompletedProcess(a[0], rc, b"", b"")
+        return run
+
+    def snap(pr: Path) -> list:
+        return [(pr / f).read_bytes() if (pr / f).exists() else None for f in (*OUT.values(), RUN / "cache.json")]
+
+    real_run, calls = subprocess.run, []
+    pg = mk(td / "ign_git")
+    if subprocess.run(["git", "init", "-q", str(pg)], capture_output=True).returncode == 0:
+        (pg / ".gitignore").write_text("scripts/private_*.py\n", encoding="utf-8")
+        t("gitignore 失敗關閉：基準建置", ensure(pg) == "built")
+        (pg / "scripts" / "private_new.py").write_text('"""私有工具"""\n', encoding="utf-8")
+        base = snap(pg)
+        stamp = pg / RUN / "ignore-unverified"
+        for mode in ("timeout", "oserror", "128"):
+            stamp.unlink(missing_ok=True)
+            subprocess.run = fake(mode, calls)
+            try:
+                res, bad = ensure(pg), check(pg)
+            finally:
+                subprocess.run = real_run
+            t(f"git 專案 {mode}：回 unverified、目錄與 cache 位元組不變、寫冷卻戳記、check 說無法核實",
+              res == "unverified" and snap(pg) == base and stamp.exists() and bad == ["（gitignore 無法核實，目錄未檢查）"])
+        calls.clear()
+        subprocess.run = fake("timeout", calls)
+        try:
+            res = ensure(pg)
+        finally:
+            subprocess.run = real_run
+        t("冷卻 60 秒內第二次 ensure 不呼叫 subprocess", res == "unverified" and calls == [])
+        os.utime(stamp, (time.time() - 120,) * 2)
+        t("冷卻過後 git 恢復：重建、私有檔不收、戳記清掉",
+          ensure(pg) in ("built", "fresh") and "private_new" not in (pg / OUT["assets"]).read_text(encoding="utf-8") and not stamp.exists())
+        # 逐檔部分 128、部分 1：只排除 128 的
+        subprocess.run = fake("partial", calls)
+        try:
+            got = _git_ignored(pg, [pg / "scripts" / "ok_a.py", pg / "scripts" / "bad_b.py", pg / "scripts" / "ok_c.py"])
+        finally:
+            subprocess.run = real_run
+        t("批次 128、逐檔部分 128：只排除回 128 的", got == {pg / "scripts" / "bad_b.py"})
+        # 子目錄專案：根沒有 .git、上層有
+        sub = mk(pg / "subproj")
+        t("子目錄專案（上層有 .git）視為 git 樹", _in_git(sub) and not (sub / ".git").exists())
+        subprocess.run = fake("timeout", calls)
+        try:
+            res = ensure(sub)
+        finally:
+            subprocess.run = real_run
+        t("子目錄專案批次逾時也是 unverified、不寫目錄", res == "unverified" and not (sub / OUT["index"]).exists())
+    else:
+        print("SKIP 本機沒有 git，gitignore 失敗關閉案例未跑")
+    with tempfile.TemporaryDirectory() as td2:  # td 本身是 git 樹（上面 git init 過），非 git 案例要另開
+        pn = mk(Path(td2) / "ign_nogit")
+        if _in_git(pn):
+            print("SKIP 暫存目錄的上層有 git，非 git 案例未跑")
+            return
+        subprocess.run = fake("timeout", calls)
+        try:
+            res = ensure(pn)
+        finally:
+            subprocess.run = real_run
+        t("非 git 專案 git 逾時照常建置", res == "built" and (pn / OUT["index"]).exists())
 
 
 def main(argv=None) -> int:
@@ -950,7 +1080,9 @@ def main(argv=None) -> int:
         print("過時：" + "、".join(stale) if stale else "最新")
         return 1 if stale else 0
     if a.cmd == "query":
-        ensure(root)
+        if ensure(root) == "unverified":
+            print("gitignore 無法核實，目錄未更新，不輸出任何列", file=sys.stderr)
+            return 0
         for line in query(root, a.text or "", a.catalog, a.k):
             print(line)
         return 0

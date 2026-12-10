@@ -28,6 +28,7 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -69,16 +70,48 @@ def _iso(t: datetime) -> str:
 ROUND_PHASE = {"design": "plan", "conclusion": "ship", "close": "ship"}  # 第一關＝設計、第二關與第三關收尾 drift＝成果；closure 關帳席不計輪
 
 
-def _round_gate(a, project: Path) -> None:
-    """研究審查席與 plan／ship 共用 sle_policy.check_round_budget：同一 run 目錄、同關、每席每輪有界。"""
+def _round_gate(a, project: Path) -> list:
+    """研究審查席與 plan／ship 共用 sle_policy.check_round_budget：同一 run 目錄、同關、每席每輪有界。
+    回傳本次登記的 id 清單；登記後確定沒送出就要 _void 作廢。"""
     if a.stage not in ROUND_PHASE:
-        return
+        return []
     import sle_policy
     unit = a.run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")  # 同一 run 多題各自計輪時用 --unit 分開
+    admitted: list = []
     why = sle_policy.check_round_budget(sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage],
-                                        unit, getattr(a, "round", 1), a.profile, {"drift": "drift_hunt"}.get(a.kind, a.kind))
+                                        unit, getattr(a, "round", None), a.profile, {"drift": "drift_hunt"}.get(a.kind, a.kind),
+                                        admitted=admitted)
     if why:
         raise SystemExit(str(why))
+    return admitted
+
+
+def _effective_rounds(project: Path) -> int:
+    """輪數帳的有效登記數（略過被作廢列指到的）。回歸測試用。"""
+    import sle_policy
+    path = project / sle_policy.ROUND_LEDGER
+    rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.is_file() else []
+    voided = {r["void"] for r in rows if "void" in r}
+    return sum(1 for r in rows if "void" not in r and r.get("id") not in voided)
+
+
+_REAL_GATE = None  # self-check 把真的 _round_gate 放這裡（舊夾具期間 _round_gate 被換成空閘）
+
+
+@contextlib.contextmanager
+def _real_gate():
+    global _round_gate
+    stub, _round_gate = _round_gate, _REAL_GATE
+    try:
+        yield
+    finally:
+        _round_gate = stub
+
+
+def _void(project: Path, ids) -> None:
+    if ids:
+        import sle_policy
+        sle_policy.void_round_admission(project, ids)
 
 
 def _start(a) -> tuple[Path, list, dict]:
@@ -456,11 +489,12 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
         drift_inventory.read_metadata(a.inventory_file.resolve())
         a.evidence = [*a.evidence, a.inventory_file]
     result = preflight(a, probe=probe, extra_prompt="\n".join((a.mission, a.task, a.focus)))
-    _round_gate(a, a.cwd.resolve())
+    admitted = _round_gate(a, a.cwd.resolve()) or []
     stage = result["policy_stage"]
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
-            "--change", a.run.name, "--round", str(a.round), "--context-file", a._context_snapshot]
+            "--change", a.run.name, *(("--round", str(a.round)) if getattr(a, "round", None) is not None else ()),
+            "--context-file", a._context_snapshot]
     for name in ("target_repo", "head_sha", "base_sha", "sle_sha", "mission", "task", "focus", "dispatch_id"):
         if value := getattr(a, name):
             args.append(f"--{name.replace('_', '-')}={value}")
@@ -471,9 +505,15 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
         args.append(f"--inventory-file={sealed}")
     args.extend(["--attach", *(p for p in a._transport_evidence if p != sealed)])
     _verify_snapshots(a.run, a._evidence_snapshots)
-    if dispatch is not None:
-        return int(dispatch(args))
-    return int(web_seat.main(args, research_run=str(a.run.resolve()), ledger_anchor=result.get("ledger_anchor")))
+    call = (lambda: int(dispatch(args))) if dispatch is not None else (
+        lambda: int(web_seat.main(args, research_run=str(a.run.resolve()), ledger_anchor=result.get("ledger_anchor"))))
+    if not admitted:
+        return call()
+    pre = web_seat.state_exists(a.cwd.resolve(), a.dispatch_id)
+    rc, out = web_seat.call_captured(call)  # 例外＝已進入派發，登記照計
+    if web_seat.not_sent(a.cwd.resolve(), profile["seat"], a.dispatch_id, rc, out, existed_before=pre):
+        _void(a.cwd.resolve(), admitted)
+    return rc
 
 
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
@@ -619,13 +659,17 @@ def run(a, agent=_run_agent) -> dict:
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
     project, led, start = _start(a)
     manifest, parents = _dispatch_inputs(a, project, led, start)
-    _round_gate(a, project)  # 輸入驗證過才記 admission：打錯參數不佔額度
     prompt = a._prompt_text  # 封存後的位元組；不再讀工作檔
     prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(a._transport_evidence) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
     occurred = datetime.now(timezone.utc)
     _verify_snapshots(a.run, a._evidence_snapshots)
     packet = _reservation_packet(manifest, a._evidence_snapshots)
-    _reserve_dispatch(a.run, start, a.dispatch_id, packet)
+    admitted = _round_gate(a, project) or []  # 驗證都過、預約前才記 admission：打錯參數、預約失敗不佔額度
+    try:
+        _reserve_dispatch(a.run, start, a.dispatch_id, packet)
+    except BaseException:
+        _void(project, admitted)  # 還沒呼叫子代理
+        raise
     try:
         obj = agent(prompt, a.timeout_s, project)
     except BaseException:
@@ -680,6 +724,11 @@ def from_host_agent(a) -> dict:
     profile = PROFILES[a.profile]
     if profile["type"] != "host":
         raise SystemExit(f"{a.profile} 不是宿主子代理 profile")
+    import kb_index
+    agent_type = (a.agent_type or "").strip().lower()
+    if not agent_type or agent_type == "fork" or agent_type in kb_index.WORK_AGENTS:
+        raise SystemExit(f"--agent-type {a.agent_type!r} 不可當審查席：正式審查席必須是全新 context 的評估型代理（例如 verifier、general-purpose），"
+                         "不得 fork、不得用會注入知識的工作代理")
     a.dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     if not a.agent_id.strip() or PLACEHOLDER_MODEL.search(a.model or ""):
         raise SystemExit("agent id 與 model 必須是 Agent 工具回報的實際值（不可空白或占位）")
@@ -688,7 +737,6 @@ def from_host_agent(a) -> dict:
     _hard_pause(project, start, a.kind)
     manifest, exposed = _manifest(a, led)
     _check_initial_input_versions(start, manifest)
-    _round_gate(a, project)
     if start.get("evidence_store") == "cas-v1":
         try:
             packet = json.loads(ledger._cas_packet_path(a.run, a.dispatch_id).read_text(encoding="utf-8"))
@@ -720,6 +768,7 @@ def from_host_agent(a) -> dict:
     completed = datetime.fromtimestamp(a.report.stat().st_mtime, timezone.utc)  # 完成時間取報告檔的實際 mtime，不自填
     if occurred < ledger._ts(start["ts"]) or completed < occurred:
         raise SystemExit("子代理的起訖時間不合理（早於 run 開始，或完成早於開始）")
+    _round_gate(a, project)  # 報告、參數、findings 都驗過、真正寫登記之前才記 admission：被拒的報告不佔額度
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
     context_id = f"{a.profile}:{a.agent_id.strip()}"
@@ -747,7 +796,8 @@ def from_host_agent(a) -> dict:
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "宿主子代理已完成（宿主主代理自述）"},
         notes={"model_id_basis": "host-reported", "attestation": "host-subagent：沒有外部進程可核 model／session，可信度低於學校代理；"
-               "context_id 取 Agent 工具回報的 agent id", "findings_basis": "parsed-from-report"})
+               "context_id 取 Agent 工具回報的 agent id", "findings_basis": "parsed-from-report",
+               "agent_type": agent_type})
 
 
 # ---------------------------------------------------------------- from-log (web)
@@ -1024,13 +1074,14 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--stage", choices=sorted(STAGE_KIND), default="design")
         p.add_argument("--evidence", type=Path, nargs="+", required=True)
         if name in ("from-host-agent", "run", "web-dispatch"):
-            p.add_argument("--round", type=int, default=1, help="該關第幾輪審查（輪數上限按 --run 目錄與關別計）")
+            p.add_argument("--round", type=int, default=None, help="該關第幾輪審查（輪數上限按 --run 目錄與關別計）")
             p.add_argument("--unit", default=None, help="同一 run 多個命題各自計輪時的命題代號（輪數帳鍵＝<run>/<unit>）")
         if name == "from-host-agent":
             p.add_argument("--dispatch-id", required=True)
             p.add_argument("--prompt-file", type=Path, required=True)
             p.add_argument("--report", type=Path, required=True)
             p.add_argument("--agent-id", required=True, help="Agent 工具回報的 agent id")
+            p.add_argument("--agent-type", required=True, help="Agent 工具的子代理型別（自報；不得是 fork 或會注入知識的工作代理）")
             p.add_argument("--model", required=True, help="Agent 工具回報的實際模型名")
             p.add_argument("--started", required=True, help="子代理開始時間（ISO，含時區）")
         elif name in ("preflight", "web-dispatch", "run"):
@@ -1056,8 +1107,9 @@ def _self_check() -> int:
     """模擬（不呼叫任何模型）：產生端輸出必須通過 check_goal_ledger 的 record-seat 與 v2 席位驗證，且各種錯配都被擋。"""
     import chatgpt_seat
     import web_seat_core
-    global _round_gate
-    real_gate, _round_gate = _round_gate, lambda a, project: None  # 舊夾具同席多次派發；輪數閘門另在檔尾單獨驗
+    global _round_gate, _REAL_GATE
+    _REAL_GATE = _round_gate
+    real_gate, _round_gate = _round_gate, lambda a, project: []  # 舊夾具同席多次派發；輪數閘門另在檔尾單獨驗
     try:
         _self_check_body(chatgpt_seat, web_seat_core)
     finally:
@@ -1267,6 +1319,57 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         except SystemExit:
             pass
         (council / "log.codex.jsonl").write_text("", encoding="utf-8")
+        # 輪數登記回歸：沒送出的派發不佔額度（run 的 _reserve_dispatch 失敗、web-dispatch 冷卻未送出）
+        run_unit = ["--unit", "void-run"]
+        real_reserve = globals()["_reserve_dispatch"]
+        n0 = _effective_rounds(project)
+        with _real_gate():
+            globals()["_reserve_dispatch"] = lambda *a_, **k_: (_ for _ in ()).throw(SystemExit("預約失敗（模擬）"))
+            try:
+                for _ in range(3):
+                    try:
+                        run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--stage", "design",
+                               "--prompt-file", str(prompt), "--evidence", str(gold), *run_unit]), agent=fake)
+                        raise AssertionError("預約失敗必須拒絕")
+                    except SystemExit as exc:
+                        assert "預約失敗" in str(exc)
+            finally:
+                globals()["_reserve_dispatch"] = real_reserve
+            assert _effective_rounds(project) == n0, "run 在 _reserve_dispatch 失敗後有效次數不得增加"
+            for i in range(2):
+                run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--stage", "design",
+                       "--prompt-file", str(prompt), "--evidence", str(gold), *run_unit]),
+                    agent=agent_returning(report_with([], extra=f"第 {i} 個回歸測試席自己的獨立結論，句子彼此完全不同編號 void-run-{i}。")))
+            assert _effective_rounds(project) == n0 + 2
+            try:
+                run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--stage", "design",
+                       "--prompt-file", str(prompt), "--evidence", str(gold), *run_unit]), agent=fake)
+                raise AssertionError("void 之後成功兩次，第 3 次必須被上限擋下")
+            except SystemExit as exc:
+                assert "ROUND-CAP" in str(exc), exc
+            n1 = _effective_rounds(project)
+            web_args = ["web-dispatch", *base, "--profile", "chatgpt-web", "--kind", "review", "--stage", "design", "--evidence", str(gold),
+                        "--prompt-file", str(prompt), "--host", "claude", "--target-repo", "o/r", "--head-sha", "a" * 40,
+                        "--sle-sha", "b" * 40, "--mission", "m", "--task", "t", "--focus", "f", "--unit", "void-web"]
+
+            def cooldown(args_):
+                print(json.dumps({"outcome": "RETRY_LATER"}))
+                return 3
+
+            def unavailable(args_):
+                print(json.dumps({"outcome": "UNAVAILABLE"}))
+                return 3
+            import sle_policy
+            real_resolve = sle_policy.resolve  # 夾具沒有 lock 檔：run-bound 解析回 start 的 digest，其餘照舊
+            sle_policy.resolve = lambda root, run_id=None, **k: {**real_resolve(root), "sha": digest} if run_id else real_resolve(root, **k)
+            try:
+                for _ in range(3):
+                    assert web_dispatch(P(web_args), probe=lambda _p: (True, "x"), dispatch=cooldown) == 3
+                assert _effective_rounds(project) == n1, "web-dispatch 冷卻未送出後有效次數不得增加"
+                assert web_dispatch(P(web_args), probe=lambda _p: (True, "x"), dispatch=unavailable) == 3
+                assert _effective_rounds(project) == n1 + 1, "狀態檔不存在且結果不是送出前那幾種：照計"
+            finally:
+                sle_policy.resolve = real_resolve
         # 報告自稱 resolved 不算解決（R12-B1）；本工具自己附的指令行被前一席復述，不算曝光（R12-B2）
         assert len(_blocking([{"severity": "Major", "status": "resolved"}, {"severity": "Critical", "status": "closed"}])) == 2, "自稱已解決不得放行"
         echo = run(runargs("review", [gold]), agent=agent_returning(FINDINGS_INSTRUCTION.strip() + chr(10) + report_with([], extra="另一席自己的結論，句子完全不同。")))
@@ -1538,7 +1641,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                              "--evidence", *evidence]))
                 out = from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", profile, "--kind", kind, "--stage", stage,
                                          "--dispatch-id", dispatch_id, "--prompt-file", str(pr), "--evidence", *evidence, "--report", str(rep),
-                                         "--agent-id", agent_id, "--model", "host-model-x", "--started", _iso(started)]))
+                                         "--agent-id", agent_id, "--agent-type", "verifier", "--model", "host-model-x", "--started", _iso(started)]))
                 recorded = ledger.main(["record-seat", "--run", str(rd), "--artifact", out["artifact"]]) == 0 and recorded
 
             def pair(kind: str, stage: str) -> None:
@@ -1864,7 +1967,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         with ledger._ledger_lock(rd) as authority:
             assert probe_failed_id not in authority.get("reservations", {}), "probe fail cannot leave a dispatch reservation"
         base_args = ["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
-                     "--dispatch-id", host_id, "--prompt-file", str(pr), "--evidence", str(g), "--report", str(rep), "--started", sent_at]
+                     "--dispatch-id", host_id, "--prompt-file", str(pr), "--evidence", str(g), "--report", str(rep), "--started", sent_at, "--agent-type", "verifier"]
         ok_result = from_host_agent(P([*base_args, "--agent-id", "a1", "--model", "claude-x"]))
         ok_art = json.loads(Path(ok_result["artifact"]).read_text(encoding="utf-8"))
         assert ok_art["notes"]["model_id_basis"] == "host-reported" and "可信度低於" in ok_art["notes"]["attestation"], "宿主子代理必須如實標 host-reported"
@@ -1888,7 +1991,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                      "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", inc_id, "--evidence", str(g)]))
         try:
             from_host_agent(P(["from-host-agent", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
-                               "--dispatch-id", inc_id, "--prompt-file", str(pr), "--evidence", str(g), "--report", str(inc), "--agent-id", "inc-1", "--model", "claude-x",
+                               "--dispatch-id", inc_id, "--prompt-file", str(pr), "--evidence", str(g), "--report", str(inc), "--agent-id", "inc-1", "--agent-type", "verifier", "--model", "claude-x",
                                "--started", sent_at]))
             raise AssertionError("incomplete-verification 的報告必須拒絕")
         except SystemExit:
@@ -1899,6 +2002,33 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
             raise AssertionError("沒有結構化 findings 的宿主子代理報告必須拒絕")
         except SystemExit:
             pass
+        # --agent-type：空值、fork（含空白大小寫）、工作代理拒絕，verifier 放行（base_args 已帶 verifier 且成功過）
+        for bad_type in (" Fork ", "executor", "", "  ", "Scout"):
+            try:
+                from_host_agent(P([*base_args, "--agent-type", bad_type, "--agent-id", "a5", "--model", "claude-x"]))
+                raise AssertionError(f"--agent-type {bad_type!r} 必須拒絕")
+            except SystemExit as exc:
+                assert "全新 context" in str(exc), exc
+        assert ok_art["notes"]["agent_type"] == "verifier", "型別要記進 artifact notes"
+        # 輪數登記回歸：報告缺 findings JSON 被拒，有效次數不變；通過驗證才登記
+        h0 = _effective_rounds(proj)
+        with _real_gate():
+            for _ in range(3):
+                try:
+                    from_host_agent(P([*base_args, "--agent-id", "a4", "--model", "claude-x"]))
+                    raise AssertionError("沒有結構化 findings 的宿主子代理報告必須拒絕")
+                except SystemExit:
+                    pass
+            assert _effective_rounds(proj) == h0, "from-host-agent 報告被拒後有效次數不得增加"
+            ok_id = _host_dispatch_id("claude-subagent", "review", "design", "a6")
+            rep.write_text("另一席獨立結論：這句話夠長且和前面所有席位完全不同，編號 void-host-a6。\n" + fence + "json\n"
+                           + json.dumps({"findings": []}) + "\n" + fence + "\n", encoding="utf-8")
+            os.utime(rep, (datetime.now(timezone.utc).timestamp(),) * 2)
+            preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
+                         "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", ok_id, "--evidence", str(g)]))
+            from_host_agent(P([*base_args[:base_args.index("--dispatch-id")], "--dispatch-id", ok_id, *base_args[base_args.index("--dispatch-id") + 2:],
+                               "--agent-id", "a6", "--model", "claude-x"]))
+            assert _effective_rounds(proj) == h0 + 1, "通過驗證的席位照常登記"
         ledger.begin_closing(rd)
         fenced_id = host_id + "-after-close"
         try:

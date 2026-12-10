@@ -15,11 +15,14 @@ r"""web_seat.py — council 網頁席位的共同入口。
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import council_shared
@@ -56,6 +59,53 @@ def _probe(script: Path) -> dict:
 
 def _ready(script: Path) -> bool:
     return _probe(script)["status"] == "ready"
+
+
+def new_dispatch_id(command: str | None) -> str:
+    """與 chatgpt_seat._prep 同一規則：合併派發 review-drift-<12 hex>，否則 <command>-<12 hex>。"""
+    cmd = (command or "").strip().replace("-", "_")
+    return f"{'review-drift' if cmd == 'review+drift_hunt' else (cmd or 'dispatch')}-{uuid.uuid4().hex[:12]}"
+
+
+def state_exists(cwd, did) -> bool:
+    """派發前先拍：同一 dispatch_id 已有狀態檔（重用舊 id）時，之後讀到的狀態不是這次派發的，不得據以作廢。"""
+    try:
+        return bool(did) and web_seat_core.state_path(Path(cwd), did, ValueError).exists()
+    except (ValueError, OSError):
+        return True
+
+
+def not_sent(cwd, seat: str, did: str, rc: int, out: str, existed_before: bool = False) -> bool:
+    """登記後這次派發是否確定沒送出（可作廢）。看 adapter 自己記的 send_state；兩項證據都不成立一律照計。"""
+    if existed_before:
+        return False
+    try:
+        path = web_seat_core.state_path(Path(cwd), did, ValueError)
+        if path.is_file():
+            st = web_seat_core.read_state(Path(cwd), did, ValueError, expected_seat=seat)
+            return st.get("send_state") == "not_sent"
+        # 狀態檔不存在：adapter 送出前一定先建檔，所以還要結果屬送出前的那幾種
+        if rc == 4:
+            return True
+        return json.loads(out.strip().splitlines()[-1]).get("outcome") in ("RETRY_LATER", "BUSY")
+    except (ValueError, OSError, IndexError, AttributeError):
+        return False
+
+
+class _Cap(io.StringIO):
+    def reconfigure(self, **_):
+        pass
+
+
+def call_captured(fn) -> tuple[int, str]:
+    """執行 fn，攔下 stdout 供讀 outcome，結束後原樣印回；例外照常往外丟（stdout 也印回）。"""
+    cap = _Cap()
+    try:
+        with contextlib.redirect_stdout(cap):
+            rc = fn()
+    finally:
+        sys.stdout.write(cap.getvalue())
+    return int(rc), cap.getvalue()
 
 
 def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dict | None = None) -> int:
@@ -98,6 +148,7 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
         for f in ("--cwd", "--command", "--continue-from"):
             sp.add_argument(f, default=None)
         sp.add_argument("--change", default=None)
+        sp.add_argument("--dispatch-id", default=None)
         sp.add_argument("--round", type=int, default=None)
         try:
             d, _ = sp.parse_known_args(rest[1:])
@@ -107,6 +158,10 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
         why = None
         _res = None
         _resources = None
+        admitted: list = []
+        if seat in sle_policy.WEB_PROVIDERS and not research_run and not d.dispatch_id:
+            d.dispatch_id = new_dispatch_id(d.command)  # 先定 id：登記後要靠它讀 adapter 狀態檔判斷有沒有送出
+            rest = [*rest, "--dispatch-id", d.dispatch_id]
         if seat in sle_policy.WEB_PROVIDERS:
             if o.policy_run_id is not None and not o.policy_run_id.strip():
                 why = "--policy-run-id 不可為空（要用鎖定值就給 run-id，不要用就整個不帶）"
@@ -142,7 +197,8 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                                                         resource_observation=_resources, run_id=o.policy_run_id,
                                                         cwd=d.cwd)
                 if not why and seat in sle_policy.WEB_PROVIDERS and not research_run:  # 輪數上限（研究走 direct_seat，已在那裡記過一次）與 CLI 同一套（同 change、同實質階段、每席每輪有界）
-                    why = sle_policy.check_round_budget(pol, d.cwd, o.policy_stage, d.change, d.round, seat, d.command or "")
+                    why = sle_policy.check_round_budget(pol, d.cwd, o.policy_stage, d.change, d.round, seat, d.command or "",
+                                                     admitted=admitted)
             except sle_policy.PolicyError as e:
                 why = f"政策無法解析：{e}"
         if why:
@@ -172,7 +228,14 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                 else:
                     os.environ.pop(key, None)
             with web_seat_core.gateway_dispatch_context(research_run, ledger_anchor):
-                return importlib.import_module(f"{seat}_seat").main(rest)
+                adapter = importlib.import_module(f"{seat}_seat")
+                if not admitted:
+                    return adapter.main(rest)
+                pre = state_exists(d.cwd, d.dispatch_id)
+                rc, out = call_captured(lambda: adapter.main(rest))  # 例外＝進了 adapter 之後的失敗，登記照計
+                if not_sent(d.cwd, seat, d.dispatch_id, rc, out, existed_before=pre):
+                    sle_policy.void_round_admission(d.cwd, admitted)
+                return rc
         finally:
             for key, value in previous.items():
                 if value is None:
@@ -243,6 +306,52 @@ def _self_check() -> int:
                 os.environ.pop(k, None)
             rc, seen, out = go("gemini_web", "--policy-stage", "review", stage="ship")
             assert rc == 4 and not seen, f"gemini_web 同樣要擋階段不符：{rc} {seen} {out[:120]}"
+
+            # 輪數登記回歸：沒送出的派發不佔額度；已送出的照計
+            def eff() -> int:
+                p = Path(t) / sle_policy.ROUND_LEDGER
+                rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()] if p.is_file() else []
+                voided = {r["void"] for r in rows if "void" in r}
+                return sum(1 for r in rows if "void" not in r and r.get("id") not in voided)
+
+            rnd = ("--policy-stage", "plan", "--change", "c-void", "--round", "1")
+            for i in range(3):  # 請求階段與政策階段不符：adapter 回 policy_denied exit 4，沒建狀態檔
+                rc, seen, out = go("chatgpt", *rnd, stage="ship")
+                assert rc == 4 and "policy_denied" in out and eff() == 0, f"未送出的派發不得佔額度（第 {i + 1} 次）：{rc} {eff()} {out[:160]}"
+            for i in range(2):  # 同席同輪仍可成功派 2 次
+                rc, seen, out = go("chatgpt", *rnd, "--dispatch-id", f"ok-void-000{i}", stage="plan")
+                assert rc == 0 and seen[-1] == "send" and eff() == i + 1, f"void 後仍要能成功派發：{rc} {seen} {eff()} {out[:160]}"
+            rc, seen, out = go("chatgpt", *rnd, "--dispatch-id", "ok-void-0009", stage="plan")
+            assert rc == 4 and "ROUND-CAP" in out and eff() == 2, f"第 3 次成功派發應被上限擋下：{rc} {out[:160]}"
+
+            # 已送出後回程無效（adapter 狀態 send_state=sent）不作廢；send_state=not_sent 才作廢
+            real_main, saved_main = chatgpt_seat.main, chatgpt_seat.main
+
+            def fake_main(state_value, exit_code):
+                def _m(argv):
+                    did = argv[len(argv) - 1 - argv[::-1].index("--dispatch-id") + 1]  # go() 已先帶一個，後者生效
+                    sp_ = web_seat_core.state_path(Path(t), did, ValueError)
+                    sp_.parent.mkdir(parents=True, exist_ok=True)
+                    sp_.write_text(json.dumps({"provider": "chatgpt", "request": {"dispatch_id": did}, "send_state": state_value}), encoding="utf-8")
+                    print(json.dumps({"outcome": "INVALID"}))
+                    return exit_code
+                return _m
+            try:
+                rnd2 = ("--policy-stage", "plan", "--change", "c-sent", "--round", "1")
+                chatgpt_seat.main = fake_main("sent", 3)
+                rc, seen, out = go("chatgpt", *rnd2, "--dispatch-id", "sent-state-0001")
+                assert rc == 3 and eff() == 3 and '"INVALID"' in out, f"已送出後回程無效不得作廢，且 stdout 原樣印回：{rc} {eff()} {out!r}"
+                chatgpt_seat.main = fake_main("not_sent", 3)
+                rc, seen, out = go("chatgpt", *rnd2, "--dispatch-id", "unsent-state-001")
+                assert rc == 3 and eff() == 3, f"狀態檔 not_sent 要作廢：{rc} {eff()}"
+                chatgpt_seat.main = fake_main("intent", 3)
+                rc, seen, out = go("chatgpt", *rnd2, "--dispatch-id", "intent-state-001")
+                assert eff() == 4, f"intent 照計：{eff()}"
+            finally:
+                chatgpt_seat.main = saved_main
+            assert not_sent(t, "chatgpt", "none-such-0001", 4, "{}", existed_before=True) is False, "重用舊 dispatch_id：派發前已有狀態檔就不作廢"
+            assert not_sent(t, "chatgpt", "none-such-0001", 0, "{}") is False and not_sent(t, "chatgpt", "none-such-0001", 3, '{"outcome": "RETRY_LATER"}') is True \
+                and not_sent(t, "chatgpt", "none-such-0001", 3, '{"outcome": "UNAVAILABLE"}') is False, "狀態檔不存在時只看 exit 4／RETRY_LATER／BUSY"
     finally:
         for m, n, v in saved:
             setattr(m, n, v)

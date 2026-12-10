@@ -145,6 +145,7 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 
 規則：只用 additionalContext／injectSteps，**從不** deny／block；無命中、非 SLE 專案、`SLE_COUNCIL_NESTED=1`（審查臂與 direct seat）、名單外或型別不明的子代理（只放行 executor、mech-executor、Explore、scout 與 Codex 的 -terra 同角色；verifier、general-purpose 等審查補位席靜默）、
 任何例外 → 無輸出、exit 0。
+gitignore 無法核實（git 工作樹內批次查詢逾時、git 起不來、逐檔查詢全錯）→ 目錄不重建、保留上一版、本次不檢索不輸出，60 秒內不重跑 git；`kb_index.py check` 會說明原因。宿主的 hook 環境 PATH 沒有 git 時，知識提示會一直靜默（換來不把私有檔收進目錄）。
 同一提問週期、同一代理的同一列只推一次（狀態在 `.rsx/run/kb-hooks/`；沒有 session id 就不去重）；新提問、來源檔大小或修改時間變動、compact／clear 後都會再推。每個查詢只看前幾名，推過的不拿後面的列遞補；多份目錄都命中時每份至少一列，總數最多 5 列。
 既有 AGENTS.md 缺知識入口句時，升級在檔尾補一句（原文不動）；沒升級的舊專案由 `SessionStart` 補注同一句（`kb_index.KB_ENTRY`）。
 向量索引鉤子 `post_tool_use_index.py` 不再預設註冊（程式與測試保留，ship 第 7 步的兜底索引照舊）。

@@ -205,6 +205,17 @@ with tempfile.TemporaryDirectory() as td:
     o = ctx(H.handle({**base, "session_id": "s33", "hook_event_name": "UserPromptSubmit", "prompt": "繼續"}))
     t("busy 時的成果提醒在恢復後下一次提問補一次", o.count("知識沉澱") == 1)
     t("補過就不再補", "知識沉澱" not in ctx(H.handle({**base, "session_id": "s33", "hook_event_name": "UserPromptSubmit", "prompt": "再繼續"})))
+    # gitignore 無法核實：ensure 回 unverified 當 busy 靜默；檢索途中拋 IgnoreUnverified 也整次不輸出
+    H.K.ensure = lambda root, force=False: "unverified"
+    t("unverified 時提問不輸出", H.handle({**claude_prompt, "session_id": "s37"}) == "")
+    t("unverified 時 SessionStart 不輸出", H.handle({**base, "session_id": "s38", "hook_event_name": "SessionStart"}) == "")
+    H.K.ensure = real_ensure
+    real_pick = H._pick
+    def _boom(*a, **k):
+        raise H.K.IgnoreUnverified("x")
+    H._pick = _boom
+    t("檢索途中 gitignore 無法核實：整次不輸出", H.handle({**claude_prompt, "session_id": "s39"}) == "")
+    H._pick = real_pick
     t("相對路徑用 payload cwd（cwd≠專案根）", "知識沉澱" in w("s35", "rel2.md", cwd=str(r / "reports")))
     t("CRLF patch 的實驗卡不算成果", "知識沉澱" not in ctx(H.handle({**base, "session_id": "s36", "hook_event_name": "PostToolUse", "tool_name": "apply_patch",
                                                                "tool_input": {"input": f"*** Add File: {r / 'experiments' / 'e2' / 'EXP-5.md'}\r\n"}})))

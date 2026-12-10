@@ -4468,6 +4468,17 @@ def _self_check() -> int:
             assert _rc == EXIT_PAUSE and _blocked_recs()[-1]["blocked_reason"] == "placeholder_left", "106d：佔位符要留痕"
             _rc, _err = _main106("x" * 9000, "--scan-root", str(_root))
             assert _rc == EXIT_UNAVAILABLE and _blocked_recs()[-1]["blocked_reason"] == "prompt_too_long", "106d：超長要留痕"
+            # d2. 回歸：被擋的派發不寫輪數帳（登記必須在所有檢查之後）；合法派發才登記
+            _rl = _cwd / sle_policy.ROUND_LEDGER
+            _rn = lambda: len(_rl.read_text(encoding="utf-8").splitlines()) if _rl.exists() else 0
+            _rr = ("--policy-stage", "plan", "--change", "chg-void", "--round", "1")
+            _n0 = _rn()
+            _rc, _err = _main106("填 {{TARGET_LABEL}}", "--scan-root", str(_root), *_rr)
+            assert "PLACEHOLDER-LEFT" in _err and _rn() == _n0, f"106d2：佔位符被擋不得寫輪數帳：{_err}"
+            _rc, _err = _main106("審查", "--scan-root", "relative/dir", *_rr)
+            assert "SCAN-ROOT-REFUSED" in _err and _rn() == _n0, f"106d2：scan-root 被擋不得寫輪數帳：{_err}"
+            _rc, _err = _main106("審查", "--scan-root", str(_root), *_rr)
+            assert _rc == EXIT_OK and _rn() == _n0 + 1, f"106d2：合法派發要登記（確認測試真的走得到帳）：{_rc} {_err}"
             # e. 範圍（scope）與隔離（isolation）分開驗證
             council_arms.COMMAND = "review"
             _gv = council_arms._gemini_argv("agy", "p", _cwd, [_root])

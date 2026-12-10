@@ -455,18 +455,18 @@ def validate_composite(resp: dict, req: dict, check_ref=None, skip: tuple = ()) 
     bad = [f"missing:{k}" for k in ECHO + ("status",) if k not in resp]
     bad += [f"echo_mismatch:{k}" for k in ECHO if k in resp and resp[k] != req.get(k)]
     res = resp.get("results")
-    if not isinstance(res, dict):
-        return list(dict.fromkeys(bad + ["missing:results"]))
     rv = resp.get("reviewer")
     if not (isinstance(rv, dict) and _str(rv.get("model")) and not _placeholder(rv.get("model"))):
         bad.append("reviewer_model_missing")  # 共同 envelope 的 reviewer 必填：flatten／log 讀的是頂層 reviewer，不能讓 component 各帶各的蒙混
-    if req.get("continuation", False):
+    if req.get("continuation", False):  # 延續資格先於 results 檢查：缺 results 的回覆也要先過身分與延續關，才有資格進格式修正
         if resp.get("continuation") is not True:
             bad.append("continuation_not_echoed")
         if not (isinstance(rv, dict) and rv.get("independence") == "continued-conversation"):
             bad.append("independence_not_continued")
     elif resp.get("continuation") is True:
         bad.append("continuation_claimed_without_request")
+    if not isinstance(res, dict):
+        return list(dict.fromkeys(bad + ["missing:results"]))
     for name in COMPONENTS:
         if name in skip:
             continue
@@ -507,6 +507,93 @@ def check_response(resp: dict, req: dict, check_ref=None, skip: tuple = ()) -> l
     if req.get("command") == COMPOSITE:
         return validate_composite(resp, req, check_ref, skip)
     return validate(resp, req, check_ref)
+
+
+# 格式類白名單（只有這些問題碼能換一次格式修正；白名單外一律照舊 INVALID，不用「剩下的都算格式類」）。
+# 身分類（echo_mismatch、missing:<ECHO>、continuation_*、independence_*、supplement 世代、no_response_json 等）一律不在內。
+FORMAT_CODES = frozenset({
+    "missing:results",                  # 合併派發缺 results 包裝
+    "reviewer_model_missing",
+    "finding_severity_invalid",
+    "finding_evidence_lines_invalid",   # Critical／Major 缺合法行號
+    "score_conflicts_critical",
+    "drift_without_strategic_findings",
+    "need_evidence_without_requests"})
+
+
+def is_format_problem(p: str) -> bool:
+    """問題碼是否屬格式類。合併派發的 component 問題帶 `<component>:` 前綴；`<component>:missing_component` 與
+    `missing:<非 ECHO 欄位>`（含 component 內）算格式類，`missing:<ECHO 欄位>` 是身分類。"""
+    head, _, rest = p.partition(":")
+    comp = head in COMPONENTS and bool(rest)
+    q = rest if comp else p
+    if q == "missing_component":
+        return comp
+    if q.startswith("missing:"):
+        return q[len("missing:"):] not in ECHO
+    return q in FORMAT_CODES
+
+
+# 欄位整個缺席時 validate() 會連帶報的衍生問題碼：與該欄位的 `missing:<欄位>` 同屬一個格式問題，補上欄位就一併消失
+DERIVED = {"report_markdown": ("report_empty", "report_too_short"), "coverage": ("complete_without_coverage",),
+           "contracts_read": ("complete_without_contracts_read",), "findings": ("findings_not_list",),
+           "score": ("review_score_invalid",), "status": ("bad_status",)}
+
+
+def only_format_problems(problems: list[str]) -> bool:
+    """所有問題都屬格式類（白名單，或同一個 component 內某欄位缺漏所連帶的衍生碼）。空清單回 False。"""
+    split = lambda p: (lambda h, _, r: (h, r) if h in COMPONENTS and r else ("", p))(*p.partition(":"))
+    gone = {(pre, q[len("missing:"):]) for pre, q in map(split, problems) if q.startswith("missing:")}
+    return bool(problems) and all(is_format_problem(p) or any(split(p)[1] in DERIVED.get(f, ()) and split(p)[0] == pre for pre, f in gone)
+                                  for p in problems)
+
+
+def _snap(o: dict) -> dict:
+    """內容指紋：status／verdict／score（有出現才記）、finding 數與各嚴重度計數（findings 是 list 才記）。"""
+    s = {k: o[k] for k in ("status", "verdict", "score") if k in o}
+    f = o.get("findings")
+    if isinstance(f, list):
+        sev: dict = {}
+        for x in f:
+            k = str(x.get("severity") or "").strip().lower() if isinstance(x, dict) else ""
+            if k in SEVERITIES:  # 不合法的嚴重度不記：修正它是格式修正本身（只比合法嚴重度不得變少）
+                sev[k] = sev.get(k, 0) + 1
+        s.update(findings=len(f), severities=sev)
+    return s
+
+
+def baseline_of(resp: dict, command: str) -> dict:
+    """原回覆能解析多少就記多少：整份（頂層）與合併派發每個解析得到的 component。"""
+    b = {"top": _snap(resp)}
+    res = resp.get("results")
+    if command == COMPOSITE and isinstance(res, dict):
+        b["components"] = {n: _snap(res[n]) for n in COMPONENTS if isinstance(res.get(n), dict)}
+    return b
+
+
+def baseline_changed(base: dict, resp: dict, command: str, names) -> bool:
+    """修正回程相對 baseline 是否改了內容（只比 baseline 有記的項）。names＝這次回程要求出現的 component。"""
+    new = baseline_of(resp, command)
+    less = lambda old, cur: any(cur.get(s_, 0) < n for s_, n in old.items())  # 嚴重度計數：原有的合法嚴重度不得變少
+    sub = lambda old, cur: any(less(v, cur.get(k, {})) if k == "severities" else cur.get(k) != v for k, v in old.items())
+    if base["top"].get("status") != new["top"].get("status"):
+        return True
+    if command != COMPOSITE:
+        return sub(base["top"], new["top"])
+    comps, old = new.get("components", {}), base.get("components")
+    if old is not None:  # 原回覆有 results：逐 component 比（新回程沒帶的項略過，缺項由驗證處理）
+        return any(sub(old[n], comps[n]) for n in old if n in comps)
+    cs = [comps[n] for n in names if n in comps]  # 原回覆是攤平的（缺 results）：比 finding 總數與嚴重度合計、score／verdict 對 review
+    top = base["top"]
+    if "findings" in top:
+        tot, sev = sum(c.get("findings", 0) for c in cs), {}
+        for c in cs:
+            for k, v in c.get("severities", {}).items():
+                sev[k] = sev.get(k, 0) + v
+        if tot != top["findings"] or less(top["severities"], sev):
+            return True
+    rv = comps.get("review") if "review" in names else None
+    return bool(rv) and any(k in top and rv.get(k) != top[k] for k in ("score", "verdict"))
 
 
 def retained_view(comps: dict, names) -> dict:
@@ -751,7 +838,8 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
                        model_source="self-reported" if model else "",
                        independence=((resp or {}).get("reviewer") or {}).get("independence", ""), trace_path=trace,
                        outcome=outcome, reviewer=_log_reviewer(st, resp),
-                       **({"late": True} if (extra or {}).get("late") else {}))
+                       **({"late": True} if (extra or {}).get("late") else {}),
+                       **({"format_repaired": True} if (extra or {}).get("format_repaired") else {}))
     rec = recs[0]
     if not cross and outcome != "COMPLETE" and st.get("replies") and st["replies"][-1].get("attributable"):
         # 只有可證明屬於本派發（dispatch_id 相符、補證世代回顯相符）的回覆才能結清；串錯／過期／無 JSON 的回覆一律留待
@@ -1328,7 +1416,7 @@ def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
     if not (st["send_uncertain"] or st.get("pending")):
         return []
     did = st["request"]["dispatch_id"]
-    files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]]
+    files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]] + [(st.get("format_repair") or {}).get("file")]
     tails = ["".join(Path(f).read_text(encoding="utf-8").split())[-40:] for f in files if f and Path(f).is_file()]
     out = []
     for h in humans:
@@ -1442,14 +1530,17 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         # 橋接暫時性故障後重新嘗試收回：對話裡的回覆可能早就好了；重開後走正常收回流程（先前的 unavailable 列留著，之後的終態列會取代它）；期限不延長
         st.update(finished=None, final=None, awaiting="reply", read_errors=0)
         last = st["supplements"][-1] if st["supplements"] else None
-        if last and last.get("send") in ("sent", "uncertain", "intent") and last.get("after_reply") == (st["collected"][-1] if st["collected"] else None):
+        fr_ = st.get("format_repair") or {}
+        if fr_.get("used") == 1 and fr_.get("send") in ("sent", "uncertain", "intent") and fr_.get("after_reply") == (st["collected"][-1] if st["collected"] else None):
+            st["pending"] = {"kind": "format", "supplement_id": fr_.get("carried_supplement_id"), "send": fr_["send"], "backup": fr_.get("backup") or {}}
+        elif last and last.get("send") in ("sent", "uncertain", "intent") and last.get("after_reply") == (st["collected"][-1] if st["collected"] else None):
             # 最後一次補證已送出、回覆還沒收到：重開時把世代條件帶回來，否則舊世代的回覆會繞過 supplement_id 驗證
             st["pending"] = {"kind": last["kind"], "supplement_id": last["supplement_id"], "send": last["send"], "backup": last.get("backup") or {}}
         save_state(cwd, st)
     elif fin and (a.replay or st.get("replay_pending")) and st.get("final"):  # 上次 collect 在輸出前被中斷（或重播被冷卻擋下）：結論已落地，重播給主代理
         return _replay(cwd, st)
-    elif not fin and a.replay and st.get("last_need"):
-        return dict(st["last_need"], recovered=True), 0
+    elif not fin and (a.replay or (st.get("awaiting") == "format" and not st.get("pending") and not a.give_up)) and st.get("last_need"):
+        return dict(st["last_need"], recovered=True), 0  # awaiting=format：修正訊息還沒送，橋接不會有新回覆，直接重述 NEED_FORMAT
     elif fin:
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}, 0
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
@@ -1524,7 +1615,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     old_ret = dict(st.get("retained") or {})
     prior = {**(st.get("needing") or {}), **old_ret}  # 先前輪次已知的 component 結果（已完成＋仍待補證）
     last_sup = st["supplements"][-1] if st["supplements"] else None
-    targets = (last_sup.get("components") if last_sup else None) or list(COMPONENTS)  # 這一輪回程要求出現的 component；其餘沿用先前結果
+    pend, fr = st.get("pending"), st.get("format_repair")
+    repairing = bool(fr and fr.get("used") == 1 and pend and pend.get("kind") == "format")  # 這一則是格式修正的回程
+    fr_f = {"format_repaired": True} if repairing else {}
+    # 這一輪回程要求出現的 component；其餘沿用先前結果（修正回程沿用原回覆當時的 components）
+    targets = ((fr.get("components") if repairing else (last_sup.get("components") if last_sup else None))) or list(COMPONENTS)
     base = {n: prior[n] for n in COMPONENTS if n not in targets and n in prior}
     if shape_bad:
         warnings.append("human_turns_malformed")  # 橋接回傳的插話清單形狀不對：可能有使用者插話被忽略，主代理要去網頁確認
@@ -1558,17 +1653,17 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                     info["component_evidence_requests"] = ers
     except Exception as exc:  # 席位回傳什麼型別都不能讓 caller 崩潰卡死（卡住就永遠等不到終態）
         problems = [f"validator_crash:{type(exc).__name__}"]
-    pend = st.get("pending")
-    if not problems and pend and resp is not None:
-        gen = pend["supplement_id"]
+    if pend and resp is not None and (gen := pend.get("supplement_id")) is not None:  # 世代檢查不被 component problems 短路：身分類問題一律先於格式修正
         if "supplement_id" in resp and resp["supplement_id"] != gen:
             problems.append("supplement_generation_mismatch")
         elif "supplement_id" not in resp:
-            if st.get("research_run"):  # an unattributable reply is audited on that reply (unqualified), never on the whole dispatch
+            if st.get("research_run") or repairing:  # an unattributable reply is audited on that reply (unqualified), never on the whole dispatch；修正回程必須回顯同一世代
                 problems.append("supplement_id_not_echoed")
             else:
                 st["transport_trace_incomplete"] = True
                 warnings.append("supplement_id_not_echoed")
+    if repairing and not problems and formal is not None and fr.get("baseline") and baseline_changed(fr["baseline"], formal, exp["command"], targets):
+        problems.append("repair_changed_content")  # 修正只許移動欄位、補包裝、補缺欄位，不得改結論
     attributable = resp is not None and (not pend or resp.get("supplement_id") == pend["supplement_id"])
     if st.get("research_run") and not attributable and not late:
         # 傳輸身分與報告資格分開：身分（dispatch_id＋補證世代）對不上＝只留一份未驗證的稽核紀錄，不終結、不結清；
@@ -1610,17 +1705,31 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if newly:
             mdl = resp["reviewer"]["model"]
             ok_recs = _build_rows(st, reply_id=rid, comps=newly, shared=bool(written), status="ok", exit=0, elapsed_s=elapsed(st),
-                                  reason="", chars=sum(len(str(comp[n].get("report_markdown", ""))) for n in newly),
+                                  reason="", chars=sum(len(str(comp[n].get("report_markdown", ""))) for n in newly), **fr_f,
                                   rungs=[{"rung": 1, "model": mdl, "status": "ok", "exit": 0}], model_source="self-reported",
                                   independence=resp["reviewer"].get("independence", ""), trace_path=trace,
                                   outcome="COMPLETE", reviewer=_log_reviewer(st, resp))
             st["ok_written"] = written + newly
+    if problems and not why and not fr and not st.get("research_run") and only_format_problems(problems):
+        # 身分、世代、延續資格都已通過、只剩格式類問題：第一次不終結，先 settle ack，等主代理 supplement --format-repair（研究派發照舊 INVALID）
+        out = {"outcome": "NEED_FORMAT", "dispatch_id": a.dispatch_id, "format_problems": problems, "not_for_verdict": True,
+               "supplements_used": used, "warnings": warnings, "phase": st["expected_phase"]}
+        recs = [_build_row(st, status="need_format", exit=0, elapsed_s=elapsed(st), reply_id=rid)]
+        st["format_repair"] = {"used": 0, "after_reply": rid, "problems": problems, "baseline": baseline_of(formal, exp["command"]),
+                               "carried_supplement_id": pend.get("supplement_id") if pend else None,
+                               "components": (last_sup.get("components") if pend and last_sup else None)}
+        st.update(awaiting="format", last_need=out, ack_pending={"reply_id": rid, "human_ids": ack[1]}, log_pending=recs)
+        save_state(cwd, st)
+        _flush_log(cwd, st)
+        if not _settle(cwd, st):
+            out["ack_pending"] = True
+        return out, 0
     if problems or (resp["status"] == "NEED_EVIDENCE" and used >= MAX_EVIDENCE_ROUNDS):  # 後者：補證用盡，不留永不終結的派發
         if problems:
             out_, code = finish(cwd, st, "INVALID", 3, "weak", trace=trace, reason=",".join(problems), ack=ack)
         else:
             out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", trace=trace, reason="evidence_rounds_exhausted", ack=ack, pre_rows=ok_recs,
-                                extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info})
+                                extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info, **fr_f})
         if not _settle(cwd, st):
             out_["ack_pending"] = True
         return out_, code
@@ -1628,12 +1737,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         out = {"outcome": "NEED_EVIDENCE", "dispatch_id": a.dispatch_id, "evidence_requests": resp["evidence_requests"],
                "model": resp["reviewer"]["model"], "supplements_used": used, "not_for_verdict": True,
                "preliminary_report_markdown": resp["report_markdown"], "preliminary_findings": resp.get("findings"),
-               "warnings": warnings, "phase": st["expected_phase"]}
+               "warnings": warnings, "phase": st["expected_phase"], **fr_f}
         if not partial:
-            recs = [_build_row(st, status="need_evidence", exit=0, elapsed_s=elapsed(st), reply_id=rid)]
+            recs = [_build_row(st, status="need_evidence", exit=0, elapsed_s=elapsed(st), reply_id=rid, **fr_f)]
         else:  # not_for_verdict／preliminary_* 只指缺的那項；已完成那項在 retained_results，是有效結果
             out.update({"retained_results": {}, **info, "preliminary_components": partial[1]})
-            recs = ok_recs + _build_rows(st, reply_id=rid, comps=partial[1], shared=True, status="need_evidence", exit=0, elapsed_s=elapsed(st))
+            recs = ok_recs + _build_rows(st, reply_id=rid, comps=partial[1], shared=True, status="need_evidence", exit=0, elapsed_s=elapsed(st), **fr_f)
         keep = out if trace_enabled() else {k: v for k, v in out.items() if not k.startswith("preliminary_")}  # TRACE=0 不把暫定內容存進 state
         st.update(awaiting="evidence", last_need=keep, ack_pending={"reply_id": rid, "human_ids": ack[1]}, log_pending=recs)
         save_state(cwd, st)
@@ -1641,12 +1750,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         out_, code = out, 0
     elif resp["status"] == "INCOMPLETE":
         out_, code = finish(cwd, st, "INCOMPLETE", 3, "weak", resp=resp, trace=trace, reason="seat_incomplete" + (f":{cdetail}" if cdetail else ""), ack=ack, pre_rows=ok_recs,
-                            extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info})
+                            extra={"evidence_requests": resp["evidence_requests"], "warnings": warnings, **info, **fr_f})
     else:
         if st["expected_phase"] == "independent":
             st["independent"] = {"reply_id": rid, "score": resp.get("score"), "sha256": st["replies"][-1]["sha256"]}
         out_, code = finish(cwd, st, "COMPLETE", 0, "ok", resp=resp, trace=trace, ack=ack,
-                            extra={"warnings": warnings, **({"late": True} if late else {})})
+                            extra={"warnings": warnings, **({"late": True} if late else {}), **fr_f})
     if not _settle(cwd, st):  # 一律在落地（log／state／回覆原文）之後才 ack
         out_["ack_pending"] = True
     return out_, code
@@ -1725,9 +1834,99 @@ def _recovery_action_self_check():
         globals()["save_state"], globals()["_flush_log"] = real_save, real_flush
 
 
+def repair_text(st: dict, fr: dict) -> str:
+    """格式修正訊息全文（由程式依 problems 與該 command 的欄位要求產生，不經呼叫端）。"""
+    rq, comps, sid = st["request"], fr.get("components"), fr.get("carried_supplement_id")
+    msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_FORMAT_REPAIR", "dispatch_id": rq["dispatch_id"], "prior_response_id": fr["after_reply"],
+               "phase": st["expected_phase"], "head_sha": rq["head_sha"], "sle_sha": rq["sle_sha"], **({"supplement_id": sid} if sid else {})}
+    if rq["command"] == COMPOSITE:
+        names = comps or list(COMPONENTS)
+        shape = ("這是合併派發（review+drift_hunt）：回程是單一 JSON 區塊，頂層放身分欄位（" + "、".join(ECHO) + "）、status、reviewer"
+                 + ("、supplement_id" if sid else "") + "，並把結果放在 " + " 與 ".join(f"`results.{n}`" for n in names)
+                 + "；每個 results.<component> 含 status、contracts_read、coverage、evidence_requests、report_markdown、findings；"
+                 + "review 另含 score、verdict；drift_hunt 另含 strategic_findings（score、verdict 為 null）。")
+    else:
+        shape = "回程是單一 JSON 區塊，欄位：" + "、".join(REQUIRED + (("strategic_findings",) if rq["command"] == "drift_hunt" else ())) + "。"
+    return ("SLE_COUNCIL_SUPPLEMENT\n" + json.dumps(msg_obj, ensure_ascii=False, indent=2)
+            + "\n\n你上一則回覆的格式不合格，問題：\n" + "\n".join(f"- {p}" for p in fr["problems"]) + "\n\n" + shape
+            + "\n\n請照你上一則的審查內容重新輸出一個合格 JSON 區塊（放在 ```json 圍欄內，只輸出一個區塊）。不重審、不改 status／verdict／score／findings"
+            + "（內容與數量都不變），只調整欄位位置、補包裝、補缺的欄位與合法行號格式。"
+            + (f"請在回程 JSON 原值回顯 supplement_id：{sid}。" if sid else ""))
+
+
+def _format_repair(a: argparse.Namespace, cwd: Path, st: dict) -> tuple[dict, int]:
+    """supplement --format-repair：對 NEED_FORMAT 的派發送一次格式修正訊息（每派發最多 1 次，與補證額度分開，不進 st["supplements"]）。"""
+    did = a.dispatch_id
+    fr, pend0, gated = st.get("format_repair"), st.get("pending"), False
+    if pend0 and pend0.get("kind") == "format" and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup"):
+        if not a.resend:  # 上次送出途中被殺：預設視同可能已送達，由操作者確定沒送出才加 --resend
+            fr["send"] = pend0["send"] = "uncertain"
+            st["send_uncertain"] = True
+            save_state(cwd, st)
+            return {"outcome": "SENT", "dispatch_id": did, "format_repair": True, "send_unconfirmed": True,
+                    "note": "上次格式修正可能已送達，先 collect 對帳；確定沒送出才加 --resend"}, 0
+        why = cooldown_gate()
+        if why:
+            return _later(did, why, phase=st["expected_phase"]), 3
+        gated = True
+        st.update(**pend0["backup"])
+        fr.update(used=0, send=None)
+        st.update(pending=None, transport_trace_incomplete=True)
+        save_state(cwd, st)
+    if st.get("research_run"):
+        raise SeatError("研究派發不支援格式修正")
+    if st.get("ack_pending") or st.get("pending"):
+        raise SeatError("上一則回覆或補證還沒處理完；先 collect")
+    if not fr or st.get("awaiting") != "format" or st.get("finished") or fr.get("used") != 0:
+        raise SeatError("只有收到 NEED_FORMAT 且還沒修正過才能 --format-repair（每個派發最多 1 次）")
+    if _successors(cwd, did, st):
+        raise SeatError("這個派發已被後續派發接續（同一個對話），不能再格式修正；請對後續派發操作")
+    why = None if gated else cooldown_gate()
+    if why:
+        return _later(did, why, phase=st["expected_phase"]), 3
+    body = repair_text(st, fr)
+    msg = cdir(cwd) / "web" / f"{did}.format-repair.md"
+    msg.write_text(body, encoding="utf-8", newline="\n")
+    backup = {"finished": None, "expected_phase": st["expected_phase"], "awaiting": "format", "deadline": st["deadline"],
+              "last_need": st["last_need"], "chain_bytes": st.get("chain_bytes")}
+    if st.get("chain_bytes") is not None:
+        st["chain_bytes"] += _send_bytes(body, [], None)
+    fr.update(used=1, send="intent", file=str(msg), backup=backup, ts=now())
+    st["pending"] = {"kind": "format", "supplement_id": fr.get("carried_supplement_id"), "send": "intent", "backup": backup}
+    st.update(awaiting="reply", last_need=None, deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
+    save_state(cwd, st)
+    argv = ["send", *_ref(st), "--message", str(msg), "--mention", PLUGIN]
+    if a.ack_human:
+        argv.append("--ack-human")
+    res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
+    err = str(res.get("error", ""))
+    cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}
+    if not (res.get("status") == "human_input" or _presend(res, False)):  # 只有確定沒送出才退回；其餘視同可能已送達
+        uncertain = res.get("status") != "sent"
+        fr["send"] = st["pending"]["send"] = "uncertain" if uncertain else "sent"
+        st["send_uncertain"] = st["send_uncertain"] or uncertain
+        save_state(cwd, st)
+        return {"outcome": "SENT", "dispatch_id": did, "format_repair": True, **({"send_unconfirmed": True} if uncertain else {})}, 0
+    st.update(**backup)  # 明確沒送出：整個退回，格式修正額度不算
+    fr.update(used=0, send=None)
+    st["pending"] = None
+    save_state(cwd, st)
+    if res.get("status") == "human_input":
+        return {"outcome": "HUMAN_INPUT", "dispatch_id": did, "human_turns": res.get("human_turns"),
+                "note": "格式修正前使用者在網頁插話；先納入再帶 --ack-human 重跑 supplement --format-repair"}, 2
+    reason = f"format_repair_send_{res.get('status')}:{err}"
+    if TRANSIENT.match(err):
+        return {"outcome": "RETRY_LATER", "dispatch_id": did, "reason": reason, "phase": st["expected_phase"], **cool}, 3
+    return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=reason)
+
+
 def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
+    if getattr(a, "format_repair", False):
+        return _format_repair(a, cwd, st)
+    if not getattr(a, "evidence_file", None):
+        raise SeatError("補證需要 --evidence-file（只有 --format-repair 不用）")
     comp_arg = getattr(a, "component", None)
     comps = [comp_arg] if isinstance(comp_arg, str) else list(comp_arg or [])
     if st["request"]["command"] == COMPOSITE:
@@ -1747,7 +1946,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     gated = False  # --resend 路徑已先過冷卻閘就不重複預約
     pend0 = st.get("pending")
     research = bool(st.get("research_run"))
-    if pend0 and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup") and (
+    if pend0 and pend0.get("kind") != "format" and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup") and (
             pend0["send"] == "intent" or a.resend or research):
         # 上次在「補證意圖已落地、橋接回覆還沒記下」時被殺。研究派發以 Goal authority 對帳：authority 沒發出送出權（沒有 attempt、
         # 或停在 reserved／not_sent）＝可證明沒送出，才退回重來；已發出送出權一律視同可能已送達，只能 collect，--resend 也不得再送。
@@ -1778,6 +1977,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         raise SeatError("上一則回覆或補證還沒處理完；先 collect")
     if a.phase in (None, exp):
         kind, phase = "evidence", exp
+        if st["awaiting"] == "format":
+            raise SeatError("這個派發在等格式修正：請用 supplement --format-repair（補證額度不受影響）")
         if fin or st["awaiting"] != "evidence":
             raise SeatError("只有收到 NEED_EVIDENCE 之後才能補證（派發已終結或還在等回覆）")
         if sum(1 for x in st["supplements"] if x["kind"] == "evidence") >= MAX_EVIDENCE_ROUNDS:
@@ -3660,7 +3861,7 @@ def _self_check() -> int:
                 return col(d_)
 
             out, code = cbad("rc2", dh={"strategic_findings": None})
-            assert out["outcome"] == "INVALID" and "drift_hunt:drift_without_strategic_findings" in out["reason"] and "review:" not in out["reason"], out
+            assert out["outcome"] == "NEED_FORMAT" and out["format_problems"] == ["drift_hunt:drift_without_strategic_findings"] and code == 0, out  # 格式類：不終結，等修正
             out, _ = cbad("rc2b", rv={"score": 99})
             assert out["outcome"] == "INVALID" and "review:review_score_invalid" in out["reason"], out
             ne_ = {"status": "NEED_EVIDENCE", "score": None, "evidence_requests": [{"need": "提供 council.md 原文"}]}
@@ -3679,12 +3880,12 @@ def _self_check() -> int:
             obj_["report_markdown"] = "這是頂層偷渡的報告內容，不應被任何 component 吃到。" * 5
             rd("rc4b", d_, text="```json\n" + json.dumps(obj_, ensure_ascii=False) + "\n```")
             out, _ = col(d_)
-            assert out["outcome"] == "INVALID" and "drift_hunt:missing:report_markdown" in out["reason"], "C2 頂層欄位不得偷渡進 component"
+            assert out["outcome"] == "NEED_FORMAT" and "drift_hunt:missing:report_markdown" in out["format_problems"], "C2 頂層欄位不得偷渡進 component"
             out, _ = cbad("rc5", command="review")
             assert out["outcome"] == "INVALID" and "echo_mismatch:command" in out["reason"], "C2 頂層 command 回顯被驗"
             d_ = started(command="review+drift_hunt")
             rd("rc6", d_, text=comp_resp(d_).replace('"results"', '"resultz"'))
-            assert "missing:results" in col(d_)[0]["reason"], "C2 缺 results"
+            assert "missing:results" in col(d_)[0]["format_problems"], "C2 缺 results（格式類，見 F 區的修正流程）"
             d_ = started(command="review+drift_hunt")
             try:
                 run("supplement", dispatch_id=d_, evidence_file=str(evf), phase=None)
@@ -3770,9 +3971,9 @@ def _self_check() -> int:
             rd("rq4", d_, text=comp_resp(d_, dh=ne_dh))
             col(d_)
             sup(d_, component="drift_hunt")
-            rd("rq5", d_, text=only(comp_resp(d_, dh={"strategic_findings": None}, supplement_id=f"{d_}-s1"), "drift_hunt"))
+            rd("rq5", d_, text=only(comp_resp(d_, dh={"score": 5}, supplement_id=f"{d_}-s1"), "drift_hunt"))
             out, _ = col(d_)
-            assert out["outcome"] == "INVALID" and "drift_hunt:drift_without_strategic_findings" in out["reason"] and "retained_results" not in out, out
+            assert out["outcome"] == "INVALID" and "drift_hunt:non_review_has_score_or_verdict" in out["reason"] and "retained_results" not in out, out
             assert [(r["command"], r["status"]) for r in rows() if r["dispatch_id"] == d_ and r["status"] == "weak"] == [("drift_hunt", "weak")], "C5 INVALID 只記缺的那項失敗"
             d_ = started(command="review+drift_hunt")  # 補證回程缺該 component＝INVALID
             rd("rq6", d_, text=comp_resp(d_, dh=ne_dh))
@@ -3780,7 +3981,184 @@ def _self_check() -> int:
             sup(d_, component="drift_hunt")
             rd("rq7", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s1"), "review"))
             out, _ = col(d_)
-            assert out["outcome"] == "INVALID" and "drift_hunt:missing_component" in out["reason"], out
+            assert out["outcome"] == "NEED_FORMAT" and out["format_problems"] == ["drift_hunt:missing_component"], out  # 補證回程缺 component＝格式類（修正流程見 F 區）
+            # --- F 格式容錯（design 決策 6）：身分先驗、白名單、一次修正、baseline、不動補證額度 ---
+            def frp(did, **kw):
+                script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}
+                return run("supplement", dispatch_id=did, evidence_file=None, phase=None, format_repair=True, **kw)
+
+            jtxt = lambda o: "```json\n" + json.dumps(o, ensure_ascii=False) + "\n```"
+            flat_obj = lambda did, **over: extract_response(reply(rq(did), **over), did)[0]
+
+            def need_format(rid, did, text):
+                rd(rid, did, text=text)
+                out_, code_ = col(did)
+                assert out_["outcome"] == "NEED_FORMAT" and code_ == 0 and out_["not_for_verdict"], out_
+                return out_
+
+            def expect_invalid(rid, did, text, tag):
+                rd(rid, did, text=text)
+                out_, code_ = col(did)
+                assert out_["outcome"] == "INVALID" and code_ == 3 and tag in out_["reason"] and not out_.get("format_repaired"), (tag, out_)
+                return out_
+
+            # F1 合併派發缺 results（今天兩次真實失敗的結構：頂層 status／findings，沒有 results）→ NEED_FORMAT → 修正 → COMPLETE
+            d_ = started(command="review+drift_hunt")
+            out = need_format("rf1", d_, reply(rq(d_)))
+            st_ = load_state(cwd, d_)
+            assert out["format_problems"] == ["missing:results"] and out["supplements_used"] == 0, out
+            assert st_["awaiting"] == "format" and not st_["finished"] and not st_["supplements"] and not st_["ack_pending"], "F1 非終態、不動補證、ack 已 settle"
+            fr_ = st_["format_repair"]
+            assert fr_["used"] == 0 and fr_["after_reply"] == "rf1" and fr_["carried_supplement_id"] is None and fr_["components"] is None, fr_
+            assert fr_["baseline"]["top"] == {"status": "COMPLETE", "verdict": None, "score": 8, "findings": 1, "severities": {"minor": 1}}, fr_["baseline"]
+            assert [r["status"] for r in rows() if r["dispatch_id"] == d_] == ["dispatch_start", "dispatch_start", "need_format"], "F1 log 一筆非終態列、不算完成席"
+            assert col(d_)[0]["outcome"] == "NEED_FORMAT" and calls[-1][0] != "read", "F1 還沒送修正時 collect 直接重述，不讀橋接"
+            try:
+                sup(d_)
+                raise AssertionError("F1 等格式修正時一般補證應被拒")
+            except SeatError:
+                pass
+            out, code = frp(d_)
+            assert out["outcome"] == "SENT" and out["format_repair"] and code == 0 and calls[-1][0] == "send", out
+            st_ = load_state(cwd, d_)
+            txt = Path(st_["format_repair"]["file"]).read_text(encoding="utf-8")
+            assert txt.startswith("SLE_COUNCIL_SUPPLEMENT\n") and "missing:results" in txt and "`results.review` 與 `results.drift_hunt`" in txt and "不重審" in txt, txt
+            assert st_["format_repair"]["used"] == 1 and not st_["supplements"] and st_["awaiting"] == "reply" and st_["pending"]["kind"] == "format", "F1 修正不進 supplements"
+            try:
+                frp(d_)
+                raise AssertionError("F1 第二次 --format-repair 應被拒")
+            except SeatError:
+                pass
+            rd("rf1b", d_, text=comp_resp(d_))
+            out, code = col(d_)
+            assert out["outcome"] == "COMPLETE" and code == 0 and out["format_repaired"] is True and out["score"] == 8, out
+            ok_ = [r for r in rows() if r["dispatch_id"] == d_ and r["status"] == "ok"]
+            assert len(ok_) == 2 and all(r.get("format_repaired") for r in ok_), ok_
+            try:
+                frp(d_)
+                raise AssertionError("F1 已完成的派發不得再格式修正")
+            except SeatError:
+                pass
+            # F2 修正後仍缺 → INVALID，不給第二次
+            d_ = started(command="review+drift_hunt")
+            need_format("rf2", d_, reply(rq(d_)))
+            frp(d_)
+            expect_invalid("rf2b", d_, reply(rq(d_)), "missing:results")
+            try:
+                frp(d_)
+                raise AssertionError("F2 INVALID 後不得再修正")
+            except SeatError:
+                pass
+            # F3 修正改了內容（verdict、finding 數、score、另一個 component 多出 finding）→ INVALID repair_changed_content
+            for label, kw in (("verdict", dict(rv={"verdict": "PROCEED"})), ("review finding 數", dict(rv={"findings": [good_finding(), good_finding(title="另一條 finding 的標題")]})),
+                              ("score", dict(rv={"score": 9})), ("drift finding 數", dict(dh={"findings": [good_finding()]}))):
+                d_ = started(command="review+drift_hunt")
+                need_format("rf3", d_, reply(rq(d_)))
+                frp(d_)
+                expect_invalid("rf3b", d_, comp_resp(d_, **kw), "repair_changed_content")
+            # F4 身分不過一律直接 INVALID：ECHO 欄位缺、回顯不符、串錯對話——即使同時缺 results 也不進格式修正
+            d_ = started(command="review+drift_hunt")
+            o_ = flat_obj(d_)
+            del o_["head_sha"]
+            expect_invalid("rf4a", d_, jtxt(o_), "missing:head_sha")
+            assert not load_state(cwd, d_).get("format_repair"), "F4 身分類不留格式修正狀態"
+            d_ = started(command="review+drift_hunt")
+            expect_invalid("rf4b", d_, reply(rq(d_), head_sha=sha("d")), "echo_mismatch:head_sha")
+            d_ = started(command="review+drift_hunt")
+            expect_invalid("rf4c", d_, reply(rq(d_), dispatch_id="other-id-0002"), "stale_dispatch_id")
+            d_ = started(command="review+drift_hunt")
+            expect_invalid("rf4d", d_, "沒有任何 json", "no_response_json")
+            d_ = started(command="review+drift_hunt")
+            pb_ = validate_composite(flat_obj(d_), dict(rq(d_), continuation=True))  # 延續資格先於 results 檢查：缺 results 的回覆也要驗到
+            assert {"missing:results", "continuation_not_echoed", "independence_not_continued"} <= set(pb_) and not only_format_problems(pb_), pb_
+            # F5 補證回程格式錯 → NEED_FORMAT（沿用原 supplement_id 與 components）→ 修正只帶缺的 component 也 COMPLETE，retained 不被覆蓋
+            d_ = started(command="review+drift_hunt")
+            rd("rf5", d_, text=comp_resp(d_, dh=ne_dh))
+            col(d_)
+            sup(d_, component="drift_hunt")
+            out = need_format("rf5b", d_, only(comp_resp(d_, supplement_id=f"{d_}-s1"), "review"))
+            assert out["format_problems"] == ["drift_hunt:missing_component"], out
+            st_ = load_state(cwd, d_)
+            fr_ = st_["format_repair"]
+            assert fr_["carried_supplement_id"] == f"{d_}-s1" and fr_["components"] == ["drift_hunt"] and len(st_["supplements"]) == 1 and list(st_["retained"]) == ["review"], fr_
+            frp(d_)
+            txt = Path(load_state(cwd, d_)["format_repair"]["file"]).read_text(encoding="utf-8")
+            assert f"{d_}-s1" in txt and "`results.drift_hunt`" in txt and "`results.review`" not in txt, txt
+            rd("rf5c", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s1", rv={"score": 9}), "drift_hunt"))  # 帶了已保留的 review 也不驗、不採用
+            out, code = col(d_)
+            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True and out["score"] == 8 and len(load_state(cwd, d_)["supplements"]) == 1, out
+            # F6 修正回程缺 supplement_id／世代不符 → INVALID
+            for tag, kw in (("supplement_id_not_echoed", {}), ("supplement_generation_mismatch", {"supplement_id": "other-s9"})):
+                d_ = started(command="review+drift_hunt")
+                rd("rf6", d_, text=comp_resp(d_, dh=ne_dh))
+                col(d_)
+                sup(d_, component="drift_hunt")
+                need_format("rf6b", d_, only(comp_resp(d_, supplement_id=f"{d_}-s1"), "review"))
+                frp(d_)
+                expect_invalid("rf6c", d_, only(comp_resp(d_, **kw), "drift_hunt"), tag)
+            # F7 白名單逐碼歸類：只有明列的才是格式類，ECHO 缺漏、回顯、延續、世代、解析類一律不是
+            for code_, want in (("missing:results", True), ("review:missing_component", True), ("drift_hunt:missing_component", True), ("missing_component", False),
+                                ("missing:coverage", True), ("review:missing:report_markdown", True), ("missing:status", True),
+                                ("reviewer_model_missing", True), ("finding_severity_invalid", True), ("review:finding_severity_invalid", True),
+                                ("finding_evidence_lines_invalid", True), ("score_conflicts_critical", True), ("drift_hunt:drift_without_strategic_findings", True),
+                                ("need_evidence_without_requests", True), ("review:need_evidence_without_requests", True),
+                                ("echo_mismatch:head_sha", False), ("bad_status", False), ("continuation_not_echoed", False), ("independence_not_continued", False),
+                                ("continuation_claimed_without_request", False), ("supplement_generation_mismatch", False), ("supplement_id_not_echoed", False),
+                                ("no_response_json", False), ("duplicate_response_blocks", False), ("response_too_deep", False), ("stale_dispatch_id", False),
+                                ("repair_changed_content", False), ("finding_malformed", False), ("finding_evidence_unauthorized_pair", False),
+                                ("finding_evidence_path_missing", False), ("review_score_invalid", False), ("report_too_short", False),
+                                ("complete_without_coverage", False), ("non_review_has_score_or_verdict", False), ("validator_crash:KeyError", False)):
+                assert is_format_problem(code_) is want, f"F7 白名單歸類 {code_}：應為 {want}"
+            for k_ in ECHO:
+                assert not is_format_problem(f"missing:{k_}") and not is_format_problem(f"review:missing:{k_}"), f"F7 missing:{k_} 是身分類"
+            assert only_format_problems(["missing:coverage", "complete_without_coverage"]) and not only_format_problems(["missing:coverage", "complete_without_contracts_read"]), "F7 衍生碼只抵銷同欄位"
+            assert not only_format_problems(["missing:results", "echo_mismatch:head_sha"]) and not only_format_problems([]), "F7 夾帶身分類問題不算格式類"
+            assert not only_format_problems(["review:missing:coverage", "drift_hunt:complete_without_coverage"]), "F7 衍生碼不跨 component 抵銷"
+            # F8 單派發：欄位缺漏／值不合法也走修正；修正內容不得變
+            d_ = started()
+            o_ = flat_obj(d_)
+            del o_["coverage"]
+            need_format("rf8", d_, jtxt(o_))
+            frp(d_)
+            assert "coverage" in Path(load_state(cwd, d_)["format_repair"]["file"]).read_text(encoding="utf-8")
+            rd("rf8b", d_)
+            out, _ = col(d_)
+            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True, out
+            d_ = started()
+            need_format("rf8c", d_, reply(rq(d_), findings=[good_finding(severity="blocker")]))
+            frp(d_)
+            rd("rf8d", d_, findings=[good_finding(severity="Major")])  # 把不合法的嚴重度改成合法值是修正本身，不算改內容
+            out, _ = col(d_)
+            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True, out
+            d_ = started()
+            o_ = flat_obj(d_)
+            del o_["coverage"]
+            need_format("rf8e", d_, jtxt(o_))
+            frp(d_)
+            expect_invalid("rf8f", d_, reply(rq(d_), score=5), "repair_changed_content")
+            # F9 用今天真實失敗回覆的結構（NEED_EVIDENCE、頂層 findings 與 evidence_requests、沒有 results）：修正後照常 NEED_EVIDENCE，補證額度不被吃掉
+            real_flat = dict(status="NEED_EVIDENCE", score=None, strategic_findings=[],
+                             findings=[good_finding(severity="Major"), good_finding(severity="Major", title="第二條 finding 的標題"), good_finding(title="第三條 finding 的標題")],
+                             evidence_requests=[{"request": "提供 check_round_budget 的全部呼叫者", "reason": "驗證輪號空洞的實際可達性"}])
+            d_ = started(command="review+drift_hunt")
+            out = need_format("rf9", d_, reply(rq(d_), **real_flat))
+            assert out["format_problems"] == ["missing:results"], out
+            frp(d_)
+            rv9 = {"status": "NEED_EVIDENCE", "score": None, "findings": real_flat["findings"], "evidence_requests": real_flat["evidence_requests"]}
+            rd("rf9b", d_, text=comp_resp(d_, rv=rv9, status="NEED_EVIDENCE"))
+            out, code = col(d_)
+            assert out["outcome"] == "NEED_EVIDENCE" and code == 0 and out["format_repaired"] is True and out["supplements_used"] == 0, out
+            assert out["missing_components"] == ["review"] and list(out["retained_results"]) == ["drift_hunt"], out
+            assert not load_state(cwd, d_)["supplements"], "F9 格式修正不計補證"
+            assert sup(d_, component="review")[0]["outcome"] == "SENT" and len(load_state(cwd, d_)["supplements"]) == 1, "F9 補證額度仍在"
+            # F10 送出失敗不吃修正額度：送出前失敗（插話擋下）整個退回，可原樣重跑
+            d_ = started(command="review+drift_hunt")
+            need_format("rf10", d_, reply(rq(d_)))
+            script["send"] = {"status": "human_input", "human_turns": [{"id": "h1", "text": "插話"}]}
+            out, code = run("supplement", dispatch_id=d_, evidence_file=None, phase=None, format_repair=True)
+            st_ = load_state(cwd, d_)
+            assert out["outcome"] == "HUMAN_INPUT" and code == 2 and st_["format_repair"]["used"] == 0 and st_["awaiting"] == "format" and not st_["pending"], out
+            assert frp(d_)[0]["outcome"] == "SENT", "F10 退回後可重送"
             # C6 兩項都 NEED_EVIDENCE：整份 NEED_EVIDENCE、可一次補兩項（算 1 次額度）、補一項留一項、用盡保留已完成、單項 INCOMPLETE 不可補
             ne_rv = dict(ne_dh, findings=[])
             both_ne = lambda d__: comp_resp(d__, rv=ne_rv, dh=ne_dh)
@@ -3843,7 +4221,7 @@ def _self_check() -> int:
             sup(d_, component="review")
             rd("rs9", d_, text=only(comp_resp(d_, supplement_id=f"{d_}-s1"), "drift_hunt"))
             out, _ = col(d_)
-            assert out["outcome"] == "INVALID" and "review:missing_component" in out["reason"] and "retained_results" not in out, out
+            assert out["outcome"] == "NEED_FORMAT" and out["format_problems"] == ["review:missing_component"] and "retained_results" not in out, out
             # 用盡：保留已完成那項
             d_ = started(command="review+drift_hunt")
             rd("rs10", d_, text=both_ne(d_))
@@ -4162,7 +4540,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("supplement")
     s.add_argument("--cwd", required=True)
     s.add_argument("--dispatch-id", required=True)
-    s.add_argument("--evidence-file", required=True)
+    s.add_argument("--evidence-file")
+    s.add_argument("--format-repair", action="store_true", help="NEED_FORMAT 之後送一次格式修正訊息（不需 --evidence-file；每派發 1 次，與補證額度分開）")
     s.add_argument("--phase", choices=["independent", "cross_review"])
     s.add_argument("--component", action="append", choices=[*COMPONENTS, "all"], help="合併派發補證時必填：可重複，或 all＝全部仍缺的項")
     s.add_argument("--inventory-file")

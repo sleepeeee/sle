@@ -50,7 +50,9 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
   - **加輪**：只認使用者手簽檔 `~/.sle/qualification/grants/rounds-<任意名>.json`，內容 `{"project": "<專案根絕對路徑>", "change": "<工作單位>", "phase": "plan|ship", "extra": <正整數>, "user_quote": "<使用者原話>"}`；同一句原話只算一次（數字不同取大的）；`project` 必須是絕對路徑。政策各層的 `max_rounds` 取最小值：任一層調低都生效、沒有一層能調高；`set` 調高會寫入但回 `warning` 說明不生效。`dispatch-plan` 的 `max_rounds` 不含加輪，加輪後以閘門回應為準。
   - **在途 Goal／change** 沿用已記的輪數；已超過上限的不再派實質審查，直接處置收尾；歷史輪數查不到就照實寫「無法核實」，不歸零也不補造。新帳只從 0.9.70 起記，舊輪數不會自動算進去，所以在途工作續派時 `--round` 要填實際的輪號（例如已審兩輪就從 3 起），程式才擋得準。
   - **程式強制範圍**（`sle_policy.check_round_budget`，帳在 `<專案根>/.rsx/run/review_rounds.jsonl`，讀判寫在同一把跨程序鎖裡）：`council.py`（拒絕 exit 2，帳壞 `EXIT_PAUSE`）、`web_seat.py dispatch`（`policy_denied` exit 4）、`direct_seat.py run／web-dispatch／from-host-agent`（`SystemExit` exit 1，訊息含 `[ROUND-CAP]`）派發或登記前檢查。
-    - plan／ship 階段必須帶 `--change` 與 `--round`；輪號超過上限，或同席同 command 同輪已派 2 次（合併派發 `review+drift_hunt` 拆成兩項各自計），就拒絕。
+    - plan／ship 階段必須帶 `--change`；輪號超過上限，或同席同 command 同輪已派 2 次（合併派發 `review+drift_hunt` 拆成兩項各自計），就拒絕。
+    - **輪號單向推進**：帳上已有該階段紀錄時，`--round` 只能是目前輪（帳上最大輪號，供同輪多席、補位、重試）或下一輪，倒退或跳號都拒絕，訊息寫出目前輪號。不帶 `--round` 就當目前輪（帳上沒紀錄則第 1 輪），所以第三關收尾 drift-hunt、muse 漏帶輪號會落在當前輪。帳上還沒紀錄時接受上限內任一輪號（在途工作填實際輪號用），大於 1 會在 stderr 警示。
+    - **沒送出的派發不佔額度**：登記是送出前最後一關。登記後確定沒送出的（派發端狀態 `send_state=not_sent`；或狀態檔不存在且結果是送出前的 exit 4、`RETRY_LATER`、`BUSY`；direct seat `run` 預約失敗），入口在帳上追加作廢列，計數與目前輪號都略過它。已送出、送出未確認、狀態讀不到一律照計。帳只追加不改寫；入口在作廢前被中斷，那次照計。
     - change 大小寫不分；帳上已有 ship 就不能再以 plan 派。帶了已有紀錄的 `--change` 時，review／drift_hunt／muse 有 ship 紀錄就算 ship、否則算 plan，換技能名繞不過。
     - 研究帳本：第一關（muse／review／drift）記 plan、第二關 review 與第三關收尾 drift 記 ship，工作單位＝`--run` 目錄；同一 run 多個命題各自計輪時加 `--unit <命題代號>`。關帳／後繼依賴席（closure）不計。
   - **仍靠模型遵守的範圍**（程式擋不到，照實列出）：
@@ -58,7 +60,8 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
     - 換新 change 名或新 `--unit` 審同一件事。
     - 主代理直接開、沒經 `direct_seat.py from-host-agent` 登記的原生子代理。
     - 網頁席 `supplement` 的 `cross_review`（讓席位讀他席意見再評估）不經閘門。
-    - Web 閘門在 adapter 驗參數前記 admission，參數錯或 `RETRY_LATER` 也佔一次（每槽 2 次封頂）。
+    - 作廢會讓目前輪號退回；並行時另一個派發可能在作廢前被較高的目前輪號擋下，重試即可。
+    - 帳上還沒紀錄時第一次就填錯輪號（例如新工作直接填 3），之後只能停在那輪或往下，第 1、2 輪回不去；stderr 有警示。
     - 手簽檔的守門 hook（`pre_tool_use_qualification_guard`）只在 Claude Code 實測；Codex 指向同一份但未實測；AGY／Gemini 沒掛。任何宿主都擋不住 shell 重定向偽造，所以手簽檔防的是誤操作，不是蓄意偽造。
     - `--cwd` 指到沒有 `.rsx`／`openspec` 的目錄時，專案根會往上找到祖先，帳記到那裡。
     - 宿主原生子代理（`direct_seat.py from-host-agent`）是跑完才登記：閘門擋得住「登記成席」，擋不住已花掉的那次模型呼叫。

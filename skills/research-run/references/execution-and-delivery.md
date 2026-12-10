@@ -1,6 +1,6 @@
 # 研究計時、證據與交付
 
-本文件延續 [research-run](../SKILL.md)。下文的「範圍型題」與「審查帳」指主技能中的段落。
+本文件延續 [research-run](../SKILL.md)。下文的「審查帳」指主技能「審查與路線關閉」第 6 條；「範圍型題」指 [scope-batches.md](scope-batches.md)。
 
 ## 工作時間目標
 
@@ -38,4 +38,4 @@ grep 或直接讀檔不算查過。形成結論那一刻重讀原文，不沿用
 
 ## 結果區塊
 
-取得結論的題才輸出 `## 題 N 結果`（六欄見 goal 固定句；範圍型題的子題紀錄、輸出時點與總表寫法見「範圍型題」第 4、6 點）；未完成題的狀態寫在每輪進度報告。最後一回合的查帳、終態表、`workflow_outcome` 與 `goal_status` 依 SKILL.md 第 6 條；總表只彙整先前已輸出的區塊。`workflow_outcome` 未完成時 goal 可以結束，但不符合歸檔條件。
+取得結論的題才輸出 `## 題 N 結果`（六欄見 goal 固定句；範圍型題的子題紀錄、輸出時點與總表寫法見[scope-batches.md](scope-batches.md) 第 4、6 點）；未完成題的狀態寫在每輪進度報告。最後一回合的查帳、終態表、`workflow_outcome` 與 `goal_status` 依 SKILL.md「終態」段；總表只彙整先前已輸出的區塊。`workflow_outcome` 未完成時 goal 可以結束，但不符合歸檔條件。

@@ -52,7 +52,7 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 派工優先序：**宿主自己的子代理 ＞ 學校 edu-main**（學校模型能力較弱，只當最後備援）。Claude 宿主＝Claude 的 Agent 工具；Codex／Antigravity 當主駕駛時＝各自宿主的子代理。登記表有 `claude-subagent`（family=claude）、`codex-subagent`（openai）、`agy-subagent`（gemini）。優先序是派工指引，不進 gate；gate 只看資格與異質。
 
-- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --profile claude-subagent --kind … --stage … --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。
+- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --profile claude-subagent --kind … --stage … --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --agent-type <派子代理時用的型別，例如 verifier> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。`--agent-type` 為空、`fork`，或在 `scripts/kb_index.py` 的 `WORK_AGENTS`（會注入知識的工作代理）內，就拒絕登記：審查席必須是全新 context 的評估型代理。型別是主代理自報，程式證明不了子代理沒有繼承父對話，這道檢查只攔誤派、不防偽造。
 - **attestation 較弱**：沒有外部進程可核 model／session，artifact 與 Council 列都標 `host-reported`（`notes.attestation` 寫明可信度低於學校代理）；context_id 用 Agent 工具回報的 agent id。
 - **異質看家族，不看有沒有 context 獨立**：宿主子代理 family 隨宿主（Claude→claude、Codex→openai、Antigravity→gemini）。想要異質：Codex 宿主的子代理配 Gemini Web、Claude 宿主的子代理配 ChatGPT 或 Gemini Web。配成同源（例如 Codex 子代理＋ChatGPT Web）也放行，但會標「同源」。
 - 驗收（模擬，用真實的 freeze／三關 gate／final-check／check）：claude 子代理＋Gemini Web、claude 子代理＋ChatGPT Web 完整生命週期 LEDGER PASS 且標異質；兩個 claude 子代理完整生命週期 PASS 且標同源；同 context 的兩席被擋。

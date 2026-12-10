@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import web_seat_core as core
+import chatgpt_seat as _fmt  # 格式類白名單與 baseline 比對與 ChatGPT 席共用同一份實作（不複製第二份清單）
 
 SEAT = "gemini_web"
 SOURCE = "gemini-web"
@@ -431,7 +432,23 @@ def _prompt(identity: dict, a: argparse.Namespace, evidence: str, *, supplement_
                if evidence else "\n未附原始檔案；不可聲稱檢查過本機或倉庫內容。"))
 
 
-def _parse_response(text: str, expected: dict) -> tuple[dict | None, str]:
+# 格式修正（design 決策 6）：Gemini 的單一問題碼對應到 chatgpt_seat 白名單的等價碼，白名單判斷只留 chatgpt_seat 一處。
+# 只列語意明確等價的碼；coverage_missing／report_too_short／review_score_invalid／evidence_reference_invalid 等同時涵蓋「缺」與「值不合法」，
+# 單碼分不出來，保守維持 INVALID（見回報）。身分類（identity_mismatch、missing_or_duplicate_gemini_report、補證世代）本來就在 analysis 之前先驗。
+_FORMAT_EQUIV = {"analysis_missing": "missing:results", "findings_missing": "missing:findings",
+                 "finding_severity_invalid": "finding_severity_invalid", "evidence_requests_missing": "need_evidence_without_requests"}
+
+
+def _is_format(problem: str) -> bool:
+    return _fmt.is_format_problem(_FORMAT_EQUIV.get(problem, ""))
+
+
+def _view(src: dict) -> dict:
+    """analysis（或攤平的頂層）換成 chatgpt_seat 指紋用的欄位名（recommendation 對 verdict）；有出現才記。"""
+    return {v: src[k] for k, v in (("status", "status"), ("score", "score"), ("recommendation", "verdict"), ("findings", "findings")) if k in src}
+
+
+def _parse_response(text: str, expected: dict, raw: list | None = None) -> tuple[dict | None, str]:
     blocks = []
     for match in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text or "", flags=re.I):
         try:
@@ -474,6 +491,8 @@ def _parse_response(text: str, expected: dict) -> tuple[dict | None, str]:
     if len(blocks) != 1:
         return None, "missing_or_duplicate_gemini_report"
     response = blocks[0]
+    if raw is not None:
+        raw.append(response)  # 呼叫端要原回覆（失敗時也要）來記 baseline
     if response.get("identity") != expected:
         return None, "identity_mismatch"
     analysis = response.get("analysis")
@@ -743,8 +762,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         _save(cwd, state)
         core.flush_log(cwd, state, SEAT, _save)
         return state["final"], 3
+    fr = state.get("format_repair")
+    if state.get("awaiting") == "format" and isinstance(state.get("final"), dict):  # 修正訊息還沒送：瀏覽器不會有新回覆，直接重述 NEED_FORMAT
+        return {**state["final"], "recovered": True}, 0
+    repairing = bool(fr and fr.get("used") == 1 and state.get("awaiting") == "reply")  # 這一則是格式修正的回程
     wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
-    result = _run_ego("collect", dispatch_id=did, supplement_id=state.get("supplement_id"), conv_url=state.get("conv_url"),
+    result = _run_ego("collect", dispatch_id=did, supplement_id=fr["fid"] if repairing else state.get("supplement_id"), conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", wait_ms=wait_s*1000,
                       timeout_s=max(30, wait_s+30))
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
@@ -767,7 +790,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     expected = dict(state["request"])
     if state.get("supplement_id"):
         expected["supplement_id"] = state["supplement_id"]
-    response, problem = _parse_response(text, expected)
+    raw: list = []
+    response, problem = _parse_response(text, expected, raw)
+    if repairing and not problem:  # 修正回程：必須回顯修正代號、且不得改內容（比對原回覆的 baseline）
+        if response.get("format_repair_id") != fr["fid"]:
+            problem = "format_repair_id_not_echoed"
+        elif _fmt.baseline_changed(fr["baseline"], _view(response["analysis"]), state["request"]["command"], ()):
+            problem = "repair_changed_content"
     if problem == "identity_mismatch" and state.get("supplement_id"):
         prior = [state["request"], *({**state["request"], "supplement_id": s["supplement_id"]}
                                     for s in state.get("supplements", [])[:-1])]
@@ -801,6 +830,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             if item.get("send") == "uncertain" and item.get("supplement_id") == sid:
                 item["send"] = "sent"
     if problem:
+        if attributable and not repairing and not fr and not state.get("research_run") and _is_format(problem):
+            return _need_format(cwd, state, did, problem, raw, reply_hash)  # 身分已過、只有格式類問題：第一次不終結（研究派發照舊 INVALID）
         return _finalize(cwd, state, "INVALID", problem, result, 3)
     try:
         warnings = _verify_evidence(state, response)
@@ -817,17 +848,18 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         state.update(awaiting="evidence", last_need=analysis.get("evidence_requests"), finished=None)
         final = {"outcome": status, "dispatch_id": did, "supplement_id": state.get("supplement_id"),
                  "evidence_requests": analysis["evidence_requests"],
-                 "report_markdown": analysis["report_markdown"], "reviewer": _reviewer(state), "warnings": warnings}
+                 "report_markdown": analysis["report_markdown"], "reviewer": _reviewer(state), "warnings": warnings,
+                 **({"format_repaired": True} if repairing else {})}
         state["final"] = final
         state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="need_evidence",
              outcome=status, reply_id=digest[:16], reply_sha256=digest, phase=state["expected_phase"],
-             reviewer=_reviewer(state), warnings=warnings)]
+             reviewer=_reviewer(state), warnings=warnings, **({"format_repaired": True} if repairing else {}))]
         _save(cwd, state)
         core.flush_log(cwd, state, SEAT, _save)
         return final, 0
     if status == "INCOMPLETE":
-        return _finalize(cwd, state, status, "review_incomplete", result, 3, response=response, warnings=warnings)
-    return _finalize(cwd, state, status, "", result, 0, response=response, warnings=warnings)
+        return _finalize(cwd, state, status, "review_incomplete", result, 3, response=response, warnings=warnings, format_repaired=repairing)
+    return _finalize(cwd, state, status, "", result, 0, response=response, warnings=warnings, format_repaired=repairing)
 
 
 def _reconcile_recovery_collect(cwd: Path, state: dict, a: argparse.Namespace):
@@ -901,8 +933,24 @@ def _recovery_action_self_check():
         core.flush_log = real_flush
 
 
+def _need_format(cwd: Path, state: dict, did: str, problem: str, raw: list, digest: str) -> tuple[dict, int]:
+    """格式類問題第一次出現：不終結、不算完成席；記 baseline（原回覆能解析多少記多少），等 supplement --format-repair。"""
+    first = raw[0] if raw else {}
+    src = first.get("analysis") if isinstance(first.get("analysis"), dict) else first
+    out = {"outcome": "NEED_FORMAT", "dispatch_id": did, "format_problems": [problem], "not_for_verdict": True,
+           "supplement_id": state.get("supplement_id"), "reviewer": _reviewer(state), "warnings": []}
+    state["format_repair"] = {"used": 0, "after_reply": digest[:16], "problems": [problem], "carried_supplement_id": state.get("supplement_id"),
+                              "components": None, "baseline": {"top": _fmt._snap(_view(src))}}
+    state.update(awaiting="format", final=out)
+    state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status="need_format", outcome="NEED_FORMAT",
+         reply_id=digest[:16], reply_sha256=digest, phase=state["expected_phase"], reviewer=_reviewer(state), warnings=[])]
+    _save(cwd, state)
+    core.flush_log(cwd, state, SEAT, _save)
+    return out, 0
+
+
 def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_result: dict, code: int,
-              *, response: dict | None = None, warnings: list[str] | None = None) -> tuple[dict, int]:
+              *, response: dict | None = None, warnings: list[str] | None = None, format_repaired: bool = False) -> tuple[dict, int]:
     did = state["request"]["dispatch_id"]
     analysis = response.get("analysis", {}) if response else {}
     status = {"COMPLETE": "ok", "NEED_EVIDENCE": "need_evidence", "INCOMPLETE": "incomplete", "INVALID": "invalid"}.get(outcome, "unavailable")
@@ -911,7 +959,8 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
               "score": analysis.get("score"), "recommendation": analysis.get("recommendation"),
               "coverage_checked": analysis.get("coverage_checked"), "findings": analysis.get("findings"),
               "reply_file": state.get("reply_file"), "reply_sha256": state.get("reply_sha256"),
-              "supplement_id": state.get("supplement_id"), "warnings": warnings or []}
+              "supplement_id": state.get("supplement_id"), "warnings": warnings or [],
+              **({"format_repaired": True} if format_repaired else {})}
     state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
     state["final"] = result
     state["awaiting"] = "done"
@@ -924,15 +973,70 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
     state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
          reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
          phase=state["expected_phase"], elapsed_s=max(0, time.time()-datetime.fromisoformat(state["started"]).timestamp()),
-         reviewer=_reviewer(state), warnings=warnings or [])]
+         reviewer=_reviewer(state), warnings=warnings or [], **({"format_repaired": True} if format_repaired else {}))]
     _save(cwd, state)
     core.flush_log(cwd, state, SEAT, _save)
     return result, code
 
 
+def _repair_text(state: dict, fr: dict, fid: str) -> str:
+    """格式修正訊息全文（程式依 problems 產生）。修正代號 fid 放在回程頂層 format_repair_id：收集端靠它區分新舊回覆。"""
+    ident = dict(state["request"], **({"supplement_id": fr["carried_supplement_id"]} if fr.get("carried_supplement_id") else {}))
+    contract = {"protocol": PROTOCOL, "format_repair_id": fid, "identity": ident,
+                "analysis": {"status": "COMPLETE | NEED_EVIDENCE | INCOMPLETE", "report_markdown": "繁體中文完整報告，至少 50 個有意義文字字元",
+                             "coverage_checked": ["實際檢查的範圍"], "limitations": [],
+                             "findings": [{"severity": "Critical | Major | Minor", "title": "發現標題", "claim": "可核對的主張",
+                                           "evidence": [{"repo": "owner/name", "sha": "40 位 SHA", "path": "倉庫相對路徑", "lines": "1-5"}]}],
+                             "evidence_requests": [], "score": 5 if ident["command"] == "review" else None, "recommendation": "可放行 | 有條件 | 阻擋"}}
+    return ("你上一則回覆的格式不合格，問題：\n" + "\n".join(f"- {p}" for p in fr["problems"])
+            + "\n\n請照你上一則的審查內容重新輸出一個合格 JSON 區塊（只輸出一個 fenced JSON 區塊）。不重審、不改 status／recommendation／score／findings"
+            + "（內容與數量都不變），只調整欄位位置、補包裝、補缺的欄位。原值回顯 protocol、identity"
+            + (f"（含 supplement_id {fr['carried_supplement_id']}）" if fr.get("carried_supplement_id") else "")
+            + f" 與頂層的 format_repair_id（{fid}）。欄位格式：\n```json\n" + json.dumps(contract, ensure_ascii=False, indent=2) + "\n```")
+
+
+def _format_repair(a: argparse.Namespace, cwd: Path, state: dict) -> tuple[dict, int]:
+    """supplement --format-repair：對 NEED_FORMAT 的派發在同一對話送一次格式修正訊息（每派發最多 1 次，不動補證額度與世代）。"""
+    did, fr = state["request"]["dispatch_id"], state.get("format_repair")
+    if fr and fr.get("used") == 1 and fr.get("send") in ("intent", "uncertain") and state.get("awaiting") == "reply":
+        fr["send"] = "uncertain"  # 上次送出途中中止：視同可能已送達，先 collect 對帳
+        state["send_uncertain"] = True
+        _save(cwd, state)
+        return {"outcome": "SENT", "dispatch_id": did, "format_repair": True, "send_unconfirmed": True,
+                "note": "上次格式修正可能已送達；先 collect 對帳，不要重送"}, 0
+    if state.get("research_run"):
+        raise SeatError("研究派發不支援格式修正")
+    if not fr or state.get("finished") or state.get("awaiting") != "format" or fr.get("used") != 0:
+        raise SeatError("只有收到 NEED_FORMAT 且還沒修正過才能 --format-repair（每個派發最多 1 次）")
+    fid = f"{did}-f1"
+    prompt = _repair_text(state, fr, fid)
+    msg = core.council_dir(cwd) / "web" / f"{did}.format-repair.md"
+    msg.parent.mkdir(parents=True, exist_ok=True)
+    msg.write_bytes(prompt.encode("utf-8"))
+    before = {key: state.get(key) for key in ("awaiting", "deadline", "final")}
+    fr.update(used=1, send="intent", fid=fid, file=str(msg), backup=before)
+    state.update(awaiting="reply", final=None, deadline=time.time() + 60 * (getattr(a, "timeout_min", None) or DEFAULT_TIMEOUT_MIN))
+    _save(cwd, state)
+    result = _run_ego("supplement", prompt=prompt, dispatch_id=did, supplement_id=fid, conv_url=state.get("conv_url"),
+                      page_label=state.get("page_label") or "p1", timeout_s=60, click_fallback=True)
+    if result.get("status") != "sent":
+        if _pre_input(result):  # 可證明沒碰輸入框：整個退回，額度不算
+            fr.update(used=0, send=None)
+            state.update(before)
+            _save(cwd, state)
+        return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
+    fr["send"] = "sent"
+    state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
+                 taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"), page_label=result.get("page") or state.get("page_label"))
+    _save(cwd, state)
+    return {"outcome": "SENT", "dispatch_id": did, "format_repair": True, "reviewer": _reviewer(state)}, 0
+
+
 def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
+    if getattr(a, "format_repair", False):
+        return _format_repair(a, cwd, state)
     last = (state.get("supplements") or [None])[-1]
     if last and last.get("send") == "intent" and last.get("backup") and state.get("awaiting") == "reply":
         # 上次補證在送出途中中止。研究派發以 Goal authority 判斷：沒有送出權（無 attempt、reserved、not_sent）＝可證明沒送出才退回
@@ -949,8 +1053,12 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             _save(cwd, state)
             return {"outcome": "SENT", "dispatch_id": did, "supplement_id": last["supplement_id"], "send_unconfirmed": True,
                     "note": "上次補證可能已送達；先 collect 對帳，不要重送"}, 0
+    if state.get("awaiting") == "format":
+        raise SeatError("這個派發在等格式修正：請用 supplement --format-repair（補證額度不受影響）")
     if state.get("finished") or state.get("awaiting") != "evidence":
         raise SeatError("只有 NEED_EVIDENCE 派發可以補證")
+    if not getattr(a, "evidence_file", None):
+        raise SeatError("補證需要 --evidence-file（只有 --format-repair 不用）")
     if state.get("supplement_rounds", 0) >= 2:
         raise SeatError("同一派發補證已達 2 次；使用 collect --give-up 終結後降級")
     evidence_path = Path(a.evidence_file)
@@ -1149,7 +1257,8 @@ def parser():
     c.add_argument("--ack-human",action="store_true")
     s=sub.add_parser("supplement")
     s.add_argument("--cwd",required=True); s.add_argument("--dispatch-id",required=True)
-    s.add_argument("--evidence-file",required=True); s.add_argument("--timeout-min",type=int)
+    s.add_argument("--evidence-file"); s.add_argument("--timeout-min",type=int)
+    s.add_argument("--format-repair",action="store_true",help="NEED_FORMAT 之後送一次格式修正訊息（不需 --evidence-file；每派發 1 次，與補證額度分開）")
     s.add_argument("--phase",choices=["independent","cross_review"]); s.add_argument("--component",action="append")
     s.add_argument("--inventory-file"); s.add_argument("--inventory-inline",action="store_true")
     s.add_argument("--attach",nargs="*"); s.add_argument("--ack-human",action="store_true"); s.add_argument("--resend",action="store_true")
@@ -1338,6 +1447,151 @@ def _self_check():
             assert set(inputs) == {str(initial), str(evidence), str(attach)}
             rows = [json.loads(line) for line in (_cdir(root)/f"log.{SEAT}.jsonl").read_text(encoding="utf-8").splitlines()]
             assert [row["status"] for row in rows] == ["dispatch_start","ok"], rows
+            # --- 格式容錯（design 決策 6）：身分先驗、白名單、一次修正、baseline、NEED_FORMAT ---
+            for code_, want in (("analysis_missing", True), ("findings_missing", True), ("finding_severity_invalid", True), ("evidence_requests_missing", True),
+                                ("identity_mismatch", False), ("missing_or_duplicate_gemini_report", False), ("report_too_short", False), ("coverage_missing", False),
+                                ("review_score_invalid", False), ("invalid_status", False), ("evidence_reference_invalid", False), ("repair_changed_content", False),
+                                ("format_repair_id_not_echoed", False), ("reply_too_large", False)):
+                assert _is_format(code_) is want, f"白名單歸類 {code_}：應為 {want}"
+            gscript: dict = {}
+            fmt_sends: list = []
+
+            def fmt_transport(action, **kw):
+                if action in ("dispatch", "supplement"):
+                    fmt_sends.append((action, kw.get("supplement_id")))
+                    return {"status": "sent", "conv_url": "https://gemini.google.com/app/selfcheck", "taskspace_id": 5, "page": "p1", "model": "Hydrogen"}
+                if action == "collect":
+                    text_ = gscript.get("reply", "")
+                    if (kw.get("supplement_id") or kw.get("dispatch_id")) not in text_:  # 模擬 JS：只回含本世代代號的最新回覆
+                        return {"status": "pending"}
+                    return {"status": "ok", "reply_text": text_, "conv_url": "https://gemini.google.com/app/selfcheck", "taskspace_id": 5, "page": "p1", "model": "Hydrogen"}
+                raise AssertionError(action)
+            _run_ego = fmt_transport
+
+            def mk(did, **kw):
+                a_ = argparse.Namespace(**{**vars(args), "dispatch_id": did, "command": "review", **kw})
+                out_, code_ = cmd_dispatch(a_)
+                assert out_["outcome"] == "SENT", out_
+                return did
+
+            fnd = lambda sev="Minor", t="t1": {"severity": sev, "title": t, "claim": "c1",
+                                               "evidence": [{"repo": "local/fixture", "sha": "a"*40, "path": "a.py", "lines": "1"}]}
+
+            def greply(did, sid=None, fid=None, drop=(), top=None, **an):
+                ident_ = dict(_load(root, did)["request"], **({"supplement_id": sid} if sid else {}))
+                analysis_ = {"status": "COMPLETE", "report_markdown": "這是足夠完整的模擬報告，確認格式修正流程正常運作。" * 3, "coverage_checked": ["fixture"],
+                             "limitations": [], "findings": [fnd()], "evidence_requests": [], "score": 5, "recommendation": "有條件"}
+                analysis_.update(an)
+                for k_ in drop:
+                    analysis_.pop(k_, None)
+                body_ = {"protocol": PROTOCOL, "identity": ident_, **({"format_repair_id": fid} if fid else {}), "analysis": analysis_, **(top or {})}
+                return "```json\n" + json.dumps(body_, ensure_ascii=False) + "\n```"
+
+            gcol = lambda did: _collect(argparse.Namespace(cwd=str(root), dispatch_id=did, wait_min=0, give_up=False))
+            gfix = lambda did, **kw: _supplement(argparse.Namespace(cwd=str(root), dispatch_id=did, format_repair=True, evidence_file=None, timeout_min=1, **kw))
+            glog = lambda did: [r for r in (json.loads(l) for l in (_cdir(root) / f"log.{SEAT}.jsonl").read_text(encoding="utf-8").splitlines()) if r["dispatch_id"] == did]
+
+            # G1 缺 findings（格式類）→ NEED_FORMAT（非終態、不算完成席）→ 修正 → COMPLETE 且標 format_repaired
+            d1 = mk("gemini-fmt-000001")
+            gscript["reply"] = greply(d1, drop=("findings",))
+            out, code = gcol(d1)
+            st1 = _load(root, d1)
+            assert out["outcome"] == "NEED_FORMAT" and code == 0 and out["not_for_verdict"] and out["format_problems"] == ["findings_missing"], out
+            assert st1["awaiting"] == "format" and not st1.get("finished") and not st1["supplements"] and st1["format_repair"]["used"] == 0, st1
+            assert st1["format_repair"]["baseline"]["top"] == {"status": "COMPLETE", "verdict": "有條件", "score": 5}, st1["format_repair"]
+            assert [r["status"] for r in glog(d1)] == ["dispatch_start", "need_format"], glog(d1)
+            assert gcol(d1)[0]["outcome"] == "NEED_FORMAT" and gcol(d1)[0].get("recovered"), "還沒送修正時 collect 只重述"
+            try:
+                _supplement(argparse.Namespace(cwd=str(root), dispatch_id=d1, evidence_file=str(evidence), timeout_min=1))
+                raise AssertionError("等格式修正時一般補證應被拒")
+            except SeatError:
+                pass
+            out, code = gfix(d1)
+            assert out["outcome"] == "SENT" and out["format_repair"] and fmt_sends[-1] == ("supplement", f"{d1}-f1"), out
+            msg1 = Path(_load(root, d1)["format_repair"]["file"]).read_text(encoding="utf-8")
+            assert "findings_missing" in msg1 and f"{d1}-f1" in msg1 and "不重審" in msg1, msg1
+            try:
+                gfix(d1)
+                raise AssertionError("第二次 --format-repair 應被拒")
+            except SeatError:
+                pass
+            assert gcol(d1)[0]["outcome"] == "PENDING", "修正回覆還沒到：舊回覆不含修正代號，不得被當成新回覆"
+            gscript["reply"] = greply(d1, fid=f"{d1}-f1")
+            out, code = gcol(d1)
+            assert out["outcome"] == "COMPLETE" and code == 0 and out["format_repaired"] is True, out
+            assert [r["status"] for r in glog(d1)] == ["dispatch_start", "need_format", "ok"] and glog(d1)[-1]["format_repaired"], glog(d1)
+            # G2 修正後仍不合格／沒回顯修正代號／改了內容 → INVALID
+            for label, tag, kw in (("仍缺", "findings_missing", dict(drop=("findings",))), ("修正代號只在內文", "format_repair_id_not_echoed", dict(fid=None)),
+                                   ("改 score", "repair_changed_content", dict(score=9)), ("改 recommendation", "repair_changed_content", dict(recommendation="阻擋"))):
+                d2 = mk(f"gemini-fmt-g2{abs(hash(label)) % 10**6:06d}")
+                gscript["reply"] = greply(d2, drop=("findings",))
+                assert gcol(d2)[0]["outcome"] == "NEED_FORMAT"
+                gfix(d2)
+                gscript["reply"] = greply(d2, **{"fid": f"{d2}-f1", **kw})
+                if kw.get("fid", 1) is None:  # 代號沒放在頂層欄位：JS 的子字串比對仍會收到，驗證端必須擋
+                    gscript["reply"] = greply(d2, limitations=[f"{d2}-f1"])
+                out, code = gcol(d2)
+                assert out["outcome"] == "INVALID" and code == 3 and tag in out["reason"] and not out.get("format_repaired"), (label, out)
+            # G3 baseline 有 finding 數：不合法嚴重度改成合法值不算改內容，多一條 finding 才算
+            d3 = mk("gemini-fmt-000003")
+            gscript["reply"] = greply(d3, findings=[fnd("blocker")])
+            out, _ = gcol(d3)
+            assert out["format_problems"] == ["finding_severity_invalid"] and _load(root, d3)["format_repair"]["baseline"]["top"]["findings"] == 1, out
+            gfix(d3)
+            gscript["reply"] = greply(d3, fid=f"{d3}-f1", findings=[fnd("Major"), fnd("Minor", "t2")])
+            out, _ = gcol(d3)
+            assert out["outcome"] == "INVALID" and "repair_changed_content" in out["reason"], out
+            d3 = mk("gemini-fmt-000033")
+            gscript["reply"] = greply(d3, findings=[fnd("blocker")])
+            gcol(d3)
+            gfix(d3)
+            gscript["reply"] = greply(d3, fid=f"{d3}-f1", findings=[fnd("Major")])
+            out, _ = gcol(d3)
+            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True, out
+            # G4 身分不過、非白名單問題一律直接 INVALID，不留格式修正狀態
+            d4 = mk("gemini-fmt-000004")
+            gscript["reply"] = greply(d4, drop=("findings",)).replace(d4, "gemini-other-000099")
+            out, code = gcol(d4)
+            assert out["outcome"] in ("INVALID", "PENDING") and out["outcome"] != "NEED_FORMAT" and not _load(root, d4).get("format_repair"), out
+            d4 = mk("gemini-fmt-000044")
+            gscript["reply"] = greply(d4, report_markdown="no")
+            out, code = gcol(d4)
+            assert out["outcome"] == "INVALID" and out["reason"] == "report_too_short" and not _load(root, d4).get("format_repair"), out
+            # G5 補證回程格式錯：NEED_FORMAT 沿用原 supplement_id；修正回程要回顯同一世代；補證次數不變
+            d5 = mk("gemini-fmt-000005")
+            gscript["reply"] = greply(d5, status="NEED_EVIDENCE", evidence_requests=["提供 council.md"], findings=[])
+            assert gcol(d5)[0]["outcome"] == "NEED_EVIDENCE"
+            out, _ = _supplement(argparse.Namespace(cwd=str(root), dispatch_id=d5, evidence_file=str(evidence), attach=[], timeout_min=1))
+            assert out["outcome"] == "SENT", out
+            sid5 = out["supplement_id"]
+            gscript["reply"] = greply(d5, sid=sid5, drop=("findings",))
+            out, _ = gcol(d5)
+            st5 = _load(root, d5)
+            assert out["outcome"] == "NEED_FORMAT" and st5["format_repair"]["carried_supplement_id"] == sid5 and st5["supplement_rounds"] == 1, out
+            gfix(d5)
+            assert _load(root, d5)["supplement_rounds"] == 1 and _load(root, d5)["supplement_id"] == sid5, "格式修正不動補證世代與次數"
+            gscript["reply"] = greply(d5, fid=f"{d5}-f1")  # 缺 supplement_id 的 identity：身分不符 → 直接 INVALID
+            out, _ = gcol(d5)
+            assert out["outcome"] in ("INVALID", "PENDING") and not out.get("format_repaired"), out
+            d5 = mk("gemini-fmt-000055")
+            gscript["reply"] = greply(d5, status="NEED_EVIDENCE", evidence_requests=["提供 council.md"], findings=[])
+            gcol(d5)
+            sid5 = _supplement(argparse.Namespace(cwd=str(root), dispatch_id=d5, evidence_file=str(evidence), attach=[], timeout_min=1))[0]["supplement_id"]
+            gscript["reply"] = greply(d5, sid=sid5, drop=("findings",))
+            gcol(d5)
+            gfix(d5)
+            gscript["reply"] = greply(d5, sid=sid5, fid=f"{d5}-f1")
+            out, _ = gcol(d5)
+            assert out["outcome"] == "COMPLETE" and out["format_repaired"] is True and out["supplement_id"] == sid5 and _load(root, d5)["supplement_rounds"] == 1, out
+            # G6 送出前失敗不吃修正額度
+            d6 = mk("gemini-fmt-000006")
+            gscript["reply"] = greply(d6, drop=("findings",))
+            gcol(d6)
+            _run_ego = lambda action, **kw: {"status": "ui_unavailable"}
+            out, code = gfix(d6)
+            assert out["outcome"] == "UNAVAILABLE" and code == 3 and _load(root, d6)["format_repair"]["used"] == 0 and _load(root, d6)["awaiting"] == "format", out
+            _run_ego = fmt_transport
+            assert gfix(d6)[0]["outcome"] == "SENT", "退回後可重送"
     finally:
         _run_ego = real_transport
         core.authorize_dispatch = real_dispatch_authorizer

@@ -32,7 +32,7 @@ SEDIMENT_DECISION = ("[SLE 知識沉澱] 使用者剛回答了選項或核准了
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
 # 普通工作子代理名單（Q12）：只放實作與查找；verifier、general-purpose（審查補位席）與任何評估、挑錯、證偽角色
 # （plan、sle:falsifier 等）都不放。-terra 是 Codex 同角色的另一模型。
-WORK_AGENTS = frozenset({"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra"})
+WORK_AGENTS = K.WORK_AGENTS  # 正本在 kb_index：direct_seat 也用它擋審查席
 
 WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "write_to_file",
                "replace_file_content", "multi_replace_file_content", "notebookedit"}
@@ -321,7 +321,7 @@ def handle(p: dict) -> str:
     root = project_root(p)
     if not root:
         return ""
-    busy = K.ensure(root) == "busy"  # 別人正在重建：這次只更新狀態，不檢索、不輸出
+    busy = K.ensure(root) in ("busy", "unverified")  # 別人正在重建、或 gitignore 無法核實：這次只更新狀態，不檢索、不輸出
     name, ti = _tool(p)
     n = name.lower()
     prompt = str(p.get("prompt") or p.get("lastUserInput") or "") if ev in ("prompt", "session_start") else ""
@@ -404,16 +404,19 @@ def handle(p: dict) -> str:
                     elif held is not None:  # 鎖逾時：只輸出檢索列，不輸出無法記錄的提醒
                         sed_now = True
 
-        rows = [] if busy else _pick(root, queries, pushed)
-        if later and not busy and len(rows) < MAX_ROWS:
-            rows += _pick(root, later, pushed | {_h(root, r) for r in rows}, MAX_ROWS - len(rows))
-        if sed_now:
-            extra.append(SEDIMENT)
-            st["sed_done"] = True  # 同一提問只提醒一次
-        if held is not None:
-            pushed.update(_h(root, r) for r in rows)
-            st["pushed"] = sorted(pushed)[-2000:]
-            _save(sp, st)
+        try:
+            rows = [] if busy else _pick(root, queries, pushed)
+            if later and not busy and len(rows) < MAX_ROWS:
+                rows += _pick(root, later, pushed | {_h(root, r) for r in rows}, MAX_ROWS - len(rows))
+            if sed_now:
+                extra.append(SEDIMENT)
+                st["sed_done"] = True  # 同一提問只提醒一次
+            if held is not None:
+                pushed.update(_h(root, r) for r in rows)
+                st["pushed"] = sorted(pushed)[-2000:]
+                _save(sp, st)
+        except K.IgnoreUnverified:
+            return ""  # 檢索中 gitignore 無法核實：整次不輸出
     finally:
         if held is not None:
             K._release(held)
