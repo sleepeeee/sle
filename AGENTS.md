@@ -41,6 +41,7 @@ python scripts/prepend_log.py --self-check
 python scripts/check_goal_ledger.py --self-check
 python scripts/wait_council.py --self-check
 python scripts/release.py --self-check
+python scripts/sle_doctor.py --self-check
 python scripts/release_verify.py --self-check
 python scripts/qualification_records.py --self-check
 python scripts/direct_seat.py --self-check

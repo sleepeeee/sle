@@ -1,0 +1,155 @@
+{
+ "_doc": "SLE 依賴清單（機械可讀正本）。tier：core=沒有就不能用；standard=完整體驗標準配備；feature=特定功能才要；optional=選配；maintainer=只有維護者需要；personal=個人環境，不隨公開包發布。probe=用 PATH 探測的指令名（空=無法用指令探測）。install=只寫已核實的取得方式，未核實者標 unverified。",
+ "schema": 1,
+ "items": [
+  {
+   "id": "git",
+   "tier": "core",
+   "probe": [
+    "git"
+   ],
+   "affects": "版本控制、commit／push 守門",
+   "install": "https://git-scm.com/download/win"
+  },
+  {
+   "id": "python",
+   "tier": "core",
+   "probe": [
+    "python"
+   ],
+   "min": "3.10",
+   "affects": "所有 scripts／hooks",
+   "install": "https://www.python.org/downloads/"
+  },
+  {
+   "id": "host.claude",
+   "tier": "core",
+   "anyof": "host",
+   "probe": [
+    "claude"
+   ],
+   "affects": "Claude Code 宿主"
+  },
+  {
+   "id": "host.codex",
+   "tier": "core",
+   "anyof": "host",
+   "probe": [
+    "codex"
+   ],
+   "affects": "Codex 宿主；也可當異質審查席"
+  },
+  {
+   "id": "host.agy",
+   "tier": "core",
+   "anyof": "host",
+   "probe": [
+    "agy"
+   ],
+   "affects": "Antigravity 宿主；也可當異質審查席"
+  },
+  {
+   "id": "openspec",
+   "tier": "core",
+   "probe": [
+    "openspec"
+   ],
+   "affects": "/sle:plan、/sle:ship 的 change 流程（opsx:*）",
+   "install": "npm install -g @fission-ai/openspec  # unverified: 以 openspec 官方文件為準"
+  },
+  {
+   "id": "ego-browser",
+   "tier": "standard",
+   "probe": [],
+   "affects": "網頁席位（GPT／Gemini Web）、需登入網站的操作",
+   "install": "unverified: 依 Ego 官方安裝說明",
+   "note": "安裝 Ego 不等於有 AI 訂閱"
+  },
+  {
+   "id": "google-docs-history",
+   "tier": "standard",
+   "probe": [],
+   "affects": "設計歷史紀錄、個人化累積；缺它時對話照常、明示『未保存』",
+   "setup": "docs/history-template.md"
+  },
+  {
+   "id": "prompt-architect",
+   "tier": "standard",
+   "probe": [],
+   "affects": "提示詞架構師（GPT／Claude／Gemini 外掛）"
+  },
+  {
+   "id": "productivity-plugin",
+   "tier": "standard",
+   "probe": [],
+   "affects": "生產力外掛"
+  },
+  {
+   "id": "chatgpt-web",
+   "tier": "feature",
+   "needs": [
+    "ego-browser"
+   ],
+   "probe": [],
+   "affects": "ChatGPT 網頁審查席、chatgpt-web-consult",
+   "note": "需要使用者自己的 ChatGPT 訂閱與登入"
+  },
+  {
+   "id": "gemini-web",
+   "tier": "feature",
+   "needs": [
+    "ego-browser"
+   ],
+   "probe": [],
+   "affects": "Gemini 網頁席",
+   "note": "需要使用者自己的 Gemini 帳號"
+  },
+  {
+   "id": "agent-reach",
+   "tier": "feature",
+   "probe": [
+    "agent-reach"
+   ],
+   "affects": "/sle:explore 的 prior-art 外部搜尋",
+   "install": "pipx install git+https://github.com/Panniantong/agent-reach.git"
+  },
+  {
+   "id": "aeroscholar",
+   "tier": "feature",
+   "probe": [
+    "aero"
+   ],
+   "affects": "/sle:lit、lit-scout 學術搜尋",
+   "install": "unverified: aeroscholar-cli 安裝來源待確認"
+  },
+  {
+   "id": "video-summarizer",
+   "tier": "optional",
+   "probe": [],
+   "affects": "prior-art 影片通道"
+  },
+  {
+   "id": "mcall-rag",
+   "tier": "optional",
+   "probe": [
+    "mcall"
+   ],
+   "affects": "語意索引；不裝則 grep 兜底",
+   "note": "需 sentence-transformers／chromadb／bge-m3 約 2GB"
+  },
+  {
+   "id": "school-llm-cc-sh",
+   "tier": "personal",
+   "probe": [
+    "cc-sh"
+   ],
+   "affects": "direct_seat 的 school-agent 檔位；公開使用者不需要"
+  },
+  {
+   "id": "sle_speace",
+   "tier": "personal",
+   "probe": [],
+   "affects": "維護者 dogfood 規格庫；公開使用者不需要"
+  }
+ ]
+}

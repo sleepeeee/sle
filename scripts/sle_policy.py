@@ -58,6 +58,7 @@ ENUMS = {
     "council.seats.gemini_web.fallback": ("subagent", "absent"),
     "git.commit": ("auto", "ask", "never"),
     "git.push": ("auto", "ask", "never"),
+    "history.write": ("ask", "auto", "never"),
 }
 for _p in PROVIDERS:
     for _s in STAGES:
@@ -968,6 +969,9 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         # 只有每個非自審臂都明確失效、且沒有可重試次數時才算雙臂失效；還能重試或待探測的照舊暫停並由 council.py 顯式派
         dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
                            else "pause-no-eligible-resource")
+        # 沒有任何已啟用的異質席位（單一訂閱使用者）：保底是同源獨立子代理，如實標「同源、非異質」；子代理能力明確不可用才維持暫停
+        if not peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
+            dispatch_status = "subagent-only"
     actions = []
     probe_supported = RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported"
     if subagent_status == "unknown" and capability.get("declared_available") is not False and probe_supported and probe_attempt in {1, 2} and any(c["seats"][p]["enabled"] and not c["seats"][p]["required"]
@@ -991,6 +995,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "critical_drift_into_review_verdict": True,
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
+            "baseline_seat": ({"kind": "subagent", "origin": "same-host", "heterogeneous": False} if dispatch_status == "subagent-only" else None),
             "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
@@ -1549,7 +1554,7 @@ def self_check() -> int:
         rc, _ = cli("set", "git.push", '"ask"', "--scope", "global", env=G); assert rc == 0
         rc, o = cli("explain", "git.push", *C, env=G); assert o["effective"] == "ask" and o["from"] == "global"
         rc, _ = cli("set", "git.push", '"never"', "--scope", "project", *C, env=G); assert rc == 0
-        rc, o = cli("explain", "git.push", *C, env=G); assert o["effective"] == "never" and o["from"] == "project" and o["per_layer"]["defaults"] == "auto"
+        rc, o = cli("explain", "git.push", *C, env=G); assert o["effective"] == "never" and o["from"] == "project" and o["per_layer"]["defaults"] == "ask"
         rc, o = cli("get", "git.push", *C, "--set", 'git.push="auto"', env=G); assert o == "auto", "單次覆寫最高"
         rc, o = cli("get", "git.push", *C, env=G); assert o == "never", "單次覆寫不落檔"
         # 2 無效政策一律拒絕
@@ -1574,7 +1579,8 @@ def self_check() -> int:
         rc, o = cli("get", "council.models.tiers.hard.claude", *C, "--set", 'council.models.tiers.hard.claude=["sonnet","max"]', env=G); assert o == ["sonnet", "max"], "模型與思考強度可由設定切換"
         rc, o = cli("get", "council.models.tiers", *C, "--set", 'council.models.tiers.easy.claude=["x"]', env=G); assert rc == 2, "壞模型表必須被拒"
         # 4 Git 政策
-        rc, o = cli("git-check", "--action", "commit", *C, env=G); assert rc == 0 and o["allow"] and "force_push" in o["hard_limits"]
+        rc, o = cli("git-check", "--action", "commit", *C, env=G); assert rc == 1 and not o["allow"], "公開預設 commit=ask：未授權不得放行"
+        rc, o = cli("git-check", "--action", "commit", *C, "--set", 'git.commit="auto"', env=G); assert rc == 0 and o["allow"] and "force_push" in o["hard_limits"]
         rc, o = cli("git-check", "--action", "archive", *C, env=G); assert rc == 1 and "閘門" in o["reason"], "沒過閘門不得歸檔"
         rc, o = cli("git-check", "--action", "archive", "--gates-passed", *C, env=G); assert rc == 0
         rc, o = cli("git-check", "--action", "commit", *C, "--set", 'git.commit="never"', env=G); assert rc == 1
@@ -1991,6 +1997,14 @@ def self_check() -> int:
         assert empty_observation["dispatch_status"] == "pause-no-eligible-resource" \
             and not empty_observation["web"] and not empty_observation["cli"], \
             "明確空觀測必須視為 unknown，不可走無觀測的靜態派發路徑"
+        solo = json.loads(json.dumps(pol))
+        for _p in PROVIDERS:
+            solo["council"]["seats"][_p]["enabled"] = False
+        solo_plan = dispatch_plan(solo, "review", "claude", {})
+        assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
+            "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"
+        assert dispatch_plan(solo, "review", "claude", {}, subagent_available=False)["dispatch_status"] == "pause-no-eligible-resource", \
+            "子代理明確不可用：不得偽造席位"
         council_logs = proj / ".rsx" / "run" / "council"
         council_logs.mkdir(parents=True, exist_ok=True)
         (council_logs / "log.gemini.jsonl").write_text(
