@@ -974,8 +974,8 @@ def _self_check() -> int:
 
 
 def _self_check_unverified(td: Path, t) -> None:
-    t("KB_FORMAT＝4：0.9.732 升版強制重建一次，清掉舊版失敗開放可能收進的列", KB_FORMAT == 4)
     """gitignore 無法核實時失敗關閉：用假 subprocess.run 模擬逾時、git 起不來、git 壞掉。"""
+    t("KB_FORMAT＝4：0.9.732 升版強制重建一次，清掉舊版失敗開放可能收進的列", KB_FORMAT == 4)
     def mk(path: Path) -> Path:
         (path / ".rsx" / "findings").mkdir(parents=True)
         (path / "scripts").mkdir()

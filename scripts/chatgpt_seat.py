@@ -555,7 +555,7 @@ def _snap(o: dict) -> dict:
         sev: dict = {}
         for x in f:
             k = str(x.get("severity") or "").strip().lower() if isinstance(x, dict) else ""
-            if k in SEVERITIES:  # 不合法的嚴重度不記：修正它是格式修正本身（只比合法嚴重度不得變少）
+            if k in SEVERITIES:  # 只記合法嚴重度：不合法嚴重度已不給格式修正（直接 INVALID），這裡只防合法嚴重度被改
                 sev[k] = sev.get(k, 0) + 1
         s.update(findings=len(f), severities=sev)
     return s
