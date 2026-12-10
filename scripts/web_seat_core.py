@@ -885,7 +885,7 @@ def self_check() -> None:
     import sle_policy
     from unittest.mock import patch
     with tempfile.TemporaryDirectory(prefix="sle-web-auth-") as temp, patch.object(
-            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": sle_policy.defaults()}):
+            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
         a = SimpleNamespace(cwd=temp, command="review", stage="review", continue_from=None)
         receipt = {"SLE_POLICY_SHA": "policy-sha", "SLE_POLICY_STAGE": "review",
                    "SLE_POLICY_COMMAND": "review", "SLE_POLICY_HOST": "claude"}
@@ -899,6 +899,7 @@ def self_check() -> None:
             assert authorize_dispatch(a, "chatgpt", {**receipt, "SLE_POLICY_STAGE": "ship"}), \
                 "policy stage must match the Web request stage"
         fallback_policy = sle_policy.defaults()
+        fallback_policy["setup"]["confirmed"] = True
         fallback_policy["council"]["dispatch"]["chatgpt"]["review"] = "fallback"
         with patch.object(sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": fallback_policy}):
             fallback_env = {**receipt, "SLE_POLICY_RUN_ID": "run-1", "SLE_RESOURCE_OBSERVATION": json.dumps({

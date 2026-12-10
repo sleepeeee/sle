@@ -124,7 +124,7 @@ def _prescan(flag):
             found = a_.split("=", 1)[1]
     return found
 if "--self-check" in sys.argv[1:]:
-    os.environ["SLE_POLICY_GLOBAL"] = str(Path(__file__).with_name("_no_such_policy.json")); os.environ.pop("SLE_POLICY_SET", None)
+    os.environ["SLE_POLICY_GLOBAL"] = __import__("council_shared").selfcheck_global_policy(); os.environ.pop("SLE_POLICY_SET", None)
     os.environ.pop("SLE_POLICY_CWD", None); os.environ.pop("SLE_POLICY_RUN_ID", None)
     # 離線自檢不吃使用者環境的真實健康探針（本機設了就會每個失敗情境都真跑一次外部腳本 3–8 秒）；要驗探針的情境自己顯式設 HEALTH_PROBE_CMD
     os.environ.pop("SLE_HEALTH_PROBE_CMD", None)

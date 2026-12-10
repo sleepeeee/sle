@@ -272,7 +272,7 @@ def _self_check() -> int:
     env_keys = ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
                 "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION", "SLE_POLICY_SET", "SLE_POLICY_GLOBAL")
     saved_env = {k: os.environ.pop(k, None) for k in env_keys}  # 不吃使用者的政策覆寫
-    os.environ["SLE_POLICY_GLOBAL"] = str(HERE / "_no_such_policy.json")
+    os.environ["SLE_POLICY_GLOBAL"] = __import__("council_shared").selfcheck_global_policy()
     base = ["--target-repo", "o/r", "--head-sha", "a" * 40, "--sle-sha", "b" * 40,
             "--mission", "m", "--task", "t", "--focus", "f"]
     try:

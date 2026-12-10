@@ -4731,7 +4731,7 @@ def _self_check_body() -> int:
         direct_root.mkdir(exist_ok=True)
         import sle_policy
         policy_patch = unittest.mock.patch.object(sle_policy, "resolve", return_value={
-            "sha": _ledger(run)[0]["policy_digest"], "policy": sle_policy.defaults()})
+            "sha": _ledger(run)[0]["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}})
         policy_patch.start()
         run_id = _ledger(run)[0]["run_id"]
         snap = closure_snapshot(run, project)
@@ -4855,7 +4855,7 @@ def _self_check_body() -> int:
         original_manifest_bytes = old_manifest_path.read_bytes()
         old_manifest_path.write_bytes(b'{"schema":"changed-after-freeze"}\n')
         with unittest.mock.patch.object(sle_policy, "resolve", return_value={
-                "sha": next_auth["policy_digest"], "policy": sle_policy.defaults()}):
+                "sha": next_auth["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
             allowed = successor_admit(Path(receipt["receipt"]), extension_path, "successor-independent",
                                        next_auth_path, successor_reviews, project)
             replayed = successor_admit(Path(receipt["receipt"]), extension_path, "successor-independent",
@@ -4870,7 +4870,7 @@ def _self_check_body() -> int:
         new_criteria.write_text(" successor criteria\n", encoding="utf-8")
         successor_run = run.parent / "goal-v2-successor"
         with unittest.mock.patch.object(sle_policy, "resolve", return_value={
-                "sha": next_auth["policy_digest"], "policy": sle_policy.defaults()}):
+                "sha": next_auth["policy_digest"], "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
             successor_start_args = ["start", "--run", str(successor_run), "--ledger-schema", "v2", "--run-id", next_run_id,
                                     "--project-id", str(project.resolve()), "--contract-floor-digest", _ledger(run)[0]["contract_floor_digest"],
                                     "--policy-digest", next_auth["policy_digest"], "--initial-evidence", str(new_criteria),

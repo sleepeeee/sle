@@ -753,3 +753,12 @@ def _private_temp_subdirectory(name: str) -> Iterator[_SecureDirectory]:
                 directory_info.st_uid, directory_info.st_mode, expected_owner, directory.path,
             )
             yield directory
+
+
+def selfcheck_global_policy() -> str:
+    """自檢用：回一個「首次設定已確認」的全域政策檔路徑（網頁席位的機械閘門要求 setup.confirmed）。"""
+    import json, tempfile
+    fd, p = tempfile.mkstemp(suffix=".json", prefix="sle_selfcheck_policy_")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"setup": {"confirmed": True}}, f)
+    return p

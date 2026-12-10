@@ -24,7 +24,7 @@ def probe(item: dict, run=subprocess.run, which=shutil.which) -> dict:
         if not path:
             continue
         try:  # 找到不等於能用：真的跑一次 --version，非零或逾時都不算 ok
-            r = run([path, "--version"], capture_output=True, text=True, timeout=15)
+            r = run([path, *item.get("version_args", ["--version"])], capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.SubprocessError) as e:
             return {"status": "broken", "path": path, "detail": f"無法執行：{type(e).__name__}"}
         out = (r.stdout or r.stderr or "").strip().splitlines()

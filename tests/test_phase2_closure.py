@@ -98,7 +98,7 @@ class Scene:
 
 @pytest.fixture(autouse=True)
 def policy():
-    with mock.patch.object(sle_policy, "resolve", return_value={"sha": POLICY, "policy": sle_policy.defaults()}):
+    with mock.patch.object(sle_policy, "resolve", return_value={"sha": POLICY, "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}}}):
         yield
 
 

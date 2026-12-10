@@ -1,5 +1,5 @@
 {
- "_doc": "SLE 依賴清單（機械可讀正本）。tier：core=沒有就不能用；standard=完整體驗標準配備；feature=特定功能才要；optional=選配；maintainer=只有維護者需要；personal=個人環境，不隨公開包發布。probe=用 PATH 探測的指令名（空=無法用指令探測）。install=只寫已核實的取得方式，未核實者標 unverified。",
+ "_doc": "SLE 依賴清單（機械可讀正本）。tier：core=沒有就不能用；standard=完整體驗標準配備；feature=特定功能才要；optional=選配；maintainer=只有維護者需要；個人環境專屬項目（學校 LLM、維護者規格庫等）刻意不列在公開清單。probe=用 PATH 探測的指令名（空=無法用指令探測）。install=只寫已核實的取得方式，未核實者標 unverified。",
  "schema": 1,
  "items": [
   {
@@ -113,7 +113,10 @@
     "agent-reach"
    ],
    "affects": "/sle:explore 的 prior-art 外部搜尋",
-   "install": "pipx install git+https://github.com/Panniantong/agent-reach.git"
+   "install": "pipx install git+https://github.com/Panniantong/agent-reach.git",
+   "version_args": [
+    "version"
+   ]
   },
   {
    "id": "aeroscholar",
@@ -137,21 +140,10 @@
     "mcall"
    ],
    "affects": "語意索引；不裝則 grep 兜底",
-   "note": "需 sentence-transformers／chromadb／bge-m3 約 2GB"
-  },
-  {
-   "id": "school-llm-cc-sh",
-   "tier": "personal",
-   "probe": [
-    "cc-sh"
-   ],
-   "affects": "direct_seat 的 school-agent 檔位；公開使用者不需要，缺了會回報「cc-sh 不存在」而不是壞掉"
-  },
-  {
-   "id": "sle_speace",
-   "tier": "personal",
-   "probe": [],
-   "affects": "維護者 dogfood 規格庫；公開使用者不需要"
+   "note": "需 sentence-transformers／chromadb／bge-m3 約 2GB",
+   "version_args": [
+    "--help"
+   ]
   }
  ]
 }

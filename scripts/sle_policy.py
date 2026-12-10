@@ -998,8 +998,9 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "critical_drift_into_review_verdict": True,
             "staleness": "實作或計畫在審查後又改：只重審受影響的席位／component，影響範圍不明就完整重審；head_sha 已變的審查結果不得拿來放行",
             "independence": "web 續審（continue）不是盲審；CLI 席位保持新對話" if any(v["continue_within_change"] for v in web.values()) else "所有席位新對話",
-            "baseline_seat": ({"kind": "subagent", "origin": "same-host", "heterogeneous": False} if dispatch_status == "subagent-only" else None),
-            "baseline_must_probe": dispatch_status == "subagent-only" and subagent_status != "available",
+            "baseline_seat": ({"kind": "subagent", "origin": "same-host", "heterogeneous": False} if dispatch_status == "subagent-only" and stage != "muse" else None),
+            "baseline_must_probe": dispatch_status == "subagent-only" and subagent_status != "available" and RUNTIME_CAPABILITIES["subagent"][host]["status"] == "supported",
+            "baseline_try_spawn": dispatch_status == "subagent-only" and subagent_status != "available" and RUNTIME_CAPABILITIES["subagent"][host]["status"] != "supported",
             "capabilities": {"subagent": capability}, "capability_probe_attempt": probe_attempt,
             "capability_probe_exhausted": subagent_status == "unknown" and probe_supported and probe_attempt is None,
             "capability_probe_state": ("CORRUPT" if probe_attempt == "corrupt" else
@@ -1022,6 +1023,8 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
     if stage not in STAGES:
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
+    if not pol["setup"]["confirmed"]:
+        return "首次設定尚未確認（setup.confirmed=false）：網頁席位不送出任何內容；先跑 INSTALL 第 4 步，使用者同意後設 true"
     if not pol["council"]["seats"][seat]["enabled"]:
         return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
     if pol["council"]["dispatch"][seat][stage] == "fallback" and resource_observation is not None:
@@ -1465,7 +1468,7 @@ def self_check() -> int:
     with tempfile.TemporaryDirectory() as td:
         td = Path(td); proj = td / "proj"; (proj / ".rsx").mkdir(parents=True)
         # 公開預設網頁席位關閉（未經使用者同意不送內容）；本自檢大多驗網頁席位行為，所以測試環境先「同意」
-        WEB_ON = json.dumps({"council": {"seats": {"chatgpt": {"enabled": True}, "gemini_web": {"enabled": True}}}})
+        WEB_ON = json.dumps({"setup": {"confirmed": True}, "council": {"seats": {"chatgpt": {"enabled": True}, "gemini_web": {"enabled": True}}}})
         (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         G = {"SLE_POLICY_GLOBAL": str(td / "g.json"), "SLE_POLICY_SET": ""}
         C = ["--cwd", str(proj)]
@@ -1716,7 +1719,7 @@ def self_check() -> int:
         assert lg.returncode == 0 and '"policy_sha": "abc123"' in lg.stdout, lg.stdout + lg.stderr[-300:]
         # 7 web_seat 派發前檢查
         pol = defaults()
-        pol["council"]["seats"]["chatgpt"]["enabled"] = pol["council"]["seats"]["gemini_web"]["enabled"] = True
+        pol["council"]["seats"]["chatgpt"]["enabled"] = pol["council"]["seats"]["gemini_web"]["enabled"] = True; pol["setup"]["confirmed"] = True
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
         assert check_web_dispatch(pol, "chatgpt", "muse", True, "muse") and check_web_dispatch(pol, "nope", "review", False, None) is None
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "review"), "獨立 review 階段預設 split，不准合併"
@@ -2016,7 +2019,9 @@ def self_check() -> int:
         solo_plan = dispatch_plan(solo, "review", "claude", {})
         assert solo_plan["dispatch_status"] == "subagent-only" and solo_plan["baseline_seat"]["heterogeneous"] is False, \
             "單一訂閱（異質席位全關）：保底同源獨立子代理，必須標非異質、不得暫停"
-        assert solo_plan["baseline_must_probe"] is True, "子代理能力未驗證：subagent-only 必須標 baseline_must_probe"
+        assert solo_plan["baseline_must_probe"] is False and solo_plan["baseline_try_spawn"] is True, "Claude 宿主沒有探測通道：改標直接試派"
+        assert dispatch_plan(solo, "review", "codex", {})["baseline_must_probe"] is True, "Codex 宿主有探測通道：必須先探測"
+        assert dispatch_plan(solo, "muse", "claude", {})["baseline_seat"] is None, "muse 不補單席"
         assert any(x["type"] == "HOST_TOOL_PROBE" for x in dispatch_plan(solo, "review", "codex", {})["actions"]), "宿主支援探測時 subagent-only 要發 HOST_TOOL_PROBE"
         snap = copy.deepcopy(defaults()); snap["git"]["push_review_snapshots"] = False
         for _m in ("ask", "auto"):

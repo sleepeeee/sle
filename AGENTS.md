@@ -21,7 +21,7 @@
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。自主執行是各階段原生能力（autonomy 模式＋Recovery），沒有另外的託管技能；Git 動作依 `sle_policy.py git-check`，歸檔只在驗收與放行閘門過後。審查輪數全專案統一：設計／計畫最多 3 輪、實作／成果最多 2 輪（政策 `max_rounds`）。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改任何會分發的 skill、script、template、prompt 或 hook 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊三份 `version` 與五處 description；要指定更高的版號用 `bump --to X.Y.Z`，例如 0.8.x → 0.9.0；**使用者 2026-12-03 規定：之後每次只加最小刻度（0.9.3 → 0.9.31 → 0.9.32），不要用預設的 +1（會跳到 0.9.4），一律 `bump --to`**；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
+修改任何會分發的 skill、script、template、prompt、hook 或 `docs/dependencies.json` 時，**版本號必須往上 bump**：跑 `python scripts/release.py bump`（讀 HEAD 版號 +1，一次寫齊三份 `version` 與五處 description；要指定更高的版號用 `bump --to X.Y.Z`，例如 0.8.x → 0.9.0；**使用者 2026-12-03 規定：之後每次只加最小刻度（0.9.3 → 0.9.31 → 0.9.32），不要用預設的 +1（會跳到 0.9.4），一律 `bump --to`**；`install-hook` 裝的 pre-commit 會擋「改了可分發檔卻沒升版」）。**沒 bump 等於沒發布**：Codex 與 AGY 拿版本號當快取鍵，版本號沒動就判定「已是最新」。不要手改 manifest；變更內容寫在 git log，不寫進 description。
 
 審查席位怎麼選、怎麼計席的現行契約：`skills/about/references/policy.md`（資源調度與降級）與 `skills/research-run/references/direct-seat-v2.md`（子代理／Web 席直接計席、帳本與實跑教訓）；設計與驗收證據在 `C:/sle_speace/openspec/changes/archive/2026-12-01-adaptive-council-research-continuity/`（先讀 `evidence/final-matrix-0.9.0.md`：情境矩陣、效能數據、殘餘風險）。
 

@@ -1,6 +1,6 @@
 # SLE 安裝契約（給 AI Agent 讀）
 
-使用者把本倉庫網址交給你，就照這份做。一步一步來，每步先報「第幾步／共 7 步」。**不替使用者決定授權；未確認的設定保持待確認。**
+使用者把本倉庫網址交給你，就照這份做。一步一步來，每步先報「第幾步／共 8 步（0–7）」。**不替使用者決定授權；未確認的設定保持待確認。**
 
 支援宿主：Windows 上的 Claude Code、Codex、Antigravity（AGY）。
 
@@ -49,10 +49,10 @@ python scripts/sle_doctor.py
 
 | 情境 | 做法 |
 |---|---|
-| 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（含你自己宿主的那個，否則另一個沒訂閱的臂會被派）；`dispatch-plan` 回 `subagent-only` |
+| 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（宿主自己的席位本來就不會被派；其他三個是避免派到你沒有訂閱的臂）；`dispatch-plan` 回 `subagent-only` |
 | 一個異質 CLI | 只留 codex 或 gemini 的 `enabled=true`，其餘 false |
 | 兩個異質 CLI | codex 與 gemini 都 `true`（預設） |
-| 網頁席 | 預設值是「啟用」，但實際派發要先過 `git-check --action push --purpose snapshot`（預設 ask）與橋接就緒，所以沒設定好的人不會被送出內容。使用者**不同意**送網頁時，把 `council.seats.chatgpt／gemini_web.enabled` 設 `false` |
+| 網頁席 | `setup.confirmed` 不是 `true` 時程式一律拒派網頁席；使用者同意送網頁後才設 `true`。使用者**不同意**時，把 `council.seats.chatgpt／gemini_web.enabled` 設 `false` |
 | 某階段不用某席 | `council.dispatch.<席>.<plan／ship／review／drift_hunt／muse>` 設 `off`（`merged`／`fallback` 只限網頁席） |
 | 網頁席不可用時 | `council.seats.<網頁席>.fallback`：`subagent`（降同源子代理）或 `absent`（不補） |
 
@@ -71,7 +71,7 @@ python scripts/sle_doctor.py
 python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> --cwd <專案>
 ```
 
-`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。若是 `subagent-only` 且 `baseline_must_probe:true`，還要先完成宿主子代理探測（`actions` 內的 `HOST_TOOL_PROBE`），沒通過就**不算**可用。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
+`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。若是 `subagent-only` 且 `baseline_must_probe:true`，還要先完成宿主子代理探測（`actions` 內的 `HOST_TOOL_PROBE`），沒通過就**不算**可用。`baseline_try_spawn:true`（Claude／AGY 宿主，沒有探測通道）則由你直接試派一個宿主子代理，派得出來才算可用，派不出就回 `PAUSE` 並告訴使用者。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
 
 ## 7. 新專案
 
