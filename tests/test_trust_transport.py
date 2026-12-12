@@ -1,0 +1,162 @@
+"""隔離的收送測試。使用合成回程，無外部服務，不能取代科研資格核對。"""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import check_goal_ledger as ledger
+import direct_seat as seat
+import sle_policy as policy
+import web_seat_core as web
+
+
+@pytest.fixture
+def research(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLE_POLICY_GLOBAL", str(tmp_path / "global.json"))
+    monkeypatch.delenv("SLE_POLICY_SET", raising=False)
+    run = tmp_path / ".rsx/run/topic"
+    run.mkdir(parents=True)
+    def offline(*args, **kwargs):
+        assert not kwargs.get("probe_cli") and not kwargs.get("probe_web")
+        return {"policy_run_id": run.name, "cli": {}, "web": {}, "hard_pauses": {}}
+    monkeypatch.setattr(policy, "live_resource_observation", offline)
+    policy.lock(tmp_path, run.name, ["governance.mode=trust", "council.seats.claude.enabled=false",
+                                    "council.seats.gemini.enabled=false", "consent.web_transfer=allow"], host="codex")
+    for name in ("evidence", "prompt"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    return run
+
+
+def test_three_stages_without_mechanical_qualification(research):
+    run = research
+    cwd = run.parents[2]
+    parse = seat._parser().parse_args
+    scope = ["--cwd", str(cwd), "--run", str(run)]
+    evidence = cwd / "evidence"
+    for stage, kind in [("design", "muse"), ("design", "review"), ("design", "drift"),
+                        ("conclusion", "review"), ("close", "drift")]:
+        inputs = [str(evidence)]
+        if kind == "drift":
+            inputs.append(seat.inventory(parse(["inventory", *scope]))["inventory_file"])
+        for i in range(2):
+            did = f"{stage}-{kind}-{i}"
+            args = [*scope, "--profile", "codex-subagent", "--kind", kind, "--stage", stage,
+                    "--prompt-file", str(cwd / "prompt"), "--dispatch-id", did, "--evidence", *inputs]
+            item = seat.preflight(parse(["preflight", *args]))
+            assert item["reservation"]["state"] == "send_uncertain"
+            assert not (run / "ledger.jsonl").exists()
+            report = cwd / (did + ".md")
+            start = datetime.now(timezone.utc).isoformat()
+            report.write_text('合成報告 ' + did + '\n```json\n{"findings": []}\n```\n', encoding="utf-8")
+            answer = parse(["from-host-agent", *args, "--report", str(report), "--agent-type", "verifier",
+                            "--model", "test-model", "--agent-id", did, "--started", start])
+            out = seat.from_host_agent(answer)
+            assert out["governance"] == "trust" and "record-seat" not in out["next"]
+            artifact = json.loads(Path(out["artifact"]).read_bytes())
+            assert "causation_ids" not in artifact and artifact["authorization"]["status"] == "requires_review"
+            with pytest.raises(SystemExit, match="reservation"):
+                seat.from_host_agent(answer)
+    with ledger._ledger_lock(run) as state:
+        assert len(state["reservations"]) == 10
+        assert all(r["state"] == "recorded" and "ledger_sha256" not in r for r in state["reservations"].values())
+    assert not (run / "ledger.jsonl").exists()
+    report.write_text("已改", encoding="utf-8")
+    with pytest.raises(SystemExit, match="改變"):
+        seat.inventory(parse(["inventory", *scope]))
+
+
+def test_task_handoff_reuses_authority_and_rejects_old_host(research):
+    original = research
+    following = original.parent / "next"
+    following.mkdir()
+    policy.lock(original.parents[2], following.name, task_id=original.name, host="claude")
+    assert ledger._ledger_lock_path(original) == ledger._ledger_lock_path(following)
+
+    def reserve(run, did):
+        ctx = ledger.trust_context(run)
+        return ledger.reserve_dispatch(run, dispatch_id=did, ledger_sha256=None, task_digest=ctx["task_digest"],
+            policy_digest=ctx["policy_digest"], packet_sha256="2" * 64,
+            operation=[run.name, "one", "design", "review", 1, "codex-cli"])
+
+    reserve(original, "first")
+    with pytest.raises(ValueError, match="未決"):
+        reserve(following, "second")
+    ledger.settle_dispatch(original, dispatch_id="first", state="not_sent")
+    assert reserve(following, "second")["generation"] == 1
+    with pytest.raises(ValueError, match="主持權"):
+        reserve(original, "late")
+    with pytest.raises(ValueError):
+        ledger.claim_dispatch_send(original, dispatch_id="first", recheck=True)
+
+
+def test_trust_cannot_create_guarded_records(research):
+    from types import SimpleNamespace
+    args = SimpleNamespace(run=research, cwd=research.parents[2], run_id=research.name, required_seats=None,
+                           policy_digest=ledger.trust_context(research)["policy_digest"])
+    with pytest.raises(SystemExit, match="Trust"):
+        seat.admit(args)
+    assert ledger._start_seats(args, research.name, args.policy_digest) is None
+    assert not (research / "ledger.jsonl").exists()
+
+
+def test_missing_or_guarded_lock_is_not_trust(research):
+    run = research
+    cwd = run.parents[2]
+    for key in ("missing", "guarded"):
+        if key == "guarded":
+            policy.lock(cwd, key, host="codex")
+        with pytest.raises(ValueError):
+            ledger.trust_context(run.parent / key)
+
+
+def test_cli_receipt_without_ledger(research, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+    import research_cli
+    project = research.parents[2]
+    run = research.parent / "cli"
+    run.mkdir()
+    (run.parent / "council").mkdir()
+    locked = policy.lock(project, run.name, ["governance.mode=trust", "council.seats.gemini.enabled=false"], host="codex")
+    obs = {"cli": {"claude": {"status": "unknown"}}, "web": {}, "hard_pauses": [], "recent_cli_failures": {}}
+    monkeypatch.setattr(policy, "live_resource_observation", lambda *a, **kw: obs)
+    calls = []
+
+    def fake_cli(argv, **kw):
+        assert Path(argv[1]).name == "council.py" and argv[argv.index("--arm") + 1] == "claude"
+        body = Path(argv[argv.index("--prompt-file") + 1]).read_bytes()
+        did = kw["env"]["SLE_RESEARCH_DISPATCH_ID"]
+        calls.append(did)
+        reply = '合成回程\n```json\n{"findings": []}\n```'
+        row = {"status": "ok", "exit": 0, "arm": "claude", "command": "muse", "event_id": "e", "dispatch_id": "c",
+               "policy_run_id": run.name, "policy_sha": locked["sha"], "native_context": "independent",
+               "native_model": "claude-sonnet-5-5", "native_report_sha256": hashlib.sha256(reply.encode()).hexdigest(),
+               "research": {"host": "codex", "dispatch_id": did, "prompt_sha256": hashlib.sha256(body).hexdigest()},
+               "isolation": {"write_restriction_requested": True}}
+        (run.parent / "council/log.claude.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout=reply + "\n")
+
+    monkeypatch.setattr(research_cli.subprocess, "run", fake_cli)
+    args = seat._parser().parse_args(["run", "--cwd", str(project), "--run", str(run), "--kind", "muse",
+                                      "--profile", "claude-cli", "--evidence", str(project / "evidence"),
+                                      "--prompt-file", str(project / "prompt")])
+    result = seat.run(args)
+    item = json.loads(Path(result["artifact"]).read_bytes())
+    assert item["cli_receipt"]["sha256"] and calls == [item["dispatch_id"]]
+    assert not (run / "ledger.jsonl").exists()
+
+
+def test_unsettled_operation_cannot_change_id(research):
+    run = research
+    ctx = ledger.trust_context(run)
+    args = dict(ledger_sha256=None, task_digest=ctx["task_digest"], policy_digest=ctx["policy_digest"],
+                packet_sha256="2" * 64, operation=[run.name, "one", "design", "review", 1, "claude-cli"])
+    ledger.reserve_dispatch(run, dispatch_id="one", **args)
+    with pytest.raises(ValueError, match="未決"):
+        ledger.reserve_dispatch(run, dispatch_id="two", **args)
+    with pytest.raises(ValueError):
+        ledger.claim_dispatch_send(run, dispatch_id="one")
+    assert not (run / "ledger.jsonl").exists()

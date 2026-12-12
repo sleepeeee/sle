@@ -78,7 +78,7 @@ def _check_send_permission(state: dict | None = None, *, cwd: Path | None = None
         request = state.get("request") or {}
         seat, stage = state_owner(state), request.get("stage") or request.get("command")
     try:
-        why = sle_policy.dispatch_permission(sle_policy.resolve(cwd or a.cwd)["policy"], seat, sle_policy.norm_command(stage))
+        why = sle_policy.dispatch_permission(sle_policy.resolve(cwd or a.cwd, active=True)["policy"], seat, sle_policy.norm_command(stage))
     except sle_policy.PolicyError as exc:
         raise ValueError(f"policy_denied: {exc}") from exc
     if why:
@@ -171,10 +171,10 @@ def capture_transport(dispatch_id: str, payload: str, input_digests: dict, provi
         return []
     import check_goal_ledger as ledger
     run = Path(run_text).resolve()
-    starts = [row for row in ledger._ledger(run) if row.get("event") == "start"]
-    if not starts or starts[0].get("evidence_store") != "cas-v1":
+    context = ledger.transport_context(run)
+    if context.get("evidence_store") != "cas-v1":
         return []
-    parents = [starts[0].get("event_id", "")]
+    parents = [context["event_id"]] if context.get("event_id") else []
     objects = [ledger._cas_capture_bytes(run, payload.encode("utf-8"),
                 source_path=f"transport://{provider}/{dispatch_id}/{payload_id}",
                 display_name=f"{dispatch_id}.{payload_id}.md", dispatch_id=dispatch_id, parents=parents)]
@@ -279,7 +279,7 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
     request = next((row for row in objects if row.get("source_path") == request_key), None)
     if not evidence_manifest or not request:
         raise ValueError("exact Web request or original evidence manifest missing")
-    start = next((row for row in ledger._ledger(run) if row.get("event") == "start"), None)
+    start = ledger.transport_context(run)
     if not start or start.get("evidence_store") != "cas-v1":
         raise ValueError("research dispatch reservation requires a v2 CAS start")
     packet_row = {"evidence_manifest": evidence_manifest, "evidence_objects": evidence_objects,
@@ -290,7 +290,8 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
                            ledger_sha256=anchor["sha256"] if anchor else ledger._sha(run / "ledger.jsonl"),
                            policy_digest=start["policy_digest"],
                            packet_sha256=ledger._seat_packet_digest(packet_row),
-                           ledger_lines=anchor["lines"] if anchor else None)
+                           ledger_lines=anchor["lines"] if anchor else None,
+                           task_digest=(anchor or {}).get("task_digest"), operation=(anchor or {}).get("operation"), claim=False)
 
 
 _KIND_OF_COMMAND = {"review": "review", "drift_hunt": "drift", "drift": "drift", "muse": "muse"}
@@ -312,7 +313,9 @@ def send_pause_check(run_text: str, command: str | None, state: dict | None = No
             import check_goal_ledger as ledger
             import direct_seat
             run = Path(run_text).resolve()
-            start = next(row for row in ledger._ledger(run) if row.get("event") == "start")
+            start = ledger.transport_context(run)
+            if not start:
+                raise ValueError("找不到任務原件")
             for kind in kinds:
                 direct_seat._hard_pause(run.parent.parent.parent, start, kind)
         except (SystemExit, ValueError) as exc:
@@ -408,7 +411,7 @@ def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
     dispatch_id = state["request"]["dispatch_id"]
     request = next((row for row in new_objects
                     if row.get("source_path") == f"transport://{provider}/{dispatch_id}/{supplement_id}"), None)
-    start = next((row for row in ledger._ledger(run) if row.get("event") == "start"), None)
+    start = ledger.transport_context(run)
     if not request or not start or start.get("evidence_store") != "cas-v1":
         raise ValueError("supplement reservation requires the exact request snapshot and a v2 CAS start")
     previous = _supplement_packet(run, state, provider, supplement_id, [])
@@ -419,7 +422,7 @@ def reserve_research_supplement(state: dict, supplement_id: str, provider: str,
         raise ValueError("supplement reservation requires evidence snapshots")
     effect = ledger.extend_dispatch_reservation(
         run, dispatch_id=dispatch_id, effect_id=supplement_id, effect_sha256=request["sha256"],
-        ledger_sha256=ledger._sha(run / "ledger.jsonl"), policy_digest=start["policy_digest"],
+        ledger_sha256=None if start.get("task_digest") else ledger._sha(run / "ledger.jsonl"), policy_digest=start["policy_digest"],
         packet_sha256=ledger._seat_packet_digest(current),
         expected_previous_packet_sha256=ledger._seat_packet_digest(previous))
     if effect.pop("authorization") != "RESERVED":
@@ -1058,7 +1061,7 @@ def self_check() -> None:
         expected = {str(source.resolve()): ledger._sha(source)}
         start = {"event": "start", "event_id": "start-event", "evidence_store": "cas-v1"}
         with patch(__name__ + ".current_research_run", return_value=str(run)), \
-             patch.object(ledger, "_ledger", return_value=[start]):
+             patch.object(ledger, "transport_context", return_value=start):
             objects = capture_transport("dispatch-cas-001", "exact request", expected, "chatgpt")
             verify_transport("dispatch-cas-001", objects)
             assert ledger._cas_path(run, objects[0]["sha256"]).read_bytes() == b"exact request"

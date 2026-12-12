@@ -11,6 +11,23 @@ import direct_seat as seat
 import sle_policy
 
 
+def test_revoked_after_claim_is_not_submitted(request_args, monkeypatch):
+    args = request_args()
+    reserve = seat._reserve_dispatch
+
+    def revoke(*a, **kw):
+        result = reserve(*a, **kw)
+        sle_policy.global_path().write_text('{"council":{"fallback":{"custom_backends":[]}}}', encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(seat, "_reserve_dispatch", revoke)
+    with pytest.raises(SystemExit, match="自備後端"):
+        seat.run(args, agent=lambda *_: pytest.fail("撤權後仍然提交"))
+    with ledger._ledger_lock(args.run) as authority:
+        assert authority["reservations"][args.dispatch_id]["state"] == "not_sent"
+    assert seat._effective_rounds(args.cwd) == 0
+
+
 @pytest.fixture
 def request_args(tmp_path, monkeypatch):
     policy = tmp_path / "policy.json"
@@ -19,6 +36,7 @@ def request_args(tmp_path, monkeypatch):
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(policy))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
     run = tmp_path / ".rsx/run/double-send"
+    run.mkdir(parents=True)
     criteria, prompt = tmp_path / "criteria.md", tmp_path / "prompt.md"
     criteria.write_text("合成判準", encoding="utf-8")
     prompt.write_text("離線審查", encoding="utf-8")

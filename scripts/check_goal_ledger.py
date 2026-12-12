@@ -147,6 +147,9 @@ def _start_seats(ns, run_id: str | None, policy_digest: str | None = None) -> in
         except sle_policy.PolicyError as exc:
             print(f"[start 拒絕] 讀不到政策，無法決定席位下限：{exc}", file=sys.stderr)
             return None
+    if res["policy"]["governance"]["mode"] == "trust":
+        print("[start 拒絕] Trust 任務不建立 Guarded 帳本。請按原任務鎖續作。", file=sys.stderr)
+        return None
     if locked and policy_digest and res["sha"] != policy_digest:
         print("[start 拒絕] 本輪政策鎖的 sha 與 --policy-digest 不符：席位下限必須取自同一把鎖", file=sys.stderr)
         return None
@@ -172,6 +175,12 @@ _EVENT_ID = re.compile(r"[0-9a-f]{32}")
 def _goal_id_for_run(run: Path) -> str | None:
     path = run / "ledger.jsonl"
     if not path.is_file():
+        policy = run.parent / "policy" / (run.name + ".json")
+        if policy.is_file():
+            import sle_policy
+            record = sle_policy.read_lock(policy)
+            if record["policy"]["governance"]["mode"] == "trust":
+                return record["task_id"]
         return None
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -697,6 +706,8 @@ def _v2_web_messages_problem(artifact: dict, council_root: Path, *, require: boo
 
 
 def _research_host(start):
+    if start.get("governance") == "trust" and start.get("task_digest") and not start.get("event"):
+        return start["research_host"]
     try:
         return json.loads(Path(start["admission_artifact"]).read_text(encoding="utf-8")).get("research_host")
     except (KeyError, OSError, ValueError, TypeError, AttributeError):
@@ -1142,10 +1153,40 @@ _EFFECT_TERMINAL = {"not_sent", "receipt_verified", "recorded", "abandoned"}
 _EFFECT_OPEN = {"send_claimed", "send_uncertain"}
 
 
+def trust_context(run: Path) -> dict:
+    """從原政策鎖取得傳輸所需資訊。不能從「沒有帳本」推論任務已採用 Trust。"""
+    import sle_policy
+    run = run.resolve()
+    project = run.parents[2]
+    if run.parent != project / ".rsx" / "run" or (run / "ledger.jsonl").exists():
+        raise ValueError("已有帳本或任務位置不符，不可由 Trust 接手")
+    try:
+        record = sle_policy.resolve(project, run_id=run.name)
+    except sle_policy.PolicyError as exc:
+        raise ValueError(f"Trust 原任務鎖不可核對：{exc}") from exc
+    if (record["policy"]["governance"]["mode"] != "trust" or not record.get("task_digest")
+            or record.get("host") not in ("codex", "claude", "agy")
+            or (run.parent / record["task_id"] / "ledger.jsonl").exists()):
+        raise ValueError("須為原有 Trust 研究鎖，含主持宿主且無既有 Guarded 義務")
+    return {"project_id": str(project), "run_id": run.name, "task_id": record["task_id"],
+            "task_digest": record["task_digest"], "ts": record["started_at"], "locked_at": record["locked_at"],
+            "policy_digest": record["sha"], "research_host": record["host"],
+            "required_seats": record["policy"]["research"]["min_seats"],
+            "governance": "trust", "evidence_store": "cas-v1"}
+
+
+def transport_context(run: Path) -> dict:
+    if not (run / "ledger.jsonl").exists():
+        return trust_context(run)
+    return next((row for row in _ledger(run) if row.get("event") == "start"), {})
+
+
 def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
     """A reservation anchors the ledger prefix it was admitted on; later appends may only be seat records.
 
     Freeze, final-check or any other qualification-changing event after the anchor invalidates the reservation."""
+    if reservation.get("task_digest"):
+        return trust_context(run)["task_digest"] == reservation["task_digest"]
     raw = (run / "ledger.jsonl").read_bytes()
     lines = reservation.get("ledger_lines")
     if not isinstance(lines, int):  # reservation written before anchors existed: exact digest only
@@ -1167,16 +1208,32 @@ def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
 
 def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
                      policy_digest: str, packet_sha256: str, ledger_lines: int | None = None,
-                     operation: list | None = None, pause_check=None) -> dict:
+                     operation: list | None = None, pause_check=None, task_digest=None, claim=True) -> dict:
     """Persist an idempotent reservation before any external provider call.
 
     With `ledger_lines` the reservation binds the preflight prefix (first N lines hash to `ledger_sha256`) and
     tolerates only later direct-seat appends; without it the whole ledger must still match exactly.
     傳入 operation 時一併取得唯一外送權，不能再以相同 ID 認領。放棄未知回程也不代表先前未送。"""
-    if not dispatch_id or not all(_SHA256.fullmatch(str(x or "")) for x in (ledger_sha256, policy_digest, packet_sha256)):
+    if not dispatch_id or not all(_SHA256.fullmatch(str(x or "")) for x in (task_digest or ledger_sha256, policy_digest, packet_sha256)):
         raise ValueError("reservation requires dispatch id and valid ledger/policy/packet SHA-256 values")
     with _ledger_lock(run) as authority:
-        if ledger_lines is None:
+        if task_digest:
+            ctx = trust_context(run)
+            if ledger_sha256 is not None or (ctx["task_digest"], ctx["policy_digest"]) != (task_digest, policy_digest):
+                raise ValueError("Trust 任務版本與預約不符")
+            # 續輪沿用首次任務的共享鎖。只在新輪成功預約時交接，先前未決或送達未知不可搶走。
+            if authority.get("owner") not in (None, task_digest):
+                previous = trust_context(run.parent / authority["owner_run"])
+                if (previous["task_digest"] != authority["owner"] or previous["task_id"] != ctx["task_id"]
+                        or datetime.fromisoformat(previous["locked_at"]) >= datetime.fromisoformat(ctx["locked_at"])):
+                    raise ValueError("主持權已變更，拒絕舊任務派發")
+                if _unsettled_reservations(authority) or any(
+                        row["state"] == "abandoned" for row in authority["reservations"].values()):
+                    raise ValueError("仍有未決或送達不明的外送，不可交接")
+                identity_generation = authority["generation"] + 1
+            else:
+                identity_generation = authority["generation"]
+        elif ledger_lines is None:
             if _sha(run / "ledger.jsonl") != ledger_sha256:
                 raise ValueError("ledger changed after preflight; recalculate before dispatch")
         elif not isinstance(ledger_lines, int) or not _ledger_prefix_ok(
@@ -1206,11 +1263,17 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
             if existing.get("state") not in {"reserved", "recorded"}:
                 raise ValueError(f"dispatch reservation already settled: {existing.get('state')}")
             return existing
-        lines = ledger_lines if ledger_lines is not None else len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
-        reservation = {**identity, "ledger_lines": lines, "state": "reserved", "components": [], "created_at": _now(),
+        if task_digest:
+            identity.pop("ledger_sha256")
+            identity.update(task_digest=task_digest, generation=identity_generation)
+        else:
+            identity["ledger_lines"] = ledger_lines if ledger_lines is not None else len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
+        reservation = {**identity, "state": "reserved", "components": [], "created_at": _now(),
                        **({"purpose": purpose} if purpose else {})}
-        if operation is not None:
+        if operation is not None and claim:
             _claim_send_locked(reservation, pause_check, recheck=False)
+        if task_digest:
+            authority.update(owner=task_digest, owner_run=ctx["run_id"], generation=identity_generation)
         rows[dispatch_id] = reservation
         return reservation
 
@@ -1313,14 +1376,15 @@ def extend_dispatch_reservation(run: Path, *, dispatch_id: str, effect_id: str, 
     EXISTING_UNCERTAIN and ALREADY_SETTLED are returned, never upgraded into a new send. A new attempt of the same
     logical supplement exists only after the previous attempt was proven not sent; earlier attempts stay recorded."""
     if (not effect_id or not all(_SHA256.fullmatch(str(x or "")) for x in
-                                 (effect_sha256, ledger_sha256, policy_digest, packet_sha256,
+                                 (effect_sha256, policy_digest, packet_sha256,
                                   expected_previous_packet_sha256))):
         raise ValueError("supplement reservation requires stable identity and valid SHA-256 values")
     with _ledger_lock(run) as authority:
-        if _sha(run / "ledger.jsonl") != ledger_sha256:
+        if ledger_sha256 is not None and _sha(run / "ledger.jsonl") != ledger_sha256:
             raise ValueError("ledger changed before supplement reservation")
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
         if (not reservation or not _ledger_prefix_ok(run, reservation)
+                or (ledger_sha256 is None and not reservation.get("task_digest"))
                 or reservation.get("policy_digest") != policy_digest
                 or reservation.get("generation", 0) != authority.get("generation", 0)
                 or reservation.get("state") not in {"reserved", "send_uncertain"}):
@@ -1507,7 +1571,7 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
                 "note": "abandoned is not a receipt: the attempt is never resent and none of its results is adopted"}
 
 
-def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: str | None = None) -> dict:
+def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: str | None = None, artifact: Path | None = None) -> dict:
     """Settle a reserved effect; send uncertainty remains blocking until a receipt reconciles it.
 
     recorded / finished_unrecorded require a receipt and every supplement attempt already terminal; this never
@@ -1536,6 +1600,10 @@ def settle_dispatch(run: Path, *, dispatch_id: str, state: str, receipt_sha256: 
             if state == "recorded" and (reservation.get("transport_integrity") == "failed"
                                         or any(e.get("transport_integrity") == "failed" for e in effects)):
                 raise ValueError("a supplement failed transport integrity; the seat cannot be recorded")
+        if artifact is not None:
+            if not reservation.get("task_digest") or _sha(artifact) != receipt_sha256:
+                raise ValueError("回程原件識別不符")
+            reservation["artifact"] = artifact.name
         reservation.update(state=state, settled_at=_now(), receipt_sha256=receipt_sha256)
         if state == "recorded":
             for effect in effects:

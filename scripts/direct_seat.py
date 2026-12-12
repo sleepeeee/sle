@@ -77,12 +77,13 @@ def _round_gate(a, project: Path) -> list:
     if a.stage not in ROUND_PHASE:
         return []
     import sle_policy
-    unit = a.run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")  # 同一 run 多題各自計輪時用 --unit 分開
+    unit = getattr(a, "task_id", a.run.name) + (f"/{a.unit}" if getattr(a, "unit", None) else "")  # 同一 run 多題各自計輪時用 --unit 分開
     admitted: list = []
     # 宿主子代理每個獨立 context 是一個席位：輪數帳按「profile:agent_id」計，N=3 時三個獨立子代理才湊得滿；同一 context 重試仍受上限
     seat_key = f"{a.profile}:{a.agent_id.strip()}" if PROFILES[a.profile]["type"] == "host" and (getattr(a, "agent_id", "") or "").strip() else a.profile
     resolved: dict = {}
-    why = sle_policy.check_round_budget(sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage],
+    policy = sle_policy.resolve(project, run_id=a.run.name if hasattr(a, "task_id") else None)["policy"]
+    why = sle_policy.check_round_budget(policy, project, ROUND_PHASE[a.stage],
                                         unit, getattr(a, "round", None), seat_key, {"drift": "drift_hunt"}.get(a.kind, a.kind),
                                         admitted=admitted, resolved=resolved)
     if why:
@@ -122,6 +123,25 @@ def _void(project: Path, ids) -> None:
 
 def _start(a) -> tuple[Path, list, dict]:
     project = a.cwd.resolve()
+    if a.run.resolve().parent != project / ".rsx" / "run":
+        raise SystemExit("研究目錄不屬於指定專案")
+    if not (a.run / "ledger.jsonl").exists():
+        ctx = ledger.trust_context(a.run)
+        prior = []
+        with ledger._ledger_lock(a.run, allow_closing=True) as authority:
+            for reservation in authority["reservations"].values():
+                if not reservation.get("artifact"):
+                    continue
+                path = project / ".rsx/run/council/direct-seat" / Path(reservation["artifact"]).name
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != reservation["receipt_sha256"]:
+                    raise SystemExit("已收回的席位原件變更，請核實後再續作")
+                item = json.loads(raw)
+                if ledger._sha(Path(item["report"])) != item["report_sha256"]:
+                    raise SystemExit("席位報告已改變，無法核對曝光與派發版本")
+                prior.append({**item, "event": "direct-seat", "event_id": item["source_event_id"]})  # 只為重用曝光核對與排序，不建立帳本事件
+        a.task_id = ctx["task_id"]
+        return project, prior, ctx
     led = ledger._ledger(a.run)
     start = next((r for r in led if r["event"] == "start" and r.get("ledger_schema") == ledger.LEDGER_V2), None)
     if not start:
@@ -140,6 +160,10 @@ def _parents(led: list, start: dict, a) -> list:
     """閘門（_v2_stage_gate）要求的因果 parent：design＝start；conclusion＝freeze；close＝freeze＋全部 conclusion review。"""
     if a.kind not in STAGE_KIND[a.stage]:
         raise SystemExit(f"stage={a.stage} 只收 kind={STAGE_KIND[a.stage]}")
+    if start.get("governance") == "trust":
+        if a.stage == "closure":
+            raise SystemExit("Trust 不建立機械關閉收據")
+        return []
     if a.stage in {"design", "closure"}:
         return [start["event_id"]]
     freezes = [r for r in led if r["event"] == "freeze" and r.get("ledger_schema") == ledger.LEDGER_V2]
@@ -311,7 +335,7 @@ def _drift_inventory(project: Path, kind: str, files: dict) -> str | None:
 
 
 def _check_initial_input_versions(start: dict, manifest: dict) -> None:
-    if problem := ledger._v2_initial_input_problem(start, manifest):
+    if start.get("governance") != "trust" and (problem := ledger._v2_initial_input_problem(start, manifest)):
         raise SystemExit(problem)
 
 
@@ -334,7 +358,7 @@ def _reserve_dispatch(run: Path, start: dict, dispatch_id: str, packet: dict, *,
     return ledger.reserve_dispatch(run, dispatch_id=dispatch_id,
                                    ledger_sha256=anchor["sha256"] if anchor else ledger._sha(run / "ledger.jsonl"),
                                    ledger_lines=anchor["lines"] if anchor else None,
-                                   operation=operation, pause_check=pause_check,
+                                   operation=operation, pause_check=pause_check, task_digest=start.get("task_digest"),
                                    policy_digest=start["policy_digest"],
                                    packet_sha256=ledger._seat_packet_digest(packet))
 
@@ -346,6 +370,7 @@ def _require_reservation(run: Path, start: dict, dispatch_id: str, packet: dict)
     with ledger._ledger_lock(run) as authority:
         reservation = authority.get("reservations", {}).get(dispatch_id)
         if (not reservation or reservation.get("state") not in {"reserved", "send_uncertain", "recorded"}
+                or (start.get("governance") == "trust" and reservation.get("state") != "send_uncertain")
                 or not ledger._ledger_prefix_ok(run, reservation)
                 or reservation.get("policy_digest") != start.get("policy_digest")
                 or reservation.get("packet_sha256") != digest):
@@ -377,7 +402,7 @@ def _require_registered_backend(project: Path, name: str) -> None:
     if PROFILES[name]["type"] != "agent":
         return
     import sle_policy
-    if name not in sle_policy.resolve(str(project))["policy"]["council"]["fallback"]["custom_backends"]:
+    if name not in sle_policy.resolve(str(project), active=True)["policy"]["council"]["fallback"]["custom_backends"]:
         raise SystemExit(f"{name} 是使用者自備後端，未列在 council.fallback.custom_backends：此環境沒有配置它，不探測、不呼叫")
 
 
@@ -385,10 +410,10 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
     _require_registered_backend(project, a.profile)  # 探測與呼叫前都先看現行政策：撤銷登記立即生效，舊 admission 也不能繞過
-    problems = ledger._v2_admission_problems(run, start)
-    problems.extend(ledger._v2_initial_evidence_problems(run, start))
+    trust = start.get("governance") == "trust"
+    problems = [] if trust else ledger._v2_admission_problems(run, start) + ledger._v2_initial_evidence_problems(run, start)
     profile = PROFILES[a.profile]
-    if (profile["source"], profile["family"]) not in ledger._admission_quals(run, start):
+    if not trust and (profile["source"], profile["family"]) not in ledger._admission_quals(run, start):
         problems.append(f"{a.profile} 不在本 run 的 admission 合格清單")
     if profile["type"] == "web":
         import sle_policy
@@ -404,7 +429,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if problems:
         raise SystemExit("；".join(problems))
     parents = _parents(led, start, a)
-    if a.stage == "close":
+    if not trust and a.stage == "close":
         freeze = next(row for row in led if row["event"] == "freeze")
         reviews = [row for row in led if row.get("stage") == "conclusion" and row.get("kind") == "review"]
         eligible = [row for row in reviews if not ledger._v2_seat_problems(
@@ -434,20 +459,21 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     host = ledger._research_host(start)
     if host:
         import sle_policy
-        if a.stage == "design" and a.kind == "muse":
+        if not trust and a.stage == "design" and a.kind == "muse":
             if problem := ledger._muse_problem(start, manifest, led):
                 raise SystemExit(problem)
         if profile["type"] != "web":
             rows = [r for r in led if r.get("event") == "direct-seat" and r.get("stage") == a.stage
                     and r.get("kind") == a.kind and r.get("evidence_manifest") == manifest]
             import research_cli
-            admitted = {source[:-4] for source, _ in ledger._admission_quals(run, start) if source.endswith("-cli")}
+            admitted = (set(sle_policy.CLI_PROVIDERS) if trust else
+                        {source[:-4] for source, _ in ledger._admission_quals(run, start) if source.endswith("-cli")})
             capped, resolved = set(), {}
             if a.stage in ROUND_PHASE:
-                unit = run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")
+                unit = getattr(a, "task_id", run.name) + (f"/{a.unit}" if getattr(a, "unit", None) else "")
                 for arm in admitted:
                     denial = sle_policy.check_round_budget(
-                        sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage], unit,
+                        sle_policy.resolve(project, run_id=start["run_id"])["policy"], project, ROUND_PHASE[a.stage], unit,
                         getattr(a, "round", None), arm + "-cli", "drift_hunt" if a.kind == "drift" else a.kind,
                         check_only=True, resolved=resolved)
                     if denial:
@@ -457,7 +483,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
             round_key = [getattr(a, "unit", None), resolved.get("round")]
             context["research_round"] = round_key
             order = sle_policy.research_order(str(project), start["run_id"], host, a.kind, rows,
-                                              ledger._led_seats(led), admitted=admitted,
+                                              start["required_seats"] if trust else ledger._led_seats(led), admitted=admitted,
                                               rejected=research_cli.rejected_returns(run, a.stage, a.kind, manifest, round_key) if capped else {}, capped=capped)
             if order.get("policy_digest") != start["policy_digest"]:
                 raise SystemExit("研究派席與起帳政策不符")
@@ -501,6 +527,8 @@ def _sealed_text(snapshots: list[dict]) -> str:
 
 
 def _ledger_anchor(run: Path) -> dict:
+    if not (run / "ledger.jsonl").exists():
+        return {"task_digest": ledger.trust_context(run)["task_digest"], "sha256": None, "lines": None}
     raw = (run / "ledger.jsonl").read_bytes()
     return {"sha256": hashlib.sha256(raw).hexdigest(), "lines": len(raw.splitlines(keepends=True))}
 
@@ -515,10 +543,13 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
     reservation = None
+    if start.get("governance") == "trust":
+        anchor["operation"] = [start["run_id"], getattr(a, "unit", None), a.stage, a.kind, getattr(a, "round", None) or 1, a.profile]
     if PROFILES[a.profile]["type"] == "host":
         _verify_snapshots(a.run, a._evidence_snapshots)
         reservation = _reserve_dispatch(a.run, start, a.dispatch_id,
-                                       _reservation_packet(manifest, a._evidence_snapshots))
+                                       _reservation_packet(manifest, a._evidence_snapshots), anchor=anchor,
+                                       operation=anchor.get("operation"), pause_check=lambda: _hard_pause(project, start, a.kind))
     return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
             "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
             "evidence_manifest": manifest, "evidence_objects": a._evidence_snapshots,
@@ -549,6 +580,8 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     stage = result["policy_stage"]
     _verify_snapshots(a.run, a._evidence_snapshots)
     admitted = _round_gate(a, a.cwd.resolve()) or []  # 驗證都過、呼叫 provider 前才記 admission（與 run 一致）；閘門回填 a.round，args 在此之後組
+    if result["ledger_anchor"].get("operation"):
+        result["ledger_anchor"]["operation"][4] = getattr(a, "round", None) or 1
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
             "--change", a.run.name, *(("--round", str(a.round)) if getattr(a, "round", None) is not None else ()),
@@ -625,12 +658,22 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "notes": {**notes, "exposed_reports": exposed},
         **({"formal_return": formal_return} if formal_return is not None else {}),  # Web: the return the provider accepted, recorded at collect
     }
+    trust = start.get("governance") == "trust"
+    if trust:
+        artifact.pop("causation_ids")
+        _require_reservation(a.run, start, dispatch_id, artifact)
+        artifact.update(governance="trust", task_digest=start["task_digest"],
+                        authorization={"status": "requires_review", "basis": "收回原件，另核對完成時許可與適用性"})
     payload = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
     path = seat_dir / f"{source_event_id}.{a.kind}.{digest[:16]}.json"
     # same-directory temp -> verified -> atomic create-only; a half-written leftover of the old direct write is replaced (audited)
     if not ledger._publish_replacing_torn(path, payload, seat_dir / "replaced-torn-artifacts.jsonl", ledger._unparseable_json_object):
         raise SystemExit(f"既有席位憑據無法核對：{path}")
+    if trust:
+        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="recorded", receipt_sha256=digest, artifact=path)
+        return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
+                "governance": "trust", "next": "核對原始回程、獨立性、當時許可及證據，將處置寫入工作紀錄；收回不代表科研通過"}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -670,8 +713,10 @@ def admit(a, probe=_probe) -> dict:
         if sle_policy.lock_path(str(a.cwd), a.run_id).is_file():  # 鎖在但無效：拒絕，不退回現行政策
             raise SystemExit(f"本輪政策鎖存在但無效，不寫 admission：{exc}")
         res = sle_policy.resolve(str(a.cwd))
+    if res["policy"]["governance"]["mode"] == "trust":
+        raise SystemExit("Trust 研究直接使用原任務鎖，不建立 Guarded admission")
     backends = res["policy"]["council"]["fallback"]["custom_backends"]
-    current = sle_policy.resolve(str(a.cwd))["policy"]["council"]["fallback"]["custom_backends"]
+    current = sle_policy.resolve(str(a.cwd), active=True)["policy"]["council"]["fallback"]["custom_backends"]
     backends = [b for b in backends if b in current]  # 鎖有、但使用者之後撤銷登記的也不用
     host = getattr(a, "host", None)
     for name in a.profile:
@@ -759,7 +804,7 @@ def run(a, agent=_run_agent) -> dict:
                 return sle_policy.dispatch_permission(locked["policy"], profile["arm"],
                                                       "drift_hunt" if a.kind == "drift" else a.kind,
                                                       cwd=project, run_id=start["run_id"])
-            if a.profile not in sle_policy.fallback_ladder(sle_policy.resolve(project)["policy"]):
+            if a.profile not in sle_policy.fallback_ladder(sle_policy.resolve(project, active=True)["policy"]):
                 raise SystemExit("學校備援已停用或撤回降級授權")
 
     admitted = _round_gate(a, project) or []  # 驗證都過、預約前才記 admission：打錯參數、預約失敗不佔額度
@@ -772,6 +817,14 @@ def run(a, agent=_run_agent) -> dict:
         _void(project, admitted)  # 還沒呼叫子代理
         raise
     import research_cli
+    # 認領落盤可能耗時，將這段期間的新撤權也排除。此處尚未交給外部程序。
+    try:
+        if why := check_send():
+            raise SystemExit(why)
+    except (SystemExit, sle_policy.PolicyError, OSError):
+        ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="not_sent")
+        _void(project, admitted)
+        raise
     try:
         obj = (research_cli.invoke(profile["arm"], prompt, project, start, a) if profile["type"] == "cli"
                else agent(prompt, a.timeout_s, project))
