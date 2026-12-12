@@ -1,14 +1,14 @@
 # v2 帳：direct seat 流程與信任邊界
 
-v2 帳（`check_goal_ledger.py start --ledger-schema v2`）透過 Direct Seat 登記外部 CLI、宿主子代理、使用者登記的自備後端和 Web 席。先看下方「研究派席順序」。已知額度耗盡的來源不必重派。
+僅供 Guarded v2。派發前先核對 [研究派席順序與原件](research-seats.md)。本檔補充帳本的起帳、登記、恢復與驗證，不作為 Trust 的前置條件。
 
 ## 流程
 
 工具路徑從本文件所在的外掛副本解析。Windows 可執行 `powershell.exe -File <外掛>/scripts/research_run.ps1 direct-seat|ledger|wait|policy ...`，已安裝 PowerShell 7 也可用 `pwsh -File`。啟動器使用原生 Python 並保留專案目錄。其他 shell 用 `python3 <外掛>/scripts/<工具>.py`。
 
-1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --host <codex|claude|agy> --profile <宿主子代理 profile> [--profile <其他來源> …]`。用實際主持者和本輪政策鎖，列齊可用的非自審 CLI、宿主子代理、獲准的 Web 與已登記備援。起帳前核對 qualified 清單，將產物交給 `start --admission-artifact`。非推論探測只確認候選資格。舊帳不補簽、不增列新來源。
-2. 外部 CLI 或學校備援用 `direct_seat.py run --cwd … --run <帳本目錄> --profile <claude-cli|codex-cli|gemini-cli|school-agent> --kind muse|review|drift --stage design|conclusion|close --round N --prompt-file P --evidence F…`。用本關實際輪號。工具派發獨立唯讀進程，從回程解析結構化 findings。Claude 由本次原生初始化事件核對模型與 session。Codex 和 gemini 臂核對受控程序指定模型及獨立派發 ID，沒有模型服務端的 session 證明。一般 CLI 文字回覆、手填模型名或單獨的 council log 都不足以計席。宿主子代理另走下方 `from-host-agent`。
-3. Web 回程：`direct_seat.py from-log --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --report <回程原文> --evidence F…`。派發時要帶 `--policy-run-id <帳本 run-id>`；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
+1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --host <codex|claude|agy> --profile <宿主子代理 profile> [--profile <其他來源> …]`。用實際主持者和本輪政策鎖，列齊可用的非自審 CLI、宿主子代理、獲准的 Web 與已登記備援。非推論探測只確認候選資格。核對 qualified 清單，再用 `check_goal_ledger.py start --cwd <專案根> --run <專案根>/.rsx/run/R --ledger-schema v2 --run-id R --project-id <專案根絕對路徑> --contract-floor-digest <核准底線摘要> --policy-digest D --initial-evidence <原始證據檔…> --admission-artifact <本批憑據>`。舊帳不補簽、不增列新來源。
+2. 外部 CLI 或學校備援用 `direct_seat.py run --cwd … --run <帳本目錄> --profile <本輪允許的外部 CLI profile 或 school-agent> --kind muse|review|drift --stage design|conclusion|close --round N --prompt-file P --evidence F…`。用本關實際輪號。工具派發獨立唯讀進程，從回程解析結構化 findings。Claude 由本次原生初始化事件核對模型與 session。Codex 和 gemini 臂核對受控程序指定模型及獨立派發 ID，沒有模型服務端的 session 證明。一般 CLI 文字回覆、手填模型名或單獨的 council log 都不足以計席。宿主子代理另走下方 `from-host-agent`。
+3. Web 回程：`direct_seat.py from-log --cwd … --run … --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --stage … --report <回程原文> --evidence F…`。派發由 `web-dispatch` 依 `--run` 綁定原政策識別；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
 4. `check_goal_ledger.py record-seat --run <帳本目錄> --artifact <路徑>` 登記。第二關（stage=conclusion，只收 review）與第三關（stage=close，只收 drift）的因果 parent 由產生端依帳本的 freeze／conclusion 事件自動帶上。
 
 派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。新 v2 run 要求 `cas-v1`；preflight 回傳 `dispatch_id`、`context_file`、`transport_evidence` 與內容 SHA-256 定址物件。宿主自行派席時必須逐 byte 使用這些路徑，並把同一 `dispatch_id` 傳給 `from-host-agent`；直接使用可變原路徑的舊式派法，不得補造歷史快照或登記成合格席。外部 CLI 和學校席的 `run` 自動預檢；網頁席的 `web-dispatch` 沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
@@ -26,11 +26,11 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）透過 Direct Seat �
 
 後續 route 須經 `successor-admit --closure … --dependency-manifest … --route-id … --authorization-artifact … --review-artifact <seat.json>（重複 N 次，N＝前批帳本鎖定的席數，各自獨立 context） --cwd …`。依賴前批或依賴未知時不放行；獨立 route 仍須有當前授權、append-only manifest extension、可驗證 evidence 及符合帳本席數（N）、符合目前 Policy 的盲審 runtime artifact。successor 起帳沿用同一 `--goal-id` 與原始計時/累計事件。legacy run 或缺少已釘選 dependency manifest 時，不接受呼叫端自行宣稱獨立。
 
-`freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **N 個合格的獨立席位**（N＝帳本鎖定的席數，見 ledger-ops「席位數」；舊帳本 2。以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。依研究派席順序補足。只有一種資源的使用者用多個獨立 context 的宿主子代理，照實標同源。
+`freeze` 前以帳本鎖定 N 核實設計關每個動作的合格獨立席數。`seat_id` 可相同，`context_id` 必須不同。缺席先補，未處置的阻擋項不得放行。
 
-**異質是標示，不是硬閘門**（使用者取捨：不因湊不出異質就把研究擋死）：各席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。硬擋同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據變更或缺失、席位回程時授權或資源失效、撤銷、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
+`check` 和 `freeze` 列每關的多樣性與各席家族，結果區塊照寫。額外核對登記表、admission 清單與 source／run 綁定。
 
-席位的 `expires_at` 與 `fresh_until` 按該席回程時間核對。合法回程後即使等待超過觀測有效期，原席仍依報告、證據雜湊與因果順序核驗。新的派發依當下的資源與派發政策，後續研究操作另查當前授權。起帳只鎖不變的證據。`status.md`、索引、Council 日誌等工作中的正本需先擷取有來源的定版副本，日常指標更新不應牽動席位證據。
+起帳憑據只依起帳時刻核實；席位資格依 [回程完成時點](research-seats.md) 核實。新派發查現時資源與許可。起帳只鎖不變證據，`status.md`、索引與 Council 日誌等日常更新檔先取有來源的定版副本。
 
 舊帳起點已鎖工作中的正本時，可將該時版本逐位元組存成 `.rsx/evidence/initial-snapshots/<原 SHA-256><原副檔名>` 並記錄來源。起帳核驗僅承認與原帳完全相同的檔案。需要引用該版本的派發應直接附定版副本，原始帳本與現況檔保留。派發、回程、既有憑據登記與查帳都會比對起帳已鎖的同一路徑版本。
 
@@ -54,24 +54,18 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）透過 Direct Seat �
 
 ## 研究派席順序
 
-新帳依 `sle_policy.research_order` 核對研究派發。先套用授權、政策與資格限制。Web 仍依 `dispatch-plan` 獨立執行，必要 Web 席不得拿別席頂替。
-
-1. 先用可派的其他 CLI（`claude-cli`、`codex-cli`、`gemini-cli`）。排除主持者自己的 CLI。AGY 主持時排除的是 `gemini` 臂。Claude 無非推論額度探針，依政策以派發查明，不可把「未知」當成額度耗盡。
-2. 尚缺席次再用主持者的獨立子代理（`claude-subagent`、`codex-subagent` 或 `agy-subagent`）。例如 Codex 主持、gemini 臂關閉且需兩席時，先派原生 `claude-cli`，再由 `codex-subagent` 補足。
-3. 只有本版已登記席數不足、政策允許補位、優先 CLI 皆已用完或確定不能派、宿主子代理有有效不可用收據，且 `school-agent` 已列入 `council.fallback.custom_backends` 與本帳 admission，才可用學校席。能力未知先按 [council.md](../../about/references/council.md) 執行 `HOST_TOOL_PROBE`。學校的 `cc-sh` 使用 Claude Code 介面，模型家族按 `edu-main` 記錄。
+順序與故障補位以 [共用研究派席規則](research-seats.md) 為準。v2 另要求 `school-agent` 及各來源均有本帳已核准的 admission 資格。
 
 ### 宿主子代理回程
 
-- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --profile claude-subagent --kind … --stage … --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --agent-type <派子代理時用的型別，例如 verifier> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。`--agent-type` 為空、`fork`，或在 `scripts/kb_index.py` 的 `WORK_AGENTS`（會注入知識的工作代理）內，就拒絕登記：審查席必須是全新 context 的評估型代理。型別是主代理自報，程式證明不了子代理沒有繼承父對話，這道檢查只攔誤派、不防偽造。
+- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --cwd … --run … --profile <宿主 profile> --dispatch-id ID --kind … --stage … --round N --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --agent-type <派子代理時用的型別，例如 verifier> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。`--agent-type` 為空、`fork`，或在 `scripts/kb_index.py` 的 `WORK_AGENTS`（會注入知識的工作代理）內，就拒絕登記：審查席必須是全新 context 的評估型代理。型別是主代理自報，程式證明不了子代理沒有繼承父對話，這道檢查只攔誤派、不防偽造。
 - **attestation 較弱**：沒有外部進程可核 model／session，artifact 與 Council 列都標 `host-reported`（`notes.attestation` 寫明可信度低於學校代理）；context_id 用 Agent 工具回報的 agent id。
-- **異質看家族，不看有沒有 context 獨立**：宿主子代理 family 隨宿主（Claude→claude、Codex→openai、Antigravity→gemini）。想要異質：Codex 宿主的子代理配 Gemini Web、Claude 宿主的子代理配 ChatGPT 或 Gemini Web。配成同源（例如 Codex 子代理＋ChatGPT Web）也放行，但會標「同源」。
-- 驗收（模擬，用真實的 freeze／三關 gate／final-check／check）：claude 子代理＋Gemini Web、claude 子代理＋ChatGPT Web 完整生命週期 LEDGER PASS 且標異質；兩個 claude 子代理完整生命週期 PASS 且標同源；同 context 的兩席被擋。
 
 ## 席位實務規則
 
 ### 故障恢復入口
 
-Direct Seat admission 與 v2 Ledger 是資格、盲審、因果與完整性的唯一裁決者。開工、壓縮或中斷後用 `research_run.ps1 recovery resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>` 重建狀態；多個鎖可重複傳 `--policy-run-id`，舊 `--run-id` 僅在兩者相同時相容。單一 event 可用 `sle_recovery.py plan --cwd <project> --event-id <event_id> --run-id <policy_run_id> --host <host>`。沒有宿主入口時用 `sle_recovery.py resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>`。event_plans[] 是局部路線，actions[] 是候選步驟，closure_receipt 只關閉所列 event。UNKNOWN 表示未核對，HARD_BLOCKED 只停受影響範圍；兩者都不能推論整個 Goal 無路。`hard_pauses[]` 優先停止受影響範圍。Recovery 不判科研目標相依性，也不自動派席或執行 action。Web dispatch 用 `sle_recovery.py watch --cwd <project> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <seconds> --run-id <policy_run_id>` 做有期限 status-only 探測，不用 CLI waiter。唯讀 `check_goal_ledger.py gap-plan --run <run> --cwd <project>` 的 `closure: UNKNOWN` 表示資格或能力未核對；依 Policy/Direct Seat 查證。INVALID 不計席，補位必須重新通過既有 Policy、admission 與 Ledger gate。v2 start 錨定 admission artifact 與 SHA 後不得改寫、補簽或重算；外部 action 先記 intent、再以綁定 receipt 對帳，未明結果不得重播。
+Guarded v2 以 Direct Seat admission 與帳本核驗資格、盲審、因果與完整性。開工、壓縮或中斷後用 `research_run.ps1 recovery resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>` 重建狀態；多個鎖可重複傳 `--policy-run-id`，舊 `--run-id` 僅在兩者相同時相容。單一 event 可用 `sle_recovery.py plan --cwd <project> --event-id <event_id> --run-id <policy_run_id> --host <host>`。沒有宿主入口時用 `sle_recovery.py resume --cwd <project> --ledger-run <run> --policy-run-id <id> --host <host>`。event_plans[] 是局部路線，actions[] 是候選步驟，closure_receipt 只關閉所列 event。UNKNOWN 表示未核對，HARD_BLOCKED 只停受影響範圍；兩者都不能推論整個 Goal 無路。`hard_pauses[]` 優先停止受影響範圍。Recovery 不判科研目標相依性，也不自動派席或執行 action。Web dispatch 用 `sle_recovery.py watch --cwd <project> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <seconds> --run-id <policy_run_id>` 做有期限 status-only 探測，不用 CLI waiter。唯讀 `check_goal_ledger.py gap-plan --run <run> --cwd <project>` 的 `closure: UNKNOWN` 表示資格或能力未核對；依 Policy/Direct Seat 查證。INVALID 不計席，補位必須重新通過既有 Policy、admission 與 Ledger gate。v2 start 錨定 admission artifact 與 SHA 後不得改寫、補簽或重算；外部 action 先記 intent、再以綁定 receipt 對帳，未明結果不得重播。
 
 - **非盲審的席位在登記門口就拒絕**（`record-seat` 零寫入）。帳本只增不改，寫進一張非盲審的席位，它的硬問題會永遠毒死整個 run。補救是重派一席沒看過他席結果的審查。
 - **drift 席的 `scope` 要用對**：觀察與風格意見不要放進 findings；標 `current-change` 且查證為真的會被機械規則當成阻擋項。派給席位的 prompt 要寫明。

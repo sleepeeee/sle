@@ -6,7 +6,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 # sle / exp — 實驗記錄
 
-跑實驗像記帳：一個實驗一張卡，失敗的也留著，事後能誠實回頭查。工具型技能，不參與 ship 收尾守門；change 內（`/sle:ship` 遇到含訓練、評估、數值實驗的 task）與 ad-hoc 獨立呼叫（卡上 `change: ad-hoc`）共用這個入口。
+一個實驗一張卡，保留失敗與中止。可由 `/sle:ship` 的實驗任務或獨立呼叫進入，後者填 `change: ad-hoc`。研究 Goal 的三關及結果資格依 [研究執行](../research-run/SKILL.md)，實驗卡的 `mode` 只指研究類型，不切換治理或增加授權。
 
 > `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
 
@@ -14,7 +14,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 ## 原則
 
-1. **一實驗一卡，永不刪。** 放棄的實驗標 `status: aborted`，不刪檔；卡就是帳，失敗的才最需要留。
+1. **永不刪卡。** 放棄的實驗標 `status: aborted`。
 2. **先想、先寫，再跑。** 開卡前過設計站；確認型（confirmatory）實驗把「怎樣算贏」寫成 prereg 並 commit 後才開跑，不然結果出來再定標準就不是確認。
 3. **全部 run 都記（runs 全記）。** 只記好看的 seed 等於造假；沒答到問題的 run 也記，標「無效：原因」。
 4. **沒讀到產物不准寫結果。** 背景任務送出不等於成功，讀了 `results/` 才收卡；要寫「全程無 OOM／NaN」這類否定，先對整個 log 搜過、記下搜了什麼與命中幾筆，沒搜就寫「尾段未見、未全檔查證」。
@@ -35,10 +35,10 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 開卡前回答六問，並載入 `sle:rigor`，寫出這個設計要排除的競爭解釋：
 
-① 要回答什麼（一句、可偽證）② 變因（改什麼、量什麼、固定什麼）③ 對照（跟誰比）④ n（幾個 seed；n<3 只當線索）⑤ 混淆（切分、洩漏）⑥ 可行性（看不看得見、資源預算，見第 3 步「可偵測性」）
+① 可偽證的問題 ② 變因與量測 ③ 對照 ④ 獨立樣本 n 與重複 seed 分列，n<3 只當線索 ⑤ 混淆、切分與洩漏 ⑥ 可行性、可偵測性與資源預算。
 
 - **`mode: exploratory`**：①② 必答即可開跑，其餘有想到就填。
-- **`mode: confirmatory`**：六問全答才開卡；缺任一項就明示降級成 exploratory（對話中說缺哪欄，補齊可升格），不默默降、也不強制中斷詢問；所屬 change 的 `tasks.md` 有「已知風險」段時只能開 exploratory。
+- **`mode: confirmatory`**：六問全答才開卡；缺任一項就明示降級成 exploratory（對話中說缺哪欄，僅限未看結果且跑前補齊才能改列確認型），不默默降、也不強制中斷詢問；所屬 change 的 `tasks.md` 有「已知風險」段時只能開 exploratory。
 - prereg 三欄（`primary_metric`、`success_threshold`、`stop_rule`）是問①③的結論落檔；`primary_metric` 要與同資料夾 `config.yaml` 一致。`success_threshold` 也寫明哪種結果算推翻、哪種算無定論；怎樣都會成功的設計沒有機會失敗，不能標 confirmatory。
 - 問③基線：新 `primary_metric` 的第一張非 baseline 確認性卡之前，要有同 metric 且 `baseline: true`、`status: done` 的卡（至少 majority-class 或 random 這種基本對照）；沒有就標明「未與基線比較」。涉及機制或因果宣稱的確認性卡另設負控制（走相同流程、只在目標機制那步不啟動），baseline 不算負控制。
 - 問④ n：宣稱顯著之前，先算該檢定在此 n 下的最小可能 p 值；成對 Wilcoxon 在 n≤5 不得宣稱雙尾顯著，改報兩組原始點列與逐 seed 成對差值（表與驗證指令在 stats.md）。
@@ -80,12 +80,12 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 ### 背景長跑
 
-- **log 是這張卡日後唯一可稽的現場。** 發出訓練指令時（不是改別人的腳本）順手包一層：開頭印一次執行身分（哪張卡、`repro.code_commit`、本次 seed、與 baseline 的關鍵參數差異），結尾印一行可 grep 的最終指標（如 `RESULT primary_metric=0.8123 seed=3 epochs=40`），預估超過十分鐘的另加週期性軌跡行。沒有結構化結果行就照樣從 log 讀出結果、記全 runs，不要使用者重跑，觀察欄註明「本次無結構化結果行」。
-- 短實驗（約 10 分鐘內）在當前回合同步等完。長訓練用背景 Bash 發出，指令重導向 `> results/train.log 2>&1`，卡標 `status: running`，然後結束當前回合、釋放控制權，不阻塞乾等。
+- 在授權的執行端保存 log，開頭印一次卡號、`repro.code_commit`、seed 與 baseline 參數差異，結尾印可查的指標（如 `RESULT primary_metric=0.8123 seed=3 epochs=40`）。估計超過十分鐘另加週期性軌跡。缺結構化結果行就在觀察欄註明，從原始 log 補記全 runs，不要求重跑。
+- 短實驗（約 10 分鐘內）依宿主規則等完成。長跑用背景任務，保存 `results/train.log`、工作識別與 `status: running`。設定完成通知或監控後釋放控制權，不阻塞乾等。
 - 完成通知到達後，讀結構化結果加 log 尾段（不全文讀入大 log）再收卡（原則 4）。
-- 觸發起跑單的長跑：釋放控制權前先排叫醒（宿主的排程工具，要跨 session 就用持久排程）或指定監控腳本，記在卡觀察欄；每次檢查照起跑單第 5 題，碰到停損就呼叫異質雙臂裁決（難度依 `skills/about/references/council.md`「選難度」判定後帶 `--difficulty`）並附原始輸出原文；超出授權的取捨照 [autonomy.md](../about/references/autonomy.md)（改停損、改門檻或延後停損要使用者新授權），不自行擴權。雲端或遠端計算改記工作編號，恢復時用它查狀態，MUST NOT 重送。
-- **沒答到不算收卡。** 跑掛、指標沒記到、實際跑的不是卡上那個實驗（變體沒生效、只跑子集、換了資料），這次什麼都沒答到：卡維持 `running`，`runs` 記一筆「無效：原因」，修好重跑；反覆修不好就停下把失敗攤給使用者。
-- session 中斷後，新 session 見 `status: running` 卡而背景任務已不在，讀 `results/` 判定：有完整產物就收卡，沒答到就照上一條處理。下次任何 sle 流程接觸實驗目錄時順手做，不設自動時限。
+- 觸發起跑單的長跑：釋放控制權前先排叫醒（宿主的排程工具，要跨 session 就用持久排程）或指定監控腳本，記在卡觀察欄；每次檢查照起跑單第 5 題，碰到停損就呼叫異質雙臂裁決（難度依 `skills/about/references/council.md`「選難度」判定後帶 `--difficulty`）並附原始輸出原文；超出授權的取捨照 [autonomy.md](../about/references/autonomy.md)（改停損、改門檻或延後停損要使用者新授權），不自行擴權。恢復時以原工作識別查狀態，未決或送達未知不可重送。
+- 工作確認結束但未回答原問題，如執行失敗、漏記指標、變體沒生效或誤用資料，維持 `running`，`runs` 記「無效」及原因。確認無在途工作且仍有授權與預算才修正重跑，保留失敗證據。
+- 後續流程遇到 `running` 卡，先查原工作與 `results/`。確認已結束且產物完整才收卡，未答到依上一條處理，不設自動時限。
 - 實驗的同一檢驗連兩次失敗、假設可能本身就錯：照 [ship](../ship/SKILL.md) 第 1 步「FAIL→PAUSE」；MUST NOT 改測試或判準讓結果變綠（程式 bug 的三次門檻在 `/sle:debug`，實驗卡優先走本條）。
 
 ## 4. 收卡
@@ -93,14 +93,13 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 - **runs 全記**：`runs` 長度不得少於 `repro.seeds`，不得只記好看的子集。
 - **結果報告**：mean±std 加 confidence 標籤——n<3 `tentative`、3≤n<5 `low`、n≥5 `standard`（DRL 類從嚴，n≥10）。同一份產出的 std 用同一個 `ddof` 並在卡上註明，預設 `ddof=1`。
 - **誠實記錄**：失敗與異常照寫觀察欄，不憑直覺調參；引用新公式或量化 claim 要回第一手來源並主動列反例。
-- **讀卡不讀大檔**：主代理讀卡本體的結論，不讀 `results/` 原始大檔；要稽核曲線或 checkpoint，checkout 對應 `repro.code_commit` 重跑，卡只記統計摘要。
+- **抽核原件。** 卡片只記摘要。用可重現的查詢或統計核對 `results/` 與原始輸出，不將大檔全文載入。需重現時依 `repro.code_commit` 在授權範圍內隔離重跑，保留原始證據。
 - **保留測試**：確認型涉及反覆調參或搜尋時，dev 評估可反覆看，保留測試只在最終宣告勝出時用一次，不當搜尋訊號；dev 好、保留測試沒過是過擬合，照實記錄，不重跑到過關（細節見 stats.md）。
 - **假設不回頭改**：MUST NOT 事後把假設改寫成更容易成立的說法來宣稱通過；要驗實質不同的假設就開新卡。
 - **卡凍結**（本條是唯一正本，`templates/exp.md` 規則 1 指回這裡，兩處不得各列一份）：`status` 轉 `done`／`failed`／`aborted` 後，`prereg`、`config.yaml`、結果欄（`runs`／結果表／觀察）MUST NOT 再改（「## 事前判別對照」不在凍結欄位，它的事前性靠看結果前 commit 固定）；要試新變體開新卡。被回答前（含先導重評後改參數續跑）不受此限；`integrated_in` 回寫、`supports_findings`／`next` 引用回填、錯字訂正屬 metadata 例外。
-- **機械旁證（收卡前跑）**：`hypothesis_refs`／`prereg_matrix_ref` 任一填過，**或**卡上有「## 事前判別對照」段，才要在收卡前跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py hypothesis-check --project <專案根> --exp <卡>`；預設卡（兩欄留空、沒有該段）不必跑，檢查會回 not_applicable（exit 0）。順序固定：**先**在卡的觀察欄寫一行 `機械旁證：見同資料夾 hypothesis-check.txt（收卡前跑）`，**然後**才跑檢查、把 stdout 原樣存進那個檔；跑完不得再改卡（改過的卡與回報檔的 `exp_sha256` 對不上，綁定即失效；要改就重跑覆寫），回報檔的身份由它自己的 sha256 承載，不抄進卡本體。exit 語義只看 [hypothesis-lifecycle-ops.md](../research-run/references/hypothesis-lifecycle-ops.md)「契約資格核對」（**exit 2 是 unknown，不是合格也不是不合格**；判別段還是範本尖括號原文時會被當占位符擋下，屬預期）。正式呼叫者是帳本第四關，exit 0 只代表機械旁證過，能不能放行由第四關連同回報是否存在、是否過期一起判。
-- 收卡後 commit 該卡（`results/` gitignore、不進）。結果要畫成圖或放進報告時指向 `/sle:fig`。
-
+- **核對假說。** 涉及重要機制或因果主張、`hypothesis_refs`／`prereg_matrix_ref` 任一填過，或有「## 事前判別對照」段時，依 [逐卡核對](../research-run/references/hypothesis-lifecycle-ops.md#逐卡核對) 查原件。Trust 把證據版本及核對結果留在既有紀錄。Guarded 先在卡內觀察欄寫「機械旁證：見同資料夾 hypothesis-check.txt（收卡前跑）」，再執行 `python ${CLAUDE_PLUGIN_ROOT}/scripts/check_goal_ledger.py hypothesis-check --project <專案根> --exp <卡>`，stdout 原樣存於同資料夾 `hypothesis-check.txt`。不得把回報雜湊抄回卡內。卡若在收卡前更動，重跑以符合 `exp_sha256`。只有 Guarded 走帳本第四關。一般空白範本不必跑。
+- 依有效 Git 授權提交本卡，排除 `results/`。結果要畫成圖或放進報告時指向 `/sle:fig`。
 
 ## 出口
 
-卡、`config.yaml`、`results/` 都落在實驗目錄的 `EXP-NN_<slug>/`，卡本體進 git；收卡前跑過機械旁證的卡另有 `hypothesis-check.txt`（也進 git，是 `.txt` 所以不會被當成卡）。`/sle:ship` 收尾掃實驗目錄做彙整；`change: ad-hoc` 的卡由之後任一 change 的 ship 順手彙整一次，用 `integrated_in` 標記避免重複。
+卡、`config.yaml`、`results/` 落在實驗目錄的 `EXP-NN_<slug>/`。卡與 Guarded 適用的 `hypothesis-check.txt` 一起納入版本管理。`/sle:ship` 收尾掃實驗目錄，含 `change: ad-hoc` 卡，回填 `integrated_in` 避免重複彙整。

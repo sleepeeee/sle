@@ -122,13 +122,14 @@ def run_tests(fixed: str, resource: str, source: str) -> unittest.TestResult:
             self.assertTrue(uses_terminal_contract(fixed))
             self.assertEqual(re.findall(r'^([1-6])\. ', fixed, re.M), list('123456'))
             for word in ('sle:rigor', 'sle:research-run', 'muse', 'review', 'drift-hunt',
+                         '至少三個真正不同的視角', '至少兩個競爭解釋', '先用已知排除',
                          '盲審', '終驗', 'research_outcome', 'workflow_outcome', 'post-hoc'):
                 self.assertIn(word, fixed)
             if trust:
                 self.assertIn('語意驗證', fixed)
                 self.assertNotRegex(fixed, r'check_goal_ledger|查帳|機械 PASS|收據|admission')
             else:
-                self.assertIn('check_goal_ledger start', fixed)
+                self.assertIn('新批依 sle:research-run 完成前置後才跑 check_goal_ledger start', fixed)
                 self.assertIn('查帳原始輸出', fixed)
 
         def test_crlf_and_non_bmp(self) -> None:

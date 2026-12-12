@@ -5,18 +5,18 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 # sle / plan
 
-把 `/sle:explore` 想清楚的方向寫成照著做的待辦清單，並請別的模型先挑毛病，免得做到一半才發現方向錯。使用者輸入一次後多半已離席，所以 plan 要自己把計畫、審查與 ship 交接走完。
+依 Explore 定案完成計畫、獨立審查與 Ship 交接。續作先核對[治理與接續](../about/references/policy.md#治理與接續)，保留原模式、任務識別及已用輪次。
 
 可逆小修、一般除錯、低風險探索不必開 change 或送審；輪數與上限用完的出口只有一份正本：[policy.md](../about/references/policy.md)「審查輪數的唯一語意」。
 
 ## 中心思想
 
-1. **方向錯要在動手前抓到。** 計畫寫完一定過 `/sle:review`（兩個外部模型挑毛病），不自己讀自己寫的就算過。
-2. **輪數上限是收斂預算，不是品質保證。** 最後一輪（政策 `max_rounds.plan`）之後的審查多半在鑽牛角尖，實際做一步拿到的證據更有用；用完仍沒解的問題寫成已知風險放進 tasks 與回報，不靜默帶進實作。
-3. **各席意見不同時，看風險決定誰拍板。** review 會把分歧與整合判斷放進回傳結果：可逆、低風險或只是方向判斷不同的，主代理自己拍板，以 AI-PROXY 一行（格式見 [autonomy.md](../about/references/autonomy.md)）記進該輪處置摘要；屬第 4 步 `PAUSE` 清單的，停下攤給使用者。不取平均、不挑寬鬆的那席。任一臂 `FAIL` 照 `FAIL` 處理（見第 4 點），兩臂都沒 `FAIL`、只是結論不同才算分歧。
-4. **放行只看 review。** drift-hunt 每一輪先跑，提供「改了 X 還有誰會過時」的資訊，不擋路。
-5. **沒實測的假設要明寫。** 可讀但這次沒驗證的，在 proposal 標「未驗證」；review 是審查，不能代替實測。
-6. **使用者離席，不要卡在「建議你下一步跑 ship」。** 全席通過或分流結果是往下，就直接呼叫 `/sle:ship`。
+1. **禁止自審。** 計畫寫完依政策派獨立席審查。
+2. **輪數用完不代表通過。** 殘項依第 4 步處置並交接。
+3. **分歧按風險處置。** 任一席 `FAIL` 即按 `FAIL` 處理，不平均、不挑寬鬆者。其餘分歧由主代理裁決，在該輪處置摘要記 [AI-PROXY](../about/references/autonomy.md)；涉及第 4 步 `PAUSE` 清單則提請使用者決定。
+4. 每輪先做 drift-hunt 追查連帶影響，放行看 review。
+5. proposal 明列未驗證假設，審查不能代替實測。
+6. 全席通過或分流允許繼續，直接接 `/sle:ship`。
 
 ## 怎麼做
 
@@ -46,7 +46,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 5. **完成**：核心目標不自行更改，其餘自己修，不逐輪回頭問使用者；審查顯示核心方向本身可能錯時回 `/sle:explore`（模式規則見 [autonomy.md](../about/references/autonomy.md)「回 explore 的邊」）。架構級決策（多決策／不可逆／跨模組）才照 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN-<topic>.md`。全席 `PROCEED` 或分流結果是往下就呼叫 `/sle:ship`；殘項與已知風險都列給 ship，不豁免 ship 對實作的完整 review。
 
-審查席位是主代理以外的兩個 agent，外部臂故障照 [council.md](../about/references/council.md) 補位，執行故障不算輪。runtime state 與 council trace 放目標專案 `.rsx/run/`。
+執行故障按 [Council](../about/references/council.md) 補位，不算有效審查。運行狀態與 trace 放目標專案 `.rsx/run/`。
 
 ## 出口
 

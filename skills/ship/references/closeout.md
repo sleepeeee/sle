@@ -1,0 +1,46 @@
+# Ship 收尾操作
+
+## 6. 產出捕捉 + commit
+
+
+**覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
+
+- **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」，普通完成摘要不入 Finding。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`；推翻原假設標 `status: disproved`，被取代的 ADR 標 `superseded`。寫卡門檻與卡型以 explore「知識錨定」為準。
+- **過程中寫的卡收尾判定**：`status: tentative` 的 Finding 依實測改 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了標 `deprecated`。已判定的不重寫。
+- **ADR / REF 兜底**：plan 階段沒記的架構級決策、實作中才學到的可重用知識，在這裡補（`templates/adr.md`、`templates/ref.md`）。ID 接該專案 `.rsx` 既有流水（max+1），不回填雙向 crossref。沒有符合門檻的發現就不寫檔。
+- **實驗彙整**（實驗目錄存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出死路清單（`failed`／`aborted`，或 `done` 但沒有 Finding 或 `next` 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`。結果落對話總結＋`log*.md`（含月檔）＋達門檻的 Finding，不另建檔、不改 EXP 卡的結果欄。
+- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（一格一句話；超長明細落 `notes/backlog/<來源 ID>.md`，格式與預算見 rsx-exchange.md）。
+- **status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
+- **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
+- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則（沒有規則就在 HEAD 版號上加最小一號）；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
+- **整合（SLE 自身）**：多線並行時，審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 固定審查對象。以來源專案 AGENTS.md 和 RELEASE.md 核實升版與提交規則。整合時在來源端使用 `python scripts/release.py land --source <分支> --review-pin <釘住檔>`，exit 3 表示分發分支已前進，先對齊新版再重驗。
+- 只提交本 change 明確路徑。以 `git add -- <路徑…>` 後接 `git commit --only -m "sle ship: <change>" -- <路徑…>`，不得混入其他對話的修改。
+- **commit 落點**（commit 後必跑，結果要進出口那一句）：先取分發分支的**實名**再驗，不要寫死 `main`（本機預設可能叫 `master`）：
+
+  ```bash
+  git remote get-url origin                          # 缺 origin 時另查 git remote
+  git symbolic-ref --short refs/remotes/origin/HEAD  # 例：origin/main → 分發分支就是 main
+  git rev-parse --verify origin/main                 # 印出 SHA = 本機知道遠端分支在哪（main 換成取到的實名）
+  git merge-base --is-ancestor HEAD origin/main      # exit 0 = 遠端分發分支已拿到這次改動（同上換實名）
+  ```
+
+  第四行 exit 0 才算分發分支包含此次提交。直接讀退出碼，別讓後續命令蓋掉失敗。不能用工作分支的 upstream 代替分發分支。
+  拿不到綠燈時：
+  - 先用 `git remote` 確認確實沒有遠端，才驗本機主要分支並註明「本 repo 無遠端」。只有 origin 不存在時要先辨識實際遠端，不得當成本地專案。
+  - 有 origin 但第二行 `not a symbolic ref`（exit 128）→ 依次試 `origin/main`、`origin/master` 取實名；都取不到就 fail loud，出口寫「取不到分發分支」，不憑印象猜。
+  - 有 origin 卻在第三行 `Needed a single revision`（exit 128）＝這分支從沒推過或沒 fetch，**不是通過**，不得套用「本 repo 無遠端」。
+  - 第四行 exit 1＝遠端還沒拿到（未合併或未推）；desktop app 的 worktree 分支上多半如此 → 先走 app 的同步／合併流程併回 main 再重驗，不自己硬 merge，仍不過就 fail loud。exit 128＝ref 不存在，走上面的降級。detached HEAD 不影響（`--is-ancestor` 比的是 commit）。
+
+  只按專案授權的發行流程更新分發分支；推同名工作分支只算快照。分支包含修改不代表宿主已載入。發布另依專案 RELEASE.md 驗證各宿主的快取雜湊、實際載入與回滾條件。
+
+## 7. 兜底索引
+
+向量索引鉤子不再預設註冊，知識卡寫入當下不會自動索引；本步把這次的所有卡（含批次回填 `integrated_in`）補進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
+
+```bash
+python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
+```
+
+exit 3 = 另一個索引程序（例如別的 session 的兜底或手動執行）正持有鎖，等 60–90 秒重試一次；exit 0／1 = 已執行完成（1 = rsx_ref 與 literature 皆失敗，查 `.rsx/run/index.log`）。
+
+**文獻索引依專案分派**：專案有 `scripts/rag_profiles.py` 契約 → 文獻索引走該腳本的三個 profile（`literature_cards`／`literature_fulltext`／`project`），不回退 `mcall vec index --source-type literature`；無契約 → 略過，`.rsx/run/index.log` 記一行「本專案無 RAG profile 契約，已略過索引」。rsx_ref 索引仍走 mcall，兩段互不阻擋：`mcall` 缺席只略過 rsx_ref 那段，有 `rag_profiles.py` 契約的專案文獻索引照常呼叫 helper。`mcall` 不在或 doctor FAIL → rsx_ref 略過，印一行 `[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`，不卡收尾。

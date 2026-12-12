@@ -5,29 +5,29 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 # sle / ship — 做 + 收尾
 
-照 `/sle:plan` 的待辦清單把東西做出來，請別的模型看成品、驗格式，然後歸檔並記下學到的東西，下次找得到。plan 已交接，使用者不需再次確認（例外：change 裡有要簽的那種計算時，第 4 步後要使用者點頭才開跑）。第 6 步寫入 `.rsx/`，專案沒有 `.rsx/` 先 `/sle:init`。
+接續已定案的 Plan，不重新訪談。先按[治理與接續](../about/references/policy.md#治理與接續)核對原任務、授權、輪次與未決操作。目標專案沒有 `.rsx/` 先 `/sle:init`。
 
-> **Git 動作一律先問政策**：commit／push／archive 前跑 `sle_policy.py git-check`（旗標與 `--purpose` 見 [policy.md](../about/references/policy.md)；歸檔只在全部閘門過後加 `--gates-passed`），`allow:false` 且 `ask_user:true`（政策 ask）就問使用者，同意才做、同意只限這一次；`allow:false` 且非 ask 就不做；照實寫進收尾。
+> commit／push／archive 前依 [Git 政策](../about/references/policy.md) 跑 `sle_policy.py git-check`，拒絕就停該操作；全部閘門通過後才可帶 `--gates-passed` 歸檔。
 
 輪數與上限用完的出口見 [policy.md](../about/references/policy.md)「審查輪數的唯一語意」；沒有走 plan 的可逆小修不必跑本流程。
 
 ## 中心思想
 
-1. **別的模型看過才算做完。** 自己讀自己剛寫的程式，抓不到自己當初想錯的那個點；第 2、3 步不能默默略過，真判斷不適用就明說哪步、為什麼，讓使用者決定。
+1. 第 2、3 步須由獨立席執行。判斷不適用時，說明理由讓使用者決定。
 2. **放行看 review，drift-hunt 只提供資訊。**
 3. **花錢不在 ship 自己決定。** 要簽的那種計算要使用者明確點頭、免簽的把先導原文寫進 log 即放行（定義見 [exp](../exp/SKILL.md)「可偵測性」）。先導不合格不為過關重跑。
-4. **歸檔同時留下下次找得到的東西。** 達門檻的教訓寫卡、status.md 寫到新視窗只讀它就能接手、commit 訊息誠實。
+4. 達門檻就寫卡，留下足以接手的 status 與可核對的提交。
 5. **不確定或不可逆就停。** 假設可能本身就錯：依模式回 `/sle:explore`（[autonomy.md](../about/references/autonomy.md)「回 explore 的邊」）；後果屬 plan「收斂時的風險分流」`PAUSE` 清單的，列證據交給使用者，不自己硬闖；plan 已列、實際改動沒升級為安全類的同一已知風險照第 2 步記錄後繼續。
 
 | # | 步驟 | 完成條件 |
 |---|---|---|
 | 1 | **實作** — `opsx:apply` 照 `tasks.md` 做 | 測試過；同一測試連兩次失敗且假設可能錯 → PAUSE |
-| 2 | **審實作** — `/sle:review` | 所有要求席位 `PROCEED` |
+| 2 | **審實作** — `/sle:review` | 全部必要席 `PROCEED`，或依第 2 步處置用完輪數的風險 |
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
-| 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 兩者皆執行 |
-| 6 | **產出捕捉 + commit** | 先跑 notes 驗證器，Finding/ADR/REF、status.md、`log*.md` 寫完再 commit；commit／push 依 `git-check` 政策，落點照第 6 步檢查 |
-| 7 | **兜底索引** | mcall 不可用 → 略過，不卡收尾 |
+| 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 先完成第 6 步並核對實際提交落點，再歸檔 |
+| 6 | **產出捕捉 + commit** | 驗 notes、留知識與交接、核對版號、提交及分發落點 |
+| 7 | **兜底索引** | 索引全部新卡；mcall 不可用則揭露並略過 |
 
 > `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
 
@@ -39,7 +39,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 **派工**：預設 `Agent(subagent_type="executor")` 照 `tasks.md` 做（顯式帶名稱才吃到綁定的便宜模型，別落到 `general-purpose`），主代理驗收 diff、把關測試。單檔無分支的小修、派發失敗、涉及架構級判斷或高風險、executor 測試失敗且不是單純語法修復，就收回自己做。派發 prompt 要寫明「測試失敗即停、回報而非自行多輪試錯」。第 2 步之後一律主代理執行。
 
-**多檔一致**（版本號、描述、README、模板）動手前先列完整清單。**訓練／評估／數值實驗**走 `/sle:exp`。
+**多檔一致**（版本號、描述、README、模板）先列清單。SLE 並行整合須在審查前照[版本與整合](references/closeout.md)釘住範圍。訓練、評估、數值實驗走 `/sle:exp`。
 
 **本步不花錢**：explore 在授權內做過的 probe 結果只當候選輸入，不重跑、也不當放行證據。正式開跑閘門 task 與標「閘門後」的 task 一律不做（executor 與 `/sle:exp` 路徑同），只做建置與先導（起跑單與先導照 [exp](../exp/SKILL.md)「可偵測性」段，入口檢查拒跑實測照 plan 第 2 步）。
 
@@ -74,57 +74,18 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 ## 5. 歸檔
 
-`opsx:sync`（套 spec delta）→ `opsx:archive`（先照頂部 Git 規則跑 `git-check --action archive --gates-passed`）。
-
-歸檔前先 commit、再跑第 6 步的「commit 落點」檢查；不合格就不要歸檔。順序反了就會重演 F-042：spec 已標 Done、分發版卻停在舊內容，而失敗只表現在最後一行輸出上，沒有人擋得住。
+驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔。再跑 `git-check --action archive --gates-passed`，通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
 
 ## 6. 產出捕捉 + commit
 
-
-**覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
-
-- **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」，普通完成摘要不入 Finding。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`；推翻原假設標 `status: disproved`，被取代的 ADR 標 `superseded`。寫卡門檻與卡型以 explore「知識錨定」為準。
-- **過程中寫的卡收尾判定**：`status: tentative` 的 Finding 依實測改 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了標 `deprecated`。已判定的不重寫。
-- **ADR / REF 兜底**：plan 階段沒記的架構級決策、實作中才學到的可重用知識，在這裡補（`templates/adr.md`、`templates/ref.md`）。ID 接該專案 `.rsx` 既有流水（max+1），不回填雙向 crossref。沒有符合門檻的發現就不寫檔。
-- **實驗彙整**（實驗目錄存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出死路清單（`failed`／`aborted`，或 `done` 但沒有 Finding 或 `next` 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`。結果落對話總結＋`log*.md`（含月檔）＋達門檻的 Finding，不另建檔、不改 EXP 卡的結果欄。
-- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（一格一句話；超長明細落 `notes/backlog/<來源 ID>.md`，格式與預算見 rsx-exchange.md）。
-- **status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
-- **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
-- **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則（沒有規則就在 HEAD 版號上加最小一號）；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
-- **整合（sle 自身，有他線並行時）**：在工作 worktree 以 `SLE_RELEASE_DEFER=1` 提交內容，再從來源 repo 跑 `python scripts/release.py land --source <分支> [--review-pin <釘住檔>]`（動可分發檔時必填，旁路要 `--no-review-pin <理由>`）——版號由整合階段在 target 當下的舊值上 +1 並以 `update-ref` 帶舊值寫入，exit 3＝別線先到，rebase 後重跑。審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 釘住對象。單線作業沿用上一條 bump。
-- commit：只提交本 change 動到的明確路徑：`git add -- <路徑…> && git commit --only -m "sle ship: <change>" -- <路徑…>`。不用 `git add -A`：同 repo 其他對話的未審改動會一起被提交（2026-11-26 `a2417ee` 實例）。
-- **commit 落點**（commit 後必跑，結果要進出口那一句）：先取分發分支的**實名**再驗，不要寫死 `main`（本機預設可能叫 `master`）：
-
-  ```bash
-  git remote get-url origin                          # 空白輸出＋exit 2 = 純本地 repo
-  git symbolic-ref --short refs/remotes/origin/HEAD  # 例：origin/main → 分發分支就是 main
-  git rev-parse --verify origin/main                 # 印出 SHA = 本機知道遠端分支在哪（main 換成取到的實名）
-  git merge-base --is-ancestor HEAD origin/main      # exit 0 = 遠端分發分支已拿到這次改動（同上換實名）
-  ```
-
-  第四行 **exit 0 才算過**，不是 commit 成功就收工（F-042：曾有 spec 已歸檔、分發版卻停在兩週前的內容而無人發覺）。第四行不要加 `&& echo … || echo …`（尾部 `||` 讓 exit 恆為 0，且 `&&`／`||` 在 Windows PowerShell 5.1 會 ParserError）；一律綁 `origin/<分發分支>`，不用 `@{u}`（在 worktree 分支上推同名遠端分支時它報 0，遠端 main 仍是舊的；未加引號在 PowerShell 還會先被當成 hash literal 噴 ParserError）。
-  拿不到綠燈時：
-  - 第一行空白輸出、exit 2＝純本地 repo（治理 repo `C:/sle_speace` 就是），後三行必然 fatal，**不算失敗**：只驗在不在本機 main，出口寫「本 repo 無遠端」，不拿別的 repo 的數字頂替。
-  - 有 origin 但第二行 `not a symbolic ref`（exit 128）→ 依次試 `origin/main`、`origin/master` 取實名；都取不到就 fail loud，出口寫「取不到分發分支」，不憑印象猜。
-  - 有 origin 卻在第三行 `Needed a single revision`（exit 128）＝這分支從沒推過或沒 fetch，**不是通過**，不得套用「本 repo 無遠端」。
-  - 第四行 exit 1＝遠端還沒拿到（未合併或未推）；desktop app 的 worktree 分支上多半如此 → 先走 app 的同步／合併流程併回 main 再重驗，不自己硬 merge，仍不過就 fail loud。exit 128＝ref 不存在，走上面的降級。detached HEAD 不影響（`--is-ancestor` 比的是 commit）。
-
-  推送用 `git push origin HEAD:<分發分支>`（`git push -u origin HEAD` 只推同名遠端分支，不更新遠端 main）；本 repo 沒有自動推送（`.git/hooks/` 沒有 post-commit）。這三行只證明 source 已進遠端分發分支，**不等於「已發布」**：發布要看 `C:/sle/AGENTS.md` 的各宿主快取 hash（宿主清單見 RELEASE.md） 比對，沒做就不要在出口寫「已發布」。
+依[收尾操作第 6 步](references/closeout.md)驗 notes、核對知識卡和實驗紀錄、更新交接、檢查版號、依政策提交並驗證落點。
 
 ## 7. 兜底索引
 
-向量索引鉤子不再預設註冊，知識卡寫入當下不會自動索引；本步把這次的所有卡（含批次回填 `integrated_in`）補進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
-
-```bash
-python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
-```
-
-exit 3 = 另一個索引程序（例如別的 session 的兜底或手動執行）正持有鎖，等 60–90 秒重試一次；exit 0／1 = 已執行完成（1 = rsx_ref 與 literature 皆失敗，查 `.rsx/run/index.log`）。
-
-**文獻索引依專案分派**：專案有 `scripts/rag_profiles.py` 契約 → 文獻索引走該腳本的三個 profile（`literature_cards`／`literature_fulltext`／`project`），不回退 `mcall vec index --source-type literature`；無契約 → 略過，`.rsx/run/index.log` 記一行「本專案無 RAG profile 契約，已略過索引」。rsx_ref 索引仍走 mcall，兩段互不阻擋：`mcall` 缺席只略過 rsx_ref 那段，有 `rag_profiles.py` 契約的專案文獻索引照常呼叫 helper。`mcall` 不在或 doctor FAIL → rsx_ref 略過，印一行 `[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`，不卡收尾。
+依[收尾操作第 7 步](references/closeout.md)執行索引。文獻索引另按專案路由處理。
 
 ## 出口
 
-一句話：做了什麼、結果、有沒踩坑、留了哪些追溯、commit 落點（照第 6 步的實際輸出寫：分發分支是哪一支、有沒有拿到這次改動、有沒有推上遠端；「已發布」只在比過各宿主快取 hash（宿主清單見 RELEASE.md） 之後才准寫）；再加一句 retro（哪裡做不好、下次怎麼改）。
+簡報結果、缺口、追溯位置與實際提交落點。區分工作分支、分發分支、遠端及宿主驗證。另記一項下次可改進處。
 
-若第 5、6 步被政策或閘門擋下，這一格照實寫「未 commit、未歸檔（原因：<git-check 的 reason>），見收尾報告」——不要拿舊 HEAD 的檢查輸出冒充本次落點。
+提交或歸檔受阻時分別列原因和 `git-check` 結果，不用舊 HEAD 冒充。

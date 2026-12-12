@@ -31,11 +31,11 @@ status: pending                   # pending | running | done | failed | aborted
 mode: exploratory                 # exploratory | confirmatory —— 深度分級（六問全過或僅①②）見 skills/exp/SKILL.md 設計站
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
 supports_findings: []             # 佐證哪些 F-NNN；本專案沒有獨立的斷言層，Finding 即決策層；n<3（tentative）SHALL 為空
-hypothesis_refs: []               # 重要科學假說適用時 SHALL 填，每筆三欄（見下）；缺任欄或缺 prereg_matrix_ref → validator 回 unknown。validator 只回報資格（exit 0 合格／1 宣稱與實況不符／2 缺件或無法判斷），是否放行由呼叫端與審查席決定——本範本不宣稱它會阻止任何事（帳本第四關會重驗它並要求回報檔存在，但放行與否仍由第四關連同交付集合一起判）。沿用該專案**實際存在並被使用**的假說紀錄類型，MUST NOT 新建平行庫；專案標準文件定義了某層不代表它可用——目錄、實例、驗證器三者都實測存在才算，缺任一就改用實際承載假說的紀錄並在卡上寫明缺口。一般工程、只比較方法效能、未驗重要科學假說且不主張機制／因果的確認性實驗及純探索 SHALL 留空，卡內也不帶「## 事前判別對照」段（預設卡就是這樣；validator 回 not_applicable、exit 0）。要加該段（見本檔「選用段」）就同時填本欄；留空卻帶著該段或填了 prereg_matrix_ref → unknown，那代表你有判別預測卻沒有假說。「該不該填」由審查席判，不是 validator 判。
-  # - record_id: ""               # 上層紀錄的 ID（≤96 字元，無 / . 空白）：validator 找紀錄的目錄清單以 `skills/research-run/references/hypothesis-lifecycle-ops.md`「證據追溯與失效傳播」段為正本，本範本不重複那份清單（從前重複寫過一次，就漂移成「本專案沒有那層」與「去那層找」並存）。放在那些目錄之外的紀錄，預檢要帶 `hypothesis-check --record-dir <目錄>`（可重複）才找得到；這個旗標**只動預檢入口**，帳本第四關不認它，紀錄放三目錄外照樣判缺件不放行。與實際格式不符或查無此紀錄 → validator 回 unknown，等於自創平行編號
+hypothesis_refs: []               # 驗證重要科學假說或重要機制／因果時，移除 []，取消下方註解，逐筆填前三欄及事前判別對照。沿用專案實際使用且可驗證的假說紀錄，沒有就報缺口，勿另建平行庫。一般工程、方法比較、其他確認性實驗或純探索留空，不加判別段。
+  # - record_id: ""               # 上層紀錄 ID（≤96 字元，無 / . 空白）。適用目錄與核對方式見 skills/research-run/references/hypothesis-lifecycle-ops.md。其他目錄的 --record-dir 僅供預檢，Guarded 第四關不接受。
   #   revision_ref: ""            # 不可變快照：<完整 commit SHA>/<repo-relative path>#<blob SHA-256>；須能 checkout 回讀；填分支名或 HEAD 視為可變 → unknown
   #   status_ref: ""              # 同快照狀態：<與 revision_ref 同一 commit>/<同 path>#<blob SHA-256>/status；commit 不同即狀態與判讀不同源 → validator 回 mismatch（exit 1，不是 unknown）；快照還必須就是 record_id 那份紀錄本身，指到別的檔案會被擋
-  #   historical_only: ""         # optional：填 true＝這筆只作歷史 as-run 佐證，不撐當前主張。快照與現行狀態不同時，只有填 true 才不擋（yes／1 不算，值域不比範本寬）；不填而狀態已變 → validator 回 mismatch（填了 hypothesis_refs 就是當前依賴）。不擋不等於合格：該筆的 current_dependency_eligible 仍是 false——歷史可重現與現行依賴合格是兩件事，別把 exit 0 讀成可以拿去撐當前主張。誰有資格這樣宣稱由審查席判定，validator 不驗其真偽（本機無可信時序來源可查），但它 SHALL 照常輸出兩個狀態讓審查者看得見。validator 也不判斷 status 本身是不是能支撐結論的狀態（各專案狀態詞表不同，無機械依據）——引用一個已反駁的假說對不對，屬審查席判定
+  #   historical_only: ""         # 選填。僅 true 表示只作歷史佐證，快照與現況可不同，current_dependency_eligible 仍為 false。其餘引用視為現行依賴，狀態漂移即 mismatch。審查席須核對兩個狀態與時間，判斷能否支持主張，exit 0 不證明假說成立。
 prereg_matrix_ref: ""             # 「選用段：事前判別對照」內嵌本卡時留空；另存於等效正式紀錄時引用其固定快照，格式同 revision_ref
 integrated_in: ""                 # optional：ship 收尾實驗彙整的幂等標記（AI 回寫，回填目標 change name；user 不用管）
 prereg:                           # mode: confirmatory 開卡時 SHALL 填齊三欄；缺任一 → 自動降 exploratory 並明示
@@ -77,7 +77,9 @@ created: <YYYY-MM-DD>
 
 ### 選用段：事前判別對照（預設不出現）
 
-**只有「重要科學假說的確認性驗證」或「重要機制／因果驗證」才加；加了就是確認級**：帳本分級認這一節本身（不看 `mode` 標籤），該卡回到完整閘門，且**必須填 `hypothesis_refs`**（矩陣另選內嵌或 `prereg_matrix_ref`）：第四關假說旁證只由 `hypothesis_refs`／`prereg_matrix_ref` 兩欄觸發、不看這一節，兩欄都空、只有這一節時，單卡 `hypothesis-check` 回 UNKNOWN，第四關不會被觸發、總帳不會替你補擋；只填 `prereg_matrix_ref`、漏 `hypothesis_refs` 時，單卡同樣回 UNKNOWN，但第四關被矩陣引用觸發，UNKNOWN 會擋。探索、方法比較、一般工程、一般確認性實驗都不要加；探索結果之後想確認，開新卡再加。內容規則（對照表要列什麼、不可區分怎麼處理、事前性怎麼證明）只在 `skills/exp/SKILL.md` 設計站，本範本不重寫。加的時候把下面整段貼在「設定」與「結果」之間：
+**重要科學假說的確認性驗證或重要機制／因果驗證**才加本段，依 `skills/exp/SKILL.md` 設計站在看結果前完成。把下方整段貼在「設定」與「結果」之間，同時填 `hypothesis_refs`，矩陣可內嵌或用 `prereg_matrix_ref`。探索升格須開新卡。
+
+Trust 逐卡按實際主張核對原件。Guarded 帳本將本段列為確認級，但第四關假說旁證由兩個引用欄觸發。只有本段或只有矩陣都會使單卡 `hypothesis-check` 回 unknown，兩欄均空時第四關不會代為攔下。兩模式都須由審查席確認有無漏填。
 
 ```markdown
 ## 事前判別對照（重要科學假說的確認性驗證或重要機制／因果驗證適用）

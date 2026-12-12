@@ -1,6 +1,6 @@
 # SLE 政策（唯一入口）
 
-SLE 的可調行為（council 席位與模型、派發形態、對話接續、審查輪數、Git 自主度）**只有一個權威**：`scripts/sle_policy.py` 解析出的生效政策。技能、腳本、宿主都問它，不各自記預設值。改行為＝改設定，不改程式、不改技能文字、不重新發布外掛。
+可調行為以 `scripts/sle_policy.py` 解析結果為準。改偏好用設定，不在技能或宿主重抄預設值。
 
 ## 層級（後蓋前，逐鍵合併）
 
@@ -11,6 +11,13 @@ SLE 的可調行為（council 席位與模型、派發形態、對話接續、�
 | project | `<專案根>/.rsx/policy.json` | 專案；專案根＝`--cwd` 往上找到 `.rsx` 或 `openspec` |
 | run | `--set key=JSON`（可重複）／`SLE_POLICY_SET` | 單次；不落檔 |
 
+## 治理與接續
+
+- 新任務用 `governance.mode`，依單次、專案、全域、公開預設 `guarded` 取最優先者，可選 `trust`。以 `explain governance.mode` 查設定來源。治理決定如何舉證，不增加自主權、費用或外送授權。
+- 開始與恢復先對照原工作紀錄、首次任務鎖與在途操作。沿用原模式，舊鎖及歷史帳本維持 Guarded；缺帳不推定 Trust。鎖損壞、識別衝突或版本不相容，暫停受影響操作，不重鎖解套。
+- 只有使用者明示才可在交接點切換。先停止舊主持者發送，核實無未決操作、原批已收尾且新端相容，再於下一批啟用。原紀錄保留授權、工時、席次、預算、判準版本、證據與資格。換宿主、改名、換派發 ID 不得重置或追溯改判。
+- 新派發、重試與補件取原許可和當前許可交集；候鎖後及交給傳輸端前重驗主持權、同意、席位、階段、備援登記、額度與資源。撤權或停用不可冒充故障。已送回程可收取，完成時另驗授權與資格才計席；既有有效回程保留。未決或送達未知時先對帳，禁止換 ID 重送。
+
 `dogfood` 的 `--cwd` 鐵則照 AGENTS.md：政策檔與鎖落在 `--cwd` 的專案根，不是 plugin 本體。
 
 ## 常用命令（輸出皆 JSON；無效政策退出碼 2，不默默忽略）
@@ -20,7 +27,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py show|get <key>|explain <key> 
 python .../sle_policy.py set <key> <JSON> --scope global|project [--cwd <cwd>]   # 寫入前驗證整份生效政策
 python .../sle_policy.py unset <key> --scope ...      restore --scope ...（回上一版）   wizard --scope ...（互動）
 python .../sle_policy.py validate|migrate --cwd <cwd>
-python .../sle_policy.py lock --cwd <cwd> --run-id <id> [--reuse]     # 每輪開始鎖定；設定中途改，到下一次 lock 才生效；同輪重試加 --reuse 沿用原鎖
+python .../sle_policy.py lock --cwd <cwd> --run-id <本輪> [--task-id <首次任務鎖ID>] [--reuse]
 python .../sle_policy.py dispatch-plan --stage plan|ship|review|drift_hunt|muse --host claude|codex|gemini|agy --cwd <cwd> [--run-id <id>]   # --host 必填，輸出排除主駕駛同源臂（不自審）
 python .../sle_policy.py git-check --action commit|push|archive [--gates-passed] [--purpose snapshot|release] --cwd <cwd>   # 回 allow／ask_user（ask_user=true 才可問使用者）；push 必帶 --purpose；snapshot＝未放行的審查快照，受 git.push_review_snapshots 約束
 ```
@@ -29,19 +36,19 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 
 - 派審查席前跑 `dispatch-plan`（完整派發順序只寫在 [council.md](council.md)「派發卡」），照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
 - **降級階梯 `fallback_ladder`**：`dispatch-plan` 輸出失效席位的補位來源，依序試。`consent.cli_fallback` 不是 `allow` 就是空清單（停下問人）。`host-subagent`（宿主子代理）是各宿主的基本能力；其他項目只來自使用者在 `council.fallback.custom_backends` 登記的自備後端（如 `school-agent`），沒登記的不探測、不呼叫。補位只補回失效的席位，不降低已鎖定的席數。
-- **研究 v2** 的非 Web 派發順序由 `sle_policy.research_order` 核對，見 [研究派席順序](../../research-run/references/direct-seat-v2.md)。一般審查的 `fallback_ladder` 不單獨授予研究席位資格。
+- **研究派席**以 [共用研究順序](../../research-run/references/research-seats.md) 核對。一般 `fallback_ladder` 不授予研究資格。
 - **單一訂閱保底**：異質席位全沒有（全關或使用者只有一種訂閱）時 `dispatch-plan` 回 `dispatch_status: subagent-only` 與 `baseline_seat`（`origin: same-host`、`heterogeneous: false`）：派一個同源獨立子代理審查，結論與帳本照實標「同源」。子代理能力明確不可用才維持暫停，不偽造席位、不拿主代理自審冒充。
-- `--host` 負責排除同源 CLI。CLI 保留 `--subagent-available`／`--no-subagent-available` 向下相容；這些舊式旗標只記錄呼叫端聲明，不構成觀測。沒有新鮮、同 run 的 host receipt 時，正向聲明仍回 `fallback: unknown` 與 `HOST_TOOL_PROBE` typed action（恢復鏈只在 [council.md](council.md)「INVALID／逾時後…」段）；明確 `--no-subagent-available` 則優先停用該 fallback 並回 `DECLARED_UNAVAILABLE`，但不冒充新鮮 host receipt。Direct Seat admission 仍是席位資格來源；host receipt 只證明當下工具清冊探測。
-- commit／push／archive 前跑 `git-check`；`allow:false` 且 `ask_user:true`（政策 ask）就問使用者，同意才做（只限這一次）；其他 `allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／研究帳本／放行、未授權遠端），**不是政策鍵，任何層都放寬不了**。
-- 每輪開始 `lock`（步驟照 council.md「派發卡」）；`git-check` 與 `hard_limits` 永遠讀即時政策（不吃鎖）：撤回授權要立刻生效；其他鍵才依輪鎖定。外掛升級後舊鎖若不再通過新版驗證會被拒（重新 `lock` 開新一輪即可）。鎖在 `.rsx/run/policy/<id>.json`，帶來源與 sha，回報與 log 引用這個 sha。
+- `--host` 負責排除同源 CLI。CLI 保留 `--subagent-available`／`--no-subagent-available` 向下相容；這些舊式旗標只記錄呼叫端聲明，不構成觀測。沒有新鮮、同 run 的 host receipt 時，正向聲明仍回 `fallback: unknown` 與 `HOST_TOOL_PROBE` typed action（恢復鏈只在 [council.md](council.md)「INVALID／逾時後…」段）；明確 `--no-subagent-available` 則優先停用該 fallback 並回 `DECLARED_UNAVAILABLE`，但不冒充新鮮 host receipt。host receipt 僅證明當下工具清冊，不能單獨證明席位資格。
+- commit／push／archive 前跑 `git-check`；`allow:false` 且 `ask_user:true`（政策 ask）就問使用者，同意才做（只限這一次）；其他 `allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／科研放行要求（含 Guarded 研究帳本）、未授權遠端），**不是政策鍵，任何層都放寬不了**。
+- 首輪 `lock`，續輪在新 `--run-id` 加 `--task-id` 引用首次鎖，同輪重試只用原 ID 加 `--reuse`。舊鎖按原識別續用。鎖位於 `.rsx/run/policy/<id>.json`，保留來源與 sha，回報與 log 引用原 sha。鎖定模型偏好與輪次，不覆蓋即時限制。Git 始終看即時政策。
 - 看實際生效值與來源：`explain <key>`；看哪些鍵由程式機械強制：`enforced`。
 
 ## 機械強制到哪裡（誠實揭露）
 
 - `dispatch-plan`：每次即時觀測 Codex/Gemini CLI quota、ChatGPT/Gemini Web bridge，以及同一 `--run-id` 的本輪 CLI failure／PAUSE 記錄；quota/bridge 探測錯誤保留 `unknown`。Web 與 CLI 各自降級：Gemini Web 只在 ChatGPT bridge 明確 unavailable、或同 run、同階段命令的 ChatGPT 最新結清結果是 UNAVAILABLE（真的送出後失敗；`not_sent`、cross_review 失敗不算，後續成功即清除；ENV_ERROR／RESULT_LOST 不寫 log 列，目前偵測不到），且 Gemini Web bridge ready 時列入（`fallback_reasons`），同時把該 ChatGPT 席移出可派清單；CLI 耗盡或失敗只進 `cli_degraded`、不牽動 Web；每個非自審 CLI 臂都明確失效且沒有重試次數時回 `fallback-only`，交給降級階梯。Codex／Gemini 的 unknown 是探測失敗，不列入計畫；Claude 臂天生沒有非推論探測，unknown 列入計畫、派發即探測，所以三種主代理都派得到另外兩家（`council.py` 直接派發用同一規則），失敗留下的 log 成為下一輪的 recent failure。CLI 派發途中失敗後的重跑與停止規則照 council.md「派發卡」第 1 點（同一 `--run-id` 重跑更新 `cli_degraded` 與補位）。派發端再即時重驗，觀測與觸發原因會存進 fallback 派發 state／Council log。
-- `web_seat.py dispatch`：必須帶 `--policy-stage <階段>`；fallback／required Web 席另必須帶 `--policy-host` 與同輪 `--policy-run-id`，即時資源觀測需符合 schema、新鮮度及 host／stage／policy SHA／run-id。CLI `council.py` 一律帶 `--policy-host`；它用同一份 host-aware `dispatch-plan` 檢查 CLI 席位、階段與命令矩陣、資源狀態及 required Web 停止條件。不符回 `policy_denied`（exit 4）；同 run 硬煞車另依 council.md 的三類拒絕分流。`review`／`drift_hunt` 階段不可設 `merged`（合併派發只屬於 plan／ship）。入口解析使用 argparse（`--flag=value`、縮寫都擋得住）。帶 `--policy-run-id <id>` 時只使用該輪鎖定政策。
+- `web_seat.py dispatch`：必須帶 `--policy-stage <階段>`；fallback／required Web 席另必須帶 `--policy-host` 與同輪 `--policy-run-id`，即時資源觀測需符合 schema、新鮮度及 host／stage／policy SHA／run-id。CLI `council.py` 一律帶 `--policy-host`；它用同一份 host-aware `dispatch-plan` 檢查 CLI 席位、階段與命令矩陣、資源狀態及 required Web 停止條件。不符回 `policy_denied`（exit 4）；同 run 硬煞車另依 council.md 的三類拒絕分流。`review`／`drift_hunt` 階段不可設 `merged`（合併派發只屬於 plan／ship）。入口解析使用 argparse（`--flag=value`、縮寫都擋得住）。
 - `council.py`：派 CLI 臂前依政策檢查席位啟閉與階段 dispatch=off（`--policy-stage` 沒給就以 `--command` 當階段），不符分三類拒絕（exit 2／exit 3 記 `unavailable`／`EXIT_PAUSE` 記 `gate_paused`，區分與重試上限 `CLI_RETRY_LIMIT`＝2 見 council.md「CLI 派發前的政策閘門」）；`[POLICY-DENIED]`；`--cwd`／`--policy-run-id` 在載入前預掃，模型表讀鎖定值或專案層；`--self-check` 一律用隔離預設政策。
-- 研究帳本 v2 gate（`check_goal_ledger.py`）：第一／二／三關各要帳本鎖定的 N 個**獨立席位**（以 context 計；N＝起帳時的 `research.min_seats`，舊帳本 2）；模型家族不同標「異質」、相同標「同源」，**異質只是標示、不是硬閘門**（使用者取捨：不因湊不出異質就擋死研究），輸出照實寫每關多樣性。細節與信任邊界見 research-run 的 `references/direct-seat-v2.md`。
+- `bypass_review_release_land_or_ledger` 在兩模式都禁止繞過審查、發布與科研放行。Guarded 必驗原帳，Trust 核對原件，不得補造機械 PASS。
 - `sle_policy.py` 所有寫入（lock／set／unset／restore／migrate）最後都經 `_guard_dest` 拒絕落在 plugin 本體內的目的檔（含 `SLE_POLICY_GLOBAL` 指過去）。
 - 已知限制：merged 階段允許單項 `review`／`drift_hunt` 補派（缺項重派），`web_seat.py` 不驗前次派發狀態，「確實是缺項」屬技能層規則；`policy_sha`（及有鎖時的 `policy_run_id`）會寫進 CLI 臂 log 與網頁席位 dispatch state／dispatch 起始列，後續的 collect／supplement 列沿用 state 裡的值。
 - `council_arms.py`：模型、思考強度、額度門檻、備援讀 `council.models`（含專案層）。
@@ -55,9 +62,9 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
   - **程式強制範圍**（`sle_policy.check_round_budget`，帳在 `<專案根>/.rsx/run/review_rounds.jsonl`，讀判寫在同一把跨程序鎖裡）：`council.py`（拒絕 exit 2，帳壞 `EXIT_PAUSE`）、`web_seat.py dispatch`（`policy_denied` exit 4）、`direct_seat.py run／web-dispatch／from-host-agent`（`SystemExit` exit 1，訊息含 `[ROUND-CAP]`）派發或登記前檢查。
     - plan／ship 階段必須帶 `--change`；輪號超過上限，或同席同 command 同輪已派 2 次（合併派發 `review+drift_hunt` 拆成兩項各自計），就拒絕。
     - **輪號單向推進**：帳上已有該階段紀錄時，`--round` 只能是目前輪（帳上最大輪號，供同輪多席、補位、重試）或下一輪，倒退或跳號都拒絕，訊息寫出目前輪號。不帶 `--round` 就當目前輪（帳上沒紀錄則第 1 輪），所以第三關收尾 drift-hunt、muse 漏帶輪號會落在當前輪。帳上還沒紀錄時接受上限內任一輪號（在途工作填實際輪號用），大於 1 會在 stderr 警示。
-    - **沒送出的派發不佔額度**：登記是送出前最後一關。登記後確定沒送出的（派發端狀態 `send_state=not_sent`；或狀態檔不存在且結果是送出前的 exit 4、`RETRY_LATER`、`BUSY`；direct seat `run` 預約失敗），入口在帳上追加作廢列，計數與目前輪號都略過它。已送出、送出未確認、狀態讀不到一律照計。帳只追加不改寫；入口在作廢前被中斷，那次照計。
+    - **嘗試與審查分開計**。已登記後，只有可核實的提交前失敗才可由入口追加作廢列。缺狀態、讀取失敗、已送、送達未知或作廢前中斷均照計。Headroom 首次唯讀探測明確逾時仍耗一次基建嘗試，沿用同輪上限，不算有效審查。
     - change 大小寫不分；帳上已有 ship 就不能再以 plan 派。帶了已有紀錄的 `--change` 時，review／drift_hunt／muse 有 ship 紀錄就算 ship、否則算 plan，換技能名繞不過。
-    - 研究帳本：第一關（muse／review／drift）記 plan、第二關 review 與第三關收尾 drift 記 ship，工作單位＝`--run` 目錄；同一 run 多個命題各自計輪時加 `--unit <命題代號>`。關帳／後繼依賴席（closure）不計。
+    - 研究輪數：第一關（muse／review／drift）記 plan、第二關 review 與第三關收尾 drift 記 ship，工作單位＝`--run` 目錄；同一 run 多個命題各自計輪時加 `--unit <命題代號>`。關帳／後繼依賴席（closure）不計。
   - **仍靠模型遵守的範圍**（程式擋不到，照實列出）：
     - 不帶 `--change` 的獨立 review／muse，或第一次就用 review／drift_hunt 階段派一個新 change 名。
     - 換新 change 名或新 `--unit` 審同一件事。

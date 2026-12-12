@@ -59,7 +59,7 @@ env | grep ^SLE_ | sort
 | 6 | 完全無輸出、連 live log 都沒建立、掛很久 | spawn 前卡死（binary resolver／Headroom preflight），閒置 watchdog 還沒開始計時 | 超過 `SLE_IDLE_TIMEOUT_S` 仍沒有 live log，就停掉該背景任務走降級；不要外層包固定秒數的 `timeout` |
 | 7 | 大面積 403/503、多席位同時掛 | 上游渠道熔斷，不是本機設定壞掉 | 照階梯退到第二級；同因連敗 ≥3 次直接換臂並在回報揭露獨立性偏差 |
 | 8 | 症狀像站方熔斷，但只有 codex 臂中招 | 以 `--model` 或政策 `council.models` 把 codex 釘在已下線模型（pin 就沒有階梯備援） | 查各層政策與 `council.py --quota` 的 `tiers`，拿掉 pin |
-| 9 | exit 8／`phase=PAUSE`／`status=orphan_reap_failed` | 不是可安全補位的普通 CLI failure；Headroom 類的 exit 8 代表 council 已自動修復＋複檢過一次仍不健康 | 回 `PAUSE` ＋ evidence，同次 invocation 不派替代臂、不換級；照 stderr「下一步」那行的指令修，回 `status=ok` 後原指令原樣重跑 |
+| 9 | exit 8／`phase=PAUSE`／`status=orphan_reap_failed` | 路由、修復、複檢或回收異常等硬停 | 保留證據，原輪不派替代臂、不換級。依 owner 指示查狀態；服務恢復不自動解除暫停，確認原政策允許及預算後才重試 |
 | 10 | gemini 席 exit 3、輸出檔 0 bytes，stderr 是 `jetski: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for` | 席位（agy，非 Gemini CLI）讀了 allow 規則以外的檔，headless 無人可答自動拒，整輪作廢；2026-11-02 起 allow 為 `read_file(*)`，不該再出現 | 若又出現，先看 `.rsx/run/council/traces/` 最後的 `read_file` 路徑；`council_arms._gemini_readonly_settings` 的 allow 是否被改窄、或命中 `.rsx/run/council`／`tmp` 的明確 deny（那條是 `turn_failed`，不是這個訊息）。**不要**用兜底 `read_file(*)` deny，deny 優先會連清單內一起擋 |
 
 ### 三個最有用的欄位
@@ -110,6 +110,8 @@ Headroom 是本機的路由層（把臂送出去的請求轉到對應 port）。
 | 兩者都沒設 | 完全不進 preflight／repair，也不報錯——`main()` 傳的是 `enforce_recovery=bool(ROUTE_SSOT)`，False 就整個跳過 |
 | 設了，但給相對路徑或該檔不存在 | `_route_ssot_path()` 回 None → `phase=PAUSE`、`reason=route_ssot_missing_or_invalid`、exit 8。**不是靜默忽略**，同次 invocation 不換級、不補位。（主 spec 舊文曾把這種值也算成「不執行預檢」，與實作相反；0.8.85 `refactor-python-side` 已把該 Scenario 改成與此表一致，並由 self-check 案例 5.17⑤ 固化。沿革見 change 目錄 `spec-drift-route-ssot-invalid.md`） |
 | 設了且有效 | preflight 呼叫 `Get-HeadroomPortStatus <port>`；不健康時叫 `Invoke-HeadroomPortRepair <port>` 再複檢一次，仍不健康 → 一樣 exit 8 |
+
+僅首次唯讀健康查詢拋出 `TimeoutExpired`、尚未呼叫模型時回 `unavailable`（exit 3）。沿用[既有嘗試上限](policy.md)與補位順序。修復或複檢逾時、送達未知及歷史暫停不適用。
 
 port 對照：claude `18787`、codex `18788`（`_headroom_port`）。preflight 與 repair 都要找得到 `pwsh`，找不到是 `reason=pwsh_not_found`。claude 臂設了 `SLE_CLAUDE_ARM_API_KEY` 時整條 Headroom 路徑跳過——api-key 直打官方，沒有本地路由可繞。看到 Headroom 類的 exit 8 時照 stderr「下一步」那行修，修好原指令原樣重跑，同次 invocation 內不要派替代臂或換模型（換了也沒用，卡點不在模型）。
 

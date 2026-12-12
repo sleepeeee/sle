@@ -1,23 +1,24 @@
-<!--
-drift-hunt 報告範本：主代理核實後填寫，落 .rsx/drift-hunts/<id>.md。
-檔名：change 內 <change>.md，重跑 <change>-2.md、-3.md；獨立呼叫 adhoc-<YYYYMMDD-HHMM>.md
--->
-
 ---
-id: <change-name>          # 與檔名一致
-title: <一句話標題>         # 索引器必填，缺了不會進 RAG
-date: 2026-MM-DD
-hunter: codex+gemini       # 各席實際執行者（Codex 開車時是 claude+gemini；有派第三席網頁席位就加 +<席位名>，缺席不寫）；替補的寫 <原席位>-subagent-fallback
+id: <change-name>
+title: <一句話標題>
+date: YYYY-MM-DD
+scope: <change 名或獨立檢查範圍>
+hunter: <實際各席以加號串接，替補寫原席名-subagent-fallback>
+raw_count: <驗證表總列數>
+new_true_count: <new-true 列數>
 ---
 
-# Drift Hunt: <標題>
+# 漂移核實
 
-| 檔案 | 行 | 舊引用 | 為什麼（含：這次造成／以前就有） | 類型 | 範圍 | 核實結果 |
-|---|---|---|---|---|---|---|
-| <path> | <行號或區段> | <舊字面或問題> | <為何過時、建議怎麼改> | literal／contract | <current-change／unrelated／unknown> | 真：<證據>／假：<理由> |
+<!-- 落 .rsx/drift-hunts/<id>.md。id 用 change 名，重跑加 -2、-3。獨立呼叫用 adhoc-YYYYMMDD-HHMM。 -->
+查核版本與限制：<來源版本、掃描範圍、未完成部分及原因>
+
+| arm | source_ref | 檔案與行號 | 舊引用與影響 | 類型 | merged_from | 核實依據 | validated_scope | outcome |
+|---|---|---|---|---|---|---|---|---|
+| <席> | <原報告條目> | <path:line> | <舊約與失敗情境> | <literal／contract> | <各席條目與合併理由或 —> | <證據，重複須指既往報告與對照項> | <current-change／unrelated／unknown> | <new-true／repeat／rejected> |
 
 ## 結論
 
-- **已修**：`<file:line>` — <一句話>
-- **留待**：`<file:line>` — <原因，例：已寫進 tasks、以前就有、已開 BACKLOG>
-- **沒掃完**：<無／原因>
+- 核對總數。新真 <N> ＋重複 <N> ＋駁回 <N> ＝ <raw_count>。
+- 已修 <file:line 與處置>。留待 <位置、原因或追蹤項>。
+- 下一階段 <是否另有阻塞及原因>。漂移本身不放行也不擋關。
