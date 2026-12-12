@@ -239,6 +239,7 @@ def test_old_lock_without_new_keys_still_reusable(world):
     lp.parent.mkdir(parents=True, exist_ok=True)
     pol = sle_policy.resolve(str(proj))["policy"]
     del pol["council"]["fallback"]  # 模擬升級前的鎖：沒有這個新鍵
+    del pol["governance"]  # 當時尚未引入治理模式與任務摘要
     import hashlib
     sha = hashlib.sha256(json.dumps(pol, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     lp.write_text(json.dumps({"run_id": "oldrun", "policy": pol, "sha": sha, "sources": {}, "provenance": {}}), encoding="utf-8")

@@ -55,6 +55,7 @@ HARD_LIMITS = ("force_push", "history_rewrite", "delete_remote_branch", "commit_
 # 不是政策鍵：任何層都放寬不了。git-check 會原樣回報，呼叫端不得因政策 allow 就略過。
 CUSTOM_BACKENDS = ("school-agent",)  # 使用者自備的降級後端（direct_seat profile 名）；沒列進 council.fallback.custom_backends 的一律不探測、不呼叫
 ENUMS = {
+    "governance.mode": ("guarded", "trust"),
     "council.seats.chatgpt.fallback": ("subagent", "absent"),
     "council.seats.gemini_web.fallback": ("subagent", "absent"),
     "git.commit": ("auto", "ask", "never"),
@@ -506,7 +507,7 @@ def layers(cwd: str | Path | None = None, sets=None) -> list[tuple[str, str, dic
     return ls
 
 
-def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
+def resolve(cwd=None, sets=None, run_id: str | None = None, *, active=False) -> dict:
     """回 {policy, provenance, sha, locked}。無效政策丟 PolicyError（不降級成預設）。"""
     if run_id:
         if cwd is None:
@@ -518,6 +519,15 @@ def resolve(cwd=None, sets=None, run_id: str | None = None) -> dict:
     eff: dict = {}
     prov: dict[str, str] = {}
     snap = layers(cwd, sets)  # 只讀一次：合併、逐層驗證、sources 都用同一份快照，不會被中途改檔拆成不同版本
+    # 活動任務不能拿啟動時的單次覆寫遮蔽後續撤權。未明設的項目仍沿用原規則。
+    if active:
+        old = snap[-1][2]
+        for name, _, layer in snap[1:-1]:
+            for key, value in _walk(layer):
+                if ((key.startswith("consent.") and value != "allow")
+                        or (key.startswith("council.seats.") and key.endswith(".enabled") and value is False)
+                        or (key.startswith("council.dispatch.") and value == "off")):
+                    _set(old, key, value)
     for name, src, content in snap:
         for k, _ in _walk(content):
             if k != "_doc" and k != "schema_version":
@@ -556,7 +566,34 @@ def _fill_missing(dst: dict, src: dict) -> None:
             _fill_missing(dst[k], v)
 
 
-def read_lock(lp: Path) -> dict:
+def _task_digest(record: dict) -> str:
+    """保留原政策 SHA，另將任務、起點及本輪政策綁在同一鎖內。"""
+    fields = [record[k] for k in ("task_id", "started_at", "run_id", "locked_at", "sha", "host")]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def _verify_task(record: dict, path: Path) -> None:
+    try:
+        task = record["task_id"]
+        _validate_run_id(task)
+        first = datetime.fromisoformat(record["started_at"])
+        current = datetime.fromisoformat(record["locked_at"])
+        if (not first.tzinfo or not current.tzinfo or first > current
+                or record.get("task_digest") != _task_digest(record)):
+            raise ValueError("起點或識別不符")
+        if task == record["run_id"]:
+            if first != current:
+                raise ValueError("首次起點不符")
+        else:
+            original = read_lock(path.with_name(task + ".json"), _first=True)
+            if (original.get("task_id") != task or original.get("started_at") != record["started_at"]
+                    or original["policy"]["governance"] != record["policy"]["governance"]):
+                raise ValueError("與原任務或治理模式不符")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise PolicyError(f"鎖檔 {path} 任務識別無效：{exc}") from exc
+
+
+def read_lock(lp: Path, *, _first=False) -> dict:
     """讀鎖檔並驗 sha 與結構；任何不符都拒絕（不降級讀未鎖定政策）。"""
     try:
         d = json.loads(lp.read_text(encoding="utf-8"))
@@ -568,6 +605,10 @@ def read_lock(lp: Path) -> dict:
         raise PolicyError(f"鎖檔損壞 {lp}：{e!r}")
     if d.get("run_id") != lp.stem or not isinstance(d.get("sources"), dict) or not isinstance(d.get("provenance"), dict):
         raise PolicyError(f"鎖檔 {lp} 的 run_id／sources／provenance 與檔案不符或缺漏：拒絕採用")
+    if want == d.get("sha") and ("governance" in pol or "task_digest" in d):
+        if _first and d.get("task_id") != lp.stem:
+            raise PolicyError(f"鎖檔 {lp} 並非首次任務鎖")
+        _verify_task(d, lp)
     if want == d.get("sha"):
         # 回傳的 sha 對應鎖檔原文（遷移前），用來證明鎖沒被改；生效政策是原文丟掉已移除舊鍵後的結果
         pol = d["policy"] = migrate_data(pol, lp)  # 舊版鎖仍可 --reuse
@@ -590,16 +631,36 @@ def _guard_plugin_root(cwd) -> None:
         raise PolicyError(f"--cwd 指到 plugin 本體 {root}：政策檔與鎖不可寫進 source repo（指向目標專案目錄，見 AGENTS.md）")
 
 
-def lock(cwd, run_id: str, sets=None, reuse: bool = False) -> dict:
+def lock(cwd, run_id: str, sets=None, reuse: bool = False, *, task_id: str | None = None, host=None) -> dict:
     _guard_plugin_root(cwd)
     lp = lock_path(cwd, run_id)
     if lp.exists():
         if reuse:  # 同一輪暫時性故障重試：沿用原鎖（內容不變，仍驗 sha 與結構）
-            return read_lock(lp)
+            previous = read_lock(lp)
+            if (task_id and task_id != previous.get("task_id", run_id)) or (host and host != previous.get("host")):
+                raise PolicyError("不能改綁既有任務")
+            return previous
         raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫（重試同一輪加 --reuse，下一輪用新的 run-id）")
     r = resolve(cwd, sets)
-    r["locked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    r["run_id"] = run_id
+    task_id = task_id or run_id
+    root = project_root(cwd)
+    first = read_lock(lock_path(cwd, task_id), _first=True) if task_id != run_id else None
+    mode = r["policy"]["governance"]["mode"]
+    if first:
+        if not first.get("task_digest"):
+            raise PolicyError("舊版鎖請按原識別續用，不自動移轉")
+        locked_mode = first["policy"]["governance"]["mode"]
+        if mode != locked_mode:
+            if r["provenance"].get("governance.mode") == "run":
+                raise PolicyError("同一任務不可改變治理模式")
+            r = resolve(cwd, [*(sets or []), "governance.mode=" + locked_mode])
+            mode = locked_mode
+    if mode == "trust" and any((root / ".rsx/run" / ident / "ledger.jsonl").exists() for ident in {task_id, run_id}):
+        raise PolicyError("已有機械帳本，拒絕改綁 Trust")
+    now = datetime.now(timezone.utc).isoformat()
+    r.update(run_id=run_id, locked_at=now, task_id=task_id, started_at=first["started_at"] if first else now,
+             host=host or (first and first["host"]))
+    r["task_digest"] = _task_digest(r)
     lp.parent.mkdir(parents=True, exist_ok=True)
     tmp = lp.with_name(f".{lp.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1073,7 +1134,7 @@ def dispatch_permission(pol: dict, seat: str, stage: str, *, cwd=None, run_id: s
     """新送件須同時獲得原政策與現行授權。鎖內的模型、預算與既有審查不隨撤權更動。"""
     if seat not in PROVIDERS or stage not in STAGES:
         return f"無法確認派發席位或階段：{seat}／{stage}"
-    for policy in (pol, resolve(cwd)["policy"]) if run_id and cwd else (pol,):
+    for policy in (pol, resolve(cwd, active=True)["policy"]) if run_id and cwd else (pol,):
         if seat in WEB_PROVIDERS and policy["consent"]["web_transfer"] != "allow":
             return f"未獲網頁資料傳輸同意（consent.web_transfer={policy['consent']['web_transfer']}）"
         if not policy["council"]["seats"][seat]["enabled"]:
@@ -1423,7 +1484,7 @@ def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, re
         raise PolicyError("研究宿主或席位種類錯誤")
     stage = "drift_hunt" if kind == "drift" else kind
     locked = resolve(cwd, run_id=run_id)
-    policies = (locked["policy"], resolve(cwd)["policy"])
+    policies = (locked["policy"], resolve(cwd, active=True)["policy"])
     peers = [arm for arm in CLI_PROVIDERS if arm != HOST_SELF_ARM[host]]
     enabled = [arm for arm in peers if all(p["council"]["seats"][arm]["enabled"]
                and p["council"]["dispatch"][arm][stage] != "off" for p in policies)]
@@ -1823,6 +1884,9 @@ def self_check() -> int:
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "r1", env=G); assert rc == 2 and "sha" in o["error"], "被改過的鎖必須拒絕"
         lk.write_text(raw, encoding="utf-8")
         old = json.loads(raw); old["policy"]["git"]["autopilot"] = {"commit": "inherit", "push": "inherit", "archive": "inherit"}
+        for key in ("task_id", "task_digest", "started_at"):
+            old.pop(key)
+        old["policy"].pop("governance")
         old["run_id"] = "rold"; old["sha"] = hashlib.sha256(json.dumps(old["policy"], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         (lk.parent / "rold.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
         rc, o = cli("dispatch-plan", "--stage", "plan", *C, "--run-id", "rold", env=G); assert rc == 0 and o["max_rounds"] == 3, ("0.9.66 以前的鎖含 git.autopilot 仍須可續用", o)
@@ -2271,7 +2335,7 @@ def self_check() -> int:
             snap["git"]["push"] = _m
             _g = git_check(snap, "push", purpose="snapshot")
             assert _g["allow"] is False and _g["ask_user"] is False, f"快照禁令在 push={_m} 下不可被一次同意繞過"
-        _old = copy.deepcopy(defaults()); _old.pop("history"); _old.pop("setup")
+        _old = copy.deepcopy(defaults()); _old.pop("history"); _old.pop("setup"); _old.pop("governance")
         _lp = proj / ".rsx" / "run" / "policy" / "old-lock.json"; _lp.parent.mkdir(parents=True, exist_ok=True)
         _lp.write_text(json.dumps({"run_id": "old-lock", "policy": _old, "sources": {}, "provenance": {},
                                    "sha": hashlib.sha256(json.dumps(_old, sort_keys=True, ensure_ascii=False).encode()).hexdigest()}), encoding="utf-8")
@@ -2478,6 +2542,7 @@ def main(argv=None) -> int:
     legacy_capability.add_argument("--no-subagent-available", dest="subagent_available", action="store_false")
     ap.set_defaults(subagent_available=None)
     ap.add_argument("--purpose", default=None, choices=["release", "snapshot"], help="git-check --action push 必填：snapshot＝未放行的審查快照")
+    ap.add_argument("--task-id", help="lock：接續時引用首次任務鎖，不以新輪次重設起始時間")
     ap.add_argument("--reuse", action="store_true", help="lock：同一輪重試沿用既有鎖")
     ap.add_argument("--action", default="commit")
     ap.add_argument("--gates-passed", action="store_true")
@@ -2548,7 +2613,7 @@ def main(argv=None) -> int:
                         _write_layer(path, new); n.append(str(path))
             out({"migrated": n}); return 0
         if a.cmd == "lock":
-            out(lock(a.cwd, a.run_id or "", a.sets, a.reuse)); return 0
+            out(lock(a.cwd, a.run_id or "", a.sets, a.reuse, task_id=a.task_id, host=a.host)); return 0
         # git-check 永遠讀即時政策：撤回授權（git.push=never、秘密保護）必須立刻生效，不等下一輪鎖
         r = resolve(a.cwd, a.sets, None if a.cmd == "git-check" else a.run_id)
         if a.cmd == "validate":
