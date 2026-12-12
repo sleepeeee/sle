@@ -438,7 +438,8 @@ def _seat_packet_digest(artifact: dict) -> str:
     return hashlib.sha256(json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _v2_admission_problems(run: Path, rec: dict, at: datetime) -> list[str]:
+def _v2_admission_problems(run: Path, rec: dict) -> list[str]:
+    """只驗起帳時的准入。新派發仍由席位與政策入口核對當前資源及授權。"""
     path = rec.get("admission_artifact")
     digest = rec.get("admission_artifact_sha256")
     if not isinstance(path, str) or not isinstance(digest, str) or not _SHA256.fullmatch(digest):
@@ -464,10 +465,11 @@ def _v2_admission_problems(run: Path, rec: dict, at: datetime) -> list[str]:
         problems.append("v2 start 外部資源狀態非確定可用")
     else:
         try:
-            if _ts(resource["observed_at"]) > at or _ts(resource["fresh_until"]) <= at:
+            at = _ts(rec["ts"])
+            if not _ts(resource["observed_at"]) <= at < _ts(resource["fresh_until"]):
                 problems.append("v2 start 資源觀測 unknown 或已過期")
         except (KeyError, ValueError, TypeError):
-            problems.append("v2 start 資源觀測時間缺失或無效")
+            problems.append("v2 start 起帳或資源觀測時間缺失或無效")
     qualifications = obj.get("seat_qualifications")
     if not isinstance(qualifications, list) or not any(
             isinstance(q, dict) and q.get("source") and q.get("model_family")
@@ -1974,7 +1976,7 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, i
     problems = _v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
     eligible = [event for event in events if not any(problem.startswith(f"{event['event_id']}: ") for problem in problems)]
     blockers = _drop_superseded(problems, events, eligible)
-    blockers.extend(_v2_admission_problems(run, start, _ts(start["ts"])))
+    blockers.extend(_v2_admission_problems(run, start))
     blockers.extend(_v2_initial_evidence_problems(run, start))
     if not events:
         blockers.append("缺少已核驗的 direct-seat 派發／回程憑據")
@@ -1994,7 +1996,7 @@ def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list
     if not starts or starts[0].get("ledger_schema") != LEDGER_V2:
         return []
     start = starts[0]
-    blockers = _v2_admission_problems(run, start, _ts(start["ts"]))
+    blockers = _v2_admission_problems(run, start)
     blockers.extend(_v2_initial_evidence_problems(run, start))
     freezes = [r for r in led if r["event"] == "freeze" and r.get("ledger_schema") == LEDGER_V2]
     finals = [r for r in led if r["event"] == "final-check" and r.get("ledger_schema") == LEDGER_V2]
@@ -3190,13 +3192,13 @@ def gap_plan(run: Path, cwd: Path) -> dict:
                                           "status": "CAS_OBJECT_CORRUPT_OR_TRANSPORT_SOURCE_UNAVAILABLE"})
     admission_observation = {"status": "UNKNOWN", "qualified_profiles": [], "problems": ["v2 start is missing or unreadable"]}
     if start and start.get("ledger_schema") == LEDGER_V2:
-        problems = _v2_admission_problems(run, start, _ts(_now()))
+        problems = _v2_admission_problems(run, start)
         qualified = _admission_quals(run, start) if not problems else set()
         import direct_seat
         profiles = [name for name, profile in direct_seat.PROFILES.items()
                     if (profile["source"], profile["family"]) in qualified]
         admission_observation = {
-            "status": "OBSERVED_FRESH" if not problems else "STALE_OR_INVALID",
+            "status": "VALID_AT_START" if not problems else "INVALID_ADMISSION",
             "artifact": start.get("admission_artifact"),
             "artifact_sha256": start.get("admission_artifact_sha256"),
             "qualified_profiles": profiles,
@@ -3221,7 +3223,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
     freeze = freezes[0] if len(freezes) == 1 else None
     freeze_exists = bool(freezes)
     freeze_ambiguous = len(freezes) > 1
-    admission_fresh = admission_observation["status"] == "OBSERVED_FRESH"
+    admission_valid = admission_observation["status"] == "VALID_AT_START"
     final = min(finals, key=lambda row: _ts(row["ts"])) if finals else None
     stage_gaps, irreparable = [], []
     if v2:
@@ -3231,62 +3233,62 @@ def gap_plan(run: Path, cwd: Path) -> dict:
              "required_seats_per_kind": SEATS,
              "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
                       "CLOSED_BY_FREEZE" if freeze_exists else
-                      "OPEN_BEFORE_FREEZE" if admission_fresh else "BLOCKED_BY_ADMISSION",
+                      "OPEN_BEFORE_FREEZE" if admission_valid else "BLOCKED_BY_ADMISSION",
              "blockers": [b for b in gate_blockers if not freezes or "第一關" in b or "freeze" in b],
-             "legal_owner": "direct_seat" if not freeze_exists and admission_fresh else None,
+             "legal_owner": "direct_seat" if not freeze_exists and admission_valid else None,
              "required_inputs": ["admission-qualified profile", "kind", "prompt file", "authorized evidence paths"]
-             if not freeze_exists and admission_fresh else [],
+             if not freeze_exists and admission_valid else [],
              "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
                        "首次 freeze 後禁止補登第一關席位，不能重開 freeze 或倒填審查。" if freeze_exists else
-                       "run admission 未通過即時完整性與有效期限核對。" if not admission_fresh else None},
+                       "准入憑據不完整或在起帳時無效。" if not admission_valid else None},
             {"stage": "conclusion", "observed_qualified_seats": conclusion_count, "required_seats": SEATS,
              "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
                       "BLOCKED_BY_CAUSAL_PARENT" if not freeze else "CLOSED_BY_FINAL_CHECK" if final else
-                      "OPEN_AFTER_FREEZE" if admission_fresh else "BLOCKED_BY_ADMISSION",
+                      "OPEN_AFTER_FREEZE" if admission_valid else "BLOCKED_BY_ADMISSION",
              "required_causation_ids": [row["event_id"] for row in freezes],
              "blockers": [b for b in gate_blockers if "第二關" in b or "conclusion" in b],
-             "legal_owner": "direct_seat" if freeze and not final and admission_fresh else None,
+             "legal_owner": "direct_seat" if freeze and not final and admission_valid else None,
              "required_inputs": ["admission-qualified profile", "review prompt", "authorized evidence paths"]
-             if freeze and not final and admission_fresh else [],
+             if freeze and not final and admission_valid else [],
              "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
                        "需先有唯一首次 freeze。" if not freeze else
                        "首次 final-check 後不能回填較早的 conclusion 階段。" if final else
-                       "run admission 未通過即時完整性與有效期限核對。" if not admission_fresh else None},
+                       "准入憑據不完整或在起帳時無效。" if not admission_valid else None},
             {"stage": "close", "observed_qualified_seats": close_count, "required_seats": SEATS,
              "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
                       "BLOCKED_BY_CAUSAL_PARENT" if not freeze or conclusion_count < SEATS else
                       "CLOSED_BY_FINAL_CHECK" if final else
-                      "OPEN_AFTER_CONCLUSION" if admission_fresh else "BLOCKED_BY_ADMISSION",
+                      "OPEN_AFTER_CONCLUSION" if admission_valid else "BLOCKED_BY_ADMISSION",
              "required_causation_ids": [row["event_id"] for row in freezes] +
                                        [row["event_id"] for row in records
                                         if row.get("event") == "direct-seat" and row.get("stage") == "conclusion"],
              "blockers": [b for b in gate_blockers if "第三關" in b or "收尾" in b],
-             "legal_owner": "direct_seat" if freeze and conclusion_count >= SEATS and not final and admission_fresh else None,
+             "legal_owner": "direct_seat" if freeze and conclusion_count >= SEATS and not final and admission_valid else None,
              "required_inputs": ["admission-qualified profile", "drift-hunt prompt", "authorized evidence paths"]
-             if freeze and conclusion_count >= SEATS and not final and admission_fresh else [],
+             if freeze and conclusion_count >= SEATS and not final and admission_valid else [],
              "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
                        f"需先有 {SEATS} 席合格 conclusion review，並以其完成事件建立因果順序。"
              if freeze and conclusion_count < SEATS else
                       "首次 final-check 後不能回填較早的 close 階段。" if final else
-                      "run admission 未通過即時完整性與有效期限核對。" if freeze and not admission_fresh else None},
+                      "准入憑據不完整或在起帳時無效。" if freeze and not admission_valid else None},
             {"stage": "final-check", "observed_qualified_seats": len(finals), "required_seats": 1,
              "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
                       "BLOCKED_BY_CAUSAL_PARENT" if not freeze or conclusion_count < SEATS or close_count < SEATS
                       else "CLOSED_BY_FINAL_CHECK" if final else
-                      "BLOCKED_BY_ADMISSION" if not admission_fresh else "OPEN_AFTER_CLOSE",
+                      "BLOCKED_BY_ADMISSION" if not admission_valid else "OPEN_AFTER_CLOSE",
              "required_causation_ids": [row["event_id"] for row in freezes] +
                                        [row["event_id"] for row in records
                                         if row.get("event") == "direct-seat" and row.get("stage") == "close"],
              "blockers": [b for b in gate_blockers if "final-check" in b or "終驗" in b],
              "legal_owner": "check_goal_ledger" if freeze and conclusion_count >= SEATS and close_count >= SEATS
-                           and not final and admission_fresh else None,
+                           and not final and admission_valid else None,
              "required_inputs": ["final report", "deliverable paths", "finding disposition file"]
-             if freeze and conclusion_count >= SEATS and close_count >= SEATS and not final and admission_fresh else [],
+             if freeze and conclusion_count >= SEATS and close_count >= SEATS and not final and admission_valid else [],
              "reason": "帳本有多筆首次 freeze，階段與因果錨點不唯一。" if freeze_ambiguous else
                        f"需先完成 {SEATS} 席 conclusion review 與 {SEATS} 席 close drift-hunt。"
              if freeze and (conclusion_count < SEATS or close_count < SEATS) else
-                      "run admission 未通過即時完整性與有效期限核對。"
-             if not final and not admission_fresh else None},
+                      "准入憑據不完整或在起帳時無效。"
+             if not final and not admission_valid else None},
         ]
         stage_event_ids = {
             "design": {row["event_id"] for row in records if row.get("event") == "direct-seat" and row.get("stage") == "design"},
@@ -3351,7 +3353,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
                       "首次 freeze 後不可補登第一關席位；不得改寫 freeze 或倒填 PASS。",
             "next_scope": "依 stage_gaps 檢查仍開放的 conclusion、close 或 final-check 路線；另由其自身依賴與授權判斷。",
         })
-    if v2 and admission_observation["status"] == "OBSERVED_FRESH":
+    if v2 and admission_valid:
         seat_root = (run.parent.parent / "run" / "council" / "direct-seat").resolve()
         existing_artifacts = {str(Path(row.get("runtime_artifact", "")).resolve())
                               for row in records if row.get("event") == "direct-seat" and row.get("runtime_artifact")}
@@ -3432,7 +3434,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
                                   for row in actions if row.get("side_effect")],
         "exhaustive_owner_reconciliation": owner_scan["complete"],
         "ledger_mutated": False,
-        "note": "席位資格與補位由既有 Policy/Direct Seat admission 判定；缺少上下文時不推論為沒有合法路徑。",
+        "note": "合格清單只反映起帳資格。新派發仍須核對當前政策、授權與資源。",
     }
 
 
@@ -5117,9 +5119,10 @@ def _self_check_body() -> int:
         parsed = _ledger(run)
         start_event = next(r for r in parsed if r["event"] == "start")
         start_time = datetime.fromisoformat(start_event["ts"])
-        assert not _v2_admission_problems(run, start_event, start_time), "v2 admission 在 start 時有效"
-        assert _v2_admission_problems(run, start_event, start_time + timedelta(hours=2)), \
-            "v2 self-check：歷史 admission 的新鮮度會到期，但不應重驗成當下授權"
+        assert not _v2_admission_problems(run, start_event), "v2 admission 在 start 時有效"
+        observation = json.loads(Path(start_event["admission_artifact"]).read_bytes())["resource_observation"]
+        assert _v2_admission_problems(run, {**start_event, "ts": observation["fresh_until"]}), "起帳當下已到期須拒絕"
+        assert _v2_admission_problems(run, {**start_event, "ts": None}), "缺起帳時間不能推定合格"
         assert len([r for r in parsed if r["event"] == "direct-seat"]) == 6, "v2 正向：版本化 parser 保留六筆直接席位憑據"
         assert not _v2_first_freeze_blockers(run, parsed, datetime.now(timezone.utc)), "v2 正向：runtime artifact、manifest、盲審與異質模型通過首次 freeze gate"
         assert not _v2_first_freeze_blockers(run, parsed, start_time + timedelta(hours=2)), \
@@ -8427,7 +8430,7 @@ def _self_check_body() -> int:
             assert plan_doc["actions"][0]["argv"][2:3] == ["check"]
             route = plan_doc["evidence_routes"][0]
             assert route["type"] == "DIRECT_SEAT_EVIDENCE" and route["status"] == "REQUIRES_RESEARCH_INPUTS"
-            assert route["admission_observation"]["status"] == "OBSERVED_FRESH"
+            assert route["admission_observation"]["status"] == "VALID_AT_START"
             assert route["admission_observation"]["qualified_profiles"] == ["school-agent"]
             assert route["executable"] is False and route["required_inputs"]
             assert not any("template" in key for key in route)
@@ -8452,13 +8455,13 @@ def _self_check_body() -> int:
             assert not any("template" in key for route in frozen_plan["evidence_routes"] for key in route), \
                 "gap plan must not emit placeholder command templates"
             assert ledger_file.read_bytes() == frozen_bytes
-            with unittest.mock.patch(__name__ + "._v2_admission_problems", return_value=["v2 start admission expired"]), \
-                    unittest.mock.patch(__name__ + "._v2_stage_gate", side_effect=lambda _r, _rows, info: (
-                        info.update({"第二關 review": "2 席", "第三關 drift-hunt": "2 席"}) or ["v2 start admission expired"])):
-                stale_final_plan = gap_plan(ledger_run, project)
-            stale_final = next(gap for gap in stale_final_plan["stage_gaps"] if gap["stage"] == "final-check")
-            assert stale_final["status"] == "BLOCKED_BY_ADMISSION" and stale_final["legal_owner"] is None
-            assert any("admission expired" in blocker for blocker in stale_final["blockers"])
+            original_admission = admission_path.read_bytes()
+            admission_path.write_bytes(original_admission + b" ")
+            invalid_plan = gap_plan(ledger_run, project)
+            admission_path.write_bytes(original_admission)
+            invalid = invalid_plan["stage_gaps"][1]
+            assert invalid["status"] == "BLOCKED_BY_ADMISSION" and invalid["legal_owner"] is None
+            assert any("sha 不符" in blocker for blocker in invalid["blockers"])
             _append(ledger_run, {"event": "freeze", "ledger_schema": LEDGER_V2, "event_id": "2" * 32,
                                  "event_seq": 7, "ts": _now(), "observed_at": _now(), "files": {},
                                  "causation_ids": ["0" * 32]})
@@ -10402,7 +10405,7 @@ def main(argv: list[str] | None = None) -> int:
                                    successor_admission_sha256=_sha(successor_path),
                                    cumulative_review_events=successor.get("cumulative_review_events", {}),
                                    route_id=successor["route_id"])
-                    blockers = _v2_admission_problems(ns.run, rec, _ts(now))
+                    blockers = _v2_admission_problems(ns.run, rec)
                     if blockers:
                         print("[v2 start 暫不准入] " + "；".join(blockers), file=sys.stderr)
                         return 2

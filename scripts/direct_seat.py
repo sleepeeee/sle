@@ -382,7 +382,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
     run = a.run.resolve()
     _require_registered_backend(project, a.profile)  # 探測與呼叫前都先看現行政策：撤銷登記立即生效，舊 admission 也不能繞過
-    problems = ledger._v2_admission_problems(run, start, ledger._ts(start["ts"]))
+    problems = ledger._v2_admission_problems(run, start)
     problems.extend(ledger._v2_initial_evidence_problems(run, start))
     profile = PROFILES[a.profile]
     if (profile["source"], profile["family"]) not in ledger._admission_quals(run, start):
@@ -1844,8 +1844,17 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                 return blockers, info, recorded
             # 完整生命週期（模擬）：freeze → 第二關結論 review → 第三關收尾 drift → final-check → check PASS
             assert ledger.main(["freeze", "--run", str(rd), "--label", "life", str(g)]) == 0, "第一關齊備後 freeze 必須成功"
-            pair("review", "conclusion")
-            pair("drift", "close")
+            from unittest.mock import patch
+            later = _iso(datetime.now(timezone.utc) + timedelta(hours=49))
+            for stage, kind, owner in (("conclusion", "review", "direct_seat"),
+                                       ("close", "drift", "direct_seat"),
+                                       ("final-check", None, "check_goal_ledger")):
+                with patch.object(ledger, "_now", return_value=later):
+                    gaps = ledger.gap_plan(rd, proj)["stage_gaps"]
+                gap = next(row for row in gaps if row["stage"] == stage)
+                assert gap["legal_owner"] == owner, f"等候 49 小時後診斷應與實際執行一致：{gap}"
+                if kind:
+                    pair(kind, stage)
             final_rep, deliv = proj / "final-report.md", proj / "deliverable.md"
             final_rep.write_text("終驗報告"+chr(10), encoding="utf-8")
             deliv.write_text("交付物"+chr(10), encoding="utf-8")
