@@ -31,7 +31,7 @@ review、drift-hunt、muse、plan、ship 叫外部審查臂（codex／gemini／c
 6. **合併紀錄。** `python ${CLAUDE_PLUGIN_ROOT}/scripts/council.py --merge-log --cwd <cwd>`，不手動組 JSON。所有 log、trace、暫存 prompt 放目標專案 `.rsx/run/`。
 7. **出事了。** exit 非 0、掛住、沒進度 → [council-triage.md](council-triage.md) 的失敗分診表；要補位 → 下「外部臂失敗的降級階梯」；`exit=8`、`phase=PAUSE` 或 `orphan_reap_failed` 一律 `PAUSE`、不補位，也不計輪（[policy.md](policy.md)「審查輪數的唯一語意」）。
 8. **`${CLAUDE_PLUGIN_ROOT}` 沒被替換時**（字面出現）：plugin 根＝該 SKILL.md 所在目錄的上上層；MUST NOT 把含未替換變數的命令原樣丟進 shell，先組出絕對路徑再執行。宿主只替換 SKILL.md、**不替換 `prompts/*.md` 範本**：範本裡的 `${CLAUDE_PLUGIN_ROOT}` 由主代理在派發前換成 plugin 根的絕對路徑，留字面進派發單等於給席位一條讀不到正本的斷頭路。
-9. **muse 與 review 的差別只有**：`--command muse`、不需 `--scan-root`、不接續對話、不做 push snapshot；其餘照上。
+9. **muse 與 review 的差別只有**：`--command muse`、不需 `--scan-root`、不接續對話，純發想重用相符遠端版本，缺版本依下方「準備審查快照」處理；其餘照上。
 
 ## 臂路由與 exit code
 
@@ -85,7 +85,15 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 
 **首次同意（程式強制）**：`consent.web_transfer` 不是 `allow`（沒問過是 `unasked`，拒絕是 `deny`）時，`dispatch-plan` 不排網頁席，`web_seat.py dispatch` 與補件（supplement）也都拒送（`policy_denied`）。要用網頁席：先問使用者「可以把審查內容送到網頁 GPT／Gemini 嗎」，同意才設 `consent.web_transfer=allow`。全域層的 `deny` 不能被專案層改成 `allow`。`consent.cli_fallback` 不是 `allow` 時，不得降級改派同源子代理（單臂失效、網頁席降級、全數耗盡都一樣）；`consent.paid_resources` 目前是技能層級的約定（程式未強制），付費動作前仍要照它問。
 
-**何時派、何時不派**：先跑 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>`，`web` 有該席位就派、在 `off` 就不派，依有效 `required` 判斷必要性——既有的席位要求（review 的獨立席位、科研每關鎖定的席數）不變；它出席時與其他席同等效力，缺席照實揭露，必要席未齊不得放行。政策開啟但下列情況**仍不派**，並在回報寫明「第三席未派：<原因>」：①`git-check --action push --purpose snapshot --cwd <被審專案>` 回 `allow:false`：`ask_user:true` 時問使用者一次（同意只限這次推送），同意才派、拒絕就不派；`ask_user:false`（政策 never 或 `push_review_snapshots=false`）直接不派——**不得繞過政策替使用者 commit 或 push**；②被審 head 沒有可推送的已提交快照（只有未提交的工作樹，請先依 Git 政策 commit 並 push 審查快照）；③使用者顯式指定其他單臂。`web_seat.py list` 同時輸出舊欄位 `ready` 及 `resource_status=ready|unavailable|unknown`：`ready` 只代表本機橋接可回應，不代表已登入或實際模型可派；timeout、壞回應或探測異常是 `unknown`，不得當成耗盡或可用，重試/重新探測後再決策。`unavailable` 只表示席位探測明確回報未就緒或 adapter 缺失。
+**何時派**。Guarded 與 Trust 共用同一套授權、派發、降級及快照流程。核對原任務鎖和當前權限，照 `sle_policy.py dispatch-plan --stage <階段> --host <宿主>` 的 `web` 主動派，`off` 不派。使用者指定單臂時遵守該限制。非必要席仍按計畫送件，未派要記原因，必要席未齊不得放行。維持原席數、獨立性、輪次和正式放行條件。
+
+**準備審查快照**。主持者先核對被審專案、遠端、分享範圍及版本。已有符合本輪材料的遠端 SHA 就重用。尚未提交或推送時，主動依下列步驟補齊，不直接略過網頁席。
+
+1. 先查 `sle_policy.py git-check --cwd <被審專案> --action push --purpose snapshot`，需要提交再查同入口的 `--action commit`。只在授權內執行。`allow:true` 自主處理，`ask_user:true` 依政策取得該次許可，其餘拒絕不得繞過。缺少授權或無法安全隔離就記錄阻礙，保留其他合規工作。
+2. 核對待送差異和未推送歷史，排除秘密、未授權資料與他人工作。有混雜時從已核對的遠端基底以獨立工作樹只帶自有變更。按專案入口明列路徑提交，只普通快轉推送獲准的審查分支。不得強推或借快照發布。
+3. 讀回指定遠端 ref，核對完整 SHA、審查材料及契約版本。遠端前進先處理分歧。派發前再核對有效授權與未決操作。若送達不明，先按原編號對帳，不得換編號、換版本或換席重送。
+
+**可用性**。`web_seat.py list` 的 `ready` 只代表橋接可回應，登入與模型可用性仍待派發確認。ChatGPT 優先，確認不可用才重取計畫，依現有 fallback 派可用的 Gemini Web。`unknown` 先查證，CLI 額度耗盡不觸發網頁備援。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
