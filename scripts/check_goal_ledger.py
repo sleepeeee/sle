@@ -627,7 +627,10 @@ def blocking_findings(findings) -> list:
 
 # 席位身分登記表（唯一來源）：direct_seat.py 的 PROFILES 由它派生；gate 只承認登記表內的 (source, model_family)。新增宿主／模型來源在這裡加一列。
 SEAT_PROFILES = {
-    # 宿主自己的子代理（Claude 宿主＝Claude 的 Agent 工具；Codex／Antigravity 宿主＝各自的子代理）。派工優先序：宿主子代理 ＞ 學校 edu-main。
+    # 外部 CLI 與宿主子代理分開，順位見 sle_policy.research_order。
+    "claude-cli": {"source": "claude-cli", "family": "claude"},
+    "codex-cli": {"source": "codex-cli", "family": "openai"},
+    "gemini-cli": {"source": "gemini-cli", "family": "gemini"},
     # family 隨宿主。異質是「標示」不是硬閘門（使用者 2026-12-01 取捨）：同源兩席照放行，輸出必須如實標「同源」，不得寫成異質。
     "claude-subagent": {"source": "claude-host-subagent", "family": "claude"},
     "codex-subagent": {"source": "codex-host-subagent", "family": "openai"},
@@ -689,6 +692,83 @@ def _v2_web_messages_problem(artifact: dict, council_root: Path, *, require: boo
         if not matches:
             return f"Web 送件原文缺失或雜湊不符 {path.name}"
     return None
+
+
+def _research_host(start):
+    try:
+        return json.loads(Path(start["admission_artifact"]).read_text(encoding="utf-8")).get("research_host")
+    except (KeyError, OSError, ValueError, TypeError, AttributeError):
+        return None  # 起帳驗證另擋缺件與損毀
+
+
+def _muse_problem(start, manifest, rows):
+    if len(manifest) != 1:
+        return "只審一份中立發想問題，背景放 prompt"
+    name, digest = next(iter(manifest.items()))
+    path = Path(name)
+    if not path.name.endswith(".muse.md"):
+        return "發想問題檔名須為 *.muse.md"
+    for locked, sha in start.get("initial_evidence_manifest", {}).items():
+        original = Path(locked)
+        if (digest == sha or path.resolve() == original.resolve()
+                or (path.is_file() and original.is_file() and path.samefile(original))):
+            return "發想不能使用起帳原件、別名或相同內容"
+    if any(r.get("stage") == "design" and r.get("kind") == "muse"
+           and set(r.get("evidence_manifest", {})) != {name} for r in rows):
+        return "同批發想須使用同一路徑，修訂後全席重審同一版本"
+
+
+def _research_problem(run, start, artifact, rows):
+    profile = artifact.get("seat_id", "")
+    host = _research_host(start)
+    if not host:
+        return "舊帳不能補登 CLI" if str(artifact.get("source")).endswith("-cli") else None
+    import sle_policy
+    identity = SEAT_PROFILES.get(profile)
+    if (host not in ("codex", "claude", "agy") or not identity or identity["source"] != artifact.get("source")
+            or identity["family"] != artifact.get("model_family")):
+        return "研究席身分不符"
+    kind, stage = artifact.get("kind"), artifact.get("stage")
+    manifest = artifact.get("evidence_manifest") or {}
+    if kind == "muse" and stage == "design":
+        if issue := _muse_problem(start, manifest, rows):
+            return issue
+    if profile.endswith("-web"):
+        return None
+    orders = [o.get("research_order") for o in artifact.get("evidence_objects", [])
+              if isinstance(o, dict) and o.get("role") == "context"]
+    if len(orders) != 1 or not isinstance(orders[0], dict):
+        return "缺少派前順序憑據"
+    order = orders[0]
+    if order.get("required") != _led_seats([start]) or order.get("policy_digest") != start.get("policy_digest"):
+        return "派席與起帳政策不符"
+    prior = [r["event_id"] for r in rows if r.get("event") == "direct-seat" and r.get("stage") == stage
+             and r.get("kind") == kind and r.get("evidence_manifest") == manifest
+             and r.get("dispatch_id") != artifact.get("dispatch_id")]
+    if not isinstance(order.get("prior"), list) or order["prior"] != prior[:len(order["prior"])]:
+        return "派席未連結同階段先前憑據"
+    actual = {r.get("seat_id") for r in rows if r.get("event_id") in order["prior"]}
+    if not isinstance(order.get("states"), dict) or any(
+            state == "used" and arm + "-cli" not in actual for arm, state in order["states"].items()):
+        return "優先 CLI 無對應席位"
+    if issue := sle_policy.research_order_problem(order, host, kind, start["run_id"], profile):
+        return issue
+    ctx = next(o for o in artifact["evidence_objects"] if o.get("role") == "context")
+    if ctx.get("research_profile") != profile:
+        return "派發來源與預約不符"
+    for arm, failure in order["failures"].items():
+        if failure.get("status") != "finished_unrecorded":
+            continue
+        import research_cli
+        try:
+            failed = research_cli.rejected_returns(run, stage, kind, manifest, ctx.get("research_round"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return "無法核實拒收派發"
+        if not set(failure["dispatch_ids"]).issubset(failed.get(arm, [])):
+            return "同輪拒收派發與原生終態憑據不符"
+    if profile.endswith("-cli"):
+        import research_cli
+        return research_cli.problem(artifact.get("cli_receipt"), artifact, profile[:-4])
 
 
 def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: datetime | None = None,
@@ -820,6 +900,8 @@ def _v2_seat_problems(run: Path, start: dict, events: list[dict], *, lower: date
         if not isinstance(observed, dict) or observed.get("schema") != "sle-seat-runtime/v1":
             problems.append(f"{label}: runtime artifact schema 未知")
             continue
+        if problem := _research_problem(run, start, observed, events):
+            problems.append(f"{label}: {problem}")
         if problem := _v2_web_messages_problem(observed, council_root, run=run):
             problems.append(f"{label}: {problem}")
         for key in ("run_id", "project_id", "stage", "kind", "seat_id", "source", "model_id",
@@ -1529,6 +1611,44 @@ def _independent(rows: list) -> int:
     return len({r.get("context_id") for r in rows})
 
 
+def _finding_sources(row, finding):
+    """先核對本席的明確引用，無 file 才沿用舊報告的文字比對。"""
+    manifest = row.get("evidence_manifest") or {}
+    ref = finding.get("file")
+    if ref is not None:
+        if not isinstance(ref, str) or not ref.strip():
+            return []
+        ref = ref.strip().replace("\\", "/")
+        if ".." in ref.split("/"):
+            return []
+        ref = ref.removeprefix("./")
+        matches = set()
+        for name, digest in manifest.items():
+            source = name.replace("\\", "/")
+            if ref == source or ("/" not in ref and Path(name).name == ref) or (
+                    "/" in ref and not ref.startswith("/") and source.endswith("/" + ref) and "cas-v1/" not in ref):
+                matches.add(name)
+            for obj in row.get("evidence_objects") or []:
+                if (not isinstance(obj, dict) or obj.get("role") == "context"
+                        or obj.get("source_path") != name or obj.get("sha256") != digest
+                        or not row.get("dispatch_id") or obj.get("dispatch_id") != row["dispatch_id"]
+                        or not _SHA256.fullmatch(str(digest))):
+                    continue
+                sealed = str(obj.get("object_path", "")).replace("\\", "/")
+                suffix = f".rsx/evidence/cas-v1/{digest[:2]}/{digest}"
+                if sealed.endswith("/" + suffix) and ref in (sealed, suffix, digest):
+                    matches.add(name)
+        return list(matches) if len(matches) == 1 else []
+    blob = json.dumps(finding, ensure_ascii=False)
+    names = [n for n in manifest if Path(n).name and
+             re.search(r"(?<![\w.\-])" + re.escape(Path(n).name) + r"(?![\w\-])", blob)]
+    if len({Path(n).name for n in names}) != len(names):
+        return []
+    if not names and row.get("kind") == "muse" and len(manifest) == 1 and next(iter(manifest)).endswith(".muse.md"):
+        return list(manifest)
+    return names
+
+
 def _drop_superseded(problems: list, rows: list, valid: list) -> list:
     """席位自己的硬問題（偽造、重複、曝光、過期…）永遠是阻擋。只有「含未解 blocking finding」是一筆真實的審查結果：
     同階段同 kind 之後已有合格席位重審（新報告不再有該 finding），就視為已被取代，不再永久擋住整個 run。"""
@@ -1550,9 +1670,7 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
             return []  # 沒有 blocking finding 的乾淨席位：沒有 finding 需要連結修正；它看過的檔案之後被合法修正，只剩「證據清單過期」要清
         per = []
         for f in fs:
-            blob = json.dumps(f, ensure_ascii=False)
-            names = [n for n in (r.get("evidence_manifest") or {})
-                     if Path(n).name and re.search(r"(?<![\w.\-])" + re.escape(Path(n).name) + r"(?![\w\-])", blob)]
+            names = _finding_sources(r, f)
             if not names:
                 return None
             per.append(names)
@@ -1571,6 +1689,9 @@ def _drop_superseded(problems: list, rows: list, valid: list) -> list:
         if not (v.get("kind") == r.get("kind") and v.get("stage") == r.get("stage")
                 and v.get("event_seq", 0) > r.get("event_seq", 0) and started_after
                 and any(n in vm for n in rm)):  # 重審至少要看到被擋席看過的一個檔案；全部刪光再隨便派一席不算（R16-B1）
+            return False
+        if (r.get("kind") == "muse" and r.get("stage") == "design"
+                and any(n.endswith(".muse.md") and n not in vm for n in rm)):
             return False
         cited = _cited(r)
         if cited == []:
@@ -2982,6 +3103,38 @@ def check(run: Path, cwd: Path) -> tuple[bool, str]:
     return (not all_msgs or route_open), "\n".join([head] + body)
 
 
+def _design_recovery(records, blockers, gap, paused):
+    """只列資格恢復所需輸入，不代做關帳或自動重送。"""
+    restricted = paused or gap["status"] != "OPEN_BEFORE_FREEZE"
+    actions = []
+    if restricted:
+        actions = [{"type": "RECONCILE_OWNER" if paused else "CHECK_ADMISSION",
+                 "scope": "design", "next": "先核對未結派發、硬煞車或起帳資格，勿重送。獨立題另核資格。"}]
+    for row in records:
+        if row.get("event") != "direct-seat" or row.get("stage") != "design":
+            continue
+        if not any(b.startswith(str(row["event_id"]) + ":") and "blocking finding" in b for b in blockers):
+            continue
+        for finding in row.get("unresolved_blocking_findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            names = _finding_sources(row, finding)
+            history = row.get("kind") == "muse" and not (len(names) == 1 and names[0].endswith(".muse.md"))
+            actions.append({"event_id": row["event_id"], "kind": row["kind"], "sources": names,
+                            "blocked_by_owner": restricted,
+                            "finding": finding.get("id"), "type": "CHECK_REFERENCE" if not names else
+                            "ISOLATE_CANDIDATE" if history else "REVISE_AND_REVIEW",
+                            "next": "保留原件與阻擋，核對引用；獨立題另核資格，不得以改名重啟。"
+                            if history or not names else "逐條處置，修訂同路徑標的，重新派發獨立盲審。"})
+    if restricted:
+        return actions
+    for kind, count in gap["observed_qualified_seats_by_kind"].items():
+        if count < gap["required_seats_per_kind"]:
+            actions.append({"type": "CHECK_SEAT_ORDER", "kind": kind, "missing": gap["required_seats_per_kind"] - count,
+                            "next": "先處理該階段未解問題，再依 admission 與 direct_seat.py preflight 核對補位。"})
+    return actions
+
+
 def gap_plan(run: Path, cwd: Path) -> dict:
     """唯讀列出指定 run 的帳本缺口與現存 admission；資格裁定仍由 Policy／Direct Seat owner 負責。"""
     SEATS = _run_seats(run)
@@ -3054,7 +3207,8 @@ def gap_plan(run: Path, cwd: Path) -> dict:
     finals = [row for row in records if row.get("event") == "final-check" and row.get("ledger_schema") == LEDGER_V2]
     gate_info = {}
     try:
-        gate_blockers = _v2_stage_gate(run, records, gate_info) if v2 else []
+        gate_blockers = (_v2_first_freeze_blockers(run, records, datetime.now(timezone.utc), gate_info)
+                         if v2 and not freezes else _v2_stage_gate(run, records, gate_info) if v2 else [])
     except (OSError, ValueError, TypeError, KeyError) as exc:
         gate_blockers = [f"stage eligibility unknown: {exc}"]
 
@@ -3078,7 +3232,7 @@ def gap_plan(run: Path, cwd: Path) -> dict:
              "status": "INVALID_FREEZE_STATE" if freeze_ambiguous else
                       "CLOSED_BY_FREEZE" if freeze_exists else
                       "OPEN_BEFORE_FREEZE" if admission_fresh else "BLOCKED_BY_ADMISSION",
-             "blockers": [b for b in gate_blockers if "第一關" in b or "freeze" in b],
+             "blockers": [b for b in gate_blockers if not freezes or "第一關" in b or "freeze" in b],
              "legal_owner": "direct_seat" if not freeze_exists and admission_fresh else None,
              "required_inputs": ["admission-qualified profile", "kind", "prompt file", "authorized evidence paths"]
              if not freeze_exists and admission_fresh else [],
@@ -3263,6 +3417,8 @@ def gap_plan(run: Path, cwd: Path) -> dict:
         "evidence_routes": evidence_routes,
         "stage_gaps": stage_gaps,
         "stage_gate_blockers": gate_blockers,
+        "design_recovery": _design_recovery(records, gate_blockers, stage_gaps[0], hard_pause)
+        if v2 and not freezes else [],
         "evidence_recovery": evidence_recovery,
         "owner_scan": owner_scan,
         "owner_scan_sha256": owner_scan["sha256"],
@@ -3617,6 +3773,8 @@ def _record_seat_admission(run: Path, start: dict, led: list, authority: dict, a
     if not isinstance(artifact, dict) or artifact.get("schema") != "sle-seat-runtime/v1":
         return refuse("runtime artifact schema unknown。")
     verdict["artifact"], verdict["artifact_sha256"] = artifact, hashlib.sha256(raw).hexdigest()
+    if problem := _research_problem(run, start, artifact, led):
+        return refuse(problem)
     require_messages = artifact.get("seat_id") in {"chatgpt-web", "gemini-web"}
     if problem := _v2_web_messages_problem(artifact, council_root, require=require_messages, run=run):
         return refuse(problem)

@@ -1242,7 +1242,7 @@ def void_round_admission(cwd, ids) -> bool:
 
 def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, round_no: int | None,
                        seat: str, command: str, *, grants_dir: Path | None = None,
-                       admitted: list | None = None, resolved: dict | None = None) -> str | None:
+                       admitted: list | None = None, resolved: dict | None = None, check_only: bool = False) -> str | None:
     """審查輪數的程式上限（每個入口派發前呼叫；通過就記一筆 admission，id 放進 admitted）。
 
     登記是送出前的最後一關：登記之後確定沒送出（參數錯、冷卻、預約失敗）的派發，入口必須用
@@ -1304,6 +1304,8 @@ def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, ro
         if top is None and round_no > 1:
             print(f"[ROUND-CAP] 警示：{change} 的 {phase} 帳上沒有紀錄，確認這真的是第 {round_no} 輪"
                   "（之後只能停在這輪或往下一輪）", file=sys.stderr)
+        if check_only and resolved is not None:
+            resolved["round"] = round_no
         parts = [norm_command(_unit_key(c)) for c in str(command).split("+") if _unit_key(c)] or [""]
         for cmd in parts:
             n = sum(1 for r in mine if r.get("phase") == phase and r.get("round") == round_no
@@ -1311,6 +1313,8 @@ def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, ro
             if n >= CLI_RETRY_LIMIT:
                 return Denial(f"[ROUND-CAP] {change} {phase} 第 {round_no} 輪 {seat}:{cmd} 已派 {n} 次"
                               f"（上限 {CLI_RETRY_LIMIT}，含重試）；改派其他席或進處置收尾", "exhausted")
+        if check_only:
+            return None
         if resolved is not None:
             resolved["round"] = round_no
         now = datetime.now(timezone.utc).isoformat()
@@ -1400,6 +1404,127 @@ def _required_dispatch_pause(pol: dict, stage: str, host: str, observation: dict
     if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource"):
         reasons = decision.get("pause_reasons") or decision.get("resource_unknown") or decision.get("resource_excluded")
         return f"required-review-seats-unavailable：{reasons or 'no eligible resources'}"
+    return None
+
+
+def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, rejected=None, capped=()) -> dict:
+    """研究專用。rows 只含同階段、同種類、同版本的在先登記席；Web 另循原政策。"""
+    if host not in ("codex", "claude", "agy") or kind not in ("muse", "review", "drift"):
+        raise PolicyError("研究宿主或席位種類錯誤")
+    stage = "drift_hunt" if kind == "drift" else kind
+    locked = resolve(cwd, run_id=run_id)
+    policies = (locked["policy"], resolve(cwd)["policy"])
+    peers = [arm for arm in CLI_PROVIDERS if arm != HOST_SELF_ARM[host]]
+    enabled = [arm for arm in peers if all(p["council"]["seats"][arm]["enabled"]
+               and p["council"]["dispatch"][arm][stage] != "off" for p in policies)]
+    web = [w for w in WEB_PROVIDERS if any(p["council"]["seats"][w]["required"] for p in policies)
+           and all(w in probe_scope(p, stage)[1] for p in policies)]
+    obs = live_resource_observation(cwd, run_id, stage, probe_cli=enabled, probe_web=web)
+    for p in policies:
+        pause = _required_dispatch_pause(p, stage, host, obs, run_id)
+        if pause or obs.get("hard_pauses"):
+            raise PolicyError(pause or "研究派席遇到硬煞車")
+    states, failures = {}, {}
+    for arm in peers:
+        if arm not in enabled:
+            states[arm] = "off"
+        elif any(r.get("seat_id") == arm + "-cli" for r in rows):
+            states[arm] = "used"
+        elif admitted is not None and arm not in admitted:
+            # 起帳漏列不是耗盡證據，准宿主補位但禁止直接派學校。
+            states[arm] = "unknown"
+        elif arm in capped and len((rejected or {}).get(arm, [])) >= CLI_RETRY_LIMIT:
+            states[arm] = "unavailable"
+            failures[arm] = {"quota": "unknown", "status": "finished_unrecorded",
+                             "count": len(rejected[arm]), "dispatch_ids": rejected[arm]}
+        elif arm in capped:
+            # 本輪額度已滿，沒有足夠的失敗證據時只能改派宿主，不推定外部模型失效。
+            states[arm] = "unknown"
+        else:
+            # 沿用 Council 的同輪有限重試、額度牆與必要 Web 檢查，Claude 未知可派發即探測。
+            denials = [check_cli_dispatch(p, arm, stage, host=host, run_id=run_id,
+                                          resource_observation=obs) for p in policies]
+            if any(d and getattr(d, "kind", None) != "unavailable" for d in denials):
+                raise PolicyError(next(d for d in denials if d))
+            status = obs["cli"][arm]["status"]
+            states[arm] = ("unavailable" if any(denials) else
+                           "unknown" if status == "unknown" and arm != "claude" else "ready")
+            if states[arm] == "unavailable":
+                failure = obs.get("recent_cli_failures", {}).get(arm, {})
+                command = failure.get("by_command", {}).get(stage, failure)
+                failures[arm] = {"quota": status, "status": command.get("status"), "count": command.get("count", 0)}
+    cap = read_capability_receipt(cwd, run_id, host)
+    order = {"schema": "sle-research-order/v1", "host": host, "kind": kind, "run_id": run_id,
+             "policy_digest": locked["sha"], "observed_at_epoch": time.time(), "receipt": cap,
+             "host_status": cap["status"], "states": states, "failures": failures, "required": required,
+             "prior": [r["event_id"] for r in rows],
+             "registered": all("school-agent" in fallback_ladder(p) for p in policies)}
+    order["cli"] = [arm for arm in peers if states[arm] == "ready"]
+    reason = _school_problem(order)
+    order.update(school_allowed=reason is None, reason=reason or "優先來源已用完或確認不可用，學校可補缺席")
+    return order
+
+
+def _school_problem(order):
+    if order["registered"] is not True:
+        return "未登記學校備援或沒有降級同意"
+    if len(order["prior"]) >= order["required"]:
+        return "本版已登記足額席次"
+    if any(v not in ("used", "unavailable", "off") for v in order["states"].values()):
+        return "先派外部 CLI 或核實未知來源"
+    cap = order["receipt"]
+    observed, expires = cap.get("observed_at_epoch"), cap.get("expires_at_epoch")
+    if not (cap.get("schema") == "sle-runtime-capability/v1" and cap.get("registry_version") == 1
+            and cap.get("host") == order["host"] and cap.get("run_id") == order["run_id"]
+            and cap.get("capability") == "subagent" and cap.get("source") == "host-adapter-receipt"
+            and cap.get("tool") == RUNTIME_CAPABILITIES["subagent"][order["host"]]["tool"]
+            and cap.get("status") == order["host_status"] == "unavailable"
+            and all(isinstance(cap.get(k), str) and len(cap[k]) == 64
+                    and all(c in "0123456789abcdef" for c in cap[k]) for k in ("probe_action_id", "probe_receipt_sha256"))
+            and type(observed) in (int, float) and type(expires) in (int, float)
+            and observed - 30 <= order["observed_at_epoch"] < expires
+            and 0 < expires - observed <= CAPABILITY_TTL_S):
+        return "先派宿主子代理或取得當輪有效的不可用收據"
+    return None
+
+
+def research_order_problem(order, host, kind, run_id, profile) -> str | None:
+    """重驗派席當時的順序，不用今日額度或已過期的即時狀態改判歷史。"""
+    try:
+        if (host not in ("codex", "claude", "agy") or kind not in ("muse", "review", "drift")
+                or order["schema"] != "sle-research-order/v1" or order["host"] != host
+                or order["kind"] != kind or order["run_id"] != run_id
+                or type(order["required"]) is not int or order["required"] < 1
+                or not isinstance(order["prior"], list) or not order["policy_digest"]
+                or order["host_status"] not in ("available", "unknown", "unavailable")
+                or order["host_status"] != order["receipt"]["status"]
+                or set(order["states"]) != set(CLI_PROVIDERS) - {HOST_SELF_ARM[host]}
+                or set(order["states"].values()) - {"off", "used", "unavailable", "unknown", "ready"}
+                or list(order["states"].values()).count("used") > len(order["prior"])
+                or set(order["failures"]) != {a for a, s in order["states"].items() if s == "unavailable"}
+                or set(order["cli"]) != {a for a, s in order["states"].items() if s == "ready"}
+                or order["school_allowed"] is not (_school_problem(order) is None)):
+            return "研究派席憑據不符"
+        for failure in order["failures"].values():
+            if failure["status"] == "finished_unrecorded":
+                ids = failure.get("dispatch_ids")
+                if not isinstance(ids, list) or len(set(ids)) != failure["count"]:
+                    return "拒收派發缺少不重複的終態憑據"
+            if (failure["quota"] not in ("exhausted", "unavailable") and failure["status"] != "rate_limit"
+                    and (type(failure["count"]) is not int or failure["count"] < CLI_RETRY_LIMIT)):
+                return "缺少額度耗盡或同輪失敗的依據"
+        if profile == "school-agent":
+            return _school_problem(order)
+        if profile == host + "-subagent":
+            if order["host_status"] == "unavailable":
+                return "宿主子代理已確認不可用"
+            if order["cli"] and "used" not in order["states"].values():
+                return "請先派外部 CLI：" + "、".join(order["cli"])
+            return None
+        if profile not in [arm + "-cli" for arm in order["cli"]]:
+            return "研究席來源未獲派發或與主持者同源"
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return "研究派席憑據缺漏"
     return None
 
 
@@ -2064,6 +2189,44 @@ def self_check() -> int:
         assert fallback_ladder(_lp) == ["host-subagent"], "沒配置自訂後端：降級只有宿主子代理，不碰學校 LLM"
         _lp["council"]["fallback"]["custom_backends"] = ["school-agent"]
         assert fallback_ladder(_lp) == ["host-subagent", "school-agent"] and fallback_ladder(_lp, "unavailable") == ["school-agent"]
+        # 研究派席按快照重驗；此處只替換觀測，不呼叫模型、額度或網頁服務。
+        from unittest.mock import patch
+        research = defaults()
+        research["consent"]["cli_fallback"] = "allow"
+        research["council"]["fallback"]["custom_backends"] = ["school-agent"]
+        snapshot = {"policy": research, "sha": "a" * 64}
+        observation = {"policy_run_id": "r", "cli": {"claude": {"status": "unknown"},
+                       "gemini": {"status": "exhausted"}, "codex": {"status": "available"}}}
+        cap = {"status": "unknown"}
+        with patch.dict(globals(), resolve=lambda *a, **kw: snapshot,
+                        live_resource_observation=lambda *a, **kw: observation,
+                        read_capability_receipt=lambda *a: dict(cap)):
+            def plan_for(host="codex", rows=()):
+                return research_order(proj, "r", host, "muse", rows, 2)
+            def denied(order, profile):
+                return research_order_problem(order, "codex", "muse", "r", profile)
+            first = plan_for()
+            assert first["cli"] == ["claude"] and not denied(first, "claude-cli")
+            assert denied(first, "codex-cli") and denied(first, "codex-subagent") and denied(first, "school-agent")
+            assert plan_for("claude")["cli"] == ["codex"] and set(plan_for("agy")["cli"]) == {"claude", "codex"}
+            seen = [{"seat_id": "claude-cli", "event_id": "e"}]
+            assert not denied(plan_for(rows=seen), "codex-subagent") and denied(plan_for(rows=seen), "school-agent")
+            cap.update(schema="sle-runtime-capability/v1", registry_version=1, run_id="r",
+                       host="codex", capability="subagent", source="host-adapter-receipt",
+                       tool=RUNTIME_CAPABILITIES["subagent"]["codex"]["tool"], status="unavailable",
+                       probe_action_id="a" * 64, probe_receipt_sha256="b" * 64,
+                       observed_at_epoch=time.time() - 1, expires_at_epoch=time.time() + 10)
+            last = json.loads(json.dumps(plan_for(rows=seen)))
+            assert last["school_allowed"] and not denied(last, "school-agent")
+            assert denied({**last, "failures": {}}, "school-agent")
+            assert denied({**last, "prior": ["e", "f"]}, "school-agent")
+            assert denied({**last, "observed_at_epoch": time.time() + 20}, "school-agent")
+            assert denied({**last, "run_id": "wrong"}, "school-agent")
+            observation["cli"]["gemini"]["status"] = "unknown"
+            assert denied(plan_for(rows=seen), "school-agent") and not denied(last, "school-agent")
+            observation["cli"]["gemini"]["status"] = "exhausted"
+            research["council"]["fallback"]["custom_backends"] = []
+            assert denied(plan_for(rows=seen), "school-agent")
         _lp["consent"]["cli_fallback"] = "deny"; assert fallback_ladder(_lp) == [], "沒同意降級：空階梯"
         _bad = copy.deepcopy(pol); _bad["council"]["fallback"]["custom_backends"] = ["cc-sh-random"]; assert validate(_bad), "未知後端名要被拒"
         _nf = copy.deepcopy(pol); _nf["consent"]["cli_fallback"] = "unasked"

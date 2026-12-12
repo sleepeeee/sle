@@ -1,17 +1,17 @@
 # v2 帳：direct seat 流程與信任邊界
 
-v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct seat 計入：子代理與 Web 席都能直接計席，不必先派一個已知耗盡的 CLI 去湊失敗紀錄。
+v2 帳（`check_goal_ledger.py start --ledger-schema v2`）透過 Direct Seat 登記外部 CLI、宿主子代理、使用者登記的自備後端和 Web 席。先看下方「研究派席順序」。已知額度耗盡的來源不必重派。
 
 ## 流程
 
 工具路徑從本文件所在的外掛副本解析。Windows 可執行 `powershell.exe -File <外掛>/scripts/research_run.ps1 direct-seat|ledger|wait|policy ...`，已安裝 PowerShell 7 也可用 `pwsh -File`。啟動器使用原生 Python 並保留專案目錄。其他 shell 用 `python3 <外掛>/scripts/<工具>.py`。
 
-1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --profile <宿主子代理 profile> [--profile chatgpt-web …]`：依登記表做非推論探測（使用者自備後端如 `school-agent` 只有列在 `council.fallback.custom_backends` 才會被探測），只把探測過的 profile 寫進 admission 合格清單（`start --admission-artifact` 用它）。
-2. 自備後端子代理（只在已登記時）：`direct_seat.py run --cwd … --run <帳本目錄> --profile school-agent --kind muse|review|drift --stage design|conclusion|close --prompt-file P --evidence F…`。真的跑一次獨立進程（學校 LLM `cc-sh -p`，唯讀工具）；prompt 會被強制附上「報告尾端必須有結構化 findings JSON」；finding 只從報告本身解析，沒有任何旗標可宣告「沒有 finding」。
+1. `direct_seat.py admit --cwd <專案根> --run-id R --policy-digest D --host <codex|claude|agy> --profile <宿主子代理 profile> [--profile <其他來源> …]`。用實際主持者和本輪政策鎖，列齊可用的非自審 CLI、宿主子代理、獲准的 Web 與已登記備援。起帳前核對 qualified 清單，將產物交給 `start --admission-artifact`。非推論探測只確認候選資格。舊帳不補簽、不增列新來源。
+2. 外部 CLI 或學校備援用 `direct_seat.py run --cwd … --run <帳本目錄> --profile <claude-cli|codex-cli|gemini-cli|school-agent> --kind muse|review|drift --stage design|conclusion|close --round N --prompt-file P --evidence F…`。用本關實際輪號。工具派發獨立唯讀進程，從回程解析結構化 findings。Claude 由本次原生初始化事件核對模型與 session。Codex 和 gemini 臂核對受控程序指定模型及獨立派發 ID，沒有模型服務端的 session 證明。一般 CLI 文字回覆、手填模型名或單獨的 council log 都不足以計席。宿主子代理另走下方 `from-host-agent`。
 3. Web 回程：`direct_seat.py from-log --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --report <回程原文> --evidence F…`。派發時要帶 `--policy-run-id <帳本 run-id>`；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
 4. `check_goal_ledger.py record-seat --run <帳本目錄> --artifact <路徑>` 登記。第二關（stage=conclusion，只收 review）與第三關（stage=close，只收 drift）的因果 parent 由產生端依帳本的 freeze／conclusion 事件自動帶上。
 
-派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。新 v2 run 要求 `cas-v1`；preflight 回傳 `dispatch_id`、`context_file`、`transport_evidence` 與內容 SHA-256 定址物件。宿主自行派席時必須逐 byte 使用這些路徑，並把同一 `dispatch_id` 傳給 `from-host-agent`；直接使用可變原路徑的舊式派法，不得補造歷史快照或登記成合格席。學校席 `run` 自動預檢；網頁席的 `web-dispatch` 沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
+派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。新 v2 run 要求 `cas-v1`；preflight 回傳 `dispatch_id`、`context_file`、`transport_evidence` 與內容 SHA-256 定址物件。宿主自行派席時必須逐 byte 使用這些路徑，並把同一 `dispatch_id` 傳給 `from-host-agent`；直接使用可變原路徑的舊式派法，不得補造歷史快照或登記成合格席。外部 CLI 和學校席的 `run` 自動預檢；網頁席的 `web-dispatch` 沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
 
 ### 快照修復、批次收尾與 successor
 
@@ -19,12 +19,14 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 
 `gap-plan` 機器輸出 blocker、affected scope、evidence recovery、owner scan 與 `next_legal_operations`。`RECOVERABLE`、`HARD_PAUSE`、owner scan 不完整或未結算外部派送都不能收尾。只有 batch 已 `LOCAL_UNRECOVERABLE`、帳本鎖定席數（N，舊帳本 2）的政策合格且盲審獨立 close review 同意，且帳本/owner scan 在收尾期間未變，才可用 `close-incomplete --run … --cwd … --proof <reviewed-proof.json>` 建立 append-only `CLOSED_INCOMPLETE` 收據；它不追加 PASS、不重設 Goal 計時或累計席位事件。中斷後只能以 `--resume` 接手 CLOSING fence 並重新掃描。
 
+首次凍結前查 `gap-plan` 的 `design_recovery`，分開處理缺席、引用無法對照、方案待修訂與待重審。先核對硬煞車、未結派發及剩餘輪數，再照資格補席或重審。舊帳若只有不可改的歷史，不改原件或回填新版方案。記下受阻範圍，保留獨立題原有資格。單獨的 `UNKNOWN`、空操作清單或 `NO_SNAPSHOT` 都不能證明 Goal 應終止，也不授權新開後繼批。
+
 `abandon-effect --run … --dispatch-id … [--effect-id …] --reason … --actor …` 是操作者授權的唯一「放棄」終態：give-up 之後仍無法結清的派發、卡住的 cross_review／補證嘗試、崩潰留下的孤兒 reservation，用它收掉；它只改 Goal authority 並追加一列 `abandon-effect` 帳本事件，不呼叫任何 provider。語意是「放棄這次嘗試、不採用其結果」：外部效果可能存在，所以永不重送，`abandoned` 也不是 receipt，不能變成 recorded，已 recorded／finished_unrecorded 的不可放棄。
 它不放行任何審查：被放棄的嘗試從未被驗證，`close-incomplete` 的收據會在 `abandoned_unverified` 列出，批次仍是不完整收尾。只給 `--effect-id` 時只收那個補證嘗試；派發本身沒有 receipt 時仍須不帶 `--effect-id` 放棄整個派發。已結清（CLOSED_INCOMPLETE）的前批不再接受任何帳本列；只有它的後繼審查窗口內、永不回覆的派發／補證可以收：設 `SLE_SUCCESSOR_REVIEW_CLOSURE=<前批 closure receipt>` 再下同一個命令，不追加前批帳本列，決定（理由、操作者、原狀態、receipt 摘要、時間）寫進 `evidence/closures/<run>/window-abandons.jsonl`；非窗口的 reservation 一律拒絕，其他在途效果仍擋後繼 `start`。
 
 後續 route 須經 `successor-admit --closure … --dependency-manifest … --route-id … --authorization-artifact … --review-artifact <seat.json>（重複 N 次，N＝前批帳本鎖定的席數，各自獨立 context） --cwd …`。依賴前批或依賴未知時不放行；獨立 route 仍須有當前授權、append-only manifest extension、可驗證 evidence 及符合帳本席數（N）、符合目前 Policy 的盲審 runtime artifact。successor 起帳沿用同一 `--goal-id` 與原始計時/累計事件。legacy run 或缺少已釘選 dependency manifest 時，不接受呼叫端自行宣稱獨立。
 
-`freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **N 個合格的獨立席位**（N＝帳本鎖定的席數，見 ledger-ops「席位數」；舊帳本 2。以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。N≥2 時建議宿主子代理＋使用者有的異質席；只有一種資源的使用者用多個獨立 context 的宿主子代理，照實標同源。
+`freeze` 前自動檢查第一關三類（muse／review／drift）各要有 **N 個合格的獨立席位**（N＝帳本鎖定的席數，見 ledger-ops「席位數」；舊帳本 2。以 context_id 計；seat_id 可以相同，例如兩個各自獨立 context 的 claude 子代理），不足就拒絕凍結（先補席，不要先凍結）。依研究派席順序補足。只有一種資源的使用者用多個獨立 context 的宿主子代理，照實標同源。
 
 **異質是標示，不是硬閘門**（使用者取捨：不因湊不出異質就把研究擋死）：各席家族不同標「異質」，相同標「同源」（降級放行）。`check`／`freeze` 的輸出一律印每關的多樣性與各席家族（例：`第一關 muse：同源 2 席（claude×2）`），結果區塊必須照寫，**不得把同源寫成異質**。硬擋同 context／同報告／重複派發、席位不在登記表或 admission 清單、證據變更或缺失、席位回程時授權或資源失效、撤銷、未解 blocking finding、接觸過他席報告、source 與 run 綁定錯。
 
@@ -39,18 +41,26 @@ v2 帳（`check_goal_ledger.py start --ledger-schema v2`）的席位用 direct s
 ## 產生端與 gate 分別守什麼
 
 - 席位身分（seat_id／source／model_family）只來自 `check_goal_ledger.SEAT_PROFILES` 登記表；gate 也只承認登記表內、且 admission 以 runtime_attested 宣告的 (source, model_family)。新增宿主或模型來源在登記表加一列。
-- 學校代理實際回報的模型必須在 profile 的允許清單內，否則整個拒絕；宿主子代理沒有外部進程可核，模型名是宿主回報值（`host-reported`），只擋占位值。重審取代舊 blocker 的條件：同階段同 kind、在被擋席位完成之後才開始、證據清單涵蓋原檔、且被擋席的 blocking finding 點名的每個檔案（以檔名出現在 finding 內容為準）在重審裡是修正後的版本（雜湊不同，或已刪除且確實不存在；每一條 blocking finding 都要各自點名檔案，任何一條沒點名＝無法連結修正，整席不取代，要開新 run；review、muse、drift 三種席位的指令都要求填 file 欄位；重審至少要看到被擋席看過的一個檔案）（同一份內容、後席沒提到問題只是意見不同，不算解決）；並行席位與報告自稱已解決都不算。被取代席位看過的檔案後來被修正（manifest 過期）也不再阻擋，該席報告與憑據原樣留在帳上。run 起點 initial manifest 內的檔案整個 run 不可改，要改就開新 run。已知上限：盲審曝光比對是啟發式（解析後 JSON 物件相等＋長行比對），證據檔超過 200 萬字元直接拒絕。
+- 外部 CLI 由受控派發核對本次模型、回程、報告與證據，缺少執行憑據不得採計。學校代理回報的模型必須在 profile 允許清單內。宿主子代理的模型名由宿主回報（`host-reported`），只擋占位值。
+- 每條阻擋意見在 `file` 點名該席實際審查的檔案。引用唯讀快照時，用該席封存物件對回原路徑和 SHA-256。來源不唯一、未點名或對不上時保留阻擋。同階段同類別的合格重審須在原席完成後才開始，涵蓋原證據，且逐一確認所指檔案版本變更。既有允許刪檔的情境須核實原件已不存在，重審仍須涵蓋至少一份原證據。新帳第一關 Muse 方案禁止靠刪檔解除。並行盲審、只換席或自稱已解決均不算。保留原報告與憑據，起帳鎖定的原件整個 run 不可改。盲審曝光比對採解析後 JSON 與長行比對，證據檔超過 200 萬字元直接拒絕。
+- **第一關 Muse**（新帳）：`--evidence` 只附一份可修訂的中立發想問題與限制，例如 `question.muse.md`。不得列入起帳清單，亦不得以歷史總表作標的。必要歷史背景放在封存的 `--prompt-file`。各席須看同一路徑同一版本，不合併不同問題或版本的席數。收到重大意見後，主代理在處置表逐條回答，依意見實質修訂原路徑方案，再以新快照獨立重審，補齊同版席數。不要把處置表或前席報告交給盲審。摘要變更只證明內容有變，無法證明科學疑慮已排除。選題時機見 [scope-batches.md](scope-batches.md)。
 - `from-log` 核對來源列、起帳政策鎖、派發時間、模型及該 `reply_id` 的原文，逐份檢查首次送件與每次補件的訊息和證據雜湊。實際送過的證據全部計入 manifest，訊息雜湊另記在憑據。缺原文、含未記錄網頁插話或補件重送覆蓋紀錄的舊派發，不能新登記為盲審席。接續對話與 cross-review 也不算盲審。使用 `web-dispatch` 的研究派發，補件送出前也會核對原帳及已知他席曝光。
 - 新 v2 起帳、Direct Seat、freeze、final-check 及 Web 最終送件本文均保存至 `.rsx/evidence/cas-v1/`；席位帳項綁定送件本文、附件、來源路徑、顯示檔名、SHA-256、dispatch 身分與因果 parent。物件缺失時，`gap-plan` 輸出可執行的本地來源復原動作；也可用 `check_goal_ledger.py restore-evidence --run <run> --cwd <project> --source-path <原件或固定快照> --sha256 <digest> [--git-commit <40位SHA> --git-path <repo相對路徑>]` 從精確 CAS、現行原件或指定 Git blob 還原到新路徑。命令不改來源或 ledger；雜湊不符或 bytes 不存在時拒絕。CAS 完整性證明歷史輸入可回讀，不代表它仍適用於後續研究結果，恢復後仍須重跑資格與目前適用性核對。
 - finding 一律從報告解析（頂層 `findings`＝單 command、`analysis.findings`＝Gemini、`results.*.findings`＝合併派發；fence 語言標記不分大小寫、無 fence 的 JSON 也收；Web 格式回程只認同一個派發的區塊）；找不到結構化 findings 或格式不明就整個拒絕。review／muse 的 finding 用 severity（Critical／Major／Blocking 視為未解 blocking）；**Drift Hunt 的 finding 沒有 severity，用 `scope`**（只有 `current-change` 且查證不是「假：…」才視為未解；`unrelated`、`unknown`〔依主規格 drift-hunt 不阻擋〕與查證寫「假：理由」的不擋）。報告自稱 resolved／fixed 不算解決。別的 dispatch_id 或缺 dispatch_id、卻帶 findings 的區塊一律整份拒絕，不靜默丟掉。報告只在「狀態宣告」位置（行首或 status 欄位）寫 incomplete-verification 才算驗證不完整。
-- **解除語意**：含未解 blocking finding 的席位被同階段同 kind 之後的合格重審（新報告不再有該 finding）取代後，不再擋住整個 run；其他硬問題（偽造、重複、曝光、過期；唯一例外是上一點：被取代席位看過的檔案後來被修正造成的 manifest 過期）永遠擋。未綁 run 的硬煞車列在其後同 command 出現成功列就視為解除。
+- **解除語意**：含未解 blocking finding 的席位被同階段同 kind 之後的合格重審（新報告不再有該 finding）取代後，不再擋住整個 run；其他硬問題（偽造、重複、曝光、過期；唯一例外為被取代席位看過的檔案後來被修正造成的 manifest 過期）永遠擋。未綁 run 的硬煞車列在其後同 command 出現成功列就視為解除。
 - gate 不信任產生端寫的 `unresolved_blocking_findings`：`_v2_seat_problems` 另外用同一支 `parse_report_findings` 直接重解析報告原文，解析不了或含 Critical／Major／Blocking 就擋（第二道，與產生端宣告無關）。
 - 盲審曝光（`prior_seat_exposure`）：prompt、request、證據檔裡出現已登記席位報告的路徑、檔名、sha256，或報告內文的長句（≥40 字），都算已接觸他席結果。
 - 產生前先查同 run 的 Council 硬煞車；本 run 開始後出現的**未綁 run** 的硬煞車列也視為有（派發時漏帶 `--policy-run-id` 的後果）。
 
-## 宿主自己的子代理（優先於學校模型）
+## 研究派席順序
 
-派工優先序：**宿主自己的子代理 ＞ 使用者登記的自備後端**（照 `dispatch-plan` 的 `fallback_ladder`；沒登記就沒有這一級）。Claude 宿主＝Claude 的 Agent 工具；Codex／Antigravity 當主駕駛時＝各自宿主的子代理。登記表有 `claude-subagent`（family=claude）、`codex-subagent`（openai）、`agy-subagent`（gemini）。優先序是派工指引，不進 gate；gate 只看資格與異質。
+新帳依 `sle_policy.research_order` 核對研究派發。先套用授權、政策與資格限制。Web 仍依 `dispatch-plan` 獨立執行，必要 Web 席不得拿別席頂替。
+
+1. 先用可派的其他 CLI（`claude-cli`、`codex-cli`、`gemini-cli`）。排除主持者自己的 CLI。AGY 主持時排除的是 `gemini` 臂。Claude 無非推論額度探針，依政策以派發查明，不可把「未知」當成額度耗盡。
+2. 尚缺席次再用主持者的獨立子代理（`claude-subagent`、`codex-subagent` 或 `agy-subagent`）。例如 Codex 主持、gemini 臂關閉且需兩席時，先派原生 `claude-cli`，再由 `codex-subagent` 補足。
+3. 只有本版已登記席數不足、政策允許補位、優先 CLI 皆已用完或確定不能派、宿主子代理有有效不可用收據，且 `school-agent` 已列入 `council.fallback.custom_backends` 與本帳 admission，才可用學校席。能力未知先按 [council.md](../../about/references/council.md) 執行 `HOST_TOOL_PROBE`。學校的 `cc-sh` 使用 Claude Code 介面，模型家族按 `edu-main` 記錄。
+
+### 宿主子代理回程
 
 - 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --profile claude-subagent --kind … --stage … --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --agent-type <派子代理時用的型別，例如 verifier> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。`--agent-type` 為空、`fork`，或在 `scripts/kb_index.py` 的 `WORK_AGENTS`（會注入知識的工作代理）內，就拒絕登記：審查席必須是全新 context 的評估型代理。型別是主代理自報，程式證明不了子代理沒有繼承父對話，這道檢查只攔誤派、不防偽造。
 - **attestation 較弱**：沒有外部進程可核 model／session，artifact 與 Council 列都標 `host-reported`（`notes.attestation` 寫明可信度低於學校代理）；context_id 用 Agent 工具回報的 agent id。

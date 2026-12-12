@@ -4664,6 +4664,10 @@ def main() -> int:
     if not a.arm or not a.prompt_file:
         ap.error("--arm 與 --prompt-file 必填")
     # 政策強制：CLI 席被政策關掉（seats.<arm>.enabled=false 或該階段 dispatch=off）就拒絕派發，不靠技能自律
+    # 研究派發與 Council 各有自己的 ID。只把關聯留在本程序，不傳入席位。
+    council_arms.DISPATCH.pop("research", None)
+    if seat := os.environ.pop("SLE_RESEARCH_DISPATCH_ID", ""):
+        council_arms.DISPATCH["research"] = {"dispatch_id": seat, "host": a.policy_host}
     import sle_policy
     try:
         _res = council_arms.POLICY_RESULT or sle_policy.resolve(cwd, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)
@@ -4701,6 +4705,8 @@ def main() -> int:
     if a.min_chars is not None:
         council_arms.MIN_VERDICT_CHARS = a.min_chars
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
+    if "research" in council_arms.DISPATCH:
+        council_arms.DISPATCH["research"]["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     council_arms.DISPATCH.update(prompt_hash=hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
                                  change=a.change, round=a.round)
 

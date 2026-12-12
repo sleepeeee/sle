@@ -132,7 +132,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **研究帳本**：`check_goal_ledger.py` 把網頁席位當一個席位。每關下限是該帳本起帳時鎖定的席數（`research.min_seats`，1–3；沒標註的舊帳本是 2），看 `gap-plan` 輸出的 `required_seats`；網頁席是其中一席，不提高下限。
 
-**席位計數單位**：計數規則與實查席位名的方法只在 [ledger-ops.md](../../research-run/references/ledger-ops.md)「席位＝臂」條；v2 帳的子代理與 Web 席走 direct seat，見 [direct-seat-v2.md](../../research-run/references/direct-seat-v2.md)。
+**席位計數單位**：計數規則與實查席位名的方法只在 [ledger-ops.md](../../research-run/references/ledger-ops.md)「席位＝臂」條；v2 帳的外部 CLI、子代理與 Web 席走 direct seat，見 [direct-seat-v2.md](../../research-run/references/direct-seat-v2.md)。
 
 **單席重審**：只想重審網頁席位、不重派已通過的 CLI 席時，用 `--arm chatgpt`（review／drift-hunt／muse 通用；多個網頁席位時指名要重審的那個）；它不可用就回 `PAUSE`（`required-review-seats-unavailable`），因為使用者指定的就是它。
 
@@ -146,7 +146,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 ## 外部臂失敗的降級階梯
 
-所有 caller（review、drift-hunt、muse、plan、ship）共用。目標是**維持席位數量與獨立視角**，不是減少工作量。
+所有 caller（review、drift-hunt、muse、plan、ship）共用。目標是**維持席位數量與獨立視角**，不是減少工作量。研究帳本 v2 的正式席另依 [研究派席順序](../../research-run/references/direct-seat-v2.md) 核對，以下一般補位階梯不能取代研究派前檢查。
 
 **下面每一步補位都先要 `consent.cli_fallback=allow`**：不是 allow 就停下問使用者，不自行降級。
 
@@ -155,7 +155,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 1. **一臂失敗** → 若是額度牆，照上「撞額度牆時的處置」補位，不重派已撞牆的池；Codex／Claude 沒有同臂自動換池。其他失敗：主代理**先對該臂補跑一次真 CLI**（同一支指令原樣重跑），再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才照 `dispatch-plan` 的 `fallback_ladder` 補同一席位（空清單就停下問人）。階梯第一項是 `host-subagent` 時：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。審查席必須是**全新 context**：不得用 fork（繼承父對話，會帶進主代理讀過的知識與他席意見），也不得用知識鉤子會注入知識的工作代理（executor、explore、scout 等，名單正本 `scripts/kb_index.py` 的 `WORK_AGENTS`）。這條補位路徑不經 `direct_seat.py from-host-agent`，沒有程式檢查，只靠本條約束。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
 2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才補位。補幾席：失效幾臂就補幾席，每席獨立 context。補位來源照 `dispatch-plan` 的 `fallback_ladder` 依序取（此時 `dispatch_status` 是 `fallback-only`）：`host-subagent`＝宿主原生子代理（同上規格），是每個宿主都有的基本能力；其他項目是使用者在 `council.fallback.custom_backends` 自己登記的後端。沒登記的後端不探測、不呼叫，也不要求使用者安裝。`fallback_ladder` 為空（沒同意降級，或沒有任何可用來源）就回 `PAUSE` 告訴使用者，不湊數。每席的模型家族照實標，同源就寫同源。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 
-   **自訂後端 `school-agent`（只在已登記時適用）**：研究帳本 v2 只能用起帳時已 admission 的 `school-agent`（`direct_seat.py preflight`→`run --profile school-agent`→登記），起帳沒納入就不能臨時補成正式席。一般審查照 `direct_seat.py` 的同一種唯讀呼叫，prompt 走環境變數不放命令列：在 PowerShell 先 `$env:SLE_SUBAGENT_PROMPT = Get-Content -Raw '<prompt 檔>'; $env:SLE_COUNCIL_NESTED = '1'`，再 `pwsh -Command 'cc-sh -p $env:SLE_SUBAGENT_PROMPT --permission-mode plan --allowedTools "Read Grep Glob" --output-format json'`（不要從 Git Bash 下這行）。它不可用就取階梯的下一項。
+   **自訂後端 `school-agent`（只在已登記時適用）**：研究帳本 v2 須通過研究備援檢查，只有起帳已登記仍不足以派發。一般審查照 `direct_seat.py` 的同一種唯讀呼叫，prompt 走環境變數不放命令列：在 PowerShell 先 `$env:SLE_SUBAGENT_PROMPT = Get-Content -Raw '<prompt 檔>'; $env:SLE_COUNCIL_NESTED = '1'`，再 `pwsh -Command 'cc-sh -p $env:SLE_SUBAGENT_PROMPT --permission-mode plan --allowedTools "Read Grep Glob" --output-format json'`（不要從 Git Bash 下這行）。它不可用就取階梯的下一項。
 3. **subagent 機制本身也失敗** → 先查是什麼原因叫不起來、修好執行環境，再補回席位，回到原任務。這類修復不計入 review 輪次，也不是任務結束的理由，不能因為工具壞掉就把沒審過的東西當成審過。
 4. **當前宿主沒有可用的子代理工具** → `fallback_ladder` 不會有 `host-subagent`，只剩使用者登記的自訂後端；有就用它們補（同源照實標），湊不滿失效臂數才回 `PAUSE`。確認工具已提供的宿主使用當前工具及其回報的身分，例如 Codex 的 `spawn_agent`，並標明同源或補位。
 

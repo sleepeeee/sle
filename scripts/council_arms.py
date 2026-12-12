@@ -13,6 +13,7 @@ codex / gemini(agy) / claude 三條臂各自的 argv、env、執行與輸出解�
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import locale
 import os
@@ -2114,6 +2115,8 @@ def _log(cwd: Path, rec: dict) -> None:
         print(f"[DISPATCH] dispatch_id={DISPATCH['dispatch_id']} council_pid={os.getpid()}（wait_council.py --dispatch-id 可精確等這一次）", file=sys.stderr)
     rec.setdefault("dispatch_id", DISPATCH["dispatch_id"])
     rec.setdefault("council_pid", os.getpid())
+    if "research" in DISPATCH:
+        rec["research"] = DISPATCH["research"]
     # 成本可量測：提示雜湊（不存原文）、change、輪次；範圍與隔離分開記（scope 不強制、isolation 由 argv 推得）
     if os.environ.get("SLE_POLICY_SHA"):  # 本次派發實際採用的政策身分（council.py 解析後設定）；追溯用
         rec.setdefault("policy_sha", os.environ["SLE_POLICY_SHA"])
@@ -2592,7 +2595,7 @@ def _run_rung(
 
         # 印 verdict。tasks 3.11：閒置中止時不把半截內容印到 stdout——呼叫端拿到失敗
         # exit code 卻同時收到看似完整的破碎內容容易誤判；內容仍留在 trace 與 log。
-        if arm != "gemini" and result.verdict_text and not result.idle_failed:
+        if "research" not in DISPATCH and arm != "gemini" and result.verdict_text and not result.idle_failed:
             print(result.verdict_text)
 
         # transport-fail / silent / rate-limit：印 stderr_head 給主代理看根因
@@ -2723,7 +2726,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
             break
 
     assert result is not None
-    if (arm == "gemini" and result.verdict_text and not result.idle_failed
+    if ("research" not in DISPATCH and arm == "gemini" and result.verdict_text and not result.idle_failed
             and not result.turn_failed and not result.read_denied
             and not _is_error_sentinel(result.verdict_text) and not _gemini_quota_wall(result)):
         print(result.verdict_text)
@@ -2785,5 +2788,14 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "effort": rung_records[-1]["effort"] if rung_records else "",
         "prompt_chars": len(prompt),
     }
+    if "research" in DISPATCH and status == "ok":
+        # 使用本次程序的結構化事件或確切模型參數，絕不解析回答文字推測來源。
+        init = _claude_init_event(result.raw_stdout) if arm == "claude" else {}
+        rec["native_model"] = init.get("model") if arm == "claude" else rec["model"]
+        if arm == "claude" and (init.get("type") != "system" or rec["model"] not in str(init.get("model"))):
+            rec["native_model"] = None
+        rec["native_context"] = init.get("session_id") if arm == "claude" else DISPATCH["dispatch_id"]
+        rec["native_report_sha256"] = hashlib.sha256(result.verdict_text.strip().replace("\r\n", "\n").encode()).hexdigest()
+        print(result.verdict_text)  # 僅交付最終成功級，避免先前失敗級的片段混入。
     _log(cwd, rec)
     return exit_code

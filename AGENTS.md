@@ -45,6 +45,7 @@ python scripts/sle_doctor.py --self-check
 python scripts/release_verify.py --self-check
 python scripts/qualification_records.py --self-check
 python scripts/direct_seat.py --self-check
+python scripts/research_cli.py --self-check
 python scripts/web_seat.py --self-check
 python scripts/web_seat_core.py --self-check
 python scripts/gemini_web_seat.py --self-check

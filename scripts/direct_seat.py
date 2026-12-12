@@ -13,13 +13,13 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 這個腳本與 gate 仍在同一個本機信任域：它防的是錯配與誤用，不防同一 OS 帳號的惡意程序（威脅模型見 policy.md）。
 
 用法：
-  direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --profile school-agent [--profile chatgpt-web …]
+  direct_seat.py admit    --cwd <專案根> --run-id R --policy-digest SHA256 --host codex --profile claude-cli --profile codex-subagent --profile school-agent [--profile chatgpt-web …]
   關帳／後繼依賴審查席：先 check_goal_ledger closure-snapshot，再 `--stage closure --kind review`（報告須含
   sle-batch-closure-review/v2 或 sle-route-dependency-review/v2 欄位，且須是該席正式回程物件本身的欄位、綁快照雜湊；正文另貼的 JSON 不算）；產出後 record-seat 只結清預派送、不入帳。
   同意欄位（schema、verdict、各雜湊、route_id）的位置：正式回程物件的頂層（ChatGPT），或 Gemini 模板定義的 analysis 內同名欄位；兩處都有時頂層為準。
   正式回程物件＝Web provider 收件時記在 owner 狀態的那一個（from-log 帶進憑據的 formal_return）；findings 與同意都只讀它。
   沒有 provider 記錄的來源（host／school agent、舊憑據）：正文中符合規則的物件必須唯一，多於一個就回報歧義、不取第一個。
-  direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile school-agent --kind muse|review|drift
+  direct_seat.py run      --cwd <專案根> --run <帳本目錄> --profile claude-cli|codex-cli|gemini-cli|school-agent --round N --kind muse|review|drift
                           --prompt-file P.md --evidence F [F…] [--stage design]
   direct_seat.py from-log --cwd <專案根> --run <帳本目錄> --profile chatgpt-web --dispatch-id ID
                           --kind muse|review|drift --report <回程原文檔> --evidence F [F…] [--stage design]
@@ -54,6 +54,7 @@ FRESH = timedelta(hours=1)
 # family 是平台標示（不猜底層廠牌）：學校模型只知道 edu-main，所以 family 就是 edu-main。
 _SP = ledger.SEAT_PROFILES
 PROFILES = {
+    **{n: {**p, "type": "cli", "arm": n[:-4]} for n, p in _SP.items() if n.endswith("-cli")},
     "school-agent": {**_SP["school-agent"], "type": "agent", "models": ("edu-main",)},
     "claude-subagent": {**_SP["claude-subagent"], "type": "host"},
     "codex-subagent": {**_SP["codex-subagent"], "type": "host"},
@@ -427,6 +428,45 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if any(not ledger._cas_verify(run, row) for row in (*snapshots, *([context] if context else []))):
         raise SystemExit("派席 CAS 快照在封存後即不一致；未派發")
     _check_initial_input_versions(start, manifest)
+    host = ledger._research_host(start)
+    if host:
+        import sle_policy
+        if a.stage == "design" and a.kind == "muse":
+            if problem := ledger._muse_problem(start, manifest, led):
+                raise SystemExit(problem)
+        if profile["type"] != "web":
+            rows = [r for r in led if r.get("event") == "direct-seat" and r.get("stage") == a.stage
+                    and r.get("kind") == a.kind and r.get("evidence_manifest") == manifest]
+            import research_cli
+            admitted = {source[:-4] for source, _ in ledger._admission_quals(run, start) if source.endswith("-cli")}
+            capped, resolved = set(), {}
+            if a.stage in ROUND_PHASE:
+                unit = run.name + (f"/{a.unit}" if getattr(a, "unit", None) else "")
+                for arm in admitted:
+                    denial = sle_policy.check_round_budget(
+                        sle_policy.resolve(project)["policy"], project, ROUND_PHASE[a.stage], unit,
+                        getattr(a, "round", None), arm + "-cli", "drift_hunt" if a.kind == "drift" else a.kind,
+                        check_only=True, resolved=resolved)
+                    if denial:
+                        if getattr(denial, "kind", "") != "exhausted":
+                            raise SystemExit(denial)
+                        capped.add(arm)
+            round_key = [getattr(a, "unit", None), resolved.get("round")]
+            context["research_round"] = round_key
+            order = sle_policy.research_order(str(project), start["run_id"], host, a.kind, rows,
+                                              ledger._led_seats(led), admitted=admitted,
+                                              rejected=research_cli.rejected_returns(run, a.stage, a.kind, manifest, round_key) if capped else {}, capped=capped)
+            if order.get("policy_digest") != start["policy_digest"]:
+                raise SystemExit("研究派席與起帳政策不符")
+            if problem := sle_policy.research_order_problem(order, host, a.kind, start["run_id"], a.profile):
+                raise SystemExit(f"{problem}；{order.get('reason')}；CLI={order.get('cli')}")
+            context["research_order"] = order
+            context["research_profile"] = a.profile
+            a.research_host = host
+        elif getattr(a, "host", host) != host:
+            raise SystemExit("Web 席主持者與起帳不符")
+    elif profile["type"] == "cli":
+        raise SystemExit("舊帳不可增派原生 CLI")
     a._evidence_snapshots = snapshots + ([context] if context else [])
     a._transport_evidence = [row["object_path"] for row in snapshots]
     if context:
@@ -578,6 +618,7 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "authorization": authorization, "resource_observation": resource,
         "blind": blind and not exposed, "prior_seat_exposure": bool(exposed),
         "unresolved_blocking_findings": _blocking(findings),
+        **({"cli_receipt": a.cli_receipt} if hasattr(a, "cli_receipt") else {}),
         "notes": {**notes, "exposed_reports": exposed},
         **({"formal_return": formal_return} if formal_return is not None else {}),  # Web: the return the provider accepted, recorded at collect
     }
@@ -596,6 +637,9 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
 def _probe(profile_name: str) -> tuple[bool, str]:
     """非推論探測：不花模型額度。"""
     p = PROFILES[profile_name]
+    if p["type"] == "cli":
+        exe = "agy" if p["arm"] == "gemini" else p["arm"]
+        return bool(shutil.which(exe)), f"{exe} 程式可見性，實際身份待派發核對"
     if p["type"] == "host":
         return True, "宿主子代理：沒有外部進程可探測（可用性由宿主主代理負責）；attestation 為 host-reported，可信度低於學校代理"
     if p["type"] == "agent":
@@ -626,7 +670,11 @@ def admit(a, probe=_probe) -> dict:
     backends = res["policy"]["council"]["fallback"]["custom_backends"]
     current = sle_policy.resolve(str(a.cwd))["policy"]["council"]["fallback"]["custom_backends"]
     backends = [b for b in backends if b in current]  # 鎖有、但使用者之後撤銷登記的也不用
+    host = getattr(a, "host", None)
     for name in a.profile:
+        if host and (name == sle_policy.HOST_SELF_ARM[host] + "-cli" or
+                     (name.endswith("-subagent") and name != host + "-subagent")):
+            raise SystemExit(f"{host} 不接受此來源：{name}")
         if PROFILES[name]["type"] == "agent" and name not in backends:  # 個人自備後端：沒在政策登記就不探測、不呼叫
             notes[name] = "未列在 council.fallback.custom_backends：此環境沒有配置這個後端，不探測、不使用"
             continue
@@ -645,6 +693,7 @@ def admit(a, probe=_probe) -> dict:
         "policy_digest": a.policy_digest,
         "resource_observation": {"status": "available", "observed_at": _iso(now), "fresh_until": _iso(now + FRESH),
                                  "basis": "非推論探測", "probes": notes},
+        **({"research_host": host} if host else {}),
         "seat_qualifications": quals}
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, ensure_ascii=False, indent=2)
@@ -684,7 +733,7 @@ _ALL_INSTRUCTIONS = FINDINGS_INSTRUCTION + FINDINGS_INSTRUCTION_DRIFT
 
 def run(a, agent=_run_agent) -> dict:
     profile = PROFILES[a.profile]
-    if profile["type"] != "agent":
+    if profile["type"] not in ("agent", "cli"):
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
     project, led, start = _start(a)
     manifest, parents = _dispatch_inputs(a, project, led, start)
@@ -699,8 +748,14 @@ def run(a, agent=_run_agent) -> dict:
     except BaseException:
         _void(project, admitted)  # 還沒呼叫子代理
         raise
+    import research_cli
     try:
-        obj = agent(prompt, a.timeout_s, project)
+        obj = (research_cli.invoke(profile["arm"], prompt, project, start, a) if profile["type"] == "cli"
+               else agent(prompt, a.timeout_s, project))
+    except research_cli.FinishedError as exc:
+        ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="finished_unrecorded",
+                               receipt_sha256=exc.receipt_sha256)
+        raise SystemExit(str(exc)) from exc
     except BaseException:
         _mark_send_uncertain(a.run, a.dispatch_id)
         raise
@@ -710,17 +765,25 @@ def run(a, agent=_run_agent) -> dict:
     if len(models) != 1 or not obj.get("session_id"):
         raise RuntimeError(f"子代理沒有回報單一模型與 session_id：{models} {obj.get('session_id')}")
     model_id, context_id = models[0], obj["session_id"]
-    if model_id not in profile["models"]:
+    if profile["type"] == "agent" and model_id not in profile["models"]:
         raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
-    if _incomplete(obj["result"]):
-        raise SystemExit("學校席回程宣告驗證不完整，不能登記成合格席位")
-    findings = parse_findings(obj["result"])  # 報告本身的結構化 findings；解析不了就整個拒絕（還沒寫任何檔）
+    try:
+        if _incomplete(obj["result"]):
+            raise SystemExit("席位回程宣告驗證不完整，不能登記成合格席位")
+        findings = parse_findings(obj["result"])
+    except (SystemExit, ValueError):
+        if profile["type"] == "cli":
+            ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="finished_unrecorded",
+                                   receipt_sha256=obj["cli_receipt"]["sha256"])
+        raise
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
     dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     reply_id = f"reply-{uuid.uuid4().hex[:12]}"
     report = council / "direct-seat" / f"{dispatch_id}.report.md"
-    report.write_text(obj["result"], encoding="utf-8")
+    report.write_bytes(obj["result"].encode("utf-8"))
+    if profile["type"] == "cli":
+        a.cli_receipt = obj["cli_receipt"]
     source_event_id = uuid.uuid4().hex
     usage = obj.get("usage")
     token_usage = {key: usage[key] for key in ("input_tokens", "output_tokens")
@@ -739,10 +802,10 @@ def run(a, agent=_run_agent) -> dict:
         reply_id=reply_id, source_event_id=source_event_id, occurred=occurred, completed=completed, report=report,
         manifest=manifest, exposed=[], blind=True, findings=findings,
         authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
-                       "basis": "start.policy_digest 鎖定；子代理不是政策登記的 provider，無逐席 dispatch 閘門"},
+                       "basis": "Council CLI 政策核對" if profile["type"] == "cli" else "起帳政策與自備後端登記"},
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "本次子代理執行成功"},
-        notes={"model_id_basis": "agent-process-reported", "findings_basis": "parsed-from-report"})
+        notes={"model_id_basis": getattr(a, "cli_receipt", {}).get("basis", "agent-process-reported"), "findings_basis": "parsed-from-report"})
 
 
 # ---------------------------------------------------------------- from-host-agent
@@ -1090,6 +1153,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--cwd", type=Path, required=True)
     p.add_argument("--run-id", required=True)
     p.add_argument("--policy-digest", required=True)
+    p.add_argument("--host", choices=("claude", "codex", "agy"))
     p.add_argument("--profile", action="append", choices=sorted(PROFILES), required=True)
     p = sub.add_parser("inventory")
     p.add_argument("--cwd", type=Path, required=True)
@@ -1102,7 +1166,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--kind", choices=KINDS, required=True)
         p.add_argument("--stage", choices=sorted(STAGE_KIND), default="design")
         p.add_argument("--evidence", type=Path, nargs="+", required=True)
-        if name in ("from-host-agent", "run", "web-dispatch"):
+        if name in ("from-host-agent", "run", "web-dispatch", "preflight"):
             p.add_argument("--round", type=int, default=None, help="該關第幾輪審查（輪數上限按 --run 目錄與關別計）")
             p.add_argument("--unit", default=None, help="同一 run 多個命題各自計輪時的命題代號（輪數帳鍵＝<run>/<unit>）")
         if name == "from-host-agent":
@@ -1650,7 +1714,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         write_state([{"reply_id": "rp-1", "sha256": sha(major_text)}])
         logf.write_text(json.dumps(row) + "\n", encoding="utf-8")
         assert json.loads(Path(from_log(wargs())["artifact"]).read_text(encoding="utf-8"))["unresolved_blocking_findings"], "單 command 回程的頂層 Major finding 必須進 unresolved_blocking_findings"
-    # ---- 宿主子代理（優先於學校模型）＋第二席：異質只標示、不當硬閘門（使用者 2026-12-01 取捨）----
+    # ---- 宿主子代理（外部 CLI 後、學校模型前）＋第二席：異質只標示、不當硬閘門（使用者 2026-12-01 取捨）----
     fence = chr(96) * 3
     P = _parser().parse_args
 
@@ -1829,6 +1893,30 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                 "completed_at": completed, "evidence_manifest": man, "report": report or report_of(eid, "x.md 的判準缺失敗門檻")}
     T0, T1, T2, T3 = ("2026-12-01T10:0%d:00+00:00" % i for i in (0, 5, 1, 4))
     LATE, LATE_END = "2026-12-01T10:30:00+00:00", "2026-12-01T10:40:00+00:00"
+    # 封存路徑、原始檔名與同一批中立問題。只改版本不補席、只補席不改版本都不算解除。
+    q = str(td / "neutral.muse.md")
+    sha = "a" * 64
+    ref = ".rsx/evidence/cas-v1/aa/" + sha
+    obj = {"source_path": q, "sha256": sha, "object_path": (td / ref).as_posix(), "dispatch_id": "m"}
+    finding = {"id": "CE-1", "severity": "Major", "title": "需處理混淆", "file": ref}
+    rp = td / "m.json"
+    rp.write_text(json.dumps({"dispatch_id": "m", "findings": [finding]}), encoding="utf-8")
+    old = dict(seat_row("m", 1, T0, T1, {q: sha}, str(rp)), kind="muse", evidence_objects=[obj])
+    new = dict(seat_row("n", 2, LATE, LATE_END, {q: "b"*64}), kind="muse")
+    issue = ["m: 尚有未解除 blocking finding"]
+    assert lg._finding_sources(old, finding) == [q]
+    assert not lg._finding_sources(dict(old, dispatch_id="other"), finding)
+    other = str(td / "other" / "neutral.muse.md")
+    twins = dict(old, evidence_manifest={q: sha, other: sha}, evidence_objects=[obj, dict(obj, source_path=other)])
+    assert not lg._finding_sources(twins, finding)
+    assert not lg._finding_sources(twins, {"file": "neutral.muse.md"})
+    assert lg._muse_problem({}, {other: sha}, [old])
+    assert lg._muse_problem({"initial_evidence_manifest": {q: sha}}, {q: sha}, [])
+    assert not lg._muse_problem({}, new["evidence_manifest"], [old])
+    assert not lg._drop_superseded(issue, [old, new], [new])
+    for unchanged in ({q: sha}, {other: sha}):
+        assert lg._drop_superseded(issue, [old], [dict(new, evidence_manifest=unchanged)]) == issue
+    assert lg._drop_superseded(issue, [old], []) == issue
     blocked_row = seat_row("a", 2, T0, T1, {X: "h1"})
     probs_x = ["a: 報告原文含未解 blocking finding（gate 重解析）", "a: 重複報告 x", "c: 報告原文含未解 blocking finding"]
     kept = ["a: 重複報告 x", "c: 報告原文含未解 blocking finding"]
@@ -2102,6 +2190,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv == ["--self-check"]:
         return _self_check()
     a = _parser().parse_args(argv)
+    if a.cmd == "admit" and not a.host:
+        raise SystemExit("新研究 admission 請指定 --host codex|claude|agy")
     commands = {"admit": admit, "inventory": inventory, "preflight": preflight, "web-dispatch": web_dispatch,
                 "run": run, "from-log": from_log, "from-host-agent": from_host_agent}
     if a.cmd not in commands:
