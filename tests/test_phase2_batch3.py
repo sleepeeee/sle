@@ -98,7 +98,8 @@ class WS(W):
         args = SimpleNamespace(cwd=self.cwd, run=self.run, profile="school-agent", kind="review", stage="design",
                                evidence=[self.evid], prompt_file=self.prompt, timeout_s=5, dispatch_id=did, agent_id="")
         agent = lambda prompt, timeout, cwd: {"result": text,  # noqa: E731
-                                              "modelUsage": {"edu-main": {}}, "session_id": "sess-" + did}
+                                              "modelUsage": {"edu-main": {}}, "session_id": "sess-" + did,
+                                              "terminal_reason": "completed"}
         return direct_seat.run(args, agent=agent)
 
 

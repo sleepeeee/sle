@@ -388,6 +388,13 @@ def test_V21_research_gemini_dispatch_and_supplement_still_treat_an_unproven_sen
     rc, text = ww.web_dispatch("gemini-web", "review", "design", "res-gem-00001")
     assert rc == 0 and "send_unconfirmed" in text, text
     assert ww.res("res-gem-00001")["state"] == "send_uncertain"
+    # 未知送達時，換派發編號仍不可送出同一份工作。
+    before = len(ww.ego.sent())
+    assert ww.web_dispatch("gemini-web", "review", "design", "res-gem-00003")[0] != 0
+    assert len(ww.ego.sent()) == before
+
+
+def test_V21_independent_supplement_unknown_remains_sent(ww):
     did = "res-gem-00002"
     assert ww.web_dispatch("gemini-web", "review", "design", did)[0] == 0
     assert gem_collect(ww, did, gem_reply(gem._load(ww.cwd, did), "NEED_EVIDENCE"))[0]["outcome"] == "NEED_EVIDENCE"
