@@ -1069,6 +1069,20 @@ def fallback_ladder(pol: dict, subagent_status: str = "available", capability: d
     return (["host-subagent"] if host_ok else []) + list(pol["council"]["fallback"]["custom_backends"])
 
 
+def dispatch_permission(pol: dict, seat: str, stage: str, *, cwd=None, run_id: str | None = None) -> str | None:
+    """新送件須同時獲得原政策與現行授權。鎖內的模型、預算與既有審查不隨撤權更動。"""
+    if seat not in PROVIDERS or stage not in STAGES:
+        return f"無法確認派發席位或階段：{seat}／{stage}"
+    for policy in (pol, resolve(cwd)["policy"]) if run_id and cwd else (pol,):
+        if seat in WEB_PROVIDERS and policy["consent"]["web_transfer"] != "allow":
+            return f"未獲網頁資料傳輸同意（consent.web_transfer={policy['consent']['web_transfer']}）"
+        if not policy["council"]["seats"][seat]["enabled"]:
+            return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）"
+        if policy["council"]["dispatch"][seat][stage] == "off":
+            return f"政策在 {stage} 階段關閉 {seat}（council.dispatch.{seat}.{stage}=off）"
+    return None
+
+
 def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude",
                        resource_observation: dict | None = None, run_id: str | None = None,
                        cwd: str | None = None) -> str | None:
@@ -1078,10 +1092,8 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
     if stage not in STAGES:
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
-    if pol["consent"]["web_transfer"] != "allow":
-        return f"使用者尚未同意網頁資料傳輸（consent.web_transfer={pol['consent']['web_transfer']}）：網頁席位不送出任何內容；先問使用者，同意才設 allow"
-    if not pol["council"]["seats"][seat]["enabled"]:
-        return f"政策已關閉 {seat}（council.seats.{seat}.enabled=false）；改設定才能派"
+    if why := dispatch_permission(pol, seat, stage, cwd=cwd, run_id=run_id):
+        return why
     if pol["council"]["dispatch"][seat][stage] == "fallback" and resource_observation is not None:
         if resource_observation.get("policy_run_id") != run_id:
             return "fallback resource observation 與 dispatch policy-run-id 不一致"
@@ -1343,10 +1355,8 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     actual_command = norm_command(command or stage or "")
     if actual_command not in COMMANDS_BY_STAGE[st]:
         return f"{arm}：Council command {actual_command!r} 與 policy stage {st!r} 不相符"
-    if not pol["council"]["seats"][arm]["enabled"]:
-        return f"政策已關閉 {arm}（council.seats.{arm}.enabled=false）"
-    if pol["council"]["dispatch"][arm][st] == "off":
-        return f"政策在 {st} 階段關閉 {arm}（council.dispatch.{arm}.{st}=off）"
+    if why := dispatch_permission(pol, arm, st, cwd=cwd, run_id=run_id):
+        return why
     if host not in HOST_SELF_ARM:
         return "CLI 派發必須以 --policy-host 指定目前主駕駛宿主"
     required = (st in ("plan", "ship", "review", "drift_hunt")
@@ -1453,6 +1463,9 @@ def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, re
                 failure = obs.get("recent_cli_failures", {}).get(arm, {})
                 command = failure.get("by_command", {}).get(stage, failure)
                 failures[arm] = {"quota": status, "status": command.get("status"), "count": command.get("count", 0)}
+    # 已配置但失效的席位才屬降級。原本關閉的 CLI 不妨礙宿主原生席補足既定席數。
+    if failures and "ready" not in states.values() and any(p["consent"]["cli_fallback"] != "allow" for p in policies):
+        raise PolicyError("CLI 失效後補位需 consent.cli_fallback=allow")
     cap = read_capability_receipt(cwd, run_id, host)
     order = {"schema": "sle-research-order/v1", "host": host, "kind": kind, "run_id": run_id,
              "policy_digest": locked["sha"], "observed_at_epoch": time.time(), "receipt": cap,

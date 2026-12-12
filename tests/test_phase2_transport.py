@@ -41,7 +41,7 @@ def prod_world(tmp_path, monkeypatch, *, stage: str = "design", did: str = "revi
     (w.run / "ledger.jsonl").write_bytes("".join(json.dumps(r) + "\n" for r in rows).encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: rows)
     monkeypatch.setenv("SLE_WEB_COOLDOWN_DIR", str(tmp_path / "cool"))
-    monkeypatch.setattr(core, "check_research_supplement", lambda *a, **k: None)
+    base.isolate_policy(tmp_path, monkeypatch)
     monkeypatch.setattr(direct_seat, "_hard_pause", lambda *a, **k: None)
     parents = ["start-event"] if stage == "design" else ["freeze-event"]
     w.src.parent.mkdir(parents=True)
@@ -540,7 +540,7 @@ def test_F8_chatgpt_initial_body_attachment_digests_match_the_pinned_bytes(tmp_p
 def test_F9_every_research_followup_runs_the_policy_check_exposure_only_for_independent_evidence(tmp_path, monkeypatch, phase, exposure):
     w, br, req = gpt_world(tmp_path, monkeypatch)
     seen = []
-    monkeypatch.setattr(core, "check_research_supplement", lambda cwd, st, a, body, err, exposure=True: seen.append(exposure))
+    monkeypatch.setattr(direct_seat, "check_web_supplement", lambda cwd, run, st, inputs, body, exposure=True: seen.append(exposure))
     if phase == "cross_review":
         st = gpt.load_state(w.cwd, w.did)
         st.update(finished={"ts": gpt.now(), "status": "ok", "outcome": "COMPLETE", "phase": "independent"},

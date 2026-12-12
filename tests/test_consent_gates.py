@@ -1,9 +1,11 @@
 """授權閘門回歸（公開化第三批審查的 findings）：舊政策升級、全域拒絕不被專案推翻、計畫與派發同一條件、帳本席數不放寬。"""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +14,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import check_goal_ledger as L  # noqa: E402
 import sle_policy  # noqa: E402
+import web_seat_core  # noqa: E402
 
 
 @pytest.fixture
@@ -45,6 +48,124 @@ def test_ledger_seats_never_loosen():
     assert L._led_seats([{"event": "start"}]) == 2
     assert L._led_seats([{"event": "start", "required_seats": 3}]) == 3
     assert all(L._led_seats([{"event": "start", "required_seats": v}]) == 2 for v in (0, 4, True, "1", None))
+
+
+@pytest.mark.parametrize("seat", ["chatgpt", "gemini_web"])
+@pytest.mark.parametrize("change", ["consent", "seat", "stage"])
+def test_revoked_web_dispatch_and_followup(world, monkeypatch, seat, change):
+    g, proj = world
+    policy = {"consent": {"web_transfer": "allow"}, "council": {"dispatch": {seat: {"review": "split"}}}}
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    lock = sle_policy.lock(proj, "old")
+    for key, value in {"SHA": lock["sha"], "RUN_ID": "old", "STAGE": "review",
+                       "COMMAND": "review", "HOST": "codex"}.items():
+        monkeypatch.setenv("SLE_POLICY_" + key, value)
+    monkeypatch.delenv("SLE_RESOURCE_OBSERVATION", raising=False)
+    args = SimpleNamespace(cwd=proj, stage="review", command="review", policy_seat=seat, dispatch_id="review-0001")
+    state = {"provider": seat, "request": {"stage": "review"}, "policy_run_id": "old"}
+    with web_seat_core.gateway_dispatch_context():
+        assert web_seat_core.authorize_dispatch(args, seat) is None
+        web_seat_core.check_research_supplement(proj, state, args, "extra", ValueError)
+
+        @contextlib.contextmanager
+        def revoke_on_lock(*_):
+            if change == "consent":
+                policy["consent"]["web_transfer"] = "deny"
+            elif change == "seat":
+                policy["council"]["seats"] = {seat: {"enabled": False}}
+            else:
+                policy["council"]["dispatch"][seat]["review"] = "off"
+            g.write_text(json.dumps(policy), encoding="utf-8")
+            yield True
+
+        result, code = web_seat_core.run_dispatch(
+            args, lock=revoke_on_lock, holder_pid=lambda *_: None, tracking=lambda *_: contextlib.nullcontext(),
+            handler=lambda: pytest.fail("等待鎖時撤權仍送出"))
+        assert code == 4 and "policy_denied" in result["error"]
+        assert web_seat_core.authorize_dispatch(args, seat)
+        with pytest.raises(ValueError, match="policy_denied"):
+            web_seat_core.check_research_supplement(proj, state, args, "extra", ValueError)
+    assert sle_policy.resolve(proj, run_id="old")["sha"] == lock["sha"]
+
+
+@pytest.mark.parametrize("change", [{"seats": {"claude": {"enabled": False}}},
+                                    {"dispatch": {"claude": {"review": "off"}}}])
+def test_cli_revocation_preserves_model_lock(world, change):
+    g, proj = world
+    lock = sle_policy.lock(proj, "old")
+    obs = {"cli": {"claude": {"status": "unknown"}}, "web": {}}
+
+    def denial():
+        return sle_policy.check_cli_dispatch(lock["policy"], "claude", "review", host="codex",
+                                             cwd=str(proj), run_id="old", resource_observation=obs)
+    assert not denial()
+    g.write_text(json.dumps({"council": change}), encoding="utf-8")
+    assert "關閉" in (denial() or "")
+    assert sle_policy.resolve(proj, run_id="old")["policy"]["council"]["models"] == lock["policy"]["council"]["models"]
+
+
+@pytest.mark.parametrize("profile", ["chatgpt-web", "gemini-web"])
+@pytest.mark.parametrize("supplement", [False, True])
+def test_revocation_after_staging(tmp_path, monkeypatch, profile, supplement):
+    from _world import World, gem, gem_collect, gem_reply, gem_supplement, gpt, gpt_collect, gpt_reply, gpt_supplement
+    w = World(tmp_path, monkeypatch)
+    did = "review-revoke01" if profile == "chatgpt-web" else "gemini-revoke01"
+    if supplement:
+        assert w.web_dispatch(profile, "review", "design", did)[0] == 0
+        if profile == "chatgpt-web":
+            req = gpt.load_state(w.cwd, did)["request"]
+            out, _ = gpt_collect(w, did, gpt_reply(req, "NEED_EVIDENCE"), rid="reply-" + did)
+        else:
+            out, _ = gem_collect(w, did, gem_reply(gem._load(w.cwd, did), "NEED_EVIDENCE"))
+        assert out["outcome"] == "NEED_EVIDENCE"
+    claim = "claim_supplement_send" if supplement else "claim_dispatch_send"
+    original = getattr(L, claim)
+
+    def revoke(*args, **kwargs):
+        assert sle_policy.global_path() == tmp_path / "_none.json"
+        (tmp_path / "_none.json").write_text('{"consent":{"web_transfer":"deny"}}', encoding="utf-8")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(L, claim, revoke)
+    if supplement:
+        extra = w.cwd / "docs" / "extra.md"
+        extra.write_text("extra evidence", encoding="utf-8")
+        code, out = (gpt_supplement if profile == "chatgpt-web" else gem_supplement)(w, did, extra)
+        assert w.res(did)["supplements"][-1]["state"] == "not_sent"
+    else:
+        code, out = w.web_dispatch(profile, "review", "design", did)
+        assert w.res(did)["state"] == "not_sent"
+    assert code != 0 and "policy_denied" in str(out)
+    assert len(w.bridge.sends) + len(w.ego.sent()) == int(supplement)
+
+
+def test_research_host_baseline_and_withdrawn_fallback(world, monkeypatch):
+    g, proj = world
+    policy = {"consent": {"cli_fallback": "allow"}}
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    sle_policy.lock(proj, "r")
+    obs = {"policy_run_id": "r", "cli": {"claude": {"status": "available"}, "gemini": {"status": "exhausted"}}}
+    monkeypatch.setattr(sle_policy, "live_resource_observation", lambda *a, **kw: obs)
+    rows = [{"event_id": "e", "seat_id": "claude-cli"}]
+
+    def order():
+        return sle_policy.research_order(proj, "r", "codex", "review", rows, 2)
+
+    def denied(snapshot):
+        return sle_policy.research_order_problem(snapshot, "codex", "review", "r", "codex-subagent")
+    prior = order()
+    assert not denied(prior)
+    policy["consent"]["cli_fallback"] = "deny"
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    with pytest.raises(sle_policy.PolicyError, match="cli_fallback"):
+        order()
+    assert not denied(prior)
+    policy["council"] = {"seats": {"gemini": {"enabled": False}}}
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    assert not denied(order())
+    policy["council"]["seats"]["claude"] = {"enabled": False}
+    rows.clear()
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    assert not denied(order())
 
 
 # ---- 席位與降級通用化（最終收尾）----

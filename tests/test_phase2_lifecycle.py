@@ -7,7 +7,7 @@ Scope and method
 - Owner state (the dispatch JSON a prior dispatch/collect would have left behind) is built by hand because the first
   dispatch needs git pushes and policy receipts that are out of scope; shapes are copied from `_send` and the self-checks.
 - `check_goal_ledger._ledger` is patched to return the start row (full ledger validation needs a whole v2 run);
-  `web_seat_core.check_research_supplement` (the first-gate exposure check) is patched to a no-op.
+  `direct_seat.check_web_supplement` (the ledger and exposure checks) is patched out. Live consent stays enforced.
 - T02, T10, T11, T15 call ledger functions directly (spec allows). `record-seat` CLI is NOT driven (needs a complete
   sle-seat-runtime artifact); its refusal predicates are asserted through `settle_dispatch` and the authority state.
 """
@@ -29,6 +29,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import check_goal_ledger as ledger  # noqa: E402
+import direct_seat  # noqa: E402
 import chatgpt_seat as gpt  # noqa: E402
 import gemini_web_seat as gem  # noqa: E402
 import web_seat_core as core  # noqa: E402
@@ -78,15 +79,25 @@ class World:
         return (self.run / "ledger.jsonl").read_bytes()
 
 
+def isolate_policy(tmp: Path, monkeypatch):
+    # 這批只使用替身傳輸，兩個 Web 介面的即時授權都讀隔離政策。
+    policy = tmp / "web-policy.json"
+    policy.write_text('{"consent":{"web_transfer":"allow"},"council":{"dispatch":{"gemini_web":{"review":"split"}}}}',
+                      encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_GLOBAL", str(policy))
+    monkeypatch.delenv("SLE_POLICY_SET", raising=False)
+
+
 def make_world(tmp: Path, monkeypatch, provider: str = "chatgpt-web", did: str = "review-aaaa0001") -> World:
     w = World(tmp, did, provider)
     w.run.mkdir(parents=True)
+    isolate_policy(tmp, monkeypatch)
     start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00", "run_id": "run-1",
              "evidence_store": "cas-v1", "policy_digest": w.policy}
     (w.run / "ledger.jsonl").write_bytes((json.dumps(start) + "\n").encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: [start])
     monkeypatch.setenv("SLE_WEB_COOLDOWN_DIR", str(tmp / "cool"))
-    monkeypatch.setattr(core, "check_research_supplement", lambda *a, **k: None)
+    monkeypatch.setattr(direct_seat, "check_web_supplement", lambda *a, **k: None)
     w.src.parent.mkdir(parents=True)
     w.src.write_bytes("initial evidence".encode("utf-8"))
     with core.gateway_dispatch_context(str(w.run)):
@@ -154,7 +165,7 @@ class Bridge:
 
 def gpt_request(did: str) -> dict:
     ns = argparse.Namespace(command="review", dispatch_id=did, target_repo="o/r", head_sha=hx("a"), base_sha=hx("b"),
-                            sle_repo="sleepeeee/sle", sle_sha=hx("c"), mission="m", task="t", stage="s", change="ch",
+                            sle_repo="sleepeeee/sle", sle_sha=hx("c"), mission="m", task="t", stage="review", change="ch",
                             round=1, focus="f", authorized_repo=None, phase="independent", prior_id=None)
     return gpt.build_request(ns)
 
@@ -257,7 +268,7 @@ def gem_world(tmp_path, monkeypatch, did: str = "gemini-aaaa0001"):
     ego = Ego()
     monkeypatch.setattr(gem, "_run_ego", ego)
     identity = {"dispatch_id": did, "command": "review", "target_repo": "o/r", "head_sha": hx("a"), "base_sha": None,
-                "contract_repo": "sleepeeee/sle", "contract_sha": hx("c"), "stage": "s", "change": "ch", "round": 1,
+                "contract_repo": "sleepeeee/sle", "contract_sha": hx("c"), "stage": "review", "change": "ch", "round": 1,
                 "phase": "independent", "authorized_repos": []}
     state = {"provider": gem.SEAT, "request": identity, "input_digests": {str(w.src.resolve()): fsha(w.src)},
              "started": gem.now(), "bridge_cwd": str(w.cwd), "session": "", "policy_sha": None, "policy_run_id": None,

@@ -56,17 +56,43 @@ def current_ledger_anchor() -> dict | None:
     return getattr(_gateway_dispatch, "ledger_anchor", None)
 
 
+@contextmanager
+def _operation(a):
+    """在取送出權時仍可讀取本次派發或補件的專案，不能拿橋接程式的工作目錄當政策來源。"""
+    previous = getattr(_gateway_dispatch, "operation", None)
+    _gateway_dispatch.operation = a
+    try:
+        yield
+    finally:
+        _gateway_dispatch.operation = previous
+
+
+def _check_send_permission(state: dict | None = None, *, cwd: Path | None = None) -> None:
+    a = getattr(_gateway_dispatch, "operation", None)
+    if a is None and cwd is None:  # 純預約／對帳工具沒有進入 adapter 的傳輸操作
+        return
+    import sle_policy
+    if state is None:
+        seat, stage = a.policy_seat, a.stage
+    else:
+        request = state.get("request") or {}
+        seat, stage = state_owner(state), request.get("stage") or request.get("command")
+    try:
+        why = sle_policy.dispatch_permission(sle_policy.resolve(cwd or a.cwd)["policy"], seat, sle_policy.norm_command(stage))
+    except sle_policy.PolicyError as exc:
+        raise ValueError(f"policy_denied: {exc}") from exc
+    if why:
+        raise ValueError(f"policy_denied: {why}")
+
+
 def check_research_supplement(cwd: Path, state: dict, a, message: str, error_type: type[Exception],
                               exposure: bool = True) -> None:
     """Policy, hard-brake and input-version checks for every research follow-up; `exposure` (blind-seat leak check
     against other seats' reports) applies only to independent-phase evidence, never to a cross_review."""
-    import sle_policy
-    try:  # 補件也是把內容送出去：每次重驗現行的傳輸同意（使用者撤回後，先前派發的後續補件也要擋）
-        consent = sle_policy.resolve(str(cwd))["policy"]["consent"]["web_transfer"]
-    except sle_policy.PolicyError as exc:
-        raise error_type(f"policy_denied: 讀不到政策，無法確認網頁傳輸同意：{exc}") from exc
-    if consent != "allow":
-        raise error_type(f"policy_denied: consent.web_transfer={consent}：未獲同意，不送出補件")
+    try:
+        _check_send_permission(state, cwd=cwd)
+    except ValueError as exc:
+        raise error_type(str(exc)) from exc
     if not (run := state.get("research_run")):
         return
     from direct_seat import check_web_supplement
@@ -270,7 +296,7 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
 _KIND_OF_COMMAND = {"review": "review", "drift_hunt": "drift", "drift": "drift", "muse": "muse"}
 
 
-def send_pause_check(run_text: str, command: str | None) -> Callable[[], str | None]:
+def send_pause_check(run_text: str, command: str | None, state: dict | None = None) -> Callable[[], str | None]:
     """Hard-brake re-evaluation handed to the Goal authority's send claim (it must not import provider code).
 
     Same derivation as the dispatcher's preflight (`direct_seat._hard_pause`: bound rows via sle_policy.active_hard_pauses
@@ -282,13 +308,14 @@ def send_pause_check(run_text: str, command: str | None) -> Callable[[], str | N
 
     def check() -> str | None:
         try:
+            _check_send_permission(state)
             import check_goal_ledger as ledger
             import direct_seat
             run = Path(run_text).resolve()
             start = next(row for row in ledger._ledger(run) if row.get("event") == "start")
             for kind in kinds:
                 direct_seat._hard_pause(run.parent.parent.parent, start, kind)
-        except SystemExit as exc:
+        except (SystemExit, ValueError) as exc:
             return str(exc)
         except Exception as exc:  # noqa: BLE001 - an unreadable brake state must not allow a send
             return f"hard pause state unreadable: {type(exc).__name__}: {exc}"
@@ -304,6 +331,8 @@ def claim_research_dispatch_send(dispatch_id: str, recheck: bool = False) -> Non
         import check_goal_ledger as ledger
         ledger.claim_dispatch_send(Path(run_text).resolve(), dispatch_id=dispatch_id, recheck=recheck,
                                    pause_check=send_pause_check(run_text, os.environ.get("SLE_POLICY_COMMAND")))
+    else:
+        _check_send_permission()
 
 
 def reserve_and_claim_dispatch(dispatch_id: str, provider: str, objects: list[dict]) -> None:
@@ -412,11 +441,12 @@ def supplement_attempt(state: dict, supplement_id: str) -> dict | None:
 
 def claim_research_supplement(state: dict, effect: dict | None) -> None:
     if not effect:
+        _check_send_permission(state)
         return
     import check_goal_ledger as ledger
     ledger.claim_supplement_send(Path(state["research_run"]).resolve(), dispatch_id=state["request"]["dispatch_id"],
                                  effect_id=effect["effect_id"], attempt=effect["attempt"],
-                                 pause_check=send_pause_check(state["research_run"], state["request"].get("command")))
+                                 pause_check=send_pause_check(state["research_run"], state["request"].get("command"), state))
 
 
 def mark_research_supplement(state: dict, effect: dict | None, outcome: str, *, receipt: dict | None = None,
@@ -726,7 +756,7 @@ def run_locked(a, *, error_type, state_path_fn, lock, holder_pid, orphan, orphan
             return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
                     "reason": "orphan_bridge_still_running", "holder_pid": pid,
                     "note": orphan_note}, 3
-        with tracking(cwd, a.dispatch_id):
+        with tracking(cwd, a.dispatch_id), _operation(a):
             return handler(a)
 
 
@@ -744,10 +774,10 @@ def run_dispatch(a, *, lock, holder_pid, tracking, handler):
             return {"outcome": "BUSY", "dispatch_id": a.dispatch_id,
                     "reason": "another_process_is_working_on_this_dispatch",
                     "holder_pid": holder_pid(cwd, a.dispatch_id)}, 3
-        pause = _hard_pause(a)  # 授權與取鎖之間（含等鎖期間）才出現的硬煞車；送出前最後一道
-        if pause:
-            return {"outcome": "ERROR", "error": f"policy_denied: {pause}"}, 4
-        with tracking(cwd, a.dispatch_id):
+        why = authorize_dispatch(a, seat)  # 等鎖期間可能撤權、出現硬煞車或觀測過期
+        if why:
+            return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
+        with tracking(cwd, a.dispatch_id), _operation(a):
             return handler()
 
 
