@@ -1765,7 +1765,7 @@ def _finding_sources(row, finding):
                     continue
                 sealed = str(obj.get("object_path", "")).replace("\\", "/")
                 suffix = f".rsx/evidence/cas-v1/{digest[:2]}/{digest}"
-                if sealed.endswith("/" + suffix) and ref in (sealed, suffix, digest):
+                if sealed.endswith("/" + suffix) and ref in (sealed, suffix, f"{digest[:2]}/{digest}", digest):
                     matches.add(name)
         return list(matches) if len(matches) == 1 else []
     blob = json.dumps(finding, ensure_ascii=False)
@@ -2093,6 +2093,13 @@ def _freeze_files(run: Path, candidates: list[Path]) -> dict[str, str]:
     return {str(p): _sha(p) for p in paths}
 
 
+def _v2_reviewed_seats(run, start, rows, **bounds):
+    """派席順序引用同批先前席位，須整批核對，再按事件剔除問題席。"""
+    problems = _v2_seat_problems(run, start, rows, **bounds)
+    valid = [r for r in rows if not any(p.startswith(f"{r['event_id']}: ") for p in problems)]
+    return valid, _drop_superseded(problems, rows, valid)
+
+
 def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, info: dict | None = None) -> list[str]:
     SEATS = _led_seats(led)
     starts = [r for r in led if r["event"] == "start"]
@@ -2100,9 +2107,7 @@ def _v2_first_freeze_blockers(run: Path, led: list[dict], freeze_ts: datetime, i
         return []
     start = starts[0]
     events = [r for r in led if r["event"] == "direct-seat" and r.get("stage") == "design"]
-    problems = _v2_seat_problems(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
-    eligible = [event for event in events if not any(problem.startswith(f"{event['event_id']}: ") for problem in problems)]
-    blockers = _drop_superseded(problems, events, eligible)
+    eligible, blockers = _v2_reviewed_seats(run, start, events, upper=freeze_ts, required_parents={start["event_id"]})
     blockers.extend(_v2_admission_problems(run, start))
     blockers.extend(_v2_initial_evidence_problems(run, start))
     if not events:
@@ -2148,9 +2153,8 @@ def _v2_stage_gate(run: Path, led: list[dict], info: dict | None = None) -> list
         rows = [r for r in seats if r.get("stage") == stage and r.get("kind") == kind
                 and r.get("event_seq", 0) > seq_after
                 and (seq_before is None or r.get("event_seq", 0) < seq_before)]
-        problems = _v2_seat_problems(run, start, rows, lower=lower, upper=upper, required_parents=parents)
-        valid = [r for r in rows if not any(problem.startswith(f"{r['event_id']}: ") for problem in problems)]
-        blockers.extend(_drop_superseded(problems, rows, valid))
+        valid, issues = _v2_reviewed_seats(run, start, rows, lower=lower, upper=upper, required_parents=parents)
+        blockers.extend(issues)
         return valid
 
     design: dict[str, list[dict]] = {}

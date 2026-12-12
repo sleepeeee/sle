@@ -443,8 +443,10 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if not trust and a.stage == "close":
         freeze = next(row for row in led if row["event"] == "freeze")
         reviews = [row for row in led if row.get("stage") == "conclusion" and row.get("kind") == "review"]
-        eligible = [row for row in reviews if not ledger._v2_seat_problems(
-            run, start, [row], lower=ledger._ts(freeze["ts"]), required_parents={freeze["event_id"]})]
+        eligible, issues = ledger._v2_reviewed_seats(
+            run, start, reviews, lower=ledger._ts(freeze["ts"]), required_parents={freeze["event_id"]})
+        if issues:
+            raise SystemExit("；".join(issues))
         if ledger._independent(eligible) < ledger._led_seats(led):
             raise SystemExit("收尾派發須等本帳本要求席數的獨立合格結論 review 回程並登記")
     _hard_pause(project, start, a.kind)

@@ -11,6 +11,49 @@ import direct_seat as seat
 import sle_policy
 
 
+def test_close_keeps_prior_review_in_order_check(request_args, monkeypatch):
+    args = request_args()
+    args.stage, args.kind = "close", "drift"
+    start = ledger._ledger(args.run)[0]
+    freeze = {"event": "freeze", "event_id": "frozen", "ts": start["ts"], "ledger_schema": ledger.LEDGER_V2}
+    rows = [dict(event="direct-seat", event_id=i, context_id=i, stage="conclusion", kind="review")
+            for i in ("first", "second")]
+
+    # 只代替已驗章的回程。第二席的來源順序要看到第一席，先前逐列呼叫必定錯判。
+    def verify(run, initial, events, **bounds):
+        assert initial == start and bounds["required_parents"] == {"frozen"}
+        return ["second: 派席未連結同階段先前憑據"] if events == rows[1:] else []
+
+    monkeypatch.setattr(ledger, "_v2_seat_problems", verify)
+    with pytest.raises(SystemExit, match="獨立合格結論"):
+        seat._dispatch_inputs(args, args.cwd, [start, freeze, rows[0]], start)
+    # 抵達後續授權檢查即停止，不能外送。
+    def reached(*_):
+        raise RuntimeError("已核對兩席")
+
+    monkeypatch.setattr(seat, "_hard_pause", reached)
+    with pytest.raises(RuntimeError, match="已核對兩席"):
+        seat._dispatch_inputs(args, args.cwd, [start, freeze, *rows], start)
+    with pytest.raises(SystemExit, match="派席未連結"):
+        seat._dispatch_inputs(args, args.cwd, [start, freeze, rows[1]], start)
+
+
+def test_sealed_finding_short_path_needs_one_exact_source(tmp_path):
+    digest = "ab" + "1" * 62
+    short = "ab/" + digest
+    source = str(tmp_path / "result.md")
+    obj = dict(dispatch_id="d", source_path=source, sha256=digest,
+               object_path=str(tmp_path / ".rsx/evidence/cas-v1" / short))
+    row = dict(dispatch_id="d", evidence_manifest={source: digest}, evidence_objects=[obj])
+    assert ledger._finding_sources(row, {"file": short}) == [source]
+    for wrong in ("aa/" + digest, short[:-1], "../" + short, "elsewhere/" + short):
+        assert not ledger._finding_sources(row, {"file": wrong})
+    assert not ledger._finding_sources(dict(row, dispatch_id="other"), {"file": short})
+    row["evidence_manifest"]["other.md"] = digest
+    row["evidence_objects"].append(dict(obj, source_path="other.md"))
+    assert not ledger._finding_sources(row, {"file": short})
+
+
 def test_revoked_after_claim_is_not_submitted(request_args, monkeypatch):
     args = request_args()
     reserve = seat._reserve_dispatch
