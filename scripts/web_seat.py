@@ -76,20 +76,40 @@ def state_exists(cwd, did) -> bool:
         return True
 
 
+def _pre_send_refusal(rc: int, out: str, did: str | None = None) -> bool:
+    """只接受當次 adapter 在提交前回傳的單一拒絕結果。一般 ERROR 也可能發生在送出後。"""
+    try:
+        reply = json.loads(out)
+    except (ValueError, TypeError):
+        return False
+    if (not isinstance(reply, dict) or reply.get("dispatch_id", did) != did
+            or reply.get("send_uncertain", False) is not False or reply.get("send_state", "not_sent") != "not_sent"):
+        return False
+    if rc == 3:
+        return reply.get("outcome") in ("RETRY_LATER", "BUSY")
+    # 兩個 adapter 的解析器、派發授權與輸入驗證只在送出前產生這些診斷。
+    error = reply.get("error")
+    return rc == 4 and reply.get("outcome") == "ERROR" and isinstance(error, str) and error.startswith((
+        "policy_denied: ", "參數錯誤：", "--cwd 必須是絕對路徑", "--cwd 不可指向 plugin 本體",
+        "--head-sha 必須是完整", "--sle-sha 必須是完整", "--base-sha 必須是完整",
+        "--continue-from 必須是", "--authorized-repo 格式", "head_sha 與 sle_sha 必須是完整",
+        "base_sha 必須是完整", "authorized repo 格式錯誤：",
+    ))
+
+
 def not_sent(cwd, seat: str, did: str, rc: int, out: str, existed_before: bool = False) -> bool:
-    """登記後這次派發是否確定沒送出（可作廢）。看 adapter 自己記的 send_state；兩項證據都不成立一律照計。"""
+    """優先核對本次派發原件。缺檔本身、讀取失敗與送達不明都不能退次數。"""
     if existed_before:
         return False
     try:
         path = web_seat_core.state_path(Path(cwd), did, ValueError)
-        if path.is_file():
-            st = web_seat_core.read_state(Path(cwd), did, ValueError, expected_seat=seat)
-            return st.get("send_state") == "not_sent"
-        # 狀態檔不存在：adapter 送出前一定先建檔，所以還要結果屬送出前的那幾種
-        if rc == 4:
-            return True
-        return json.loads(out.strip().splitlines()[-1]).get("outcome") in ("RETRY_LATER", "BUSY")
-    except (ValueError, OSError, IndexError, AttributeError):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return _pre_send_refusal(rc, out, did)
+        st = web_seat_core.read_state(Path(cwd), did, ValueError, expected_seat=seat)
+        return st.get("send_state") == "not_sent" and st.get("send_uncertain") is False
+    except (ValueError, OSError, TypeError, AttributeError):
         return False
 
 
@@ -99,11 +119,15 @@ class _Cap(io.StringIO):
 
 
 def call_captured(fn) -> tuple[int, str]:
-    """執行 fn，攔下 stdout 供讀 outcome，結束後原樣印回；例外照常往外丟（stdout 也印回）。"""
+    """保留 adapter 原始輸出。只收回已確認的參數拒絕，其餘例外原樣傳出。"""
     cap = _Cap()
     try:
         with contextlib.redirect_stdout(cap):
             rc = fn()
+    except SystemExit as exc:
+        if exc.code != 4 or not _pre_send_refusal(4, cap.getvalue()):
+            raise
+        rc = 4
     finally:
         sys.stdout.write(cap.getvalue())
     return int(rc), cap.getvalue()
@@ -279,6 +303,7 @@ def _self_check() -> int:
         for m, n, v in patched:
             setattr(m, n, v)
         with tempfile.TemporaryDirectory(prefix="sle-web-entry-") as t:
+            (Path(t) / ".rsx").mkdir()  # 固定自檢根目錄，避免沿使用者暫存路徑向上讀寫真實政策與輪次。
             def go(seat, *extra, stage="review", command="review"):
                 calls.clear()
                 out = _Out()
@@ -361,7 +386,8 @@ def _self_check() -> int:
                 chatgpt_seat.main = saved_main
             assert not_sent(t, "chatgpt", "none-such-0001", 4, "{}", existed_before=True) is False, "重用舊 dispatch_id：派發前已有狀態檔就不作廢"
             assert not_sent(t, "chatgpt", "none-such-0001", 0, "{}") is False and not_sent(t, "chatgpt", "none-such-0001", 3, '{"outcome": "RETRY_LATER"}') is True \
-                and not_sent(t, "chatgpt", "none-such-0001", 3, '{"outcome": "UNAVAILABLE"}') is False, "狀態檔不存在時只看 exit 4／RETRY_LATER／BUSY"
+                and not_sent(t, "chatgpt", "none-such-0001", 3, '{"outcome": "UNAVAILABLE"}') is False, "只退明確未送出的派發"
+            assert not not_sent(t, "chatgpt", "none-such-0001", 4, "{}"), "缺檔和退出碼 4 不能證明沒送出"
     finally:
         for m, n, v in saved:
             setattr(m, n, v)
