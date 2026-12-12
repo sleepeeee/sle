@@ -1293,8 +1293,11 @@ def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool =
                 encoding="utf-8", errors="strict",
             )
         except Exception as exc:  # noqa: BLE001
-            result.phase = "PAUSE"
-            result.recovery = {"action": "preflight", "status": "PAUSE", "reason": type(exc).__name__, "arm": arm, "port": port}
+            # 首次唯讀查詢逾時時尚未派送。修復後複檢失敗仍要硬停。
+            unavailable = allow_repair and isinstance(exc, subprocess.TimeoutExpired)
+            result.phase = "PRE_FLIGHT" if unavailable else "PAUSE"
+            result.recovery = {"action": "preflight", "status": "unavailable" if unavailable else "PAUSE",
+                               "reason": type(exc).__name__, "arm": arm, "port": port}
             _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
                        "status": "preflight_failed", "port": port, "reason": type(exc).__name__,
                        "elapsed_s": round(time.time() - started, 2)})
@@ -2663,12 +2666,11 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         preflight_result = _ArmResult()
         if not _preflight_arm(arm, cwd, preflight_result):
             elapsed_s = time.monotonic() - t0
-            # 與函式末尾那份 rec 刻意不同欄：PAUSE 行只記派發失敗的旁證（status／exit／額度／訊息），
-            # 不帶成功路徑才有的欄位（rungs、tool_errors、turn_failed_reason 等）。
-            # 兩份 rec 不是漂移，是兩條不同的帳。
+            unavailable = preflight_result.recovery.get("status") == "unavailable"
+            code = EXIT_UNAVAILABLE if unavailable else EXIT_PAUSE
             rec = {
-                "ts": ts, "arm": arm, "status": "pause",
-                "exit": EXIT_PAUSE, "elapsed_s": round(elapsed_s, 1),
+                "ts": ts, "arm": arm, "status": "unavailable" if unavailable else "pause",
+                "exit": code, "elapsed_s": round(elapsed_s, 1),
                 "chars": 0, "retry_count": 0, "stderr_head": "", "trace_path": "",
                 "token_usage": None, "report60s_chars": None, "unknown_event_lines": 0,
                 "turn_failed_reason": "", "health_probe": "",
@@ -2677,8 +2679,11 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
                 "rungs": [],
             }
             _log(cwd, rec)
-            print(_preflight_pause_message(arm, preflight_result.recovery), file=sys.stderr)
-            return EXIT_PAUSE
+            if unavailable:
+                print(f"[ARM-UNAVAILABLE: {arm}] Headroom 首次健康查詢逾時，未送至模型。", file=sys.stderr)
+            else:
+                print(_preflight_pause_message(arm, preflight_result.recovery), file=sys.stderr)
+            return code
 
     # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
     # 讓第一級可吃光整臂預算，「第一級跑太久」正好是保證第二級永遠跑不到的那種失敗（F116）。
