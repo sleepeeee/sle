@@ -196,11 +196,8 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
             try:
                 _res = sle_policy.resolve(d.cwd or ".", run_id=o.policy_run_id or None)  # 只解析一次：授權檢查與記進 log 的 sha 同一份
                 pol = _res["policy"]
-                fallback_mode = (o.policy_stage in sle_policy.STAGES
-                                 and pol["council"]["dispatch"][seat][o.policy_stage] == "fallback")
-                required_guard = (o.policy_stage in ("plan", "ship", "review", "drift_hunt")
-                                  and any(pol["council"]["seats"][p]["required"]
-                                          for p in sle_policy.WEB_PROVIDERS))
+                policies = sle_policy.dispatch_policies(pol, d.cwd, o.policy_run_id)
+                fallback_mode, required_guard = sle_policy.web_dispatch_guards(policies, seat, o.policy_stage)
                 if fallback_mode and not o.policy_host:
                     why = "條件式 fallback 派發必須帶 --policy-host，依該宿主排除自審席"
                 if fallback_mode and not o.policy_run_id:
@@ -211,7 +208,7 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                     # a research run reads unbound brakes from its persisted start, exactly like direct_seat and closure
                     import check_goal_ledger
                     since = check_goal_ledger._run_start_ts(Path(research_run)) if research_run else None
-                    _resources = sle_policy.live_resource_observation(d.cwd, o.policy_run_id, o.policy_stage, unbound_since=since)
+                    _resources = sle_policy.web_observation(policies, d.cwd, o.policy_run_id, o.policy_stage, unbound_since=since)
                     _resources["decision"] = {"host": o.policy_host, "stage": o.policy_stage,
                                                "policy_sha": _res["sha"], "policy_run_id": o.policy_run_id,
                                                "fallback_reasons": sle_policy._fallback_trigger(_resources, o.policy_host),
@@ -220,7 +217,7 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                     why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None,
                                                         o.policy_stage, host=o.policy_host or "claude",
                                                         resource_observation=_resources, run_id=o.policy_run_id,
-                                                        cwd=d.cwd)
+                                                        cwd=d.cwd, allow_probe=False)
                 if not why and seat in sle_policy.WEB_PROVIDERS and not research_run:  # 輪數上限（研究走 direct_seat，已在那裡記過一次）與 CLI 同一套（同 change、同實質階段、每席每輪有界）
                     resolved: dict = {}
                     why = sle_policy.check_round_budget(pol, d.cwd, o.policy_stage, d.change, d.round, seat, d.command or "",

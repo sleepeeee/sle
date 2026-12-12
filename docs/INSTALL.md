@@ -43,9 +43,12 @@ python scripts/sle_doctor.py
 | 可以用付費資源嗎（API 額度、雲端算力）？ | `consent.paid_resources`（技能層級約定：程式未強制，花錢前 Agent 照它問） |
 | 異質席耗盡時，可以降級用同源子代理嗎？ | `consent.cli_fallback`（沒 allow 時 `dispatch-plan` 回 `PAUSE`） |
 | 自主程度 | `autonomy.mode`：interactive／assisted／autonomous（見 skills/about/references/autonomy.md） |
-| 研究帳本要幾席？（新帳本） | `research.min_seats`：1–3，預設 2；舊帳本不變 |
+| 新任務如何舉證？ | `governance.mode` 預設 `guarded`，可選 `trust` |
+| 新研究每關各動作要幾席？ | `research.min_seats` 為 1–3，預設 2，舊任務不變 |
 | 有自備的降級後端嗎？（多數人沒有，留空） | `council.fallback.custom_backends`：目前只認 `school-agent`；沒列就不探測、不呼叫 |
 | 要不要綁 Google Docs 歷史紀錄？ | `history.doc_url`、`history.write` |
+
+新任務先看單次明示設定，再看專案、全域及公開預設。例如單次設定可用 `--set governance.mode=trust`，先確認這是新任務。舊任務與進行中的工作沿用原模式。Guarded 用帳本協助驗證，Trust 以工作紀錄、原件與獨立審查驗證。兩者的研究標準、審查預算、權限和已撤回資格都不變。只有使用者明示才在安全交接點換模式，見[政策](../skills/about/references/policy.md)與[研究交接](../skills/research-run/references/research-seats.md)。
 
 **審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**（`dispatch-plan` 回 `subagent-only`、標「同源、非異質」）。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
 

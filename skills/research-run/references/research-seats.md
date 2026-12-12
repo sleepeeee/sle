@@ -14,7 +14,7 @@ N 取原鎖 `research.min_seats`（1–3，預設 2），既有帳取實際鎖�
 
 ## Trust 工具入口
 
-確認核准的新任務確實採 Trust 才用 `sle_policy.py lock --cwd <專案根> --run-id <任務識別> --host <codex|claude|agy> --set governance.mode=trust`。既有活動任務不可用此指令改模式。續批若需要另鎖，使用新批識別及 `--task-id <首次鎖識別>`，保留首次時間。恢復用原識別及 `--reuse`，核對原鎖與在途狀態。
+確認核准的新任務確實採 Trust 才用 `sle_policy.py lock --cwd <專案根> --run-id <任務識別> --host <codex|claude|agy> --set governance.mode=trust`。既有活動任務不可用此指令改模式。續批若需要另鎖，使用新批識別及 `--task-id <首次鎖識別>`，保留首次時間及政策。多題的 `--unit` 用原定命題識別。改寫或換輪仍用原識別，不能用新名稱卸除 Guarded 義務。工具能核對原識別與共用外送鎖，無法判定不同識別是否為同一科學問題。恢復用原識別及 `--reuse`，核對原鎖與在途狀態。另鎖時，由原主持者停送、對帳並和接手者核對同一份工作紀錄後，執行 `direct_seat.py handoff --run <原目錄> --to-run <新目錄> --work-log <原件> --sha256 <雙方已核對摘要>`。成功才交接，前任失去送件權。此步驗證共用紀錄版本，不證明人的身分或授權。
 
 `direct_seat.py` 使用 `--cwd <專案根> --run <專案根>/.rsx/run/<本批鎖識別>`。按本關傳 `--profile`、`--stage design|conclusion|close`、`--kind muse|review|drift` 和 `--evidence`。派發用封存前的 `--prompt-file`，`--round` 取原命題的實際輪號。
 
@@ -27,7 +27,7 @@ N 取原鎖 `research.min_seats`（1–3，預設 2），既有帳取實際鎖�
 - 僅用已安裝且支援該模式的 `direct_seat.py` 和原生派送入口。Guarded v2 另受 [起帳清單與登記規則](direct-seat-v2.md) 限制。入口不相容時保留工作，停止受影響的送件，不另走一般 CLI 充作正式席。
 - 第一關 muse 給相同版本的中立問題與限制。各席給足履行本關所需的規則與原始證據，排除其他席的報告、摘要及誘導答案。漂移席共用本輪機械清單。輸入封存後用同一版本送審，保存實際送出與回覆原件。Scout、prior-art、lit-scout、falsifier、knowledge 提供線索，不計席。
 - 新派、重試及補件先核實政策鎖與當前許可、資源及硬停。舊環境與單次設定不抵消後續撤權。僅當前有效主持者在共用操作鎖內認領，按原任務、批次、命題、階段、輪次、動作和席位義務比對未決操作。改編號或內容不能重送；不同獨立席不因相同輸入而合併。明確未送且政策允許才可原樣重試。已結清但失效的席位按原政策另派，連同前次操作與剩餘預算記錄。
-- 中斷先依派發 ID 查原服務與回程，CLI 用 `wait_council.py --status-only`，Web 用原席 `status`／`collect`。未決、送達未知或主持權不明先對帳，不退額度、不重送、不宣告關閉。先收取已送回程再判資格。
+- 中斷先依派發 ID 查原服務與回程，CLI 用 `wait_council.py --status-only`，Web 用原席 `status`／`collect`。未決、送達未知或主持權不明先對帳，不退額度、不重送、不宣告關閉。先收取已送回程再判資格。已確認不再有在途操作且經授權放棄無法核實的送件時，用 `check_goal_ledger.py abandon-effect --run <原批目錄> --dispatch-id <原編號> --actor <操作者> --reason <依據>`，補件另帶 `--effect-id`。這只標記原操作永不重送、不採計、不退額度，不放行缺席的研究。獨立工作可另續。
 - 以回程完成時核對授權、撤銷、資源效期（含 `expires_at`、`fresh_until`），核實來源、模型、context、原件雜湊、題目版本、時序及 verdict。已送後才撤權、撤權後才完成的回程保存但不得計席。先前合法完成者不因等待、現況改變而改判。不同版本只沿用未受影響部分，改動處另審並沿用預算。
 - 同 context、同報告、重複派發、非盲審、來源不符、無效或未核實回覆均不得湊席。有阻擋發現不放行。每席依原文逐項採納或以證據否決，照實記錄實際使用的補位。
 

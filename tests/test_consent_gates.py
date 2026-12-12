@@ -44,6 +44,114 @@ def test_global_deny_cannot_be_flipped_by_project(world):
     assert sle_policy.resolve(str(proj), sets=['consent.web_transfer="allow"'])["policy"]["consent"]["web_transfer"] == "allow"
 
 
+@pytest.mark.parametrize("mode", ["guarded", "trust"])
+@pytest.mark.parametrize("locked_limit,live_limit", [(1, 3), (3, 1)])
+def test_locked_round_limit_cannot_be_relaxed(world, mode, locked_limit, live_limit):
+    g, proj = world
+    locked = sle_policy.lock(proj, "r", ["governance.mode=" + mode,
+                                         f"council.review.max_rounds.plan={locked_limit}"], host="codex")
+    g.write_text(json.dumps({"council": {"review": {"max_rounds": {"plan": live_limit}}}}), encoding="utf-8")
+    for n in (1, 2):
+        why = sle_policy.check_round_budget(locked["policy"], proj, "plan", "r", n, "chatgpt-web", "review",
+                                            grants_dir=proj / "no-grants")
+        if n == 1:
+            assert why is None
+        else:
+            assert "[ROUND-CAP]" in why and "上限 1 輪" in why
+
+
+@pytest.mark.parametrize("required_first", [False, True])
+def test_required_intersection_for_cli_and_web(world, monkeypatch, required_first):
+    import web_seat
+    import gemini_web_seat
+    monkeypatch.setattr(gemini_web_seat, "main", lambda *_: pytest.fail("必要席不可用仍進入 adapter"))
+    g, proj = world
+    policy = {"consent": {"web_transfer": "allow"},
+              "council": {"seats": {"chatgpt": {"required": required_first}},
+                          "dispatch": {"gemini_web": {"review": "split"}}}}
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    locked = sle_policy.lock(proj, "r", host="codex")
+    policy["council"]["seats"]["chatgpt"]["required"] = not required_first
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    obs = {"policy_run_id": "r", "cli": {"claude": {"status": "available"}},
+           "web": {"chatgpt": {"bridge_status": "unavailable"}, "gemini_web": {"bridge_status": "ready"}}}
+    probes = []
+
+    def observe(*a, **kw):
+        probes.append(kw["probe_web"])
+        return dict(obs)
+
+    monkeypatch.setattr(sle_policy, "live_resource_observation", observe)
+    args = dict(host="codex", run_id="r", cwd=proj)
+    resolved = {}
+    cli = sle_policy.check_cli_dispatch(locked["policy"], "claude", "review", resolved=resolved, **args)
+    assert resolved["resource_observation"] == obs
+    assert cli.kind == "pause" and "required" in cli and probes == [["chatgpt"]]
+    web = sle_policy.check_web_dispatch(locked["policy"], "gemini_web", "review", False, "review",
+                                        resource_observation=obs, **args)
+    assert "required" in web
+    rc, output = web_seat.call_captured(lambda: web_seat.main(["gemini_web", "dispatch", "--cwd", str(proj), "--command", "review", "--stage", "review",
+                        "--policy-run-id", "r", "--policy-stage", "review", "--policy-host", "codex"]))
+    assert rc == 4 and "required" in output and len(probes) == 2 and "chatgpt" in probes[-1]
+    obs["web"]["chatgpt"]["bridge_status"] = "ready"
+    assert sle_policy.check_cli_dispatch(locked["policy"], "claude", "review", **args) is None
+    assert sle_policy.check_web_dispatch(locked["policy"], "gemini_web", "review", False, "review",
+                                          resource_observation=obs, **args) is None
+
+
+def test_live_web_form_fallback_and_last_local_check(world, monkeypatch):
+    g, proj = world
+    policy = {"consent": {"web_transfer": "allow"}, "council": {"dispatch": {"chatgpt": {"review": "split"}}}}
+    g.write_text(json.dumps(policy), encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_SET", json.dumps(policy))
+    locked = sle_policy.lock(proj, "r", host="codex")
+    for key, value in {"SHA": locked["sha"], "RUN_ID": "r", "STAGE": "review",
+                       "COMMAND": "review", "HOST": "codex"}.items():
+        monkeypatch.setenv("SLE_POLICY_" + key, value)
+    monkeypatch.delenv("SLE_RESOURCE_OBSERVATION", raising=False)
+    monkeypatch.setattr(sle_policy, "live_resource_observation", lambda *a, **kw: pytest.fail("送出權檢查重複探測"))
+    a = SimpleNamespace(cwd=proj, command="review", stage="review", policy_seat="chatgpt")
+    with web_seat_core.gateway_dispatch_context(), web_seat_core._operation(a):
+        web_seat_core._check_send_permission()
+        policy["council"]["dispatch"]["chatgpt"] = {"review": "fallback", "plan": "split"}
+        g.write_text(json.dumps(policy), encoding="utf-8")
+        with pytest.raises(ValueError, match="policy_denied"):
+            web_seat_core._check_send_permission()
+    obs = {"policy_run_id": "r", "cli": {"claude": {"status": "available"}},
+           "web": {"chatgpt": {"bridge_status": "ready"}}}
+
+    def check(command="review", stage="review"):
+        return sle_policy.check_web_dispatch(locked["policy"], "chatgpt", command, False, stage,
+                                              host="codex", run_id="r", cwd=proj, resource_observation=obs)
+    assert check() and check("review+drift_hunt", "plan")
+    obs["cli"]["claude"]["status"] = "exhausted"
+    assert check() is None
+    obs["hard_pauses"] = ["blocked"]
+    assert check()
+
+
+def test_supplement_rechecks_required_seat_without_probing_inside_claim(world, monkeypatch):
+    from datetime import datetime, timezone
+    g, proj = world
+    g.write_text('{"consent":{"web_transfer":"allow"}}', encoding="utf-8")
+    locked = sle_policy.lock(proj, "r", host="codex")
+    state = {"provider": "chatgpt", "request": {"stage": "review", "command": "review"},
+             "policy_run_id": "r", "policy_sha": locked["sha"]}
+    g.write_text('{"consent":{"web_transfer":"allow"},"council":{"seats":{"chatgpt":{"required":true}}}}',
+                 encoding="utf-8")
+    obs = {"policy_run_id": "r", "schema": "sle-resource-observation/v1",
+           "observed_at": datetime.now(timezone.utc).isoformat(), "web": {"chatgpt": {"bridge_status": "ready"}}}
+    monkeypatch.setattr(sle_policy, "live_resource_observation", lambda *a, **kw: obs)
+    a = SimpleNamespace(cwd=proj)
+    with web_seat_core._operation(a):
+        web_seat_core.check_research_supplement(proj, state, a, "extra", ValueError)
+        monkeypatch.setattr(sle_policy, "live_resource_observation", lambda *a, **kw: pytest.fail("重複探測"))
+        web_seat_core._check_send_permission(state)
+        obs["observed_at"] = "2000-01-01T00:00:00+00:00"
+        with pytest.raises(ValueError, match="stale"):
+            web_seat_core._check_send_permission(state)
+
+
 def test_ledger_seats_never_loosen():
     assert L._led_seats([{"event": "start"}]) == 2
     assert L._led_seats([{"event": "start", "required_seats": 3}]) == 3

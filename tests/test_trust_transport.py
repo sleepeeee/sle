@@ -82,9 +82,22 @@ def test_task_handoff_reuses_authority_and_rejects_old_host(research):
             operation=[run.name, "one", "design", "review", 1, "codex-cli"])
 
     reserve(original, "first")
-    with pytest.raises(ValueError, match="未決"):
+    log = original / "work.md"
+    log.write_text("核對前任結果及未決派發", encoding="utf-8")
+    digest = ledger._sha(log)
+    with pytest.raises(ValueError, match="主持權"):
         reserve(following, "second")
+    with pytest.raises(ValueError, match="未決"):
+        ledger.handoff_dispatch(original, following, log, digest)
     ledger.settle_dispatch(original, dispatch_id="first", state="not_sent")
+    with pytest.raises(ValueError, match="主持權"):
+        reserve(following, "second")
+    with pytest.raises(ValueError, match="交接紀錄"):
+        ledger.handoff_dispatch(original, following, log, "0" * 64)
+    assert seat.main(["handoff", "--run", str(original), "--to-run", str(following),
+                      "--work-log", str(log), "--sha256", digest]) == 0
+    with pytest.raises(ValueError, match="主持權"):
+        reserve(original, "preempt")
     assert reserve(following, "second")["generation"] == 1
     with pytest.raises(ValueError, match="主持權"):
         reserve(original, "late")
@@ -147,6 +160,82 @@ def test_cli_receipt_without_ledger(research, monkeypatch):
     item = json.loads(Path(result["artifact"]).read_bytes())
     assert item["cli_receipt"]["sha256"] and calls == [item["dispatch_id"]]
     assert not (run / "ledger.jsonl").exists()
+
+
+def test_abandon_unknown_allows_only_independent_work(research):
+    from types import SimpleNamespace
+    run = research
+    next_run = run.parent / "next"
+    next_run.mkdir()
+    policy.lock(run.parents[2], next_run.name, task_id=run.name, host="claude")
+
+    def reserve(root, did, unit):
+        ctx = ledger.trust_context(root)
+        args = SimpleNamespace(unit=unit, stage="design", kind="review", profile="claude-cli")
+        return ledger.reserve_dispatch(root, dispatch_id=did, ledger_sha256=None, task_digest=ctx["task_digest"],
+                                       policy_digest=ctx["policy_digest"], packet_sha256="2" * 64,
+                                       operation=seat._operation(ctx, args))
+
+    reserve(run, "one", "A")
+    with pytest.raises(ValueError, match="現任"):
+        ledger.abandon_effect(next_run, dispatch_id="one", actor="fixture", reason="fixture")
+    assert ledger.main(["abandon-effect", "--run", str(run), "--dispatch-id", "one",
+                        "--actor", "fixture", "--reason", "離線中斷"]) == 0
+    assert not (run / "ledger.jsonl").exists()
+    log = run.parents[2] / "evidence"
+    ledger.handoff_dispatch(run, next_run, log, ledger._sha(log))
+    with pytest.raises(ValueError, match="放棄"):
+        reserve(next_run, "other-id", "ａ")
+    assert reserve(next_run, "independent", "B")["generation"] == 1
+
+
+@pytest.mark.parametrize("same_id", [True, False])
+def test_parallel_owner_claims_once_and_restart_cannot_resend(research, same_id):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    run = research
+    first = ledger.trust_context(run)
+    barrier = Barrier(2)
+
+    def claim(index):
+        barrier.wait(timeout=15)
+        did = "same" if same_id else f"id-{index}"
+        try:
+            return ledger.reserve_dispatch(run, dispatch_id=did, ledger_sha256=None, task_digest=first["task_digest"],
+                    policy_digest=first["policy_digest"], packet_sha256="2" * 64,
+                    operation=[run.name, "one", "design", "review", 1, "claude-cli"])["state"]
+        except ValueError as exc:
+            assert "未決" in str(exc)
+            return "denied"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(claim, range(2))) == ["denied", "send_uncertain"]
+    with ledger._ledger_lock(run) as state:
+        did, = state["reservations"]
+    with pytest.raises(ValueError, match="claimed"):
+        ledger.claim_dispatch_send(run, dispatch_id=did)
+
+
+def test_bound_hard_pause_survives_handoff(research):
+    old = research
+    new = old.parent / "second"
+    new.mkdir()
+    project = old.parents[2]
+    policy.lock(project, new.name, task_id=old.name, host="claude")
+    log = project / "evidence"
+    ledger.handoff_dispatch(old, new, log, ledger._sha(log))
+    start = ledger.trust_context(new)
+    path = old.parent / "council/log.claude.jsonl"
+    path.parent.mkdir()
+    row = {"command": "review", "policy_run_id": old.name, "status": "pause"}
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="硬煞車"):
+        seat._hard_pause(project, start, "review")
+    seat._hard_pause(project, start, "muse")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(dict(row, status="ok")) + "\n")
+    seat._hard_pause(project, start, "review")
 
 
 def test_unsettled_operation_cannot_change_id(research):

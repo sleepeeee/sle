@@ -72,13 +72,39 @@ def _check_send_permission(state: dict | None = None, *, cwd: Path | None = None
     if a is None and cwd is None:  # 純預約／對帳工具沒有進入 adapter 的傳輸操作
         return
     import sle_policy
-    if state is None:
-        seat, stage = a.policy_seat, a.stage
-    else:
-        request = state.get("request") or {}
-        seat, stage = state_owner(state), request.get("stage") or request.get("command")
     try:
-        why = sle_policy.dispatch_permission(sle_policy.resolve(cwd or a.cwd, active=True)["policy"], seat, sle_policy.norm_command(stage))
+        if state is None:
+            # 原始派發沿用同一份閘道憑據。送出前重核政策、硬停、形態及觀測效期，不重探。
+            why = authorize_dispatch(a, a.policy_seat)
+        else:
+            request = state.get("request") or {}
+            seat = state_owner(state)
+            stage = sle_policy.norm_command(request.get("stage") or request.get("command"))
+            run_id = state.get("policy_run_id")
+            project = cwd or a.cwd
+            original = sle_policy.resolve(project, run_id=run_id, active=True)
+            if run_id and state.get("policy_sha") and original["sha"] != state["policy_sha"]:
+                raise ValueError("policy_denied: 補件政策與原派發不符")
+            pol = original["policy"]
+            policies = sle_policy.dispatch_policies(pol, project, run_id)
+            if why := sle_policy.dispatch_permission(pol, seat, stage, cwd=project, run_id=run_id):
+                raise ValueError(f"policy_denied: {why}")
+            host = original.get("host") or ((state.get("resource_observation") or {}).get("decision") or {}).get("host")
+            observation = None
+            if any(sle_policy.web_dispatch_guards(policies, seat, stage)):
+                if not run_id or host not in sle_policy.HOST_SELF_ARM:
+                    raise ValueError("policy_denied: 補件缺原任務或主持者")
+                if cwd is not None:  # 補件準備時才可探測，送出權檢查只消費本次觀測。
+                    observation = sle_policy.web_observation(policies, project, run_id, stage)
+                    if a is not None:
+                        a._supplement_observation = observation
+                else:
+                    observation = getattr(a, "_supplement_observation", None)
+                if why := _observation_problem(observation, run_id):
+                    raise ValueError(f"policy_denied: {why}")
+            why = sle_policy.check_web_dispatch(pol, seat, request.get("command") or stage, False, stage,
+                                                host=host or "claude", resource_observation=observation,
+                                                run_id=run_id, cwd=project, allow_probe=False)
     except sle_policy.PolicyError as exc:
         raise ValueError(f"policy_denied: {exc}") from exc
     if why:
@@ -133,6 +159,17 @@ def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: i
         read_stats = state.get("read_stats") or {}
         record.setdefault("reads", read_stats.get("read", 0))
         record.setdefault("r429", read_stats.get("r429", 0))
+    if state.get("research_run") and record.get("status") == "ok" and record.get("outcome") == "COMPLETE":
+        import check_goal_ledger as ledger
+        import direct_seat
+        import sle_policy
+        try:
+            run = Path(state["research_run"]).resolve()
+            record["completion_authorization"] = direct_seat._completion_authorization(
+                run.parents[2], ledger.transport_context(run), source, _KIND_OF_COMMAND.get(record["command"], record["command"]),
+                ledger._ts(record["finished_at"]))
+        except (OSError, ValueError, KeyError, TypeError, IndexError, sle_policy.PolicyError):
+            record["completion_authorization"] = {"status": "unknown", "basis": "完成時授權無法核對，保留回程原件"}
     return record
 
 
@@ -795,6 +832,21 @@ def _hard_pause(a, env=None):
     return f"Council run has a hard pause: {pauses}" if pauses else None
 
 
+def _observation_problem(observation, run_id):
+    if not run_id or not observation:
+        return "fallback/required Web dispatch needs a run-bound resource observation"
+    if observation.get("schema") != "sle-resource-observation/v1" or observation.get("policy_run_id") != run_id:
+        return "resource observation schema or policy run ID does not match dispatch"
+    try:
+        observed_at = datetime.fromisoformat(observation["observed_at"].replace("Z", "+00:00")).timestamp()
+        age_s = time.time() - observed_at
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "resource observation timestamp is invalid"
+    if age_s < -5 or age_s > 30:
+        return f"resource observation is stale or from the future ({age_s:.1f}s)"
+    return None
+
+
 def authorize_dispatch(a, seat, env=None):
     """Recheck the gateway's policy receipt at the provider boundary."""
     import sle_policy
@@ -816,26 +868,14 @@ def authorize_dispatch(a, seat, env=None):
         if sle_policy.norm_command(command) != sle_policy.norm_command(getattr(a, "command", "")):
             return "dispatch authorization command does not match adapter request"
         run_id = env.get("SLE_POLICY_RUN_ID") or None
-        mode = resolved["policy"]["council"]["dispatch"][seat][stage]
-        required = (stage in ("plan", "ship", "review", "drift_hunt")
-                    and any(resolved["policy"]["council"]["seats"][p]["required"]
-                            for p in sle_policy.WEB_PROVIDERS))
+        policies = sle_policy.dispatch_policies(resolved["policy"], a.cwd, run_id)
         raw_observation = env.get("SLE_RESOURCE_OBSERVATION")
         observation = json.loads(raw_observation) if raw_observation else None
         if raw_observation and not isinstance(observation, dict):
             return "dispatch authorization resource observation is invalid"
-        if mode == "fallback" or required:
-            if not run_id or not observation:
-                return "fallback/required Web dispatch needs a run-bound resource observation"
-            if observation.get("schema") != "sle-resource-observation/v1" or observation.get("policy_run_id") != run_id:
-                return "resource observation schema or policy run ID does not match dispatch"
-            try:
-                observed_at = datetime.fromisoformat(observation["observed_at"].replace("Z", "+00:00")).timestamp()
-                age_s = time.time() - observed_at
-            except (KeyError, TypeError, ValueError, OverflowError):
-                return "resource observation timestamp is invalid"
-            if age_s < -5 or age_s > 30:
-                return f"resource observation is stale or from the future ({age_s:.1f}s)"
+        if any(sle_policy.web_dispatch_guards(policies, seat, stage)):
+            if why := _observation_problem(observation, run_id):
+                return why
             decision = observation.get("decision")
             if not isinstance(decision, dict) or any(decision.get(key) != expected for key, expected in (
                     ("host", host), ("stage", stage), ("policy_sha", policy_sha), ("policy_run_id", run_id))):
@@ -846,7 +886,7 @@ def authorize_dispatch(a, seat, env=None):
         return sle_policy.check_web_dispatch(
             resolved["policy"], seat, command, getattr(a, "continue_from", None) is not None,
             stage, host=host, resource_observation=observation,
-            run_id=run_id, cwd=a.cwd)
+            run_id=run_id, cwd=a.cwd, allow_probe=False)
     except Exception as exc:
         return f"dispatch authorization could not be verified: {exc}"
 

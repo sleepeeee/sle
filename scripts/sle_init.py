@@ -635,7 +635,7 @@ def policy_confirm_summary(root: Path) -> list[str]:
     out = ["[CONFIRM-POLICY] 此專案的有效設定（繼承全域；請向使用者展示並確認，可覆寫）：",
            f"  審查席位（啟用）：{', '.join(seats) or '無（只有同源子代理保底）'}",
            f"  git：commit={pol['git']['commit']}、push={pol['git']['push']}；自主程度：{pol['autonomy']['mode']}",
-           f"  研究帳本席位下限（新帳本）：{pol['research']['min_seats']}"]
+           f"  新研究任務每關各動作席位下限：{pol['research']['min_seats']}"]
     out.append("  授權：" + "、".join(f"{k}={v}" for k, v in pol["consent"].items()))
     unasked = [k for k, v in pol["consent"].items() if v == "unasked"]
     if unasked:

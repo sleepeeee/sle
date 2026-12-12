@@ -102,6 +102,33 @@ def test_revoked_consent_wins_over_stale_run(project, monkeypatch):
     assert policy.read_lock(policy.lock_path(project, "dispatch"))["sha"] == locked["sha"]
 
 
+def test_legacy_defaults_are_not_serialized_under_old_digest(project):
+    old = policy.lock(project, "early", ["governance.mode=trust"], host="codex")
+    del old["policy"]["research"]["min_seats"]
+    old["sha"] = hashlib.sha256(json.dumps(old["policy"], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    old["task_digest"] = policy._task_digest(old)
+    path = policy.lock_path(project, "early")
+    path.write_text(json.dumps(old), encoding="utf-8")
+    before = path.read_bytes()
+    policy.lock(project, "late", task_id="early")
+    current = policy.resolve(project, run_id="late")
+    assert current["sha"] == old["sha"] and current["policy"]["research"]["min_seats"] == 2
+    assert path.read_bytes() == before
+
+
+def test_unrelated_task_does_not_inherit_guarded_authority(project):
+    first = project / ".rsx/run/guarded"
+    first.mkdir(parents=True)
+    policy.lock(project, first.name, host="codex")
+    path = first / "ledger.jsonl"
+    path.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(policy.PolicyError):
+        policy.lock(project, "alias", ["governance.mode=trust"], task_id=first.name)
+    policy.lock(project, "independent", ["governance.mode=trust"], host="codex")
+    assert path.read_bytes().strip() == b"{}"
+    assert policy.resolve(project, run_id=first.name)["policy"]["governance"]["mode"] == "guarded"
+
+
 def test_no_trust_over_ledger(project):
     run = project / ".rsx/run/original"
     run.mkdir(parents=True)

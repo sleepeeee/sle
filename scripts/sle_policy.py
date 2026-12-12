@@ -422,7 +422,7 @@ def validate(eff: dict) -> list[str]:
     if not all(isinstance(x, str) for x in eff["setup"]["acknowledged"]):
         errs.append("setup.acknowledged 只能是字串清單")
     if not 1 <= eff["research"]["min_seats"] <= 3:
-        errs.append("research.min_seats 只能是 1–3（只影響新建研究帳本，已凍結的不溯及既往）")
+        errs.append("research.min_seats 只能是 1–3（適用新建 Guarded 帳本與 Trust 任務，不追溯變更既有席數）")
     for p in WEB_PROVIDERS:
         if c["seats"][p]["required"] and not c["seats"][p]["enabled"]:
             errs.append(f"council.seats.{p}.required=true 但 enabled=false：必要席不能同時關閉")
@@ -545,7 +545,10 @@ def resolve(cwd=None, sets=None, run_id: str | None = None, *, active=False) -> 
                 elif not ((key.startswith("consent.") and value != "allow")
                           or (key.startswith("council.seats.") and key.endswith(".enabled") and value is False)
                           or (key.startswith("council.seats.") and key.endswith(".required") and value is True)
-                          or (key.startswith("council.dispatch.") and value == "off")):
+                          or (key == "council.conversation.continue_within_change" and value is False)
+                          or (key.startswith("council.dispatch.") and (
+                              value == "off" or value == "fallback" and _get(eff, key) != "off"
+                              or value == "split" and _get(eff, key) == "merged"))):
                     continue
                 if _get(eff, key) != value:
                     _set(eff, key, value)
@@ -616,12 +619,15 @@ def read_lock(lp: Path, *, _first=False) -> dict:
         if _first and d.get("task_id") != lp.stem:
             raise PolicyError(f"鎖檔 {lp} 並非首次任務鎖")
         _verify_task(d, lp)
+    original_policy = pol
     if want == d.get("sha"):
         # 回傳的 sha 對應鎖檔原文（遷移前），用來證明鎖沒被改；生效政策是原文丟掉已移除舊鍵後的結果
         pol = d["policy"] = migrate_data(pol, lp)  # 舊版鎖仍可 --reuse
         _fill_missing(pol, defaults())  # 之後版本新增的鍵（任何深度）：舊鎖沒有就補預設，已有的值一律不動；鎖雜湊仍以原文為準
     if want != d.get("sha") or validate(pol):
         raise PolicyError(f"鎖檔 {lp} 的內容與記載的 sha 不符或不再有效：拒絕採用（不降級讀未鎖定政策）")
+    if _first:
+        d["policy"] = original_policy  # 續輪只複製已驗過的原文，不能把補上的預設值寫進舊雜湊。
     d["locked"] = True
     return d
 
@@ -678,7 +684,7 @@ def lock(cwd, run_id: str, sets=None, reuse: bool = False, *, task_id: str | Non
         raise PolicyError(f"{lp} 已存在：同一輪的鎖不可覆寫（重試同一輪加 --reuse，下一輪用新的 run-id）")
     finally:
         tmp.unlink(missing_ok=True)
-    return r
+    return read_lock(lp) if first else r
 
 
 HOST_SELF_ARM = {"claude": "claude", "codex": "codex", "gemini": "gemini", "agy": "gemini"}  # 不自審：主駕駛同源的 CLI 臂不派
@@ -1138,11 +1144,38 @@ def fallback_ladder(pol: dict, subagent_status: str = "available", capability: d
     return (["host-subagent"] if host_ok else []) + list(pol["council"]["fallback"]["custom_backends"])
 
 
+def dispatch_policies(pol: dict, cwd, run_id: str | None) -> tuple[dict, ...]:
+    """同一次判定共用原鎖與一份現行快照。未鎖呼叫沿用實際傳入的政策。"""
+    return (pol, resolve(cwd, active=True)["policy"]) if run_id and cwd else (pol,)
+
+
+def _required_web(policies, stage):
+    return [seat for seat in WEB_PROVIDERS if stage in ("plan", "ship", "review", "drift_hunt")
+            and any(p["council"]["seats"][seat]["required"] for p in policies)]
+
+
+def web_dispatch_guards(policies, seat, stage):
+    fallback = stage in STAGES and any(p["council"]["dispatch"][seat][stage] == "fallback" for p in policies)
+    return fallback, bool(_required_web(policies, stage))
+
+
+def web_observation(policies, cwd, run_id, stage, *, unbound_since=None):
+    """只探測兩端都允許的來源。補位與必要席共用同一份觀測。"""
+    scopes = [probe_scope(p, stage) for p in policies]
+    return live_resource_observation(cwd, run_id, stage, unbound_since=unbound_since,
+                                     probe_cli=[a for a in scopes[0][0] if all(a in cli for cli, _ in scopes)],
+                                     probe_web=[w for w in scopes[0][1] if all(w in web for _, web in scopes)])
+
+
 def dispatch_permission(pol: dict, seat: str, stage: str, *, cwd=None, run_id: str | None = None) -> str | None:
     """新送件須同時獲得原政策與現行授權。鎖內的模型、預算與既有審查不隨撤權更動。"""
+    return _dispatch_permission(dispatch_policies(pol, cwd, run_id), seat, stage)
+
+
+def _dispatch_permission(policies, seat, stage):
     if seat not in PROVIDERS or stage not in STAGES:
         return f"無法確認派發席位或階段：{seat}／{stage}"
-    for policy in (pol, resolve(cwd, active=True)["policy"]) if run_id and cwd else (pol,):
+    for policy in policies:
         if seat in WEB_PROVIDERS and policy["consent"]["web_transfer"] != "allow":
             return f"未獲網頁資料傳輸同意（consent.web_transfer={policy['consent']['web_transfer']}）"
         if not policy["council"]["seats"][seat]["enabled"]:
@@ -1154,38 +1187,36 @@ def dispatch_permission(pol: dict, seat: str, stage: str, *, cwd=None, run_id: s
 
 def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, stage: str | None, host: str = "claude",
                        resource_observation: dict | None = None, run_id: str | None = None,
-                       cwd: str | None = None) -> str | None:
+                       cwd: str | None = None, *, allow_probe: bool = True) -> str | None:
     """web_seat.py 派發前的機械檢查；回 None＝放行，否則回拒絕原因（呼叫端錯，不降級）。
     受政策管制的席位必須帶 stage；--command 只對該階段的允許形態放行（drift-hunt 視同 drift_hunt）。"""
     if seat not in WEB_PROVIDERS:
         return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
     if stage not in STAGES:
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
-    if why := dispatch_permission(pol, seat, stage, cwd=cwd, run_id=run_id):
+    policies = dispatch_policies(pol, cwd, run_id)
+    if why := _dispatch_permission(policies, seat, stage):
         return why
-    if pol["council"]["dispatch"][seat][stage] == "fallback" and resource_observation is not None:
-        if resource_observation.get("policy_run_id") != run_id:
-            return "fallback resource observation 與 dispatch policy-run-id 不一致"
-        if resource_observation.get("hard_pauses"):
-            return "Council 同一 policy run 已有 PAUSE／blocked 記錄，不得改走 fallback"
-    needs_required_guard = (stage in ("plan", "ship", "review", "drift_hunt")
-                            and any(pol["council"]["seats"][p]["required"] for p in WEB_PROVIDERS))
-    if resource_observation is None and (pol["council"]["dispatch"][seat][stage] == "fallback" or needs_required_guard):
-        if needs_required_guard and not cwd:
-            return "required Web 席位需要派發時資源觀測；dispatch 必須帶 --cwd"
-        resource_observation = live_resource_observation(cwd, run_id, stage)
-    if needs_required_guard:
-        block = _required_dispatch_pause(pol, stage, host, resource_observation, run_id)
-        if block:
-            return block
-    ok = list(dispatch_plan(pol, stage, host, resource_observation)["web"].get(seat, {}).get("commands", []))
-    if "review+drift_hunt" in ok and stage in ("plan", "ship"):
-        ok += ["review", "drift_hunt"]  # 合併派發部分 INCOMPLETE 後的單項重派（council-web-v1.md）。已知限制：web_seat 不驗前次派發狀態，所以「確實是缺項重派」是技能層規則，程式只擋 merged 以外的形態
+    fallback, required = web_dispatch_guards(policies, seat, stage)
+    if (fallback or required) and resource_observation is None:
+        if not allow_probe or not cwd:
+            return "fallback／required Web 席位需要本輪派發時的資源觀測"
+        resource_observation = web_observation(policies, cwd, run_id, stage)
+    if fallback and resource_observation.get("policy_run_id") != run_id:
+        return "fallback resource observation 與 dispatch policy-run-id 不一致"
+    if resource_observation and resource_observation.get("hard_pauses"):
+        return "Council 同一 policy run 已有 PAUSE／blocked 記錄，不得改走 fallback"
+    if block := _required_dispatch_pause(policies, stage, host, resource_observation, run_id):
+        return block
     command = norm_command(command)
-    if command not in ok:
-        return f"政策不允許 {seat} 在 {stage} 階段派 {command or '(空)'}（允許：{ok}；看 council.dispatch.{seat}.{stage}）"
-    if continue_from and (stage == "muse" or command == "muse" or not pol["council"]["conversation"]["continue_within_change"]):
-        return "政策不允許接續對話（muse 恆為新對話；或 council.conversation.continue_within_change=false）"
+    for policy in policies:
+        ok = list(dispatch_plan(policy, stage, host, resource_observation)["web"].get(seat, {}).get("commands", []))
+        if "review+drift_hunt" in ok and stage in ("plan", "ship"):
+            ok += ["review", "drift_hunt"]  # 原合併派發缺項可單項補派，缺項事實仍由技能核對。
+        if command not in ok:
+            return f"政策不允許 {seat} 在 {stage} 階段派 {command or '(空)'}（允許：{ok}；看 council.dispatch.{seat}.{stage}）"
+        if continue_from and (stage == "muse" or not policy["council"]["conversation"]["continue_within_change"]):
+            return "政策不允許接續對話（muse 恆為新對話；或 council.conversation.continue_within_change=false）"
     return None
 
 
@@ -1413,7 +1444,7 @@ def check_round_budget(pol: dict, cwd, stage: str | None, change: str | None, ro
 
 def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | None = None,
                        run_id: str | None = None, command: str | None = None, host: str | None = None,
-                       resource_observation: dict | None = None) -> str | None:
+                       resource_observation: dict | None = None, resolved: dict | None = None) -> str | None:
     """council.py 派 CLI 臂前的機械檢查：席位被關、或該階段 dispatch=off 就拒絕（回原因）；未登記的臂不受管。
     stage 可為 plan／ship／review／drift_hunt／muse；council 的 --command drift-hunt 視同 drift_hunt。"""
     if arm not in CLI_PROVIDERS:
@@ -1424,22 +1455,23 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     actual_command = norm_command(command or stage or "")
     if actual_command not in COMMANDS_BY_STAGE[st]:
         return f"{arm}：Council command {actual_command!r} 與 policy stage {st!r} 不相符"
-    if why := dispatch_permission(pol, arm, st, cwd=cwd, run_id=run_id):
+    policies = dispatch_policies(pol, cwd, run_id)
+    if why := _dispatch_permission(policies, arm, st):
         return why
     if host not in HOST_SELF_ARM:
         return "CLI 派發必須以 --policy-host 指定目前主駕駛宿主"
-    required = (st in ("plan", "ship", "review", "drift_hunt")
-                and any(pol["council"]["seats"][p]["required"] for p in WEB_PROVIDERS))
+    required = _required_web(policies, st)
     if required and not run_id:
         return "required Web 席位派發必須提供 policy-run-id"
     if resource_observation is None:
         if not cwd:
             return "CLI dispatch 必須提供 cwd 以取得最新 Council 資源觀測"
-        resource_observation = live_resource_observation(cwd, run_id, st, probe_cli=(arm,), probe_web=[p for p in WEB_PROVIDERS if pol["council"]["seats"][p]["required"]])  # 只探測要派的那一臂與 required 的 Web 席
-    if required:
-        block = _required_dispatch_pause(pol, st, host, resource_observation, run_id)
-        if block:
-            return Denial(block, "pause")
+        web = [w for w in required if not _dispatch_permission(policies, w, st)]
+        resource_observation = live_resource_observation(cwd, run_id, st, probe_cli=(arm,), probe_web=web)
+    if resolved is not None:
+        resolved["resource_observation"] = resource_observation  # 提交前沿用同一次觀測，勿在送出鎖內重探。
+    if block := _required_dispatch_pause(policies, st, host, resource_observation, run_id):
+        return Denial(block, "pause")
     # 這是「正在執行的那一次派發」本身：該臂在同 run 的舊失敗不能擋它自己的有限重試（council.md「普通失敗先原樣重試」）；
     # 舊失敗仍留在觀測裡，供規劃其他席位（fallback）使用。
     if isinstance(resource_observation, dict) and resource_observation.get("hard_pauses"):  # 硬煞車優先於重試上限：停研究，不是補位
@@ -1453,25 +1485,26 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     if isinstance(resource_observation, dict) and arm in resource_observation.get("recent_cli_failures", {}):
         resource_observation = {**resource_observation, "recent_cli_failures": {
             k: v for k, v in resource_observation["recent_cli_failures"].items() if k != arm}}
-    decision = dispatch_plan(pol, st, host, resource_observation)
-    if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource") and decision.get("pause_reasons"):
-        return Denial(f"Council 派發暫停：{decision['pause_reasons']}", "pause")
-    allowed = decision.get("cli", {}).get(arm, {}).get("commands", [])
-    if actual_command not in allowed:
-        # unknown（探測不到，例如 Claude 沒有非推論探測）≠ exhausted：這次執行本身就是探測，失敗會寫進 log 成為下一輪的 recent failure。
-        # 明確 exhausted／unavailable、政策關閉、自審一律照拒。
-        if f"cli:{arm}" in decision.get("resource_unknown", []) and arm != HOST_SELF_ARM[host]:
-            return None
-        reasons = decision.get("resource_excluded") or decision.get("resource_unknown")
-        return Denial(f"dispatch-plan 未選擇 {arm}:{actual_command}（host={host}，允許：{allowed}；{reasons or 'no eligible resources'}）", "unavailable")
+    for policy in policies:
+        decision = dispatch_plan(policy, st, host, resource_observation)
+        if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource") and decision.get("pause_reasons"):
+            return Denial(f"Council 派發暫停：{decision['pause_reasons']}", "pause")
+        allowed = decision.get("cli", {}).get(arm, {}).get("commands", [])
+        if actual_command not in allowed:
+            # unknown（探測不到，例如 Claude 沒有非推論探測）≠ exhausted：這次執行本身就是探測，失敗會寫進 log 成為下一輪的 recent failure。
+            # 明確 exhausted／unavailable、政策關閉、自審一律照拒。
+            if f"cli:{arm}" in decision.get("resource_unknown", []) and arm != HOST_SELF_ARM[host]:
+                continue
+            reasons = decision.get("resource_excluded") or decision.get("resource_unknown")
+            return Denial(f"dispatch-plan 未選擇 {arm}:{actual_command}（host={host}，允許：{allowed}；{reasons or 'no eligible resources'}）", "unavailable")
     return None
 
 
-def _required_dispatch_pause(pol: dict, stage: str, host: str, observation: dict | None,
+def _required_dispatch_pause(policies, stage: str, host: str, observation: dict | None,
                              run_id: str | None) -> str | None:
-    """Make direct dispatch entrypoints honor the same required-Web resource gate as dispatch-plan."""
-    required = [p for p in WEB_PROVIDERS if pol["council"]["seats"][p]["required"]]
-    if not required or stage not in ("plan", "ship", "review", "drift_hunt"):
+    """必要席取聯集，同一份資源觀測必須在兩份政策下都允許派發。"""
+    required = _required_web(policies, stage)
+    if not required:
         return None
     if not run_id:
         return "required Web 席位派發必須提供 policy-run-id"
@@ -1479,10 +1512,11 @@ def _required_dispatch_pause(pol: dict, stage: str, host: str, observation: dict
         return "required Web 席位資源觀測為 unknown，拒絕直接派發"
     if observation.get("policy_run_id") != run_id:
         return "required Web 席位資源觀測與 policy-run-id 不一致"
-    decision = dispatch_plan(pol, stage, host, observation)
-    if decision["dispatch_status"] in ("PAUSE", "pause-no-eligible-resource"):
-        reasons = decision.get("pause_reasons") or decision.get("resource_unknown") or decision.get("resource_excluded")
-        return f"required-review-seats-unavailable：{reasons or 'no eligible resources'}"
+    for policy in policies:
+        decision = dispatch_plan(policy, stage, host, observation)
+        missing = [seat for seat in required if seat not in decision["web"]]
+        if missing:
+            return f"required-review-seats-unavailable：{decision.get('pause_reasons') or missing}"
     return None
 
 
@@ -1492,17 +1526,15 @@ def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, re
         raise PolicyError("研究宿主或席位種類錯誤")
     stage = "drift_hunt" if kind == "drift" else kind
     locked = resolve(cwd, run_id=run_id)
-    policies = (locked["policy"], resolve(cwd, active=True)["policy"])
+    policies = dispatch_policies(locked["policy"], cwd, run_id)
     peers = [arm for arm in CLI_PROVIDERS if arm != HOST_SELF_ARM[host]]
     enabled = [arm for arm in peers if all(p["council"]["seats"][arm]["enabled"]
                and p["council"]["dispatch"][arm][stage] != "off" for p in policies)]
-    web = [w for w in WEB_PROVIDERS if any(p["council"]["seats"][w]["required"] for p in policies)
-           and all(w in probe_scope(p, stage)[1] for p in policies)]
+    web = [w for w in _required_web(policies, stage) if not _dispatch_permission(policies, w, stage)]
     obs = live_resource_observation(cwd, run_id, stage, probe_cli=enabled, probe_web=web)
-    for p in policies:
-        pause = _required_dispatch_pause(p, stage, host, obs, run_id)
-        if pause or obs.get("hard_pauses"):
-            raise PolicyError(pause or "研究派席遇到硬煞車")
+    pause = _required_dispatch_pause(policies, stage, host, obs, run_id)
+    if pause or obs.get("hard_pauses"):
+        raise PolicyError(pause or "研究派席遇到硬煞車")
     states, failures = {}, {}
     for arm in peers:
         if arm not in enabled:

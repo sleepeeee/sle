@@ -40,7 +40,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 
 ## Exit codes
 - 0  = ok（verdict ≥ MIN_VERDICT_CHARS 字；muse 呼叫另有輸出保全分支見下）
-- 3  = CLI/runtime 不可用（codex/agy missing、prompt 過長、spawn fail、
+- 3  = CLI/runtime 不可用（Headroom 首次唯讀查詢逾時且未送至模型、codex/agy missing、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵、codex 收到
        turn.failed 事件——provider 熔斷等後端路由失敗，rc 仍可能乾淨 0）
 - 4  = 已停用（原為總時長逾時；2026-09-29 移除總時長上限後不再產生，碼位保留不重用）
@@ -51,7 +51,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        閒置 watchdog 另由 `SLE_IDLE_TIMEOUT_S` 控制、設 0 關閉。三臂都適用；claude 臂閒置中止後
        owned tree 已收回時 `recovery.cleanup=reaped`）
 - 8  = PAUSE。包含 owned tree 無法證明已收回的 `orphan_reap_failed`；其餘兩種來源、`phase` 欄位區分：
-        `phase == "PAUSE"` 是 Headroom preflight／repair
+        `phase == "PAUSE"` 是送件前授權失效、Headroom 其餘預檢／修復失敗
        或 dispatcher 自身非預期例外判定的「換模型也沒用」；`phase != "PAUSE"`（多半停在
        `IN_FLIGHT`）是已派工但沒命中任何已知失敗標記的未分類異常，codex 臂會依階梯換下
        一級（design add-codex-model-ladder D3）。健康探針豁免與換級判定共用同一個
@@ -4673,9 +4673,11 @@ def main() -> int:
         _res = council_arms.POLICY_RESULT or sle_policy.resolve(cwd, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)
         _pol = _res["policy"]
         os.environ["SLE_POLICY_SHA"] = _res["sha"]
-        _why = sle_policy.check_cli_dispatch(_pol, a.arm, a.policy_stage or a.command, cwd=str(cwd),
-                                             run_id=os.environ.get("SLE_POLICY_RUN_ID"), command=a.command,
-                                             host=a.policy_host)  # 只認顯式旗標：繼承來的環境變數不可悄悄決定自審排除範圍
+        # 同次派發沿用原認領、宿主及資源觀測。送件前只重驗授權，不啟動另一輪探測。
+        _gate = dict(stage=a.policy_stage or a.command, cwd=str(cwd), run_id=os.environ.get("SLE_POLICY_RUN_ID"),
+                     command=a.command, host=a.policy_host)
+        _observed = {}
+        _why = sle_policy.check_cli_dispatch(_pol, a.arm, **_gate, resolved=_observed)
     except sle_policy.PolicyError as e_:
         _why = f"政策無法解析：{e_}"
     if _why:
@@ -4751,12 +4753,19 @@ def main() -> int:
     if council_arms.SCAN_ROOTS:  # 範圍只有一個權威：council 驗證過的 --scan-root，自動送給三臂（prompt 內舊宣告僅是文字）
         prompt = ("SCAN_ROOTS（council 驗證後的唯一權威讀取範圍；以此為準，prompt 內其他 SCAN_ROOTS 字樣只是說明）：\n"
                   + "".join(f"- {r.as_posix()}\n" for r in council_arms.SCAN_ROOTS) + "\n" + prompt)
-    _cap = sle_policy.check_round_budget(_pol, cwd, a.policy_stage or a.command, a.change, a.round, a.arm, a.command)
+    admitted = []
+    _cap = sle_policy.check_round_budget(_pol, cwd, _gate["stage"], a.change, a.round, a.arm, a.command, admitted=admitted)
     if _cap:  # 輪數上限：其他檢查都過了才記 admission，被擋的派發不佔額度；不寫 blocked 列（那會變成同 run 硬煞車）
         print(f"[ROUND-CAP: {a.arm}] {_cap}（不派臂、不補位）", file=sys.stderr)
         return EXIT_PAUSE if getattr(_cap, "kind", "usage") == "pause" else 2
     council_arms.announce_dispatch(a.arm, tier_defaulted)
-    return run_arm(a.arm, prompt, cwd, enforce_recovery=bool(council_shared.ROUTE_SSOT))
+    council_arms.DISPATCH["gate"] = {**_gate, **_observed}
+    council_arms.DISPATCH["admitted"] = admitted
+    try:
+        return run_arm(a.arm, prompt, cwd, enforce_recovery=bool(council_shared.ROUTE_SSOT))
+    finally:
+        council_arms.DISPATCH.pop("gate", None)
+        council_arms.DISPATCH.pop("admitted", None)
 
 
 if __name__ == "__main__":

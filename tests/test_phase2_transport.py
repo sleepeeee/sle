@@ -21,6 +21,7 @@ from test_phase2_lifecycle import (ledger, gpt, gem, core, sha, fsha, hx, Bridge
                                    gpt_reply, gpt_request, gpt_sup, sid_of, gem_sup, gem_world, gpt_world, cool_reset)
 
 import direct_seat  # noqa: E402  (scripts dir is on sys.path through test_phase2_lifecycle)
+import sle_policy  # noqa: E402
 
 
 # ---------------------------------------------------------------- production-shaped world
@@ -30,18 +31,19 @@ def prod_world(tmp_path, monkeypatch, *, stage: str = "design", did: str = "revi
                provider: str = "chatgpt-web"):
     w = base.World(tmp_path, did, provider)
     w.run.mkdir(parents=True)
-    policy = sha(b"policy")
-    start = {"event": "start", "event_id": "start-event", "ts": "2026-01-01T00:00:00+00:00",
+    base.isolate_policy(tmp_path, monkeypatch)
+    # 同一把原鎖供補件送出與完成時授權核對，不能只在帳上填一個假摘要。
+    policy = sle_policy.lock(w.cwd, "run-1", host="claude")["sha"]
+    start = {"event": "start", "event_id": "start-event", "ts": ledger._now(),
              "ledger_schema": ledger.LEDGER_V2, "evidence_store": "cas-v1", "policy_digest": policy,
              "project_id": str(w.cwd), "run_id": "run-1", "initial_evidence_manifest": {}}
     rows = [start]
     if stage != "design":
-        rows.append({"event": "freeze", "event_id": "freeze-event", "ts": "2026-01-01T00:00:01+00:00",
+        rows.append({"event": "freeze", "event_id": "freeze-event", "ts": ledger._now(),
                      "ledger_schema": ledger.LEDGER_V2})
     (w.run / "ledger.jsonl").write_bytes("".join(json.dumps(r) + "\n" for r in rows).encode("utf-8"))
     monkeypatch.setattr(ledger, "_ledger", lambda run: rows)
     monkeypatch.setenv("SLE_WEB_COOLDOWN_DIR", str(tmp_path / "cool"))
-    base.isolate_policy(tmp_path, monkeypatch)
     monkeypatch.setattr(direct_seat, "_hard_pause", lambda *a, **k: None)
     parents = ["start-event"] if stage == "design" else ["freeze-event"]
     w.src.parent.mkdir(parents=True)
@@ -126,6 +128,7 @@ def test_F1_F2_production_cas_attach_supplement_digest_matches_reservation_throu
         (web / name).write_bytes(b"message file mutated after send")
     report = Path(st["replies"][-1]["saved"])
     done, artifact = packet_digest_of_from_log(w, report, stage)
+    assert artifact["authorization"]["status"] == "ok", artifact["authorization"]
     assert ledger._seat_packet_digest(artifact) == w.res()["packet_sha256"], "artifact packet must equal the reservation"
     labelled = {row["source_path"]: row["role"] for row in artifact["evidence_objects"] if row.get("role") == "supplement"}
     assert str(extra.resolve()) in labelled and str(twin.resolve()) in labelled, "genuine supplements keep their own provenance"

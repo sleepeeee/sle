@@ -32,6 +32,7 @@ def test_revoked_after_claim_is_not_submitted(request_args, monkeypatch):
 def request_args(tmp_path, monkeypatch):
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"setup": {"confirmed": True},
+                                  "consent": {"cli_fallback": "allow"},
                                   "council": {"fallback": {"custom_backends": ["school-agent"]}}}), encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(policy))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
@@ -41,7 +42,7 @@ def request_args(tmp_path, monkeypatch):
     criteria.write_text("合成判準", encoding="utf-8")
     prompt.write_text("離線審查", encoding="utf-8")
     parse = seat._parser().parse_args
-    digest = sle_policy.resolve(tmp_path)["sha"]
+    digest = sle_policy.lock(tmp_path, run.name)["sha"]
     admission = seat.admit(parse(["admit", "--cwd", str(tmp_path), "--run-id", run.name,
                                   "--policy-digest", digest, "--profile", "school-agent",
                                   "--profile", "codex-subagent"]), probe=lambda _: (True, "離線替身"))
@@ -88,7 +89,7 @@ def test_reentry_and_crash(request_args, variant):
 
 def test_independent_unit_and_return(request_args):
     def provider(*_):
-        return {"session_id": "ctx-school", "modelUsage": {"edu-main": {}},
+        return {"terminal_reason": "completed", "session_id": "ctx-school", "modelUsage": {"edu-main": {}},
                 "result": '僅供離線測試\n```json\n{"findings": []}\n```\n'}
 
     first = request_args()

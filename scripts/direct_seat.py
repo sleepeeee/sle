@@ -82,7 +82,8 @@ def _round_gate(a, project: Path) -> list:
     # 宿主子代理每個獨立 context 是一個席位：輪數帳按「profile:agent_id」計，N=3 時三個獨立子代理才湊得滿；同一 context 重試仍受上限
     seat_key = f"{a.profile}:{a.agent_id.strip()}" if PROFILES[a.profile]["type"] == "host" and (getattr(a, "agent_id", "") or "").strip() else a.profile
     resolved: dict = {}
-    policy = sle_policy.resolve(project, run_id=a.run.name if hasattr(a, "task_id") else None)["policy"]
+    run_id = getattr(a, "policy_run_id", None)
+    policy = sle_policy.resolve(project, run_id=run_id)["policy"]
     why = sle_policy.check_round_budget(policy, project, ROUND_PHASE[a.stage],
                                         unit, getattr(a, "round", None), seat_key, {"drift": "drift_hunt"}.get(a.kind, a.kind),
                                         admitted=admitted, resolved=resolved)
@@ -140,7 +141,7 @@ def _start(a) -> tuple[Path, list, dict]:
                 if ledger._sha(Path(item["report"])) != item["report_sha256"]:
                     raise SystemExit("席位報告已改變，無法核對曝光與派發版本")
                 prior.append({**item, "event": "direct-seat", "event_id": item["source_event_id"]})  # 只為重用曝光核對與排序，不建立帳本事件
-        a.task_id = ctx["task_id"]
+        a.task_id, a.policy_run_id = ctx["task_id"], ctx["run_id"]
         return project, prior, ctx
     led = ledger._ledger(a.run)
     start = next((r for r in led if r["event"] == "start" and r.get("ledger_schema") == ledger.LEDGER_V2), None)
@@ -148,6 +149,9 @@ def _start(a) -> tuple[Path, list, dict]:
         raise SystemExit("只支援已建立 v2 的 run（先 check_goal_ledger start --ledger-schema v2）")
     if a.run.resolve().parent != project / ".rsx" / "run" or str(project) != start["project_id"]:
         raise SystemExit("--cwd 與 --run 必須指同一專案的帳本")
+    import sle_policy
+    if sle_policy.lock_path(project, start["run_id"]).exists():
+        a.policy_run_id = start["run_id"]
     return project, led, start
 
 
@@ -183,6 +187,13 @@ def _hard_pause(project: Path, start: dict, kind: str) -> None:
     stage = {"muse": "muse", "review": "review", "drift": "drift_hunt"}[kind]
     # 派發時漏帶 --policy-run-id 的硬煞車列沒有 run 綁定：以本 run 開始時間為下界一併納入；規則只在 sle_policy.active_hard_pauses 一處
     _, pauses = sle_policy._run_resource_events(str(project), start["run_id"], stage, unbound_since=start.get("ts"))
+    if start.get("governance") == "trust" and start["task_id"] != start["run_id"]:
+        run = project / ".rsx/run" / start["run_id"]
+        # 此處也在鎖內呼叫，只讀原子發布的快照，不能再取一次鎖。
+        path = ledger._ledger_lock_path(run).with_suffix(".json")
+        prior = json.loads(path.read_bytes()).get("prior_runs", []) if path.exists() else []
+        for ident in set([start["task_id"], *prior]):
+            pauses.extend(sle_policy._run_resource_events(str(project), ident, stage)[1])
     if pauses:
         raise SystemExit(f"同 run 有硬煞車（含未綁 run 的新列），不產生憑據：{pauses}；派發時請帶 --policy-run-id，先排除再產生憑據")
 
@@ -533,6 +544,13 @@ def _ledger_anchor(run: Path) -> dict:
     return {"sha256": hashlib.sha256(raw).hexdigest(), "lines": len(raw.splitlines(keepends=True))}
 
 
+def _operation(start, a):
+    import sle_policy
+    # 同一命題的未決操作或已放棄的送達未知，不能因續輪改名而重送。
+    return [start.get("task_id", start["run_id"]), sle_policy._unit_key(getattr(a, "unit", None)),
+            a.stage, a.kind, getattr(a, "round", None) or 1, a.profile]
+
+
 def preflight(a, *, probe=None, extra_prompt="") -> dict:
     anchor = _ledger_anchor(a.run.resolve())  # read before any qualification check: a later freeze can only invalidate it
     project, led, start = _start(a)
@@ -543,8 +561,8 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
     reservation = None
-    if start.get("governance") == "trust":
-        anchor["operation"] = [start["run_id"], getattr(a, "unit", None), a.stage, a.kind, getattr(a, "round", None) or 1, a.profile]
+    if start.get("governance") == "trust" or PROFILES[a.profile]["type"] == "web":
+        anchor["operation"] = _operation(start, a)
     if PROFILES[a.profile]["type"] == "host":
         _verify_snapshots(a.run, a._evidence_snapshots)
         reservation = _reserve_dispatch(a.run, start, a.dispatch_id,
@@ -620,6 +638,57 @@ def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | N
 _blocking = ledger.blocking_findings
 
 
+def _completion_authorization(project: Path, start: dict, profile_name: str, kind: str, completed: datetime,
+                              *, fallback: bool = False) -> dict:
+    """在收到回程的現場核對。收件後的觀測只能證明當下，不延長授權。"""
+    import sle_policy
+    result = {"status": "unknown", "profile": profile_name, "kind": kind, "completed_at": _iso(completed),
+              "run_id": start["run_id"], "policy_digest": start["policy_digest"]}
+    try:
+        locked = sle_policy.resolve(project, run_id=start["run_id"])
+        if locked["sha"] != start["policy_digest"] or ledger._ts(locked["locked_at"]) > completed:
+            return {**result, "basis": "無法核對完成前的任務政策鎖"}
+        current = sle_policy.resolve(project, active=True)
+        observed = datetime.now(timezone.utc)
+        result.update(observed_at=_iso(observed), active_policy_digest=current["sha"])
+        if completed > observed:
+            return {**result, "basis": "回程時間晚於授權觀測"}
+        profile = PROFILES[profile_name]
+        for policy in (locked["policy"], current["policy"]):
+            if profile["type"] in ("web", "cli"):
+                why = sle_policy.dispatch_permission(policy, profile["arm"], "drift_hunt" if kind == "drift" else kind)
+                if why:
+                    return {**result, "status": "denied", "basis": str(why)}
+            elif profile["type"] == "agent" or fallback:
+                target = profile_name if profile["type"] == "agent" else "host-subagent"
+                if target not in sle_policy.fallback_ladder(policy):
+                    return {**result, "status": "denied", "basis": "未登記此後端或無降級許可"}
+        # 宿主原生子代理無逐席開關。降級席若完成後才改政策，不倒推當時已獲許可。
+        if fallback and any(path.is_file() and path.stat().st_mtime > completed.timestamp()
+                            for path in (sle_policy.global_path(), sle_policy.project_path(project))):
+            return {**result, "basis": "宿主回報前降級政策已變動，缺完成時許可證據"}
+    except (sle_policy.PolicyError, OSError, ValueError, KeyError, TypeError) as exc:
+        return {**result, "basis": f"完成時許可無法核實：{exc}"}
+    # 舊格式要求排他上界，只涵蓋這次觀測，不能拿來授權下一次行動。
+    return {**result, "status": "ok", "expires_at": _iso(observed + timedelta(microseconds=1)),
+            "basis": "原任務政策鎖及收件時的適用權限核對"}
+
+
+def _web_authorization(row: dict, start: dict, profile_name: str, kind: str, completed: datetime) -> dict:
+    """只接受該次完成事件的觀測，不用事後收件時的許可改判歷史。"""
+    auth = row.get("completion_authorization")
+    try:
+        if (isinstance(auth, dict) and auth.get("status") in ("ok", "denied", "unknown")
+                and auth["run_id"] == start["run_id"] and auth["policy_digest"] == start["policy_digest"]
+                and auth["profile"] == profile_name and auth["kind"] == kind and auth["completed_at"] == _iso(completed)
+                and (auth["status"] != "ok" or (ledger._SHA256.fullmatch(auth["active_policy_digest"])
+                     and completed <= ledger._ts(auth["observed_at"]) < ledger._ts(auth["expires_at"])))):
+            return auth
+    except (KeyError, TypeError, ValueError):
+        pass
+    return {"status": "unknown", "basis": "Web 完成事件缺少相符的授權觀測"}
+
+
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
                     dispatch_id: str, reply_id: str, source_event_id: str, occurred: datetime, completed: datetime, report: Path,
                     manifest: dict, exposed: list, blind: bool, findings: list, authorization: dict, resource: dict,
@@ -661,15 +730,22 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
     trust = start.get("governance") == "trust"
     if trust:
         artifact.pop("causation_ids")
-        _require_reservation(a.run, start, dispatch_id, artifact)
         artifact.update(governance="trust", task_digest=start["task_digest"],
-                        authorization={"status": "requires_review", "basis": "收回原件，另核對完成時許可與適用性"})
+                        authorization={"status": "requires_review", "observation": authorization,
+                                       "basis": "收回原件，另核對完成時許可與適用性"})
+    if trust or authorization["status"] != "ok":
+        reservation = _require_reservation(a.run, start, dispatch_id, artifact)
     payload = json.dumps(artifact, ensure_ascii=False, indent=2).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
     path = seat_dir / f"{source_event_id}.{a.kind}.{digest[:16]}.json"
     # same-directory temp -> verified -> atomic create-only; a half-written leftover of the old direct write is replaced (audited)
     if not ledger._publish_replacing_torn(path, payload, seat_dir / "replaced-torn-artifacts.jsonl", ledger._unparseable_json_object):
         raise SystemExit(f"既有席位憑據無法核對：{path}")
+    if authorization["status"] != "ok":
+        if reservation["state"] != "recorded":
+            ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=digest)
+        return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
+                "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
     if trust:
         ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="recorded", receipt_sha256=digest, artifact=path)
         return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
@@ -809,10 +885,8 @@ def run(a, agent=_run_agent) -> dict:
 
     admitted = _round_gate(a, project) or []  # 驗證都過、預約前才記 admission：打錯參數、預約失敗不佔額度
     try:
-        operation = [start["run_id"], sle_policy._unit_key(getattr(a, "unit", None)),
-                     a.stage, a.kind, getattr(a, "round", None), a.profile]
         _reserve_dispatch(a.run, start, a.dispatch_id, packet, anchor=anchor,
-                          operation=operation, pause_check=check_send)
+                          operation=_operation(start, a), pause_check=check_send)
     except BaseException:
         _void(project, admitted)  # 還沒呼叫子代理
         raise
@@ -833,27 +907,41 @@ def run(a, agent=_run_agent) -> dict:
                                receipt_sha256=exc.receipt_sha256)
         raise SystemExit(str(exc)) from exc
     completed = datetime.now(timezone.utc)
-    models = list(obj.get("modelUsage") or {})
-    if len(models) != 1 or not obj.get("session_id"):
-        raise RuntimeError(f"子代理沒有回報單一模型與 session_id：{models} {obj.get('session_id')}")
-    model_id, context_id = models[0], obj["session_id"]
-    if profile["type"] == "agent" and model_id not in profile["models"]:
-        raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
+    authorization = _completion_authorization(project, start, a.profile, a.kind, completed)
+    council = project / ".rsx" / "run" / "council"
+    dispatch_id = a.dispatch_id
+    report = council / "direct-seat" / f"{dispatch_id}.report.md"
+    if profile["type"] == "agent":
+        # 保留服務實際回程、用量與完成時觀測。只有明確結束才可結清，例外或送達不明仍阻止再送。
+        receipt = report.with_suffix(".json")
+        raw = json.dumps({"dispatch_id": dispatch_id, "started": _iso(occurred), "finished_at": _iso(completed),
+                          "completion_authorization": authorization, "response": obj}, ensure_ascii=False).encode()
+        ledger._publish_create_only(receipt, raw)
+        if receipt.read_bytes() != raw or obj.get("terminal_reason") != "completed":
+            raise RuntimeError(f"無法核實學校席完成回程：{receipt}")
+        receipt_sha256 = hashlib.sha256(raw).hexdigest()
+    else:
+        receipt_sha256 = obj["cli_receipt"]["sha256"]
     try:
+        if not isinstance(obj.get("result"), str) or not obj["result"] or obj.get("is_error"):
+            raise RuntimeError("子代理回程沒有有效報告")
+        raw_report = obj["result"].encode("utf-8")
+        ledger._publish_create_only(report, raw_report)
+        if report.read_bytes() != raw_report:
+            raise RuntimeError(f"既有報告與本次回程不符：{report}")
+        models = list(obj.get("modelUsage") or {})
+        if len(models) != 1 or not obj.get("session_id"):
+            raise RuntimeError(f"子代理沒有回報單一模型與 session_id：{models} {obj.get('session_id')}")
+        model_id, context_id = models[0], obj["session_id"]
+        if profile["type"] == "agent" and model_id not in profile["models"]:
+            raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
         if _incomplete(obj["result"]):
             raise SystemExit("席位回程宣告驗證不完整，不能登記成合格席位")
         findings = parse_findings(obj["result"])
-    except (SystemExit, ValueError):
-        if profile["type"] == "cli":
-            ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="finished_unrecorded",
-                                   receipt_sha256=obj["cli_receipt"]["sha256"])
+    except (SystemExit, RuntimeError, TypeError, ValueError):
+        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=receipt_sha256)
         raise
-    council = project / ".rsx" / "run" / "council"
-    (council / "direct-seat").mkdir(parents=True, exist_ok=True)
-    dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     reply_id = f"reply-{uuid.uuid4().hex[:12]}"
-    report = council / "direct-seat" / f"{dispatch_id}.report.md"
-    report.write_bytes(obj["result"].encode("utf-8"))
     if profile["type"] == "cli":
         a.cli_receipt = obj["cli_receipt"]
     source_event_id = uuid.uuid4().hex
@@ -865,6 +953,7 @@ def run(a, agent=_run_agent) -> dict:
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
             "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
+            "completion_authorization": authorization,
             "exit": 0, "elapsed_s": (completed - occurred).total_seconds(), "token_usage": token_usage,
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"], "report_sha256": ledger._sha(report),
             "reviewer": {"host": profile["source"], "model": model_id, "context_id": context_id,
@@ -873,8 +962,7 @@ def run(a, agent=_run_agent) -> dict:
         project, start, a, profile, parents=parents, model_id=model_id, context_id=context_id, dispatch_id=dispatch_id,
         reply_id=reply_id, source_event_id=source_event_id, occurred=occurred, completed=completed, report=report,
         manifest=manifest, exposed=[], blind=True, findings=findings,
-        authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
-                       "basis": "Council CLI 政策核對" if profile["type"] == "cli" else "起帳政策與自備後端登記"},
+        authorization=authorization,
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "本次子代理執行成功"},
         notes={"model_id_basis": getattr(a, "cli_receipt", {}).get("basis", "agent-process-reported"), "findings_basis": "parsed-from-report"})
@@ -932,6 +1020,8 @@ def from_host_agent(a) -> dict:
     completed = datetime.fromtimestamp(a.report.stat().st_mtime, timezone.utc)  # 完成時間取報告檔的實際 mtime，不自填
     if occurred < ledger._ts(start["ts"]) or completed < occurred:
         raise SystemExit("子代理的起訖時間不合理（早於 run 開始，或完成早於開始）")
+    fallback = any((obj.get("research_order") or {}).get("failures") for obj in getattr(a, "_evidence_snapshots", []))
+    authorization = _completion_authorization(project, start, a.profile, a.kind, completed, fallback=fallback)
     _round_gate(a, project)  # 報告、參數、findings 都驗過、真正寫登記之前才記 admission：被拒的報告不佔額度
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
@@ -947,6 +1037,7 @@ def from_host_agent(a) -> dict:
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
             "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
+            "completion_authorization": authorization,
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"],
             "reply_sha256": reply_sha256, "report_sha256": report_sha256,  # 完整摘要：closure／successor 回查用；身分證明等級仍是 host-reported
             "reviewer": {"host": profile["source"], "model": a.model, "context_id": context_id,
@@ -955,8 +1046,7 @@ def from_host_agent(a) -> dict:
         project, start, a, profile, parents=parents, model_id=a.model, context_id=context_id, dispatch_id=dispatch_id,
         reply_id=reply_id, source_event_id=source_event_id, occurred=occurred, completed=completed, report=a.report,
         manifest=manifest, exposed=exposed, blind=True, findings=findings, report_sha256=report_sha256,
-        authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
-                       "basis": "start.policy_digest 鎖定；宿主子代理不是政策登記的 provider，無逐席 dispatch 閘門"},
+        authorization=authorization,
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "宿主子代理已完成（宿主主代理自述）"},
         notes={"model_id_basis": "host-reported", "attestation": "host-subagent：沒有外部進程可核 model／session，可信度低於學校代理；"
@@ -1208,8 +1298,7 @@ def from_log(a) -> dict:
         exposed=exposed, blind=not (continued or cross_review),
         findings=parse_findings(report_text, a.dispatch_id, reply.get("formal_return")), report_sha256=hashlib.sha256(raw_report).hexdigest(),
         formal_return=reply.get("formal_return"),
-        authorization={"status": "ok", "expires_at": _iso(completed + FRESH),
-                       "basis": f"Web 入口授權（Council 列 {row['event_id']} 已通過 web_seat.py 政策閘門）"},
+        authorization=_web_authorization(row, start, a.profile, a.kind, completed),
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),
                   "basis": "該 Council 列 status=ok、outcome=COMPLETE"},
         notes={"model_id_basis": row.get("model_source") or reviewer.get("model_source") or "reported-by-seat",
@@ -1227,6 +1316,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--policy-digest", required=True)
     p.add_argument("--host", choices=("claude", "codex", "agy"))
     p.add_argument("--profile", action="append", choices=sorted(PROFILES), required=True)
+    p = sub.add_parser("handoff", help="由原主持者核對共享工作紀錄後，轉交 Trust 派發權")
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--to-run", type=Path, required=True)
+    p.add_argument("--work-log", type=Path, required=True)
+    p.add_argument("--sha256", required=True)
     p = sub.add_parser("inventory")
     p.add_argument("--cwd", type=Path, required=True)
     p.add_argument("--run", type=Path, required=True)
@@ -1314,7 +1408,8 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         run_dir = project / ".rsx" / "run" / "goal-v2"
         gold = project / "criteria.md"
         gold.write_text("判準\n", encoding="utf-8")
-        digest = hashlib.sha256(b"policy").hexdigest()
+        import sle_policy
+        digest = sle_policy.lock(project, "r1")["sha"]
         P = _parser().parse_args
         adm = admit(P(["admit", "--cwd", str(project), "--run-id", "r1", "--policy-digest", digest,
                        "--profile", "school-agent", "--profile", "chatgpt-web", "--profile", "gemini-web"]),
@@ -1436,7 +1531,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         pasted = project / "notes.md"
         pasted.write_text("前一席的結論：" + LONG + "\n", encoding="utf-8")
         cannot_dispatch(runargs("review", [pasted]), "盲審輸入")
-        # finding 來自報告本身（R10-C02）：報告內的 Blocking 進 artifact，gate 擋；報告沒有 findings JSON／未知 severity／模型不符一律拒絕且不留任何檔
+        # finding 來自報告本身（R10-C02）：報告內的 Blocking 進 artifact，gate 擋；報告沒有 findings JSON／未知 severity／模型不符保留原件但不計席
         out3 = run(runargs("drift", [gold, inventory_path]), agent=agent_returning(report_with([{"id": "F1", "severity": "Blocking"}])))
         assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", out3["artifact"]]) == 0
         blocked = next(r for r in ledger._ledger(run_dir) if r["event"] == "direct-seat" and r["kind"] == "drift")
@@ -1667,7 +1762,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         write_state([{"reply_id": "rp-0", "sha256": sha("較早的 NEED_EVIDENCE 回程")}, {"reply_id": "rp-1", "sha256": sha(reply_text)}])
         st = {"request": {"command": "review", "change": "c", "round": 1, "dispatch_id": did}, "started": _iso(started),
               "expected_phase": "independent", "conv_url": "https://chatgpt.com/c/abc", "row_n": 0, "session": "s", "policy_sha": digest,
-              "policy_run_id": "r1"}
+              "policy_run_id": "r1", "research_run": str(run_dir)}
         resp = {"reviewer": {"model": "GPT-6.2", "independence": "separate-conversation"}}
         row = chatgpt_seat._build_rows(st, reply_id="rp-1", status="ok", exit=0, elapsed_s=1.0, outcome="COMPLETE",
                                        reviewer=chatgpt_seat._log_reviewer(st, resp))[0]
@@ -1806,7 +1901,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
             rd = proj / ".rsx" / "run" / "goal-v2"
             g = proj / "criteria.md"
             g.write_text("判準\n", encoding="utf-8")
-            dg = hashlib.sha256(b"pair-policy").hexdigest()
+            dg = sle_policy.lock(proj, "rp")["sha"]
             ad = admit(P(["admit", "--cwd", str(proj), "--run-id", "rp", "--policy-digest", dg, "--profile", host_name, "--profile", second]),
                        probe=lambda n: (True, "模擬探測"))
             assert ledger.main(["start", "--run", str(rd), "--ledger-schema", "v2", "--run-id", "rp", "--project-id", str(proj.resolve()),
@@ -1873,6 +1968,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                     (cdir / "web" / f"{did}.json").write_text(json.dumps({"replies": [{"reply_id": f"rp-{stage}-{kind}", "sha256": h}], "input_digests": digests, "request_sha256": request_sha,
                         "transport_evidence_objects": transport_objects}), encoding="utf-8")
                     st = {"request": {"command": command, "change": "c", "round": 1, "dispatch_id": did}, "started": now_s, "expected_phase": "independent",
+                          "research_run": str(rd),
                           "conv_url": f"https://chatgpt.com/c/{stage}-{kind}", "row_n": 0, "session": "s", "policy_sha": dg, "policy_run_id": "rp",
                           "request_sha256": request_sha, "transport_evidence_objects": transport_objects}
                     row = chatgpt_seat._build_rows(st, reply_id=f"rp-{stage}-{kind}", status="ok", exit=0, elapsed_s=1.0, outcome="COMPLETE",
@@ -1885,6 +1981,8 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                     row = {"event_id": uuid.uuid4().hex, "ts": now_s, "started": now_s, "finished_at": now_s, "arm": "gemini_web", "source": "gemini-web",
                            "command": command, "dispatch_id": did, "reply_id": h[:16], "status": "ok", "outcome": "COMPLETE", "policy_run_id": "rp",
                            "reviewer": {"host": "google-gemini-web", "model": "Hydrogen", "model_family": "gemini", "context_id": f"taskspace:1/p1/conversation:{stage}-{kind}"}}
+                    row["completion_authorization"] = _completion_authorization(
+                        proj, ledger._ledger(rd)[0], second, kind, ledger._ts(now_s))
                     arm = "gemini_web"
                 with (cdir / f"log.{arm}.jsonl").open("a", encoding="utf-8", newline="\n") as f:
                     f.write(json.dumps(row) + "\n")
@@ -2159,7 +2257,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         (proj / ".rsx" / "run" / "council" / "direct-seat").mkdir(parents=True)
         g = proj / "c.md"
         g.write_text("x\n", encoding="utf-8")
-        dg = hashlib.sha256(b"h").hexdigest()
+        dg = sle_policy.lock(proj, "rh")["sha"]
         ad = admit(P(["admit", "--cwd", str(proj), "--run-id", "rh", "--policy-digest", dg, "--profile", "claude-subagent"]), probe=lambda n: (True, "x"))
         rd = proj / ".rsx" / "run" / "goal-v2"
         assert ledger.main(["start", "--run", str(rd), "--ledger-schema", "v2", "--run-id", "rh", "--project-id", str(proj.resolve()),
@@ -2278,7 +2376,8 @@ def main(argv: list[str] | None = None) -> int:
     a = _parser().parse_args(argv)
     if a.cmd == "admit" and not a.host:
         raise SystemExit("新研究 admission 請指定 --host codex|claude|agy")
-    commands = {"admit": admit, "inventory": inventory, "preflight": preflight, "web-dispatch": web_dispatch,
+    commands = {"handoff": lambda x: ledger.handoff_dispatch(x.run, x.to_run, x.work_log, x.sha256),
+                "admit": admit, "inventory": inventory, "preflight": preflight, "web-dispatch": web_dispatch,
                 "run": run, "from-log": from_log, "from-host-agent": from_host_agent}
     if a.cmd not in commands:
         _parser().print_help()

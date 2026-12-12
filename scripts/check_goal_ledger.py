@@ -178,7 +178,10 @@ def _goal_id_for_run(run: Path) -> str | None:
         policy = run.parent / "policy" / (run.name + ".json")
         if policy.is_file():
             import sle_policy
-            record = sle_policy.read_lock(policy)
+            try:
+                record = sle_policy.read_lock(policy)
+            except sle_policy.PolicyError as exc:
+                raise ValueError(f"任務鎖無法核對：{exc}") from exc
             if record["policy"]["governance"]["mode"] == "trust":
                 return record["task_id"]
         return None
@@ -527,6 +530,10 @@ def _runtime_source_event(council_root: Path, artifact: dict, rows: dict | None 
             and row.get("status") == "ok" and row.get("outcome") == "COMPLETE"
             and artifact.get("reply_id") in (row.get("reply_id"), row.get("shared_reply"))
             and row.get("source") == artifact.get("source")
+            and ("completion_authorization" not in row or
+                 (row["completion_authorization"] == artifact.get("authorization")
+                  and isinstance(row["completion_authorization"], dict)
+                  and row["completion_authorization"].get("status") == "ok"))
             and (not isinstance(row.get("reviewer"), dict)
                  or not row["reviewer"].get("context_id")
                  or row["reviewer"].get("context_id") == artifact.get("context_id"))
@@ -1175,6 +1182,28 @@ def trust_context(run: Path) -> dict:
             "governance": "trust", "evidence_store": "cas-v1"}
 
 
+def handoff_dispatch(run: Path, target: Path, work_log: Path, digest: str) -> dict:
+    """原主持者確認交接後，在同一把派發鎖內停止新送件、清查在途並轉交。"""
+    run, target, work_log = run.resolve(), target.resolve(), work_log.resolve()
+    if (run.parent != target.parent or not work_log.is_relative_to(run.parents[2])
+            or not work_log.is_file() or not work_log.stat().st_size):
+        raise ValueError("須共用同一工作目錄及交接原件")
+    with _ledger_lock(run) as state:
+        old, new = trust_context(run), trust_context(target)
+        if (old["task_id"] != new["task_id"] or state.get("owner_run", old["task_id"]) != run.name
+                or state.get("owner", old["task_digest"]) != old["task_digest"]
+                or datetime.fromisoformat(old["locked_at"]) >= datetime.fromisoformat(new["locked_at"])):
+            raise ValueError("主持權或接手版本不符")
+        if _unsettled_reservations(state):
+            raise ValueError("仍有未決的外送，不可交接")
+        if _sha(work_log) != digest:
+            raise ValueError("交接紀錄版本不符")
+        state.setdefault("prior_runs", []).append(run.name)
+        state.update(owner=new["task_digest"], owner_run=target.name, generation=state["generation"] + 1,
+                     handoff_sha256=digest)
+        return {"owner_run": target.name, "generation": state["generation"], "handoff_sha256": digest}
+
+
 def transport_context(run: Path) -> dict:
     if not (run / "ledger.jsonl").exists():
         return trust_context(run)
@@ -1221,18 +1250,10 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
             ctx = trust_context(run)
             if ledger_sha256 is not None or (ctx["task_digest"], ctx["policy_digest"]) != (task_digest, policy_digest):
                 raise ValueError("Trust 任務版本與預約不符")
-            # 續輪沿用首次任務的共享鎖。只在新輪成功預約時交接，先前未決或送達未知不可搶走。
-            if authority.get("owner") not in (None, task_digest):
-                previous = trust_context(run.parent / authority["owner_run"])
-                if (previous["task_digest"] != authority["owner"] or previous["task_id"] != ctx["task_id"]
-                        or datetime.fromisoformat(previous["locked_at"]) >= datetime.fromisoformat(ctx["locked_at"])):
-                    raise ValueError("主持權已變更，拒絕舊任務派發")
-                if _unsettled_reservations(authority) or any(
-                        row["state"] == "abandoned" for row in authority["reservations"].values()):
-                    raise ValueError("仍有未決或送達不明的外送，不可交接")
-                identity_generation = authority["generation"] + 1
-            else:
-                identity_generation = authority["generation"]
+            if (authority.get("owner", task_digest) != task_digest
+                    or (ctx["run_id"] != ctx["task_id"] and "owner" not in authority)):
+                raise ValueError("主持權未交接或已變更，拒絕派發")
+            identity_generation = authority["generation"]
         elif ledger_lines is None:
             if _sha(run / "ledger.jsonl") != ledger_sha256:
                 raise ValueError("ledger changed after preflight; recalculate before dispatch")
@@ -1513,10 +1534,14 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
         if closed and not _successor_review_window(authority):
             raise ValueError("the Goal is closed; only a successor-review window dispatch can still be abandoned, "
                              "with SLE_SUCCESSOR_REVIEW_CLOSURE set to the closure receipt")
-        led = _ledger(run)
-        if not any(r.get("event") == "start" and r.get("ledger_schema") == LEDGER_V2 for r in led):
+        ctx = trust_context(run) if not (run / "ledger.jsonl").exists() else None
+        led = [] if ctx else _ledger(run)
+        if not ctx and not any(r.get("event") == "start" and r.get("ledger_schema") == LEDGER_V2 for r in led):
             raise ValueError("only v2 goal batches have dispatch reservations")
         reservation = authority.setdefault("reservations", {}).get(dispatch_id)
+        if ctx and (not reservation or reservation.get("task_digest") != ctx["task_digest"]
+                    or authority.get("owner") != ctx["task_digest"]):
+            raise ValueError("只能由現任主持者放棄本輪派發")
         if not reservation:
             raise ValueError("dispatch reservation missing")
         if closed and (reservation.get("purpose") or {}).get("closure_receipt_sha256") != authority.get("closure_receipt_sha256"):
@@ -1558,7 +1583,7 @@ def abandon_effect(run: Path, *, dispatch_id: str, reason: str, actor: str, effe
             changed = changed or bool(targets)
         for effect in targets:
             effect.update(abandoned={**stamp, "from_state": effect.get("state")}, state="abandoned")
-        if not closed and (changed or not any(r.get("event") == "abandon-effect" and r.get("dispatch_id") == dispatch_id
+        if not ctx and not closed and (changed or not any(r.get("event") == "abandon-effect" and r.get("dispatch_id") == dispatch_id
                                               and r.get("effect_id") in (effect_id, None) for r in led)):  # an interrupted call still gets its row
             now = _now()
             _append_unlocked(run, {"event": "abandon-effect", "ts": now, "ledger_schema": LEDGER_V2, "event_id": uuid.uuid4().hex,
@@ -3903,6 +3928,8 @@ def _record_seat_admission(run: Path, start: dict, led: list, authority: dict, a
             return refuse(problem)
     if problem := _v2_initial_input_problem(start, manifest):
         return refuse(problem)
+    if not isinstance(artifact.get("authorization"), dict) or artifact["authorization"].get("status") != "ok":
+        return refuse("回程完成時的授權未核實，不得採計。")
     if _runtime_source_event(council_root, artifact) is None:
         return refuse("source_event_id 未連回相同派發／回程的 Council runtime log。")
     # 每種來源同一道檢查：owner 記下的原文雜湊 vs 現在的報告位元組。Web 一定有 owner 雜湊；沒有雜湊的舊子代理紀錄維持原樣（未驗證，不新增拒絕）

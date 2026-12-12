@@ -1011,6 +1011,34 @@ class _ClaudeProcessLease:
         return self._kill_root(self.proc) and cleanup_ok
 
 
+class _DispatchDenied(Exception):
+    """確認撤權與無法核對都硬停，只有前者且整次未送才可退登記。"""
+
+    def __init__(self, reason: str, *, confirmed: bool = False):
+        super().__init__(reason)
+        self.confirmed = confirmed
+
+
+def _require_cli_permission(arm: str, cwd: Path) -> None:
+    import sle_policy
+
+    gate = DISPATCH.get("gate")
+    if gate is None:  # 未經 Council 認領的離線自檢及獨立診斷
+        return
+    try:
+        run_id = gate["run_id"]
+        current = sle_policy.resolve(cwd, run_id=run_id, active=True)
+        if run_id and current["sha"] != os.environ.get("SLE_POLICY_SHA"):
+            raise sle_policy.PolicyError("原派發政策鎖已變更")
+        if not isinstance(gate.get("resource_observation"), dict):
+            raise sle_policy.PolicyError("原派發缺少資源觀測")
+        why = sle_policy.check_cli_dispatch(current["policy"], arm, **gate)
+    except Exception as exc:  # 讀鎖或授權失敗不能降級補位，也不能退回次數
+        raise _DispatchDenied(f"無法核對派發授權：{exc}") from exc
+    if why:
+        raise _DispatchDenied(str(why), confirmed=True)
+
+
 class _ArmResult:
     """Mutable bag passed to _run_* fillers, consumed by run_arm."""
 
@@ -1469,6 +1497,7 @@ def _run_codex_json(
     # v0.7.0：commands 統一輪詢 `.rsx/run/council/live.<arm>.log`、所以 codex stdout
     # 寫 `.rsx/run/council/live.codex.log`；stderr 單獨 `.rsx/run/council/live.codex.err.log`。
     # 兩臂 mid-run 觀察介面統一（gemini 也是 `live.gemini.log`）。
+    _require_cli_permission("codex", cwd)
     live_out = _setup_live_log(cwd, "codex", append=append_live_log)
     live_err = _setup_live_log(cwd, "codex", ".err", append=append_live_log)
     if append_live_log:
@@ -1557,12 +1586,16 @@ def _run_codex_json(
     # 啟動 reader 後才寫 stdin（保證 stderr 有持續 drain）。tasks 2.0b：`phase`／`in_flight`
     # 已由 `_run_one` 在派工前設過一次，這裡是冪等重複、順手清掉（design D2 抽 _run_rung 時）。
     try:
+        _require_cli_permission("codex", cwd)
         proc.stdin.write(prompt)
         proc.stdin.close()
-    except (BrokenPipeError, OSError) as exc:
+    except (_DispatchDenied, BrokenPipeError, OSError) as exc:
         proc.kill()
         t_out.join(timeout=2); t_err.join(timeout=2)
         live_out.close(); live_err.close()
+        if isinstance(exc, _DispatchDenied):
+            proc.wait(timeout=5)
+            raise
         # add-codex-model-ladder design D2a／D3：MUST NOT 設 phase="PAUSE"——stdin 送不出去
         # 很可能正是這一級的模型/渠道不被路由接受，是最該換下一級試的情況，不是「換模型也
         # 沒用」。循 _ArmUnavailable 一般路徑得 EXIT_UNAVAILABLE(3)，依 D3 換級並觸發健康探針。
@@ -1832,7 +1865,7 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
                     except Exception as log_exc:  # noqa: BLE001 — stderr is the last visible fallback
                         sys.stderr.write(f"WARNING: {warning['reason']} (log failed: {log_exc})\n")
                         sys.stderr.flush()
-    except _ArmUnavailable:
+    except (_ArmUnavailable, _DispatchDenied):
         raise
     except Exception as exc:  # noqa: BLE001 — profile setup/cleanup failures must fail closed
         raise _ArmUnavailable(f"Gemini read-only profile unavailable: {exc}") from exc
@@ -1875,6 +1908,7 @@ def _run_gemini_workspace(
     gemini_env = env.copy() if env is not None else os.environ.copy()
     gemini_env[COUNCIL_NESTED_ENV] = "1"
     try:
+        _require_cli_permission("gemini", cwd)
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
@@ -1888,6 +1922,8 @@ def _run_gemini_workspace(
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close()
         live_err.close()
+        if isinstance(exc, _DispatchDenied):
+            raise
         raise _ArmUnavailable(f"agy Popen 失敗（{exc}）") from exc
 
     # review M-1：同 codex 臂，正常輪次也要留 dispatch_start ＋ 模型程序 PID。
@@ -2227,6 +2263,7 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
     try:
+        _require_cli_permission("claude", cwd)
         lease = _ClaudeProcessLease.start(_claude_argv(claude_bin), cwd, claude_env)
     except _ArmLifecycleFailure as exc:
         result.phase = "PAUSE"
@@ -2255,8 +2292,18 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     # 同 codex impl-review C-1：reader 先啟動才寫 stdin。寫不進去（子程序已先退出）比照
     # communicate() 忽略，交給下面的結束碼／輸出分類。
     try:
+        _require_cli_permission("claude", cwd)
         proc.stdin.write(prompt)
         proc.stdin.close()
+    except _DispatchDenied:
+        cleanup_ok = lease.terminate_tree()
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        live_out.close()
+        live_err.close()
+        if not cleanup_ok:
+            raise _ArmLifecycleFailure("撤權後無法確認 Claude 已收回", {"owner": "claude", "cleanup": "failed"})
+        raise
     except OSError:
         pass
 
@@ -2452,7 +2499,7 @@ def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
         # 不換——業界共識不把輸出品質納入 fallback。
         return not result.verdict_text.strip()
     if exit_code == EXIT_PAUSE:
-        # phase == "PAUSE"：Headroom preflight／repair 或 dispatcher 自身例外判定的
+        # phase == "PAUSE"：授權拒絕、Headroom 預檢（首次唯讀逾時回 3 除外）／修復或 dispatcher 自身例外判定的
         # 「換模型也沒用」，不換級。phase != "PAUSE"：in-flight 未分類失敗的 fallback，換級。
         return result.phase != "PAUSE"
     return False
@@ -2480,10 +2527,14 @@ def _run_rung(
     # 自身例外，反而會拿下一級去重演同一個崩潰。用旗標讓分類鏈對已定案的結果短路。
     retry_terminal_status = ""
 
-    try:
-        is_first_dispatch = dispatch_state["n"] == 0
+    def send() -> None:
+        # 每一級與同級重試都須在等待後重核。傳輸端在交出提示詞前再核一次。
         dispatch_state["n"] += 1
-        _run_one(arm, prompt, cwd, result, model=model, effort=effort, append_live_log=not is_first_dispatch)
+        _require_cli_permission(arm, cwd)
+        _run_one(arm, prompt, cwd, result, model=model, effort=effort, append_live_log=dispatch_state["n"] > 1)
+
+    try:
+        send()
 
         # rate-limit 偵測 → retry 1 次（既有同模型單次重試）。已帶已知死亡標記（早夭／
         # 閒置／哨兵／turn.failed）的 result 不進 retry。design D2a：MUST NOT 用
@@ -2501,11 +2552,12 @@ def _run_rung(
                 retry_count = 1
                 # fresh result for retry
                 result = _ArmResult()
-                dispatch_state["n"] += 1
                 try:
-                    _run_one(arm, prompt, cwd, result, model=model, effort=effort, append_live_log=True)
+                    send()
                     if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
                         result.exit = EXIT_RATE_LIMIT
+                except _DispatchDenied:
+                    raise
                 except _ArmLifecycleFailure as exc:
                     print(f"[RETRY-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
                     result.phase = "PAUSE"
@@ -2612,6 +2664,18 @@ def _run_rung(
                 file=sys.stderr,
             )
 
+    except _DispatchDenied as exc:
+        import sle_policy
+        print(f"[POLICY-DENIED] {arm}：{exc}", file=sys.stderr)
+        result.phase = "PAUSE"
+        status = "pause"
+        result.exit = EXIT_PAUSE
+        result.turn_failed_reason = str(exc)[:500]
+        result.recovery = {"reason": "policy_denied" if exc.confirmed else "policy_unverified"}
+        if exc.confirmed and dispatch_state["n"] == 1:
+            result.recovery["not_sent"] = True
+            sle_policy.void_round_admission(cwd, DISPATCH.get("admitted"))
+        result.elapsed_s = time.monotonic() - t0
     except _ArmLifecycleFailure as exc:
         print(f"[ARM-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
         result.phase = "PAUSE"
