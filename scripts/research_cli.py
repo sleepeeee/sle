@@ -220,6 +220,10 @@ def _self_check():
         (project / ".rsx/run/council").mkdir(parents=True)
         run = project / ".rsx/run/goal-native"
         parse = direct_seat._parser().parse_args
+        # 後段要驗證 CLI 兩次拒收後的合法補位，僅對這個臨時專案明示許可。
+        policy_file = Path(tmp) / "global.json"
+        allow = json.dumps({"consent": {"cli_fallback": "allow"}})
+        policy_file.write_text(allow, encoding="utf-8")
         policy_sha = sle_policy.lock(project, run.name)["sha"]
         admission = direct_seat.admit(parse([
             "admit", "--host", "codex", "--cwd", str(project), "--run-id", run.name,
@@ -278,6 +282,14 @@ def _self_check():
                     pass
                 else:
                     raise AssertionError("錯誤格式不可計席")
+            policy_file.write_text(json.dumps({"consent": {"cli_fallback": "deny"}}), encoding="utf-8")
+            try:
+                direct_seat.preflight(parse(["preflight", "--profile", "codex-subagent", *args]))
+            except sle_policy.PolicyError as exc:
+                assert "consent.cli_fallback" in str(exc), exc
+            else:
+                raise AssertionError("鎖後已撤銷降級授權，不能再派補位")
+            policy_file.write_text(allow, encoding="utf-8")
             probe = direct_seat.preflight(parse(["preflight", "--profile", "codex-subagent", *args]))
             order = probe["evidence_objects"][-1]["research_order"]
             assert order["failures"]["claude"]["status"] == "finished_unrecorded"

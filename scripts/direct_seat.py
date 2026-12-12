@@ -329,9 +329,12 @@ def _reservation_packet(manifest: dict, evidence_objects: list[dict], transport_
             "transport_request_sha256": request_sha256}
 
 
-def _reserve_dispatch(run: Path, start: dict, dispatch_id: str, packet: dict) -> dict:
+def _reserve_dispatch(run: Path, start: dict, dispatch_id: str, packet: dict, *,
+                      anchor=None, operation=None, pause_check=None) -> dict:
     return ledger.reserve_dispatch(run, dispatch_id=dispatch_id,
-                                   ledger_sha256=ledger._sha(run / "ledger.jsonl"),
+                                   ledger_sha256=anchor["sha256"] if anchor else ledger._sha(run / "ledger.jsonl"),
+                                   ledger_lines=anchor["lines"] if anchor else None,
+                                   operation=operation, pause_check=pause_check,
                                    policy_digest=start["policy_digest"],
                                    packet_sha256=ledger._seat_packet_digest(packet))
 
@@ -732,9 +735,11 @@ _ALL_INSTRUCTIONS = FINDINGS_INSTRUCTION + FINDINGS_INSTRUCTION_DRIFT
 
 
 def run(a, agent=_run_agent) -> dict:
+    import sle_policy
     profile = PROFILES[a.profile]
     if profile["type"] not in ("agent", "cli"):
         raise SystemExit(f"{a.profile} 不是子代理 profile；Web 席位請用 from-log")
+    anchor = _ledger_anchor(a.run.resolve())
     project, led, start = _start(a)
     manifest, parents = _dispatch_inputs(a, project, led, start)
     prompt = a._prompt_text  # 封存後的位元組；不再讀工作檔
@@ -742,9 +747,27 @@ def run(a, agent=_run_agent) -> dict:
     occurred = datetime.now(timezone.utc)
     _verify_snapshots(a.run, a._evidence_snapshots)
     packet = _reservation_packet(manifest, a._evidence_snapshots)
+
+    def check_send():
+        _hard_pause(project, start, a.kind)
+        _require_registered_backend(project, a.profile)
+        if ledger._research_host(start):
+            locked = sle_policy.resolve(project, run_id=start["run_id"])
+            if locked["sha"] != start["policy_digest"]:
+                raise SystemExit("派發政策與起帳不符")
+            if profile["type"] == "cli":
+                return sle_policy.dispatch_permission(locked["policy"], profile["arm"],
+                                                      "drift_hunt" if a.kind == "drift" else a.kind,
+                                                      cwd=project, run_id=start["run_id"])
+            if a.profile not in sle_policy.fallback_ladder(sle_policy.resolve(project)["policy"]):
+                raise SystemExit("學校備援已停用或撤回降級授權")
+
     admitted = _round_gate(a, project) or []  # 驗證都過、預約前才記 admission：打錯參數、預約失敗不佔額度
     try:
-        _reserve_dispatch(a.run, start, a.dispatch_id, packet)
+        operation = [start["run_id"], sle_policy._unit_key(getattr(a, "unit", None)),
+                     a.stage, a.kind, getattr(a, "round", None), a.profile]
+        _reserve_dispatch(a.run, start, a.dispatch_id, packet, anchor=anchor,
+                          operation=operation, pause_check=check_send)
     except BaseException:
         _void(project, admitted)  # 還沒呼叫子代理
         raise
@@ -756,10 +779,6 @@ def run(a, agent=_run_agent) -> dict:
         ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="finished_unrecorded",
                                receipt_sha256=exc.receipt_sha256)
         raise SystemExit(str(exc)) from exc
-    except BaseException:
-        _mark_send_uncertain(a.run, a.dispatch_id)
-        raise
-    _mark_send_uncertain(a.run, a.dispatch_id)
     completed = datetime.now(timezone.utc)
     models = list(obj.get("modelUsage") or {})
     if len(models) != 1 or not obj.get("session_id"):
@@ -1273,8 +1292,8 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
 
         def fake(prompt_text, timeout_s, cwd):
             with ledger._ledger_lock(run_dir) as authority:
-                assert any(row.get("state") == "reserved" for row in authority.get("reservations", {}).values()), \
-                    "run must reserve exact evidence packet before provider invocation"
+                assert any(row.get("state") == "send_uncertain" and row.get("send_claimed_at")
+                           for row in authority.get("reservations", {}).values()), "供應者呼叫前必須已原子認領"
             return agent_returning(report_with([]))(prompt_text, timeout_s, cwd)
         runargs = lambda kind, ev, stage="design": P(["run", *base, "--profile", "school-agent", "--kind", kind, "--stage", stage,
                                                      "--prompt-file", str(prompt), "--evidence", *map(str, ev)])
@@ -1384,7 +1403,10 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                                ("實際模型不在 profile 允許清單", agent_returning(report_with([]), model="other-model"), RuntimeError),
                                ("缺 session_id", lambda p, t, c: {"result": report_with([]), "modelUsage": {"edu-main": {}}, "terminal_reason": "completed"}, RuntimeError)):
             try:
-                run(runargs("review", [gold]), agent=ag)
+                # 各自測試一種無法登記的回程，不重派前一個尚未核實的義務。
+                case = runargs("review", [gold])
+                case.unit = label
+                run(case, agent=ag)
                 raise AssertionError(f"必須拒絕：{label}")
             except exc:
                 pass
@@ -1431,9 +1453,10 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                 globals()["_reserve_dispatch"] = real_reserve
             assert _effective_rounds(project) == n0, "run 在 _reserve_dispatch 失敗後有效次數不得增加"
             for i in range(2):
-                run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--stage", "design",
+                successful = run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--stage", "design",
                        "--prompt-file", str(prompt), "--evidence", str(gold), *run_unit]),
                     agent=agent_returning(report_with([], extra=f"第 {i} 個回歸測試席自己的獨立結論，句子彼此完全不同編號 void-run-{i}。")))
+                assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", successful["artifact"]]) == 0
             assert _effective_rounds(project) == n0 + 2
             try:
                 run(P(["run", *base, "--profile", "school-agent", "--kind", "review", "--stage", "design",
@@ -1492,6 +1515,7 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         # 報告自稱 resolved 不算解決（R12-B1）；本工具自己附的指令行被前一席復述，不算曝光（R12-B2）
         assert len(_blocking([{"severity": "Major", "status": "resolved"}, {"severity": "Critical", "status": "closed"}])) == 2, "自稱已解決不得放行"
         echo = run(runargs("review", [gold]), agent=agent_returning(FINDINGS_INSTRUCTION.strip() + chr(10) + report_with([], extra="另一席自己的結論，句子完全不同。")))
+        assert ledger.main(["record-seat", "--run", str(run_dir), "--artifact", echo["artifact"]]) == 0
         nxt = run(runargs("review", [gold]), agent=agent_returning(report_with([], extra="第三席自己的結論，句子也不同。")))
         assert json.loads(Path(nxt["artifact"]).read_text(encoding="utf-8"))["prior_seat_exposure"] is False, "前一席復述本工具的指令行，不得讓下一席被判曝光"
         # prompt 內含已登記席位報告路徑＝已接觸他席結果

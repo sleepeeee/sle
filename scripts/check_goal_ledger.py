@@ -1166,11 +1166,13 @@ def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
 
 
 def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
-                     policy_digest: str, packet_sha256: str, ledger_lines: int | None = None) -> dict:
+                     policy_digest: str, packet_sha256: str, ledger_lines: int | None = None,
+                     operation: list | None = None, pause_check=None) -> dict:
     """Persist an idempotent reservation before any external provider call.
 
     With `ledger_lines` the reservation binds the preflight prefix (first N lines hash to `ledger_sha256`) and
-    tolerates only later direct-seat appends; without it the whole ledger must still match exactly."""
+    tolerates only later direct-seat appends; without it the whole ledger must still match exactly.
+    傳入 operation 時一併取得唯一外送權，不能再以相同 ID 認領。放棄未知回程也不代表先前未送。"""
     if not dispatch_id or not all(_SHA256.fullmatch(str(x or "")) for x in (ledger_sha256, policy_digest, packet_sha256)):
         raise ValueError("reservation requires dispatch id and valid ledger/policy/packet SHA-256 values")
     with _ledger_lock(run) as authority:
@@ -1186,6 +1188,13 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
         identity = {"dispatch_id": dispatch_id, "ledger_sha256": ledger_sha256,
                     "policy_digest": policy_digest, "packet_sha256": packet_sha256,
                     "generation": authority.get("generation", 0)}
+        # 直接外送時，預約與認領在同一把鎖完成。換編號或改輸入不會釋放未決席位。
+        if operation is not None:
+            if existing or any(row.get("operation") == operation
+                               and row.get("state") not in {"not_sent", "recorded", "finished_unrecorded"}
+                               for row in rows.values()):
+                raise ValueError("派發編號已用或同一席位有未決派發或已放棄的未知回程，請核對原件")
+            identity["operation"] = operation
         if existing:
             compare = ("dispatch_id", "policy_digest", "packet_sha256")
             if existing.get("state") != "recorded":
@@ -1200,6 +1209,8 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
         lines = ledger_lines if ledger_lines is not None else len((run / "ledger.jsonl").read_bytes().splitlines(keepends=True))
         reservation = {**identity, "ledger_lines": lines, "state": "reserved", "components": [], "created_at": _now(),
                        **({"purpose": purpose} if purpose else {})}
+        if operation is not None:
+            _claim_send_locked(reservation, pause_check, recheck=False)
         rows[dispatch_id] = reservation
         return reservation
 
@@ -1252,6 +1263,15 @@ def _refuse_on_hard_pause(pause_check) -> None:
         raise SendRefused("hard_pause", str(why))
 
 
+def _claim_send_locked(reservation: dict, pause_check, *, recheck: bool) -> None:
+    """只在持有任務鎖且已核對預約依據後使用。外送前先標記送達未知，避免當機後重送。"""
+    if reservation.get("state") != ("send_uncertain" if recheck else "reserved"):
+        raise ValueError(f"initial send {'not claimed' if recheck else 'already claimed'} or settled: {reservation.get('state')}")
+    _refuse_on_hard_pause(pause_check)
+    if not recheck:
+        reservation.update(state="send_uncertain", send_claimed_at=_now())
+
+
 def claim_dispatch_send(run: Path, *, dispatch_id: str, pause_check=None, recheck: bool = False) -> dict:
     """The initial-send token: reserved -> send_uncertain exactly once, under the Goal lock, right before the provider call.
 
@@ -1272,11 +1292,7 @@ def claim_dispatch_send(run: Path, *, dispatch_id: str, pause_check=None, rechec
             raise ValueError("dispatch reservation no longer admits a send (ledger or generation changed)")
         if _window_purpose(run, authority, dispatch_id) != reservation.get("purpose"):
             raise ValueError("successor review window: this reservation is not bound to the window's review authorization")
-        if reservation.get("state") != ("send_uncertain" if recheck else "reserved"):
-            raise ValueError(f"initial send {'not claimed' if recheck else 'already claimed'} or settled: {reservation.get('state')}")
-        _refuse_on_hard_pause(pause_check)
-        if not recheck:
-            reservation.update(state="send_uncertain", send_claimed_at=_now())
+        _claim_send_locked(reservation, pause_check, recheck=recheck)
         return dict(reservation)
 
 
