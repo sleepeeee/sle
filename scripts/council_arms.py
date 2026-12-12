@@ -1384,7 +1384,8 @@ def _preflight_pause_message(arm: str, rec: dict | None) -> str:
     return (f"[ARM-UNAVAILABLE: {arm}] Headroom {port} 自動修復＋複檢後仍不健康（失敗步驟={step}，原因={reason}）\n"
             f"  證據：{detail}\n"
             f"  下一步：pwsh -NoProfile -Command \". '{route}'; Invoke-HeadroomPortRepair -Port {port} | ConvertTo-Json -Depth 4\"\n"
-            f"    回 status=ok → 原指令原樣重跑；回 PAUSE 且 reason=owner_marker_or_active_session → port 被非 headroom 程序"
+            f"    回 status=ok 後核對原派發狀態。僅在確認未送出、原鎖與當前政策均允許且預算足夠時才可續送，狀態未知不重送。\n"
+            f"    回 PAUSE 且 reason=owner_marker_or_active_session → port 被非 headroom 程序"
             f"或進行中的 cc/gg session 佔用，先確認佔用者，不要強殺、不要換臂。")
 
 

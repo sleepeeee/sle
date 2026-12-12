@@ -45,6 +45,12 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 
 ## 機械強制到哪裡（誠實揭露）
 
+- `governance.mode` 由 `sle_policy.py lock` 固定，續輪沿用首次鎖。研究入口核對任務身分與原帳，舊帳和既有 Guarded 義務不能改綁 Trust。Trust 的原件是否足以支持科研結論仍須語意核對。
+- 有鎖的派發取原鎖與當前許可的交集。任一端停用席位、關閉該階段或不允許所需操作，另一端都不能放行。未鎖定的操作依當次生效政策核對。
+  - `consent.web_transfer` 須為 `allow` 才能發出網頁請求或補件。撤權後仍可收回原件，正式計席另核對完成時的許可。
+  - `consent.cli_fallback` 未同意時，`fallback_ladder` 不列補位來源。研究席位順序檢查在 CLI 失效且沒有可派 CLI 時要求雙方同意降級。原先停用 CLI 時，宿主原生席補足席次不因此視為降級。
+  - `council.fallback.custom_backends` 限雙方都登記的自備後端。`direct_seat.py` 在准入及研究補位時核對，呼叫學校代理前再查現行登記。
+
 - `dispatch-plan`：每次即時觀測 Codex/Gemini CLI quota、ChatGPT/Gemini Web bridge，以及同一 `--run-id` 的本輪 CLI failure／PAUSE 記錄；quota/bridge 探測錯誤保留 `unknown`。Web 與 CLI 各自降級：Gemini Web 只在 ChatGPT bridge 明確 unavailable、或同 run、同階段命令的 ChatGPT 最新結清結果是 UNAVAILABLE（真的送出後失敗；`not_sent`、cross_review 失敗不算，後續成功即清除；ENV_ERROR／RESULT_LOST 不寫 log 列，目前偵測不到），且 Gemini Web bridge ready 時列入（`fallback_reasons`），同時把該 ChatGPT 席移出可派清單；CLI 耗盡或失敗只進 `cli_degraded`、不牽動 Web；每個非自審 CLI 臂都明確失效且沒有重試次數時回 `fallback-only`，交給降級階梯。Codex／Gemini 的 unknown 是探測失敗，不列入計畫；Claude 臂天生沒有非推論探測，unknown 列入計畫、派發即探測，所以三種主代理都派得到另外兩家（`council.py` 直接派發用同一規則），失敗留下的 log 成為下一輪的 recent failure。CLI 派發途中失敗後的重跑與停止規則照 council.md「派發卡」第 1 點（同一 `--run-id` 重跑更新 `cli_degraded` 與補位）。派發端再即時重驗，觀測與觸發原因會存進 fallback 派發 state／Council log。
 - `web_seat.py dispatch`：必須帶 `--policy-stage <階段>`；fallback／required Web 席另必須帶 `--policy-host` 與同輪 `--policy-run-id`，即時資源觀測需符合 schema、新鮮度及 host／stage／policy SHA／run-id。CLI `council.py` 一律帶 `--policy-host`；它用同一份 host-aware `dispatch-plan` 檢查 CLI 席位、階段與命令矩陣、資源狀態及 required Web 停止條件。不符回 `policy_denied`（exit 4）；同 run 硬煞車另依 council.md 的三類拒絕分流。`review`／`drift_hunt` 階段不可設 `merged`（合併派發只屬於 plan／ship）。入口解析使用 argparse（`--flag=value`、縮寫都擋得住）。
 - `council.py`：派 CLI 臂前依政策檢查席位啟閉與階段 dispatch=off（`--policy-stage` 沒給就以 `--command` 當階段），不符分三類拒絕（exit 2／exit 3 記 `unavailable`／`EXIT_PAUSE` 記 `gate_paused`，區分與重試上限 `CLI_RETRY_LIMIT`＝2 見 council.md「CLI 派發前的政策閘門」）；`[POLICY-DENIED]`；`--cwd`／`--policy-run-id` 在載入前預掃，模型表讀鎖定值或專案層；`--self-check` 一律用隔離預設政策。
@@ -77,7 +83,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
     - `--cwd` 指到沒有 `.rsx`／`openspec` 的目錄時，專案根會往上找到祖先，帳記到那裡。
     - 宿主原生子代理（`direct_seat.py from-host-agent`）是跑完才登記：閘門擋得住「登記成席」，擋不住已花掉的那次模型呼叫。
     - 閘門取原任務上限與即時各層限制的最小值，舊流程確無原鎖時用現行各層。中途調低會立刻變嚴。`dispatch-plan` 顯示的是解析後的值，兩者不同時以閘門為準。
-- 其餘鍵（順序、fallback、Git）由技能照 `dispatch-plan`／`git-check` 輸出執行；`enforced` 子命令列出哪些有程式強制。
+- `enforced` 列出各程式實際檢查的範圍。其他順序與補位選擇由技能依 `dispatch-plan` 執行，Git 動作由技能先查 `git-check`。`consent.paid_resources` 沒有跨工具的扣費攔截，仍須逐項核對費用與授權。
 - 不支援的組合會被拒絕並說明（例如 CLI 席位設 `merged`：只有網頁席位能合併派發；muse 沒有可合併的對象）。
 
 ## 宿主差異

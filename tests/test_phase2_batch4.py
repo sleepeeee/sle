@@ -264,7 +264,7 @@ def test_C2_a_credential_without_a_recorded_return_needs_a_unique_object_in_the_
 
 
 # ======================================================================================================================
-# 3. V2-1: "cannot prove it was not sent, so it was sent" is a research rule; non-research equals d21f3b9
+# Gemini 研究與工程共用未知送達語意。ChatGPT 保留既有案例。
 # ======================================================================================================================
 
 class Plain:
@@ -345,10 +345,10 @@ def test_V21_non_research_chatgpt_supplement_equals_d21f3b9(ww, result, outcome,
     assert (out["outcome"], rc) == (outcome, code), out
 
 
-GEM_D21 = [
-    ({"status": "error", "error": "ego_timeout"}, "UNAVAILABLE", 3),
-    ({"status": "error", "error": "ego_no_output"}, "UNAVAILABLE", 3),
-    ({"status": "error", "error": "something_unknown"}, "UNAVAILABLE", 3),
+GEM_DISPATCH = [
+    ({"status": "error", "error": "ego_timeout"}, "SENT", 0),
+    ({"status": "error", "error": "ego_no_output"}, "SENT", 0),
+    ({"status": "error", "error": "something_unknown"}, "SENT", 0),
     ({"status": "ui_unavailable"}, "UNAVAILABLE", 3),
     ({"status": "login_required"}, "HUMAN_INPUT", 2),
     ({"status": "human_verification"}, "HUMAN_INPUT", 2),
@@ -356,21 +356,21 @@ GEM_D21 = [
 ]
 
 
-@pytest.mark.parametrize("result,outcome,code", GEM_D21, ids=[r[0].get("error") or r[0]["status"] for r in GEM_D21])
-def test_V21_non_research_gemini_dispatch_equals_d21f3b9(ww, result, outcome, code):
+@pytest.mark.parametrize("result,outcome,code", GEM_DISPATCH, ids=[r[0].get("error") or r[0]["status"] for r in GEM_DISPATCH])
+def test_V21_non_research_gemini_dispatch_keeps_uncertain(ww, result, outcome, code):
     ww.ego.queue("dispatch", result)
     rc, out = Plain(ww).dispatch("gemini_web", "plain-gem-0001")
     assert (out["outcome"], rc) == (outcome, code), out
-    assert not out.get("send_unconfirmed")
+    assert bool(out.get("send_unconfirmed")) == (result["status"] == "error")
 
 
 @pytest.mark.parametrize("result,outcome,code", [
-    ({"status": "error", "error": "ego_timeout"}, "UNAVAILABLE", 3),
-    ({"status": "error", "error": "ego_no_output"}, "UNAVAILABLE", 3),
+    ({"status": "error", "error": "ego_timeout"}, "SENT", 0),
+    ({"status": "error", "error": "ego_no_output"}, "SENT", 0),
     ({"status": "login_required"}, "UNAVAILABLE", 3),
     ({"status": "sent", "conv_url": "https://gemini.google.com/app/abcdefghij"}, "SENT", 0),
 ], ids=["ego_timeout", "ego_no_output", "login_required", "sent"])
-def test_V21_non_research_gemini_supplement_equals_d21f3b9(ww, result, outcome, code):
+def test_V21_non_research_gemini_supplement_keeps_uncertain(ww, result, outcome, code):
     did = "plain-gem-0002"
     assert Plain(ww).dispatch("gemini_web", did)[0] == 0
     out, _ = gem_collect(ww, did, gem_reply(gem._load(ww.cwd, did), "NEED_EVIDENCE"))
@@ -380,7 +380,7 @@ def test_V21_non_research_gemini_supplement_equals_d21f3b9(ww, result, outcome, 
     ww.ego.queue("supplement", result)
     rc, out = gem_supplement(ww, did, sup)
     assert (out["outcome"], rc) == (outcome, code), out
-    assert not out.get("send_unconfirmed")
+    assert bool(out.get("send_unconfirmed")) == (result["status"] == "error")
 
 
 def test_V21_research_gemini_dispatch_and_supplement_still_treat_an_unproven_send_as_sent(ww):
@@ -426,10 +426,10 @@ def sent_payload(monkeypatch, run, dispatch):
     return seen
 
 
-def test_V21_only_a_non_research_gemini_dispatch_may_use_the_send_button_fallback(ww, monkeypatch):
+def test_V21_neither_dispatch_type_can_request_repeated_send(ww, monkeypatch):
     plain = sent_payload(monkeypatch, lambda did: Plain(ww).dispatch("gemini_web", did), "plain-gem-0003")
     research = sent_payload(monkeypatch, lambda did: ww.web_dispatch("gemini-web", "review", "design", did), "res-gem-00003")
-    assert [p["click_fallback"] for p in plain] == [True] and [p["click_fallback"] for p in research] == [False]
+    assert len(plain) == len(research) == 1 and all("click_fallback" not in p for p in plain + research)
 
 
 MOCK_PAGE = r'''
@@ -438,11 +438,18 @@ const page = {
   label: "p1",
   url: async () => state.submitted ? "https://gemini.google.com/app/abcdefghij" : "https://gemini.google.com/app",
   title: async () => "Gemini",
-  evaluate: async () => "Ask Gemini what can I help",
+  evaluate: async (fn, key) => {
+    if (!key) return "Ask Gemini what can I help";
+    globalThis.document = {
+      querySelectorAll: () => [{innerText: "did"}],
+      querySelector: () => ({innerText: process.env.DRAFT === "1" ? "hello did" : ""})
+    };
+    return fn(key);
+  },
   snapshot: async () => "textbox Gemini",
   goto: async () => {}, focus: async () => {}, close: async () => {},
   keyboard: { press: async () => {}, paste: async () => {} },
-  press: async () => { state.enters += 1; },
+  press: async () => { state.enters += 1; state.submitted = process.env.SUBMITTED === "1"; },
   click: async (selector) => { state.clicks.push(selector); if (process.env.MOCK_CLICK_SUBMITS === "1") state.submitted = true; },
   waitForFunction: async () => { if (!state.submitted) throw new Error("not submitted"); },
   waitForTimeout: async () => {},
@@ -456,25 +463,25 @@ process.on("exit", () => console.log("MOCK_STATE:" + JSON.stringify(state)));
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node to run the ego script against a mocked page")
-@pytest.mark.parametrize("fallback,click_submits,status,error,clicks", [
-    (False, True, "error", "send_unconfirmed", 0),   # research: Enter did not confirm -> unconfirmed, the button is never clicked
-    (True, True, "sent", None, 1),                   # non-research: d21f3b9 fallback clicks the send button once and it goes out
-    (True, False, "error", "ego_no_output", 1),      # non-research: still nothing after the click -> d21f3b9 error
+@pytest.mark.parametrize("submitted,draft,status,error", [
+    (False, True, "error", "send_unconfirmed"),
+    (True, True, "error", "send_unconfirmed"),
+    (True, False, "sent", None),
 ])
-def test_V21_gemini_script_clicks_send_only_when_asked(tmp_path, monkeypatch, fallback, click_submits, status, error, clicks):
+def test_V21_gemini_submit_once_and_check_draft(tmp_path, submitted, draft, status, error):
     payload = {"action": "dispatch", "taskspace": "t", "page_label": "p1", "new_page": False, "url": "https://gemini.google.com/app",
                "prompt": "hello did", "dispatch_id": "did", "supplement_id": None, "conv_url": None, "wait_ms": 0,
-               "create_space": True, "click_fallback": fallback}
+               "create_space": True}
     encoded = base64.b64encode(json.dumps(payload).encode()).decode()
     script = tmp_path / "run.mjs"
     script.write_text(MOCK_PAGE + gem._EGO_JS.replace("__PAYLOAD_B64__", encoded), encoding="utf-8")
-    env = {**__import__("os").environ, "MOCK_CLICK_SUBMITS": "1" if click_submits else "0"}
+    env = {**__import__("os").environ, "SUBMITTED": str(int(submitted)), "DRAFT": str(int(draft))}
     done = subprocess.run(["node", str(script)], capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
     assert done.returncode == 0, done.stderr
     result = json.loads(base64.b64decode(re.search(r"SLE_RESULT:([A-Za-z0-9+/=]+)", done.stdout).group(1)))
     state = json.loads(re.search(r"MOCK_STATE:(.*)", done.stdout).group(1))
     assert (result["status"], result.get("error")) == (status, error), result
-    assert len(state["clicks"]) == clicks and state["enters"] == 1, state
+    assert not state["clicks"] and state["enters"] == 1, state
 
 
 # ======================================================================================================================

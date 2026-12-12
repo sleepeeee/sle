@@ -57,7 +57,9 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
         "--stage", "design", "--kind", "review", "--dispatch-id", did,
         "--prompt-file", str(tmp_path / "prompt"), "--evidence", str(tmp_path / "evidence")])
     prepared = seat.preflight(args, probe=lambda profile: (profile == provider, "離線替身"))
-    assert prepared["ledger_anchor"]["operation"][-1] == provider
+    operation = prepared["ledger_anchor"]["operation"]
+    assert operation[5] == provider
+    assert len(operation[6]) == 64 and operation[7] == 1
     args.round = 2
     with pytest.raises(SystemExit):
         seat._round_gate(args, tmp_path)

@@ -546,9 +546,16 @@ def _ledger_anchor(run: Path) -> dict:
 
 def _operation(start, a):
     import sle_policy
-    # 同一命題的未決操作或已放棄的送達未知，不能因續輪改名而重送。
+    # 原件按內容比對，改路徑或順序不會建立新命題。漂移清單每次重建，不代表命題。
+    digests = sorted({r["sha256"] for r in getattr(a, "_evidence_snapshots", [])
+                      if r.get("role") != "context" and not (a.kind == "drift" and drift_inventory.is_inventory(Path(r["source_path"])))})
+    inputs = hashlib.sha256("".join(digests).encode()).hexdigest() if digests else None
+    slot = getattr(a, "seat_index", 1)
+    if not 1 <= slot <= (start.get("required_seats", ledger.SEATS) if PROFILES[a.profile]["type"] == "host" else 1):
+        raise SystemExit("宿主席次超出本題原訂席數")
     return [start.get("task_id", start["run_id"]), sle_policy._unit_key(getattr(a, "unit", None)),
-            a.stage, a.kind, getattr(a, "round", None) or 1, a.profile]
+            a.stage, a.kind, 1 if a.stage == "closure" else getattr(a, "round", None) or 1,
+            a.profile, inputs, slot]
 
 
 def preflight(a, *, probe=None, extra_prompt="") -> dict:
@@ -561,8 +568,7 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
     reservation = None
-    if start.get("governance") == "trust" or PROFILES[a.profile]["type"] == "web":
-        anchor["operation"] = _operation(start, a)
+    anchor["operation"] = _operation(start, a)
     if PROFILES[a.profile]["type"] == "host":
         _verify_snapshots(a.run, a._evidence_snapshots)
         reservation = _reserve_dispatch(a.run, start, a.dispatch_id,
@@ -598,7 +604,7 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     stage = result["policy_stage"]
     _verify_snapshots(a.run, a._evidence_snapshots)
     admitted = _round_gate(a, a.cwd.resolve()) or []  # 驗證都過、呼叫 provider 前才記 admission（與 run 一致）；閘門回填 a.round，args 在此之後組
-    if result["ledger_anchor"].get("operation"):
+    if result["ledger_anchor"].get("operation") and a.stage != "closure":
         result["ledger_anchor"]["operation"][4] = getattr(a, "round", None) or 1
     args = [profile["seat"], "dispatch", "--cwd", str(a.cwd.resolve()), "--command", result["command"],
             "--stage", stage, "--policy-stage", stage, "--policy-host", a.host, "--policy-run-id", result["run_id"],
@@ -1004,7 +1010,10 @@ def from_host_agent(a) -> dict:
         except (OSError, ValueError, TypeError) as exc:
             raise SystemExit(f"宿主子代理缺少 preflight CAS packet；正式 v2 席位不登記：{exc}")
     packet = _reservation_packet(manifest, getattr(a, "_evidence_snapshots", []))
-    _require_reservation(a.run, start, a.dispatch_id, packet)
+    reservation = _require_reservation(a.run, start, a.dispatch_id, packet)
+    operation = reservation.get("operation")
+    if operation and operation != _operation(start, a)[:len(operation)]:
+        raise SystemExit("宿主回程與原預約命題、席次或輪次不符")
     _mark_send_uncertain(a.run, a.dispatch_id)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
@@ -1335,6 +1344,8 @@ def _parser() -> argparse.ArgumentParser:
         if name in ("from-host-agent", "run", "web-dispatch", "preflight"):
             p.add_argument("--round", type=int, default=None, help="該關第幾輪審查（輪數上限按 --run 目錄與關別計）")
             p.add_argument("--unit", default=None, help="同一 run 多個命題各自計輪時的命題代號（輪數帳鍵＝<run>/<unit>）")
+        if name in ("preflight", "from-host-agent"):
+            p.add_argument("--seat-index", type=int, default=1, help="同一宿主的獨立席序號，回程沿用預約值")
         if name == "from-host-agent":
             p.add_argument("--dispatch-id", required=True)
             p.add_argument("--prompt-file", type=Path, required=True)
@@ -1552,7 +1563,9 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                                ("缺 session_id", lambda p, t, c: {"result": report_with([]), "modelUsage": {"edu-main": {}}, "terminal_reason": "completed"}, RuntimeError)):
             try:
                 # 各自測試一種無法登記的回程，不重派前一個尚未核實的義務。
-                case = runargs("review", [gold])
+                scenario = project / "invalid-return-case.md"
+                scenario.write_text(label, encoding="utf-8")
+                case = runargs("review", [gold, scenario])
                 case.unit = label
                 run(case, agent=ag)
                 raise AssertionError(f"必須拒絕：{label}")
@@ -1584,7 +1597,9 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
             pass
         (council / "log.codex.jsonl").write_text("", encoding="utf-8")
         # 輪數登記回歸：沒送出的派發不佔額度（run 的 _reserve_dispatch 失敗、web-dispatch 冷卻未送出）
-        run_unit = ["--unit", "void-run"]
+        void_case = project / "void-run.md"
+        void_case.write_text("預約失敗與兩次成功的獨立預算測試", encoding="utf-8")
+        run_unit = [str(void_case), "--unit", "void-run"]
         real_reserve = globals()["_reserve_dispatch"]
         n0 = _effective_rounds(project)
         with _real_gate():
@@ -2273,10 +2288,13 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
         host_id = _host_dispatch_id("claude-subagent", "review", "design", "a1")
         host_preflight = preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
                                       "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", host_id, "--evidence", str(g)]))
-        assert host_preflight["reservation"]["state"] == "reserved", "宿主交接前必須先有 durable reservation"
+        assert host_preflight["reservation"]["state"] == "send_uncertain", "交給宿主前持久認領，重入不得再次取得外送權"
         host_packet = _reservation_packet(host_preflight["evidence_manifest"], host_preflight["evidence_objects"])
-        duplicate = _reserve_dispatch(rd, ledger._ledger(rd)[0], host_id, host_packet)
-        assert duplicate["dispatch_id"] == host_id, "相同輸入的 reservation 必須具冪等性"
+        try:
+            _reserve_dispatch(rd, ledger._ledger(rd)[0], host_id, host_packet)
+            raise AssertionError("同一份輸入也不能重複取得宿主送出權")
+        except ValueError as exc:
+            assert "already settled" in str(exc)
         try:
             _reserve_dispatch(rd, ledger._ledger(rd)[0], host_id,
                               _reservation_packet({str(g): "0" * 64}, []))
@@ -2352,9 +2370,9 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
                            + json.dumps({"findings": []}) + "\n" + fence + "\n", encoding="utf-8")
             os.utime(rep, (datetime.now(timezone.utc).timestamp(),) * 2)
             preflight(P(["preflight", "--cwd", str(proj), "--run", str(rd), "--profile", "claude-subagent", "--kind", "review",
-                         "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", ok_id, "--evidence", str(g)]))
+                         "--stage", "design", "--prompt-file", str(pr), "--dispatch-id", ok_id, "--seat-index", "2", "--evidence", str(g)]))
             from_host_agent(P([*base_args[:base_args.index("--dispatch-id")], "--dispatch-id", ok_id, *base_args[base_args.index("--dispatch-id") + 2:],
-                               "--agent-id", "a6", "--model", "claude-x"]))
+                               "--agent-id", "a6", "--seat-index", "2", "--model", "claude-x"]))
             assert _effective_rounds(proj) == h0 + 1, "通過驗證的席位照常登記"
         ledger.begin_closing(rd)
         fenced_id = host_id + "-after-close"

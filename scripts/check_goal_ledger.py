@@ -1235,6 +1235,25 @@ def _ledger_prefix_ok(run: Path, reservation: dict) -> bool:
     return True
 
 
+def _conflicting_dispatch(row: dict, operation: list, generation: int) -> bool:
+    prior = row.get("operation")
+    if not prior or len(prior) < 6 or len(operation) < 6:
+        return prior == operation and row.get("state") not in {"not_sent", "recorded", "finished_unrecorded"}
+    if prior[0] != operation[0] or prior[2:4] != operation[2:4] or row.get("state") == "not_sent":
+        return False
+    # 同一組原件只認原命題代號，舊六欄預約沿用原鍵。不同獨立席可以使用相同輸入。
+    same_inputs = len(prior) > 6 and len(operation) > 6 and prior[6] and prior[6] == operation[6]
+    if prior[1] != operation[1]:
+        return bool(same_inputs)
+    if row.get("state") in {"recorded", "finished_unrecorded"} or prior[5] != operation[5]:
+        return False
+    if len(prior) > 7 and len(operation) > 7 and prior[7] != operation[7]:
+        return False
+    if operation[2] == "closure":
+        return row.get("generation") == generation or bool(same_inputs)
+    return prior[4] == operation[4] or bool(same_inputs)
+
+
 def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
                      policy_digest: str, packet_sha256: str, ledger_lines: int | None = None,
                      operation: list | None = None, pause_check=None, task_digest=None, claim=True) -> dict:
@@ -1268,10 +1287,9 @@ def reserve_dispatch(run: Path, *, dispatch_id: str, ledger_sha256: str,
                     "generation": authority.get("generation", 0)}
         # 直接外送時，預約與認領在同一把鎖完成。換編號或改輸入不會釋放未決席位。
         if operation is not None:
-            if existing or any(row.get("operation") == operation
-                               and row.get("state") not in {"not_sent", "recorded", "finished_unrecorded"}
+            if existing or any(_conflicting_dispatch(row, operation, identity["generation"])
                                for row in rows.values()):
-                raise ValueError("派發編號已用或同一席位有未決派發或已放棄的未知回程，請核對原件")
+                raise ValueError("派發編號已用或命題代號不符或同一席位有未決派發或已放棄的未知回程，請核對原件")
             identity["operation"] = operation
         if existing:
             compare = ("dispatch_id", "policy_digest", "packet_sha256")

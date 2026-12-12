@@ -94,7 +94,12 @@ def test_independent_unit_and_return(request_args):
 
     first = request_args()
     out = seat.run(first, agent=provider)
+    with pytest.raises(ValueError, match="命題"):
+        seat.run(request_args("q2"), agent=lambda *_: pytest.fail("同一份判準換名稱重送"))
     second = request_args("q2")
+    different = second.cwd / "q2.md"
+    different.write_text("獨立第二題的定版判準", encoding="utf-8")
+    second.evidence.append(different)
     seat.run(second, agent=provider)
     assert ledger.main(["record-seat", "--run", str(first.run), "--artifact", out["artifact"]]) == 0
     with ledger._ledger_lock(first.run) as authority:

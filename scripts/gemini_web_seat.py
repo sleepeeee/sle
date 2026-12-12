@@ -138,15 +138,21 @@ try {
       await page.keyboard.paste(p.prompt);
     } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     await page.press(box, "Enter");
-    // 只認已送出的發言。補件用自己的世代 ID，避免把第一次送件當作本次已送。
-    const submitted = () => page.waitForFunction((id) => [...document.querySelectorAll("user-query")].some((n) => (n.innerText || "").includes(id)), p.supplement_id || p.dispatch_id, {timeout: 8000});
-    // 研究派發（p.click_fallback 為假）：Enter 已可能送出，等不到 DOM 確認只能回報送達未確認，由 collect 唯讀對帳，絕不再按第二次送出。
-    // 非研究派發（d21f3b9 行為）：Enter 沒送出時，再按一次送出鈕。
-    try { await submitted(); }
-    catch {
-      if (!p.click_fallback) { emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
-      try { await page.click('css=button[aria-label="傳送訊息"]', {label: "send Gemini message"}); await submitted(); }
-      catch { emit({status:"error",error:"ego_no_output",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+    // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
+    const id = p.supplement_id || p.dispatch_id;
+    const submitted = (key) => {
+      const queries = document.querySelectorAll("user-query");
+      const editor = document.querySelector('[contenteditable="true"]');
+      return !!editor && !(editor.innerText || "").trim() &&
+        (queries[queries.length - 1]?.innerText || "").includes(key);
+    };
+    try {
+      await page.waitForFunction(submitted, id, {timeout: 8000});
+      await page.waitForTimeout(1200);
+      if (!(await page.evaluate(submitted, id))) throw new Error("draft restored");
+    } catch {
+      emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label,conv_url:await page.url()});
+      process.exit(0);
     }
     // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
     for (let i = 0; i < 90; i++) {  // 輪詢 page.url()（實測 drift 這類長 prompt 要 >30 s 才變成 /app/<id>，等太短會留下裸 /app 而收錯對話）（waitForFunction 實測抓不到 SPA 的網址變化）；等不到就維持裸 /app，collect 不會據此導航
@@ -232,7 +238,7 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45, click_fallback: bool = False) -> dict:
+             timeout_s: int = 45) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
@@ -240,7 +246,7 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "url": GEMINI_URL,
                "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
                "conv_url": conv_url, "wait_ms": wait_ms,
-               "create_space": create_space, "click_fallback": click_fallback}
+               "create_space": create_space}
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
     # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
@@ -292,9 +298,9 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
     return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
 
 
-def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, research: bool = True) -> dict:
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
     result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, create_space=True,
-                      page_label="p1", new_page=False, timeout_s=150, click_fallback=not research)
+                      page_label="p1", new_page=False, timeout_s=150)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
         if not (result.get("status") == "error" and result.get("stage") == "pre_input"
@@ -305,7 +311,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, research: bool =
         except (OSError, ValueError):
             break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label=page_label,
-                          new_page=True, timeout_s=150, click_fallback=not research)
+                          new_page=True, timeout_s=150)
     return result
 
 
@@ -599,17 +605,16 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         _not_sent(cwd, state, f"dispatch_reservation_refused: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    research = bool(state.get("research_run"))
-    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, research)
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
     if result.get("status") != "sent":
         status = result.get("status", "error")
-        # 型別化的失敗階段：研究派發只有可證明在碰輸入框前的失敗才算沒送出（其餘一律視同可能已送）；非研究維持 d21f3b9：失敗就是 UNAVAILABLE
-        definitely_not_sent = _pre_input(result) or not research
+        definitely_not_sent = _pre_input(result)
         if definitely_not_sent:
             core.settle_research_dispatch(a.dispatch_id, "not_sent")
             _not_sent(cwd, state, f"{status}:{result.get('error') or ''}")
         else:
-            state["send_state"], state["send_uncertain"] = "uncertain", True
+            state.update(send_state="uncertain", send_uncertain=True, conv_url=result.get("conv_url"),
+                         taskspace_id=result.get("taskspace_id"), page_label=result.get("page") or "p1")
             _save(cwd, state)
         if not definitely_not_sent:
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "send_unconfirmed": True,
@@ -1020,13 +1025,18 @@ def _format_repair(a: argparse.Namespace, cwd: Path, state: dict) -> tuple[dict,
     state.update(awaiting="reply", final=None, deadline=time.time() + 60 * (getattr(a, "timeout_min", None) or DEFAULT_TIMEOUT_MIN))
     _save(cwd, state)
     result = _run_ego("supplement", prompt=prompt, dispatch_id=did, supplement_id=fid, conv_url=state.get("conv_url"),
-                      page_label=state.get("page_label") or "p1", timeout_s=60, click_fallback=True)
+                      page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
         if _pre_input(result):  # 可證明沒碰輸入框：整個退回，額度不算
             fr.update(used=0, send=None)
             state.update(before)
             _save(cwd, state)
-        return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
+            return {"outcome": "UNAVAILABLE", "dispatch_id": did, "reason": result.get("status"), "error": result.get("error")}, 3
+        fr["send"] = "uncertain"
+        state["send_uncertain"] = True
+        _save(cwd, state)
+        return {"outcome": "SENT", "dispatch_id": did, "format_repair": True, "send_unconfirmed": True,
+                "note": "原派發待對帳，不重送"}, 0
     fr["send"] = "sent"
     state.update(conv_url=result.get("conv_url") or state.get("conv_url"), model=result.get("model") or state.get("model"),
                  taskspace_id=result.get("taskspace_id") or state.get("taskspace_id"), page_label=result.get("page") or state.get("page_label"))
@@ -1137,15 +1147,14 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": f"goal_supplement_claim_failed:{exc}"}, 3
     research = bool(state.get("research_run"))
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
-                      page_label=state.get("page_label") or "p1", timeout_s=60, click_fallback=not research)
+                      page_label=state.get("page_label") or "p1", timeout_s=60)
     if result.get("status") != "sent":
-        # 型別化的失敗階段：只有可證明在碰輸入框前的失敗才退回，其他失敗保留收件對帳（非研究維持 d21f3b9：一律回 UNAVAILABLE、不報送達未確認）。
+        # 只有可證明尚未送出的失敗才退回。
         if _pre_input(result):
             undo(f"browser_{result.get('status')}:{result.get('error') or ''}_before_input")
             return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": result.get("status"), "error": result.get("error")}, 3
-        if not research:
-            return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": result.get("status"), "error": result.get("error")}, 3
-        core.mark_research_supplement(state, effect, "send_uncertain", reason=str(result.get("error") or result.get("status")))
+        if research:
+            core.mark_research_supplement(state, effect, "send_uncertain", reason=str(result.get("error") or result.get("status")))
         state["supplements"][-1]["send"] = "uncertain"
         state["send_uncertain"] = True
         _save(cwd, state)
@@ -1375,8 +1384,19 @@ def _self_check():
     real_transport = _run_ego
     core.authorize_dispatch = lambda *_: None  # This fixture exercises transport persistence, not policy admission.
     try:
-        with tempfile.TemporaryDirectory(prefix="sle-gemini-selfcheck-") as temp:
+        import sle_policy
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix="sle-gemini-selfcheck-") as temp, patch.dict(os.environ):
             root = Path(temp)
+            (root / ".rsx").mkdir()
+            config = root / "global.json"
+            config.write_text(json.dumps({"consent": {"web_transfer": "allow"},
+                                         "council": {"dispatch": {"gemini_web": {"review": "split", "muse": "split"}}}}), encoding="utf-8")
+            os.environ["SLE_POLICY_GLOBAL"] = str(config)
+            os.environ.pop("SLE_POLICY_SET", None)
+            os.environ.pop("SLE_RESOURCE_OBSERVATION", None)
+            os.environ["SLE_POLICY_RUN_ID"] = "gemini-selfcheck"
+            os.environ["SLE_POLICY_SHA"] = sle_policy.lock(root, "gemini-selfcheck", host="codex")["sha"]
             reply_state = {"request": {"dispatch_id": "gemini-reply-immutable"}, "reply_hashes": []}
             first_reply = _persist_raw_reply(root, reply_state, "first reply")
             second_reply = _persist_raw_reply(root, reply_state, "supplement reply")
@@ -1405,7 +1425,7 @@ def _self_check():
             args = argparse.Namespace(cwd=str(root), repo_dir=str(root), sle_repo_dir=None, command="muse",
                 dispatch_id=dispatch_id, target_repo="local/fixture", head_sha="a"*40, base_sha=None,
                 sle_repo="sleepeeee/sle", sle_sha="b"*40, mission="smoke", task="transport check",
-                stage="review", change="selfcheck", round=1, focus="verify lifecycle", phase="independent",
+                stage="muse", change="selfcheck", round=1, focus="verify lifecycle", phase="independent",
                 authorized_repo=[], context_file=str(initial), inventory_file=None, inventory_inline=False, attach=[], timeout_min=1)
             sent, sent_code = cmd_dispatch(args)
             assert sent["outcome"] == "SENT" and sent_code == 0, sent
@@ -1471,7 +1491,7 @@ def _self_check():
             _run_ego = fmt_transport
 
             def mk(did, **kw):
-                a_ = argparse.Namespace(**{**vars(args), "dispatch_id": did, "command": "review", **kw})
+                a_ = argparse.Namespace(**{**vars(args), "dispatch_id": did, "command": "review", "stage": "review", **kw})
                 out_, code_ = cmd_dispatch(a_)
                 assert out_["outcome"] == "SENT", out_
                 return did

@@ -2307,7 +2307,7 @@ def _self_check() -> int:
         return noise + "```json\n" + json.dumps(r, ensure_ascii=False, indent=2) + "\n```"
 
     ns = argparse.Namespace(command="review", dispatch_id=None, target_repo="o/r", head_sha=sha("a"), base_sha=sha("b"),
-                            sle_repo="sleepeeee/sle", sle_sha=sha("c"), mission="m", task="t", stage="s", change="ch",
+                            sle_repo="sleepeeee/sle", sle_sha=sha("c"), mission="m", task="t", stage="review", change="ch",
                             round=1, focus="f", authorized_repo=None, phase="independent", prior_id=None,
                             context_file=None, timeout_min=None, repo_dir=None, cwd=None, inventory_file=None,
                             ack_human=False, evidence_file=None, inventory_inline=False, attach=None, sle_repo_dir=None, retry=False, give_up=False, replay=False, resend=False,
@@ -2466,14 +2466,26 @@ def _self_check() -> int:
 
     bridge = fake
     try:
-        with tempfile.TemporaryDirectory() as td:
+        import sle_policy
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ):
             cwd = Path(td)
             ns.cwd = td
+            (cwd / ".rsx").mkdir()
+            config = cwd / "global.json"
+            config.write_text(json.dumps({"consent": {"web_transfer": "allow"}}), encoding="utf-8")
+            os.environ["SLE_POLICY_GLOBAL"] = str(config)
+            os.environ.pop("SLE_POLICY_SET", None)
+            os.environ.pop("SLE_RESOURCE_OBSERVATION", None)
+            os.environ["SLE_POLICY_RUN_ID"] = "chatgpt-selfcheck"
+            os.environ["SLE_POLICY_SHA"] = sle_policy.lock(cwd, "chatgpt-selfcheck", host="codex")["sha"]
 
             def run(cmd: str, **kw):
                 if not kw.pop("keep_cool", False):
                     _cool_file().unlink(missing_ok=True)  # 既有測項不關心冷卻：每次呼叫前歸零；冷卻測項帶 keep_cool=True
                 a = argparse.Namespace(**{**vars(ns), **kw})
+                if cmd == "dispatch" and "stage" not in kw:
+                    a.stage = "ship" if a.command == "review+drift_hunt" else a.command
                 return {"dispatch": cmd_dispatch, "collect": cmd_collect, "supplement": cmd_supplement, "status": cmd_status}[cmd](a)
 
             def started(**kw):
@@ -4273,6 +4285,8 @@ def _self_check() -> int:
             # C7 任何終態路徑：有效完成的 component 必有 ok 列（第一筆不標 shared_row），其餘項寫終態列；stats 計一次、wait_council 不誤判在跑
             with tempfile.TemporaryDirectory() as td7:
                 c7 = Path(td7)
+                (c7 / ".rsx").mkdir()
+                assert sle_policy.lock(c7, "chatgpt-selfcheck", host="codex")["sha"] == os.environ["SLE_POLICY_SHA"]
                 os.environ["SLE_SESSION_TAG"] = "sess-A"
                 try:
                     ne7 = {"status": "NEED_EVIDENCE", "score": None, "evidence_requests": [{"need": "提供 council.md 原文"}], "findings": []}

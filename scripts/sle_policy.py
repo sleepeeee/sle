@@ -71,6 +71,10 @@ for _p in PROVIDERS:
         ENUMS[f"council.dispatch.{_p}.{_s}"] = ("off", "split", "merged", "fallback") if _p in WEB_PROVIDERS else ("off", "split", "merged")
 # 誠實揭露：哪些鍵已被程式機械強制，其餘由技能照 dispatch-plan／git-check 的輸出執行
 ENFORCED = {
+    "governance.mode": "sle_policy.py 鎖定任務模式，續輪沿用原鎖。check_goal_ledger.py 與 direct_seat.py 核對研究入口，舊帳不可改綁 Trust",
+    "consent.web_transfer": "網頁派發與補件須為 allow。有任務鎖時核對原鎖與現行許可，收取既有回程不等於新送件",
+    "consent.cli_fallback": "未同意不列降級階梯。research_order 核對 CLI 失效補位的原鎖與現行許可，原生宿主席不一律屬降級",
+    "council.fallback.custom_backends": "direct_seat.py 准入與研究補位核對原鎖和現行登記的交集，呼叫學校代理前重查登記",
     "council.seats.*.enabled": "web_seat.py 派發前檢查（網頁席位）；council.py 派 CLI 臂前檢查（[POLICY-DENIED]、exit 2）；dispatch-plan 決定本輪名單",
     "council.dispatch.*": "web_seat.py 與 web_seat_core.py 派發前檢查 --policy-stage／--command、policy SHA 及 required Web 的 run-bound 資源觀測；council.py 檢查 CLI 臂啟閉、階段／命令一致及 required Web 授權；dispatch-plan 給順序",
     "council.conversation.continue_within_change": "web_seat.py 拒絕 --continue-from（設為 false 時）",

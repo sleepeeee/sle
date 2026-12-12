@@ -249,3 +249,49 @@ def test_unsettled_operation_cannot_change_id(research):
     with pytest.raises(ValueError):
         ledger.claim_dispatch_send(run, dispatch_id="one")
     assert not (run / "ledger.jsonl").exists()
+
+def test_same_evidence_cannot_reset_unit_after_abandonment(research):
+    run = research
+    cwd = run.parents[2]
+    parse = seat._parser().parse_args
+    def submit(did, unit, evidence, round_no=1):
+        return seat.preflight(parse(["preflight", "--cwd", str(cwd), "--run", str(run),
+                        "--kind", "review", "--profile", "codex-subagent", "--unit", unit,
+                        "--round", str(round_no), "--dispatch-id", did, "--prompt-file", str(cwd / "prompt"),
+                        "--evidence", str(evidence)]))
+    evidence = cwd / "evidence"
+    submit("case-r2-first", "A", evidence)
+    renamed = cwd / "renamed"
+    renamed.write_bytes(evidence.read_bytes())
+    with pytest.raises((ValueError, SystemExit), match="未決|放棄|命題"):
+        submit("case-r2-second", "A2", renamed)
+    ledger.abandon_effect(run, dispatch_id="case-r2-first", actor="fixture", reason="中斷且確認無在途，未知送達")
+    with pytest.raises((ValueError, SystemExit), match="未決|放棄|命題"):
+        submit("case-r2-after", "A2", renamed, 2)
+    renamed.write_text("另一命題的獨立判準", encoding="utf-8")
+    assert submit("independent", "B", renamed)["status"] == "preflight_pass"
+
+
+def test_host_parallel_slots_cannot_expand_seat_count(research):
+    run = research
+    cwd = run.parents[2]
+    def prepare(did, slot):
+        return seat.preflight(seat._parser().parse_args(["preflight", "--cwd", str(cwd), "--run", str(run),
+               "--kind", "muse", "--profile", "codex-subagent", "--seat-index", str(slot),
+               "--dispatch-id", did, "--prompt-file", str(cwd / "prompt"), "--evidence", str(cwd / "evidence")]))
+    for index in (1, 2):
+        assert prepare("parallel-" + str(index), index)["status"] == "preflight_pass"
+    with pytest.raises((ValueError, SystemExit), match="未決"):
+        prepare("case-r2-duplicate", 2)
+    with pytest.raises(SystemExit, match="席"):
+        prepare("case-r2-extra", 3)
+
+
+def test_closure_uses_generation_not_caller_round():
+    key = ["origin", "A", "closure", "review", 1, "claude-cli", "snapshot", 1]
+    row = {"operation": key, "generation": 0, "state": "abandoned"}
+    changed = [*key[:4], 99, key[5], "new snapshot", 1]
+    assert ledger._conflicting_dispatch(row, changed, 0)
+    assert ledger._conflicting_dispatch(row, key, 2)
+    assert not ledger._conflicting_dispatch(row, changed, 2)
+    assert ledger._conflicting_dispatch(dict(row, operation=key[:6]), changed, 0)

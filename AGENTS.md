@@ -62,6 +62,16 @@ python hooks/test_kb_hooks.py
 python hooks/test_council_dispatch_guard.py
 ```
 
+雙模式與派發變更可在已安裝 pytest 的環境逐組跑下列低負載離線回歸。Goal 格式檢查未帶 `--mode` 時會依序驗 Guarded 和 Trust，涵蓋跨模式錯用及 CRLF UTF-16 字數上限。
+
+```powershell
+python -B -m pytest -q -p no:cacheprovider tests/test_governance_mode.py tests/test_consent_gates.py
+python -B -m pytest -q -p no:cacheprovider tests/test_cli_send_permission.py tests/test_headroom_preflight.py tests/test_web_not_sent_proof.py
+python -B -m pytest -q -p no:cacheprovider tests/test_direct_send_once.py tests/test_direct_return.py
+python -B -m pytest -q -p no:cacheprovider tests/test_trust_transport.py tests/test_trust_web.py
+python -B companions/tests/check-goal-format.py skills/research-goal/SKILL.md
+```
+
 Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀檢查；只有輸出 `AUTO` 項目或紅牌需修復時，才執行明確變更入口 `--fix-notes <root>`，然後重跑唯讀檢查。一般 `prepend_log.py <log.md>` 寫入後會自動執行日誌三層輪替。
 
 只有改動 pointer/routing 才追加 `python scripts/pointer_check.py`；它需要外部 `agent-reach`。self-check 只涵蓋被測分支，不代表每個宿主載入或外部服務 runtime 都已通過。
