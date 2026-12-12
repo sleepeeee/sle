@@ -447,6 +447,8 @@ def validate_layer(content: dict) -> list[str]:
             errs.append(f"未知政策鍵 {k}")
         elif type(v) is not type(ref[k]):
             errs.append(f"{k} 型別應為 {type(ref[k]).__name__}，收到 {type(v).__name__}")
+        elif k == "council.fallback.custom_backends" and any(x not in CUSTOM_BACKENDS for x in v):
+            errs.append(f"{k} 只能列 {CUSTOM_BACKENDS}，收到 {v!r}")
         elif k in ENUMS and v not in ENUMS[k]:
             errs.append(f"{k} 只能是 {ENUMS[k]}，收到 {v!r}")
         elif isinstance(v, int) and not isinstance(v, bool) and v < 0:
@@ -519,15 +521,6 @@ def resolve(cwd=None, sets=None, run_id: str | None = None, *, active=False) -> 
     eff: dict = {}
     prov: dict[str, str] = {}
     snap = layers(cwd, sets)  # 只讀一次：合併、逐層驗證、sources 都用同一份快照，不會被中途改檔拆成不同版本
-    # 活動任務不能拿啟動時的單次覆寫遮蔽後續撤權。未明設的項目仍沿用原規則。
-    if active:
-        old = snap[-1][2]
-        for name, _, layer in snap[1:-1]:
-            for key, value in _walk(layer):
-                if ((key.startswith("consent.") and value != "allow")
-                        or (key.startswith("council.seats.") and key.endswith(".enabled") and value is False)
-                        or (key.startswith("council.dispatch.") and value == "off")):
-                    _set(old, key, value)
     for name, src, content in snap:
         for k, _ in _walk(content):
             if k != "_doc" and k != "schema_version":
@@ -543,6 +536,20 @@ def resolve(cwd=None, sets=None, run_id: str | None = None, *, active=False) -> 
             bad = validate_layer(content)
             if bad:
                 raise PolicyError(f"{name} 層（{src}）無效：" + "；".join(bad))
+    if active:
+        # 驗過各層再收緊實際許可。未明設清單沿用原值，明設 [] 即撤回所有登記。
+        for name, _, layer in snap[1:-1]:
+            for key, value in _walk(layer):
+                if key == "council.fallback.custom_backends":
+                    value = [x for x in _get(eff, key) if x in value]
+                elif not ((key.startswith("consent.") and value != "allow")
+                          or (key.startswith("council.seats.") and key.endswith(".enabled") and value is False)
+                          or (key.startswith("council.seats.") and key.endswith(".required") and value is True)
+                          or (key.startswith("council.dispatch.") and value == "off")):
+                    continue
+                if _get(eff, key) != value:
+                    _set(eff, key, value)
+                    prov[key] = name
     errs = validate(eff)
     if errs:
         raise PolicyError("政策無效：" + "；".join(errs))
@@ -587,7 +594,7 @@ def _verify_task(record: dict, path: Path) -> None:
         else:
             original = read_lock(path.with_name(task + ".json"), _first=True)
             if (original.get("task_id") != task or original.get("started_at") != record["started_at"]
-                    or original["policy"]["governance"] != record["policy"]["governance"]):
+                    or original["sha"] != record["sha"]):
                 raise ValueError("與原任務或治理模式不符")
     except (ValueError, TypeError, KeyError) as exc:
         raise PolicyError(f"鎖檔 {path} 任務識別無效：{exc}") from exc
@@ -650,11 +657,12 @@ def lock(cwd, run_id: str, sets=None, reuse: bool = False, *, task_id: str | Non
         if not first.get("task_digest"):
             raise PolicyError("舊版鎖請按原識別續用，不自動移轉")
         locked_mode = first["policy"]["governance"]["mode"]
-        if mode != locked_mode:
-            if r["provenance"].get("governance.mode") == "run":
-                raise PolicyError("同一任務不可改變治理模式")
-            r = resolve(cwd, [*(sets or []), "governance.mode=" + locked_mode])
-            mode = locked_mode
+        if mode != locked_mode and r["provenance"].get("governance.mode") == "run":
+            raise PolicyError("同一任務不可改變治理模式")
+        if any(_get(first["policy"], key) != value for key, value in _walk(_parse_set(sets or []))):
+            raise PolicyError("續輪不得覆寫原任務政策；外送仍取現行授權交集")
+        # 續輪的模型、席數、預算及許可上限均沿用首次鎖，現行政策只在行動時收緊。
+        r, mode = dict(first), locked_mode
     if mode == "trust" and any((root / ".rsx/run" / ident / "ledger.jsonl").exists() for ident in {task_id, run_id}):
         raise PolicyError("已有機械帳本，拒絕改綁 Trust")
     now = datetime.now(timezone.utc).isoformat()

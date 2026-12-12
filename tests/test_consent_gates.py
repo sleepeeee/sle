@@ -174,6 +174,48 @@ import direct_seat  # noqa: E402
 
 
 
+@pytest.mark.parametrize("mode", ["guarded", "trust"])
+@pytest.mark.parametrize("withdraw", ["global", "project"])
+def test_active_school_revocation_overrides_stale_settings(world, monkeypatch, mode, withdraw):
+    g, proj = world
+    files = {"global": g, "project": sle_policy.project_path(proj)}
+    allow = {"consent": {"cli_fallback": "allow"}, "council": {"fallback": {"custom_backends": ["school-agent"]}}}
+    for path in files.values():
+        path.write_text(json.dumps(allow), encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_SET", json.dumps(allow))
+    locked = sle_policy.lock(proj, "r", ["governance.mode=" + mode], host="codex")
+    monkeypatch.setattr(sle_policy, "live_resource_observation", lambda *a, **kw: {"policy_run_id": "r"})
+
+    def order():
+        return sle_policy.research_order(proj, "r", "codex", "review", [], 2, admitted=set())
+
+    before = order()
+    assert before["registered"]
+    direct_seat._require_registered_backend(proj, "school-agent")
+    files[withdraw].write_text('{"council":{"fallback":{"custom_backends":[]}}}', encoding="utf-8")
+    assert not order()["registered"]
+    with pytest.raises(SystemExit, match="custom_backends"):
+        direct_seat._require_registered_backend(proj, "school-agent")
+    current = sle_policy.resolve(proj, ['council.fallback.custom_backends=["school-agent"]'], active=True)
+    assert sle_policy.fallback_ladder(current["policy"]) == ["host-subagent"]
+    assert before["registered"] and sle_policy.resolve(proj, run_id="r")["sha"] == locked["sha"]
+
+
+def test_active_registration_cannot_hide_invalid_layer(world, monkeypatch):
+    g, proj = world
+    g.write_text('{"council":{"fallback":{"custom_backends":[]}}}', encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_SET", '{"council":{"fallback":{"custom_backends":["unknown"]}}}')
+    with pytest.raises(sle_policy.PolicyError, match="custom_backends"):
+        sle_policy.resolve(proj, active=True)
+
+
+def test_active_required_seat_survives_old_run_setting(world, monkeypatch):
+    g, proj = world
+    g.write_text('{"council":{"seats":{"chatgpt":{"required":true}}}}', encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_SET", '{"council":{"seats":{"chatgpt":{"required":false}}}}')
+    assert sle_policy.resolve(proj, active=True)["policy"]["council"]["seats"]["chatgpt"]["required"]
+
+
 def test_school_backend_not_used_unless_registered(world):
     g, proj = world
     g.write_text(json.dumps({}), encoding="utf-8")

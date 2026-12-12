@@ -79,6 +79,18 @@ def test_origin_cannot_be_moved(project):
         policy.resolve(project, run_id="case-plan-r2")
 
 
+@pytest.mark.parametrize("mode", ["guarded", "trust"])
+def test_followup_preserves_original_ceiling(project, mode):
+    first = policy.lock(project, "original", ["governance.mode=" + mode, "research.min_seats=3",
+                                             "consent.web_transfer=deny"], host="codex")
+    policy.global_path().write_text('{"consent":{"web_transfer":"allow"},"research":{"min_seats":1}}', encoding="utf-8")
+    second = policy.lock(project, "followup", task_id="original", host="claude")
+    assert second["sha"] == first["sha"] and second["policy"]["research"]["min_seats"] == 3
+    assert policy.dispatch_permission(second["policy"], "chatgpt", "review", cwd=project, run_id="followup")
+    with pytest.raises(policy.PolicyError):
+        policy.lock(project, "forbidden", ["research.min_seats=1"], task_id="original")
+
+
 def test_revoked_consent_wins_over_stale_run(project, monkeypatch):
     policy.global_path().write_text('{"consent":{"web_transfer":"allow"}}', encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_SET", '{"consent":{"web_transfer":"allow"},"council":{"seats":{"claude":{"enabled":true}}}}')
