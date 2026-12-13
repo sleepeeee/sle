@@ -64,8 +64,40 @@ with tempfile.TemporaryDirectory() as td:
                      {"thread_source": "user", "common": {"thread_source": "subagent"}},
                      {"agentType": "executor", "agentId": "a1", "common": {"agentType": "verifier"}}):
         t(f"角色缺漏或矛盾時不注入 {identity}", H.handle(unknown | identity) == "")
-    t("缺角色的工具與開場事件不洩漏知識", all(H.handle(unknown | {"hook_event_name": event, "tool_name": "Grep",
-      "tool_input": {"pattern": "蝕刻坑壁角定義"}}) == "" for event in ("SessionStart", "PostToolUse")))
+    start = dict(unknown, hook_event_name="SessionStart", source="compact")
+    create = dict(unknown, hook_event_name="PreToolUse", tool_name="Write", tool_input={"file_path":"reports/new.md"})
+    after = dict(create, hook_event_name="PostToolUse", tool_response={"type":"create"})
+    patch_add = "*** Begin Patch\n*** Add File: reports/a.md\n+# 測試\n"
+    def anon_patch(text, result=None):
+        return H.handle(dict(after, tool_name="apply_patch", tool_input={"input":text+"*** End Patch\n"}, tool_response=result))
+
+    for bad in ({"agent_id":""}, {"agentType":"verifier"}, {"agent_role":None}, {"agentType":"Explore"},
+                {"threadSource":"user","agentRole":None}, {"thread_source":"user","threadSource":"subagent"},
+                {"agent_type":"executor","agent_id":"a","threadSource":None},
+                {"common":{"agentType":"verifier"}}, {"thread_source":"user","common":{"agentRole":"verifier"}}):
+        t("無效或審查角色不投遞 " + str(bad), not H.handle(start | bad) and not H.handle(create | bad))
+    from unittest.mock import patch as mock
+    with mock.object(H.K, "_lock_keys", side_effect=AssertionError), mock.object(H.K, "ensure", side_effect=AssertionError), \
+         mock.object(H, "_sweep", side_effect=AssertionError), mock.object(H, "_has_entry", side_effect=AssertionError):
+        hint = ctx(H.handle(start))
+        t("匿名只給方法", "[SLE" in hint and "審查" in hint and not any(x in hint for x in ("INDEX", "F-001", ".rsx", "蝕刻坑")))
+        t("匿名 AGY 只注入開場", hint == ctx(H.handle({"common":{"workspacePaths":[str(r)]},"sessionStartHookArgs":{}})))
+        t("匿名新建有方法", ctx(H.handle(create)) and ctx(H.handle(dict(create, tool_input={"file_path":"scripts/new.py"}))))
+        t("匿名修改不重播", not H.handle(dict(create, tool_name="Edit")) and not H.handle(dict(create, tool_input={"file_path":"scripts/wait_arms.py"})))
+        t("匿名確認新建才給寫後提示", ctx(H.handle(after)) and not H.handle(dict(after,tool_response={"type":"update"})))
+        t("匿名補丁須有成功訊號", not anon_patch(patch_add) and not anon_patch(patch_add, {}) and
+          not anon_patch(patch_add, {"success":False}) and anon_patch(patch_add, {"success":True}))
+        t("混合補丁不誤判", all(not anon_patch(patch_add+x, {"success":True}) for x in (
+            "*** Update File: .rsx/findings/F-001.md\n", "*** Update File: foo.md\n*** Move to: .rsx/findings/F-3.md\n",
+            "*** Add File: experiments/e/EXP-1.md\n")))
+        t("匿名搜尋不注入", not H.handle(dict(unknown,hook_event_name="PostToolUse",tool_name="Grep",tool_input={"pattern":"蝕刻坑壁角定義"})))
+        with mock.dict(os.environ, SLE_COUNCIL_NESTED="1"):
+            t("巢狀不提供方法", not any(map(H.handle,(start,create,after))))
+        with mock.dict(os.environ, CLAUDE_PROJECT_DIR=str(r)):
+            for extra in ({"cwd":str(td)}, {"cwd":None}, {"cwd":""}, {"cwd":"."}, {"workspacePaths":[str(r),str(td)]},
+                          {"common":{"cwd":str(td)}}, {"workspacePaths":[str(r)],"workspace_paths":[str(td)]}):
+                t("不能改選根 "+str(extra), not H.handle(start|extra) and not H.handle(claude_prompt|extra))
+            t("只有目標不能選根", not H.handle({k:v for k,v in dict(create,tool_input={"file_path":str(r/"reports/x.md")}).items() if k!="cwd"}))
     t("身分未明不建目錄或記錄狀態", not (r / ".rsx" / "notes").exists() and not (r / ".rsx" / "run").exists())
 
     out = H.handle(claude_prompt)
@@ -306,6 +338,10 @@ with tempfile.TemporaryDirectory() as td:
     compact = {**base, "hook_event_name": "SessionStart", "source": "compact", "session_id": "session-pending"}
     t("寫卡取消待送後壓縮", "知識沉澱" not in ctx(H.handle({**compact, "session_id": "session-card"})))
     t("子代理不消耗主持者待送", "知識沉澱" not in ctx(H.handle({**compact, "thread_source": "subagent", "agent_id": "worker", "agent_type": "executor"})))
+    pending = H._state_path(r, compact)
+    original = (pending.read_bytes(), pending.stat().st_mtime_ns)
+    H.handle(dict(unknown,hook_event_name="SessionStart",session_id="session-pending",source="compact"))
+    t("匿名壓縮不消耗也不刷新待送", original == (pending.read_bytes(), pending.stat().st_mtime_ns))
     t("可注入的壓縮事件補一次", "知識沉澱" in ctx(H.handle(compact)) and not w("session-pending", "reports/b.md"))
     # AGY 延後搜尋只用當次提問剩下的列數
     real_q = H.K.query
@@ -410,6 +446,20 @@ with tempfile.TemporaryDirectory() as td:
     H.K._release(held)
     t("狀態鎖被占用：等約 2 秒、照常輸出、不寫狀態", waited >= 1.9 and "F-001" in ctx(o97) and not sp97.exists())
 
+    active = dict(base, session_id="used",hook_event_name="PostToolUse",tool_name="Write",
+                  tool_input={"file_path":"reports/prior.md"},tool_response={"type":"update"})
+    t("主持覆寫沿用原提醒", "知識沉澱" in ctx(H.handle(active)))
+    active_file = H._state_path(r, active)
+    os.utime(active_file,(time.time()-8*86400,)*2)
+    with mock.object(H,"_save",side_effect=AssertionError):
+        t("內容未變不重寫，保留使用時間", not H.handle(active) and active_file.stat().st_mtime > time.time()-60)
+    H.handle(dict(active,hook_event_name="SessionStart",source="resume"))
+    t("持續使用普通恢復不重播", active_file.exists() and not H.handle(active))
+    t("AGY Stop 靜默", not H.handle({"threadSource":"user","hookEventName":"Stop","workspacePaths":[str(r)]}))
+    inner = r/"reports"/"nested"
+    (inner/".rsx").mkdir(parents=True)
+    (inner/".rsx/sle.lock").write_text("contract: x",encoding="utf8")
+    t("巢狀專案不觸發", not H.handle(dict(active,session_id="inside",tool_input={"file_path":"reports/nested/a.md"})))
     # 7 天沒動的狀態檔在 SessionStart 清掉，新的留著
     kd = r / ".rsx" / "run" / "kb-hooks"
     stale, fresh = kd / "old.json", kd / "new.json"
