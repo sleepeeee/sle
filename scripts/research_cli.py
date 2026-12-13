@@ -56,8 +56,9 @@ def rejected_returns(run, stage, kind, manifest, round_key):
     # 可能已持有登記鎖。只讀原子發布的權威檔，不重入、也不改帳。
     state = ledger._ledger_lock_path(run).with_suffix(".json")
     authority = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
+    # Trust 已保存原件也用 finished_unrecorded，只有未形成原件的原生終態能作為拒收證據。
     closed = {did: item["receipt_sha256"] for did, item in authority.get("reservations", {}).items()
-                  if item.get("state") == "finished_unrecorded" and item.get("receipt_sha256")}
+              if item.get("state") == "finished_unrecorded" and item.get("receipt_sha256") and not item.get("artifact")}
     failed = {}
     for did, digest in closed.items():
         try:
@@ -119,9 +120,8 @@ def problem(receipt, event, arm):
         inputs = [o for o in objects if o.get("role") != "context"]
         if {o["source_path"]: o["sha256"] for o in inputs} != event["evidence_manifest"]:
             return "外部 CLI 證據不符"
-        prompt = data.decode().replace("\r\n", "\n").replace("\r", "\n")
-        prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(o["object_path"] for o in inputs)
-        prompt += direct_seat.report_instruction(event, event["kind"])
+        question = data.decode().replace("\r\n", "\n").replace("\r", "\n")
+        prompt = direct_seat.reviewer_prompt(event, event["kind"], question, inputs, context)
         _validate(row, event, arm, context["research_order"]["host"], prompt)
     except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         return f"外部 CLI 無法核實：{exc}"
@@ -199,6 +199,12 @@ def _self_check():
             obj = invoke("claude", prompt, project, start, a)
         receipt = obj["cli_receipt"]
         assert problem(receipt, event, "claude") is None
+        old_text = "prompt\n\n證據檔（唯讀）：\nsealed\n\n請明示實讀範圍、證據、判斷、問題及限制。可用自然語言，未完成的部分請註明。"
+        old = {**row, "research": {**row["research"], "prompt_sha256": hashlib.sha256(old_text.encode()).hexdigest()}}
+        old_event = {**event, "governance": "trust"}
+        path.write_text(json.dumps(old))
+        assert problem(_receipt(old, old_event), old_event, "claude") is None
+        path.write_text(json.dumps(row))
         for key in ("dispatch_id", "run_id", "model_id", "policy_digest", "context_id", "report_sha256"):
             assert problem(receipt, {**event, key: "wrong"}, "claude")
         for arm, host, model in (("codex", "agy", "gpt-5.5"), ("gemini", "claude", "gemini-3-pro")):

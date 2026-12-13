@@ -62,11 +62,31 @@ def _clean(value):
     return value
 
 
+# 研究席只核對對話中的發話者、原題、順序與完成控制項，不檢查回答措辭。
+_RESEARCH_TURN = r'''({prompt, conversation}) => {
+  const turns = [...document.querySelectorAll("user-query, model-response")];
+  const [question, answer] = turns;
+  if (turns.length > 2 || question?.localName !== "user-query" || (answer && answer.localName !== "model-response")) return false;
+  const normalize = text => text.replace(/\r\n?/g, "\n").trim();
+  const query = question.querySelector(".query-text") || question;
+  if (!prompt || normalize(query.innerText || "") !== normalize(prompt)) return false;
+  if (!conversation) {
+    const editor = document.querySelector('[contenteditable="true"]');
+    return !!editor && !(editor.innerText || "").trim();
+  }
+  if (location.href !== conversation || !answer ||
+      document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"], model-response[aria-busy="true"]') ||
+      !answer.querySelector('button[data-test-id="copy-response-button"], message-actions button[aria-label*="複製"], message-actions button[aria-label*="Copy"]')) return false;
+  return answer.querySelector("message-content")?.innerText || "";
+}'''
+
+
 # Runs inside Ego Lite's documented Node runtime. It touches only the visible
 # Gemini page through TaskSpace/Page APIs; it does not call Gemini APIs or inspect
 # browser storage, cookies, or network traffic.
 _EGO_JS = r'''import fs from "node:fs/promises";
 const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
+const researchTurn = __RESEARCH_TURN__;
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
 const fail = (status, error, extra={}) => emit({status, error, ...extra});
 try {
@@ -90,7 +110,7 @@ try {
     const title = await page.title();
     const text = await page.evaluate(() => (document.body?.innerText || "").slice(-120000));
     const snap = await page.snapshot();
-    const low = (current + "\n" + title + "\n" + text).toLowerCase();
+    const low = (p.native && p.action === "collect" ? current : current + "\n" + title + "\n" + text).toLowerCase();
     if (/accounts\.google\.com\/servicelogin|sign in to continue|登入以繼續|要求登入/.test(low)) return {status:"login_required", url:current, title};
     if (/captcha|人機驗證|驗證你是人類|unusual traffic|verify you are human/.test(low)) return {status:"human_verification", url:current, title};
     const model = (snap.match(/目前為「([^」\n]+)」/) || [])[1] || "";  // 模式挑選器的 aria-label：「開啟模式挑選器，目前為「X」模式」；取不到就空字串（reviewer.model 不猜）
@@ -129,6 +149,10 @@ try {
       if (/新對話|New chat/i.test(link)) await page.click('css=a[aria-label="新對話"]', {label:"start new Gemini chat"});
       else { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
     }
+    if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url()) ||
+        await page.evaluate(() => !!document.querySelector("user-query, model-response")))) {
+      fail("error","cannot_confirm_new_chat"); process.exit(0);
+    }
     const box = 'loc=role:textbox[name*="Gemini"]';
     // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
     try {
@@ -139,8 +163,8 @@ try {
     } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     await page.press(box, "Enter");
     // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
-    const id = p.supplement_id || p.dispatch_id;
-    const submitted = (key) => {
+    const id = p.native ? {prompt:p.prompt} : p.supplement_id || p.dispatch_id;
+    const submitted = p.native ? researchTurn : (key) => {
       const queries = document.querySelectorAll("user-query");
       const editor = document.querySelector('[contenteditable="true"]');
       return !!editor && !(editor.innerText || "").trim() &&
@@ -159,7 +183,12 @@ try {
       if (/^https:\/\/gemini\.google\.com\/app\/[0-9a-zA-Z_-]{6,}/.test(await page.url())) break;
       await page.waitForTimeout(1000);
     }
-    emit({status:"sent",conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label,model:probe.model});
+    const sentUrl = await page.url();
+    if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(sentUrl) ||
+        !(await page.evaluate(submitted, id)))) {
+      fail("error","send_unconfirmed",{conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label}); process.exit(0);
+    }
+    emit({status:"sent",conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:probe.model});
     process.exit(0);
   }
   if (p.action === "collect") {
@@ -167,10 +196,22 @@ try {
       if (!p.conv_url.startsWith("https://gemini.google.com/")) { fail("error","invalid_conversation_url"); process.exit(0); }
       await page.goto(p.conv_url, {timeout:30000});
     }
-    const waitMs = Math.max(0, Math.min(p.wait_ms || 0, 120000));
+    const waitMs = Math.max(p.native ? 5000 : 0, Math.min(p.wait_ms || 0, 120000));
     const until = Date.now() + waitMs;
     let prevText = "", stable = 0;
     do {
+      if (p.native) {
+        if (await page.url() !== p.conv_url) break;
+        const reply = await page.evaluate(researchTurn, {prompt:p.prompt, conversation:p.conv_url});
+        stable = reply && reply.trim() && reply === prevText ? stable + 1 : 0;
+        prevText = reply;
+        if (stable >= 3) {
+          emit({status:"ok",native_complete:true,reply_text:reply,conv_url:await page.url()});
+          process.exit(0);
+        }
+        if (Date.now() < until) await page.waitForTimeout(1200);
+        continue;
+      }
       const visible = await page.evaluate(() => {
         const selectors = ["model-response", "message-content", "[data-message-author-role='assistant']"];
         for (const selector of selectors) {
@@ -202,7 +243,7 @@ try {
 } catch (e) {
   fail("error", String(e?.message || e).slice(0,300));
 }
-'''
+'''.replace("__RESEARCH_TURN__", _RESEARCH_TURN)
 
 
 # 這些結果都發生在 JS 碰輸入框之前（或 ego 行程根本沒起來）：可證明沒送出。其餘錯誤（逾時、ego 結束碼、未知例外）一律視同可能已送出。
@@ -238,12 +279,12 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45) -> dict:
+             timeout_s: int = 45, native: bool = False) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
     payload = {"action": action, "taskspace": TASKSPACE_NAME, "page_label": page_label, "new_page": new_page,
-               "url": GEMINI_URL,
+               "url": GEMINI_URL, "native": native,
                "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
                "conv_url": conv_url, "wait_ms": wait_ms,
                "create_space": create_space}
@@ -298,8 +339,8 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
     return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
 
 
-def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
-    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, create_space=True,
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False) -> dict:
+    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, create_space=True,
                       page_label="p1", new_page=False, timeout_s=150)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
@@ -310,7 +351,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str) -> dict:
             core.claim_research_dispatch_send(dispatch_id, recheck=True)
         except (OSError, ValueError):
             break
-        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, page_label=page_label,
+        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, page_label=page_label,
                           new_page=True, timeout_s=150)
     return result
 
@@ -353,24 +394,18 @@ def _read_text(path: str) -> str:
         raise SeatError(f"證據檔無法讀取或不是 UTF-8：{path}: {exc}")
 
 
-def _input_files(a: argparse.Namespace, run_text: str | None = None) -> tuple[str, dict[str, str]]:
+def _input_files(a: argparse.Namespace, run_text: str | None = None, *,
+                 names: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
     run_text = run_text or core.current_research_run()  # CAS 根只由研究 run 決定；名為 cas-v1 的普通資料夾不算
     chunks = []
     digests = {}
-    for name in ("context_file", "inventory_file"):
-        path = getattr(a, name, None)
-        if path:
-            resolved = Path(path).resolve()
-            raw = resolved.read_bytes()
-            if len(raw) > MAX_INPUT_BYTES:
-                raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{resolved}")
-            digest = hashlib.sha256(raw).hexdigest()
-            if core.is_cas_object(resolved, run_text) and resolved.name != digest:
-                raise SeatError(f"CAS input changed before dispatch: {resolved}")
-            digests[str(resolved)] = digest
-            chunks.append(f"\n\n--- 輸入證據：{resolved.name} ---\n{raw.decode('utf-8-sig')}")
-    for path in (getattr(a, "attach", None) or []):
+    paths = [getattr(a, "context_file", None), getattr(a, "inventory_file", None), *(getattr(a, "attach", None) or [])]
+    for index, path in enumerate(paths):
+        if not path:
+            continue
         resolved = Path(path).resolve()
+        if names is not None and str(resolved) not in names:
+            raise SeatError("未核准的研究證據")
         raw = resolved.read_bytes()
         if len(raw) > MAX_INPUT_BYTES:
             raise SeatError(f"輸入證據超過 {MAX_INPUT_BYTES} bytes：{resolved}")
@@ -378,7 +413,9 @@ def _input_files(a: argparse.Namespace, run_text: str | None = None) -> tuple[st
         if core.is_cas_object(resolved, run_text) and resolved.name != digest:
             raise SeatError(f"CAS input changed before dispatch: {resolved}")
         digests[str(resolved)] = digest
-        chunks.append(f"\n\n--- 輸入證據：{resolved.name}（sha256={digest}）---\n{raw.decode('utf-8-sig')}")
+        label = names[str(resolved)] if names is not None else resolved.name
+        suffix = f"（sha256={digest}）" if names is None and index >= 2 else " "
+        chunks.append(f"\n\n--- 輸入證據：{label}{suffix}---\n{raw.decode('utf-8-sig')}")
     if sum(len(x.encode("utf-8")) for x in chunks) > MAX_INPUT_BYTES:
         raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
     return "".join(chunks), digests
@@ -565,9 +602,10 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
     identity = _identity(a)
-    evidence, input_digests = _input_files(a)
-    prompt = _prompt(identity, a, evidence)
-    transport_objects = core.capture_transport(a.dispatch_id, prompt, input_digests, "gemini-web")
+    names = core.research_names(a.dispatch_id)
+    evidence, input_digests = _input_files(a, names=names)
+    prompt = core.research_prompt(a, evidence) if names is not None else _prompt(identity, a, evidence)
+    transport_objects = core.capture_transport(a.dispatch_id, prompt, input_digests, "gemini-web", names=names)
     msg = core.council_dir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     state = {"request": identity, "input_digests": input_digests, "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
              "session": os.environ.get("SLE_SESSION_TAG", ""), "policy_sha": os.environ.get("SLE_POLICY_SHA") or None,
@@ -605,7 +643,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         _not_sent(cwd, state, f"dispatch_reservation_refused: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    result = _dispatch_with_page_recovery(prompt, a.dispatch_id)
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=names is not None)
     if result.get("status") != "sent":
         status = result.get("status", "error")
         definitely_not_sent = _pre_input(result)
@@ -735,6 +773,39 @@ def _settle_if_attributable(state: dict) -> str | None:
     return None
 
 
+def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
+    did, url = state["request"]["dispatch_id"], state.get("conv_url")
+    pending = {"outcome": "PENDING", "dispatch_id": did}
+    if (state.get("send_state") != "sent" or state.get("send_uncertain") is not False
+            or state.get("awaiting") != "reply" or state.get("supplement_id") or state.get("supplements")
+            or state.get("format_repair") or not re.fullmatch(r"https://gemini\.google\.com/app/[a-zA-Z0-9_-]{6,}", url or "")):
+        return {**pending, "reason": "unconfirmed_research_turn"}, 0
+    try:
+        replies = state.get("reply_hashes") or []
+        if replies:  # 上次已存妥原話，收尾中斷。只重讀同一份原件，不抓網頁新內容。
+            if len(replies) != 1 or replies[0].get("native_conversation") != url:
+                return {**pending, "reason": "ambiguous_research_reply"}, 0
+            digest = replies[0]["sha256"]
+        else:
+            with core.gateway_dispatch_context(state["research_run"]):
+                prompt = core.transport_payload(state["transport_evidence_objects"], f"transport://gemini-web/{did}/request")
+            result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
+                              wait_ms=wait_s*1000, timeout_s=wait_s+30)
+            state["read_stats"]["read"] += 1
+            text = result.get("reply_text")
+            if (result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
+                    or not isinstance(text, str) or not text.strip()):
+                _save(cwd, state)
+                return {**pending, "reason": result.get("error") or "unconfirmed_research_reply"}, 0
+            digest = _persist_raw_reply(cwd, state, text)
+            state["reply_hashes"][-1]["native_conversation"] = url
+            _save(cwd, state)
+        original = core.receive_original(cwd, state, digest)
+    except (ValueError, OSError) as exc:
+        return {**pending, "reason": str(exc), "reply_file": state.get("reply_file")}, 0
+    return _finalize(cwd, state, "OK_PARTIAL", "trust_original_received", original, 0)
+
+
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
@@ -745,7 +816,18 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if not state.get("finished"):
             _finalize(cwd, state, "OK_PARTIAL", "trust_original_received", {}, 0)
         return result, 0
-    if core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
+    if core.native_research(state) and (state.get("finished") or {}).get("outcome") == "OK_PARTIAL":
+        if getattr(a, "replay", False):  # 重播只核對已收原件，沿用完成當時的授權。
+            try:
+                final = state["final"]
+                reply, = state["reply_hashes"]
+                report, _ = core._reply_original(cwd, did, reply, final["reply_sha256"])
+                if (str(report) != final["report"] or reply.get("native_conversation") != state["conv_url"]
+                        or reply.get("completion_authorization", {"status": "unknown"}) != final["completion_authorization"]):
+                    raise ValueError("原件或完成授權與收件紀錄不符")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                return {"outcome": "PENDING", "dispatch_id": did, "reason": str(exc)}, 0
+    elif core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
         settle = bool(state["pending_receipt"].get("settle"))  # the first dispatch's own settlement retries but never hides its final answer
@@ -776,11 +858,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         _save(cwd, state)
         core.flush_log(cwd, state, SEAT, _save)
         return state["final"], 3
+    wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
+    if core.native_research(state):
+        return _collect_original(cwd, state, wait_s)
     fr = state.get("format_repair")
     if state.get("awaiting") == "format" and isinstance(state.get("final"), dict):  # 修正訊息還沒送：瀏覽器不會有新回覆，直接重述 NEED_FORMAT
         return {**state["final"], "recovered": True}, 0
     repairing = bool(fr and fr.get("used") == 1 and not fr.get("collected") and state.get("awaiting") == "reply")  # 這一則是格式修正的回程（收過一次就不再是：之後的一般補證回程不得沿用修正代號）
-    wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
     result = _run_ego("collect", dispatch_id=did, supplement_id=fr["fid"] if repairing else state.get("supplement_id"), conv_url=state.get("conv_url"),
                       page_label=state.get("page_label") or "p1", wait_ms=wait_s*1000,
                       timeout_s=max(30, wait_s+30))
@@ -977,6 +1061,8 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
               "reply_file": state.get("reply_file"), "reply_sha256": state.get("reply_sha256"),
               "supplement_id": state.get("supplement_id"), "warnings": warnings or [],
               **({"format_repaired": True} if format_repaired else {})}
+    if outcome == "OK_PARTIAL" and core.native_research(state):
+        result.update(transport_result)
     state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
     state["final"] = result
     state["awaiting"] = "done"
@@ -1288,11 +1374,42 @@ def parser():
     return ap
 
 
+def _research_turn_self_check() -> None:
+    """以離線頁面元素檢查實際送件、收件判斷。"""
+    if node := shutil.which("node"):
+        fixture = r'''
+const assert = require("node:assert/strict");
+const prompt = "問題\n證據", conversation = "https://gemini.google.com/app/selfcheck";
+const options = {prompt, conversation};
+let busy = false, done = true;
+const question = {localName:"user-query", querySelector:() => ({innerText:prompt})};
+const answer = {localName:"model-response", querySelector:s => s === "message-content" ? {innerText:"反例 {"} : done};
+let turns = [question, answer];
+const location = {href:conversation};
+const document = {querySelectorAll:() => turns, querySelector:s => s.includes("contenteditable") ? {innerText:""} : busy};
+assert.equal(turn({prompt}), true);
+assert.equal(turn(options), "反例 {");
+assert.ok(!turn({...options, prompt:"問題"}));
+assert.ok(!turn({...options, conversation:conversation+"2"}));
+for (turns of [[answer,question], [question,question], [question,answer,question], [question,answer,answer]]) {
+  assert.ok(!turn(options));
+}
+turns = [question, answer];
+busy = true;
+assert.ok(!turn(options));
+busy = false; done = false;
+assert.ok(!turn(options));
+'''
+        subprocess.run([node, "-"], input="const turn = " + _RESEARCH_TURN + ";\n" + fixture,
+                       encoding="utf-8", timeout=10, check=True)
+
+
 def _self_check():
     global _run_ego, _identity, _input_files
     from direct_seat import _web_inputs, _web_reply
     from types import SimpleNamespace
     _recovery_action_self_check()
+    _research_turn_self_check()
     core.self_check()
     # 派發必須在空白新對話：判斷看網址（裸 /app），不能只看整頁文字（舊對話頁也含 "Ask Gemini"，2026-12-01 實測會接在舊對話後面）
     # 裸 /app 的派發：不同 dispatch_id 必須得到不同 context_id（否則所有席位算成同一個 context）
@@ -1358,6 +1475,8 @@ def _self_check():
         with core.gateway_dispatch_context(str(root / ".rsx" / "run" / "goal")):  # CAS 根由研究 run 決定
             body, pinned = _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
             assert payload.decode() in body and pinned == {str(cas.resolve()): digest}
+            body, pinned = _input_files(argparse.Namespace(attach=[str(cas)]), names={str(cas.resolve()): "原始材料.md"})
+            assert "原始材料.md" in body and digest not in body and pinned == {str(cas.resolve()): digest}
             cas.write_bytes(b"mutated")
             try:
                 _input_files(argparse.Namespace(context_file=str(cas), inventory_file=None, attach=[]))
@@ -1641,6 +1760,37 @@ def _self_check():
             assert out["outcome"] == "UNAVAILABLE" and code == 3 and _load(root, d6)["format_repair"]["used"] == 0 and _load(root, d6)["awaiting"] == "format", out
             _run_ego = fmt_transport
             assert gfix(d6)[0]["outcome"] == "SENT", "退回後可重送"
+            # 新研究原文收件中斷，隔次只收尾與重播。不再碰網頁，不以格式或目前授權改寫結果。
+            dn = mk("gemini-natural-001")
+            st = _load(root, dn)
+            st.update(research_run=str(root / ".rsx/run/fixture"), transport_evidence_objects=[{"native_research": True}])
+            _save(root, st)
+            reply = {"status": "ok", "native_complete": True, "conv_url": st["conv_url"], "reply_text": "反例 {"}
+            with (patch.object(core, "research_abandoned", return_value=False),
+                  patch.object(core, "transport_payload", return_value="原題"),
+                  patch.object(core, "capture_authorization", side_effect=lambda s, r, *_: r.update(completion_authorization={"status": "unknown"})),
+                  patch.object(core, "receive_original", side_effect=ValueError("暫無法結清")) as receive,
+                  patch.object(sys.modules[__name__], "_run_ego", return_value=reply) as read):
+                for updates in ({"send_uncertain": True}, {"supplements": [{}]}, {"conv_url": GEMINI_URL}):
+                    assert _collect_original(root, {**st, **updates}, 0)[0]["outcome"] == "PENDING"
+                read.assert_not_called()
+                for updates in ({"conv_url": st["conv_url"]+"2"}, {"native_complete": False}, {"reply_text": " "}):
+                    read.return_value = {**reply, **updates}
+                    assert gcol(dn)[0]["outcome"] == "PENDING"
+                receive.assert_not_called()
+                read.return_value = reply
+                held = gcol(dn)[0]
+                assert held["outcome"] == "PENDING" and Path(held["reply_file"]).read_text(encoding="utf-8") == "反例 {"
+                read.reset_mock()
+                receive.side_effect = None
+                receive.return_value = {"outcome": "OK_PARTIAL", "report": held["reply_file"], "completion_authorization": {"status": "unknown"}}
+                original = gcol(dn)[0]
+                replay = argparse.Namespace(cwd=str(root), dispatch_id=dn, replay=True)
+                assert original["outcome"] == "OK_PARTIAL" and _collect(replay)[0] == {**original, "recovered": True}
+                Path(held["reply_file"]).write_text("變更", encoding="utf-8")
+                assert _collect(replay)[0]["outcome"] == "PENDING"
+                read.assert_not_called()
+                assert receive.call_count == 2
     finally:
         _run_ego = real_transport
         core.authorize_dispatch = real_dispatch_authorizer

@@ -7,6 +7,8 @@ description: 借兩個異質模型的腦袋想同一題：早喊拆問題挑假�
 
 借兩個不同來源的 AI 換角度想同一題。早喊（還模糊時）拆問題、挑假設；晚喊（已有方案時）補替代路和盲區。`/sle:explore` 只在有競爭方向、且多一個異質視角值得其成本時才叫（會花額度與時間，單點查證或方向已清楚就不叫），其他時候卡關也可以喊；研究 goal 第一關的 muse 規則照 `sle:research-run`，不受此影響。它跟 `/sle:review` 不同：不下判決、不擋流程。
 
+Trust 新研究三關依[研究派席](../research-run/references/research-seats.md)。先給同版中立問題與限制，請各席提出其他解釋和區分方法。略過下方一般範本與派發指令。
+
 ## 原則
 
 1. **找兩個不同來源的 AI，不找自己。** 同源的模型盲點一樣，換不到角度。臂的選法依 `council-arm-routing`：Claude 開車用 codex＋gemini，Codex 開車把 codex 換成 claude（誰在開車的判斷見 council.md）。

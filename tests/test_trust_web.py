@@ -13,10 +13,96 @@ import sle_policy as policy
 import web_seat_core as web
 
 
+def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
+    import chatgpt_seat as chat
+    import gemini_web_seat as gem
+
+    did = prepared["dispatch_id"]
+    args = SimpleNamespace(cwd=str(root), dispatch_id=did, command="review", stage="review", change="topic",
+        target_repo="owner/test", sle_repo="owner/test", head_sha="a"*40, sle_sha="b"*40,
+        base_sha=None, prior_id=None, authorized_repo=[], phase="independent", round=1, repo_dir=None,
+        sle_repo_dir=None, task="審閱", mission="測試", focus="請找反例", context_file=prepared["context_file"],
+        attach=prepared["transport_evidence"], inventory_file=None, inventory_inline=False, timeout_min=5,
+        ack_human=False, retry=False, give_up=False, replay=False, wait_min=0)
+    answer = "這行假設不成立，左括號 { 是反例。"
+    sent = []
+    def forbid(*args, **kwargs):
+        pytest.fail("Trust 不解析回答或送出格式補件")
+    monkeypatch.setattr(ledger, "_report_json_objects", forbid)
+    monkeypatch.setattr(chat, "extract_response", forbid)
+    monkeypatch.setattr(gem, "_parse_response", forbid)
+    if provider == "chatgpt-web":
+        client = chat
+        url = "https://chatgpt.com/c/research"
+        def bridge(argv, *unused):
+            if argv[0] == "send":
+                assert "--mention" not in argv
+                files = [Path(f) for f in argv[argv.index("--attach")+1:]]
+                assert len(set(p.name for p in files)) == 2
+                assert {p.read_text(encoding="utf-8") for p in files} == {"合成資料 evidence", "另一個內容"}
+                sent.append(Path(argv[argv.index("--message")+1]).read_text(encoding="utf-8"))
+                return dict(status="sent", conv_url=url, message_id="question")
+            assert argv[0] in ("done", "read")
+            return dict(status="ok", conv_url=url, reply_text=answer, reply_id="reply",
+                        human_turns=[], fresh=True)
+        monkeypatch.setattr(chat, "ensure_pushed", lambda *a: None)
+        monkeypatch.setattr(chat, "cooldown_gate", lambda: None)
+        monkeypatch.setattr(chat, "TRANSPORT", bridge)
+        out, code = chat._send(args, chat._prep(args))
+    else:
+        client = gem
+        def bridge(action, **kw):
+            if action == "dispatch":
+                sent.append(kw["prompt"])
+                assert "另一個內容" in sent[0] and "合成資料 evidence" in sent[0]
+                return dict(status="sent", conv_url="https://gemini.google.com/app/selfcheck",
+                            taskspace_id=5, page="p1", model="Hydrogen")
+            assert action == "collect"
+            return dict(status="ok", conv_url="https://gemini.google.com/app/selfcheck",
+                        native_complete=True, reply_text=answer)
+        monkeypatch.setattr(gem, "_run_ego", bridge)
+        out, code = gem._send(args)
+    assert code == 0 and out["outcome"] == "SENT", out
+    assert "合成資料 prompt" in sent[0] and "請找反例" in sent[0]
+    assert all(x not in sent[0] for x in (did, "SLE_COUNCIL_REQUEST", "JSON", str(root)))
+    if case == "initial":
+        consent("deny")
+    if case == "original":
+        with monkeypatch.context() as patch:
+            def interrupted(*a, **kw):
+                raise OSError("原文已存，結清中斷")
+            patch.setattr(web, "receive_original", interrupted)
+            assert client._collect(args)[0]["outcome"] == "PENDING"
+        if client is chat:
+            monkeypatch.setattr(chat, "_read_call", forbid)
+        else:
+            monkeypatch.setattr(gem, "_run_ego", forbid)
+    if case == "supplement":
+        state = web.read_state(root, did, ValueError)
+        state["send_uncertain"] = True
+        (web.council_dir(root)/"web"/(did+".json")).write_text(json.dumps(state), encoding="utf-8")
+        assert client._collect(args)[0]["outcome"] == "PENDING"
+        with ledger._ledger_lock(run) as authority:
+            assert authority["reservations"][did]["state"] == "send_uncertain"
+        return
+    out, code = client._collect(args)
+    assert code == 0 and out["outcome"] == "OK_PARTIAL", out
+    assert Path(out["report"]).read_text(encoding="utf-8") == answer
+    assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
+    args.replay = True
+    again, code = client._collect(args)
+    assert code == 0 and again["report"] == out["report"] and len(sent) == 1
+    with ledger._ledger_lock(run) as state:
+        assert state["reservations"][did]["state"] == "finished_unrecorded"
+
+
 @pytest.mark.parametrize("provider", ["chatgpt-web", "gemini-web"])
 @pytest.mark.parametrize("revoke", [None, "initial", "supplement", "original"])
-@pytest.mark.parametrize("mode", ["guarded", "trust"])
+@pytest.mark.parametrize("mode", ["guarded", "trust", "native"])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
+    native = mode == "native"
+    if native:
+        mode = "trust"
     config = tmp_path / "global.json"
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(config))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
@@ -56,6 +142,11 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
         "preflight", "--cwd", str(tmp_path), "--run", str(run), "--profile", provider,
         "--stage", "design", "--kind", "review", "--dispatch-id", did,
         "--prompt-file", str(tmp_path / "prompt"), "--evidence", str(tmp_path / "evidence")])
+    if native:
+        other = tmp_path / "other/evidence"
+        other.parent.mkdir()
+        other.write_text("另一個內容", encoding="utf-8")
+        args.evidence.append(other)
     prepared = seat.preflight(args, probe=lambda profile: (profile == provider, "離線替身"))
     operation = prepared["ledger_anchor"]["operation"]
     assert operation[5] == provider
@@ -66,6 +157,8 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     owner = seat.PROFILES[provider]["seat"]
     operation = SimpleNamespace(cwd=tmp_path, policy_seat=owner, stage="review", command="review")
     with web._operation(operation), web.gateway_dispatch_context(str(run), prepared["ledger_anchor"]):
+        if native:
+            return _native_exchange(tmp_path, run, prepared, provider, monkeypatch, revoke, consent)
         source = Path(prepared["evidence_objects"][0]["object_path"])
         initial = web.capture_transport(did, "合成請求", {str(source): ledger._sha(source)}, provider)
         web.verify_transport(did, initial)

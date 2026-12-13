@@ -211,8 +211,54 @@ def input_digests(a) -> dict:
     return out
 
 
+def research_names(dispatch_id: str) -> dict[str, str] | None:
+    """原鎖與送件預檢決定入口。還原授權材料的檔名，不帶出目錄。"""
+    anchor = current_ledger_anchor()
+    if not current_research_run() or not (anchor or {}).get("task_digest"):
+        return None
+    import check_goal_ledger as ledger
+    run = Path(current_research_run())
+    if ledger.trust_context(run)["task_digest"] != anchor["task_digest"]:
+        raise ValueError("研究派件與原任務不符")
+    names, used = {}, set()
+    for row in _packet_objects(run, dispatch_id):
+        path = row["object_path"]
+        source = Path(row["source_path"])
+        if not ledger._cas_verify(run, row) or not source.is_absolute() or source.name in ("", ".", ".."):
+            raise ValueError("研究材料無法核實")
+        if path in names:
+            continue  # 相同位元組只傳一次，原封包仍保留所有來源
+        name = source.name
+        while name.casefold() in used:
+            name = "另份-" + name
+        names[path] = name
+        used.add(name.casefold())
+    return names
+
+
+def research_prompt(a, evidence: str) -> str:
+    parts = (a.mission, a.task, a.focus, evidence, "請根據提供的材料獨立判斷。若有疑問、反例或沒讀到的部分，請直接說明。")
+    return "\n\n".join(dict.fromkeys(s.strip() for s in parts if s and s.strip()))
+
+
+def native_research(state: dict) -> bool:
+    """讀送出當時封存的契約。舊派件不因升級而改道。"""
+    objects = state.get("transport_evidence_objects")
+    return bool(state.get("research_run") and objects and objects[0].get("native_research") is True)
+
+
+def _packet_objects(run: Path, dispatch_id: str) -> list[dict]:
+    import check_goal_ledger as ledger
+    packet = json.loads(ledger._cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
+    if (packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id
+            or not isinstance(packet.get("objects"), list)
+            or packet.get("manifest_sha256") != ledger._v2_manifest_digest(packet["objects"])):
+        raise ValueError("dispatch requires the matching immutable evidence packet")
+    return list(packet["objects"])
+
+
 def capture_transport(dispatch_id: str, payload: str, input_digests: dict, provider: str,
-                      payload_id: str = "request") -> list[dict]:
+                      payload_id: str = "request", *, names: dict | None = None) -> list[dict]:
     """Pin the exact Web request body and its attachments for new v2 research runs."""
     run_text = current_research_run()
     if not run_text:
@@ -226,8 +272,14 @@ def capture_transport(dispatch_id: str, payload: str, input_digests: dict, provi
     objects = [ledger._cas_capture_bytes(run, payload.encode("utf-8"),
                 source_path=f"transport://{provider}/{dispatch_id}/{payload_id}",
                 display_name=f"{dispatch_id}.{payload_id}.md", dispatch_id=dispatch_id, parents=parents)]
+    if names is not None:
+        if context.get("governance") != "trust" or set(names) != set(input_digests) or payload_id != "request":
+            raise ValueError("研究派件輸入與封存不符")
+        objects[0]["native_research"] = True
     for path, expected in input_digests.items():
         descriptor = ledger._cas_capture(run, Path(path), dispatch_id=dispatch_id, parents=parents)
+        if names is not None:
+            descriptor["display_name"] = names[path]
         if descriptor["sha256"] != expected:
             raise ValueError(f"Web input changed while transport snapshot was captured: {path}")
         objects.append(descriptor)
@@ -313,13 +365,7 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
         return
     import check_goal_ledger as ledger
     run = Path(run_text).resolve()
-    packet_path = ledger._cas_packet_path(run, dispatch_id)
-    packet = json.loads(packet_path.read_text(encoding="utf-8"))
-    if packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id:
-        raise ValueError("Direct Seat evidence packet missing or mismatched")
-    evidence_objects = packet.get("objects")
-    if not isinstance(evidence_objects, list) or not evidence_objects:
-        raise ValueError("Direct Seat evidence packet is empty")
+    evidence_objects = _packet_objects(run, dispatch_id)
     evidence_manifest = {row["source_path"]: row["sha256"] for row in evidence_objects
                          if isinstance(row, dict) and row.get("role") != "context"}
     transport_manifest = {row["source_path"]: row["sha256"] for row in objects}
@@ -413,12 +459,7 @@ def _supplement_packet(run: Path, state: dict, provider: str, skip: str, extra: 
     Physical CAS bytes may be shared; provenance stays keyed by (logical source, digest)."""
     import check_goal_ledger as ledger
     dispatch_id = state["request"]["dispatch_id"]
-    packet = json.loads(ledger._cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
-    if (packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id
-            or not isinstance(packet.get("objects"), list)
-            or packet.get("manifest_sha256") != ledger._v2_manifest_digest(packet["objects"])):
-        raise ValueError("supplement reservation requires the matching immutable evidence packet")
-    evidence_objects = list(packet.get("objects") or [])
+    evidence_objects = _packet_objects(run, dispatch_id)
     transport_objects = [*(state.get("transport_evidence_objects") or [])]
     for row in state.get("supplements") or []:
         # a cross_review shows another seat's opinion to this seat: it is its own effect (own request bytes, own receipt)
@@ -627,7 +668,20 @@ def prior_web_reports(cwd, did, receipt, *, required=False):
 
 
 def confirm_trust_reply(cwd: Path, state: dict, digest: str) -> dict:
-    """持有原席鎖。主持者實讀並互證後只結清送達，不補造正式回覆或判定內容。"""
+    """舊派件或人工對帳用。不得用舊命令跳過新對話的來源核實。"""
+    if native_research(state):
+        raise ValueError("由本席 collect 依原對話收回")
+    return _receive_original(cwd, state, digest)
+
+
+def receive_original(cwd: Path, state: dict, digest: str) -> dict:
+    if not native_research(state):
+        raise ValueError("非本次自然語言研究派件")
+    return _receive_original(cwd, state, digest)
+
+
+def _receive_original(cwd: Path, state: dict, digest: str) -> dict:
+    """結清送達，科學判斷由主代理閱讀原件。"""
     import check_goal_ledger as ledger
     req = state["request"]
     did = req["dispatch_id"]
@@ -652,17 +706,18 @@ def confirm_trust_reply(cwd: Path, state: dict, digest: str) -> dict:
     if last.get("received_at") and ledger._ts(last["received_at"]) < ledger._ts(state["started"]):
         raise ValueError("回覆早於本次派發")
     path, text = _reply_original(cwd, did, last, digest)
-    # 缺欄交由主持者核實。明示錯配不能靠確認按掉。
-    expected = {**req, "protocol": "sle-council-web/v1" if gpt else "sle-council-gemini/v1"}
-    for obj in ledger._report_json_objects(text):
-        if not ("dispatch_id" in obj or "identity" in obj or str(obj.get("protocol", "")).startswith("sle-council-")):
-            continue
-        for row in (obj, obj.get("identity") or {}):
-            if not isinstance(row, dict) or any(k in row and row[k] != expected.get(k) for k in
-                    ("dispatch_id", "supplement_id", "command", "phase", "head_sha", "round", "protocol",
-                     "target_repo", "base_sha", "sle_repo", "sle_sha", "contract_repo", "contract_sha",
-                     "stage", "change", "prior_dispatch_id", "continuation")):
-                raise ValueError("回覆明示的派發、版本或世代不符")
+    if not native_research(state):  # 舊版結清仍查回顯矛盾
+        # 缺欄交由主持者核實。明示錯配不能靠確認按掉。
+        expected = {**req, "protocol": "sle-council-web/v1" if gpt else "sle-council-gemini/v1"}
+        for obj in ledger._report_json_objects(text):
+            if not ("dispatch_id" in obj or "identity" in obj or str(obj.get("protocol", "")).startswith("sle-council-")):
+                continue
+            for row in (obj, obj.get("identity") or {}):
+                if not isinstance(row, dict) or any(k in row and row[k] != expected.get(k) for k in
+                        ("dispatch_id", "supplement_id", "command", "phase", "head_sha", "round", "protocol",
+                         "target_repo", "base_sha", "sle_repo", "sle_sha", "contract_repo", "contract_sha",
+                         "stage", "change", "prior_dispatch_id", "continuation")):
+                    raise ValueError("回覆明示的派發、版本或世代不符")
     packet = _supplement_packet(run, state, provider, "", [])
     if (packet["transport_request_sha256"] != state.get("request_sha256")
             or any(not ledger._cas_verify(run, x) for x in packet["transport_evidence_objects"] + packet["evidence_objects"])):
@@ -675,8 +730,7 @@ def confirm_trust_reply(cwd: Path, state: dict, digest: str) -> dict:
             raise ValueError("主持權或原派發封包不符")
     ledger.settle_dispatch(run, dispatch_id=did, state="finished_unrecorded", receipt_sha256=digest)
     return {"outcome": "OK_PARTIAL", "dispatch_id": did, "reply_sha256": digest, "report": str(path),
-            "completion_authorization": last.get("completion_authorization", {"status": "unknown"}),
-            "next": "僅已收件。在工作紀錄寫原件、實讀範圍、判斷及處置，不自動計席。"}
+            "completion_authorization": last.get("completion_authorization", {"status": "unknown"})}
 
 
 def settle_finished_unrecorded(state: dict, reply_sha256: str | None) -> str | None:

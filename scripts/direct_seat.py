@@ -6,7 +6,7 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 - `from-log` 只轉換 Council log 內「status=ok、outcome=COMPLETE」的來源列，並核對：來源列的 source 與登記表一致、
   發生在本 run 開始之後、報告原文的 sha256 出現在該派發的 state 檔裡、不是接續對話（接續＝看過前輪，不算盲審）、
   回程 JSON 內的 finding 嚴重度（有 Blocking／Critical／Major 即寫入 unresolved_blocking_findings，gate 會擋）。
-- Guarded 機械計席要求結構化 findings。Trust 保留原文由主持者核實，解析失敗不填零。兩者都要核對來源與允許的模型。
+- Guarded 機械計席要求結構化 findings。Trust 保留原文由主持者核實，不解析內容。兩者都要核對來源與允許的模型。
 - `admit` 依登記表與非推論探測產生 admission；探測不過的 profile 不寫進合格清單。
 - gate（check_goal_ledger v2）另外要求每席的 (source, model_family) 在 admission 的合格清單內。
 這個腳本與 gate 仍在同一個本機信任域：它防的是錯配與誤用，不防同一 OS 帳號的惡意程序（威脅模型見 policy.md）。
@@ -510,6 +510,8 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
                 raise SystemExit(f"{problem}；{order.get('reason')}；CLI={order.get('cli')}")
             context["research_order"] = order
             context["research_profile"] = a.profile
+            if trust:
+                context["research_prompt"] = "native-v1"
             a.research_host = host
         elif getattr(a, "host", host) != host:
             raise SystemExit("Web 席主持者與起帳不符")
@@ -520,9 +522,12 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if context:
         a._context_snapshot = context["object_path"]
     a._prompt_text = Path(context["object_path"]).read_text(encoding="utf-8") if context else ""
+    if profile["type"] != "web":
+        a._reviewer_prompt = reviewer_prompt(start, a.kind, a._prompt_text, snapshots, context)
     ledger._cas_write_packet(run, dispatch_id, a._evidence_snapshots, {"stage": a.stage, "kind": a.kind})
     _drift_inventory(project, a.kind, manifest)
-    exposed += _exposed_in_text(led, a._prompt_text + chr(10) + extra_prompt + chr(10) + chr(10).join(manifest))
+    question = a._reviewer_prompt if trust and profile["type"] != "web" else a._prompt_text
+    exposed += _exposed_in_text(led, question + chr(10) + extra_prompt + chr(10) + chr(10).join(manifest))
     exposed += _exposed_in_text(led, _sealed_text(snapshots))
     if exposed:
         raise SystemExit(f"盲審輸入含已登記他席報告（{len(exposed)} 處）；未派發")
@@ -584,6 +589,8 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
                                        operation=anchor.get("operation"), pause_check=lambda: _hard_pause(project, start, a.kind))
     return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
             "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
+            **({"reviewer_prompt": a._reviewer_prompt}
+               if start.get("governance") == "trust" and PROFILES[a.profile]["type"] != "web" else {}),
             "evidence_manifest": manifest, "evidence_objects": a._evidence_snapshots,
             "transport_evidence": a._transport_evidence, "context_file": a._context_snapshot,
             "dispatch_id": a.dispatch_id, "reservation": reservation, "provider_probe": reason, "ledger_anchor": anchor}
@@ -641,17 +648,21 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
 
 
-def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None, *, start=None) -> list | None:
-    """Trust 只擷取線索。None 表示須讀原文，絕不當作零發現。"""
+def report_findings(text: str, dispatch_id=None, recorded=None, *, start: dict) -> list | None:
+    """Trust 只拒絕空白，None 表示須讀原文，絕不當作零發現。"""
     if not text.strip():
         raise SystemExit("回程沒有報告內容")
+    if start.get("governance") == "trust":
+        return None
+    return parse_findings(text, dispatch_id, recorded)
+
+
+def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None) -> list:
     try:
         if _incomplete(text):
             raise ValueError("報告宣告驗證不完整（incomplete-verification），不能當成合格席位")
         return ledger.parse_report_findings(text, dispatch_id, recorded)
     except ValueError as e:
-        if (start or {}).get("governance") == "trust":
-            return None
         raise SystemExit(str(e))
 
 
@@ -750,6 +761,7 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
     trust = start.get("governance") == "trust"
     if trust:
         artifact.pop("causation_ids")
+        artifact["notes"]["findings_basis"] = "not-parsed"
         artifact.update(governance="trust", task_digest=start["task_digest"],
                         authorization={"status": "requires_review", "observation": authorization,
                                        "basis": "收回原件，另核對完成時許可與適用性"})
@@ -768,10 +780,10 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
                 "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
     if trust:
-        state = "recorded" if findings is not None else "finished_unrecorded"
-        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state=state, receipt_sha256=digest, artifact=path)
+        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=digest, artifact=path)
         return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
-                "governance": "trust", "next": "讀原文，依政策核對來源、獨立性、當時許可、實讀範圍與意見，記下採用或補位理由。收件不等於通過"}
+                "governance": "trust", "status": "finished_unrecorded",
+                "next": "請讀原文，核對來源、獨立性、完成時許可與實讀範圍，逐項判斷意見。收件不等於通過"}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -878,10 +890,19 @@ TRUST_INSTRUCTION = "\n\n請明示實讀範圍、證據、判斷、問題及限�
 _ALL_INSTRUCTIONS = FINDINGS_INSTRUCTION + FINDINGS_INSTRUCTION_DRIFT + TRUST_INSTRUCTION
 
 
-def report_instruction(start, kind):
-    if start.get("governance") == "trust":
-        return TRUST_INSTRUCTION
-    return FINDINGS_INSTRUCTION_DRIFT if kind == "drift" else FINDINGS_INSTRUCTION
+def reviewer_prompt(start: dict, kind: str, question: str, inputs: list[dict], context: dict | None) -> str:
+    """派發與覆核共用同一種組題方式。舊原件未標版本，原樣重建。"""
+    trust = start.get("governance") == "trust"
+    if context and "research_prompt" in context:
+        if not trust or context["research_prompt"] != "native-v1":
+            raise ValueError("研究題目版本與任務不符")
+        lines = []
+        for i, row in enumerate(inputs, 1):
+            name = re.sub(r"[^\w.() -]", "_", Path(row["source_path"]).name)
+            lines.append(f"{i}. {name} → {row['object_path']}")
+        return question + "\n\n請只讀下列證據。檔名供對照，直接開啟箭頭右側的封存路徑。\n" + "\n".join(lines)
+    instruction = TRUST_INSTRUCTION if trust else FINDINGS_INSTRUCTION_DRIFT if kind == "drift" else FINDINGS_INSTRUCTION
+    return question + "\n\n證據檔（唯讀）：\n" + "\n".join(row["object_path"] for row in inputs) + instruction
 
 
 def run(a, agent=_run_agent) -> dict:
@@ -892,8 +913,7 @@ def run(a, agent=_run_agent) -> dict:
     anchor = _ledger_anchor(a.run.resolve())
     project, led, start = _start(a)
     manifest, parents = _dispatch_inputs(a, project, led, start)
-    prompt = a._prompt_text  # 封存後的位元組；不再讀工作檔
-    prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(a._transport_evidence) + report_instruction(start, a.kind)
+    prompt = a._reviewer_prompt
     occurred = datetime.now(timezone.utc)
     _verify_snapshots(a.run, a._evidence_snapshots)
     packet = _reservation_packet(manifest, a._evidence_snapshots)
@@ -964,7 +984,7 @@ def run(a, agent=_run_agent) -> dict:
         model_id, context_id = models[0], obj["session_id"]
         if profile["type"] == "agent" and model_id not in profile["models"]:
             raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
-        findings = parse_findings(obj["result"], start=start)
+        findings = report_findings(obj["result"], start=start)
         if obj.get("partial"):
             findings = None
     except (SystemExit, RuntimeError, TypeError, ValueError):
@@ -1043,12 +1063,20 @@ def from_host_agent(a) -> dict:
     _mark_send_uncertain(a.run, a.dispatch_id)
     _drift_inventory(project, a.kind, manifest)
     exposed += _exposed_in_text(led, _evidence_text(manifest))
-    exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
+    if start.get("governance") == "trust":
+        prompt_bytes = a.prompt_file.read_bytes()
+        contexts = [row["sha256"] for row in a._evidence_snapshots if row.get("role") == "context"]
+        if contexts != [hashlib.sha256(prompt_bytes).hexdigest()]:
+            raise SystemExit("宿主回程與預檢題目版本不符")
+        question = _report_text(prompt_bytes)
+    else:
+        question = a.prompt_file.read_text(encoding="utf-8")
+    exposed += _exposed_in_text(led, question)
     if not a.report.is_file():
         raise SystemExit(f"報告檔不存在：{a.report}")
     raw_report = a.report.read_bytes()  # 只讀一次：reply_id、完整摘要、findings 與憑據雜湊都從這份位元組來
     report_text = _report_text(raw_report)
-    findings = parse_findings(report_text, start=start)
+    findings = report_findings(report_text, start=start)
     occurred = ledger._ts(a.started)
     completed = datetime.fromtimestamp(a.report.stat().st_mtime, timezone.utc)  # 完成時間取報告檔的實際 mtime，不自填
     if occurred < ledger._ts(start["ts"]) or completed < occurred:
@@ -1320,7 +1348,7 @@ def from_log(a) -> dict:
             raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
         _drift_inventory(project, a.kind, sent)
     exposed += _exposed_in_text(led, _evidence_text(readable))
-    findings = parse_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start)
+    findings = report_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start)
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     cross_review = row.get("phase") == "cross_review"
     _mark_send_uncertain(a.run, a.dispatch_id)  # 所有驗證通過之後才動 authority

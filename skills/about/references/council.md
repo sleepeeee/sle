@@ -1,6 +1,8 @@
 # 審查臂操作手冊（派發版）：council.py 怎麼叫、結果怎麼收
 
-review、drift-hunt、muse、plan、ship 叫外部審查臂（codex／gemini／claude）時，**派發與收結果只讀本檔**；各技能只留一句指過來。分三檔，按需要讀：
+研究三關的派收依[研究派席](../../research-run/references/research-seats.md)。Trust 新研究沿用本檔的政策、資源、快照及硬停限制，跳過一般派發範本、網頁外掛欄位驗證及評分規則。
+
+一般審查臂按需讀取下列指引。
 
 - 本檔：派發卡、選難度與額度牆處置、exit code、網頁席位的派發與結果處置、降級補位階梯、派發閘門。
 - [council-triage.md](council-triage.md)：**exit 非 0、掛住、看不到進度才讀**——監看 live log、十條失敗分診表、環境覆寫與環境變數表、claude 臂席位規格／錢包／成本、Headroom、健康探針、唯讀席位實作細節、log 與 trace 位置。
@@ -81,7 +83,7 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 
 網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。Gemini Web 預設採政策 `fallback` 模式：只有 ChatGPT 橋接明確不可用、且 Gemini Web bridge probe ready 時才列入；CLI 額度與失敗不牽動 Web（另列 `cli_degraded`）；unknown 不當成 available 或 exhausted。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
-**席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
+**一般審查的席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
 **首次同意（程式強制）**：`consent.web_transfer` 不是 `allow`（沒問過是 `unasked`，拒絕是 `deny`）時，`dispatch-plan` 不排網頁席，`web_seat.py dispatch` 與補件（supplement）也都拒送（`policy_denied`）。要用網頁席：先問使用者「可以把審查內容送到網頁 GPT／Gemini 嗎」，同意才設 `consent.web_transfer=allow`。全域層的 `deny` 不能被專案層改成 `allow`。`consent.cli_fallback` 不是 `allow` 時，不得降級改派同源子代理（單臂失效、網頁席降級、全數耗盡都一樣）；`consent.paid_resources` 目前是技能層級的約定（程式未強制），付費動作前仍要照它問。
 
@@ -110,7 +112,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
 
-**Trust 原件路徑**。先依[回程判讀](policy.md#trust-回程判讀)核實，再看下表的機械狀態。原始回覆在 `.rsx/run/council/web/<派發編號>.json` 的 replies 或 reply_hashes 指向的檔案。對照同目錄原問題及封存附件。一般工程直接記原件與處置。研究回程未結清且能唯一核實時，用同席 `collect --cwd <專案> --dispatch-id <原編號> --confirm-reply <收件時的 reply_sha256>`。只對帳，不呼叫供應者或補送橋接確認。保留原解析狀態及失敗歷史。中斷可用同一原件重入。已結清的原文直接判讀，無須取得機械 COMPLETE。
+**Trust 原件路徑**。新研究直接讀 `collect` 回傳路徑的原話，依[回程判讀](policy.md#trust-回程判讀)核實。工程對照原問題及封存附件記原件與處置，再看下表。舊派發或收件有疑義才查[舊案與異常](council-web-ops.md#舊案與異常)。
 
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
@@ -140,8 +142,6 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
 
 確需補位的 `INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 capability flags 只記錄呼叫端聲明；正向聲明不證明能力可用，明確 `--no-subagent-available` 則優先停用該次 fallback 並回 `DECLARED_UNAVAILABLE`，不代表取得新鮮 host receipt。沒有新鮮 receipt 且未明確宣告 unavailable 時，照 `actions[]` 的 `HOST_TOOL_PROBE` 恢復（本鏈唯一正本）：①`sle_recovery.py execute` 持久化 intent；②host adapter 依 action 的 tool／host 探測，把同 run、action ID、host、capability、tool、status、`observed_at_epoch` 寫入 `recovery/<run-id>/receipts/<action-id>.json`；③`finish-host-action` 對帳；④`capability-observe --cwd <cwd> --run-id <同 id> --host <host> --probe-receipt <receipt>` 建立不超過 5 分鐘的 receipt；⑤重跑 `dispatch-plan`。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗標 probe budget exhausted、維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。補位仍要核對當前政策、席位義務、盲審與順序，保留硬停、指定席及重試上限；Guarded 研究另核准入、凍結與帳本。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
-
-**研究席位**按[研究派席順序](../../research-run/references/research-seats.md)核對。Web 席計入原下限，不另增席。
 
 Guarded 歷史帳的席位名與計數見 [ledger-ops](../../research-run/references/ledger-ops.md)，v2 操作見 [direct-seat-v2](../../research-run/references/direct-seat-v2.md)。
 

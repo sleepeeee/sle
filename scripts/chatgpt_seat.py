@@ -1123,6 +1123,9 @@ def _prep(a: argparse.Namespace) -> dict:
         warnings.append("sle_sha_push_unverified")  # 契約倉庫不是被審倉庫又沒給本機目錄，查不了
     if a.dispatch_id.endswith((".request", ".lock", ".tmp")):
         raise SeatError("dispatch_id 不可以 .request／.lock／.tmp 結尾（會和暫存檔名混淆）")
+    names = _web_core.research_names(a.dispatch_id)
+    if names is not None and (getattr(a, "continue_from", None) or not trace_enabled()):
+        raise SeatError("研究獨立席需要全新對話且可保留原件")
     tail = ""
     try:
         digests = _web_core.input_digests(a)  # 每個輸入只讀這一次：內文、宣告的附件雜湊、CAS 與 transport 都用同一份位元組
@@ -1131,11 +1134,19 @@ def _prep(a: argparse.Namespace) -> dict:
     if a.context_file:
         try:
             raw_ctx = Path(a.context_file).read_bytes()
-            tail += "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + raw_ctx.decode("utf-8-sig")
+            tail = raw_ctx.decode("utf-8-sig")
+            if names is None:
+                tail = "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + tail
         except (OSError, UnicodeDecodeError) as exc:  # 打錯檔名是呼叫端的錯，不是席位故障，不該拖去降級
             raise SeatError(f"讀不到參數檔 {a.context_file}：{exc}")
         digests[str(Path(a.context_file).resolve())] = hashlib.sha256(raw_ctx).hexdigest()
     attach = _attachments(a)
+    if names is not None:
+        if a.inventory_file and a.inventory_inline:
+            raise SeatError("研究漂移清單須使用封存附件")
+        return {"req": req, "repo": repo, "warnings": warnings,
+                "body": _web_core.research_prompt(a, tail), "names": names,
+                "attach": list(dict.fromkeys(attach)), "input_digests": digests}
     if attach:
         req["attachments"] = [{"name": Path(f).name, "sha256": digests.get(f) or hashlib.sha256(Path(f).read_bytes()).hexdigest()}
                               for f in attach[1:]]
@@ -1312,7 +1323,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
           "transport_evidence_objects": transport_objects}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
-    st["transport_evidence_objects"] = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web")
+    st["transport_evidence_objects"] = _web_core.capture_transport(
+        a.dispatch_id, body, input_digests, "chatgpt-web", names=prep.get("names"))
     if xst is None:
         create_state_exclusive(cwd, st)  # 排他＋完整內容一次落地：輸家不會碰到贏家的任何檔案，也不會留下空 state
     msg.parent.mkdir(parents=True, exist_ok=True)
@@ -1345,7 +1357,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/request", str(msg))
     if staged:  # bridge 只讀 CAS 落出的唯讀副本
         attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
-    res = _clean(_transport_call([*head, "--message", message, *attach, "--mention", PLUGIN, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
+    mention = [] if _web_core.native_research(st) else ["--mention", PLUGIN]
+    res = _clean(_transport_call([*head, "--message", message, *attach, *mention, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
     if not _web_core.verify_staged(staged, st["transport_evidence_objects"]):
         st["transport_integrity_failed"] = True
         _web_core.flag_research_integrity(a.dispatch_id)
@@ -1448,6 +1461,13 @@ def replay(st: dict) -> tuple[dict, int]:
     需要橋接重讀時走冷卻與 TRANSIENT 處理：冷卻或暫時性錯誤回 PENDING＋retry_at，只有確定性的內容不符才 RESULT_LOST。"""
     fin, rep = _last_fin(st), (st["replies"][-1] if st["replies"] else None)
     resp, did = None, st["request"]["dispatch_id"]
+    if _web_core.native_research(st) and fin["outcome"] == "OK_PARTIAL":
+        try:
+            path, _ = _web_core._reply_original(Path(st["research_run"]).parents[2], did, rep, rep["sha256"])
+            if str(path) != fin["extra"]["report"]:
+                raise ValueError("原件不符")
+        except (KeyError, ValueError, OSError, TypeError):
+            return {"outcome": "RESULT_LOST", "dispatch_id": did, "reason": "原件無法核對，查原對話勿重送"}, 3
     if fin["status"] == "ok" and rep:
         text = ""
         if rep.get("saved") and Path(rep["saved"]).is_file():
@@ -1478,6 +1498,24 @@ def replay(st: dict) -> tuple[dict, int]:
     out = make_out(st, resp, fin)
     out["recovered"] = True
     return out, fin["code"]
+
+
+def _receive_research(cwd, st, trace=""):
+    rep = st["replies"][-1]
+    rid = rep["reply_id"]
+    try:
+        if not rep.get("native_conversation") or rep["native_conversation"] != st.get("conv_url"):
+            raise ValueError("請核對原對話的發話者與時序")
+        original = _web_core.receive_original(cwd, st, rep["sha256"])
+    except (OSError, ValueError) as exc:
+        return {"outcome": "PENDING", "dispatch_id": st["request"]["dispatch_id"],
+                "reason": str(exc), "reply_file": rep["saved"]}, 0
+    st["collected"].append(rid)
+    out, code = finish(cwd, st, "OK_PARTIAL", 0, "ok_partial", reason="trust_original_received",
+                       trace=trace, ack=(rid, []), extra=original)
+    if not _settle(cwd, st):
+        out["ack_pending"] = True
+    return out, code
 
 
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
@@ -1512,6 +1550,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if st.get("finished") and st.get("final"):
             return _replay(cwd, st)
     fin = st.get("finished")
+    if not fin and _web_core.native_research(st) and st.get("replies"):
+        return _receive_research(cwd, st)
     cf = st.get("cross_final")
     retry_cross = bool(fin and a.retry and st.get("last_final") == "cross" and cf and cf["status"] == "unavailable"
                        and str(cf["reason"]).startswith(("bridge_", "timeout")))
@@ -1608,6 +1648,16 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     ack = (rid, [h["id"] for h in humans] + mine)
     text = res.get("reply_text")
     text = text if isinstance(text, str) else ""
+    if _web_core.native_research(st):
+        # 僅承認新對話內由橋接證實完成的模型回覆，無法歸屬時保留原件供對帳。
+        trace = persist_reply(cwd, st, rid, text, None)
+        rep = st["replies"][-1]
+        if (st.get("send_message_id") and st["send_message_id"] != rid and not late
+                and res.get("fresh") is True and res.get("human_turns") == []
+                and st.get("conv_url") and res.get("conv_url") == st["conv_url"]):
+            rep["native_conversation"] = st["conv_url"]
+        save_state(cwd, st)
+        return _receive_research(cwd, st, trace)
     exp = dict(req, phase=st["expected_phase"])
     supplemental = [{"name": Path(path).name, "sha256": digest}
                     for sup in st["supplements"] for path, digest in sup.get("input_digests", {}).items()]

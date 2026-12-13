@@ -8,6 +8,8 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
 回答「改了 X，還有誰會跟著過時？」可獨立使用，也由 `/sle:plan`、`/sle:ship` 呼叫。
 
+Trust 新研究三關依[研究派席](../research-run/references/research-seats.md)。沿用當輪完整盲審清單，請各席查連帶影響、漏項及未掃範圍，主代理逐一核實。略過下方一般範本、派發指令與回覆格式。
+
 ## 原則
 
 1. **只看不動。** 只列出漂移，不改任何檔案（包含 `Reviewed` 欄）。

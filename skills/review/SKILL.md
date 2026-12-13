@@ -8,6 +8,8 @@ argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--pro
 
 請主代理以外的獨立 AI（照使用者配置，至少一席）各自專門挑這次變更的毛病，有嚴重疑慮就擋住。自己的作業自己批看不到盲點，所以要外人；外人的立場是動搖信心，不是替變更背書。
 
+Trust 新研究三關依[研究派席](../research-run/references/research-seats.md)。請獨立席挑戰主張、實讀證據並指出反例。由主代理依原文判斷是否同意，跳過下方工程評分、派發範本與固定回傳區塊。
+
 ## 中心思想
 
 1. **不自審**：審查臂必須是主代理以外的獨立來源，至少一席。派幾席、派誰照 `dispatch-plan` 的計畫（使用者配置了幾個異質席位就派幾個，不另外湊數）；`subagent-only`＝使用者沒有任何異質席位，此時派一個同源獨立子代理並標「同源、非異質」。研究每關席數另看原任務鎖定值，詳見[研究派席](../research-run/references/research-seats.md)。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫（`council.py` 本身沒有 `--arm both`）。

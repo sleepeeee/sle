@@ -4,33 +4,33 @@
 
 ## 席數與順序
 
-N 取原鎖 `research.min_seats`（1–3，預設 2），既有帳取實際鎖定的更高要求，舊帳未標為 2。各關每個必做動作均要 N 個合格獨立 context。需要多樣性時優先不同家族。同源獨立席可依政策補足，照實列每席家族、模型、同源或異質；不以降級降低 N 或替掉具名必備席。
+N 取原鎖 `research.min_seats`（1–3，預設 2），既有帳取實際鎖定的更高要求，舊帳未標為 2。各關每個必做動作均要 N 個合格獨立 context。需要多樣性時優先不同家族。同源獨立席可依政策補足，照實說明每席模型、家族及同源或異質情形；不以降級降低 N 或替掉具名必備席。
 
-派發由主代理執行，席位不得再派席。共用 `sle_policy.research_order` 與 [Council](../../about/references/council.md) 的模型、額度、難度和降級規則。Web 依 `dispatch-plan` 獨立處理。非 Web 依序如下。
+派發由主代理執行，席位不得再派席。共用 `sle_policy.research_order` 與 [Council](../../about/references/council.md) 的模型、額度、難度和降級規則。Web 依 `dispatch-plan` 獨立處理，合格席計入 N。非 Web 依序如下。
 
 1. 用有效政策允許且可派的其他 CLI，排除主持者自己的臂。AGY 主持時排除 `gemini`，該名稱是後端識別，不啟用已退役的 Gemini CLI 宿主。無非推論探測的來源按政策以派發查明。未知不等於耗盡，已撞額度牆不原樣重跑。
 2. 依政策用宿主全新獨立子代理補足。禁止繼承對話或使用已注入研究背景的工作代理。宿主提供的識別與模型標為宿主回報，不能宣稱服務端證明。
 3. 只有缺席、允許故障補位、優先來源已用完或確實不可派、宿主具有效不可用證據，而且 `school-agent` 仍在 `council.fallback.custom_backends`，才可用學校席。能力未知按 Council 的 `HOST_TOOL_PROBE` 核實。介面 `cc-sh` 的模型家族記 `edu-main`。
 
-## Trust 工具入口
+## 派發
 
-確認核准的新任務確實採 Trust 才用 `sle_policy.py lock --cwd <專案根> --run-id <任務識別> --host <codex|claude|agy> --set governance.mode=trust`。既有活動任務不可用此指令改模式。續批若需要另鎖，使用新批識別及 `--task-id <首次鎖識別>`，保留首次時間及政策。多題的 `--unit` 用原定命題識別。改寫或換輪仍用原識別，不能用新名稱卸除 Guarded 義務。工具能核對原識別與共用外送鎖，無法判定不同識別是否為同一科學問題。恢復用原識別及 `--reuse`，核對原鎖與在途狀態。另鎖時，由原主持者停送、對帳並和接手者核對同一份工作紀錄後，執行 `direct_seat.py handoff --run <原目錄> --to-run <新目錄> --work-log <原件> --sha256 <雙方已核對摘要>`。成功才交接，前任失去送件權。此步驗證共用紀錄版本，不證明人的身分或授權。
+- 用支援原模式的 `direct_seat.py`。Guarded v2 依[起帳、派發與登記規則](direct-seat-v2.md)。入口不相容只停受影響的送件，不能改走一般 CLI 充作正式席。
+- 派發、重試、補件均依[治理與接續](../../about/references/policy.md#治理與接續)核實現行主持權、授權、資源及硬停。共用操作鎖按原任務、批次、命題、關、輪、動作和席位比對未決操作。不同獨立席可讀同一份材料，換編號或改內容不能重送同一席。
+- 第一關 muse 給同版中立問題與限制。各席只讀履行本關所需的規則與核准的原始證據，封存後按同版派送，保留實際送件與回覆。排除其他席的報告、摘要及誘導答案，漂移席共用 `inventory` 產生的同版盲審清單，檔名也不能洩題。Scout、prior-art、lit-scout、falsifier、knowledge 只提供線索。
 
-`direct_seat.py` 使用 `--cwd <專案根> --run <專案根>/.rsx/run/<本批鎖識別>`。按本關傳 `--profile`、`--stage design|conclusion|close`、`--kind muse|review|drift` 和 `--evidence`。派發用封存前的 `--prompt-file`，`--round` 取原命題的實際輪號。
+## Trust 研究
 
-- CLI 或學校代理用 `run`。宿主用 `preflight` 的封存內容派獨立子代理，再以相同 `--dispatch-id`、實際身分與原報告交 `from-host-agent`。
-- Web 用 `web-dispatch`，向原席收回後核對 `from-log` 的派發與證據。漂移席以 `inventory` 取同版清單。
-- 回程為原件，主代理核對科學資格。不需用 Guarded 的起帳、登記、凍結及後繼命令。
+用自然語言問研究問題，例如「哪項觀測能排除另一個解釋？現有數據夠嗎？」不要指定欄位、字數、分數、裁決詞或要求回填識別碼。工具保存來源與原件，席位只看問題和必要材料。
 
-## 派發與回程
+確認核准的新任務確實採 Trust 才用 `sle_policy.py lock --cwd <專案根> --run-id <任務識別> --host <codex|claude|agy> --set governance.mode=trust`。`direct_seat.py` 使用 `--cwd <專案根> --run <專案根>/.rsx/run/<本批鎖識別>`。按本關傳 `--profile`、`--stage design|conclusion|close`、`--kind muse|review|drift` 和 `--evidence`。派發用封存前的 `--prompt-file`，`--round` 取原命題的實際輪號。多題用原 `--unit`，證據須能識別命題。改寫、換檔或換輪不重置預算，科學上是否同題由主代理核對。
 
-- 同題沿用原 `--unit`，證據含可識別該題的原件。只改檔名、順序或命題代號不能另起預算。機械比對無法判定改寫或增減檔案後的科學等價，仍須核對原命題。
-- 同宿主有多個獨立席時，各席於 `preflight` 和 `from-host-agent` 用同一個 `--seat-index`（1 至原訂席數，預設 1）。只在即將呼叫宿主時預檢，成功即保留該席送出權。中斷時不以換序號補送同一席，序號不能證明獨立性。
-- 僅用已安裝且支援該模式的 `direct_seat.py` 和原生派送入口。Guarded v2 另受 [起帳清單與登記規則](direct-seat-v2.md) 限制。入口不相容時保留工作，停止受影響的送件，不另走一般 CLI 充作正式席。
-- 第一關 muse 給相同版本的中立問題與限制。各席給足履行本關所需的規則與原始證據，排除其他席的報告、摘要及誘導答案。漂移席共用本輪機械清單。輸入封存後用同一版本送審，保存實際送出與回覆原件。Scout、prior-art、lit-scout、falsifier、knowledge 提供線索，不計席。
-- 新派、重試及補件先核實政策鎖與當前許可、資源及硬停。舊環境與單次設定不抵消後續撤權。僅當前有效主持者在共用操作鎖內認領，按原任務、批次、命題、階段、輪次、動作和席位義務比對未決操作。改編號或內容不能重送；不同獨立席不因相同輸入而合併。明確未送且政策允許才可原樣重試。已結清但失效的席位按原政策另派，連同前次操作與剩餘預算記錄。
-- 中斷先依派發 ID 查原服務與回程，CLI 用 `wait_council.py --status-only`，Web 用原席 `status`／`collect`。未決、送達未知或主持權不明先對帳，不退額度、不重送、不宣告關閉。先收取已送回程再判資格。已確認不再有在途操作且經授權放棄無法核實的送件時，用 `check_goal_ledger.py abandon-effect --run <原批目錄> --dispatch-id <原編號> --actor <操作者> --reason <依據>`，補件另帶 `--effect-id`。這只標記原操作永不重送、不採計、不退額度，不放行缺席的研究。獨立工作可另續。
-- 以回程完成時核對授權、撤銷、資源效期（含 `expires_at`、`fresh_until`），核實來源、模型、context、原件雜湊、題目版本、時序及 verdict。已送後才撤權、撤權後才完成的回程保存但不得計席。先前合法完成者不因等待、現況改變而改判。不同版本只沿用未受影響部分，改動處另審並沿用預算。
-- 同 context、同報告、重複派發、非盲審、來源不符、無效或未核實回覆均不得湊席。有阻擋發現不放行。每席依原文逐項採納或以證據否決，照實記錄實際使用的補位。
+- CLI 或學校席用 `run`，直接讀原話。
+- 宿主即將派席才做 `preflight`，只把 `reviewer_prompt` 內容交給全新獨立子代理。主代理對照宿主實際派件與回程事件核實發話者、時序和原文，以同一 `--dispatch-id`、實際身分及原報告用 `from-host-agent` 保存對帳。手填模型、檔名或修改時間不能證明來源。多席的 `--seat-index` 各自沿用預檢序號（1 至原訂席數，預設 1），預檢成功即保留送出權，不能換序號補送或據此認定獨立。
+- Web 依 [Council](../../about/references/council.md) 核實分享許可與快照，經 `web-dispatch` 派送，漂移附 `--inventory-file`。用 `web_seat.py <席位> collect --cwd <專案根> --dispatch-id <原編號>` 取得原件路徑，直接讀取。收尾前查 `status` 確認沒有未決操作。
 
-Trust 依[回程判讀](../../about/references/policy.md#trust-回程判讀)採用各席原件，在既有工作紀錄引用授權、使用席次、各席原件與處置、未決操作及下一步，毋須建立平行帳本。Guarded 的機械計席與資格失效仍照原規則。
+## 回程與資格
+
+- 依完成當時的授權、撤銷及資源效期（含 `expires_at`、`fresh_until`）核對來源、模型、獨立對話、原件雜湊、版本與時序。撤權後完成者存原件但不計席，合法完成後撤權不追溯取消。不同版本只沿用未受影響部分，改動處用剩餘預算另審。
+- 同一對話、同一報告、重複派發、非盲審、來源不符、無效或未核實的回覆不得湊席。Trust 依[回程判讀](../../about/references/policy.md#trust-回程判讀)核對實讀與意見。Guarded 依原契約驗證裁決、登記及判定失效。逐項採納或以證據否決，交代補位來源，未解阻擋項不得放行。
+
+中斷或交接才讀[研究席位恢復](seat-recovery.md)。未決或送達不明只查原派發，不重送。

@@ -15,6 +15,10 @@ import web_seat_core as web
 
 @pytest.fixture
 def research(tmp_path, monkeypatch):
+    def no_parse(*args, **kwargs):
+        pytest.fail("Trust 不應解析回覆或檢查未完成宣告")
+    monkeypatch.setattr(seat, "_incomplete", no_parse)
+    monkeypatch.setattr(ledger, "parse_report_findings", no_parse)
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(tmp_path / "global.json"))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
     run = tmp_path / ".rsx/run/topic"
@@ -47,6 +51,9 @@ def test_three_stages_without_mechanical_qualification(research):
                     "--prompt-file", str(cwd / "prompt"), "--dispatch-id", did, "--evidence", *inputs]
             item = seat.preflight(parse(["preflight", *args]))
             assert item["reservation"]["state"] == "send_uncertain"
+            assert item["reviewer_prompt"].startswith("prompt\n")
+            assert all(path in item["reviewer_prompt"] for path in item["transport_evidence"])
+            assert "findings" not in item["reviewer_prompt"]
             assert not (run / "ledger.jsonl").exists()
             report = cwd / (did + ".md")
             start = datetime.now(timezone.utc).isoformat()
@@ -54,22 +61,75 @@ def test_three_stages_without_mechanical_qualification(research):
             answer = parse(["from-host-agent", *args, "--report", str(report), "--agent-type", "verifier",
                             "--model", "test-model", "--agent-id", did, "--started", start])
             out = seat.from_host_agent(answer)
-            assert out["governance"] == "trust" and "record-seat" not in out["next"]
+            assert out["governance"] == "trust" and out["status"] == "finished_unrecorded"
+            assert "記下" not in out["next"] and "record-seat" not in out["next"]
             artifact = json.loads(Path(out["artifact"]).read_bytes())
-            if i:
-                assert artifact["unresolved_blocking_findings"] is None
+            assert artifact["unresolved_blocking_findings"] is None
+            assert artifact["notes"]["findings_basis"] == "not-parsed"
             assert "causation_ids" not in artifact and artifact["authorization"]["status"] == "requires_review"
             with pytest.raises(SystemExit, match="reservation"):
                 seat.from_host_agent(answer)
     with ledger._ledger_lock(run) as state:
         assert len(state["reservations"]) == 10
         for did, row in state["reservations"].items():
-            assert row["state"] == ("finished_unrecorded" if did.endswith("-1") else "recorded")
+            assert row["state"] == "finished_unrecorded"
             assert "ledger_sha256" not in row
     assert not (run / "ledger.jsonl").exists()
     report.write_text("已改", encoding="utf-8")
     with pytest.raises(SystemExit, match="改變"):
         seat.inventory(parse(["inventory", *scope]))
+
+
+def test_host_prompt_version_and_duplicate_names(research):
+    cwd = research.parents[2]
+    parse = seat._parser().parse_args
+    inputs = []
+    for name in ("甲", "乙"):
+        path = cwd / name / "證據 1.md"
+        path.parent.mkdir()
+        path.write_text(name, encoding="utf-8")
+        inputs.append(str(path))
+    args = ["--cwd", str(cwd), "--run", str(research), "--profile", "codex-subagent", "--kind", "review",
+            "--dispatch-id", "host-duplicate", "--prompt-file", str(cwd / "prompt"), "--evidence", *inputs]
+    result = seat.preflight(parse(["preflight", *args]))
+    prompt = result["reviewer_prompt"]
+    for i, path in enumerate(result["transport_evidence"], 1):
+        assert f"{i}. 證據 1.md → {path}" in prompt and inputs[i - 1] not in prompt
+        assert Path(path).is_absolute() and Path(path).read_bytes() == Path(inputs[i - 1]).read_bytes()
+    (cwd / "prompt").write_text("不同題目", encoding="utf-8")
+    answer = parse(["from-host-agent", *args, "--report", str(cwd / "evidence"), "--agent-type", "verifier",
+                    "--model", "test-model", "--agent-id", "a", "--started", datetime.now(timezone.utc).isoformat()])
+    with pytest.raises(SystemExit, match="題目版本"):
+        seat.from_host_agent(answer)
+
+
+def test_school_preserves_partial_coverage(research, monkeypatch):
+    import time
+    cwd = research.parents[2]
+    run = research.parent / "school"
+    run.mkdir()
+    (cwd / "global.json").write_text(json.dumps({"consent": {"cli_fallback": "allow"},
+        "council": {"fallback": {"custom_backends": ["school-agent"]}}}), encoding="utf-8")
+    policy.lock(cwd, run.name, ["governance.mode=trust", "council.seats.claude.enabled=false",
+                                "council.seats.gemini.enabled=false"], host="codex")
+    monkeypatch.setattr(policy, "read_capability_receipt", lambda *a: {
+        "schema": "sle-runtime-capability/v1", "registry_version": 1, "run_id": run.name, "host": "codex",
+        "capability": "subagent", "source": "host-adapter-receipt", "status": "unavailable",
+        "tool": policy.RUNTIME_CAPABILITIES["subagent"]["codex"]["tool"],
+        "probe_action_id": "a" * 64, "probe_receipt_sha256": "b" * 64,
+        "observed_at_epoch": time.time() - 1, "expires_at_epoch": time.time() + 10})
+    reply = "incomplete-verification：只讀到第一張圖，有反例。"
+
+    def school(prompt, timeout_s, project):
+        assert "1. evidence → " in prompt and "findings" not in prompt
+        return {"terminal_reason": "completed", "session_id": "school-seat",
+                "modelUsage": {"edu-main": {}}, "result": reply}
+
+    result = seat.run(seat._parser().parse_args(["run", "--cwd", str(cwd), "--run", str(run),
+        "--profile", "school-agent", "--kind", "review", "--prompt-file", str(cwd / "prompt"),
+        "--evidence", str(cwd / "evidence")]), agent=school)
+    assert result["status"] == "finished_unrecorded" and Path(result["report"]).read_bytes() == reply.encode()
+    assert json.loads(Path(result["artifact"]).read_bytes())["unresolved_blocking_findings"] is None
 
 
 def test_task_handoff_reuses_authority_and_rejects_old_host(research):
@@ -146,6 +206,8 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     def fake_cli(argv, **kw):
         assert Path(argv[1]).name == "council.py" and argv[argv.index("--arm") + 1] == "claude"
         body = Path(argv[argv.index("--prompt-file") + 1]).read_bytes()
+        assert "1. evidence → " in body.decode() and "findings" not in body.decode()
+        assert argv[argv.index("--policy-run-id") + 1] == run.name
         did = kw["env"]["SLE_RESEARCH_DISPATCH_ID"]
         calls.append(did)
         reply = '判準未涵蓋零值，不予通過。'
@@ -168,6 +230,11 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     native = json.loads((run.parent / "council/log.claude-cli.jsonl").read_bytes())
     assert (native["status"], native["exit"], native["outcome"]) == (status, code, "OK_PARTIAL")
     assert (item["cli_receipt"]["status"], item["cli_receipt"]["exit"]) == (status, code)
+    assert research_cli.problem(item["cli_receipt"], item, "claude") is None
+    context = item["evidence_objects"][-1]
+    assert research_cli.rejected_returns(run, "design", "muse", item["evidence_manifest"], context["research_round"]) == {}
+    context.pop("research_prompt")
+    assert research_cli.problem(item["cli_receipt"], item, "claude")
     with ledger._ledger_lock(run) as authority:
         assert authority["reservations"][calls[0]]["state"] == "finished_unrecorded"
     assert not (run / "ledger.jsonl").exists()
@@ -311,10 +378,11 @@ def test_closure_uses_generation_not_caller_round():
 def test_format_is_not_a_decision():
     for raw in ("有反例，請退回。", '{"findings":[{"severity":"?"}]}', "incomplete-verification"):
         with pytest.raises(SystemExit):
-            seat.parse_findings(raw, start={"governance": "guarded"})
-        assert seat.parse_findings(raw, start={"governance": "trust"}) is None
+            seat.report_findings(raw, start={"governance": "guarded"})
+        assert seat.report_findings(raw, start={"governance": "trust"}) is None
+    assert seat.report_findings('{"findings":[]}', start={"governance": "trust"}) is None
     with pytest.raises(SystemExit):
-        seat.parse_findings("   ", start={"governance": "trust"})
+        seat.report_findings("   ", start={"governance": "trust"})
 
 def test_trust_arm_threshold(tmp_path, monkeypatch):
     import sys
@@ -322,15 +390,22 @@ def test_trust_arm_threshold(tmp_path, monkeypatch):
     import council_arms as arms
     prompt = tmp_path / "scope.md"
     prompt.write_text("請讀指定檔案。", encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_GLOBAL", str(tmp_path / "global.json"))
+    monkeypatch.delenv("SLE_POLICY_SET", raising=False)
     monkeypatch.setattr(policy, "check_cli_dispatch", lambda *a, **k: None)
     monkeypatch.setattr(policy, "check_round_budget", lambda *a, **k: None)
     monkeypatch.setattr(arms, "announce_dispatch", lambda *a, **k: None)
+    monkeypatch.setattr(arms, "DISPATCH", {})
     monkeypatch.setattr(arms, "MIN_VERDICT_CHARS", arms.DEFAULT_MIN_CHARS)
     monkeypatch.setattr(council, "run_arm", lambda *a, **k: 0)
     for mode, extra, expected in [("trust", [], 0), ("trust", ["--min-chars", "8"], 8), ("guarded", [], 50)]:
-        monkeypatch.setattr(arms, "POLICY_RESULT", policy.resolve(tmp_path, sets=["governance.mode=" + mode]))
+        if not policy.lock_path(tmp_path, mode).exists():
+            policy.lock(tmp_path, mode, ["governance.mode=" + mode], host="codex")
+        monkeypatch.setenv("SLE_POLICY_RUN_ID", mode)
+        monkeypatch.setenv("SLE_RESEARCH_DISPATCH_ID", "research-" + mode)
+        monkeypatch.setattr(arms, "POLICY_RESULT", None)
         monkeypatch.setattr(sys, "argv", ["council.py", "--arm", "gemini", "--command", "review",
-                            "--policy-host", "codex", "--cwd", str(tmp_path), "--prompt-file", str(prompt),
+                            "--policy-host", "codex", "--policy-run-id", mode, "--cwd", str(tmp_path), "--prompt-file", str(prompt),
                             "--scan-root", str(tmp_path), "--tier", "normal", *extra])
         assert council.main() == 0
         assert arms.MIN_VERDICT_CHARS == expected
