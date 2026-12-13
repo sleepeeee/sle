@@ -23,7 +23,7 @@ outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPU
 讀取節流：橋接設定（一個帳號）共用一份冷卻檔 ~/.chatgpt-consult/sle-cooldown.chatgpt.json（SLE_WEB_COOLDOWN_DIR 可覆寫）。
 會呼叫橋接的操作（collect 的 read、supplement／dispatch 的 send、需橋接的 replay）先過冷卻：冷卻中 collect／replay 回
 PENDING＋retry_at，supplement／dispatch 回 RETRY_LATER（未送出）；暫時性錯誤（429／5xx／逾時）以帶 jitter 的指數退避延長冷卻。
-退出碼：0＝COMPLETE／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝席位沒給出可用結果（INCOMPLETE／INVALID／UNAVAILABLE／ENV_ERROR，需降級）或需稍後重跑
+退出碼：0＝COMPLETE／RECEIVED／NEED_FORMAT／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝機械驗證未完成（INCOMPLETE／INVALID／UNAVAILABLE／ENV_ERROR，Trust 先查原件）或需稍後重跑
 （RETRY_LATER、BUSY、ACK_PENDING：重跑即可，不是降級）；4＝呼叫端參數或前置條件錯誤（ERROR，不是席位故障，不降級）。
 COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:review 的三值規則與呼叫方決定。
 
@@ -782,6 +782,7 @@ def persist_reply(cwd: Path, st: dict, rid: str, text: str, resp: dict | None) -
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8", errors="replace")
         rec["saved"] = str(p)
+    _web_core.capture_authorization(st, rec, "chatgpt-web", now())
     st["replies"].append(rec)
     return write_trace(cwd, st, text, resp) if trace_enabled() else ""
 
@@ -1483,6 +1484,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
     recovery_action_id = getattr(a, "recovery_action_id", None)
+    if (digest := getattr(a, "confirm_reply", None)) is not None:
+        if not digest or any(getattr(a, k, False) for k in ("retry", "give_up", "replay", "ack_human", "recovery_action_id")):
+            raise ValueError("確認原件只做本機對帳，不能合併其他操作")
+        result = _web_core.confirm_trust_reply(cwd, st, digest)
+        if not st.get("finished"):
+            finish(cwd, st, "INCOMPLETE", 3, "weak", reason="trust_original_received")
+        return result, 0
     if _web_core.research_abandoned(st):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0
     if st.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
@@ -1671,7 +1679,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         st["replies"][-1].update(attributable=False, unqualified=",".join(problems) or "unattributable_reply")
         st["collected"].append(rid)
         save_state(cwd, st)
-        return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"unattributable_reply:{st['replies'][-1]['unqualified']}"}, 0
+        return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reply_file": st["replies"][-1]["saved"],
+                "reply_sha256": st["replies"][-1]["sha256"], "reason": f"unattributable_reply:{st['replies'][-1]['unqualified']}"}, 0
     if pend and resp is not None and resp.get("supplement_id") == pend["supplement_id"] and st.get("research_run"):
         # 回顯該補證 ID 的回程＝該補證 attempt 的 receipt；先結 authority 再推進 owner，寫不成就整輪留待（回覆仍在對話裡，下次重讀）
         sup = next((x for x in reversed(st["supplements"]) if x.get("supplement_id") == pend["supplement_id"]), None)
@@ -4574,6 +4583,7 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--ack-human", action="store_true")
     c.add_argument("--retry", action="store_true", help="橋接暫時性故障（unavailable）後重新嘗試收回")
     c.add_argument("--replay", action="store_true", help="結論已落地但上次沒送到你手上（輸出前被中斷）：重播")
+    c.add_argument("--confirm-reply", metavar="SHA256", help="Trust 主持者核實回覆後，僅在本機結清送達")
     c.add_argument("--give-up", action="store_true", help="不再等：把這次派發終結成 INCOMPLETE（走降級）")
     c.add_argument("--recovery-action-id")
     c.add_argument("--recovery-action-payload-digest")

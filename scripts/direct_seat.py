@@ -6,8 +6,7 @@ r"""direct_seat.py — 產生「研究帳本可計入的 direct seat」憑據（
 - `from-log` 只轉換 Council log 內「status=ok、outcome=COMPLETE」的來源列，並核對：來源列的 source 與登記表一致、
   發生在本 run 開始之後、報告原文的 sha256 出現在該派發的 state 檔裡、不是接續對話（接續＝看過前輪，不算盲審）、
   回程 JSON 內的 finding 嚴重度（有 Blocking／Critical／Major 即寫入 unresolved_blocking_findings，gate 會擋）。
-- `run` 真的跑一次獨立進程的子代理，prompt 強制要求報告尾端附結構化 findings JSON；finding 一律從報告本身解析，
-  沒有 JSON、未知 severity、實際模型不在 profile 允許清單都整個拒絕（還沒寫任何檔）。沒有任何旗標可宣告「沒有 finding」。
+- Guarded 機械計席要求結構化 findings。Trust 保留原文由主持者核實，解析失敗不填零。兩者都要核對來源與允許的模型。
 - `admit` 依登記表與非推論探測產生 admission；探測不過的 profile 不寫進合格清單。
 - gate（check_goal_ledger v2）另外要求每席的 (source, model_family) 在 admission 的合格清單內。
 這個腳本與 gate 仍在同一個本機信任域：它防的是錯配與誤用，不防同一 OS 帳號的惡意程序（威脅模型見 policy.md）。
@@ -130,8 +129,9 @@ def _start(a) -> tuple[Path, list, dict]:
         ctx = ledger.trust_context(a.run)
         prior = []
         with ledger._ledger_lock(a.run, allow_closing=True) as authority:
-            for reservation in authority["reservations"].values():
+            for did, reservation in authority["reservations"].items():
                 if not reservation.get("artifact"):
+                    prior.extend(web_seat_core.prior_web_reports(project, did, reservation.get("receipt_sha256")))
                     continue
                 path = project / ".rsx/run/council/direct-seat" / Path(reservation["artifact"]).name
                 raw = path.read_bytes()
@@ -635,11 +635,17 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
 
 
-def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None) -> list:
-    """產生端用：gate 的解析器（唯一一份），解析不了就拒絕（SystemExit）。`recorded`＝Web provider 記下的正式回程物件。"""
+def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None, *, start=None) -> list | None:
+    """Trust 只擷取線索。None 表示須讀原文，絕不當作零發現。"""
+    if not text.strip():
+        raise SystemExit("回程沒有報告內容")
     try:
+        if _incomplete(text):
+            raise ValueError("報告宣告驗證不完整（incomplete-verification），不能當成合格席位")
         return ledger.parse_report_findings(text, dispatch_id, recorded)
     except ValueError as e:
+        if (start or {}).get("governance") == "trust":
+            return None
         raise SystemExit(str(e))
 
 
@@ -699,7 +705,7 @@ def _web_authorization(row: dict, start: dict, profile_name: str, kind: str, com
 
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
                     dispatch_id: str, reply_id: str, source_event_id: str, occurred: datetime, completed: datetime, report: Path,
-                    manifest: dict, exposed: list, blind: bool, findings: list, authorization: dict, resource: dict,
+                    manifest: dict, exposed: list, blind: bool, findings: list | None, authorization: dict, resource: dict,
                     notes: dict, report_sha256: str | None = None, formal_return: dict | None = None) -> dict:
     seat_dir = project / ".rsx" / "run" / "council" / "direct-seat"
     seat_dir.mkdir(parents=True, exist_ok=True)
@@ -730,7 +736,7 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         "round_policy_digest": hashlib.sha256(f"{start['policy_digest']}:{a.stage}:{a.kind}".encode()).hexdigest(),
         "authorization": authorization, "resource_observation": resource,
         "blind": blind and not exposed, "prior_seat_exposure": bool(exposed),
-        "unresolved_blocking_findings": _blocking(findings),
+        "unresolved_blocking_findings": _blocking(findings) if findings is not None else None,
         **({"cli_receipt": a.cli_receipt} if hasattr(a, "cli_receipt") else {}),
         "notes": {**notes, "exposed_reports": exposed},
         **({"formal_return": formal_return} if formal_return is not None else {}),  # Web: the return the provider accepted, recorded at collect
@@ -751,13 +757,14 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         raise SystemExit(f"既有席位憑據無法核對：{path}")
     if authorization["status"] != "ok":
         if reservation["state"] != "recorded":
-            ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=digest)
+            ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=digest,
+                                   artifact=path if trust else None)
         return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
                 "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
     if trust:
         ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="recorded", receipt_sha256=digest, artifact=path)
         return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
-                "governance": "trust", "next": "核對原始回程、獨立性、當時許可及證據，將處置寫入工作紀錄；收回不代表科研通過"}
+                "governance": "trust", "next": "讀原文，依政策核對來源、獨立性、當時許可、實讀範圍與意見，記下採用或補位理由。收件不等於通過"}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -860,7 +867,14 @@ FINDINGS_INSTRUCTION_DRIFT = (
     '{"findings": [{"id": "D1", "type": "contract", "scope": "current-change", "title": "…", "verification": "真：證據"}]}；沒有發現就給空陣列。'
     "有明確的檔案就加 file 欄位（檔名或路徑）；Drift Hunt 的 finding 沒有 severity，用 scope（只能是 current-change、unrelated、unknown 其中之一）；"
     "current-change 且查證不是「假：…」的視為會阻擋放行；unrelated、unknown（依主規格不阻擋）與查證寫「假：理由」的不擋。沒有這個區塊的報告會被拒收。")
-_ALL_INSTRUCTIONS = FINDINGS_INSTRUCTION + FINDINGS_INSTRUCTION_DRIFT
+TRUST_INSTRUCTION = "\n\n請明示實讀範圍、證據、判斷、問題及限制。可用自然語言，未完成的部分請註明。"
+_ALL_INSTRUCTIONS = FINDINGS_INSTRUCTION + FINDINGS_INSTRUCTION_DRIFT + TRUST_INSTRUCTION
+
+
+def report_instruction(start, kind):
+    if start.get("governance") == "trust":
+        return TRUST_INSTRUCTION
+    return FINDINGS_INSTRUCTION_DRIFT if kind == "drift" else FINDINGS_INSTRUCTION
 
 
 def run(a, agent=_run_agent) -> dict:
@@ -872,7 +886,7 @@ def run(a, agent=_run_agent) -> dict:
     project, led, start = _start(a)
     manifest, parents = _dispatch_inputs(a, project, led, start)
     prompt = a._prompt_text  # 封存後的位元組；不再讀工作檔
-    prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(a._transport_evidence) + (FINDINGS_INSTRUCTION_DRIFT if a.kind == "drift" else FINDINGS_INSTRUCTION)
+    prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(a._transport_evidence) + report_instruction(start, a.kind)
     occurred = datetime.now(timezone.utc)
     _verify_snapshots(a.run, a._evidence_snapshots)
     packet = _reservation_packet(manifest, a._evidence_snapshots)
@@ -943,9 +957,9 @@ def run(a, agent=_run_agent) -> dict:
         model_id, context_id = models[0], obj["session_id"]
         if profile["type"] == "agent" and model_id not in profile["models"]:
             raise RuntimeError(f"子代理實際模型 {model_id!r} 不在 profile {a.profile} 允許的 {profile['models']}：family 標示會錯")
-        if _incomplete(obj["result"]):
-            raise SystemExit("席位回程宣告驗證不完整，不能登記成合格席位")
-        findings = parse_findings(obj["result"])
+        findings = parse_findings(obj["result"], start=start)
+        if obj.get("partial"):
+            findings = None
     except (SystemExit, RuntimeError, TypeError, ValueError):
         ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=receipt_sha256)
         raise
@@ -960,7 +974,8 @@ def run(a, agent=_run_agent) -> dict:
         f.write(json.dumps({
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
-            "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
+            "dispatch_id": dispatch_id, "reply_id": reply_id,
+            "status": "ok" if findings is not None else "received", "outcome": "COMPLETE" if findings is not None else "RECEIVED",
             "completion_authorization": authorization,
             "exit": 0, "elapsed_s": (completed - occurred).total_seconds(), "token_usage": token_usage,
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"], "report_sha256": ledger._sha(report),
@@ -1024,9 +1039,7 @@ def from_host_agent(a) -> dict:
         raise SystemExit(f"報告檔不存在：{a.report}")
     raw_report = a.report.read_bytes()  # 只讀一次：reply_id、完整摘要、findings 與憑據雜湊都從這份位元組來
     report_text = _report_text(raw_report)
-    if _incomplete(report_text):
-        raise SystemExit("報告在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
-    findings = parse_findings(report_text)  # 報告必須附結構化 findings JSON；解析不了整個拒絕
+    findings = parse_findings(report_text, start=start)
     occurred = ledger._ts(a.started)
     completed = datetime.fromtimestamp(a.report.stat().st_mtime, timezone.utc)  # 完成時間取報告檔的實際 mtime，不自填
     if occurred < ledger._ts(start["ts"]) or completed < occurred:
@@ -1047,7 +1060,8 @@ def from_host_agent(a) -> dict:
         f.write(json.dumps({
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
-            "dispatch_id": dispatch_id, "reply_id": reply_id, "status": "ok", "outcome": "COMPLETE",
+            "dispatch_id": dispatch_id, "reply_id": reply_id,
+            "status": "ok" if findings is not None else "received", "outcome": "COMPLETE" if findings is not None else "RECEIVED",
             "completion_authorization": authorization,
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"],
             "reply_sha256": reply_sha256, "report_sha256": report_sha256,  # 完整摘要：closure／successor 回查用；身分證明等級仍是 host-reported
@@ -1297,8 +1311,7 @@ def from_log(a) -> dict:
             raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
         _drift_inventory(project, a.kind, sent)
     exposed += _exposed_in_text(led, _evidence_text(readable))
-    if _incomplete(report_text):
-        raise SystemExit("Web 回程在狀態宣告位置自稱驗證不完整（incomplete-verification）：空結果不等於零發現，不能登記成合格席位")
+    findings = parse_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start)
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     cross_review = row.get("phase") == "cross_review"
     _mark_send_uncertain(a.run, a.dispatch_id)  # 所有驗證通過之後才動 authority
@@ -1307,7 +1320,7 @@ def from_log(a) -> dict:
         dispatch_id=a.dispatch_id, reply_id=reply_id, source_event_id=row["event_id"], occurred=occurred,
         completed=completed, report=a.report, manifest=manifest if start.get("evidence_store") == "cas-v1" else sent,
         exposed=exposed, blind=not (continued or cross_review),
-        findings=parse_findings(report_text, a.dispatch_id, reply.get("formal_return")), report_sha256=hashlib.sha256(raw_report).hexdigest(),
+        findings=findings, report_sha256=hashlib.sha256(raw_report).hexdigest(),
         formal_return=reply.get("formal_return"),
         authorization=_web_authorization(row, start, a.profile, a.kind, completed),
         resource={"status": "available", "observed_at": _iso(completed), "fresh_until": _iso(completed + FRESH),

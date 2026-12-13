@@ -23,7 +23,7 @@ drift-hunt 的 prompt 範本：主代理填三個空格後，交給掃描臂（c
 
 - `literal`：字面寫死，grep 抓得到（舊路徑、檔名、函式名）
 - `contract`：意思或承諾變了，grep 抓不到，要讀邏輯才知道；被引用的結論或數字已更正、撤回，引用處還照舊在用也算。**檔案的位置／落點／佈局與契約不符同屬本類**（該待在契約檔裡的內容被存成新檔、明細沒落 `notes/backlog/`、該能被 grep 到的歷史不在 `log*.md` 裡）——判這類漂移要引用白名單正本那條原文，不憑印象
-- `scope` 的合法取值只有一個三值枚舉，列在 `templates/drift-hunt.md` 資料列的 `validated_scope` 欄；語意正本在 main spec 的 drift-hunt 輸出契約，本檔不重寫（每條都必須填，缺欄或自創值視為該條未產出）
+- `scope` 的合法取值只有一個三值枚舉，列在 `templates/drift-hunt.md` 資料列的 `validated_scope` 欄；語意正本在 main spec 的 drift-hunt 輸出契約，本檔不重寫（每條請填，主代理依原件核對實際影響範圍）
 
 ---
 

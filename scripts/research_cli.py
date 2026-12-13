@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from council_arms import EXIT_PAUSE
+from council_arms import EXIT_PAUSE, EXIT_WEAK
 import sle_policy
 
 
@@ -85,9 +85,11 @@ def _validate(row, event, arm, host, prompt):
     model = row.get("native_model")
     family = {"claude": r"claude-(?:sonnet|opus|haiku)[\w.-]*", "codex": r"(?:gpt-|o[34])[\w.-]+",
               "gemini": r"gemini-[\w.-]+"}
+    terminal = (row.get("status"), row.get("exit"))
+    partial = event.get("governance") == "trust" and terminal in (("weak", EXIT_WEAK), ("ok_partial", 0))
     if (host not in ("codex", "claude", "agy") or arm == sle_policy.HOST_SELF_ARM[host]
             or not isinstance(model, str) or not re.fullmatch(family[arm], model)
-            or row.get("status") != "ok" or row.get("exit") != 0
+            or (terminal != ("ok", 0) and not partial)
             or not row.get("isolation", {}).get("write_restriction_requested")
             or not row.get("dispatch_id") or not row.get("event_id") or not row.get("native_context")
             or row.get("policy_run_id") != event["run_id"] or row.get("policy_sha") != event["policy_digest"]
@@ -119,7 +121,7 @@ def problem(receipt, event, arm):
             return "外部 CLI 證據不符"
         prompt = data.decode().replace("\r\n", "\n").replace("\r", "\n")
         prompt += "\n\n證據檔（唯讀）：\n" + "\n".join(o["object_path"] for o in inputs)
-        prompt += direct_seat.FINDINGS_INSTRUCTION_DRIFT if event["kind"] == "drift" else direct_seat.FINDINGS_INSTRUCTION
+        prompt += direct_seat.report_instruction(event, event["kind"])
         _validate(row, event, arm, context["research_order"]["host"], prompt)
     except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         return f"外部 CLI 無法核實：{exc}"
@@ -157,7 +159,7 @@ def invoke(arm, prompt, project, start, a):
     except ValueError as exc:
         raise FinishedError(f"{arm} 終態 {row.get('status')} 未計席：{exc}", row) from exc
     return {"result": text, "session_id": context_id, "modelUsage": {model: {}}, "cli_receipt": _receipt(row),
-            "usage": row.get("token_usage")}
+            "usage": row.get("token_usage"), "partial": row["status"] != "ok"}
 
 
 def _self_check():

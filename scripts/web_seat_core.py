@@ -160,17 +160,23 @@ def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: i
         record.setdefault("reads", read_stats.get("read", 0))
         record.setdefault("r429", read_stats.get("r429", 0))
     if state.get("research_run") and record.get("status") == "ok" and record.get("outcome") == "COMPLETE":
+        capture_authorization(state, record, source, record["finished_at"])
+    return record
+
+
+def capture_authorization(state, record, source, completed_at):
+    """封存時核對。格式不影響授權證據，事後確認不得補寫。"""
+    if state.get("research_run"):
         import check_goal_ledger as ledger
         import direct_seat
         import sle_policy
         try:
             run = Path(state["research_run"]).resolve()
             record["completion_authorization"] = direct_seat._completion_authorization(
-                run.parents[2], ledger.transport_context(run), source, _KIND_OF_COMMAND.get(record["command"], record["command"]),
-                ledger._ts(record["finished_at"]))
+                run.parents[2], ledger.transport_context(run), source, _KIND_OF_COMMAND.get(state["request"]["command"], state["request"]["command"]),
+                ledger._ts(completed_at))
         except (OSError, ValueError, KeyError, TypeError, IndexError, sle_policy.PolicyError):
             record["completion_authorization"] = {"status": "unknown", "basis": "完成時授權無法核對，保留回程原件"}
-    return record
 
 
 def is_cas_object(path, run_text: str | None = None) -> bool:
@@ -520,7 +526,8 @@ def receipt_research_supplement(state: dict, supplement: dict | None, provider: 
     return why
 
 
-ABANDON_HINT = ("研究批次 reservation 或補證嘗試無法再結清時，由操作者授權收掉："
+ABANDON_HINT = ("先讀已收原件。Trust 能唯一對應時依 policy.md 處理，勿因格式放棄。"
+                "確實無法核實且沒有在途時才由操作者授權放棄："
                 "check_goal_ledger.py abandon-effect --run <run> --dispatch-id <id> [--effect-id <id>] --reason <原因> --actor <誰>"
                 "（不重送、不採用其結果、不放行任何審查）；前批已結清（CLOSED_INCOMPLETE）時，只有後繼審查窗口內的派發／補證可收："
                 "先設 SLE_SUCCESSOR_REVIEW_CLOSURE=<前批 closure receipt>，不追加前批帳本列，記錄寫入 evidence/closures/<run>/window-abandons.jsonl")
@@ -586,6 +593,77 @@ def flag_research_integrity(dispatch_id: str) -> None:
     if run_text:
         import check_goal_ledger as ledger
         ledger.flag_transport_integrity(Path(run_text).resolve(), dispatch_id=dispatch_id)
+
+
+def _reply_original(cwd, did, last, digest):
+    path = Path(last.get("saved") or last.get("path") or "").resolve()
+    if path.parent != council_dir(cwd).resolve() / "web" or not path.name.startswith(did + ".reply"):
+        raise ValueError("回覆原件位置不符")
+    raw = path.read_bytes()
+    text = raw.decode("utf-8")
+    if not text.strip() or digest not in (hashlib.sha256(raw).hexdigest(), hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()):
+        raise ValueError("回覆原件已變更或空白")
+    return path, text
+
+
+def prior_web_reports(cwd, did, receipt):
+    """沿原派發找回未轉成正式憑據的原文，僅供盲審防曝光。"""
+    if not (council_dir(cwd) / "web" / (did + ".json")).is_file():
+        return
+    state = read_state(cwd, did, ValueError)
+    replies = state.get("reply_hashes") or state.get("replies") or []
+    for item in replies:
+        if isinstance(item, dict) and (item.get("path") or item.get("saved")):
+            digest = item["sha256"]
+            path, _ = _reply_original(cwd, did, item, digest)
+            yield {"event": "direct-seat", "event_id": did, "report": str(path), "report_sha256": digest}
+    if receipt and not any(isinstance(r, dict) and r.get("sha256") == receipt for r in replies):
+        raise ValueError("已結清的網頁回覆與原件不符")
+
+
+def confirm_trust_reply(cwd: Path, state: dict, digest: str) -> dict:
+    """持有原席鎖。主持者實讀並互證後只結清送達，不補造正式回覆或判定內容。"""
+    import check_goal_ledger as ledger
+    req = state["request"]
+    did = req["dispatch_id"]
+    run = Path(state.get("research_run") or "").resolve()
+    if run.parent != cwd.resolve() / ".rsx/run" or run.name != state.get("policy_run_id"):
+        raise ValueError("回程不屬於此研究批次")
+    ctx = ledger.trust_context(run)
+    if (ctx["policy_digest"] != state.get("policy_sha") or state.get("send_state") != "sent"
+            or state.get("expected_phase") != "independent"
+            or (state.get("finished") or {}).get("outcome") == "COMPLETE"
+            or any(state.get(k) for k in ("send_uncertain", "pending", "pending_receipt", "ack_pending", "log_pending",
+                                         "transport_trace_incomplete", "transport_integrity_failed", "continues",
+                                         "successor", "cross_used", "supplements", "supplement_id"))):
+        raise ValueError("須核對原鎖、送達及補件世代。標準成功回程走 from-log")
+    gpt = state_owner(state) == "chatgpt"
+    provider = "chatgpt-web" if gpt else "gemini-web"
+    replies = state.get("replies" if gpt else "reply_hashes") or []
+    last = replies[-1] if replies else {}
+    if (not isinstance(last, dict) or not last.get("reply_id") or last.get("sha256") != digest or last.get("supplement_id")
+            or last["reply_id"] in state.get("prior_collected", []) or not state.get("conv_url")):
+        raise ValueError("須唯一對應原對話及最新回覆")
+    path, text = _reply_original(cwd, did, last, digest)
+    # 缺欄交由主持者核實。明示錯配不能靠確認按掉。
+    for obj in ledger._report_json_objects(text):
+        for row in (obj, obj.get("identity") or {}):
+            if not isinstance(row, dict) or any(k in row and row[k] != req.get(k) for k in
+                    ("dispatch_id", "supplement_id", "command", "phase", "head_sha", "round", "protocol")):
+                raise ValueError("回覆明示的派發、版本或世代不符")
+    packet = _supplement_packet(run, state, provider, "", [])
+    if (packet["transport_request_sha256"] != state.get("request_sha256")
+            or any(not ledger._cas_verify(run, x) for x in packet["transport_evidence_objects"] + packet["evidence_objects"])):
+        raise ValueError("原送件封存不符")
+    with ledger._ledger_lock(run) as authority:
+        row = authority.get("reservations", {}).get(did, {})
+        if (authority.get("owner") != ctx["task_digest"] or row.get("task_digest") != ctx["task_digest"]
+                or row.get("packet_sha256") != ledger._seat_packet_digest(packet)
+                or row.get("transport_integrity") == "failed"):
+            raise ValueError("主持權或原派發封包不符")
+    ledger.settle_dispatch(run, dispatch_id=did, state="finished_unrecorded", receipt_sha256=digest)
+    return {"outcome": "RECEIVED", "dispatch_id": did, "reply_sha256": digest, "report": str(path),
+            "next": "僅已收件。在工作紀錄寫原件、實讀範圍、判斷及處置，不自動計席。"}
 
 
 def settle_finished_unrecorded(state: dict, reply_sha256: str | None) -> str | None:

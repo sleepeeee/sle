@@ -14,7 +14,7 @@ import web_seat_core as web
 
 
 @pytest.mark.parametrize("provider", ["chatgpt-web", "gemini-web"])
-@pytest.mark.parametrize("revoke", [None, "initial", "supplement"])
+@pytest.mark.parametrize("revoke", [None, "initial", "supplement", "original"])
 @pytest.mark.parametrize("mode", ["guarded", "trust"])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     config = tmp_path / "global.json"
@@ -81,6 +81,59 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
                 ledger.reserve_dispatch(run, dispatch_id="other-id", task_digest=prepared["ledger_anchor"].get("task_digest"),
                     policy_digest=lock["sha"], ledger_sha256=prepared["ledger_anchor"]["sha256"],
                     packet_sha256="b" * 64, operation=prepared["ledger_anchor"]["operation"])
+            if revoke == "original":
+                import hashlib
+                import chatgpt_seat as chat
+                import gemini_web_seat as gem
+                client = chat if owner == "chatgpt" else gem
+                path = run.parent / "council/web" / (did + ".reply1.txt")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                state = {"research_run": str(run), "provider": owner, "policy_run_id": run.name,
+                         "request": {"dispatch_id": did, "command": "review", "phase": "independent"},
+                         "conv_url": "https://example.invalid/test", "started": lock["locked_at"],
+                         "expected_phase": "independent", "policy_sha": lock["sha"], "send_state": "sent",
+                         "transport_evidence_objects": initial, "request_sha256": initial[0]["sha256"],
+                         "finished": {"status": "weak", "outcome": "INCOMPLETE"},
+                         "final": {"reason": "已收回但不合格式", "outcome": "INCOMPLETE"}}
+                def save(body):
+                    path.write_bytes(body.encode())
+                    h = hashlib.sha256(body.encode()).hexdigest()
+                    key, field = ("replies", "saved") if client is chat else ("reply_hashes", "path")
+                    state[key] = [{"sha256": h, field: str(path), "reply_id": "one", "attributable": False}]
+                    return h
+
+                h = save('{"dispatch_id":"other-id"}')
+                with pytest.raises(ValueError):
+                    web.confirm_trust_reply(tmp_path, state, h)
+                h = save("讀過指定判準，誤差上限的解釋不成立，請修正。")
+                if mode == "guarded":
+                    with pytest.raises(ValueError):
+                        web.confirm_trust_reply(tmp_path, state, h)
+                    return
+                for key, bad in [("send_uncertain", True), ("send_state", "sending"), ("pending", {"kind":"evidence"}),
+                                 ("transport_integrity_failed", True), ("supplement_id", "s1"),
+                                 ("expected_phase", "cross_review"), ("request_sha256", "a" * 64)]:
+                    with pytest.raises(ValueError):
+                        web.confirm_trust_reply(tmp_path, {**state, key: bad}, h)
+                path.write_text("已改", encoding="utf-8")
+                with pytest.raises(ValueError):
+                    web.confirm_trust_reply(tmp_path, state, h)
+                h = save('完整意見\n```json\n{"dispatch_id":"web-dispatch-001","command":"review"}\n```' if client is chat else "原生回覆，缺編號但已核對原對話。")
+                web.create_state(tmp_path, state, ValueError, owner)
+                call = SimpleNamespace(cwd=str(tmp_path), dispatch_id=did, confirm_reply=h)
+                with pytest.raises(ValueError):
+                    client._collect(SimpleNamespace(**vars(call), retry=True))
+                for _ in range(2):
+                    result, rc = client._collect(call)
+                    assert rc == 0 and result["outcome"] == "RECEIVED"
+                assert web.read_state(tmp_path, did, ValueError, owner)["final"] == state["final"]
+                import direct_seat
+                prior = direct_seat._start(SimpleNamespace(cwd=tmp_path, run=run))[1]
+                assert direct_seat._exposed_in_text(prior, str(path))
+                with ledger._ledger_lock(run) as authority:
+                    record = authority["reservations"][did]
+                    assert record["state"] == "finished_unrecorded" and record["receipt_sha256"] == h
+                return
             extra = tmp_path / "extra"
             objects = web.capture_transport(did, "合成補件", {str(extra): ledger._sha(extra)}, provider, sid)
             state = {"research_run": str(run), "provider": owner, "policy_run_id": run.name,

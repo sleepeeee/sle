@@ -67,7 +67,7 @@ gemini 依題目難度明指模型；所有 `gemini-*` 共用 Gemini Models 一�
 | 0 | ok |
 | 3 | CLI／runtime 不可用（含 Headroom 首次唯讀健康探測逾時、prompt 超過上限、輸出整體命中已知錯誤哨兵、transport fail、codex 收到 `turn.failed`） |
 | 4 | 已停用（2026-09-29 移除總時長上限後不再產生，碼位保留不重用） |
-| 5 | weak（rc 0 但輸出過短） |
+| 5 | weak（空答、部分回覆或未達字數。Trust 預設不設字數門檻，先讀原文） |
 | 6 | rate-limit（retry 一次後仍命中） |
 | 7 | silent-arm：早夭（60 秒 0 event），或啟動後閒置超過 `SLE_IDLE_TIMEOUT_S`；閒置三臂都適用、早夭不套 claude 臂，是唯一的時間型截斷 |
 | 8 | PAUSE（`EXIT_PAUSE`）：`phase == "PAUSE"` 是 Headroom preflight（首次唯讀逾時除外）／repair 或 dispatcher 自身例外，換模型也沒用；`orphan_reap_failed`（owned process tree 無法證明已收回）也是 PAUSE。這幾類同次 invocation 禁止換級或 fallback。`phase != "PAUSE"` 是未分類異常，codex 臂會換下一級 |
@@ -110,15 +110,17 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
 
+**Trust 原件路徑**。先依[回程判讀](policy.md#trust-回程判讀)核實，再看下表的機械狀態。原始回覆在 `.rsx/run/council/web/<派發編號>.json` 的 replies 或 reply_hashes 指向的檔案。對照同目錄原問題及封存附件。一般工程直接記原件與處置。研究回程未結清且能唯一核實時，用同席 `collect --cwd <專案> --dispatch-id <原編號> --confirm-reply <收件時的 reply_sha256>`。只對帳，不呼叫供應者。保留原解析狀態及失敗歷史。已結清的原文直接判讀，無須取得機械 COMPLETE。
+
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
 | `SENT` | 已送出（`send_unconfirmed` 表示送達未確認：橋接帶 `conv_url` 的錯誤，或逾時、無輸出這類送出狀態未知的錯誤；補證中途被殺時重跑 `supplement` 預設視同已送出未確認，不會自動重送） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
-| `PENDING` | 還在想 | 再 `collect`，不重派 |
+| `PENDING` | 尚未確認收件 | 有原件先核對，否則再 `collect`，不重派 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
-| `NEED_FORMAT`（exit 0） | 回覆身分對得上，但格式不合（白名單內：缺 `results` 包裝、ECHO 與 `status` 以外的欄位缺漏、行號格式等；Gemini Web 只對應少數碼）；附 `format_problems`，非終態、不計席、不進 verdict | 跑 `supplement --format-repair`（不需證據檔），在同一對話請它照原內容重排格式；再 `collect`。每派發 1 次，不佔補證額度、不算新一輪；修正後仍不合格或改了 status／verdict／score／finding 數就 `INVALID`。研究派發（direct seat）不進格式修正，照舊 `INVALID` |
+| `NEED_FORMAT`（exit 0） | 回覆身分對得上，但格式不合（白名單內：缺 `results` 包裝、ECHO 與 `status` 以外的欄位缺漏、行號格式等；Gemini Web 只對應少數碼）；附 `format_problems`，非終態、不計席、不進 verdict | Trust 讀原文。Guarded 跑 `supplement --format-repair`（不需證據檔），在同一對話請它照原內容重排格式；再 `collect`。每派發 1 次，不佔補證額度、不算新一輪；修正後仍不合格或改了 status／verdict／score／finding 數就 `INVALID`。研究派發（direct seat）不進格式修正，照舊 `INVALID` |
 | `HUMAN_INPUT`（exit 2） | 使用者在網頁插話 | 先把插話納入，再帶 `--ack-human` 重跑 `collect`（或 `supplement`）；使用者的話優先；只有真正由網頁使用者發的才算，我方自己送出但橋接沒記到的訊息，靠「開頭短短外掛提及＋我方標記行＋本次 dispatch_id」認出並濾掉（ChatGPT 網頁會改寫縮排、網址與外掛前綴，所以不比整則內容） |
-| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 席位沒給出可用結果（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 先用 Recovery plan 分類；只有有界、Policy 允許且 admission／帳本可接受的替代路線才補位。**不得**當通過或把殘缺回程的 findings 當 verdict |
+| `INCOMPLETE`／`INVALID`／`UNAVAILABLE`（exit 3） | 未機械驗過（無法完成、回程不合格或串錯對話、橋接壞／額度／驗證／逾時） | 先核實原文，仍有缺口用 Recovery plan 分類；只有有界、Policy 允許且 admission／帳本可接受的替代路線才補位。**不得**當通過或把殘缺回程的 findings 當 verdict |
 | `ACK_PENDING`（exit 3） | 結果已落地但向橋接 ack 失敗 | 再 `collect`：會補 ack 並重播原結論，不重複採計 |
 | `RESULT_LOST`（exit 3） | 席位其實做完，但中斷後報告原文重建不了（`SLE_COUNCIL_TRACE=0` 且橋接已不回該則） | 無可用結論，依[收件核對](council-web-ops.md)確認結算及補位資格 |
 | `RETRY_LATER`（exit 3） | 冷卻期內的 `dispatch`／`supplement`（什麼都沒送出也沒建立，附 `retry_at`）；或補證送出遇 HTTP 429／5xx（發生在橋接送出之前），什麼都沒送出，轉移已退回（逾時、無輸出這類「送出狀態未知」的錯誤改視同已送出未確認，回 `SENT`＋`send_unconfirmed`，不會要你原樣重跑） | 到 `retry_at` 之後把同一個 `dispatch`（用同一組參數與新的 dispatch_id）或 `supplement` 原樣重跑；派發沒有終結 |
@@ -126,17 +128,17 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 | `ERROR`（exit 4） | **呼叫端**參數或前置條件錯誤（沒推送、cwd 不對、dispatch_id 重複、席位未登記…），不是席位故障 | 修好重跑；**不降級、不補位** |
 | `ENV_ERROR`（exit 3） | 環境故障（fetch 逾時、檔案或 state 損毀） | 當席位不可用走降級；state 損毀要先看是不是殘檔 |
 | `DUPLICATE` | 這則回覆已處理過／派發已終結 | 不重複採計；結論取不到（上次輸出前被中斷）時加 `collect --replay` 重播 |
-**退出碼只用來分三類**（參數錯誤、參數檔讀不到也走 4，輸出 JSON `ERROR`）：0＝可以往下走；3＝要處理（`INCOMPLETE`／`INVALID`／`UNAVAILABLE`／`ENV_ERROR` 走降級；`RETRY_LATER`／`BUSY`／`ACK_PENDING` 是重跑，不是降級——以 `outcome` 為準，別只看退出碼）；4＝呼叫端自己的錯；2＝`HUMAN_INPUT`（或沒給參數印用法）。
+**退出碼只用來分三類**（參數錯誤、參數檔讀不到也走 4，輸出 JSON `ERROR`）：0＝可以往下走；3＝要處理（`INCOMPLETE`／`INVALID`／`UNAVAILABLE`／`ENV_ERROR` 有實質缺口再走降級；`RETRY_LATER`／`BUSY`／`ACK_PENDING` 是重跑，不是降級——以 `outcome` 為準，別只看退出碼）；4＝呼叫端自己的錯；2＝`HUMAN_INPUT`（或沒給參數印用法）。
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派。`INVALID` 不計席；只有 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
+**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派。`INVALID` 不自動計席。只有實質缺口且 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
 
 接手、壓縮恢復或遇到 `INVALID`／等待異常時，先依[治理與接續](policy.md#治理與接續)核對原件及在途狀態。無機械帳時用下段的 CLI／Web 入口查實際派遣，不建帳補查。Guarded 研究執行唯讀 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <政策鎖 ID> --host <主駕駛>`；多個政策鎖可重複帶 `--policy-run-id`。依 `event_plans`、`actions`、`ledger_gap_plan` 與 `stage_gaps` 接續，不把 `UNKNOWN` 當成無路，也不把只列出的 Policy replan 當成已派出補位。舊版 `--run-id` 僅在 ledger run 與 policy lock ID 相同時相容使用。
 
 等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
 
-`INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 capability flags 只記錄呼叫端聲明；正向聲明不證明能力可用，明確 `--no-subagent-available` 則優先停用該次 fallback 並回 `DECLARED_UNAVAILABLE`，不代表取得新鮮 host receipt。沒有新鮮 receipt 且未明確宣告 unavailable 時，照 `actions[]` 的 `HOST_TOOL_PROBE` 恢復（本鏈唯一正本）：①`sle_recovery.py execute` 持久化 intent；②host adapter 依 action 的 tool／host 探測，把同 run、action ID、host、capability、tool、status、`observed_at_epoch` 寫入 `recovery/<run-id>/receipts/<action-id>.json`；③`finish-host-action` 對帳；④`capability-observe --cwd <cwd> --run-id <同 id> --host <host> --probe-receipt <receipt>` 建立不超過 5 分鐘的 receipt；⑤重跑 `dispatch-plan`。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗標 probe budget exhausted、維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。補位仍要核對當前政策、席位義務、盲審與順序，保留硬停、指定席及重試上限；Guarded 研究另核准入、凍結與帳本。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
+確需補位的 `INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 capability flags 只記錄呼叫端聲明；正向聲明不證明能力可用，明確 `--no-subagent-available` 則優先停用該次 fallback 並回 `DECLARED_UNAVAILABLE`，不代表取得新鮮 host receipt。沒有新鮮 receipt 且未明確宣告 unavailable 時，照 `actions[]` 的 `HOST_TOOL_PROBE` 恢復（本鏈唯一正本）：①`sle_recovery.py execute` 持久化 intent；②host adapter 依 action 的 tool／host 探測，把同 run、action ID、host、capability、tool、status、`observed_at_epoch` 寫入 `recovery/<run-id>/receipts/<action-id>.json`；③`finish-host-action` 對帳；④`capability-observe --cwd <cwd> --run-id <同 id> --host <host> --probe-receipt <receipt>` 建立不超過 5 分鐘的 receipt；⑤重跑 `dispatch-plan`。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗標 probe budget exhausted、維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。補位仍要核對當前政策、席位義務、盲審與順序，保留硬停、指定席及重試上限；Guarded 研究另核准入、凍結與帳本。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
 
 **研究席位**按[研究派席順序](../../research-run/references/research-seats.md)核對。Web 席計入原下限，不另增席。
 

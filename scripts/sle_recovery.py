@@ -523,7 +523,7 @@ def plan(cwd: Path, event_id: str, run_id: str | None = None, host: str = "codex
     if failure == "REPLACEABLE":
         # Admission/qualification is intentionally delegated to existing policy and host tools.
         candidates.append({"type": "HOST_TOOL_PROBE", "owner": "host-adapter", "eligible": False,
-                          "reason": "INVALID 不計席；需由宿主依既有 policy/Direct Seat/ledger admission 啟動補位"})
+                          "reason": "INVALID 未通過機械驗證。Trust 先依 policy.md 判讀原件。確有未滿足的必要席才依政策補位"})
     for kind, owner, argv, condition in cmds:
         candidates.append({"type": kind, "owner": owner, "eligible": True, "reason": condition,
                            "action": action(kind, owner, target_ids, argv, [condition], pdig, idig, policy_run_id or run_id)})

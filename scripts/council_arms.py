@@ -42,7 +42,7 @@ from council_shared import (
     _private_temp_subdirectory,
 )
 
-MIN_VERDICT_CHARS = 50
+MIN_VERDICT_CHARS = DEFAULT_MIN_CHARS = 50
 
 
 TRACE_CAP_BYTES = 1024 * 1024
@@ -2858,7 +2858,7 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
         "effort": rung_records[-1]["effort"] if rung_records else "",
         "prompt_chars": len(prompt),
     }
-    if "research" in DISPATCH and status == "ok":
+    if "research" in DISPATCH and status in ("ok", "weak", "ok_partial") and result.verdict_text.strip():
         # 使用本次程序的結構化事件或確切模型參數，絕不解析回答文字推測來源。
         init = _claude_init_event(result.raw_stdout) if arm == "claude" else {}
         rec["native_model"] = init.get("model") if arm == "claude" else rec["model"]
@@ -2866,6 +2866,6 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
             rec["native_model"] = None
         rec["native_context"] = init.get("session_id") if arm == "claude" else DISPATCH["dispatch_id"]
         rec["native_report_sha256"] = hashlib.sha256(result.verdict_text.strip().replace("\r\n", "\n").encode()).hexdigest()
-        print(result.verdict_text)  # 僅交付最終成功級，避免先前失敗級的片段混入。
+        print(result.verdict_text)  # 只保存最後一級的原文，保留 weak／ok_partial 原狀態。
     _log(cwd, rec)
     return exit_code

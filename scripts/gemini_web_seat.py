@@ -696,6 +696,7 @@ def _persist_raw_reply(cwd: Path, state: dict, text: str, attributable: bool = F
     replies = state.setdefault("reply_hashes", [])
     if digest not in [item.get("sha256") if isinstance(item, dict) else item for item in replies]:
         replies.append({"sha256": digest, "path": str(path), "reply_id": digest[:16], "supplement_id": state.get("supplement_id")})
+        core.capture_authorization(state, replies[-1], "gemini-web", now())
     if attributable:  # 身分（含補證世代）與本派發完全相符的回覆：才可據以結清 Goal reservation
         for item in replies:
             if isinstance(item, dict) and item.get("sha256") == digest:
@@ -713,7 +714,8 @@ def _hold_unattributable(cwd: Path, state: dict, did: str, problem: str, late: b
         audit.append({"sha256": state.get("reply_sha256"), "problem": problem, "ts": now(),
                       "supplement_id": state.get("supplement_id")})
     _save(cwd, state)
-    return {"outcome": "PENDING", "dispatch_id": did, "reason": f"unattributable_reply:{problem}"}, 0
+    return {"outcome": "PENDING", "dispatch_id": did, "reply_file": state["reply_file"],
+            "reply_sha256": state["reply_sha256"], "reason": f"unattributable_reply:{problem}"}, 0
 
 
 def _pending(cwd: Path, state: dict, did: str, result: dict) -> tuple[dict, int]:
@@ -736,6 +738,13 @@ def _settle_if_attributable(state: dict) -> str | None:
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd, did = Path(a.cwd), a.dispatch_id
     state = _load(cwd, did)
+    if (digest := getattr(a, "confirm_reply", None)) is not None:
+        if not digest or any(getattr(a, k, False) for k in ("retry", "give_up", "replay", "ack_human", "recovery_action_id")):
+            raise ValueError("確認原件只做本機對帳，不能合併其他操作")
+        result = core.confirm_trust_reply(cwd, state, digest)
+        if not state.get("finished"):
+            _finalize(cwd, state, "INCOMPLETE", "trust_original_received", {}, 3)
+        return result, 0
     if core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
@@ -1263,6 +1272,7 @@ def parser():
     c=sub.add_parser("collect")
     c.add_argument("--cwd",required=True); c.add_argument("--dispatch-id",required=True)
     c.add_argument("--wait-min",type=int,default=1); c.add_argument("--retry",action="store_true")
+    c.add_argument("--confirm-reply", metavar="SHA256", help="Trust 主持者核實回覆後，僅在本機結清送達")
     c.add_argument("--replay",action="store_true"); c.add_argument("--give-up",action="store_true")
     c.add_argument("--recovery-action-id"); c.add_argument("--recovery-action-payload-digest")
     c.add_argument("--ack-human",action="store_true")

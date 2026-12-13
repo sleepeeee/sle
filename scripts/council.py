@@ -4583,7 +4583,7 @@ def main() -> int:
     ap.add_argument("--prompt-limit", type=int, default=None,
                     help="prompt-file 字元數上限（CLI > env SLE_PROMPT_LIMIT > 8000）；switch-review-to-file-path-mode v2 加")
     ap.add_argument("--min-chars", type=int, default=None,
-                    help="覆寫 MIN_VERDICT_CHARS（default 50）；--command muse 時自動為 0。add-muse-command 加")
+                    help="覆寫短答門檻。Guarded 預設 50，Trust 或 muse 預設 0。空白仍判無答案。")
     ap.add_argument("--early-fail-s", type=int, default=None,
                     help="覆寫 EARLY_FAIL_S（default 60、優先於 env SLE_EARLY_FAIL_S）；--command muse 時自動為 0"
                          "（muse 會呼叫工具深挖、期間無 stdout）。add-muse-command 加")
@@ -4704,8 +4704,8 @@ def main() -> int:
         council_shared.ROUTE_SSOT = a.route_ssot
     if a.early_fail_s is not None:
         council_arms.EARLY_FAIL_S = a.early_fail_s
-    if a.min_chars is not None:
-        council_arms.MIN_VERDICT_CHARS = a.min_chars
+    council_arms.MIN_VERDICT_CHARS = (a.min_chars if a.min_chars is not None else
+                                       0 if _pol["governance"]["mode"] == "trust" else council_arms.DEFAULT_MIN_CHARS)
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
     if "research" in council_arms.DISPATCH:
         council_arms.DISPATCH["research"]["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()

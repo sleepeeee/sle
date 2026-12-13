@@ -1,5 +1,7 @@
 # 審查臂故障分診與設定（council.py 壞了怎麼辦）
 
+> Trust 有正文先依[回程判讀](policy.md#trust-回程判讀)核實，故障碼只描述執行。
+
 > 從 [council.md](council.md) 拆出的條件讀取檔：**只在 exit 非 0、掛住、看不到進度、要查環境覆寫或設定時讀**。派發與結果處置、選難度、降級補位階梯、網頁席位流程仍在 council.md；本檔不重抄。
 
 0.8.85 起程式碼分三檔：`scripts/council.py` 是薄入口與 self-check；三臂的協作函式

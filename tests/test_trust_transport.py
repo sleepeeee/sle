@@ -50,12 +50,14 @@ def test_three_stages_without_mechanical_qualification(research):
             assert not (run / "ledger.jsonl").exists()
             report = cwd / (did + ".md")
             start = datetime.now(timezone.utc).isoformat()
-            report.write_text('合成報告 ' + did + '\n```json\n{"findings": []}\n```\n', encoding="utf-8")
+            report.write_text("重大問題，請修正。" if i else '合成報告 ' + did + '\n```json\n{"findings": []}\n```\n', encoding="utf-8")
             answer = parse(["from-host-agent", *args, "--report", str(report), "--agent-type", "verifier",
                             "--model", "test-model", "--agent-id", did, "--started", start])
             out = seat.from_host_agent(answer)
             assert out["governance"] == "trust" and "record-seat" not in out["next"]
             artifact = json.loads(Path(out["artifact"]).read_bytes())
+            if i:
+                assert artifact["unresolved_blocking_findings"] is None
             assert "causation_ids" not in artifact and artifact["authorization"]["status"] == "requires_review"
             with pytest.raises(SystemExit, match="reservation"):
                 seat.from_host_agent(answer)
@@ -125,7 +127,8 @@ def test_missing_or_guarded_lock_is_not_trust(research):
             ledger.trust_context(run.parent / key)
 
 
-def test_cli_receipt_without_ledger(research, monkeypatch):
+@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0)])
+def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     import hashlib
     from types import SimpleNamespace
     import research_cli
@@ -143,14 +146,14 @@ def test_cli_receipt_without_ledger(research, monkeypatch):
         body = Path(argv[argv.index("--prompt-file") + 1]).read_bytes()
         did = kw["env"]["SLE_RESEARCH_DISPATCH_ID"]
         calls.append(did)
-        reply = '合成回程\n```json\n{"findings": []}\n```'
-        row = {"status": "ok", "exit": 0, "arm": "claude", "command": "muse", "event_id": "e", "dispatch_id": "c",
+        reply = '判準未涵蓋零值，不予通過。'
+        row = {"status": status, "exit": code, "arm": "claude", "command": "muse", "event_id": "e", "dispatch_id": "c",
                "policy_run_id": run.name, "policy_sha": locked["sha"], "native_context": "independent",
                "native_model": "claude-sonnet-5-5", "native_report_sha256": hashlib.sha256(reply.encode()).hexdigest(),
                "research": {"host": "codex", "dispatch_id": did, "prompt_sha256": hashlib.sha256(body).hexdigest()},
                "isolation": {"write_restriction_requested": True}}
         (run.parent / "council/log.claude.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
-        return SimpleNamespace(returncode=0, stdout=reply + "\n")
+        return SimpleNamespace(returncode=code, stdout=reply + "\n")
 
     monkeypatch.setattr(research_cli.subprocess, "run", fake_cli)
     args = seat._parser().parse_args(["run", "--cwd", str(project), "--run", str(run), "--kind", "muse",
@@ -158,6 +161,7 @@ def test_cli_receipt_without_ledger(research, monkeypatch):
                                       "--prompt-file", str(project / "prompt")])
     result = seat.run(args)
     item = json.loads(Path(result["artifact"]).read_bytes())
+    assert item["unresolved_blocking_findings"] is None and "不予通過" in Path(item["report"]).read_text(encoding="utf-8")
     assert item["cli_receipt"]["sha256"] and calls == [item["dispatch_id"]]
     assert not (run / "ledger.jsonl").exists()
 
@@ -295,3 +299,12 @@ def test_closure_uses_generation_not_caller_round():
     assert ledger._conflicting_dispatch(row, key, 2)
     assert not ledger._conflicting_dispatch(row, changed, 2)
     assert ledger._conflicting_dispatch(dict(row, operation=key[:6]), changed, 0)
+
+
+def test_format_is_not_a_decision():
+    for raw in ("有反例，請退回。", '{"findings":[{"severity":"?"}]}', "incomplete-verification"):
+        with pytest.raises(SystemExit):
+            seat.parse_findings(raw, start={"governance": "guarded"})
+        assert seat.parse_findings(raw, start={"governance": "trust"}) is None
+    with pytest.raises(SystemExit):
+        seat.parse_findings("   ", start={"governance": "trust"})
