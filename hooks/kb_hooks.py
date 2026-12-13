@@ -49,13 +49,20 @@ _AGY_ARGS = {"preinvocationhookargs": "PreInvocation", "pretoolhookargs": "PreTo
 
 def normalize(p: dict) -> dict:
     """AGY 的欄位可能在頂層、`common` 或 `<事件>HookArgs` 底下（protobuf JSON，大小寫兩種）：攤平成一層，頂層優先。"""
-    nested = [(k, v) for k, v in p.items() if isinstance(v, dict) and k.replace("_", "").lower() in _AGY_ARGS]
-    common = p.get("common") if isinstance(p.get("common"), dict) else None
-    flat = dict(p)
-    for d in ([common] if common else []) + [v for _k, v in nested]:
+    # 只展開宿主事件封套，絕不把工具內容當成代理身分。
+    layers = [p]
+    flat = {}
+    event = None
+    for d in layers:
         for k, v in d.items():
+            kind = _AGY_ARGS.get(k.replace("_", "").lower())
+            if k == "common" or kind:
+                if not isinstance(v, dict) or (kind and event and event != kind):
+                    return {}
+                event = kind or event
+                layers.append(v)
             if k in _BOUNDARY and k in flat and flat[k] != v:
-                return {}  # 不讓上層遮住角色或工作區衝突
+                return {}
             flat.setdefault(k, v)
     for camel, snake in (*_ALIASES.items(), ("workspacePaths", "workspace_paths")):
         if camel in flat and flat.setdefault(snake, flat[camel]) != flat[camel]:
@@ -63,8 +70,8 @@ def normalize(p: dict) -> dict:
     for k, v in list(flat.items()):  # snake_case 也收
         if "_" in k and k not in ("hook_event_name", "tool_name", "tool_input", "session_id", "agent_id", "agent_type"):
             flat.setdefault(re.sub(r"_(\w)", lambda m: m.group(1).upper(), k), v)
-    if "hookEventName" not in flat and nested:
-        flat["hookEventName"] = _AGY_ARGS[nested[0][0].replace("_", "").lower()]
+    if event and flat.setdefault("hookEventName", event) != event:
+        return {}
     return flat
 
 
@@ -131,7 +138,7 @@ def project_root(p: dict) -> Path | None:
         if not isinstance(raw, str) or not Path(raw).is_absolute() or not Path(raw).is_dir():
             return None
         here = K.find_root(raw)
-        if not here or (root and here != root):
+        if not here or (root and here != root) or (here / ".rsx/sle.lock").resolve() != here / ".rsx/sle.lock":
             return None
         root = here
     return root
@@ -355,13 +362,17 @@ def _method(host: str, ev: str, p: dict, root: Path) -> str:
     path = Path(rel)
     report = path.parent == Path("reports") and path.suffix.lower() == ".md"
     if ev == "pre_tool" and not (root / path).exists():
-        if report or (path.parent in (Path("scripts"), Path("tools")) and path.suffix in K.TOOL_EXT):
+        if report or (path.parent in (Path("scripts"), Path("tools")) and path.suffix in K.TOOL_EXT and not path.name.startswith("test_")):
             return emit(host, p, "[SLE] 一般工作新建前先查有無同題成果或可重用工具。獨立審查只讀派件。")
     if ev == "post_tool" and report:
         result = p.get("tool_response")
-        if not isinstance(result, dict) or result.get("error") or result.get("is_error") or result.get("success", True) is not True:
+        if not isinstance(result, dict) or result.get("success", True) is not True:
             return ""
-        created = result.get("success") is True if patch else result.get("type") == "create"
+        if any(result.get(k) for k in ("error", "is_error", "isError", "exit_code", "exitCode")):
+            return ""
+        if result.get("status", "success") not in ("success", "completed", "ok"):
+            return ""
+        created = result.get("type", "create" if patch else None) == "create" and (not patch or result.get("success") is True)
         if created:
             return emit(host, p, "[SLE] 一般研究若有可複用的發現，請連回原始證據，沒有就略過。獨立審查只讀派件。")
     return ""
@@ -377,7 +388,8 @@ def handle(p: dict) -> str:
     host, ev = classify(p)
     if not ev or (host == "agy" and ev == "pre_tool"):
         return ""
-    if anonymous and ev != "session_start" and (host == "agy" or ev == "prompt" or _tool(p)[0].lower() not in ("write", "apply_patch")):
+    if anonymous and ev != "session_start" and (
+            host == "agy" or ev == "prompt" or _tool(p)[0].lower() not in ("write", "apply_patch")):
         return ""
     root = project_root(p)
     if not root:
@@ -455,9 +467,9 @@ def handle(p: dict) -> str:
                 rels = [r for r in (_rel(root, raw, p.get("cwd")) for raw in _paths(ti)) if r]
                 cards = [r for r in rels if _is_card(root, r)]
                 if cards:  # 同一次呼叫有寫卡：已沉澱，不提醒成果
-                    st["pend_output"] = False
+                    st.pop("pend_output", None)
                     if any(r.startswith(".rsx/user-decisions/") for r in cards):
-                        st["pend_decision"] = False
+                        st.pop("pend_decision", None)
                 elif main_agent and not st.get("sed_done") and any(_is_output(root, r) for r in rels):
                     st["pend_output"] = True
                     can_send = host != "agy"
@@ -504,7 +516,8 @@ def _short(row: str, limit: int = 240) -> str:
 def _has_entry(root: Path) -> bool:
     """AGENTS.md（各宿主共讀的入口）已有知識入口或等價說明？判斷和升級補寫共用 kb_index.has_kb_entry。"""
     try:
-        return K.has_kb_entry((root / "AGENTS.md").read_text(encoding="utf-8", errors="replace"))
+        path = root / "AGENTS.md"
+        return path.resolve() == path and K.has_kb_entry(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return False
 

@@ -90,6 +90,12 @@ with tempfile.TemporaryDirectory() as td:
         t("混合補丁不誤判", all(not anon_patch(patch_add+x, {"success":True}) for x in (
             "*** Update File: .rsx/findings/F-001.md\n", "*** Update File: foo.md\n*** Move to: .rsx/findings/F-3.md\n",
             "*** Add File: experiments/e/EXP-1.md\n")))
+        for failure in ({"exit_code":1}, {"exitCode":1}, {"isError":True}, {"status":"failed"}, {"type":"update"}, {"error":"failed"}):
+            t("矛盾結果不沉澱 "+str(failure), not anon_patch(patch_add, {"success":True, **failure}) and
+              not H.handle(dict(after,tool_response={"type":"create", **failure})))
+        for inner in ({"agentRole":"verifier"}, {"cwd":str(td)}, {"threadSource":None}):
+            t("事件內層 common 不能遮住審查或衝突 "+str(inner),
+              not H.handle({"threadSource":"user", "cwd":str(r), "sessionStartHookArgs":{"common":inner}}))
         t("匿名搜尋不注入", not H.handle(dict(unknown,hook_event_name="PostToolUse",tool_name="Grep",tool_input={"pattern":"蝕刻坑壁角定義"})))
         with mock.dict(os.environ, SLE_COUNCIL_NESTED="1"):
             t("巢狀不提供方法", not any(map(H.handle,(start,create,after))))
@@ -374,6 +380,18 @@ with tempfile.TemporaryDirectory() as td:
                                                        "workspacePaths": [str(r)], "lastUserInput": "繼續"})))
 
     t("缺入口句的舊專案在 SessionStart 補一句", "INDEX.md" in ctx(H.handle({**base, "session_id": "s30", "hook_event_name": "SessionStart"})))
+    linked = td / "linked"
+    (linked / ".rsx").mkdir(parents=True)
+    (linked / ".rsx/sle.lock").write_text("contract: x", encoding="utf8")
+    outside = td / "other-entry.md"
+    outside.write_text(H.K.KB_ENTRY, encoding="utf8")
+    try:
+        (linked / "AGENTS.md").symlink_to(outside)
+    except OSError:
+        print("SKIP 主機不支援測試用符號連結")
+    else:
+        with mock.object(Path, "read_text", side_effect=AssertionError):
+            t("不讀連出工作區的入口", not H._has_entry(linked))
     (r / "AGENTS.md").write_text("# x\n\n" + H.K.KB_ENTRY + "\n", encoding="utf-8")
     t("已有入口句就不補", H.handle({**base, "session_id": "s31", "hook_event_name": "SessionStart"}) == "")
 
