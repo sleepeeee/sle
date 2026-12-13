@@ -372,3 +372,18 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
             attempt, = reservation["supplements"]
             assert attempt["state"] == ("reserved" if revoke else "send_claimed")
     assert (run / "ledger.jsonl").exists() == (mode == "guarded")
+
+
+def test_engineering_scope_and_receipt_boundary(tmp_path):
+    import web_seat_core as core
+
+    args = SimpleNamespace(target_repo="o/r", change="c", stage="ship", round=1, command="review",
+                           base_sha=None, head_sha="a"*40, sle_repo="o/sle", sle_sha="b"*40,
+                           mission="", task="", focus="")
+    prompt = core.review_prompt(args, "")
+    assert "None" not in prompt and args.head_sha in prompt and "o/sle@" + args.sle_sha in prompt
+    args.base_sha = "c"*40
+    assert args.base_sha in core.review_prompt(args, "")
+    state = {"request": {"dispatch_id": "test"}, "natural_reply": True}
+    with pytest.raises(ValueError, match="不屬於此研究批次"):
+        core.confirm_trust_reply(tmp_path, state, "f"*64)

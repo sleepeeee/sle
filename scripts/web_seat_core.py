@@ -262,8 +262,9 @@ def natural_review():
 
 
 def review_prompt(a, evidence):
+    scope = f"由 {a.base_sha} 至 {a.head_sha}" if a.base_sha else f"為快照 {a.head_sha}"
     return (f"請獨立審查 {a.target_repo} 的 {a.change}，{a.stage} 第 {a.round} 輪，"
-            f"工作為 {a.command}。範圍由 {a.base_sha} 至 {a.head_sha}。"
+            f"工作為 {a.command}。範圍{scope}。SLE 契約為 {a.sle_repo}@{a.sle_sha}。"
             "請說明實讀範圍、判斷和可核對的依據。漂移請找連帶影響及漏改處。\n\n"
             + research_prompt(a, evidence))
 
