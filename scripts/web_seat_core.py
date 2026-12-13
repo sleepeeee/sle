@@ -903,6 +903,17 @@ def create_state(cwd: Path, state: dict, error_type: type[Exception], expected_s
                 other = old.get("request") or {}
                 if (all(req.get(k) == other.get(k) for k in keys)
                         and set(req["command"].split("+")).intersection(other.get("command", "").split("+"))):
+                    # 僅允許同一鎖明訂的不同並行席。交付不明或事後補位仍先對帳。
+                    run = state.get("policy_run_id")
+                    owners = {state_owner(old), state_owner(state)}
+                    if (run and old.get("policy_run_id") == run and owners == {"chatgpt", "gemini_web"}
+                            and old.get("send_state") == "sent" and not old.get("send_uncertain")):
+                        import sle_policy
+                        council = sle_policy.resolve(cwd, run_id=run)["policy"]["council"]
+                        if all(council["seats"][seat]["enabled"] and
+                               council["dispatch"][seat].get(req["stage"]) in ("split", "merged")
+                               for seat in owners):
+                            continue
                     raise error_type(f"policy_denied: 同一工作尚待對帳，請查 {prior.stem}，不要重送")
             os.link(temp, path)
     except FileExistsError:

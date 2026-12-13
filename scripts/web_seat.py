@@ -195,6 +195,7 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
         if not why:
             try:
                 _res = sle_policy.resolve(d.cwd or ".", run_id=o.policy_run_id or None)  # 只解析一次：授權檢查與記進 log 的 sha 同一份
+                sle_policy.require_dispatch_host(_res, o.policy_host or "claude")
                 pol = _res["policy"]
                 policies = sle_policy.dispatch_policies(pol, d.cwd, o.policy_run_id)
                 fallback_mode, required_guard = sle_policy.web_dispatch_guards(policies, seat, o.policy_stage)

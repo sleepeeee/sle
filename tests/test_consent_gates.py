@@ -437,3 +437,38 @@ def test_invalid_lock_refuses_instead_of_falling_back(world):
     with pytest.raises(SystemExit):
         direct_seat.admit(SimpleNamespace(cwd=proj, run_id="badrun", policy_digest="0" * 64, profile=["claude-subagent"]),
                           probe=lambda n: (True, "x"))
+
+
+def test_bound_dispatch_host(world):
+    _, root = world
+    lock = sle_policy.lock(root, "origin", host="codex")
+    kw = dict(cwd=root, run_id="origin", host="claude")
+    with pytest.raises(sle_policy.PolicyError, match="派發宿主"):
+        sle_policy.check_cli_dispatch(lock["policy"], "codex", "review", **kw)
+    with pytest.raises(sle_policy.PolicyError, match="派發宿主"):
+        sle_policy.check_web_dispatch(lock["policy"], "chatgpt", "review", False, "review", **kw)
+    sle_policy.require_dispatch_host({}, "claude")
+    next_lock = sle_policy.lock(root, "next", task_id="origin", host="claude")
+    sle_policy.require_dispatch_host(next_lock, "claude")
+
+
+@pytest.mark.parametrize("mode,uncertain", [("split", False), ("split", True), ("fallback", False)])
+def test_parallel_web_seats(world, mode, uncertain):
+    _, root = world
+    sle_policy.lock(root, "dual", ["governance.mode=trust", "council.seats.chatgpt.enabled=true",
+                    "council.seats.gemini_web.enabled=true", "council.dispatch.gemini_web.ship=" + mode,
+                    "consent.web_transfer=allow"], host="codex")
+    def start(seat, did):
+        req = dict(dispatch_id=did, command="review", change="merge", stage="ship", round=1,
+                   target_repo="test/test", head_sha="a"*40)
+        state = dict(request=req, provider=seat, policy_run_id="dual", send_state="sent", send_uncertain=uncertain)
+        web_seat_core.create_state(root, state, ValueError, seat)
+    with web_seat_core.gateway_dispatch_context(natural=True):
+        start("chatgpt", "test-first")
+        with pytest.raises(ValueError, match="尚待對帳"):
+            start("chatgpt", "test-duplicate")
+        if mode == "split" and not uncertain:
+            start("gemini_web", "test-parallel")
+        else:
+            with pytest.raises(ValueError, match="尚待對帳"):
+                start("gemini_web", "test-fallback")

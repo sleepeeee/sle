@@ -1153,8 +1153,16 @@ def fallback_ladder(pol: dict, subagent_status: str = "available", capability: d
     return (["host-subagent"] if host_ok else []) + list(pol["council"]["fallback"]["custom_backends"])
 
 
-def dispatch_policies(pol: dict, cwd, run_id: str | None) -> tuple[dict, ...]:
+def require_dispatch_host(locked, host):
+    # 舊鎖未綁宿主時沿用舊約。交接以接手當輪的鎖為準。
+    if locked.get("host") and locked["host"] != host:
+        raise PolicyError("派發宿主與任務鎖不符，請核對原主持者")
+
+
+def dispatch_policies(pol: dict, cwd, run_id: str | None, *, host=None) -> tuple[dict, ...]:
     """同一次判定共用原鎖與一份現行快照。未鎖呼叫沿用實際傳入的政策。"""
+    if run_id and cwd and host is not None:
+        require_dispatch_host(resolve(cwd, run_id=run_id), host)
     return (pol, resolve(cwd, active=True)["policy"]) if run_id and cwd else (pol,)
 
 
@@ -1203,7 +1211,7 @@ def check_web_dispatch(pol: dict, seat: str, command: str, continue_from: bool, 
         return None  # 已在 WEB_SEATS 登記但政策檔還沒有它的項目：不受政策管制（要管制就在 defaults 加 council.seats／dispatch 項）
     if stage not in STAGES:
         return f"{seat} 受政策管制：dispatch 必須帶 --policy-stage {'|'.join(STAGES)}（收到 {stage!r}）"
-    policies = dispatch_policies(pol, cwd, run_id)
+    policies = dispatch_policies(pol, cwd, run_id, host=host)
     if why := _dispatch_permission(policies, seat, stage):
         return why
     fallback, required = web_dispatch_guards(policies, seat, stage)
@@ -1464,7 +1472,7 @@ def check_cli_dispatch(pol: dict, arm: str, stage: str | None, *, cwd: str | Non
     actual_command = norm_command(command or stage or "")
     if actual_command not in COMMANDS_BY_STAGE[st]:
         return f"{arm}：Council command {actual_command!r} 與 policy stage {st!r} 不相符"
-    policies = dispatch_policies(pol, cwd, run_id)
+    policies = dispatch_policies(pol, cwd, run_id, host=host)
     if why := _dispatch_permission(policies, arm, st):
         return why
     if host not in HOST_SELF_ARM:
@@ -1535,6 +1543,7 @@ def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, re
         raise PolicyError("研究宿主或席位種類錯誤")
     stage = "drift_hunt" if kind == "drift" else kind
     locked = resolve(cwd, run_id=run_id)
+    require_dispatch_host(locked, host)
     policies = dispatch_policies(locked["policy"], cwd, run_id)
     peers = [arm for arm in CLI_PROVIDERS if arm != HOST_SELF_ARM[host]]
     enabled = [arm for arm in peers if all(p["council"]["seats"][arm]["enabled"]
@@ -2685,6 +2694,7 @@ def main(argv=None) -> int:
             out({"key": a.key, "effective": _get(r["policy"], a.key), "from": r["provenance"].get(a.key, "defaults"),
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
+            require_dispatch_host(r, a.host)
             observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage, probe_cli=probe_scope(r["policy"], a.stage)[0], probe_web=probe_scope(r["policy"], a.stage)[1])
             cap = read_capability_receipt(a.cwd, a.run_id, a.host or "", a.capability)
             if cap and cap.get("status") == "unknown":
