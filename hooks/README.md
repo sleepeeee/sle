@@ -13,7 +13,7 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 | `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。三份知識目錄刻意不守（Q2 只提示不阻擋；目錄靠 grep 按需讀）。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
 
 | `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
-| `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；主代理寫出 `reports/` 或實驗目錄成果的當下提醒寫卡（Claude／Codex 當下、AGY 下一次提問；同一提問一次）。**只提示、從不阻擋** |
+| `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具或主報告前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；主代理寫出 `reports/` 或實驗目錄成果的當下提醒寫卡（各宿主時機見下表）。**只提示、從不阻擋** |
 | `council_dispatch_guard.py` | `Bash\|PowerShell\|shell\|exec_command`（PreToolUse） | 只保護派發與等待。宿主管理背景作業，先保存完整輸出，再從檔案取片段。需要等待時按原派發編號設期限。 |
 
 Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模式都保留脫離宿主、管線截斷或遮蔽輸出、按全機行程名等待及無期限等待的防護。正常呼叫不附加用法說明，回覆內容由研究者判讀。
@@ -135,14 +135,14 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 `INDEX.md`（知識卡）、`ASSETS.md`（可重用工具與文件）、`DECISIONS.md`（使用者定案，來源 `.rsx/user-decisions/`）。
 這支 hook 在下列時機拿當下文字去比對目錄，命中就把少量列（含來源路徑）注入上下文；列只是指針，不是證據：
 
-表中列註冊及處理能力，實際投遞見下方宿主載入實測。成果提醒限可辨識的主代理和同一工作階段。新提問或 SessionStart 明示 compact、clear 後可再提醒，普通恢復不重置。延後補送也算一次。Shell 寫檔、非標準路徑或缺事件時，依[研究文件指引](../skills/research-run/references/execution-and-delivery.md#研究文件怎麼讀寫)接手。
+表中列註冊及處理能力，實際投遞見下方宿主載入實測。成果提醒限可辨識的主代理和同一工作階段。新提問或 SessionStart 明示 compact、clear 後可再提醒，普通恢復不重置。延後補送也算一次，先寫卡則取消待送。AGY 連續相同提問可能合併。既有工作階段狀態逾七天未用可被清理，含尚未送出的提示。Shell 寫檔、非標準路徑或缺事件時，依[研究文件指引](../skills/research-run/references/execution-and-delivery.md#研究文件怎麼讀寫)接手。
 
-標記：**原生**＝事件當下注入；**事後**＝動作完成後才提示；**部分**＝延到下一次提問補注；**不支援**＝宿主沒有能注入的事件。
+標記：**原生**＝事件當下注入；**事後**＝動作完成後才提示；**部分**＝等到可注入的事件補送；**不支援**＝宿主沒有能注入的事件。
 
 | 行為 | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | 新提問檢索 | 原生（`UserPromptSubmit`） | 原生（同一份註冊） | 原生（`PreInvocation` 的 `injectSteps`） |
-| 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 原生（Grep、shell 內 grep/rg/findstr/Select-String） | 原生，只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次 `PreInvocation` 補注） |
+| 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 原生（Grep、shell 內 grep/rg/findstr/Select-String） | 原生，只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次可注入時有餘裕才補注） |
 | 提問使用者／寫卡前查定案 | 原生（`PreToolUse` 的 AskUserQuestion、ExitPlanMode、寫卡） | 只有寫卡前（沒有 AskUserQuestion） | 不支援 |
 | 新建工具檔前查資產 | 原生（Write 新檔到工具目錄） | 原生（apply_patch 新檔） | 不支援 |
 | 新建主報告前查既有資產 | Write 建立 reports 頂層 Markdown 時用檔名及可得標題查詢 | apply_patch 新增檔同左 | 不支援 |

@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory() as td:
                   "preInvocationHookArgs": {"lastUserInput": "繼續"}})
     t("AGY 巢狀封包：延後搜尋在下一次 PreInvocation 補注", "injectSteps" in o and "F-001" in ctx(o))
 
-    # 沉澱：寫出成果檔當下提醒；同一提問一次；寫卡清除；新提問可再提醒
+    # 沉澱：每個提示週期一次，寫卡取消待送
     (r / "reports").mkdir(exist_ok=True)
     sed = {**base, "session_id": "s20", "hook_event_name": "PostToolUse", "tool_name": "Write"}
     H.handle({**base, "session_id": "s20", "hook_event_name": "UserPromptSubmit", "prompt": "寫報告"})
@@ -222,6 +222,7 @@ with tempfile.TemporaryDirectory() as td:
     prior.write_text("# " + title + "\n", encoding="utf-8")
     report = {**base, "session_id": "report", "hook_event_name": "PreToolUse", "tool_name": "Write",
               "tool_input": {"file_path": "reports/new.md", "content": "# " + title + "\n" + "不同的長正文" * 800}}
+    t("查詢完全排除正文", H._report_query("reports/new.md", report["tool_input"]) == "new " + title)
     t("長正文只用短標題查報告", "prior.md" in ctx(H.handle(report)))
     t("重複候選靜默", not H.handle(report))
     for path in ("reports/prior.md", "reports/_handoff/draft.md", "notes/new.md"):
@@ -229,6 +230,10 @@ with tempfile.TemporaryDirectory() as td:
     patch = {**report, "session_id": "patchnew", "tool_name": "apply_patch"}
     first = "*** Add File: reports/new.md\r\n+文字\r\n"
     t("不拿另一檔標題", not H.handle({**patch, "tool_input": {"input": first + "*** Add File: other.md\r\n+# " + title}}))
+    empty = "*** Add File: reports/new.md\n*** Add File: other.md\n+# " + title
+    t("無換行的空新檔保留檔名", H._report_query("reports/new.md", {"input": "*** Add File: reports/new.md"}) == "new")
+    t("修改舊稿不算新建", not H._report_query("reports/new.md", {"input": "*** Update File: reports/new.md\n+# " + title}))
+    t("空檔不借用下一份文件標題", not H.handle({**patch, "tool_input": {"input": empty}}))
     t("新報告補丁可查標題", "prior.md" in ctx(H.handle({**patch, "tool_input": {"input": first + "+# " + title}})))
     for kind in ("executor", "verifier"):
         t("寫前報告候選只給主持 " + kind, not H.handle({**report, "session_id": kind, "thread_source": "subagent", "agent_id": "t", "agent_type": kind}))
@@ -277,6 +282,31 @@ with tempfile.TemporaryDirectory() as td:
     agy("c31", "write_to_file", {"TargetFile": str(r / ".rsx" / "findings" / "F-902.md")})
     t("AGY 之後寫了卡就不補成果提醒", "知識沉澱" not in ctx(H.handle({"threadSource": "user", "hookEventName": "PreInvocation", "conversationId": "c31",
                                                               "workspacePaths": [str(r)], "lastUserInput": "繼續"})))
+    def agy_hint(key, event="PreInvocation", **kw):
+        return "知識沉澱" in ctx(H.handle({"threadSource": "user", "hookEventName": event,
+            "conversationId": key, "workspacePaths": [str(r)], "lastUserInput": "同題", **kw}))
+    agy("start", "write_to_file", {"TargetFile": str(r / "reports" / "g.md")})
+    t("AGY 開始時補送一次", agy_hint("start", "SessionStart", source="compact") and not agy_hint("start"))
+    agy_hint("same")
+    agy("same", "write_to_file", {"TargetFile": str(r / "reports" / "g.md")})
+    t("AGY 同題補送一次", agy_hint("same") and not agy_hint("same"))
+    agy_hint("same", "SessionStart", source="resume", lastUserInput="另一段舊上下文")
+    agy("same", "write_to_file", {"TargetFile": str(r / "reports" / "g.md")})
+    t("普通恢復夾帶文字不重置", not agy_hint("same"))
+    agy_hint("same", "SessionStart", source="compact")
+    agy("same", "write_to_file", {"TargetFile": str(r / "reports" / "g.md")})
+    t("AGY 壓縮後再次寫出成果可補送", agy_hint("same"))
+    H.K.ensure = lambda root, force=False: "busy"
+    try:
+        for sid in ("session-pending", "session-card"):
+            w(sid, "reports/a.md")
+        w("session-card", ".rsx/findings/F-901.md")
+    finally:
+        H.K.ensure = real_ensure
+    compact = {**base, "hook_event_name": "SessionStart", "source": "compact", "session_id": "session-pending"}
+    t("寫卡取消待送後壓縮", "知識沉澱" not in ctx(H.handle({**compact, "session_id": "session-card"})))
+    t("子代理不消耗主持者待送", "知識沉澱" not in ctx(H.handle({**compact, "thread_source": "subagent", "agent_id": "worker", "agent_type": "executor"})))
+    t("可注入的壓縮事件補一次", "知識沉澱" in ctx(H.handle(compact)) and not w("session-pending", "reports/b.md"))
     # AGY 延後搜尋只用當次提問剩下的列數
     real_q = H.K.query
     row = lambda x: f"- `{x}` · ok · 2026 · 測試列 → `.rsx/findings/{x}.md`"
@@ -383,7 +413,7 @@ with tempfile.TemporaryDirectory() as td:
     # 7 天沒動的狀態檔在 SessionStart 清掉，新的留著
     kd = r / ".rsx" / "run" / "kb-hooks"
     stale, fresh = kd / "old.json", kd / "new.json"
-    stale.write_text("{}", encoding="utf-8")
+    stale.write_text(json.dumps({"pend_output": True}), encoding="utf-8")
     fresh.write_text("{}", encoding="utf-8")
     os.utime(stale, (time.time() - 8 * 86400,) * 2)
     H.handle({**base, "session_id": "s98", "hook_event_name": "SessionStart"})

@@ -5,8 +5,8 @@
 只提示、從不阻擋（不輸出 deny／block）。無命中、非 SLE 專案、審查臂或名單外子代理、任何例外 → 無輸出、exit 0。
 一支腳本服務三個宿主，依 payload 判斷宿主與事件：
 - Claude Code／Codex：UserPromptSubmit、PreToolUse、PostToolUse、SessionStart（hookSpecificOutput.additionalContext）
-- Antigravity：PreInvocation、SessionStart（injectSteps）；PostToolUse 不能注入，只記錄，等下一個 PreInvocation 補注
-去重：同一提問內、同一代理身分，同一列在來源檔沒改時只推一次；每個新提問重來。狀態在 `.rsx/run/kb-hooks/`（不進 git）。
+- Antigravity：PreInvocation、SessionStart（injectSteps）；PostToolUse 不能注入，只記錄，等可注入的事件補注
+去重：同一提問內、同一代理身分，同一列在來源檔沒改時只推一次；新提問或明示壓縮、清除後重新提示。狀態在 `.rsx/run/kb-hooks/`（不進 git）。
 change：sle-native-knowledge-index、sle-kb-hardening-gemini-cli-retirement。測試：hooks/test_kb_hooks.py。
 """
 from __future__ import annotations
@@ -286,8 +286,9 @@ def _is_output(root: Path, rel: str) -> bool:
     """成果檔：`reports/` 或實驗目錄底下、不是卡、不是工具腳本或測試（沉澱提醒的觸發點）。"""
     ed = K._lock_keys(root).get("experiments_dir", "").strip("/\\")
     dirs = {"reports", "experiments", ".rsx/experiments"} | ({ed} if ed else set())
-    name = Path(rel).name
-    return (not rel.startswith("reports/_handoff/") and any(rel.startswith(d.rstrip("/") + "/") for d in dirs)
+    path = Path(rel)
+    name = path.name
+    return (Path("reports/_handoff") not in path.parents and any(Path(d) in path.parents for d in dirs)
             and not _is_card(root, rel)
             and not rel.endswith(K.TOOL_EXT) and not name.startswith("test_"))
 
@@ -296,10 +297,10 @@ def _report_query(raw: str, ti: dict) -> str:
     """短標題避免長正文稀釋命中，多檔補丁只取本檔新增段。"""
     body = _content(ti)
     if patch := _patch_text(ti):
-        added = re.search(r"^\*\*\* Add File: " + re.escape(raw) + r"\r?\n", patch, re.M)
+        added = re.search(r"^\*\*\* Add File: " + re.escape(raw) + r"(?:\r?\n|\Z)", patch, re.M)
         if not added:
             return ""
-        block = patch[added.end():added.end() + 2500].split("\n*** ", 1)[0]
+        block = re.split(r"^\*\*\* ", patch[added.end():added.end() + 2500], maxsplit=1, flags=re.M)[0]
         body = re.sub(r"^\+", "", block, flags=re.M)
     title = K._H1_RE.search(K._FM_RE.sub("", body, count=1))
     return Path(raw).stem.replace("_", " ") + (" " + title[1].strip()[:120] if title else "")
@@ -364,7 +365,7 @@ def handle(p: dict) -> str:
             new_turn = False
             if prompt:
                 queries += [(prompt, "index", 3), (prompt, "decisions", 2), (prompt, "assets", 2)]
-                if host == "agy":  # AGY 同一提問可能觸發多次 PreInvocation、沒有回合 id：用文字雜湊近似（已知風險 9）
+                if host == "agy" and ev == "prompt":  # AGY 同一提問可能觸發多次 PreInvocation、沒有回合 id：用文字雜湊近似（已知風險 9）
                     ph = hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:12]
                     new_turn = ph != st.get("prompt")
                     st["prompt"] = ph
