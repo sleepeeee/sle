@@ -91,12 +91,9 @@ def _log_md_valid(path: Path) -> bool:
     return text.startswith("# sle 工作日誌")
 
 
-def _update_existing_claude_awareness(root: Path, ver: str) -> None:
-    """更新既有 CLAUDE.md awareness block 指向 status.md（migration scenario）。
-
-    重用既有 _BEGIN_RE / _END_RE / _classify FSM。
-    """
-    from sle_init import phase, _classify, _awareness_block, _experiments_dir, _BEGIN_RE, _END_RE  # late import
+def _check_existing_claude_awareness(root: Path, ver: str) -> None:
+    """檢查舊入口，不在一般升級時更新專案指示。"""
+    from sle_init import phase, _classify
 
     claude = root / "CLAUDE.md"
     if not claude.exists():
@@ -108,22 +105,14 @@ def _update_existing_claude_awareness(root: Path, ver: str) -> None:
         phase("  WARN: CLAUDE.md 無 sle:awareness block(state A)；directive 未自動加入")
         phase("  範例：手動把以下加到 CLAUDE.md 末尾：")
         phase("    <!-- sle:awareness:begin v=" + ver + " -->")
-        phase("    > 本專案用 sle。新對話載入：本檔 → .rsx/notes/status.md → .rsx/notes/BACKLOG.md")
+        phase("    > 本專案用 sle。從 .rsx/notes/status.md 接手，待辦依任務交接規則查閱。")
         phase("    <!-- sle:awareness:end -->")
         return
     if state in ("C", "D"):
         phase(f"  WARN: CLAUDE.md sle:awareness marker 殘缺(Case {state})；directive 未更新、請手動修")
         return
-    # state == "B"：合法 awareness block，替換成新版指 status.md
-    block = _awareness_block(ver, _experiments_dir(root))
-    pattern = re.compile(r"\n?" + _BEGIN_RE.pattern + r".*?" + _END_RE.pattern + r"\n?", re.DOTALL)
-    updated = pattern.sub("\n" + block.strip("\n") + "\n", text, count=1)
-    if updated != text:
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
-        backup = claude.with_name(f"CLAUDE.md.sle-bak-{ts}")
-        shutil.copy2(claude, backup)
-        claude.write_text(updated, encoding="utf-8")
-        phase(f"  ~ CLAUDE.md(awareness directive 更新到本版格式；backup {backup.name})")
+    if ".rsx/notes/latest.md" in text:
+        phase("  ! 保留既有 CLAUDE.md，舊交接入口請核對 .rsx/notes/status.md")
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -278,14 +267,13 @@ def _section(text: str, start: str, end: str) -> str:
                       if marker.fullmatch(end)), None)
     if marker_index is None or end_index is None or marker_index % 2 != 0 or end_index != marker_index + 1:
         raise ValueError("未知的 status.md marker 組合")
-    starts = [m.start() for m in _STATUS_MARKERS[marker_index].finditer(text)
+    starts = [m.end() for m in _STATUS_MARKERS[marker_index].finditer(text)
               if not _in_fence(m.start(), fenced)]
     ends = [m.start() for m in _STATUS_MARKERS[end_index].finditer(text)
             if not _in_fence(m.start(), fenced)]
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
         raise ValueError("marker 不唯一或順序不正確")
-    s, e = starts[0] + len(start), ends[0]
-    return text[s:e]
+    return text[starts[0]:ends[0]]
 
 
 def _read_text_safe(p):

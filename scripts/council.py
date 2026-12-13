@@ -275,7 +275,7 @@ def _normalize_command(command: str) -> str:
     return normalized
 
 
-# switch-review-to-file-path-mode：file-path mode 後 prompt 該 ≤ 8000、兩臂共用機械 gate
+# Guarded 預設上限。Trust 只套用明訂值與傳輸端限制。
 SLE_PROMPT_LIMIT_DEFAULT = _safe_env_int("SLE_PROMPT_LIMIT", 8000)
 
 
@@ -4479,6 +4479,20 @@ def _self_check() -> int:
             assert "SCAN-ROOT-REFUSED" in _err and _rn() == _n0, f"106d2：scan-root 被擋不得寫輪數帳：{_err}"
             _rc, _err = _main106("審查", "--scan-root", str(_root), *_rr)
             assert _rc == EXIT_OK and _rn() == _n0 + 1, f"106d2：合法派發要登記（確認測試真的走得到帳）：{_rc} {_err}"
+            # Trust 的本機失誤不產生全輪硬停。範圍與明訂限制仍有效。
+            from unittest.mock import patch as _patch106
+            _local = sle_policy.resolve(_cwd)
+            _local["policy"]["governance"]["mode"] = "trust"
+            with _patch106.object(council_arms, "POLICY_RESULT", _local):
+                _hits.clear()
+                assert _main106("問題", *_rr)[0] == 2 and not _hits
+                assert _main106("太長", "--scan-root", str(_root), "--prompt-limit", "1", *_rr)[0] == 2
+                _errors = _blocked_recs()[-2:]
+                assert all(r["status"] == "caller_error" for r in _errors)
+                assert not sle_policy.active_hard_pauses(_errors, "same", unbound_since="2000-01-01")
+                assert _rn() == _n0 + 1 and not _hits
+                assert _main106("{{TEXT}}" + "x" * 10467, "--scan-root", str(_root), *_rr)[0] == EXIT_OK
+                assert _hits == ["ran"] and _rn() == _n0 + 2
             # e. 範圍（scope）與隔離（isolation）分開驗證
             council_arms.COMMAND = "review"
             _gv = council_arms._gemini_argv("agy", "p", _cwd, [_root])
@@ -4581,7 +4595,7 @@ def main() -> int:
                     help="已退役（2026-09-29）：不再有總時長上限，傳非零值才印提示（傳 0 不印，self-check 79b）；"
                          "時間型截斷只剩 SLE_IDLE_TIMEOUT_S")
     ap.add_argument("--prompt-limit", type=int, default=None,
-                    help="prompt-file 字元數上限（CLI > env SLE_PROMPT_LIMIT > 8000）；switch-review-to-file-path-mode v2 加")
+                    help="明訂 prompt-file 字元上限，未指定時 Guarded 預設 8000，Trust 依傳輸端限制")
     ap.add_argument("--min-chars", type=int, default=None,
                     help="覆寫短答門檻。Guarded 預設 50，Trust 或 muse 預設 0。空白仍判無答案。")
     ap.add_argument("--early-fail-s", type=int, default=None,
@@ -4696,6 +4710,7 @@ def main() -> int:
         council_arms._log(cwd, {**_row, "status": "unavailable", "exit": EXIT_UNAVAILABLE, "turn_failed_reason": "resource_not_selected"})
         return EXIT_UNAVAILABLE
     council_arms.COMMAND = a.command
+    trust = _pol["governance"]["mode"] == "trust"
     if a.command == "muse":  # 發想不套 review 專用的三道檢查；呼叫端顯式傳的值仍優先
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
         a.min_chars = 0 if a.min_chars is None else a.min_chars
@@ -4705,7 +4720,7 @@ def main() -> int:
     if a.early_fail_s is not None:
         council_arms.EARLY_FAIL_S = a.early_fail_s
     council_arms.MIN_VERDICT_CHARS = (a.min_chars if a.min_chars is not None else
-                                       0 if _pol["governance"]["mode"] == "trust" else council_arms.DEFAULT_MIN_CHARS)
+                                       0 if trust else council_arms.DEFAULT_MIN_CHARS)
     prompt = Path(a.prompt_file).read_text(encoding="utf-8")
     if "research" in council_arms.DISPATCH:
         council_arms.DISPATCH["research"]["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
@@ -4714,7 +4729,10 @@ def main() -> int:
 
     def _blocked(tag: str, code: int, msg: str, reason: str) -> int:
         print(f"[{tag}: {a.arm}] {msg}", file=sys.stderr)
-        council_arms.log_blocked(cwd, a.arm, reason, code, msg)
+        # 此處尚未登記輪次或交付供應者。輸入修正不影響其他派件。
+        if trust:
+            code = 2
+        council_arms.log_blocked(cwd, a.arm, reason, code, msg, caller_error=trust)
         return code
 
     try:
@@ -4727,14 +4745,15 @@ def main() -> int:
                         "不派臂：review／drift_hunt 必須用 --scan-root <絕對目錄> 宣告讀取範圍（可重複）；"
                         "prompt 內的 SCAN_ROOTS 文字已不再解析（不算輪、不是臂故障、不補位）", "scan_roots_missing")
     leftover = sorted(set(re.findall(r"\{\{[A-Z][A-Z0-9_]{2,}\}\}", prompt)))
-    if leftover and os.environ.get("SLE_ALLOW_PLACEHOLDER") != "1":
+    if not trust and leftover and os.environ.get("SLE_ALLOW_PLACEHOLDER") != "1":
         return _blocked("PLACEHOLDER-LEFT", EXIT_PAUSE,
                         f"不派臂：prompt 還有沒填的範本空格 {leftover}；填完再派"
                         f"（不算輪、不是臂故障、不補位；審查對象本身就含這種字串時設 SLE_ALLOW_PLACEHOLDER=1）", "placeholder_left")
-    # switch-review-to-file-path-mode：mechanical gate（CLI > env > default）
-    limit = a.prompt_limit if a.prompt_limit is not None else SLE_PROMPT_LIMIT_DEFAULT
+    limit = a.prompt_limit
+    if limit is None:
+        limit = 0 if trust and "SLE_PROMPT_LIMIT" not in os.environ else SLE_PROMPT_LIMIT_DEFAULT
     if limit > 0 and len(prompt) > limit:
-        return _blocked("ARM-UNAVAILABLE", EXIT_UNAVAILABLE,
+        return _blocked("PROMPT-LIMIT" if trust else "ARM-UNAVAILABLE", EXIT_UNAVAILABLE,
                         f"prompt-file 字元數 {len(prompt)} > {limit} 上限；file-path mode 該列路徑 + 摘要、不貼全文。"
                         f"修法：縮摘要 / 列檔案路徑讓 reviewer 自讀 / --prompt-limit N 覆寫（debug only）", "prompt_too_long")
     # 舊的總時長旋鈕仍接受（既有呼叫端照傳不會炸），但要明講它們不生效——F116 的教訓是

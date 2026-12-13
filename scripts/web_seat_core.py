@@ -29,13 +29,15 @@ _gateway_dispatch = threading.local()
 
 
 @contextmanager
-def gateway_dispatch_context(research_run: str | None = None, ledger_anchor: dict | None = None):
+def gateway_dispatch_context(research_run: str | None = None, ledger_anchor: dict | None = None, *, natural=False):
     """Mark only the in-process provider call made by the policy gateway.
 
     `ledger_anchor` ({"sha256", "lines"}) is the ledger prefix that passed Direct Seat preflight; the initial
     reservation binds to it, so a freeze/final-check between preflight and send refuses the send."""
     previous = getattr(_gateway_dispatch, "active", False)
     previous_run = current_research_run()
+    previous_natural = natural_review()
+    _gateway_dispatch.natural = natural and not research_run
     previous_anchor = getattr(_gateway_dispatch, "ledger_anchor", None)
     _gateway_dispatch.active = True
     _gateway_dispatch.research_run = research_run
@@ -45,6 +47,7 @@ def gateway_dispatch_context(research_run: str | None = None, ledger_anchor: dic
     finally:
         _gateway_dispatch.active = previous
         _gateway_dispatch.research_run = previous_run
+        _gateway_dispatch.natural = previous_natural
         _gateway_dispatch.ledger_anchor = previous_anchor
 
 
@@ -243,6 +246,21 @@ def research_names(dispatch_id: str) -> dict[str, str] | None:
 def research_prompt(a, evidence: str) -> str:
     parts = (a.mission, a.task, a.focus, evidence, "請根據提供的材料獨立判斷。若有疑問、反例或沒讀到的部分，請直接說明。")
     return "\n\n".join(dict.fromkeys(s.strip() for s in parts if s and s.strip()))
+
+
+def natural_review():
+    return getattr(_gateway_dispatch, "natural", False)
+
+
+def review_prompt(a, evidence):
+    return (f"請獨立審查 {a.target_repo} 的 {a.change}，{a.stage} 第 {a.round} 輪，"
+            f"工作為 {a.command}。範圍由 {a.base_sha} 至 {a.head_sha}。"
+            "請說明實讀範圍、判斷和可核對的依據。漂移請找連帶影響及漏改處。\n\n"
+            + research_prompt(a, evidence))
+
+
+def natural_reply(state):
+    return native_research(state) or (not state.get("research_run") and state.get("natural_reply") is True)
 
 
 def native_research(state: dict) -> bool:
@@ -679,8 +697,9 @@ def prior_web_reports(cwd, did, receipt, *, required=False):
     for item in replies:
         if isinstance(item, dict) and (item.get("path") or item.get("saved")):
             digest = item["sha256"]
-            path, _ = _reply_original(cwd, did, item, digest)
-            yield {"event": "direct-seat", "event_id": did, "report": str(path), "report_sha256": digest}
+            path, text = _reply_original(cwd, did, item, digest)
+            yield {"event": "direct-seat", "event_id": did, "report": str(path), "report_sha256": digest,
+                   "file_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
     if receipt and not any(isinstance(r, dict) and r.get("sha256") == receipt and (r.get("path") or r.get("saved")) for r in replies):
         raise ValueError("已結清的網頁回覆與原件不符")
 
@@ -693,8 +712,19 @@ def confirm_trust_reply(cwd: Path, state: dict, digest: str) -> dict:
 
 
 def receive_original(cwd: Path, state: dict, digest: str) -> dict:
-    if not native_research(state):
-        raise ValueError("非本次自然語言研究派件")
+    if not natural_reply(state):
+        raise ValueError("非本次自然語言派件")
+    if not state.get("research_run"):
+        # 工程原件只供讀取。不得寫成已審通過，也不呼叫研究帳本。
+        did = state["request"]["dispatch_id"]
+        replies = state.get("reply_hashes") or state.get("replies") or []
+        if (len(replies) != 1 or not state.get("conv_url") or state.get("send_uncertain")
+                or state.get("send_state") != "sent" or state.get("supplements")
+                or replies[0].get("native_conversation") != state["conv_url"] or replies[0]["sha256"] != digest):
+            raise ValueError("回到原對話核對，勿重送")
+        path, _ = _reply_original(cwd, did, replies[0], digest)
+        return {"outcome": "OK_PARTIAL", "dispatch_id": did, "reply_sha256": digest, "report": str(path),
+                "completion_authorization": replies[0].get("completion_authorization", {"status": "unknown"})}
     return _receive_original(cwd, state, digest)
 
 

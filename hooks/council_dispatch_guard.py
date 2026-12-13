@@ -80,7 +80,10 @@ def _parts(cmd: str) -> tuple[str, list[str]]:
 def decide(payload: dict) -> str | None:
     if payload.get("tool_name") not in ("Bash", "PowerShell", "shell", "exec_command"):  # 後兩者是 Codex 的 shell 工具
         return None
-    cmd = (payload.get("tool_input") or {}).get("command") or ""
+    ti = payload.get("tool_input") or {}
+    cmd = ti.get("command") or ti.get("cmd") or ti.get("CommandLine") or ""
+    if not isinstance(cmd, str):
+        return None
     if not cmd or len(cmd) > 20000 or _ALLOW_RE.search(cmd):   # 超長指令直接放行（正規式回溯風險；fail-open）
         return None
     outer, inners = _parts(cmd)

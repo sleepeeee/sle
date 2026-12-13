@@ -75,7 +75,8 @@ def uses_terminal_contract(fixed: str) -> bool:
 
 def terminal_condition_issues(payload: str, fixed: str) -> list[str]:
     """只檢查可辨識的錯用，不替代實際評估器或審查。"""
-    if not uses_terminal_contract(fixed):
+    legacy = uses_terminal_contract(fixed)
+    if not legacy and not fixed.startswith('接收者任務：trust。'):
         return []
     p = norm(payload)
     free = p[:-len(fixed)] if p.endswith(fixed) else p
@@ -87,9 +88,13 @@ def terminal_condition_issues(payload: str, fixed: str) -> list[str]:
         verified = '原件與處置清單' in first and not checks
     else:
         verified = '原始輸出' in first and checks and '原件與處置清單' not in first
-    if not ('終態' in first and verified and '終態總表' in first):
+    if not legacy and checks:
+        issues.append('review incompatible ledger requirement')
+    if legacy and not ('終態' in first and verified and '終態總表' in first):
         issues.append('review terminal-output-only condition')
-    if any(word in first for word in ('恢復順序', '核對工時', '工時核對', '工作時間', '讀交接檔', '凍結', '派席', '審查', 'LEDGER PASS', '完成前必須')):
+    if legacy and any(word in first for word in ('恢復順序', '核對工時', '工時核對', '工作時間', '讀交接檔', '凍結', '派席', '審查', 'LEDGER PASS', '完成前必須')):
+        issues.append('review process requirement in condition')
+    if not legacy and re.search(r'(?:恢復順序|工時核對|核對工時)(?:均|須|必須)?完成|(?:完成前必須|必須先)(?:恢復|核對工時)', first):
         issues.append('review process requirement in condition')
     if any(word in free for word in ('無合格子題不得交付', '不因局部流程阻塞提前交付')):
         issues.append('legacy result-only exit restriction')
@@ -129,6 +134,9 @@ def run_tests(fixed: str, resource: str, source: str, natural: bool = False) -> 
             if natural:
                 self.assertTrue(trust)
                 self.assertIn('自然交付', fixed)
+                self.assertFalse(terminal_condition_issues(sample, fixed))
+                for bad in ('完成前必須查帳', '工時核對須完成', '恢復順序完成', '無合格子題不得交付'):
+                    self.assertTrue(terminal_condition_issues(sample.replace(condition, '/goal 題 1 ' + bad), fixed))
                 self.assertNotRegex(fixed, r'六欄|終態總表|題 N 結果|最後一回合|查帳|check_goal_ledger')
                 for word in ('sle:rigor', 'sle:research-run', '獨立審查', '漂移', '終驗'):
                     self.assertIn(word, fixed)

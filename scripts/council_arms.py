@@ -2138,9 +2138,10 @@ def session_tag() -> str:
 DISPATCH: dict = {"prompt_hash": "", "change": "", "round": None, "dispatch_id": ""}  # main() 填，比照 COMMAND；dispatch_id 由 _log 首次寫列時產生
 
 
-def log_blocked(cwd: Path, arm: str, reason: str, exit_code: int, detail: str = "") -> None:
+def log_blocked(cwd: Path, arm: str, reason: str, exit_code: int, detail: str = "", *, caller_error=False) -> None:
     """被擋下、沒派出的派發也要留痕（以前只印 stderr，重複派臂與擋下次數量不到）。"""
-    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm, "status": "blocked", "exit": exit_code,
+    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
+               "status": "caller_error" if caller_error else "blocked", "exit": exit_code,
                "elapsed_s": 0.0, "blocked_reason": reason, "stderr_head": detail[:300]})
 
 

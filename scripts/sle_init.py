@@ -305,7 +305,7 @@ _END_RE = re.compile(r"<!--\s*sle:awareness:end\s*-->")
 HANDOFF_SELF_SUFFICIENCY = (
     "交接內容 SHALL 自足，讓接手者不靠前次對話也能繼續。"
     "新 Trust 只更新自己的判斷、下一步與原件連結。"
-    "Guarded 與舊約交接的問題、結論、待辦和警告寫全文，過長時保留可獨立理解的摘要與全文連結。"
+    "Guarded 與舊約交接的問題、結論、待辦和警告寫全文，MUST NOT 只寫「有 N 個問題」「已分析完」這類代稱。過長時保留可獨立理解的摘要與全文連結。"
 )
 
 
@@ -324,7 +324,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 
 ## SLE 工作流程
 
-> 先從 `.rsx/notes/status.md` 接手，依本次任務查相關待辦與原件。
+> Trust 從 `.rsx/notes/status.md` 接手，按需查原件。Guarded 與舊約依序讀取：本檔 → .rsx/notes/status.md → .rsx/notes/BACKLOG.md
 > （`.rsx/notes/log*.md` 為歷史日誌、按月分檔、不主動載入、要查歷史就 grep 所有月檔，MUST NOT 整檔讀。）
 > SLE 設計/流程哲學/資料目錄契約/產出時機 → `/sle:about`（跨切設計參考）。
 
@@ -660,7 +660,7 @@ def _write_if_absent(path: Path, content: str, label: str) -> None:
 from sle_upgrade import (
     _status_md_valid,
     _log_md_valid,
-    _update_existing_claude_awareness,
+    _check_existing_claude_awareness,
 )
 
 
@@ -672,7 +672,7 @@ _LEGACY_LATEST_HINT = (
     "  ! 偵測到既有 notes 單檔：自動拆檔已於 0.8.85 退役，請手動建 .rsx/notes/ 的 status.md 與 "
     "log.md 兩檔（模板見 sle:init；不想手刻就走「先備份再刪除該單檔後重跑 init 讓它種種子」那條）。"
     "BACKLOG.md 不用你刻：本腳本在下面的分支之外無條件補種五區表頭（自己刻很容易錯欄數）。"
-    "注意 CLAUDE.md 的 awareness directive 已指向 status.md，plan 也必讀 BACKLOG.md，"
+    "原專案規則沿用，待辦依任務交接規則查閱。"
     "status.md 與 log.md 不建，新對話就找不到狀態檔"
 )
 # 0.8.85 連同拔掉的還有兩支自動搬遷（.sle/ 與 .rsx/council/ → .rsx/run/）。拔了之後對舊安裝者
@@ -701,14 +701,14 @@ def _warn_legacy_paths(root: Path) -> None:
 
 
 def ensure_upgrade_structure(root: Path) -> None:
-    """補建缺失的契約 v0.1 元素：缺失目錄、缺檔種子、awareness 同步、lock 升級。
+    """補建缺失的契約 v0.1 元素：缺失目錄、缺檔種子、檢查既有入口、lock 升級。
 
     0.8.85（refactor-python-side）拔除自動拆檔遷移：舊版 notes 單檔存在的專案
     **不再**被自動拆成 status.md + log.md，也不再產生 timestamped bak；該專案的
     status.md／log.md 由使用者手動建立（plan 已知風險 R-1）。本函式對那種專案
-    不動 notes 兩檔，只補目錄、同步 awareness、升 lock。
+    不動 notes 兩檔，只補目錄、檢查入口、升 lock。
 
-    - 同步更新既有 CLAUDE.md awareness directive（改指 status.md）
+    - 保留既有專案規則，指出過時入口
     - 升 sle.lock contract v0 → v0.1
     - idempotent 雙重判定：notes 單檔不存在 AND status 4-marker 合規 AND log header 在 → skip
     """
@@ -763,10 +763,8 @@ def ensure_upgrade_structure(root: Path) -> None:
     # 2b) 舊路徑遺留提示（與 create_structure:683 同一支，避免只掛一條路徑）
     _warn_legacy_paths(root)
 
-    # 3) 同步更新既有 CLAUDE.md awareness directive（add-muse-command round 8 gemini M-2：
-    # 無條件呼叫一次，不因上面任何分支跳過——already_migrated 的既有專案
-    # 也可能漏了 muse 等後續新增的 awareness 內容，需每次升級都補到最新版本）
-    _update_existing_claude_awareness(root, _sle_version())
+    # 既有專案可同時承載不同版本任務。
+    _check_existing_claude_awareness(root, _sle_version())
 
     # 4) 升 sle.lock contract（v0 → v0.1）
     write_lock(root, _sle_version())
@@ -774,9 +772,6 @@ def ensure_upgrade_structure(root: Path) -> None:
     # 5) 三份知識目錄（INDEX／ASSETS／DECISIONS）：冪等、內容沒變不寫檔
     _build_kb(root)
 
-    # 6) 既有 AGENTS.md 缺知識入口句就補一句（冪等）；沒有 AGENTS.md 的舊專案不在升級時新建
-    if (root / "AGENTS.md").is_file():
-        _append_kb_entry(root / "AGENTS.md")
 
 
 def _build_kb(root: Path) -> None:
@@ -843,9 +838,10 @@ def main(argv: list[str] | None = None) -> int:
     phase(f"專案根：{root.as_posix()}")
 
     if (root / ".rsx" / "sle.lock").exists() and not a.force:
-        # 升級補建：缺失目錄、缺檔種子、awareness 同步、lock v0 → v0.1。
+        # 升級補建：缺失目錄、缺檔種子、檢查既有入口、lock v0 → v0.1。
         ensure_upgrade_structure(root)
-        write_agents_md(root, detect_project_name(root, a.project_name))
+        if not (root / "AGENTS.md").exists():
+            write_agents_md(root, detect_project_name(root, a.project_name))
         # ship drift verify Drift 1 採納：升級路徑也須觸發 update_gitignore、否則 .sle/ + .sle.bak-*/ 補不到
         update_gitignore(root, a.skip_gitignore)
         phase("已偵測既有 .rsx/ 初始化（sle.lock 存在）。--force 才覆寫；升級補建已執行。")
@@ -901,29 +897,31 @@ def _self_check() -> int:
             assert (root / rel).read_text(encoding="utf-8").splitlines()[0] == kb_index.MARK, f"{rel} 缺 SLE 所有權標記"
         assert kb_index.ensure(root) == "fresh", "init 後第二次 ensure 應為 fresh"
         assert kb_index.KB_ENTRY in (root / "AGENTS.md").read_text(encoding="utf-8"), "新建 AGENTS.md 缺知識入口句"
-        # 既有 AGENTS.md：升級補一句、原文逐位元組保留、CRLF 沿用、兩次升級只出現一次
+        # 既有 AGENTS.md：一般升級不變，明確補入時只加一句、原文逐位元組保留、CRLF 沿用、兩次升級只出現一次
         _orig = (root / "AGENTS.md").read_bytes()
         _old = b"# legacy\r\n\r\nrule one\r\n"
         (root / "AGENTS.md").write_bytes(_old)
         ensure_upgrade_structure(root)
-        ensure_upgrade_structure(root)
+        assert (root / "AGENTS.md").read_bytes() == _old
+        _append_kb_entry(root / "AGENTS.md")
+        _append_kb_entry(root / "AGENTS.md")
         _new = (root / "AGENTS.md").read_bytes()
         assert _new.startswith(_old), "升級改動了 AGENTS.md 原文"
-        assert _new.count(kb_index.KB_ENTRY_MARK.encode("utf-8")) == 1, "兩次升級後入口句不是剛好一次"
+        assert _new.count(kb_index.KB_ENTRY_MARK.encode("utf-8")) == 1, "兩次明確補入後入口句不是剛好一次"
         assert b"\n" not in _new.replace(b"\r\n", b""), "補句沒有沿用 CRLF"
         assert _new == _old + b"\r\n" + kb_index.KB_ENTRY.encode("utf-8") + b"\r\n", "補句格式：原文＋空行＋入口句"
         _bom = b"\xef\xbb\xbf# x\nno newline at end"  # BOM＋檔尾沒換行
         (root / "AGENTS.md").write_bytes(_bom)
-        ensure_upgrade_structure(root)
+        _append_kb_entry(root / "AGENTS.md")
         assert (root / "AGENTS.md").read_bytes() == _bom + b"\n\n" + kb_index.KB_ENTRY.encode("utf-8") + b"\n", "BOM／檔尾無換行處理錯"
         _bad = b"# \xff\xfe not utf-8\n"
         (root / "AGENTS.md").write_bytes(_bad)
-        ensure_upgrade_structure(root)
+        _append_kb_entry(root / "AGENTS.md")
         assert (root / "AGENTS.md").read_bytes() == _bad, "非 UTF-8 的 AGENTS.md 不該被改"
         (root / "AGENTS.md").write_bytes(_old)
         os.chmod(root / "AGENTS.md", 0o444)  # 唯讀：升級不可崩潰、原檔不變
         try:
-            ensure_upgrade_structure(root)
+            _append_kb_entry(root / "AGENTS.md")
             assert (root / "AGENTS.md").read_bytes() == _old, "唯讀 AGENTS.md 被改了"
             assert not list(root.glob(".AGENTS.*.sle-tmp")), "暫存檔沒清掉"
         finally:
@@ -933,7 +931,7 @@ def _self_check() -> int:
         (root / "SHARED.md").write_bytes(_old)
         try:
             os.link(root / "SHARED.md", root / "AGENTS.md")
-            ensure_upgrade_structure(root)
+            _append_kb_entry(root / "AGENTS.md")
             assert os.path.samefile(root / "SHARED.md", root / "AGENTS.md") and (root / "AGENTS.md").read_bytes() == _old, "硬連結被切斷或被改"
         except (OSError, NotImplementedError):
             pass  # 檔案系統不支援硬連結
@@ -944,14 +942,14 @@ def _self_check() -> int:
         except OSError:
             (root / "AGENTS.md").write_bytes(_old)  # Windows 沒有建連結權限：略過這項
         else:
-            ensure_upgrade_structure(root)
+            _append_kb_entry(root / "AGENTS.md")
             assert (root / "AGENTS.md").is_symlink() and kb_index.KB_ENTRY.encode("utf-8") in (root / "SHARED.md").read_bytes(), "符號連結被換成一般檔"
             (root / "AGENTS.md").unlink()
             (root / "AGENTS.md").write_bytes(_old)
         (root / "SHARED.md").unlink(missing_ok=True)
         _held = kb_index._acquire(root / kb_index.RUN / "agents.lock")
         try:
-            ensure_upgrade_structure(root)
+            _append_kb_entry(root / "AGENTS.md")
             assert (root / "AGENTS.md").read_bytes() == _old, "鎖被占用時不該寫"
         finally:
             kb_index._release(_held)
@@ -1064,9 +1062,10 @@ def _self_check() -> int:
             encoding="utf-8"
         )
 
+        before_upgrade = (root / "CLAUDE.md").read_bytes()
         ensure_upgrade_structure(root)
 
-        # 拔遷移後本函式的全部職責：補種子、升 lock、刷新 awareness
+        # 補種子、升 lock、保留現有規則
         assert _status_md_valid(rsx / "notes" / "status.md"), "種子 status.md 4-marker 不合規"
         assert _log_md_valid(rsx / "notes" / "log.md"), "種子 log.md header 不合規"
         seed_status = (rsx / "notes" / "status.md").read_text(encoding="utf-8")
@@ -1074,12 +1073,7 @@ def _self_check() -> int:
         lock_text = (rsx / "sle.lock").read_text(encoding="utf-8")
         assert CONTRACT in lock_text, f"sle.lock 沒升至 {CONTRACT}"
         claude_text = (root / "CLAUDE.md").read_text(encoding="utf-8")
-        assert ".rsx/notes/status.md" in claude_text, "CLAUDE.md awareness 未指 status.md"
-        # state B 刷新：既有 awareness block 完好時無條件刷新內容，含提問紀律段（scoped 到 marker 區塊）
-        _up_begin = _BEGIN_RE.search(claude_text)
-        _up_end = _END_RE.search(claude_text)
-        assert _up_begin and _up_end, "升級後 CLAUDE.md 缺 sle:awareness 起訖 marker"
-        assert "AskUserQuestion" in claude_text[_up_begin.end():_up_end.start()], "升級刷新未帶提問紀律"
+        assert (root / "CLAUDE.md").read_bytes() == before_upgrade
         # 遷移工已拔：不該再生出任何 timestamped bak
         assert not list((rsx / "notes").glob("latest.md.bak-*")), "自動遷移已拔除、仍生出 latest.md.bak-*"
 

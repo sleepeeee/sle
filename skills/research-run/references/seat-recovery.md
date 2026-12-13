@@ -4,12 +4,12 @@
 
 確認核准的新任務確實採 Trust 才用 `sle_policy.py lock --cwd <專案根> --run-id <任務識別> --host <codex|claude|agy> --set governance.mode=trust`。`direct_seat.py` 使用 `--cwd <專案根> --run <專案根>/.rsx/run/<本批鎖識別>`。首批用原 Goal 名，其後同層加 `-b2`、`-b3`，已建立的任務沿用其原位置。按本關傳 `--profile`、`--stage design|conclusion|close`、`--kind muse|review|drift` 和 `--evidence`。派發用封存前的 `--prompt-file`，`--round` 取原命題的實際輪號。多題用原 `--unit`，證據須能識別命題。改寫、換檔或換輪不重置預算，科學上是否同題由主代理核對。
 
-- CLI 或學校席用 `run`，直接讀原話。Trust 並行時核對同題、同輪、同版的外臂程序確已啟動。宿主預約時已計輪，收回原件不另扣；授權不明先留原話。
+- CLI 或學校席用 `run`，直接讀原話。宿主預約時已計輪，收回原件不另扣；授權不明先留原話。
 - 宿主即將派席才做 `preflight`，只把 `reviewer_prompt` 內容交給全新獨立子代理。主代理對照宿主實際派件與回程事件核實發話者、時序和原文，以同一 `--dispatch-id`、實際身分及原報告用 `from-host-agent` 保存對帳。手填模型、檔名或修改時間不能證明來源。多席的 `--seat-index` 各自沿用預檢序號（1 至原訂席數，預設 1），預檢成功即保留送出權，不能換序號補送或據此認定獨立。
 - Web 依 [Council](../../about/references/council.md) 核實分享許可與快照，經 `web-dispatch` 派送，漂移附 `--inventory-file`。用 `web_seat.py <席位> collect --cwd <專案根> --dispatch-id <原編號>` 取得原件路徑，直接讀取。收尾前查 `status` 確認沒有未決操作。
 
 ## 中斷與交接
 
-- 恢復沿用原鎖識別及 `--reuse`，舊派發和補件依送出時的契約。先按派發 ID 查原服務與回程。CLI 用 `wait_council.py --status-only`，Web 用原席 `status`／`collect`，必要時查[舊案與異常](../../about/references/council-web-ops.md#舊案與異常)。未決、送達未知或主持權不明時不退額度、不重送、不宣告關閉。只在確知未送且政策允許時原樣重試。已結清但失效的席位按原政策另派，保留前次操作與剩餘預算。
+- 恢復沿用原鎖識別及 `--reuse`，舊派發和補件依送出時的契約。先按派發 ID 查原服務與回程。CLI 用 `wait_council.py --status-only`，Web 用原席 `status`／`collect`，必要時查[舊案與異常](../../about/references/council-web-ops.md#舊案與異常)。未決、送達未知或主持權不明時不退額度、不重送、不宣告關閉。修正與接續依[回程判讀](../../about/references/policy.md#trust-回程判讀)。已結清但失效的席位按原政策另派，保留前次操作與剩餘預算。
 - 已確認無在途且獲准永久放棄無法核實的操作才用 `check_goal_ledger.py abandon-effect --run <原批目錄> --dispatch-id <原編號> --actor <操作者> --reason <依據>`，補件另帶 `--effect-id`。不重送、不採計、不退額度，也不放行缺席的研究。獨立工作可續。
 - Trust 續批若需要另鎖，使用新批識別及 `--task-id <首次鎖識別>`，保留首次時間及政策。另鎖時，由原主持者停送、對帳並和接手者核對同一份工作紀錄後，執行 `direct_seat.py handoff --run <原目錄> --to-run <新目錄> --work-log <原件> --sha256 <雙方已核對摘要>`。成功才交接，前任失去送件權。此步驗證共用紀錄版本，不證明人的身分或授權。

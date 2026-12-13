@@ -61,6 +61,8 @@ ALLOW = {
 
 def main() -> int:
     bad = 0
+    for tool, key in (("exec_command", "cmd"), ("shell", "CommandLine")):
+        assert G.decide({"tool_name": tool, "tool_input": {key: next(iter(DENY.values()))}})
     for k, c in DENY.items():
         r = d(c)
         if not r:

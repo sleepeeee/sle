@@ -61,9 +61,10 @@ def _regular_file(path: Path):
 def replace_note_line(path: Path, old: str, new: str):
     """在最新全文中只改唯一相符的自有整行，不拿可能截斷的節錄重建筆記。"""
     from sle_upgrade import _STATUS_MARKERS, _section
+    path = path.absolute()
     if path.name not in ("status.md", "BACKLOG.md") or path.parent.parts[-2:] != (".rsx", "notes"):
         raise ValueError("局部更新僅支援 .rsx/notes 內的現況與待辦")
-    if not old.strip() or not new.strip() or "\r" in old or "\n" in old:
+    if not old.strip() or not new.strip() or any(c in old or c in new for c in "\r\n"):
         raise ValueError("需指定完整的舊行與非空新內容")
     with notes_writer(path.parent):
         _regular_file(path)
@@ -73,8 +74,7 @@ def replace_note_line(path: Path, old: str, new: str):
         if len(lines) != 1:
             raise ValueError("原行不唯一或已改動，請重讀後合併")
         start, end = lines[0].span()
-        newline = "\r\n" if "\r\n" in text else "\n"
-        updated = text[:start] + new.replace("\r\n", "\n").replace("\n", newline) + text[end:]
+        updated = text[:start] + new + text[end:]
         if path.name == "status.md" and any(rx.search(text) or rx.search(updated) for rx in _STATUS_MARKERS[:2]):
             markers = ("<!-- MISSION_START -->", "<!-- MISSION_END -->")
             if _section(text, *markers) != _section(updated, *markers):
@@ -530,6 +530,15 @@ def _self_check() -> int:
         status.write_bytes(mission + b"A: old\r\nB: old\r\n")
         backlog = shared / "BACKLOG.md"
         backlog.write_bytes(b"pending\n" + b"x" * 32000)
+        from contextlib import chdir
+        with chdir(shared):
+            try:
+                replace_note_line(Path("status.md"), "A: old", "A: new\nB: forged")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("跨行替換應拒絕")
+            replace_note_line(Path("status.md"), "A: old", "A: old")
         with notes_writer(shared):
             try:
                 replace_note_line(status, "A: old", "lost")
@@ -537,6 +546,14 @@ def _self_check() -> int:
                 pass
             else:
                 raise AssertionError("並行持鎖時不得落筆")
+        status.write_bytes("<!--MISSION_START-->\n甲\n<!--MISSION_END-->\n".encode())
+        try:
+            replace_note_line(status, "甲", "乙")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("使命的首字不可被局部替換")
+        status.write_bytes(mission + b"A: old\r\nB: old\r\n")
         replace_note_line(status, "A: old", "A: log-2026-01.md")
         replace_note_line(status, "B: old", "B: new")
         for before in ("A: old", "B: ne", "fixed"):
@@ -550,6 +567,9 @@ def _self_check() -> int:
         replace_note_line(backlog, "pending", "ready")
         assert backlog.read_bytes() == b"ready\n" + b"x" * 32000
         # 凍結引用保留行號，活日誌跨月後依既有日期與原句回查。
+        legacy = shared / "log-legacy.md"
+        original = b"## 2025-12-10 other\nunique negative\n"
+        legacy.write_bytes(original)
         frozen = shared / "log-2025-12.md"
         frozen.write_bytes(b"## 2025-12-10 reference\nscope A only\n")
         (shared / "log.md").write_bytes(b"## 2026-01-01 test A\nnegative: reference excluded\n")
@@ -558,7 +578,10 @@ def _self_check() -> int:
         for current, next_step in (("new", "checked"), ("checked", "done")):
             entry = status.read_text(encoding="utf-8").split("A: ")[1].splitlines()[0]
             assert "negative: reference excluded" in (shared / entry).read_text(encoding="utf-8")
-            assert frozen.read_bytes().splitlines()[1] == b"scope A only"
+            with notes_writer(shared):
+                prepend(shared / "log.md", "## 2026-02-03 update\n" + next_step)
+                rotate_notes(shared, today=datetime(2026, 2, 4))
+            assert legacy.read_bytes() == original and frozen.read_bytes().splitlines()[1] == b"scope A only"
             replace_note_line(status, "B: " + current, "B: " + next_step)
         replace_note_line(status, "B: done", "B: new")
         external = Path(td) / "copy.md"
@@ -598,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: empty stdin、不寫", file=sys.stderr)
         return 2
 
-    log_path = Path(args[0])
+    log_path = Path(args[0]).absolute()
     notes = log_path.parent
     shared = notes.name.lower() == "notes" and notes.parent.name.lower() == ".rsx"
     try:
@@ -1039,7 +1062,7 @@ def _live_parts(notes: Path) -> list:
     順序把段落餵進月檔（實測 12 份切分檔 → 月檔段序 01,02,03,28…36,04…27，
     「最新在最上」的慣例被弄亂；段級 sha256 守恒，屬順序錯、不是遺失）。
     """
-    parts = [p for p in notes.glob("log*.md") if not _MONTH_FILE.match(p.name)]
+    parts = [p for p in notes.glob("log*.md") if re.fullmatch(r"log(?:-p\d+)?\.md", p.name)]
     return sorted(parts, key=lambda p: (p.name != "log.md", _part_no(p.name), p.name))
 
 
@@ -1260,8 +1283,8 @@ def rotate_notes(notes, today=None) -> list:
         _atomic_write(path, (head + "".join(keep)).encode("utf-8"))
         actions.append(f"rotate {path.name} → 月檔 {n_past} 段")
 
-    # ── 第二層：單檔 200,000 bytes 切 -pN（任何 log*.md 都要能整檔讀）──────
-    for path in sorted(notes.glob("log*.md")):
+    # 僅切分已知活檔和受管月檔。未識別的歷史原件保持原位。
+    for path in sorted(_live_parts(notes) + [p for p in notes.glob("log*.md") if _MONTH_FILE.match(p.name)]):
         if path.stat().st_size > LOG_MAX_BYTES:
             actions += _split_one_oversized(notes, path)
 

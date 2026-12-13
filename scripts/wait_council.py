@@ -29,7 +29,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-DONE = {"ok", "ok_partial", "weak", "invalid", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed", "blocked"}
+UNSENT = {"blocked", "caller_error"}
+DONE = UNSENT | {"ok", "ok_partial", "weak", "invalid", "silent", "transport_fail", "rate_limit", "pause", "unavailable", "orphan_reap_failed"}
 _READ_ERRORS = []
 from council_shared import ALL_SEATS as ARMS, CLI_ARMS  # 席位登記表唯一正本
 from check_goal_ledger import DIRECT_SEAT_LOGS
@@ -354,7 +355,7 @@ def main(argv=None) -> int:
             pend = {} if term else (_pend_of_start(start) if start else {})
         if term:
             print(f"{term.get('arm')}: {term['status']} elapsed={term.get('elapsed_s')}s dispatch_id={a.dispatch_id} trace={term.get('trace_path')}")
-            return 0 if term["status"] != "blocked" else 1
+            return 0 if term["status"] not in UNSENT else 1
         if start is None:
             print(f"找不到 dispatch_id={a.dispatch_id} 的 dispatch_start（逾時前沒出現）")
             return 1
@@ -379,16 +380,16 @@ def main(argv=None) -> int:
     for arm in a.arms:
         r = mine.get(arm)
         print(f"{arm}: {r['status']} elapsed={r.get('elapsed_s')}s trace={r.get('trace_path')}"
-              + (f" blocked_reason={r.get('blocked_reason')}（本次沒派出）" if r and r["status"] == "blocked" else "")
+              + (f" blocked_reason={r.get('blocked_reason')}（本次沒派出）" if r and r["status"] in UNSENT else "")
               if r else f"{arm}: 未回（逾時）")
     for arm, p_ in pend.items():
         print(f"[未終態] {arm}｜dispatch_id={p_['dispatch_id']}｜行程判斷={p_['state']}（council_pid={p_['council_pid']}、模型 pid={p_['pid']}、自 {p_['since']}）"
               + ("｜council 與模型行程都已不在＝孤兒；不代表可補位，照 council.md 分診" if p_["state"] == "orphan" else ""))
     for f in foreign:
         print(f"[提醒] 他線臂在跑（不算進本線）：{f}")
-    if all(x in mine and mine[x]["status"] != "blocked" for x in a.arms):
+    if all(x in mine and mine[x]["status"] not in UNSENT for x in a.arms):
         return 0
-    if any(mine[x]["status"] == "blocked" for x in a.arms if x in mine):
+    if any(mine[x]["status"] in UNSENT for x in a.arms if x in mine):
         return 1  # 有臂被擋（本次沒派出）時不報孤兒碼，免得呼叫端只看 exit code 漏掉 blocked
     return 3 if _all_orphan(mine, pend) else 1
 

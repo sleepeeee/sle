@@ -1152,6 +1152,9 @@ def _prep(a: argparse.Namespace) -> dict:
                               for f in attach[1:]]
     if a.inventory_file:
         tail += "\n\n" + _inv(a)
+    if _web_core.natural_review() and not getattr(a, "continue_from", None) and trace_enabled():
+        return {"req": req, "repo": repo, "warnings": warnings, "body": _web_core.review_prompt(a, tail),
+                "natural_reply": True, "attach": attach, "input_digests": digests}
     return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach,
             "input_digests": digests}
 
@@ -1312,7 +1315,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
           "policy_sha": os.environ.get("SLE_POLICY_SHA") or None, "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
-          "research_run": _web_core.current_research_run(),
+          "research_run": _web_core.current_research_run(), "natural_reply": prep.get("natural_reply", False),
           "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
@@ -1357,7 +1360,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/request", str(msg))
     if staged:  # bridge 只讀 CAS 落出的唯讀副本
         attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
-    mention = [] if _web_core.native_research(st) else ["--mention", PLUGIN]
+    mention = [] if _web_core.natural_reply(st) else ["--mention", PLUGIN]
     res = _clean(_transport_call([*head, "--message", message, *attach, *mention, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
     if not _web_core.verify_staged(staged, st["transport_evidence_objects"]):
         st["transport_integrity_failed"] = True
@@ -1455,20 +1458,20 @@ def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
 def _replay(cwd: Path, st: dict) -> tuple[dict, int]:
     """replay 加上 replay_pending 旗標：需橋接重讀卻遇冷卻或暫時性錯誤（回 PENDING）時記下，下一次不帶 --replay 的 collect 自動續播；
     成功輸出（或確定性的 RESULT_LOST）才清旗標。"""
-    out, code = replay(st)
+    out, code = replay(st, cwd)
     st["replay_pending"] = out["outcome"] == "PENDING"
     save_state(cwd, st)
     return out, code
 
 
-def replay(st: dict) -> tuple[dict, int]:
+def replay(st: dict, cwd: Path) -> tuple[dict, int]:
     """已落地的終態重播（ack 補完後回給主代理）：由已存的回覆原文，或（SLE_COUNCIL_TRACE=0）重讀同一則並核對 sha256。
     報告原文重建不了時不回 COMPLETE：席位其實做完了、但主代理沒拿到結論，回 RESULT_LOST 請重派新對話。
     需要橋接重讀時走冷卻與 TRANSIENT 處理：冷卻或暫時性錯誤回 PENDING＋retry_at，只有確定性的內容不符才 RESULT_LOST。"""
     fin, rep = _last_fin(st), (st["replies"][-1] if st["replies"] else None)
     resp, did = None, st["request"]["dispatch_id"]
-    if _web_core.native_research(st) and fin["outcome"] == "OK_PARTIAL":
-        if not _web_core.replay_original(Path(st["research_run"]).parents[2], st, fin["extra"]):
+    if _web_core.natural_reply(st) and fin["outcome"] == "OK_PARTIAL":
+        if not _web_core.replay_original(cwd, st, fin["extra"]):
             return {"outcome": "RESULT_LOST", "dispatch_id": did, "reason": "原件無法核對，查原對話勿重送"}, 3
     if fin["status"] == "ok" and rep:
         text = ""
@@ -1552,7 +1555,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if st.get("finished") and st.get("final"):
             return _replay(cwd, st)
     fin = st.get("finished")
-    if (not fin and not a.give_up and _web_core.native_research(st) and st.get("replies")
+    if (not fin and not a.give_up and _web_core.natural_reply(st) and st.get("replies")
             and st["replies"][-1].get("native_conversation")):
         return _receive_research(cwd, st)
     cf = st.get("cross_final")
@@ -1651,7 +1654,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     ack = (rid, [h["id"] for h in humans] + mine)
     text = res.get("reply_text")
     text = text if isinstance(text, str) else ""
-    if _web_core.native_research(st):
+    if _web_core.natural_reply(st):
         # 僅承認新對話內由橋接證實完成的模型回覆，無法歸屬時保留原件供對帳。
         if not text.strip():
             if late:

@@ -14,6 +14,10 @@ from council_arms import EXIT_PAUSE, EXIT_WEAK
 import sle_policy
 
 
+class NotSent(ValueError):
+    """本次 Council 進程在啟動供應者前明確拒絕輸入。"""
+
+
 class FinishedError(RuntimeError):
     """已取得本次終態，允許帳本結清未採計派發。"""
 
@@ -45,41 +49,6 @@ def _terminal(project, arm, dispatch_id):
     if len(rows) != 1:
         raise ValueError("研究 CLI 終態缺失或不唯一")
     return rows[0]
-
-
-def started(project, start, order, operation, pending):
-    """只證明同題優先 CLI 已啟動，不能替代送達、可用性或獨立審查。"""
-    import direct_seat as seat
-    import check_goal_ledger as ledger
-    run = project / ".rsx/run" / start["run_id"]
-    for did, item in pending:
-        op = item["operation"]
-        if op[:5] != operation[:5] or op[6:7] != operation[6:7] or item.get("task_digest") != start["task_digest"]:
-            continue
-        arm = op[5].removesuffix("-cli")
-        if arm not in order["cli"]:
-            continue
-        try:
-            rows = list(_events(project, arm, did))
-            launch, = [r for r in rows if r.get("status") == "dispatch_start"]
-            if (any("exit" in r and r.get("status") not in ("preflight_done", "repair_done") for r in rows)
-                    or not launch.get("dispatch_id") or not launch.get("pid")
-                    or launch.get("policy_run_id") != start["run_id"] or launch.get("policy_sha") != start["policy_digest"]
-                    or launch.get("command") != {"drift": "drift_hunt"}.get(op[3], op[3])):
-                continue
-            objects = json.loads(ledger._cas_packet_path(run, did).read_bytes())["objects"]
-            context, = [o for o in objects if o.get("role") == "context"]
-            inputs = [o for o in objects if o is not context]
-            manifest = {o["source_path"]: o["sha256"] for o in inputs}
-            if (ledger._seat_packet_digest(seat._reservation_packet(manifest, objects)) != item["packet_sha256"]
-                    or any(not ledger._cas_verify(run, obj) for obj in objects)):
-                continue
-            prompt = seat.reviewer_prompt(start, op[3], Path(context["object_path"]).read_text(encoding="utf-8"), inputs, context)
-            if launch["research"] == {"host": order["host"], "dispatch_id": did, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}:
-                return True
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            continue
-    return False
 
 
 def _settleable(row):
@@ -186,6 +155,13 @@ def invoke(arm, prompt, project, start, a):
         done = subprocess.run(args, cwd=project, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               env={**os.environ, "PYTHONIOENCODING": "utf-8", "SLE_RESEARCH_DISPATCH_ID": a.dispatch_id})
     row = _terminal(project, arm, a.dispatch_id)
+    if (start.get("governance") == "trust" and row.get("status") == "caller_error"
+            and row.get("exit") == done.returncode == 2 and row.get("command") == command
+            and row.get("policy_run_id") == start["run_id"] and row.get("policy_sha") == start["policy_digest"]
+            and row.get("research") == {"host": host, "dispatch_id": a.dispatch_id,
+                                        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+            and list(_events(project, arm, a.dispatch_id)) == [row]):
+        raise NotSent(row.get("stderr_head") or "修正輸入後再派")
     if not _settleable(row) or done.returncode != row.get("exit"):
         raise RuntimeError("CLI 暫停或狀態不明，不可自動重派")
     text = done.stdout.strip()

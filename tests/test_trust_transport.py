@@ -189,7 +189,7 @@ def test_missing_or_guarded_lock_is_not_trust(research):
             ledger.trust_context(run.parent / key)
 
 
-@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0)])
+@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0), ("caller_error", 2), ("started", 2)])
 def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     import hashlib
     from types import SimpleNamespace
@@ -216,13 +216,23 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
                "native_model": "claude-sonnet-5-5", "native_report_sha256": hashlib.sha256(reply.encode()).hexdigest(),
                "research": {"host": "codex", "dispatch_id": did, "prompt_sha256": hashlib.sha256(body).hexdigest()},
                "isolation": {"write_restriction_requested": True}}
-        (run.parent / "council/log.claude.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        prefix = ""
+        if status == "started":
+            prefix = json.dumps(dict(row, status="dispatch_start")) + "\n"
+            row["status"] = "caller_error"
+        (run.parent / "council/log.claude.jsonl").write_text(prefix + json.dumps(row) + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=code, stdout=reply + "\n")
 
     monkeypatch.setattr(research_cli.subprocess, "run", fake_cli)
     args = seat._parser().parse_args(["run", "--cwd", str(project), "--run", str(run), "--kind", "muse",
                                       "--profile", "claude-cli", "--evidence", str(project / "evidence"),
                                       "--prompt-file", str(project / "prompt")])
+    if status in ("started", "caller_error"):
+        with pytest.raises(SystemExit if status == "caller_error" else (RuntimeError, ValueError)):
+            seat.run(args)
+        with ledger._ledger_lock(run) as state:
+            assert state["reservations"][calls[0]]["state"] == ("not_sent" if status == "caller_error" else "send_uncertain")
+        return
     result = seat.run(args)
     item = json.loads(Path(result["artifact"]).read_bytes())
     assert item["unresolved_blocking_findings"] is None and "不予通過" in Path(item["report"]).read_text(encoding="utf-8")
@@ -375,48 +385,32 @@ def test_closure_uses_generation_not_caller_round():
     assert ledger._conflicting_dispatch(dict(row, operation=key[:6]), changed, 0)
 
 
-def test_launch_is_not_a_claim_and_does_not_consume_a_seat(research, monkeypatch):
-    import hashlib
+def test_trust_parallel_host_neither_counts_nor_replaces_cli(research, monkeypatch):
     import research_cli
     cwd = research.parents[2]
     run = research.parent / "parallel"
     run.mkdir()
-    (run.parent / "council").mkdir()
-    locked = policy.lock(cwd, run.name, ["governance.mode=trust", "council.seats.gemini.enabled=false"], host="codex")
+    policy.lock(cwd, run.name, ["governance.mode=trust", "council.seats.gemini.enabled=false"], host="codex")
     obs = {"cli": {"claude": {"status": "unknown"}}, "web": {}, "hard_pauses": [], "recent_cli_failures": {}}
     monkeypatch.setattr(policy, "live_resource_observation", lambda *a, **k: obs)
     parse = seat._parser().parse_args
     scope = ["--cwd", str(cwd), "--run", str(run), "--kind", "review", "--evidence", str(cwd / "evidence"),
-             "--prompt-file", str(cwd / "prompt")]
-
-    def host(unit):
-        return seat.preflight(parse(["preflight", *scope, "--unit", unit, "--profile", "codex-subagent"]))
-
-    def interrupted(arm, prompt, project, start, a):
-        log = run.parent / "council/log.claude.jsonl"
-        row = {"status": "dispatch_start", "arm": arm, "pid": 42, "command": "review", "dispatch_id": "c",
-               "policy_run_id": run.name, "policy_sha": locked["sha"],
-               "research": {"host": "codex", "dispatch_id": a.dispatch_id,
-                            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}}
-        for event in ({}, dict(row, pid=None), dict(row, policy_sha="other"), dict(row, command="muse")):
-            log.write_text(json.dumps(event) + "\n", encoding="utf-8")
-            with pytest.raises(SystemExit, match="先派外部"):
-                host("same")
-        log.write_text(json.dumps(row) + "\n", encoding="utf-8")
-        with pytest.raises(SystemExit, match="先派外部"):
-            host("other")
-        reserved = host("same")
-        order = reserved["evidence_objects"][-1]["research_order"]
-        assert not order["prior"] and order["states"][arm] == "ready"
+             "--prompt-file", str(cwd / "prompt"), "--unit", "same"]
+    host = ["preflight", *scope, "--profile", "codex-subagent"]
+    cli = ["run", *scope, "--profile", "claude-cli"]
+    def interrupted(*args):
+        # 外臂無回程，確實啟動與否仍未知。不讀取 PID 決定獨立宿主能否工作。
+        order = seat.preflight(parse(host))["evidence_objects"][-1]["research_order"]
+        assert not order["prior"] and order["states"]["claude"] == "ready" and not order["school_allowed"]
+        assert policy.research_order_problem(order, "codex", "review", run.name, "codex-subagent")
         with pytest.raises((ValueError, SystemExit), match="未決"):
-            host("same")
+            seat.preflight(parse(host))
         raise TimeoutError
-
     monkeypatch.setattr(research_cli, "invoke", interrupted)
     with pytest.raises(TimeoutError):
-        seat.run(parse(["run", *scope, "--unit", "same", "--profile", "claude-cli"]))
+        seat.run(parse(cli))
     with pytest.raises((ValueError, SystemExit), match="未決"):
-        seat.run(parse(["run", *scope, "--unit", "same", "--profile", "claude-cli"]))
+        seat.run(parse(cli))
 
 
 def test_trust_returns_keep_common_text_and_original_round(research, monkeypatch):
@@ -447,6 +441,43 @@ def test_trust_returns_keep_common_text_and_original_round(research, monkeypatch
             copy.write_bytes(report.read_bytes())
             with pytest.raises(SystemExit, match="他席報告"):
                 seat.preflight(parse(["preflight", *scope, "--evidence", str(copy), "--round", "3"]))
+
+
+def test_prior_web_copy_and_sealed_paths(research, monkeypatch):
+    import hashlib
+    root = research.parents[2]
+    did = "review-original"
+    report = web.council_dir(root) / "web" / (did + ".reply1.txt")
+    report.parent.mkdir(parents=True)
+    report.write_bytes(b"first line\r\nsecond line\r\n")
+    receipt = hashlib.sha256(report.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    monkeypatch.setattr(web, "read_state", lambda *a: {"replies": [{"path": str(report), "sha256": receipt}]})
+    prior = list(web.prior_web_reports(root, did, receipt, required=True))
+    ctx = ledger.trust_context(research)
+    def start(a):
+        return root, prior, ctx
+    monkeypatch.setattr(seat, "_start", start)
+    parse = seat._parser().parse_args
+    scope = ["--cwd", str(root), "--run", str(research)]
+    def prepare(kind, evidence):
+        return seat.preflight(parse(["preflight", *scope, "--profile", "codex-subagent", "--kind", kind,
+                                     "--prompt-file", str(root / "prompt"), "--evidence", str(evidence)]))
+    copy = root / "renamed"
+    state = {"policy_run_id": ctx["run_id"], "policy_sha": ctx["policy_digest"],
+             "request": {"command": "review", "dispatch_id": "supplement-case"}}
+    monkeypatch.setattr(seat, "_web_inputs", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(seat, "_logical_sources", lambda *a: {})
+    seat.check_web_supplement(root, research, state, {}, "這題也引用相同公式")
+    for body in (report.read_bytes(), report.as_posix().encode(), json.dumps(str(report)).encode()):
+        copy.write_bytes(body)
+        with pytest.raises(SystemExit, match="他席報告"):
+            prepare("review", copy)
+        with pytest.raises(SystemExit, match="補件含他席"):
+            seat.check_web_supplement(root, research, state, {str(copy): ledger._sha(copy)}, "請看附件")
+    inv = Path(seat.inventory(parse(["inventory", *scope]))["inventory_file"])
+    inv.write_text('{"note":"invalid"}', encoding="utf-8")
+    with pytest.raises((ValueError, SystemExit), match="清單"):
+        prepare("drift", inv)
 
 
 def test_legacy_findings():
@@ -503,3 +534,44 @@ def test_claude_tool_error_preserves_only_completed_answer(monkeypatch):
         assert not arms._trust_partial({**response, field: value})
     monkeypatch.setattr(arms, "POLICY_RESULT", {"policy": {"governance": {"mode": "guarded"}}})
     assert not arms._trust_partial(response)
+
+def test_late_host_preserves_round_and_does_not_count_exposed_context(research):
+    cwd = research.parents[2]
+    parse = seat._parser().parse_args
+    ref = cwd / "first-answer"
+    hint = cwd / "second-prompt"
+    hint.write_text(ref.as_posix(), encoding="utf-8")
+    scope = ["--cwd", str(cwd), "--run", str(research), "--kind", "review", "--profile", "codex-subagent",
+             "--evidence", str(cwd / "evidence"), "--round", "1"]
+    def request(prompt, index):
+        args = [*scope, "--seat-index", str(index), "--prompt-file", str(prompt)]
+        sent = seat.preflight(parse(["preflight", *args]))
+        return [*args, "--dispatch-id", sent["dispatch_id"]]
+    first = request(cwd / "prompt", 1)
+    second = request(hint, 2)
+    start = datetime.now(timezone.utc).isoformat()
+    def receive(args, report):
+        return seat.from_host_agent(parse(["from-host-agent", *args, "--report", str(report),
+               "--agent-type", "verifier", "--model", "test-model", "--agent-id", report.name, "--started", start]))
+    ref.write_text("第一份反證", encoding="utf-8")
+    receive(first, ref)
+    other = cwd / "second"
+    other.write_text("參考意見", encoding="utf-8")
+    reply = receive(second, other)
+    saved = json.loads(Path(reply["artifact"]).read_bytes())
+    assert saved["prior_seat_exposure"] and saved["blind"] is False and saved["report_sha256"] == ledger._sha(other)
+    third = request(cwd / "prompt", 1)
+    packet = json.loads(ledger._cas_packet_path(research, third[-1]).read_bytes())
+    prior = packet["objects"][-1]["research_order"]["prior"]
+    assert len(prior) == 1 and saved["source_event_id"] not in prior
+    assert not policy.check_round_budget(policy.resolve(cwd)["policy"], cwd, "plan", research.name, 2, "other", "review")
+    before = seat._effective_rounds(cwd)
+    late = cwd / "late"
+    late.write_text("遲回的獨立反證", encoding="utf-8")
+    out = receive(third, late)
+    assert Path(out["report"]).read_bytes() == late.read_bytes()
+    with pytest.raises((ValueError, SystemExit)):
+        receive(third, late)
+    assert seat._effective_rounds(cwd) == before
+    with pytest.raises(SystemExit, match="倒退"):
+        request(cwd / "prompt", 2)

@@ -2,7 +2,7 @@
 
 研究三關的派收依[研究派席](../../research-run/references/research-seats.md)。Trust 新研究沿用本檔的政策、資源、快照及硬停限制，跳過一般派發範本、網頁外掛欄位驗證及評分規則。
 
-一般審查臂按需讀取下列指引。
+Trust 遇到輸入失誤或已有原文，先依[回程判讀](policy.md#trust-回程判讀)。以本版 Trust 鎖新開的工程 Web 獨立對話直接讀取原文。收件不代表審查通過，仍核對派件、附件、獨立性及判定。續談、原約與舊派件沿用送出時契約，只有要求固定格式時才讀格式補件操作。
 
 - 本檔：派發卡、選難度與額度牆處置、exit code、網頁席位的派發與結果處置、降級補位階梯、派發閘門。
 - [council-triage.md](council-triage.md)：**exit 非 0、掛住、看不到進度才讀**——監看 live log、十條失敗分診表、環境覆寫與環境變數表、claude 臂席位規格／錢包／成本、Headroom、健康探針、唯讀席位實作細節、log 與 trace 位置。
@@ -76,7 +76,7 @@ gemini 依題目難度明指模型；所有 `gemini-*` 共用 Gemini Models 一�
 
 另有輪數上限 `[ROUND-CAP]`（exit 2，不記 council 帳、不補位；輪數帳壞是 `EXIT_PAUSE`），規則只在 [policy.md](policy.md)「審查輪數的唯一語意」。**CLI 派發前的政策閘門（`council.py`）三類拒絕，退出碼與帳本記錄各自不同**：①用法／政策錯誤（階段與命令不符、缺 `--policy-host`、政策關閉該席）→ exit 2，不記帳、不補位；②資源不可用（`dispatch-plan 未選擇`：額度耗盡或探測明確不可用）→ exit 3（臂故障碼，照下面補位流程），並記 `unavailable` 讓同 run 規劃補位；③硬煞車（`Council 派發暫停`：同 run 已存在的 pause／blocked／orphan_reap_failed、log 無法確認、required Web 席不可用）→ `EXIT_PAUSE`，並記 `gate_paused`（只留痕；硬煞車本身來自已存在的列，不新寫，所以資源恢復後不會被自己的紀錄永久卡住）。三類留痕都帶 `--change`／`--round`（v1 補位配對靠它），且 ②③ 的政策閘門留痕不算「嘗試過」，不佔重試次數。同 run 同臂最多嘗試 2 次（首次＋原樣重試一次），額度牆（rate_limit）不重試，之後走補位。硬煞車按 command 各自記憶，只有「同 command 後續 status=ok」才解除，別的 command 的成功、同 command 的失敗或 dispatch_start 都蓋不掉；log 只容忍檔尾沒換行、還沒寫完的最後一行，已換行的壞行一律 fail-closed。探測不到（`unknown`，例如 Claude 沒有非推論額度探測）不等於耗盡：顯式派發放行，派發本身就是探測；同 run 該臂自己的舊失敗也不擋它的有限重試。Web 派發同樣：任何帶 `--policy-run-id` 的派發（含一般 optional 席）都查硬煞車，取得鎖之後、送出之前再查一次。
 
-prompt 上限：`--prompt-file` 預設 8000 字元（`SLE_PROMPT_LIMIT` 或 `--prompt-limit` 調整），超過回 exit 3；gemini 臂另有 16000 字元預檢（prompt 走命令列參數，撞作業系統長度限制），muse 不放寬這一條。
+提示詞盡量短，清單用路徑。參見[各模式與傳輸限制](council-triage.md)。
 ## 網頁席位（ChatGPT／Gemini Web，依政策派）
 
 Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼叫 provider adapter；adapter 只接受此共同入口建立的授權 context，直接執行 adapter CLI 即使自填政策環境變數也會在任何外部操作前拒絕。授權重驗核對政策 SHA、階段、命令與必要資源觀測。
@@ -141,7 +141,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
 
-確需補位的 `INVALID`／逾時後只依 Recovery 的失敗分類與同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 capability flags 只記錄呼叫端聲明；正向聲明不證明能力可用，明確 `--no-subagent-available` 則優先停用該次 fallback 並回 `DECLARED_UNAVAILABLE`，不代表取得新鮮 host receipt。沒有新鮮 receipt 且未明確宣告 unavailable 時，照 `actions[]` 的 `HOST_TOOL_PROBE` 恢復（本鏈唯一正本）：①`sle_recovery.py execute` 持久化 intent；②host adapter 依 action 的 tool／host 探測，把同 run、action ID、host、capability、tool、status、`observed_at_epoch` 寫入 `recovery/<run-id>/receipts/<action-id>.json`；③`finish-host-action` 對帳；④`capability-observe --cwd <cwd> --run-id <同 id> --host <host> --probe-receipt <receipt>` 建立不超過 5 分鐘的 receipt；⑤重跑 `dispatch-plan`。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗標 probe budget exhausted、維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。補位仍要核對當前政策、席位義務、盲審與順序，保留硬停、指定席及重試上限；Guarded 研究另核准入、凍結與帳本。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
+確需補位時核對原件、失敗原因及送達狀況。用同一 policy lock 重新跑 `sle_policy.py dispatch-plan`。舊式 capability flags 只記錄呼叫端聲明；正向聲明不證明能力可用，明確 `--no-subagent-available` 則優先停用該次 fallback 並回 `DECLARED_UNAVAILABLE`，不代表取得新鮮 host receipt。沒有新鮮 receipt 且未明確宣告 unavailable 時，照 `actions[]` 的 `HOST_TOOL_PROBE` 恢復（本鏈唯一正本）：①`sle_recovery.py execute` 持久化 intent；②host adapter 依 action 的 tool／host 探測，把同 run、action ID、host、capability、tool、status、`observed_at_epoch` 寫入 `recovery/<run-id>/receipts/<action-id>.json`；③`finish-host-action` 對帳；④`capability-observe --cwd <cwd> --run-id <同 id> --host <host> --probe-receipt <receipt>` 建立不超過 5 分鐘的 receipt；⑤重跑 `dispatch-plan`。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗標 probe budget exhausted、維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。補位仍要核對當前政策、席位義務、盲審與順序，保留硬停、指定席及重試上限；Guarded 研究另核准入、凍結與帳本。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
 
 Guarded 歷史帳的席位名與計數見 [ledger-ops](../../research-run/references/ledger-ops.md)，v2 操作見 [direct-seat-v2](../../research-run/references/direct-seat-v2.md)。
 
@@ -163,7 +163,7 @@ Guarded 歷史帳的席位名與計數見 [ledger-ops](../../research-run/refere
 
 使用者顯式指定單臂（例如 `--arm codex`）時不走本階梯：那臂壞了就回 `PAUSE`（`pause_reason: required-review-seats-unavailable`）並說明，建議改用 `--arm auto`。
 
-1. **一臂失敗** → 若是額度牆，照上「撞額度牆時的處置」補位，不重派已撞牆的池；Codex／Claude 沒有同臂自動換池。其他失敗：主代理**先對該臂補跑一次真 CLI**（同一支指令原樣重跑），再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才照 `dispatch-plan` 的 `fallback_ladder` 補同一席位（空清單就停下問人）。階梯第一項是 `host-subagent` 時：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。審查席必須是**全新 context**：不得用 fork（繼承父對話，會帶進主代理讀過的知識與他席意見），也不得用知識鉤子會注入知識的工作代理（executor、explore、scout 等，名單正本 `scripts/kb_index.py` 的 `WORK_AGENTS`）。這條補位路徑不經 `direct_seat.py from-host-agent`，沒有程式檢查，只靠本條約束。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
+1. **一臂失敗** → 若是額度牆，照上「撞額度牆時的處置」補位，不重派已撞牆的池；Codex／Claude 沒有同臂自動換池。其他可重試且已對帳的傳輸失敗，主代理**先對該臂補跑一次真 CLI**，再考慮換人：真 CLI 才是這個席位原本要的獨立視角，subagent 是替代品不是首選。重試**只一次**、不計入 review 輪次，也不能因為「再試一次也許就好」反覆重跑。claude 臂在桌面 app 的 session 裡失敗時尤其要跑這一次：宿主把自己的 `CLAUDE_CODE_*` 傳下來會讓子 claude 假稱未登入，council.py 已在 `_claude_env()` 剝掉那組變數，重試就是驗證它真的剝乾淨了。仍失敗才照 `dispatch-plan` 的 `fallback_ladder` 補同一席位（空清單就停下問人）。階梯第一項是 `host-subagent` 時：優先 `Agent(subagent_type="verifier")`；該角色不可用則 `Agent(subagent_type="general-purpose", model="sonnet")`。一律顯式帶 `model`，不依賴預設繼承主代理當下的模型。審查席必須是**全新 context**：不得用 fork（繼承父對話，會帶進主代理讀過的知識與他席意見），也不得用知識鉤子會注入知識的工作代理（executor、explore、scout 等，名單正本 `scripts/kb_index.py` 的 `WORK_AGENTS`）。這條補位路徑不經 `direct_seat.py from-host-agent`，沒有程式檢查，只靠本條約束。權限與職責等同外部臂，結果就是該席位的結果，不標記為次等。
 2. **兩臂都失敗** → 兩臂**各自**先補跑一次真 CLI，仍失敗才補位。補幾席：失效幾臂就補幾席，每席獨立 context。補位來源照 `dispatch-plan` 的 `fallback_ladder` 依序取（此時 `dispatch_status` 是 `fallback-only`）：`host-subagent`＝宿主原生子代理（同上規格），是每個宿主都有的基本能力；其他項目是使用者在 `council.fallback.custom_backends` 自己登記的後端。沒登記的後端不探測、不呼叫，也不要求使用者安裝。`fallback_ladder` 為空（沒同意降級，或沒有任何可用來源）就回 `PAUSE` 告訴使用者，不湊數。每席的模型家族照實標，同源就寫同源。不縮成單一視角、不用「只剩一臂」當理由降低結論的份量。
 
    **自訂後端 `school-agent`（只在已登記時適用）**：研究須通過研究備援檢查，僅登記不足以派發。一般審查照 `direct_seat.py` 的同一種唯讀呼叫，prompt 走環境變數不放命令列：在 PowerShell 先 `$env:SLE_SUBAGENT_PROMPT = Get-Content -Raw '<prompt 檔>'; $env:SLE_COUNCIL_NESTED = '1'`，再 `pwsh -Command 'cc-sh -p $env:SLE_SUBAGENT_PROMPT --permission-mode plan --allowedTools "Read Grep Glob" --output-format json'`（不要從 Git Bash 下這行）。它不可用就取階梯的下一項。
@@ -184,7 +184,7 @@ Guarded 歷史帳的席位名與計數見 [ledger-ops](../../research-run/refere
 
 ## 派發閘門
 
-- 派發閘門（change `council-structured-dispatch-interface`）：council.py 一律用 `--scan-root <絕對目錄>`（可重複，review／drift_hunt 必給）傳讀取範圍；council 驗證後自動把範圍前置進席位 prompt，prompt 內的 `SCAN_ROOTS` 文字只是說明、**不再被解析**（沒給就 `[SCAN-ROOTS-MISSING]` 不派臂並寫 blocked log）。`--scan-root` 不是存在的目錄／被 `_check_scan_root` 擋（結構問題）→ `[SCAN-ROOT-REFUSED]` exit 3（參數錯，不算輪）；prompt 殘留 `{{…}}` → `[PLACEHOLDER-LEFT]` exit 8；超長 → exit 3。**所有被擋下的派發都寫一筆 `status=blocked`（含 `blocked_reason`、`prompt_hash`）**，`wait_council.py` 視為終態並 exit 1。`muse` 不需要 `--scan-root`。log 另有 `prompt_hash`（sha256 前 16 碼，不存原文）、`change`／`round`（`--change`／`--round`）、`scan_roots`＋`scope_enforced:false`、`isolation`（`write_restriction_requested` 只證明 argv 要求了唯讀，不證明宿主真擋住；`read_confined` 恆 false）、`ignored_env`。成本基線用 `python scripts/council_stats.py <cwd>…`（唯一的「呼叫」口徑，缺 token 不補 0、不估價）。
+- 用 `--scan-root` 逐一指定允許讀取的絕對目錄，審查及漂移不可省略。文字不會擴大權限。Trust 送前參數遭拒時自行修正，守住原範圍。Guarded 仍依原契約處理。log 另有 `prompt_hash`（sha256 前 16 碼，不存原文）、`change`／`round`（`--change`／`--round`）、`scan_roots`＋`scope_enforced:false`、`isolation`（`write_restriction_requested` 只證明 argv 要求了唯讀，不證明宿主真擋住；`read_confined` 恆 false）、`ignored_env`。成本基線用 `python scripts/council_stats.py <cwd>…`（唯一的「呼叫」口徑，缺 token 不補 0、不估價）。
 
 同屬 `.rsx/run/` 但**不是 council 寫的**兩個目錄：`run/tmp/` 放考題與各席暫存 prompt（席位對它這條是 deny，讀到就破壞獨立性）、`run/review/` 放 `/sle:ship` 的 diff 與 `/sle:drift-hunt` 的機械清單暫存檔（席位照 prompt 要讀它，所以**不能**放 `run/tmp`，見 `skills/ship/SKILL.md`）。
 

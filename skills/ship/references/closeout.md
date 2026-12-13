@@ -3,7 +3,7 @@
 ## 6. 產出捕捉 + commit
 
 
-新 Trust 沿用[筆記交接](../../about/references/rsx-exchange.md#trust-筆記交接)，略過下方三項舊格式筆記操作，仍須核對卡片、實驗及版本。Guarded 與舊約在更新現況及待辦前先驗 notes，非零 exit 就暫緩該筆寫回：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
+新 Trust 沿用[筆記交接](../../about/references/rsx-exchange.md#trust-筆記交接)，略過下方三項舊格式筆記操作，仍須核對卡片、實驗及版本。共用筆記先依[共享寫入](../../about/references/rsx-exchange.md#共享寫入)協調。舊格式整段更新限確認無其他寫者時。Guarded 與舊約在更新現況及待辦前先驗 notes，非零 exit 禁止繼續寫回：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
 
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」，普通完成摘要不入 Finding。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`；推翻原假設標 `status: disproved`，被取代的 ADR 標 `superseded`。寫卡門檻與卡型以 explore「知識錨定」為準。
 - **過程中寫的卡收尾判定**：`status: tentative` 的 Finding 依實測改 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了標 `deprecated`。已判定的不重寫。

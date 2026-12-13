@@ -609,13 +609,15 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     identity = _identity(a)
     names = core.research_names(a.dispatch_id)
     evidence, input_digests = _input_files(a, names=names)
-    prompt = core.research_prompt(a, evidence) if names is not None else _prompt(identity, a, evidence)
+    natural = core.natural_review()
+    prompt = (core.review_prompt(a, evidence) if natural else
+              core.research_prompt(a, evidence) if names is not None else _prompt(identity, a, evidence))
     transport_objects = core.capture_transport(a.dispatch_id, prompt, input_digests, "gemini-web", names=names)
     msg = core.council_dir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     state = {"request": identity, "input_digests": input_digests, "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
              "session": os.environ.get("SLE_SESSION_TAG", ""), "policy_sha": os.environ.get("SLE_POLICY_SHA") or None,
              "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
-             "research_run": core.current_research_run(),
+             "research_run": core.current_research_run(), "natural_reply": natural,
              "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,
              "expected_phase": identity["phase"],
              "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "awaiting": "reply",
@@ -648,7 +650,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         _not_sent(cwd, state, f"dispatch_reservation_refused: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=names is not None)
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=core.natural_reply(state))
     if result.get("status") != "sent":
         status = result.get("status", "error")
         definitely_not_sent = _pre_input(result)
@@ -794,8 +796,14 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
                 return {**pending, "reason": "ambiguous_research_reply"}, 0
             digest = replies[0]["sha256"]
         else:
-            with core.gateway_dispatch_context(state["research_run"]):
-                prompt = core.transport_payload(state["transport_evidence_objects"], f"transport://gemini-web/{did}/request")
+            if state.get("research_run"):
+                with core.gateway_dispatch_context(state["research_run"]):
+                    prompt = core.transport_payload(state["transport_evidence_objects"], f"transport://gemini-web/{did}/request")
+            else:
+                raw = (core.council_dir(cwd) / "web" / f"{did}.request.md").read_bytes()
+                if hashlib.sha256(raw).hexdigest() != state["request_sha256"]:
+                    raise ValueError("原派件已變更，請核對原對話")
+                prompt = raw.decode()
             result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
                               wait_ms=wait_s*1000, timeout_s=wait_s+30)
             state["read_stats"]["read"] += 1
@@ -827,7 +835,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if not state.get("finished"):
             _finalize(cwd, state, "OK_PARTIAL", "trust_original_received", {}, 0)
         return result, 0
-    if core.native_research(state) and (state.get("finished") or {}).get("outcome") == "OK_PARTIAL":
+    if core.natural_reply(state) and (state.get("finished") or {}).get("outcome") == "OK_PARTIAL":
         if getattr(a, "replay", False) and not core.replay_original(cwd, state, state.get("final")):
             return {"outcome": "RESULT_LOST", "dispatch_id": did, "reason": "原件無法核對，查原對話勿重送"}, 3
     elif core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
@@ -862,7 +870,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         core.flush_log(cwd, state, SEAT, _save)
         return state["final"], 3
     wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
-    if core.native_research(state):
+    if core.natural_reply(state):
         return _collect_original(cwd, state, wait_s)
     fr = state.get("format_repair")
     if state.get("awaiting") == "format" and isinstance(state.get("final"), dict):  # 修正訊息還沒送：瀏覽器不會有新回覆，直接重述 NEED_FORMAT
@@ -1064,7 +1072,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
               "reply_file": state.get("reply_file"), "reply_sha256": state.get("reply_sha256"),
               "supplement_id": state.get("supplement_id"), "warnings": warnings or [],
               **({"format_repaired": True} if format_repaired else {})}
-    if outcome == "OK_PARTIAL" and core.native_research(state):
+    if outcome == "OK_PARTIAL" and core.natural_reply(state):
         result = {"dispatch_id": did, "reply_sha256": state["reply_sha256"], **transport_result}
     state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
     state["final"] = result

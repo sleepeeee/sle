@@ -130,15 +130,12 @@ def _start(a) -> tuple[Path, list, dict]:
     if not (a.run / "ledger.jsonl").exists():
         ctx = ledger.trust_context(a.run)
         prior = []
-        a._pending_cli = []
         with ledger._ledger_lock(a.run, allow_closing=True) as authority:
             for did, reservation in authority["reservations"].items():
                 if not reservation.get("artifact"):
                     try:
                         op = reservation.get("operation") or []
                         source = PROFILES.get(op[5], {}).get("type") if len(op) > 5 else None
-                        if source == "cli" and reservation["state"] == "send_uncertain":
-                            a._pending_cli.append((did, reservation))
                         web = source == "web"
                         prior.extend(web_seat_core.prior_web_reports(project, did, reservation.get("receipt_sha256"),
                                                                     required=web and reservation["state"] == "finished_unrecorded"))
@@ -324,9 +321,11 @@ def _prior_reports(led, files, message):
     """Trust 只隔離實際原件、逐位元副本和直接路徑。內容與獨立性留給主持者。"""
     paths = {Path(p).resolve() for p in files}
     digests = set(files.values())
+    # 檔案路徑在 JSON、Markdown、Windows 可能分別使用雙反斜線、斜線與反斜線。
+    text = os.path.normcase(message.replace("\\\\", "\\").replace("\\", "/"))
     return [r["report"] for r in led if r.get("report") and (
         Path(r["report"]).resolve() in paths or r.get("report_sha256") in digests
-        or str(Path(r["report"]).resolve()) in message)]
+        or r.get("file_sha256") in digests or os.path.normcase(Path(r["report"]).resolve().as_posix()) in text)]
 
 
 def _evidence_text(paths) -> str:
@@ -509,19 +508,23 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
                 unit = getattr(a, "task_id", run.name) + (f"/{a.unit}" if getattr(a, "unit", None) else "")
                 locked = sle_policy.resolve(project, run_id=start["run_id"])["policy"]
                 for arm in admitted:
+                    resolved.clear()
                     denial = sle_policy.check_round_budget(
                         locked, project, ROUND_PHASE[a.stage], unit,
                         getattr(a, "round", None), arm + "-cli", "drift_hunt" if a.kind == "drift" else a.kind,
                         check_only=True, resolved=resolved)
                     if denial:
-                        if getattr(denial, "kind", "") != "exhausted":
+                        if getattr(denial, "kind", "") != "exhausted" or (trust and "round" not in resolved):
                             raise SystemExit(denial)
                         capped.add(arm)
             if trust:
                 a.round = resolved.get("round") or getattr(a, "round", None)
                 operation = _operation(start, a)
                 rows = [r for r in rows if (r.get("_operation") or [])[:5] == operation[:5]
+                        and not r.get("prior_seat_exposure") and r.get("blind") is not False
                         and r.get("authorization", {}).get("observation", {}).get("status") == "ok"]
+                # 同一上下文只有一個來源。原話全保留，來源占用不等於主張獲得獨立支持。
+                rows = list({r["context_id"]: r for r in rows if r.get("context_id")}.values())
             round_key = [getattr(a, "unit", None), resolved.get("round")]
             context["research_round"] = round_key
             order = sle_policy.research_order(str(project), start["run_id"], host, a.kind, rows,
@@ -529,10 +532,8 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
                                               rejected=research_cli.rejected_returns(run, a.stage, a.kind, manifest, round_key) if capped else {}, capped=capped)
             if order.get("policy_digest") != start["policy_digest"]:
                 raise SystemExit("研究派席與起帳政策不符")
-            # 只有宿主可與已啟動的優先外臂並行。仍未回來的席不計完成，也不能據此派學校。
-            parallel = (trust and profile["type"] == "host" and bool(order["cli"])
-                        and research_cli.started(project, start, order, operation, a._pending_cli))
-            problem = (sle_policy.research_source_problem(order, a.profile, cli_started=parallel) if trust else
+            # Trust 主持者調度已准來源，預約、啟動都不等於已完成審查。
+            problem = (sle_policy.research_source_problem(order, a.profile) if trust else
                        sle_policy.research_order_problem(order, host, a.kind, start["run_id"], a.profile))
             if problem:
                 raise SystemExit(f"{problem}；{order.get('reason')}；CLI={order.get('cli')}")
@@ -554,7 +555,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     _drift_inventory(project, a.kind, manifest)
     if trust:
         exposed = _prior_reports(led, {r["source_path"]: r["sha256"] for r in a._evidence_snapshots},
-                                 a._prompt_text + chr(10) + extra_prompt)
+                                 "\n".join([a._prompt_text, extra_prompt, _sealed_text(snapshots)]))
     else:
         exposed += _exposed_in_text(led, a._prompt_text + chr(10) + extra_prompt + chr(10) + chr(10).join(manifest))
         exposed += _exposed_in_text(led, _sealed_text(snapshots))
@@ -572,7 +573,7 @@ def _sealed_text(snapshots: list[dict]) -> str:
     for row in snapshots:
         source, sealed = Path(row["source_path"]), Path(row["object_path"])
         if source.name.startswith("drift-inventory-") and source.suffix == ".jsonl":
-            text = drift_inventory.read_metadata(source)
+            text = drift_inventory.read_metadata(source, sealed.read_bytes())
             if ledger._sha(source) != row["sha256"]:
                 raise SystemExit(f"機械清單在封存後被改動，拒絕：{source}")
             out.append(text)
@@ -1012,6 +1013,10 @@ def run(a, agent=_run_agent) -> dict:
     try:
         obj = (research_cli.invoke(profile["arm"], prompt, project, start, a) if profile["type"] == "cli"
                else agent(prompt, a.timeout_s, project))
+    except research_cli.NotSent as exc:
+        ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="not_sent")
+        _void(project, admitted)
+        raise SystemExit(str(exc)) from exc
     except research_cli.FinishedError as exc:
         ledger.settle_dispatch(a.run, dispatch_id=a.dispatch_id, state="finished_unrecorded",
                                receipt_sha256=exc.receipt_sha256)
@@ -1130,7 +1135,9 @@ def from_host_agent(a) -> dict:
         contexts = [row["sha256"] for row in a._evidence_snapshots if row.get("role") == "context"]
         if contexts != [hashlib.sha256(prompt_bytes).hexdigest()]:
             raise SystemExit("宿主回程與預檢題目版本不符")
-        exposed = _prior_reports(led, manifest, _report_text(prompt_bytes))
+        # 收回時別席可能已先完成，重新核對當初封存的所有輸入，受污染的原話仍可參考。
+        objects = a._evidence_snapshots
+        exposed += _prior_reports(led, {o["source_path"]: o["sha256"] for o in objects}, _sealed_text(objects))
     else:
         exposed += _exposed_in_text(led, _evidence_text(manifest))
         exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
@@ -1305,9 +1312,11 @@ def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, messag
     _check_initial_input_versions(start, {**sent, **inputs})
     logical = _logical_sources(run, state["request"]["dispatch_id"])
     _drift_inventory(project, kind, {logical.get(name, name): digest for name, digest in {**sent, **inputs}.items()})
-    if exposure and (_prior_reports(led, {**sent, **inputs}, message) if start.get("governance") == "trust"
-                     else _exposed_in_text(led, _evidence_text([*readable, *inputs]) + "\n" + message)):
-        raise SystemExit("補件含他席報告，不能送給獨立盲審席")
+    if exposure:
+        text = _evidence_text([*readable, *inputs]) + "\n" + message
+        if (_prior_reports(led, {**sent, **inputs}, text) if start.get("governance") == "trust"
+                else _exposed_in_text(led, text)):
+            raise SystemExit("補件含他席報告，不能送給獨立盲審席")
 
 
 def from_log(a) -> dict:
@@ -1415,8 +1424,8 @@ def from_log(a) -> dict:
         if unsent:
             raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
         _drift_inventory(project, a.kind, sent)
-    if start.get("governance") != "trust":
-        exposed += _exposed_in_text(led, _evidence_text(readable))
+    text = _evidence_text(readable)
+    exposed += (_prior_reports(led, sent, text) if start.get("governance") == "trust" else _exposed_in_text(led, text))
     # 新 Trust Web 在 collect 完成收件，from-log 僅承接原結構化派發。
     findings = report_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start, legacy=True)
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")

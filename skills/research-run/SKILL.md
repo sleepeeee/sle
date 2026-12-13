@@ -5,7 +5,7 @@ description: 執行或恢復 research-goal 核准的研究時載入，依原任�
 
 # sle / research-run — 研究執行
 
-只用於接收 Goal 或直接執行研究。開工、每題開工、壓縮或中斷恢復後，用 Skill 載入本技能與 `sle:rigor`，缺一就 PAUSE。遵守原核准 Goal 的使命、授權、禁令與交付條件，不改寫在途契約。禁止外審時只保留探索結果，明記缺少審查。外掛路徑未展開時依 [派發卡](../about/references/council.md) 解析。
+只用於接收 Goal 或直接執行研究。開工、換題或恢復時核對本技能與 [研究方法](../rigor/SKILL.md)。Trust 缺內容先查正本，只停需要缺件的操作。Guarded 與舊約照原載入要求。遵守原核准 Goal 的使命、授權、禁令與交付條件，不改寫在途契約。禁止外審時只保留探索結果，明記缺少審查。外掛路徑未展開時依 [派發卡](../about/references/council.md) 解析。
 
 ## 起點與恢復
 

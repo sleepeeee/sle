@@ -100,12 +100,16 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     out, code = client._collect(args)
     assert code == 0 and out["outcome"] == "OK_PARTIAL", out
     assert Path(out["report"]).read_text(encoding="utf-8") == answer
-    assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
+    if run is not None:
+        assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
+    else:
+        assert "owner/test" in sent[0] and args.head_sha in sent[0]
     args.replay = True
     again, code = client._collect(args)
     assert code == 0 and again["report"] == out["report"] and len(sent) == 1
-    with ledger._ledger_lock(run) as state:
-        assert state["reservations"][did]["state"] == "finished_unrecorded"
+    if run is not None:
+        with ledger._ledger_lock(run) as state:
+            assert state["reservations"][did]["state"] == "finished_unrecorded"
     Path(out["report"]).write_text("不同原文", encoding="utf-8")
     assert client._collect(args)[0]["outcome"] == "RESULT_LOST"
 
@@ -114,10 +118,11 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
 @pytest.mark.parametrize("mode,revoke", [
     (mode, case) for mode in ("guarded", "trust", "native")
     for case in (None, "initial", "supplement", "original")
-] + [("native", "timeout")])
+] + [("native", "timeout"), ("engineering", None), ("engineering", "original")])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
+    engineering = mode == "engineering"
     native = mode == "native"
-    if native:
+    if native or engineering:
         mode = "trust"
     config = tmp_path / "global.json"
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(config))
@@ -154,6 +159,12 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
             "--policy-digest", lock["sha"], "--initial-evidence", str(tmp_path / "evidence"),
             "--admission-artifact", admission["admission"]]) == 0
     did, sid = "web-dispatch-001", "supplement-1"
+    if engineering:
+        (tmp_path / "extra").write_text("另一個內容", encoding="utf-8")
+        prepared = {"context_file": str(tmp_path / "prompt"), "dispatch_id": did,
+                    "transport_evidence": [str(tmp_path / n) for n in ("evidence", "extra")]}
+        with web.gateway_dispatch_context(natural=True):
+            return _native_exchange(tmp_path, None, prepared, provider, monkeypatch, revoke, consent)
     args = seat._parser().parse_args([
         "preflight", "--cwd", str(tmp_path), "--run", str(run), "--profile", provider,
         "--stage", "design", "--kind", "review", "--dispatch-id", did,
