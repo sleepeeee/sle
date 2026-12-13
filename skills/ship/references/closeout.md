@@ -3,15 +3,15 @@
 ## 6. 產出捕捉 + commit
 
 
-**覆寫 status／BACKLOG 之前先驗 notes，非零 exit 就 MUST NOT 繼續寫回**：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
+新 Trust 沿用[筆記交接](../../about/references/rsx-exchange.md#trust-筆記交接)，略過下方三項舊格式筆記操作，仍須核對卡片、實驗及版本。Guarded 與舊約在更新現況及待辦前先驗 notes，非零 exit 就暫緩該筆寫回：`python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_upgrade.py --check-notes <cwd>`；紅牌、`AUTO` 項目與出口（`--fix-notes`）照 [rsx-exchange.md](../../about/references/rsx-exchange.md)「notes 結構與預算」，不要自己刪內容。
 
 - **Finding**（有門檻）：限「失敗根因 / 驗證缺口 / 設計債 / 使用者決策 / 可重現缺陷」，普通完成摘要不入 Finding。符合就照 `${CLAUDE_PLUGIN_ROOT}/templates/finding.md` 寫 `.rsx/findings/F-NNN-<topic>.md`；推翻原假設標 `status: disproved`，被取代的 ADR 標 `superseded`。寫卡門檻與卡型以 explore「知識錨定」為準。
 - **過程中寫的卡收尾判定**：`status: tentative` 的 Finding 依實測改 `confirmed` 或 `disproved`；`source: inferred` 的 REF 驗證後改寫 source，驗證不了標 `deprecated`。已判定的不重寫。
 - **ADR / REF 兜底**：plan 階段沒記的架構級決策、實作中才學到的可重用知識，在這裡補（`templates/adr.md`、`templates/ref.md`）。ID 接該專案 `.rsx` 既有流水（max+1），不回填雙向 crossref。沒有符合門檻的發現就不寫檔。
 - **實驗彙整**（實驗目錄存在才做）：掃本 change 的卡，加上 `change: ad-hoc` 且 `integrated_in` 為空或等於當前 change 的無主卡，產出死路清單（`failed`／`aborted`，或 `done` 但沒有 Finding 或 `next` 引用）＋原因、升級評估（「具體數據＋影響決策」才建 Finding 並引用 EXP id，沒有就明示「無升級」）、done 卡比較摘要（≤1 張就明示「量不足、略過」）。彙整完回寫各卡 `integrated_in: <change-name>`。結果落對話總結＋`log*.md`（含月檔）＋達門檻的 Finding，不另建檔、不改 EXP 卡的結果欄。
-- **BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（一格一句話；超長明細落 `notes/backlog/<來源 ID>.md`，格式與預算見 rsx-exchange.md）。
-- **status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
-- **`log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
+- **舊格式 BACKLOG**：值得做但現在不做的 follow-up → `.rsx/notes/BACKLOG.md` 的 `48hr-followup` 區（一格一句話；超長明細落 `notes/backlog/<來源 ID>.md`，格式與預算見 rsx-exchange.md）。
+- **舊格式 status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
+- **舊格式 `log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
 - **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則（沒有規則就在 HEAD 版號上加最小一號）；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
 - **整合（SLE 自身）**：多線並行時，審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 固定審查對象。以來源專案 AGENTS.md 和 RELEASE.md 核實升版與提交規則。整合時在來源端使用 `python scripts/release.py land --source <分支> --review-pin <釘住檔>`，exit 3 表示分發分支已前進，先對齊新版再重驗。
 - 只提交本 change 明確路徑。以 `git add -- <路徑…>` 後接 `git commit --only -m "sle ship: <change>" -- <路徑…>`，不得混入其他對話的修改。

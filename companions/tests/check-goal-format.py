@@ -1,7 +1,7 @@
 """以有效版本的 research-goal/SKILL.md 核對純文字 Goal，不呼叫宿主或研究服務。
 
 python companions/tests/check-goal-format.py <SKILL.md>
-python companions/tests/check-goal-format.py <SKILL.md> --mode trust --print-fixed
+python companions/tests/check-goal-format.py <SKILL.md> --mode trust --natural --print-fixed
 python companions/tests/check-goal-format.py <SKILL.md> <goal.txt> --mode guarded
 
 檔案只含 /goal 指令與正文。長度、固定文字及已知錯用可以核對，不能證明任務已獲授權或宿主已接受。
@@ -20,8 +20,8 @@ def norm(text: str) -> str:
     return text.replace('\r\n', '\n')
 
 
-def contract(source: str, mode: str = 'guarded') -> tuple[str, str]:
-    """按同一份正本取一個模式首行與共同正文。舊單段只支援原有機械驗證。"""
+def contract(source: str, mode: str = 'guarded', *, natural: bool = False) -> tuple[str, str]:
+    """相容性由呼叫者確認，缺省保留原先的接收與驗長契約。"""
     src = norm(source)
     blocks = re.findall(r'^```(text|goal-template)\n(接收者任務：.*?)\n```$', src, re.M | re.S)
     resources = re.findall(r'寫一句「(本 goal 不授權額外付費；[^」]+)」', src)
@@ -38,6 +38,11 @@ def contract(source: str, mode: str = 'guarded') -> tuple[str, str]:
         fixed = (first if mode == 'guarded' else second) + '\n' + common
     elif mode == 'trust' or fixed.count('接收者任務：') != 1 or '接收者任務：trust。' in fixed:
         raise ValueError('單段舊版不支援指定的治理模式')
+    if natural:
+        blocks = re.findall(r'^```trust-goal\n(接收者任務：trust。.*?)\n```$', src, re.M | re.S)
+        if mode != 'trust' or len(blocks) != 1 or blocks[0].count('接收者任務：') != 1:
+            raise ValueError('自然交付只適用於已確認相容的新 Trust 任務')
+        fixed = blocks[0]
     return fixed, resources[0]
 
 
@@ -93,12 +98,14 @@ def terminal_condition_issues(payload: str, fixed: str) -> list[str]:
     return issues
 
 
-def run_tests(fixed: str, resource: str, source: str) -> unittest.TestResult:
+def run_tests(fixed: str, resource: str, source: str, natural: bool = False) -> unittest.TestResult:
     # 只測合成文字，不啟動研究。
     trust = fixed.startswith('接收者任務：trust。')
     evidence = '原件與處置清單' if trust else '查帳原始輸出'
     condition = (f'/goal 題 1 依 sle:research-run 宣告終態，最後一回合貼{evidence}與終態總表。'
                  if uses_terminal_contract(fixed) else '/goal 題 1：驗證指定解析命題並交付可核對證明。')
+    if natural:
+        condition = '/goal 題 1 說明終態、依據與限制，交代整體完成程度。'
     head = condition + '\n背景：純文字回歸 fixture；不啟動研究。\n' + resource + '\n題 1：證明或給出反例。\n'
     sample = head + fixed
 
@@ -119,6 +126,18 @@ def run_tests(fixed: str, resource: str, source: str) -> unittest.TestResult:
 
         @unittest.skipUnless(fixed.startswith(('接收者任務：guarded。', '接收者任務：trust。')), '單段舊版')
         def test_shared_method_and_mode(self) -> None:
+            if natural:
+                self.assertTrue(trust)
+                self.assertIn('自然交付', fixed)
+                self.assertNotRegex(fixed, r'六欄|終態總表|題 N 結果|最後一回合|查帳|check_goal_ledger')
+                for word in ('sle:rigor', 'sle:research-run', '獨立審查', '漂移', '終驗'):
+                    self.assertIn(word, fixed)
+                with self.assertRaises(ValueError):
+                    contract(source, 'guarded', natural=True)
+                legacy, _ = contract(source, 'trust')
+                self.assertIn('fixed text/placement', validate(head + legacy, fixed, resource))
+                self.assertIn('fixed text/placement', validate(sample, legacy, resource))
+                return
             self.assertTrue(uses_terminal_contract(fixed))
             self.assertEqual(re.findall(r'^([1-6])\. ', fixed, re.M), list('123456'))
             for word in ('sle:rigor', 'sle:research-run', 'muse', 'review', 'drift-hunt',
@@ -163,6 +182,9 @@ def run_tests(fixed: str, resource: str, source: str) -> unittest.TestResult:
         @unittest.skipUnless('```goal-template\n' in source, '單段舊版')
         def test_cross_mode_and_scope(self) -> None:
             other, _ = contract(source, 'guarded' if trust else 'trust')
+            if natural:
+                self.assertIn('fixed text/placement', validate(sample, other, resource))
+                return
             self.assertEqual(fixed.partition('\n')[2], other.partition('\n')[2])
             both = sample.replace('題 1 依', '題 1、題 2 依').replace(
                 '題 1：證明', '題 2（範圍型）續攻與交付依 sle:research-run 的範圍型題。\n題 1：證明')
@@ -212,18 +234,24 @@ if __name__ == '__main__':
     p.add_argument('source', type=Path)
     p.add_argument('payload', type=Path, nargs='?')
     p.add_argument('--mode', choices=['guarded', 'trust'], help='核實後的任務治理模式')
+    p.add_argument('--natural', action='store_true', help='新 Trust 原約已確認支援自然交付')
     p.add_argument('--print-fixed', action='store_true', help='只輸出所選模式固定句，不加尾端換行')
     a = p.parse_args()
     source = a.source.read_text(encoding='utf-8')
     dual = '```goal-template\n' in source
+    if a.natural and a.mode != 'trust':
+        p.error('--natural 需明確指定 --mode trust')
     if a.print_fixed and (a.payload or not a.mode):
         p.error('輸出固定句須指定 --mode，且不可同時核對整份文件')
     if dual and a.payload and not a.mode:
         p.error('核對雙模式文件請明示已確認的 --mode，不由待驗文件推測')
     modes = [a.mode] if a.mode else (['guarded', 'trust'] if dual else ['guarded'])
-    for mode in modes:
+    variants = [(mode, a.natural) for mode in modes]
+    if not a.mode and '```trust-goal\n' in source:
+        variants.append(('trust', True))
+    for mode, natural in variants:
         try:
-            fixed, resource = contract(source, mode)
+            fixed, resource = contract(source, mode, natural=natural)
         except ValueError as exc:
             p.error(str(exc))
         if utf16_crlf(fixed) > 1200:
@@ -231,8 +259,9 @@ if __name__ == '__main__':
         if a.print_fixed:
             print(fixed, end='')
             break
-        print(f'{mode} 固定句 CRLF UTF-16={utf16_crlf(fixed)}，資源句={utf16_crlf(resource)}')
-        if not run_tests(fixed, resource, source).wasSuccessful():
+        label = 'trust 自然交付' if natural else mode
+        print(f'{label} 固定句 CRLF UTF-16={utf16_crlf(fixed)}，資源句={utf16_crlf(resource)}')
+        if not run_tests(fixed, resource, source, natural).wasSuccessful():
             raise SystemExit(1)
         if a.payload:
             payload = a.payload.read_text(encoding='utf-8')

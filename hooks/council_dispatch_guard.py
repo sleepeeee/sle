@@ -1,25 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PreToolUse（Bash）hook：擋派 council 臂與等 council 臂的已知壞模式。
+"""攔截容易失聯的 Council 派發與等待，僅限共用 shell hook 能辨認的模式。
 
-起因（2026-12-03，EXP-363 批 3 收尾後對話空轉約 45 分鐘）：
-`nohup python council.py … &` 把臂二次背景化 → harness 的背景任務立刻「完成」、通知失去意義 →
-主代理另寫輪詢等待器 → 等待條件比對全機行程名稱（把他線的 codex 算進來）、無逾時、報告交出後沒停掉 →
-goal 評估器看到背景工作就延後評估。技能教訓第 b 條早就寫了「不要手寫 sleep 迴圈」，仍重犯，所以改成機械擋。
-
-擋四種（只看真正的 shell 指令；heredoc 內容、引號內的字串不算）：
-  R1 council.py 搭配 nohup／setsid／Start-Process／start /b／disown／結尾 `&`（二次背景化）
-     → 正確：直接前景執行並設 run_in_background:true，臂結束時 harness 會通知；要等多個臂就各派一個。
-  R2 council.py 的輸出接 `| tail`／`| head`（背景任務輸出檔會全程 0 bytes，看起來像掛了；見 council.md）
-  R3 until／while＋sleep 的迴圈裡用 pgrep／ps／tasklist／Get-Process／Get-CimInstance 判斷 codex／gemini／council
-     （全機行程名稱會把別的對話的臂算進來）→ 正確：`python <SLE 外掛>/scripts/wait_council.py --cwd <專案根> --since <派發前> --command <指令> --timeout <秒>`
-  R4 until／while＋sleep 的迴圈提到 codex／gemini／council 且沒有任何逾時（timeout／SECONDS／deadline／seq 等）
-放行標記：指令裡含 `council-guard:allow` 就放行（要寫理由；會被你自己看到，不是為了日常繞過）。
-
-限制（不是安全邊界）：這是正規式檢查，擋「正常 agent 無意重犯」，擋不了刻意繞過、經由腳本檔間接執行、
-或編碼過的指令；`bash -c "…"`／`powershell -Command "…"` 的字串內容會另外檢查一層。
-fail-safe：任何例外一律放行（exit 0、無輸出）。不 spawn 子行程。
-測試：python hooks/test_council_dispatch_guard.py（2026-12-09 自研究專案整合進 SLE，change sle-native-knowledge-index）
+背景脫離、截斷輸出、跨對話誤判完成和無期限等待都可能丟失本次結果。
+一般用法見 hooks/README.md。此處不解析專案模式，不判斷研究回覆。
+僅檢查一層內嵌命令，不是安全邊界。無法判定時不干預。
+測試見 test_council_dispatch_guard.py。
 """
 from __future__ import annotations
 
@@ -28,7 +14,6 @@ import re
 import sys
 from pathlib import Path
 
-ALLOW_MARK = "council-guard:allow"
 _ALLOW_RE = re.compile(r"#\s*council-guard:allow:\s*\S")      # 只認註解形式（指令字串或 commit 訊息裡出現不算）
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?:\n|$)", re.S)
@@ -70,22 +55,12 @@ _PROCLIST = re.compile(r"\b(pgrep|tasklist|wmic)\b|\bps\s+(?:-?[a-z]*[ae][a-z]*)
 _ARMNAME = re.compile(r"codex|gemini|council", re.I)
 _BOUND = re.compile(r"\btimeout\b|--timeout|\bSECONDS\b|\bdeadline\b|\bseq\b|\bmax_wait\b|\bfor\s+\w+\s+in\b|\bdate\s+\+%s\b|Get-Date", re.I)
 
-MSG_NEST = ("[council 派發守門] 不要用 nohup／setsid／Start-Process／結尾 & 派 council。二次背景化會讓 harness 的背景任務立刻「完成」，"
-            "之後只能自己寫輪詢等待器（2026-12-03 事故）。正確：把 council.py 當前景指令直接下，工具參數設 run_in_background:true；"
-            "臂結束時 harness 會通知你，輸出用 `> 檔 2> 檔` 導向即可。要等的話用 `python <SLE 外掛>/scripts/wait_council.py --cwd <專案根> --since <派發前> --command <指令> --timeout <秒>`。"
-            f"真要例外，在指令裡加註解 `# {ALLOW_MARK}: <理由>`（理由不可空白）。")
-MSG_TAIL = ("[council 派發守門] council.py 的輸出不要接 `| tail`／`| head`：背景任務輸出檔會全程 0 bytes，看起來像掛了（council.md 第一節）。"
-            "改用 `> 檔 2> 檔` 導向，要看進度用 `tail -f <cwd>/.rsx/run/council/live.<arm>.log`。")
-MSG_PROC = ("[council 等待守門] 不要用全機行程名稱（pgrep／ps／Get-Process／Get-CimInstance）判斷 codex／gemini／council 臂是否結束：別的對話的臂也會被算進來，"
-            "你的等待會被他線卡住（2026-12-03 事故）。改用 `python <SLE 外掛>/scripts/wait_council.py --cwd <專案根> --since <派發前> --command <指令> --timeout <秒>`"
-            "（只認本對話標記）；只想知道他線有沒有臂在跑用 `--foreign`。")
-MSG_LOOP = ("[council 等待守門] 手寫 until／while＋sleep 等 codex／gemini／council 且沒有逾時。這種迴圈忘了停會讓整個 goal 被評估器延後。"
-            "改用 `python C:/sle/scripts/wait_council.py … --timeout <秒>`；或直接把臂當 run_in_background 前景任務，結束時 harness 會通知。")
-
-
-# 訊息裡的等待器路徑指向本外掛自己的 scripts/（原本在研究專案寫死 C:/sle）
+MSG_NEST = "二次背景化會丟失完成通知。請直接執行 council.py，讓宿主管理背景任務。"
+MSG_TAIL = "管線可能遮蔽進度或截斷回覆。請先保存完整輸出，再從檔案查看片段。"
 _WAIT = (Path(__file__).resolve().parents[1] / "scripts" / "wait_council.py").as_posix()
-MSG_NEST, MSG_PROC, MSG_LOOP = (m.replace("<SLE 外掛>/scripts/wait_council.py", _WAIT).replace("C:/sle/scripts/wait_council.py", _WAIT) for m in (MSG_NEST, MSG_PROC, MSG_LOOP))
+_WAIT_HINT = f'請用 python "{_WAIT}" --cwd <專案根> --dispatch-id <原派發編號> --timeout <秒>。'
+MSG_PROC = "按行程名稱等待會混入其他對話。" + _WAIT_HINT
+MSG_LOOP = "這個等待迴圈沒有期限。" + _WAIT_HINT
 
 
 def _strip(cmd: str) -> str:

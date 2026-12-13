@@ -375,6 +375,80 @@ def test_closure_uses_generation_not_caller_round():
     assert ledger._conflicting_dispatch(dict(row, operation=key[:6]), changed, 0)
 
 
+def test_launch_is_not_a_claim_and_does_not_consume_a_seat(research, monkeypatch):
+    import hashlib
+    import research_cli
+    cwd = research.parents[2]
+    run = research.parent / "parallel"
+    run.mkdir()
+    (run.parent / "council").mkdir()
+    locked = policy.lock(cwd, run.name, ["governance.mode=trust", "council.seats.gemini.enabled=false"], host="codex")
+    obs = {"cli": {"claude": {"status": "unknown"}}, "web": {}, "hard_pauses": [], "recent_cli_failures": {}}
+    monkeypatch.setattr(policy, "live_resource_observation", lambda *a, **k: obs)
+    parse = seat._parser().parse_args
+    scope = ["--cwd", str(cwd), "--run", str(run), "--kind", "review", "--evidence", str(cwd / "evidence"),
+             "--prompt-file", str(cwd / "prompt")]
+
+    def host(unit):
+        return seat.preflight(parse(["preflight", *scope, "--unit", unit, "--profile", "codex-subagent"]))
+
+    def interrupted(arm, prompt, project, start, a):
+        log = run.parent / "council/log.claude.jsonl"
+        row = {"status": "dispatch_start", "arm": arm, "pid": 42, "command": "review", "dispatch_id": "c",
+               "policy_run_id": run.name, "policy_sha": locked["sha"],
+               "research": {"host": "codex", "dispatch_id": a.dispatch_id,
+                            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}}
+        for event in ({}, dict(row, pid=None), dict(row, policy_sha="other"), dict(row, command="muse")):
+            log.write_text(json.dumps(event) + "\n", encoding="utf-8")
+            with pytest.raises(SystemExit, match="先派外部"):
+                host("same")
+        log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        with pytest.raises(SystemExit, match="先派外部"):
+            host("other")
+        reserved = host("same")
+        order = reserved["evidence_objects"][-1]["research_order"]
+        assert not order["prior"] and order["states"][arm] == "ready"
+        with pytest.raises((ValueError, SystemExit), match="未決"):
+            host("same")
+        raise TimeoutError
+
+    monkeypatch.setattr(research_cli, "invoke", interrupted)
+    with pytest.raises(TimeoutError):
+        seat.run(parse(["run", *scope, "--unit", "same", "--profile", "claude-cli"]))
+    with pytest.raises((ValueError, SystemExit), match="未決"):
+        seat.run(parse(["run", *scope, "--unit", "same", "--profile", "claude-cli"]))
+
+
+def test_trust_returns_keep_common_text_and_original_round(research, monkeypatch):
+    cwd = research.parents[2]
+    parse = seat._parser().parse_args
+    monkeypatch.setattr(seat, "_exposed_in_text", lambda *a: pytest.fail("Trust 不分析文字相似度"))
+    question = cwd / "prompt"
+    common = "相同的文獻證據與判準" * 10
+    question.write_text(common + " 是否成立？", encoding="utf-8")
+    scope = ["--cwd", str(cwd), "--run", str(research), "--kind", "review", "--profile", "codex-subagent",
+             "--prompt-file", str(question)]
+    for n in (1, 2):
+        args = [*scope, "--evidence", str(cwd / "evidence"), "--round", "3"]
+        request = seat.preflight(parse(["preflight", *args]))
+        args += ["--dispatch-id", request["dispatch_id"]]
+        assert seat._effective_rounds(cwd) == n
+        report = cwd / f"report-{n}"
+        start = datetime.now(timezone.utc).isoformat()
+        report.write_text(common + "\n此處有反例。", encoding="utf-8")
+        if n == 2:
+            policy.check_round_budget(policy.resolve(cwd)["policy"], cwd, "ship", research.name, 1, "other", "review")
+        out = seat.from_host_agent(parse(["from-host-agent", *args, "--report", str(report), "--agent-type", "verifier",
+                                         "--model", "test-model", "--agent-id", str(n), "--started", start]))
+        assert json.loads(Path(out["artifact"]).read_bytes())["blind"] is None
+        assert seat._effective_rounds(cwd) == n + (n == 2)
+        if n == 1:
+            copy = cwd / "renamed"
+            copy.write_bytes(report.read_bytes())
+            with pytest.raises(SystemExit, match="他席報告"):
+                seat.preflight(parse(["preflight", *scope, "--evidence", str(copy), "--round", "3"]))
+
+
 def test_legacy_findings():
     start = {"governance": "trust"}
     reply = '{"findings":[{"severity":"Major","title":"counterexample"}]}'

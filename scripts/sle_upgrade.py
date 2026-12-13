@@ -1282,6 +1282,12 @@ def fix_notes(root) -> list:
     notes = root_path / ".rsx" / "notes"
     if not notes.is_dir():
         raise FileNotFoundError(f"{notes} 不存在")
+    with prepend_log.notes_writer(notes):
+        return _fix_notes(notes)
+
+
+def _fix_notes(notes: Path) -> list:
+    import prepend_log
     backlog_reds, _, _, _ = _backlog_problems(notes)
     if any("BACKLOG 有重複的區名" in problem for problem in backlog_reds):
         return ["SKIP BACKLOG 有重複區名：先人工合併，避免把第二個表頭當成資料列"]

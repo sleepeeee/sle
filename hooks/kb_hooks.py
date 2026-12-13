@@ -24,11 +24,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import kb_index as K  # noqa: E402
 
-NOTE = "[SLE 知識目錄] 以下是專案既有的相關條目（目錄列只是指針，不是證據；要引用或依賴前先開原檔讀）："
-SEDIMENT = ("[SLE 知識沉澱] 剛寫出報告或實驗結果。若有新發現、排除的路線、可重用方法或使用者定案，"
-            "寫進對應卡片（`.rsx/findings`、`.rsx/decisions`、`.rsx/user-decisions` 等）；沒有值得記的就略過。")
-SEDIMENT_DECISION = ("[SLE 知識沉澱] 使用者剛回答了選項或核准了計畫。若這是會影響之後工作的定案，"
-                     "照 `templates/user-decision.md` 寫進 `.rsx/user-decisions/`（保留使用者原話）；只是一次性小事就略過。")
+NOTE = "[SLE 知識目錄] 相關線索不是證據，引用前請讀原件。"
+SEDIMENT = "[SLE 知識沉澱] 若有可複用的發現、負結果或方法，更新原卡或補卡，連回證據。"
+SEDIMENT_DECISION = "[SLE 知識沉澱] 影響後續工作的定案，請在 `.rsx/user-decisions/` 保留使用者原話。"
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
 # 普通工作子代理名單（Q12）：只放實作與查找；verifier、general-purpose（審查補位席）與任何評估、挑錯、證偽角色
 # （plan、sle:falsifier 等）都不放。-terra 是 Codex 同角色的另一模型。
@@ -53,31 +51,35 @@ def normalize(p: dict) -> dict:
     """AGY 的欄位可能在頂層、`common` 或 `<事件>HookArgs` 底下（protobuf JSON，大小寫兩種）：攤平成一層，頂層優先。"""
     nested = [(k, v) for k, v in p.items() if isinstance(v, dict) and k.replace("_", "").lower() in _AGY_ARGS]
     common = p.get("common") if isinstance(p.get("common"), dict) else None
-    if not nested and not common:
-        return _ids(p)
     flat = dict(p)
     for d in ([common] if common else []) + [v for _k, v in nested]:
         for k, v in d.items():
+            if k in _IDENTITY and k in flat and flat[k] != v:
+                return {}  # 不讓頂層值遮住另一個角色
             flat.setdefault(k, v)
+    for camel, snake in _ALIASES.items():
+        if camel in flat and flat.setdefault(snake, flat[camel]) != flat[camel]:
+            return {}
     for k, v in list(flat.items()):  # snake_case 也收
         if "_" in k and k not in ("hook_event_name", "tool_name", "tool_input", "session_id", "agent_id", "agent_type"):
             flat.setdefault(re.sub(r"_(\w)", lambda m: m.group(1).upper(), k), v)
     if "hookEventName" not in flat and nested:
         flat["hookEventName"] = _AGY_ARGS[nested[0][0].replace("_", "").lower()]
-    return _ids(flat)
+    return flat
 
 
-def _ids(p: dict) -> dict:
-    """子代理身分欄位統一成 snake_case（agentId→agent_id）：判斷與狀態鍵只讀這一份，camelCase 的審查子代理才不會被當主代理。"""
-    out = dict(p)
-    for camel, snake in (("agentId", "agent_id"), ("agentType", "agent_type")):
-        a, b = out.get(camel), out.get(snake)
-        if a and b and str(a) != str(b):  # 兩種寫法互相矛盾：身分不明，當成名單外子代理（靜默）
-            out["agent_id"], out["agent_type"] = out.get("agent_id") or out.get("agentId") or "?", "?conflict"
-            return out
-        if a and not b:
-            out[snake] = a
-    return out
+_ALIASES = {"agentId": "agent_id", "agentType": "agent_type", "threadSource": "thread_source", "agentRole": "agent_role"}
+_IDENTITY = set(_ALIASES) | set(_ALIASES.values())
+
+
+def _can_hint(p: dict) -> bool:
+    """只採宿主傳來的角色訊號。對話編號、題幹和工作目錄都無法區別主持與審查。"""
+    source, role = p.get("thread_source"), p.get("agent_role")
+    if "agent_id" not in p and "agent_type" not in p:
+        return source == "user" and role is None
+    aid, kind = p.get("agent_id"), p.get("agent_type")
+    return (isinstance(aid, str) and bool(aid.strip()) and isinstance(kind, str)
+            and kind.lower() in WORK_AGENTS and role in (None, kind) and source in (None, "subagent"))
 
 
 def classify(p: dict) -> tuple[str, str]:
@@ -312,9 +314,8 @@ def handle(p: dict) -> str:
     if os.environ.get("SLE_COUNCIL_NESTED") == "1":
         return ""
     p = normalize(p)
-    aid, atype = str(p.get("agent_id") or ""), str(p.get("agent_type") or "").lower()
-    if (aid or atype) and not (aid and atype in WORK_AGENTS):
-        return ""  # 名單外、只有型別或只有 id 的子代理（含審查補位席）靜默、也不建目錄
+    if not _can_hint(p):
+        return ""
     host, ev = classify(p)
     if not ev:
         return ""
@@ -378,7 +379,7 @@ def handle(p: dict) -> str:
                     elif _is_new_tool(root, rel, raw):
                         queries.append((Path(rel).stem.replace("_", " ") + "\n" + _content(ti), "assets", 3))
         elif ev == "post_tool":
-            main_agent = not aid
+            main_agent = "agent_id" not in p
             if n in ASK_TOOLS and main_agent:
                 st["pend_decision"] = True
             s = search_text(name, ti)

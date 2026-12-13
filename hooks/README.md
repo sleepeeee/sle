@@ -14,7 +14,9 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 
 | `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
 | `kb_hooks.py` | 見下「知識鉤子」 | 新任務、搜尋後、提問／寫卡前、新建工具前，把 `.rsx/notes/` 三份知識目錄的相關列提示給 agent；主代理寫出 `reports/` 或實驗目錄成果的當下提醒寫卡（Claude／Codex 當下、AGY 下一次提問；同一提問一次）。**只提示、從不阻擋** |
-| `council_dispatch_guard.py` | `Bash\|PowerShell`（PreToolUse） | 擋派／等 council 臂的四種壞寫法（二次背景化、輸出接 tail/head、全機行程名當完成條件、無逾時等待迴圈）。2026-12-09 自研究專案整合；只掛 Claude／Codex |
+| `council_dispatch_guard.py` | `Bash\|PowerShell\|shell\|exec_command`（PreToolUse） | 只保護派發與等待。宿主管理背景作業，先保存完整輸出，再從檔案取片段。需要等待時按原派發編號設期限。 |
+
+Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模式都保留脫離宿主、管線截斷或遮蔽輸出、按全機行程名等待及無期限等待的防護。正常呼叫不附加用法說明，回覆內容由研究者判讀。
 
 `post_tool_use_index.py` 的背景索引邏輯（鎖協定、collection 範圍、standalone 模式供
 `/sle:ship` 第 7 步前景呼叫）全在 `_run_index.py`；細節見該檔 docstring。
@@ -127,7 +129,9 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 
 ## 知識鉤子（`kb_hooks.py`）
 
-給 AI 看的：每個 SLE 專案的 `.rsx/notes/` 有三份機械生成的目錄（`scripts/kb_index.py`）：
+審查席和角色不明的事件不查目錄、不注入、也不更新提醒狀態。主持者須由宿主事件明示 `thread_source=user`（或 `threadSource`），對話編號或沒有子代理欄位都不足以確認身分。下表是事件註冊與可用時機，尚未證實三宿主都會傳遞此訊號。
+
+沒有提示時，主持者仍可按題目查 `.rsx/notes/` 的相關目錄列，再讀原文。無須回執或重複寫卡。
 `INDEX.md`（知識卡）、`ASSETS.md`（可重用工具與文件）、`DECISIONS.md`（使用者定案，來源 `.rsx/user-decisions/`）。
 這支 hook 在下列時機拿當下文字去比對目錄，命中就把少量列（含來源路徑）注入上下文；列只是指針，不是證據：
 

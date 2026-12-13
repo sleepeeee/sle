@@ -1631,18 +1631,23 @@ def research_order_problem(order, host, kind, run_id, profile) -> str | None:
             if (failure["quota"] not in ("exhausted", "unavailable") and failure["status"] != "rate_limit"
                     and (type(failure["count"]) is not int or failure["count"] < CLI_RETRY_LIMIT)):
                 return "缺少額度耗盡或同輪失敗的依據"
-        if profile == "school-agent":
-            return _school_problem(order)
-        if profile == host + "-subagent":
-            if order["host_status"] == "unavailable":
-                return "宿主子代理已確認不可用"
-            if order["cli"] and "used" not in order["states"].values():
-                return "請先派外部 CLI：" + "、".join(order["cli"])
-            return None
-        if profile not in [arm + "-cli" for arm in order["cli"]]:
-            return "研究席來源未獲派發或與主持者同源"
+        return research_source_problem(order, profile)
     except (KeyError, TypeError, AttributeError, ValueError):
         return "研究派席憑據缺漏"
+
+
+def research_source_problem(order, profile, *, cli_started=False) -> str | None:
+    """共用送前來源檢查。只有 Guarded 的存檔重驗需要檢查憑據格式。"""
+    if profile == "school-agent":
+        return _school_problem(order)
+    if profile == order["host"] + "-subagent":
+        if order["host_status"] == "unavailable":
+            return "宿主子代理已確認不可用"
+        if order["cli"] and not cli_started and "used" not in order["states"].values():
+            return "請先派外部 CLI：" + "、".join(order["cli"])
+        return None
+    if profile not in [arm + "-cli" for arm in order["cli"]]:
+        return "研究席來源未獲派發或與主持者同源"
     return None
 
 

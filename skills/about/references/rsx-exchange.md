@@ -3,7 +3,8 @@
 ## 目錄
 
 - init 產出什麼
-- notes 結構與預算（含讀取規則）
+- Trust 筆記交接
+- notes 結構與預算（Guarded 與舊約）
 - 與 SRSX 的已知分歧
 - Handoff 流程
 - `.rsx/` 根目錄白名單
@@ -27,7 +28,21 @@
 
 **用 `sle.lock` 而非 `rsx.lock`**：srsx 視它「未初始化」，`rsx init` 會乾淨認養（補上機械、保留 sle 資產）。
 
+## Trust 筆記交接
+
+只用於已確認採本版 Trust 的新任務。先從 `.rsx/notes/status.md` 接手，按需查待辦、看板、原卡與相關日誌。提醒缺席時，直接查原件。舊種子的固定小節、全表讀取、整段覆寫與容量限制只供參考，不跑整批修復、不按字數拆檔。
+
+交接時只更新自己的判斷、依據與下一步，細節連回原件。待辦留在 `BACKLOG.md`。值得複用的發現、負結果、適用範圍及改判理由更新原卡或依既有方法建卡。保留使命、其他工作線與唯一原文，勿另建交接檔或自動清空。
+
+### 共享寫入
+
+只在可信目錄與所有寫者共用同一保護時更新。現況與待辦可用 `prepend_log.py --replace-line <筆記路徑> <自有完整舊行> <新內容>`。工具重讀全文、合併唯一相符的整行，與日誌前插輪替、明確維護使用同一把鎖。衝突就重讀，無法確認寫者、原文、路徑或連結安全時只暫緩該項。不要憑節錄覆寫整檔。
+
+凍結引用保留路徑和行號。活動日誌用原版本，或日期、主題及原句跨 `log*.md` 和封存檔回查。會破壞唯一引用就先不動該檔。日誌仍用 `prepend_log.py .rsx/notes/log.md` 從標準輸入前插，避免整檔經過對話。
+
 ## notes 結構與預算
+
+以下是 Guarded 與舊約的維護方式。共用專案仍須保護其他工作線，無法安全寫入時只暫緩該項。
 
 sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一個明細目錄與一個溢出去處：
 
@@ -54,6 +69,8 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 ## Handoff 流程（換視窗交接）
 
+新任務依[Trust 筆記交接](#trust-筆記交接)判斷適用範圍。下列步驟適用於 Guarded 與舊約。
+
 
 使用者喊「換視窗 / 寫交接 / 存狀態」等自然語觸發詞，或說「寫交接到 status」這個備援句（一律觸發 handoff，不做意圖判讀）→ 主代理：
 
@@ -73,9 +90,9 @@ AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子
 
 ### `notes/` 內部白名單（本節是唯一正本）
 
-`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（`/sle:consolidate` 的兩行游標 `date`／`commit`）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。其他一律紅牌，孤兒明細檔（`backlog/` 裡沒有索引列指向它的）也算。
+`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（`/sle:consolidate` 的兩行游標 `date`／`commit`）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。Guarded 與舊約將其他檔案及缺索引的明細標紅。新 Trust 保留既存位置與引用，不能只因檔名或索引缺漏搬移、刪除或阻擋其他安全更新。
 
-這一節是「規則早就存在、卻被 change 範圍的檢查器執行」問題的正本：規則在規格裡、執行者是 `scripts/sle_upgrade.py` 的佈局檢查，`prompts/drift_hunt.md` 與 `sle-state-locations` 規格都只放指針指回這裡。同義規則在兩個入口各寫一份，必然漂移成一邊真的、一邊假的。
+`scripts/sle_upgrade.py` 的通用維護命令照原約檢查佈局，不從專案預設猜測任務模式。
 
 ## 追溯落點
 

@@ -26,7 +26,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 先完成第 6 步並核對實際提交落點，再歸檔 |
-| 6 | **產出捕捉 + commit** | 驗 notes、留知識與交接、核對版號、提交及分發落點 |
+| 6 | **產出捕捉 + commit** | 依任務交接與沉澱知識、核對版號、提交及分發落點 |
 | 7 | **兜底索引** | 索引全部新卡；mcall 不可用則揭露並略過 |
 
 > `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
@@ -78,7 +78,7 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 ## 6. 產出捕捉 + commit
 
-依[收尾操作第 6 步](references/closeout.md)驗 notes、核對知識卡和實驗紀錄、更新交接、檢查版號、依政策提交並驗證落點。
+依[收尾操作第 6 步](references/closeout.md)核對知識卡和實驗紀錄、按原任務更新交接、檢查版號、依政策提交並驗證落點。
 
 ## 7. 兜底索引
 

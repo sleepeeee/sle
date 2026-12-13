@@ -54,8 +54,19 @@ with tempfile.TemporaryDirectory() as td:
     td = Path(td)
     r = make_project(td)
     os.environ.pop("SLE_COUNCIL_NESTED", None)
-    base = {"session_id": "s1", "cwd": str(r)}
+    # 只在宿主明示主持脈絡時測注入。這些是合成事件，不代表宿主必然轉交這個欄位。
+    base = {"session_id": "s1", "cwd": str(r), "thread_source": "user"}
     claude_prompt = {**base, "hook_event_name": "UserPromptSubmit", "prompt": "蝕刻坑壁角的定義之前有做過嗎？"}
+
+    unknown = {k: v for k, v in claude_prompt.items() if k != "thread_source"}
+    for identity in ({}, {"thread_source": "subagent"}, {"threadSource": "user", "agentRole": "verifier"},
+                     {"thread_source": "user", "agentId": ""}, {"thread_source": "user", "agent_type": None},
+                     {"thread_source": "user", "common": {"thread_source": "subagent"}},
+                     {"agentType": "executor", "agentId": "a1", "common": {"agentType": "verifier"}}):
+        t(f"角色缺漏或矛盾時不注入 {identity}", H.handle(unknown | identity) == "")
+    t("缺角色的工具與開場事件不洩漏知識", all(H.handle(unknown | {"hook_event_name": event, "tool_name": "Grep",
+      "tool_input": {"pattern": "蝕刻坑壁角定義"}}) == "" for event in ("SessionStart", "PostToolUse")))
+    t("身分未明不建目錄或記錄狀態", not (r / ".rsx" / "notes").exists() and not (r / ".rsx" / "run").exists())
 
     out = H.handle(claude_prompt)
     t("Claude 新任務帶出既有卡", "F-001" in ctx(out) and "不是證據" in ctx(out))
@@ -63,7 +74,7 @@ with tempfile.TemporaryDirectory() as td:
     t("同文字再問一次（新提問）會重推", "F-001" in ctx(H.handle(claude_prompt)))
     t("同一提問週期內的搜尋不重推已推過的列", "F-001" not in ctx(H.handle({**claude_prompt, "hook_event_name": "PostToolUse",
                                                                  "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}})))
-    sub = {**base, "hook_event_name": "PostToolUse", "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}, "agent_id": "a1"}
+    sub = {**base, "thread_source": "subagent", "hook_event_name": "PostToolUse", "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}, "agent_id": "a1"}
     t("名單內子代理（executor）搜尋有提示", "F-001" in ctx(H.handle({**sub, "session_id": "s61", "agent_type": "executor"})))
     t("Codex 同角色 -terra 也在名單", "F-001" in ctx(H.handle({**sub, "session_id": "s62", "agent_type": "scout-terra"})))
     t("general-purpose 子代理靜默", H.handle({**sub, "session_id": "s60", "agent_type": "general-purpose"}) == "")
@@ -145,19 +156,19 @@ with tempfile.TemporaryDirectory() as td:
 
     t("Gemini CLI 事件不再處理", H.handle({"session_id": "g1", "cwd": str(r), "hook_event_name": "BeforeAgent", "prompt": "蝕刻坑壁角的定義"}) == "")
 
-    agy_post = {"hookEventName": "PostToolUse", "conversationId": "c1", "workspacePaths": [str(r)],
+    agy_post = {"threadSource": "user", "hookEventName": "PostToolUse", "conversationId": "c1", "workspacePaths": [str(r)],
                 "toolCall": {"name": "run_command", "args": {"CommandLine": "rg 蝕刻坑壁角定義 ."}}}
     t("AGY PostToolUse 不輸出（不能注入）", H.handle(agy_post) == "")
-    agy_pre = {"hookEventName": "PreInvocation", "conversationId": "c1", "workspacePaths": [str(r)], "lastUserInput": "繼續"}
+    agy_pre = {"threadSource": "user", "hookEventName": "PreInvocation", "conversationId": "c1", "workspacePaths": [str(r)], "lastUserInput": "繼續"}
     o = H.handle(agy_pre)
     t("AGY 下一次 PreInvocation 補注搜尋命中（injectSteps）", "injectSteps" in o and "F-001" in ctx(o))
     # 既有 scaffold guard 測資的巢狀形狀：工作區在 common、工具在 postToolHookArgs.toolCall、沒有頂層 hookEventName
-    nested_post = {"common": {"workspacePaths": [str(r)], "conversationId": "c9"},
+    nested_post = {"common": {"workspacePaths": [str(r)], "conversationId": "c9", "threadSource": "user"},
                    "postToolHookArgs": {"toolCall": {"name": "run_command", "args": {"CommandLine": "rg 蝕刻坑壁角定義 ."}}}}
     t("AGY 巢狀封包：解析成 agy／post_tool 且找得到專案根",
       H.classify(H.normalize(nested_post)) == ("agy", "post_tool") and H.project_root(H.normalize(nested_post)) is not None)
     H.handle(nested_post)
-    o = H.handle({"common": {"workspacePaths": [str(r)], "conversationId": "c9"},
+    o = H.handle({"common": {"workspacePaths": [str(r)], "conversationId": "c9", "threadSource": "user"},
                   "preInvocationHookArgs": {"lastUserInput": "繼續"}})
     t("AGY 巢狀封包：延後搜尋在下一次 PreInvocation 補注", "injectSteps" in o and "F-001" in ctx(o))
 
@@ -180,7 +191,7 @@ with tempfile.TemporaryDirectory() as td:
     t(".rsx/experiments 的結果算成果", "知識沉澱" in w("s25", str(r / ".rsx" / "experiments" / "e3" / "out.csv")))
     t("相對路徑以 payload cwd 解析", "知識沉澱" in w("s26", "reports/rel.md"))
     t("同一次呼叫寫卡＋報告不提醒", "知識沉澱" not in w("s27", str(r / "reports" / "d.md"), str(r / ".rsx" / "findings" / "F-901.md")))
-    t("子代理寫成果不提醒", "知識沉澱" not in w("s28", str(r / "reports" / "e.md"), agent_id="a2", agent_type="executor"))
+    t("子代理寫成果不提醒", "知識沉澱" not in w("s28", str(r / "reports" / "e.md"), thread_source="subagent", agent_id="a2", agent_type="executor"))
     H.handle({**base, "session_id": "s29", "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {"questions": []}})
     w("s29", str(r / "reports" / "f.md"))
     o = ctx(H.handle({**base, "session_id": "s29", "hook_event_name": "UserPromptSubmit", "prompt": "繼續"}))
@@ -222,11 +233,11 @@ with tempfile.TemporaryDirectory() as td:
     H.handle({**base, "session_id": "s37", "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {"questions": []}})
     w("s37", str(r / ".rsx" / "user-decisions" / "UD-9.md"))
     t("寫定案卡清掉定案提醒", "user-decisions" not in ctx(H.handle({**base, "session_id": "s37", "hook_event_name": "UserPromptSubmit", "prompt": "繼續"})))
-    agy = lambda cid, tool, args: H.handle({"hookEventName": "PostToolUse", "conversationId": cid, "workspacePaths": [str(r)],
+    agy = lambda cid, tool, args: H.handle({"threadSource": "user", "hookEventName": "PostToolUse", "conversationId": cid, "workspacePaths": [str(r)],
                                             "toolCall": {"name": tool, "args": args}})
     agy("c31", "write_to_file", {"TargetFile": str(r / "reports" / "g.md")})
     agy("c31", "write_to_file", {"TargetFile": str(r / ".rsx" / "findings" / "F-902.md")})
-    t("AGY 之後寫了卡就不補成果提醒", "知識沉澱" not in ctx(H.handle({"hookEventName": "PreInvocation", "conversationId": "c31",
+    t("AGY 之後寫了卡就不補成果提醒", "知識沉澱" not in ctx(H.handle({"threadSource": "user", "hookEventName": "PreInvocation", "conversationId": "c31",
                                                               "workspacePaths": [str(r)], "lastUserInput": "繼續"})))
     # AGY 延後搜尋只用當次提問剩下的列數
     real_q = H.K.query
@@ -241,7 +252,7 @@ with tempfile.TemporaryDirectory() as td:
     try:
         for cid, ptxt, want in (("c40", "滿額提問", False), ("c41", "少量提問", True)):
             agy(cid, "grep_search", {"Query": "舊搜尋"})
-            o = ctx(H.handle({"hookEventName": "PreInvocation", "conversationId": cid, "workspacePaths": [str(r)], "lastUserInput": ptxt}))
+            o = ctx(H.handle({"threadSource": "user", "hookEventName": "PreInvocation", "conversationId": cid, "workspacePaths": [str(r)], "lastUserInput": ptxt}))
             t(f"AGY 延後搜尋{'補剩餘列' if want else '不擠掉當次提問'}", ("Q1" in o) == want and o.count("- `") == H.MAX_ROWS)
     finally:
         H.K.query = real_q
@@ -252,10 +263,10 @@ with tempfile.TemporaryDirectory() as td:
         t("鎖逾時時寫成果不提醒", "知識沉澱" not in w("s38", str(r / "reports" / "locked.md")))
     finally:
         H.K._release(held)
-    agy_w = {"hookEventName": "PostToolUse", "conversationId": "c30", "workspacePaths": [str(r)],
+    agy_w = {"threadSource": "user", "hookEventName": "PostToolUse", "conversationId": "c30", "workspacePaths": [str(r)],
              "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(r / "reports" / "c.md")}}}
     t("AGY 寫成果當下不輸出", H.handle(agy_w) == "")
-    t("AGY 下一次提問補沉澱提醒", "知識沉澱" in ctx(H.handle({"hookEventName": "PreInvocation", "conversationId": "c30",
+    t("AGY 下一次提問補沉澱提醒", "知識沉澱" in ctx(H.handle({"threadSource": "user", "hookEventName": "PreInvocation", "conversationId": "c30",
                                                        "workspacePaths": [str(r)], "lastUserInput": "繼續"})))
 
     t("缺入口句的舊專案在 SessionStart 補一句", "INDEX.md" in ctx(H.handle({**base, "session_id": "s30", "hook_event_name": "SessionStart"})))

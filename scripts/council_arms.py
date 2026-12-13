@@ -2308,6 +2308,9 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
         _require_cli_permission("claude", cwd)
         proc.stdin.write(prompt)
         proc.stdin.close()
+        if "research" in DISPATCH:
+            _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude",
+                       "status": "dispatch_start", "phase": "dispatch", "pid": proc.pid})
     except _DispatchDenied:
         cleanup_ok = lease.terminate_tree()
         t_out.join(timeout=5)

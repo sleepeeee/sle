@@ -126,10 +126,10 @@ LOG_HEADER = "# sle 工作日誌（最新在最上、按需 grep、不主動載�
 
 
 def _status_md(date: str) -> str:
-    """status.md：MISSION 段（milestone-scope、ship 不洗）+ TACTICAL 段（ship 整段覆寫）。"""
+    """status.md：共用種子保留舊標記，依本次任務交接。"""
     return f"""# sle 狀態（status.md）
 
-> 新視窗讀完此檔即懂當前現況。MISSION 段 ship 不洗、TACTICAL 段 ship 整段覆寫。
+> 保留使命與其他工作線。依當前任務採用 SLE 的筆記交接方式。
 > 歷史問 `log*.md`（含月檔，按需 grep、不整檔讀）、待辦問 `BACKLOG.md`、其他不來此攬。
 
 <!-- MISSION_START -->
@@ -144,7 +144,7 @@ def _status_md(date: str) -> str:
 ---
 
 <!-- TACTICAL_START -->
-## 當前狀態（ship 整段覆寫；可獨立理解、新視窗讀完就懂）
+## 當前狀態
 
 > 最後更新：{date}
 
@@ -158,7 +158,7 @@ def _status_md(date: str) -> str:
 
 ### 交接補充
 
-> （空）user 喊「換視窗 / 寫交接到 status」時主代理塞當下 session 精華；內容依性質分流到此段、findings 或 `log*.md`；ship 收尾自動清空。{HANDOFF_SELF_SUFFICIENCY}
+> {HANDOFF_SELF_SUFFICIENCY}
 <!-- TACTICAL_END -->
 """
 
@@ -177,7 +177,7 @@ def _backlog_md(date: str) -> str:
     # 5 區、pipe table、精確區名（srsx render_advice_ledger.py 相容）
     return f"""# BACKLOG — sle 待辦 SSOT
 
-> 建議 / follow-up 追蹤 SSOT。`/sle:ship` 收尾把衍生 follow-up parking 進 `48hr-followup`。
+> 新 Trust 按需查找、只更新自己的待辦，長度本身不要求拆檔。以下格式與預算適用於 Guarded 與舊約。
 > 格式鐵則（srsx render_advice_ledger.py 相容）：四/五區 head 用精確名
 > `Active` / `48hr-followup` / `Done` / `Closed-candidate` / `Blocked-on-user`；各區為 pipe table。
 > 各區欄數以該區表頭為準，MUST NOT 統一欄數或新增欄位。
@@ -303,10 +303,9 @@ _END_RE = re.compile(r"<!--\s*sle:awareness:end\s*-->")
 # ——add-question-style-discipline。原第三個讀者 sle_upgrade._split_latest_md 隨自動遷移
 # 一起於 0.8.85 拔除）。
 HANDOFF_SELF_SUFFICIENCY = (
-    "交接內容 SHALL 自足：引用的問題／結論／待辦／警告寫全文，"
-    "MUST NOT 只寫「有 N 個問題」「已分析完」這類需要前一場對話 context 才能解讀的代稱。"
-    "超長全文落 `.rsx/findings/` 或 `.rsx/notes/backlog/<ID>.md`，"
-    "此段只留一句話＋該檔連結（那一句話本身要能獨立看懂，不是代稱）。"
+    "交接內容 SHALL 自足，讓接手者不靠前次對話也能繼續。"
+    "新 Trust 只更新自己的判斷、下一步與原件連結。"
+    "Guarded 與舊約交接的問題、結論、待辦和警告寫全文，過長時保留可獨立理解的摘要與全文連結。"
 )
 
 
@@ -325,7 +324,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 
 ## SLE 工作流程
 
-> 本專案用 sle（極簡研發流）。新對話載入順序：本檔 → `.rsx/notes/status.md` → `.rsx/notes/BACKLOG.md`。
+> 先從 `.rsx/notes/status.md` 接手，依本次任務查相關待辦與原件。
 > （`.rsx/notes/log*.md` 為歷史日誌、按月分檔、不主動載入、要查歷史就 grep 所有月檔，MUST NOT 整檔讀。）
 > SLE 設計/流程哲學/資料目錄契約/產出時機 → `/sle:about`（跨切設計參考）。
 
@@ -359,8 +358,7 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 - EXP 實驗卡 → {exp_card}（`/sle:exp` 產；`results/` 重產物 gitignore、卡本體進 git）
 - 知識目錄（機械生成、可重建）→ `.rsx/notes/INDEX.md`（知識）、`ASSETS.md`（可重用工具與文件）、`DECISIONS.md`（使用者定案，來源 `.rsx/user-decisions/`）；按需 grep 再讀原件，不整份載入
 - 當前狀態 → `.rsx/notes/status.md`；工作日誌 → `.rsx/notes/log*.md`（按月分檔、不主動載、要查就 grep）
-- 待辦追蹤 → `.rsx/notes/BACKLOG.md`（5 區、每區 ≤30 列；明細在 `backlog/<ID>.md`）；`/sle:ship` 收尾把 follow-up 記入 `48hr-followup`，
-  `/sle:plan` 開場掃該區、提醒逾期項（無排程，靠進工作流時 review）
+- 待辦追蹤 → `.rsx/notes/BACKLOG.md`。沿用原任務契約，筆記交接見 SLE 的 `rsx-exchange.md`。
 
 ## 提問紀律（向使用者提問時）
 
@@ -372,9 +370,8 @@ MUST NOT 把一般技術選擇擴大為阻斷式提問。
 
 ## Handoff（換視窗交接）
 
-User 喊「換視窗 / 寫交接 / 存狀態」或 explicit phrase「**寫交接到 status**」→ 主代理塞當下 session 精華到
-`.rsx/notes/status.md` 的「交接補充」段 + 更新 TACTICAL「現在在做什麼 / 進行中 Changes」。交接內容依性質分流；
-handoff 動作本身不動 MISSION。新視窗讀 `.rsx/notes/status.md` 即接續。{HANDOFF_SELF_SUFFICIENCY}
+使用者要求「換視窗 / 寫交接 / 存狀態」或「寫交接到 status」時，交接內容依性質分流，handoff 動作本身不動 MISSION。
+{HANDOFF_SELF_SUFFICIENCY}
 """.rstrip("\n")
     return f"\n{begin}\n{inner}\n<!-- sle:awareness:end -->\n"
 
@@ -496,7 +493,8 @@ def write_agents_md(root: Path, project_name: str) -> None:
         "獨立守門使用 `/sle:review`、`/sle:drift-hunt`；自主執行是各階段原生能力，不需另喊技能。"
         "`.rsx/` 是 SLE 狀態與知識資料目錄，"
         "不是另一套工作流程入口。\n\n"
-        "新對話先讀 `AGENTS.md`，再視需要讀 `.rsx/notes/status.md` 與 `BACKLOG.md`；"
+        "新對話先讀 `AGENTS.md`，再從 `.rsx/notes/status.md` 接手，依本次 SLE 任務查 `BACKLOG.md`。"
+        "筆記交接見 SLE 的 `rsx-exchange.md`。"
         "歷史日誌 `.rsx/notes/log*.md`（按月分檔）僅按需 grep，MUST NOT 整檔讀。\n\n"
         f"{_kb_entry()}\n",
         encoding="utf-8",
@@ -648,10 +646,12 @@ def policy_confirm_summary(root: Path) -> list[str]:
 
 def _write_if_absent(path: Path, content: str, label: str) -> None:
     """冪等：既有檔不覆寫（保護 user 內容），缺則建。"""
-    if path.exists():
+    try:
+        with path.open("x", encoding="utf-8") as seed:
+            seed.write(content)
+    except FileExistsError:
         phase(f"  ~ {label}（existing, skipped）")
         return
-    path.write_text(content, encoding="utf-8")
     phase(f"  + {label}")
 
 
@@ -1011,6 +1011,10 @@ def _self_check() -> int:
         # status.md 模板交接補充段含同一交接自足句（HANDOFF_SELF_SUFFICIENCY 常數）
         status_text_init = (root / ".rsx" / "notes" / "status.md").read_text(encoding="utf-8")
         assert "交接內容 SHALL 自足" in status_text_init, "status.md 模板缺交接自足句"
+
+        for text in (status_text_init, awareness_content, _bl):
+            assert "新 Trust" in text and "Guarded" in text
+            assert "整段覆寫" not in text and "收尾自動清空" not in text
 
         # BACKLOG 5 區
         backlog = (root / ".rsx" / "notes" / "BACKLOG.md").read_text(encoding="utf-8")

@@ -21,14 +21,74 @@ Why：AI 主代理直接 Read 整 log.md 再寫回有 context truncate 上限（
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
 HEADER = "# sle 工作日誌（最新在最上、按需 grep、不主動載入）\n"
 
 
+@contextmanager
+def notes_writer(notes: Path):
+    """可信專案中，協作寫者從重讀到原子替換與輪替共用一把鎖。"""
+    from sle_recovery import file_lock
+    root = notes.parent.parent
+    if not notes.is_dir() or not root.is_dir():
+        raise FileNotFoundError(notes)
+    if root.is_symlink() or getattr(root.lstat(), "st_file_attributes", 0) & 0x400:
+        raise OSError(f"不經由連結或重解析點更新專案：{root}")
+    _safe_directory_beneath(root, notes)
+    run = _safe_directory_beneath(root, notes.parent / "run")
+    lock = run / "notes.lock"
+    _regular_file(lock)
+    with file_lock(lock) as acquired:
+        if not acquired:
+            raise BlockingIOError("其他工作正在更新筆記，保留原件，稍後重讀再合併")
+        yield
+
+
+def _regular_file(path: Path):
+    """拒絕副本中的連結、重解析點及多重硬連結。"""
+    import stat
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise OSError(f"筆記路徑非獨立的一般檔：{path}")
+
+
+def replace_note_line(path: Path, old: str, new: str):
+    """在最新全文中只改唯一相符的自有整行，不拿可能截斷的節錄重建筆記。"""
+    from sle_upgrade import _STATUS_MARKERS, _section
+    if path.name not in ("status.md", "BACKLOG.md") or path.parent.parts[-2:] != (".rsx", "notes"):
+        raise ValueError("局部更新僅支援 .rsx/notes 內的現況與待辦")
+    if not old.strip() or not new.strip() or "\r" in old or "\n" in old:
+        raise ValueError("需指定完整的舊行與非空新內容")
+    with notes_writer(path.parent):
+        _regular_file(path)
+        original = path.read_bytes()
+        text = original.decode("utf-8")
+        lines = list(re.finditer(r"(?m)^" + re.escape(old) + r"(?=\r?$)", text))
+        if len(lines) != 1:
+            raise ValueError("原行不唯一或已改動，請重讀後合併")
+        start, end = lines[0].span()
+        newline = "\r\n" if "\r\n" in text else "\n"
+        updated = text[:start] + new.replace("\r\n", "\n").replace("\n", newline) + text[end:]
+        if path.name == "status.md" and any(rx.search(text) or rx.search(updated) for rx in _STATUS_MARKERS[:2]):
+            markers = ("<!-- MISSION_START -->", "<!-- MISSION_END -->")
+            if _section(text, *markers) != _section(updated, *markers):
+                raise ValueError("交接不變更使命")
+        _safe_directory_beneath(path.parent.parent.parent, path.parent)
+        _regular_file(path)
+        if path.read_bytes() != original:
+            raise ValueError("寫入期間原件變動，請先確認所有寫者共用同一把鎖")
+        _atomic_write(path, updated.encode("utf-8"))
+
+
 def prepend(log_path: Path, new_content: str) -> None:
     """在標準 header 後插入新段，原正文 bytes 完整保留；非標準首段不切掉。"""
+    _regular_file(log_path)
     original = log_path.read_bytes() if log_path.exists() else b""
     original.decode("utf-8")  # 無效 UTF-8 必須在寫入前報錯，不能修壞原檔。
     first_line, separator, body = original.partition(b"\n")
@@ -462,6 +522,55 @@ def _self_check() -> int:
             staged = list(new_path.parent.glob(new_path.name + ".tmp-*.sle-tmp"))
             assert len(staged) == 1 and staged[0].read_bytes() == b"staged"
 
+        # 同時取到舊版的兩線可各改一行，舊內容、半行與錯誤覆寫被拒。
+        shared = Path(td) / ".rsx" / "notes"
+        shared.mkdir(parents=True)
+        status = shared / "status.md"
+        mission = b"<!-- MISSION_START -->\r\nfixed\r\n<!-- MISSION_END -->\r\n"
+        status.write_bytes(mission + b"A: old\r\nB: old\r\n")
+        backlog = shared / "BACKLOG.md"
+        backlog.write_bytes(b"pending\n" + b"x" * 32000)
+        with notes_writer(shared):
+            try:
+                replace_note_line(status, "A: old", "lost")
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("並行持鎖時不得落筆")
+        replace_note_line(status, "A: old", "A: log-2026-01.md")
+        replace_note_line(status, "B: old", "B: new")
+        for before in ("A: old", "B: ne", "fixed"):
+            try:
+                replace_note_line(status, before, "lost")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("過期、截斷及使命更新須保留原件")
+        assert status.read_bytes() == mission + b"A: log-2026-01.md\r\nB: new\r\n"
+        replace_note_line(backlog, "pending", "ready")
+        assert backlog.read_bytes() == b"ready\n" + b"x" * 32000
+        # 凍結引用保留行號，活日誌跨月後依既有日期與原句回查。
+        frozen = shared / "log-2025-12.md"
+        frozen.write_bytes(b"## 2025-12-10 reference\nscope A only\n")
+        (shared / "log.md").write_bytes(b"## 2026-01-01 test A\nnegative: reference excluded\n")
+        with notes_writer(shared):
+            rotate_notes(shared, today=datetime(2026, 2, 1))
+        for current, next_step in (("new", "checked"), ("checked", "done")):
+            entry = status.read_text(encoding="utf-8").split("A: ")[1].splitlines()[0]
+            assert "negative: reference excluded" in (shared / entry).read_text(encoding="utf-8")
+            assert frozen.read_bytes().splitlines()[1] == b"scope A only"
+            replace_note_line(status, "B: " + current, "B: " + next_step)
+        replace_note_line(status, "B: done", "B: new")
+        external = Path(td) / "copy.md"
+        os.link(status, external)
+        try:
+            replace_note_line(status, "B: new", "lost")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("拒絕把共享硬連結當孤立副本")
+        assert b"B: new" in external.read_bytes()
+
     _self_check_rotate()
     print("prepend_log.py self-check OK（原始 bytes／換行／大檔／UTF-8／空輸入）")
     return 0
@@ -471,8 +580,16 @@ def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if args and args[0] == "--self-check":
         return _self_check()
+    if len(args) == 4 and args[0] == "--replace-line":
+        try:
+            replace_note_line(Path(args[1]), args[2], args[3])
+        except (OSError, ValueError) as exc:
+            print(f"局部更新中止。{exc}", file=sys.stderr)
+            return 2
+        return 0
     if len(args) != 1:
         print("Usage: prepend_log.py <log-file>  (content via stdin)", file=sys.stderr)
+        print("       prepend_log.py --replace-line <note> <before> <after>", file=sys.stderr)
         print("       prepend_log.py --self-check", file=sys.stderr)
         return 2
 
@@ -482,10 +599,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     log_path = Path(args[0])
-    prepend(log_path, new_content)
-    print(f"prepended to {log_path} ({len(new_content)} chars)", file=sys.stderr)
-    for action in rotate_notes(log_path.parent):
-        print(action, file=sys.stderr)
+    notes = log_path.parent
+    shared = notes.name.lower() == "notes" and notes.parent.name.lower() == ".rsx"
+    try:
+        if shared and log_path.name != "log.md":
+            raise ValueError("專案日誌只前插至 .rsx/notes/log.md")
+        with notes_writer(notes) if shared else nullcontext():
+            prepend(log_path, new_content)
+            print(f"prepended to {log_path} ({len(new_content)} chars)", file=sys.stderr)
+            for action in rotate_notes(notes):
+                print(action, file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"日誌更新中止，先核對原件再續作。{exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -568,6 +694,7 @@ def _section_digests(*dirs) -> list:
 
 def _read_log_text(path: Path) -> str:
     """讀取時保留原始換行，搬遷不可把 CRLF 靜默改為 LF。"""
+    _regular_file(path)
     with path.open(encoding="utf-8", newline="") as f:
         return f.read()
 

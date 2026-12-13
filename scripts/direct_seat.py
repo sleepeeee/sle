@@ -80,6 +80,8 @@ def _round_gate(a, project: Path) -> list:
     admitted: list = []
     # 宿主子代理每個獨立 context 是一個席位：輪數帳按「profile:agent_id」計，N=3 時三個獨立子代理才湊得滿；同一 context 重試仍受上限
     seat_key = f"{a.profile}:{a.agent_id.strip()}" if PROFILES[a.profile]["type"] == "host" and (getattr(a, "agent_id", "") or "").strip() else a.profile
+    if PROFILES[a.profile]["type"] == "host" and not getattr(a, "agent_id", None):
+        seat_key = f"{a.profile}:slot-{a.seat_index}"
     resolved: dict = {}
     run_id = getattr(a, "policy_run_id", None)
     policy = sle_policy.resolve(project, run_id=run_id)["policy"]
@@ -128,12 +130,16 @@ def _start(a) -> tuple[Path, list, dict]:
     if not (a.run / "ledger.jsonl").exists():
         ctx = ledger.trust_context(a.run)
         prior = []
+        a._pending_cli = []
         with ledger._ledger_lock(a.run, allow_closing=True) as authority:
             for did, reservation in authority["reservations"].items():
                 if not reservation.get("artifact"):
                     try:
                         op = reservation.get("operation") or []
-                        web = len(op) > 5 and PROFILES.get(op[5], {}).get("type") == "web"
+                        source = PROFILES.get(op[5], {}).get("type") if len(op) > 5 else None
+                        if source == "cli" and reservation["state"] == "send_uncertain":
+                            a._pending_cli.append((did, reservation))
+                        web = source == "web"
                         prior.extend(web_seat_core.prior_web_reports(project, did, reservation.get("receipt_sha256"),
                                                                     required=web and reservation["state"] == "finished_unrecorded"))
                     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -146,7 +152,8 @@ def _start(a) -> tuple[Path, list, dict]:
                 item = json.loads(raw)
                 if ledger._sha(Path(item["report"])) != item["report_sha256"]:
                     raise SystemExit("席位報告已改變，無法核對曝光與派發版本")
-                prior.append({**item, "event": "direct-seat", "event_id": item["source_event_id"]})  # 只為重用曝光核對與排序，不建立帳本事件
+                prior.append({**item, "event": "direct-seat", "event_id": item["source_event_id"],
+                              "_operation": reservation.get("operation")})
         a.task_id, a.policy_run_id = ctx["task_id"], ctx["run_id"]
         return project, prior, ctx
     led = ledger._ledger(a.run)
@@ -313,6 +320,15 @@ def _exposed_in_text(led: list, text: str) -> list:
     return hits
 
 
+def _prior_reports(led, files, message):
+    """Trust 只隔離實際原件、逐位元副本和直接路徑。內容與獨立性留給主持者。"""
+    paths = {Path(p).resolve() for p in files}
+    digests = set(files.values())
+    return [r["report"] for r in led if r.get("report") and (
+        Path(r["report"]).resolve() in paths or r.get("report_sha256") in digests
+        or str(Path(r["report"]).resolve()) in message)]
+
+
 def _evidence_text(paths) -> str:
     out = []
     for p in paths:
@@ -424,7 +440,7 @@ def _require_registered_backend(project: Path, name: str) -> None:
 
 
 def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str = "") -> tuple[dict, list]:
-    """純讀取：共用學校席派發與宿主／Web 預檢仍可提前核對的條件。"""
+    """封存同一份派件，先核對來源、權限與原件。"""
     run = a.run.resolve()
     _require_registered_backend(project, a.profile)  # 探測與呼叫前都先看現行政策：撤銷登記立即生效，舊 admission 也不能繞過
     trust = start.get("governance") == "trust"
@@ -475,6 +491,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if any(not ledger._cas_verify(run, row) for row in (*snapshots, *([context] if context else []))):
         raise SystemExit("派席 CAS 快照在封存後即不一致；未派發")
     _check_initial_input_versions(start, manifest)
+    a._evidence_snapshots = snapshots + ([context] if context else [])
     host = ledger._research_host(start)
     if host:
         import sle_policy
@@ -490,15 +507,21 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
             capped, resolved = set(), {}
             if a.stage in ROUND_PHASE:
                 unit = getattr(a, "task_id", run.name) + (f"/{a.unit}" if getattr(a, "unit", None) else "")
+                locked = sle_policy.resolve(project, run_id=start["run_id"])["policy"]
                 for arm in admitted:
                     denial = sle_policy.check_round_budget(
-                        sle_policy.resolve(project, run_id=start["run_id"])["policy"], project, ROUND_PHASE[a.stage], unit,
+                        locked, project, ROUND_PHASE[a.stage], unit,
                         getattr(a, "round", None), arm + "-cli", "drift_hunt" if a.kind == "drift" else a.kind,
                         check_only=True, resolved=resolved)
                     if denial:
                         if getattr(denial, "kind", "") != "exhausted":
                             raise SystemExit(denial)
                         capped.add(arm)
+            if trust:
+                a.round = resolved.get("round") or getattr(a, "round", None)
+                operation = _operation(start, a)
+                rows = [r for r in rows if (r.get("_operation") or [])[:5] == operation[:5]
+                        and r.get("authorization", {}).get("observation", {}).get("status") == "ok"]
             round_key = [getattr(a, "unit", None), resolved.get("round")]
             context["research_round"] = round_key
             order = sle_policy.research_order(str(project), start["run_id"], host, a.kind, rows,
@@ -506,7 +529,12 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
                                               rejected=research_cli.rejected_returns(run, a.stage, a.kind, manifest, round_key) if capped else {}, capped=capped)
             if order.get("policy_digest") != start["policy_digest"]:
                 raise SystemExit("研究派席與起帳政策不符")
-            if problem := sle_policy.research_order_problem(order, host, a.kind, start["run_id"], a.profile):
+            # 只有宿主可與已啟動的優先外臂並行。仍未回來的席不計完成，也不能據此派學校。
+            parallel = (trust and profile["type"] == "host" and bool(order["cli"])
+                        and research_cli.started(project, start, order, operation, a._pending_cli))
+            problem = (sle_policy.research_source_problem(order, a.profile, cli_started=parallel) if trust else
+                       sle_policy.research_order_problem(order, host, a.kind, start["run_id"], a.profile))
+            if problem:
                 raise SystemExit(f"{problem}；{order.get('reason')}；CLI={order.get('cli')}")
             context["research_order"] = order
             context["research_profile"] = a.profile
@@ -517,20 +545,23 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
             raise SystemExit("Web 席主持者與起帳不符")
     elif profile["type"] == "cli":
         raise SystemExit("舊帳不可增派原生 CLI")
-    a._evidence_snapshots = snapshots + ([context] if context else [])
     a._transport_evidence = [row["object_path"] for row in snapshots]
     if context:
         a._context_snapshot = context["object_path"]
     a._prompt_text = Path(context["object_path"]).read_text(encoding="utf-8") if context else ""
     if profile["type"] != "web":
         a._reviewer_prompt = reviewer_prompt(start, a.kind, a._prompt_text, snapshots, context)
-    ledger._cas_write_packet(run, dispatch_id, a._evidence_snapshots, {"stage": a.stage, "kind": a.kind})
     _drift_inventory(project, a.kind, manifest)
-    question = a._reviewer_prompt if trust and profile["type"] != "web" else a._prompt_text
-    exposed += _exposed_in_text(led, question + chr(10) + extra_prompt + chr(10) + chr(10).join(manifest))
-    exposed += _exposed_in_text(led, _sealed_text(snapshots))
+    if trust:
+        exposed = _prior_reports(led, {r["source_path"]: r["sha256"] for r in a._evidence_snapshots},
+                                 a._prompt_text + chr(10) + extra_prompt)
+    else:
+        exposed += _exposed_in_text(led, a._prompt_text + chr(10) + extra_prompt + chr(10) + chr(10).join(manifest))
+        exposed += _exposed_in_text(led, _sealed_text(snapshots))
     if exposed:
         raise SystemExit(f"盲審輸入含已登記他席報告（{len(exposed)} 處）；未派發")
+    if not (trust and profile["type"] == "host"):
+        ledger._cas_write_packet(run, dispatch_id, a._evidence_snapshots, {"stage": a.stage, "kind": a.kind})
     return manifest, parents
 
 
@@ -584,9 +615,30 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
     anchor["operation"] = _operation(start, a)
     if PROFILES[a.profile]["type"] == "host":
         _verify_snapshots(a.run, a._evidence_snapshots)
-        reservation = _reserve_dispatch(a.run, start, a.dispatch_id,
-                                       _reservation_packet(manifest, a._evidence_snapshots), anchor=anchor,
-                                       operation=anchor.get("operation"), pause_check=lambda: _hard_pause(project, start, a.kind))
+        trust = start.get("governance") == "trust"
+        context = a._evidence_snapshots[-1]
+
+        def check_send():
+            _hard_pause(project, start, a.kind)
+            if trust and context["research_order"]["failures"]:
+                import sle_policy
+                locked = sle_policy.resolve(project, run_id=start["run_id"])["policy"]
+                if any("host-subagent" not in sle_policy.fallback_ladder(p)
+                       for p in sle_policy.dispatch_policies(locked, project, start["run_id"])):
+                    raise SystemExit("CLI 失效後未獲宿主補位許可")
+
+        admitted = _round_gate(a, project) if trust else []
+        try:
+            if trust:
+                context["round_admissions"] = admitted
+                ledger._cas_write_packet(a.run, a.dispatch_id, a._evidence_snapshots, {"stage": a.stage, "kind": a.kind})
+                anchor["operation"] = _operation(start, a)
+            reservation = _reserve_dispatch(a.run, start, a.dispatch_id,
+                                           _reservation_packet(manifest, a._evidence_snapshots), anchor=anchor,
+                                           operation=anchor["operation"], pause_check=check_send)
+        except BaseException:
+            _void(project, admitted)
+            raise
     return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
             "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
             **({"reviewer_prompt": a._reviewer_prompt}
@@ -766,6 +818,9 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
     trust = start.get("governance") == "trust"
     if trust:
         artifact.pop("causation_ids")
+        # 沒有發現原件外洩，不等於已證明獨立。
+        if artifact["blind"]:
+            artifact["blind"] = None
         if findings is None:
             artifact["notes"]["findings_basis"] = "not-parsed"
         artifact.update(governance="trust", task_digest=start["task_digest"],
@@ -1064,20 +1119,21 @@ def from_host_agent(a) -> dict:
     packet = _reservation_packet(manifest, getattr(a, "_evidence_snapshots", []))
     reservation = _require_reservation(a.run, start, a.dispatch_id, packet)
     operation = reservation.get("operation")
+    if operation and start.get("governance") == "trust" and a.round is None:
+        a.round = operation[4]
     if operation and operation != _operation(start, a)[:len(operation)]:
         raise SystemExit("宿主回程與原預約命題、席次或輪次不符")
     _mark_send_uncertain(a.run, a.dispatch_id)
     _drift_inventory(project, a.kind, manifest)
-    exposed += _exposed_in_text(led, _evidence_text(manifest))
     if start.get("governance") == "trust":
         prompt_bytes = a.prompt_file.read_bytes()
         contexts = [row["sha256"] for row in a._evidence_snapshots if row.get("role") == "context"]
         if contexts != [hashlib.sha256(prompt_bytes).hexdigest()]:
             raise SystemExit("宿主回程與預檢題目版本不符")
-        question = _report_text(prompt_bytes)
+        exposed = _prior_reports(led, manifest, _report_text(prompt_bytes))
     else:
-        question = a.prompt_file.read_text(encoding="utf-8")
-    exposed += _exposed_in_text(led, question)
+        exposed += _exposed_in_text(led, _evidence_text(manifest))
+        exposed += _exposed_in_text(led, a.prompt_file.read_text(encoding="utf-8"))
     if not a.report.is_file():
         raise SystemExit(f"報告檔不存在：{a.report}")
     raw_report = a.report.read_bytes()  # 只讀一次：reply_id、完整摘要、findings 與憑據雜湊都從這份位元組來
@@ -1091,7 +1147,10 @@ def from_host_agent(a) -> dict:
         raise SystemExit("子代理的起訖時間不合理（早於 run 開始，或完成早於開始）")
     fallback = any((obj.get("research_order") or {}).get("failures") for obj in getattr(a, "_evidence_snapshots", []))
     authorization = _completion_authorization(project, start, a.profile, a.kind, completed, fallback=fallback)
-    _round_gate(a, project)  # 報告、參數、findings 都驗過、真正寫登記之前才記 admission：被拒的報告不佔額度
+    # 新 Trust 席已在送前扣額，沿用預約綁定的原輪。Guarded 與舊派件仍按原約登記。
+    if start.get("governance") != "trust" or not any(
+            o.get("role") == "context" and "round_admissions" in o for o in a._evidence_snapshots):
+        _round_gate(a, project)
     council = project / ".rsx" / "run" / "council"
     (council / "direct-seat").mkdir(parents=True, exist_ok=True)
     context_id = f"{a.profile}:{a.agent_id.strip()}"
@@ -1246,7 +1305,8 @@ def check_web_supplement(cwd: Path, run: Path, state: dict, inputs: dict, messag
     _check_initial_input_versions(start, {**sent, **inputs})
     logical = _logical_sources(run, state["request"]["dispatch_id"])
     _drift_inventory(project, kind, {logical.get(name, name): digest for name, digest in {**sent, **inputs}.items()})
-    if exposure and _exposed_in_text(led, _evidence_text([*readable, *inputs]) + "\n" + message):
+    if exposure and (_prior_reports(led, {**sent, **inputs}, message) if start.get("governance") == "trust"
+                     else _exposed_in_text(led, _evidence_text([*readable, *inputs]) + "\n" + message)):
         raise SystemExit("補件含他席報告，不能送給獨立盲審席")
 
 
@@ -1355,7 +1415,8 @@ def from_log(a) -> dict:
         if unsent:
             raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
         _drift_inventory(project, a.kind, sent)
-    exposed += _exposed_in_text(led, _evidence_text(readable))
+    if start.get("governance") != "trust":
+        exposed += _exposed_in_text(led, _evidence_text(readable))
     # 新 Trust Web 在 collect 完成收件，from-log 僅承接原結構化派發。
     findings = report_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start, legacy=True)
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
