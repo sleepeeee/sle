@@ -583,6 +583,8 @@ def _fill_missing(dst: dict, src: dict) -> None:
 def _task_digest(record: dict) -> str:
     """保留原政策 SHA，另將任務、起點及本輪政策綁在同一鎖內。"""
     fields = [record[k] for k in ("task_id", "started_at", "run_id", "locked_at", "sha", "host")]
+    if "natural_review" in record:
+        fields.append(record["natural_review"])
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -601,6 +603,7 @@ def _verify_task(record: dict, path: Path) -> None:
         else:
             original = read_lock(path.with_name(task + ".json"), _first=True)
             if (original.get("task_id") != task or original.get("started_at") != record["started_at"]
+                    or original.get("natural_review") != record.get("natural_review")
                     or original["sha"] != record["sha"]):
                 raise ValueError("與原任務或治理模式不符")
     except (ValueError, TypeError, KeyError) as exc:
@@ -678,6 +681,8 @@ def lock(cwd, run_id: str, sets=None, reuse: bool = False, *, task_id: str | Non
     now = datetime.now(timezone.utc).isoformat()
     r.update(run_id=run_id, locked_at=now, task_id=task_id, started_at=first["started_at"] if first else now,
              host=host or (first and first["host"]))
+    if not first and mode == "trust":
+        r["natural_review"] = True  # 只標明新任務的回覆契約，舊鎖與續輪均不改約。
     r["task_digest"] = _task_digest(r)
     lp.parent.mkdir(parents=True, exist_ok=True)
     tmp = lp.with_name(f".{lp.name}.{os.getpid()}.tmp")

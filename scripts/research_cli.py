@@ -155,8 +155,11 @@ def invoke(arm, prompt, project, start, a):
         done = subprocess.run(args, cwd=project, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               env={**os.environ, "PYTHONIOENCODING": "utf-8", "SLE_RESEARCH_DISPATCH_ID": a.dispatch_id})
     row = _terminal(project, arm, a.dispatch_id)
-    if (start.get("governance") == "trust" and row.get("status") == "caller_error"
-            and row.get("exit") == done.returncode == 2 and row.get("command") == command
+    refused = ((row.get("status") == "caller_error" and done.returncode == 2)
+               or (row.get("phase") == "policy_gate" and row.get("status") == "unavailable"
+                   and row.get("turn_failed_reason") == "resource_not_selected" and done.returncode == 3))
+    if (start.get("governance") == "trust" and refused
+            and row.get("exit") == done.returncode and row.get("command") == command
             and row.get("policy_run_id") == start["run_id"] and row.get("policy_sha") == start["policy_digest"]
             and row.get("research") == {"host": host, "dispatch_id": a.dispatch_id,
                                         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}

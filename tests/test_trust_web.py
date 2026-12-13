@@ -13,6 +13,32 @@ import sle_policy as policy
 import web_seat_core as web
 
 
+def test_engineering_contract_follows_first_lock(tmp_path, monkeypatch):
+    import chatgpt_seat
+    import web_seat
+
+    (tmp_path / ".rsx").mkdir()
+    cfg = tmp_path / "test-global.json"
+    cfg.write_text(json.dumps({"consent": {"web_transfer": "allow"}}), encoding="utf-8")
+    monkeypatch.setenv("SLE_POLICY_GLOBAL", str(cfg))
+    monkeypatch.delenv("SLE_POLICY_SET", raising=False)
+    seen = []
+    monkeypatch.setattr(chatgpt_seat, "main", lambda args: seen.append(web.natural_review()) or 0)
+    for task in ("legacy", "fresh"):
+        policy.lock(tmp_path, task, ["governance.mode=trust"], host="codex")
+        if task == "legacy":
+            path = policy.lock_path(tmp_path, task)
+            old = json.loads(path.read_text(encoding="utf-8"))
+            old.pop("natural_review")
+            old["task_digest"] = policy._task_digest(old)
+            path.write_text(json.dumps(old), encoding="utf-8")
+        run = task + "-next"
+        policy.lock(tmp_path, run, task_id=task, host="codex")
+        assert web_seat.main(["chatgpt", "dispatch", "--cwd", str(tmp_path), "--command", "review",
+                              "--policy-run-id", run, "--policy-stage", "review", "--policy-host", "codex"]) == 0
+    assert seen == [False, True]
+
+
 def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     import chatgpt_seat as chat
     import gemini_web_seat as gem
@@ -46,7 +72,7 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
             assert argv[0] in ("done", "read")
             return dict(status="ok", conv_url=url+"2" if mismatch else url, reply_text=answer,
                         reply_id="foreign" if mismatch else "reply", fresh=True,
-                        human_turns=[{"id":"question","text":sent[0]}] if case == "supplement" else [])
+                        human_turns=[{"id":"question","text":sent[0]}] if case in ("supplement", "uncertain") else [])
         monkeypatch.setattr(chat, "ensure_pushed", lambda *a: None)
         monkeypatch.setattr(chat, "cooldown_gate", lambda: None)
         monkeypatch.setattr(chat, "TRANSPORT", bridge)
@@ -67,6 +93,17 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     assert code == 0 and out["outcome"] == "SENT", out
     assert "合成資料 prompt" in sent[0] and "請找反例" in sent[0]
     assert all(x not in sent[0] for x in (did, "SLE_COUNCIL_REQUEST", "JSON", str(root)))
+    if case in ("late", "uncertain"):
+        state = web.read_state(root, did, ValueError)
+        if case == "late":
+            state["deadline"] = 1
+        else:
+            state.update(send_state="uncertain", send_uncertain=True, send_message_id=None)
+        web.write_state(root, state, ValueError)
+        if case == "uncertain":
+            other = {**state, "request": {**state["request"], "dispatch_id": "new-dispatch-id"}}
+            with pytest.raises(ValueError, match="尚待對帳"):
+                web.create_state(root, other, ValueError)
     if case == "timeout":
         answer = " "
         assert client._collect(args)[0]["outcome"] == "PENDING"
@@ -100,9 +137,9 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     out, code = client._collect(args)
     assert code == 0 and out["outcome"] == "OK_PARTIAL", out
     assert Path(out["report"]).read_text(encoding="utf-8") == answer
-    if run is not None:
-        assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
-    else:
+    assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
+    if run is None:
+        assert out["late"] == (case == "late")
         assert "owner/test" in sent[0] and args.head_sha in sent[0]
     args.replay = True
     again, code = client._collect(args)
@@ -118,7 +155,8 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
 @pytest.mark.parametrize("mode,revoke", [
     (mode, case) for mode in ("guarded", "trust", "native")
     for case in (None, "initial", "supplement", "original")
-] + [("native", "timeout"), ("engineering", None), ("engineering", "original")])
+] + [("native", "timeout"), ("engineering", None), ("engineering", "original"),
+     ("engineering", "late"), ("engineering", "uncertain"), ("engineering", "initial")])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     engineering = mode == "engineering"
     native = mode == "native"

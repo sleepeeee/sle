@@ -74,10 +74,13 @@ def summarize(recs: list[dict]) -> dict:
     failures: dict[tuple, set] = defaultdict(set)
     for r in recs:
         if r.get("shared_row"): continue  # 合併派發的第二筆列：同一次實體呼叫只計一次
-        if r.get("dispatch_id") and (is_call(r) and r["status"] in FAILED or r.get("status") in ("blocked", "caller_error")):
+        if r.get("status") == "caller_error":
+            out["other_records"] += 1  # 送前輸入修正不當作臂故障或硬停
+            continue
+        if r.get("dispatch_id") and (is_call(r) and r["status"] in FAILED or r.get("status") == "blocked"):
             cause = r.get("turn_failed_reason") or r.get("blocked_reason") or r["status"]
             failures[(r["arm"], norm_command(r.get("command")), str(cause))].add(r["dispatch_id"])
-        if r.get("status") in ("blocked", "caller_error"):
+        if r.get("status") == "blocked":
             out["blocked"][(r.get("arm"), r.get("blocked_reason", "unknown"))] += 1
             continue
         if not is_call(r):

@@ -741,7 +741,7 @@ def _persist_raw_reply(cwd: Path, state: dict, text: str, attributable: bool = F
     replies = state.setdefault("reply_hashes", [])
     if digest not in [item.get("sha256") if isinstance(item, dict) else item for item in replies]:
         replies.append({"sha256": digest, "path": str(path), "reply_id": digest[:16], "supplement_id": state.get("supplement_id")})
-        core.capture_authorization(state, replies[-1], "gemini-web", now())
+        core.capture_authorization(state, replies[-1], "gemini-web", now(), cwd=cwd)
     if attributable:  # 身分（含補證世代）與本派發完全相符的回覆：才可據以結清 Goal reservation
         for item in replies:
             if isinstance(item, dict) and item.get("sha256") == digest:
@@ -783,7 +783,7 @@ def _settle_if_attributable(state: dict) -> str | None:
 def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
     did, url = state["request"]["dispatch_id"], state.get("conv_url")
     pending = {"outcome": "PENDING", "dispatch_id": did}
-    if not state.get("reply_hashes") and time.time() > state["deadline"]:
+    if state.get("research_run") and not state.get("reply_hashes") and time.time() > state["deadline"]:
         return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
     if ((state.get("send_state"), state.get("send_uncertain")) not in (("sent", False), ("uncertain", True))
             or state.get("awaiting") != "reply" or state.get("supplement_id") or state.get("supplements")
@@ -800,10 +800,7 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
                 with core.gateway_dispatch_context(state["research_run"]):
                     prompt = core.transport_payload(state["transport_evidence_objects"], f"transport://gemini-web/{did}/request")
             else:
-                raw = (core.council_dir(cwd) / "web" / f"{did}.request.md").read_bytes()
-                if hashlib.sha256(raw).hexdigest() != state["request_sha256"]:
-                    raise ValueError("原派件已變更，請核對原對話")
-                prompt = raw.decode()
+                prompt = core.engineering_question(cwd, state)
             result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
                               wait_ms=wait_s*1000, timeout_s=wait_s+30)
             state["read_stats"]["read"] += 1
@@ -811,9 +808,13 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             if (result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
                     or not isinstance(text, str) or not text.strip()):
                 _save(cwd, state)
+                if time.time() > state["deadline"] and result.get("status") == "ok" and not text:
+                    return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
                 return {**pending, "reason": result.get("error") or "unconfirmed_research_reply"}, 0
             digest = _persist_raw_reply(cwd, state, text)
-            if time.time() > state["deadline"]:
+            late = time.time() > state["deadline"]
+            state["reply_hashes"][-1]["late"] = late
+            if late and state.get("research_run"):
                 return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
             # 同一個明確對話內，原題和唯一完成模型回覆已經由橋接核對。
             state.update(send_state="sent", send_uncertain=False)
@@ -835,11 +836,11 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if not state.get("finished"):
             _finalize(cwd, state, "OK_PARTIAL", "trust_original_received", {}, 0)
         return result, 0
+    if core.research_abandoned(state):
+        return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if core.natural_reply(state) and (state.get("finished") or {}).get("outcome") == "OK_PARTIAL":
         if getattr(a, "replay", False) and not core.replay_original(cwd, state, state.get("final")):
             return {"outcome": "RESULT_LOST", "dispatch_id": did, "reason": "原件無法核對，查原對話勿重送"}, 3
-    elif core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
-        return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
         settle = bool(state["pending_receipt"].get("settle"))  # the first dispatch's own settlement retries but never hides its final answer
         why_receipt = core.flush_pending_receipt(state)
@@ -1777,7 +1778,7 @@ def _self_check():
             reply = {"status": "ok", "native_complete": True, "conv_url": st["conv_url"], "reply_text": "反例 {"}
             with (patch.object(core, "research_abandoned", return_value=False),
                   patch.object(core, "transport_payload", return_value="原題"),
-                  patch.object(core, "capture_authorization", side_effect=lambda s, r, *_: r.update(completion_authorization={"status": "unknown"})),
+                  patch.object(core, "capture_authorization", side_effect=lambda s, r, *_, **kw: r.update(completion_authorization={"status": "unknown"})),
                   patch.object(core, "receive_original", side_effect=ValueError("暫無法結清")) as receive,
                   patch.object(sys.modules[__name__], "_run_ego", return_value=reply) as read):
                 for updates in ({"send_uncertain": True}, {"supplements": [{}]}, {"conv_url": GEMINI_URL}):

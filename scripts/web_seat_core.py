@@ -167,13 +167,22 @@ def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: i
     return record
 
 
-def capture_authorization(state, record, source, completed_at, command=None):
+def capture_authorization(state, record, source, completed_at, command=None, *, cwd=None):
     """封存時核對。格式不影響授權證據，事後確認不得補寫。"""
-    if state.get("research_run"):
+    if state.get("research_run") or natural_reply(state):
         import check_goal_ledger as ledger
         import direct_seat
         import sle_policy
         try:
+            if not state.get("research_run"):
+                start = {"run_id": state["policy_run_id"], "policy_digest": state["policy_sha"]}
+                if not cwd or not all(start.values()):
+                    raise ValueError("缺原派件政策")
+                auth = direct_seat._completion_authorization(
+                    Path(cwd), start, source, state["request"]["stage"], ledger._ts(completed_at))
+                auth["received_at"] = auth.pop("completed_at", completed_at)
+                record["completion_authorization"] = auth
+                return
             run = Path(state["research_run"]).resolve()
             if command is None:
                 if (run / "ledger.jsonl").exists():
@@ -257,6 +266,16 @@ def review_prompt(a, evidence):
             f"工作為 {a.command}。範圍由 {a.base_sha} 至 {a.head_sha}。"
             "請說明實讀範圍、判斷和可核對的依據。漂移請找連帶影響及漏改處。\n\n"
             + research_prompt(a, evidence))
+
+
+def engineering_question(cwd, state):
+    path = state_path(Path(cwd), state["request"]["dispatch_id"], ValueError).with_suffix(".request.md")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("找不到原派件")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != state["request_sha256"]:
+        raise ValueError("原派件已變更，請核對原對話")
+    return raw.decode()
 
 
 def natural_reply(state):
@@ -724,6 +743,7 @@ def receive_original(cwd: Path, state: dict, digest: str) -> dict:
             raise ValueError("回到原對話核對，勿重送")
         path, _ = _reply_original(cwd, did, replies[0], digest)
         return {"outcome": "OK_PARTIAL", "dispatch_id": did, "reply_sha256": digest, "report": str(path),
+                "late": replies[0].get("late", False),
                 "completion_authorization": replies[0].get("completion_authorization", {"status": "unknown"})}
     return _receive_original(cwd, state, digest)
 
@@ -853,7 +873,28 @@ def create_state(cwd: Path, state: dict, error_type: type[Exception], expected_s
     temp = path.with_name(path.name + f".new-{uuid.uuid4().hex}")
     temp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
     try:
-        os.link(temp, path)
+        if not natural_review() or state.get("research_run"):
+            os.link(temp, path)
+            return
+        # 編號只代表單次派發。用現有原件確認同一工程工作沒有未對帳派件。
+        req = state["request"]
+        keys = ("target_repo", "change", "stage", "round", "head_sha")
+        with file_lock(path.parent / ".dispatch.lock", error_type) as acquired:
+            if not acquired:
+                raise error_type("policy_denied: 網頁席正在保存派件，請查原件")
+            for prior in path.parent.glob("*.json"):
+                if prior.name.endswith(".request.json"):
+                    continue
+                old = json.loads(prior.read_text(encoding="utf-8"))
+                if old.get("research_run") or (old.get("send_state") == "not_sent" and not old.get("send_uncertain")):
+                    continue
+                if old.get("finished") and not old.get("send_uncertain") and old.get("send_state") == "sent":
+                    continue
+                other = old.get("request") or {}
+                if (all(req.get(k) == other.get(k) for k in keys)
+                        and set(req["command"].split("+")).intersection(other.get("command", "").split("+"))):
+                    raise error_type(f"policy_denied: 同一工作尚待對帳，請查 {prior.stem}，不要重送")
+            os.link(temp, path)
     except FileExistsError:
         raise error_type(f"dispatch_id 已用過：{state['request']['dispatch_id']}（不可重用；要補證請用 supplement）")
     finally:

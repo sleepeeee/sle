@@ -189,7 +189,7 @@ def test_missing_or_guarded_lock_is_not_trust(research):
             ledger.trust_context(run.parent / key)
 
 
-@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0), ("caller_error", 2), ("started", 2)])
+@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0), ("caller_error", 2), ("policy_gate", 3), ("started", 2)])
 def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     import hashlib
     from types import SimpleNamespace
@@ -217,6 +217,8 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
                "research": {"host": "codex", "dispatch_id": did, "prompt_sha256": hashlib.sha256(body).hexdigest()},
                "isolation": {"write_restriction_requested": True}}
         prefix = ""
+        if status == "policy_gate":
+            row.update(phase=status, status="unavailable", turn_failed_reason="resource_not_selected")
         if status == "started":
             prefix = json.dumps(dict(row, status="dispatch_start")) + "\n"
             row["status"] = "caller_error"
@@ -227,11 +229,11 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     args = seat._parser().parse_args(["run", "--cwd", str(project), "--run", str(run), "--kind", "muse",
                                       "--profile", "claude-cli", "--evidence", str(project / "evidence"),
                                       "--prompt-file", str(project / "prompt")])
-    if status in ("started", "caller_error"):
-        with pytest.raises(SystemExit if status == "caller_error" else (RuntimeError, ValueError)):
+    if status in ("started", "caller_error", "policy_gate"):
+        with pytest.raises(SystemExit if status != "started" else (RuntimeError, ValueError)):
             seat.run(args)
         with ledger._ledger_lock(run) as state:
-            assert state["reservations"][calls[0]]["state"] == ("not_sent" if status == "caller_error" else "send_uncertain")
+            assert state["reservations"][calls[0]]["state"] == ("not_sent" if status != "started" else "send_uncertain")
         return
     result = seat.run(args)
     item = json.loads(Path(result["artifact"]).read_bytes())

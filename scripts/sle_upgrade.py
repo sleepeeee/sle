@@ -705,12 +705,16 @@ def check_notes(root) -> dict:
               if (m := month_re.match(p.name))}
     import prepend_log
     auto_log = []
+    managed = set(prepend_log._live_parts(notes))
     for p in sorted(notes.glob("log*.md")):
         if p.stat().st_size <= LOG_MAX_BYTES:
             continue
         body, bad = _read_text_safe(p)
         if bad:
             continue  # 上方已報紅，不把不可讀的檔誤報成可自動修復
+        if p not in managed and not prepend_log._MONTH_FILE.match(p.name):
+            hints.append(f"{p.name} 為歷史日誌，不自動拆分")
+            continue
         part = re.fullmatch(r"(log(?:-\d{4}-\d{2})?)-p(\d+)\.md", p.name)
         has_later = False
         if part:

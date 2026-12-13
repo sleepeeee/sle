@@ -782,7 +782,7 @@ def persist_reply(cwd: Path, st: dict, rid: str, text: str, resp: dict | None) -
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8", errors="replace")
         rec["saved"] = str(p)
-    _web_core.capture_authorization(st, rec, "chatgpt-web", now())
+    _web_core.capture_authorization(st, rec, "chatgpt-web", now(), cwd=cwd)
     st["replies"].append(rec)
     return write_trace(cwd, st, text, resp) if trace_enabled() else ""
 
@@ -1425,18 +1425,24 @@ def _settle(cwd: Path, st: dict) -> bool:
     return not ap
 
 
-def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
+def own_message_ids(st: dict, humans: list[dict], cwd=None) -> list[str]:
     """送達未確認時，橋接沒記到我們自己送的訊息，會被當成使用者插話。ChatGPT 網頁回傳的文字會被改寫（開頭外掛 pill、
     縮排、網址、編號跳脫），整則內容相等對不上；改認「開頭只有短短一段外掛提及、緊接我方標記行、且內含本次 dispatch_id」。
     使用者自己寫的指令不會以我方標記開頭，引用我方訊息再加指令也過不了前綴長度。"""
     if not (st["send_uncertain"] or st.get("pending")):
         return []
     did = st["request"]["dispatch_id"]
-    if _web_core.native_research(st):
+    if _web_core.natural_reply(st):
         if len(humans) != 1:
             return []
-        with _web_core.gateway_dispatch_context(st["research_run"]):
-            body = _web_core.transport_payload(st["transport_evidence_objects"], f"transport://chatgpt-web/{did}/request")
+        if st.get("research_run"):
+            with _web_core.gateway_dispatch_context(st["research_run"]):
+                body = _web_core.transport_payload(st["transport_evidence_objects"], f"transport://chatgpt-web/{did}/request")
+        else:
+            try:
+                body = _web_core.engineering_question(cwd, st)
+            except (OSError, ValueError, KeyError):
+                return []
         return [h["id"] for h in humans if body.strip() == str(h.get("text", "")).strip()]
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]] + [(st.get("format_repair") or {}).get("file")]
     tails = ["".join(Path(f).read_text(encoding="utf-8").split())[-40:] for f in files if f and Path(f).is_file()]
@@ -1644,7 +1650,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     good_h = lambda h: isinstance(h, dict) and isinstance(h.get("id"), str) and bool(h["id"])
     shape_bad = humans is not None and not (isinstance(humans, list) and all(good_h(h) for h in humans))
     humans = [h for h in humans if good_h(h)] if isinstance(humans, list) else []
-    mine = own_message_ids(st, humans)
+    mine = own_message_ids(st, humans, cwd)
     humans = [h for h in humans if h["id"] not in mine]
     if humans and not a.ack_human:
         return {"outcome": "HUMAN_INPUT", "dispatch_id": a.dispatch_id, "human_turns": humans,
@@ -1663,7 +1669,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         trace = persist_reply(cwd, st, rid, text, None)
         rep = st["replies"][-1]
         url = res.get("conv_url")
-        if (not late and res.get("fresh") is True and not humans and not shape_bad
+        rep["late"] = late
+        if ((not late or not st.get("research_run")) and res.get("fresh") is True and not humans and not shape_bad
                 and isinstance(res.get("human_turns"), list) and url and url == st.get("conv_url")
                 and not st.get("transport_trace_incomplete")):
             if mine and (not st.get("send_message_id") or st["send_message_id"] == mine[0]):
@@ -1672,7 +1679,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                 rep["native_conversation"] = url
                 rep["own_messages"] = mine
         save_state(cwd, st)
-        if late:
+        if late and st.get("research_run"):
             return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="timeout",
                           extra={"reply_file": rep["saved"]})
         return _receive_research(cwd, st, trace)

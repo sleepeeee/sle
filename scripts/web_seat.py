@@ -253,7 +253,7 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                 else:
                     os.environ.pop(key, None)
             with web_seat_core.gateway_dispatch_context(
-                    research_run, ledger_anchor, natural=bool(o.policy_run_id and pol["governance"]["mode"] == "trust")):
+                    research_run, ledger_anchor, natural=(_res.get("natural_review") is True and pol["governance"]["mode"] == "trust")):
                 adapter = importlib.import_module(f"{seat}_seat")
                 if not admitted:
                     return adapter.main(rest)

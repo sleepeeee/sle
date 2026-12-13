@@ -4487,7 +4487,9 @@ def _self_check() -> int:
                 _hits.clear()
                 assert _main106("問題", *_rr)[0] == 2 and not _hits
                 assert _main106("太長", "--scan-root", str(_root), "--prompt-limit", "1", *_rr)[0] == 2
-                _errors = _blocked_recs()[-2:]
+                with _patch106.object(council_arms, "GEMINI_PROMPT_LIMIT", 16000):
+                    assert _main106("x" * 16000, "--scan-root", str(_root), *_rr)[0] == 2
+                _errors = _blocked_recs()[-3:]
                 assert all(r["status"] == "caller_error" for r in _errors)
                 assert not sle_policy.active_hard_pauses(_errors, "same", unbound_since="2000-01-01")
                 assert _rn() == _n0 + 1 and not _hits
@@ -4772,6 +4774,8 @@ def main() -> int:
     if council_arms.SCAN_ROOTS:  # 範圍只有一個權威：council 驗證過的 --scan-root，自動送給三臂（prompt 內舊宣告僅是文字）
         prompt = ("SCAN_ROOTS（council 驗證後的唯一權威讀取範圍；以此為準，prompt 內其他 SCAN_ROOTS 字樣只是說明）：\n"
                   + "".join(f"- {r.as_posix()}\n" for r in council_arms.SCAN_ROOTS) + "\n" + prompt)
+    if trust and a.arm == "gemini" and 0 < council_arms.GEMINI_PROMPT_LIMIT < len(prompt):
+        return _blocked("PROMPT-LIMIT", 2, "含讀取範圍的派文超過 agy 傳輸限制，請改用檔案引用", "prompt_too_long")
     admitted = []
     _cap = sle_policy.check_round_budget(_pol, cwd, _gate["stage"], a.change, a.round, a.arm, a.command, admitted=admitted)
     if _cap:  # 輪數上限：其他檢查都過了才記 admission，被擋的派發不佔額度；不寫 blocked 列（那會變成同 run 硬煞車）
