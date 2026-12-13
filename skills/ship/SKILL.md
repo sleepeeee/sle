@@ -55,11 +55,11 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 先查派發及原件，依 [policy.md](../about/references/policy.md) 判讀與計輪，只有確定未執行才按故障恢復；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan §4。
 
-**輪數**：上限取自 `sle_policy.py dispatch-plan --stage ship` 的 `max_rounds`（run-id 用同一個，鎖與 `--policy-run-id` 照 [council.md](../about/references/council.md)「派發卡」；`order` 讓網頁席位合併派發時，`review+drift_hunt` 會早於第 3 步執行，需先備好 `.rsx` 機械清單）。第一輪跑完整 review；席位有非 `PROCEED` 的 finding 就修，修完只重審該席位為下一輪；審查後又改動，只重審受影響的席位或 component，範圍不明就完整重審，head_sha 已變的結果不得放行；重審算在上限內，用完後再改動只做測試與機械驗收、不再派實質審查。全席 `PROCEED` 或輪數用完都不再問使用者，往下走。用完仍有 finding 時，歸檔前分流同 plan「收斂時的風險分流」：只剩 Minor `CONDITIONAL`，或 plan 已列為已知風險的同一問題（引用該條原文；實際改動已涉及安全類或會引入資安漏洞的除外）→ 記進第 6 步的 log／commit 訊息後繼續；其餘修不掉的寫成已知風險（研究成果標 exploratory／未確認）後照常做第 3–4 步，不再開實質審查；`PAUSE` 清單的事只停受影響的操作。
+**輪數**依 [policy.md 的審查輪數與末輪收斂](../about/references/policy.md)及本輪 dispatch-plan。第一輪完整審查。仍有預算時只重審受修正影響的席位與範圍，無法界定時才完整重審。若網頁席合併審查和漂移，先備妥清單。全席通過或達上限即停止派審，主代理依原件處置並說明可交付範圍。
 
 ## 3. 漂移掃描
 
-跑 `/sle:drift-hunt` 找實際漂移（寫死的舊路徑、失效引用、新舊相容），重用第 2 步的 diff 暫存檔。模型席帶第 2 步最後一輪的 `--round`，算同一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），不派模型席（policy.md「審查輪數的唯一語意」）。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完就由主代理處置，能修就修並重跑測試，修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
+跑 `/sle:drift-hunt` 核實連帶影響，採納可行的防漂移建議，重用第 2 步的 diff 暫存檔。模型席帶第 2 步最後一輪的 `--round`，算同一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），不派模型席（policy.md「審查輪數的唯一語意」）。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完就由主代理處置，能修就修並重跑測試，修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
 
 掃描觸及實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定為專案根 `experiments/`）的 `probe-<slug>/` 時，核實無未解的確認性宣稱或已完成升級，由 ship 主代理（不是 drift-hunt）寫回 `Reviewed: yes`；有未解宣稱就維持或補 `Reviewed: no` 並當成本步要處理的漂移。
 

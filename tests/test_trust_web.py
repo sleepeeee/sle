@@ -101,6 +101,10 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
             state.update(send_state="uncertain", send_uncertain=True, send_message_id=None)
         web.write_state(root, state, ValueError)
         if case == "uncertain":
+            copy = web.council_dir(root) / "web" / "legacy.request.json"
+            copy.write_text(json.dumps(state["request"]), encoding="utf-8")
+            assert web.read_web_record(copy) is None
+            assert web.read_web_record(copy.parent / f"{did}.json")["send_uncertain"]
             other = {**state, "request": {**state["request"], "dispatch_id": "new-dispatch-id"}}
             with pytest.raises(ValueError, match="尚待對帳"):
                 web.create_state(root, other, ValueError)
@@ -198,6 +202,8 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
             "--admission-artifact", admission["admission"]]) == 0
     did, sid = "web-dispatch-001", "supplement-1"
     if engineering:
+        if provider == "gemini-web" and revoke == "uncertain":
+            did += ".request"  # 舊請求副本的外觀不得遮住未結派件。
         (tmp_path / "extra").write_text("另一個內容", encoding="utf-8")
         prepared = {"context_file": str(tmp_path / "prompt"), "dispatch_id": did,
                     "transport_evidence": [str(tmp_path / n) for n in ("evidence", "extra")]}

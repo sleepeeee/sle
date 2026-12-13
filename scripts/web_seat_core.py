@@ -865,6 +865,16 @@ def read_state(cwd: Path, dispatch_id: str, error_type: type[Exception], expecte
     return state
 
 
+def read_web_record(path: Path) -> dict | None:
+    """舊請求副本沒有狀態外層。Gemini 的合法派件編號也可能以 .request 結尾。"""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("state envelope is invalid")
+    if path.name.endswith(".request.json") and "request" not in raw:
+        return None
+    return raw
+
+
 def create_state(cwd: Path, state: dict, error_type: type[Exception], expected_seat: str | None = None) -> None:
     if expected_seat and state_owner(state) != expected_seat:
         raise error_type(f"Web state owner mismatch: expected {expected_seat}, observed {state_owner(state) or 'unknown'}")
@@ -883,9 +893,9 @@ def create_state(cwd: Path, state: dict, error_type: type[Exception], expected_s
             if not acquired:
                 raise error_type("policy_denied: 網頁席正在保存派件，請查原件")
             for prior in path.parent.glob("*.json"):
-                if prior.name.endswith(".request.json"):
+                old = read_web_record(prior)
+                if old is None:
                     continue
-                old = json.loads(prior.read_text(encoding="utf-8"))
                 if old.get("research_run") or (old.get("send_state") == "not_sent" and not old.get("send_uncertain")):
                     continue
                 if old.get("finished") and not old.get("send_uncertain") and old.get("send_state") == "sent":
@@ -1129,13 +1139,13 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
     rows = []
     directory = council_dir(cwd) / "web"
     for path in sorted(directory.glob("*.json")):
-        if path.name.endswith(".request.json"):
-            continue
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("request"), dict):
+            raw = read_web_record(path)
+            if raw is None:
+                continue
+            if not isinstance(raw.get("request"), dict):
                 raise ValueError("state envelope/request is invalid")
-            owner = state_owner(raw) if isinstance(raw, dict) else None
+            owner = state_owner(raw)
             if expected_seat and owner and owner != expected_seat:
                 continue
             if expected_seat and owner is None:

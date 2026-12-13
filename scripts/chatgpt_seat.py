@@ -1202,10 +1202,10 @@ def _successors(cwd: Path, xid: str, xst: dict, converge: bool = False) -> list[
     sending／uncertain／sent 一律算，由 collect 對帳、不得自動解除。預設唯讀；converge=True 且持有 Y 的鎖時才把 intent 收斂成 not_sent。"""
     ids = {xst["successor"]} if xst.get("successor") else set()
     for p in (cdir(cwd) / "web").glob("*.json"):
-        if p.name.endswith(".request.json") or p.stem == xid:
+        if p.stem == xid:
             continue
         try:
-            if json.loads(p.read_text(encoding="utf-8")).get("continues") == xid:
+            if (_web_core.read_web_record(p) or {}).get("continues") == xid:
                 ids.add(p.stem)
         except (OSError, ValueError, AttributeError):
             continue
