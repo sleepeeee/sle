@@ -107,7 +107,7 @@ def problem(receipt, event, arm):
     try:
         project = Path(event["project_id"])
         row = _terminal(project, arm, event["dispatch_id"])
-        if receipt != _receipt(row):
+        if receipt != _receipt(row, event):
             return "外部 CLI 終態憑據不符"
         objects = event["evidence_objects"]
         context, = [o for o in objects if o.get("role") == "context"]
@@ -128,8 +128,9 @@ def problem(receipt, event, arm):
     return None
 
 
-def _receipt(row):
-    return {"event_id": row["event_id"], "sha256": _digest(row),
+def _receipt(row, event=None):
+    native = {"status": row["status"], "exit": row["exit"]} if (event or {}).get("governance") == "trust" else {}
+    return {**native, "event_id": row["event_id"], "sha256": _digest(row),
             "basis": "process-init" if row["arm"] == "claude" else "process-model-argument"}
 
 
@@ -158,7 +159,7 @@ def invoke(arm, prompt, project, start, a):
                   arm, host, prompt)
     except ValueError as exc:
         raise FinishedError(f"{arm} 終態 {row.get('status')} 未計席：{exc}", row) from exc
-    return {"result": text, "session_id": context_id, "modelUsage": {model: {}}, "cli_receipt": _receipt(row),
+    return {"result": text, "session_id": context_id, "modelUsage": {model: {}}, "cli_receipt": _receipt(row, start),
             "usage": row.get("token_usage"), "partial": row["status"] != "ok"}
 
 

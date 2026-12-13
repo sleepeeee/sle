@@ -110,11 +110,12 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
 
-**Trust 原件路徑**。先依[回程判讀](policy.md#trust-回程判讀)核實，再看下表的機械狀態。原始回覆在 `.rsx/run/council/web/<派發編號>.json` 的 replies 或 reply_hashes 指向的檔案。對照同目錄原問題及封存附件。一般工程直接記原件與處置。研究回程未結清且能唯一核實時，用同席 `collect --cwd <專案> --dispatch-id <原編號> --confirm-reply <收件時的 reply_sha256>`。只對帳，不呼叫供應者。保留原解析狀態及失敗歷史。已結清的原文直接判讀，無須取得機械 COMPLETE。
+**Trust 原件路徑**。先依[回程判讀](policy.md#trust-回程判讀)核實，再看下表的機械狀態。原始回覆在 `.rsx/run/council/web/<派發編號>.json` 的 replies 或 reply_hashes 指向的檔案。對照同目錄原問題及封存附件。一般工程直接記原件與處置。研究回程未結清且能唯一核實時，用同席 `collect --cwd <專案> --dispatch-id <原編號> --confirm-reply <收件時的 reply_sha256>`。只對帳，不呼叫供應者或補送橋接確認。保留原解析狀態及失敗歷史。中斷可用同一原件重入。已結清的原文直接判讀，無須取得機械 COMPLETE。
 
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
 | `SENT` | 已送出（`send_unconfirmed` 表示送達未確認：橋接帶 `conv_url` 的錯誤，或逾時、無輸出這類送出狀態未知的錯誤；補證中途被殺時重跑 `supplement` 預設視同已送出未確認，不會自動重送） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
+| `OK_PARTIAL` | Trust 已核實收件 | 按原紀錄續作，原解析失敗不觸發重送，不代替計席或放行 |
 | `PENDING` | 尚未確認收件 | 有原件先核對，否則再 `collect`，不重派 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |

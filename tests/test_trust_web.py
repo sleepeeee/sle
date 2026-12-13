@@ -111,25 +111,50 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
                         web.confirm_trust_reply(tmp_path, state, h)
                     return
                 for key, bad in [("send_uncertain", True), ("send_state", "sending"), ("pending", {"kind":"evidence"}),
-                                 ("transport_integrity_failed", True), ("supplement_id", "s1"),
+                                 ("awaiting", "evidence"), ("transport_integrity_failed", True), ("supplement_id", "s1"),
                                  ("expected_phase", "cross_review"), ("request_sha256", "a" * 64)]:
                     with pytest.raises(ValueError):
                         web.confirm_trust_reply(tmp_path, {**state, key: bad}, h)
+                for key in ("base_sha", "target_repo", "sle_sha", "contract_sha", "head_sha", "stage", "change"):
+                    wrong = save(json.dumps({"dispatch_id": did, key: "conflicting"}))
+                    with pytest.raises(ValueError, match="不符"):
+                        web.confirm_trust_reply(tmp_path, state, wrong)
+                h = save("只收到判準，缺少原始觀測。")
                 path.write_text("已改", encoding="utf-8")
                 with pytest.raises(ValueError):
                     web.confirm_trust_reply(tmp_path, state, h)
-                h = save('完整意見\n```json\n{"dispatch_id":"web-dispatch-001","command":"review"}\n```' if client is chat else "原生回覆，缺編號但已核對原對話。")
+                h = save('完整意見\n```json\n{"dispatch_id":"web-dispatch-001","command":"review"}\n```' if client is chat else '{"protocol":"sle-council-gemini/v1","identity":{"dispatch_id":"web-dispatch-001"},"analysis":{"report_markdown":"有反例。"}}')
+                item = (state["replies"] if client is chat else state["reply_hashes"])[0]
+                item["received_at"] = "2000-01-01T00:00:00+00:00"
+                with pytest.raises(ValueError, match="早於"):
+                    web.confirm_trust_reply(tmp_path, state, h)
+                merged = {**state, "request": {**state["request"], "change": "sample", "round": 1,
+                                              "command": "review+drift_hunt"}}
+                for component, kind in (("review", "review"), ("drift_hunt", "drift")):
+                    row = web.build_log_row(merged, seat=owner, source=provider, now=client.now(),
+                                            command=component, status="ok", outcome="COMPLETE")
+                    assert row["completion_authorization"]["kind"] == kind
+                consent("deny")
+                web.capture_authorization(state, item, provider, client.now())
+                assert item["completion_authorization"]["status"] == "denied"
+                consent("allow")
                 web.create_state(tmp_path, state, ValueError, owner)
                 call = SimpleNamespace(cwd=str(tmp_path), dispatch_id=did, confirm_reply=h)
                 with pytest.raises(ValueError):
                     client._collect(SimpleNamespace(**vars(call), retry=True))
                 for _ in range(2):
                     result, rc = client._collect(call)
-                    assert rc == 0 and result["outcome"] == "RECEIVED"
+                    assert rc == 0 and result["outcome"] == "OK_PARTIAL"
+                    assert result["completion_authorization"]["status"] == "denied"
                 assert web.read_state(tmp_path, did, ValueError, owner)["final"] == state["final"]
                 import direct_seat
                 prior = direct_seat._start(SimpleNamespace(cwd=tmp_path, run=run))[1]
                 assert direct_seat._exposed_in_text(prior, str(path))
+                path.rename(path.with_suffix(".moved"))
+                with pytest.raises(ValueError):
+                    list(web.prior_web_reports(tmp_path, "missing-owner", h, required=True))
+                with pytest.raises(SystemExit, match=did):
+                    direct_seat._start(SimpleNamespace(cwd=tmp_path, run=run))
                 with ledger._ledger_lock(run) as authority:
                     record = authority["reservations"][did]
                     assert record["state"] == "finished_unrecorded" and record["receipt_sha256"] == h

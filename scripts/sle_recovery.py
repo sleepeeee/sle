@@ -274,7 +274,7 @@ def merged_web_start_closed(rows, start_row):
     completed = set()
     telemetry = {"dispatch_start", "report60s", "progress", "telemetry", "billing_telemetry", "billing_mode",
                  "live_arm_probe", "arm_selfreport", "watchdog_fired"}
-    terminal = {"ok", "cross_review_ok", "cross_review_failed", "invalid", "incomplete", "weak", "silent",
+    terminal = {"ok", "ok_partial", "cross_review_ok", "cross_review_failed", "invalid", "incomplete", "weak", "silent",
                 "transport_fail", "transport_error", "rate_limit", "rate_limited", "unavailable", "blocked",
                 "pause", "orphan_reap_failed", "error"}
     for _, row in rows:

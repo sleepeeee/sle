@@ -39,12 +39,12 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
   留 buffer 後 16k 字元為穩定門檻；超過直接 raise _ArmUnavailable、不嘗試 spawn。
 
 ## Exit codes
-- 0  = ok（verdict ≥ MIN_VERDICT_CHARS 字；muse 呼叫另有輸出保全分支見下）
+- 0  = ok（非空終答，Guarded 預設至少 50 字。Trust 與 muse 預設不設字數線）
 - 3  = CLI/runtime 不可用（Headroom 首次唯讀查詢逾時且未送至模型、codex/agy missing、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵、codex 收到
        turn.failed 事件——provider 熔斷等後端路由失敗，rc 仍可能乾淨 0）
 - 4  = 已停用（原為總時長逾時；2026-09-29 移除總時長上限後不再產生，碼位保留不重用）
-- 5  = weak verdict（rc 0 但 verdict < MIN_VERDICT_CHARS；muse 傳 `--min-chars 0` 免疫）
+- 5  = weak verdict（空答、未達門檻或保留受限的終答，Trust 先讀原文）
 - 6  = rate-limit（retry 一次仍 match `rate.?limit|429|quota.?exceed`）
 - 7  = silent-arm（60s 0 event/chunk 提早 fail，或啟動後閒置超過 `SLE_IDLE_TIMEOUT_S` 停止產出；
        兩者同碼——對呼叫端而言「臂沒東西出來」是同一件事。muse 傳 `--early-fail-s 0` 只關早夭，

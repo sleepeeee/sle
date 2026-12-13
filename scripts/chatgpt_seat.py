@@ -23,7 +23,7 @@ outcome：COMPLETE／NEED_EVIDENCE／INCOMPLETE／INVALID／PENDING／HUMAN_INPU
 讀取節流：橋接設定（一個帳號）共用一份冷卻檔 ~/.chatgpt-consult/sle-cooldown.chatgpt.json（SLE_WEB_COOLDOWN_DIR 可覆寫）。
 會呼叫橋接的操作（collect 的 read、supplement／dispatch 的 send、需橋接的 replay）先過冷卻：冷卻中 collect／replay 回
 PENDING＋retry_at，supplement／dispatch 回 RETRY_LATER（未送出）；暫時性錯誤（429／5xx／逾時）以帶 jitter 的指數退避延長冷卻。
-退出碼：0＝COMPLETE／RECEIVED／NEED_FORMAT／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝機械驗證未完成（INCOMPLETE／INVALID／UNAVAILABLE／ENV_ERROR，Trust 先查原件）或需稍後重跑
+退出碼：0＝COMPLETE／OK_PARTIAL／NEED_FORMAT／NEED_EVIDENCE／PENDING／DUPLICATE／SENT；2＝HUMAN_INPUT；3＝機械驗證未完成（INCOMPLETE／INVALID／UNAVAILABLE／ENV_ERROR，Trust 先查原件）或需稍後重跑
 （RETRY_LATER、BUSY、ACK_PENDING：重跑即可，不是降級）；4＝呼叫端參數或前置條件錯誤（ERROR，不是席位故障，不降級）。
 COMPLETE 只代表該席完成工作，不代表通過；放行仍由 /sle:review 的三值規則與呼叫方決定。
 
@@ -1489,7 +1489,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             raise ValueError("確認原件只做本機對帳，不能合併其他操作")
         result = _web_core.confirm_trust_reply(cwd, st, digest)
         if not st.get("finished"):
-            finish(cwd, st, "INCOMPLETE", 3, "weak", reason="trust_original_received")
+            finish(cwd, st, "OK_PARTIAL", 0, "ok_partial", reason="trust_original_received")
         return result, 0
     if _web_core.research_abandoned(st):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0

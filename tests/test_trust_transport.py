@@ -63,7 +63,9 @@ def test_three_stages_without_mechanical_qualification(research):
                 seat.from_host_agent(answer)
     with ledger._ledger_lock(run) as state:
         assert len(state["reservations"]) == 10
-        assert all(r["state"] == "recorded" and "ledger_sha256" not in r for r in state["reservations"].values())
+        for did, row in state["reservations"].items():
+            assert row["state"] == ("finished_unrecorded" if did.endswith("-1") else "recorded")
+            assert "ledger_sha256" not in row
     assert not (run / "ledger.jsonl").exists()
     report.write_text("已改", encoding="utf-8")
     with pytest.raises(SystemExit, match="改變"):
@@ -163,6 +165,11 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     item = json.loads(Path(result["artifact"]).read_bytes())
     assert item["unresolved_blocking_findings"] is None and "不予通過" in Path(item["report"]).read_text(encoding="utf-8")
     assert item["cli_receipt"]["sha256"] and calls == [item["dispatch_id"]]
+    native = json.loads((run.parent / "council/log.claude-cli.jsonl").read_bytes())
+    assert (native["status"], native["exit"], native["outcome"]) == (status, code, "OK_PARTIAL")
+    assert (item["cli_receipt"]["status"], item["cli_receipt"]["exit"]) == (status, code)
+    with ledger._ledger_lock(run) as authority:
+        assert authority["reservations"][calls[0]]["state"] == "finished_unrecorded"
     assert not (run / "ledger.jsonl").exists()
 
 
@@ -308,3 +315,34 @@ def test_format_is_not_a_decision():
         assert seat.parse_findings(raw, start={"governance": "trust"}) is None
     with pytest.raises(SystemExit):
         seat.parse_findings("   ", start={"governance": "trust"})
+
+def test_trust_arm_threshold(tmp_path, monkeypatch):
+    import sys
+    import council
+    import council_arms as arms
+    prompt = tmp_path / "scope.md"
+    prompt.write_text("請讀指定檔案。", encoding="utf-8")
+    monkeypatch.setattr(policy, "check_cli_dispatch", lambda *a, **k: None)
+    monkeypatch.setattr(policy, "check_round_budget", lambda *a, **k: None)
+    monkeypatch.setattr(arms, "announce_dispatch", lambda *a, **k: None)
+    monkeypatch.setattr(arms, "MIN_VERDICT_CHARS", arms.DEFAULT_MIN_CHARS)
+    monkeypatch.setattr(council, "run_arm", lambda *a, **k: 0)
+    for mode, extra, expected in [("trust", [], 0), ("trust", ["--min-chars", "8"], 8), ("guarded", [], 50)]:
+        monkeypatch.setattr(arms, "POLICY_RESULT", policy.resolve(tmp_path, sets=["governance.mode=" + mode]))
+        monkeypatch.setattr(sys, "argv", ["council.py", "--arm", "gemini", "--command", "review",
+                            "--policy-host", "codex", "--cwd", str(tmp_path), "--prompt-file", str(prompt),
+                            "--scan-root", str(tmp_path), "--tier", "normal", *extra])
+        assert council.main() == 0
+        assert arms.MIN_VERDICT_CHARS == expected
+
+
+def test_claude_tool_error_preserves_only_completed_answer(monkeypatch):
+    import council_arms as arms
+    response = arms._claude_result(json.dumps({"type": "result", "subtype": "success", "terminal_reason": "completed",
+                                              "is_error": True, "stop_reason": "end_turn", "result": "未執行測試，有兩項問題。"}))
+    monkeypatch.setattr(arms, "POLICY_RESULT", {"policy": {"governance": {"mode": "trust"}}})
+    assert arms._trust_partial(response)
+    for field, value in [("stop_reason", "max_tokens"), ("subtype", "error"), ("result", " ")]:
+        assert not arms._trust_partial({**response, field: value})
+    monkeypatch.setattr(arms, "POLICY_RESULT", {"policy": {"governance": {"mode": "guarded"}}})
+    assert not arms._trust_partial(response)

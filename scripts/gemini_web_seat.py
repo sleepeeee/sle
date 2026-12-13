@@ -743,7 +743,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             raise ValueError("確認原件只做本機對帳，不能合併其他操作")
         result = core.confirm_trust_reply(cwd, state, digest)
         if not state.get("finished"):
-            _finalize(cwd, state, "INCOMPLETE", "trust_original_received", {}, 3)
+            _finalize(cwd, state, "OK_PARTIAL", "trust_original_received", {}, 0)
         return result, 0
     if core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
@@ -969,7 +969,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
               *, response: dict | None = None, warnings: list[str] | None = None, format_repaired: bool = False) -> tuple[dict, int]:
     did = state["request"]["dispatch_id"]
     analysis = response.get("analysis", {}) if response else {}
-    status = {"COMPLETE": "ok", "NEED_EVIDENCE": "need_evidence", "INCOMPLETE": "incomplete", "INVALID": "invalid"}.get(outcome, "unavailable")
+    status = {"COMPLETE": "ok", "OK_PARTIAL": "ok_partial", "NEED_EVIDENCE": "need_evidence", "INCOMPLETE": "incomplete", "INVALID": "invalid"}.get(outcome, "unavailable")
     result = {"outcome": outcome, "dispatch_id": did, "reason": reason or None,
               "reviewer": _reviewer(state), "report_markdown": analysis.get("report_markdown"),
               "score": analysis.get("score"), "recommendation": analysis.get("recommendation"),

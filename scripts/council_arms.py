@@ -795,11 +795,11 @@ def _strip_terminal(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
 
-def _parse_claude_json(stdout: str) -> tuple[str, dict | None, bool]:
+def _claude_result(stdout: str) -> dict:
     """claude -p 的 verdict 解析（add-claude-arm、ADR-22）。stream-json 的最後一行 result
     envelope 與舊 `--output-format json` 的單行物件同構；逐行從後往前找第一個 json.loads 成功的 dict。
     MUST NOT 用 rfind 或貪婪 regex——usage 是巢狀 {...}、rfind 誤抓內層、貪婪吞前綴雜訊。
-    回 (verdict_text, token_usage, is_error)；全失敗 fail-safe 回 ("", None, True)。"""
+    只回傳最後的結果，保留完成和錯誤旗標。"""
     cleaned = _strip_terminal(stdout or "")
     for line in reversed(cleaned.splitlines()):
         line = line.strip()
@@ -813,8 +813,20 @@ def _parse_claude_json(stdout: str) -> tuple[str, dict | None, bool]:
             continue
         if "result" not in obj and "is_error" not in obj:
             continue  # 只認 claude result envelope（防尾部非-envelope JSON 行如 shim 洩漏被劫、gemini C-1）
-        return obj.get("result", "") or "", obj.get("usage"), bool(obj.get("is_error", False))
-    return "", None, True
+        return obj
+    return {"is_error": True}
+
+
+def _trust_partial(response):
+    return ((POLICY_RESULT or {}).get("policy", {}).get("governance", {}).get("mode") == "trust"
+            and response.get("subtype") == "success" and response.get("terminal_reason") == "completed"
+            and response.get("stop_reason") == "end_turn" and isinstance(response.get("result"), str)
+            and bool(response["result"].strip()))
+
+
+def _parse_claude_json(stdout: str) -> tuple[str, dict | None, bool]:
+    obj = _claude_result(stdout)
+    return obj.get("result", "") or "", obj.get("usage"), bool(obj.get("is_error", False))
 
 
 def _truncate_cap(s: str, cap: int = TRACE_CAP_BYTES) -> str:
@@ -2364,7 +2376,16 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
         result.exit = proc.returncode if proc.returncode is not None else -1
         return
     proc_stderr = result.raw_stderr
-    verdict_text, token_usage, is_error = _parse_claude_json(result.raw_stdout)
+    response = _claude_result(result.raw_stdout)
+    verdict_text = response.get("result") or ""
+    token_usage = response.get("usage")
+    is_error = response.get("is_error")
+    # 工具受限仍可能有完整終答，保留原生錯誤與實讀限制，避免把這份意見當故障重送。
+    if ((is_error or proc.returncode) and _trust_partial(response)):
+        result.exit = EXIT_WEAK
+        result.verdict_text, result.token_usage = verdict_text, token_usage
+        result.turn_failed_reason = f"claude exit={proc.returncode}, is_error={is_error}，查原文及工具限制"
+        return
     # is_error 或 CLI 非 0 退出 → EXIT_UNAVAILABLE（spec：is_error SHALL 映 3）。走 _ArmUnavailable
     # 既有 except 慣例（不用 `result.exit=3; return`——那會落 run_arm 非 0 分支、因 stdout 非空被重分類為
     # weak(5)、且漏 proc.returncode 檢查讓「非 0 退出但 stdout 有 JSON 無 is_error」誤判 ok。review 兩臂 M-1）。

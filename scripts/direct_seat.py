@@ -131,7 +131,13 @@ def _start(a) -> tuple[Path, list, dict]:
         with ledger._ledger_lock(a.run, allow_closing=True) as authority:
             for did, reservation in authority["reservations"].items():
                 if not reservation.get("artifact"):
-                    prior.extend(web_seat_core.prior_web_reports(project, did, reservation.get("receipt_sha256")))
+                    try:
+                        op = reservation.get("operation") or []
+                        web = len(op) > 5 and PROFILES.get(op[5], {}).get("type") == "web"
+                        prior.extend(web_seat_core.prior_web_reports(project, did, reservation.get("receipt_sha256"),
+                                                                    required=web and reservation["state"] == "finished_unrecorded"))
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        raise SystemExit(f"無法核對 {did} 的盲審曝光，請查原件：{exc}") from exc
                     continue
                 path = project / ".rsx/run/council/direct-seat" / Path(reservation["artifact"]).name
                 raw = path.read_bytes()
@@ -762,7 +768,8 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
                 "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
     if trust:
-        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="recorded", receipt_sha256=digest, artifact=path)
+        state = "recorded" if findings is not None else "finished_unrecorded"
+        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state=state, receipt_sha256=digest, artifact=path)
         return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
                 "governance": "trust", "next": "讀原文，依政策核對來源、獨立性、當時許可、實讀範圍與意見，記下採用或補位理由。收件不等於通過"}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
@@ -966,6 +973,7 @@ def run(a, agent=_run_agent) -> dict:
     reply_id = f"reply-{uuid.uuid4().hex[:12]}"
     if profile["type"] == "cli":
         a.cli_receipt = obj["cli_receipt"]
+    native = obj.get("cli_receipt", {})
     source_event_id = uuid.uuid4().hex
     usage = obj.get("usage")
     token_usage = {key: usage[key] for key in ("input_tokens", "output_tokens")
@@ -975,9 +983,10 @@ def run(a, agent=_run_agent) -> dict:
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
             "dispatch_id": dispatch_id, "reply_id": reply_id,
-            "status": "ok" if findings is not None else "received", "outcome": "COMPLETE" if findings is not None else "RECEIVED",
+            "status": native.get("status", "ok" if findings is not None else "ok_partial"),
+            "outcome": "COMPLETE" if findings is not None else "OK_PARTIAL",
             "completion_authorization": authorization,
-            "exit": 0, "elapsed_s": (completed - occurred).total_seconds(), "token_usage": token_usage,
+            "exit": native.get("exit", 0), "elapsed_s": (completed - occurred).total_seconds(), "token_usage": token_usage,
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"], "report_sha256": ledger._sha(report),
             "reviewer": {"host": profile["source"], "model": model_id, "context_id": context_id,
                          "independence": "separate-process"}}, ensure_ascii=False) + "\n")
@@ -1061,7 +1070,7 @@ def from_host_agent(a) -> dict:
             "event_id": source_event_id, "ts": _iso(completed), "started": _iso(occurred), "finished_at": _iso(completed),
             "arm": a.profile, "source": profile["source"], "command": "drift_hunt" if a.kind == "drift" else a.kind,
             "dispatch_id": dispatch_id, "reply_id": reply_id,
-            "status": "ok" if findings is not None else "received", "outcome": "COMPLETE" if findings is not None else "RECEIVED",
+            "status": "ok" if findings is not None else "ok_partial", "outcome": "COMPLETE" if findings is not None else "OK_PARTIAL",
             "completion_authorization": authorization,
             "policy_run_id": start["run_id"], "policy_digest": start["policy_digest"],
             "reply_sha256": reply_sha256, "report_sha256": report_sha256,  # 完整摘要：closure／successor 回查用；身分證明等級仍是 host-reported
