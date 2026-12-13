@@ -1337,7 +1337,7 @@ def _self_check() -> int:
             os.environ["SLE_POLICY_RUN_ID"] = "r13b"
             _saved_pr = council_arms.POLICY_RESULT
             try:
-                council_arms.POLICY_RESULT = sle_policy.resolve(td)  # main() 用已載入的政策；測試改成帶 required 的那份
+                council_arms.POLICY_RESULT = sle_policy.lock(td, "r13b", host="claude")  # 同實際派發，先綁定本輪宿主
                 sys.argv = [*base, "--policy-run-id", "r13b"]
                 assert main() == EXIT_PAUSE and last_row()["status"] == "gate_paused", "required Web 不可用：EXIT_PAUSE"
             finally:
@@ -4685,6 +4685,7 @@ def main() -> int:
     if seat := os.environ.pop("SLE_RESEARCH_DISPATCH_ID", ""):
         council_arms.DISPATCH["research"] = {"dispatch_id": seat, "host": a.policy_host}
     import sle_policy
+    _res = None
     try:
         _res = council_arms.POLICY_RESULT or sle_policy.resolve(cwd, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)
         _pol = _res["policy"]
@@ -4696,10 +4697,19 @@ def main() -> int:
         _why = sle_policy.check_cli_dispatch(_pol, a.arm, **_gate, resolved=_observed)
     except sle_policy.PolicyError as e_:
         _why = f"政策無法解析：{e_}"
+    if "research" in council_arms.DISPATCH:
+        # 送前拒絕也要能與原研究請求對帳。沿用同一份提示，避免二次讀取。
+        prompt = Path(a.prompt_file).read_text(encoding="utf-8")
+        council_arms.DISPATCH["research"]["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     if _why:
         print(f"[POLICY-DENIED] {a.arm}：{_why}", file=sys.stderr)
         _kind = getattr(_why, "kind", "usage")  # 結構化分類（sle_policy.Denial），不靠訊息字串
         if _kind == "usage":
+            if "research" in council_arms.DISPATCH and _res and _res.get("locked"):
+                council_arms.COMMAND = a.command
+                council_arms._log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": a.arm,
+                    "phase": "policy_gate", "status": "caller_error", "exit": 2, "elapsed_s": 0.0,
+                    "stderr_head": str(_why)[:300]})
             return 2  # 用法／政策錯誤：同 argparse 用法錯誤碼，不記帳、不補位；4 是已停用碼位
         council_arms.COMMAND = a.command  # 留痕要帶 command／change／round，同 run 的資源記憶與 v1 補位配對才對得上
         council_arms.DISPATCH.update(change=a.change, round=a.round)
@@ -4723,9 +4733,8 @@ def main() -> int:
         council_arms.EARLY_FAIL_S = a.early_fail_s
     council_arms.MIN_VERDICT_CHARS = (a.min_chars if a.min_chars is not None else
                                        0 if trust else council_arms.DEFAULT_MIN_CHARS)
-    prompt = Path(a.prompt_file).read_text(encoding="utf-8")
-    if "research" in council_arms.DISPATCH:
-        council_arms.DISPATCH["research"]["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+    if "research" not in council_arms.DISPATCH:
+        prompt = Path(a.prompt_file).read_text(encoding="utf-8")
     council_arms.DISPATCH.update(prompt_hash=hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
                                  change=a.change, round=a.round)
 

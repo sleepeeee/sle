@@ -472,3 +472,29 @@ def test_parallel_web_seats(world, mode, uncertain):
         else:
             with pytest.raises(ValueError, match="尚待對帳"):
                 start("gemini_web", "test-fallback")
+
+
+@pytest.mark.parametrize("kind,code", [("usage", 2), ("unavailable", 3)])
+def test_research_refusal_links_original(world, monkeypatch, kind, code):
+    import council
+    import council_arms
+    import hashlib
+    import research_cli
+    _, root = world
+    lock = sle_policy.lock(root, "refusal", ["governance.mode=trust"], host="codex")
+    prompt = root / "question.md"
+    prompt.write_bytes("判準".encode())
+    did = "direct-offline-refusal"
+    monkeypatch.setattr(council_arms, "DISPATCH", council_arms.DISPATCH.copy())
+    monkeypatch.setattr(council_arms, "POLICY_RESULT", None)
+    monkeypatch.setenv("SLE_RESEARCH_DISPATCH_ID", did)
+    monkeypatch.setenv("SLE_POLICY_RUN_ID", "refusal")
+    monkeypatch.setenv("SLE_POLICY_SHA", lock["sha"])
+    monkeypatch.setattr(sle_policy, "check_cli_dispatch", lambda *a, **k: sle_policy.Denial("測例拒送", kind))
+    monkeypatch.setattr(sys, "argv", ["council.py", "--arm", "gemini", "--cwd", str(root),
+        "--policy-host", "codex", "--policy-run-id", "refusal", "--command", "review",
+        "--policy-stage", "review", "--prompt-file", str(prompt), "--scan-root", str(root)])
+    assert council.main() == code
+    row = research_cli._terminal(root, "gemini", did)
+    assert row["exit"] == code and row["policy_sha"] == lock["sha"] and row["phase"] == "policy_gate"
+    assert row["research"] == dict(dispatch_id=did, host="codex", prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest())

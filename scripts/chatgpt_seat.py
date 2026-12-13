@@ -1325,6 +1325,10 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
           "chain_bytes": _send_bytes(prep["body"], attach, _web_core.current_research_run()), "input_digests": input_digests,
           "transport_evidence_objects": transport_objects}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
+    if (xst is None and getattr(a, "continue_from", None) and _web_core.natural_review()
+            and not st.get("research_run") and trace_enabled()):
+        prep["body"] = _web_core.review_prompt(a, prep["tail"])
+        st.update(natural_reply=True, chain_bytes=_send_bytes(prep["body"], attach, None))
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
     st["transport_evidence_objects"] = _web_core.capture_transport(
         a.dispatch_id, body, input_digests, "chatgpt-web", names=prep.get("names"))
@@ -1429,7 +1433,8 @@ def own_message_ids(st: dict, humans: list[dict], cwd=None) -> list[str]:
     """送達未確認時，橋接沒記到我們自己送的訊息，會被當成使用者插話。ChatGPT 網頁回傳的文字會被改寫（開頭外掛 pill、
     縮排、網址、編號跳脫），整則內容相等對不上；改認「開頭只有短短一段外掛提及、緊接我方標記行、且內含本次 dispatch_id」。
     使用者自己寫的指令不會以我方標記開頭，引用我方訊息再加指令也過不了前綴長度。"""
-    if not (st["send_uncertain"] or st.get("pending")):
+    if not (st["send_uncertain"] or st.get("pending") or
+            (_web_core.natural_reply(st) and not st.get("send_message_id"))):
         return []
     did = st["request"]["dispatch_id"]
     if _web_core.natural_reply(st):
@@ -1443,7 +1448,8 @@ def own_message_ids(st: dict, humans: list[dict], cwd=None) -> list[str]:
                 body = _web_core.engineering_question(cwd, st)
             except (OSError, ValueError, KeyError):
                 return []
-        return [h["id"] for h in humans if body.strip() == str(h.get("text", "")).strip()]
+        return [h["id"] for h in humans if body.replace("\r\n", "\n").strip() ==
+                str(h.get("text", "")).replace("\r\n", "\n").strip()]
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]] + [(st.get("format_repair") or {}).get("file")]
     tails = ["".join(Path(f).read_text(encoding="utf-8").split())[-40:] for f in files if f and Path(f).is_file()]
     out = []
@@ -1675,13 +1681,20 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                 and not st.get("transport_trace_incomplete")):
             if mine and (not st.get("send_message_id") or st["send_message_id"] == mine[0]):
                 st.update(send_state="sent", send_uncertain=False, send_message_id=mine[0])
-            if st.get("send_message_id") and st["send_message_id"] != rid and not st.get("send_uncertain"):
+            if (st.get("send_message_id") != rid and st.get("send_state") == "sent"
+                    and not st.get("send_uncertain") and not st.get("transport_integrity_failed")
+                    and (not mine or st.get("send_message_id") == mine[0])):
                 rep["native_conversation"] = url
                 rep["own_messages"] = mine
         save_state(cwd, st)
         if late and st.get("research_run"):
             return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="timeout",
                           extra={"reply_file": rep["saved"]})
+        if (st.get("transport_trace_incomplete") and st.get("send_state") == "sent"
+                and not st.get("send_uncertain") and url and url == st.get("conv_url")):
+            # 插話後原文仍可閱讀，但不能替獨立席背書，也不確認未知送達。
+            return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="interrupted_conversation",
+                          extra={"reply_file": rep["saved"]}, trace=trace)
         return _receive_research(cwd, st, trace)
     exp = dict(req, phase=st["expected_phase"])
     supplemental = [{"name": Path(path).name, "sha256": digest}

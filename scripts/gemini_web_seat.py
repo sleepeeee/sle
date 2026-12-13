@@ -99,6 +99,13 @@ try {
   else task = await taskSpace(entry.id);
   let pages = await task.pages();
   let page = p.new_page ? await task.newPage() : pages.find((x) => x.label === p.page_label);
+  if (p.recover_space) {
+    // 僅回到原工作區與頁籤，不能改用第一個分頁或把裸 /app 當作對話。
+    if (!page || task.spaceId !== p.recover_space) { fail("pending","original_page_missing"); process.exit(0); }
+    const current = await page.url();
+    if (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(current)) { fail("pending","waiting_for_url"); process.exit(0); }
+    p.conv_url = current;
+  }
   if (!page) page = pages[0] || await task.newPage();
   let url = await page.url();
   if (!url || !url.startsWith("https://gemini.google.com/")) {
@@ -123,7 +130,7 @@ try {
   try { probe = await inspect(); }
   catch (e) {
     // 實測 2026-12-01：分頁 renderer 卡死時 evaluate 逾時，之後每次探測都會挑到它。關掉自己的卡死分頁、換新分頁重試一次。
-    if (!/did not answer|timed out|renderer/i.test(String(e?.message || e))) throw e;
+    if (p.recover_space || !/did not answer|timed out|renderer/i.test(String(e?.message || e))) throw e;
     try { await page.close(); } catch {}
     page = await task.newPage();
     await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
@@ -279,7 +286,7 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45, native: bool = False) -> dict:
+             timeout_s: int = 45, native: bool = False, recover_space=None) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
@@ -287,7 +294,7 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "url": GEMINI_URL, "native": native,
                "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
                "conv_url": conv_url, "wait_ms": wait_ms,
-               "create_space": create_space}
+               "create_space": create_space, "recover_space": recover_space}
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
     # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
@@ -610,6 +617,8 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     names = core.research_names(a.dispatch_id)
     evidence, input_digests = _input_files(a, names=names)
     natural = core.natural_review()
+    if (natural or names is not None) and os.environ.get("SLE_COUNCIL_TRACE") == "0":
+        raise SeatError("Trust 網頁原件保存已關閉，未送出")
     prompt = (core.review_prompt(a, evidence) if natural else
               core.research_prompt(a, evidence) if names is not None else _prompt(identity, a, evidence))
     transport_objects = core.capture_transport(a.dispatch_id, prompt, input_digests, "gemini-web", names=names)
@@ -783,11 +792,16 @@ def _settle_if_attributable(state: dict) -> str | None:
 def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
     did, url = state["request"]["dispatch_id"], state.get("conv_url")
     pending = {"outcome": "PENDING", "dispatch_id": did}
+    if os.environ.get("SLE_COUNCIL_TRACE") == "0":
+        return {**pending, "reason": "原件保存已關閉，請核對原對話，勿重送"}, 0
     if state.get("research_run") and not state.get("reply_hashes") and time.time() > state["deadline"]:
         return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
+    conversation = r"https://gemini\.google\.com/app/[a-zA-Z0-9_-]{6,}"
+    recover = (url in ("https://gemini.google.com/app", "https://gemini.google.com/app/")
+               and state.get("send_uncertain") and state.get("page_label") and state.get("taskspace_id"))
     if ((state.get("send_state"), state.get("send_uncertain")) not in (("sent", False), ("uncertain", True))
             or state.get("awaiting") != "reply" or state.get("supplement_id") or state.get("supplements")
-            or state.get("format_repair") or not re.fullmatch(r"https://gemini\.google\.com/app/[a-zA-Z0-9_-]{6,}", url or "")):
+            or state.get("format_repair") or not (recover or re.fullmatch(conversation, url or ""))):
         return {**pending, "reason": "unconfirmed_research_turn"}, 0
     try:
         replies = state.get("reply_hashes") or []
@@ -802,13 +816,15 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             else:
                 prompt = core.engineering_question(cwd, state)
             result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
-                              wait_ms=wait_s*1000, timeout_s=wait_s+30)
+                              wait_ms=wait_s*1000, timeout_s=wait_s+30, recover_space=recover or None)
             state["read_stats"]["read"] += 1
             text = result.get("reply_text")
-            if (result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
+            if recover and re.fullmatch(conversation, result.get("conv_url") or ""):
+                url = result["conv_url"]
+            if (not re.fullmatch(conversation, url or "") or result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
                     or not isinstance(text, str) or not text.strip()):
                 _save(cwd, state)
-                if time.time() > state["deadline"] and result.get("status") == "ok" and not text:
+                if time.time() > state["deadline"] and result.get("status") in ("ok", "pending") and not text:
                     return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
                 return {**pending, "reason": result.get("error") or "unconfirmed_research_reply"}, 0
             digest = _persist_raw_reply(cwd, state, text)
@@ -817,7 +833,7 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             if late and state.get("research_run"):
                 return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
             # 同一個明確對話內，原題和唯一完成模型回覆已經由橋接核對。
-            state.update(send_state="sent", send_uncertain=False)
+            state.update(send_state="sent", send_uncertain=False, conv_url=url)
             state["reply_hashes"][-1]["native_conversation"] = url
             _save(cwd, state)
         original = core.receive_original(cwd, state, digest)

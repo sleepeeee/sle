@@ -68,14 +68,18 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
                 assert len(set(p.name for p in files)) == 2
                 assert {p.read_text(encoding="utf-8") for p in files} == {"合成資料 evidence", "另一個內容"}
                 sent.append(Path(argv[argv.index("--message")+1]).read_text(encoding="utf-8"))
-                return dict(status="sent", conv_url=url, message_id="question")
+                return dict(status="sent", conv_url=url, message_id=None if case=="missing_id" else "question")
             assert argv[0] in ("done", "read")
             return dict(status="ok", conv_url=url+"2" if mismatch else url, reply_text=answer,
                         reply_id="foreign" if mismatch else "reply", fresh=True,
-                        human_turns=[{"id":"question","text":sent[0]}] if case in ("supplement", "uncertain") else [])
+                        human_turns=[{"id":"other","text":"補充"}] if case=="human" else
+                        [{"id":"question","text":sent[0]}] if case in ("supplement", "uncertain") else [])
         monkeypatch.setattr(chat, "ensure_pushed", lambda *a: None)
         monkeypatch.setattr(chat, "cooldown_gate", lambda: None)
         monkeypatch.setattr(chat, "TRANSPORT", bridge)
+        if case == "fallback":
+            args.continue_from = "previous-request"
+            monkeypatch.setattr(chat, "_claim_prior", lambda *a: None)
         out, code = chat._send(args, chat._prep(args))
     else:
         client = gem
@@ -86,6 +90,8 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
                 return dict(status="sent", conv_url="https://gemini.google.com/app/selfcheck",
                             taskspace_id=5, page="p1", model="Hydrogen")
             assert action == "collect"
+            if case == "bare":
+                assert kw["recover_space"] == 5 and kw["page_label"] == "p1"
             return dict(status="ok", conv_url="https://gemini.google.com/app/selfcheck"+("2" if mismatch else ""),
                         native_complete=True, reply_text=answer)
         monkeypatch.setattr(gem, "_run_ego", bridge)
@@ -93,6 +99,17 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     assert code == 0 and out["outcome"] == "SENT", out
     assert "合成資料 prompt" in sent[0] and "請找反例" in sent[0]
     assert all(x not in sent[0] for x in (did, "SLE_COUNCIL_REQUEST", "JSON", str(root)))
+    if case == "human" and client is chat:
+        assert client._collect(args)[0]["outcome"] == "HUMAN_INPUT"
+        args.ack_human = True
+        out, code = client._collect(args)
+        assert code == 3 and out["outcome"] == "INCOMPLETE"
+        assert Path(out["reply_file"]).read_text(encoding="utf8") == answer
+        return
+    if case == "bare" and client is gem:
+        state = web.read_state(root, did, ValueError)
+        state.update(send_state="uncertain", send_uncertain=True, conv_url="https://gemini.google.com/app")
+        web.write_state(root, state, ValueError)
     if case in ("late", "uncertain"):
         state = web.read_state(root, did, ValueError)
         if case == "late":
@@ -160,7 +177,8 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     (mode, case) for mode in ("guarded", "trust", "native")
     for case in (None, "initial", "supplement", "original")
 ] + [("native", "timeout"), ("engineering", None), ("engineering", "original"),
-     ("engineering", "late"), ("engineering", "uncertain"), ("engineering", "initial")])
+     ("engineering", "late"), ("engineering", "uncertain"), ("engineering", "initial"),
+     ("engineering", "human"), ("engineering", "bare"), ("engineering", "missing_id"), ("engineering", "fallback")])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     engineering = mode == "engineering"
     native = mode == "native"
