@@ -216,6 +216,44 @@ with tempfile.TemporaryDirectory() as td:
     o = ctx(H.handle({**base, "session_id": "s33", "hook_event_name": "UserPromptSubmit", "prompt": "繼續"}))
     t("busy 時的成果提醒在恢復後下一次提問補一次", o.count("知識沉澱") == 1)
     t("補過就不再補", "知識沉澱" not in ctx(H.handle({**base, "session_id": "s33", "hook_event_name": "UserPromptSubmit", "prompt": "再繼續"})))
+    # 只在新建主報告前找同題候選；跨檔補丁不能挪用別份文件的標題。
+    title = "晶格偏振實驗觀測條件"
+    prior = r / "reports" / "prior.md"
+    prior.write_text("# " + title + "\n", encoding="utf-8")
+    report = {**base, "session_id": "report", "hook_event_name": "PreToolUse", "tool_name": "Write",
+              "tool_input": {"file_path": "reports/new.md", "content": "# " + title + "\n" + "不同的長正文" * 800}}
+    t("長正文只用短標題查報告", "prior.md" in ctx(H.handle(report)))
+    t("重複候選靜默", not H.handle(report))
+    for path in ("reports/prior.md", "reports/_handoff/draft.md", "notes/new.md"):
+        t("已有稿與非頂層報告不觸發 " + path, not H.handle({**report, "session_id": path, "tool_input": {**report["tool_input"], "file_path": path}}))
+    patch = {**report, "session_id": "patchnew", "tool_name": "apply_patch"}
+    first = "*** Add File: reports/new.md\r\n+文字\r\n"
+    t("不拿另一檔標題", not H.handle({**patch, "tool_input": {"input": first + "*** Add File: other.md\r\n+# " + title}}))
+    t("新報告補丁可查標題", "prior.md" in ctx(H.handle({**patch, "tool_input": {"input": first + "+# " + title}})))
+    for kind in ("executor", "verifier"):
+        t("寫前報告候選只給主持 " + kind, not H.handle({**report, "session_id": kind, "thread_source": "subagent", "agent_id": "t", "agent_type": kind}))
+    t("無主持身分不查報告", not H.handle({**report, "session_id": "nosource", "thread_source": None}))
+    t("AGY 未呈現寫前候選", not H.handle({"threadSource": "user", "workspacePaths": [str(r)], "hookEventName": "PreToolUse", "conversationId": "agy-pre", "toolName": "Write", "toolInput": report["tool_input"]}))
+    t("AGY 未消耗候選", "prior.md" in ctx(H.handle({**report, "session_id": "agy-pre"})))
+    t("交接不搶主稿提示", not w("doc", "reports/_handoff/a.md") and "知識沉澱" in w("doc", "reports/a.md"))
+    for src in ("compact", "clear", "resume"):
+        sid = "session-" + src
+        start = {**base, "session_id": sid, "hook_event_name": "SessionStart", "source": src}
+        t(src + " 之前只提醒一次", "知識沉澱" in w(sid, "reports/a.md") and not w(sid, "reports/b.md"))
+        t(src + " 不重播已送", "知識沉澱" not in ctx(H.handle(start)))
+        t(src + " 之後下一次寫入", ("知識沉澱" in w(sid, "reports/c.md")) == (src != "resume"))
+        t(src + " 再寫靜默", not w(sid, "reports/d.md"))
+    H.K.ensure = lambda root, force=False: "busy"
+    try:
+        w("defer", "reports/a.md")
+        w("wait", "reports/a.md")
+        H.handle({**base, "session_id": "wait", "hook_event_name": "SessionStart", "source": "compact"})
+    finally:
+        H.K.ensure = real_ensure
+    t("下一提問補送", "知識沉澱" in ctx(H.handle({**claude_prompt, "session_id": "defer"})))
+    t("補送後當輪不重複", not w("defer", "reports/b.md"))
+    t("忙碌跨壓縮後直接寫可送", "知識沉澱" in w("wait", "reports/b.md"))
+    t("直接送後不留待送項", "知識沉澱" not in ctx(H.handle({**claude_prompt, "session_id": "wait"})))
     # gitignore 無法核實：ensure 回 unverified 當 busy 靜默；檢索途中拋 IgnoreUnverified 也整次不輸出
     H.K.ensure = lambda root, force=False: "unverified"
     t("unverified 時提問不輸出", H.handle({**claude_prompt, "session_id": "s37"}) == "")

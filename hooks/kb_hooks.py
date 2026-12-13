@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SLE 知識鉤子：在新任務、搜尋後、提問／寫卡前、新建工具前，把三份知識目錄的相關列提示給 agent；寫出成果檔時提醒寫卡。
+"""SLE 知識鉤子：在新任務、搜尋後、提問／寫卡前、新建工具或主報告前，把三份知識目錄的相關列提示給 agent；寫出成果檔時提醒寫卡。
 
 只提示、從不阻擋（不輸出 deny／block）。無命中、非 SLE 專案、審查臂或名單外子代理、任何例外 → 無輸出、exit 0。
 一支腳本服務三個宿主，依 payload 判斷宿主與事件：
@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import kb_index as K  # noqa: E402
 
 NOTE = "[SLE 知識目錄] 相關線索不是證據，引用前請讀原件。"
-SEDIMENT = "[SLE 知識沉澱] 若有可複用的發現、負結果或方法，更新原卡或補卡，連回證據。"
+SEDIMENT = "[SLE 知識沉澱] 讓接手者能從現況找到成果。可複用的發現、負結果或方法連回原卡及證據，沒有值得記的就略過。"
 SEDIMENT_DECISION = "[SLE 知識沉澱] 影響後續工作的定案，請在 `.rsx/user-decisions/` 保留使用者原話。"
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
 # 普通工作子代理名單（Q12）：只放實作與查找；verifier、general-purpose（審查補位席）與任何評估、挑錯、證偽角色
@@ -106,10 +106,14 @@ def _tool(p: dict) -> tuple[str, dict]:
     return name, ti if isinstance(ti, dict) else {}
 
 
+def _patch_text(ti: dict) -> str:
+    patch = ti.get("patch") or ti.get("input") or ti.get("command")
+    return patch if isinstance(patch, str) else ""
+
+
 def _paths(ti: dict) -> list[str]:
     out = [str(ti[k]) for k in ("file_path", "path", "TargetFile", "target_file", "filePath", "absolute_path") if isinstance(ti.get(k), str)]
-    patch = ti.get("patch") or ti.get("input") or ti.get("command") or ""
-    if isinstance(patch, str):
+    if patch := _patch_text(ti):
         out += [x.rstrip("\r") for x in re.findall(r"^\*\*\* (?:Add|Update) File: (.+)$", patch, re.M)]  # CRLF 的 patch
     return out
 
@@ -283,8 +287,22 @@ def _is_output(root: Path, rel: str) -> bool:
     ed = K._lock_keys(root).get("experiments_dir", "").strip("/\\")
     dirs = {"reports", "experiments", ".rsx/experiments"} | ({ed} if ed else set())
     name = Path(rel).name
-    return (any(rel.startswith(d.rstrip("/") + "/") for d in dirs) and not _is_card(root, rel)
+    return (not rel.startswith("reports/_handoff/") and any(rel.startswith(d.rstrip("/") + "/") for d in dirs)
+            and not _is_card(root, rel)
             and not rel.endswith(K.TOOL_EXT) and not name.startswith("test_"))
+
+
+def _report_query(raw: str, ti: dict) -> str:
+    """短標題避免長正文稀釋命中，多檔補丁只取本檔新增段。"""
+    body = _content(ti)
+    if patch := _patch_text(ti):
+        added = re.search(r"^\*\*\* Add File: " + re.escape(raw) + r"\r?\n", patch, re.M)
+        if not added:
+            return ""
+        block = patch[added.end():added.end() + 2500].split("\n*** ", 1)[0]
+        body = re.sub(r"^\+", "", block, flags=re.M)
+    title = K._H1_RE.search(K._FM_RE.sub("", body, count=1))
+    return Path(raw).stem.replace("_", " ") + (" " + title[1].strip()[:120] if title else "")
 
 
 def _is_new_tool(root: Path, rel: str, raw: str) -> bool:
@@ -317,7 +335,7 @@ def handle(p: dict) -> str:
     if not _can_hint(p):
         return ""
     host, ev = classify(p)
-    if not ev:
+    if not ev or (host == "agy" and ev == "pre_tool"):
         return ""
     root = project_root(p)
     if not root:
@@ -339,9 +357,11 @@ def handle(p: dict) -> str:
         queries: list[tuple[str, str, int]] = []  # (文字, 目錄, 列數)
         later: list[tuple[str, str, int]] = []  # AGY 延後搜尋：當次提問選完後才用剩餘列數
         extra: list[str] = []
+        main_agent = "agent_id" not in p
         sed_now = False
 
         if ev in ("prompt", "session_start"):
+            new_turn = False
             if prompt:
                 queries += [(prompt, "index", 3), (prompt, "decisions", 2), (prompt, "assets", 2)]
                 if host == "agy":  # AGY 同一提問可能觸發多次 PreInvocation、沒有回合 id：用文字雜湊近似（已知風險 9）
@@ -350,18 +370,15 @@ def handle(p: dict) -> str:
                     st["prompt"] = ph
                 else:
                     new_turn = ev == "prompt"  # Claude／Codex：每個提問事件都是新週期，文字相同也一樣
-                if new_turn:
-                    st["sed_done"] = False
-                    pushed.clear()
-            if ev == "session_start" and str(p.get("source") or "") in ("compact", "clear"):
+            if new_turn or (ev == "session_start" and p.get("source") in ("compact", "clear")):
+                st["sed_done"] = False
                 pushed.clear()
             if not busy and held is not None:
                 for q in st.pop("queued", [])[-1:]:  # AGY 延後搜尋：排在提問之後，有餘裕才補，補不到就算了
                     later += [(q, "index", 3), (q, "assets", 2), (q, "decisions", 1)]
                 if st.pop("pend_decision", False):
                     extra.append(SEDIMENT_DECISION)
-                if st.pop("pend_output", False):
-                    extra.append(SEDIMENT)
+                sed_now = main_agent and st.get("pend_output", False)
             if ev == "session_start" and not busy and not _has_entry(root):
                 extra.append("[SLE] " + K.KB_ENTRY)
         elif ev == "pre_tool":
@@ -376,10 +393,12 @@ def handle(p: dict) -> str:
                     if _is_card(root, rel):
                         t = Path(rel).stem + "\n" + _content(ti)
                         queries += [(t, "decisions", 2), (t, "index", 2)]
+                    elif (main_agent and n in ("write", "apply_patch") and Path(rel).parent == Path("reports")
+                          and rel.lower().endswith(".md") and not (root / rel).exists()):
+                        queries.append((_report_query(raw, ti), "assets", 3))
                     elif _is_new_tool(root, rel, raw):
                         queries.append((Path(rel).stem.replace("_", " ") + "\n" + _content(ti), "assets", 3))
         elif ev == "post_tool":
-            main_agent = "agent_id" not in p
             if n in ASK_TOOLS and main_agent:
                 st["pend_decision"] = True
             s = search_text(name, ti)
@@ -396,12 +415,8 @@ def handle(p: dict) -> str:
                     if any(r.startswith(".rsx/user-decisions/") for r in cards):
                         st["pend_decision"] = False
                 elif main_agent and not st.get("sed_done") and any(_is_output(root, r) for r in rels):
-                    if host == "agy":
-                        st["pend_output"] = True  # AGY 工具後不能注入：下一次提問補
-                        st["sed_done"] = True
-                    elif busy:
-                        st["pend_output"] = True  # 忙碌時不輸出：留到下一次提問補（鎖逾時則不寫狀態，見已知風險 11）
-                        st["sed_done"] = True
+                    if host == "agy" or busy:
+                        st["pend_output"] = True  # 待可注入時再消費，跨壓縮保留
                     elif held is not None:  # 鎖逾時：只輸出檢索列，不輸出無法記錄的提醒
                         sed_now = True
 
@@ -411,7 +426,8 @@ def handle(p: dict) -> str:
                 rows += _pick(root, later, pushed | {_h(root, r) for r in rows}, MAX_ROWS - len(rows))
             if sed_now:
                 extra.append(SEDIMENT)
-                st["sed_done"] = True  # 同一提問只提醒一次
+                st.pop("pend_output", None)
+                st["sed_done"] = True
             if held is not None:
                 pushed.update(_h(root, r) for r in rows)
                 st["pushed"] = sorted(pushed)[-2000:]

@@ -135,6 +135,8 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 `INDEX.md`（知識卡）、`ASSETS.md`（可重用工具與文件）、`DECISIONS.md`（使用者定案，來源 `.rsx/user-decisions/`）。
 這支 hook 在下列時機拿當下文字去比對目錄，命中就把少量列（含來源路徑）注入上下文；列只是指針，不是證據：
 
+表中列註冊及處理能力，實際投遞見下方宿主載入實測。成果提醒限可辨識的主代理和同一工作階段。新提問或 SessionStart 明示 compact、clear 後可再提醒，普通恢復不重置。延後補送也算一次。Shell 寫檔、非標準路徑或缺事件時，依[研究文件指引](../skills/research-run/references/execution-and-delivery.md#研究文件怎麼讀寫)接手。
+
 標記：**原生**＝事件當下注入；**事後**＝動作完成後才提示；**部分**＝延到下一次提問補注；**不支援**＝宿主沒有能注入的事件。
 
 | 行為 | Claude Code | Codex | Antigravity |
@@ -143,8 +145,9 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 | 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 原生（Grep、shell 內 grep/rg/findstr/Select-String） | 原生，只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次 `PreInvocation` 補注） |
 | 提問使用者／寫卡前查定案 | 原生（`PreToolUse` 的 AskUserQuestion、ExitPlanMode、寫卡） | 只有寫卡前（沒有 AskUserQuestion） | 不支援 |
 | 新建工具檔前查資產 | 原生（Write 新檔到工具目錄） | 原生（apply_patch 新檔） | 不支援 |
+| 新建主報告前查既有資產 | Write 建立 reports 頂層 Markdown 時用檔名及可得標題查詢 | apply_patch 新增檔同左 | 不支援 |
 | 使用者定案後提醒寫 UD 卡 | 原生（AskUserQuestion／ExitPlanMode 之後，下一次提問注入） | 不支援（沒有對應工具） | 不支援 |
-| 寫出成果時提醒寫卡 | 原生（寫入 `reports/` 或實驗目錄的那次工具後；同一提問一次） | 同 Claude（apply_patch） | 部分（下一次 `PreInvocation` 補注） |
+| 寫出成果時提醒寫卡 | 原生（寫出報告或實驗成果後，每個提示週期一次，專用交接目錄 _handoff 除外） | 同 Claude（apply_patch） | 部分（下一次可用的提問或 SessionStart 補送） |
 | 目錄新鮮度 | 每次觸發先 `kb_index.ensure`（簽章沒變就秒回） | 同 | 同 |
 
 規則：只用 additionalContext／injectSteps，**從不** deny／block；無命中、非 SLE 專案、`SLE_COUNCIL_NESTED=1`（審查臂與 direct seat）、名單外或型別不明的子代理（只放行 executor、mech-executor、Explore、scout 與 Codex 的 -terra 同角色；verifier、general-purpose 等審查補位席靜默）、
