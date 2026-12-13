@@ -1429,6 +1429,12 @@ def own_message_ids(st: dict, humans: list[dict]) -> list[str]:
     if not (st["send_uncertain"] or st.get("pending")):
         return []
     did = st["request"]["dispatch_id"]
+    if _web_core.native_research(st):
+        if len(humans) != 1:
+            return []
+        with _web_core.gateway_dispatch_context(st["research_run"]):
+            body = _web_core.transport_payload(st["transport_evidence_objects"], f"transport://chatgpt-web/{did}/request")
+        return [h["id"] for h in humans if body.strip() == str(h.get("text", "")).strip()]
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]] + [(st.get("format_repair") or {}).get("file")]
     tails = ["".join(Path(f).read_text(encoding="utf-8").split())[-40:] for f in files if f and Path(f).is_file()]
     out = []
@@ -1462,11 +1468,7 @@ def replay(st: dict) -> tuple[dict, int]:
     fin, rep = _last_fin(st), (st["replies"][-1] if st["replies"] else None)
     resp, did = None, st["request"]["dispatch_id"]
     if _web_core.native_research(st) and fin["outcome"] == "OK_PARTIAL":
-        try:
-            path, _ = _web_core._reply_original(Path(st["research_run"]).parents[2], did, rep, rep["sha256"])
-            if str(path) != fin["extra"]["report"]:
-                raise ValueError("原件不符")
-        except (KeyError, ValueError, OSError, TypeError):
+        if not _web_core.replay_original(Path(st["research_run"]).parents[2], st, fin["extra"]):
             return {"outcome": "RESULT_LOST", "dispatch_id": did, "reason": "原件無法核對，查原對話勿重送"}, 3
     if fin["status"] == "ok" and rep:
         text = ""
@@ -1512,7 +1514,7 @@ def _receive_research(cwd, st, trace=""):
                 "reason": str(exc), "reply_file": rep["saved"]}, 0
     st["collected"].append(rid)
     out, code = finish(cwd, st, "OK_PARTIAL", 0, "ok_partial", reason="trust_original_received",
-                       trace=trace, ack=(rid, []), extra=original)
+                       trace=trace, ack=(rid, rep.get("own_messages", [])), extra=original)
     if not _settle(cwd, st):
         out["ack_pending"] = True
     return out, code
@@ -1550,7 +1552,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if st.get("finished") and st.get("final"):
             return _replay(cwd, st)
     fin = st.get("finished")
-    if not fin and _web_core.native_research(st) and st.get("replies"):
+    if (not fin and not a.give_up and _web_core.native_research(st) and st.get("replies")
+            and st["replies"][-1].get("native_conversation")):
         return _receive_research(cwd, st)
     cf = st.get("cross_final")
     retry_cross = bool(fin and a.retry and st.get("last_final") == "cross" and cf and cf["status"] == "unavailable"
@@ -1650,13 +1653,25 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     text = text if isinstance(text, str) else ""
     if _web_core.native_research(st):
         # 僅承認新對話內由橋接證實完成的模型回覆，無法歸屬時保留原件供對帳。
+        if not text.strip():
+            if late:
+                return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="timeout")
+            return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": "empty_reply"}, 0
         trace = persist_reply(cwd, st, rid, text, None)
         rep = st["replies"][-1]
-        if (st.get("send_message_id") and st["send_message_id"] != rid and not late
-                and res.get("fresh") is True and res.get("human_turns") == []
-                and st.get("conv_url") and res.get("conv_url") == st["conv_url"]):
-            rep["native_conversation"] = st["conv_url"]
+        url = res.get("conv_url")
+        if (not late and res.get("fresh") is True and not humans and not shape_bad
+                and isinstance(res.get("human_turns"), list) and url and url == st.get("conv_url")
+                and not st.get("transport_trace_incomplete")):
+            if mine and (not st.get("send_message_id") or st["send_message_id"] == mine[0]):
+                st.update(send_state="sent", send_uncertain=False, send_message_id=mine[0])
+            if st.get("send_message_id") and st["send_message_id"] != rid and not st.get("send_uncertain"):
+                rep["native_conversation"] = url
+                rep["own_messages"] = mine
         save_state(cwd, st)
+        if late:
+            return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="timeout",
+                          extra={"reply_file": rep["saved"]})
         return _receive_research(cwd, st, trace)
     exp = dict(req, phase=st["expected_phase"])
     supplemental = [{"name": Path(path).name, "sha256": digest}

@@ -62,7 +62,7 @@ def test_three_stages_without_mechanical_qualification(research):
                             "--model", "test-model", "--agent-id", did, "--started", start])
             out = seat.from_host_agent(answer)
             assert out["governance"] == "trust" and out["status"] == "finished_unrecorded"
-            assert "記下" not in out["next"] and "record-seat" not in out["next"]
+            assert "next" not in out
             artifact = json.loads(Path(out["artifact"]).read_bytes())
             assert artifact["unresolved_blocking_findings"] is None
             assert artifact["notes"]["findings_basis"] == "not-parsed"
@@ -373,6 +373,14 @@ def test_closure_uses_generation_not_caller_round():
     assert ledger._conflicting_dispatch(row, key, 2)
     assert not ledger._conflicting_dispatch(row, changed, 2)
     assert ledger._conflicting_dispatch(dict(row, operation=key[:6]), changed, 0)
+
+
+def test_legacy_findings():
+    start = {"governance": "trust"}
+    reply = '{"findings":[{"severity":"Major","title":"counterexample"}]}'
+    assert seat.report_findings(reply, start=start, legacy=True)[0]["severity"] == "Major"
+    assert seat.report_findings("有反例", start=start, legacy=True) is None
+    assert seat.report_findings(reply, start=start) is None
 
 
 def test_format_is_not_a_decision():

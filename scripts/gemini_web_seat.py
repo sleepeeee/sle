@@ -412,7 +412,12 @@ def _input_files(a: argparse.Namespace, run_text: str | None = None, *,
         digest = hashlib.sha256(raw).hexdigest()
         if core.is_cas_object(resolved, run_text) and resolved.name != digest:
             raise SeatError(f"CAS input changed before dispatch: {resolved}")
+        if names is not None and str(resolved) in digests:
+            continue
         digests[str(resolved)] = digest
+        if names is not None and index == 0:
+            chunks.append(raw.decode("utf-8-sig"))
+            continue
         label = names[str(resolved)] if names is not None else resolved.name
         suffix = f"（sha256={digest}）" if names is None and index >= 2 else " "
         chunks.append(f"\n\n--- 輸入證據：{label}{suffix}---\n{raw.decode('utf-8-sig')}")
@@ -776,7 +781,9 @@ def _settle_if_attributable(state: dict) -> str | None:
 def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
     did, url = state["request"]["dispatch_id"], state.get("conv_url")
     pending = {"outcome": "PENDING", "dispatch_id": did}
-    if (state.get("send_state") != "sent" or state.get("send_uncertain") is not False
+    if not state.get("reply_hashes") and time.time() > state["deadline"]:
+        return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
+    if ((state.get("send_state"), state.get("send_uncertain")) not in (("sent", False), ("uncertain", True))
             or state.get("awaiting") != "reply" or state.get("supplement_id") or state.get("supplements")
             or state.get("format_repair") or not re.fullmatch(r"https://gemini\.google\.com/app/[a-zA-Z0-9_-]{6,}", url or "")):
         return {**pending, "reason": "unconfirmed_research_turn"}, 0
@@ -798,6 +805,10 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
                 _save(cwd, state)
                 return {**pending, "reason": result.get("error") or "unconfirmed_research_reply"}, 0
             digest = _persist_raw_reply(cwd, state, text)
+            if time.time() > state["deadline"]:
+                return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
+            # 同一個明確對話內，原題和唯一完成模型回覆已經由橋接核對。
+            state.update(send_state="sent", send_uncertain=False)
             state["reply_hashes"][-1]["native_conversation"] = url
             _save(cwd, state)
         original = core.receive_original(cwd, state, digest)
@@ -817,16 +828,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
             _finalize(cwd, state, "OK_PARTIAL", "trust_original_received", {}, 0)
         return result, 0
     if core.native_research(state) and (state.get("finished") or {}).get("outcome") == "OK_PARTIAL":
-        if getattr(a, "replay", False):  # 重播只核對已收原件，沿用完成當時的授權。
-            try:
-                final = state["final"]
-                reply, = state["reply_hashes"]
-                report, _ = core._reply_original(cwd, did, reply, final["reply_sha256"])
-                if (str(report) != final["report"] or reply.get("native_conversation") != state["conv_url"]
-                        or reply.get("completion_authorization", {"status": "unknown"}) != final["completion_authorization"]):
-                    raise ValueError("原件或完成授權與收件紀錄不符")
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                return {"outcome": "PENDING", "dispatch_id": did, "reason": str(exc)}, 0
+        if getattr(a, "replay", False) and not core.replay_original(cwd, state, state.get("final")):
+            return {"outcome": "RESULT_LOST", "dispatch_id": did, "reason": "原件無法核對，查原對話勿重送"}, 3
     elif core.research_abandoned(state):  # operator-abandoned in the Goal authority: terminal, never touched again
         return {"outcome": "DUPLICATE", "dispatch_id": did, "reason": "abandoned_by_operator"}, 0
     if state.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
@@ -1062,7 +1065,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
               "supplement_id": state.get("supplement_id"), "warnings": warnings or [],
               **({"format_repaired": True} if format_repaired else {})}
     if outcome == "OK_PARTIAL" and core.native_research(state):
-        result.update(transport_result)
+        result = {"dispatch_id": did, "reply_sha256": state["reply_sha256"], **transport_result}
     state["finished"] = {"ts": now(), "status": status, "outcome": outcome, "phase": state["expected_phase"], "code": code}
     state["final"] = result
     state["awaiting"] = "done"
@@ -1290,8 +1293,6 @@ def cmd_dispatch(a):
     identity = _identity(a)
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
-    # Build/validate input before creating state or touching the browser.
-    _input_files(a)
     return core.run_dispatch(a, lock=lambda path,did: _new_dispatch_lock(path,did), holder_pid=lambda *_: None,
                              tracking=lambda *_: contextlib.nullcontext(), handler=lambda: _send(a))
 
@@ -1788,7 +1789,7 @@ def _self_check():
                 replay = argparse.Namespace(cwd=str(root), dispatch_id=dn, replay=True)
                 assert original["outcome"] == "OK_PARTIAL" and _collect(replay)[0] == {**original, "recovered": True}
                 Path(held["reply_file"]).write_text("變更", encoding="utf-8")
-                assert _collect(replay)[0]["outcome"] == "PENDING"
+                assert _collect(replay)[0]["outcome"] == "RESULT_LOST"
                 read.assert_not_called()
                 assert receive.call_count == 2
     finally:

@@ -26,6 +26,7 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
         ack_human=False, retry=False, give_up=False, replay=False, wait_min=0)
     answer = "這行假設不成立，左括號 { 是反例。"
     sent = []
+    mismatch = False
     def forbid(*args, **kwargs):
         pytest.fail("Trust 不解析回答或送出格式補件")
     monkeypatch.setattr(ledger, "_report_json_objects", forbid)
@@ -43,8 +44,9 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
                 sent.append(Path(argv[argv.index("--message")+1]).read_text(encoding="utf-8"))
                 return dict(status="sent", conv_url=url, message_id="question")
             assert argv[0] in ("done", "read")
-            return dict(status="ok", conv_url=url, reply_text=answer, reply_id="reply",
-                        human_turns=[], fresh=True)
+            return dict(status="ok", conv_url=url+"2" if mismatch else url, reply_text=answer,
+                        reply_id="foreign" if mismatch else "reply", fresh=True,
+                        human_turns=[{"id":"question","text":sent[0]}] if case == "supplement" else [])
         monkeypatch.setattr(chat, "ensure_pushed", lambda *a: None)
         monkeypatch.setattr(chat, "cooldown_gate", lambda: None)
         monkeypatch.setattr(chat, "TRANSPORT", bridge)
@@ -58,13 +60,22 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
                 return dict(status="sent", conv_url="https://gemini.google.com/app/selfcheck",
                             taskspace_id=5, page="p1", model="Hydrogen")
             assert action == "collect"
-            return dict(status="ok", conv_url="https://gemini.google.com/app/selfcheck",
+            return dict(status="ok", conv_url="https://gemini.google.com/app/selfcheck"+("2" if mismatch else ""),
                         native_complete=True, reply_text=answer)
         monkeypatch.setattr(gem, "_run_ego", bridge)
         out, code = gem._send(args)
     assert code == 0 and out["outcome"] == "SENT", out
     assert "合成資料 prompt" in sent[0] and "請找反例" in sent[0]
     assert all(x not in sent[0] for x in (did, "SLE_COUNCIL_REQUEST", "JSON", str(root)))
+    if case == "timeout":
+        answer = " "
+        assert client._collect(args)[0]["outcome"] == "PENDING"
+        state = web.read_state(root, did, ValueError)
+        state["deadline"] = 1
+        (web.council_dir(root)/"web"/(did+".json")).write_text(json.dumps(state), encoding="utf-8")
+        out, code = client._collect(args)
+        assert out["outcome"] == "UNAVAILABLE" and len(sent) == 1
+        return
     if case == "initial":
         consent("deny")
     if case == "original":
@@ -79,12 +90,13 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
             monkeypatch.setattr(gem, "_run_ego", forbid)
     if case == "supplement":
         state = web.read_state(root, did, ValueError)
-        state["send_uncertain"] = True
+        state.update(send_uncertain=True, send_state="uncertain")
+        mismatch = True
         (web.council_dir(root)/"web"/(did+".json")).write_text(json.dumps(state), encoding="utf-8")
         assert client._collect(args)[0]["outcome"] == "PENDING"
         with ledger._ledger_lock(run) as authority:
             assert authority["reservations"][did]["state"] == "send_uncertain"
-        return
+        mismatch = False
     out, code = client._collect(args)
     assert code == 0 and out["outcome"] == "OK_PARTIAL", out
     assert Path(out["report"]).read_text(encoding="utf-8") == answer
@@ -94,11 +106,15 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     assert code == 0 and again["report"] == out["report"] and len(sent) == 1
     with ledger._ledger_lock(run) as state:
         assert state["reservations"][did]["state"] == "finished_unrecorded"
+    Path(out["report"]).write_text("不同原文", encoding="utf-8")
+    assert client._collect(args)[0]["outcome"] == "RESULT_LOST"
 
 
 @pytest.mark.parametrize("provider", ["chatgpt-web", "gemini-web"])
-@pytest.mark.parametrize("revoke", [None, "initial", "supplement", "original"])
-@pytest.mark.parametrize("mode", ["guarded", "trust", "native"])
+@pytest.mark.parametrize("mode,revoke", [
+    (mode, case) for mode in ("guarded", "trust", "native")
+    for case in (None, "initial", "supplement", "original")
+] + [("native", "timeout")])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     native = mode == "native"
     if native:

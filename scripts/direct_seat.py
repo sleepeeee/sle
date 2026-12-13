@@ -648,13 +648,18 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
 PLACEHOLDER_MODEL = re.compile(r"unreported|unknown|unidentified|^\s*(n/?a|none|null|tbd|tba|todo|-+|\?+)?\s*$", re.I)
 
 
-def report_findings(text: str, dispatch_id=None, recorded=None, *, start: dict) -> list | None:
-    """Trust 只拒絕空白，None 表示須讀原文，絕不當作零發現。"""
+def report_findings(text: str, dispatch_id=None, recorded=None, *, start: dict, legacy=False) -> list | None:
+    """Trust 新派件只拒絕空白，None 表示須讀原文，絕不當作零發現。"""
     if not text.strip():
         raise SystemExit("回程沒有報告內容")
-    if start.get("governance") == "trust":
-        return None
-    return parse_findings(text, dispatch_id, recorded)
+    if start.get("governance") != "trust":
+        return parse_findings(text, dispatch_id, recorded)
+    if legacy:  # 升級前已在途的結構化請求仍保留當時的阻擋項
+        try:
+            return parse_findings(text, dispatch_id, recorded)
+        except SystemExit:
+            pass
+    return None
 
 
 def parse_findings(text: str, dispatch_id: str | None = None, recorded: dict | None = None) -> list:
@@ -761,7 +766,8 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
     trust = start.get("governance") == "trust"
     if trust:
         artifact.pop("causation_ids")
-        artifact["notes"]["findings_basis"] = "not-parsed"
+        if findings is None:
+            artifact["notes"]["findings_basis"] = "not-parsed"
         artifact.update(governance="trust", task_digest=start["task_digest"],
                         authorization={"status": "requires_review", "observation": authorization,
                                        "basis": "收回原件，另核對完成時許可與適用性"})
@@ -780,10 +786,10 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
         return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
                 "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
     if trust:
-        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=digest, artifact=path)
+        state = "recorded" if findings is not None else "finished_unrecorded"
+        ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state=state, receipt_sha256=digest, artifact=path)
         return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
-                "governance": "trust", "status": "finished_unrecorded",
-                "next": "請讀原文，核對來源、獨立性、完成時許可與實讀範圍，逐項判斷意見。收件不等於通過"}
+                "governance": "trust", "status": state}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -1076,7 +1082,9 @@ def from_host_agent(a) -> dict:
         raise SystemExit(f"報告檔不存在：{a.report}")
     raw_report = a.report.read_bytes()  # 只讀一次：reply_id、完整摘要、findings 與憑據雜湊都從這份位元組來
     report_text = _report_text(raw_report)
-    findings = report_findings(report_text, start=start)
+    legacy = not any(row.get("role") == "context" and row.get("research_prompt") == "native-v1"
+                     for row in getattr(a, "_evidence_snapshots", ()))
+    findings = report_findings(report_text, start=start, legacy=legacy)
     occurred = ledger._ts(a.started)
     completed = datetime.fromtimestamp(a.report.stat().st_mtime, timezone.utc)  # 完成時間取報告檔的實際 mtime，不自填
     if occurred < ledger._ts(start["ts"]) or completed < occurred:
@@ -1348,7 +1356,8 @@ def from_log(a) -> dict:
             raise SystemExit(f"--evidence 不是派發當時送出的版本（路徑不在送出清單或雜湊不符）：{unsent}")
         _drift_inventory(project, a.kind, sent)
     exposed += _exposed_in_text(led, _evidence_text(readable))
-    findings = report_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start)
+    # 新 Trust Web 在 collect 完成收件，from-log 僅承接原結構化派發。
+    findings = report_findings(report_text, a.dispatch_id, reply.get("formal_return"), start=start, legacy=True)
     continued = bool(row.get("continuation")) or str(reviewer.get("independence", "")).startswith("continued")
     cross_review = row.get("phase") == "cross_review"
     _mark_send_uncertain(a.run, a.dispatch_id)  # 所有驗證通過之後才動 authority

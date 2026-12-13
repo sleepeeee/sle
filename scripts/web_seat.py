@@ -283,12 +283,13 @@ def _self_check() -> int:
             pass
 
     calls: list[str] = []
+    read_inputs = gemini_web_seat._input_files
     patched = [(chatgpt_seat, "_prep", lambda a: calls.append("prep") or {}),
                (chatgpt_seat, "cooldown_gate", lambda: calls.append("cool") or None),
                (chatgpt_seat, "_send", lambda a, prep: calls.append("send") or ({"outcome": "SENT"}, 0)),
-               (gemini_web_seat, "_send", lambda a: calls.append("send") or ({"outcome": "SENT"}, 0)),
-               (gemini_web_seat, "_identity", lambda a: calls.append("identity") or {}),
-               (gemini_web_seat, "_input_files", lambda a: calls.append("inputs") or [])]
+               (gemini_web_seat, "_dispatch_with_page_recovery",
+                lambda *a, **kw: calls.append("send") or {"status": "sent", "conv_url": "https://gemini.google.com/app/selfcheck"}),
+               (gemini_web_seat, "_input_files", lambda *a, **kw: calls.append("inputs") or read_inputs(*a, **kw))]
     saved = [(m, n, getattr(m, n)) for m, n, _ in patched]
     env_keys = ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
                 "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION", "SLE_POLICY_SET", "SLE_POLICY_GLOBAL")
@@ -312,8 +313,10 @@ def _self_check() -> int:
             rc, seen, _ = go("chatgpt", "--policy-stage", "review")
             assert rc == 0 and seen == ["prep", "cool", "send"], f"合法入口派發必須走完 adapter 與真實 run_dispatch（正例）：{rc} {seen}"
             os.environ["SLE_POLICY_SET"] = json.dumps({"council": {"dispatch": {"gemini_web": {"review": "split"}}}})
-            rc, seen, out = go("gemini_web", "--policy-stage", "review")
-            assert rc == 0 and seen == ["identity", "inputs", "send"], f"gemini_web 合法入口正例：{rc} {seen} {out[:120]}"
+            evidence = Path(t) / "review.md"
+            evidence.write_text("測試材料", encoding="utf-8")
+            rc, seen, out = go("gemini_web", "--policy-stage", "review", "--dispatch-id", "gemini-0001", "--attach", str(evidence))
+            assert rc == 0 and seen == ["inputs", "send"], f"gemini_web 合法入口正例：{rc} {seen} {out[:120]}"
             os.environ.pop("SLE_POLICY_SET")
             for label, args, kw in (("政策階段與請求階段不符", ("--policy-stage", "ship"), {}),
                                     ("缺 --policy-stage", (), {}),

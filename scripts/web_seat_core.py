@@ -180,6 +180,9 @@ def capture_authorization(state, record, source, completed_at, command=None):
             record["completion_authorization"] = direct_seat._completion_authorization(
                 run.parents[2], ledger.transport_context(run), source, _KIND_OF_COMMAND.get(command, command),
                 ledger._ts(completed_at))
+            if native_research(state):
+                auth = record["completion_authorization"]
+                auth["received_at"] = auth.pop("completed_at", completed_at)  # 只觀察到收件，不能推定網站產生時間
         except (OSError, ValueError, KeyError, TypeError, IndexError, sle_policy.PolicyError):
             record["completion_authorization"] = {"status": "unknown", "basis": "完成時授權無法核對，保留回程原件"}
 
@@ -226,9 +229,10 @@ def research_names(dispatch_id: str) -> dict[str, str] | None:
         source = Path(row["source_path"])
         if not ledger._cas_verify(run, row) or not source.is_absolute() or source.name in ("", ".", ".."):
             raise ValueError("研究材料無法核實")
+        name = re.sub(r"[^\w.() -]", "_", source.name)
         if path in names:
-            continue  # 相同位元組只傳一次，原封包仍保留所有來源
-        name = source.name
+            # 相同位元組只傳一次，保留兩個名稱讓讀者對照。
+            name = names[path] + "、" + name
         while name.casefold() in used:
             name = "另份-" + name
         names[path] = name
@@ -650,6 +654,20 @@ def _reply_original(cwd, did, last, digest):
     if not text.strip() or digest not in (hashlib.sha256(raw).hexdigest(), hashlib.sha256(text.replace("\r\n", "\n").encode()).hexdigest()):
         raise ValueError("回覆原件已變更或空白")
     return path, text
+
+
+def replay_original(cwd, state, final):
+    """只驗原件與當時授權，不重讀網站或重新計席。"""
+    replies = state.get("reply_hashes") or state.get("replies") or []
+    try:
+        reply = replies[-1]
+        digest = final["reply_sha256"]
+        report, _ = _reply_original(cwd, state["request"]["dispatch_id"], reply, digest)
+        return (digest == reply["sha256"] and str(report) == final["report"]
+                and reply["native_conversation"] == state["conv_url"]
+                and reply.get("completion_authorization", {"status": "unknown"}) == final["completion_authorization"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return False
 
 
 def prior_web_reports(cwd, did, receipt, *, required=False):

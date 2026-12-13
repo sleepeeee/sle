@@ -22,15 +22,11 @@ N 取原鎖 `research.min_seats`（1–3，預設 2），既有帳取實際鎖�
 
 用自然語言問研究問題，例如「哪項觀測能排除另一個解釋？現有數據夠嗎？」不要指定欄位、字數、分數、裁決詞或要求回填識別碼。工具保存來源與原件，席位只看問題和必要材料。
 
-確認核准的新任務確實採 Trust 才用 `sle_policy.py lock --cwd <專案根> --run-id <任務識別> --host <codex|claude|agy> --set governance.mode=trust`。`direct_seat.py` 使用 `--cwd <專案根> --run <專案根>/.rsx/run/<本批鎖識別>`。按本關傳 `--profile`、`--stage design|conclusion|close`、`--kind muse|review|drift` 和 `--evidence`。派發用封存前的 `--prompt-file`，`--round` 取原命題的實際輪號。多題用原 `--unit`，證據須能識別命題。改寫、換檔或換輪不重置預算，科學上是否同題由主代理核對。
-
-- CLI 或學校席用 `run`，直接讀原話。
-- 宿主即將派席才做 `preflight`，只把 `reviewer_prompt` 內容交給全新獨立子代理。主代理對照宿主實際派件與回程事件核實發話者、時序和原文，以同一 `--dispatch-id`、實際身分及原報告用 `from-host-agent` 保存對帳。手填模型、檔名或修改時間不能證明來源。多席的 `--seat-index` 各自沿用預檢序號（1 至原訂席數，預設 1），預檢成功即保留送出權，不能換序號補送或據此認定獨立。
-- Web 依 [Council](../../about/references/council.md) 核實分享許可與快照，經 `web-dispatch` 派送，漂移附 `--inventory-file`。用 `web_seat.py <席位> collect --cwd <專案根> --dispatch-id <原編號>` 取得原件路徑，直接讀取。收尾前查 `status` 確認沒有未決操作。
+派席時才查[操作方法](seat-recovery.md#研究派發)。只把問題及能讀取的證據交給獨立席。主持者對照宿主的實際事件辨認原話；若只有收件時間，不能據此推定供應者完成的時間。授權有變且無法核對先後，保留原件，暫不計席。
 
 ## 回程與資格
 
 - 依完成當時的授權、撤銷及資源效期（含 `expires_at`、`fresh_until`）核對來源、模型、獨立對話、原件雜湊、版本與時序。撤權後完成者存原件但不計席，合法完成後撤權不追溯取消。不同版本只沿用未受影響部分，改動處用剩餘預算另審。
 - 同一對話、同一報告、重複派發、非盲審、來源不符、無效或未核實的回覆不得湊席。Trust 依[回程判讀](../../about/references/policy.md#trust-回程判讀)核對實讀與意見。Guarded 依原契約驗證裁決、登記及判定失效。逐項採納或以證據否決，交代補位來源，未解阻擋項不得放行。
 
-中斷或交接才讀[研究席位恢復](seat-recovery.md)。未決或送達不明只查原派發，不重送。
+中斷或交接時查[研究席位恢復](seat-recovery.md#中斷與交接)。未決或送達不明只查原派發，不重送。
