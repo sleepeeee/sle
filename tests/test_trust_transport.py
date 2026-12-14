@@ -63,6 +63,7 @@ def test_three_stages_without_mechanical_qualification(research):
             out = seat.from_host_agent(answer)
             assert out["governance"] == "trust" and out["status"] == "finished_unrecorded"
             assert "next" not in out
+            assert out["dispatch_id"] == did and "勿因格式重派" in out["guidance"]
             artifact = json.loads(Path(out["artifact"]).read_bytes())
             assert artifact["unresolved_blocking_findings"] is None
             assert artifact["notes"]["findings_basis"] == "not-parsed"

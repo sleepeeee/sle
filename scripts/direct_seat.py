@@ -612,6 +612,9 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
     if not ready:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
+    # Research Web uses the enclosing phase. Standalone actions and legacy closure retain their command.
+    policy_stage = (ROUND_PHASE.get(a.stage, command)
+                    if PROFILES[a.profile]["type"] == "web" and a.kind != "muse" else command)
     reservation = None
     anchor["operation"] = _operation(start, a)
     if PROFILES[a.profile]["type"] == "host":
@@ -641,7 +644,7 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
             _void(project, admitted)
             raise
     return {"status": "preflight_pass", "run_id": start["run_id"], "stage": a.stage,
-            "kind": a.kind, "profile": a.profile, "policy_stage": command, "command": command,
+            "kind": a.kind, "profile": a.profile, "policy_stage": policy_stage, "command": command,
             **({"reviewer_prompt": a._reviewer_prompt}
                if start.get("governance") == "trust" and PROFILES[a.profile]["type"] != "web" else {}),
             "evidence_manifest": manifest, "evidence_objects": a._evidence_snapshots,
@@ -681,6 +684,8 @@ def web_dispatch(a, *, probe=None, dispatch=None) -> int:
     for name in ("target_repo", "head_sha", "base_sha", "sle_sha", "mission", "task", "focus", "dispatch_id"):
         if value := getattr(a, name):
             args.append(f"--{name.replace('_', '-')}={value}")
+    if getattr(a, "sle_repo_dir", None):
+        args.append(f"--sle-repo-dir={a.sle_repo_dir.resolve()}")
     # the inventory travels once, as the sealed CAS object preflight already checked (name, digest and bytes from one descriptor)
     sealed = None
     if a.inventory_file:
@@ -728,7 +733,7 @@ _blocking = ledger.blocking_findings
 
 
 def _completion_authorization(project: Path, start: dict, profile_name: str, kind: str, completed: datetime,
-                              *, fallback: bool = False) -> dict:
+                              *, fallback: bool = False, policy_stage: str | None = None) -> dict:
     """在收到回程的現場核對。收件後的觀測只能證明當下，不延長授權。"""
     import sle_policy
     result = {"status": "unknown", "profile": profile_name, "kind": kind, "completed_at": _iso(completed),
@@ -745,7 +750,12 @@ def _completion_authorization(project: Path, start: dict, profile_name: str, kin
         profile = PROFILES[profile_name]
         for policy in (locked["policy"], current["policy"]):
             if profile["type"] in ("web", "cli"):
-                why = sle_policy.dispatch_permission(policy, profile["arm"], "drift_hunt" if kind == "drift" else kind)
+                action = "drift_hunt" if kind == "drift" else kind
+                stage = action if policy_stage is None else policy_stage
+                if policy_stage is not None and action not in sle_policy.COMMANDS_BY_STAGE.get(stage, ()):
+                    return {**result, "basis": "原 Web 階段與動作不符，核對原件"}
+                result["policy_stage"] = stage
+                why = sle_policy.dispatch_permission(policy, profile["arm"], stage)
                 if why:
                     return {**result, "status": "denied", "basis": str(why)}
             elif profile["type"] == "agent" or fallback:
@@ -840,12 +850,16 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
             ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state="finished_unrecorded", receipt_sha256=digest,
                                    artifact=path if trust else None)
         return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
+                "dispatch_id": dispatch_id, "authorization_observation": authorization["status"],
                 "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
     if trust:
         state = "recorded" if findings is not None else "finished_unrecorded"
         ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state=state, receipt_sha256=digest, artifact=path)
         return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
-                "governance": "trust", "status": state}
+                "governance": "trust", "status": state, "dispatch_id": dispatch_id,
+                "stage": a.stage, "kind": a.kind, "round": getattr(a, "round", None),
+                "authorization_observation": authorization["status"],
+                "guidance": "已保存原文。核對完成時授權、來源、獨立性與實讀範圍，依內容判斷。勿因格式重派。"}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -1496,6 +1510,7 @@ def _parser() -> argparse.ArgumentParser:
                 for flag in ("--target-repo", "--head-sha", "--sle-sha", "--mission", "--task", "--focus"):
                     p.add_argument(flag, required=True)
                 p.add_argument("--base-sha")
+                p.add_argument("--sle-repo-dir", type=Path, help="本機契約庫，供支援的 Web adapter 查核推送")
                 p.add_argument("--dispatch-id")
                 p.add_argument("--inventory-file", type=Path)
         else:

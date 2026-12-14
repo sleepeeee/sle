@@ -623,7 +623,9 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
               core.research_prompt(a, evidence) if names is not None else _prompt(identity, a, evidence))
     transport_objects = core.capture_transport(a.dispatch_id, prompt, input_digests, "gemini-web", names=names)
     msg = core.council_dir(cwd) / "web" / f"{a.dispatch_id}.request.md"
-    state = {"request": identity, "input_digests": input_digests, "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
+    state = {"request": identity, "input_digests": input_digests,
+             "sle_repo_dir": str(Path(a.sle_repo_dir).resolve()) if getattr(a, "sle_repo_dir", None) else None,
+             "started": now(), "bridge_cwd": str(Path(a.repo_dir or a.cwd).resolve()),
              "session": os.environ.get("SLE_SESSION_TAG", ""), "policy_sha": os.environ.get("SLE_POLICY_SHA") or None,
              "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
              "research_run": core.current_research_run(), "natural_reply": natural,
@@ -710,7 +712,9 @@ def _verify_evidence(state: dict, response: dict) -> list[str]:
         for ref in finding.get("evidence", []):
             if ref.get("source_type") in ("attachment", "uploaded_attachment"):
                 if (Path(ref["path"].strip()).name, ref["sha256"].strip().lower()) not in sent:
-                    raise SeatError(f"evidence_attachment_unmatched:{ref['path']}")  # 引用了沒送給它的檔，或雜湊不是送出的版本
+                    same_bytes = any(digest == ref["sha256"].strip().lower() for _, digest in sent)
+                    reason = "摘要相符但檔名不同" if same_bytes else "查無此版本"
+                    raise SeatError(f"evidence_attachment_unmatched:{ref['path']} {reason}，請核對原派件及補件")
                 continue
             pair = (ref["repo"].lower(), ref["sha"])
             if pair not in allowed:

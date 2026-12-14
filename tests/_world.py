@@ -109,7 +109,7 @@ class World:
                   "SLE_RESOURCE_OBSERVATION"):
             mp.delenv(k, raising=False)
         mp.setenv("SLE_POLICY_SET", json.dumps({"council": {"dispatch": {"gemini_web": {
-            "review": "split", "drift_hunt": "split", "muse": "split"}}}}))
+            "plan": "split", "ship": "split", "review": "split", "drift_hunt": "split", "muse": "split"}}}}))
         mp.setenv("SLE_WEB_COOLDOWN_DIR", str(tmp / "cool"))
         lk = sle_policy.lock(str(self.cwd), self.run_id)
         self.policy = lk["sha"]

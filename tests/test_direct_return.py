@@ -117,3 +117,18 @@ def test_school_terminal_return(guarded, case):
         assert raw.with_suffix(".md").read_text(encoding="utf-8") == result
         if case != "revoked":
             assert receipt["receipt_sha256"] == ledger._sha(raw)
+
+
+@pytest.mark.parametrize("stage,expected", [("plan", "denied"), ("ship", "ok"), (None, "ok"), ("muse", "unknown")])
+def test_web_phase_revocation_and_legacy_return(guarded, stage, expected):
+    config = guarded.parents[2] / "global.json"
+    doc = json.loads(config.read_text())
+    doc["council"]["dispatch"] = {"chatgpt": {"plan": "off"}}
+    config.write_text(json.dumps(doc))
+    record = {}
+    request = {"command": "drift_hunt"}
+    if stage:
+        request["stage"] = stage
+    web.capture_authorization({"research_run": str(guarded), "request": request},
+                              record, "chatgpt-web", ledger._now(), "drift_hunt")
+    assert record["completion_authorization"]["status"] == expected

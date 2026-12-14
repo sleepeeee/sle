@@ -191,7 +191,7 @@ def capture_authorization(state, record, source, completed_at, command=None, *, 
                 command = state["request"]["command"]
             record["completion_authorization"] = direct_seat._completion_authorization(
                 run.parents[2], ledger.transport_context(run), source, _KIND_OF_COMMAND.get(command, command),
-                ledger._ts(completed_at))
+                ledger._ts(completed_at), policy_stage=state["request"].get("stage"))
             if native_research(state):
                 auth = record["completion_authorization"]
                 auth["received_at"] = auth.pop("completed_at", completed_at)  # 只觀察到收件，不能推定網站產生時間
@@ -1147,6 +1147,15 @@ def authorize_dispatch(a, seat, env=None):
         return f"dispatch authorization could not be verified: {exc}"
 
 
+def sealed_attachments(state: dict) -> list[dict]:
+    """Local transport snapshots only. Never infer delivery or review coverage."""
+    return [{"name": Path(row["display_name"]).name, "sha256": row["sha256"]}
+            for packet in (state, *state.get("supplements", []))
+            for row in packet.get("transport_evidence_objects") or []
+            if row.get("display_name") and row.get("sha256")
+            and not row.get("source_path", "").startswith("transport://")]
+
+
 def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None = None, clock=time.time) -> tuple[list[dict], list[str]]:
     rows = []
     directory = council_dir(cwd) / "web"
@@ -1176,6 +1185,10 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
             if settlement_pending:
                 label = "unsettled"
             rows.append({"dispatch_id": path.stem, "provider": state_owner(state), "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
+                         "stage": state["request"].get("stage"), "round": state["request"].get("round"),
+                         "run_id": state.get("policy_run_id"), "change": state["request"].get("change"),
+                         "reply_count": len(state.get("replies") or []),
+                         "sealed_attachments": sealed_attachments(state),
                          "ack_pending": bool(state.get("ack_pending")), "send_uncertain": state["send_uncertain"], "send_state": send,
                          "replay_available": settlement_pending,
                          "settlement_pending": settlement_pending,

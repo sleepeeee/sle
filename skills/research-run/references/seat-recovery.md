@@ -6,7 +6,7 @@
 
 - CLI 或學校席用 `run`，直接讀原話。宿主預約時已計輪，收回原件不另扣；授權不明先留原話。
 - 宿主即將派席才做 `preflight`，只把 `reviewer_prompt` 內容交給全新獨立子代理。主代理對照宿主實際派件與回程事件核實發話者、時序和原文，以同一 `--dispatch-id`、實際身分及原報告用 `from-host-agent` 保存對帳。手填模型、檔名或修改時間不能證明來源。多席的 `--seat-index` 各自沿用預檢序號（1 至原訂席數，預設 1），預檢成功即保留送出權，不能換序號補送或據此認定獨立。
-- Web 依 [Council](../../about/references/council.md) 核實分享許可與快照，經 `web-dispatch` 派送，漂移附 `--inventory-file`。用 `web_seat.py <席位> collect --cwd <專案根> --dispatch-id <原編號>` 取得原件路徑，直接讀取。收尾前查 `status` 確認沒有未決操作。
+- Web 依 [Council](../../about/references/council.md) 核實分享許可與快照，直接用 `web-dispatch` 一次完成預檢與派送，勿先占用同一編號。設計用 plan，結論與收尾用 ship，發想仍用 muse。漂移附 `--inventory-file`，契約庫另置時帶 `--sle-repo-dir`。用 `web_seat.py <席位> collect --cwd <專案根> --dispatch-id <原編號>` 取得原件路徑，直接讀取。查 `status` 對照原編號、階段、輪次與已收件數。pending 可能已有部分原話，先查原件。送達不明不換號重派，收尾前確認沒有未決操作。
 
 ## 中斷與交接
 

@@ -296,7 +296,8 @@ def _self_check() -> int:
     env_keys = ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
                 "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION", "SLE_POLICY_SET", "SLE_POLICY_GLOBAL")
     saved_env = {k: os.environ.pop(k, None) for k in env_keys}  # 不吃使用者的政策覆寫
-    os.environ["SLE_POLICY_GLOBAL"] = __import__("council_shared").selfcheck_global_policy()
+    fixture_policy = __import__("council_shared").selfcheck_global_policy()
+    os.environ["SLE_POLICY_GLOBAL"] = fixture_policy
     base = ["--target-repo", "o/r", "--head-sha", "a" * 40, "--sle-sha", "b" * 40,
             "--mission", "m", "--task", "t", "--focus", "f"]
     try:
@@ -333,7 +334,7 @@ def _self_check() -> int:
             direct = chatgpt_seat.main(["dispatch", "--cwd", t, "--command", "review", "--stage", "review",
                                         "--dispatch-id", "seat-0002", *base])
             assert not calls, f"自設環境變數的直接呼叫不得觸發任何副作用：{calls}"
-            for k in env_keys:
+            for k in ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST"):
                 os.environ.pop(k, None)
             rc, seen, out = go("gemini_web", "--policy-stage", "review", stage="ship")
             assert rc == 4 and not seen, f"gemini_web 同樣要擋階段不符：{rc} {seen} {out[:120]}"
@@ -393,7 +394,9 @@ def _self_check() -> int:
     finally:
         for m, n, v in saved:
             setattr(m, n, v)
+        Path(fixture_policy).unlink(missing_ok=True)
         for k, v in saved_env.items():
+            os.environ.pop(k, None)
             if v is not None:
                 os.environ[k] = v
     print("web_seat self-check OK")

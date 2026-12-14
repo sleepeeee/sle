@@ -61,6 +61,6 @@ Milestone 結束由使用者喊「milestone X 完成」清空，或由新的 exp
 
 不產 change 儀式檔。依 `${CLAUDE_PLUGIN_ROOT}/skills/about/references/presentation.md` 選表或樹，交出：
 
-- **共享理解摘要**：已解／未解／風險／治理模式與原任務引用／授權（哪些已給、哪些仍要問）；本階段全部 **AI-PROXY** 清單（沒有就寫無）。plan 直接讀這份當輸入。
+- **共享理解摘要**：已解／未解／風險／治理模式與原任務引用／授權（哪些已給、哪些仍要問）；本階段全部 **AI-PROXY**（Trust 可連回原段，無則省略，其他模式無則寫無）。plan 直接讀這份當輸入。
 - **一句話 what**（要做什麼＋選定方案）交給 `/sle:plan`；牽涉研究 claim、benchmark、模型效果、proxy 指標時寫成可偽證形式（「做 X 達 Y，若 Z 則證偽」）。純 plumbing、UI 文案、機械修 bug 不適用。
 - **實際做了什麼**：只列影響結論的部分：未驗證項、降級了什麼、派了哪些角色與回程（含 `fallback`）、寫了哪些卡。

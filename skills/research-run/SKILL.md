@@ -75,4 +75,4 @@ Guarded 與原約指定格式的 Trust Goal 依[固定格式交付](references/f
 
 ## 使用者不在場
 
-自治權限依 Goal 與 [autonomy.md](../about/references/autonomy.md)，不隨治理方式改變。授權內可逆岔路用 `/sle:muse` 詢問雙臂，主代理選方案並記一行 AI-PROXY。都不可用時選保守可逆做法並註明無外部視角，仍遵守全域硬停。觸及硬停不代決，記「需使用者拍板」，只做其餘合法工作。
+自治權限依 Goal 與 [autonomy.md](../about/references/autonomy.md)，不隨治理方式改變。正式必派的發想、審查與漂移檢查照舊。授權內可逆岔路，Trust 由主代理衡量分歧、風險與新資訊能否改變決定，自選是否額外諮詢。Guarded 與舊約仍用 `/sle:muse` 詢問雙臂，都不可用時採保守可逆做法並註明。代決依上文記錄。觸及硬停不代決，記「需使用者拍板」，只做其餘合法工作。

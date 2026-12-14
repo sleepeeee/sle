@@ -2401,6 +2401,18 @@ def self_check():
             receipt_doc = {"schema": "sle-host-action-receipt/v1", "run_id": "r", "action_id": host_action["action_id"],
                            "host": "codex", "capability": "subagent", "tool": host_action["tool"],
                            "status": "available", "observed_at_epoch": time.time()}
+            # The normal CLI records capability immediately. Keep the crash window test below independent.
+            with tempfile.TemporaryDirectory() as isolated:
+                project = Path(isolated)
+                isolated_state = state_path(project, "r")
+                saved_receipt = isolated_state.parent / "receipts" / receipt_file.name
+                saved_receipt.parent.mkdir(parents=True)
+                journal_intent(isolated_state, host_action)
+                saved_receipt.write_text(json.dumps(receipt_doc), encoding="utf-8")
+                with contextlib.redirect_stdout(PolicyOutput()):
+                    assert main(["finish-host-action", "--cwd", isolated, "--run-id", "r",
+                                 "--action-id", host_action["action_id"], "--receipt-file", str(saved_receipt)]) == 0
+                assert sle_policy.read_capability_receipt(project, "r", "codex")["status"] == "available"
             receipt_file.write_text(json.dumps(receipt_doc), encoding="utf-8")
             assert finish_host_action(cwd, "r", host_action["action_id"], receipt_file)["status"] == "RECEIPTED"
             # Crash after host action is receipted but before Policy capability snapshot.
@@ -2625,6 +2637,17 @@ def main(argv=None):
             result = watch(a.cwd, a.target_type, a.target_id, a.deadline, a.timeout, a.run_id)
         elif a.cmd == "finish-host-action":
             result = finish_host_action(a.cwd, a.run_id, a.action_id, a.receipt_file)
+            if result["status"] == "RECEIPTED" and result["result"]["status"] != "failed":
+                # Use the same verified receipt as crash recovery. This does not grant dispatch permission.
+                import sle_policy
+                try:
+                    probe = json.loads(a.receipt_file.read_text(encoding="utf-8"))
+                    cap = sle_policy.write_capability_receipt(a.cwd, a.run_id, probe["host"],
+                                                              probe["capability"], a.receipt_file)
+                    result["capability"] = cap["status"]
+                    result["next"] = "依原鎖重查 dispatch-plan，仍須核對授權及獨立性。"
+                except (OSError, ValueError, KeyError, TypeError, sle_policy.PolicyError) as exc:
+                    result.update(capability="unknown", next=f"保留原收據，核對能力觀測，勿重派。{exc}")
         else:
             plan_doc = json.loads(a.plan_file.read_text(encoding="utf-8"))
             matches = [x for x in plan_doc.get("actions", []) if x.get("action_id") == a.action_id]

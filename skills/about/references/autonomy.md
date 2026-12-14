@@ -19,6 +19,8 @@ explore、plan、ship、research-goal／research-run 遇到「誰能替使用者
 
 ## AI-PROXY 紀錄
 
+Trust 在授權內自行排障、修正可核實的錯誤。真正替人取捨才算 AI-PROXY，在既有筆記用自然語言說明選擇、依據、異議與如何撤回，交接可直接連回原段。下列格式供 Trust 參考，Guarded 與舊約照用。
+
 AI 替使用者決定時，在該階段原本的紀錄處（explore 出口、design 的審查處置、research work log）寫一行，不建新帳本：
 
 `AI-PROXY｜YYYY-MM-DD｜模式｜決定：…｜依據：…｜可逆：是｜異議／被放棄的選項：…`
