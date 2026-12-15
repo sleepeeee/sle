@@ -95,7 +95,7 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 
 1. 先查 `sle_policy.py git-check --cwd <被審專案> --action push --purpose snapshot`，需要提交再查同入口的 `--action commit`。只在授權內執行。`allow:true` 自主處理，`ask_user:true` 依政策取得該次許可，其餘拒絕不得繞過。缺少授權或無法安全隔離就記錄阻礙，保留其他合規工作。
 2. 核對待送差異和未推送歷史，排除秘密、未授權資料與他人工作。有混雜時從已核對的遠端基底以獨立工作樹只帶自有變更。按專案入口明列路徑提交，只普通快轉推送獲准的審查分支。不得強推或借快照發布。
-3. 讀回指定遠端 ref，核對完整 SHA、審查材料及契約版本。遠端前進先處理分歧。派發前再核對有效授權與未決操作。若送達不明，先按原編號對帳，不得換編號、換版本或換席重送。
+3. 讀回指定遠端 ref，核對完整 SHA、審查材料及契約版本。遠端前進先處理分歧。派發前再核對有效授權與未決操作。若送達不明，先按原編號對帳，不得換編號或換版本重送同一席。Trust 研究的選配網頁已回收逾時且無回覆時，依[研究補位](../../research-run/references/seat-recovery.md#選配網頁失敗)補其他合格來源。
 
 **網頁模型與思考程度**。個人檔 `~/.sle/web-models.json` 可按席指定，例如 `{"gemini_web":{"model":"4 Neon","effort":"high"},"chatgpt":{"model":"GPT-6.2 Sol","effort":"medium"}}`。模型填網頁完整名稱，強度支援 `low`、`medium`、`high`。省略席位就沿用網站選項。指定後每次傳送前核對繁中介面，無法選取或核對就不送。選取可能改變日常網頁偏好。ChatGPT 需要支援 `--web-model` 和 `--web-effort` 的 chatgpt-web-consult。網頁顯示只證明選單設定，不能證明後端實際推論模型。
 
@@ -139,11 +139,11 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派。`INVALID` 不自動計席。只有實質缺口且 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
+**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。研究先依[研究補位](../../research-run/references/seat-recovery.md#選配網頁失敗)補足原訂獨立席。一般工程的可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派。`INVALID` 不自動計席。只有實質缺口且 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
 
 接手、壓縮恢復或遇到 `INVALID`／等待異常時，先依[治理與接續](policy.md#治理與接續)核對原件及在途狀態。無機械帳時用下段的 CLI／Web 入口查實際派遣，不建帳補查。Guarded 研究執行唯讀 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <政策鎖 ID> --host <主駕駛>`；多個政策鎖可重複帶 `--policy-run-id`。依 `event_plans`、`actions`、`ledger_gap_plan` 與 `stage_gaps` 接續，不把 `UNKNOWN` 當成無路，也不把只列出的 Policy replan 當成已派出補位。舊版 `--run-id` 僅在 ledger run 與 policy lock ID 相同時相容使用。
 
-等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
+等待與 Web 回收分開走：`wait_council.py --cwd <cwd> --dispatch-id <id> --status-only` 只讀 CLI Council dispatch；Web dispatch 一律用 `sle_recovery.py watch --cwd <cwd> --target-type web --target-id <dispatch_id> --deadline <epoch> --timeout <秒> [--run-id <policy-run-id>]` 做有期限的 status-only 觀察。`--deadline` 填本次監看的未來截止時間，與原派遣期限分開。若回 `COLLECT_DUE`，立即按原編號正常 `collect`。若回 `COLLECT_REQUIRED`，依輸出的 owner action 呼叫該席 `collect --replay`；送達、ack 或 log 對帳不得重新派發同一 dispatch。一般 Web `status` 也只讀 owner 狀態，`unsettled` 且沒有待確認的人類插話時才可 replay；`pending`／`need_evidence` 繼續收集或補證，不算缺席。
 
 確需補位才依原鎖重查 `dispatch-plan`。明確 `--no-subagent-available` 停用本次降級，自述可用不能替代收據。若要求 `HOST_TOOL_PROBE`，由 `sle_recovery.py execute` 保留意圖，宿主依指定工具探測並將同 run、action ID、host、capability、tool、status、`observed_at_epoch` 存入 `recovery/<run-id>/receipts/<action-id>.json`。`finish-host-action` 一併核實能力（效期最多五分鐘），再查原計畫。中斷時先核原收據，必要時用 `capability-observe` 接續。明確 `failed` receipt 最多允許第二次探測；狀態不明的 intent 不重播，兩次均失敗標 probe budget exhausted、維持 UNKNOWN。其他未驗證宿主保留 unknown；required named provider 義務優先。`REPLAN_DISPATCH` 只更新允許的候選與下一步，不代表 replacement 已送出。補位仍要核對當前政策、席位義務、盲審與順序，保留硬停、指定席及重試上限；Guarded 研究另核准入、凍結與帳本。不得把 INVALID 當成功、重派已完成 dispatch，或改寫失敗回覆與帳本。
 

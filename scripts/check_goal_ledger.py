@@ -203,7 +203,7 @@ def _goal_id_for_run(run: Path) -> str | None:
         raise OSError(f"cannot resolve Goal identity from {path}: {exc}") from exc
 
 
-def _ledger_lock_path(run: Path, goal_id: str | None = None) -> Path:
+def _ledger_lock_path(run: Path, goal_id: str | None = None, *, create=True) -> Path:
     """Resolve one Goal lock shared by worktrees and successor batches."""
     repo = next((parent for parent in run.resolve().parents
                  if (parent / ".rsx").is_dir() and (parent / ".git").exists()
@@ -224,7 +224,8 @@ def _ledger_lock_path(run: Path, goal_id: str | None = None) -> Path:
             lock_root = common_dir / "sle-goal-locks"
         except (OSError, ValueError) as exc:
             raise OSError(f"cannot resolve shared Goal lock authority: {exc}") from exc
-    lock_root.mkdir(parents=True, exist_ok=True)
+    if create:
+        lock_root.mkdir(parents=True, exist_ok=True)
     identity = goal_id or _goal_id_for_run(run) or run.name
     lock_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return lock_root / f"{lock_key}.lock"

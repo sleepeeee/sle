@@ -766,7 +766,7 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
     return {**unbound, **bound}
 
 
-def _web_dispatch_failures(cwd, run_id: str | None, commands=None, seat="chatgpt") -> dict:
+def _web_dispatch_failures(cwd, run_id: str | None, commands=None, seat="chatgpt", *, stage=None) -> dict:
     """同 run、同階段命令的網頁席最新結清結果是 UNAVAILABLE（橋接 ready 仍可能登入或額度失敗）才算渠道不可用；
     之後同命令成功就清除。呼叫端放棄、補證用完（INCOMPLETE）、INVALID 與硬煞車都不算；log 讀不到時
     _run_resource_events 已另記硬煞車。
@@ -785,16 +785,21 @@ def _web_dispatch_failures(cwd, run_id: str | None, commands=None, seat="chatgpt
             except ValueError:
                 if i != len(parts) - 1:  # 只容忍還沒寫完的最後一行，與 _run_resource_events 同規則
                     return {}
+    from web_seat_core import WEB_UNAVAILABLE_BEFORE_SEND, original_web_stage
     latest = {}
     for r in rows:
-        # 只有已接觸網頁且證實無法選模型的拒送代表渠道不可用。
+        # Only explicit adapter evidence of channel failure can turn not_sent into fallback.
         if isinstance(r, dict) and r.get("policy_run_id") == run_id and r.get("outcome") \
-                and (r.get("status") != "not_sent" or r.get("reason") == "web_model_unavailable") \
+                and (not stage or not r.get("stage") or r["stage"] == stage) \
+                and (r.get("status") != "not_sent" or r.get("reason") in WEB_UNAVAILABLE_BEFORE_SEND.get(seat, ())) \
                 and r.get("status") != "cross_review_failed" and r.get("phase") != "cross_review" \
                 and (commands is None or r.get("command") in commands):
+            if stage and not r.get("stage") and r.get("dispatch_id") and r.get("arm") == seat:
+                if original_web_stage(Path(project_root(cwd)), r) not in (None, stage):
+                    continue
             latest[r.get("command")] = r
     failed = [r for r in latest.values() if r.get("outcome") == "UNAVAILABLE"]
-    return {seat: {k: failed[-1].get(k) for k in ("outcome", "reason", "ts", "command")}} if failed else {}
+    return {seat: {k: failed[-1].get(k) for k in ("outcome", "reason", "ts", "command", "dispatch_id")}} if failed else {}
 
 
 def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: str | None = None) -> tuple[dict, list[str]]:
@@ -928,7 +933,7 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
         "schema": "sle-resource-observation/v1", "observed_at": observed_at,
         "policy_run_id": run_id, "recent_cli_failures": recent_failures, "hard_pauses": hard_pauses,
         "recent_web_failures": {k: v for seat in WEB_PROVIDERS
-                                for k, v in _web_dispatch_failures(cwd, run_id, COMMANDS_BY_STAGE[stage], seat).items()},
+                                for k, v in _web_dispatch_failures(cwd, run_id, COMMANDS_BY_STAGE[stage], seat, stage=stage).items()},
         "cli": {
             "codex": {**codex, "status": codex_status},
             "gemini": {"status": gemini_status, "pool": "Gemini Models", "remaining": gemini_pool,
@@ -977,7 +982,7 @@ def _cli_degraded(observation: dict | None, host: str) -> list[str]:
 
 def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict | None = None,
                   *, subagent_available: bool | None = None, capability_receipt: dict | None = None,
-                  probe_attempt: int | None = 1) -> dict:
+                  probe_attempt: int | None = 1, live_policy: dict | None = None) -> dict:
     """依政策選席與排程。host 排除同源臂，當前宿主回報子代理工具能力。"""
     if stage not in STAGES:
         raise PolicyError(f"stage 只能是 {STAGES}")
@@ -995,6 +1000,13 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         capability = {**capability, "declared_available": False}
     subagent_status = capability.get("status")
     subagent_available = subagent_status == "available"
+    # Decide conditional Web availability before intersecting the two plans. Disabling
+    # a failed primary must not erase the original reason to activate its backup.
+    current = None
+    if live_policy is not None and live_policy != pol:
+        current = dispatch_plan(live_policy, stage, host, resource_observation,
+                                capability_receipt=capability, subagent_available=capability.get("declared_available"))
+        pol = _planning_policy(pol, live_policy, stage)
     c = pol["council"]
     fallback_reasons = _fallback_trigger(resource_observation, c, stage)
     cli_degraded = _cli_degraded(resource_observation, host)
@@ -1062,6 +1074,12 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             off.append(p)  # 網頁席沒有「允許傳送」就不排進計畫：計畫與實際派發閘門同一個條件
             continue
         if p in WEB_PROVIDERS:
+            if current is not None:
+                if p not in current["web"]:
+                    off.append(p)
+                    continue
+                if mode == "merged" and "review+drift_hunt" not in current["web"][p]["commands"]:
+                    mode = "split"
             if stage == "muse":
                 cmds = ["muse"]
             elif mode == "merged":
@@ -1206,6 +1224,28 @@ def web_observation(policies, cwd, run_id, stage, *, unbound_since=None):
     return live_resource_observation(cwd, run_id, stage, unbound_since=unbound_since,
                                      probe_cli=[a for a in scopes[0][0] if all(a in cli for cli, _ in scopes)],
                                      probe_web=[w for w in scopes[0][1] if all(w in web for _, web in scopes)])
+
+
+def _planning_policy(locked, live, stage):
+    """Narrow permissions without rewriting Web modes or the lock's resource triggers."""
+    effective = copy.deepcopy(locked)
+    council = effective["council"]
+    for key in ("web_transfer", "cli_fallback"):
+        if live["consent"][key] != "allow":
+            effective["consent"][key] = live["consent"][key]
+    backends = live["council"]["fallback"]["custom_backends"]
+    council["fallback"]["custom_backends"] = [x for x in council["fallback"]["custom_backends"] if x in backends]
+    if not live["council"]["conversation"]["continue_within_change"]:
+        council["conversation"]["continue_within_change"] = False
+    for arm in CLI_PROVIDERS:
+        if _dispatch_permission((locked, live), arm, stage):
+            council["dispatch"][arm][stage] = "off"
+    for arm in WEB_PROVIDERS:
+        if arm in _required_web((locked, live), stage):
+            council["seats"][arm]["required"] = True
+        if live["council"]["seats"][arm]["fallback"] == "absent":
+            council["seats"][arm]["fallback"] = "absent"
+    return effective
 
 
 def dispatch_permission(pol: dict, seat: str, stage: str, *, cwd=None, run_id: str | None = None) -> str | None:
@@ -1561,7 +1601,7 @@ def _required_dispatch_pause(policies, stage: str, host: str, observation: dict 
     return None
 
 
-def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, rejected=None, capped=()) -> dict:
+def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, rejected=None, capped=(), web_stage=None) -> dict:
     """研究專用。rows 只含同階段、同種類、同版本的在先登記席；Web 另循原政策。"""
     if host not in ("codex", "claude", "agy") or kind not in ("muse", "review", "drift"):
         raise PolicyError("研究宿主或席位種類錯誤")
@@ -1572,9 +1612,16 @@ def research_order(cwd, run_id, host, kind, rows, required, *, admitted=None, re
     peers = [arm for arm in CLI_PROVIDERS if arm != HOST_SELF_ARM[host]]
     enabled = [arm for arm in peers if all(p["council"]["seats"][arm]["enabled"]
                and p["council"]["dispatch"][arm][stage] != "off" for p in policies)]
-    web = [w for w in _required_web(policies, stage) if not _dispatch_permission(policies, w, stage)]
+    # CLI arms use single commands. A required Web seat may have failed under plan/ship.
+    web_stage = web_stage or stage
+    web = [w for w in _required_web(policies, web_stage) if not _dispatch_permission(policies, w, web_stage)]
     obs = live_resource_observation(cwd, run_id, stage, probe_cli=enabled, probe_web=web)
-    pause = _required_dispatch_pause(policies, stage, host, obs, run_id)
+    web_obs = obs
+    if web and web_stage != stage:
+        web_obs = {**obs, "recent_web_failures": {
+            k: v for w in web for k, v in _web_dispatch_failures(
+                cwd, run_id, COMMANDS_BY_STAGE[web_stage], w, stage=web_stage).items()}}
+    pause = _required_dispatch_pause(policies, web_stage, host, web_obs, run_id)
     if pause or obs.get("hard_pauses"):
         raise PolicyError(pause or "研究派席遇到硬煞車")
     states, failures = {}, {}
@@ -2745,12 +2792,14 @@ def main(argv=None) -> int:
                  "per_layer": vals, "enforced_by": next((v for k, v in ENFORCED.items() if _glob(k, a.key)), "技能照 dispatch-plan／git-check 輸出執行（無程式強制）")}); return 0
         if a.cmd == "dispatch-plan":
             require_dispatch_host(r, a.host)
-            observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else live_resource_observation(a.cwd, a.run_id, a.stage, probe_cli=probe_scope(r["policy"], a.stage)[0], probe_web=probe_scope(r["policy"], a.stage)[1])
+            policies = dispatch_policies(r["policy"], a.cwd, a.run_id)
+            observation = None if os.environ.get("SLE_POLICY_STATIC_RESOURCES") == "1" else web_observation(
+                policies, a.cwd, a.run_id, a.stage)
             cap = read_capability_receipt(a.cwd, a.run_id, a.host or "", a.capability)
             if cap and cap.get("status") == "unknown":
                 cap = None
             probe_attempt = capability_probe_attempt(a.cwd, a.run_id, a.host or "", a.capability)
-            p = dispatch_plan(r["policy"], a.stage, a.host or "", observation,
+            p = dispatch_plan(r["policy"], a.stage, a.host or "", observation, live_policy=policies[-1],
                               subagent_available=a.subagent_available,
                               capability_receipt=cap if a.subagent_available is not False else None,
                               probe_attempt=probe_attempt)
@@ -2760,6 +2809,21 @@ def main(argv=None) -> int:
                 action["policy_digest"] = r["sha"]
                 action.pop("action_id", None)
                 action["action_id"] = hashlib.sha256(json.dumps(action, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if r["locked"] and r["policy"]["governance"]["mode"] == "trust" and p["dispatch_status"] != "PAUSE":
+                import web_seat_core as web
+                root = Path(project_root(a.cwd))
+                for provider, failure in (observation or {}).get("recent_web_failures", {}).items():
+                    did = failure.get("dispatch_id")
+                    if not did:
+                        continue
+                    try:
+                        state = web.read_state(root, did, ValueError, expected_seat=provider)
+                        if state.get("policy_run_id") == a.run_id and state["request"].get("stage") == a.stage:
+                            recovery = web.research_recovery(root, state)
+                            if recovery:
+                                p.setdefault("research_recovery", {})[did] = recovery
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        p.setdefault("research_recovery", {})[did] = {"next": "reconcile_original"}
             p["policy_sha"] = r["sha"]; p["locked"] = r["locked"]
             out(p); return 0
         if a.cmd == "capability-observe":

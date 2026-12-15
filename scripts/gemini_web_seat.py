@@ -137,18 +137,31 @@ async function selectGemini(page, {model, effort}) {
 }
 const researchTurn = __RESEARCH_TURN__;
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
-const fail = (status, error, extra={}) => emit({status, error, ...extra});
+{
+let task, page;
+const fail = (status, error, extra={}) => emit({status, error, taskspace_id:task?.spaceId, page:page?.label, ...extra});
+async function openPage() {
+  page = undefined;
+  try { return await task.newPage(); }
+  catch (e) {
+    // Only this call site proves the dispatch has not touched the editor.
+    const error = String(e?.message || e).slice(0,300);
+    if (p.action !== "dispatch") throw e;
+    fail("error", error, {stage:"pre_input", operation:"new_page",
+      reason:/\bPage budget reached\b/i.test(error) ? "web_page_budget_exhausted" : "page_creation_failed"});
+    process.exit(0);
+  }
+}
 try {
   const entries = await listTaskSpaces();
   let entry = entries.find((x) => x.name === p.taskspace);
-  let task;
   if (!entry && p.create_space) task = await taskSpace(p.taskspace);
   else if (!entry) { fail("error", "taskspace_missing"); process.exit(0); }
   else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
   else task = await taskSpace(entry.id);
   let pages = await task.pages();
   // 並行派發不得導走別人的待收件頁。
-  let page = p.new_page || (entry && p.action === "dispatch") ? await task.newPage() : pages.find((x) => x.label === p.page_label);
+  page = p.new_page || (entry && p.action === "dispatch") ? await openPage() : pages.find((x) => x.label === p.page_label);
   if (p.recover_space) {
     // 僅回到原工作區與頁籤，不能改用第一個分頁或把裸 /app 當作對話。
     if (!page || task.spaceId !== p.recover_space) { fail("pending","original_page_missing"); process.exit(0); }
@@ -156,7 +169,7 @@ try {
     if (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(current)) { fail("pending","waiting_for_url"); process.exit(0); }
     p.conv_url = current;
   }
-  if (!page) page = pages[0] || await task.newPage();
+  if (!page) page = pages[0] || await openPage();
   let url = await page.url();
   if (!url || !url.startsWith("https://gemini.google.com/")) {
     await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
@@ -182,7 +195,7 @@ try {
     // 實測 2026-12-01：分頁 renderer 卡死時 evaluate 逾時，之後每次探測都會挑到它。關掉自己的卡死分頁、換新分頁重試一次。
     if (p.recover_space || !/did not answer|timed out|renderer/i.test(String(e?.message || e))) throw e;
     try { await page.close(); } catch {}
-    page = await task.newPage();
+    page = await openPage();
     await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
     url = await page.url();  // 換頁後以新頁網址為準，後面才會依 conv_url 導回原對話
     probe = await inspect();
@@ -226,6 +239,7 @@ try {
       await page.keyboard.press("Delete");
       await page.keyboard.paste(p.prompt);
     } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }  // 還沒按 Enter：可證明沒送出
+    // No exception after this point can prove non-delivery, even with a familiar message.
     await page.press(box, "Enter");
     // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
     const id = p.native ? {prompt:p.prompt, engineering:p.engineering} : p.supplement_id || p.dispatch_id;
@@ -306,7 +320,10 @@ try {
   }
   fail("error", "unknown_action");
 } catch (e) {
-  fail("error", String(e?.message || e).slice(0,300));
+  let conv_url;
+  try { conv_url = await page?.url(); } catch {}
+  fail("error", String(e?.message || e).slice(0,300), {stage:"unknown", conv_url});
+}
 }
 '''.replace("__RESEARCH_TURN__", _RESEARCH_TURN)
 
@@ -321,7 +338,7 @@ _PAGE_INPUT_FAILED = "page_input_failed"
 
 def _typed(result: dict) -> dict:
     """Annotate a transport result with `stage: pre_input` when it provably happened before any text reached the page."""
-    if result.get("stage") != "pre_input" and (result.get("status") in _PRE_INPUT_STATUS or (
+    if not result.get("stage") and (result.get("status") in _PRE_INPUT_STATUS or (
             result.get("status") == "error" and _PRE_INPUT_ERROR.search(str(result.get("error", ""))))):
         return {**result, "stage": "pre_input"}
     return result
@@ -414,7 +431,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool 
                       page_label="p1", new_page=False, timeout_s=150)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
-        if not (result.get("status") == "error" and result.get("stage") == "pre_input"
+        if not (result.get("status") == "error" and result.get("stage") == "pre_input" and not result.get("operation")
                 and str(result.get("error", "")).startswith(_PAGE_INPUT_FAILED)):
             break
         try:  # the previous page is proven unsent: the next page passes the same pre-send gate as the first claim
@@ -728,18 +745,29 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                                           engineering=not state.get("research_run"))
     if result.get("status") != "sent":
         status = result.get("status", "error")
+        state.update(taskspace_id=result.get("taskspace_id"), page_label=result.get("page"),
+                     conv_url=result.get("conv_url"), failure_stage=result.get("stage"),
+                     failure_operation=result.get("operation"))
         definitely_not_sent = _pre_input(result)
+        capacity = (definitely_not_sent and status == "error" and result.get("operation") == "new_page"
+                    and result.get("reason") == "web_page_budget_exhausted")
         if definitely_not_sent:
             core.settle_research_dispatch(a.dispatch_id, "not_sent")
-            _not_sent(cwd, state, f"{status}:{result.get('error') or ''}")
+            _not_sent(cwd, state, result["reason"] if capacity else f"{status}:{result.get('error') or ''}")
         else:
-            state.update(send_state="uncertain", send_uncertain=True, conv_url=result.get("conv_url"),
-                         taskspace_id=result.get("taskspace_id"), page_label=result.get("page") or "p1")
+            state.update(send_state="uncertain", send_uncertain=True)
             _save(cwd, state)
         if not definitely_not_sent:
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "send_unconfirmed": True,
                     "reason": status, "error": result.get("error"),
-                    "note": "送達未確認；先 collect 對帳，不要重派"}, 0
+                    "send_state": "uncertain", "deadline": state["deadline"],
+                    "note": "送達未確認，按原編號 collect。Trust 研究可加 --until-deadline 等待無法定位的原件。不重派本席，獨立工作繼續。"}, 0
+        if capacity:
+            recovery = core.research_recovery(cwd, state)
+            return {**state["final"], "send_state": "not_sent", "stage": "pre_input",
+                    "operation": "new_page", "taskspace_id": state["taskspace_id"], "error": result["error"],
+                    "operator_hint": recovery.get("operator_hint", "請依原政策重查 dispatch-plan，保留必要席。"),
+                    **({"research_recovery": recovery} if recovery else {})}, 3
         return {"outcome": "HUMAN_INPUT" if status in ("login_required", "human_verification") else "UNAVAILABLE",
                 "dispatch_id": a.dispatch_id, "reason": status, "error": result.get("error"),
                 "handoff_required": status in ("login_required", "human_verification")}, 2 if status in ("login_required", "human_verification") else 3
@@ -870,7 +898,7 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
     if ((state.get("send_state"), state.get("send_uncertain")) not in (("sent", False), ("uncertain", True))
             or state.get("awaiting") != "reply" or state.get("supplement_id") or state.get("supplements")
             or state.get("format_repair") or not (recover or re.fullmatch(conversation, url or ""))):
-        return {**pending, "reason": "unconfirmed_research_turn"}, 0
+        return {**pending, "reason": "unconfirmed_research_turn", "waiting_for_identity": True}, 0
     try:
         replies = state.get("reply_hashes") or []
         if replies:  # 上次已存妥原話，收尾中斷。只重讀同一份原件，不抓網頁新內容。
@@ -895,7 +923,9 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
                 _save(cwd, state)
                 if time.time() > state["deadline"] and result.get("status") in ("ok", "pending") and not text:
                     return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
-                return {**pending, "reason": result.get("error") or "unconfirmed_research_reply"}, 0
+                return {**pending, "reason": result.get("error") or "unconfirmed_research_reply",
+                        "waiting_for_identity": bool(recover and not text and result.get("status") == "pending"
+                                                     and result.get("error") in ("original_page_missing", "waiting_for_url"))}, 0
             digest = _persist_raw_reply(cwd, state, text)
             late = time.time() > state["deadline"]
             state["reply_hashes"][-1]["late"] = late
@@ -938,12 +968,13 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     _not_sent_row(cwd, state)  # 確定未送出的研究派發若缺終態列（寫入前崩潰），在任何 collect／--give-up 路徑冪等補上
     if state.get("finished"):  # 已終結的派發先於 --give-up：不得把已收妥的 COMPLETE 改寫成 INCOMPLETE，也不結清 reservation
         if getattr(a, "replay", False) and state.get("final"):
-            return {**state["final"], "recovered": True}, int(state["finished"].get("code", 0))
+            return core.with_recovery(cwd, state, {**state["final"], "recovered": True}), int(state["finished"].get("code", 0))
         if (state.get("send_state") in ("intent", "sending") and state.get("reply_sha256") and state.get("conv_url")
                 and (state.get("final") or {}).get("outcome") in ("COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID")):
             state["send_state"] = "sent"
             _save(cwd, state)
-        return {**(state.get("final") or {}), "outcome": "DUPLICATE", "reason": "already_finalized"}, 0
+        return core.with_recovery(cwd, state, {**(state.get("final") or {}), "outcome": "DUPLICATE",
+                                               "reason": "already_finalized"}), 0
     if getattr(a, "give_up", False):  # 只終結仍開著的派發（含停在 NEED_EVIDENCE 的當前世代）
         state["finished"] = {"ts": now(), "status": "incomplete", "outcome": "INCOMPLETE", "phase": state["expected_phase"], "code": 3}
         state["final"] = {"outcome": "INCOMPLETE", "dispatch_id": did, "reason": "abandoned_by_caller",
@@ -1167,7 +1198,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
     reply_hash = last_reply.get("sha256") if isinstance(last_reply, dict) else last_reply
     if outcome != "COMPLETE" and (why_pending := _settle_if_attributable(state)):
         result["goal_settlement_pending"] = why_pending
-    if state.get("research_run") and outcome in ("INCOMPLETE", "INVALID", "UNAVAILABLE"):
+    if state.get("research_run") and outcome in ("INCOMPLETE", "INVALID", "UNAVAILABLE") and not (core.native_research(state) and reason == "timeout"):
         result["operator_hint"] = core.ABANDON_HINT
     state["log_pending"] = [core.build_log_row(state, seat=SEAT, source=SOURCE, now=now(), status=status, outcome=outcome,
          reason=reason or None, reply_id=(reply_hash[:16] if reply_hash else None), reply_sha256=reply_hash,
@@ -1175,7 +1206,7 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
          reviewer=_reviewer(state), warnings=warnings or [], **({"format_repaired": True} if format_repaired else {}))]
     _save(cwd, state)
     core.flush_log(cwd, state, SEAT, _save)
-    return result, code
+    return core.with_recovery(cwd, state, result), code
 
 
 def _repair_text(state: dict, fr: dict, fid: str) -> str:
@@ -1399,7 +1430,34 @@ def _new_dispatch_lock(cwd: Path, did: str):
         yield acquired
 
 
-cmd_collect = _with_lock(_collect)
+_collect_locked = _with_lock(_collect)
+
+
+def cmd_collect(a):
+    if not getattr(a, "until_deadline", False):
+        return _collect_locked(a)
+    if any(getattr(a, k, None) for k in ("give_up", "retry", "replay", "ack_human", "confirm_reply", "recovery_action_id")):
+        raise SeatError("--until-deadline 只用於原編號正常收件")
+    cwd = Path(a.cwd)
+    initial = _load(cwd, a.dispatch_id)
+    if not core.native_research(initial):
+        raise SeatError("--until-deadline 只用於 Trust 研究派遣")
+    # Never sleep under the dispatch lock. An interrupted waiter resumes with the original deadline.
+    while True:
+        result, code = _collect_locked(a)
+        if result.get("outcome") != "PENDING" or not result.get("waiting_for_identity"):
+            return result, code
+        state = _load(cwd, a.dispatch_id)
+        if (state.get("finished") or state["deadline"] != initial["deadline"] or state.get("supplements")
+                or state.get("reply_hashes") or state.get("pending_receipt") or not state.get("send_uncertain")):
+            return result, code
+        remaining = state["deadline"] - time.time()
+        if remaining <= 0:
+            return _collect_locked(a)
+        time.sleep(min(60, remaining + 0.05))
+
+
+
 cmd_supplement = _with_lock(_supplement)
 
 
@@ -1453,6 +1511,7 @@ def parser():
     c=sub.add_parser("collect")
     c.add_argument("--cwd",required=True); c.add_argument("--dispatch-id",required=True)
     c.add_argument("--wait-min",type=int,default=1); c.add_argument("--retry",action="store_true")
+    c.add_argument("--until-deadline", action="store_true", help="Trust 無法定位原對話時，持續等待至原期限並正式收件")
     c.add_argument("--confirm-reply", metavar="SHA256", help="Trust 主持者核實回覆後，僅在本機結清送達")
     c.add_argument("--replay",action="store_true"); c.add_argument("--give-up",action="store_true")
     c.add_argument("--recovery-action-id"); c.add_argument("--recovery-action-payload-digest")

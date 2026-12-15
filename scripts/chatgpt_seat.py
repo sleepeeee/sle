@@ -867,7 +867,7 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
     st["log_pending"] = recs
     save_state(cwd, st)
     _flush_log(cwd, st)
-    return make_out(st, resp, fin), code
+    return _web_core.with_recovery(cwd, st, make_out(st, resp, fin)), code
 
 
 # ---------- 讀取冷卻（一份橋接設定＝一個帳號；跨派發、跨專案共用，不放 web/）----------
@@ -1480,7 +1480,7 @@ def _replay(cwd: Path, st: dict) -> tuple[dict, int]:
     out, code = replay(st, cwd)
     st["replay_pending"] = out["outcome"] == "PENDING"
     save_state(cwd, st)
-    return out, code
+    return _web_core.with_recovery(cwd, st, out), code
 
 
 def replay(st: dict, cwd: Path) -> tuple[dict, int]:
@@ -1614,7 +1614,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     elif not fin and (a.replay or (st.get("awaiting") == "format" and not st.get("pending") and not a.give_up)) and st.get("last_need"):
         return dict(st["last_need"], recovered=True), 0  # awaiting=format：修正訊息還沒送，橋接不會有新回覆，直接重述 NEED_FORMAT
     elif fin:
-        return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}, 0
+        return _web_core.with_recovery(cwd, st, {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}), 0
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
         return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="abandoned_by_caller")
     req = st["request"]

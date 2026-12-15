@@ -12,6 +12,15 @@
 
 `finished_unrecorded` 配 `not-parsed` 只表示沒抽取結構化意見。原文與授權齊備時直接閱讀，不補格式、不重派、不自動計席。恢復時從原派遣查報告與封存版，比對現行版本。缺件、版本不符、授權撤銷或時序不明要列明檔名、原件及未決影響。限流無完整報告不計席。
 
+## 選配網頁失敗
+
+Trust 研究分開核對原派遣是否送達、缺少幾個合格獨立席。選配網頁出錯時，繼續其他獨立工作。具名必要席、硬停與撤權依原規則處理。
+
+1. 建立分頁時確認額滿會回 `web_page_budget_exhausted` 和 `not_sent`，直接重查派席計畫。不要關閉其他人的分頁。單憑舊錯誤文字不能推定未送。
+2. `SENT` 伴隨 `send_unconfirmed` 時，立即用原編號收件。Gemini Trust 原對話無法定位時，讓 `web_seat.py gemini_web collect --cwd <專案根> --dispatch-id <原編號> --until-deadline` 與獨立工作並行。它會在原期限正式回收，中斷可沿用同一指令。一般待答繼續正常收件。`status` 的 `collect_due` 或監看的 `COLLECT_DUE` 提醒主持者立即正常收件，讀狀態不會自動結清。
+3. 已回收為 `UNAVAILABLE / timeout` 且沒有回覆時，核對 `status` 或 `dispatch-plan` 的 `research_recovery`。若為 `reconcile_original`，先對帳。若為 `replan_missing_seat`，按原 run、宿主和階段重取 `dispatch-plan`，只補同題、同版、同輪的缺席。先用政策允許的備援 Web。兩個網頁都不可用時依[研究派席順序](research-seats.md#席數與順序)，保留已完成的 CLI 席，按授權由全新獨立宿主子代理補足。計畫只是候選，仍須實際派遣及核對回覆。工作代理或既有回覆不得重複計席。
+4. 原鎖的 `send_uncertain` 繼續禁止原席重送。不同來源補位不需先放棄原件，不退額度、不新增輪次。找回遲到原件時保留異議，不能重複計席。仍有未決操作不可交接或聲稱已結清。缺席只暫停相依決策，不能據此判定整個 Goal 受阻。
+
 ## 中斷與交接
 
 - 恢復沿用原鎖識別及 `--reuse`，舊派發和補件依送出時的契約。先按派發 ID 查原服務與回程。CLI 用 `wait_council.py --status-only`，Web 用原席 `status`／`collect`，必要時查[舊案與異常](../../about/references/council-web-ops.md#舊案與異常)。未決、送達未知或主持權不明時不退額度、不重送、不宣告關閉。修正與接續依[回程判讀](../../about/references/policy.md#trust-回程判讀)。已結清但失效的席位按原政策另派，保留前次操作與剩餘預算。

@@ -46,6 +46,12 @@ def web_model(seat: str) -> dict:
 _DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
 _gateway_dispatch = threading.local()
 
+# Only these proven channel failures (not arbitrary local input errors) activate Web fallback.
+WEB_UNAVAILABLE_BEFORE_SEND = {"gemini_web": frozenset({"web_model_unavailable", "web_page_budget_exhausted"})}
+REPLAN_HINT = ("選配網頁席無回覆，重讀原任務、宿主與階段的 dispatch-plan。保留已完成席，"
+               "只按原輪與現行授權補缺，先用可派備援網頁，再由其他合格 CLI 或全新獨立宿主子代理補足。"
+               "不得替換具名必要席、降低席數或重複計席。")
+
 
 @contextmanager
 def gateway_dispatch_context(research_run: str | None = None, ledger_anchor: dict | None = None, *, natural=False):
@@ -213,6 +219,8 @@ def build_log_row(state: dict, *, seat: str, source: str, now: str, duplicate: i
               "source": source, **fields}
     if request.get("continuation"):
         record.update(continuation=True, prior_dispatch_id=request.get("prior_dispatch_id"))
+    if request.get("stage"):
+        record["stage"] = request["stage"]
     if fields.get("status") != "dispatch_start":
         record.setdefault("finished_at", now)
         read_stats = state.get("read_stats") or {}
@@ -1045,7 +1053,7 @@ def ensure_not_sent_row(cwd: Path, state: dict, seat: str, source: str, now: str
     sent; every later collect re-runs this to repair a crash between the two."""
     if seat == "gemini_web" and reason == "error:web_model_unavailable:model_unavailable":
         reason = "web_model_unavailable"
-    elif not state.get("research_run"):
+    if reason not in WEB_UNAVAILABLE_BEFORE_SEND.get(seat, ()) and not state.get("research_run"):
         return
     event_id = f"{state['request']['dispatch_id']}:not_sent"
     path = council_dir(cwd) / f"log.{seat}.jsonl"
@@ -1240,6 +1248,79 @@ def sealed_attachments(state: dict) -> list[dict]:
     return rows
 
 
+def original_web_stage(cwd, row):
+    """Return None for a legacy log without owner state, empty for contradictory evidence."""
+    did = row.get("dispatch_id")
+    if not isinstance(did, str) or not _DID.fullmatch(did) or not state_path(cwd, did, ValueError).exists():
+        return None
+    try:
+        state = read_state(cwd, did, ValueError, expected_seat=row.get("arm"))
+        req = state["request"]
+        if (row.get("policy_run_id") != state.get("policy_run_id") or row.get("round") != req.get("round")
+                or row.get("command") not in req["command"].split("+")):
+            return ""
+        stage = _request_stage(state)
+        return stage if row.get("stage", stage) == stage else ""
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return ""
+
+
+def with_recovery(cwd, state, output):
+    # Recompute on replay too. Advice must not become a persisted permission.
+    recovery = research_recovery(cwd, state)
+    if not recovery:
+        return output
+    return {**output, "research_recovery": recovery, "operator_hint": recovery["operator_hint"]}
+
+
+def research_recovery(cwd: Path, state: dict) -> dict:
+    """Read an atomic Goal snapshot for advice only. Never claim, refund or release a send here."""
+    final = state.get("final") or {}
+    if not (native_research(state) and state.get("finished") and final.get("outcome") == "UNAVAILABLE"
+            and final.get("reason") in ("timeout", "web_page_budget_exhausted")):
+        return {}
+    import check_goal_ledger as ledger
+    import sle_policy
+    check = {"next": "reconcile_original", "operator_hint": "請先核對原件與共用鎖，不重送本席。"}
+    try:
+        run = Path(state["research_run"]).resolve()
+        if run.parent != cwd.resolve() / ".rsx/run" or run.name != state["policy_run_id"]:
+            return check
+        ctx = ledger.trust_context(run)
+        req = state["request"]
+        stage = _request_stage(state)
+        provider = state_owner(state)
+        authority = json.loads(ledger._ledger_lock_path(run, ctx["task_id"], create=False).with_suffix(".json").read_bytes())
+        row = authority["reservations"][req["dispatch_id"]]
+        op = row["operation"]
+        if (authority["schema"] != "sle-goal-lock-state/v1" or authority["lifecycle"] != "ACTIVE"
+                or authority["owner"] != ctx["task_digest"] or authority["owner_run"] != run.name
+                or row["task_digest"] != ctx["task_digest"] or row["generation"] != authority["generation"]
+                or row["policy_digest"] != ctx["policy_digest"] or row["dispatch_id"] != req["dispatch_id"]
+                or op[0] != ctx["task_id"] or op[3] != _KIND_OF_COMMAND[req["command"]]
+                or op[4] != req["round"] or op[5] != {"gemini_web": "gemini-web", "chatgpt": "chatgpt-web"}[provider]
+                or row.get("receipt_sha256") or row.get("supplements") or row.get("transport_integrity") == "failed"
+                or any(state.get(k) for k in ("replies", "reply_hashes", "reply_file", "reply_sha256", "pending",
+                                              "supplements", "ack_pending", "pending_receipt", "log_pending",
+                                              "transport_integrity_failed", "format_repair", "replay_pending"))):
+            return check
+        unsent = final["reason"] == "web_page_budget_exhausted"
+        if (state["finished"]["status"] != ("not_sent" if unsent else "unavailable")
+                or (not unsent and (state["send_state"], state["send_uncertain"]) not in (("uncertain", True), ("sent", False)))
+                or row["state"] != ("not_sent" if unsent else "send_uncertain")
+                or (unsent and (state["send_state"] != "not_sent" or state["send_uncertain"]))):
+            return check
+        locked = sle_policy.resolve(cwd, run_id=run.name)["policy"]
+        policies = sle_policy.dispatch_policies(locked, cwd, run.name, host=ctx["research_host"])
+        if provider in sle_policy._required_web(policies, stage):
+            return {**check, "next": "required_seat_unavailable", "operator_hint": "具名必要席不可替換。只停相依工作。"}
+        return {"next": "replan_missing_seat", "goal_dispatch_state": row["state"],
+                "run_id": run.name, "host": ctx["research_host"], "stage": stage, "round": req["round"],
+                "operator_hint": REPLAN_HINT + ("" if unsent else "逾時不證明未送，原席禁止重送，不退額度、不代為結清或交接。")}
+    except (OSError, KeyError, IndexError, TypeError, ValueError, AttributeError, sle_policy.PolicyError):
+        return check
+
+
 def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None = None, clock=time.time) -> tuple[list[dict], list[str]]:
     rows = []
     directory = council_dir(cwd) / "web"
@@ -1268,6 +1349,8 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
             settlement_pending = bool(state.get("log_pending") or state.get("ack_pending"))
             if settlement_pending:
                 label = "unsettled"
+            remaining = state["deadline"] - clock()
+            recovery = research_recovery(cwd, state)
             rows.append({"dispatch_id": path.stem, "provider": state_owner(state), "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
                          "stage": state["request"].get("stage"), "round": state["request"].get("round"),
                          "run_id": state.get("policy_run_id"), "change": state["request"].get("change"),
@@ -1280,7 +1363,8 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
                                               "NEED_EVIDENCE" if settlement_pending and state.get("awaiting") == "evidence" else
                                               "NEED_FORMAT" if settlement_pending and state.get("awaiting") == "format" else None),
                          "continues": state.get("continues"), "read_stats": state["read_stats"], "started": state["started"],
-                         "deadline_left_s": round(state["deadline"] - clock())})
+                         "deadline_left_s": round(remaining), "collect_due": label == "pending" and remaining < 0,
+                         **({"research_recovery": recovery} if recovery else {})})
         except Exception as exc:
             rows.append({"dispatch_id": path.stem, "command": "?", "phase": "?", "state": "corrupt",
                          "error": f"{type(exc).__name__}: {exc}"[:120]})

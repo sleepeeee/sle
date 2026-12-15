@@ -390,6 +390,11 @@ def web_status_next(status_doc, dispatch_id, cwd, policy_digest, input_digest, r
         return {"status": "UNKNOWN", "reason": "Web dispatch missing or ambiguous"}
     row = matches[0]
     state = str(row.get("state") or "")
+    if run_id and row.get("run_id") and row["run_id"] != run_id:
+        return {"status": "OWNER_RECONCILIATION_REQUIRED", "reason": "Web dispatch belongs to a different run"}
+    if state == "pending" and row.get("collect_due") is True:
+        return {"status": "COLLECT_DUE", "observed_state": state, "provider": row.get("provider"),
+                "reason": "已到原派遣期限，請以原服務、原編號執行 collect。不得重送或以監看代替回收。"}
     if state in {"pending", "need_evidence", "need_format"}:
         return {"status": "IN_PROGRESS", "observed_state": state, "deadline_left_s": row.get("deadline_left_s")}
     finished = state.startswith("finished:")
@@ -398,6 +403,7 @@ def web_status_next(status_doc, dispatch_id, cwd, policy_digest, input_digest, r
     if finished and not row.get("settlement_pending"):
         terminal = str(row.get("terminal_outcome") or state.partition(":")[2]).upper()
         return {"status": "NO_ACTION", "observed_state": state, "terminal_status": terminal,
+                **({"research_recovery": row["research_recovery"]} if row.get("research_recovery") else {}),
                 "failure_class": classify({"status": terminal})}
     provider = row.get("provider")
     provider_meta = {"chatgpt": ("WEB_COLLECT_REPLAY", "chatgpt_seat", "chatgpt_seat.py"),
@@ -485,6 +491,16 @@ def unresolved_event_actions(cwd: Path, run_id: str, event_id: str, dispatch_id:
     return {"status": "RECONCILIATION_REQUIRED" if pending else "CLEAR", "actions": pending}
 
 
+def _replan_stage(cwd, row):
+    """Recover the Web policy stage (plan/ship may both use command=review)."""
+    seat = row.get("arm")
+    if seat not in ("gemini_web", "chatgpt") or not row.get("dispatch_id"):
+        return str(row.get("command") or row.get("stage") or "").lower()
+    import web_seat_core as web
+    stage = web.original_web_stage(cwd, row)
+    return str(row.get("stage") or row.get("command") or "").lower() if stage is None else stage
+
+
 def plan(cwd: Path, event_id: str, run_id: str | None = None, host: str = "codex"):
     cwd = project_root(Path(cwd).resolve())
     pol, pdig = policy_snapshot(cwd, run_id)
@@ -511,7 +527,7 @@ def plan(cwd: Path, event_id: str, run_id: str | None = None, host: str = "codex
             cmds.append(("READ_GEMINI_WEB_STATUS", "gemini_web_seat", [sys.executable, str(HERE / "gemini_web_seat.py"), "status", "--cwd", str(cwd), "--dispatch-id", str(row["dispatch_id"])], "status is read-only"))
         else:
             cmds.append(("READ_COUNCIL_STATUS", "wait_council", [sys.executable, str(HERE / "wait_council.py"), "--cwd", str(cwd), "--dispatch-id", str(row["dispatch_id"]), "--status-only"], "status-only; does not wait"))
-    stage = str(row.get("command") or row.get("stage") or "").lower()
+    stage = _replan_stage(cwd, row)
     policy_run_id = str(row.get("policy_run_id") or row.get("run_id") or run_id or "")
     reconciliation = unresolved_event_actions(cwd, policy_run_id, event_id, row.get("dispatch_id"))
     replan_blocked = failure in {"REPLACEABLE", "RETRYABLE"} and reconciliation.get("status") != "CLEAR"
@@ -1508,7 +1524,7 @@ def _execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
         if action_obj.get("owner") != "wait_council" or action_obj["target_ids"].get("dispatch_id") != dispatch_id or argv != expected_argv:
             return {"status": "DENIED", "reason": "Council status argv/target mismatch"}
     else:
-        stage = str(source_row.get("command") or source_row.get("stage") or "").lower()
+        stage = _replan_stage(cwd, source_row)
         if stage not in {"plan", "review", "ship", "drift_hunt", "muse"} or action_obj.get("owner") != "sle_policy":
             return {"status": "DENIED", "reason": "Policy replan stage/owner mismatch"}
         expected_argv = [sys.executable, str(expected_script), "dispatch-plan", "--cwd", str(cwd),
@@ -1685,6 +1701,8 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
                 next_step = web_status_next(observed, target_id, cwd, pdig, digest(observed), run_id)
                 if next_step.get("status") == "ACTION_AVAILABLE":
                     result.update(status="COLLECT_REQUIRED", next_action=next_step["action"], actions=[next_step["action"]])
+                elif next_step.get("status") == "COLLECT_DUE":
+                    result.update(next_step)
                 elif next_step.get("status") == "OWNER_RECONCILIATION_REQUIRED":
                     result.update(status="OWNER_RECONCILIATION_REQUIRED", reason=next_step.get("reason"))
                 elif next_step.get("status") == "HUMAN_ACK_REQUIRED":
@@ -1694,6 +1712,8 @@ def watch(cwd: Path, target_type: str, target_id: str, deadline: float, timeout:
                 elif next_step.get("status") == "IN_PROGRESS":
                     result.update(status="IN_PROGRESS", deadline_left_s=next_step.get("deadline_left_s"))
                 elif next_step.get("status") == "NO_ACTION":
+                    if next_step.get("research_recovery"):
+                        result["research_recovery"] = next_step["research_recovery"]
                     terminal = next_step.get("terminal_status")
                     result.update(status=("COMPLETED" if terminal in {"OK", "COMPLETE", "PROCEED"} else
                                           "INVALID" if terminal == "INVALID" else

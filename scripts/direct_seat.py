@@ -486,12 +486,13 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     snapshots = [ledger._cas_capture(run, path, dispatch_id=dispatch_id, parents=parents) for path in paths]
     manifest = {row["source_path"]: row["sha256"] for row in snapshots}
     context = None
+    command = "drift_hunt" if a.kind == "drift" else a.kind
+    web_stage = ROUND_PHASE.get(a.stage, command) if a.kind != "muse" else command
     if getattr(a, "prompt_file", None):
         context = ledger._cas_capture(run, a.prompt_file, dispatch_id=dispatch_id, parents=parents)
         context["role"] = "context"
         if profile["type"] == "web":
-            command = "drift_hunt" if a.kind == "drift" else a.kind
-            context["policy_stage"] = ROUND_PHASE.get(a.stage, command) if a.kind != "muse" else command
+            context["policy_stage"] = web_stage
     if any(not ledger._cas_verify(run, row) for row in (*snapshots, *([context] if context else []))):
         raise SystemExit("派席 CAS 快照在封存後即不一致；未派發")
     _check_initial_input_versions(start, manifest)
@@ -534,6 +535,7 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
             context["research_round"] = round_key
             order = sle_policy.research_order(str(project), start["run_id"], host, a.kind, rows,
                                               start["required_seats"] if trust else ledger._led_seats(led), admitted=admitted,
+                                              web_stage=web_stage,
                                               rejected=research_cli.rejected_returns(run, a.stage, a.kind, manifest, round_key) if capped else {}, capped=capped)
             if order.get("policy_digest") != start["policy_digest"]:
                 raise SystemExit("研究派席與起帳政策不符")
