@@ -4639,8 +4639,21 @@ def _selfcheck_git_read_cache():
 
 
 def _self_check() -> int:
-    with _selfcheck_git_read_cache():
-        return _self_check_body()
+    # 自檢不得吃到使用者全域政策（例如 governance.mode=trust 會讓 Guarded fixture 被拒）；個別情境要的設定自己再覆寫
+    with tempfile.TemporaryDirectory() as td, _selfcheck_git_read_cache():
+        empty = Path(td) / "policy.json"
+        empty.write_text('{"schema_version": 1}', encoding="utf-8")
+        old = {k: os.environ.get(k) for k in ("SLE_POLICY_GLOBAL", "SLE_POLICY_SET")}
+        os.environ["SLE_POLICY_GLOBAL"] = str(empty)
+        os.environ.pop("SLE_POLICY_SET", None)
+        try:
+            return _self_check_body()
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 def _self_check_body() -> int:

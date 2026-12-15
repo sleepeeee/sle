@@ -1198,7 +1198,8 @@ def research_continuity_hint(plan: dict) -> str:
             return ""
         action = "保留派遣限制，查明缺席原因。在原授權內排障並驗證，不能替換具名必要席或越權降級。"
     elif status == "pause-no-eligible-resource":
-        action = "先查明未知來源或可重試的操作，核對送達狀態，修復後用原任務重查派席。"
+        action = ("先查明未知來源或可重試的操作，核對送達狀態，修復後用原任務重查派席。"
+                  "確屬未知的 CLI 不擋全新獨立宿主子代理補缺，研究派席順序要求先派的 CLI 照辦。")
     elif status in ("fallback-only", "subagent-only", "degraded"):
         action = "保留合格回程，依研究派席順序及授權用全新獨立席補缺，不等選配網頁。"
     else:

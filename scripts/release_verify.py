@@ -381,13 +381,25 @@ def length_contract_problems(root: Path, rev: str | None = None) -> list[str]:
             if i < 0:
                 probs.append(f"技能 {name} 找不到「{mark}」，無法定位固定句")
             else:
-                m = re.search(r"```[^\n]*\n(.*?)\r?\n?```", text[i:], re.S)  # 只取 block 內容，不含包圍的 ``` 行
-                if not m:
+                fence = r"^```({})\n(.*?)\n?^```"  # 只取 block 內容，不含包圍的 ``` 行
+                # 有專屬標籤就全檔找（不靠「標記之後、下個 ## 之前」切段，否則區塊內的 ## 行或較早的同名提及會讓超標漏網）；
+                # 沒有才退回舊版：標記所在小節的第一般 block
+                blocks = re.findall(fence.format("goal-template|trust-goal"), text.replace("\r\n", "\n"), re.S | re.M)
+                if not blocks:
+                    tail = re.split(r"(?m)^## ", text[i:].replace("\r\n", "\n"), maxsplit=1)[0]
+                    blocks = re.findall(fence.format("[^\n]*"), tail, re.S | re.M)
+                if not blocks:
                     probs.append(f"技能 {name} 在「{mark}」之後找不到 fenced code block，無法定位固定句")
-                else:
-                    n = utf16_units(m.group(1))
-                    if n > c["fixed_block_max"]:
-                        probs.append(f"技能 {name} 研究專屬固定句 {n} 碼元，超過上限 {c['fixed_block_max']}")
+                # 上限量的是接收者實際貼上的「成品」：goal-template 前兩行是 guarded／trust 首行、只取其一，
+                # 再加第三行起的共用段；其他 block（trust-goal、舊版單段）整段就是一種成品。與 check-goal-format.py 同一計量。
+                for tag, body in blocks:
+                    parts = body.split("\n", 2)
+                    products = ([(f"{tag}／{p.split('。', 1)[0]}", p + "\n" + parts[2]) for p in parts[:2]]
+                                if tag == "goal-template" and len(parts) == 3 else [(tag or "text", body)])
+                    for label, prod in products:
+                        n = utf16_units(prod)
+                        if n > c["fixed_block_max"]:
+                            probs.append(f"技能 {name} 研究專屬固定句（{label}）{n} 碼元，超過上限 {c['fixed_block_max']}")
     return probs
 
 
@@ -771,6 +783,22 @@ def self_check() -> None:
         assert len(p) == 1 and "rigor" in p[0] and "核心" in p[0], f"V11 核心段超標要抓到：{p}"
         p = lc(**{"research-goal": "研究專屬固定句（逐字）\n```text\n" + "x" * (LENGTH_CONTRACTS["research-goal"]["fixed_block_max"] + 1) + "\n```\n"})
         assert len(p) == 1 and "research-goal" in p[0] and "固定句" in p[0], f"V11 固定句超標要抓到：{p}"
+        # V11b 雙模式模板量「各模式成品」：兩個首行合計超標但各自成品合規時不得誤報；任一成品或 trust-goal 超標都要抓到
+        cap = LENGTH_CONTRACTS["research-goal"]["fixed_block_max"]
+        def tpl(g, tr, common, natural="接收者任務：trust。z"):
+            return ("研究專屬固定句（逐字）\n```goal-template\n接收者任務：guarded。" + g + "\n接收者任務：trust。" + tr
+                    + "\n" + common + "\n```\n\n```trust-goal\n" + natural + "\n```\n\n## 下一節\n```text\n" + "q" * (cap + 5) + "\n```\n")
+        half = cap // 2
+        assert lc(**{"research-goal": tpl("g" * 300, "t" * 300, "c" * (cap - 400))}) == [], "V11b 合計超標但各成品合規不得誤報（0.9.786 的 1219 誤報）"
+        p = lc(**{"research-goal": tpl("g" * half, "t", "c" * half)})
+        assert len(p) == 1 and "guarded" in p[0], f"V11b guarded 成品超標要抓到：{p}"
+        p = lc(**{"research-goal": tpl("g", "t", "c", natural="接收者任務：trust。" + "n" * cap)})
+        assert len(p) == 1 and "trust-goal" in p[0], f"V11b trust-goal 成品超標要抓到：{p}"
+        # V11c 核對人構造的兩個漏網：區塊內有 ## 行、較早小節先提到標記並帶小 block
+        p = lc(**{"research-goal": "```trust-goal\nz\n```\n研究專屬固定句（逐字）\n```goal-template\n接收者任務：guarded。g\n接收者任務：trust。t\n## 共用\n" + "c" * cap + "\n```\n"})
+        assert len(p) == 2, f"V11c 區塊內 ## 行不得截斷量測：{p}"
+        p = lc(**{"research-goal": "## 前言\n研究專屬固定句（逐字）見下\n```text\nx\n```\n## 固定句\n研究專屬固定句（逐字）\n```trust-goal\n" + "n" * (cap + 1) + "\n```\n"})
+        assert len(p) == 1 and "trust-goal" in p[0], f"V11c 較早的同名提及不得遮住真正的固定句：{p}"
         p = lc(**{"research-run": "## 別的東西\nx\n"})
         assert len(p) == 1 and "research-run" in p[0] and "關鍵前綴結束標題" in p[0], f"V11 找不到關鍵前綴結束標題要報問題、不得靜默：{p}"
         lc(); (lc_root / "skills/rigor/SKILL.md").unlink()  # 還原合規後再抽掉一個檔，確認只報缺失

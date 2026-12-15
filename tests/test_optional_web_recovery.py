@@ -361,5 +361,7 @@ def test_dispatch_limits_do_not_decide_goal(tmp_path, monkeypatch, mode, case, s
     assert "立即續做已授權的獨立工作" in plan["research_continuity"]
     if case == "quota":
         assert plan["fallback_ladder"][0] == "host-subagent"
+    elif case == "unknown":  # 待探測不是失效：提示要指出宿主子代理可先補缺
+        assert "宿主子代理補缺" in plan["research_continuity"]
     elif status == "PAUSE":
         assert not plan["fallback_ladder"] and not plan["order"]
