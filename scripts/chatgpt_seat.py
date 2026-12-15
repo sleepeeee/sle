@@ -1656,6 +1656,9 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         res, cool = _read_call(st, _read_argv(st, a.wait_min), a.wait_min * 60 + 240)  # 共用同一次預約、不重檢冷卻，但照計 read_stats
     s, rid = res.get("status"), res.get("reply_id")
     late = time.time() > st["deadline"]
+    if s == "pending" and res.get("error") == "target_turn_missing":  # 送件回合已不在目前分支（使用者編輯舊訊息）：回覆不會來，立刻帶原因結束
+        save_state(cwd, st)
+        return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="bridge_target_turn_missing", extra=cool or None)
     if s != "error" and st["read_errors"]:
         st["read_errors"] = 0
     save_state(cwd, st)  # read_stats 每次都要落地
@@ -2810,6 +2813,11 @@ def _self_check() -> int:
             script["read"] = {"status": "handoff", "error": "challenge"}
             out, code = col(did)
             assert out["outcome"] == "UNAVAILABLE" and code == 3 and "bridge_handoff" in out["reason"], out
+            # 3g2 送件回合已不在目前分支 → 帶原因立即結束，不當一般等待
+            did = started()
+            script["read"] = {"status": "pending", "error": "target_turn_missing"}
+            out, code = col(did)
+            assert out["outcome"] == "UNAVAILABLE" and code == 3 and out["reason"] == "bridge_target_turn_missing", out
             # 3h 送不出去（沒有 conv_url）才判不可用
             script["send"] = {"status": "selector_missing", "error": "mention_not_selected"}
             out, code = run("dispatch")
