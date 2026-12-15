@@ -17,7 +17,7 @@
 Trust 研究分開核對原派遣是否送達、缺少幾個合格獨立席。依[研究派席順序](research-seats.md#席數與順序)獨立派發 CLI，保留已完成席。CLI 確實失效時依授權用全新獨立宿主子代理補缺，全部失效也可逐席補足。選配網頁仍在等待或有備援可派，都不延後這些工作。具名必要席、硬停與撤權依原規則處理。
 
 1. 建立分頁時確認額滿會回 `web_page_budget_exhausted` 和 `not_sent`，直接重查派席計畫。不要關閉其他人的分頁。單憑舊錯誤文字不能推定未送。
-2. `SENT` 伴隨 `send_unconfirmed` 時，立即用原編號收件。Gemini Trust 原對話無法定位時，讓 `web_seat.py gemini_web collect --cwd <專案根> --dispatch-id <原編號> --until-deadline` 與獨立工作並行。它會在原期限正式回收，中斷可沿用同一指令；久候時會提前回 `INSPECT`，這時照 [council.md](../../about/references/council.md)「預期外就開瀏覽器看」打開原對話看實況，再依本頁處理，不得重送原席。一般待答繼續正常收件。`status` 的 `collect_due` 或監看的 `COLLECT_DUE` 提醒主持者立即正常收件，讀狀態不會自動結清。
+2. `SENT` 伴隨 `send_unconfirmed` 時，立即用原編號收件。Gemini Trust 原對話無法定位時，讓 `web_seat.py gemini_web collect --cwd <專案根> --dispatch-id <原編號> --until-deadline` 與獨立工作並行。它會在原期限正式回收，中斷可沿用同一指令；久候時會提前回 `INSPECT`，這時照 [council.md](../../about/references/council.md)「預期外就開瀏覽器看」與結果的 `action` 處理（有 `reply_file` 讀存檔原文並修本機結清，否則開原對話看實況），再依本頁處理，不得重送原席。一般待答繼續正常收件。`status` 的 `collect_due` 或監看的 `COLLECT_DUE` 提醒主持者立即正常收件，讀狀態不會自動結清。
 3. 已回收為 `UNAVAILABLE / timeout` 且沒有回覆時，核對 `status` 或 `dispatch-plan` 的 `research_recovery`。若為 `reconcile_original`，先對帳。若為 `replan_missing_seat`，按原 run、宿主和階段重取 `dispatch-plan`，只補同題、同版、同輪的缺席。網頁備援只適用於網頁派遣。獨立席已足額時不為補數重派。計畫只是候選，仍須實際派遣及核對回覆。工作代理或既有回覆不得重複計席。
 4. 原鎖的 `send_uncertain` 繼續禁止原席重送。不同來源補位不需先放棄原件，不退額度、不新增輪次。找回遲到原件時保留異議，不能重複計席。仍有未決操作不可交接或聲稱已結清。缺席只暫停相依決策，不能據此判定整個 Goal 受阻。
 

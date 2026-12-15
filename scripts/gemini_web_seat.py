@@ -1028,18 +1028,19 @@ INSPECT_AFTER_MIN = 20
 INSPECT_ACTION = ("用瀏覽器打開 conv_url（沒有就到 taskspace_id／page 找原頁）看實況：還在寫就稍後再 collect；"
                   "已寫完就讀頁面內容並判斷（收件程式沒存檔的原文：工程只當參考並標明親讀與網址，研究不得計席）；"
                   "額度或錯誤頁照網頁席自行找路原則。送達不明時不得重送原席。")
+INSPECT_SAVED_ACTION = ("原文已存成 reply_file，但本機結清失敗（見 reason）：讀 reply_file 原文自行判斷，並修本機問題後再 collect；"
+                        "不要重送原席，也不必開網頁。")
 CHECK_BEFORE_USE = ("採用前先開 conv_url 看原對話：送達曾未確認就核對這是不是本派發的題目；"
                     "多輪就把使用者插話與後續回覆一起納入；核對不了就只當參考。")
 
 
 def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
-    """原生收件。久候仍未收下時把 PENDING 換成 INSPECT（exit 3），叫主代理開瀏覽器看。
+    """原生收件。久候仍未收下時把 PENDING 換成 INSPECT（exit 3）：原文已存檔就叫主代理讀檔修本機，否則開瀏覽器看。
 
     design D3（gemini-web-collect-by-url）：只看時間、節流，不改帳本、不終結派發；原 reason 保留。
     """
     result, code = _collect_native(cwd, state, wait_s)
-    # 原文已存檔、只是本機結清失敗（reply_file 有值）時不叫人去看網頁，照原 PENDING 回報（Gemini ship r1 Major-3）。
-    if result.get("outcome") != "PENDING" or result.get("reply_file") or not state.get("started") or not state.get("deadline"):
+    if result.get("outcome") != "PENDING" or not state.get("started") or not state.get("deadline"):
         return result, code
     now_s, started = time.time(), datetime.fromisoformat(state["started"]).timestamp()
     gap = min(INSPECT_AFTER_MIN * 60, max(300.0, (state["deadline"] - started) / 2))  # 期限一半，最少 5 分鐘、最多 20 分鐘
@@ -1051,7 +1052,9 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
     return {**result, "outcome": "INSPECT",
             "conv_url": url if re.fullmatch(r"https://gemini\.google\.com/app/[a-zA-Z0-9_-]{6,}", url or "") else None,
             "taskspace_id": state.get("taskspace_id"), "page": state.get("page_label"),
-            "elapsed_min": round((now_s - started) / 60, 1), "action": INSPECT_ACTION}, 3
+            "elapsed_min": round((now_s - started) / 60, 1),
+            # 原文已存檔、只是本機結清失敗：不叫人看網頁，叫人讀存檔原文並修本機問題（Gemini ship r1 Major-3、r2 Major-2）。
+            "action": INSPECT_SAVED_ACTION if result.get("reply_file") else INSPECT_ACTION}, 3
 
 
 def _collect_native(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
@@ -1090,11 +1093,12 @@ def _collect_native(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             if (not re.fullmatch(conversation, url or "") or result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
                     or not isinstance(text, str) or not text.strip()):
                 _save(cwd, state)
-                if result.get("status") in ("login_required", "human_verification"):  # 交給使用者，不偽裝成還在等（派發端同規則）
-                    return {"outcome": "HUMAN_INPUT", "dispatch_id": did, "reason": result["status"], "conv_url": url,
-                            "taskspace_id": result.get("taskspace_id") or state.get("taskspace_id"), "page": result.get("page") or state.get("page_label")}, 2
                 if time.time() > state["deadline"] and not text:  # 過期限仍讀不到（含橋接錯誤）就終結，不讓派發與分頁永遠佔著
                     return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
+                if result.get("status") in ("login_required", "human_verification"):  # 交給使用者，不偽裝成還在等（派發端同規則）
+                    return {"outcome": "HUMAN_INPUT", "dispatch_id": did, "reason": result["status"],
+                            "conv_url": url if re.fullmatch(conversation, url or "") else None,
+                            "taskspace_id": result.get("taskspace_id") or state.get("taskspace_id"), "page": result.get("page") or state.get("page_label")}, 2
                 return {**pending, "reason": result.get("error") or "unconfirmed_research_reply",
                         "waiting_for_identity": bool(recover and not text and result.get("status") == "pending"
                                                      and result.get("error") in ("original_page_missing", "waiting_for_url"))}, 0
@@ -1711,7 +1715,7 @@ def parser():
     c=sub.add_parser("collect")
     c.add_argument("--cwd",required=True); c.add_argument("--dispatch-id",required=True)
     c.add_argument("--wait-min",type=int,default=1); c.add_argument("--retry",action="store_true")
-    c.add_argument("--until-deadline", action="store_true", help="Trust 無法定位原對話時，持續等待至原期限並正式收件；久候回 INSPECT 時提前返回，照 council.md 網頁席位段開瀏覽器看")
+    c.add_argument("--until-deadline", action="store_true", help="Trust 無法定位原對話時，持續等待至原期限並正式收件；久候回 INSPECT 時提前返回，照結果的 action 處理（見 council.md 網頁席位段）")
     c.add_argument("--confirm-reply", metavar="SHA256", help="Trust 主持者核實回覆後，僅在本機結清送達")
     c.add_argument("--replay",action="store_true"); c.add_argument("--give-up",action="store_true")
     c.add_argument("--recovery-action-id"); c.add_argument("--recovery-action-payload-digest")
@@ -2228,8 +2232,15 @@ def _self_check():
                 out = gcol(de)[0]
                 assert out["outcome"] == "INSPECT" and out["reason"] == "bridge boom", "期限 10 分鐘時 5 分鐘就提醒，原 reason 保留"
                 read.return_value = {"status": "human_verification", "taskspace_id": 9, "page": "p3"}
+                restart(de, 25, deadline=time.time() + 60 * 60, last_inspect_at=None)
                 out, code = gcol(de)
-                assert out["outcome"] == "HUMAN_INPUT" and code == 2 and out["reason"] == "human_verification", "收件遇真人驗證交使用者，不轉 INSPECT"
+                assert (out["outcome"] == "HUMAN_INPUT" and code == 2 and out["reason"] == "human_verification" and out["page"] == "p3"
+                        and out["taskspace_id"] == 9 and out["conv_url"] == st["conv_url"]), "門檻後收件遇真人驗證仍交使用者，不轉 INSPECT"
+                read.return_value = {"status": "pending"}
+                restart(de, 4.5, deadline=time.time() + 3.5 * 60, last_inspect_at=None)
+                assert gcol(de)[0]["outcome"] == "PENDING", "期限 8 分鐘時一半是 4 分鐘，但最少 5 分鐘才提醒"
+                restart(de, 5.5, deadline=time.time() + 2.5 * 60, last_inspect_at=None)
+                assert gcol(de)[0]["outcome"] == "INSPECT", "滿 5 分鐘提醒"
                 read.return_value = {**ereply, "questions": 2, "replies": 2}
                 out = gcol(de)[0]
                 assert out["outcome"] == "OK_PARTIAL" and out["notes"] == {"extra_turns": {"questions": 2, "replies": 2}} and out["check_before_use"], out
@@ -2246,13 +2257,22 @@ def _self_check():
                 restart(dr, 30, deadline=time.time() + 60 * 60)
                 read.return_value = {**ereply, "conv_url": str_["conv_url"]}
                 with patch.object(core, "receive_original", side_effect=ValueError("本機結清失敗")):
-                    out = gcol(dr)[0]
-                assert out["outcome"] == "PENDING" and out["reply_file"], "原文已存檔只是結清失敗，不轉 INSPECT"
-                d1, st1 = eng("gemini-eng-natural-02", send_state="sent", send_uncertain=False)
+                    out, code = gcol(dr)
+                assert out["outcome"] == "INSPECT" and code == 3 and out["reply_file"] and out["action"].startswith("原文已存成 reply_file"), \
+                    "原文已存檔、結清失敗：門檻後也提醒，但叫人讀存檔原文而不是看網頁"
+                # 附註落盤後中斷（本機結清失敗），隔次重收仍帶回附註
+                dk, stk = eng("gemini-eng-natural-06", send_state="sent", send_uncertain=False, conv_url="https://gemini.google.com/app/selfcheck06")
+                read.return_value = {**ereply, "conv_url": stk["conv_url"], "questions": 3, "replies": 2}
+                with patch.object(core, "receive_original", side_effect=ValueError("中斷")):
+                    gcol(dk)
+                read.return_value = {"status": "pending"}
+                out = gcol(dk)[0]
+                assert out["outcome"] == "OK_PARTIAL" and out["notes"] == {"extra_turns": {"questions": 3, "replies": 2}} and out["check_before_use"], out
+                d1, st1 = eng("gemini-eng-natural-02", send_state="sent", send_uncertain=False, conv_url="https://gemini.google.com/app/selfcheck02")
                 read.return_value = {**ereply, "conv_url": st1["conv_url"], "questions": 1, "replies": 1}
                 out = gcol(d1)[0]
                 assert out["outcome"] == "OK_PARTIAL" and "notes" not in out and "check_before_use" not in out, out
-                d2, st2 = eng("gemini-eng-natural-03", send_state="uncertain", send_uncertain=True)
+                d2, st2 = eng("gemini-eng-natural-03", send_state="uncertain", send_uncertain=True, conv_url="https://gemini.google.com/app/selfcheck03")
                 read.return_value = {**ereply, "conv_url": st2["conv_url"], "questions": 1, "replies": 1}
                 out = gcol(d2)[0]
                 assert out["outcome"] == "OK_PARTIAL" and out["notes"] == {"send_uncertain": True}, out
