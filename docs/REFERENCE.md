@@ -48,7 +48,7 @@ directory-source plugin 會把內容複製到各宿主 cache，且以 manifest �
 ## 前置（選配）
 
 - **向量索引引擎**（寫卡時不自動觸發；`/sle:ship` 第 7 步兜底或手動執行 `hooks/_run_index.py`）：
-  不裝一切照常——知識仍可 grep，ship 收尾略過 `rsx_ref` 那段、不卡收尾；專案有 `scripts/rag_profiles.py` 契約時文獻索引仍會跑。要開語意搜尋，
+  不裝一切照常——知識仍可 grep，ship 收尾略過 `rsx_ref` 那段、不卡收尾；專案有 `.rsx/literature/` 與 `scripts/rag_profiles.py` 契約時文獻索引仍會跑。要開語意搜尋，
   推薦裝法：PATH 上放一支 `mcall`（或設 `RSX_MCALL_PATH` env 指到它），底層需要
   Python venv + `sentence-transformers` + `chromadb` + `BAAI/bge-m3` 權重（約 2GB）。
   引擎本身尚未打包成獨立 repo，這段先寫需求綱要，

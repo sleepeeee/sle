@@ -119,6 +119,7 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
     return {"index": index, "assets": assets, "decisions": decisions}
 
 
+_KEYLIKE_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/=_-]{32,}|-----BEGIN ")  # 32 個以上連續的英數符號且含數字
 _SENSITIVE_RE = re.compile(r"(secret|credential|token|passw|\.env$|\.env\.|\.pem$|\.key$|id_rsa)", re.IGNORECASE)
 
 
@@ -313,12 +314,12 @@ def _doc_title(p: Path, root: Path | None = None) -> str:
         docs = _dir_docs(p, root) if root else []
         # 集合的標題先信入口；沒有入口就借第一份並標明是幾份的合集，內容詞還在、也看得出不是單篇。
         entry = ("readme.md", "index.md", "index.html")
+        if root and docs and p.name == "_handoff" and p.parent.name == "reports" and _real(p.parent.parent) == _real(root):
+            return "交接資料（各項見下方逐列）"  # 逐項另列（見 _sources），這一列不借任何一份的題名
         for f in sorted(docs, key=lambda f: f.name.lower() not in entry):  # 穩定排序：入口在前，其餘照原順序
             if title := _doc_title(f):
                 if f.name.lower() in entry:
                     return title
-                if p.name.casefold() == "_handoff":  # 交接目錄逐項另列（見 _sources），這一列不借任何一份的題名
-                    return "交接資料（各項見下方逐列）"
                 return title if len(docs) == 1 else f"{title}（等 {len(docs)} 份）"
         return ""
     if p.suffix == ".md":
@@ -327,7 +328,8 @@ def _doc_title(p: Path, root: Path | None = None) -> str:
         m = re.search(r"<title>(.*?)</title>", _text(p, 20_000), re.S | re.I)
     else:
         return ""
-    return re.sub(r"\s+", " ", m.group(1)).strip().replace("|", "／")[:110] if m else ""
+    title = re.sub(r"\s+", " ", m.group(1)).strip().replace("|", "／")[:110] if m else ""
+    return "" if _KEYLIKE_RE.search(title) else title  # 標題會寫進目錄：像金鑰的長串不抄，列退回檔名
 
 
 def _read_entry(root: Path, kind: str, p: Path) -> dict:
@@ -363,7 +365,7 @@ def _markers(entries: list[dict]) -> dict[str, str]:
     for e in cards:
         paths.setdefault(norm_id(e["id"]), set()).add(e["rel"])
     duplicate = {key for key, rels in paths.items() if key and len(rels) > 1}
-    uncertain: set[str] = set()
+    uncertain: dict[str, dict[str, str]] = {}
     sup: dict[str, dict[str, str]] = {}
 
     own: dict[str, dict[str, str]] = {}
@@ -373,7 +375,7 @@ def _markers(entries: list[dict]) -> dict[str, str]:
         if rel and src in duplicate:  # 本檔自己寫的 superseded_by 只屬於這個路徑，不靠 ID 傳給同號的另一份
             own.setdefault(rel, {})[dst] = new
         elif src in duplicate:  # 別張卡的 supersedes 指到同號，分不出是哪一份：只標被指的那端待核
-            uncertain.add(src)
+            uncertain.setdefault(src, {})[dst] = new
         else:
             sup.setdefault(src, {})[dst] = new
 
@@ -401,7 +403,7 @@ def _markers(entries: list[dict]) -> dict[str, str]:
         if k in duplicate:
             parts.append("[同號，核對路徑]")
         if k in uncertain:
-            parts.append("[取代關係待核]")
+            parts.append("[取代關係待核：" + "、".join(uncertain[k][x] for x in sorted(uncertain[k])) + " 宣稱取代此號]")
         if e["err"] or k in cyc:
             parts.append("[狀態解析失敗]")
         else:
@@ -1030,8 +1032,14 @@ def _self_check_discovery(r: Path, t) -> None:
       and "`_handoff` · 舊題" not in a and "第一篇（等 2 份）" in a)
     put("reports/_handoff/README.md", "# 當期入口\n")
     put("reports/papers/index.html", "<title>合輯</title>")
-    t("新增入口後增量更新，README 和 index 優先", ensure(r) == "built" and
-      all(s in (r / OUT["assets"]).read_text(encoding="utf-8") for s in ("當期入口", "合輯")))
+    put("reports/_handoff/key.md", "# sk-live-0123456789abcdef0123456789abcdef0123\n")
+    put("docs/_handoff/x.md", "# 別處的同名資料夾\n")
+    put("docs/_handoff/y.md", "# 第二份\n")
+    a2 = (r / OUT["assets"]).read_text(encoding="utf-8") if ensure(r) == "built" else ""
+    t("新增入口後增量更新；交接目錄有入口也不借題名，入口在逐項清單", "`_handoff` · 交接資料（各項見下方逐列） → `reports/_handoff/`" in a2
+      and "`README.md` · 當期入口" in a2 and "合輯" in a2)
+    t("像金鑰的標題不抄進目錄；別處同名資料夾不套交接特例", "sk-live" not in a2 and "`key.md` · key →" in a2
+      and "別處的同名資料夾（等 2 份）" in a2)
     hits = query(r, "查EXP7", k=2)
     t("同號保留兩個路徑，截成一列仍警示", len(hits) == 2 and len(set(hits)) == 2
       and all("[同號" in row for row in hits) and query(r, "EXP-7", k=1) == hits[:1])
@@ -1039,7 +1047,7 @@ def _self_check_discovery(r: Path, t) -> None:
     b_row = next(row for row in hits if "experiments/b/" in row)
     t("同號時自己宣告的取代留在自己的路徑，不傳給另一份", "[已被 F8 取代]" in a_row and "[已被" not in b_row
       and "[部分更正]" in b_row and "[部分更正]" not in a_row)
-    t("別張卡指向同號只標被指端待核，指向同號的新卡不被誤標", all("[取代關係待核]" in row for row in hits)
+    t("別張卡指向同號只標被指端待核，指向同號的新卡不被誤標", all("[取代關係待核：F8 宣稱取代此號]" in row for row in hits)
       and "[已被 EXP-7 取代]" in query(r, "F9", k=1)[0] and "待核" not in query(r, "F9", k=1)[0]
       and "待核" not in query(r, "F8", k=1)[0])
     named = query(r, "看deriv-window的原文", k=1)
