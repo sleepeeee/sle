@@ -1,0 +1,1 @@
+bypass=只把 hook 逾時秒數 5 改 30，無邏輯變更; base=3b3c4c2eeb8969c69f6db47b05a392c5bd8c2fa8; source=hook-timeout-30
