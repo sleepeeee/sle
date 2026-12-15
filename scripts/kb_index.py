@@ -7,6 +7,7 @@
     python kb_index.py build  --force                     # 無視快取全量重建
     python kb_index.py check  [--root <專案根>]          # 目錄過時 exit 1（不寫檔）
     python kb_index.py query  "<文字>" [--catalog index|assets|decisions] [-k 5]
+                                                          # 連其他分支已提交、本工作樹沒有的卡一起比對，末行說明查詢範圍
     python kb_index.py --self-check
 
 設計（change sle-native-knowledge-index）：
@@ -338,13 +339,15 @@ def _read_entry(root: Path, kind: str, p: Path) -> dict:
         return {"rel": rel, "name": p.name, "desc": _first_doc_line(p)}
     if kind == "doc":
         return {"rel": rel + ("/" if p.is_dir() else ""), "name": p.name, "desc": _doc_title(p, root) or p.stem}
-    text = _text(p)
+    return _card_entry(rel, p.parent.name if p.name == "README.md" else p.stem, _text(p))
+
+
+def _card_entry(rel: str, fallback: str, text: str) -> dict:
     fm, err = parse_frontmatter(text)
     title = fm.get("title") if isinstance(fm.get("title"), str) else ""
     if not title:
         h1 = _H1_RE.search(_FM_RE.sub("", text, count=1))
         title = h1.group(1).strip() if h1 else ""
-    fallback = p.parent.name if p.name == "README.md" else p.stem
     date = next((fm[k] for k in ("date", "date_updated", "date_created", "created", "year", "last_updated")
                  if isinstance(fm.get(k), str) and fm.get(k)), "")
     tags = fm.get("tags", "")
@@ -743,7 +746,137 @@ def _rows(root: Path, catalog: str) -> list[str]:
     p = root / OUT[catalog]
     if not inside(root, p) or not p.is_file() or not _owned(p):
         return []  # 根外連結或非 SLE 管理的同名檔（舊 writer、手寫）不進自動檢索
-    return [l for l in _text(p, 5_000_000).splitlines() if l.startswith("- ")]
+    rows = [l for l in _text(p, 5_000_000).splitlines() if l.startswith("- ")]
+    if catalog in ("index", "decisions"):
+        local = {norm_id(_row_id(r)) for r in rows}
+        for e in elsewhere(root)["rows"].get(catalog, []):
+            clash = "；本工作樹有同號不同檔" if e["new"] and norm_id(e["id"]) in local else ""
+            rows.append(f"{e['row']} 〔他處未整合：{e['ref']}@{e['sha']}，{'新卡' if e['new'] else '同路徑內容不同'}{clash}；"
+                        f"讀 `git show {e['sha']}:./{e['rel']}`，併入前不是本工作樹的結論〕")
+    return rows
+
+
+# ---------- 其他分支已提交、本工作樹沒有的卡 ----------
+# 只讀同一個 git 倉庫已提交的物件：不 fetch、不進其他工作樹的資料夾、看不到未提交與被忽略的內容。
+# 沒有常駐程序或另一份帳：結果快取以「HEAD＋未併入的 ref 尖端」為鍵，ref 沒動就不重掃。
+
+MAX_REFS = 40  # shortcut: 只掃最近提交的 40 個未併入 ref，其餘在查詢範圍那行標「沒掃」；分支更多且舊分支仍重要時再調
+_EMPTY = {"head": "", "refs": 0, "cut": 0, "shallow": False, "rows": {}}
+
+
+def _git(root: Path, *args: str, timeout: int = 20) -> str | None:
+    try:
+        r = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(root), *args], capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def elsewhere(root: Path | str) -> dict:
+    """其他分支／遠端追蹤分支／分離頭工作樹已提交、HEAD 沒有的卡。
+    回 {"head","refs","cut","shallow","rows":{catalog:[{row,id,rel,ref,sha,new}]}}。
+    git 不可用、不是 git 專案、或專案在 `.rsx/sle.lock` 設 `kb_elsewhere: off`（或環境變數 SLE_KB_ELSEWHERE=0）時回空。"""
+    root = Path(root)
+    if os.environ.get("SLE_KB_ELSEWHERE") == "0" or _lock_keys(root).get("kb_elsewhere", "").lower() in ("off", "false", "0", "no"):
+        return _EMPTY
+    if not _in_git(root) or not (head := (_git(root, "rev-parse", "HEAD", timeout=10) or "").strip()):
+        return _EMPTY
+    listed = _git(root, "for-each-ref", "--no-merged", "HEAD", "--sort=-committerdate", "--format=%(objectname) %(refname)",
+                  "refs/heads", "refs/remotes")
+    if listed is None:
+        return _EMPTY
+    refs: dict[str, str] = {}  # sha -> 顯示名（最近提交在前；同一提交本地分支優先於遠端追蹤）
+    for line in listed.splitlines():
+        sha, _, name = line.partition(" ")
+        if name and not name.endswith("/HEAD") and (sha not in refs or name.startswith("refs/heads/")):
+            refs[sha] = name.replace("refs/heads/", "").replace("refs/remotes/", "")
+    for blk in (_git(root, "worktree", "list", "--porcelain") or "").replace("\r", "").split("\n\n"):  # 分離頭的工作樹不在任何分支上
+        f = dict(x.partition(" ")[::2] for x in blk.splitlines())
+        if "detached" in f and f.get("HEAD") and f["HEAD"] != head and f["HEAD"] not in refs:
+            if _git(root, "merge-base", "--is-ancestor", f["HEAD"], "HEAD", timeout=10) is None:
+                refs[f["HEAD"]] = "分離頭工作樹"
+    src = {c: secs for c, secs in _sources(root).items() if c != "assets"}
+    key = hashlib.sha1(json.dumps([KB_FORMAT, head, list(refs.items()), sorted(str(v) for v in src.values())]).encode()).hexdigest()
+    cache = root / RUN / "elsewhere.json"
+    try:
+        if inside(root, cache) and (got := json.loads(cache.read_text(encoding="utf-8"))).get("key") == key:
+            return got
+    except (OSError, ValueError):
+        pass
+    scan = list(refs)[:MAX_REFS]
+    out = {"key": key, "head": head[:8], "refs": len(refs), "cut": len(refs) - len(scan), "rows": {},
+           "shallow": (_git(root, "rev-parse", "--is-shallow-repository", timeout=10) or "").strip() == "true"}
+    globs = [(c, kind, g) for c, secs in src.items() for _t, gs, kind in secs for g in gs]
+    log = _git(root, "log", "--no-renames", "--diff-filter=AM", "--name-only", "--relative", "--source", "--format=@@%S",
+               *scan, "--not", "HEAD", "--", *[f":(glob){g}" for _c, _k, g in globs], timeout=30) if scan else ""
+    cand: dict[str, str] = {}  # 相對專案根的路徑 -> 帶來它的 ref（共享提交只記走到它的第一個）
+    cur = ""
+    for line in (log or "").splitlines():
+        if line.startswith("@@"):
+            cur = line[2:]
+        elif line and cur and line not in cand:
+            cand[line] = cur
+    keep = []
+    for rel, ref in cand.items():
+        name = rel.rsplit("/", 1)[-1]
+        hit = next(((c, k) for c, k, g in globs if Path(rel).match(g)), None)
+        if (not hit or name.startswith((".", "_")) or _SENSITIVE_RE.search(name) or rel.startswith(".rsx/run/")
+                or (hit[1] == "exp" and name != "README.md" and not re.fullmatch(r"EXP-\d+\.md", name))):
+            continue
+        keep.append((rel, ref, hit[0]))
+    blobs = _cat(root, [x for rel, ref, _c in keep for x in (f"{ref}:./{rel}", f"HEAD:./{rel}")]) if keep else []
+    for (rel, ref, cat), there, here in zip(keep, blobs[0::2], blobs[1::2]):
+        if there is None or (here is not None and there[0] == here[0]):  # 尖端已刪，或內容已用別的方式進了 HEAD（cherry-pick、squash）
+            continue
+        fallback = Path(rel).parent.name if rel.endswith("/README.md") else Path(rel).stem
+        e = _card_entry(rel, fallback, there[1][:200_000].decode("utf-8", "replace"))
+        if e["err"]:
+            continue
+        out["rows"].setdefault(cat, []).append({"row": _card_row(e), "id": e["id"], "rel": rel, "new": here is None,
+                                               "ref": refs.get(ref, ref)[:60], "sha": ref[:8]})
+    try:
+        if inside(root, cache):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(cache, json.dumps(out, ensure_ascii=False))
+    except OSError:
+        pass
+    return out
+
+
+def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None]:
+    """一次 `git cat-file --batch` 讀多個物件；回 (物件 sha, 內容) 或 None（不存在）。"""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], input=("\n".join(specs) + "\n").encode("utf-8"),
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return [None] * len(specs)
+    out, buf, pos = [], r.stdout, 0
+    while len(out) < len(specs) and pos < len(buf):
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            break
+        hdr = buf[pos:nl].split()
+        if len(hdr) == 3 and hdr[1] == b"blob":
+            n = int(hdr[2])
+            out.append((hdr[0].decode(), buf[nl + 1:nl + 1 + n]))
+            pos = nl + 2 + n
+        else:
+            out.append(None)
+            pos = nl + 1
+    return out + [None] * (len(specs) - len(out))
+
+
+def scope_line(root: Path | str) -> str:
+    """一行說清這次查的是哪個版本、可能漏什麼。"""
+    e = elsewhere(Path(root))
+    tail = "目錄只比對題名與標籤，零命中不等於沒做過"
+    if not e["head"]:
+        return "〔查詢範圍〕只有本工作目錄（不是 git 專案或已關閉他處查詢）；" + tail
+    n = sum(len(v) for v in e["rows"].values())
+    cut = f"，另有 {e['cut']} 個較舊的沒掃" if e["cut"] else ""
+    shallow = "；淺層 clone，未併入的判斷不可靠" if e["shallow"] else ""
+    return (f"〔查詢範圍〕HEAD={e['head']}；{e['refs']} 個未併入的分支{cut}，帶來本工作樹沒有的卡 {n} 張"
+            f"（已一併比對，列尾標「他處未整合」）{shallow}；未提交與未 fetch 的他處內容看不到；" + tail)
 
 
 @_scoped
@@ -1007,6 +1140,8 @@ def _self_check() -> int:
         _self_check_unverified(Path(td), t)
     with tempfile.TemporaryDirectory() as td:
         _self_check_discovery(Path(td), t)
+    with tempfile.TemporaryDirectory() as td:
+        _self_check_elsewhere(Path(td), t)
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 
@@ -1056,6 +1191,96 @@ def _self_check_discovery(r: Path, t) -> None:
     (r / "experiments/b/EXP-7.md").unlink()
     t("同號解消即恢復明確取代", ensure(r) == "built" and "[已被 F8 取代]" in query(r, "EXP7", k=1)[0]
       and ensure(r) == "fresh" and check(r) == [])
+
+
+def _self_check_elsewhere(td: Path, t) -> None:
+    """多工作樹：別隊已提交的卡查得到並標來源；未提交、已併入、同內容的不列；ref 沒動不重掃。"""
+    global _git
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+    def g(cwd: Path, *a: str) -> None:
+        subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *a], cwd=cwd, env=env, check=True, capture_output=True, timeout=60)
+
+    def put(base: Path, rel: str, text: str) -> None:
+        f = base / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+
+    def commit(base: Path, msg: str) -> None:
+        g(base, "add", "-A")
+        g(base, "commit", "-q", "-m", msg)
+
+    r, wa, wb, wd = td / "main", td / "wa", td / "wb", td / "wd"
+    r.mkdir()
+    try:
+        g(r, "init", "-q", "-b", "main")
+    except (OSError, subprocess.SubprocessError):
+        print("skip 多工作樹自檢：git 不可用")
+        return
+    put(r, ".rsx/sle.lock", 'contract: "x"\n')
+    put(r, ".gitignore", ".rsx/run/\n.rsx/notes/\nprivate/\n")
+    put(r, ".rsx/findings/F1.md", "---\nid: F1\nstatus: draft\n---\n# 邊界條件初稿\n")
+    commit(r, "base")
+    g(r, "worktree", "add", "-q", "-b", "teamA", str(wa))
+    g(r, "worktree", "add", "-q", "-b", "teamB", str(wb))
+    put(wa, ".rsx/findings/F2.md", "---\nid: F2\nstatus: verified\n---\n# 窗口平衡推導完成\n")
+    put(wa, ".rsx/findings/F1.md", "---\nid: F1\nstatus: withdrawn\n---\n# 邊界條件初稿已撤回\n")
+    put(wa, ".rsx/findings/F3.md", "---\nid: F3\n---\n# 兩邊各自寫出相同內容\n")
+    put(wa, ".rsx/knowledge/DERIV-視窗.md", "# 視窗列數推導\n")
+    put(wa, "experiments/x/EXP-9.md", "---\nid: EXP-9\nstatus: aborted\n---\n# 能量法路線中止\n")
+    put(wa, "experiments/x/notes.md", "# 不是卡\n")
+    commit(wa, "A 隊成果")
+    put(wa, ".rsx/findings/F99.md", "---\nid: F99\n---\n# 未提交草稿窗口平衡\n")
+    put(wa, "private/blind.md", "# 盲測資料\n")
+    put(wb, ".rsx/findings/F2-other.md", "---\nid: F2\n---\n# 另一題撞到同號\n")
+    commit(wb, "B 隊成果")
+    put(r, ".rsx/findings/F3.md", "---\nid: F3\n---\n# 兩邊各自寫出相同內容\n")
+    commit(r, "main 同內容")
+    g(r, "worktree", "add", "-q", "--detach", str(wd))
+    put(wd, ".rsx/findings/F7.md", "---\nid: F7\n---\n# 分離頭工作樹的結果\n")
+    commit(wd, "detached")
+
+    ensure(r), ensure(wb)
+    hit = query(r, "窗口平衡推導完成", k=3)
+    t("別隊已提交的新卡查得到並標來源", any("`F2`" in x and "他處未整合：teamA@" in x and "新卡" in x and "git show" in x for x in hit))
+    allrows = "\n".join(_rows(r, "index"))
+    t("未提交、被忽略與非卡檔案不外流", "F99" not in allrows and "blind" not in allrows and "notes.md" not in allrows)
+    t("同內容不重列，修訂卡標同路徑內容不同", "F3.md` 〔" not in allrows and
+      any("已撤回" in x and "同路徑內容不同" in x for x in query(r, "F1", k=3)))
+    t("具名卡、中文檔名、中止的實驗與分離頭工作樹都列得到", any("DERIV-視窗" in x and "他處" in x for x in query(r, "DERIV-視窗", k=2))
+      and any("aborted" in x and "他處" in x for x in query(r, "EXP-9", k=1)) and any("分離頭工作樹@" in x for x in query(r, "F7", k=1)))
+    b = query(wb, "F2", k=3)
+    t("他處同號不同檔有警示，各工作樹只看得到已提交的", any("本工作樹有同號不同檔" in x for x in b) and any("F2-other.md`" in x and "他處" not in x for x in b)
+      and "F99" not in "\n".join(_rows(wb, "index")))
+    line = scope_line(r)
+    t("查詢範圍說明版本與未併入數", "HEAD=" in line and "3 個未併入的分支" in line and "零命中不等於沒做過" in line)
+    real, calls = _git, []
+
+    def spy(root, *a, **kw):
+        calls.append(a[0])
+        return real(root, *a, **kw)
+    _git = spy
+    try:
+        elsewhere(r)
+        t("ref 沒動就不重掃歷史", "log" not in calls)
+        put(wa, ".rsx/findings/F5.md", "---\nid: F5\n---\n# 後續補充的對照結果\n")
+        commit(wa, "A 隊新卡")
+        calls.clear()
+        t("別隊再提交後下一次查詢就看得到", any("F5" in x for x in query(r, "F5", k=1)) and "log" in calls)
+    finally:
+        _git = real
+    os.environ["SLE_KB_ELSEWHERE"] = "0"
+    try:
+        t("可關閉：不列他處卡", "他處" not in "\n".join(_rows(r, "index")) and "只有本工作目錄" in scope_line(r))
+    finally:
+        del os.environ["SLE_KB_ELSEWHERE"]
+    g(r, "merge", "-q", "--no-edit", "teamA")
+    t("併入後回到本地列，不再標他處", ensure(r) in ("built", "fresh") and
+      all("他處" not in x for x in query(r, "窗口平衡推導完成", k=1)) and "2 個未併入的分支" in scope_line(r))
+    nogit = td / "plain"
+    put(nogit, ".rsx/sle.lock", 'contract: "x"\n')
+    put(nogit, ".rsx/findings/F1.md", "---\nid: F1\n---\n# 純目錄專案\n")
+    t("不是 git 專案照常查詢", ensure(nogit) == "built" and len(query(nogit, "F1", k=1)) == 1 and elsewhere(nogit)["rows"] == {})
 
 
 def _self_check_unverified(td: Path, t) -> None:
@@ -1175,6 +1400,7 @@ def main(argv=None) -> int:
             return 0
         for line in query(root, a.text or "", a.catalog, a.k):
             print(line)
+        print(scope_line(root))
         return 0
     ap.print_help()
     return 2

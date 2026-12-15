@@ -500,5 +500,30 @@ with tempfile.TemporaryDirectory() as td:
     t("清理不動正被鎖住的狀態檔", busy_s.exists())
     t("清理不刪鎖檔（鎖檔老、狀態新也一樣）", old_lock.exists() and (kd / "fresh.json").exists())
 
+# 多工作樹：別隊已提交的卡在開場提示數量，提問時跟本地列一起比對
+with tempfile.TemporaryDirectory() as td:
+    r = make_project(Path(td))
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+    def g(*a):
+        subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *a], cwd=r, env=env, check=True, capture_output=True, timeout=60)
+    try:
+        g("init", "-q", "-b", "main")
+    except (OSError, subprocess.SubprocessError):
+        g = None
+        print("skip 多工作樹鉤子測試：git 不可用")
+    if g:
+        (r / ".gitignore").write_text(".rsx/run/\n.rsx/notes/\n", encoding="utf-8")
+        g("add", "-A"), g("commit", "-q", "-m", "base"), g("checkout", "-q", "-b", "teamA")
+        (r / ".rsx" / "findings" / "F-900.md").write_text("---\nid: F-900\nstatus: verified\ntitle: 側壁粗糙度的頻譜判準已驗證\n---\n", encoding="utf-8")
+        g("add", "-A"), g("commit", "-q", "-m", "A"), g("checkout", "-q", "main")
+        base = {"session_id": "wt1", "cwd": str(r), "thread_source": "user"}
+        start = ctx(H.handle({**base, "hook_event_name": "SessionStart"}))
+        t("開場提示他處卡數量與查法", "還沒有的知識卡 1 張" in start and "kb_index.py" in start)
+        hit = ctx(H.handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": "側壁粗糙度的頻譜判準有人驗證過嗎？"}))
+        t("提問時他處卡一起命中並標來源", "F-900" in hit and "他處未整合：teamA@" in hit)
+        g("merge", "-q", "--no-edit", "teamA")
+        t("併入後開場不再提示", "還沒有的知識卡" not in ctx(H.handle({**base, "session_id": "wt2", "hook_event_name": "SessionStart"})))
+
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)
