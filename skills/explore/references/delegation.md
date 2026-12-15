@@ -27,8 +27,8 @@
 ## 宿主可用性
 
 - **Claude Code**：plugin 自動發現，呼叫名 `sle:prior-art`、`sle:lit-scout`、`sle:falsifier`、`sle:knowledge`（v2.1.337 實測：角色可發現、可按名派工、回程帶回、`falsifier` 無寫檔工具、`knowledge` 的 Write 被擋；證據歸檔在 sle_speace 的 `openspec/changes/archive/2026-12-09-autonomous-explore-native-agents/evidence/`）。
-- **Codex**：plugin 不攜帶角色，需先用 `python scripts/gen_codex_agents.py --dest <目錄>` 安裝成 `sle-<role>.toml`（安裝方式見 `RELEASE.md`）；未安裝視為不可用。**codex-cli 0.174.0 的 `codex exec` 實測無法按專案 `.codex/agents` 名稱派工**（預設與 `multi_agent_v2` 兩次都只有通用角色），所以 Codex 上一律走下面的 fallback，不要宣稱原生派工成功。
-- **其他宿主**：fallback，讀 `agents/<role>.md` 本文當提示詞，交給宿主通用子代理，用同一信封，回報標 `fallback`。
+- **Codex**：`scripts/gen_codex_agents.py` 產生 sle- 前綴角色（見 RELEASE.md）。依本次宿主工具核對能否按名派工，沿用[工作分派與驗收](../../about/references/delegation.md)。找不到具名角色就依下列方式核對通用代理。
+- **通用代理可用**：讀對應 agents/<role>.md 當提示詞，用同一信封，回報標 fallback。
 - **完全不可用**：主代理自己查，並說明少了哪一層（例如沒有獨立 context 的唯讀攻擊）。
 
 ## 回程怎麼用

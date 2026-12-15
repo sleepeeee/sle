@@ -1139,6 +1139,10 @@ def run(a, agent=_run_agent) -> dict:
 
 # ---------------------------------------------------------------- from-host-agent
 
+# 這些工作代理不注入知識，仍不得擔任審查席。
+_SILENT_WORK_AGENTS = ("worker", "explorer", "security-executor", "security-executor-terra")
+
+
 def from_host_agent(a) -> dict:
     """宿主自己的子代理（Agent 工具）：宿主主代理把子代理的報告檔與 Agent 工具回報的 agent id／model 交進來。
     attestation 弱於學校代理（沒有外部進程可核 model／session）：artifact 與 Council 列都如實標 host-reported。"""
@@ -1147,9 +1151,10 @@ def from_host_agent(a) -> dict:
         raise SystemExit(f"{a.profile} 不是宿主子代理 profile")
     import kb_index
     agent_type = (a.agent_type or "").strip().lower()
-    if not agent_type or agent_type == "fork" or agent_type.startswith("sle:") or agent_type in kb_index.WORK_AGENTS:
+    if (not agent_type or agent_type == "fork" or agent_type.startswith(("sle:", "sle-"))
+            or agent_type in kb_index.WORK_AGENTS or agent_type in _SILENT_WORK_AGENTS):
         raise SystemExit(f"--agent-type {a.agent_type!r} 不可當審查席：正式審查席必須是全新 context 的評估型代理（例如 verifier、general-purpose），"
-                         "不得 fork、不得用會注入知識的工作代理、不得用 sle: 原生角色（回程只是線索、不計席）")
+                         "不得留空、fork、使用工作代理或 sle:／sle- 原生角色（回程只能當線索）")
     a.dispatch_id = a.dispatch_id or _host_dispatch_id(a.profile, a.kind, a.stage, a.agent_id)
     if not a.agent_id.strip() or PLACEHOLDER_MODEL.search(a.model or ""):
         raise SystemExit("agent id 與 model 必須是 Agent 工具回報的實際值（不可空白或占位）")
@@ -1534,7 +1539,9 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--prompt-file", type=Path, required=True)
             p.add_argument("--report", type=Path, required=True)
             p.add_argument("--agent-id", required=True, help="Agent 工具回報的 agent id")
-            p.add_argument("--agent-type", required=True, help="Agent 工具的子代理型別（自報；不得是 fork 或會注入知識的工作代理）")
+            p.add_argument("--agent-type", required=True,
+                           help="自報的全新 context 評估型代理，主持人須另驗資格。不得留空、fork、使用 sle:／sle- 原生角色、"
+                                f"會注入知識的工作代理或 {'、'.join(_SILENT_WORK_AGENTS)}")
             p.add_argument("--model", required=True, help="Agent 工具回報的實際模型名")
             p.add_argument("--started", required=True, help="子代理開始時間（ISO，含時區）")
         elif name in ("preflight", "web-dispatch", "run"):
@@ -2531,14 +2538,25 @@ def _self_check_body(chatgpt_seat, web_seat_core) -> None:
             raise AssertionError("沒有結構化 findings 的宿主子代理報告必須拒絕")
         except SystemExit:
             pass
-        # --agent-type：空值、fork（含空白大小寫）、工作代理拒絕，verifier 放行（base_args 已帶 verifier 且成功過）
-        for bad_type in (" Fork ", "executor", "", "  ", "Scout", "sle:prior-art", " SLE:falsifier "):
+        # 有效身分配不存在的 run，必須在讀帳前被型別關拒絕。
+        import kb_index
+        missing_run = rd.with_name("missing-run")
+        assert not missing_run.exists()
+        assert kb_index.WORK_AGENTS.isdisjoint(_SILENT_WORK_AGENTS)
+        for bad_type in (" Fork ", "", "  ", "Scout", *kb_index.WORK_AGENTS, "sle:prior-art", " SLE:falsifier ",
+                         " SLE-Knowledge ", " WoRkEr ", "explorer", "security-executor", "security-executor-terra"):
             try:
-                from_host_agent(P([*base_args, "--agent-type", bad_type, "--agent-id", "a5", "--model", "claude-x"]))
+                from_host_agent(P([*base_args, "--run", str(missing_run), "--agent-type", bad_type, "--agent-id", "a5", "--model", "claude-x"]))
                 raise AssertionError(f"--agent-type {bad_type!r} 必須拒絕")
             except SystemExit as exc:
                 assert "全新 context" in str(exc), exc
         assert ok_art["notes"]["agent_type"] == "verifier", "型別要記進 artifact notes"
+        for reported in ("my-worker", "general-purpose"):
+            try:
+                from_host_agent(P([*base_args, "--agent-type", reported, "--agent-id", "", "--model", "claude-x"]))
+                raise AssertionError("自報型別不能跳過身分檢查")
+            except SystemExit as exc:
+                assert "agent id" in str(exc), exc
         # 輪數登記回歸：報告缺 findings JSON 被拒，有效次數不變；通過驗證才登記
         h0 = _effective_rounds(proj)
         with _real_gate():
