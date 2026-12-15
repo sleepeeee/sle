@@ -1,0 +1,1 @@
+bypass=ship 審查以推送快照 50224b7、35684bb 及 diff 檔為準（codex 兩輪、末輪 5/10 CONDITIONAL），8efdafc 為末輪一次補丁（自檢 3g2 覆蓋）; base=dda7ec773f6ecdc31896b7f92cdb80147eee7312; source=refs/heads/feat/gemini-first-web-consult
