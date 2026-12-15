@@ -1,6 +1,6 @@
 # SLE companion plugins — 通用分發候選版
 
-基線：Prompt Architect 0.14.1、Productivity Toolkit 0.1.4。通用分發候選版使用 Prompt Architect 0.14.3、Productivity Toolkit 0.1.5、Council Reviewer 0.1.2。原始碼以維護者現行私人外掛（提示詞架構師 0.14.1、生產力外掛 0.1.4）的 SKILL 與參考正文為底，只做去私人化（移除研究章程技能、固定文件 ID、聯絡資訊）、歷史規則改為使用者自己的 `history.doc_url`、並加上跨平台建包。私人外掛未改動。
+基線：Prompt Architect 0.14.1、Productivity Toolkit 0.1.4。通用分發候選版使用 Prompt Architect 0.14.3、Productivity Toolkit 0.1.5、Council Reviewer 0.1.3。原始碼以維護者現行私人外掛（提示詞架構師 0.14.1、生產力外掛 0.1.4）的 SKILL 與參考正文為底，只做去私人化（移除研究章程技能、固定文件 ID、聯絡資訊）、歷史規則改為使用者自己的 `history.doc_url`、並加上跨平台建包。私人外掛未改動。
 
 ## 安裝與使用
 

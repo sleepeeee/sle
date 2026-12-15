@@ -4,7 +4,7 @@
     "file": "prompt-architect-0.14.3-chatgpt-codex.zip",
     "skills": 4,
     "files": 16,
-    "sha256": "741718cf8f0af9f0652fa6eb07438067c5db4f6dc3396e150dc70a73d1bfd658",
+    "sha256": "ecd8176c3d9912bc19b4305c9d3a9fee1c809c09d7fd72f56440bcae7e099277",
     "members": [
       ".codex-plugin/plugin.json",
       "LICENSE",
@@ -29,7 +29,7 @@
     "file": "prompt-architect-0.14.3-claude.zip",
     "skills": 4,
     "files": 13,
-    "sha256": "de9842d871f3e565d9814d800acd5cf3e3ac8a18e31779c50474730568ba96c3",
+    "sha256": "83233ff190236c71429b42b85fe7496a167662008a60fbeff633b48add6b5c7f",
     "members": [
       ".claude-plugin/plugin.json",
       "LICENSE",
@@ -53,7 +53,7 @@
     "files": 2,
     "inlined_documents": 0,
     "skill_bytes": 1853,
-    "sha256": "883b1ec2ce7cef6ff6e736f430cc1c7106dafbbb95f71129c08fe7801c441e45",
+    "sha256": "ea5c2f790b4b5d7df83519cbac41427b30aaf58605bc3e1a8466a45978ec4185",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -66,7 +66,7 @@
     "files": 2,
     "inlined_documents": 7,
     "skill_bytes": 46111,
-    "sha256": "173cd6b5dbf25c8df53fa5c87356db922fa94098222c06177fdaa5769651c9dd",
+    "sha256": "a6cd69ce506da424698bbf276b3464050a99e81925707216c5db51627d79312c",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -79,7 +79,7 @@
     "files": 2,
     "inlined_documents": 7,
     "skill_bytes": 46112,
-    "sha256": "38fb333d12838939d2077b34b39b9bd0ebab7f17a3b768f949e051c744c3723e",
+    "sha256": "d3dd49490a2e4b2f5ca35b14d43f5c97a23792a74cab8dc420cae928a8c4fa35",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -92,7 +92,7 @@
     "files": 2,
     "inlined_documents": 3,
     "skill_bytes": 14434,
-    "sha256": "7b0f0d873e57e5e0f67b7231291a4cc47a3ef6b7ec5f174d2dc82ce3b670ad77",
+    "sha256": "f7b61a3c9ad304c71d2599dce9e9ec6893cb3e8e291976f5ab844ed302250317",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -103,7 +103,7 @@
     "file": "productivity-toolkit-0.1.5-chatgpt-codex.zip",
     "skills": 8,
     "files": 28,
-    "sha256": "f2f22b9cc7fabe2d8fb670e8adb0f0f8ebe9d138e2e325f775664da1c5e939da",
+    "sha256": "8e58a851750290f676f96207b3502d518c689a344fafdefe3cc3636823c0a6c5",
     "members": [
       ".codex-plugin/plugin.json",
       "ATTRIBUTION.md",
@@ -140,7 +140,7 @@
     "file": "productivity-toolkit-0.1.5-claude.zip",
     "skills": 8,
     "files": 19,
-    "sha256": "70426201e265aae0fcdd6dbf8de66a063125a5d4f09b7140eed405f39fb75391",
+    "sha256": "a7b56a495f035f41c764de0ee881a69ffd4727f9375d973beefeae949641db53",
     "members": [
       ".claude-plugin/plugin.json",
       "ATTRIBUTION.md",
@@ -170,7 +170,7 @@
     "files": 3,
     "inlined_documents": 2,
     "skill_bytes": 21646,
-    "sha256": "051a9c486f3e76f5c2a81c3dba4b0ebfd32c6ca9f461b0bd8ffb570271eca69e",
+    "sha256": "6e4221d1c2935f76909bae77b5c83f20ac81ba20ccf6f9160bea9f8fca11c671",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -184,7 +184,7 @@
     "files": 3,
     "inlined_documents": 2,
     "skill_bytes": 25464,
-    "sha256": "3ef86286c64ae0253a63a1c40da5e4c086cd91489d34ce80e4044676994f9997",
+    "sha256": "f7ffc5e1cc670646d461e5946040e1ab9c032e6c04fa33ca320a2241babf8194",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -198,7 +198,7 @@
     "files": 3,
     "inlined_documents": 0,
     "skill_bytes": 2753,
-    "sha256": "b5d873c13a24aea4f277fee299af2d55970ed173154cd49c6aae20e4f6da48f6",
+    "sha256": "0c7c7932dd40764c93bf401051822b631c76a4fe762500dab308270e9da4a881",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -212,7 +212,7 @@
     "files": 3,
     "inlined_documents": 14,
     "skill_bytes": 47943,
-    "sha256": "54d031fc1b7e9326bfaff07c00097b1d08e5d98d83b5fb5c30876211c8db1164",
+    "sha256": "89d5deaf98a1d46b0642cfb625380af766243833842aa36497fa0e39374c9177",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -226,7 +226,7 @@
     "files": 3,
     "inlined_documents": 4,
     "skill_bytes": 7023,
-    "sha256": "ab6efef121708e4d591b08ae899ba773a84650dcbe333907d60b1e79d10cc4ca",
+    "sha256": "bfe3055647713db2d259573c5d51098c36996594fa8b6020f638c6dacab44d26",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -240,7 +240,7 @@
     "files": 3,
     "inlined_documents": 0,
     "skill_bytes": 2086,
-    "sha256": "304813b40b737d177c0942487adff0507439c2d9619f8acd60d9e31005387a30",
+    "sha256": "4399a753ee66c8ee6ca97c789045efc0f2b870ec68234386c0617ce40fa21106",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -254,7 +254,7 @@
     "files": 3,
     "inlined_documents": 0,
     "skill_bytes": 1166,
-    "sha256": "567c4fc80e29c0da42286fc66f0fdcb7ca4c7977c291691614bc1b38ca40bfca",
+    "sha256": "d20e36b4235e251f71be50f62928134b6f148d9bba958862a7649b3736954ba3",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -268,7 +268,7 @@
     "files": 3,
     "inlined_documents": 1,
     "skill_bytes": 4348,
-    "sha256": "d64c80dce89e55c74aeb2d86801ed20400c8767f6c956a0c2a26c98e56d51093",
+    "sha256": "dc1956e952723e8407e31194792f63176b1f2d7b527bc92f06dc06a6398474d2",
     "members": [
       "ATTRIBUTION.md",
       "LICENSE.md",
@@ -277,10 +277,10 @@
   },
   {
     "platform": "ChatGPT/Codex",
-    "file": "sle-council-reviewer-0.1.2-chatgpt-codex.zip",
+    "file": "sle-council-reviewer-0.1.3-chatgpt-codex.zip",
     "skills": 3,
     "files": 8,
-    "sha256": "a146aba9453090ea7756ddc59531529ba254377f3775615c231c87b6804b7c4f",
+    "sha256": "06a04f53fdb554c23bb57ffade97083b36191a85a5c3b13f4bb89075640584fe",
     "members": [
       ".codex-plugin/plugin.json",
       "LICENSE",
@@ -294,10 +294,10 @@
   },
   {
     "platform": "Claude",
-    "file": "sle-council-reviewer-0.1.2-claude.zip",
+    "file": "sle-council-reviewer-0.1.3-claude.zip",
     "skills": 3,
     "files": 7,
-    "sha256": "c7acc323c40e13a7d8c2e6e9043b4b33ec96ae20a51316f091195077e424dd7a",
+    "sha256": "3582502660d47fabd4dc9a03dc0c35c5054bb416ffeea1938d9b2f962c71833e",
     "members": [
       ".claude-plugin/plugin.json",
       "LICENSE",
@@ -310,12 +310,12 @@
   },
   {
     "platform": "Gemini",
-    "file": "gemini-drift-hunt-0.1.2.zip",
+    "file": "gemini-drift-hunt-0.1.3.zip",
     "skills": 1,
     "files": 2,
     "inlined_documents": 2,
-    "skill_bytes": 11961,
-    "sha256": "3d7e6a78da5bd3b53d08fc197624a60ab442b6b42097a70457a6d4c0db922853",
+    "skill_bytes": 12397,
+    "sha256": "baba9f25fc63ae5fafed1a3be1368bca506d663c4fcd58403cd803e900a99848",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -323,12 +323,12 @@
   },
   {
     "platform": "Gemini",
-    "file": "gemini-muse-0.1.2.zip",
+    "file": "gemini-muse-0.1.3.zip",
     "skills": 1,
     "files": 2,
     "inlined_documents": 2,
-    "skill_bytes": 11457,
-    "sha256": "b45cac8b62a61e64990ed8d0356ef2990afdbe186c0560303f5be365d8d2dd6b",
+    "skill_bytes": 11893,
+    "sha256": "e7246e6067e969190563cfe85b48fd408d0e0a0dd9faa3c7fec9a9d2bdf7626a",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -336,12 +336,12 @@
   },
   {
     "platform": "Gemini",
-    "file": "gemini-review-0.1.2.zip",
+    "file": "gemini-review-0.1.3.zip",
     "skills": 1,
     "files": 2,
     "inlined_documents": 2,
-    "skill_bytes": 11985,
-    "sha256": "06f8d90ec8312bbbf927752bd019d32f60061203c6d79af05405f71fad744127",
+    "skill_bytes": 12421,
+    "sha256": "096dc03aca6daed92980edb71501ba9049c619ee135c39179d13c4b6ee4aec18",
     "members": [
       "LICENSE.md",
       "SKILL.md"
