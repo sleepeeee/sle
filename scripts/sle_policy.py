@@ -557,6 +557,16 @@ def resolve(cwd=None, sets=None, run_id: str | None = None, *, active=False) -> 
                 if _get(eff, key) != value:
                     _set(eff, key, value)
                     prov[key] = name
+    # 舊設定只啟用或指定 GPT 必到時，沿用原派發形態；不鬆綁明訂的待命或停用。
+    council = eff["council"]
+    for stage in STAGES:
+        key = f"council.dispatch.chatgpt.{stage}"
+        if prov.get(key) != "defaults" or not council["seats"]["chatgpt"]["enabled"]:
+            continue
+        if (council["seats"]["chatgpt"]["required"] or not council["seats"]["gemini_web"]["enabled"]
+                or council["dispatch"]["gemini_web"][stage] == "off"):
+            _set(eff, key, "merged" if stage in ("plan", "ship") else "split")
+            prov[key] = "chatgpt-only-or-required"
     errs = validate(eff)
     if errs:
         raise PolicyError("政策無效：" + "；".join(errs))
@@ -750,7 +760,7 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
 
 
 def _web_dispatch_failures(cwd, run_id: str | None, commands=None, seat="chatgpt") -> dict:
-    """同 run、同階段命令的網頁席 最新結清結果是 UNAVAILABLE（橋接 ready 仍可能登入或額度失敗）才算渠道不可用；
+    """同 run、同階段命令的網頁席最新結清結果是 UNAVAILABLE（橋接 ready 仍可能登入或額度失敗）才算渠道不可用；
     之後同命令成功就清除。呼叫端放棄、補證用完（INCOMPLETE）、INVALID 與硬煞車都不算；log 讀不到時
     _run_resource_events 已另記硬煞車。
     shortcut: ENV_ERROR／RESULT_LOST 目前只出現在命令輸出、不寫成 log 列，偵測不到；要涵蓋得由 adapter 寫事件列。"""
@@ -770,9 +780,10 @@ def _web_dispatch_failures(cwd, run_id: str | None, commands=None, seat="chatgpt
                     return {}
     latest = {}
     for r in rows:
-        # not_sent＝本地證據或 reservation 拒絕、provider 根本沒被呼叫；cross_review 失敗時首輪結果仍有效：都不是渠道不可用
+        # 只有已接觸網頁且證實無法選模型的拒送代表渠道不可用。
         if isinstance(r, dict) and r.get("policy_run_id") == run_id and r.get("outcome") \
-                and r.get("status") not in ("not_sent", "cross_review_failed") and r.get("phase") != "cross_review" \
+                and (r.get("status") != "not_sent" or r.get("reason") == "web_model_unavailable") \
+                and r.get("status") != "cross_review_failed" and r.get("phase") != "cross_review" \
                 and (commands is None or r.get("command") in commands):
             latest[r.get("command")] = r
     failed = [r for r in latest.values() if r.get("outcome") == "UNAVAILABLE"]
@@ -927,16 +938,17 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
 
 def _fallback_trigger(observation: dict | None, council: dict, stage: str) -> list[str]:
     """依階段找主席，舊政策鎖仍可由 ChatGPT 優先。"""
-    if not observation:
+    if not isinstance(observation, dict) or stage not in STAGES:
         return []
     for seat in WEB_PROVIDERS:
         if not council["seats"][seat]["enabled"] or council["dispatch"][seat][stage] not in ("split", "merged"):
             continue
-        if observation.get("web", {}).get(seat, {}).get("bridge_status") == "unavailable":
+        bridge = observation.get("web", {}).get(seat)
+        if isinstance(bridge, dict) and bridge.get("bridge_status") == "unavailable":
             return [f"web:{seat}:unavailable"]
         failed = observation.get("recent_web_failures", {}).get(seat)
-        if isinstance(failed, dict):
-            return [f"web:{seat}:dispatch_{failed['outcome']}"]
+        if isinstance(failed, dict) and failed.get("outcome") == "UNAVAILABLE":
+            return [f"web:{seat}:dispatch_UNAVAILABLE"]
     return []
 
 
@@ -1057,7 +1069,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
                       "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or pol["consent"]["cli_fallback"] != "allow" or subagent_status == "unavailable" or capability.get("declared_available") is False else
                                    c["seats"][p]["fallback"] if subagent_status == "available" else "unknown"),
-                      "fallback_note": ("資源不足，依即時觀測啟用" if c["dispatch"][p][stage] == "fallback" and fallback_reasons else
+                      "fallback_note": ("資源不足，依即時觀測啟用" if c["dispatch"][p][stage] == "fallback" else
                                         "caller declared host tool unavailable; this fallback is suppressed" if capability.get("declared_available") is False else
                                         "host tool capability is unknown; run the listed HOST_TOOL_PROBE before fallback" if subagent_status == "unknown" and not c["seats"][p]["required"] else
                                         None if subagent_status == "available" else "host tool unavailable or named seat required")}

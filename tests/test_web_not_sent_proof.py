@@ -107,5 +107,29 @@ def test_gemini_failure_only_same_run(tmp_path):
     obs = policy.live_resource_observation(tmp_path, "r", "review", probe_cli=[], probe_web=[])
     assert policy._fallback_trigger(obs, policy.defaults()["council"], "review") == ["web:gemini_web:dispatch_UNAVAILABLE"]
     assert not policy._web_dispatch_failures(tmp_path, "other", seat="gemini_web")
-    path.write_text(json.dumps(dict(row, status="not_sent")), encoding="utf-8")
+    path.write_text(json.dumps(dict(row, status="not_sent")) + "\n", encoding="utf-8")
     assert not policy._web_dispatch_failures(tmp_path, "r", seat="gemini_web")
+
+    import gemini_web_seat as gem
+    state = {"request": {"dispatch_id":"model-check-01", "command":"review", "round":1, "change":"model"},
+             "started": gem.now(), "expected_phase":"independent", "policy_sha":"x", "policy_run_id":"r"}
+    gem._not_sent(tmp_path, state, "error:web_model_unavailable:locked")
+    assert state["send_state"] == "not_sent" and not state["send_uncertain"]
+    assert policy._web_dispatch_failures(tmp_path, "r", seat="gemini_web")
+
+
+def test_web_preference_and_cli_exhaustion(tmp_path, monkeypatch):
+    policy = web.sle_policy
+    cfg = tmp_path / "global.json"
+    monkeypatch.setenv("SLE_POLICY_GLOBAL", str(cfg))
+    monkeypatch.delenv("SLE_POLICY_SET", raising=False)
+    cfg.write_text('{"consent":{"web_transfer":"allow"}}', encoding="utf-8")
+    obs = {"web": {s: {"bridge_status": "ready"} for s in policy.WEB_PROVIDERS},
+           "cli": {"gemini": {"status": "exhausted"}}}
+    def seats(*sets):
+        pol = policy.resolve(tmp_path, sets)["policy"]
+        return list(policy.dispatch_plan(pol, "review", "claude", obs)["web"])
+    assert seats() == ["gemini_web"]
+    assert seats("council.seats.gemini_web.enabled=false") == ["chatgpt"]
+    assert seats("council.dispatch.gemini_web.review=off") == ["chatgpt"]
+    assert not seats("council.dispatch.gemini_web.review=off", "council.dispatch.chatgpt.review=fallback")

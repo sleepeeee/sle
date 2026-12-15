@@ -69,7 +69,13 @@ _RESEARCH_TURN = r'''({prompt, conversation}) => {
   if (turns.length > 2 || question?.localName !== "user-query" || (answer && answer.localName !== "model-response")) return false;
   const normalize = text => text.replace(/\r\n?/g, "\n").trim();
   const query = question.querySelector(".query-text") || question;
-  if (!prompt || normalize(query.innerText || "") !== normalize(prompt)) return false;
+  if (!prompt) return false;
+  if (normalize(query.innerText || "") !== normalize(prompt)) {
+    // 繁中介面在題目前另加朗讀摘要，僅接受完整逐行相等的本文。
+    const lines = [...(query.children || [])].filter(e => !e.matches("h5.screen-reader-user-query-label"));
+    if (!lines.length || !lines.every(e => e.matches("p.query-text-line")) ||
+        normalize(lines.map(e => e.textContent).join("\n")) !== normalize(prompt)) return false;
+  }
   if (!conversation) {
     const editor = document.querySelector('[contenteditable="true"]');
     return !!editor && !(editor.innerText || "").trim();
@@ -89,11 +95,12 @@ const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
 async function selectGemini(page, {model, effort}) {
   const picker = 'button[aria-label*="開啟模式挑選器"]';
   const checked = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].flatMap(e => e.innerText.split("\n")));
-  await page.click(picker);
+  await page.click(picker, {timeout:15000});
+  await page.waitForSelector('[role=menuitemradio][aria-checked=true]', {timeout:5000});
   if (!(await checked()).includes(model)) {
     const found = await page.evaluate(name => {
       const items = [...document.querySelectorAll('[role=menuitemradio]')].filter(e => e.innerText.split("\n").includes(name));
-      if (items.length !== 1 || items[0].textContent.includes("lock") || items[0].ariaDisabled === "true") return false;
+      if (items.length !== 1 || [...items[0].querySelectorAll("mat-icon, .material-symbols-outlined")].some(e => e.textContent.trim() === "lock") || items[0].ariaDisabled === "true") return false;
       items[0].click();
       return true;
     }, model);
@@ -126,7 +133,8 @@ try {
   else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
   else task = await taskSpace(entry.id);
   let pages = await task.pages();
-  let page = p.new_page ? await task.newPage() : pages.find((x) => x.label === p.page_label);
+  // 並行派發不得導走別人的待收件頁。
+  let page = p.new_page || (entry && p.action === "dispatch") ? await task.newPage() : pages.find((x) => x.label === p.page_label);
   if (p.recover_space) {
     // 僅回到原工作區與頁籤，不能改用第一個分頁或把裸 /app 當作對話。
     if (!page || task.spaceId !== p.recover_space) { fail("pending","original_page_missing"); process.exit(0); }
