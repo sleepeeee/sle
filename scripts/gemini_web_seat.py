@@ -11,6 +11,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -110,34 +111,76 @@ _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
 # browser storage, cookies, or network traffic.
 _EGO_JS = r'''import fs from "node:fs/promises";
 const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
-async function selectGemini(page, {model, effort}) {
+// 依序試候選模式（design D1／D3）。回傳 {model, effort}＝選單 aria-checked 核對到的值（不讀挑選器 aria-label，實測它是「Neon 高」）。
+// 全部候選都不可用才丟 model_unavailable；點選後核對失敗或付費對話框關不掉丟 model_unverified，不試下一個。絕不點「升級」。
+async function selectGemini(page, {models, effort, effortExplicit}) {
   const picker = 'button[aria-label*="開啟模式挑選器"]';
-  const checked = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].flatMap(e => e.innerText.split("\n")));
-  await page.click(picker, {timeout:15000});
-  await page.waitForSelector('[role=menuitemradio][aria-checked=true]', {timeout:5000});
-  if (!(await checked()).includes(model)) {
-    const found = await page.evaluate(name => {
-      const items = [...document.querySelectorAll('[role=menuitemradio]')].filter(e => e.innerText.split("\n").includes(name));
-      if (items.length !== 1 || [...items[0].querySelectorAll("mat-icon, .material-symbols-outlined")].some(e => e.textContent.trim() === "lock") || items[0].ariaDisabled === "true") return false;
-      items[0].click();
-      return true;
-    }, model);
-    if (!found) throw Error("model_unavailable");
-    await page.click(picker);
+  const names = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].map(e => e.innerText.split("\n")[0]));
+  const LEVELS = {"低":"low", "中等":"medium", "高":"high"};
+  const openMenu = async () => {
+    await page.click(picker, {timeout:15000});
+    await page.waitForSelector('[role=menuitemradio][aria-checked=true]', {timeout:5000});
+  };
+  const closeMenu = async () => { await page.keyboard.press("Escape"); await page.keyboard.press("Escape"); };
+  const hasEffortMenu = () => page.evaluate(() => (document.body?.innerText || "").includes("思考程度"));
+  const upgradeDialog = () => page.evaluate(() => [...document.querySelectorAll('[role=dialog]')]
+    .some(d => [...d.querySelectorAll("button")].some(b => b.innerText.includes("升級"))));
+  const dismissUpgrade = async () => {
+    await page.evaluate(() => {
+      const d = [...document.querySelectorAll('[role=dialog]')].find(x => [...x.querySelectorAll("button")].some(b => b.innerText.includes("升級")));
+      [...(d?.querySelectorAll("button") || [])].find(b => b.innerText.includes("暫時不要"))?.click();
+    });
+    await page.waitForTimeout(600);
+    if (await upgradeDialog()) { await page.keyboard.press("Escape"); await page.waitForTimeout(600); }
+    if (await upgradeDialog()) throw Error("model_unverified");
+  };
+  for (const model of models.length ? models : [null]) {
+    await openMenu();
+    if (model !== null && !(await names()).includes(model)) {
+      const found = await page.evaluate(name => {
+        const items = [...document.querySelectorAll('[role=menuitemradio]')].filter(e => e.innerText.split("\n").includes(name));
+        if (items.length !== 1 || [...items[0].querySelectorAll("mat-icon, .material-symbols-outlined")].some(e => e.textContent.trim() === "lock") || items[0].ariaDisabled === "true" || items[0].getAttribute("aria-disabled") === "true") return false;
+        items[0].click();
+        return true;
+      }, model);
+      if (!found) { await closeMenu(); continue; }
+      await page.waitForTimeout(800);
+      if (await upgradeDialog()) { await dismissUpgrade(); continue; }  // 點下去才跳付費解鎖框：關掉，視為此候選不可用
+      await openMenu();
+    }
+    const current = await names();
+    if (model !== null && !current.includes(model)) throw Error("model_unverified");
+    const seenModel = model !== null ? model : (current.length === 1 ? current[0] : null);
+    let level = null, seenEffort = null;
+    if (effort) {
+      let supported = await hasEffortMenu();
+      if (supported) {
+        level = {low:"低", medium:"中等", high:"高"}[effort];
+        await page.click("text=思考程度");
+        supported = await page.evaluate(v => [...document.querySelectorAll('[role=menuitemradio]')].some(e => e.innerText.split("\n")[0] === v), level);
+      }
+      if (!supported) {
+        if (effortExplicit) { await closeMenu(); continue; }  // 呼叫端明確要求的強度此模式沒有：換下一個候選
+        level = null;  // 偏好檔來的強度：不設，effort 記 null
+      }
+    }
+    if (level) {
+      if (!(await names()).includes(level)) {
+        const label = {low:"低 快速高效", medium:"中等 適中", high:"高 詳盡"}[effort];
+        await page.click('loc=role:menuitemradio[name="' + label + '"]');
+        await page.click(picker);
+        await page.click("text=思考程度");
+      }
+      await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n")[0] === value), level, {timeout:3000});
+      if (!(await names()).includes(level)) throw Error("model_or_effort_mismatch");
+      seenEffort = LEVELS[level];
+    } else if (!effort && await hasEffortMenu()) {
+      try { await page.click("text=思考程度"); seenEffort = (await names()).map(n => LEVELS[n]).find(Boolean) ?? null; } catch {}  // 只讀不動；讀不到記 null
+    }
+    await closeMenu();
+    return {model: seenModel, effort: seenEffort};
   }
-  const level = {low:"低",medium:"中等",high:"高"}[effort];
-  await page.click("text=思考程度");
-  if (!(await checked()).includes(level)) {
-    const label = {low:"低 快速高效",medium:"中等 適中",high:"高 詳盡"}[effort];
-    await page.click('loc=role:menuitemradio[name="' + label + '"]');
-    await page.click(picker);
-    await page.click("text=思考程度");
-  }
-  await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n")[0] === value), level, {timeout:3000});
-  const actual = await checked();
-  if (!actual.includes(model) || !actual.includes(level)) throw Error("model_or_effort_mismatch");
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Escape");
+  throw Error("model_unavailable");
 }
 const researchTurn = __RESEARCH_TURN__;
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
@@ -248,9 +291,13 @@ try {
         await page.evaluate(() => !!document.querySelector("user-query, model-response")))) {
       fail("error","cannot_confirm_new_chat"); await discard(); process.exit(0);
     }
-    if (p.preference) {
-      try { await selectGemini(page, p.preference); probe.model = p.preference.model; }
-      catch (e) {
+    let picked;
+    if (p.select) {
+      try {
+        // 沒有要選的模式（也沒偏好）時只讀不動：讀不到就記 null，不因此擋派發。
+        picked = p.select.models.length ? await selectGemini(page, p.select)
+          : await selectGemini(page, p.select).catch(async () => { await page.keyboard.press("Escape").catch(() => {}); return {model: null, effort: null}; });
+      } catch (e) {
         const reason = e.message === "model_unavailable" ? "web_model_unavailable" : "web_model_unverified";
         fail("error", reason + ":" + String(e.message).slice(0,120), {stage:"pre_input"});
         await discard(); process.exit(0);
@@ -292,7 +339,7 @@ try {
         !(await page.evaluate(submitted, id)))) {
       fail("error","send_unconfirmed",{conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label}); process.exit(0);
     }
-    emit({status:"sent",conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:probe.model});
+    emit({status:"sent",conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:picked?.model,effort:picked?.effort});
     process.exit(0);
   }
   if (p.action === "collect") {
@@ -333,7 +380,7 @@ try {
         prevText = latest;
         const balanced = (latest.match(/{/g) || []).length === (latest.match(/}/g) || []).length;
         if ((stable >= 3 || waitMs === 0) && balanced) {
-          emit({status:"ok",reply_text:latest,conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label,model:probe.model});
+          emit({status:"ok",reply_text:latest,conv_url:await page.url(),taskspace_id:task.spaceId,page:page.label});
           process.exit(0);
         }
       } else { stable = 0; prevText = ""; }
@@ -386,7 +433,7 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45, native: bool = False, recover_space=None, engineering=False) -> dict:
+             timeout_s: int = 45, native: bool = False, recover_space=None, engineering=False, select: dict | None = None) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
@@ -396,10 +443,7 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "conv_url": conv_url, "wait_ms": wait_ms,
                "create_space": create_space, "recover_space": recover_space}
     if action in ("dispatch", "supplement"):
-        try:
-            payload["preference"] = core.web_model(SEAT) or None
-        except (ValueError, OSError):
-            return {"status": "error", "error": "invalid_web_model_config", "stage": "pre_input"}
+        payload["select"] = select  # 候選模式與強度（_web_request／_supplement_select 決定）；None＝不碰模式選單
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
     # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
@@ -451,9 +495,9 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
     return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
 
 
-def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False, engineering=False) -> dict:
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False, engineering=False, select: dict | None = None) -> dict:
     result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, create_space=True,
-                      page_label="p1", new_page=False, timeout_s=150)
+                      page_label="p1", new_page=False, timeout_s=150, select=select)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
         if not (result.get("status") == "error" and result.get("stage") == "pre_input" and not result.get("operation")
@@ -464,7 +508,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool 
         except (OSError, ValueError):
             break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, page_label=page_label,
-                          new_page=True, timeout_s=150)
+                          new_page=True, timeout_s=150, select=select)
     return result
 
 
@@ -700,6 +744,43 @@ def _parse_response(text: str, expected: dict, raw: list | None = None) -> tuple
     return response, ""
 
 
+def _web_request(a: argparse.Namespace) -> tuple[dict, dict | None]:
+    """候選模式與強度（design D1）：回 (web_model_request, 偏好檔)。缺省鏈：--web-model 清單 → 偏好檔模式 → 不選模式；
+    強度：--web-effort → 偏好檔強度 → 不動。非法參數、只有強度卻沒有模式來源丟 SeatError（呼叫端在建立狀態前接住，確定未送）。"""
+    models = list(getattr(a, "web_model", None) or [])
+    effort = getattr(a, "web_effort", None)
+    if any(not isinstance(m, str) or not core.WEB_MODEL_RE.fullmatch(m) for m in models) \
+            or (effort is not None and effort not in core.WEB_EFFORTS):
+        raise SeatError("invalid_web_model_arg: --web-model 須為網頁完整模式名（英數、空白、.、-，最多 64 字），--web-effort 只能是 low／medium／high")
+    try:
+        preferred = core.web_model(SEAT) or None
+    except (ValueError, OSError) as exc:
+        raise SeatError(f"invalid_web_model_config: {exc}")
+    if effort and not models and not preferred:
+        raise SeatError("invalid_web_model_arg: --web-effort 需要模式來源（--web-model 或 ~/.sle/web-models.json 的 gemini_web 設定）")
+    candidates = models or ([preferred["model"]] if preferred else [])
+    return ({"models": candidates, "effort": (effort or (preferred or {}).get("effort")) if candidates else None,
+             "effort_explicit": effort is not None, "override_args": bool(models or effort)}, preferred)
+
+
+def _model_deviation(request: dict, preferred: dict | None, model: str | None, effort: str | None) -> list[str]:
+    """與使用者偏好不同的原因（design D2）：override＝呼叫端帶了參數且核對值與偏好不同（偏好檔沒有 Gemini 設定一律算不同）；
+    fallback_candidate＝用到的不是候選清單第一個。無偏離為 []。"""
+    out = []
+    if request["override_args"] and (not preferred or model != preferred["model"] or effort != preferred["effort"]):
+        out.append("override")
+    if request["models"] and model is not None and model != request["models"][0]:
+        out.append("fallback_candidate")
+    return out
+
+
+def _supplement_select(state: dict) -> dict | None:
+    """補件只沿用派發時核對成功的單一模式與強度；派發時沒選模式就不選。"""
+    if (state.get("web_model_request") or {}).get("models") and state.get("model"):
+        return {"models": [state["model"]], "effort": state.get("effort"), "effort_explicit": False}
+    return None
+
+
 def _not_sent(cwd: Path, state: dict, reason: str) -> None:
     """確定沒送出：同一次狀態轉換寫下終態與終態列（研究派發），dispatch_start 不會永遠懸著。"""
     state.update(send_state="not_sent", send_uncertain=False, awaiting="done", not_sent_reason=reason,
@@ -721,6 +802,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     identity = _identity(a)
     names = core.research_names(a.dispatch_id)
     evidence, input_digests = _input_files(a, names=names)
+    web_request, web_preferred = getattr(a, "_web", None) or _web_request(a)
     natural = core.natural_review()
     if (natural or names is not None) and os.environ.get("SLE_COUNCIL_TRACE") == "0":
         raise SeatError("Trust 網頁原件保存已關閉，未送出")
@@ -742,13 +824,15 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
              "send_state": "intent", "read_stats": {"read":0,"r429":0,"r5xx":0,"timeout":0,"waited_s":0},
              "log_pending": None, "request_file": str(msg), "request_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
              "transport_evidence_objects": transport_objects,
+             "web_model_preferred": web_preferred, "web_model_request": web_request, "effort": None, "model_deviation": [],
              "reply_hashes": [], "warnings": [], "model": None, "taskspace_id": None, "page_label": None,
              "conv_url": None, "supplement_rounds": 0, "supplement_id": None}
     state["provider"] = SEAT
     core.create_state(cwd, state, SeatError, expected_seat=SEAT)
     msg.write_bytes(prompt.encode("utf-8"))
     _log(cwd, state, status="dispatch_start", phase="dispatch", dispatch_id=a.dispatch_id,
-         prompt_sha256=state["request_sha256"], policy_sha=state.get("policy_sha"), policy_run_id=state.get("policy_run_id"))
+         prompt_sha256=state["request_sha256"], policy_sha=state.get("policy_sha"), policy_run_id=state.get("policy_run_id"),
+         web_model_preferred=web_preferred, web_model_request=web_request)
     try:
         core.verify_transport(a.dispatch_id, transport_objects)
     except (OSError, ValueError) as exc:
@@ -767,7 +851,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
     result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=core.natural_reply(state),
-                                          engineering=not state.get("research_run"))
+                                          engineering=not state.get("research_run"), select=web_request)
     if result.get("status") != "sent":
         status = result.get("status", "error")
         state.update(taskspace_id=result.get("taskspace_id"), page_label=result.get("page"),
@@ -796,7 +880,8 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "HUMAN_INPUT" if status in ("login_required", "human_verification") else "UNAVAILABLE",
                 "dispatch_id": a.dispatch_id, "reason": status, "error": result.get("error"),
                 "handoff_required": status in ("login_required", "human_verification")}, 2 if status in ("login_required", "human_verification") else 3
-    state.update(send_state="sent", conv_url=result.get("conv_url"), model=result.get("model"),
+    state.update(send_state="sent", conv_url=result.get("conv_url"), model=result.get("model"), effort=result.get("effort"),
+                 model_deviation=_model_deviation(web_request, web_preferred, result.get("model"), result.get("effort")),
                  taskspace_id=result.get("taskspace_id"), page_label=result.get("page"), send_uncertain=False)
     _save(cwd, state)
     return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": state["conv_url"],
@@ -811,7 +896,9 @@ def _reviewer(state: dict) -> dict:
         url = "dispatch:" + str((state.get("request") or {}).get("dispatch_id") or "")
     context = f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}"
     return {"host": "google-gemini-web", "model": state.get("model") or "Gemini web UI model unreported",
-            "model_family": "gemini", "context_id": context}
+            "model_family": "gemini", "context_id": context,
+            **({k: state.get(k) for k in ("effort", "web_model_preferred", "web_model_request", "model_deviation")}
+               if "web_model_request" in state else {})}
 
 
 def _verify_evidence(state: dict, response: dict) -> list[str]:
@@ -1285,7 +1372,7 @@ def _format_repair(a: argparse.Namespace, cwd: Path, state: dict) -> tuple[dict,
     state.update(awaiting="reply", final=None, deadline=time.time() + 60 * (getattr(a, "timeout_min", None) or DEFAULT_TIMEOUT_MIN))
     _save(cwd, state)
     result = _run_ego("supplement", prompt=prompt, dispatch_id=did, supplement_id=fid, conv_url=state.get("conv_url"),
-                      page_label=state.get("page_label") or "p1", timeout_s=60)
+                      page_label=state.get("page_label") or "p1", timeout_s=60, select=_supplement_select(state))
     if result.get("status") != "sent":
         if _pre_input(result):  # 可證明沒碰輸入框：整個退回，額度不算
             fr.update(used=0, send=None)
@@ -1407,7 +1494,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         return {"outcome": "UNAVAILABLE", "dispatch_id": rid, "reason": f"goal_supplement_claim_failed:{exc}"}, 3
     research = bool(state.get("research_run"))
     result = _run_ego("supplement", prompt=prompt, dispatch_id=rid, supplement_id=sid, conv_url=state.get("conv_url"),
-                      page_label=state.get("page_label") or "p1", timeout_s=60)
+                      page_label=state.get("page_label") or "p1", timeout_s=60, select=_supplement_select(state))
     if result.get("status") != "sent":
         # 只有可證明尚未送出的失敗才退回。
         if _pre_input(result):
@@ -1455,6 +1542,10 @@ def cmd_dispatch(a):
     identity = _identity(a)
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
+    try:  # 非法候選／強度在建立任何狀態前拒絕：確定未送，入口可作廢輪數登記
+        a._web = _web_request(a)
+    except SeatError as exc:
+        return {"outcome": "ERROR", "error": str(exc), "stage": "pre_input", "send_state": "not_sent"}, 4
     return core.run_dispatch(a, lock=lambda path,did: _new_dispatch_lock(path,did), holder_pid=lambda *_: None,
                              tracking=lambda *_: contextlib.nullcontext(), handler=lambda: _send(a))
 
@@ -1545,6 +1636,8 @@ def parser():
     d.add_argument("--continue-from")
     d.add_argument("--prior-id")
     d.add_argument("--ack-human",action="store_true")
+    d.add_argument("--web-model",action="append",metavar="MODE",help="候選網頁模式（完整名，可重複，依序試；僅 gemini_web 支援）。缺省＝~/.sle/web-models.json 的模式")
+    d.add_argument("--web-effort",metavar="LEVEL",help="思考程度 low|medium|high（需有模式來源；此模式不支援時換下一個候選）。非法值回 invalid_web_model_arg")
     c=sub.add_parser("collect")
     c.add_argument("--cwd",required=True); c.add_argument("--dispatch-id",required=True)
     c.add_argument("--wait-min",type=int,default=1); c.add_argument("--retry",action="store_true")
@@ -2019,6 +2112,154 @@ def _self_check():
                 assert _collect(replay)[0]["outcome"] == "RESULT_LOST"
                 assert [c.args[0] for c in read.call_args_list] == ["close"], read.call_args_list  # 結清時只關分頁，不再讀網頁
                 assert receive.call_count == 2
+            # --- 候選模式清單與記錄（design D1／D2；tasks 1.1、1.2、1.4）。JS 選單分支無法離線測（見 tasks 已知風險 2），這裡只測 Python 端 ---
+            import web_seat
+            fake_home = root / "fakehome"
+            (fake_home / ".sle").mkdir(parents=True)
+            pref_file = fake_home / ".sle" / "web-models.json"
+            sel_calls, sel_result = [], {"model": "4 Hydrogen", "effort": None}
+
+            def sel_transport(action, **kw):
+                if action in ("dispatch", "supplement"):
+                    sel_calls.append((action, kw.get("select")))
+                    if sel_result.get("error"):
+                        return {"status": "error", "error": sel_result["error"], "stage": "pre_input"}
+                    return {"status": "sent", "conv_url": "https://gemini.google.com/app/selfcheck", "taskspace_id": 5, "page": "p1",
+                            "model": sel_result["model"], "effort": sel_result["effort"]}
+                if action == "close":
+                    return {"status": "kept"}
+                raise AssertionError(action)
+            _run_ego = sel_transport
+
+            def sel_dispatch(did, **kw):
+                out_, code_ = cmd_dispatch(argparse.Namespace(**{**vars(args), "dispatch_id": did, "command": "review", "stage": "review", **kw}))
+                return out_, code_, (_load(root, did) if _state_path(root, did).exists() else None)
+
+            sel_supplement = lambda did: _supplement(SimpleNamespace(cwd=str(root), dispatch_id=did, evidence_file=str(evidence), attach=[], timeout_min=1))
+
+            def sel_awaiting(did):
+                st_ = _load(root, did)
+                st_["awaiting"] = "evidence"
+                _save(root, st_)
+
+            with patch.object(Path, "home", return_value=fake_home):
+                # 1.1 非法值：invalid_web_model_arg、stage=pre_input、確定未送（沒有狀態檔、沒呼叫傳輸），且入口視為可作廢登記
+                for label, kw in (("非法模式名", {"web_model": ["bad;name"]}), ("模式名過長", {"web_model": ["A" * 65]}),
+                                  ("非法強度", {"web_model": ["4 Neon"], "web_effort": "extreme"}),
+                                  ("只帶強度且無模式來源", {"web_effort": "high"})):
+                    sel_calls.clear()
+                    out_, code_, st_ = sel_dispatch("gemini-sel-bad0001", **kw)
+                    assert code_ == 4 and out_["outcome"] == "ERROR" and out_["error"].startswith("invalid_web_model_arg: ") \
+                        and out_["stage"] == "pre_input" and st_ is None and not sel_calls, (label, out_)
+                    assert "web_model_unavailable" not in out_["error"], label
+                    assert web_seat._pre_send_refusal(code_, json.dumps(out_)), f"{label}：入口要能作廢輪數登記"
+                # supplement 不收這兩個參數
+                for flag in ("--web-model", "--web-effort"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        try:
+                            parser().parse_args(["supplement", "--cwd", "x", "--dispatch-id", "y", flag, "m"])
+                            raise AssertionError(f"supplement 不應接受 {flag}")
+                        except SystemExit:
+                            pass
+                # 偏好檔本身壞掉：同樣在建立狀態前拒絕（原本是送出階段才回 invalid_web_model_config）
+                pref_file.write_text("{bad", encoding="utf-8")
+                out_, code_, st_ = sel_dispatch("gemini-sel-bad0002")
+                assert code_ == 4 and out_["error"].startswith("invalid_web_model_config: ") and st_ is None and not sel_calls
+                # 1.2（c）兩者皆無：不選模式，仍要求席位讀選單；強度不動
+                pref_file.unlink()
+                sel_result.update(model="4 Auto", effort=None)
+                out_, code_, st_ = sel_dispatch("gemini-sel-none001")
+                assert out_["outcome"] == "SENT" and sel_calls[-1] == ("dispatch", {"models": [], "effort": None, "effort_explicit": False, "override_args": False}), sel_calls
+                assert st_["web_model_preferred"] is None and st_["model"] == "4 Auto" and st_["effort"] is None and st_["model_deviation"] == [], st_
+                sel_awaiting("gemini-sel-none001")  # 補件：派發時沒選模式就不選
+                assert sel_supplement("gemini-sel-none001")[0]["outcome"] == "SENT" and sel_calls[-1] == ("supplement", None), sel_calls[-1]
+                # 1.2（a）有清單、無偏好檔：清單原樣送進傳輸並存進 state；用到第二個 → override＋fallback_candidate
+                sel_result.update(model="4 Hydrogen", effort=None)
+                out_, code_, st_ = sel_dispatch("gemini-sel-list001", web_model=["4 Carbon", "4 Hydrogen"])
+                want = {"models": ["4 Carbon", "4 Hydrogen"], "effort": None, "effort_explicit": False, "override_args": True}
+                assert out_["outcome"] == "SENT" and sel_calls[-1] == ("dispatch", want) and st_["web_model_request"] == want, sel_calls[-1]
+                assert st_["web_model_preferred"] is None and st_["model"] == "4 Hydrogen" and st_["model_deviation"] == ["override", "fallback_candidate"], st_
+                rev = out_["reviewer"]
+                assert (rev["model"], rev["effort"], rev["web_model_preferred"], rev["web_model_request"], rev["model_deviation"]) == \
+                    ("4 Hydrogen", None, None, want, ["override", "fallback_candidate"]), rev
+                start_row = next(r for r in glog("gemini-sel-list001") if r["status"] == "dispatch_start")
+                assert start_row["web_model_request"] == want and start_row["web_model_preferred"] is None, start_row
+                sel_awaiting("gemini-sel-list001")  # 補件只沿用核對成功的單一模式與強度，不重跑清單
+                assert sel_supplement("gemini-sel-list001")[0]["outcome"] == "SENT" \
+                    and sel_calls[-1] == ("supplement", {"models": ["4 Hydrogen"], "effort": None, "effort_explicit": False}), sel_calls[-1]
+                # 1.2（b）無清單、有偏好檔：候選＝偏好模式，強度取偏好；核對值同偏好＝無偏離；補件沿用
+                pref_file.write_text(json.dumps({"gemini_web": {"model": "4 Neon", "effort": "high"}}), encoding="utf-8")
+                sel_result.update(model="4 Neon", effort="high")
+                out_, code_, st_ = sel_dispatch("gemini-sel-pref001")
+                want = {"models": ["4 Neon"], "effort": "high", "effort_explicit": False, "override_args": False}
+                assert sel_calls[-1] == ("dispatch", want) and st_["web_model_preferred"] == {"model": "4 Neon", "effort": "high"} \
+                    and st_["model_deviation"] == [] and st_["effort"] == "high", (sel_calls[-1], st_)
+                sel_awaiting("gemini-sel-pref001")
+                assert sel_supplement("gemini-sel-pref001")[0]["outcome"] == "SENT" \
+                    and sel_calls[-1] == ("supplement", {"models": ["4 Neon"], "effort": "high", "effort_explicit": False}), sel_calls[-1]
+                # 單次覆寫不改偏好檔；下一次未帶清單的派發回到偏好
+                before_pref = pref_file.read_bytes()
+                sel_result.update(model="4 Hydrogen", effort=None)
+                out_, code_, st_ = sel_dispatch("gemini-sel-over001", web_model=["4 Hydrogen"])
+                assert sel_calls[-1][1]["models"] == ["4 Hydrogen"] and sel_calls[-1][1]["effort"] == "high" and st_["model_deviation"] == ["override"], (sel_calls[-1], st_)
+                assert pref_file.read_bytes() == before_pref
+                sel_dispatch("gemini-sel-back001")
+                assert sel_calls[-1][1]["models"] == ["4 Neon"], "未帶清單的下一次派發要回到偏好"
+                # 明確的強度會標 effort_explicit（JS 據此決定「不支援就換下一個候選」）；只改強度也算偏離
+                sel_result.update(model="4 Neon", effort="low")
+                out_, code_, st_ = sel_dispatch("gemini-sel-eff0001", web_effort="low")
+                assert sel_calls[-1][1] == {"models": ["4 Neon"], "effort": "low", "effort_explicit": True, "override_args": True} \
+                    and st_["model_deviation"] == ["override"], (sel_calls[-1], st_)
+
+                # 1.4 model_deviation 真值表（經 _web_request 走完整缺省鏈）
+                def dev(preferred, models=(), effort=None, got=(None, None)):
+                    if preferred:
+                        pref_file.write_text(json.dumps({"gemini_web": preferred}), encoding="utf-8")
+                    else:
+                        pref_file.unlink(missing_ok=True)
+                    request, pref = _web_request(argparse.Namespace(web_model=list(models), web_effort=effort))
+                    return _model_deviation(request, pref, *got)
+                neon_high = {"model": "4 Neon", "effort": "high"}
+                assert dev(neon_high, got=("4 Neon", "high")) == [], "無參數、核對值同偏好"
+                assert dev(neon_high, got=("4 Neon", "low")) == [], "沒帶參數不算 override（網站殘留的強度不同也一樣）"
+                assert dev(neon_high, ["4 Hydrogen"], got=("4 Hydrogen", None)) == ["override"]
+                assert dev(neon_high, ["4 Carbon", "4 Neon"], got=("4 Neon", "high")) == ["fallback_candidate"], "遞補回偏好只有 fallback_candidate"
+                assert dev(neon_high, ["4 Carbon", "4 Hydrogen"], got=("4 Hydrogen", None)) == ["override", "fallback_candidate"]
+                assert dev(neon_high, ["4 Neon"], got=("4 Neon", "high")) == [], "帶了參數但與偏好一致"
+                assert dev(neon_high, [], "low", got=("4 Neon", "low")) == ["override"], "只改強度"
+                assert dev(None, ["4 Hydrogen"], got=("4 Hydrogen", None)) == ["override"], "偏好為 null 帶清單一律 override"
+
+                # 工程收件生命週期（tasks 1.4）：第一次 OK_PARTIAL 結清不排除 Gemini → 換模式重派 → 第三次被輪數上限擋
+                lc_run, lc_stage = "gemini-lifecycle", "plan"  # 輪數帳只管 plan／ship 階段（review 命令在 plan 階段派發）
+                config.write_text(json.dumps({"consent": {"web_transfer": "allow"},
+                                              "council": {"dispatch": {"gemini_web": {"plan": "split", "review": "split", "muse": "split"}}}}), encoding="utf-8")
+                os.environ["SLE_POLICY_RUN_ID"] = lc_run  # 在外層 patch.dict 內，離開時還原
+                os.environ["SLE_POLICY_SHA"] = sle_policy.lock(root, lc_run, host="codex")["sha"]
+                lc_pol = sle_policy.resolve(root, run_id=lc_run)["policy"]
+                plan_has_gemini = lambda: "gemini_web" in sle_policy.dispatch_plan(lc_pol, lc_stage, "claude", {
+                    "web": {"gemini_web": {"bridge_status": "ready"}}, "policy_run_id": lc_run,
+                    "recent_web_failures": sle_policy._web_dispatch_failures(root, lc_run, sle_policy.COMMANDS_BY_STAGE[lc_stage], "gemini_web", stage=lc_stage)})["web"]
+                budget = lambda: sle_policy.check_round_budget(lc_pol, str(root), lc_stage, "lc-chg", 1, "gemini_web", "review", admitted=[], resolved={})
+                assert plan_has_gemini(), "起點：dispatch-plan 列 gemini_web"
+                pref_file.unlink(missing_ok=True)
+                for n, kw in enumerate(({"web_model": ["4 Neon"]}, {"web_model": ["4 Hydrogen"]})):
+                    assert budget() is None, f"第 {n + 1} 次派發應放行"
+                    did_ = f"gemini-life-{n}0001"
+                    out_, code_, st_ = sel_dispatch(did_, change="lc-chg", stage=lc_stage, **kw)
+                    assert out_["outcome"] == "SENT", out_
+                    fin, _ = _finalize(root, _load(root, did_), "OK_PARTIAL", "trust_original_received", {}, 0)
+                    assert fin["outcome"] == "OK_PARTIAL" and plan_has_gemini(), f"OK_PARTIAL 結清後 dispatch-plan 仍要列 gemini_web（第 {n + 1} 次）"
+                third = budget()
+                assert third and "ROUND-CAP" in third, f"第三次派發應被 check_round_budget 擋下：{third}"
+
+                # 1.3（Python 端）全部候選都不可用：回 web_model_unavailable、確定未送、登記可作廢
+                sel_result["error"] = "web_model_unavailable:model_unavailable"
+                out_, code_, st_ = sel_dispatch("gemini-sel-gone001", web_model=["4 Carbon"])
+                assert out_["outcome"] == "UNAVAILABLE" and code_ == 3 and st_["send_state"] == "not_sent", out_
+                assert st_["not_sent_reason"] == "error:web_model_unavailable:model_unavailable"
+                assert web_seat.not_sent(root, SEAT, "gemini-sel-gone001", code_, json.dumps(out_)), "全部候選不可用＝確定未送，登記作廢"
+                assert next(r for r in glog("gemini-sel-gone001") if r["status"] == "not_sent")["reason"] == "web_model_unavailable"
+                sel_result.pop("error")
     finally:
         _run_ego = real_transport
         core.authorize_dispatch = real_dispatch_authorizer

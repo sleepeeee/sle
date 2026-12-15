@@ -93,7 +93,7 @@ def _pre_send_refusal(rc: int, out: str, did: str | None = None) -> bool:
         "policy_denied: ", "參數錯誤：", "--cwd 必須是絕對路徑", "--cwd 不可指向 plugin 本體",
         "--head-sha 必須是完整", "--sle-sha 必須是完整", "--base-sha 必須是完整",
         "--continue-from 必須是", "--authorized-repo 格式", "head_sha 與 sle_sha 必須是完整",
-        "base_sha 必須是完整", "authorized repo 格式錯誤：",
+        "base_sha 必須是完整", "authorized repo 格式錯誤：", "invalid_web_model_arg: ", "invalid_web_model_config: ",
     ))
 
 
@@ -285,12 +285,13 @@ def _self_check() -> int:
             pass
 
     calls: list[str] = []
+    gemini_kw: list[dict] = []
     read_inputs = gemini_web_seat._input_files
     patched = [(chatgpt_seat, "_prep", lambda a: calls.append("prep") or {}),
                (chatgpt_seat, "cooldown_gate", lambda: calls.append("cool") or None),
                (chatgpt_seat, "_send", lambda a, prep: calls.append("send") or ({"outcome": "SENT"}, 0)),
                (gemini_web_seat, "_dispatch_with_page_recovery",
-                lambda *a, **kw: calls.append("send") or {"status": "sent", "conv_url": "https://gemini.google.com/app/selfcheck"}),
+                lambda *a, **kw: calls.append("send") or gemini_kw.append(kw) or {"status": "sent", "conv_url": "https://gemini.google.com/app/selfcheck"}),
                (gemini_web_seat, "_input_files", lambda *a, **kw: calls.append("inputs") or read_inputs(*a, **kw))]
     saved = [(m, n, getattr(m, n)) for m, n, _ in patched]
     env_keys = ("SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
@@ -320,6 +321,23 @@ def _self_check() -> int:
             evidence.write_text("測試材料", encoding="utf-8")
             rc, seen, out = go("gemini_web", "--policy-stage", "review", "--dispatch-id", "gemini-0001", "--attach", str(evidence))
             assert rc == 0 and seen == ["inputs", "send"], f"gemini_web 合法入口正例：{rc} {seen} {out[:120]}"
+            # 可重複的 --web-model 經入口原樣轉送、順序不變（Path.home 換成空目錄：不讀使用者的偏好檔）
+            from unittest.mock import patch
+            with patch.object(Path, "home", return_value=Path(t) / "nohome"):
+                rc, seen, out = go("gemini_web", "--policy-stage", "review", "--dispatch-id", "gemini-0003", "--attach", str(evidence),
+                                   "--web-model", "4 Neon", "--web-model", "4 Hydrogen", "--web-effort", "low")
+            assert rc == 0 and gemini_kw[-1]["select"]["models"] == ["4 Neon", "4 Hydrogen"] and gemini_kw[-1]["select"]["effort"] == "low", \
+                f"多個 --web-model 必須轉送到席位且不遺失：{rc} {gemini_kw[-1]} {out[:160]}"
+            # 非法候選：入口回 invalid_web_model_arg，沒送出（作廢登記的判斷見 gemini_web_seat self-check）
+            with patch.object(Path, "home", return_value=Path(t) / "nohome"):
+                rc, seen, out = go("gemini_web", "--policy-stage", "review", "--dispatch-id", "gemini-0004", "--attach", str(evidence), "--web-model", "bad;name")
+            assert rc == 4 and "invalid_web_model_arg" in out and "send" not in seen, f"非法 --web-model 要在送出前被擋：{rc} {seen} {out[:160]}"
+            # 誤傳給 chatgpt：該席不支援，乾淨拒絕（參數錯誤，沒有 prep／送出副作用）
+            try:
+                go("chatgpt", "--policy-stage", "review", "--web-model", "4 Neon")
+                raise AssertionError("chatgpt 不支援 --web-model，必須拒絕")
+            except SystemExit as exc:  # 未登記輪數的派發沒經過 call_captured，解析器直接以 4 結束（印一行參數錯誤 JSON）
+                assert exc.code == 4 and not calls, f"chatgpt 不支援 --web-model，必須乾淨拒絕（無 prep／送出副作用）：{exc.code} {calls}"
             os.environ.pop("SLE_POLICY_SET")
             for label, args, kw in (("政策階段與請求階段不符", ("--policy-stage", "ship"), {}),
                                     ("缺 --policy-stage", (), {}),

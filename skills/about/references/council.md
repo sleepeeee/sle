@@ -97,7 +97,13 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 2. 核對待送差異和未推送歷史，排除秘密、未授權資料與他人工作。有混雜時從已核對的遠端基底以獨立工作樹只帶自有變更。按專案入口明列路徑提交，只普通快轉推送獲准的審查分支。不得強推或借快照發布。
 3. 讀回指定遠端 ref，核對完整 SHA、審查材料及契約版本。遠端前進先處理分歧。派發前再核對有效授權與未決操作。若送達不明，先按原編號對帳，不得換編號或換版本重送同一席。選配網頁的對帳及備援與 CLI 派遣及[研究補位](../../research-run/references/seat-recovery.md#選配網頁失敗)並行，無須等網頁逾時。
 
-**網頁模型與思考程度**。個人檔 `~/.sle/web-models.json` 可按席指定，例如 `{"gemini_web":{"model":"4 Neon","effort":"high"},"chatgpt":{"model":"GPT-6.2 Sol","effort":"medium"}}`。模型填網頁完整名稱，強度支援 `low`、`medium`、`high`。省略席位就沿用網站選項。指定後每次傳送前核對繁中介面，無法選取或核對就不送。選取可能改變日常網頁偏好。ChatGPT 需要支援 `--web-model` 和 `--web-effort` 的 web-consult。網頁顯示只證明選單設定，不能證明後端實際推論模型。
+**網頁模型與思考程度**。個人檔 `~/.sle/web-models.json` 可按席指定，例如 `{"gemini_web":{"model":"4 Neon","effort":"high"},"chatgpt":{"model":"GPT-6.2 Sol","effort":"medium"}}`。模型填網頁完整名稱，強度支援 `low`、`medium`、`high`。省略席位就沿用網站選項。指定後每次傳送前核對繁中介面；選不到或核對不了就不送，席位回原因，由呼叫端依下一段處置，不是整輪停下。選取會沿用到網站：Gemini 網頁的模式選擇在之後的新對話仍有效，席位不還原（還原可能蓋掉使用者期間自己的改動），使用者日常開網頁會看到被改過的模式。ChatGPT 需要支援 `--web-model` 和 `--web-effort` 的 web-consult。網頁顯示只證明選單設定，不能證明後端實際推論模型。
+
+**Gemini 網頁席出問題（原則正本）**。目標是讓這一輪拿到可用的獨立審查，不是讓席位照劇本失敗。Gemini 網頁席出任何問題，呼叫的 agent 看原件判斷，自己選修法：重試、修正輸入或附件、派發時給候選模式清單、在重派額度內換同帳號其他可用模式重派，或走既有備援。`dispatch` 可重複帶 `--web-model "<網頁完整模式名>"`（候選清單，依序嘗試）與選填 `--web-effort low|medium|high`，只有 `gemini_web` 支援，ChatGPT 席不收；清單取代偏好檔，要保留偏好模式就把它列第一個，沒帶就只用偏好檔，偏好檔也沒有就不選模式；`--web-effort` 要有模式來源，該模式沒有這個強度就換下一個候選。席位送出前依序試：選單找不到、有鎖頭、或點下去才跳出含「升級」的付費解鎖對話框，都算該候選不可用，席位關掉對話框（絕不按「升級」）換下一個；全部不可用才拒送、記 `web_model_unavailable`，照既有規則排除 Gemini、啟用備援或 PAUSE。點選後核對不到、或對話框關不掉，回 `web_model_unverified`，不試下一個。因為一記 UNAVAILABLE 整個 Gemini 席就被排除，事後才想換模式不支援，所以派發範例一律帶備援候選。偏好檔不會被改；`supplement` 只沿用派發時核對成功的那個模式與強度，不收這兩個參數。非法值回 `invalid_web_model_arg`（確定未送，不是模式不可用）。
+
+**看回覆怎麼判**。只有整則原文都沒有任何針對題目、證據、可審範圍或放行的實質判斷（例如只有「我只是文字型 AI，這件事無法幫忙」），才視同未審、不計席。幾種邊界：純拒答是未審；開頭說「我無法完整審查」、後面指出具體反例，是有回覆，保留並處置反例；回覆說「未附某檔、無法審查」，是有缺口的回覆，用既有 `supplement` 補附件，不是拒答；只有一句「證據不足，不能放行」是實質否決，照有回覆處置，不得以拒答為由重派洗掉。判定未審後，可在 `invalid_redispatch` 與同輪上限內換 Gemini 模式或實質修正輸入重派：同席同 command 同輪最多派 2 次（`check_round_budget`；送出前失敗會作廢、不佔額度），已送出的拒答佔 1 次，所以重派不得原樣重試。報告逐字附上那句拒答、原派發編號與原模式，處置紀錄寫判定理由與重派編號，原回覆留在 log。不得因為收到反對意見、保守結論或語氣嚴苛而換模式或降級重派。
+
+**這條原則的範圍**。拒答視同未審、換模式重派只用於工程審查（plan／ship／review／drift_hunt／muse）；工程 Trust 審查沒有程式計席，由主代理照原則只計有效的一筆。研究任務的席位與帳本照 [research-seats.md](../../research-run/references/research-seats.md)、[seat-recovery.md](../../research-run/references/seat-recovery.md)，不套拒答重派。已收件的拒答不是 UNAVAILABLE，不會啟動 ChatGPT 備援；可走的路是在同輪上限內換 Gemini 模式重派，或照下方「降級」補位；Guarded 的拒答照既有 `NEED_FORMAT`／`INVALID` 路徑，進到 `INVALID` 重派時同樣可帶 `--web-model`。原則不越過既有狀態：PAUSE 與硬煞車、`policy_denied`、`HUMAN_INPUT`（使用者插話優先）、`send_unconfirmed`（送達未知先對帳，不重派）、`consent` 未同意，都照原規則。實際用到的模式與降級照實寫進報告與帳本：席位記 `web_model_preferred`、`web_model_request`、選單核對到的 `model`／`effort` 與 `model_deviation`（`override`＝呼叫端帶了參數且與偏好不同，`fallback_candidate`＝用到的不是清單第一個），報告寫「網頁選單核對到的模式」，降級模式的審查品質較低也要揭露。底線不變：不付費或升級、不解真人驗證、登入與帳號驗證交使用者、不重複計席、不改寫失敗回覆。
 
 **可用性**。`web_seat.py list` 的 `ready` 只代表橋接可回應，登入與模型可用性仍待派發確認。依[政策](policy.md#機械強制到哪裡誠實揭露)的 `dispatch-plan.order` 派遣。主席確認不可用後以同一 run 重取備援計畫。`unknown` 先查證，CLI 額度耗盡不觸發網頁備援。
 
@@ -107,7 +113,8 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage <plan|ship|review|drift_hunt|muse> --policy-host <claude|codex|gemini|agy> [--policy-run-id <id>（已建鎖的輪次必帶）] --cwd <cwd> --repo-dir <被審 repo 本機目錄> \
   --command review|drift_hunt|review+drift_hunt|muse [--continue-from <前一個 dispatch_id> [--ack-human]] --target-repo <owner/name> --head-sha <40碼> [--base-sha <40碼>] --sle-sha <40碼> \
   --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
-  [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>]
+  [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>] \
+  --web-model "<偏好模式>" --web-model "4 Hydrogen" [--web-effort low|medium|high]   # 只有 gemini_web 支援（chatgpt 會拒絕，不要帶）；gemini_web 一律帶備援候選，偏好模式列第一個
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>                         # 還有哪些派發沒收完
 ```
@@ -121,7 +128,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 | outcome | 意思 | 主代理動作 |
 |---|---|---|
 | `SENT` | 已送出（`send_unconfirmed` 表示送達未確認：橋接帶 `conv_url` 的錯誤，或逾時、無輸出這類送出狀態未知的錯誤；補證中途被殺時重跑 `supplement` 預設視同已送出未確認，不會自動重送） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
-| `OK_PARTIAL` | Trust 已核實收件 | 按原紀錄續作，原解析失敗不觸發重送，不代替計席或放行 |
+| `OK_PARTIAL` | Trust 已核實收件 | 按原紀錄續作，原解析失敗不觸發重送，不代替計席或放行；Gemini 整則沒有實質判斷的拒答見上方「Gemini 網頁席出問題」 |
 | `PENDING` | 尚未確認收件 | 有原件先核對，否則再 `collect`，不重派 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
@@ -139,7 +146,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 
 **收尾前**：跑 `status`（壞掉或空的 state 檔列為 `corrupt`、終態已存但 log／ack 沒補完列為 `unsettled`，都算 open），已派的第三席必須都有結果（`finished:*`）或明確揭露「缺席／補位」；還在 `pending` 或 `need_evidence` 的席位不是缺席，不能當它不存在。
 
-**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。研究先依[研究補位](../../research-run/references/seat-recovery.md#選配網頁失敗)補足原訂獨立席。一般工程的可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派。`INVALID` 不自動計席。只有實質缺口且 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
+**降級**：第三席失敗**不阻塞整輪**。`web.<seat>.required` 為 `true` 時保留 `PAUSE`／`required-review-seats-unavailable`，不得用 fallback 繞過。研究先依[研究補位](../../research-run/references/seat-recovery.md#選配網頁失敗)補足原訂獨立席。一般工程的可選席位依 `dispatch-plan` 的 `web.<seat>.fallback` 處理，`subagent` 才可走下一節補位並標明來源，`absent` 則回報缺席與原因。橋接找不到、`handoff`（登入／真人驗證／額度用盡）、`selector_missing`（網頁改版）不原樣重派；Gemini 席換同帳號其他模式不算原樣重派（見「Gemini 網頁席出問題」），登入與真人驗證仍交使用者。`INVALID` 不自動計席。只有實質缺口且 Policy 允許時，才可開新 dispatch，次數受 `dispatch-plan` 的 `invalid_redispatch` 限制（預設 1）。不得改寫失敗回覆、盲審身分或帳本來湊席。
 
 接手、壓縮恢復或遇到 `INVALID`／等待異常時，先依[治理與接續](policy.md#治理與接續)核對原件及在途狀態。無機械帳時用下段的 CLI／Web 入口查實際派遣，不建帳補查。Guarded 研究執行唯讀 `sle_recovery.py resume --cwd <目標專案> --ledger-run <ledger run> --policy-run-id <政策鎖 ID> --host <主駕駛>`；多個政策鎖可重複帶 `--policy-run-id`。依 `event_plans`、`actions`、`ledger_gap_plan` 與 `stage_gaps` 接續，不把 `UNKNOWN` 當成無路，也不把只列出的 Policy replan 當成已派出補位。舊版 `--run-id` 僅在 ledger run 與 policy lock ID 相同時相容使用。
 

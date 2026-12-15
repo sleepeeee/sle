@@ -24,6 +24,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterator
 
+WEB_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .-]{0,63}")
+WEB_EFFORTS = ("low", "medium", "high")
+
+
 def web_model(seat: str) -> dict:
     """只讀使用者偏好，專案內容不能替使用者改網頁模型。"""
     path = Path.home() / ".sle" / "web-models.json"
@@ -37,8 +41,8 @@ def web_model(seat: str) -> dict:
         return {}
     entry = config[seat]
     if (not isinstance(entry, dict) or set(entry) != {"model", "effort"}
-            or not isinstance(entry["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .-]{0,63}", entry["model"])
-            or entry["effort"] not in ("low", "medium", "high")):
+            or not isinstance(entry["model"], str) or not WEB_MODEL_RE.fullmatch(entry["model"])
+            or entry["effort"] not in WEB_EFFORTS):
         raise ValueError(f"invalid web-models.json: {seat}")
     return entry
 
