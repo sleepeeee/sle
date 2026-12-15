@@ -487,6 +487,9 @@ def _dispatch_inputs(a, project: Path, led: list, start: dict, extra_prompt: str
     if getattr(a, "prompt_file", None):
         context = ledger._cas_capture(run, a.prompt_file, dispatch_id=dispatch_id, parents=parents)
         context["role"] = "context"
+        if profile["type"] == "web":
+            command = "drift_hunt" if a.kind == "drift" else a.kind
+            context["policy_stage"] = ROUND_PHASE.get(a.stage, command) if a.kind != "muse" else command
     if any(not ledger._cas_verify(run, row) for row in (*snapshots, *([context] if context else []))):
         raise SystemExit("派席 CAS 快照在封存後即不一致；未派發")
     _check_initial_input_versions(start, manifest)
@@ -612,9 +615,7 @@ def preflight(a, *, probe=None, extra_prompt="") -> dict:
     if not ready:
         raise SystemExit(f"{a.profile} 不可派發：{reason}")
     command = "drift_hunt" if a.kind == "drift" else a.kind
-    # Research Web uses the enclosing phase. Standalone actions and legacy closure retain their command.
-    policy_stage = (ROUND_PHASE.get(a.stage, command)
-                    if PROFILES[a.profile]["type"] == "web" and a.kind != "muse" else command)
+    policy_stage = a._evidence_snapshots[-1].get("policy_stage", command)
     reservation = None
     anchor["operation"] = _operation(start, a)
     if PROFILES[a.profile]["type"] == "host":
@@ -752,8 +753,6 @@ def _completion_authorization(project: Path, start: dict, profile_name: str, kin
             if profile["type"] in ("web", "cli"):
                 action = "drift_hunt" if kind == "drift" else kind
                 stage = action if policy_stage is None else policy_stage
-                if policy_stage is not None and action not in sle_policy.COMMANDS_BY_STAGE.get(stage, ()):
-                    return {**result, "basis": "原 Web 階段與動作不符，核對原件"}
                 result["policy_stage"] = stage
                 why = sle_policy.dispatch_permission(policy, profile["arm"], stage)
                 if why:

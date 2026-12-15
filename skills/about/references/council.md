@@ -110,7 +110,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>      
 
 CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fallback` 或 `required` 時，Web 派發須帶 `--policy-host` 與 `--policy-run-id`；共同入口會以該鎖定 run 的即時資源觀測授權 CLI 與 Web 派發。已建立政策鎖的輪次（派發卡第 1 點）所有 Web 派發（含一般 `optional` 席）一律帶同一個 `--policy-run-id`，否則送出前最後一次硬煞車檢查讀不到本輪事件；只有沒建鎖的獨立呼叫、且席位是 `off`／一般 `optional` 時可省略；`required` 的 run-id 義務只適用 plan／ship／review／drift_hunt，muse 不適用（muse 恆為新對話，不計入本輪放行）。
 
-每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；附件不可用時加 `--inventory-inline`，改內嵌 `.rsx/run/` 以外的列、`run/` 以下只給各目錄筆數）；其他大型原始證據用 `--attach`。
+每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；`--inventory-inline` 的目錄筆數不能代替完整清單。含 Gemini Web 內嵌上限在內，超限時不截短冒充完成。確知未送才依政策補足可讀全件的來源，指定必要席不可替換）；其他大型原始證據用 `--attach`。
 
 **Trust 原件路徑**。新研究直接讀 `collect` 回傳路徑的原話，依[回程判讀](policy.md#trust-回程判讀)核實。工程對照原問題及封存附件記原件與處置，再看下表。舊派發或收件有疑義才查[舊案與異常](council-web-ops.md#舊案與異常)。
 

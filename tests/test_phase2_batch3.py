@@ -236,7 +236,12 @@ def test_M1_drift_seat_supplement_with_only_a_new_file_reaches_one_recorded_seat
     state = gpt.load_state(w.cwd, did) if profile == "chatgpt-web" else gem._load(w.cwd, did)
     assert state["request"]["stage"] == "plan"
     assert state["request"]["command"] == "drift_hunt"
-    assert core.sealed_attachments(state)
+    sealed = core.sealed_attachments(state)
+    inv = next(row for row in sealed if row["sha256"] == P.sha(inventory.read_bytes()))
+    assert inv["original_names"] == [inventory.name] and inv["name"] == inv["sha256"]
+    assert inv["packet"] == did and inv["send"] == "sent"
+    assert all(w.prompt.name not in row["original_names"] for row in sealed)
+    assert direct_seat._effective_rounds(w.cwd) == 1
     sup = w.cwd / "docs" / "drift-sup.md"
     sup.write_text("ordinary research evidence the drift seat asked for\n", encoding="utf-8")
     if profile == "chatgpt-web":

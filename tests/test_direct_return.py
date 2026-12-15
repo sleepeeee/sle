@@ -119,7 +119,7 @@ def test_school_terminal_return(guarded, case):
             assert receipt["receipt_sha256"] == ledger._sha(raw)
 
 
-@pytest.mark.parametrize("stage,expected", [("plan", "denied"), ("ship", "ok"), (None, "ok"), ("muse", "unknown")])
+@pytest.mark.parametrize("stage,expected", [("plan", "denied"), ("ship", "ok"), ("drift_hunt", "ok"), (None, "unknown"), ("muse", "unknown")])
 def test_web_phase_revocation_and_legacy_return(guarded, stage, expected):
     config = guarded.parents[2] / "global.json"
     doc = json.loads(config.read_text())
@@ -132,3 +132,16 @@ def test_web_phase_revocation_and_legacy_return(guarded, stage, expected):
     web.capture_authorization({"research_run": str(guarded), "request": request},
                               record, "chatgpt-web", ledger._now(), "drift_hunt")
     assert record["completion_authorization"]["status"] == expected
+
+
+@pytest.mark.parametrize("stage", [None, "review", "ship"])
+def test_phase_damage_cannot_restore_authority(guarded, stage):
+    state = {"research_run": str(guarded), "provider": "chatgpt",
+             "request": {"command": "review", "stage": stage},
+             "resource_observation": {"decision": {"stage": "plan", "command": "review"}},
+             "policy_run_id": guarded.name}
+    with pytest.raises(ValueError, match="階段"):
+        web._check_send_permission(state, cwd=guarded.parents[2])
+    record = {}
+    web.capture_authorization(state, record, "chatgpt-web", ledger._now(), "review")
+    assert record["completion_authorization"]["status"] == "unknown"

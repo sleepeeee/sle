@@ -742,37 +742,24 @@ def reconcile_execution_state(cwd: Path, run_id: str):
         action_doc = item.get("action") or {}
         action_type = action_doc.get("type")
         target_ids = action_doc.get("target_ids") or {}
-        if action_type == "HOST_TOOL_PROBE" and item.get("status") == "RECEIPTED":
+        if action_type == "HOST_TOOL_PROBE":
             receipt = path.parent / "receipts" / f"{action_doc.get('action_id')}.json"
-            if receipt.is_file():
-                try:
-                    import sle_policy
-                    probe = json.loads(receipt.read_text(encoding="utf-8"))
-                    if probe.get("status") in {"available", "unavailable"}:
-                        sle_policy.write_capability_receipt(cwd, run_id, probe["host"], probe["capability"], receipt)
-                        reconciled.append(action_doc.get("action_id"))
-                except (OSError, ValueError, KeyError, AttributeError, RuntimeError, sle_policy.PolicyError):
-                    pass
+            if not receipt.is_file():
+                continue
+            try:
+                if item.get("status") == "RECEIPTED":
+                    if _observe_probe(cwd, run_id, receipt, item["result"]) != "unknown":
+                        reconciled.append(action_doc["action_id"])
+                elif item.get("status") in {"INTENT", "UNRESOLVED_EXTERNAL_EFFECT"}:
+                    result = finish_host_action(cwd, run_id, action_doc["action_id"], receipt)
+                    if result.get("status") == "RECEIPTED":
+                        reconciled.append(action_doc["action_id"])
+            except (RecoveryBusy, RecoveryError, OSError, ValueError, KeyError, TypeError):
+                continue
             continue
         if item.get("status") not in {"INTENT", "RUNNING", "UNRESOLVED_EXTERNAL_EFFECT"}:
             continue
-        if action_type == "HOST_TOOL_PROBE":
-            receipt = path.parent / "receipts" / f"{action_doc.get('action_id')}.json"
-            if receipt.is_file():
-                try:
-                    result = finish_host_action(cwd, run_id, action_doc["action_id"], receipt)
-                except (RecoveryBusy, RecoveryError, OSError, ValueError):
-                    continue
-                if result.get("status") == "RECEIPTED":
-                    try:
-                        import sle_policy
-                        probe = json.loads(receipt.read_text(encoding="utf-8"))
-                        if probe.get("status") in {"available", "unavailable"}:
-                            sle_policy.write_capability_receipt(cwd, run_id, probe["host"], probe["capability"], receipt)
-                    except (OSError, ValueError, KeyError, RuntimeError, sle_policy.PolicyError):
-                        pass
-                    reconciled.append(action_doc.get("action_id"))
-        elif action_type in {"WEB_COLLECT_REPLAY", "GEMINI_WEB_COLLECT_REPLAY"} and target_ids.get("dispatch_id"):
+        if action_type in {"WEB_COLLECT_REPLAY", "GEMINI_WEB_COLLECT_REPLAY"} and target_ids.get("dispatch_id"):
             try:
                 observed = watch(cwd, "web", str(target_ids["dispatch_id"]), time.time() + 10, 5,
                                  action_doc.get("policy_run_id"))
@@ -988,6 +975,18 @@ def prepare_host_action(cwd: Path, run_id: str, action_obj):
     return {"status": "HOST_TOOL_REQUIRED", "action_key": key, "action": action_obj}
 
 
+def _observe_probe(cwd: Path, run_id: str, receipt_file: Path, result: dict) -> str:
+    """正常完成與恢復共用原收據，不用恢復時間延長效期。"""
+    import sle_policy
+    if result.get("status") not in ("available", "unavailable"):
+        return "unknown"
+    try:
+        probe = json.loads(receipt_file.read_bytes())
+        return sle_policy.write_capability_receipt(cwd, run_id, probe["host"], probe["capability"], receipt_file)["status"]
+    except (OSError, ValueError, KeyError, TypeError, sle_policy.PolicyError):
+        return "unknown"
+
+
 def finish_host_action(cwd: Path, run_id: str, action_id: str, receipt_file: Path):
     path = state_path(cwd, run_id)
     receipt_file = Path(receipt_file).resolve()
@@ -995,10 +994,11 @@ def finish_host_action(cwd: Path, run_id: str, action_id: str, receipt_file: Pat
     if receipt_file.parent != receipt_dir.resolve() or receipt_file.name != f"{action_id}.json":
         return {"status": "CALLER_ERROR", "reason": "receipt must be <run>/receipts/<action_id>.json"}
     try:
-        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw = receipt_file.read_bytes()
+        receipt = json.loads(raw)
+    except (OSError, ValueError):
         return {"status": "CALLER_ERROR", "reason": "host receipt missing or invalid JSON"}
-    receipt_sha256 = hashlib.sha256(receipt_file.read_bytes()).hexdigest()
+    receipt_sha256 = hashlib.sha256(raw).hexdigest()
     if (not isinstance(receipt, dict) or receipt.get("schema") != "sle-host-action-receipt/v1"
             or receipt.get("action_id") != action_id or receipt.get("run_id") != run_id
             or receipt.get("status") not in {"available", "unavailable", "failed"}
@@ -1025,7 +1025,11 @@ def finish_host_action(cwd: Path, run_id: str, action_id: str, receipt_file: Pat
         state["actions"][key].update({"status": "RECEIPTED", "result": {"status": receipt["status"],
             "receipt_sha256": receipt_sha256, "receipt_file": str(receipt_file)}, "updated_at": time.time()})
         atomic_json(path, state)
-        return {"status": "RECEIPTED", "action_key": key, "result": state["actions"][key]["result"]}
+        result = state["actions"][key]["result"]
+    capability = _observe_probe(cwd, run_id, receipt_file, result)
+    return {"status": "RECEIPTED", "action_key": key, "result": result, "capability": capability,
+            "next": "依原鎖重查 dispatch-plan，仍須核對授權及獨立性。" if capability != "unknown" else
+                    "能力未確認，依原收據與政策查核，不自動重派。"}
 
 
 def _execute(cwd: Path, run_id: str, action_obj, timeout: int = 60):
@@ -2401,24 +2405,16 @@ def self_check():
             receipt_doc = {"schema": "sle-host-action-receipt/v1", "run_id": "r", "action_id": host_action["action_id"],
                            "host": "codex", "capability": "subagent", "tool": host_action["tool"],
                            "status": "available", "observed_at_epoch": time.time()}
-            # The normal CLI records capability immediately. Keep the crash window test below independent.
-            with tempfile.TemporaryDirectory() as isolated:
-                project = Path(isolated)
-                isolated_state = state_path(project, "r")
-                saved_receipt = isolated_state.parent / "receipts" / receipt_file.name
-                saved_receipt.parent.mkdir(parents=True)
-                journal_intent(isolated_state, host_action)
-                saved_receipt.write_text(json.dumps(receipt_doc), encoding="utf-8")
-                with contextlib.redirect_stdout(PolicyOutput()):
-                    assert main(["finish-host-action", "--cwd", isolated, "--run-id", "r",
-                                 "--action-id", host_action["action_id"], "--receipt-file", str(saved_receipt)]) == 0
-                assert sle_policy.read_capability_receipt(project, "r", "codex")["status"] == "available"
             receipt_file.write_text(json.dumps(receipt_doc), encoding="utf-8")
-            assert finish_host_action(cwd, "r", host_action["action_id"], receipt_file)["status"] == "RECEIPTED"
-            # Crash after host action is receipted but before Policy capability snapshot.
+            result = finish_host_action(cwd, "r", host_action["action_id"], receipt_file)
+            assert result["status"] == "RECEIPTED" and result["capability"] == "available"
+            original = sle_policy.read_capability_receipt(cwd, "r", "codex")
+            assert original["status"] == "available"
+            # 模擬核實原件後、能力快照落盤前中斷。
+            sle_policy.capability_path(cwd, "r").rename(receipt_dir / "before.json")
             assert sle_policy.read_capability_receipt(cwd, "r", "codex")["status"] == "unknown"
             reconcile_execution_state(cwd, "r")
-            assert sle_policy.read_capability_receipt(cwd, "r", "codex")["status"] == "available"
+            assert sle_policy.read_capability_receipt(cwd, "r", "codex") == original
             resumed_state = resume(cwd, Path("r"), ["r"])["execution_states"]["r"]
             assert not resumed_state["unresolved"] and not resumed_state["pending"], "valid host receipt closes the one permitted probe intent"
             stale_result = execute(cwd, "r", a)
@@ -2637,17 +2633,6 @@ def main(argv=None):
             result = watch(a.cwd, a.target_type, a.target_id, a.deadline, a.timeout, a.run_id)
         elif a.cmd == "finish-host-action":
             result = finish_host_action(a.cwd, a.run_id, a.action_id, a.receipt_file)
-            if result["status"] == "RECEIPTED" and result["result"]["status"] != "failed":
-                # Use the same verified receipt as crash recovery. This does not grant dispatch permission.
-                import sle_policy
-                try:
-                    probe = json.loads(a.receipt_file.read_text(encoding="utf-8"))
-                    cap = sle_policy.write_capability_receipt(a.cwd, a.run_id, probe["host"],
-                                                              probe["capability"], a.receipt_file)
-                    result["capability"] = cap["status"]
-                    result["next"] = "依原鎖重查 dispatch-plan，仍須核對授權及獨立性。"
-                except (OSError, ValueError, KeyError, TypeError, sle_policy.PolicyError) as exc:
-                    result.update(capability="unknown", next=f"保留原收據，核對能力觀測，勿重派。{exc}")
         else:
             plan_doc = json.loads(a.plan_file.read_text(encoding="utf-8"))
             matches = [x for x in plan_doc.get("actions", []) if x.get("action_id") == a.action_id]

@@ -199,8 +199,9 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
         raise PolicyError("probe receipt 必須位於此 run 的 recovery/receipts 目錄")
     import sle_recovery
     try:
-        probe = json.loads(receipt_path.read_text(encoding="utf-8"))
-        receipt_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        raw = receipt_path.read_bytes()
+        probe = json.loads(raw)
+        receipt_sha = hashlib.sha256(raw).hexdigest()
         state = sle_recovery.load_execution_journal(receipt_root.parent / "execution-state.json")
     except (OSError, ValueError, sle_recovery.RecoveryError) as exc:
         raise PolicyError(f"probe receipt 或 execution state 缺失／損壞：{exc}")
@@ -227,6 +228,7 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
             or action_doc.get("host") != host
             or action_doc.get("capability") != capability
             or action_doc.get("tool") != base["tool"]
+            or action_result.get("status", probe["status"]) != probe["status"]
             or action_result.get("receipt_sha256") != receipt_sha):
         raise PolicyError("probe receipt 與 run/host/tool 或已登記 host action 不符")
     now = time.time()
@@ -237,7 +239,7 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
         observed = float(observed_raw)
     except (TypeError, ValueError) as exc:
         raise PolicyError("probe receipt 時間格式無效") from exc
-    if not math.isfinite(observed) or observed > now + 30 or now - observed > CAPABILITY_TTL_S:
+    if not math.isfinite(observed) or observed > now + 30 or now - observed >= CAPABILITY_TTL_S:
         raise PolicyError("probe receipt 已過期或時間在未來")
     d = {"schema": "sle-runtime-capability/v1", "registry_version": 1, "run_id": run_id,
          "capability": capability, "host": host, "support": base["status"], "tool": base["tool"],
@@ -245,10 +247,15 @@ def write_capability_receipt(cwd: str | Path, run_id: str, host: str, capability
          "probe_receipt_sha256": receipt_sha, "observed_at_epoch": observed,
          "expires_at_epoch": observed + CAPABILITY_TTL_S}
     p = capability_path(cwd, run_id, host, capability)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    with sle_recovery.file_lock(p.with_suffix(".lock")) as acquired:
+        if not acquired:
+            raise PolicyError("能力快照忙碌，保留原收據待對帳")
+        latest = read_capability_receipt(cwd, run_id, host, capability)
+        if latest["status"] != "unknown":
+            previous = float(latest["observed_at_epoch"])
+            if previous > observed or (previous == observed and latest["status"] == "unavailable"):
+                return latest
+        sle_recovery.atomic_json(p, d)
     return d
 
 
@@ -2160,6 +2167,11 @@ def self_check() -> int:
             assert receipt["status"] == "available" and receipt["tool"] == "functions.collaboration.spawn_agent"
             assert read_capability_receipt(cap_cwd, "r2", "codex")["status"] == "unknown"
             assert read_capability_receipt(cap_cwd, "r1", "gemini")["status"] == "unknown"
+            # 原件仍有效也不能蓋過較新的拒絕。
+            rejected = dict(receipt, status="unavailable", observed_at_epoch=time.time())
+            capability_path(cap_cwd, rid).write_text(json.dumps(rejected), encoding="utf-8")
+            write_capability_receipt(cap_cwd, rid, "codex", "subagent", receipt_file)
+            assert read_capability_receipt(cap_cwd, rid, "codex")["status"] == "unavailable"
             saved = json.loads(capability_path(cap_cwd, "r1").read_text(encoding="utf-8"))
             saved["observed_at_epoch"], saved["expires_at_epoch"] = float("nan"), time.time() + 10
             capability_path(cap_cwd, "r1").write_text(json.dumps(saved), encoding="utf-8")
