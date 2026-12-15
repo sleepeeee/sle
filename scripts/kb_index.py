@@ -363,11 +363,14 @@ def _markers(entries: list[dict]) -> dict[str, str]:
     uncertain: set[str] = set()
     sup: dict[str, dict[str, str]] = {}
 
-    def link(old: str, new: str) -> None:
+    own: dict[str, dict[str, str]] = {}
+
+    def link(old: str, new: str, rel: str = "") -> None:
         src, dst = norm_id(old), norm_id(new)
-        # 同號不能靠 ID 傳遞取代關係。仍保留其他明確的邊和逐檔更正。
-        if src in duplicate or dst in duplicate:
-            uncertain.update((src, dst))
+        if rel and src in duplicate:  # 本檔自己寫的 superseded_by 只屬於這個路徑，不靠 ID 傳給同號的另一份
+            own.setdefault(rel, {})[dst] = new
+        elif src in duplicate:  # 別張卡的 supersedes 指到同號，分不出是哪一份：只標被指的那端待核
+            uncertain.add(src)
         else:
             sup.setdefault(src, {})[dst] = new
 
@@ -375,7 +378,7 @@ def _markers(entries: list[dict]) -> dict[str, str]:
         if e["err"]:
             continue
         for raw in e["sup_by"]:
-            link(e["id"], raw)
+            link(e["id"], raw, e["rel"])
         for raw in e["sups"]:
             link(raw, e["id"])
     graph = {k: list(v) for k, v in sup.items()}
@@ -399,8 +402,9 @@ def _markers(entries: list[dict]) -> dict[str, str]:
         if e["err"] or k in cyc:
             parts.append("[狀態解析失敗]")
         else:
-            if k in sup:
-                parts.append("[已被 " + "、".join(sup[k][x] for x in sorted(sup[k])) + " 取代]")
+            names = {**sup.get(k, {}), **own.get(e["rel"], {})}
+            if names:
+                parts.append("[已被 " + "、".join(names[x] for x in sorted(names)) + " 取代]")
             if e["corr"]:
                 parts.append("[部分更正]")
         if parts:
@@ -1027,8 +1031,13 @@ def _self_check_discovery(r: Path, t) -> None:
     hits = query(r, "查EXP7", k=2)
     t("同號保留兩個路徑，截成一列仍警示", len(hits) == 2 and len(set(hits)) == 2
       and all("[同號" in row for row in hits) and query(r, "EXP-7", k=1) == hits[:1])
-    t("雙向取代不跨同號，局部更正保留", all("[取代關係待核]" in row and "[已被" not in row
-      for row in hits + query(r, "F9", k=1)) and sum("[部分更正]" in row for row in hits) == 1)
+    a_row = next(row for row in hits if "experiments/a/" in row)
+    b_row = next(row for row in hits if "experiments/b/" in row)
+    t("同號時自己宣告的取代留在自己的路徑，不傳給另一份", "[已被 F8 取代]" in a_row and "[已被" not in b_row
+      and "[部分更正]" in b_row and "[部分更正]" not in a_row)
+    t("別張卡指向同號只標被指端待核，指向同號的新卡不被誤標", all("[取代關係待核]" in row for row in hits)
+      and "[已被 EXP-7 取代]" in query(r, "F9", k=1)[0] and "待核" not in query(r, "F9", k=1)[0]
+      and "待核" not in query(r, "F8", k=1)[0])
     named = query(r, "看deriv-window的原文", k=1)
     t("具名卡精確命中，重疊來源同一路徑不報同號", len(named) == 1 and "DERIV-Window" in named[0]
       and "[同號" not in named[0] and not query(r, "DERIV-Window", exclude=set(named)))
