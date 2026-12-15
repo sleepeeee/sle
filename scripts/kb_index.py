@@ -109,7 +109,8 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
     if ext := _safe_globs(root, keys.get("kb_index", "")):
         index.append(("專案擴充", ext, "card"))
     tools = [f"{d}/*{e}" for d in ("scripts", "tools") for e in TOOL_EXT]
-    assets = [("工具腳本", tools, "tool"), ("報告（reports/ 頂層）", ["reports/*"], "doc"), ("文件（docs/ 頂層）", ["docs/*"], "doc")]
+    assets = [("工具腳本", tools, "tool"), ("報告（reports/ 頂層）", ["reports/*"], "doc"), ("文件（docs/ 頂層）", ["docs/*"], "doc"),
+              ("交接資料（reports/_handoff 第一層）", ["reports/_handoff/*"], "doc")]
     if ext := _safe_globs(root, keys.get("kb_assets", "")):
         assets.append(("專案擴充", ext, "tool"))
     decisions = [("使用者定案（.rsx/user-decisions）", [".rsx/user-decisions/*.md"], "card_date")]
@@ -310,14 +311,16 @@ def _first_doc_line(p: Path) -> str:
 def _doc_title(p: Path, root: Path | None = None) -> str:
     if p.is_dir():
         docs = _dir_docs(p, root) if root else []
-        # 集合的標題只信入口。沿用已過濾的清單，不另探子目錄或被忽略的檔。
-        for name in ("readme.md", "index.md", "index.html"):
-            for f in docs:
-                if f.name.lower() == name and (title := _doc_title(f)):
+        # 集合的標題先信入口；沒有入口就借第一份並標明是幾份的合集，內容詞還在、也看得出不是單篇。
+        entry = ("readme.md", "index.md", "index.html")
+        for f in sorted(docs, key=lambda f: f.name.lower() not in entry):  # 穩定排序：入口在前，其餘照原順序
+            if title := _doc_title(f):
+                if f.name.lower() in entry:
                     return title
-        if p.name.casefold() == "_handoff":
-            return "交接資料（依專案現況查當期原件）"
-        return _doc_title(docs[0]) if len(docs) == 1 else ""
+                if p.name.casefold() == "_handoff":  # 交接目錄逐項另列（見 _sources），這一列不借任何一份的題名
+                    return "交接資料（各項見下方逐列）"
+                return title if len(docs) == 1 else f"{title}（等 {len(docs)} 份）"
+        return ""
     if p.suffix == ".md":
         m = _H1_RE.search(_FM_RE.sub("", _text(p, 20_000), count=1))
     elif p.suffix in (".html", ".htm"):
@@ -1023,7 +1026,8 @@ def _self_check_discovery(r: Path, t) -> None:
     put(".rsx/knowledge/DERIV-Window.md", "# 一個推導\n")
     ensure(r)
     a = (r / OUT["assets"]).read_text(encoding="utf-8")
-    t("交接與多篇合集不借用第一篇的題名", "交接資料" in a and "舊題" not in a and "第一篇" not in a)
+    t("交接目錄不借題名、逐項另列；多篇合集標明份數", "交接資料（各項見下方逐列）" in a and "`aaa.md` · 舊題 → `reports/_handoff/aaa.md`" in a
+      and "`_handoff` · 舊題" not in a and "第一篇（等 2 份）" in a)
     put("reports/_handoff/README.md", "# 當期入口\n")
     put("reports/papers/index.html", "<title>合輯</title>")
     t("新增入口後增量更新，README 和 index 優先", ensure(r) == "built" and
