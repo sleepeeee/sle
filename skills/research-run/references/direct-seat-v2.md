@@ -58,7 +58,7 @@
 
 ### 宿主子代理回程
 
-- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --cwd … --run … --profile <宿主 profile> --dispatch-id ID --kind … --stage … --round N --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --agent-type <派子代理時用的型別，例如 verifier> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。`--agent-type` 為空、`fork`，或在 `scripts/kb_index.py` 的 `WORK_AGENTS`（會注入知識的工作代理）內，就拒絕登記：審查席必須是全新 context 的評估型代理。型別是主代理自報，程式證明不了子代理沒有繼承父對話，這道檢查只攔誤派、不防偽造。
+- 宿主主代理用 Agent 工具跑完子代理後：`direct_seat.py from-host-agent --cwd … --run … --profile <宿主 profile> --dispatch-id ID --kind … --stage … --round N --prompt-file P --evidence F… --report <子代理報告檔> --agent-id <Agent 工具回報的 id> --agent-type <派子代理時用的型別，例如 verifier> --model <回報的模型名> --started <開始時間 ISO>`。報告尾端要附結構化 findings JSON（同學校代理的規則），沒有就整個拒絕。完成時間取報告檔的實際 mtime，不自填。依[評估席資格](../../about/references/delegation.md#評估席資格)先核對實際參與及曝光。`from_host_agent` 會在讀帳前拒絕空型別、fork、已知工作型別與 SLE 原生角色。型別是主代理自報，程式證明不了子代理沒有繼承父對話，這道檢查只攔誤派、不防偽造。
 - **attestation 較弱**：沒有外部進程可核 model／session，artifact 與 Council 列都標 `host-reported`（`notes.attestation` 寫明可信度低於學校代理）；context_id 用 Agent 工具回報的 agent id。
 
 ## 席位實務規則

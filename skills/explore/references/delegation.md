@@ -26,17 +26,19 @@
 
 ## 宿主可用性
 
+各宿主都依[工作分派與驗收](../../about/references/delegation.md)核對能力、權限和隔離，回件由主代理親驗。
+
 - **Claude Code**：plugin 自動發現，呼叫名 `sle:prior-art`、`sle:lit-scout`、`sle:falsifier`、`sle:knowledge`（v2.1.337 實測：角色可發現、可按名派工、回程帶回、`falsifier` 無寫檔工具、`knowledge` 的 Write 被擋；證據歸檔在 sle_speace 的 `openspec/changes/archive/2026-12-09-autonomous-explore-native-agents/evidence/`）。
-- **Codex**：plugin 不攜帶角色，需先用 `python scripts/gen_codex_agents.py --dest <目錄>` 安裝成 `sle-<role>.toml`（安裝方式見 `RELEASE.md`）；未安裝視為不可用。**codex-cli 0.174.0 的 `codex exec` 實測無法按專案 `.codex/agents` 名稱派工**（預設與 `multi_agent_v2` 兩次都只有通用角色），所以 Codex 上一律走下面的 fallback，不要宣稱原生派工成功。
-- **其他宿主**：fallback，讀 `agents/<role>.md` 本文當提示詞，交給宿主通用子代理，用同一信封，回報標 `fallback`。
+- **Codex**：`scripts/gen_codex_agents.py` 產生 sle- 前綴角色（見 RELEASE.md）。依本次宿主工具核對能否按名派工。找不到具名角色就依下列方式核對通用代理。
+- **通用代理可用**：讀對應 `agents/<role>.md` 當提示詞，用同一信封，回報標 fallback。
 - **完全不可用**：主代理自己查，並說明少了哪一層（例如沒有獨立 context 的唯讀攻擊）。
 
 ## 回程怎麼用
 
 - 回程的失效通道與限制要原樣帶進 explore 出口，不丟。
 - 回程是線索，**不計入任何 Council 席位**；muse／review／drift-hunt 只經 council.py／direct seat。
-- **fallback 不繼承 tools 限制**：通用子代理只拿到角色本文，沒有 `falsifier` 的 `Read, Glob, Grep` 白名單；本文寫「不能寫檔」只是紀律。任務要求硬唯讀時，只用 Claude 原生 `sle:falsifier`；其他宿主由主代理在信封寫明禁止寫檔；`git status` 只當變更觀測、不是寫入隔離證明，探索出口一律標「唯讀未由工具保證」。
-- 唯讀是工作紀律：`prior-art`、`lit-scout`、`knowledge` 有 Bash，技術上能寫檔（`knowledge` 只擋 Write／Edit／NotebookEdit）；只有 `falsifier` 是 tools 硬唯讀。若要派會寫入的子代理，必須分到互不重疊的路徑或序列化。
+- **fallback 不繼承工具限制**。文字禁寫和 `git status` 都不能證明隔離。任務要求硬唯讀時，只派工具已限制寫入且可核實的代理，否則不派。一般唯讀查證仍須明示禁止寫入，未受工具保證時揭露限制。
+- Claude 原生 `falsifier` 的工具限制為唯讀。`prior-art`、`lit-scout`、`knowledge` 有 Bash，技術上能寫檔（`knowledge` 只擋 Write／Edit／NotebookEdit）。
 
 ## 記錄
 
