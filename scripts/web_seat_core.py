@@ -89,6 +89,43 @@ def _operation(a):
         _gateway_dispatch.operation = previous
 
 
+def _request_stage(state: dict) -> str:
+    """舊件明載單項動作，缺階段或與原決策矛盾不能當舊件。"""
+    import sle_policy
+    request = state["request"]
+    stage = sle_policy.norm_command(request.get("stage") or "")
+    if state.get("research_run"):
+        import direct_seat
+        try:
+            packet = _packet(Path(state["research_run"]), request["dispatch_id"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("policy_denied: 缺原派件封包，階段未核實") from exc
+        command = sle_policy.norm_command(request.get("command"))
+        kind = _KIND_OF_COMMAND.get(command)
+        if not kind:
+            raise ValueError("policy_denied: 研究派件缺單項動作")
+        if "purpose" in packet:
+            purpose = packet["purpose"]
+            if (not isinstance(purpose, dict) or purpose.get("kind") != kind
+                    or kind not in direct_seat.STAGE_KIND.get(purpose.get("stage"), ())):
+                raise ValueError("policy_denied: 派遣階段或動作與封存用途不符")
+        elif not stage:
+            stage = command  # 用途欄出現前的歷史單項派件
+        # 舊版只派單項。新件另有封存的政策階段，不能用可變的請求狀態補值。
+        sealed = [obj["policy_stage"] for obj in packet["objects"] if "policy_stage" in obj]
+        if sealed and ("purpose" not in packet or sealed != [
+                direct_seat.ROUND_PHASE.get(purpose["stage"], command) if kind != "muse" else command]):
+            raise ValueError("policy_denied: 封存階段與用途不符")
+        if (sealed or [command]) != [stage]:
+            raise ValueError("policy_denied: 派遣階段與封包不符")
+    decision = (state.get("resource_observation") or {}).get("decision") or {}
+    if (not stage or decision.get("stage", stage) != stage
+            or any(part not in sle_policy.COMMANDS_BY_STAGE.get(stage, ())
+                   for part in sle_policy.norm_command(request.get("command", stage)).split("+"))):
+        raise ValueError("policy_denied: 原派件階段或動作不明，請核對原件")
+    return stage
+
+
 def _check_send_permission(state: dict | None = None, *, cwd: Path | None = None) -> None:
     a = getattr(_gateway_dispatch, "operation", None)
     if a is None and cwd is None:  # 純預約／對帳工具沒有進入 adapter 的傳輸操作
@@ -101,7 +138,7 @@ def _check_send_permission(state: dict | None = None, *, cwd: Path | None = None
         else:
             request = state.get("request") or {}
             seat = state_owner(state)
-            stage = sle_policy.norm_command(request.get("stage") or request.get("command"))
+            stage = _request_stage(state)
             run_id = state.get("policy_run_id")
             project = cwd or a.cwd
             original = sle_policy.resolve(project, run_id=run_id, active=True)
@@ -193,12 +230,13 @@ def capture_authorization(state, record, source, completed_at, command=None, *, 
         import direct_seat
         import sle_policy
         try:
+            stage = _request_stage(state)
             if not state.get("research_run"):
                 start = {"run_id": state["policy_run_id"], "policy_digest": state["policy_sha"]}
                 if not cwd or not all(start.values()):
                     raise ValueError("缺原派件政策")
                 auth = direct_seat._completion_authorization(
-                    Path(cwd), start, source, state["request"]["stage"], ledger._ts(completed_at))
+                    Path(cwd), start, source, state["request"]["command"], ledger._ts(completed_at), policy_stage=stage)
                 auth["received_at"] = auth.pop("completed_at", completed_at)
                 record["completion_authorization"] = auth
                 return
@@ -208,13 +246,15 @@ def capture_authorization(state, record, source, completed_at, command=None, *, 
                     return
                 record["received_at"] = completed_at
                 command = state["request"]["command"]
+            if command not in state["request"]["command"].split("+"):
+                raise ValueError("回程與原動作不符")
             record["completion_authorization"] = direct_seat._completion_authorization(
                 run.parents[2], ledger.transport_context(run), source, _KIND_OF_COMMAND.get(command, command),
-                ledger._ts(completed_at))
+                ledger._ts(completed_at), policy_stage=stage)
             if native_research(state):
                 auth = record["completion_authorization"]
                 auth["received_at"] = auth.pop("completed_at", completed_at)  # 只觀察到收件，不能推定網站產生時間
-        except (OSError, ValueError, KeyError, TypeError, IndexError, sle_policy.PolicyError):
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, sle_policy.PolicyError):
             record["completion_authorization"] = {"status": "unknown", "basis": "完成時授權無法核對，保留回程原件"}
 
 
@@ -255,7 +295,7 @@ def research_names(dispatch_id: str) -> dict[str, str] | None:
     if ledger.trust_context(run)["task_digest"] != anchor["task_digest"]:
         raise ValueError("研究派件與原任務不符")
     names, used = {}, set()
-    for row in _packet_objects(run, dispatch_id):
+    for row in _packet(run, dispatch_id)["objects"]:
         path = row["object_path"]
         source = Path(row["source_path"])
         if not ledger._cas_verify(run, row) or not source.is_absolute() or source.name in ("", ".", ".."):
@@ -308,14 +348,14 @@ def native_research(state: dict) -> bool:
     return bool(state.get("research_run") and objects and objects[0].get("native_research") is True)
 
 
-def _packet_objects(run: Path, dispatch_id: str) -> list[dict]:
+def _packet(run: Path, dispatch_id: str) -> dict:
     import check_goal_ledger as ledger
     packet = json.loads(ledger._cas_packet_path(run, dispatch_id).read_text(encoding="utf-8"))
     if (packet.get("schema") != "sle-evidence-packet/cas-v1" or packet.get("dispatch_id") != dispatch_id
             or not isinstance(packet.get("objects"), list)
             or packet.get("manifest_sha256") != ledger._v2_manifest_digest(packet["objects"])):
         raise ValueError("dispatch requires the matching immutable evidence packet")
-    return list(packet["objects"])
+    return packet
 
 
 def capture_transport(dispatch_id: str, payload: str, input_digests: dict, provider: str,
@@ -426,7 +466,7 @@ def reserve_research_dispatch(dispatch_id: str, provider: str, objects: list[dic
         return
     import check_goal_ledger as ledger
     run = Path(run_text).resolve()
-    evidence_objects = _packet_objects(run, dispatch_id)
+    evidence_objects = _packet(run, dispatch_id)["objects"]
     evidence_manifest = {row["source_path"]: row["sha256"] for row in evidence_objects
                          if isinstance(row, dict) and row.get("role") != "context"}
     transport_manifest = {row["source_path"]: row["sha256"] for row in objects}
@@ -520,7 +560,7 @@ def _supplement_packet(run: Path, state: dict, provider: str, skip: str, extra: 
     Physical CAS bytes may be shared; provenance stays keyed by (logical source, digest)."""
     import check_goal_ledger as ledger
     dispatch_id = state["request"]["dispatch_id"]
-    evidence_objects = _packet_objects(run, dispatch_id)
+    evidence_objects = _packet(run, dispatch_id)["objects"]
     transport_objects = [*(state.get("transport_evidence_objects") or [])]
     for row in state.get("supplements") or []:
         # a cross_review shows another seat's opinion to this seat: it is its own effect (own request bytes, own receipt)
@@ -1168,6 +1208,35 @@ def authorize_dispatch(a, seat, env=None):
         return f"dispatch authorization could not be verified: {exc}"
 
 
+def sealed_attachments(state: dict) -> list[dict]:
+    """研究封存輸入，按原件與補件分列。傳輸名稱可能是雜湊，封存不能證明實讀。"""
+    did = state["request"]["dispatch_id"]
+    originals = {}
+    if state.get("research_run") and state.get("transport_evidence_objects"):
+        try:
+            for obj in _packet(Path(state["research_run"]), did)["objects"]:
+                key = (obj["object_path"], obj["sha256"])
+                names = originals.setdefault(key, [])
+                if obj.get("role") != "context":
+                    names.append(Path(obj["source_path"]).name)
+        except (OSError, ValueError, KeyError, TypeError):
+            originals = {}
+    rows = []
+    for packet in (state, *state.get("supplements", [])):
+        for row in packet.get("transport_evidence_objects") or []:
+            source = row.get("source_path", "")
+            if source.startswith("transport://") or not row.get("display_name") or not row.get("sha256"):
+                continue
+            names = originals.get((source, row["sha256"]))
+            if packet is state and names == []:
+                continue
+            rows.append({"name": Path(row["display_name"]).name, "sha256": row["sha256"],
+                         "original_names": (names or []) if packet is state else [Path(source).name],
+                         "packet": did if packet is state else packet.get("supplement_id"),
+                         "send": state.get("send_state") if packet is state else packet.get("send")})
+    return rows
+
+
 def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None = None, clock=time.time) -> tuple[list[dict], list[str]]:
     rows = []
     directory = council_dir(cwd) / "web"
@@ -1197,6 +1266,10 @@ def status_rows(cwd: Path, *, load, send_state, lock, expected_seat: str | None 
             if settlement_pending:
                 label = "unsettled"
             rows.append({"dispatch_id": path.stem, "provider": state_owner(state), "command": state["request"]["command"], "phase": state["expected_phase"], "state": label,
+                         "stage": state["request"].get("stage"), "round": state["request"].get("round"),
+                         "run_id": state.get("policy_run_id"), "change": state["request"].get("change"),
+                         "reply_count": len(state.get("reply_hashes") or state.get("replies") or []),
+                         "sealed_attachments": sealed_attachments(state),
                          "ack_pending": bool(state.get("ack_pending")), "send_uncertain": state["send_uncertain"], "send_state": send,
                          "replay_available": settlement_pending,
                          "settlement_pending": settlement_pending,

@@ -13,6 +13,54 @@ import sle_policy as policy
 import web_seat_core as web
 
 
+@pytest.mark.parametrize("kind,original,command,stage", [
+    ("drift", "plan", "review", "plan"),
+    ("review", None, "review", "plan"),
+    ("review", "plan", "drift_hunt", "plan"),
+    ("review", "plan", "review", "ship"),
+])
+def test_web_stage_matches_packet(tmp_path, kind, original, command, stage):
+    run = tmp_path / ".rsx/run/example"
+    did = "test-stage"
+    context = {"role": "context"}
+    if original:
+        context["policy_stage"] = original
+    ledger._cas_write_packet(run, did, [context], {"stage": "design", "kind": kind})
+    state = {"research_run": str(run), "provider": "chatgpt", "request": {"dispatch_id": did, "command": command, "stage": stage}}
+    with pytest.raises(ValueError, match="階段|動作"):
+        web._request_stage(state)
+    with pytest.raises(ValueError, match="階段|動作"):
+        web._check_send_permission(state, cwd=tmp_path)
+    record = {}
+    web.capture_authorization(state, record, "chatgpt", "2026-12-15T00:00:00Z", command)
+    assert record["completion_authorization"]["status"] == "unknown"
+    state["request"].update(stage=original or "review", command="drift_hunt" if kind == "drift" else "review")
+    assert web._request_stage(state) == (original or "review")
+
+
+def test_supplement_can_attach_prior_context(tmp_path):
+    run = tmp_path / ".rsx/run/again"
+    item = {"display_name": "packet", "source_path": "original.md", "sha256": "b"*64}
+    ledger._cas_write_packet(run, "reuse-prompt", [dict(item, role="context", object_path="original.md")])
+    state = {"research_run": str(run), "request": {"dispatch_id": "reuse-prompt"},
+             "transport_evidence_objects": [item],
+             "supplements": [{"supplement_id": "second", "send": "sent", "transport_evidence_objects": [item]}]}
+    assert web.sealed_attachments(state) == [{"name": "packet", "original_names": ["original.md"],
+                                             "sha256": item["sha256"], "packet": "second", "send": "sent"}]
+
+
+def test_missing_packet_does_not_guess_original_name(tmp_path):
+    state = {"request": {"dispatch_id": "no-packet"}, "research_run": str(tmp_path),
+             "transport_evidence_objects": [{"source_path": "cas", "display_name": "alias", "sha256": "a"*64}]}
+    assert web.sealed_attachments(state)[0]["original_names"] == []
+    del state["research_run"]
+    assert web.sealed_attachments(state)[0]["original_names"] == []
+    ledger._cas_write_packet(tmp_path / ".rsx/run/legacy", "no-packet", [{"role": "context"}])
+    state.update(research_run=str(tmp_path / ".rsx/run/legacy"))
+    state["request"]["command"] = "drift-hunt"
+    assert web._request_stage(state) == "drift_hunt"
+
+
 def test_engineering_contract_follows_first_lock(tmp_path, monkeypatch):
     import chatgpt_seat
     import web_seat
@@ -44,7 +92,7 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     import gemini_web_seat as gem
 
     did = prepared["dispatch_id"]
-    args = SimpleNamespace(cwd=str(root), dispatch_id=did, command="review", stage="review", change="topic",
+    args = SimpleNamespace(cwd=str(root), dispatch_id=did, command="review", stage=prepared.get("policy_stage", "review"), change="topic",
         target_repo="owner/test", sle_repo="owner/test", head_sha="a"*40, sle_sha="b"*40,
         base_sha=None, prior_id=None, authorized_repo=[], phase="independent", round=1, repo_dir=None,
         sle_repo_dir=None, task="審閱", mission="測試", focus="請找反例", context_file=prepared["context_file"],
@@ -158,6 +206,9 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
     out, code = client._collect(args)
     assert code == 0 and out["outcome"] == "OK_PARTIAL", out
     assert Path(out["report"]).read_text(encoding="utf-8") == answer
+    rows, _ = web.status_rows(root, load=lambda root, did: web.read_state(root, did, ValueError),
+                              send_state=lambda state: state["send_state"], lock=None)
+    assert next(row for row in rows if row["dispatch_id"] == did)["reply_count"] == (2 if client is chat and case == "supplement" else 1)
     assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
     if run is None:
         assert out["late"] == (case == "late")
@@ -193,7 +244,7 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
 
     def consent(value):
         config.write_text(json.dumps({"consent": {"web_transfer": value},
-                                     "council": {"dispatch": {"chatgpt": {"review": "split"}, "gemini_web": {"review": "split"}}}}), encoding="utf-8")
+                                     "council": {"dispatch": {"chatgpt": {"plan":"merged", "review":"split"}, "gemini_web": {"plan": "split", "review": "split"}}}}), encoding="utf-8")
 
     def offline(*args, **kwargs):
         assert not kwargs.get("probe_cli") and not kwargs.get("probe_web")
@@ -203,7 +254,7 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     consent("allow")
     lock = policy.lock(tmp_path, run.name, ["governance.mode=" + mode, "consent.web_transfer=allow",
                                            "council.review.max_rounds.plan=1"], host="codex")
-    monkeypatch.setenv("SLE_POLICY_STAGE", "review")
+    monkeypatch.setenv("SLE_POLICY_STAGE", "review" if engineering else "plan")
     monkeypatch.setenv("SLE_POLICY_HOST", "codex")
     monkeypatch.setenv("SLE_POLICY_RUN_ID", run.name)
     monkeypatch.setenv("SLE_POLICY_SHA", lock["sha"])
@@ -239,12 +290,15 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
     prepared = seat.preflight(args, probe=lambda profile: (profile == provider, "離線替身"))
     operation = prepared["ledger_anchor"]["operation"]
     assert operation[5] == provider
+    with pytest.raises(ValueError, match="階段"):
+        web._request_stage({"research_run": str(run), "request": {"dispatch_id": did,
+                            "command": "review", "stage": "review"}})
     assert len(operation[6]) == 64 and operation[7] == 1
     args.round = 2
     with pytest.raises(SystemExit):
         seat._round_gate(args, tmp_path)
     owner = seat.PROFILES[provider]["seat"]
-    operation = SimpleNamespace(cwd=tmp_path, policy_seat=owner, stage="review", command="review")
+    operation = SimpleNamespace(cwd=tmp_path, policy_seat=owner, stage=prepared["policy_stage"], command="review")
     with web._operation(operation), web.gateway_dispatch_context(str(run), prepared["ledger_anchor"]):
         if native:
             return _native_exchange(tmp_path, run, prepared, provider, monkeypatch, revoke, consent)
@@ -271,7 +325,7 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
                 path = run.parent / "council/web" / (did + ".reply1.txt")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 state = {"research_run": str(run), "provider": owner, "policy_run_id": run.name,
-                         "request": {"dispatch_id": did, "command": "review", "phase": "independent"},
+                         "request": {"dispatch_id": did, "command": "review", "stage": prepared["policy_stage"], "phase": "independent"},
                          "conv_url": "https://example.invalid/test", "started": lock["locked_at"],
                          "expected_phase": "independent", "policy_sha": lock["sha"], "send_state": "sent",
                          "transport_evidence_objects": initial, "request_sha256": initial[0]["sha256"],
@@ -311,11 +365,16 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
                 with pytest.raises(ValueError, match="早於"):
                     web.confirm_trust_reply(tmp_path, state, h)
                 merged = {**state, "request": {**state["request"], "change": "sample", "round": 1,
-                                              "command": "review+drift_hunt"}}
-                for component, kind in (("review", "review"), ("drift_hunt", "drift")):
+                                              "stage": "plan", "command": "review+drift_hunt"}}
+                for component in ("review", "drift_hunt"):
                     row = web.build_log_row(merged, seat=owner, source=provider, now=client.now(),
                                             command=component, status="ok", outcome="COMPLETE")
-                    assert row["completion_authorization"]["kind"] == kind
+                    # 此封包只封存 review，不能把它改為合併派件再分拆計席。
+                    assert row["completion_authorization"]["status"] == "unknown"
+                row = web.build_log_row({**state, "request": {**state["request"], "change": "sample", "round": 1}},
+                                        seat=owner, source=provider, now=client.now(),
+                                        command="review", status="ok", outcome="COMPLETE")
+                assert row["completion_authorization"]["kind"] == "review"
                 consent("deny")
                 web.capture_authorization(state, item, provider, client.now())
                 assert item["completion_authorization"]["status"] == "denied"
@@ -345,7 +404,7 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
             objects = web.capture_transport(did, "合成補件", {str(extra): ledger._sha(extra)}, provider, sid)
             state = {"research_run": str(run), "provider": owner, "policy_run_id": run.name,
                      "policy_sha": lock["sha"], "policy_host": "codex",
-                     "request": {"dispatch_id": did, "command": "review", "stage": "review"},
+                     "request": {"dispatch_id": did, "command": "review", "stage": prepared["policy_stage"]},
                      "transport_evidence_objects": initial,
                      "supplements": [{"supplement_id": sid, "transport_evidence_objects": objects}]}
             effect = web.reserve_research_supplement(state, sid, provider, objects)

@@ -30,6 +30,8 @@
 
 ## Trust 筆記交接
 
+接手先分清目前作業與報告所指的版本。摘要、待辦或連結過時，依原件直接修正授權內可編輯的來源，衍生索引由原工具重建，從接手入口回讀確認。保留他人修改，凍結判準、原始結果、審查原文和歷史快照另附更正。無法辨明時在現有筆記指出衝突與影響，先推進不受影響的工作。
+
 只用於已確認採本版 Trust 的新任務。先從 `.rsx/notes/status.md` 接手，按需查待辦、看板、原卡與相關日誌。提醒缺席時，直接查原件。舊種子的固定小節、全表讀取、整段覆寫與容量限制只供參考，不跑整批修復、不按字數拆檔。
 
 交接時只更新自己的判斷、依據與下一步，細節連回原件。待辦留在 `BACKLOG.md`。值得複用的發現、負結果、適用範圍及改判理由更新原卡或依既有方法建卡。保留使命、其他工作線與唯一原文，勿另建平行進度或自動清空。研究報告與專用材料見[研究文件讀寫](../../research-run/references/execution-and-delivery.md#研究文件怎麼讀寫)。
@@ -84,7 +86,7 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 ## `.rsx/` 根目錄白名單
 
-只允許：`knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`evidence/`（正式證據原件與快照，保留引用，不當暫存清理）、`user-decisions/`（使用者定案卡，模板 `templates/user-decision.md`，DECISIONS.md 的來源）、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。
+只允許：`knowledge/`、`reviews/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`evidence/`（正式證據原件與快照，保留引用，不當暫存清理）、`user-decisions/`（使用者定案卡，模板 `templates/user-decision.md`，DECISIONS.md 的來源）、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。
 
 AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子目錄，不散落專案根，也不另創 `.rsx/` 子目錄。這條是 AI-only 規則：使用者個人檔案與專案既有工具／設定檔不在管轄範圍；產出者不明時只列非阻擋 warning。
 

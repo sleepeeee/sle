@@ -11,7 +11,7 @@
 3. Web 回程：`direct_seat.py from-log --cwd … --run … --profile chatgpt-web|gemini-web --dispatch-id ID --kind … --stage … --report <回程原文> --evidence F…`。派發由 `web-dispatch` 依 `--run` 綁定原政策識別；`--evidence` 必須是派發當時送出的檔（state 記有 `input_digests`）；只轉 status=ok、outcome=COMPLETE 的來源列。
 4. `check_goal_ledger.py record-seat --run <帳本目錄> --artifact <路徑>` 登記。第二關（stage=conclusion，只收 review）與第三關（stage=close，只收 drift）的因果 parent 由產生端依帳本的 freeze／conclusion 事件自動帶上。
 
-派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。新 v2 run 要求 `cas-v1`；preflight 回傳 `dispatch_id`、`context_file`、`transport_evidence` 與內容 SHA-256 定址物件。宿主自行派席時必須逐 byte 使用這些路徑，並把同一 `dispatch_id` 傳給 `from-host-agent`；直接使用可變原路徑的舊式派法，不得補造歷史快照或登記成合格席。外部 CLI 和學校席的 `run` 自動預檢；網頁席的 `web-dispatch` 沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
+僅宿主自行派席前用 `direct_seat.py preflight --cwd … --run … --profile … --kind … --stage … --prompt-file P --evidence F…` 核對起帳、admission、階段、硬煞車、定版證據與已知他席曝光。新 v2 run 要求 `cas-v1`；preflight 回傳 `dispatch_id`、`context_file`、`transport_evidence` 與內容 SHA-256 定址物件。宿主自行派席時必須逐 byte 使用這些路徑，並把同一 `dispatch_id` 傳給 `from-host-agent`；直接使用可變原路徑的舊式派法，不得補造歷史快照或登記成合格席。外部 CLI 和學校席的 `run` 自動預檢；網頁席直接依[派發說明](seat-recovery.md#研究派發)用 `web-dispatch` 自動預檢，不另跑同編號的 preflight。它沿用 `web_seat.py` 政策閘門，自動由帳本 `--stage` 和 `--kind` 映射網頁參數。漂移席用 `inventory --cwd … --run …` 建立同一份盲審清單，連同證據傳入；網頁用 `--inventory-file`。宿主子代理能力以宿主實際提供的工具為準。預檢通過只表示可嘗試派席，回程仍須驗證、登記。
 
 ### 快照修復、批次收尾與 successor
 

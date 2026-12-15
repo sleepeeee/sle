@@ -38,7 +38,7 @@ class W(P.World):
 
     def __init__(self, tmp, bridge, mp):
         mp.setenv("SLE_POLICY_SET", json.dumps({"council": {"dispatch": {"gemini_web": {
-            "review": "split", "drift_hunt": "split", "muse": "split"}}}}))
+            "plan": "split", "ship": "split", "review": "split", "drift_hunt": "split", "muse": "split"}}}}))
         self.ego = Ego()
         mp.setattr(gem, "_run_ego", self.ego)
         super().__init__(tmp, bridge, mp)

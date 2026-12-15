@@ -233,6 +233,15 @@ def test_M1_drift_seat_supplement_with_only_a_new_file_reaches_one_recorded_seat
     rc, out, _ = cli(direct_seat, ["inventory", "--cwd", str(w.cwd), "--run", str(w.run)])
     inventory = Path(out["inventory_file"])
     assert w.web_dispatch(profile, "drift", "design", did, inventory=inventory)[0] == 0
+    state = gpt.load_state(w.cwd, did) if profile == "chatgpt-web" else gem._load(w.cwd, did)
+    assert state["request"]["stage"] == "plan"
+    assert state["request"]["command"] == "drift_hunt"
+    sealed = core.sealed_attachments(state)
+    inv = next(row for row in sealed if row["sha256"] == P.sha(inventory.read_bytes()))
+    assert inv["original_names"] == [inventory.name] and inv["name"] == inv["sha256"]
+    assert inv["packet"] == did and inv["send"] == "sent"
+    assert all(w.prompt.name not in row["original_names"] for row in sealed)
+    assert direct_seat._effective_rounds(w.cwd) == 1
     sup = w.cwd / "docs" / "drift-sup.md"
     sup.write_text("ordinary research evidence the drift seat asked for\n", encoding="utf-8")
     if profile == "chatgpt-web":
@@ -436,10 +445,11 @@ def test_M6_killed_while_writing_a_cas_object_leaves_nothing_under_its_digest_an
     digest = P.sha(fresh.read_bytes())
     argv = ["preflight", "--cwd", str(w.cwd), "--run", str(w.run), "--profile", "chatgpt-web", "--kind", "review",
             "--stage", "design", "--evidence", str(fresh), "--prompt-file", str(w.prompt), "--dispatch-id", "m6-review0001"]
-    tear_cas_writes(monkeypatch)
-    with pytest.raises(Crash):
-        direct_seat.main(argv)
-    monkeypatch.undo()
+    # Restore only the fault injection. The retry still needs the offline bridge and policy.
+    with monkeypatch.context() as fault:
+        tear_cas_writes(fault)
+        with pytest.raises(Crash):
+            direct_seat.main(argv)
     assert not L._cas_path(w.run, digest).exists() or L._cas_verify(w.run, {"sha256": digest, "object_path": str(L._cas_path(w.run, digest))}), \
         "no partial object may sit under its digest name"
     rc, out, err = cli(direct_seat, argv)  # the very same command, after the 'restart'
@@ -526,3 +536,10 @@ def test_M7_gemini_supplement_delivers_the_verified_buffer(ww, monkeypatch):
     delivered = [kw["prompt"] for _, kw in w.ego.sent()[sent_before:]]
     assert all("EVIL" not in prompt for prompt in delivered)
     assert delivered, "an untampered supplement is delivered (one read, verified)"
+
+
+def test_design_cannot_use_standalone_review_to_escape_disabled_plan(ww, monkeypatch):
+    monkeypatch.setenv("SLE_POLICY_SET", json.dumps({"council": {"dispatch": {
+        "gemini_web": {"plan": "off", "review": "split"}}}}))
+    rc, out = ww.web_dispatch("gemini-web", "review", "design", "plan-off0001")
+    assert rc != 0 and "plan" in out, (rc, out)
