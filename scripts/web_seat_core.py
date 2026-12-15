@@ -1207,7 +1207,7 @@ def sealed_attachments(state: dict) -> list[dict]:
             if source.startswith("transport://") or not row.get("display_name") or not row.get("sha256"):
                 continue
             names = originals.get((source, row["sha256"]))
-            if names == []:
+            if packet is state and names == []:
                 continue
             rows.append({"name": Path(row["display_name"]).name, "sha256": row["sha256"],
                          "original_names": (names or []) if packet is state else [Path(source).name],

@@ -72,11 +72,14 @@ _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
   if (!prompt) return false;
   if (normalize(query.innerText || "") !== normalize(prompt)) {
     // Gemini 在題目前加朗讀摘要，並將部分 diff 行渲染成清單。只比對全文，未知節點拒收。
+    const extraText = node => [...(node.childNodes || [])].some(n => n.nodeType === 3 && n.textContent.trim());
+    if (extraText(query)) return false;
     const lines = [];
     for (const node of query.children || []) {
       if (node.matches("h5.screen-reader-user-query-label")) continue;
       if (node.matches("p.query-text-line")) lines.push(node.textContent);
       else if (engineering && node.matches("ul.query-bullet-list") && node.children.length) {
+        if (extraText(node)) return false;
         for (const item of node.children) {
           if (!item.matches("li.query-bullet-item")) return false;
           lines.push("- " + item.textContent);
@@ -187,7 +190,7 @@ try {
     } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     await page.press(box, "Enter");
     // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
-    const id = p.native ? {prompt:p.prompt} : p.supplement_id || p.dispatch_id;
+    const id = p.native ? {prompt:p.prompt, engineering:p.engineering} : p.supplement_id || p.dispatch_id;
     const submitted = p.native ? researchTurn : (key) => {
       const queries = document.querySelectorAll("user-query");
       const editor = document.querySelector('[contenteditable="true"]');
@@ -363,8 +366,8 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
     return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
 
 
-def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False) -> dict:
-    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, create_space=True,
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False, engineering=False) -> dict:
+    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, create_space=True,
                       page_label="p1", new_page=False, timeout_s=150)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
@@ -375,7 +378,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool 
             core.claim_research_dispatch_send(dispatch_id, recheck=True)
         except (OSError, ValueError):
             break
-        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, page_label=page_label,
+        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, page_label=page_label,
                           new_page=True, timeout_s=150)
     return result
 
@@ -678,7 +681,8 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         _not_sent(cwd, state, f"dispatch_reservation_refused: {exc}")
         return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
                 "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=core.natural_reply(state))
+    result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=core.natural_reply(state),
+                                          engineering=not state.get("research_run"))
     if result.get("status") != "sent":
         status = result.get("status", "error")
         definitely_not_sent = _pre_input(result)
@@ -1449,11 +1453,21 @@ busy = false;
 const part = (tag, textContent, children=[]) => ({matches:x => x===tag, textContent, children});
 const children = [part("h5.screen-reader-user-query-label", "你說了"), part("p.query-text-line", "問題"),
                   part("ul.query-bullet-list", "", [part("li.query-bullet-item", "證據")])];
+const extra = {nodeType:3, textContent:"ADDITIONAL INSTRUCTION"};
+const plain = {children:prompt.split("\n").map(text=>part("p.query-text-line", text)), innerText:prompt + extra.textContent};
+plain.childNodes = [...plain.children, extra];
+question.querySelector = () => plain;
+assert.ok(!turn(options));
+assert.ok(!turn({...options, engineering:true}));
 question.querySelector = () => ({children});
 const rendered = {prompt:"問題\n - 證據", conversation, engineering:true};
 assert.equal(turn(rendered), "反例 {");
 assert.ok(!turn({...rendered, engineering:false}));
 assert.ok(!turn({...rendered, prompt:"問題\n - 別件"}));
+assert.equal(turn({prompt:rendered.prompt, engineering:true}), true);
+children[2].childNodes = [...children[2].children, extra];
+assert.ok(!turn(rendered));
+delete children[2].childNodes;
 children.push(part("div", "額外內容"));
 assert.ok(!turn(rendered));
 question.querySelector = () => ({innerText:prompt});

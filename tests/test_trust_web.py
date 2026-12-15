@@ -38,6 +38,17 @@ def test_web_stage_matches_packet(tmp_path, kind, original, command, stage):
     assert web._request_stage(state) == (original or "review")
 
 
+def test_supplement_can_attach_prior_context(tmp_path):
+    run = tmp_path / ".rsx/run/again"
+    item = {"display_name": "packet", "source_path": "original.md", "sha256": "b"*64}
+    ledger._cas_write_packet(run, "reuse-prompt", [dict(item, role="context", object_path="original.md")])
+    state = {"research_run": str(run), "request": {"dispatch_id": "reuse-prompt"},
+             "transport_evidence_objects": [item],
+             "supplements": [{"supplement_id": "second", "send": "sent", "transport_evidence_objects": [item]}]}
+    assert web.sealed_attachments(state) == [{"name": "packet", "original_names": ["original.md"],
+                                             "sha256": item["sha256"], "packet": "second", "send": "sent"}]
+
+
 def test_missing_packet_does_not_guess_original_name(tmp_path):
     state = {"request": {"dispatch_id": "no-packet"}, "research_run": str(tmp_path),
              "transport_evidence_objects": [{"source_path": "cas", "display_name": "alias", "sha256": "a"*64}]}
