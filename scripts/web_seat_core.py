@@ -1000,7 +1000,7 @@ def ensure_not_sent_row(cwd: Path, state: dict, seat: str, source: str, now: str
     The `dispatch_start` row alone reads as an unsettled external effect forever; this row (deterministic event id,
     de-duplicated by flush_log) closes it. Callers write it in the same state transition that marks the dispatch not
     sent; every later collect re-runs this to repair a crash between the two."""
-    if seat == "gemini_web" and reason.startswith("error:web_model_unavailable:"):
+    if seat == "gemini_web" and reason == "error:web_model_unavailable:model_unavailable":
         reason = "web_model_unavailable"
     elif not state.get("research_run"):
         return

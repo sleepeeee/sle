@@ -113,7 +113,10 @@ def test_gemini_failure_only_same_run(tmp_path):
     import gemini_web_seat as gem
     state = {"request": {"dispatch_id":"model-check-01", "command":"review", "round":1, "change":"model"},
              "started": gem.now(), "expected_phase":"independent", "policy_sha":"x", "policy_run_id":"r"}
-    gem._not_sent(tmp_path, state, "error:web_model_unavailable:locked")
+    gem._not_sent(tmp_path, state, "error:web_model_unverified:timeout")
+    assert not policy._web_dispatch_failures(tmp_path, "r", seat="gemini_web")
+    state = dict(state, request=dict(state["request"], dispatch_id="model-check-02"))
+    gem._not_sent(tmp_path, state, "error:web_model_unavailable:model_unavailable")
     assert state["send_state"] == "not_sent" and not state["send_uncertain"]
     assert policy._web_dispatch_failures(tmp_path, "r", seat="gemini_web")
 

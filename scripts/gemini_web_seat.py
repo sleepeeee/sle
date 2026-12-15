@@ -198,7 +198,11 @@ try {
     }
     if (p.preference) {
       try { await selectGemini(page, p.preference); probe.model = p.preference.model; }
-      catch (e) { fail("error", "web_model_unavailable:" + String(e.message).slice(0,120), {stage:"pre_input"}); process.exit(0); }
+      catch (e) {
+        const reason = e.message === "model_unavailable" ? "web_model_unavailable" : "web_model_unverified";
+        fail("error", reason + ":" + String(e.message).slice(0,120), {stage:"pre_input"});
+        process.exit(0);
+      }
     }
     const box = 'loc=role:textbox[name*="Gemini"]';
     // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
