@@ -132,7 +132,7 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 | `SENT` | 已送出（`send_unconfirmed` 表示送達未確認：橋接帶 `conv_url` 的錯誤，或逾時、無輸出這類送出狀態未知的錯誤；補證中途被殺時重跑 `supplement` 預設視同已送出未確認，不會自動重送） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
 | `OK_PARTIAL` | Trust 已核實收件 | 按原紀錄續作，原解析失敗不觸發重送，不代替計席或放行；Gemini 整則沒有實質判斷的拒答見上方「Gemini 網頁席出問題」 |
 | `PENDING` | 尚未確認收件 | 有原件先核對，否則稍後再 `collect`，不重派 |
-| `INSPECT`（exit 3，僅 Gemini 原生收件） | 距派發或上次提醒已超過 20 分鐘（或期限一半）仍未收下；非終態，原 `reason` 保留 | 照 `action` 用瀏覽器打開 `conv_url`（沒有就到 `taskspace_id`／`page` 找原頁）看實況再決定，見上方兜底原則；送達不明時不得重送原席 |
+| `INSPECT`（exit 3，僅 Gemini 原生收件） | 達門檻後的下一次 `collect` 仍未收下（門檻＝距派發或上次提醒超過 20 分鐘，期限較短時取期限一半、最少 5 分鐘；期限更短時可能先逾時終結而沒有提醒）；非終態，原 `reason` 保留；登入或真人驗證回 `HUMAN_INPUT`，不轉 INSPECT | 照 `action` 用瀏覽器打開 `conv_url`（沒有就到 `taskspace_id`／`page` 找原頁）看實況再決定，見上方兜底原則；送達不明時不得重送原席 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
 | `NEED_FORMAT`（exit 0） | 回覆身分對得上，但格式不合（白名單內：缺 `results` 包裝、ECHO 與 `status` 以外的欄位缺漏、行號格式等；Gemini Web 只對應少數碼）；附 `format_problems`，非終態、不計席、不進 verdict | Trust 讀原文。Guarded 跑 `supplement --format-repair`（不需證據檔），在同一對話請它照原內容重排格式；再 `collect`。每派發 1 次，不佔補證額度、不算新一輪；修正後仍不合格或改了 status／verdict／score／finding 數就 `INVALID`。研究派發（direct seat）不進格式修正，照舊 `INVALID` |

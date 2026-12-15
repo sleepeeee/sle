@@ -71,7 +71,7 @@ _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
   const editorEmpty = () => { const e = document.querySelector('[contenteditable="true"]'); return !!e && !(e.innerText || "").trim(); };
   // 第一則回覆寫完：全頁無停止鍵、該節點不 busy、該節點有複製鈕。
   const firstDone = () => location.href === conversation && !!answer &&
-    !document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]') && answer.getAttribute("aria-busy") !== "true" &&
+    !document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]') && answer.getAttribute("aria-busy") !== "true" && !answer.querySelector('[aria-busy="true"]') &&
     !!answer.querySelector('button[data-test-id="copy-response-button"], message-actions button[aria-label*="複製"], message-actions button[aria-label*="Copy"]');
   // 工程審查（2026-12-16 使用者定案）：身分只看網址、完成只看第一則回覆停止生成，不比題目內容。
   // 題目比對換一種排版就收不到（同日卡兩次：讀 47、29 次）；多輪等差異由收件附註交主代理看。派發前已確認是新對話，第一則就是本派發的。
@@ -1038,7 +1038,8 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
     design D3（gemini-web-collect-by-url）：只看時間、節流，不改帳本、不終結派發；原 reason 保留。
     """
     result, code = _collect_native(cwd, state, wait_s)
-    if result.get("outcome") != "PENDING" or not state.get("started") or not state.get("deadline"):
+    # 原文已存檔、只是本機結清失敗（reply_file 有值）時不叫人去看網頁，照原 PENDING 回報（Gemini ship r1 Major-3）。
+    if result.get("outcome") != "PENDING" or result.get("reply_file") or not state.get("started") or not state.get("deadline"):
         return result, code
     now_s, started = time.time(), datetime.fromisoformat(state["started"]).timestamp()
     gap = min(INSPECT_AFTER_MIN * 60, max(300.0, (state["deadline"] - started) / 2))  # 期限一半，最少 5 分鐘、最多 20 分鐘
@@ -1089,6 +1090,9 @@ def _collect_native(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             if (not re.fullmatch(conversation, url or "") or result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
                     or not isinstance(text, str) or not text.strip()):
                 _save(cwd, state)
+                if result.get("status") in ("login_required", "human_verification"):  # 交給使用者，不偽裝成還在等（派發端同規則）
+                    return {"outcome": "HUMAN_INPUT", "dispatch_id": did, "reason": result["status"], "conv_url": url,
+                            "taskspace_id": result.get("taskspace_id") or state.get("taskspace_id"), "page": result.get("page") or state.get("page_label")}, 2
                 if time.time() > state["deadline"] and not text:  # 過期限仍讀不到（含橋接錯誤）就終結，不讓派發與分頁永遠佔著
                     return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
                 return {**pending, "reason": result.get("error") or "unconfirmed_research_reply",
@@ -1731,10 +1735,10 @@ def _research_turn_self_check() -> None:
 const assert = require("node:assert/strict");
 const prompt = "問題\n證據", conversation = "https://gemini.google.com/app/selfcheck";
 const options = {prompt, conversation};
-let busy = false, done = true, answerBusy = false, editorText = "";
+let busy = false, done = true, answerBusy = false, innerBusy = false, editorText = "";
 const question = {localName:"user-query", querySelector:() => ({innerText:prompt})};
 const answer = {localName:"model-response", getAttribute:a => a === "aria-busy" && answerBusy ? "true" : null,
-                querySelector:s => s === "message-content" ? {innerText:"反例 {"} : done};
+                querySelector:s => s === "message-content" ? {innerText:"反例 {"} : s.includes("aria-busy") ? (innerBusy ? {} : null) : done};
 let turns = [question, answer];
 const location = {href:conversation};
 const document = {querySelectorAll:() => turns, querySelector:s => s.includes("contenteditable") ? {innerText:editorText} : busy};
@@ -1774,6 +1778,7 @@ turns = [question, answer];
 assert.ok(!turn({...eng, conversation:conversation+"2"}), "工程：網址不符不收");
 busy = true; assert.ok(!turn(eng), "工程：生成中不收"); busy = false;
 answerBusy = true; assert.ok(!turn(eng), "工程：第一則 busy 不收"); answerBusy = false;
+innerBusy = true; assert.ok(!turn(eng), "工程：第一則內部 busy 不收"); innerBusy = false;
 done = false; assert.ok(!turn(eng), "工程：第一則無複製鈕不收"); done = true;
 turns = [question]; assert.ok(!turn(eng), "工程：還沒有回覆不收");
 turns = [answer, question]; assert.ok(!turn(eng), "工程：第一個節點不是題目不收");
@@ -2180,6 +2185,17 @@ def _self_check():
                 assert _collect(replay)[0]["outcome"] == "RESULT_LOST"
                 assert [c.args[0] for c in read.call_args_list] == ["close"], read.call_args_list  # 結清時只關分頁，不再讀網頁
                 assert receive.call_count == 2
+                dri = mk("gemini-natural-inspect")
+                st = _load(root, dri)
+                st.update(research_run=str(root / ".rsx/run/fixture"), transport_evidence_objects=[{"native_research": True}],
+                          started=datetime.fromtimestamp(time.time() - 25 * 60, timezone.utc).isoformat(), deadline=time.time() + 60 * 60)
+                _save(root, st)
+                read.return_value = {"status": "pending"}
+                receive.reset_mock()
+                out, code = gcol(dri)
+                assert out["outcome"] == "INSPECT" and code == 3 and "研究不得計席" in out["action"], out
+                receive.assert_not_called()
+                assert not _load(root, dri).get("finished"), "研究 INSPECT 不結清、不終結"
             # 工程原生收件（gemini-web-collect-by-url D2／D3）：題目不同照收、附註、久候 INSPECT 與節流。
             def eng(did, **extra):
                 d = mk(did)
@@ -2211,10 +2227,27 @@ def _self_check():
                 restart(de, 6, deadline=time.time() + 4 * 60, last_inspect_at=None)
                 out = gcol(de)[0]
                 assert out["outcome"] == "INSPECT" and out["reason"] == "bridge boom", "期限 10 分鐘時 5 分鐘就提醒，原 reason 保留"
+                read.return_value = {"status": "human_verification", "taskspace_id": 9, "page": "p3"}
+                out, code = gcol(de)
+                assert out["outcome"] == "HUMAN_INPUT" and code == 2 and out["reason"] == "human_verification", "收件遇真人驗證交使用者，不轉 INSPECT"
                 read.return_value = {**ereply, "questions": 2, "replies": 2}
                 out = gcol(de)[0]
                 assert out["outcome"] == "OK_PARTIAL" and out["notes"] == {"extra_turns": {"questions": 2, "replies": 2}} and out["check_before_use"], out
                 assert _load(root, de)["collect_notes"]["extra_turns"], "附註落盤"
+                assert any(json.loads(l).get("collect_notes") for p_ in root.rglob("log.gemini_web*.jsonl")
+                           for l in p_.read_text(encoding="utf-8").splitlines() if de in l), "附註寫進 log 列"
+                dz, _ = eng("gemini-eng-natural-04", send_state="sent", send_uncertain=False, conv_url="https://gemini.google.com/app",
+                            taskspace_id=114, page_label="p9")
+                restart(dz, 25, deadline=time.time() + 60 * 60)
+                read.return_value = {"status": "pending"}
+                out = gcol(dz)[0]
+                assert out["outcome"] == "INSPECT" and out["conv_url"] is None and out["taskspace_id"] == 114 and out["page"] == "p9", out
+                dr, str_ = eng("gemini-eng-natural-05", send_state="sent", send_uncertain=False, conv_url="https://gemini.google.com/app/selfcheck05")
+                restart(dr, 30, deadline=time.time() + 60 * 60)
+                read.return_value = {**ereply, "conv_url": str_["conv_url"]}
+                with patch.object(core, "receive_original", side_effect=ValueError("本機結清失敗")):
+                    out = gcol(dr)[0]
+                assert out["outcome"] == "PENDING" and out["reply_file"], "原文已存檔只是結清失敗，不轉 INSPECT"
                 d1, st1 = eng("gemini-eng-natural-02", send_state="sent", send_uncertain=False)
                 read.return_value = {**ereply, "conv_url": st1["conv_url"], "questions": 1, "replies": 1}
                 out = gcol(d1)[0]
