@@ -309,10 +309,15 @@ def _first_doc_line(p: Path) -> str:
 
 def _doc_title(p: Path, root: Path | None = None) -> str:
     if p.is_dir():
-        for f in (_dir_docs(p, root) if root else []):
-            if t := _doc_title(f):
-                return t
-        return ""
+        docs = _dir_docs(p, root) if root else []
+        # 集合的標題只信入口。沿用已過濾的清單，不另探子目錄或被忽略的檔。
+        for name in ("readme.md", "index.md", "index.html"):
+            for f in docs:
+                if f.name.lower() == name and (title := _doc_title(f)):
+                    return title
+        if p.name.casefold() == "_handoff":
+            return "交接資料（依專案現況查當期原件）"
+        return _doc_title(docs[0]) if len(docs) == 1 else ""
     if p.suffix == ".md":
         m = _H1_RE.search(_FM_RE.sub("", _text(p, 20_000), count=1))
     elif p.suffix in (".html", ".htm"):
@@ -351,14 +356,28 @@ def _read_entry(root: Path, kind: str, p: Path) -> dict:
 def _markers(entries: list[dict]) -> dict[str, str]:
     """rel -> 標記：取代（本卡 superseded_by 或他卡 supersedes 指向本卡）、部分更正、狀態解析失敗（含取代環路）。"""
     cards = [e for e in entries if "id" in e]
+    paths: dict[str, set[str]] = {}
+    for e in cards:
+        paths.setdefault(norm_id(e["id"]), set()).add(e["rel"])
+    duplicate = {key for key, rels in paths.items() if key and len(rels) > 1}
+    uncertain: set[str] = set()
     sup: dict[str, dict[str, str]] = {}
+
+    def link(old: str, new: str) -> None:
+        src, dst = norm_id(old), norm_id(new)
+        # 同號不能靠 ID 傳遞取代關係。仍保留其他明確的邊和逐檔更正。
+        if src in duplicate or dst in duplicate:
+            uncertain.update((src, dst))
+        else:
+            sup.setdefault(src, {})[dst] = new
+
     for e in cards:
         if e["err"]:
             continue
         for raw in e["sup_by"]:
-            sup.setdefault(norm_id(e["id"]), {})[norm_id(raw)] = raw
+            link(e["id"], raw)
         for raw in e["sups"]:
-            sup.setdefault(norm_id(raw), {})[norm_id(e["id"])] = e["id"]
+            link(raw, e["id"])
     graph = {k: list(v) for k, v in sup.items()}
     cyc: set[str] = set()
     for start in graph:
@@ -373,6 +392,10 @@ def _markers(entries: list[dict]) -> dict[str, str]:
     out = {}
     for e in cards:
         k, parts = norm_id(e["id"]), []
+        if k in duplicate:
+            parts.append("[同號，核對路徑]")
+        if k in uncertain:
+            parts.append("[取代關係待核]")
         if e["err"] or k in cyc:
             parts.append("[狀態解析失敗]")
         else:
@@ -397,7 +420,7 @@ def _id_num(s: str) -> int:
 
 
 MARK = "<!-- sle:kb-index -->"
-KB_FORMAT = 4  # 改 render／來源規則／解析就 +1
+KB_FORMAT = 5  # 改 render／來源規則／解析就 +1
 # 知識 hook 會注入知識的子代理型別（只含實作與查找類）。會注入知識的代理不得當正式審查席（direct_seat from-host-agent 據此拒絕）。
 WORK_AGENTS = frozenset({"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra"})
 HEADERS = {
@@ -676,6 +699,7 @@ def check(root: Path | str) -> list[str]:
 # ---------- 檢索 ----------
 
 _ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,6}-?\d+(?:-\d+)?(?![A-Za-z0-9])")
+_NAMED_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z][A-Za-z0-9_]*)+(?![A-Za-z0-9_-])")
 _DASH_RE = re.compile(r"(?<![a-z0-9])([a-z]+)-(\d)")  # F-104 與 F104 視為同一個詞；前面是中文也成立
 _EN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,}")
 _CJK_RE = re.compile(r"[㐀-鿿豈-﫿]+")
@@ -723,6 +747,9 @@ def query(root: Path | str, text: str, catalog: str = "index", k: int = 5, exclu
         return []
     norm = [_DASH_RE.sub(r"\1\2", r.lower()) for r in rows]
     ids = {_DASH_RE.sub(r"\1\2", m.group(0).lower()) for m in _ID_RE.finditer(text[:4000])}
+    # 具名卡可直接點名。只比對完整 ID，避免把報告或工具名當成卡號。
+    if catalog != "assets":
+        ids.update(m.group(0).lower() for m in _NAMED_ID_RE.finditer(text[:4000]))
     exact = [i for i, r in enumerate(norm) if ids and _row_id(r) in ids and (not exclude or rows[i] not in exclude)]
     cap = max(3, int(n * 0.2))  # 出現在兩成以上列的詞不算（太常見）
     weights: dict[str, float] = {}
@@ -969,13 +996,50 @@ def _self_check() -> int:
             t("query 結束後路徑快取已清空", _real.cache_info().currsize == 1 and query(r, "蝕刻坑壁角定義") == q1
               and _real.cache_info().currsize == 0)
         _self_check_unverified(Path(td), t)
+    with tempfile.TemporaryDirectory() as td:
+        _self_check_discovery(Path(td), t)
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 
 
+def _self_check_discovery(r: Path, t) -> None:
+    def put(rel, text):
+        p = r / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    put(".rsx/sle.lock", 'contract: "x"\nkb_index: ".rsx/knowledge/*.md"\n')
+    put("reports/_handoff/aaa.md", "# 舊題\n")
+    put("reports/papers/a.md", "# 第一篇\n")
+    put("reports/papers/b.md", "# 第二篇\n")
+    put("experiments/a/EXP-7.md", "---\nid: EXP-7\nsuperseded_by: F8\n---\n# 甲\n")
+    put("experiments/b/EXP-7.md", "---\nid: EXP7\ncorrections: 修正\n---\n# 乙\n")
+    put(".rsx/findings/F8.md", "---\nid: F8\nsupersedes: EXP7\n---\n")
+    put(".rsx/findings/F9.md", "---\nid: F9\nsuperseded_by: EXP-7\n---\n")
+    put(".rsx/knowledge/DERIV-Window.md", "# 一個推導\n")
+    ensure(r)
+    a = (r / OUT["assets"]).read_text(encoding="utf-8")
+    t("交接與多篇合集不借用第一篇的題名", "交接資料" in a and "舊題" not in a and "第一篇" not in a)
+    put("reports/_handoff/README.md", "# 當期入口\n")
+    put("reports/papers/index.html", "<title>合輯</title>")
+    t("新增入口後增量更新，README 和 index 優先", ensure(r) == "built" and
+      all(s in (r / OUT["assets"]).read_text(encoding="utf-8") for s in ("當期入口", "合輯")))
+    hits = query(r, "查EXP7", k=2)
+    t("同號保留兩個路徑，截成一列仍警示", len(hits) == 2 and len(set(hits)) == 2
+      and all("[同號" in row for row in hits) and query(r, "EXP-7", k=1) == hits[:1])
+    t("雙向取代不跨同號，局部更正保留", all("[取代關係待核]" in row and "[已被" not in row
+      for row in hits + query(r, "F9", k=1)) and sum("[部分更正]" in row for row in hits) == 1)
+    named = query(r, "看deriv-window的原文", k=1)
+    t("具名卡精確命中，重疊來源同一路徑不報同號", len(named) == 1 and "DERIV-Window" in named[0]
+      and "[同號" not in named[0] and not query(r, "DERIV-Window", exclude=set(named)))
+    (r / "experiments/b/EXP-7.md").unlink()
+    t("同號解消即恢復明確取代", ensure(r) == "built" and "[已被 F8 取代]" in query(r, "EXP7", k=1)[0]
+      and ensure(r) == "fresh" and check(r) == [])
+
+
 def _self_check_unverified(td: Path, t) -> None:
     """gitignore 無法核實時失敗關閉：用假 subprocess.run 模擬逾時、git 起不來、git 壞掉。"""
-    t("KB_FORMAT＝4：0.9.732 升版強制重建一次，清掉舊版失敗開放可能收進的列", KB_FORMAT == 4)
+    t("KB_FORMAT＝5：升版重建目錄標題與同號提示", KB_FORMAT == 5)
     def mk(path: Path) -> Path:
         (path / ".rsx" / "findings").mkdir(parents=True)
         (path / "scripts").mkdir()
