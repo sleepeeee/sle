@@ -332,6 +332,8 @@ def _self_check() -> int:
             with patch.object(Path, "home", return_value=Path(t) / "nohome"):
                 rc, seen, out = go("gemini_web", "--policy-stage", "review", "--dispatch-id", "gemini-0004", "--attach", str(evidence), "--web-model", "bad;name")
             assert rc == 4 and "invalid_web_model_arg" in out and "send" not in seen, f"非法 --web-model 要在送出前被擋：{rc} {seen} {out[:160]}"
+            # 偏好檔壞掉也在建 state 前拒絕，入口要判成確定未送（才會作廢登記）
+            assert _pre_send_refusal(4, json.dumps({"outcome": "ERROR", "error": "invalid_web_model_config: ~/.sle/web-models.json"})), "invalid_web_model_config 要算送前拒絕"
             # 誤傳給 chatgpt：該席不支援，乾淨拒絕（參數錯誤，沒有 prep／送出副作用）
             try:
                 go("chatgpt", "--policy-stage", "review", "--web-model", "4 Neon")

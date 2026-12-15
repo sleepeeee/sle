@@ -71,7 +71,15 @@ _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
   const normalize = text => text.replace(/\r\n?/g, "\n").trim();
   const query = question.querySelector(".query-text") || question;
   if (!prompt) return false;
-  if (normalize(query.innerText || "") !== normalize(prompt)) {
+  // 工程審查備援：實測 2026-12-16 內嵌 966 行 diff 時，「-  縮排」行被畫成清單、縮排被吃掉，逐字比對永遠不過。
+  // 對話網址是送出時從自己的分頁記下的，再加上單一題目、首末行逐字相符（首行含本次 SHA 範圍），足以認定同一題。研究派發仍逐字比對。
+  const want = normalize(prompt).split("\n");
+  const shown = (query.querySelectorAll ? [...query.querySelectorAll("p.query-text-line, li.query-bullet-item, li.query-numbered-item")] : []).map(n => n.textContent.trim());
+  // 結構仍要乾淨：只容許朗讀標籤、段落與清單，題目本身不得夾帶裸文字（防殘留草稿或額外指示混進同一題）。
+  const strayText = node => [...(node.childNodes || [])].some(n => n.nodeType === 3 && n.textContent.trim());
+  const clean = !strayText(query) && [...(query.children || [])].every(n => ["h5.screen-reader-user-query-label", "p.query-text-line", "ul.query-bullet-list", "ol.query-numbered-list"].some(s => n.matches(s)));
+  const anchored = !!(engineering && conversation && clean && shown.length && shown[0] === want[0].trim() && shown[shown.length - 1] === want[want.length - 1].trim());
+  if (!anchored && normalize(query.innerText || "") !== normalize(prompt)) {
     // Gemini 在題目前加朗讀摘要，並將部分 diff 行渲染成清單。只比對全文，未知節點拒收。
     const extraText = node => [...(node.childNodes || [])].some(n => n.nodeType === 3 && n.textContent.trim());
     if (extraText(query)) return false;
@@ -113,7 +121,7 @@ _EGO_JS = r'''import fs from "node:fs/promises";
 const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
 // 依序試候選模式（design D1／D3）。回傳 {model, effort}＝選單 aria-checked 核對到的值（不讀挑選器 aria-label，實測它是「Neon 高」）。
 // 全部候選都不可用才丟 model_unavailable；點選後核對失敗或付費對話框關不掉丟 model_unverified，不試下一個。絕不點「升級」。
-async function selectGemini(page, {models, effort, effortExplicit}) {
+async function selectGemini(page, {models, effort, effort_explicit: effortExplicit}) {
   const picker = 'button[aria-label*="開啟模式挑選器"]';
   // 實測 2026-12-16：模式項目是「說明\n4 Hydrogen」兩行（「自動」項是「自動\n說明」），強度項是「高\n詳盡」；所以取每項全部行，不只第一行。
   const names = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].flatMap(e => e.innerText.split("\n")));
@@ -122,8 +130,21 @@ async function selectGemini(page, {models, effort, effortExplicit}) {
     await page.click(picker, {timeout:15000});
     await page.waitForSelector('[role=menuitemradio][aria-checked=true]', {timeout:5000});
   };
-  const closeMenu = async () => { await page.keyboard.press("Escape"); await page.keyboard.press("Escape"); };
-  const hasEffortMenu = () => page.evaluate(() => (document.body?.innerText || "").includes("思考程度"));
+  // 關完要等選單真的卸載，下一個候選的 openMenu 才不會讀到正在淡出的舊選單。
+  const closeMenu = async () => {
+    await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector('[role=menuitemradio]'), null, {timeout:2000}).catch(() => {});
+  };
+  // 只看模式選單本身，不看整頁：對話內容或側欄標題也可能出現「思考程度」。
+  const hasEffortMenu = () => page.evaluate(() => {
+    const menu = document.querySelector('[role=menuitemradio]')?.closest('[role=menu], .cdk-overlay-pane');
+    return !!menu && (menu.innerText || "").includes("思考程度");
+  });
+  // 點開子選單後等強度項目掛上再讀（page.evaluate 不會自動等待）。
+  const openEffort = async () => {
+    await page.click("text=思考程度");
+    await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitemradio]')].some(e => ["低", "中等", "高"].includes(e.innerText.split("\n")[0])), null, {timeout:2000}).catch(() => {});
+  };
   const upgradeDialog = () => page.evaluate(() => [...document.querySelectorAll('[role=dialog]')]
     .some(d => [...d.querySelectorAll("button")].some(b => b.innerText.includes("升級"))));
   const dismissUpgrade = async () => {
@@ -151,13 +172,13 @@ async function selectGemini(page, {models, effort, effortExplicit}) {
     }
     const current = await names();
     if (model !== null && !current.includes(model)) throw Error("model_unverified");
-    const seenModel = model !== null ? model : (current.find(l => /^\d+ \S+$/.test(l)) ?? (current.includes("自動") ? "自動" : null));
+    const seenModel = model !== null ? model : (current.find(l => /^\d/.test(l)) ?? (current.includes("自動") ? "自動" : null));  // 模式名以數字開頭（4 Hydrogen、2.5 Pro…）；「自動」例外
     let level = null, seenEffort = null;
     if (effort) {
       let supported = await hasEffortMenu();
       if (supported) {
         level = {low:"低", medium:"中等", high:"高"}[effort];
-        await page.click("text=思考程度");
+        await openEffort();
         supported = await page.evaluate(v => [...document.querySelectorAll('[role=menuitemradio]')].some(e => e.innerText.split("\n")[0] === v), level);
       }
       if (!supported) {
@@ -169,14 +190,15 @@ async function selectGemini(page, {models, effort, effortExplicit}) {
       if (!(await names()).includes(level)) {
         const label = {low:"低 快速高效", medium:"中等 適中", high:"高 詳盡"}[effort];
         await page.click('loc=role:menuitemradio[name="' + label + '"]');
-        await page.click(picker);
-        await page.click("text=思考程度");
+        await openMenu();
+        await openEffort();
       }
       await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n")[0] === value), level, {timeout:3000});
-      if (!(await names()).includes(level)) throw Error("model_or_effort_mismatch");
+      const after = await names();
+      if (!after.includes(level) || (model !== null && !after.includes(model))) throw Error("model_or_effort_mismatch");
       seenEffort = LEVELS[level];
     } else if (!effort && await hasEffortMenu()) {
-      try { await page.click("text=思考程度"); seenEffort = (await names()).map(n => LEVELS[n]).find(Boolean) ?? null; } catch {}  // 只讀不動；讀不到記 null
+      try { await openEffort(); seenEffort = (await names()).map(n => LEVELS[n]).find(Boolean) ?? null; } catch {}  // 只讀不動；讀不到記 null
     }
     await closeMenu();
     return {model: seenModel, effort: seenEffort};
@@ -234,7 +256,8 @@ try {
     if (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(current)) { fail("pending","waiting_for_url"); process.exit(0); }
     p.conv_url = current;
   }
-  if (!page) page = pages[0] || await openPage();
+  // 實測 2026-12-16：原收件頁被關後借用 pages[0] 會把別的派發的分頁導走；收件改開自己的新頁，收完關掉。
+  if (!page) page = (p.action === "collect" && p.conv_url && !/^https:\/\/gemini\.google\.com\/app\/?$/.test(p.conv_url)) ? await openPage() : (pages[0] || await openPage());
   let url = await page.url();
   if (!url || !url.startsWith("https://gemini.google.com/")) {
     await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
@@ -297,7 +320,7 @@ try {
       try {
         // 沒有要選的模式（也沒偏好）時只讀不動：讀不到就記 null，不因此擋派發。
         picked = p.select.models.length ? await selectGemini(page, p.select)
-          : await selectGemini(page, p.select).catch(async () => { await page.keyboard.press("Escape").catch(() => {}); return {model: null, effort: null}; });
+          : await selectGemini(page, p.select).catch(async () => { for (const _ of [1, 2]) await page.keyboard.press("Escape").catch(() => {}); return {model: null, effort: null}; });
       } catch (e) {
         const reason = e.message === "model_unavailable" ? "web_model_unavailable" : "web_model_unverified";
         fail("error", reason + ":" + String(e.message).slice(0,120), {stage:"pre_input"});
@@ -327,7 +350,7 @@ try {
       await page.waitForTimeout(1200);
       if (!(await page.evaluate(submitted, id))) throw new Error("draft restored");
     } catch {
-      emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label,conv_url:await page.url()});
+      emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label,conv_url:await page.url(),model:picked?.model,effort:picked?.effort});
       process.exit(0);
     }
     // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
@@ -338,7 +361,7 @@ try {
     const sentUrl = await page.url();
     if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(sentUrl) ||
         !(await page.evaluate(submitted, id)))) {
-      fail("error","send_unconfirmed",{conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label}); process.exit(0);
+      fail("error","send_unconfirmed",{conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:picked?.model,effort:picked?.effort}); process.exit(0);
     }
     emit({status:"sent",conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:picked?.model,effort:picked?.effort});
     process.exit(0);
@@ -359,6 +382,7 @@ try {
         prevText = reply;
         if (stable >= 3) {
           emit({status:"ok",native_complete:true,reply_text:reply,conv_url:await page.url()});
+          if (opened) { try { await opened.close(); } catch {} }
           process.exit(0);
         }
         if (Date.now() < until) await page.waitForTimeout(1200);
@@ -389,6 +413,7 @@ try {
       await page.waitForTimeout(1200);
     } while (Date.now() <= until);
     emit({status:"pending",taskspace_id:task.spaceId,page:page.label});
+    if (opened) { try { await opened.close(); } catch {} }  // 臨時收件頁不留，免得每次輪詢多佔一頁
     process.exit(0);
   }
   fail("error", "unknown_action");
@@ -778,7 +803,8 @@ def _model_deviation(request: dict, preferred: dict | None, model: str | None, e
 def _supplement_select(state: dict) -> dict | None:
     """補件只沿用派發時核對成功的單一模式與強度；派發時沒選模式就不選。"""
     if (state.get("web_model_request") or {}).get("models") and state.get("model"):
-        return {"models": [state["model"]], "effort": state.get("effort"), "effort_explicit": False}
+        return {"models": [state["model"]], "effort": state.get("effort"),
+                "effort_explicit": bool((state.get("web_model_request") or {}).get("effort_explicit"))}
     return None
 
 
@@ -858,6 +884,9 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
         state.update(taskspace_id=result.get("taskspace_id"), page_label=result.get("page"),
                      conv_url=result.get("conv_url"), failure_stage=result.get("stage"),
                      failure_operation=result.get("operation"))
+        if result.get("model"):  # 送達未確認時模式已核對過：保留，collect 對帳後的揭露才不會丟掉降級
+            state.update(model=result["model"], effort=result.get("effort"),
+                         model_deviation=_model_deviation(web_request, web_preferred, result["model"], result.get("effort")))
         definitely_not_sent = _pre_input(result)
         capacity = (definitely_not_sent and status == "error" and result.get("operation") == "new_page"
                     and result.get("reason") == "web_page_budget_exhausted")
@@ -1715,6 +1744,24 @@ assert.ok(!turn(rendered));
 question.querySelector = () => ({innerText:prompt});
 done = false;
 assert.ok(!turn(options));
+done = true;
+// 工程備援（2026-12-16 實測）：中間的 diff 行被畫成清單、縮排被吃掉，逐字不符；首末行相符、結構乾淨就收。
+const p = (tag, t) => ({...part(tag, t), nodeType:1});
+const mangled = [part("h5.screen-reader-user-query-label", "你說了"), p("p.query-text-line", "首行 sha 範圍"),
+                 part("ul.query-bullet-list", "", [p("li.query-bullet-item", "縮排被吃掉")]), p("p.query-text-line", "末行")];
+const big = {children:mangled, innerText:"x", querySelectorAll:() => [mangled[1], mangled[2].children[0], mangled[3]]};
+question.querySelector = () => big;
+const eng = {prompt:"首行 sha 範圍\n-    縮排被吃掉\n末行", conversation, engineering:true};
+assert.equal(turn(eng), "反例 {");
+assert.ok(!turn({...eng, engineering:false}), "研究派發仍要逐字比對");
+assert.ok(!turn({...eng, conversation:undefined}), "沒有原對話網址不能用首末行認題");
+assert.ok(!turn({...eng, prompt:"別的首行\n-    縮排被吃掉\n末行"}), "首行不同不收");
+assert.ok(!turn({...eng, prompt:"首行 sha 範圍\n-    縮排被吃掉\n別的末行"}), "末行不同不收");
+big.childNodes = [...mangled, {nodeType:3, textContent:"ADDITIONAL INSTRUCTION"}];
+assert.ok(!turn(eng), "夾帶裸文字不收");
+delete big.childNodes;
+mangled.push(part("div", "額外內容"));
+assert.ok(!turn(eng), "未知節點不收");
 '''
         subprocess.run([node, "-"], input="const turn = " + _RESEARCH_TURN + ";\n" + fixture,
                        encoding="utf-8", timeout=10, check=True)
@@ -2211,6 +2258,9 @@ def _self_check():
                 out_, code_, st_ = sel_dispatch("gemini-sel-eff0001", web_effort="low")
                 assert sel_calls[-1][1] == {"models": ["4 Neon"], "effort": "low", "effort_explicit": True, "override_args": True} \
                     and st_["model_deviation"] == ["override"], (sel_calls[-1], st_)
+                # JS 端要讀得到 Python 送的每個選取欄位（ship r1 抓到 effort_explicit／effortExplicit 名稱不符，明確強度被靜默忽略）
+                sig = re.search(r"async function selectGemini\(page, \{([^}]*)\}\)", _EGO_JS).group(1)
+                assert {k.split(":")[0].strip() for k in sig.split(",")} >= set(sel_calls[-1][1]) - {"override_args"}, sig
 
                 # 1.4 model_deviation 真值表（經 _web_request 走完整缺省鏈）
                 def dev(preferred, models=(), effort=None, got=(None, None)):

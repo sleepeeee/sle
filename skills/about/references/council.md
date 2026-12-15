@@ -114,7 +114,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage 
   --command review|drift_hunt|review+drift_hunt|muse [--continue-from <前一個 dispatch_id> [--ack-human]] --target-repo <owner/name> --head-sha <40碼> [--base-sha <40碼>] --sle-sha <40碼> \
   --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
   [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>] \
-  --web-model "<偏好模式>" --web-model "4 Hydrogen" [--web-effort low|medium|high]   # 只有 gemini_web 支援（chatgpt 會拒絕，不要帶）；gemini_web 一律帶備援候選，偏好模式列第一個
+  [--web-model "<偏好模式>" --web-model "4 Hydrogen"] [--web-effort low|medium|high]   # 只有 gemini_web 支援（chatgpt 會拒絕，不要帶）；gemini_web 一律帶備援候選，偏好模式列第一個
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>                         # 還有哪些派發沒收完
 ```
