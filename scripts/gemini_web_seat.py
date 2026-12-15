@@ -77,18 +77,22 @@ _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
     const lines = [];
     for (const node of query.children || []) {
       if (node.matches("h5.screen-reader-user-query-label")) continue;
-      if (node.matches("p.query-text-line")) lines.push(node.textContent);
-      else if (engineering && node.matches("ul.query-bullet-list") && node.children.length) {
+      const ordered = node.matches("ol.query-numbered-list");
+      if (node.matches("p.query-text-line")) lines.push([node.textContent, null]);
+      else if (engineering && (ordered || node.matches("ul.query-bullet-list")) && node.children.length) {
         if (extraText(node)) return false;
-        for (const item of node.children) {
-          if (!item.matches("li.query-bullet-item")) return false;
-          lines.push("- " + item.textContent);
+        // 實測 2026-12-15：編號清單畫成 ol、清單縮排被吃掉；只認原題該行的清單記號，記號後全文仍逐字比對。
+        const [item, marker] = ordered ? ["li.query-numbered-item", /^\s*\d+[.)] /] : ["li.query-bullet-item", /^\s*[-*+] /];
+        for (const li of node.children) {
+          if (!li.matches(item)) return false;
+          lines.push([li.textContent, marker]);
         }
       } else return false;
     }
     const expected = normalize(prompt).split("\n");
-    if (!lines.length || lines.length !== expected.length || lines.some((line, i) =>
-        line !== expected[i] && !(engineering && /^(?:- |\d+\. )/.test(line) && " " + line === expected[i]))) return false;
+    if (!lines.length || lines.length !== expected.length || lines.some(([line, marker], i) => marker
+        ? !(marker.test(expected[i]) && expected[i].replace(marker, "") === line)
+        : line !== expected[i] && !(engineering && /^(?:- |\d+\. )/.test(line) && " " + line === expected[i]))) return false;
   }
   if (!conversation) {
     const editor = document.querySelector('[contenteditable="true"]');
@@ -138,11 +142,21 @@ async function selectGemini(page, {model, effort}) {
 const researchTurn = __RESEARCH_TURN__;
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
 {
-let task, page;
+let task, page, opened;
 const fail = (status, error, extra={}) => emit({status, error, taskspace_id:task?.spaceId, page:page?.label, ...extra});
+// 本次派發自己開、確定沒送出任何字的空白頁：結束前關掉，不佔 TaskSpace 分頁額度。
+// 先清空輸入框：實測 2026-12-15 有未送出的派發全文殘留在別處的 Gemini 輸入框，被後來的送件一起送出（來源未定）。
+// 結果已先 emit；最多等 10 s，卡住的分頁不得拖到 Python 逾時、把「確定沒送出」翻成「可能已送出」。
+const discard = async () => {
+  if (p.action !== "dispatch" || !opened) return;
+  await Promise.race([(async () => {
+    try { await opened.focus('loc=role:textbox[name*="Gemini"]'); await opened.keyboard.press("Control+a"); await opened.keyboard.press("Delete"); } catch {}
+    try { await opened.close(); } catch {}
+  })(), new Promise((done) => setTimeout(done, 10000))]);
+};
 async function openPage() {
   page = undefined;
-  try { return await task.newPage(); }
+  try { return opened = await task.newPage(); }
   catch (e) {
     // Only this call site proves the dispatch has not touched the editor.
     const error = String(e?.message || e).slice(0,300);
@@ -160,6 +174,13 @@ try {
   else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
   else task = await taskSpace(entry.id);
   let pages = await task.pages();
+  if (p.action === "close") {
+    // 只關仍停在本派發對話網址的分頁；標籤可能被重用，裸 /app 認不出是誰的，一律保留。
+    const target = pages.find((x) => x.label === p.page_label);
+    const own = !!target && /^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(p.conv_url || "") && await target.url() === p.conv_url;
+    if (own) await target.close();
+    emit({status: own ? "closed" : "kept"}); process.exit(0);
+  }
   // 並行派發不得導走別人的待收件頁。
   page = p.new_page || (entry && p.action === "dispatch") ? await openPage() : pages.find((x) => x.label === p.page_label);
   if (p.recover_space) {
@@ -202,7 +223,11 @@ try {
   }
   if (probe.status === "login_required" || probe.status === "human_verification") await task.handOff();
   if (p.action === "probe") { emit({ ...probe, taskspace_id: task.spaceId, page: page.label }); process.exit(0); }
-  if (probe.status !== "ready") { emit({...probe, taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+  if (probe.status !== "ready") {
+    emit({...probe, taskspace_id:task.spaceId,page:page.label});
+    if (probe.status === "ui_unavailable") await discard();  // 登入／人機驗證要把頁交給使用者，不關
+    process.exit(0);
+  }
   if (p.action === "dispatch" || p.action === "supplement") {
     if (p.action === "supplement" && convTarget && url !== p.conv_url) {
       if (!p.conv_url.startsWith("https://gemini.google.com/")) { emit({status:"error",error:"invalid_conversation_url"}); process.exit(0); }
@@ -217,18 +242,18 @@ try {
     if (p.action === "dispatch" && !/你想從哪裡著手|What can I help|Ask Gemini/i.test(body)) {
       const link = await page.snapshot();
       if (/新對話|New chat/i.test(link)) await page.click('css=a[aria-label="新對話"]', {label:"start new Gemini chat"});
-      else { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }
+      else { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
     }
     if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url()) ||
         await page.evaluate(() => !!document.querySelector("user-query, model-response")))) {
-      fail("error","cannot_confirm_new_chat"); process.exit(0);
+      fail("error","cannot_confirm_new_chat"); await discard(); process.exit(0);
     }
     if (p.preference) {
       try { await selectGemini(page, p.preference); probe.model = p.preference.model; }
       catch (e) {
         const reason = e.message === "model_unavailable" ? "web_model_unavailable" : "web_model_unverified";
         fail("error", reason + ":" + String(e.message).slice(0,120), {stage:"pre_input"});
-        process.exit(0);
+        await discard(); process.exit(0);
       }
     }
     const box = 'loc=role:textbox[name*="Gemini"]';
@@ -238,7 +263,7 @@ try {
       await page.keyboard.press("Control+a");
       await page.keyboard.press("Delete");
       await page.keyboard.paste(p.prompt);
-    } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); process.exit(0); }  // 還沒按 Enter：可證明沒送出
+    } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     // No exception after this point can prove non-delivery, even with a familiar message.
     await page.press(box, "Enter");
     // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
@@ -921,7 +946,7 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             if (not re.fullmatch(conversation, url or "") or result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
                     or not isinstance(text, str) or not text.strip()):
                 _save(cwd, state)
-                if time.time() > state["deadline"] and result.get("status") in ("ok", "pending") and not text:
+                if time.time() > state["deadline"] and not text:  # 過期限仍讀不到（含橋接錯誤）就終結，不讓派發與分頁永遠佔著
                     return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
                 return {**pending, "reason": result.get("error") or "unconfirmed_research_reply",
                         "waiting_for_identity": bool(recover and not text and result.get("status") == "pending"
@@ -985,6 +1010,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
              outcome="INCOMPLETE", reason="abandoned_by_caller", phase=state["expected_phase"])]
         _save(cwd, state)
         core.flush_log(cwd, state, SEAT, _save)
+        _close_page(cwd, state)
         return state["final"], 3
     wait_s = max(0, min(int(getattr(a, "wait_min", 0))*60, 120))
     if core.natural_reply(state):
@@ -1206,7 +1232,18 @@ def _finalize(cwd: Path, state: dict, outcome: str, reason: str, transport_resul
          reviewer=_reviewer(state), warnings=warnings or [], **({"format_repaired": True} if format_repaired else {}))]
     _save(cwd, state)
     core.flush_log(cwd, state, SEAT, _save)
+    _close_page(cwd, state)
     return core.with_recovery(cwd, state, result), code
+
+
+def _close_page(cwd: Path, state: dict) -> None:
+    """派發結清後關掉它自己的對話分頁（ego 每個 TaskSpace 上限 8 頁）。盡力而為：關不掉只留著，不改結果。"""
+    if state.get("page_closed") or not (state.get("finished") and state.get("taskspace_id") and state.get("page_label")
+                                        and re.fullmatch(r"https://gemini\.google\.com/app/[\w-]{6,}", state.get("conv_url") or "")):
+        return  # 裸 /app 認不出是哪個派發的分頁：寧可留著
+    if _run_ego("close", conv_url=state.get("conv_url"), page_label=state["page_label"], timeout_s=30).get("status") == "closed":
+        state["page_closed"] = True
+        _save(cwd, state)
 
 
 def _repair_text(state: dict, fr: dict, fid: str) -> str:
@@ -1567,6 +1604,15 @@ assert.equal(turn(rendered), "反例 {");
 assert.ok(!turn({...rendered, engineering:false}));
 assert.ok(!turn({...rendered, prompt:"問題\n - 別件"}));
 assert.equal(turn({prompt:rendered.prompt, engineering:true}), true);
+const numbered = [children[0], children[1], part("ol.query-numbered-list", "", [part("li.query-numbered-item", "甲"), part("li.query-numbered-item", "乙")]),
+                  part("ul.query-bullet-list", "", [part("li.query-bullet-item", "丙")])];
+question.querySelector = () => ({children:numbered});
+const listed = {prompt:"問題\n1. 甲\n  2. 乙\n  - 丙", conversation, engineering:true};
+assert.equal(turn(listed), "反例 {");
+for (const bad of ["問題\n1. 甲\n- 乙\n- 丙", "問題\n1. 甲\n2. 乙x\n- 丙", "問題\n甲\n2. 乙\n- 丙", "問題\n1. 甲\n2. 乙\n3. 丙"])
+  assert.ok(!turn({...listed, prompt:bad}), bad);
+assert.ok(!turn({...listed, engineering:false}));
+question.querySelector = () => ({children});
 children[2].childNodes = [...children[2].children, extra];
 assert.ok(!turn(rendered));
 delete children[2].childNodes;
@@ -1723,6 +1769,9 @@ def _self_check():
                         "evidence_requests":[],"score":None,"recommendation":"可放行"}}
                     return {"status":"ok","reply_text":"Gemini 說了\nJSON\n"+json.dumps(response,ensure_ascii=False),
                             "conv_url":"https://gemini.google.com/app/selfcheck","taskspace_id":5,"page":"p1","model":"Hydrogen"}
+                if action == "close":  # 結清後只關本派發對話所在的分頁
+                    assert kw == {"conv_url": "https://gemini.google.com/app/selfcheck", "page_label": "p1", "timeout_s": 30}, kw
+                    return {"status": "closed"}
                 raise AssertionError(action)
             _run_ego = fake_transport
             initial = root / "initial.md"
@@ -1758,6 +1807,7 @@ def _self_check():
             assert set(receipt["input_digests"]) == {str(evidence.resolve()), str(attach.resolve())}
             out, code = _collect(argparse.Namespace(cwd=str(root), dispatch_id=dispatch_id, wait_min=0, give_up=False))
             assert out["outcome"] == "COMPLETE" and code == 0 and out["reply_sha256"], out
+            assert _load(root, dispatch_id).get("page_closed") is True
             log_path = _cdir(root) / f"log.{SEAT}.jsonl"
             calls_before_replay = len(log_path.read_text(encoding="utf-8").splitlines())
             replayed, replay_code = _collect(argparse.Namespace(cwd=str(root), dispatch_id=dispatch_id,
@@ -1792,6 +1842,8 @@ def _self_check():
                     if (kw.get("supplement_id") or kw.get("dispatch_id")) not in text_:  # 模擬 JS：只回含本世代代號的最新回覆
                         return {"status": "pending"}
                     return {"status": "ok", "reply_text": text_, "conv_url": "https://gemini.google.com/app/selfcheck", "taskspace_id": 5, "page": "p1", "model": "Hydrogen"}
+                if action == "close":
+                    return {"status": "kept"}
                 raise AssertionError(action)
             _run_ego = fmt_transport
 
@@ -1936,7 +1988,7 @@ def _self_check():
             assert out["outcome"] == "UNAVAILABLE" and code == 3 and _load(root, d6)["format_repair"]["used"] == 0 and _load(root, d6)["awaiting"] == "format", out
             _run_ego = fmt_transport
             assert gfix(d6)[0]["outcome"] == "SENT", "退回後可重送"
-            # 新研究原文收件中斷，隔次只收尾與重播。不再碰網頁，不以格式或目前授權改寫結果。
+            # 新研究原文收件中斷，隔次只收尾與重播。不再讀網頁（結清時只關本派發分頁），不以格式或目前授權改寫結果。
             dn = mk("gemini-natural-001")
             st = _load(root, dn)
             st.update(research_run=str(root / ".rsx/run/fixture"), transport_evidence_objects=[{"native_research": True}])
@@ -1965,7 +2017,7 @@ def _self_check():
                 assert original["outcome"] == "OK_PARTIAL" and _collect(replay)[0] == {**original, "recovered": True}
                 Path(held["reply_file"]).write_text("變更", encoding="utf-8")
                 assert _collect(replay)[0]["outcome"] == "RESULT_LOST"
-                read.assert_not_called()
+                assert [c.args[0] for c in read.call_args_list] == ["close"], read.call_args_list  # 結清時只關分頁，不再讀網頁
                 assert receive.call_count == 2
     finally:
         _run_ego = real_transport

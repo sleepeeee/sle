@@ -137,6 +137,9 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
                 assert "另一個內容" in sent[0] and "合成資料 evidence" in sent[0]
                 return dict(status="sent", conv_url="https://gemini.google.com/app/selfcheck",
                             taskspace_id=5, page="p1", model="Hydrogen")
+            if action == "close":  # 結清後關本派發自己的對話分頁
+                assert kw["conv_url"].startswith("https://gemini.google.com/app/selfcheck") and kw["page_label"] == "p1"
+                return dict(status="closed")
             assert action == "collect"
             if case == "bare":
                 assert kw["recover_space"] == 5 and kw["page_label"] == "p1"
@@ -179,6 +182,8 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
         state = web.read_state(root, did, ValueError)
         state["deadline"] = 1
         (web.council_dir(root)/"web"/(did+".json")).write_text(json.dumps(state), encoding="utf-8")
+        if client is gem and not state.get("research_run"):  # 過期限時橋接報錯也要終結，不讓派發永遠佔著分頁
+            monkeypatch.setattr(gem, "_run_ego", lambda action, **kw: dict(status="error", error="ego_timeout"))
         out, code = client._collect(args)
         assert out["outcome"] == "UNAVAILABLE" and len(sent) == 1
         return
@@ -193,7 +198,8 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
         if client is chat:
             monkeypatch.setattr(chat, "_read_call", forbid)
         else:
-            monkeypatch.setattr(gem, "_run_ego", forbid)
+            # 已存原件只重讀本機；結清時唯一允許碰網頁的是關本派發的分頁
+            monkeypatch.setattr(gem, "_run_ego", lambda action, **kw: dict(status="closed") if action == "close" else forbid())
     if case == "supplement":
         state = web.read_state(root, did, ValueError)
         state.update(send_uncertain=True, send_state="uncertain")
@@ -231,7 +237,7 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
 @pytest.mark.parametrize("mode,revoke", [
     (mode, case) for mode in ("guarded", "trust", "native")
     for case in (None, "initial", "supplement", "original")
-] + [("native", "timeout"), ("engineering", None), ("engineering", "original"),
+] + [("native", "timeout"), ("engineering", "timeout"), ("engineering", None), ("engineering", "original"),
      ("engineering", "late"), ("engineering", "uncertain"), ("engineering", "initial"),
      ("engineering", "human"), ("engineering", "bare"), ("engineering", "missing_id"), ("engineering", "fallback")])
 def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
