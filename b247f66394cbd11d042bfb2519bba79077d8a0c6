@@ -1,0 +1,1 @@
+bypass=ship 審查（2 輪）後的實機修正：Gemini 實測 @review 拒答，審查員核心加讀取工具不足時照常審查一句；屬 task 5.5 驗收中發現; base=657860266df80ce8416750483a4a1e8c25830afd; source=refs/heads/feat/gemini-first-web-consult
