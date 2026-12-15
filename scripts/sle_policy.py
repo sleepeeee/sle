@@ -1186,8 +1186,29 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
             "actions": actions}
 
 
+def research_continuity_hint(plan: dict) -> str:
+    """派席受限時說明研究可做的工作，不授權新操作或改寫派遣狀態。"""
+    status = plan["dispatch_status"]
+    if (plan.get("resource_observation") or {}).get("hard_pauses"):
+        return ""
+    if status == "PAUSE":
+        reasons = plan.get("pause_reasons") or []
+        if not reasons or not all(r in ("no-fallback-source", "cli-fallback-consent-required")
+                                  or r.startswith("required-seat-unavailable:") for r in reasons):
+            return ""
+        action = "保留派遣限制，查明缺席原因。在原授權內排障並驗證，不能替換具名必要席或越權降級。"
+    elif status == "pause-no-eligible-resource":
+        action = "先查明未知來源或可重試的操作，核對送達狀態，修復後用原任務重查派席。"
+    elif status in ("fallback-only", "subagent-only", "degraded"):
+        action = "保留合格回程，依研究派席順序及授權用全新獨立席補缺，不等選配網頁。"
+    else:
+        return ""
+    return ("研究任務遇到派席限制時，" + action + "不能僅憑缺席判定 Goal 受阻。暫緩相依決策，立即續做已授權的獨立工作，"
+            "例如核對原件或重現既有計算。記錄恢復條件，條件改變時主動接回，不自審或降低席數。")
+
+
 def fallback_ladder(pol: dict, subagent_status: str = "available", capability: dict | None = None) -> list[str]:
-    """失效席位的補位來源，依序試；空清單＝不得降級（沒同意或沒有可用來源），照 PAUSE／終態契約處理。
+    """失效席位的補位來源，依序試；空清單＝不得按此階梯降級，不能據此推定 Goal 終態。
     宿主子代理是各宿主的基本能力；自訂後端（學校 LLM 等）只有使用者列進 custom_backends 才會出現。"""
     if pol["consent"]["cli_fallback"] != "allow":
         return []
@@ -2811,6 +2832,8 @@ def main(argv=None) -> int:
                 action["policy_digest"] = r["sha"]
                 action.pop("action_id", None)
                 action["action_id"] = hashlib.sha256(json.dumps(action, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if r["locked"] and (hint := research_continuity_hint(p)):
+                p["research_continuity"] = hint
             if r["locked"] and r["policy"]["governance"]["mode"] == "trust" and p["dispatch_status"] != "PAUSE":
                 import web_seat_core as web
                 root = Path(project_root(a.cwd))

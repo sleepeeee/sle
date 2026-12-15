@@ -323,3 +323,43 @@ def test_two_independent_host_returns_without_cli_or_web(tmp_path, monkeypatch):
         assert result["status"] == "finished_unrecorded"
     with ledger._ledger_lock(run) as authority:
         assert len(authority["reservations"]) == 2 and not ledger._unsettled_reservations(authority)
+
+
+@pytest.mark.parametrize("mode", ["guarded", "trust"])
+@pytest.mark.parametrize("case, status", [
+    ("quota", "fallback-only"), ("no_host", "PAUSE"), ("unknown", "pause-no-eligible-resource"),
+    ("no_consent", "PAUSE"), ("required", "PAUSE"), ("hard_stop", "PAUSE"),
+])
+def test_dispatch_limits_do_not_decide_goal(tmp_path, monkeypatch, mode, case, status):
+    run = tmp_path / ".rsx/run/continuity"
+    run.mkdir(parents=True)
+    config = tmp_path / "global.json"
+    config.write_text(json.dumps({
+        "consent": {"web_transfer": "allow", "cli_fallback": "deny" if case == "no_consent" else "allow"},
+        "council": {"seats": {"gemini_web": {"required": case == "required"}}},
+    }))
+    monkeypatch.setenv("SLE_POLICY_GLOBAL", str(config))
+    monkeypatch.delenv("SLE_POLICY_SET", raising=False)
+    monkeypatch.delenv("SLE_POLICY_STATIC_RESOURCES", raising=False)
+    policy.lock(tmp_path, run.name, [f"governance.mode={mode}"], host="codex")
+    obs = {"cli": {"claude": {"status": "exhausted"},
+                   "gemini": {"status": "unknown" if case == "unknown" else "exhausted"}},
+           "web": {w: {"bridge_status": "unavailable"} for w in policy.WEB_PROVIDERS},
+           "hard_pauses": ["authorization-hard-pause"] if case == "hard_stop" else []}
+    monkeypatch.setattr(policy, "web_observation", lambda *a: obs)
+    args = ["dispatch-plan", "--cwd", str(tmp_path), "--run-id", run.name,
+            "--host", "codex", "--stage", "review"]
+    if case == "no_host":
+        args.append("--no-subagent-available")
+    rc, out = gateway.call_captured(lambda: policy.main(args))
+    plan = json.loads(out)
+    assert rc == 0 and plan["dispatch_status"] == status
+    assert not plan["web"] and not plan["cli"]
+    if case == "hard_stop":
+        assert "research_continuity" not in plan and plan["pause_reasons"] == obs["hard_pauses"]
+        return
+    assert "立即續做已授權的獨立工作" in plan["research_continuity"]
+    if case == "quota":
+        assert plan["fallback_ladder"][0] == "host-subagent"
+    elif status == "PAUSE":
+        assert not plan["fallback_ladder"] and not plan["order"]

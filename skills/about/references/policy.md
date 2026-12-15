@@ -44,8 +44,8 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
 ## 技能怎麼用
 
 - 派審查席前跑 `dispatch-plan`（完整派發順序只寫在 [council.md](council.md)「派發卡」），照輸出的 `web`（網頁席位與命令形態）、`cli`、`order`、`max_rounds`、`fallback` 做；技能不自己判斷「預設派不派」。
-- **降級階梯 `fallback_ladder`**：`dispatch-plan` 輸出失效席位的補位來源，依序試。`consent.cli_fallback` 不是 `allow` 就是空清單（停下問人）。`host-subagent`（宿主子代理）是各宿主的基本能力；其他項目只來自使用者在 `council.fallback.custom_backends` 登記的自備後端（如 `school-agent`），沒登記的不探測、不呼叫。補位只補回失效的席位，不降低已鎖定的席數。
-- **研究派席**以 [共用研究順序](../../research-run/references/research-seats.md) 核對。一般 `fallback_ladder` 不授予研究資格。
+- **降級階梯 `fallback_ladder`**：`dispatch-plan` 輸出失效席位的補位來源，依序試。`consent.cli_fallback` 不是 `allow` 就不列補位來源。空清單只表示目前無可派的降級來源。研究按[研究持續原則](../../research-run/SKILL.md#研究持續原則)排障並續做獨立工作。`host-subagent`（宿主子代理）是各宿主的基本能力；其他項目只來自使用者在 `council.fallback.custom_backends` 登記的自備後端（如 `school-agent`），沒登記的不探測、不呼叫。補位只補回失效的席位，不降低已鎖定的席數。
+- **研究派席**以 [共用研究順序](../../research-run/references/research-seats.md) 核對。一般 `fallback_ladder` 不授予研究資格。已鎖定的 `dispatch-plan` 遇到資源限制時可附 `research_continuity`，供研究主持者安排排障和獨立工作，不更改派遣權或 Goal 狀態。
 - **單一訂閱保底**：沒有啟用的對等 CLI 且沒有可直派的網頁席時，選配網頁狀態未知不阻擋宿主保底。具名必要席及硬停優先。符合保底時 `dispatch-plan` 回 `dispatch_status: subagent-only` 與 `baseline_seat`（`origin: same-host`、`heterogeneous: false`）：派一個同源獨立子代理審查，結論與帳本照實標「同源」。子代理能力明確不可用才維持暫停，不偽造席位、不拿主代理自審冒充。
 - `--host` 負責排除同源 CLI。CLI 保留 `--subagent-available`／`--no-subagent-available` 向下相容；這些舊式旗標只記錄呼叫端聲明，不構成觀測。沒有新鮮、同 run 的 host receipt 時，正向聲明仍回 `fallback: unknown` 與 `HOST_TOOL_PROBE` typed action（恢復鏈只在 [council.md](council.md)「INVALID／逾時後…」段）；明確 `--no-subagent-available` 則優先停用該 fallback 並回 `DECLARED_UNAVAILABLE`，但不冒充新鮮 host receipt。host receipt 僅證明當下工具清冊，不能單獨證明席位資格。
 - commit／push／archive 前跑 `git-check`；`allow:false` 且 `ask_user:true`（政策 ask）就問使用者，同意才做（只限這一次）；其他 `allow:false` 就不做。`hard_limits` 永遠適用（強推、改寫歷史、刪遠端分支、提交範圍外檔案或秘密、繞過 review／release land／科研放行要求（含 Guarded 研究帳本）、未授權遠端），**不是政策鍵，任何層都放寬不了**。
