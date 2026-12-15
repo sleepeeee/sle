@@ -210,6 +210,10 @@ def _native_exchange(root, run, prepared, provider, monkeypatch, case, consent):
                               send_state=lambda state: state["send_state"], lock=None)
     assert next(row for row in rows if row["dispatch_id"] == did)["reply_count"] == (2 if client is chat and case == "supplement" else 1)
     assert out["completion_authorization"]["status"] == ("denied" if case == "initial" else "ok")
+    if run is not None:
+        assert ("未抽取結構化意見" in out["guidance"]) == (case != "initial")
+        if case == "initial":
+            assert "不計席" in out["guidance"]
     if run is None:
         assert out["late"] == (case == "late")
         assert "owner/test" in sent[0] and args.head_sha in sent[0]

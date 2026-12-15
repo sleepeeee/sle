@@ -34,6 +34,46 @@ def research(tmp_path, monkeypatch):
     return run
 
 
+def test_two_original_replies(research, capsys):
+    import wait_council
+    cwd = research.parents[2]
+    parse = seat._parser().parse_args
+    question = "合成資料 A 的 17 次讀值是否全部達到 5？"
+    (cwd / "prompt").write_text(question, encoding="utf-8")
+    files = [cwd / "criteria.md", *(cwd / f"sample-{i}.txt" for i in range(1, 18))]
+    for i, f in enumerate(files):
+        f.write_text("下限 5" if not i else str(5 + i % 3), encoding="utf-8")
+    seats = []
+    for index in (1, 2):
+        args = ["--cwd", str(cwd), "--run", str(research), "--profile", "codex-subagent", "--kind", "review",
+                "--seat-index", str(index), "--dispatch-id", f"return-case-{index}",
+                "--prompt-file", str(cwd / "prompt"), "--evidence", *map(str, files)]
+        seat.preflight(parse(["preflight", *args]))
+        seats.append(args)
+    versions = set()
+    for i, text in enumerate(("我核對了 17 筆，最低值為 5，符合含等號的下限。",
+                              "第 3 筆恰為 5。依原判準算達標，若改成嚴格大於就不成立。")):
+        report = cwd / f"reply-{i+1}.md"
+        started = datetime.now(timezone.utc).isoformat()
+        report.write_text(text, encoding="utf-8")
+        result = seat.from_host_agent(parse(["from-host-agent", *seats[i], "--report", str(report),
+            "--agent-type", "verifier", "--model", "test-model", "--agent-id", f"separate-{i}", "--started", started]))
+        assert result["status"] == "finished_unrecorded" and "next" not in result
+        assert "原文已保存，未抽取結構化意見，請讀原文判斷" in result["guidance"]
+        assert "18 份" in result["guidance"] and Path(result["report"]).read_text(encoding="utf-8") == text
+        art = json.loads(Path(result["artifact"]).read_bytes())
+        assert art["notes"]["findings_basis"] == "not-parsed" and art["model_family"] == "openai"
+        versions.add(art["evidence_manifest_sha256"])
+        capsys.readouterr()
+        assert wait_council.main(["--cwd", str(cwd), "--dispatch-id", result["dispatch_id"], "--status-only"]) == 0
+        recovered = json.loads(capsys.readouterr().out)
+        assert recovered["artifact"] == result["artifact"] and recovered["report"] == result["report"]
+        assert "完成時授權未核實" in seat.trust_guidance(research, result["dispatch_id"], art["evidence_objects"], {})
+        assert "未抽取" not in seat.trust_guidance(research, result["dispatch_id"], art["evidence_objects"],
+                                              {"status": "denied", "basis": "已撤權"})
+    assert len(versions) == 1
+
+
 def test_three_stages_without_mechanical_qualification(research):
     run = research
     cwd = run.parents[2]
@@ -104,7 +144,8 @@ def test_host_prompt_version_and_duplicate_names(research):
         seat.from_host_agent(answer)
 
 
-def test_school_preserves_partial_coverage(research, monkeypatch):
+@pytest.mark.parametrize("issue", ["none", "version", "missing"])
+def test_school_preserves_partial_coverage(research, monkeypatch, issue):
     import time
     cwd = research.parents[2]
     run = research.parent / "school"
@@ -121,14 +162,24 @@ def test_school_preserves_partial_coverage(research, monkeypatch):
         "observed_at_epoch": time.time() - 1, "expires_at_epoch": time.time() + 10})
     reply = "incomplete-verification：只讀到第一張圖，有反例。"
 
+    criteria = cwd / "criteria.md"
+    criteria.write_text("下限 5", encoding="utf-8")
     def school(prompt, timeout_s, project):
-        assert "1. evidence → " in prompt and "findings" not in prompt
+        if issue == "version":
+            criteria.write_text("下限 6", encoding="utf-8")
+        elif issue == "missing":
+            criteria.rename(cwd / "moved.md")
+        assert "1. criteria.md → " in prompt and "findings" not in prompt
         return {"terminal_reason": "completed", "session_id": "school-seat",
                 "modelUsage": {"edu-main": {}}, "result": reply}
 
     result = seat.run(seat._parser().parse_args(["run", "--cwd", str(cwd), "--run", str(run),
         "--profile", "school-agent", "--kind", "review", "--prompt-file", str(cwd / "prompt"),
-        "--evidence", str(cwd / "evidence")]), agent=school)
+        "--evidence", str(criteria)]), agent=school)
+    if issue != "none":
+        assert "criteria.md" in result["guidance"] and "未核實前不計席" in result["guidance"]
+        assert ("版本不符" if issue == "version" else "缺失") in result["guidance"]
+        assert "未抽取" not in result["guidance"]
     assert result["status"] == "finished_unrecorded" and Path(result["report"]).read_bytes() == reply.encode()
     assert json.loads(Path(result["artifact"]).read_bytes())["unresolved_blocking_findings"] is None
 
@@ -190,7 +241,7 @@ def test_missing_or_guarded_lock_is_not_trust(research):
             ledger.trust_context(run.parent / key)
 
 
-@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0), ("caller_error", 2), ("policy_gate", 3), ("started", 2)])
+@pytest.mark.parametrize("status,code", [("ok", 0), ("weak", 5), ("ok_partial", 0), ("caller_error", 2), ("policy_gate", 3), ("started", 2), ("rate_limit", 7)])
 def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     import hashlib
     from types import SimpleNamespace
@@ -211,7 +262,7 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
         assert argv[argv.index("--policy-run-id") + 1] == run.name
         did = kw["env"]["SLE_RESEARCH_DISPATCH_ID"]
         calls.append(did)
-        reply = '判準未涵蓋零值，不予通過。'
+        reply = '' if status == 'rate_limit' else '判準未涵蓋零值，不予通過。'
         row = {"status": status, "exit": code, "arm": "claude", "command": "muse", "event_id": "e", "dispatch_id": "c",
                "policy_run_id": run.name, "policy_sha": locked["sha"], "native_context": "independent",
                "native_model": "claude-sonnet-5-5", "native_report_sha256": hashlib.sha256(reply.encode()).hexdigest(),
@@ -230,6 +281,13 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     args = seat._parser().parse_args(["run", "--cwd", str(project), "--run", str(run), "--kind", "muse",
                                       "--profile", "claude-cli", "--evidence", str(project / "evidence"),
                                       "--prompt-file", str(project / "prompt")])
+    if status == "rate_limit":
+        with pytest.raises(SystemExit, match="rate_limit.*未計席"):
+            seat.run(args)
+        with ledger._ledger_lock(run) as state:
+            row = state["reservations"][calls[0]]
+            assert row["state"] == "finished_unrecorded" and not row.get("artifact")
+        return
     if status in ("started", "caller_error", "policy_gate"):
         with pytest.raises(SystemExit if status != "started" else (RuntimeError, ValueError)):
             seat.run(args)
@@ -239,6 +297,7 @@ def test_cli_receipt_without_ledger(research, monkeypatch, status, code):
     result = seat.run(args)
     item = json.loads(Path(result["artifact"]).read_bytes())
     assert item["unresolved_blocking_findings"] is None and "不予通過" in Path(item["report"]).read_text(encoding="utf-8")
+    assert ("未抽取結構化意見" in result["guidance"]) == (status != "weak")
     assert item["cli_receipt"]["sha256"] and calls == [item["dispatch_id"]]
     native = json.loads((run.parent / "council/log.claude-cli.jsonl").read_bytes())
     assert (native["status"], native["exit"], native["outcome"]) == (status, code, "OK_PARTIAL")
@@ -562,6 +621,7 @@ def test_late_host_preserves_round_and_does_not_count_exposed_context(research):
     other.write_text("參考意見", encoding="utf-8")
     reply = receive(second, other)
     saved = json.loads(Path(reply["artifact"]).read_bytes())
+    assert "盲審未核實" in reply["guidance"] and "未抽取" not in reply["guidance"]
     assert saved["prior_seat_exposure"] and saved["blind"] is False and saved["report_sha256"] == ledger._sha(other)
     third = request(cwd / "prompt", 1)
     packet = json.loads(ledger._cas_packet_path(research, third[-1]).read_bytes())

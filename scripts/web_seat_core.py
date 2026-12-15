@@ -857,8 +857,11 @@ def _receive_original(cwd: Path, state: dict, digest: str) -> dict:
                 or row.get("transport_integrity") == "failed"):
             raise ValueError("主持權或原派發封包不符")
     ledger.settle_dispatch(run, dispatch_id=did, state="finished_unrecorded", receipt_sha256=digest)
+    import direct_seat
+    auth = last.get("completion_authorization") or {"status": "unknown"}
     return {"outcome": "OK_PARTIAL", "dispatch_id": did, "reply_sha256": digest, "report": str(path),
-            "completion_authorization": last.get("completion_authorization", {"status": "unknown"})}
+            "completion_authorization": auth,
+            "guidance": direct_seat.trust_guidance(run, did, packet["evidence_objects"], auth)}
 
 
 def settle_finished_unrecorded(state: dict, reply_sha256: str | None) -> str | None:

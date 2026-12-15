@@ -176,6 +176,30 @@ def pending_info(cwd: Path, since: datetime, command: str, arms, tag: str, mine:
     return out
 
 
+def _return_pointer(cwd, term):
+    """只指向本次原件。日誌終態不能替代資格核對。"""
+    if not term or term.get("arm") not in DIRECT_SEAT_LOGS:
+        return {}
+    event = term.get("event_id", "")
+    if not isinstance(event, str) or len(event) != 32 or not event.isascii() or not event.isalnum():
+        return {}
+    paths = list((cwd / ".rsx/run/council/direct-seat").glob(f"{event}.*.json"))
+    try:
+        if len(paths) == 1 and not paths[0].is_symlink():
+            item = json.loads(paths[0].read_bytes())
+            if (item.get("governance") == "trust" and item.get("source_event_id") == event
+                    and all(item[k] == term[k] for k in ("dispatch_id", "report_sha256"))
+                    and item["report"]):
+                return {"artifact": str(paths[0]), "report": item["report"],
+                        "completion_authorization": term.get("completion_authorization"),
+                        "guidance": "查原話及 evidence_objects，重核現行版本、授權與原限制。未核實前不計席。"}
+            if item.get("governance") != "trust":
+                return {}
+    except (OSError, ValueError, AttributeError, KeyError):
+        pass
+    return {"guidance": "沒有唯一可核的回程，請查原派遣，勿重送。"}
+
+
 def scan_id(cwd: Path, dispatch_id: str):
     """--dispatch-id：回 (終態列或 None, 該派發的 dispatch_start 或 None)。跨臂找，不看時間窗。"""
     term = start = None
@@ -310,6 +334,7 @@ def main(argv=None) -> int:
         pending = _pend_of_start(start) if start and not term else None
         print(json.dumps({"dispatch_id": a.dispatch_id, "status": term["status"] if term else (
             pending["state"] if pending else "missing"), "terminal": term is not None,
+            **_return_pointer(a.cwd, term),
             "trace": term.get("trace_path") if term else None, "since": start.get("ts") if pending else None,
             "event_id": (term or start or {}).get("event_id"), "arm": (term or start or {}).get("arm"),
             "phase": (term or start or {}).get("phase"), "exit": (term or start or {}).get("exit"),

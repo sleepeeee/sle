@@ -351,7 +351,9 @@ def _evidence_text(paths) -> str:
 def _manifest(a, led: list) -> tuple[dict, list]:
     missing = [str(p) for p in a.evidence if not p.is_file()]
     if missing:
-        raise SystemExit(f"evidence 不存在：{missing}")
+        hint = (f"。未核實前不計席。回覆 {a.report}，原件 {ledger._cas_packet_path(a.run, a.dispatch_id)}"
+                if getattr(a, "report", None) and getattr(a, "dispatch_id", None) else "")
+        raise SystemExit(f"evidence 不存在：{missing}{hint}")
     evidence = [p.resolve() for p in a.evidence]
     prior = {str(Path(r["report"]).resolve()) for r in led if r["event"] == "direct-seat" and r.get("report")}
     return {str(p): ledger._sha(p) for p in evidence}, [str(p) for p in evidence if str(p) in prior]
@@ -787,6 +789,37 @@ def _web_authorization(row: dict, start: dict, profile_name: str, kind: str, com
     return {"status": "unknown", "basis": "Web 完成事件缺少相符的授權觀測"}
 
 
+def trust_guidance(run, did, objects, authorization, *, exposed=False, partial=False):
+    """只呈現收件時可知的缺口。封存版本與現行檔案分開，不據此計席。"""
+    gaps = []
+    if authorization.get("status") != "ok":
+        gaps.append(authorization.get("basis") or "完成時授權未核實")
+    if exposed:
+        gaps.append("可能已讀其他席回覆，盲審未核實")
+    if partial:
+        gaps.append("供應者回報執行異常，完整報告未核實")
+    evidence = [o for o in objects if o.get("role") != "context"]
+    if not evidence:
+        gaps.append("缺證據清單")
+    if len(objects) == len(evidence):
+        gaps.append("缺封存原題")
+    for obj in objects:
+        source = Path(obj["source_path"])
+        if not ledger._cas_verify(run, obj):
+            gaps.append(f"{source.name} 封存缺失或不符")
+        elif obj.get("role") != "context":
+            try:
+                current = ledger._sha(source) if source.is_file() else None
+            except OSError:
+                current = None
+            if current != obj["sha256"]:
+                why = f"版本不符（現行 {current[:12]}）" if current else "現行檔缺失或無法讀取"
+                gaps.append(f"{source.name} {why}，受審 {obj['sha256'][:12]} 見 {obj['object_path']}")
+    message = "；".join(gaps) + "。未核實前不計席" if gaps else "原文已保存，未抽取結構化意見，請讀原文判斷"
+    return (f"{message}。原題與證據（{len(evidence)} 份）見 {ledger._cas_packet_path(run, did)}。"
+            "勿因格式重派，不自動計席。")
+
+
 def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: list, model_id: str, context_id: str,
                     dispatch_id: str, reply_id: str, source_event_id: str, occurred: datetime, completed: datetime, report: Path,
                     manifest: dict, exposed: list, blind: bool, findings: list | None, authorization: dict, resource: dict,
@@ -850,7 +883,9 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
                                    artifact=path if trust else None)
         return {"artifact": str(path), "report": str(report), "governance": "trust" if trust else "guarded",
                 "dispatch_id": dispatch_id, "authorization_observation": authorization["status"],
-                "status": "finished_unrecorded", "next": f"只保存原件，不計席。{authorization['basis']}"}
+                "status": "finished_unrecorded", "next": "只保存原件，不計席。" + (
+                    trust_guidance(a.run, dispatch_id, artifact["evidence_objects"], authorization, exposed=exposed)
+                    if trust else authorization["basis"])}
     if trust:
         state = "recorded" if findings is not None else "finished_unrecorded"
         ledger.settle_dispatch(a.run, dispatch_id=dispatch_id, state=state, receipt_sha256=digest, artifact=path)
@@ -858,7 +893,10 @@ def _write_artifact(project: Path, start: dict, a, profile: dict, *, parents: li
                 "governance": "trust", "status": state, "dispatch_id": dispatch_id,
                 "stage": a.stage, "kind": a.kind, "round": getattr(a, "round", None),
                 "authorization_observation": authorization["status"],
-                "guidance": "已保存原文。核對完成時授權、來源、獨立性與實讀範圍，依內容判斷。勿因格式重派。"}
+                "guidance": (trust_guidance(a.run, dispatch_id, artifact["evidence_objects"], authorization,
+                                            exposed=exposed or not blind,
+                                            partial=artifact.get("cli_receipt", {}).get("status") == "weak")
+                             if findings is None else "已保存原文，請核對來源、獨立性及實讀範圍。")}
     return {"artifact": str(path), "report": str(report), "model_id": model_id, "context_id": context_id,
             "next": f"python check_goal_ledger.py record-seat --run {a.run} --artifact {path}"}
 
@@ -1129,8 +1167,9 @@ def from_host_agent(a) -> dict:
                     or any(not ledger._cas_verify(a.run, row) for row in objects)):
                 raise ValueError("invalid dispatch packet")
             by_source = {row.get("source_path"): row for row in objects if isinstance(row, dict)}
-            if any(not by_source.get(name) or by_source[name].get("sha256") != digest for name, digest in manifest.items()):
-                raise ValueError("evidence does not match dispatch packet")
+            bad = [name for name in manifest if by_source.get(name, {}).get("sha256") != manifest[name]]
+            if bad:
+                raise ValueError(f"證據版本不符，未核實前不計席：{bad}。回覆 {a.report}，原件 {ledger._cas_packet_path(a.run, a.dispatch_id)}")
             a._evidence_snapshots = objects
         except (OSError, ValueError, TypeError) as exc:
             raise SystemExit(f"宿主子代理缺少 preflight CAS packet；正式 v2 席位不登記：{exc}")
