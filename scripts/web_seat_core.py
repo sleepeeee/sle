@@ -75,16 +75,30 @@ def _request_stage(state: dict) -> str:
     import sle_policy
     request = state["request"]
     stage = sle_policy.norm_command(request.get("stage") or "")
-    if state.get("research_run") and request.get("dispatch_id"):
+    if state.get("research_run"):
+        import direct_seat
         try:
             packet = _packet(Path(state["research_run"]), request["dispatch_id"])
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ValueError("policy_denied: 缺原派件封包，階段未核實") from exc
-        if "purpose" not in packet and not stage:
-            stage = request.get("command")  # 用途欄出現前的歷史單項派件
-        for obj in packet["objects"]:
-            if obj.get("policy_stage", stage) != stage:
-                raise ValueError("policy_denied: 派遣階段與封包不符")
+        command = sle_policy.norm_command(request.get("command"))
+        kind = _KIND_OF_COMMAND.get(command)
+        if not kind:
+            raise ValueError("policy_denied: 研究派件缺單項動作")
+        if "purpose" in packet:
+            purpose = packet["purpose"]
+            if (not isinstance(purpose, dict) or purpose.get("kind") != kind
+                    or kind not in direct_seat.STAGE_KIND.get(purpose.get("stage"), ())):
+                raise ValueError("policy_denied: 派遣階段或動作與封存用途不符")
+        elif not stage:
+            stage = command  # 用途欄出現前的歷史單項派件
+        # 舊版只派單項。新件另有封存的政策階段，不能用可變的請求狀態補值。
+        sealed = [obj["policy_stage"] for obj in packet["objects"] if "policy_stage" in obj]
+        if sealed and ("purpose" not in packet or sealed != [
+                direct_seat.ROUND_PHASE.get(purpose["stage"], command) if kind != "muse" else command]):
+            raise ValueError("policy_denied: 封存階段與用途不符")
+        if (sealed or [command]) != [stage]:
+            raise ValueError("policy_denied: 派遣階段與封包不符")
     decision = (state.get("resource_observation") or {}).get("decision") or {}
     if (not stage or decision.get("stage", stage) != stage
             or any(part not in sle_policy.COMMANDS_BY_STAGE.get(stage, ())
@@ -1196,7 +1210,7 @@ def sealed_attachments(state: dict) -> list[dict]:
             if names == []:
                 continue
             rows.append({"name": Path(row["display_name"]).name, "sha256": row["sha256"],
-                         "original_names": names if packet is state else [Path(source).name],
+                         "original_names": (names or []) if packet is state else [Path(source).name],
                          "packet": did if packet is state else packet.get("supplement_id"),
                          "send": state.get("send_state") if packet is state else packet.get("send")})
     return rows

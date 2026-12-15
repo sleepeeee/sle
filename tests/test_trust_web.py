@@ -13,6 +13,43 @@ import sle_policy as policy
 import web_seat_core as web
 
 
+@pytest.mark.parametrize("kind,original,command,stage", [
+    ("drift", "plan", "review", "plan"),
+    ("review", None, "review", "plan"),
+    ("review", "plan", "drift_hunt", "plan"),
+    ("review", "plan", "review", "ship"),
+])
+def test_web_stage_matches_packet(tmp_path, kind, original, command, stage):
+    run = tmp_path / ".rsx/run/example"
+    did = "test-stage"
+    context = {"role": "context"}
+    if original:
+        context["policy_stage"] = original
+    ledger._cas_write_packet(run, did, [context], {"stage": "design", "kind": kind})
+    state = {"research_run": str(run), "provider": "chatgpt", "request": {"dispatch_id": did, "command": command, "stage": stage}}
+    with pytest.raises(ValueError, match="階段|動作"):
+        web._request_stage(state)
+    with pytest.raises(ValueError, match="階段|動作"):
+        web._check_send_permission(state, cwd=tmp_path)
+    record = {}
+    web.capture_authorization(state, record, "chatgpt", "2026-12-15T00:00:00Z", command)
+    assert record["completion_authorization"]["status"] == "unknown"
+    state["request"].update(stage=original or "review", command="drift_hunt" if kind == "drift" else "review")
+    assert web._request_stage(state) == (original or "review")
+
+
+def test_missing_packet_does_not_guess_original_name(tmp_path):
+    state = {"request": {"dispatch_id": "no-packet"}, "research_run": str(tmp_path),
+             "transport_evidence_objects": [{"source_path": "cas", "display_name": "alias", "sha256": "a"*64}]}
+    assert web.sealed_attachments(state)[0]["original_names"] == []
+    del state["research_run"]
+    assert web.sealed_attachments(state)[0]["original_names"] == []
+    ledger._cas_write_packet(tmp_path / ".rsx/run/legacy", "no-packet", [{"role": "context"}])
+    state.update(research_run=str(tmp_path / ".rsx/run/legacy"))
+    state["request"]["command"] = "drift-hunt"
+    assert web._request_stage(state) == "drift_hunt"
+
+
 def test_engineering_contract_follows_first_lock(tmp_path, monkeypatch):
     import chatgpt_seat
     import web_seat
@@ -318,10 +355,15 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
                     web.confirm_trust_reply(tmp_path, state, h)
                 merged = {**state, "request": {**state["request"], "change": "sample", "round": 1,
                                               "stage": "plan", "command": "review+drift_hunt"}}
-                for component, kind in (("review", "review"), ("drift_hunt", "drift")):
+                for component in ("review", "drift_hunt"):
                     row = web.build_log_row(merged, seat=owner, source=provider, now=client.now(),
                                             command=component, status="ok", outcome="COMPLETE")
-                    assert row["completion_authorization"]["kind"] == kind
+                    # 此封包只封存 review，不能把它改為合併派件再分拆計席。
+                    assert row["completion_authorization"]["status"] == "unknown"
+                row = web.build_log_row({**state, "request": {**state["request"], "change": "sample", "round": 1}},
+                                        seat=owner, source=provider, now=client.now(),
+                                        command="review", status="ok", outcome="COMPLETE")
+                assert row["completion_authorization"]["kind"] == "review"
                 consent("deny")
                 web.capture_authorization(state, item, provider, client.now())
                 assert item["completion_authorization"]["status"] == "denied"

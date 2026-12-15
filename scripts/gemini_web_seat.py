@@ -63,13 +63,30 @@ def _clean(value):
 
 
 # 研究席只核對對話中的發話者、原題、順序與完成控制項，不檢查回答措辭。
-_RESEARCH_TURN = r'''({prompt, conversation}) => {
+_RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
   const turns = [...document.querySelectorAll("user-query, model-response")];
   const [question, answer] = turns;
   if (turns.length > 2 || question?.localName !== "user-query" || (answer && answer.localName !== "model-response")) return false;
   const normalize = text => text.replace(/\r\n?/g, "\n").trim();
   const query = question.querySelector(".query-text") || question;
-  if (!prompt || normalize(query.innerText || "") !== normalize(prompt)) return false;
+  if (!prompt) return false;
+  if (normalize(query.innerText || "") !== normalize(prompt)) {
+    // Gemini 在題目前加朗讀摘要，並將部分 diff 行渲染成清單。只比對全文，未知節點拒收。
+    const lines = [];
+    for (const node of query.children || []) {
+      if (node.matches("h5.screen-reader-user-query-label")) continue;
+      if (node.matches("p.query-text-line")) lines.push(node.textContent);
+      else if (engineering && node.matches("ul.query-bullet-list") && node.children.length) {
+        for (const item of node.children) {
+          if (!item.matches("li.query-bullet-item")) return false;
+          lines.push("- " + item.textContent);
+        }
+      } else return false;
+    }
+    const expected = normalize(prompt).split("\n");
+    if (!lines.length || lines.length !== expected.length || lines.some((line, i) =>
+        line !== expected[i] && !(engineering && /^(?:- |\d+\. )/.test(line) && " " + line === expected[i]))) return false;
+  }
   if (!conversation) {
     const editor = document.querySelector('[contenteditable="true"]');
     return !!editor && !(editor.innerText || "").trim();
@@ -209,7 +226,7 @@ try {
     do {
       if (p.native) {
         if (await page.url() !== p.conv_url) break;
-        const reply = await page.evaluate(researchTurn, {prompt:p.prompt, conversation:p.conv_url});
+        const reply = await page.evaluate(researchTurn, {prompt:p.prompt, conversation:p.conv_url, engineering:p.engineering});
         stable = reply && reply.trim() && reply === prevText ? stable + 1 : 0;
         prevText = reply;
         if (stable >= 3) {
@@ -286,12 +303,12 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45, native: bool = False, recover_space=None) -> dict:
+             timeout_s: int = 45, native: bool = False, recover_space=None, engineering=False) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
     payload = {"action": action, "taskspace": TASKSPACE_NAME, "page_label": page_label, "new_page": new_page,
-               "url": GEMINI_URL, "native": native,
+               "url": GEMINI_URL, "native": native, "engineering": engineering,
                "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
                "conv_url": conv_url, "wait_ms": wait_ms,
                "create_space": create_space, "recover_space": recover_space}
@@ -820,7 +837,8 @@ def _collect_original(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             else:
                 prompt = core.engineering_question(cwd, state)
             result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
-                              wait_ms=wait_s*1000, timeout_s=wait_s+30, recover_space=recover or None)
+                              wait_ms=wait_s*1000, timeout_s=wait_s+30, recover_space=recover or None,
+                              engineering=not state.get("research_run"))
             state["read_stats"]["read"] += 1
             text = result.get("reply_text")
             if recover and re.fullmatch(conversation, result.get("conv_url") or ""):
@@ -1427,7 +1445,19 @@ for (turns of [[answer,question], [question,question], [question,answer,question
 turns = [question, answer];
 busy = true;
 assert.ok(!turn(options));
-busy = false; done = false;
+busy = false;
+const part = (tag, textContent, children=[]) => ({matches:x => x===tag, textContent, children});
+const children = [part("h5.screen-reader-user-query-label", "你說了"), part("p.query-text-line", "問題"),
+                  part("ul.query-bullet-list", "", [part("li.query-bullet-item", "證據")])];
+question.querySelector = () => ({children});
+const rendered = {prompt:"問題\n - 證據", conversation, engineering:true};
+assert.equal(turn(rendered), "反例 {");
+assert.ok(!turn({...rendered, engineering:false}));
+assert.ok(!turn({...rendered, prompt:"問題\n - 別件"}));
+children.push(part("div", "額外內容"));
+assert.ok(!turn(rendered));
+question.querySelector = () => ({innerText:prompt});
+done = false;
 assert.ok(!turn(options));
 '''
         subprocess.run([node, "-"], input="const turn = " + _RESEARCH_TURN + ";\n" + fixture,

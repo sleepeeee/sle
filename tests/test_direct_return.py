@@ -126,7 +126,12 @@ def test_web_phase_revocation_and_legacy_return(guarded, stage, expected):
     doc["council"]["dispatch"] = {"chatgpt": {"plan": "off"}}
     config.write_text(json.dumps(doc))
     record = {}
-    request = {"command": "drift_hunt"}
+    request = {"command": "drift_hunt", "dispatch_id": "phase-check"}
+    context = {"role": "context"}
+    if stage in ("plan", "ship"):
+        context["policy_stage"] = stage
+    ledger._cas_write_packet(guarded, request["dispatch_id"], [context],
+                             {"stage": "close" if stage == "ship" else "design", "kind": "drift"})
     if stage:
         request["stage"] = stage
     web.capture_authorization({"research_run": str(guarded), "request": request},
@@ -136,8 +141,10 @@ def test_web_phase_revocation_and_legacy_return(guarded, stage, expected):
 
 @pytest.mark.parametrize("stage", [None, "review", "ship"])
 def test_phase_damage_cannot_restore_authority(guarded, stage):
+    ledger._cas_write_packet(guarded, "bad-stage", [{"role": "context", "policy_stage": "plan"}],
+                             {"stage": "design", "kind": "review"})
     state = {"research_run": str(guarded), "provider": "chatgpt",
-             "request": {"command": "review", "stage": stage},
+             "request": {"command": "review", "stage": stage, "dispatch_id": "bad-stage"},
              "resource_observation": {"decision": {"stage": "plan", "command": "review"}},
              "policy_run_id": guarded.name}
     with pytest.raises(ValueError, match="階段"):
