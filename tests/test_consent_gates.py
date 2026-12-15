@@ -68,7 +68,7 @@ def test_required_intersection_for_cli_and_web(world, monkeypatch, required_firs
     g, proj = world
     policy = {"consent": {"web_transfer": "allow"},
               "council": {"seats": {"chatgpt": {"required": required_first}},
-                          "dispatch": {"gemini_web": {"review": "split"}}}}
+                          "dispatch": {"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"},"gemini_web": {"review": "split"}}}}
     g.write_text(json.dumps(policy), encoding="utf-8")
     locked = sle_policy.lock(proj, "r", host="codex")
     policy["council"]["seats"]["chatgpt"]["required"] = not required_first
@@ -101,7 +101,7 @@ def test_required_intersection_for_cli_and_web(world, monkeypatch, required_firs
 
 def test_live_web_form_fallback_and_last_local_check(world, monkeypatch):
     g, proj = world
-    policy = {"consent": {"web_transfer": "allow"}, "council": {"dispatch": {"chatgpt": {"review": "split"}}}}
+    policy = {"consent": {"web_transfer": "allow"}, "council": {"dispatch": {"chatgpt": {"review": "split"}, "gemini_web": {"review":"fallback"}}}}
     g.write_text(json.dumps(policy), encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_SET", json.dumps(policy))
     locked = sle_policy.lock(proj, "r", host="codex")
@@ -133,11 +133,11 @@ def test_live_web_form_fallback_and_last_local_check(world, monkeypatch):
 def test_supplement_rechecks_required_seat_without_probing_inside_claim(world, monkeypatch):
     from datetime import datetime, timezone
     g, proj = world
-    g.write_text('{"consent":{"web_transfer":"allow"}}', encoding="utf-8")
+    g.write_text('{"consent":{"web_transfer":"allow"},"council":{"dispatch":{"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"}}}}', encoding="utf-8")
     locked = sle_policy.lock(proj, "r", host="codex")
     state = {"provider": "chatgpt", "request": {"stage": "review", "command": "review"},
              "policy_run_id": "r", "policy_sha": locked["sha"]}
-    g.write_text('{"consent":{"web_transfer":"allow"},"council":{"seats":{"chatgpt":{"required":true}}}}',
+    g.write_text('{"consent":{"web_transfer":"allow"},"council":{"dispatch":{"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"}},"seats":{"chatgpt":{"required":true}}}}',
                  encoding="utf-8")
     obs = {"policy_run_id": "r", "schema": "sle-resource-observation/v1",
            "observed_at": datetime.now(timezone.utc).isoformat(), "web": {"chatgpt": {"bridge_status": "ready"}}}
@@ -319,7 +319,7 @@ def test_active_registration_cannot_hide_invalid_layer(world, monkeypatch):
 
 def test_active_required_seat_survives_old_run_setting(world, monkeypatch):
     g, proj = world
-    g.write_text('{"council":{"seats":{"chatgpt":{"required":true}}}}', encoding="utf-8")
+    g.write_text('{"council":{"dispatch":{"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"}},"seats":{"chatgpt":{"required":true}}}}', encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_SET", '{"council":{"seats":{"chatgpt":{"required":false}}}}')
     assert sle_policy.resolve(proj, active=True)["policy"]["council"]["seats"]["chatgpt"]["required"]
 
@@ -456,7 +456,7 @@ def test_bound_dispatch_host(world):
 def test_parallel_web_seats(world, mode, uncertain):
     _, root = world
     sle_policy.lock(root, "dual", ["governance.mode=trust", "council.seats.chatgpt.enabled=true",
-                    "council.seats.gemini_web.enabled=true", "council.dispatch.gemini_web.ship=" + mode,
+                    "council.dispatch.chatgpt.ship=split", "council.seats.gemini_web.enabled=true", "council.dispatch.gemini_web.ship=" + mode,
                     "consent.web_transfer=allow"], host="codex")
     def start(seat, did):
         req = dict(dispatch_id=did, command="review", change="merge", stage="ship", round=1,

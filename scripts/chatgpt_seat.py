@@ -162,6 +162,13 @@ def _bridge_run_inner(argv: list[str], cwd: str, timeout_s: int) -> dict:
     bridge_path = find_bridge()
     if bridge_path is None:
         return {"status": "error", "error": "bridge_not_found"}
+    if argv and argv[0] == "send":
+        try:
+            pref = _web_core.web_model(SEAT)
+        except (ValueError, OSError):
+            return {"status": "selector_missing", "error": "invalid_web_model_config"}
+        if pref:
+            argv = [*argv, "--web-model", pref["model"], "--web-effort", pref["effort"]]
     _mark_bridge(None, argv)  # 啟動前先記：Popen 成功到 pid 落地之間被殺，下一次也看得到「可能有孤兒」
     proc = subprocess.Popen([sys.executable, str(bridge_path), *argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", start_new_session=sys.platform != "win32")
@@ -2570,7 +2577,8 @@ def _self_check() -> int:
             ns.cwd = td
             (cwd / ".rsx").mkdir()
             config = cwd / "global.json"
-            config.write_text(json.dumps({"consent": {"web_transfer": "allow"}}), encoding="utf-8")
+            config.write_text(json.dumps({"consent": {"web_transfer": "allow"},
+                "council": {"dispatch": {"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"}}}}), encoding="utf-8")
             os.environ["SLE_POLICY_GLOBAL"] = str(config)
             os.environ.pop("SLE_POLICY_SET", None)
             os.environ.pop("SLE_RESOURCE_OBSERVATION", None)

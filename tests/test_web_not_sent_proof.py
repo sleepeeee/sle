@@ -63,7 +63,7 @@ def test_gateway_void_requires_evidence(tmp_path, monkeypatch):
     (tmp_path / ".rsx").mkdir()
     assert web.sle_policy.project_root(tmp_path) == tmp_path
     policy = tmp_path / "global.json"
-    policy.write_text('{"setup":{"confirmed":true},"consent":{"web_transfer":"allow"}}', encoding="utf-8")
+    policy.write_text('{"setup":{"confirmed":true},"council":{"dispatch":{"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"}}},"consent":{"web_transfer":"allow"}}', encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(policy))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
     monkeypatch.setattr(chatgpt_seat, "_send", lambda *_: pytest.fail("禁止呼叫橋接"))
@@ -81,3 +81,31 @@ def test_gateway_void_requires_evidence(tmp_path, monkeypatch):
     for _ in range(2):
         assert web.call_captured(lambda: web.main(args)) == (4, "")
     assert "ROUND-CAP" in web.call_captured(lambda: web.main(args))[1]
+
+
+def test_web_model_preferences(tmp_path, monkeypatch):
+    import web_seat_core as core
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config = tmp_path / ".sle" / "web-models.json"
+    config.parent.mkdir()
+    assert not core.web_model("gemini_web")
+    pref = {"model": "4 Neon", "effort": "high"}
+    config.write_text(json.dumps({"gemini_web": pref}), encoding="utf-8")
+    assert core.web_model("gemini_web") == pref and not core.web_model("chatgpt")
+    config.write_text('{"gemini_web":{"model":"4 Neon","effort":"typo"}}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        core.web_model("gemini_web")
+
+
+def test_gemini_failure_only_same_run(tmp_path):
+    policy = web.sle_policy
+    logs = tmp_path / ".rsx" / "run" / "council"
+    logs.mkdir(parents=True)
+    row = dict(policy_run_id="r", command="review", outcome="UNAVAILABLE", status="unavailable")
+    path = logs / "log.gemini_web.jsonl"
+    path.write_text(json.dumps(row), encoding="utf-8")
+    obs = policy.live_resource_observation(tmp_path, "r", "review", probe_cli=[], probe_web=[])
+    assert policy._fallback_trigger(obs, policy.defaults()["council"], "review") == ["web:gemini_web:dispatch_UNAVAILABLE"]
+    assert not policy._web_dispatch_failures(tmp_path, "other", seat="gemini_web")
+    path.write_text(json.dumps(dict(row, status="not_sent")), encoding="utf-8")
+    assert not policy._web_dispatch_failures(tmp_path, "r", seat="gemini_web")

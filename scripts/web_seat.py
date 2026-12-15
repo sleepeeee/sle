@@ -212,7 +212,7 @@ def main(argv: list[str], *, research_run: str | None = None, ledger_anchor: dic
                     _resources = sle_policy.web_observation(policies, d.cwd, o.policy_run_id, o.policy_stage, unbound_since=since)
                     _resources["decision"] = {"host": o.policy_host, "stage": o.policy_stage,
                                                "policy_sha": _res["sha"], "policy_run_id": o.policy_run_id,
-                                               "fallback_reasons": sle_policy._fallback_trigger(_resources, o.policy_host),
+                                               "fallback_reasons": sle_policy._fallback_trigger(_resources, pol["council"], o.policy_stage),
                                                "cli_degraded": sle_policy._cli_degraded(_resources, o.policy_host)}
                 if not why:
                     why = sle_policy.check_web_dispatch(pol, seat, d.command or "", d.continue_from is not None,
@@ -334,7 +334,8 @@ def _self_check() -> int:
                                         "--dispatch-id", "seat-0002", *base])
             assert not calls, f"自設環境變數的直接呼叫不得觸發任何副作用：{calls}"
             for k in env_keys:
-                os.environ.pop(k, None)
+                if k != "SLE_POLICY_GLOBAL":
+                    os.environ.pop(k, None)
             rc, seen, out = go("gemini_web", "--policy-stage", "review", stage="ship")
             assert rc == 4 and not seen, f"gemini_web 同樣要擋階段不符：{rc} {seen} {out[:120]}"
 

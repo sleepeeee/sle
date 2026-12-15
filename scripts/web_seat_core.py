@@ -24,6 +24,25 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterator
 
+def web_model(seat: str) -> dict:
+    """只讀使用者偏好，專案內容不能替使用者改網頁模型。"""
+    path = Path.home() / ".sle" / "web-models.json"
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict) or config.keys() - {"chatgpt", "gemini_web"}:
+        raise ValueError("invalid web-models.json")
+    if seat not in config:
+        return {}
+    entry = config[seat]
+    if (not isinstance(entry, dict) or set(entry) != {"model", "effort"}
+            or not isinstance(entry["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .-]{0,63}", entry["model"])
+            or entry["effort"] not in ("low", "medium", "high")):
+        raise ValueError(f"invalid web-models.json: {seat}")
+    return entry
+
+
 _DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
 _gateway_dispatch = threading.local()
 
@@ -1220,8 +1239,10 @@ def self_check() -> None:
             f"{seat} direct adapter dispatch must require the gateway policy receipt"
     import sle_policy
     from unittest.mock import patch
+    plain_policy = sle_policy.defaults()
+    plain_policy["council"]["dispatch"]["chatgpt"]["review"] = "split"
     with tempfile.TemporaryDirectory(prefix="sle-web-auth-") as temp, patch.object(
-            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": {**sle_policy.defaults(), "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}}):
+            sle_policy, "resolve", return_value={"sha": "policy-sha", "policy": {**plain_policy, "setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}}}):
         a = SimpleNamespace(cwd=temp, command="review", stage="review", continue_from=None)
         receipt = {"SLE_POLICY_SHA": "policy-sha", "SLE_POLICY_STAGE": "review",
                    "SLE_POLICY_COMMAND": "review", "SLE_POLICY_HOST": "claude"}
@@ -1253,7 +1274,7 @@ def self_check() -> None:
                     "fallback observation must be bound to the active host"
                 fresh["decision"]["host"] = "claude"
                 fresh["cli"] = {"codex": {"status": "exhausted"}}  # fallback 要有真實觸發原因才放行
-                fresh["web"] = {"chatgpt": {"bridge_status": "ready"}}
+                fresh["web"] = {"chatgpt": {"bridge_status": "ready"}, "gemini_web": {"bridge_status": "unavailable"}}
                 ok_env = {**fallback_env, "SLE_RESOURCE_OBSERVATION": json.dumps(fresh)}
                 assert authorize_dispatch(a, "chatgpt", ok_env) is None, "fresh, bound observation should pass"
                 log_dir = Path(temp) / ".rsx" / "run" / "council"

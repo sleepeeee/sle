@@ -94,12 +94,12 @@
       "chatgpt": {
         "enabled": true,
         "required": false,
-        "fallback": "subagent"
+        "fallback": "absent"
       },
       "gemini_web": {
         "enabled": true,
         "required": false,
-        "fallback": "absent"
+        "fallback": "subagent"
       }
     },
     "dispatch": {
@@ -125,18 +125,18 @@
         "muse": "split"
       },
       "chatgpt": {
-        "plan": "merged",
-        "ship": "merged",
-        "review": "split",
-        "drift_hunt": "split",
-        "muse": "split"
-      },
-      "gemini_web": {
         "plan": "fallback",
         "ship": "fallback",
         "review": "fallback",
         "drift_hunt": "fallback",
         "muse": "fallback"
+      },
+      "gemini_web": {
+        "plan": "split",
+        "ship": "split",
+        "review": "split",
+        "drift_hunt": "split",
+        "muse": "split"
       }
     },
     "conversation": {

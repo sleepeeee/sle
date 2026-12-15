@@ -19,7 +19,7 @@ def test_engineering_contract_follows_first_lock(tmp_path, monkeypatch):
 
     (tmp_path / ".rsx").mkdir()
     cfg = tmp_path / "test-global.json"
-    cfg.write_text(json.dumps({"consent": {"web_transfer": "allow"}}), encoding="utf-8")
+    cfg.write_text(json.dumps({"consent": {"web_transfer": "allow"}, "council":{"dispatch":{"chatgpt":{"review":"split"}}}}), encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(cfg))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
     seen = []
@@ -193,7 +193,7 @@ def test_research_web_send(tmp_path, monkeypatch, provider, revoke, mode):
 
     def consent(value):
         config.write_text(json.dumps({"consent": {"web_transfer": value},
-                                     "council": {"dispatch": {"gemini_web": {"review": "split"}}}}), encoding="utf-8")
+                                     "council": {"dispatch": {"chatgpt": {"review": "split"}, "gemini_web": {"review": "split"}}}}), encoding="utf-8")
 
     def offline(*args, **kwargs):
         assert not kwargs.get("probe_cli") and not kwargs.get("probe_web")

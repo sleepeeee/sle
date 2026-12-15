@@ -749,15 +749,15 @@ def active_hard_pauses(rows: list, run_id: str, commands=None, *, split: bool = 
     return {**unbound, **bound}
 
 
-def _web_dispatch_failures(cwd, run_id: str | None, commands=None) -> dict:
-    """同 run、同階段命令的 ChatGPT 最新結清結果是 UNAVAILABLE（橋接 ready 仍可能登入或額度失敗）才算渠道不可用；
+def _web_dispatch_failures(cwd, run_id: str | None, commands=None, seat="chatgpt") -> dict:
+    """同 run、同階段命令的網頁席 最新結清結果是 UNAVAILABLE（橋接 ready 仍可能登入或額度失敗）才算渠道不可用；
     之後同命令成功就清除。呼叫端放棄、補證用完（INCOMPLETE）、INVALID 與硬煞車都不算；log 讀不到時
     _run_resource_events 已另記硬煞車。
     shortcut: ENV_ERROR／RESULT_LOST 目前只出現在命令輸出、不寫成 log 列，偵測不到；要涵蓋得由 adapter 寫事件列。"""
     if not cwd or not run_id:
         return {}
     try:
-        parts = (Path(project_root(cwd)) / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").split("\n")
+        parts = (Path(project_root(cwd)) / ".rsx" / "run" / "council" / f"log.{seat}.jsonl").read_text(encoding="utf-8").split("\n")
     except OSError:
         return {}
     rows = []
@@ -776,7 +776,7 @@ def _web_dispatch_failures(cwd, run_id: str | None, commands=None) -> dict:
                 and (commands is None or r.get("command") in commands):
             latest[r.get("command")] = r
     failed = [r for r in latest.values() if r.get("outcome") == "UNAVAILABLE"]
-    return {"chatgpt": {k: failed[-1].get(k) for k in ("outcome", "reason", "ts", "command")}} if failed else {}
+    return {seat: {k: failed[-1].get(k) for k in ("outcome", "reason", "ts", "command")}} if failed else {}
 
 
 def _run_resource_events(cwd, run_id: str | None, stage: str, *, unbound_since: str | None = None) -> tuple[dict, list[str]]:
@@ -909,7 +909,8 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
     return {
         "schema": "sle-resource-observation/v1", "observed_at": observed_at,
         "policy_run_id": run_id, "recent_cli_failures": recent_failures, "hard_pauses": hard_pauses,
-        "recent_web_failures": _web_dispatch_failures(cwd, run_id, COMMANDS_BY_STAGE[stage]),
+        "recent_web_failures": {k: v for seat in WEB_PROVIDERS
+                                for k, v in _web_dispatch_failures(cwd, run_id, COMMANDS_BY_STAGE[stage], seat).items()},
         "cli": {
             "codex": {**codex, "status": codex_status},
             "gemini": {"status": gemini_status, "pool": "Gemini Models", "remaining": gemini_pool,
@@ -924,16 +925,19 @@ def live_resource_observation(cwd=None, run_id: str | None = None, stage: str = 
     }
 
 
-def _fallback_trigger(observation: dict | None, host: str) -> list[str]:
-    """Web 備援只看 Web 渠道：ChatGPT bridge 明確不可用、或同 run 已結清的派發回報渠道不可用，才啟用 Gemini Web；
-    CLI 額度與失敗不觸發（見 _cli_degraded）。"""
-    if not isinstance(observation, dict):
+def _fallback_trigger(observation: dict | None, council: dict, stage: str) -> list[str]:
+    """依階段找主席，舊政策鎖仍可由 ChatGPT 優先。"""
+    if not observation:
         return []
-    chatgpt = observation.get("web", {}).get("chatgpt", {})
-    if isinstance(chatgpt, dict) and chatgpt.get("bridge_status") == "unavailable":
-        return ["web:chatgpt:unavailable"]
-    failed = observation.get("recent_web_failures", {}).get("chatgpt")
-    return [f"web:chatgpt:dispatch_{failed.get('outcome')}"] if isinstance(failed, dict) else []
+    for seat in WEB_PROVIDERS:
+        if not council["seats"][seat]["enabled"] or council["dispatch"][seat][stage] not in ("split", "merged"):
+            continue
+        if observation.get("web", {}).get(seat, {}).get("bridge_status") == "unavailable":
+            return [f"web:{seat}:unavailable"]
+        failed = observation.get("recent_web_failures", {}).get(seat)
+        if isinstance(failed, dict):
+            return [f"web:{seat}:dispatch_{failed['outcome']}"]
+    return []
 
 
 def _cli_degraded(observation: dict | None, host: str) -> list[str]:
@@ -973,7 +977,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
     subagent_status = capability.get("status")
     subagent_available = subagent_status == "available"
     c = pol["council"]
-    fallback_reasons = _fallback_trigger(resource_observation, host)
+    fallback_reasons = _fallback_trigger(resource_observation, c, stage)
     cli_degraded = _cli_degraded(resource_observation, host)
     fallback_skip_reasons = []
     if resource_observation and resource_observation.get("hard_pauses"):
@@ -1011,7 +1015,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                 # Claude 臂天生沒有非推論額度探測，unknown ≠ 耗盡：列入計畫、派發即探測（與 check_cli_dispatch 同規則），Codex／AGY 主代理才派得到它
         if resource_observation is not None and p in WEB_PROVIDERS:
             bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status", "unknown")
-            if p == "chatgpt" and isinstance(resource_observation.get("recent_web_failures", {}).get("chatgpt"), dict):
+            if isinstance(resource_observation.get("recent_web_failures", {}).get(p), dict):
                 off.append(p)  # 本輪實際派發已回渠道不可用：不再列為可派（required 時由下方照常 PAUSE）
                 resource_excluded[p] = "dispatch_unavailable"
                 continue
@@ -1023,8 +1027,9 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                     resource_unknown.append(f"web:{p}")
                 continue
         if mode == "fallback":
-            # 每席看自己的觸發：Gemini Web 是 ChatGPT 的備援，只看 Web；ChatGPT 被自訂成 fallback 時才是 CLI 的備援
-            if not (fallback_reasons if p == "gemini_web" else cli_degraded):
+            # 舊政策兩席皆待命時，保留 GPT 作為 CLI 備援的既有設定。
+            cli_backup = p == "chatgpt" and c["dispatch"]["gemini_web"][stage] == "fallback"
+            if not (cli_degraded if cli_backup else fallback_reasons):
                 off.append(p)
                 continue
             bridge = resource_observation.get("web", {}).get(p, {}).get("bridge_status") if resource_observation is not None else None
@@ -1052,7 +1057,7 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
                       "fresh_conversation": stage == "muse" or not c["conversation"]["continue_within_change"],
                       "fallback": ("absent" if c["seats"][p]["fallback"] == "absent" or c["seats"][p]["required"] or pol["consent"]["cli_fallback"] != "allow" or subagent_status == "unavailable" or capability.get("declared_available") is False else
                                    c["seats"][p]["fallback"] if subagent_status == "available" else "unknown"),
-                      "fallback_note": ("資源不足，依即時觀測啟用" if p == "gemini_web" and fallback_reasons else
+                      "fallback_note": ("資源不足，依即時觀測啟用" if c["dispatch"][p][stage] == "fallback" and fallback_reasons else
                                         "caller declared host tool unavailable; this fallback is suppressed" if capability.get("declared_available") is False else
                                         "host tool capability is unknown; run the listed HOST_TOOL_PROBE before fallback" if subagent_status == "unknown" and not c["seats"][p]["required"] else
                                         None if subagent_status == "available" else "host tool unavailable or named seat required")}
@@ -1786,6 +1791,14 @@ def self_check() -> int:
         td = Path(td); proj = td / "proj"; (proj / ".rsx").mkdir(parents=True)
         # 公開預設網頁席位關閉（未經使用者同意不送內容）；本自檢大多驗網頁席位行為，所以測試環境先「同意」
         WEB_ON = json.dumps({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}, "council": {"seats": {"chatgpt": {"enabled": True}, "gemini_web": {"enabled": True}}}})
+        # 以下舊約回歸明確指定 GPT 主席。
+        legacy = json.loads(WEB_ON)
+        legacy["council"]["dispatch"] = {**defaults()["council"]["dispatch"],
+            "chatgpt": {st: "merged" if st in ("plan", "ship") else "split" for st in STAGES},
+            "gemini_web": dict.fromkeys(STAGES, "fallback")}
+        legacy["council"]["seats"]["chatgpt"]["fallback"] = "subagent"
+        legacy["council"]["seats"]["gemini_web"]["fallback"] = "absent"
+        WEB_ON = json.dumps(legacy)
         (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         G = {"SLE_POLICY_GLOBAL": str(td / "g.json"), "SLE_POLICY_SET": ""}
         C = ["--cwd", str(proj)]
@@ -2040,6 +2053,19 @@ def self_check() -> int:
         # 7 web_seat 派發前檢查
         pol = defaults()
         pol["council"]["seats"]["chatgpt"]["enabled"] = pol["council"]["seats"]["gemini_web"]["enabled"] = True; pol["setup"]["confirmed"] = True; pol["consent"] = {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"}
+        for stage in STAGES:
+            obs = {"web": {p: {"bridge_status": "ready"} for p in WEB_PROVIDERS}, "policy_run_id": "web-test"}
+            assert list(dispatch_plan(pol, stage, "claude", obs)["web"]) == ["gemini_web"]
+            obs["web"]["gemini_web"]["bridge_status"] = "unknown"
+            assert not dispatch_plan(pol, stage, "claude", obs)["web"]
+            obs["web"]["gemini_web"]["bridge_status"] = "unavailable"
+            plan = dispatch_plan(pol, stage, "claude", obs)
+            assert list(plan["web"]) == ["chatgpt"] and plan["fallback_reasons"] == ["web:gemini_web:unavailable"]
+            assert check_web_dispatch(pol, "chatgpt", plan["web"]["chatgpt"]["commands"][0], False, stage,
+                                      resource_observation=obs, run_id="web-test") is None
+        pol["council"]["dispatch"] = legacy["council"]["dispatch"]
+        for seat in WEB_PROVIDERS:
+            pol["council"]["seats"][seat].update(legacy["council"]["seats"][seat])
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "plan") is None
         assert check_web_dispatch(pol, "chatgpt", "muse", True, "muse") and check_web_dispatch(pol, "nope", "review", False, None) is None
         assert check_web_dispatch(pol, "chatgpt", "review+drift_hunt", False, "review"), "獨立 review 階段預設 split，不准合併"

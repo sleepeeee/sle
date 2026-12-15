@@ -86,6 +86,34 @@ _RESEARCH_TURN = r'''({prompt, conversation}) => {
 # browser storage, cookies, or network traffic.
 _EGO_JS = r'''import fs from "node:fs/promises";
 const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
+async function selectGemini(page, {model, effort}) {
+  const picker = 'button[aria-label*="開啟模式挑選器"]';
+  const checked = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].flatMap(e => e.innerText.split("\n")));
+  await page.click(picker);
+  if (!(await checked()).includes(model)) {
+    const found = await page.evaluate(name => {
+      const items = [...document.querySelectorAll('[role=menuitemradio]')].filter(e => e.innerText.split("\n").includes(name));
+      if (items.length !== 1 || items[0].textContent.includes("lock") || items[0].ariaDisabled === "true") return false;
+      items[0].click();
+      return true;
+    }, model);
+    if (!found) throw Error("model_unavailable");
+    await page.click(picker);
+  }
+  const level = {low:"低",medium:"中等",high:"高"}[effort];
+  await page.click("text=思考程度");
+  if (!(await checked()).includes(level)) {
+    const label = {low:"低 快速高效",medium:"中等 適中",high:"高 詳盡"}[effort];
+    await page.click('loc=role:menuitemradio[name="' + label + '"]');
+    await page.click(picker);
+    await page.click("text=思考程度");
+  }
+  await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n")[0] === value), level, {timeout:3000});
+  const actual = await checked();
+  if (!actual.includes(model) || !actual.includes(level)) throw Error("model_or_effort_mismatch");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+}
 const researchTurn = __RESEARCH_TURN__;
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
 const fail = (status, error, extra={}) => emit({status, error, ...extra});
@@ -159,6 +187,10 @@ try {
     if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url()) ||
         await page.evaluate(() => !!document.querySelector("user-query, model-response")))) {
       fail("error","cannot_confirm_new_chat"); process.exit(0);
+    }
+    if (p.preference) {
+      try { await selectGemini(page, p.preference); probe.model = p.preference.model; }
+      catch (e) { fail("error", "web_model_unavailable:" + String(e.message).slice(0,120), {stage:"pre_input"}); process.exit(0); }
     }
     const box = 'loc=role:textbox[name*="Gemini"]';
     // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
@@ -295,6 +327,11 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
                "conv_url": conv_url, "wait_ms": wait_ms,
                "create_space": create_space, "recover_space": recover_space}
+    if action in ("dispatch", "supplement"):
+        try:
+            payload["preference"] = core.web_model(SEAT) or None
+        except (ValueError, OSError):
+            return {"status": "error", "error": "invalid_web_model_config", "stage": "pre_input"}
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
     # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。

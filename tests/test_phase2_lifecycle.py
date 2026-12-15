@@ -82,7 +82,7 @@ class World:
 def isolate_policy(tmp: Path, monkeypatch):
     # 這批只使用替身傳輸，兩個 Web 介面的即時授權都讀隔離政策。
     policy = tmp / "web-policy.json"
-    policy.write_text('{"consent":{"web_transfer":"allow"},"council":{"dispatch":{"gemini_web":{"review":"split"}}}}',
+    policy.write_text('{"consent":{"web_transfer":"allow"},"council":{"dispatch":{"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"},"gemini_web":{"review":"split"}}}}',
                       encoding="utf-8")
     monkeypatch.setenv("SLE_POLICY_GLOBAL", str(policy))
     monkeypatch.delenv("SLE_POLICY_SET", raising=False)
@@ -756,7 +756,8 @@ def test_T12_gemini_js_has_no_second_send_click_after_enter():
     code = "\n".join(line for line in after.splitlines() if not line.strip().startswith("//"))
     assert 'error:"send_unconfirmed"' in code and ".click(" not in code
     assert not any(token in code for token in ("press(", "keyboard", "Enter")), "no second key press after Enter"
-    clicks = [line for line in js.splitlines() if "page.click(" in line]
+    assert js.index("await selectGemini(") < js.index("await page.keyboard.paste(")
+    clicks = [line for line in js.split("const researchTurn =", 1)[1].splitlines() if "page.click(" in line]
     assert len(clicks) == 1 and "新對話" in clicks[0], clicks
     assert js.count('press(box, "Enter")') == 1
 

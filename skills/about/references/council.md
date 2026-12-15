@@ -81,7 +81,7 @@ gemini 依題目難度明指模型；所有 `gemini-*` 共用 Gemini Models 一�
 
 Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼叫 provider adapter；adapter 只接受此共同入口建立的授權 context，直接執行 adapter CLI 即使自填政策環境變數也會在任何外部操作前拒絕。授權重驗核對政策 SHA、階段、命令與必要資源觀測。
 
-網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。Gemini Web 預設採政策 `fallback` 模式：只有 ChatGPT 橋接明確不可用、且 Gemini Web bridge probe ready 時才列入；CLI 額度與失敗不牽動 Web（另列 `cli_degraded`）；unknown 不當成 available 或 exhausted。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
+網頁席位**是否派、派哪種形態由政策決定**（`council.seats.<seat>.enabled`、`council.dispatch.<seat>.<stage>`；review／drift-hunt／muse 都適用）。它們**不是 council.py 的子行程**：主代理經共同入口 `scripts/web_seat.py` 派發、收回，底層各用 `scripts/<seat>_seat.py`。目前登記 ChatGPT（`chatgpt_seat.py`，協議 `sle-council-web/v1`，經 `chatgpt-web-consult` 橋接操作已登入的 chatgpt.com）及 Gemini Web（`gemini_web_seat.py`，經 Ego Lite 操作 Gemini Web UI）；兩席各自保存並驗證派發、回程和報告。預設 Gemini Web 優先，只有主席明確不可用且 ChatGPT 橋接 ready 才列入 ChatGPT；CLI 額度與失敗不牽動 Web（另列 `cli_degraded`）；unknown 不當成 available 或 exhausted。`web_seat.py dispatch` 再按同一階段、政策鎖、宿主及即時資源觀測重驗，並把觀測與觸發原因寫入派發狀態和 Council log；若同 run 有 `PAUSE`／`blocked` 或無已知可用席位就停下，不得以 fallback 繞過。這只核實 bridge probe，不代表已登入成功或模型異質資格；真實派發仍可能回報登入／真人驗證需求。席位名單唯一正本是 `council_shared.py` 的 `CLI_ARMS`／`WEB_SEATS`，順序是多席同派的順序；`--arm`、`--merge-log`、`wait_council.py`、`check_goal_ledger.py`、`council_stats.py` 都讀此表。欄位契約只在 [council-web-v1.md](council-web-v1.md)。
 
 **一般審查的席位地位**：與 codex／gemini／claude 席同等效力，Critical 未解一樣擋放行；`COMPLETE` 只代表它做完，放行仍看 `score` 照 review 的三值規則歸類。不同對話即構成獨立席，**不保證模型家族異質**；模型名取回程 `reviewer.model`，log 標 `model_source=self-reported`，回報照實寫，不宣稱異質。網頁席位純唯讀，只讀得到 GitHub 上已推送的固定 SHA，看不到本機未推送的檔案、本機指令輸出與完整本機清單，這些要由主代理以補證遞過去。
 
@@ -95,7 +95,9 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 2. 核對待送差異和未推送歷史，排除秘密、未授權資料與他人工作。有混雜時從已核對的遠端基底以獨立工作樹只帶自有變更。按專案入口明列路徑提交，只普通快轉推送獲准的審查分支。不得強推或借快照發布。
 3. 讀回指定遠端 ref，核對完整 SHA、審查材料及契約版本。遠端前進先處理分歧。派發前再核對有效授權與未決操作。若送達不明，先按原編號對帳，不得換編號、換版本或換席重送。
 
-**可用性**。`web_seat.py list` 的 `ready` 只代表橋接可回應，登入與模型可用性仍待派發確認。依[政策](policy.md#機械強制到哪裡誠實揭露)的 `dispatch-plan.order` 派遣。Gemini Web 設為 `fallback` 時，ChatGPT 確認不可用才重取計畫。`unknown` 先查證，CLI 額度耗盡不觸發網頁備援。
+**網頁模型與思考程度**。個人檔 `~/.sle/web-models.json` 可按席指定，例如 `{"gemini_web":{"model":"4 Neon","effort":"high"},"chatgpt":{"model":"GPT-6.2 Sol","effort":"medium"}}`。模型填網頁完整名稱，強度支援 `low`、`medium`、`high`。省略席位就沿用網站選項。指定後每次傳送前核對繁中介面，無法選取或核對就不送。選取可能改變日常網頁偏好。ChatGPT 需要支援 `--web-model` 和 `--web-effort` 的 chatgpt-web-consult。網頁顯示只證明選單設定，不能證明後端實際推論模型。
+
+**可用性**。`web_seat.py list` 的 `ready` 只代表橋接可回應，登入與模型可用性仍待派發確認。依[政策](policy.md#機械強制到哪裡誠實揭露)的 `dispatch-plan.order` 派遣。主席確認不可用後以同一 run 重取備援計畫。`unknown` 先查證，CLI 額度耗盡不觸發網頁備援。
 
 **前置**：被審 repo 的 head（與 base）已依專案 Git 策略 commit 並 push，`--sle-sha` 是已推送的 SLE 契約 commit（與 `--head-sha` 可以不同；審 SLE 自己時要分開，免得待審版本替自己放行）。`dispatch` 會對指向 `--target-repo` 的 remote 做 fetch 後驗證，沒推或 remote 不是該倉庫都直接拒絕。`--cwd` 的鐵則不變（dogfood 指 `C:/sle_speace`；指到 plugin 本體或長得像 plugin 原始碼的目錄都會被拒）。
 
