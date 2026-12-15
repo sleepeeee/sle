@@ -1,0 +1,1 @@
+bypass=ship 兩輪審查已用完（Codex 6→3、Gemini 5→5），末輪 Critical 已由主代理補丁並實機驗證，殘項記於 C:/sle_speace/openspec/changes/gemini-web-seat-self-repair/tasks.md 已知風險 7; base=b247f66394cbd11d042bfb2519bba79077d8a0c6; source=refs/heads/feat/gemini-web-seat-self-repair
