@@ -1,4 +1,6 @@
 # 網頁席位橋接協議 v1（整合候選，非已發布 SLE 正本）
+**回程語意規則**：依本次派發實際使用的 SLE 契約回程。派發明確要求結構格式（例如訊息內附 `protocol` 與 JSON 範本）才照該格式；否則以自然語言提供可核查的獨立報告，內含實讀範圍、反例、判斷、未讀範圍。
+以下其餘欄位只描述 `sle-council-web/v1`。
 此文件只描述網頁端傳輸適配。SLE Council 實作時應把共用 wire contract 的權威來源集中於 SLE，並指定版本；若已發布兼容契約，動態讀取並遵守，不維護兩套業務規則。不要將這個 transport status 混同既有 caller COMPLETED/PAUSE 或 verdict。
 
 ## 派發輸入
@@ -8,7 +10,7 @@
 橋接模式最終回覆單一 fenced `json` 區塊，JSON 必須合法（無註解、無尾逗號），字段至少包括：
 - `protocol`, `dispatch_id`, `command`, `target_repo`, `base_sha`, `head_sha`, `sle_repo`, `sle_sha`, `phase`：原值回顯，不能替換、推測或偷偷變更，缺失以 null 和原因標示。
 - `status`: `COMPLETE`（工作與必要驗證已完成）、`NEED_EVIDENCE`（可補充後續審）、`INCOMPLETE`（不可完成）。
-- `reviewer`: `{ "host": "chatgpt-web", "model": null, "independence": "separate-conversation" }`，model 僅在實際可確認時填寫；independence 不可驗證時寫 unknown，不冒稱異質。
+- `reviewer`: `{ "host": "<實際宿主，例如 chatgpt-web 或 gemini-web>", "model": null, "independence": "separate-conversation" }`，model 僅在實際可確認時填寫；independence 不可驗證時寫 unknown，不冒稱異質。
 - `contracts_read`: array of `{repo, sha, path, url}`；`coverage`: `{checked:[], not_checked:[], limitations:[]}`；每個重要結論至少可透過 report 中的固定 SHA permalink/line 查核。
 - `evidence_requests`: array of 具體需要的資料與原因；`report_markdown`: 完整可讀繁中 Markdown（遵循正本對應技能的產出；保留格式與證據鏈）；`score`: Review 且 COMPLETE 且正本要求數值時為實際整體分數，否則 null。`verdict`: 可為 Review 完成且契約容許的席位建議，未完成、Drift Hunt、Muse 為 null；caller 才負責按正本分類與放行。
 - `findings`: array of 已核實 finding，至少含 `title`, `evidence`（repo, sha, path, lines, url 或外部原始來源）, `reason`, `impact`, `recommendation`, `confidence`（如契約適用）。原生嚴重度、漂移欄位依指定 SLE 正本；不得自創原生枚舉。高層漂移另列 `strategic_findings`；Muse 的待驗證事實與想法分開。缺證或待驗假說不得冒充已核實 finding。

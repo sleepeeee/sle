@@ -99,7 +99,7 @@
     "ego-browser"
    ],
    "probe": [],
-   "affects": "ChatGPT 網頁審查席、chatgpt-web-consult",
+   "affects": "ChatGPT 網頁審查席、web-consult（原 chatgpt-web-consult）",
    "note": "需要使用者自己的 ChatGPT 訂閱與登入"
   },
   {

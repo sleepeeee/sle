@@ -7,7 +7,7 @@ council.py 不起子行程跑它；主代理經 web_seat.py 派發（會做政�
 當它是一般席位（登記在 council_shared.WEB_SEATS）。ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）
 只住在這一檔；技能與 council.md 只描述流程；欄位契約的正本是 skills/about/references/council-web-v1.md。
 
-底層橋接是使用者的 chatgpt-web-consult（gpt_consult.py，ego-browser 操作已登入的 chatgpt.com）。
+底層橋接是使用者的 web-consult（原 chatgpt-web-consult；gpt_consult.py，ego-browser 操作已登入的 chatgpt.com）。
 本檔不複製它，只以子行程呼叫；找不到橋接＝席位不可用，照既有降級階梯處理。
 
 子指令（輸出一行 JSON；`outcome` 是給主代理看的結論）：
@@ -73,7 +73,7 @@ MAX_REPLY_CHARS = 2_000_000
 MAX_JSON_DEPTH = 30
 MAX_READ_ERRORS = 3  # 橋接連續讀取失敗幾次才判不可用（http 429／5xx、逾時等暫時性錯誤先重試）
 TRANSIENT = re.compile(r"^(http_(429|5\d\d)|bridge_timeout|bridge_no_json|ego 未產生結果|Command .* timed out)")
-BRIDGE_RELATIVE = "chatgpt-web-consult/scripts/gpt_consult.py"
+BRIDGE_RELATIVES = ("web-consult/scripts/gpt_consult.py", "chatgpt-web-consult/scripts/gpt_consult.py")  # 新名優先，舊名只為相容
 BRIDGE_ROOTS = (".claude/skills", ".agents/skills", ".gemini/config/skills")
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 # 讀取節流（未驗證的暫定值，可逆；單處定義）
@@ -98,13 +98,30 @@ def now() -> str:
 
 def find_bridge() -> Path | None:
     env = os.environ.get("SLE_GPT_BRIDGE", "").strip()
-    if env:
-        return Path(env) if Path(env).is_file() else None
-    for root in BRIDGE_ROOTS:
-        p = Path.home() / root / BRIDGE_RELATIVE
-        if p.is_file():
-            return p
+    if env and Path(env).is_file():
+        return Path(env)  # 覆寫指向不存在的檔案時不死守，退回自動順序
+    for rel in BRIDGE_RELATIVES:
+        for root in BRIDGE_ROOTS:
+            p = Path.home() / root / rel
+            if p.is_file():
+                return p
     return None
+
+
+_PROVIDER_CAP: dict[str, bool] = {}
+
+
+def _bridge_has_provider(path: Path) -> bool:
+    """以 `--help` 是否列出 --provider 判斷新舊版 CLI（能力判斷，不看路徑名）；結果在程序內快取。"""
+    key = str(path)
+    if key not in _PROVIDER_CAP:
+        try:
+            out = subprocess.run([sys.executable, key, "--help"], capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=15).stdout
+            _PROVIDER_CAP[key] = "--provider" in (out or "")
+        except (OSError, subprocess.SubprocessError):
+            return False  # 探測失敗不快取，下次再試
+    return _PROVIDER_CAP[key]
 
 
 _PIDFILE: Path | None = None  # 目前持鎖的派發的橋接 pid 檔（由 _tracking_bridge 設定）
@@ -169,6 +186,8 @@ def _bridge_run_inner(argv: list[str], cwd: str, timeout_s: int) -> dict:
             return {"status": "selector_missing", "error": "invalid_web_model_config"}
         if pref:
             argv = [*argv, "--web-model", pref["model"], "--web-effort", pref["effort"]]
+        if _bridge_has_provider(bridge_path):  # 新版 CLI 新對話預設 gemini，SLE 的 ChatGPT 席必須明指
+            argv = [*argv, "--provider", "chatgpt"]
     _mark_bridge(None, argv)  # 啟動前先記：Popen 成功到 pid 落地之間被殺，下一次也看得到「可能有孤兒」
     proc = subprocess.Popen([sys.executable, str(bridge_path), *argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace", start_new_session=sys.platform != "win32")
@@ -212,6 +231,8 @@ def _presend(res: dict, research: bool = True) -> bool:
     只有研究派發適用這條「無法證明就當已送」的規則（一次送出權）；非研究維持 d21f3b9：只有帶 conv_url 的錯誤或逾時／無輸出這類
     未知暫時性錯誤才可能已送達，其餘（login_required、attach_upload_failed、未知狀態…）都是 UNAVAILABLE。"""
     status, err = res.get("status"), str(res.get("error", ""))
+    if status == "send_uncertain":
+        return False  # 新版 CLI：按送出後無法定位對話；無網址也可能已送達，保留派發對帳
     if not research:
         return status != "sent" and not (res.get("conv_url") or (bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)))
     # handoff（登入／驗證）：send 模式只在 chatgpt_page.mjs 開頁 gate 發出，早於任何輸入與送出（真瀏覽器注入 D1 實測）
@@ -4549,14 +4570,36 @@ def _self_check() -> int:
     # 4 找不到橋接 → 不可用，不丟例外
     old = os.environ.get("SLE_GPT_BRIDGE")
     os.environ["SLE_GPT_BRIDGE"] = str(Path(__file__).with_name("no_such_bridge.py"))
+    from unittest.mock import patch
     try:
-        assert _bridge_run(["read"], ".", 5)["error"] == "bridge_not_found", "4"
-        assert cmd_probe(argparse.Namespace())[0]["ready"] is False, "4b probe 要回 ready=false"
+        with tempfile.TemporaryDirectory() as etd, patch.object(Path, "home", return_value=Path(etd)):  # 自動搜尋也落空才算找不到
+            assert _bridge_run(["read"], ".", 5)["error"] == "bridge_not_found", "4"
+            assert cmd_probe(argparse.Namespace())[0]["ready"] is False, "4b probe 要回 ready=false"
     finally:
         if old is None:
             os.environ.pop("SLE_GPT_BRIDGE", None)
         else:
             os.environ["SLE_GPT_BRIDGE"] = old
+    # 4e 覆寫指向不存在檔案時退回自動搜尋（先 web-consult 後 chatgpt-web-consult）；新舊版 CLI 的 --provider 判斷
+    with tempfile.TemporaryDirectory() as htd:
+        home_ = Path(htd)
+        old_ = home_ / ".claude/skills/chatgpt-web-consult/scripts/gpt_consult.py"
+        new_ = home_ / ".agents/skills/web-consult/scripts/gpt_consult.py"
+        old_.parent.mkdir(parents=True)
+        old_.write_text("import sys, json\nprint(json.dumps({'argv': sys.argv[1:]}) if '--help' not in sys.argv else 'usage: gpt_consult.py send')\n", encoding="utf-8")
+        with patch.object(Path, "home", return_value=home_), patch.dict(os.environ, {"SLE_GPT_BRIDGE": str(home_ / "gone.py")}):
+            assert find_bridge() == old_, "4e 覆寫不存在時退回自動搜尋（只有舊名）"
+            new_.parent.mkdir(parents=True)
+            new_.write_text("import sys, json\nprint(json.dumps({'argv': sys.argv[1:]}) if '--help' not in sys.argv else 'usage: gpt_consult.py send [--provider P]')\n", encoding="utf-8")
+            assert find_bridge() == new_, "4e 新名優先於舊名"
+            _PROVIDER_CAP.clear()
+            assert _bridge_has_provider(new_) and not _bridge_has_provider(old_), "4e --help 判斷新舊版"
+            r_ = _bridge_run(["send", "--new"], htd, 20)
+            assert r_["argv"][-2:] == ["--provider", "chatgpt"], f"4e 新版 send argv 要帶 --provider chatgpt：{r_}"
+            os.environ["SLE_GPT_BRIDGE"] = str(old_)
+            r_ = _bridge_run(["send", "--new"], htd, 20)
+            assert "--provider" not in r_["argv"], f"4e 舊版不帶 --provider：{r_}"
+    assert _presend({"status": "send_uncertain"}, False) is False and _presend({"status": "send_uncertain"}, True) is False, "4e send_uncertain 無網址不得判 not_sent"
     # 4c 逾時要真的生效：橋接留下握著 stdout 的孫行程時，不能被它卡住（Windows 的 communicate 會一直等）
     with tempfile.TemporaryDirectory() as btd:
         fb = Path(btd) / "gpt_consult.py"

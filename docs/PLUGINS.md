@@ -9,9 +9,14 @@
 - 歷史規則改為使用者自己的 `history.doc_url`（共用規則 `source/shared/history-policy.md`）。
 - 私人原版未被改動，也不會被覆蓋。
 
-## Council Reviewer 的限制
+## Council Reviewer 的相容說明
 
-它是 ChatGPT 網頁席的審查端，回程格式是 `chatgpt-web` 協議。Gemini 包的回程格式不同（SLE 的 Gemini 串接要求 `analysis` 結構），本包的參考沒有涵蓋，所以 **Gemini 版 Reviewer 只供閱讀，不要當作 SLE 審查席使用**。ChatGPT 席另需本機的橋接程式（`chatgpt-web-consult`，不在本倉庫），沒有它 SLE 送不出去。
+審查員依 SLE 派發實際使用的契約回程：派發明確要求結構格式（例如附 `protocol` 與 JSON 範本）才照該格式，否則以自然語言提供可核查的獨立報告（實讀範圍、反例、判斷、未讀範圍）。因此同一份審查員可用在 ChatGPT 與 Gemini；`reviewer.host` 填實際宿主。三個技能的 description 已收窄成「SLE Council 派發或使用者明確要求審查時」才用。
+
+驗證狀態：
+- 離線：結構格式與自然語言兩種回程的規則已寫入 `core.md`／`protocol.md`，build 與引用檢查通過。
+- 未實測：Gemini 技能上傳、`@` 選用審查員、SLE Gemini 席與 Gemini 審查員的實機往返。
+- 未實測：ChatGPT 席經 `web-consult`（原 `chatgpt-web-consult`，不在本倉庫）橋接的新版 CLI 實機往返；SLE 端已相容新舊版 CLI。
 
 ## 使用者要做的（需要網頁操作）
 

@@ -3,7 +3,7 @@
   "author": {
     "name": "sleepeeee"
   },
-  "description": "SLE Council 的獨立網頁版 ChatGPT 審查席：Review、Drift Hunt、Muse，唯讀自主取證與結構化回程。",
+  "description": "SLE Council 的獨立網頁審查席（ChatGPT、Gemini 皆可）：Review、Drift Hunt、Muse，唯讀自主取證與結構化回程。",
   "extensions": {
     "com.openai": {
       "interface": {
@@ -20,7 +20,7 @@
     }
   },
   "name": "sle-council-reviewer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "keywords": [
     "sle",

@@ -1,6 +1,6 @@
 ---
 name: review
-description: "執行 SLE Council 第三席 Review：對計畫、實作、研究成果或架構作全面獨立對抗審查，回傳證據與正式評分，唯讀。"
+description: "SLE Council 派發或使用者明確要求審查時才用。執行 Review：對計畫、實作、研究成果或架構作全面獨立對抗審查，回傳證據與正式評分，唯讀。"
 ---
 # Review — 獨立對抗式審查
 先完整讀取 [共用審查核心](references/core.md) 和 [回程介面](references/protocol.md)。未能讀取時不可宣稱已套用技能或成功；回報阻礙。

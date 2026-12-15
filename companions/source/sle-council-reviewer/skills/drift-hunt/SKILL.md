@@ -1,6 +1,6 @@
 ---
 name: drift-hunt
-description: "執行 SLE Council 第三席 Drift Hunt：全面找出程式、文件、契約及高層使命/架構/研究/策略漂移，唯讀、不放行判決。"
+description: "SLE Council 派發或使用者明確要求審查時才用。執行 Drift Hunt：全面找出程式、文件、契約及高層使命/架構/研究/策略漂移，唯讀、不放行判決。"
 ---
 # Drift Hunt — 多層次漂移獵人
 先完整讀取 [共用審查核心](../review/references/core.md) 與 [回程介面](../review/references/protocol.md)。若無法讀取，不宣稱已成功。

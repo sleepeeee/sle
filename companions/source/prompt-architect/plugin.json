@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "prompt-architect",
-  "version": "0.14.2",
+  "version": "0.14.3",
   "description": "根據任務、證據與適用專案規範設計提示詞、SLE 研究 Goal；使用者自訂歷史與專案設定。",
   "author": {
     "name": "SLE contributors"
