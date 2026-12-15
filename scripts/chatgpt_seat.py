@@ -112,11 +112,12 @@ _PROVIDER_CAP: dict[str, bool] = {}
 
 
 def _bridge_has_provider(path: Path) -> bool:
-    """以 `--help` 是否列出 --provider 判斷新舊版 CLI（能力判斷，不看路徑名）；結果在程序內快取。"""
+    """以 `send --help` 是否列出 --provider 判斷新舊版 CLI（能力判斷，不看路徑名）；結果在程序內快取。
+    --provider 掛在 send 子命令上，頂層 --help 不會列出。"""
     key = str(path)
     if key not in _PROVIDER_CAP:
         try:
-            out = subprocess.run([sys.executable, key, "--help"], capture_output=True, text=True, encoding="utf-8",
+            out = subprocess.run([sys.executable, key, "send", "--help"], capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", timeout=15).stdout
             _PROVIDER_CAP[key] = "--provider" in (out or "")
         except (OSError, subprocess.SubprocessError):
@@ -4590,10 +4591,10 @@ def _self_check() -> int:
         with patch.object(Path, "home", return_value=home_), patch.dict(os.environ, {"SLE_GPT_BRIDGE": str(home_ / "gone.py")}):
             assert find_bridge() == old_, "4e 覆寫不存在時退回自動搜尋（只有舊名）"
             new_.parent.mkdir(parents=True)
-            new_.write_text("import sys, json\nprint(json.dumps({'argv': sys.argv[1:]}) if '--help' not in sys.argv else 'usage: gpt_consult.py send [--provider P]')\n", encoding="utf-8")
+            new_.write_text("import sys, json\nprint(json.dumps({'argv': sys.argv[1:]}) if '--help' not in sys.argv else ('usage: gpt_consult.py send [--provider P]' if sys.argv[1:2] == ['send'] else 'usage: gpt_consult.py {send,read,done}'))\n", encoding="utf-8")
             assert find_bridge() == new_, "4e 新名優先於舊名"
             _PROVIDER_CAP.clear()
-            assert _bridge_has_provider(new_) and not _bridge_has_provider(old_), "4e --help 判斷新舊版"
+            assert _bridge_has_provider(new_) and not _bridge_has_provider(old_), "4e send --help 判斷新舊版（頂層 --help 不列 --provider）"
             r_ = _bridge_run(["send", "--new"], htd, 20)
             assert r_["argv"][-2:] == ["--provider", "chatgpt"], f"4e 新版 send argv 要帶 --provider chatgpt：{r_}"
             os.environ["SLE_GPT_BRIDGE"] = str(old_)
