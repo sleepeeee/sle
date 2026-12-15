@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 
-@pytest.mark.parametrize("point", ["headroom", "stage", "retry", "ladder", "transport", "lock_error", "allow"])
+@pytest.mark.parametrize("point", ["stage", "retry", "ladder", "transport", "lock_error", "allow"])
 def test_cli_submit(tmp_path, monkeypatch, point):
     (tmp_path / ".rsx").mkdir()
     config = tmp_path / "global.json"
@@ -37,9 +37,6 @@ def test_cli_submit(tmp_path, monkeypatch, point):
     monkeypatch.setenv("SLE_POLICY_SHA", "")
     monkeypatch.setattr(arms, "POLICY_RESULT", locked if point != "stage" else policy.resolve(tmp_path))
     monkeypatch.setattr(arms, "DISPATCH", dict(arms.DISPATCH))
-    monkeypatch.setattr(arms.council_shared, "ROUTE_SSOT", __file__)
-    monkeypatch.setattr(arms, "_arm_uses_headroom", lambda arm: True)
-    monkeypatch.setattr(arms, "announce_dispatch", lambda *a: None)
     monkeypatch.setattr(arms, "resolve_model", lambda arm: arms.ModelDecision(arm, "normal", [("a", ""), ("b", "")], "tier"))
     monkeypatch.setattr(arms, "_run_health_probe", lambda *a: pytest.fail("撤權不應觸發探測"))
     monkeypatch.setattr(arms.subprocess, "Popen", lambda *a, **kw: pytest.fail("不可啟動子程序"))
@@ -51,12 +48,11 @@ def test_cli_submit(tmp_path, monkeypatch, point):
         change = {"dispatch": {"codex": {"plan": "off"}}} if point == "stage" else {"seats": {"codex": {"enabled": False}}}
         config.write_text(json.dumps({"council": change}), encoding="utf-8")
 
-    def preflight(*_):
-        if point in ("headroom", "stage"):
+    def announce(*_):  # 派發前最後一個掛點：撤權或弄壞鎖，之後的送件閘門應擋下
+        if point == "stage":
             revoke()
         elif point == "lock_error":
             policy.lock_path(tmp_path, "test-r1").write_text("{", encoding="utf-8")
-        return True
 
     def send(arm, prompt, cwd, result, **kw):
         if point == "ladder":
@@ -71,7 +67,7 @@ def test_cli_submit(tmp_path, monkeypatch, point):
         else:
             result.exit, result.verdict_text = 0, "檢查通過" * 500
 
-    monkeypatch.setattr(arms, "_preflight_arm", preflight)
+    monkeypatch.setattr(arms, "announce_dispatch", announce)
     monkeypatch.setattr(arms, "RATE_LIMIT_RETRY_S", 1)
     if point == "retry":
         monkeypatch.setattr(arms.time, "sleep", revoke)
@@ -85,7 +81,7 @@ def test_cli_submit(tmp_path, monkeypatch, point):
     observation.assert_called_once()
     rows, voided = policy._round_rows(tmp_path / policy.ROUND_LEDGER)
     assert len(rows) == 1
-    assert voided == ({rows[0]["id"]} if point in ("headroom", "stage", "transport") else set())
+    assert voided == ({rows[0]["id"]} if point in ("stage", "transport") else set())
     log = tmp_path / ".rsx/run/council/log.codex.jsonl"
     rec = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
     if point != "allow":

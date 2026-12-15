@@ -462,16 +462,13 @@ def _is_unsupported_windows_scan_root(root: Path | str) -> bool:
     return raw.startswith(("\\\\", "\\??\\"))
 
 
-ROUTE_SSOT = os.environ.get("SLE_HEADROOM_ROUTE_SSOT", "").strip()
-
-
 CLAUDE_ARM_API_KEY_ENV = "SLE_CLAUDE_ARM_API_KEY"
 
 
 def _claude_arm_key_from_registry() -> str:
     """os.environ 查無 key 時補讀 User 層註冊表（HKCU\\Environment）。
     實測 2026-10-25：桌面 app（Code tab）在金鑰建立前就開著了，User 層環境變數進不到它、也進不到它之後
-    開的每個 session；只讀 os.environ 就會判定「沒設 key」、照扣訂閱額度並留下 billing=shim_oauth＝假綠。"""
+    開的每個 session；只讀 os.environ 就會判定「沒設 key」、照扣訂閱額度並留下 billing=subscription_oauth＝假綠。"""
     if os.name != "nt":
         return ""
     try:
@@ -484,7 +481,7 @@ def _claude_arm_key_from_registry() -> str:
 
 def _claude_arm_api_key() -> str:
     """顯式 pin 的官方 API key。設了＝叫 claude 臂吃訂閱附的 Claude Platform API 額度（Max 5x 每月 $100 促銷額度，
-    2026-10-25 實測從該額度扣、非訂閱 OAuth），不走訂閱 OAuth／Headroom。
+    2026-10-25 實測從該額度扣、非訂閱 OAuth），不走訂閱 OAuth。
     讀序：process env → User 層註冊表；**設成空字串是明言關掉**，此時不回查註冊表（不必重開 app 就能切回訂閱）。
     只認這一個專屬變數、不直接放行 `ANTHROPIC_API_KEY`：後者在本機可能是 driver 自己的 proxy 憑證，
     放行等於讓審查臂回到駕駛的後端=自審（ADR-22 剝 ANTHROPIC_* 的理由照舊成立）。"""

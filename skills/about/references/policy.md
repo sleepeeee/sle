@@ -78,7 +78,7 @@ python .../sle_policy.py git-check --action commit|push|archive [--gates-passed]
   - **程式強制範圍**（`sle_policy.check_round_budget`，帳在 `<專案根>/.rsx/run/review_rounds.jsonl`，讀判寫在同一把跨程序鎖裡）：`council.py`（拒絕 exit 2，帳壞 `EXIT_PAUSE`）、`web_seat.py dispatch`（`policy_denied` exit 4）、`direct_seat.py run／web-dispatch／from-host-agent`（`SystemExit` exit 1，訊息含 `[ROUND-CAP]`）派發或登記前檢查。
     - plan／ship 階段必須帶 `--change`；輪號超過上限，或同席同 command 同輪已派 2 次（合併派發 `review+drift_hunt` 拆成兩項各自計），就拒絕。
     - **輪號單向推進**：帳上已有該階段紀錄時，`--round` 只能是目前輪（帳上最大輪號，供同輪多席、補位、重試）或下一輪，倒退或跳號都拒絕，訊息寫出目前輪號。不帶 `--round` 就當目前輪（帳上沒紀錄則第 1 輪），所以第三關收尾 drift-hunt、muse 漏帶輪號會落在當前輪。帳上還沒紀錄時接受上限內任一輪號（在途工作填實際輪號用），大於 1 會在 stderr 警示。
-    - **嘗試與審查分開計**。已登記後，只有可核實的提交前失敗才可由入口追加作廢列。缺狀態、讀取失敗、已送、送達未知或作廢前中斷均照計。Headroom 首次唯讀探測明確逾時仍耗一次基建嘗試，沿用同輪上限，不算有效審查。
+    - **嘗試與審查分開計**。已登記後，只有可核實的提交前失敗才可由入口追加作廢列。缺狀態、讀取失敗、已送、送達未知或作廢前中斷均照計。
     - change 大小寫不分；帳上已有 ship 就不能再以 plan 派。帶了已有紀錄的 `--change` 時，review／drift_hunt／muse 有 ship 紀錄就算 ship、否則算 plan，換技能名繞不過。
     - 研究輪數：第一關（muse／review／drift）記 plan、第二關 review 與第三關收尾 drift 記 ship，工作單位＝`--run` 目錄；同一 run 多個命題各自計輪時加 `--unit <命題代號>`。關帳／後繼依賴席（closure）不計。
   - **仍靠模型遵守的範圍**（程式擋不到，照實列出）：

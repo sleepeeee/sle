@@ -66,7 +66,7 @@ python hooks/test_council_dispatch_guard.py
 
 ```powershell
 python -B -m pytest -q -p no:cacheprovider tests/test_governance_mode.py tests/test_consent_gates.py
-python -B -m pytest -q -p no:cacheprovider tests/test_cli_send_permission.py tests/test_headroom_preflight.py tests/test_web_not_sent_proof.py
+python -B -m pytest -q -p no:cacheprovider tests/test_cli_send_permission.py tests/test_web_not_sent_proof.py
 python -B -m pytest -q -p no:cacheprovider tests/test_direct_send_once.py tests/test_direct_return.py
 python -B -m pytest -q -p no:cacheprovider tests/test_trust_transport.py tests/test_trust_web.py
 python -B companions/tests/check-goal-format.py skills/research-goal/SKILL.md

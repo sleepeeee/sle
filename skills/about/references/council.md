@@ -5,7 +5,7 @@
 Trust 遇到輸入失誤或已有原文，先依[回程判讀](policy.md#trust-回程判讀)。以本版 Trust 鎖新開的工程 Web 獨立對話直接讀取原文。收件不代表審查通過，仍核對派件、附件、獨立性及判定。續談、原約與舊派件沿用送出時契約，只有要求固定格式時才讀格式補件操作。
 
 - 本檔：派發卡、選難度與額度牆處置、exit code、網頁席位的派發與結果處置、降級補位階梯、派發閘門。
-- [council-triage.md](council-triage.md)：**exit 非 0、掛住、看不到進度才讀**——監看 live log、十條失敗分診表、環境覆寫與環境變數表、claude 臂席位規格／錢包／成本、Headroom、健康探針、唯讀席位實作細節、log 與 trace 位置。
+- [council-triage.md](council-triage.md)：**exit 非 0、掛住、看不到進度才讀**——監看 live log、十條失敗分診表、環境覆寫與環境變數表、claude 臂席位規格／錢包／成本、健康探針、唯讀席位實作細節、log 與 trace 位置。
 - [council-web-ops.md](council-web-ops.md)：用到那一項才讀——網頁席位的驗證與保存、暫時性錯誤、交叉辯論、`RESULT_LOST`、冷卻、接續同一對話、橋接限制。
 
 改行為或新增失敗模式時只改對應那一檔。council.py 的內部實作看程式檔頭 docstring，不在此重抄。
@@ -19,7 +19,7 @@ Trust 遇到輸入失誤或已有原文，先依[回程判讀](policy.md#trust-�
 - file-path mode 的掃描邊界
 - 派發閘門
 - muse 的例外參數
-- 已移到 council-triage.md 的節：第一節（監看與失敗分診）、環境變數與 CLI 覆寫、log 與 trace 位置、Headroom、健康探針
+- 已移到 council-triage.md 的節：第一節（監看與失敗分診）、環境變數與 CLI 覆寫、log 與 trace 位置、健康探針
 
 ## 派發卡
 
@@ -69,12 +69,12 @@ gemini 依題目難度明指模型；所有 `gemini-*` 共用 Gemini Models 一�
 | exit code | 意義 |
 |---|---|
 | 0 | ok |
-| 3 | CLI／runtime 不可用（含 Headroom 首次唯讀健康探測逾時、prompt 超過上限、輸出整體命中已知錯誤哨兵、transport fail、codex 收到 `turn.failed`） |
+| 3 | CLI／runtime 不可用（含 prompt 超過上限、輸出整體命中已知錯誤哨兵、transport fail、codex 收到 `turn.failed`） |
 | 4 | 已停用（2026-09-29 移除總時長上限後不再產生，碼位保留不重用） |
 | 5 | weak（空答、部分回覆或未達字數。Trust 預設不設字數門檻，先讀原文） |
 | 6 | rate-limit（retry 一次後仍命中） |
 | 7 | silent-arm：早夭（60 秒 0 event），或啟動後閒置超過 `SLE_IDLE_TIMEOUT_S`；閒置三臂都適用、早夭不套 claude 臂，是唯一的時間型截斷 |
-| 8 | PAUSE（`EXIT_PAUSE`）：`phase == "PAUSE"` 是 Headroom preflight（首次唯讀逾時除外）／repair 或 dispatcher 自身例外，換模型也沒用；`orphan_reap_failed`（owned process tree 無法證明已收回）也是 PAUSE。這幾類同次 invocation 禁止換級或 fallback。`phase != "PAUSE"` 是未分類異常，codex 臂會換下一級 |
+| 8 | PAUSE（`EXIT_PAUSE`）：`phase == "PAUSE"` 是送件前授權失效或 dispatcher 自身例外，換模型也沒用；`orphan_reap_failed`（owned process tree 無法證明已收回）也是 PAUSE。這幾類同次 invocation 禁止換級或 fallback。`phase != "PAUSE"` 是未分類異常，codex 臂會換下一級 |
 
 另有輪數上限 `[ROUND-CAP]`（exit 2，不記 council 帳、不補位；輪數帳壞是 `EXIT_PAUSE`），規則只在 [policy.md](policy.md)「審查輪數的唯一語意」。**CLI 派發前的政策閘門（`council.py`）三類拒絕，退出碼與帳本記錄各自不同**：①用法／政策錯誤（階段與命令不符、缺 `--policy-host`、政策關閉該席）→ exit 2，不記帳、不補位；②資源不可用（`dispatch-plan 未選擇`：額度耗盡或探測明確不可用）→ exit 3（臂故障碼，照下面補位流程），並記 `unavailable` 讓同 run 規劃補位；③硬煞車（`Council 派發暫停`：同 run 已存在的 pause／blocked／orphan_reap_failed、log 無法確認、required Web 席不可用）→ `EXIT_PAUSE`，並記 `gate_paused`（只留痕；硬煞車本身來自已存在的列，不新寫，所以資源恢復後不會被自己的紀錄永久卡住）。三類留痕都帶 `--change`／`--round`（v1 補位配對靠它），且 ②③ 的政策閘門留痕不算「嘗試過」，不佔重試次數。同 run 同臂最多嘗試 2 次（首次＋原樣重試一次），額度牆（rate_limit）不重試，之後走補位。硬煞車按 command 各自記憶，只有「同 command 後續 status=ok」才解除，別的 command 的成功、同 command 的失敗或 dispatch_start 都蓋不掉；log 只容忍檔尾沒換行、還沒寫完的最後一行，已換行的壞行一律 fail-closed。探測不到（`unknown`，例如 Claude 沒有非推論額度探測）不等於耗盡：顯式派發放行，派發本身就是探測；同 run 該臂自己的舊失敗也不擋它的有限重試。Web 派發同樣：任何帶 `--policy-run-id` 的派發（含一般 optional 席）都查硬煞車，取得鎖之後、送出之前再查一次。
 
@@ -206,4 +206,4 @@ Guarded 歷史帳的席位名與計數見 [ledger-ops](../../research-run/refere
 
 ## log 與 trace 位置
 
-已移到 [council-triage.md](council-triage.md)「log 與 trace 位置」；`--scan-root`、被擋下的派發與 `status=blocked` 見上「派發閘門」。Headroom route SSOT 與健康探針分流也在 triage 檔。
+已移到 [council-triage.md](council-triage.md)「log 與 trace 位置」；`--scan-root`、被擋下的派發與 `status=blocked` 見上「派發閘門」。健康探針分流也在 triage 檔。

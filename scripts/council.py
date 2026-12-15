@@ -7,12 +7,11 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 自動 retry 一次 + gemini prompt 長度預檢防 ARG_MAX + size cap 防 trace 撐爆）。
 
 ## CLI 調用
-- 執行檔解析（harden-council-arm-binary-resolution）：codex/gemini(agy)/claude/pwsh 一律經
-  `_resolve_trusted_binary(name, env_path=None)`——已知 shim/安裝路徑候選優先命中；未命中才
+- 執行檔解析（harden-council-arm-binary-resolution）：codex/gemini(agy)/claude 一律經
+  `_resolve_trusted_binary(name, env_path=None)`——已知安裝路徑候選（目前只有 agy）優先命中；未命中才
   對過濾後的 PATH 子集呼叫 `shutil.which`，不對完整 PATH 做無界掃描。
 - codex：`codex exec [SLE_CODEX_* overrides] --json --skip-git-repo-check -` 吃 stdin。
-  已知候選是 `~/.local/shims/codex.exe`，仍是 Headroom shim；不要改成 real binary 絕對路徑，
-  否則會繞過 Headroom required-mode。
+  codex 先認 npm 全域安裝的原生 `codex.exe`（避開 codex.cmd 多包兩層、idle kill 殺不到），否則由過濾後的 PATH 解析。
   Popen + 兩條 daemon thread
   各讀 stdout/stderr 並行 drain（**stderr 不可不讀**：E-2 實證會死鎖 ≥ 2 分鐘+；
   `proc.wait()` 後 SHALL `thread.join()` 防 race condition 切斷尾巴 events）。
@@ -40,7 +39,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 
 ## Exit codes
 - 0  = ok（非空終答，Guarded 預設至少 50 字。Trust 與 muse 預設不設字數線）
-- 3  = CLI/runtime 不可用（Headroom 首次唯讀查詢逾時且未送至模型、codex/agy missing、prompt 過長、spawn fail、
+- 3  = CLI/runtime 不可用（codex/agy missing、prompt 過長、spawn fail、
        transport fail = rc != 0 且 stdout 空、輸出整體命中已知錯誤哨兵、codex 收到
        turn.failed 事件——provider 熔斷等後端路由失敗，rc 仍可能乾淨 0）
 - 4  = 已停用（原為總時長逾時；2026-09-29 移除總時長上限後不再產生，碼位保留不重用）
@@ -51,7 +50,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
        閒置 watchdog 另由 `SLE_IDLE_TIMEOUT_S` 控制、設 0 關閉。三臂都適用；claude 臂閒置中止後
        owned tree 已收回時 `recovery.cleanup=reaped`）
 - 8  = PAUSE。包含 owned tree 無法證明已收回的 `orphan_reap_failed`；其餘兩種來源、`phase` 欄位區分：
-        `phase == "PAUSE"` 是送件前授權失效、Headroom 其餘預檢／修復失敗
+        `phase == "PAUSE"` 是送件前授權失效
        或 dispatcher 自身非預期例外判定的「換模型也沒用」；`phase != "PAUSE"`（多半停在
        `IN_FLIGHT`）是已派工但沒命中任何已知失敗標記的未分類異常，codex 臂會依階梯換下
        一級（design add-codex-model-ladder D3）。健康探針豁免與換級判定共用同一個
@@ -167,7 +166,6 @@ from council_shared import (
 )
 from council_arms import (
     _codex_env,
-    _claude_arm_path,
     _sanitized_path_dirs,
     _strip_terminal,
     _parse_claude_json,
@@ -178,7 +176,6 @@ from council_arms import (
     _claude_init_event,
     _run_claude,
     run_arm,
-    _route_command,
     _live_arm_probe,
     CLAUDE_ARM_EFFORT,
     CLAUDE_ARM_HOST_ENV,
@@ -194,9 +191,7 @@ from council_arms import (
     _ArmLifecycleFailure,
     _ArmResult,
     _GEMINI_DENY_SUBDIRS,
-    _arm_uses_headroom,
     _is_readonly_command,
-    _preflight_pause_message,
     _setup_live_log,
     _should_advance_rung,
     _validated_scan_roots,
@@ -1262,8 +1257,6 @@ def _self_check() -> int:
     _orig_early_fail2 = council_arms.EARLY_FAIL_S
     _orig_command2 = council_arms.COMMAND
     _orig_run_one3 = council_arms._run_one
-    _orig_preflight_13 = council_arms._preflight_arm
-    council_arms._preflight_arm = lambda *_a, **_k: True  # 本格測旗標接線、不測 preflight；不假冒會真呼 pwsh 探測 headroom（每次 2–4s）
     seen: dict = {}
 
     def _fake_run_one2(arm: str, prompt: str, cwd: Path, result: _ArmResult, **_kw) -> None:
@@ -1295,7 +1288,6 @@ def _self_check() -> int:
     finally:
         sys.argv = _orig_argv
         council_arms._run_one = _orig_run_one3
-        council_arms._preflight_arm = _orig_preflight_13
         council_arms.MIN_VERDICT_CHARS = _orig_min_chars2
         council_arms.EARLY_FAIL_S = _orig_early_fail2
         council_arms.COMMAND = _orig_command2
@@ -1358,8 +1350,7 @@ def _self_check() -> int:
         env = _codex_env()
         assert "ANTHROPIC_AUTH_TOKEN" not in env, "codex env MUST strip ANTHROPIC_AUTH_TOKEN"
         assert "ANTHROPIC_BASE_URL" not in env, "codex env MUST strip ANTHROPIC_BASE_URL"
-        assert env["AGENT_CLI_HEADROOM_REQUIRED"] == "1", "codex env MUST require Headroom routing"
-        assert Path(env["PATH"].split(os.pathsep)[0]).name == "shims", "codex env MUST put shim dir first"
+        assert "AGENT_CLI_HEADROOM_REQUIRED" not in env and ".local" not in env["PATH"].split(os.pathsep)[0], "codex env 不再注入 Headroom／shim"
     finally:
         if _orig_auth is None:
             os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -1392,9 +1383,9 @@ def _self_check() -> int:
         council_arms.SLE_CODEX_REASONING_EFFORT = ""
         council_arms.SLE_CODEX_PROFILE = ""
         assert council_arms._codex_argv("codex") == [
-            "codex", "exec", "--config", 'approval_policy="never"',
+            "codex", "exec",
             "--sandbox", "read-only", "--json", "--skip-git-repo-check", "-",
-        ], "codex argv default MUST carry readonly sandbox and anti-shim-bug --config anchor（見 §30）"
+        ], "codex argv default MUST carry readonly sandbox（無 shim 後不再需要 --config 錨點）"
         for _readonly_command in ("drift_hunt", "drift-hunt", "muse"):
             council_arms.COMMAND = _readonly_command
             _readonly_codex_argv = council_arms._codex_argv("codex")
@@ -1417,11 +1408,11 @@ def _self_check() -> int:
     assert _v == "審查通過" and _u == {"input_tokens": 5} and _e is False, "claude parse: 正常含巢狀 usage"
     _v, _u, _e = _parse_claude_json('{"result":"Not logged in","is_error":true}')
     assert _e is True and _v == "Not logged in", "claude parse: is_error=true 取到訊息"
-    _v, _u, _e = _parse_claude_json('headroom shim error: exit 1\n{"result":"ok","is_error":false}')
+    _v, _u, _e = _parse_claude_json('proxy error: exit 1\n{"result":"ok","is_error":false}')
     assert _v == "ok" and _e is False, "claude parse: 前綴雜訊行後仍取對（逐行、非貪婪 rfind）"
     _v, _u, _e = _parse_claude_json('not json at all')
     assert _e is True and _v == "", "claude parse: 壞 json fail-safe 回 error"
-    # envelope 守衛（gemini C-1）：尾部非-result-envelope JSON 行（如 shim 洩漏）不得劫走 verdict
+    # envelope 守衛（gemini C-1）：尾部非-result-envelope JSON 行（如 proxy 洩漏）不得劫走 verdict
     _v, _u, _e = _parse_claude_json('{"result":"真 verdict","is_error":false}\n{"debug":"trailing noise"}')
     assert _v == "真 verdict" and _e is False, "claude parse: 尾部非-envelope JSON 被跳過、取真 result"
 
@@ -1434,7 +1425,7 @@ def _self_check() -> int:
     _registry_reader = council_shared._claude_arm_key_from_registry
     council_shared._claude_arm_key_from_registry = lambda: ""
 
-    # 20. claude 臂 _claude_env 剝除（review m-1）：ANTHROPIC_* 全剝 + CLAUDECODE 剝 + shim 置頂。
+    # 20. claude 臂 _claude_env 剝除（review m-1）：ANTHROPIC_* 全剝 + CLAUDECODE 剝 。
     _saved = {k: os.environ.get(k) for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE")}
     try:
         os.environ["ANTHROPIC_AUTH_TOKEN"] = "leak-tok"
@@ -1443,7 +1434,7 @@ def _self_check() -> int:
         _ce = council_arms._claude_env()
         assert not any(k.startswith("ANTHROPIC_") for k in _ce), "claude env: ANTHROPIC_* 全剝"
         assert "CLAUDECODE" not in _ce, "claude env: CLAUDECODE 剝（防誤認自己開車）"
-        assert _ce["PATH"].startswith(str(Path.home() / ".local" / "shims")), "claude env: shim 置頂"
+        assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce and _ce["PATH"] == os.environ["PATH"], "claude env: 訂閱模式 PATH 原樣、不設 required mode"
     finally:
         for k, v in _saved.items():
             if v is None:
@@ -1451,28 +1442,17 @@ def _self_check() -> int:
             else:
                 os.environ[k] = v
 
-    # 20b. claude 臂 api-key 模式（設 SLE_CLAUDE_ARM_API_KEY 時計費落訂閱附的 Platform API 額度，不走訂閱 OAuth／Headroom）
+    # 20b. claude 臂 api-key 模式（設 SLE_CLAUDE_ARM_API_KEY 時計費落訂閱附的 Platform API 額度，不走訂閱 OAuth）
     os.environ[council_shared.CLAUDE_ARM_API_KEY_ENV] = "  sk-ant-test  "
     _ce_ak = council_arms._claude_env()
     assert _ce_ak["ANTHROPIC_API_KEY"] == "sk-ant-test", "20b：去空白後注入 ANTHROPIC_API_KEY"
-    _ce_ak["PATH"] = str(Path.home() / ".local" / "shims") + os.pathsep + "C:/real/cli"
-    assert _claude_arm_path(_ce_ak) == "C:/real/cli", "20b：api-key 模式把 shim 從 PATH 摘掉（否則臂的成敗卡在 Headroom proxy 活不活；key 本身照樣吃效，理由見 _claude_arm_path docstring）"
-    assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce_ak, "20b：api-key 模式不設 required mode（無 Headroom 可繞）"
+    assert "AGENT_CLI_HEADROOM_REQUIRED" not in _ce_ak, "20b：api-key 模式不設 required mode"
     assert _ce_ak.get(COUNCIL_NESTED_ENV) == "1", "20b：api-key 模式仍要帶巢狀防遞迴旗標"
-    assert _arm_uses_headroom("claude") is False, "20b：api-key 模式跳過 claude 的 Headroom preflight"
-    assert _arm_uses_headroom("codex") is True, "20b：api-key 模式不影響 codex 臂"
-    # 實測踩過的坑：只摘 PATH 裡的 shim 沒用，_known_binary_candidates 寫死 shim 會先贏 → 還是扣訂閱
-    assert council_arms._known_binary_candidates("claude") == [], "20b：api-key 模式不得把 shim 當 claude 的已知候選"
-    assert any("shims" in str(p).lower() for p in council_arms._known_binary_candidates("codex")), \
-        "20b：api-key 模式只影響 claude，codex 照舊用 shim 走 Headroom"
+    assert council_arms._known_binary_candidates("claude") == [] and not any("shims" in str(p).lower() for p in council_arms._known_binary_candidates("codex")), "20b：不再有 shim 已知候選；claude 走 PATH、codex 只認 npm 原生 exe"
     os.environ.pop(council_shared.CLAUDE_ARM_API_KEY_ENV, None)
     # 未設 key 的四條走外層的訂閱基準（註冊表已釘成空字串），不再自己疊一層 try/finally
-    assert _arm_uses_headroom("claude") is True, "20b：未設 api-key 時 claude 仍走 Headroom"
     assert "ANTHROPIC_API_KEY" not in council_arms._claude_env(), "20b：未設 api-key 不得憑空注入 key"
-    assert _claude_arm_path(_ce_ak) == _ce_ak["PATH"], "20b：未設 api-key 時 PATH 原樣（shim 照走）"
-    assert any("shims" in str(p).lower() for p in council_arms._known_binary_candidates("claude")), \
-        "20b：未設 api-key 時 shim 仍是 claude 的首選（訂閱模式不得被改到）"
-    # 20d. 桌面 app 的 session 繼承不到 User 層環境變數（實測 2026-10-25 billing=shim_oauth 假綠），
+    # 20d. 桌面 app 的 session 繼承不到 User 層環境變數（實測 2026-10-25 billing=subscription_oauth 假綠），
     #      所以 env 查無時要回查註冊表；但 env 設成空字串是使用者明言關掉，不得回查
     council_shared._claude_arm_key_from_registry = lambda: " sk-ant-from-registry "
     assert _claude_arm_api_key() == "sk-ant-from-registry", "20d：env 缺時讀 User 層註冊表並去空白"
@@ -1836,7 +1816,7 @@ def _self_check() -> int:
 
     # 37. codex turn.failed（provider 熔斷等）：exit 0 + verdict 空 + MIN_VERDICT_CHARS=0 +
     #     COMMAND="muse" 仍應 EXIT_UNAVAILABLE，MUST NOT 被 muse 的 min-chars 豁免誤判成功
-    #     （今天實測案例：Headroom 路由 provider 全部熔斷，codex 回 turn.failed、rc 仍 0）
+    #     （實測案例：路由 provider 全部熔斷，codex 回 turn.failed、rc 仍 0）
     def _fake_turn_failed(arm, prompt, cwd, result, **_kw):
         result.exit = 0
         result.raw_stdout = '{"type":"turn.failed","error":{"message":"所有供應商已熔斷"}}\n'
@@ -1857,10 +1837,10 @@ def _self_check() -> int:
         council_arms.COMMAND = _orig_command3
         council_arms.MIN_VERDICT_CHARS = _orig_min_chars4
 
-    # 38. 未命中任何已知失敗標記的 in-flight 失敗（phase 停在非 PAUSE，例如 Headroom
-    #     本身連不上導致 codex 連線被拒、非零退出但沒有 turn.failed／哨兵／早夭／閒置）
+    # 38. 未命中任何已知失敗標記的 in-flight 失敗（phase 停在非 PAUSE，例如
+    #     本機連線被拒導致 codex 連線失敗、非零退出但沒有 turn.failed／哨兵／早夭／閒置）
     #     → 分類鏈落到 in_flight+exit!=0 的 PAUSE fallback，MUST 仍觸發健康探針；
-    #     只有 Headroom preflight/repair 機制自己判定的 PAUSE（phase=="PAUSE"）才該跳過
+    #     只有基建自己判定的 PAUSE（phase=="PAUSE"）才該跳過
     def _fake_unclassified_inflight(arm, prompt, cwd, result, **_kw):
         # tasks 2.0c：分類鏈重排後不再依 in_flight 二分，這裡不再手動設該旗標——
         # 真正代表這個情境的是「有 stdout 雜訊但無 verdict」本身。
@@ -1883,25 +1863,25 @@ def _self_check() -> int:
         council_arms._run_one = _orig_run_one4
         council_arms.HEALTH_PROBE_CMD = _orig_health_cmd
 
-    # 39. 反向對照：Headroom preflight/repair 機制本身判定的 PAUSE（phase 明確設為
-    #     "PAUSE"）維持原行為——不觸發探針，探針查的是同一層基礎設施、重跑是白工
+    # 39. 反向對照：基建自己判定的 PAUSE（phase 明確設為
+    #     "PAUSE"，例如送件前授權失效）維持原行為——不觸發探針，探針查的是同一層基礎設施、重跑是白工
     def _fake_preflight_pause(arm, prompt, cwd, result, **_kw):
-        # 對照真實路徑（_preflight_arm 失敗）：phase 先設 PAUSE，再拋 _ArmUnavailable，
+        # 對照真實路徑（基建自判 PAUSE）：phase 先設 PAUSE，再拋 _ArmUnavailable，
         # 不落分類鏈——直接命中 except _ArmUnavailable 的 phase=="PAUSE" 分支。
         result.phase = "PAUSE"
-        result.recovery = {"status": "PAUSE", "reason": "route_ssot_missing_or_invalid"}
-        raise _ArmUnavailable("required Headroom preflight/repair failed")
+        result.recovery = {"status": "PAUSE", "reason": "infra_pause"}
+        raise _ArmUnavailable("infra pause")
 
     council_arms._run_one = _fake_preflight_pause
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             council_arms.HEALTH_PROBE_CMD = "sle-council-selfcheck-nonexistent-cmd-xyz --json"
             rc = run_arm("codex", "p", Path(td))
-            assert rc == EXIT_PAUSE, f"probe 39：Headroom preflight PAUSE 應維持 EXIT_PAUSE，got {rc}"
+            assert rc == EXIT_PAUSE, f"probe 39：基建自判 PAUSE 應維持 EXIT_PAUSE，got {rc}"
             log_text = (Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl").read_text(encoding="utf-8")
             rec_last = json.loads(log_text.strip().splitlines()[-1])
             assert rec_last["phase"] == "PAUSE", f"probe 39：本案例的 phase 應是 PAUSE，got {rec_last['phase']!r}"
-            assert rec_last["health_probe"] == "", "probe 39：Headroom preflight 自己判定的 PAUSE 不該觸發探針"
+            assert rec_last["health_probe"] == "", "probe 39：基建自己判定的 PAUSE 不該觸發探針"
     finally:
         council_arms._run_one = _orig_run_one4
         council_arms.HEALTH_PROBE_CMD = _orig_health_cmd
@@ -1911,9 +1891,7 @@ def _self_check() -> int:
     # （Python: 同一函式內對同名再次 `global` 若其間已有使用會是 SyntaxError）。
     _orig_ladder = council_arms.MODEL_LADDER
     _orig_run_codex_json5 = council_arms._run_codex_json
-    _orig_preflight_fn = council_arms._preflight_arm
     _orig_probe_fn = council_arms._run_health_probe
-    _orig_route_ssot = council_shared.ROUTE_SSOT
     _orig_pin5 = council_arms.CLI_MODEL_CODEX
     _orig_effort5 = council_arms.SLE_CODEX_REASONING_EFFORT
     _orig_command5 = council_arms.COMMAND
@@ -1948,8 +1926,7 @@ def _self_check() -> int:
             "ladder argv：該級未寫 effort 時回退全域 SLE_CODEX_REASONING_EFFORT"
         council_arms.SLE_CODEX_REASONING_EFFORT = ""
         argv4 = council_arms._codex_argv("codex", model="gpt-5.6-terra", effort="")
-        assert argv4[argv4.index("--config") + 1] == 'approval_policy="never"', \
-            "ladder argv：兩者皆無時仍傳無害 --config 錨點（防 shim 插入 bug，見 §30）"
+        assert "--config" not in argv4, "ladder argv：兩者皆無時不傳 --config（錨點只為 shim 存在，已移除）"
     finally:
         council_arms.CLI_MODEL_CODEX = ""  # 本節其餘 case 需要未 pin 的前提，真正原始值留到本節結尾還原
         council_arms.SLE_CODEX_REASONING_EFFORT = _orig_effort5
@@ -2083,35 +2060,6 @@ def _self_check() -> int:
         council_arms._run_codex_json = _orig_run_codex_json5
         council_arms.COMMAND = _orig_command5
 
-    # 47. Headroom preflight 只在階梯迴圈外執行一次（design D2，tasks 5.19）
-    _preflight_calls47 = [0]
-
-    def _fake_preflight_ok(arm, cwd, result, allow_repair=True):
-        _preflight_calls47[0] += 1
-        result.phase = "READY"
-        return True
-
-    def _fake_fail_all47(prompt, cwd, result, model="", effort="", **kw):
-        result.exit = 1
-        result.raw_stdout = ""
-        result.verdict_text = ""
-
-    council_arms._preflight_arm = _fake_preflight_ok
-    council_shared.ROUTE_SSOT = "dummy-route-ssot"
-    council_arms.MODEL_LADDER = [("model-a", "high"), ("model-b", "medium"), ("model-c", "low")]
-    council_arms._run_codex_json = _fake_fail_all47
-    try:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            council_arms.COMMAND = "review"
-            run_arm("codex", "p", Path(td), enforce_recovery=True)
-            assert _preflight_calls47[0] == 1, f"5.19：preflight 應只呼叫一次（迴圈外），got {_preflight_calls47[0]}"
-    finally:
-        council_arms._preflight_arm = _orig_preflight_fn
-        council_shared.ROUTE_SSOT = _orig_route_ssot
-        council_arms.MODEL_LADDER = _orig_ladder
-        council_arms._run_codex_json = _orig_run_codex_json5
-        council_arms.COMMAND = _orig_command5
-
     # 48. 自動路由紅線：內建階梯依 tier 固定（normal＝Terra(6.1)/high → Luna/max），manifest 不得塞模型名。
     _model_name_pattern = re.compile(r"gpt-(5\.6|6(\.1)?)-(luna|terra|sol)\b|gemini-[0-9]|(?<![a-z])(?:argon|hydrogen|neon|flash|opus|sonnet)(?![a-z])", re.I)  # 用英文字母邊界：\b 遇到緊鄰的漢字會失效
     _repo_root = Path(__file__).resolve().parent.parent
@@ -2121,7 +2069,7 @@ def _self_check() -> int:
     # 2026-10-26 拆檔後，階梯與 argv 全搬到 council_arms.py：只讀入口等於什么都沒驗
     # （實測：把 gpt-5.6-sol 塞進 arms，下面那條照綠）。路由紅線要讀真正放路由的那個檔。
     _arms_text = (_repo_root / "scripts" / "council_arms.py").read_text(encoding="utf-8")
-    # design D3a 第三段：常數也可能落在共用模組（ROUTE_SSOT 那類），只掃入口＋arms 會留一個
+    # design D3a 第三段：常數也可能落在共用模組，只掃入口＋arms 會留一個
     # 沒人看的落點。council_shared.py 目前不含模型名（實測 grep 0 命中），掃它是免費的。
     _shared_text = (_repo_root / "scripts" / "council_shared.py").read_text(encoding="utf-8")
     # 模型值的權威是 sle_policy_defaults.json（council.models）；這裡只守結構不變量（備援必須是另一個模型——2026-08-06 假熔斷教訓），不複製值
@@ -2342,195 +2290,6 @@ def _self_check() -> int:
             assert len(rec_last["rungs"]) == 2, f"5.14：應進到第二級，got rungs={rec_last['rungs']}"
     finally:
         time.sleep = _orig_sleep_5_14  # type: ignore[assignment]
-        council_arms.MODEL_LADDER = _orig_ladder
-        council_arms._run_codex_json = _orig_run_codex_json5
-        council_arms.COMMAND = _orig_command5
-
-    # 5.17：add-codex-model-ladder task 5.17 — Headroom preflight/repair 覆蓋（原本零覆蓋）。
-    # `_preflight_arm`／`_repair_headroom` 已存在於模組內（見上方函式定義，非本 case 新增），
-    # 用 monkeypatch `_run_capture` 驗證（不起真 PowerShell）。fix-council-preflight-hang：
-    # 原本 patch 的是 `subprocess.run`，preflight/repair 改走 `_run_capture` 後必須跟著換
-    # 目標，否則這四格會因為「沒人呼叫 subprocess.run」而假綠、實際零覆蓋。
-    _orig_run_capture_5_17 = council_arms._run_capture
-
-    # ① ROUTE_SSOT 未設定 → main() 會把 enforce_recovery 設為 False（`bool(ROUTE_SSOT)`），
-    # run_arm 完全不碰 preflight／_run_capture，派工行為不受影響。
-    _calls_5_17a = [0]
-
-    def _counting_run_5_17a(*a, **kw):
-        _calls_5_17a[0] += 1
-        raise AssertionError("5.17①：不該呼叫 _run_capture")
-
-    def _fake_ok_5_17a(prompt, cwd, result, model="", effort="", **kw):
-        result.exit = 0
-        result.verdict_text = "未設 ROUTE_SSOT 時派工正常成功、內容長度足夠測試測試測試測試" * 2
-
-    council_arms._run_capture = _counting_run_5_17a
-    council_arms.MODEL_LADDER = []
-    council_shared.ROUTE_SSOT = ""
-    council_arms._run_codex_json = _fake_ok_5_17a
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            council_arms.COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), enforce_recovery=bool(council_shared.ROUTE_SSOT))
-            assert rc == EXIT_OK, f"5.17①：未設 ROUTE_SSOT 時派工應正常成功，got {rc}"
-            assert _calls_5_17a[0] == 0, f"5.17①：未設 ROUTE_SSOT 完全不該呼叫 _run_capture，got {_calls_5_17a[0]} 次"
-    finally:
-        council_arms._run_capture = _orig_run_capture_5_17
-        council_arms.MODEL_LADDER = _orig_ladder
-        council_arms._run_codex_json = _orig_run_codex_json5
-        council_arms.COMMAND = _orig_command5
-        council_shared.ROUTE_SSOT = _orig_route_ssot
-
-    with tempfile.TemporaryDirectory() as _route_td_5_17:
-        _fake_route_5_17 = Path(_route_td_5_17) / "route.ps1"
-        _fake_route_5_17.write_text("# fake route ssot", encoding="utf-8")
-
-        # ② 預檢回報健康 → 不再呼叫修復（只有一次 subprocess.run 呼叫、且不含 Repair）
-        _calls_5_17b: list[str] = []
-
-        def _run_5_17b(cmd, *a, **kw):
-            _calls_5_17b.append(" ".join(cmd))
-            return 0, json.dumps({"status": "ok"}), "", 4242
-
-        def _fake_ok_after_preflight_5_17(prompt, cwd, result, model="", effort="", **kw):
-            result.exit = 0
-            result.verdict_text = "健康預檢後正常派工、內容長度足夠通過長度閘門測試測試測試測試" * 2
-
-        council_arms._run_capture = _run_5_17b
-        council_shared.ROUTE_SSOT = str(_fake_route_5_17)
-        council_arms.MODEL_LADDER = []
-        council_arms._run_codex_json = _fake_ok_after_preflight_5_17
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                council_arms.COMMAND = "review"
-                rc = run_arm("codex", "p", Path(td), enforce_recovery=True)
-                assert rc == EXIT_OK, f"5.17②：健康預檢後應正常派工成功，got {rc}"
-                assert not any("Repair" in c for c in _calls_5_17b), "5.17②：健康時不應再呼叫修復"
-                assert len(_calls_5_17b) == 1, f"5.17②：只該呼叫一次 preflight probe，got {len(_calls_5_17b)}"
-        finally:
-            council_arms._run_capture = _orig_run_capture_5_17
-            council_arms.MODEL_LADDER = _orig_ladder
-            council_arms._run_codex_json = _orig_run_codex_json5
-            council_arms.COMMAND = _orig_command5
-
-        # ③ 預檢不健康且可修 → 修一次、再驗一次；重驗仍不健康 → EXIT_PAUSE，
-        # 且修復呼叫次數恰好 1 次（不可無限重試）。
-        _calls_5_17c: list[str] = []
-
-        def _run_5_17c(cmd, *a, **kw):
-            joined = " ".join(cmd)
-            _calls_5_17c.append(joined)
-            status = {"status": "ok"} if "Repair" in joined else {"status": "not_ok"}
-            return 0, json.dumps(status), "", 4243
-
-        def _fake_should_not_dispatch_5_17(prompt, cwd, result, model="", effort="", **kw):
-            raise AssertionError("5.17③：preflight 失敗不該派工")
-
-        council_arms._run_capture = _run_5_17c
-        council_shared.ROUTE_SSOT = str(_fake_route_5_17)
-        council_arms.MODEL_LADDER = []
-        council_arms._run_codex_json = _fake_should_not_dispatch_5_17
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                council_arms.COMMAND = "review"
-                rc = run_arm("codex", "p", Path(td), enforce_recovery=True)
-                assert rc == EXIT_PAUSE, f"5.17③：修復後重驗仍不健康應回 EXIT_PAUSE，got {rc}"
-                repair_calls = [c for c in _calls_5_17c if "Repair" in c]
-                assert len(repair_calls) == 1, \
-                    f"5.17③：修復呼叫次數應恰好 1 次（不可無限重試），got {len(repair_calls)}"
-        finally:
-            council_arms._run_capture = _orig_run_capture_5_17
-            council_arms.MODEL_LADDER = _orig_ladder
-            council_arms._run_codex_json = _orig_run_codex_json5
-            council_arms.COMMAND = _orig_command5
-
-    council_shared.ROUTE_SSOT = _orig_route_ssot
-
-    # ⑤ council.py 只消費 SSOT 回傳的結構化結果、不自行重新判斷 port 健康：整個模組
-    # 只有一處把探針結果轉成布林（`_preflight_arm` 內、依 `evidence.get("status")`），
-    # 沒有第二條獨立的 port-check 邏輯。用既有 `_council_text`（case 48 讀入）grep 對照。
-    # 拆檔後 `_preflight_arm`（唯一那一處）住在 council_arms.py，兩邊一起數才不會數到 0 變假紅、
-    # 也不會因為入口乾淨就放過「入口又長出第二條 port 判斷」這種回歸。council_shared.py 一起數
-    # （現況 0 命中，免費）：常數與共用工具住那邊，第二條 port 判斷也可能從那邊長出來。
-    _healthy_flag_count = len(re.findall(r"healthy\s*=",
-                                         _council_text + _arms_text + _shared_text))
-    assert _healthy_flag_count == 1, \
-        f"5.17⑤：port 健康判斷應唯一來自 SSOT 探針回傳、不該有第二處獨立判斷，got {_healthy_flag_count} 處"
-    # ④ port 被他人持有或有活躍 session：契約要求的是「MUST NOT 終止該行程」，**不是**
-    # 「不得呼叫修復」。安全保證住在 route SSOT 那一側——`Invoke-HeadroomPortRepair` 一開頭
-    # 就先取狀態，遇到 `PAUSE`（owner_marker_or_active_session）直接返回，走不到 `Stop-Process`。
-    # council.py 這側只負責委派並消費結果，這正是同組 Requirement「判定與修復都委派給 SSOT」
-    # 要的分工；若改成 Python 自己先判斷「這種不健康不要修」，反而是把 SSOT 的判斷邏輯複製一份。
-    # 因此本格驗兩件事：委派後拿到 PAUSE 就收手回 EXIT_PAUSE、且 council.py 自己沒有發出
-    # 任何 SSOT 兩個進入點以外的命令（沒有自行終止行程的路徑）。
-    _calls_5_17d: list[list[str]] = []
-
-    def _run_5_17d(cmd, *a, **kw):
-        _calls_5_17d.append(list(cmd))
-        # 探針與修復都回報 PAUSE：port 被非預期行程持有／有活躍 session。
-        return 0, json.dumps({"status": "PAUSE", "reason": "owner_marker_or_active_session"}), "", 4244
-
-    def _fake_no_dispatch_5_17d(prompt, cwd, result, model="", effort="", **kw):
-        raise AssertionError("5.17④：preflight 判定 PAUSE 時不該派工")
-
-    council_arms._run_capture = _run_5_17d
-    council_shared.ROUTE_SSOT = str(_fake_route_5_17)
-    council_arms.MODEL_LADDER = []
-    council_arms._run_codex_json = _fake_no_dispatch_5_17d
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            council_arms.COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), enforce_recovery=True)
-            assert rc == EXIT_PAUSE, f"5.17④：port 被佔用時應回 EXIT_PAUSE，got {rc}"
-            joined = [" ".join(c) for c in _calls_5_17d]
-            assert all(
-                ("Get-HeadroomPortStatus" in c) or ("Invoke-HeadroomPortRepair" in c)
-                for c in joined
-            ), f"5.17④：council.py 只該呼叫 SSOT 的兩個進入點，got {joined}"
-            assert not any(
-                tok in c for c in joined for tok in ("Stop-Process", "taskkill", "kill")
-            ), f"5.17④：council.py 自身 MUST NOT 發出終止行程的命令，got {joined}"
-    finally:
-        council_arms._run_capture = _orig_run_capture_5_17
-        council_shared.ROUTE_SSOT = _orig_route_ssot
-        council_arms.MODEL_LADDER = _orig_ladder
-        council_arms._run_codex_json = _orig_run_codex_json5
-        council_arms.COMMAND = _orig_command5
-
-    # 5.17⑤：refactor-python-side task 7.3 — 「route SSOT 設了但值不可用」這條分支以前零覆蓋。
-    # 主 spec 舊 Scenario 把它算進「未設定＝不執行預檢」，程式卻走預檢失敗回 exit 8；兩邊只能
-    # 有一個對，本案例把**程式這邊**的行為固化（spec 已照此改寫）。四件事一起斷言：exit code、
-    # 有沒有派工、log 裡的 reason、以及「設了但壞掉」≠「完全沒設」（後者由 5.17② 覆蓋）。
-    # 只靠讀程式確認不視為已覆蓋——該分支此前正是「讀起來對、其實沒人驗過」的那種。
-    calls_5_17e = []
-
-    def _fake_should_not_dispatch_5_17e(prompt, cwd, result, model="", effort="", **kw):
-        # 不 raise：讓它成功派工並留下足供長度閘門的內容。原因：raise 會被 dispatcher 收成
-        # phase=PAUSE、exit 8，把「有派工」這個事實蓋掉，紅的時候看不出是哪一個政策被改壞。
-        calls_5_17e.append(prompt)
-        result.exit = 0
-        result.verdict_text = "不該走到這裡；走到代表 route SSOT 壞掉卻被當成沒設定" * 3
-
-    council_shared.ROUTE_SSOT = "relative/nope-does-not-exist.json"  # 非空、但不是存在的絕對路徑
-    council_arms.MODEL_LADDER = []
-    council_arms._run_codex_json = _fake_should_not_dispatch_5_17e
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            council_arms.COMMAND = "review"
-            rc = run_arm("codex", "p", Path(td), enforce_recovery=bool(council_shared.ROUTE_SSOT))
-            # 斷言順序：先查「有沒有派工」——政策被翻成「壞值視同未設定」時要紅在這條，而不是
-            # 紅在後面讀 log 的條目（mutate_74 第一輪實測：三條突變全紅在 reason 那條，
-            # 前面的斷言等於沒驗）。
-            assert not calls_5_17e, \
-                f"5.17⑤：route SSOT 值不可用時不該派工（把它當成未設定是錯的），實測派工 {len(calls_5_17e)} 次"
-            assert rc == EXIT_PAUSE, f"5.17⑤：route SSOT 值不可用應回 EXIT_PAUSE，got {rc}"
-            log_path_5_17e = Path(td) / ".rsx" / "run" / "council" / "log.codex.jsonl"
-            log_text_5_17e = log_path_5_17e.read_text(encoding="utf-8") if log_path_5_17e.exists() else ""
-            assert "route_ssot_missing_or_invalid" in log_text_5_17e, \
-                f"5.17⑤：log 應記下 reason=route_ssot_missing_or_invalid，got {log_text_5_17e[-400:]!r}"
-    finally:
-        council_shared.ROUTE_SSOT = _orig_route_ssot
         council_arms.MODEL_LADDER = _orig_ladder
         council_arms._run_codex_json = _orig_run_codex_json5
         council_arms.COMMAND = _orig_command5
@@ -2839,20 +2598,18 @@ def _self_check() -> int:
             council_arms.MODEL_LADDER = _orig_ladder_lifecycle
 
     # 66-78. harden-council-arm-binary-resolution + nested council guard。
-    _orig_resolver_66 = council_arms._resolve_trusted_binary
+    # 66：shim 已移除；claude 走過濾後的 PATH（~/.local/bin/claude），codex 先認 npm 原生 exe、否則 PATH。
     _orig_which_66 = shutil.which
-    _orig_is_file_66 = Path.is_file
-    Path.is_file = lambda _self: True
-    shutil.which = lambda *_args, **_kwargs: (_ for _ in ()).throw(
-        AssertionError("66：已知候選命中時不應掃描 PATH")
-    )
+    shutil.which = lambda name, path=None: f"C:/real/{name}.exe"
     try:
-        candidate_66 = council_arms._known_binary_candidates("codex")[0]
-        assert council_arms._resolve_trusted_binary("codex") == str(candidate_66), "66：應直接命中已知 shim"
+        assert council_arms._resolve_trusted_binary("claude", r"C:\safe") == "C:/real/claude.exe", "66：claude 應由 PATH 解析"
+        _orig_cand_66 = council_arms._known_binary_candidates
+        council_arms._known_binary_candidates = lambda _n: []
+        assert council_arms._resolve_trusted_binary("codex", r"C:\safe") == "C:/real/codex.exe", "66：codex 無原生候選時由 PATH 解析"
+        council_arms._known_binary_candidates = _orig_cand_66
+        assert council_arms._resolve_trusted_binary("claude", r"C:\safe") == "C:/real/claude.exe", "66：claude 應由 PATH 解析"
     finally:
-        Path.is_file = _orig_is_file_66
         shutil.which = _orig_which_66
-        council_arms._resolve_trusted_binary = _orig_resolver_66
 
     _orig_os_name_67 = os.name
     _orig_pathsep_67 = os.pathsep
@@ -2906,63 +2663,6 @@ def _self_check() -> int:
         shutil.which = _orig_which_69
         os.name = _orig_os_name_69
         os.pathsep = _orig_pathsep_69
-
-    _orig_resolver_70 = council_arms._resolve_trusted_binary
-    council_arms._resolve_trusted_binary = lambda name, env_path=None: "FAKE_PWSH" if name == "pwsh" else _orig_resolver_70(name, env_path)
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            route_70 = Path(td) / "route.ps1"
-            route_70.write_text("# test", encoding="utf-8")
-            assert _route_command(route_70, "Get-HeadroomPortStatus", 18787)[0] == "FAKE_PWSH", "70：route 應使用 resolver"
-    finally:
-        council_arms._resolve_trusted_binary = _orig_resolver_70
-    _orig_resolver_70b = council_arms._resolve_trusted_binary
-    # fix-council-preflight-hang：spawn-guard 的 patch 目標跟著 preflight 換成 `_run_capture`，
-    # 否則這道保護會靜默失效（preflight 已不再直接呼叫 `subprocess.run`）。
-    _orig_run_capture_70 = council_arms._run_capture
-    council_arms._resolve_trusted_binary = lambda name, env_path=None: None if name == "pwsh" else _orig_resolver_70b(name, env_path)
-    council_arms._run_capture = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("70：pwsh 缺失時不應 spawn"))
-    _orig_route_ssot_70 = council_shared.ROUTE_SSOT
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            route_70 = Path(td) / "route.ps1"
-            route_70.write_text("# test", encoding="utf-8")
-            council_shared.ROUTE_SSOT = str(route_70)
-            r_70 = _ArmResult()
-            assert not council_arms._preflight_arm("codex", Path(td), r_70) and r_70.phase == "PAUSE", "70：pwsh 缺失應 PAUSE"
-            assert r_70.recovery.get("reason") == "pwsh_not_found", "70：應記錄 pwsh_not_found"
-    finally:
-        council_shared.ROUTE_SSOT = _orig_route_ssot_70
-        council_arms._run_capture = _orig_run_capture_70
-        council_arms._resolve_trusted_binary = _orig_resolver_70b
-
-    # 70a：2026-10-13 — 修復逾時（pwsh 被砍）但 proxy 已起來，複檢健康就放行；仍不健康則 PAUSE，
-    # 且 stderr 訊息要點名失敗步驟與下一步指令。
-    _orig_resolver_70a, _orig_run_capture_70a, _orig_route_ssot_70a = council_arms._resolve_trusted_binary, council_arms._run_capture, council_shared.ROUTE_SSOT
-    council_arms._resolve_trusted_binary = lambda name, env_path=None: "FAKE_PWSH" if name == "pwsh" else _orig_resolver_70a(name, env_path)
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            route_70a = Path(td) / "route.ps1"
-            route_70a.write_text("# test", encoding="utf-8")
-            council_shared.ROUTE_SSOT = str(route_70a)
-            for recheck_ok in (True, False):
-                probes = iter(['{"status":"repairable","listener":false}',
-                               '{"status":"ok"}' if recheck_ok else '{"status":"repairable","listener":false}'])
-
-                def _fake_cap_70a(command, *_a, **_k):
-                    if "Invoke-HeadroomPortRepair" in command[-1]:
-                        raise subprocess.TimeoutExpired(command, 90)
-                    return 0, next(probes), "", 1
-                council_arms._run_capture = _fake_cap_70a
-                r_70a = _ArmResult()
-                got = council_arms._preflight_arm("codex", Path(td), r_70a)
-                assert got is recheck_ok, f"70a：recheck_ok={recheck_ok} 應回 {recheck_ok}"
-                if not recheck_ok:
-                    assert r_70a.phase == "PAUSE", "70a：複檢仍壞應 PAUSE"
-                    msg = _preflight_pause_message("codex", r_70a.recovery)
-                    assert "失敗步驟=repair" in msg and "TimeoutExpired" in msg and "Invoke-HeadroomPortRepair -Port 18788" in msg, msg
-    finally:
-        council_shared.ROUTE_SSOT, council_arms._run_capture, council_arms._resolve_trusted_binary = _orig_route_ssot_70a, _orig_run_capture_70a, _orig_resolver_70a
 
     # 70b：fix-council-preflight-hang — `_run_capture` 的核心保證。
     #
@@ -3454,12 +3154,12 @@ def _self_check() -> int:
     baseline_path_76 = os.environ.get("PATH", "")
     Path.home = staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("home unavailable")))
     try:
-        assert _codex_env()["PATH"] == baseline_path_76 and council_arms._claude_env()["PATH"] == baseline_path_76, "76：home 失敗不得注入 shim PATH"
+        assert _codex_env()["PATH"] == baseline_path_76 and council_arms._claude_env()["PATH"] == baseline_path_76, "76：home 失敗不得改動 PATH"
         assert os.environ.get(COUNCIL_NESTED_ENV) != "1", "77：parent env 不得被 builder 改寫"
     finally:
         Path.home = _orig_home_76
 
-    # 78：真實子程序 fixture；guard 必須早於 parser、prompt、Headroom、binary 與 self-check。
+    # 78：真實子程序 fixture；guard 必須早於 parser、prompt、binary 與 self-check。
     with tempfile.TemporaryDirectory() as td:
         for args_78 in (
             ["--help"],
@@ -3496,12 +3196,11 @@ def _self_check() -> int:
         "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text, 'usage': {}}), flush=True)\n"
     )
     _arm_plan: dict[str, tuple[str, str]] = {}
-    _saved_79 = (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
+    _saved_79 = (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_arms.MODEL_LADDER,
                  council_arms.CLI_MODEL_CODEX, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv)
     council_arms.IDLE_TIMEOUT_S = 0.8      # 自檢用短閒置門檻（正式預設 600s）；各情境的時長／斷言下限都相對它設定
     council_arms.EARLY_FAIL_S = 0          # 隔離早夭，只驗閒置看門狗
     council_arms.COMMAND = "review"
-    council_shared.ROUTE_SSOT = ""           # 不跑真的 Headroom preflight
     council_arms.HEALTH_PROBE_CMD = ""     # 不跑真的健康探針
     council_arms.CLI_MODEL_CODEX = ""
     council_arms._resolve_trusted_binary = lambda name, env_path=None: sys.executable
@@ -3625,7 +3324,7 @@ def _self_check() -> int:
                 time.sleep(0.1)
             assert not _pid_alive(int(_rec["recovery"]["root_pid"])), "83：閒置中止後 claude root 不得存活"
     finally:
-        (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_shared.ROUTE_SSOT, council_arms.MODEL_LADDER,
+        (council_arms.IDLE_TIMEOUT_S, council_arms.EARLY_FAIL_S, council_arms.MIN_VERDICT_CHARS, council_arms.COMMAND, council_arms.MODEL_LADDER,
          council_arms.CLI_MODEL_CODEX, council_arms.HEALTH_PROBE_CMD, council_arms._resolve_trusted_binary, council_arms._codex_argv, council_arms._claude_argv, sys.argv) = _saved_79
 
     # 91-96（prompt SCAN_ROOTS regex 解析）已隨解析器整段刪除；取代它們的是下方的 --scan-root 測試（#106）。
@@ -4623,7 +4322,6 @@ def main() -> int:
     ap.add_argument("--policy-run-id", default=None, help="用該輪鎖定的政策（sle_policy.py lock）載入模型表；council.py 啟動前就已讀取，這裡只是讓 argparse 認得")
     ap.add_argument("--round", type=int, default=None, help="該 change 的審查輪次（寫進 log）")
     ap.add_argument("--quota", action="store_true", help="印出各臂剩餘額度與建議（JSON，唯讀、不花額度）後結束")
-    ap.add_argument("--route-ssot", default=None, help="Headroom route SSOT absolute path")
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("--live-arm", action="store_true",
                     help="真呼一次 claude 臂探針（**會花錢**，費用依模型與使用量而變，扣訂閱附的 Platform API 促銷額度）："
@@ -4727,8 +4425,6 @@ def main() -> int:
         a.prompt_limit = 0 if a.prompt_limit is None else a.prompt_limit
         a.min_chars = 0 if a.min_chars is None else a.min_chars
         a.early_fail_s = 0 if a.early_fail_s is None else a.early_fail_s
-    if a.route_ssot is not None:
-        council_shared.ROUTE_SSOT = a.route_ssot
     if a.early_fail_s is not None:
         council_arms.EARLY_FAIL_S = a.early_fail_s
     council_arms.MIN_VERDICT_CHARS = (a.min_chars if a.min_chars is not None else
@@ -4794,7 +4490,7 @@ def main() -> int:
     council_arms.DISPATCH["gate"] = {**_gate, **_observed}
     council_arms.DISPATCH["admitted"] = admitted
     try:
-        return run_arm(a.arm, prompt, cwd, enforce_recovery=bool(council_shared.ROUTE_SSOT))
+        return run_arm(a.arm, prompt, cwd)
     finally:
         council_arms.DISPATCH.pop("gate", None)
         council_arms.DISPATCH.pop("admitted", None)

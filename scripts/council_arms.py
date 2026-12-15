@@ -3,7 +3,7 @@
 r"""council.py 的三臂外層殼——從 council.py 搬出（系統性重構 0.8.85）。
 
 codex / gemini(agy) / claude 三條臂各自的 argv、env、執行與輸出解析，以及三臂共用的
-派工骨架（`run_arm`／`_run_one`／`_run_rung`／`_route_command`：階梯換級、重試、超時、
+派工骨架（`run_arm`／`_run_one`／`_run_rung`／階梯換級、重試、超時、
 可信執行檔解析）。骨架與被 self-check 換掉的那 7 個 runner **必須同住本檔**：
 偽裝品綁的是定義所在模組，呼叫端若住在別檔 fake 就打不到，self-check 會綠著測真派工
 （design D2a、F-031）。共用常數與協作者經 `council_shared` 取用，本檔不準
@@ -96,7 +96,6 @@ EARLY_FAIL_S = _safe_env_int("SLE_EARLY_FAIL_S", 60)
 RATE_LIMIT_RETRY_S = _safe_env_int("SLE_RATE_LIMIT_RETRY_S", 30)
 
 
-HEADROOM_PREFLIGHT_TIMEOUT_S = 30
 
 
 COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
@@ -601,11 +600,6 @@ def _codex_env() -> dict[str, str]:
     for key in list(env):
         if key.startswith("ANTHROPIC_") or key in RETIRED_MODEL_ENV:
             env.pop(key, None)
-    home = _safe_home()
-    if home is not None:
-        shim_dir = Path(home) / ".local" / "shims"
-        env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
-    env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
     env[COUNCIL_NESTED_ENV] = "1"
     return env
 
@@ -654,34 +648,10 @@ def _codex_argv(exe: str, model: str = "", effort: str = "") -> list[str]:
             "--config",
             f"model_reasoning_effort={json.dumps(use_effort)}",
         ]
-    else:
-        # 2026-08-08 實測（D:\Dbug §30）：`~/.local/shims/codex.exe` 注入 Headroom base_url
-        # override 時，若我方 argv 完全不含任一 -c/--config 旗標（含只有 --model、沒有
-        # --config 的情況），會漏注 `model_providers.custom.name`，codex 以
-        # 「provider name must not be empty」exit=1 崩潰。任一 --config（甚至與 provider
-        # 無關）即可讓 shim 正確注入兩者。用本機已是全域基準值的 approval_policy 當無害錨點
-        # ——不改變實際行為，純粹避開 shim 的插入 bug。MUST NOT 拿掉，也 MUST NOT 改回
-        # 「兩者皆無不傳 --config」。
-        argv += ["--config", 'approval_policy="never"']
     if _is_readonly_command():
         argv += ["--sandbox", "read-only"]
     argv += ["--json", "--skip-git-repo-check", "-"]
     return _note_isolation("codex", argv)
-
-
-def _claude_arm_path(env: dict[str, str]) -> str:
-    """claude 臂要用的 PATH。api-key 模式把 shim 目錄摘掉——理由**不是**「不摘 key 就不吃效」：
-    實測 2026-10-25 shim 留在 PATH 時 key 照樣吃效（假鑰被官方退回、真鑰成功 $0.0062，走
-    shim→18787→官方）。摘它是為了不讓臂的成敗依賴 Headroom proxy 活不活——proxy 沒起來時 shim
-    直接 exit 1，那次審查就在測 proxy 而不是測審查。未設 key 時 PATH 原樣。"""
-    path = env.get("PATH") or ""
-    if not _claude_arm_api_key():
-        return path
-    home = _safe_home()
-    if home is None:
-        return path
-    shim = str(Path(home) / ".local" / "shims").lower()
-    return os.pathsep.join(p for p in path.split(os.pathsep) if p and p.lower() != shim)
 
 
 CLAUDE_ARM_HOST_ENV = (  # 桌面 app（Code tab）的 session 會把這組變數傳給被 spawn 的 claude，
@@ -693,12 +663,12 @@ CLAUDE_ARM_HOST_ENV = (  # 桌面 app（Code tab）的 session 會把這組變�
 def _claude_env() -> dict[str, str]:
     """claude 審查臂 env（add-claude-arm、ADR-22）。剝**全** ANTHROPIC_* 對稱 _codex_env——
     BASE_URL 防路由回 driver 後端=又自審、AUTH_TOKEN/API_KEY 防殘留 proxy token 依 SDK 認證
-    優先序覆蓋 OAuth 打官方得 401；claude 臂純依 shim/headroom Claude profile 或 ~/.claude.json OAuth。
+    優先序覆蓋 OAuth 打官方得 401；claude 臂純依 ~/.claude.json OAuth。
     例外：設了 `SLE_CLAUDE_ARM_API_KEY`（env 或 User 層註冊表，見 `_claude_arm_api_key`）時改用該 key
     直打官方，計費落在訂閱附的 Claude Platform API 額度（非另行儲值）——實測 2026-10-25 於桌面 app 內 spawn：
     $100 促銷額度 100.00→99.56、
     `total_cost_usd` 0.4315，官方 FAQ「桌面 app 發起的也算 Claude Code 用量、even with `-p` 吃不到額度」
-    在帶 key 時不成立。此時不置頂 shim、不設 required mode——那條路根本沒有 Headroom 可繞。"""
+    在帶 key 時不成立。"""
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("ANTHROPIC_") or key in RETIRED_MODEL_ENV:
@@ -712,26 +682,20 @@ def _claude_env() -> dict[str, str]:
     if api_key:
         env["ANTHROPIC_API_KEY"] = api_key
         env[COUNCIL_NESTED_ENV] = "1"
-        return env
-    home = _safe_home()
-    if home is not None:
-        shim_dir = Path(home) / ".local" / "shims"
-        env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
-    env["AGENT_CLI_HEADROOM_REQUIRED"] = "1"
     env[COUNCIL_NESTED_ENV] = "1"
     return env
 
 
 def _known_binary_candidates(name: str) -> list[Path]:
     """Return known local install candidates before any PATH scan."""
-    if name in ("codex", "claude"):
-        if name == "claude" and _claude_arm_api_key():
-            return []  # api-key 模式不要 shim 當候選：摘 shim 的真正理由見 `_claude_arm_path` docstring（不是「不摘 key 就不吃效」）。讓它落回 PATH 上的真 CLI。
-        home = _safe_home()
-        if home is None:
+    if name == "codex":
+        # npm 版 codex.cmd 會多包 cmd.exe→node 兩層，idle kill 只殺得到最外層而漏掉真 codex；直接指原生 exe。
+        # shortcut: 只認 npm 全域安裝；找不到就落回 PATH（codex.cmd），改裝法時再加候選。
+        appdata = _usable_base_dir(os.environ.get("APPDATA")) if os.name == "nt" else None
+        if appdata is None:
             return []
-        suffix = ".exe" if os.name == "nt" else ""
-        return [Path(home) / ".local" / "shims" / f"{name}{suffix}"]
+        pkg = Path(appdata) / "npm" / "node_modules" / "@openai" / "codex"
+        return sorted(pkg.glob("node_modules/@openai/codex-*/vendor/*/bin/codex.exe"))
     if name == "agy":
         if os.name != "nt":
             return []
@@ -742,11 +706,6 @@ def _known_binary_candidates(name: str) -> list[Path]:
                 return []
             local_appdata = str(Path(home) / "AppData" / "Local")
         return [Path(local_appdata) / "agy" / "bin" / "agy.exe"]
-    if name == "pwsh":
-        if os.name != "nt":
-            return []
-        program_files = _usable_base_dir(os.environ.get("ProgramFiles")) or r"C:\Program Files"
-        return [Path(program_files) / "PowerShell" / "7" / "pwsh.exe"]
     return []
 
 
@@ -812,7 +771,7 @@ def _claude_result(stdout: str) -> dict:
         if not isinstance(obj, dict):
             continue
         if "result" not in obj and "is_error" not in obj:
-            continue  # 只認 claude result envelope（防尾部非-envelope JSON 行如 shim 洩漏被劫、gemini C-1）
+            continue  # 只認 claude result envelope（防尾部非-envelope JSON 行被劫、gemini C-1）
         return obj
     return {"is_error": True}
 
@@ -858,7 +817,7 @@ class _ClaudeProcessLease:
 
     Windows uses a Job Object with KILL_ON_JOB_CLOSE; POSIX uses a fresh
     process group.  The lease is deliberately Claude-only so existing Codex
-    and Headroom ownership rules remain unchanged.
+    ownership rules remain unchanged.
     """
 
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -1132,34 +1091,6 @@ def _has_known_failure_marker(result: "_ArmResult") -> bool:
     )
 
 
-def _route_ssot_path() -> Path | None:
-    if not council_shared.ROUTE_SSOT:
-        return None
-    path = Path(council_shared.ROUTE_SSOT).expanduser()
-    if not path.is_absolute() or not path.is_file():
-        return None
-    return path.resolve()
-
-
-def _headroom_port(arm: str) -> int:
-    return {"claude": 18787, "codex": 18788}.get(arm, 0)
-
-
-def _arm_uses_headroom(arm: str) -> bool:
-    if arm == "claude" and _claude_arm_api_key():
-        return False  # api-key 模式直打官方，18787 那條 Headroom 路由與它無關，探針/修復一律跳過
-    return _headroom_port(arm) > 0
-
-
-def _route_command(route: Path, function_name: str, port: int) -> list[str] | None:
-    pwsh = _resolve_trusted_binary("pwsh")
-    if pwsh is None:
-        return None
-    source = str(route).replace("'", "''")
-    command = f"& {{ . '{source}'; {function_name} -Port {port} | ConvertTo-Json -Compress }}"
-    return [pwsh, "-NoProfile", "-NonInteractive", "-Command", command]
-
-
 _CAPTURE_DIR_NAME = "sle-council-capture"
 
 
@@ -1178,7 +1109,7 @@ def _run_capture(command, timeout: float, cwd: Path | None = None,
     **為什麼不能用 `subprocess.run`**（fix-council-preflight-hang，2026-09-01）：
     `run()` 逾時後會跑一次**沒有 timeout 參數**的 `communicate()`（CPython 3.11
     `subprocess.py:548-560`）。Windows 上若子程序留下繼承同一組 stdout/stderr pipe
-    handle 的常駐孫程序（Headroom repair 的 `Start-Process -Redirect*` 正是如此），
+    handle 的常駐孫程序（例如以 `Start-Process -Redirect*` 啟動的常駐程序），
     pipe 永遠等不到 EOF，那次 `communicate()` 無限阻塞——實測 codex 臂因此卡 20.9 小時，
     `SLE_IDLE_TIMEOUT_S` / `SLE_<ARM>_TIMEOUT_S` 都沒開火（它們掛在模型啟動之後的
     監看迴圈，preflight 卡住時迴圈根本還沒開始）。A/B：pipe 版 `timeout=3` 拖過 100s
@@ -1259,146 +1190,6 @@ def _preflight_watchdog(cwd: Path, arm: str, limit_s: float, phase: str = "prefl
         yield
     finally:
         done.set()
-
-
-def _repair_headroom(arm: str, cwd: Path, result: _ArmResult) -> bool:
-    """Repair one marked Headroom port through the tracked PowerShell SSOT."""
-    route = _route_ssot_path()
-    port = _headroom_port(arm)
-    if route is None or not port:
-        result.phase = "PAUSE"
-        result.recovery = {"action": "repair", "status": "PAUSE", "reason": "route_ssot_missing_or_invalid", "arm": arm, "port": port}
-        return False
-    result.phase = "REPAIR"
-    command = _route_command(route, "Invoke-HeadroomPortRepair", port)
-    if command is None:
-        result.phase = "PAUSE"
-        result.recovery = {"action": "repair", "status": "PAUSE", "reason": "pwsh_not_found", "arm": arm, "port": port}
-        return False
-    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-               "status": "repair_start", "port": port})
-    started = time.time()
-    try:
-        # 90s：pwsh 啟動＋探針約 8s、proxy 冷啟動實測約 25s（route 端等健康上限 60s）、複檢約 5s。
-        # 舊值 30s 在 2026-10-13 差 0.7s 誤判失敗。
-        with _preflight_watchdog(cwd, arm, 120, phase="repair"):  # 90s 本層 timeout + 30s 收尾緩衝
-            rc, out, err, pid = _run_capture(command, 90, cwd=cwd, encoding="utf-8", errors="strict")
-    except Exception as exc:  # noqa: BLE001
-        result.phase = "PAUSE"
-        result.recovery = {"action": "repair", "status": "PAUSE", "reason": type(exc).__name__, "arm": arm, "port": port}
-        _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-                   "status": "repair_failed", "port": port, "reason": type(exc).__name__,
-                   "elapsed_s": round(time.time() - started, 2)})
-        return False
-    evidence = (out or err or "").strip()[:2000]
-    ok = rc == 0
-    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-               "status": "repair_done", "port": port, "child_pid": pid, "exit": rc,
-               "elapsed_s": round(time.time() - started, 2)})
-    result.recovery = {
-        "action": "repair",
-        "status": "ok" if ok else "PAUSE",
-        "arm": arm,
-        "port": port,
-        "route_ssot": str(route),
-        "exit": rc,
-        "child_pid": pid,
-        "evidence": evidence,
-    }
-    if not ok:
-        result.phase = "PAUSE"
-    return ok
-
-
-def _preflight_arm(arm: str, cwd: Path, result: _ArmResult, allow_repair: bool = True) -> bool:
-    """Require an explicit route source; repair only when its probe reports failure."""
-    port = _headroom_port(arm)
-    route = _route_ssot_path()
-    if not port or route is None:
-        result.phase = "PAUSE"
-        result.recovery = {"action": "preflight", "status": "PAUSE", "reason": "route_ssot_missing_or_invalid", "arm": arm, "port": port}
-        return False
-    command = _route_command(route, "Get-HeadroomPortStatus", port)
-    if command is None:
-        result.phase = "PAUSE"
-        result.recovery = {"action": "preflight", "status": "PAUSE", "reason": "pwsh_not_found", "arm": arm, "port": port}
-        return False
-    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-               "status": "preflight_start", "port": port, "allow_repair": allow_repair})
-    started = time.time()
-    with _preflight_watchdog(cwd, arm, HEADROOM_PREFLIGHT_TIMEOUT_S + 30):
-        try:
-            rc, out, _err, pid = _run_capture(
-                command, HEADROOM_PREFLIGHT_TIMEOUT_S, cwd=cwd,
-                encoding="utf-8", errors="strict",
-            )
-        except Exception as exc:  # noqa: BLE001
-            # 首次唯讀查詢逾時時尚未派送。修復後複檢失敗仍要硬停。
-            unavailable = allow_repair and isinstance(exc, subprocess.TimeoutExpired)
-            result.phase = "PRE_FLIGHT" if unavailable else "PAUSE"
-            result.recovery = {"action": "preflight", "status": "unavailable" if unavailable else "PAUSE",
-                               "reason": type(exc).__name__, "arm": arm, "port": port}
-            _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-                       "status": "preflight_failed", "port": port, "reason": type(exc).__name__,
-                       "elapsed_s": round(time.time() - started, 2)})
-            return False
-    try:
-        evidence = json.loads((out or "").strip() or "{}")
-    except json.JSONDecodeError:
-        evidence = {"status": "PAUSE", "reason": "invalid_probe_output"}
-    healthy = rc == 0 and evidence.get("status") == "ok"
-    _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-               "status": "preflight_done", "port": port, "child_pid": pid, "exit": rc,
-               "healthy": healthy, "evidence": evidence, "elapsed_s": round(time.time() - started, 2)})
-    result.recovery = {
-        "action": "preflight",
-        "arm": arm,
-        "port": port,
-        "route_ssot": str(route),
-        "child_pid": pid,
-        "evidence": evidence,
-    }
-    if healthy:
-        result.phase = "READY"
-        return True
-    if not allow_repair:
-        result.phase = "PAUSE"
-        return False
-    # 修復「失敗」也要複檢：2026-10-13 修復在逾時前 0.7s 已把 proxy 拉起（marker 已寫），
-    # 卻因 pwsh 被砍判 PAUSE。複檢只在 proxy 真的健康（health 200＋marker＋owner 是 headroom）才放行，
-    # required mode 仍 fail-loud。
-    before = result.recovery
-    _repair_headroom(arm, cwd, result)
-    repair = result.recovery
-    result.phase = "RECHECK"
-    if _preflight_arm(arm, cwd, result, allow_repair=False):
-        return True
-    result.recovery = {**result.recovery, "before": before.get("evidence"), "repair": repair}
-    return False
-
-
-def _preflight_pause_message(arm: str, rec: dict | None) -> str:
-    """exit 8 的 stderr：哪一步失敗、證據、下一步指令（給接手的 agent 照做）。"""
-    rec = rec or {}
-    port = rec.get("port") or _headroom_port(arm)
-    repair = rec.get("repair") or {}
-    evidence = rec.get("evidence")
-    try:  # repair 的 evidence 是 route 端 Invoke-HeadroomPortRepair 回的 JSON 字串，reason 在裡面
-        repair_reason = json.loads(repair.get("evidence") or "{}").get("reason")
-    except (json.JSONDecodeError, AttributeError):
-        repair_reason = None
-    reason = (rec.get("reason") or repair.get("reason") or repair_reason
-              or (evidence or {}).get("status", "unknown"))
-    step = "repair" if repair else rec.get("action", "preflight")
-    route = rec.get("route_ssot") or council_shared.ROUTE_SSOT or "<SLE_HEADROOM_ROUTE_SSOT>"
-    detail = json.dumps({"before": rec.get("before"), "repair": repair.get("evidence") or repair.get("reason"),
-                         "recheck": evidence}, ensure_ascii=False)[:600]
-    return (f"[ARM-UNAVAILABLE: {arm}] Headroom {port} 自動修復＋複檢後仍不健康（失敗步驟={step}，原因={reason}）\n"
-            f"  證據：{detail}\n"
-            f"  下一步：pwsh -NoProfile -Command \". '{route}'; Invoke-HeadroomPortRepair -Port {port} | ConvertTo-Json -Depth 4\"\n"
-            f"    回 status=ok 後核對原派發狀態。僅在確認未送出、原鎖與當前政策均允許且預算足夠時才可續送，狀態未知不重送。\n"
-            f"    回 PAUSE 且 reason=owner_marker_or_active_session → port 被非 headroom 程序"
-            f"或進行中的 cc/gg session 佔用，先確認佔用者，不要強殺、不要換臂。")
 
 
 def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: float,
@@ -1572,8 +1363,8 @@ def _run_codex_json(
                     state["token_usage"] = usage
             elif t == "turn.failed":
                 # codex 官方行為：失敗時發 turn.failed 取代 turn.completed，verdict_texts
-                # 留空但 proc 仍乾淨 rc=0——不收這個信號會被分類鏈誤判成功（今天實測案例：
-                # Headroom 路由 provider 熔斷，codex 收到 turn.failed，council.py 舊版完全無視）。
+                # 留空但 proc 仍乾淨 rc=0——不收這個信號會被分類鏈誤判成功（實測案例：
+                # 路由 provider 熔斷，codex 收到 turn.failed，council.py 舊版完全無視）。
                 result.turn_failed = True
                 err = evt.get("error")
                 msg = err.get("message") if isinstance(err, dict) else None
@@ -2270,9 +2061,8 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     `IDLE_TIMEOUT_S` 才中止（exit 7）。不套 60s 早夭（沿用既有決定）。owned process lease
     保證中止或正常結束時都連子孫一起收回，收不回就 PAUSE。"""
     claude_env = _claude_env()
-    claude_env["PATH"] = _claude_arm_path(claude_env)
     _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude", "status": "billing_mode",
-               "billing": "api_key" if _claude_arm_api_key() else "shim_oauth"})
+               "billing": "api_key" if _claude_arm_api_key() else "subscription_oauth"})
     claude_bin = _resolve_trusted_binary("claude", claude_env.get("PATH"))
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
@@ -2525,7 +2315,7 @@ def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
         # 不換——業界共識不把輸出品質納入 fallback。
         return not result.verdict_text.strip()
     if exit_code == EXIT_PAUSE:
-        # phase == "PAUSE"：授權拒絕、Headroom 預檢（首次唯讀逾時回 3 除外）／修復或 dispatcher 自身例外判定的
+        # phase == "PAUSE"：授權拒絕或 dispatcher 自身例外判定的
         # 「換模型也沒用」，不換級。phase != "PAUSE"：in-flight 未分類失敗的 fallback，換級。
         return result.phase != "PAUSE"
     return False
@@ -2745,35 +2535,12 @@ def model_family(arm: str, model: str) -> str:
     return {"codex": "openai", "claude": "claude"}.get(arm, "unknown")
 
 
-def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) -> int:
-    """design D2：Headroom preflight（迴圈外、只跑一次）→ 解析階梯 → 迴圈呼叫
+def run_arm(arm: str, prompt: str, cwd: Path) -> int:
+    """解析階梯 → 迴圈呼叫
     `_run_rung` → 依 exit_code 決定續下一級或結束 → 收尾（健康探針、log）。codex 依失敗
     類別換級；gemini 只在額度牆換級（見 `_gemini_expand`）；claude 與 pin 生效時只跑一級。"""
     ts = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
-
-    if enforce_recovery and _arm_uses_headroom(arm):
-        preflight_result = _ArmResult()
-        if not _preflight_arm(arm, cwd, preflight_result):
-            elapsed_s = time.monotonic() - t0
-            unavailable = preflight_result.recovery.get("status") == "unavailable"
-            code = EXIT_UNAVAILABLE if unavailable else EXIT_PAUSE
-            rec = {
-                "ts": ts, "arm": arm, "status": "unavailable" if unavailable else "pause",
-                "exit": code, "elapsed_s": round(elapsed_s, 1),
-                "chars": 0, "retry_count": 0, "stderr_head": "", "trace_path": "",
-                "token_usage": None, "report60s_chars": None, "unknown_event_lines": 0,
-                "turn_failed_reason": "", "health_probe": "",
-                "tool_error_count": 0, "tool_errors": [],
-                "phase": preflight_result.phase, "recovery": preflight_result.recovery,
-                "rungs": [],
-            }
-            _log(cwd, rec)
-            if unavailable:
-                print(f"[ARM-UNAVAILABLE: {arm}] Headroom 首次健康查詢逾時，未送至模型。", file=sys.stderr)
-            else:
-                print(_preflight_pause_message(arm, preflight_result.recovery), file=sys.stderr)
-            return code
 
     # 2026-09-29：兩級不再共用時間預算。第一級因閒置或失敗結束就一定開第二級——舊設計
     # 讓第一級可吃光整臂預算，「第一級跑太久」正好是保證第二級永遠跑不到的那種失敗（F116）。
@@ -2832,8 +2599,8 @@ def run_arm(arm: str, prompt: str, cwd: Path, enforce_recovery: bool = False) ->
     elapsed_s = time.monotonic() - t0
 
     # design.md D3／D6：探針只在階梯耗盡後執行一次，涵蓋所有走到這裡的控制流；
-    # 成功路徑（exit_code < 3）完全不觸發。EXIT_PAUSE 的排除只適用於 Headroom
-    # preflight/repair 或 dispatcher 自身例外判定的 PAUSE（`phase == "PAUSE"`）——
+    # 成功路徑（exit_code < 3）完全不觸發。EXIT_PAUSE 的排除只適用於
+    # 授權拒絕或 dispatcher 自身例外判定的 PAUSE（`phase == "PAUSE"`）——
     # 那種情況下探針去查的是同一層基礎設施，再跑一次是重複勞動；未分類的
     # in-flight PAUSE fallback（phase 不是 "PAUSE"）正是探針最該介入診斷的情況。
     skip_probe = exit_code == EXIT_PAUSE and result.phase == "PAUSE"
