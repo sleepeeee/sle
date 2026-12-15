@@ -49,7 +49,8 @@ _gateway_dispatch = threading.local()
 # Only these proven channel failures (not arbitrary local input errors) activate Web fallback.
 WEB_UNAVAILABLE_BEFORE_SEND = {"gemini_web": frozenset({"web_model_unavailable", "web_page_budget_exhausted"})}
 REPLAN_HINT = ("選配網頁席無回覆，重讀原任務、宿主與階段的 dispatch-plan。保留已完成席，"
-               "只按原輪與現行授權補缺，先用可派備援網頁，再由其他合格 CLI 或全新獨立宿主子代理補足。"
+               "只按原輪與現行授權補缺。依計畫派其他可用 CLI，確實不可用時由全新獨立宿主子代理補足。"
+               "選配網頁另按政策派遣與備援，CLI 派遣與補位無須等待網頁。"
                "不得替換具名必要席、降低席數或重複計席。")
 
 

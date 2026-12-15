@@ -1131,11 +1131,11 @@ def dispatch_plan(pol: dict, stage: str, host: str, resource_observation: dict |
         # 只有每個非自審臂都明確失效、且沒有可重試次數時才算雙臂失效；還能重試或待探測的照舊暫停並由 council.py 顯式派
         dispatch_status = ("fallback-only" if peers and all(p in resource_excluded and spent(resource_excluded[p]) for p in peers)
                            else "pause-no-eligible-resource")
-        # 沒有任何已啟用的異質席位（單一訂閱使用者）：保底是同源獨立子代理，如實標「同源、非異質」；子代理能力明確不可用才維持暫停
-        web_peers = [p for p in WEB_PROVIDERS if pol["consent"]["web_transfer"] == "allow" and c["seats"][p]["enabled"] and c["dispatch"][p][stage] != "off" and p not in resource_excluded]
-        if not peers and not web_peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
+        # 沒有對等 CLI 時沿用宿主保底。選配 Web 探測未知仍如實列出，不阻擋獨立席。
+        # 具名必要席和硬停已在上方處理，CLI 仍待探測時 peers 非空。
+        if not peers and subagent_status != "unavailable" and capability.get("declared_available") is not False:
             dispatch_status = "subagent-only"
-        elif not peers and not web_peers and pol["consent"]["cli_fallback"] == "allow" and pol["council"]["fallback"]["custom_backends"]:
+        elif not peers and pol["consent"]["cli_fallback"] == "allow" and pol["council"]["fallback"]["custom_backends"]:
             dispatch_status = "fallback-only"  # 宿主子代理不可用，但使用者登記了自備後端：照階梯補，不是無席可派
         if dispatch_status == "fallback-only" and pol["consent"]["cli_fallback"] == "allow" and not fallback_ladder(pol, subagent_status, capability):
             return {"stage": stage, "host": host, "web": {}, "cli": {}, "off": list(PROVIDERS), "resource_observation": resource_observation,
@@ -2479,7 +2479,9 @@ def self_check() -> int:
         web_unknown = json.loads(json.dumps(pol))
         for _p in CLI_PROVIDERS:
             web_unknown["council"]["seats"][_p]["enabled"] = False
-        assert dispatch_plan(web_unknown, "review", "claude", {})["dispatch_status"] == "pause-no-eligible-resource", "已啟用網頁席位橋接 unknown：不得靜默降成同源子代理"
+        uncertain = dispatch_plan(web_unknown, "review", "claude", {})
+        assert uncertain["dispatch_status"] == "subagent-only" and not uncertain["web"] and any(
+            item.startswith("web:") for item in uncertain["resource_unknown"]), "選配網頁未知應揭露，但不阻擋宿主獨立席"
         _cli, _web = probe_scope(solo, "review")
         assert _cli == [] and _web == [], "全部席位關閉：不得啟動任何外部探測"
         _on = copy.deepcopy(pol); _on["consent"]["web_transfer"] = "unasked"; _on["setup"]["confirmed"] = False

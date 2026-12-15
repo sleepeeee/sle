@@ -1398,7 +1398,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
             st["send_state"], st["send_uncertain"] = "uncertain", True
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
-                    "send_unconfirmed": True, "note": "送達未確認；用 collect 對帳，不要重派", "warnings": warnings, **extra_out}, 0
+                    "send_unconfirmed": True, "note": "送達未確認，按原編號 collect 對帳，不重派本席。選配網頁對帳期間，CLI 派遣與獨立子代理補位照常進行。", "warnings": warnings, **extra_out}, 0
         _web_core.settle_research_dispatch(a.dispatch_id, "not_sent")
         st["send_state"], st["send_uncertain"] = "not_sent", False
         out_ = finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}", extra=cool or None)

@@ -761,7 +761,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "send_unconfirmed": True,
                     "reason": status, "error": result.get("error"),
                     "send_state": "uncertain", "deadline": state["deadline"],
-                    "note": "送達未確認，按原編號 collect。Trust 研究可加 --until-deadline 等待無法定位的原件。不重派本席，獨立工作繼續。"}, 0
+                    "note": "送達未確認，按原編號 collect。Trust 研究可加 --until-deadline 等待無法定位的原件。不重派本席。選配網頁對帳期間，CLI 派遣與獨立子代理補位照常進行。"}, 0
         if capacity:
             recovery = core.research_recovery(cwd, state)
             return {**state["final"], "send_state": "not_sent", "stage": "pre_input",
