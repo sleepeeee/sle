@@ -101,6 +101,8 @@ Web dispatch 由 `web_seat.py` 完成政策檢查後，在同一個程序內呼�
 
 **Gemini 網頁席出問題（原則正本）**。目標是讓這一輪拿到可用的獨立審查，不是讓席位照劇本失敗。Gemini 網頁席出任何問題，呼叫的 agent 看原件判斷，自己選修法：重試、修正輸入或附件、派發時給候選模式清單、在重派額度內換同帳號其他可用模式重派，或走既有備援。`dispatch` 可重複帶 `--web-model "<網頁完整模式名>"`（候選清單，依序嘗試）與選填 `--web-effort low|medium|high`，只有 `gemini_web` 支援，ChatGPT 席不收；清單取代偏好檔，要保留偏好模式就把它列第一個，沒帶就只用偏好檔，偏好檔也沒有就不選模式；`--web-effort` 要有模式來源，該模式沒有這個強度就換下一個候選。席位送出前依序試：選單找不到、有鎖頭、或點下去才跳出含「升級」的付費解鎖對話框，都算該候選不可用，席位關掉對話框（絕不按「升級」）換下一個；全部不可用才拒送、記 `web_model_unavailable`，照既有規則排除 Gemini、啟用備援或 PAUSE。點選後核對不到、或對話框關不掉，回 `web_model_unverified`，不試下一個。因為一記 UNAVAILABLE 整個 Gemini 席就被排除，事後才想換模式不支援，所以派發範例一律帶備援候選。偏好檔不會被改；`supplement` 只沿用派發時核對成功的那個模式與強度，不收這兩個參數。非法值回 `invalid_web_model_arg`（確定未送，不是模式不可用）。
 
+**預期外就開瀏覽器看（兜底原則）**。上面與下表列的是常見情況，不是全部。收件回 `INSPECT`、等待明顯超過預期、或遇到任何沒列到的狀況，主代理用瀏覽器工具（如 ego）打開該對話看實況再決定：還在寫就稍後再 `collect`；已寫完就讀頁面內容判斷；額度或錯誤頁照上一段自行找路。不要只是重複 `collect` 等下去；等待迴圈以「outcome 不是 `PENDING` 或 exit 非 0」為停止條件。Gemini 工程審查的收件只看對話網址與第一則回覆是否寫完，不比對題目或回覆內容；對話有多輪或送達曾未確認時結果帶 `notes` 與 `check_before_use`，採用前照它開原對話核對。研究派發的收件判斷照舊。只在瀏覽器讀到、收件程式沒存檔的原文：工程審查只能當參考並標「瀏覽器親讀＋對話網址」；研究不得因此計席，照[研究補位](../../research-run/references/seat-recovery.md)處理。
+
 **看回覆怎麼判**。只有整則原文都沒有任何針對題目、證據、可審範圍或放行的實質判斷（例如只有「我只是文字型 AI，這件事無法幫忙」），才視同未審、不計席。幾種邊界：純拒答是未審；開頭說「我無法完整審查」、後面指出具體反例，是有回覆，保留並處置反例；回覆說「未附某檔、無法審查」，是有缺口的回覆，用既有 `supplement` 補附件，不是拒答；只有一句「證據不足，不能放行」是實質否決，照有回覆處置，不得以拒答為由重派洗掉。判定未審後，可在 `invalid_redispatch` 與同輪上限內換 Gemini 模式或實質修正輸入重派：同席同 command 同輪最多派 2 次（`check_round_budget`；送出前失敗會作廢、不佔額度），已送出的拒答佔 1 次，所以重派不得原樣重試。報告逐字附上那句拒答、原派發編號與原模式，處置紀錄寫判定理由與重派編號，原回覆留在 log。不得因為收到反對意見、保守結論或語氣嚴苛而換模式或降級重派。
 
 **這條原則的範圍**。拒答視同未審、換模式重派只用於工程審查（plan／ship／review／drift_hunt／muse）；工程 Trust 審查沒有程式計席，由主代理照原則只計有效的一筆。研究任務的席位與帳本照 [research-seats.md](../../research-run/references/research-seats.md)、[seat-recovery.md](../../research-run/references/seat-recovery.md)，不套拒答重派。已收件的拒答不是 UNAVAILABLE，不會啟動 ChatGPT 備援；可走的路是在同輪上限內換 Gemini 模式重派，或照下方「降級」補位；Guarded 的拒答照既有 `NEED_FORMAT`／`INVALID` 路徑，進到 `INVALID` 重派時同樣可帶 `--web-model`。原則不越過既有狀態：PAUSE 與硬煞車、`policy_denied`、`HUMAN_INPUT`（使用者插話優先）、`send_unconfirmed`（送達未知先對帳，不重派）、`consent` 未同意，都照原規則。實際用到的模式與降級照實寫進報告與帳本：席位記 `web_model_preferred`、`web_model_request`、選單核對到的 `model`／`effort` 與 `model_deviation`（`override`＝呼叫端帶了參數且與偏好不同，`fallback_candidate`＝用到的不是清單第一個），報告寫「網頁選單核對到的模式」，降級模式的審查品質較低也要揭露。底線不變：不付費或升級、不解真人驗證、登入與帳號驗證交使用者、不重複計席、不改寫失敗回覆。
@@ -115,13 +117,13 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> dispatch --policy-stage 
   --mission "<原始使命>" --task "<本次任務>" --stage "<階段>" --change <名> --round <N> --focus "<關注方向，不設限>" \
   [--authorized-repo owner/name@sha] [--context-file <補充說明檔>] [--inventory-file <.rsx 機械清單>] [--attach <原始證據檔…>] \
   [--web-model "<偏好模式>" --web-model "4 Hydrogen"] [--web-effort low|medium|high]   # 只有 gemini_web 支援（chatgpt 會拒絕，不要帶）；gemini_web 一律帶備援候選，偏好模式列第一個
-python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --dispatch-id <id>   # PENDING 就再呼叫一次
+python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> collect --cwd <cwd> --dispatch-id <id>   # PENDING 稍後再收；INSPECT 先開瀏覽器看（見上方兜底原則）
 python ${CLAUDE_PLUGIN_ROOT}/scripts/web_seat.py <seat> status --cwd <cwd>                         # 還有哪些派發沒收完
 ```
 
 CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fallback` 或 `required` 時，Web 派發須帶 `--policy-host` 與 `--policy-run-id`；共同入口會以該鎖定 run 的即時資源觀測授權 CLI 與 Web 派發。已建立政策鎖的輪次（派發卡第 1 點）所有 Web 派發（含一般 `optional` 席）一律帶同一個 `--policy-run-id`，否則送出前最後一次硬煞車檢查讀不到本輪事件；只有沒建鎖的獨立呼叫、且席位是 `off`／一般 `optional` 時可省略；`required` 的 run-id 義務只適用 plan／ship／review／drift_hunt，muse 不適用（muse 恆為新對話，不計入本輪放行）。
 
-每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。`collect` 最多等 8 分鐘；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；`--inventory-inline` 的目錄筆數不能代替完整清單。含 Gemini Web 內嵌上限在內，超限時不截短冒充完成。確知未送才依政策補足可讀全件的來源，指定必要席不可替換）；其他大型原始證據用 `--attach`。
+每次獨立審查預設是新對話、新 `dispatch_id`（不可重用；同一變更的後續輪可用 `--continue-from` 接續同一個對話，見下方「接續同一個對話」）；派發可與其他席位並行，各自 `collect`。`wait_council.py` **只等 CLI 臂**（網頁席位的終態列在 `collect` 時才寫，等它只會等到逾時）。每次 `collect` 的等待：Gemini 最多 120 秒，ChatGPT 依其 `--wait-min`（預設 8 分鐘）；每次派發或補證各有 90 分鐘收集期限（`--timeout-min` 可調）：逾期仍 pending 記 `unavailable`（冷卻中例外：冷卻優先、期限不延長，冷卻中一律 `PENDING`＋`retry_at`，冷卻結束後那一次讀取才依逾期規則處理），逾期才讀到的完整回程照收並標 `late`（log 與回報都有）。drift-hunt 要用 `--inventory-file` 附上本輪的 `.rsx` 機械清單（與其他臂同一份；網頁席位讀不到本機，所以整個原檔以**附件**上傳，訊息內只留筆數與 sha256；`--inventory-inline` 的目錄筆數不能代替完整清單。含 Gemini Web 內嵌上限在內，超限時不截短冒充完成。確知未送才依政策補足可讀全件的來源，指定必要席不可替換）；其他大型原始證據用 `--attach`。
 
 **Trust 原件路徑**。新研究直接讀 `collect` 回傳路徑的原話，依[回程判讀](policy.md#trust-回程判讀)核實。工程對照原問題及封存附件記原件與處置，再看下表。舊派發或收件有疑義才查[舊案與異常](council-web-ops.md#舊案與異常)。
 
@@ -129,7 +131,8 @@ CLI 派發一律帶 `--policy-host`。當有效政策將任一 Web 席設為 `fa
 |---|---|---|
 | `SENT` | 已送出（`send_unconfirmed` 表示送達未確認：橋接帶 `conv_url` 的錯誤，或逾時、無輸出這類送出狀態未知的錯誤；補證中途被殺時重跑 `supplement` 預設視同已送出未確認，不會自動重送） | 接著 `collect`；送達未確認時直接 `collect` 對帳，**不要重派** |
 | `OK_PARTIAL` | Trust 已核實收件 | 按原紀錄續作，原解析失敗不觸發重送，不代替計席或放行；Gemini 整則沒有實質判斷的拒答見上方「Gemini 網頁席出問題」 |
-| `PENDING` | 尚未確認收件 | 有原件先核對，否則再 `collect`，不重派 |
+| `PENDING` | 尚未確認收件 | 有原件先核對，否則稍後再 `collect`，不重派 |
+| `INSPECT`（exit 3，僅 Gemini 原生收件） | 距派發或上次提醒已超過 20 分鐘（或期限一半）仍未收下；非終態，原 `reason` 保留 | 照 `action` 用瀏覽器打開 `conv_url`（沒有就到 `taskspace_id`／`page` 找原頁）看實況再決定，見上方兜底原則；送達不明時不得重送原席 |
 | `COMPLETE`（exit 0） | 驗證合格的完成回程 | `score`／`findings`／`strategic_findings`／`report_markdown`／`extra_fields` 當該席結果；`score` 照 review 規則歸三值；`warnings`（如 `late_reply`、`supplement_id_not_echoed`）要在回報揭露 |
 | `NEED_EVIDENCE`（exit 0） | 缺證據；附 `evidence_requests` 與 `preliminary_*`（**暫定、不得進 verdict**） | 備**原始證據檔**（不是摘要；大檔用 `--attach`），`supplement --evidence-file`，再 `collect`；同一派發補證最多兩次，第三次還要證據時 `collect` 自動終結成 `INCOMPLETE`（`evidence_rounds_exhausted`）走降級；主代理也可用 `collect --give-up` 主動放棄。一次把它要的證據備齊，補證額度很有限 |
 | `NEED_FORMAT`（exit 0） | 回覆身分對得上，但格式不合（白名單內：缺 `results` 包裝、ECHO 與 `status` 以外的欄位缺漏、行號格式等；Gemini Web 只對應少數碼）；附 `format_problems`，非終態、不計席、不進 verdict | Trust 讀原文。Guarded 跑 `supplement --format-repair`（不需證據檔），在同一對話請它照原內容重排格式；再 `collect`。每派發 1 次，不佔補證額度、不算新一輪；修正後仍不合格或改了 status／verdict／score／finding 數就 `INVALID`。研究派發（direct seat）不進格式修正，照舊 `INVALID` |
