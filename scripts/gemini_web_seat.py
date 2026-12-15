@@ -115,7 +115,8 @@ const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
 // 全部候選都不可用才丟 model_unavailable；點選後核對失敗或付費對話框關不掉丟 model_unverified，不試下一個。絕不點「升級」。
 async function selectGemini(page, {models, effort, effortExplicit}) {
   const picker = 'button[aria-label*="開啟模式挑選器"]';
-  const names = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].map(e => e.innerText.split("\n")[0]));
+  // 實測 2026-12-16：模式項目是「說明\n4 Hydrogen」兩行（「自動」項是「自動\n說明」），強度項是「高\n詳盡」；所以取每項全部行，不只第一行。
+  const names = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].flatMap(e => e.innerText.split("\n")));
   const LEVELS = {"低":"low", "中等":"medium", "高":"high"};
   const openMenu = async () => {
     await page.click(picker, {timeout:15000});
@@ -150,7 +151,7 @@ async function selectGemini(page, {models, effort, effortExplicit}) {
     }
     const current = await names();
     if (model !== null && !current.includes(model)) throw Error("model_unverified");
-    const seenModel = model !== null ? model : (current.length === 1 ? current[0] : null);
+    const seenModel = model !== null ? model : (current.find(l => /^\d+ \S+$/.test(l)) ?? (current.includes("自動") ? "自動" : null));
     let level = null, seenEffort = null;
     if (effort) {
       let supported = await hasEffortMenu();
