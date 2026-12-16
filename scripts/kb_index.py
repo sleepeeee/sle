@@ -122,8 +122,10 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
 
 # 像金鑰的字串：已知前綴、全大寫英數的存取鍵、大小寫與數字混雜的長串、帶帳密的連線字串、PEM 起始。
 # shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
-_KEYMARK = (r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[-_A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[-_A-Za-z0-9]{15,}"
-            r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][-_A-Za-z0-9]{16,}"
+_KEYPATH = (r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[-_A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[-_A-Za-z0-9]{15,}"
+            r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}")
+_KEYPATH_RE = re.compile(_KEYPATH)  # 路徑用最窄的這組：資料夾名常是「編號_描述」，sk_／pk_ 開頭的長描述不是金鑰
+_KEYMARK = (_KEYPATH + r"|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][-_A-Za-z0-9]{16,}"
             r"|://[^/\s:@]+:[^/\s@]+@|-----BEGIN ")
 _KEYMARK_RE = re.compile(_KEYMARK)  # 特徵明確的外形：卡片標題用這個（具名卡常是大小寫混雜的長詞，不能用下面的泛用規則）
 _KEYLIKE_RE = re.compile(
@@ -164,7 +166,7 @@ def _unsafe(root: Path, p: Path) -> bool:
         return True
     return (rel == ".rsx/run" or rel.startswith(".rsx/run/")
             or bool(_SENSITIVE_RE.search(p.name)) or bool(_SENSITIVE_RE.search(rel.rsplit("/", 1)[-1]))
-            or bool(_KEYMARK_RE.search(rel)))  # 路徑本身帶金鑰外形的不列（標題退回檔名時才不會把它寫進目錄）
+            or bool(_KEYPATH_RE.search(rel)))  # 路徑本身帶金鑰外形的不列（標題退回檔名時才不會把它寫進目錄）
 
 
 def _skip(p: Path, kind: str) -> bool:
@@ -913,6 +915,8 @@ def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None] | None:
                            capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
+    if r.returncode != 0:
+        return None
     out, buf, pos = [], r.stdout, 0
     while len(out) < len(specs) and pos < len(buf):
         nl = buf.find(b"\n", pos)
@@ -938,7 +942,7 @@ def scope_line(root: Path | str, catalog: str = "index") -> str:
     if not e["head"]:
         return "〔查詢範圍〕只有本工作目錄（不是 git 專案或已關閉他處查詢）；" + tail
     if e.get("failed"):
-        return f"〔查詢範圍〕HEAD={e['head']}；這次比對其他分支時 git 逾時或出錯，他處的卡可能沒列全，稍後重查；" + tail
+        return f"〔查詢範圍〕HEAD={e['head']}；這次比對其他分支時 git 逾時或出錯，他處的卡可能沒列全（失敗後約兩分鐘內不重試，之後再查）；" + tail
     n = len(e["rows"].get(catalog, []))
     cut = f"，另有 {e['cut']} 個較舊的沒掃" if e["cut"] else ""
     shallow = "；淺層 clone，未併入的判斷不可靠" if e["shallow"] else ""
@@ -1292,6 +1296,15 @@ def _self_check_discovery(r: Path, t) -> None:
     put("reports/_handoff/AKIAIOSFODNN7EXAMPLE.md", "# 檔名帶金鑰\n")
     t("檔名帶金鑰外形的檔不進目錄", ensure(r) in ("fresh", "built") and "AKIA" not in (r / OUT["assets"]).read_text(encoding="utf-8"))
     (r / "reports/_handoff/AKIAIOSFODNN7EXAMPLE.md").unlink()
+    put("experiments/EXP-60_pk_design_matrix_analysis/EXP-60.md", "---\nid: EXP-60\n---\n# 資料夾名帶 pk_ 的正常實驗\n")
+    t("資料夾名像 sk_／pk_ 加長描述的正常卡照收", ensure(r) and "`EXP-60`" in (r / OUT["index"]).read_text(encoding="utf-8"))
+    import contextlib, io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = main(["query", "資料夾名帶 pk_ 的正常實驗", "--root", str(r)])
+    t("CLI query 跑得完並以查詢範圍收尾", not rc and "EXP-60" in buf.getvalue() and buf.getvalue().rstrip().splitlines()[-1].startswith("〔查詢範圍〕"))
+    import shutil
+    shutil.rmtree(r / "experiments/EXP-60_pk_design_matrix_analysis")
     put("experiments/h/EXP-50.md", "---\nid: EXP-50\nsupersedes: F51\n---\n")
     put("experiments/i/EXP-50.md", "---\nid: EXP-50\n---\n")
     put(".rsx/findings/F51.md", "---\nid: F51\nsupersedes: EXP-50\n---\n")
@@ -1593,7 +1606,7 @@ def main(argv=None) -> int:
             return 0
         for line in query(root, a.text or "", a.catalog, a.k):
             print(line)
-        print(scope_line(root, args.catalog))
+        print(scope_line(root, a.catalog))
         return 0
     ap.print_help()
     return 2
