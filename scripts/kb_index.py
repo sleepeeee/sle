@@ -162,7 +162,8 @@ def _unsafe(root: Path, p: Path) -> bool:
     except (OSError, ValueError):
         return True
     return (rel == ".rsx/run" or rel.startswith(".rsx/run/")
-            or bool(_SENSITIVE_RE.search(p.name)) or bool(_SENSITIVE_RE.search(rel.rsplit("/", 1)[-1])))
+            or bool(_SENSITIVE_RE.search(p.name)) or bool(_SENSITIVE_RE.search(rel.rsplit("/", 1)[-1]))
+            or bool(_KEYMARK_RE.search(rel)))  # 路徑本身帶金鑰外形的不列（標題退回檔名時才不會把它寫進目錄）
 
 
 def _skip(p: Path, kind: str) -> bool:
@@ -1105,6 +1106,9 @@ def _self_check_discovery(r: Path, t) -> None:
       and all("解析失敗" not in row(f) for f in ("experiments/d/EXP-8.md", "experiments/f/EXP-9.md", "findings/F21.md"))
       and "[已被 F21 取代]" in row("experiments/g/EXP-20.md"))
     t("緊貼字母的金鑰前綴也擋，卡片標題同樣不抄", "AKIA" not in idx and "`K1`" in idx)
+    put("reports/_handoff/AKIAIOSFODNN7EXAMPLE.md", "# 檔名帶金鑰\n")
+    t("檔名帶金鑰外形的檔不進目錄", ensure(r) in ("fresh", "built") and "AKIA" not in (r / OUT["assets"]).read_text(encoding="utf-8"))
+    (r / "reports/_handoff/AKIAIOSFODNN7EXAMPLE.md").unlink()
     put("experiments/h/EXP-50.md", "---\nid: EXP-50\nsupersedes: F51\n---\n")
     put("experiments/i/EXP-50.md", "---\nid: EXP-50\n---\n")
     put(".rsx/findings/F51.md", "---\nid: F51\nsupersedes: EXP-50\n---\n")
