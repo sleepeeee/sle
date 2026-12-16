@@ -853,9 +853,10 @@ def elsewhere(root: Path | str) -> dict:
         keep.append((rel, ref, hit[0]))
     blobs = _cat(root, [x for rel, ref, _c in keep for x in (f"{ref}:./{rel}", f"HEAD:./{rel}")]) if keep else []
     failed = failed or blobs is None
+    # 只需看 HEAD 有而那些 ref 沒有的提交（整合提交必在其中）。
     # 這個版本若曾經在 HEAD 的歷史裡出現過（squash、cherry-pick、rebase 整合後 HEAD 又往前改），就不是他處未整合的東西。
     paths = sorted({rel for rel, _r, _c in keep})
-    seen_here = _git(root, "log", "--no-renames", "--raw", "--no-abbrev", "--format=", "--relative", "HEAD", "--",
+    seen_here = _git(root, "log", "--no-renames", "--raw", "--no-abbrev", "--format=", "--relative", "HEAD", "--not", *scan, "--",
                      *(paths if len(paths) <= 300 else [f":(glob){g}" for _c, _k, g in globs]), timeout=30) if keep else ""
     failed = failed or seen_here is None
     was_here = {x for line in (seen_here or "").splitlines() if line.startswith(":") for x in line.split()[2:4]}
