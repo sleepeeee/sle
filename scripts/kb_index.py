@@ -776,8 +776,8 @@ def _rows(root: Path, catalog: str) -> list[str]:
         for e in there:
             k = norm_id(e["id"])
             clash = "；本工作樹有同號不同檔" if e["new"] and k in local else "；他處另有同號不同檔" if len(files[k]) > 1 else ""
-            rows.append(f"{e['row']} 〔他處未整合：{e['ref']}@{e['sha']}，{'新卡' if e['new'] else '同路徑內容不同'}{clash}；"
-                        f"讀 `git show {e['sha']}:./{e['rel']}`，併入前不是本工作樹的結論〕")
+            rows.append(f"{e['row']}{_ELSE_TAG}{e['ref']}@{e['sha']}，{'新卡' if e['new'] else '同路徑內容不同'}{clash}；"
+                        f"讀 `git show \"{e['sha']}:./{e['rel']}\"`，併入前不是本工作樹的結論〕")
     return rows
 
 
@@ -785,6 +785,9 @@ def _rows(root: Path, catalog: str) -> list[str]:
 # 只讀同一個 git 倉庫已提交的物件：不 fetch、不進其他工作樹的資料夾、看不到未提交與被忽略的內容。
 # 沒有常駐程序或另一份帳：結果快取以「HEAD＋未併入的 ref 尖端」為鍵，ref 沒動就不重掃。
 
+_ELSE_TAG = " 〔他處未整合："
+_ODD_PATH_RE = re.compile(r'["`$\\\x00-\x1f]')  # 這些字元會讓列尾的 git show 指令被 shell 展開或斷開：這種路徑的他處卡不列
+_FAIL_COOLDOWN = 120  # git 逾時或出錯後這段秒數內不再重試，免得每次提問都卡在同一個逾時上
 MAX_REFS = 40  # shortcut: 只掃最近提交的 40 個未併入 ref，其餘在查詢範圍那行標「沒掃」；分支更多且舊分支仍重要時再調
 _EMPTY = {"head": "", "refs": 0, "cut": 0, "shallow": False, "rows": {}}
 
@@ -804,11 +807,20 @@ def elsewhere(root: Path | str) -> dict:
     root = Path(root)
     if os.environ.get("SLE_KB_ELSEWHERE") == "0" or _lock_keys(root).get("kb_elsewhere", "").lower() in ("off", "false", "0", "no"):
         return _EMPTY
+    if (root / RUN / "elsewhere.off").exists():  # 只關這個工作樹（執行期目錄不進版控），例如需要盲測隔離的重現
+        return _EMPTY
     if not _in_git(root) or not (head := (_git(root, "rev-parse", "HEAD", timeout=10) or "").strip()):
         return _EMPTY
+    stamp = root / RUN / "elsewhere.failed"
+    try:
+        if time.time() - stamp.stat().st_mtime < _FAIL_COOLDOWN:
+            return {**_EMPTY, "head": head[:8], "failed": True}
+    except OSError:
+        pass
     listed = _git(root, "for-each-ref", "--no-merged", "HEAD", "--sort=-committerdate", "--format=%(objectname) %(refname)",
                   "refs/heads", "refs/remotes")
     if listed is None:
+        _touch(stamp)
         return {**_EMPTY, "head": head[:8], "failed": True}
     refs: dict[str, str] = {}  # sha -> 顯示名（最近提交在前；同一提交本地分支優先於遠端追蹤）
     for line in listed.splitlines():
@@ -819,9 +831,10 @@ def elsewhere(root: Path | str) -> dict:
         f = dict(x.partition(" ")[::2] for x in blk.splitlines())
         if "detached" in f and f.get("HEAD") and f["HEAD"] != head and f["HEAD"] not in refs:
             if _git(root, "merge-base", "--is-ancestor", f["HEAD"], "HEAD", timeout=10) is None:
-                refs[f["HEAD"]] = "分離頭工作樹"
+                refs = {f["HEAD"]: "分離頭工作樹", **refs}  # 活著的工作樹排前面，不被 MAX_REFS 切掉
     src = {c: secs for c, secs in _sources(root).items() if c != "assets"}
-    key = hashlib.sha1(json.dumps([KB_FORMAT, head, list(refs.items()), sorted(str(v) for v in src.values())]).encode()).hexdigest()
+    shallow = (_git(root, "rev-parse", "--is-shallow-repository", timeout=10) or "").strip() == "true"
+    key = hashlib.sha1(json.dumps([KB_FORMAT, head, list(refs.items()), sorted(str(v) for v in src.items()), shallow]).encode()).hexdigest()
     cache = root / RUN / "elsewhere.json"
     try:
         got = json.loads(cache.read_text(encoding="utf-8")) if inside(root, cache) else None
@@ -831,7 +844,7 @@ def elsewhere(root: Path | str) -> dict:
         pass
     scan = list(refs)[:MAX_REFS]
     out = {"key": key, "head": head[:8], "refs": len(refs), "cut": len(refs) - len(scan), "rows": {},
-           "shallow": (_git(root, "rev-parse", "--is-shallow-repository", timeout=10) or "").strip() == "true"}
+           "shallow": shallow}
     globs = [(c, kind, g) for c, secs in src.items() for _t, gs, kind in secs for g in gs]
     log = _git(root, "log", "--no-renames", "--diff-filter=AM", "--name-only", "--relative", "--source", "--format=@@%S",
                *scan, "--not", "HEAD", "--", *[f":(glob){g}" for _c, _k, g in globs], timeout=30) if scan else ""
@@ -848,6 +861,7 @@ def elsewhere(root: Path | str) -> dict:
         name = rel.rsplit("/", 1)[-1]
         hit = next(((c, k) for c, k, g in globs if Path(rel).match(g)), None)
         if (not hit or name.startswith((".", "_")) or _SENSITIVE_RE.search(name) or rel.startswith(".rsx/run/")
+                or _ODD_PATH_RE.search(rel) or any(x.startswith(".") and x != ".rsx" for x in rel.split("/")[:-1])
                 or (hit[1] == "exp" and name != "README.md" and not re.fullmatch(r"EXP-\d+\.md", name))):
             continue
         keep.append((rel, ref, hit[0]))
@@ -869,9 +883,11 @@ def elsewhere(root: Path | str) -> dict:
         e = _card_entry(rel, fallback, there[1][:200_000].decode("utf-8", "replace"))
         if e["err"] or _KEYMARK_RE.search(_card_row(e)):
             continue
-        out["rows"].setdefault(cat, []).append({"row": _card_row(e), "id": e["id"], "rel": rel, "new": here is None,
-                                               "ref": refs.get(ref, ref)[:60], "sha": ref[:8]})
-    if failed:  # git 逾時或出錯：這次的結果不完整，不寫快取，下次重掃
+        mark = ("[已被 " + "、".join(e["sup_by"]) + " 取代]") if e.get("sup_by") else ""
+        out["rows"].setdefault(cat, []).append({"row": _card_row(e, mark), "id": e["id"], "rel": rel, "new": here is None,
+                                               "ref": _ODD_PATH_RE.sub("_", refs.get(ref, ref))[:60], "sha": ref[:8]})
+    if failed:  # git 逾時或出錯：這次的結果不完整，不寫快取；留一個戳記，冷卻過後再重掃
+        _touch(stamp)
         return {**out, "failed": True}
     try:
         if inside(root, cache):
@@ -880,6 +896,14 @@ def elsewhere(root: Path | str) -> dict:
     except OSError:
         pass
     return out
+
+
+def _touch(p: Path) -> None:
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None] | None:
@@ -905,15 +929,17 @@ def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None] | None:
     return out + [None] * (len(specs) - len(out))
 
 
-def scope_line(root: Path | str) -> str:
+def scope_line(root: Path | str, catalog: str = "index") -> str:
     """一行說清這次查的是哪個版本、可能漏什麼。"""
     e = elsewhere(Path(root))
     tail = "目錄只比對題名與標籤，零命中不等於沒做過"
+    if catalog == "assets" and e["head"]:
+        return f"〔查詢範圍〕HEAD={e['head']}；工具與文件目錄只查本工作樹，沒有比對其他分支；" + tail
     if not e["head"]:
         return "〔查詢範圍〕只有本工作目錄（不是 git 專案或已關閉他處查詢）；" + tail
     if e.get("failed"):
         return f"〔查詢範圍〕HEAD={e['head']}；這次比對其他分支時 git 逾時或出錯，他處的卡可能沒列全，稍後重查；" + tail
-    n = sum(len(v) for v in e["rows"].values())
+    n = len(e["rows"].get(catalog, []))
     cut = f"，另有 {e['cut']} 個較舊的沒掃" if e["cut"] else ""
     shallow = "；淺層 clone，未併入的判斷不可靠" if e["shallow"] else ""
     return (f"〔查詢範圍〕HEAD={e['head']}；{e['refs']} 個未併入的分支{cut}，帶來本工作樹沒有的卡 {n} 張"
@@ -928,7 +954,7 @@ def query(root: Path | str, text: str, catalog: str = "index", k: int = 5, exclu
     n = len(rows)
     if not n:
         return []
-    norm = [_DASH_RE.sub(r"\1\2", r.lower()) for r in rows]
+    norm = [_DASH_RE.sub(r"\1\2", r.split(_ELSE_TAG, 1)[0].lower()) for r in rows]  # 他處尾註是樣板字，不參與比對
     ids = {_DASH_RE.sub(r"\1\2", m.group(0).lower()) for m in _ID_RE.finditer(text[:4000])}
     # 具名卡可直接點名。只比對完整 ID，避免把報告或工具名當成卡號。
     if catalog != "assets":
@@ -1338,7 +1364,16 @@ def _self_check_elsewhere_edges(t) -> None:
             bad = elsewhere(r)
         finally:
             globals()["_git"] = real
-        t("git 失敗時標失敗、不寫快取，恢復後看得到", bool(bad.get("failed")) and not cache.exists() and bool(elsewhere(r)["rows"]))
+        cool = elsewhere(r)
+        (r / RUN / "elsewhere.failed").unlink()
+        t("git 失敗時標失敗、不寫快取；冷卻內不重試，過後看得到", bool(bad.get("failed")) and not cache.exists() and bool(cool.get("failed")) and bool(elsewhere(r)["rows"]))
+        hits = query(r, "併入前確認本工作樹的結論 git show", k=5)
+        t("尾註的樣板字不會讓無關的他處卡命中", not any("他處未整合" in x for x in hits))
+        t("範圍行依目錄說：assets 不宣稱比對過他處", "只查本工作樹" in scope_line(r, "assets") and "已一併比對" in scope_line(r, "index"))
+        t("列尾指令加了引號", all('git show "' in x for x in rows if "他處未整合" in x))
+        (r / RUN / "elsewhere.off").write_text("", encoding="utf-8")
+        t("單一工作樹可用執行期目錄的開關關閉", not elsewhere(r)["rows"])
+        (r / RUN / "elsewhere.off").unlink()
         g("checkout", "-qb", "dirside", "main")
         put(".rsx/knowledge/zzz.md", "# 目錄旁的正常卡\n")
         put(".rsx/knowledge/dir.md", "# 這裡是檔\n")
@@ -1558,7 +1593,7 @@ def main(argv=None) -> int:
             return 0
         for line in query(root, a.text or "", a.catalog, a.k):
             print(line)
-        print(scope_line(root))
+        print(scope_line(root, args.catalog))
         return 0
     ap.print_help()
     return 2

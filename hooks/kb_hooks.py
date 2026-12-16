@@ -439,7 +439,7 @@ def handle(p: dict) -> str:
                 extra.append("[SLE] " + K.KB_ENTRY)
             if ev == "session_start" and not busy and (n_else := sum(len(v) for v in K.elsewhere(root)["rows"].values())):
                 extra.append(f"[SLE] 其他分支已提交、本工作樹還沒有的知識卡 {n_else} 張。查既有成果時用 "
-                             f"`python \"{Path(K.__file__).as_posix()}\" query \"<問題>\" --root <專案根>`，會一併比對並標出來源；直接 grep 目錄看不到它們。")
+                             f"`python \"{Path(K.__file__).as_posix()}\" query \"<問題>\" --root <專案根>`，會一併比對並標出來源（grep 目錄只看得到本工作樹的）。它們併入前只是線索，不是本工作樹的結論。")
         elif ev == "pre_tool":
             if n in ASK_TOOLS:
                 t = ask_text(name, ti)
