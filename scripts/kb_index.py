@@ -119,7 +119,10 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
     return {"index": index, "assets": assets, "decisions": decisions}
 
 
-_KEYLIKE_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/=_-]{32,}|-----BEGIN ")  # 32 個以上連續的英數符號且含數字
+# 像金鑰的字串：20 個以上連續英數（同時含字母與數字），或 32 個以上含 -／ 的連續串，或 PEM 起始。
+# shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見金鑰外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
+_KEYLIKE_RE = re.compile(r"(?<![A-Za-z0-9+=_])(?=[A-Za-z0-9+=_]*\d)(?=[A-Za-z0-9+=_]*[A-Za-z])[A-Za-z0-9+=_]{20,}"
+                         r"|(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/=_-]{32,}|-----BEGIN ")
 _SENSITIVE_RE = re.compile(r"(secret|credential|token|passw|\.env$|\.env\.|\.pem$|\.key$|id_rsa)", re.IGNORECASE)
 
 
@@ -328,8 +331,8 @@ def _doc_title(p: Path, root: Path | None = None) -> str:
         m = re.search(r"<title>(.*?)</title>", _text(p, 20_000), re.S | re.I)
     else:
         return ""
-    title = re.sub(r"\s+", " ", m.group(1)).strip().replace("|", "／")[:110] if m else ""
-    return "" if _KEYLIKE_RE.search(title) else title  # 標題會寫進目錄：像金鑰的長串不抄，列退回檔名
+    title = re.sub(r"\s+", " ", m.group(1)).strip().replace("|", "／") if m else ""
+    return "" if _KEYLIKE_RE.search(title) else title[:110]  # 標題會寫進目錄：截斷前先看，像金鑰的不抄，列退回檔名
 
 
 def _read_entry(root: Path, kind: str, p: Path) -> dict:
@@ -397,6 +400,23 @@ def _markers(entries: list[dict]) -> dict[str, str]:
                     cyc.update(path)
                 elif nxt not in path and len(path) < 50:
                     stack.append((nxt, path + [nxt]))
+    def reaches(src: str, goal: str) -> bool:
+        seen, todo = set(), [src]
+        while todo:
+            node = todo.pop()
+            if node == goal:
+                return True
+            if node not in seen:
+                seen.add(node)
+                todo += graph.get(node, [])
+        return False
+
+    loop_rel: set[str] = set()  # 同號卡的路徑級取代繞回自己的號：兩端都不能當確定結論
+    for e in cards:
+        for dst in own.get(e["rel"], {}):
+            if reaches(dst, norm_id(e["id"])):
+                loop_rel.add(e["rel"])
+                cyc.add(dst)
     out = {}
     for e in cards:
         k, parts = norm_id(e["id"]), []
@@ -404,7 +424,7 @@ def _markers(entries: list[dict]) -> dict[str, str]:
             parts.append("[同號，核對路徑]")
         if k in uncertain:
             parts.append("[取代關係待核：" + "、".join(uncertain[k][x] for x in sorted(uncertain[k])) + " 宣稱取代此號]")
-        if e["err"] or k in cyc:
+        if e["err"] or k in cyc or e["rel"] in loop_rel:
             parts.append("[狀態解析失敗]")
         else:
             names = {**sup.get(k, {}), **own.get(e["rel"], {})}
@@ -1053,6 +1073,15 @@ def _self_check_discovery(r: Path, t) -> None:
     named = query(r, "看deriv-window的原文", k=1)
     t("具名卡精確命中，重疊來源同一路徑不報同號", len(named) == 1 and "DERIV-Window" in named[0]
       and "[同號" not in named[0] and not query(r, "DERIV-Window", exclude=set(named)))
+    put("reports/_handoff/short.md", "# 存取鍵 AKIAIOSFODNN7EXAMPLE 已輪替\n")
+    put("reports/_handoff/tail.md", "# " + "說明" * 50 + " ghp_0123456789abcdefghijklmnopqrstuvwxyz0123\n")
+    put(".rsx/findings/F8.md", "---\nid: F8\nsupersedes: EXP7\nsuperseded_by: EXP-7\n---\n")
+    a3 = (r / OUT["assets"]).read_text(encoding="utf-8") if ensure(r) == "built" else ""
+    t("短金鑰與落在截斷邊界的金鑰都不進目錄", "AKIA" not in a3 and "ghp_" not in a3 and "`short.md` · short →" in a3 and "`tail.md` · tail →" in a3)
+    loop = query(r, "EXP7", k=2) + query(r, "F8", k=1)
+    t("同號卡的取代繞回自己的號時標解析失敗，不輸出確定的取代", "[狀態解析失敗]" in next(x for x in loop if "experiments/a/" in x)
+      and "[已被" not in next(x for x in loop if "experiments/a/" in x) and "[狀態解析失敗]" in loop[-1] and "[已被" not in loop[-1])
+    put(".rsx/findings/F8.md", "---\nid: F8\nsupersedes: EXP7\n---\n")
     (r / "experiments/b/EXP-7.md").unlink()
     t("同號解消即恢復明確取代", ensure(r) == "built" and "[已被 F8 取代]" in query(r, "EXP7", k=1)[0]
       and ensure(r) == "fresh" and check(r) == [])
