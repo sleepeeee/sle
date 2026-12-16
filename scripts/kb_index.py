@@ -121,12 +121,14 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
 
 # 像金鑰的字串：已知前綴、全大寫英數的存取鍵、大小寫與數字混雜的長串、帶帳密的連線字串、PEM 起始。
 # shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
+_KEYMARK = (r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[-_A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[-_A-Za-z0-9]{15,}"
+            r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][-_A-Za-z0-9]{16,}"
+            r"|://[^/\s:@]+:[^/\s@]+@|-----BEGIN ")
+_KEYMARK_RE = re.compile(_KEYMARK)  # 特徵明確的外形：卡片標題用這個（具名卡常是大小寫混雜的長詞，不能用下面的泛用規則）
 _KEYLIKE_RE = re.compile(
-    r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[-_A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[-_A-Za-z0-9]{15,}"
-    r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][-_A-Za-z0-9]{16,}"
+    _KEYMARK +
     r"|(?<![A-Za-z0-9])(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{20,}(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9+/=])(?=[A-Za-z0-9+/=]*\d)(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{24,}"
-    r"|://[^/\s:@]+:[^/\s@]+@|-----BEGIN ")
+    r"|(?<![A-Za-z0-9+/=])(?=(?:[A-Za-z0-9+/=]*\d){3})(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{32,}")
 _SENSITIVE_RE = re.compile(r"(secret|credential|token|passw|\.env$|\.env\.|\.pem$|\.key$|id_rsa)", re.IGNORECASE)
 
 
@@ -358,7 +360,7 @@ def _read_entry(root: Path, kind: str, p: Path) -> dict:
     tags = "[" + ", ".join(tags) + "]" if isinstance(tags, list) else tags
     rid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else fallback
     return {"rel": rel, "id": rid, "status": fm.get("status") if isinstance(fm.get("status"), str) else "?",
-            "date": date, "title": "" if _KEYLIKE_RE.search(title) else title.replace("|", "／"), "tags": tags,
+            "date": date, "title": "" if _KEYMARK_RE.search(title) else title.replace("|", "／"), "tags": tags,
             "sup_by": _as_list(fm.get("superseded_by")), "sups": _as_list(fm.get("supersedes")),
             "corr": bool(_as_list(fm.get("corrections"))), "err": err}
 
