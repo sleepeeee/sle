@@ -122,7 +122,8 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
 # 像金鑰的字串：已知前綴、全大寫英數的存取鍵、大小寫與數字混雜的長串、帶帳密的連線字串、PEM 起始。
 # shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
 _KEYLIKE_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:sk|pk|rk|ghp|gho|ghu|ghs|github_pat|glpat|xox[abpsr]|AKIA|ASIA|AIza|ya29)[-_.A-Za-z0-9]{12,}"
+    r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[-_A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[-_A-Za-z0-9]{15,}"
+    r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][-_A-Za-z0-9]{16,}"
     r"|(?<![A-Za-z0-9])(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{20,}(?![A-Za-z0-9])"
     r"|(?<![A-Za-z0-9+/=])(?=[A-Za-z0-9+/=]*\d)(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{24,}"
     r"|://[^/\s:@]+:[^/\s@]+@|-----BEGIN ")
@@ -357,7 +358,7 @@ def _read_entry(root: Path, kind: str, p: Path) -> dict:
     tags = "[" + ", ".join(tags) + "]" if isinstance(tags, list) else tags
     rid = fm.get("id") if isinstance(fm.get("id"), str) and fm.get("id") else fallback
     return {"rel": rel, "id": rid, "status": fm.get("status") if isinstance(fm.get("status"), str) else "?",
-            "date": date, "title": title.replace("|", "／"), "tags": tags,
+            "date": date, "title": "" if _KEYLIKE_RE.search(title) else title.replace("|", "／"), "tags": tags,
             "sup_by": _as_list(fm.get("superseded_by")), "sups": _as_list(fm.get("supersedes")),
             "corr": bool(_as_list(fm.get("corrections"))), "err": err}
 
@@ -392,34 +393,24 @@ def _markers(entries: list[dict]) -> dict[str, str]:
             link(e["id"], raw, e["rel"])
         for raw in e["sups"]:
             link(raw, e["id"])
-    graph = {k: list(v) for k, v in sup.items()}
-    cyc: set[str] = set()
+    # 同號卡以路徑為節點、其餘以 ID 為節點；邊指到同號 ID 時分不出是哪一份，保守視為可能指到任一份。
+    def fan(dst: str) -> list[str]:
+        return sorted(paths[dst]) if dst in duplicate else [dst]
+
+    graph: dict[str, list[str]] = {k: [n for d in v for n in fan(d)] for k, v in sup.items()}
+    for rel, v in own.items():
+        graph[rel] = [n for d in v for n in fan(d)]
+    cyc: set[str] = set()  # 能沿取代邊走回自己的節點（ID 或同號卡的路徑）
     for start in graph:
-        stack = [(start, [start])]
-        while stack:
-            node, path = stack.pop()
-            for nxt in graph.get(node, []):
-                if nxt == start:
-                    cyc.update(path)
-                elif nxt not in path and len(path) < 50:
-                    stack.append((nxt, path + [nxt]))
-    def reaches(src: str, goal: str) -> bool:
-        seen, todo = set(), [src]
+        seen, todo = set(), list(graph[start])
         while todo:
             node = todo.pop()
-            if node == goal:
-                return True
-            if node not in seen:
+            if node == start:
+                cyc.add(start)
+                break
+            if node not in seen and len(seen) < 500:
                 seen.add(node)
                 todo += graph.get(node, [])
-        return False
-
-    loop_rel: set[str] = set()  # 同號卡的路徑級取代繞回自己的號：兩端都不能當確定結論
-    for e in cards:
-        for dst in own.get(e["rel"], {}):
-            if reaches(dst, norm_id(e["id"])):
-                loop_rel.add(e["rel"])
-                cyc.add(dst)
     out = {}
     for e in cards:
         k, parts = norm_id(e["id"]), []
@@ -427,7 +418,7 @@ def _markers(entries: list[dict]) -> dict[str, str]:
             parts.append("[同號，核對路徑]")
         if k in uncertain:
             parts.append("[取代關係待核：" + "、".join(uncertain[k][x] for x in sorted(uncertain[k])) + " 宣稱取代此號]")
-        if e["err"] or k in cyc or e["rel"] in loop_rel:
+        if e["err"] or k in cyc or e["rel"] in cyc:
             parts.append("[狀態解析失敗]")
         else:
             names = {**sup.get(k, {}), **own.get(e["rel"], {})}
@@ -1090,8 +1081,30 @@ def _self_check_discovery(r: Path, t) -> None:
     loop = query(r, "EXP7", k=2) + query(r, "F8", k=1)
     t("同號卡的取代繞回自己的號時標解析失敗，不輸出確定的取代", "[狀態解析失敗]" in next(x for x in loop if "experiments/a/" in x)
       and "[已被" not in next(x for x in loop if "experiments/a/" in x) and "[狀態解析失敗]" in loop[-1] and "[已被" not in loop[-1])
+    put(".rsx/findings/F8.md", "---\nid: F8\nsuperseded_by: F10\n---\n")
+    put(".rsx/findings/F10.md", "---\nid: F10\nsuperseded_by: F11\n---\n")
+    put(".rsx/findings/F11.md", "---\nid: F11\nsuperseded_by: EXP-7\n---\n")
+    put("experiments/c/EXP-8.md", "---\nid: EXP-8\nsuperseded_by: EXP-9\n---\n")
+    put("experiments/d/EXP-8.md", "---\nid: EXP-8\n---\n")
+    put("experiments/e/EXP-9.md", "---\nid: EXP-9\nsuperseded_by: EXP-8\n---\n")
+    put("experiments/f/EXP-9.md", "---\nid: EXP-9\n---\n")
+    put("experiments/g/EXP-20.md", "---\nid: EXP-20\nsuperseded_by: F21\n---\n")
+    put(".rsx/findings/F21.md", "---\nid: F21\n---\n# 正常取代不受連坐\n")
+    put(".rsx/knowledge/K1.md", "# idAKIAIOSFODNN7EXAMPLE 卡片標題\n")
+    ensure(r)
+    idx = (r / OUT["index"]).read_text(encoding="utf-8")
+    row = lambda frag: next(x for x in idx.splitlines() if frag in x)
+    t("長鏈繞回同號時環上每一張都標解析失敗", all("[狀態解析失敗]" in row(f) and "[已被" not in row(f)
+      for f in ("experiments/a/EXP-7.md", "findings/F8.md", "findings/F10.md", "findings/F11.md")))
+    t("兩組同號互相取代也標解析失敗，沒宣告的那份與正常取代不受連坐", all("[狀態解析失敗]" in row(f) for f in ("experiments/c/EXP-8.md", "experiments/e/EXP-9.md"))
+      and all("解析失敗" not in row(f) for f in ("experiments/d/EXP-8.md", "experiments/f/EXP-9.md", "findings/F21.md"))
+      and "[已被 F21 取代]" in row("experiments/g/EXP-20.md"))
+    t("緊貼字母的金鑰前綴也擋，卡片標題同樣不抄", "AKIA" not in idx and "`K1`" in idx)
+    for f in ("c/EXP-8", "d/EXP-8", "e/EXP-9", "f/EXP-9", "b/EXP-7"):
+        (r / f"experiments/{f}.md").unlink()
+    for f in ("F10", "F11"):
+        (r / f".rsx/findings/{f}.md").unlink()
     put(".rsx/findings/F8.md", "---\nid: F8\nsupersedes: EXP7\n---\n")
-    (r / "experiments/b/EXP-7.md").unlink()
     t("同號解消即恢復明確取代", ensure(r) == "built" and "[已被 F8 取代]" in query(r, "EXP7", k=1)[0]
       and ensure(r) == "fresh" and check(r) == [])
 
