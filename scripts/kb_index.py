@@ -119,10 +119,13 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
     return {"index": index, "assets": assets, "decisions": decisions}
 
 
-# 像金鑰的字串：20 個以上連續英數（同時含字母與數字），或 32 個以上含 -／ 的連續串，或 PEM 起始。
-# shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見金鑰外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
-_KEYLIKE_RE = re.compile(r"(?<![A-Za-z0-9+=_])(?=[A-Za-z0-9+=_]*\d)(?=[A-Za-z0-9+=_]*[A-Za-z])[A-Za-z0-9+=_]{20,}"
-                         r"|(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/=_-]*\d)[A-Za-z0-9+/=_-]{32,}|-----BEGIN ")
+# 像金鑰的字串：已知前綴、全大寫英數的存取鍵、大小寫與數字混雜的長串、帶帳密的連線字串、PEM 起始。
+# shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
+_KEYLIKE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sk|pk|rk|ghp|gho|ghu|ghs|github_pat|glpat|xox[abpsr]|AKIA|ASIA|AIza|ya29)[-_.A-Za-z0-9]{12,}"
+    r"|(?<![A-Za-z0-9])(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{20,}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9+/=])(?=[A-Za-z0-9+/=]*\d)(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{24,}"
+    r"|://[^/\s:@]+:[^/\s@]+@|-----BEGIN ")
 _SENSITIVE_RE = re.compile(r"(secret|credential|token|passw|\.env$|\.env\.|\.pem$|\.key$|id_rsa)", re.IGNORECASE)
 
 
@@ -317,7 +320,7 @@ def _doc_title(p: Path, root: Path | None = None) -> str:
         docs = _dir_docs(p, root) if root else []
         # 集合的標題先信入口；沒有入口就借第一份並標明是幾份的合集，內容詞還在、也看得出不是單篇。
         entry = ("readme.md", "index.md", "index.html")
-        if root and docs and p.name == "_handoff" and p.parent.name == "reports" and _real(p.parent.parent) == _real(root):
+        if root and p.name == "_handoff" and p.parent.name == "reports" and _real(p.parent.parent) == _real(root):
             return "交接資料（各項見下方逐列）"  # 逐項另列（見 _sources），這一列不借任何一份的題名
         for f in sorted(docs, key=lambda f: f.name.lower() not in entry):  # 穩定排序：入口在前，其餘照原順序
             if title := _doc_title(f):
@@ -728,7 +731,7 @@ def check(root: Path | str) -> list[str]:
 # ---------- 檢索 ----------
 
 _ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,6}-?\d+(?:-\d+)?(?![A-Za-z0-9])")
-_NAMED_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z][A-Za-z0-9_]*)+(?![A-Za-z0-9_-])")
+_NAMED_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+(?![A-Za-z0-9_-])")
 _DASH_RE = re.compile(r"(?<![a-z0-9])([a-z]+)-(\d)")  # F-104 與 F104 視為同一個詞；前面是中文也成立
 _EN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,}")
 _CJK_RE = re.compile(r"[㐀-鿿豈-﫿]+")
@@ -778,7 +781,7 @@ def query(root: Path | str, text: str, catalog: str = "index", k: int = 5, exclu
     ids = {_DASH_RE.sub(r"\1\2", m.group(0).lower()) for m in _ID_RE.finditer(text[:4000])}
     # 具名卡可直接點名。只比對完整 ID，避免把報告或工具名當成卡號。
     if catalog != "assets":
-        ids.update(m.group(0).lower() for m in _NAMED_ID_RE.finditer(text[:4000]))
+        ids.update(_DASH_RE.sub(r"\1\2", m.group(0).lower()) for m in _NAMED_ID_RE.finditer(text[:4000]))
     exact = [i for i, r in enumerate(norm) if ids and _row_id(r) in ids and (not exclude or rows[i] not in exclude)]
     cap = max(3, int(n * 0.2))  # 出現在兩成以上列的詞不算（太常見）
     weights: dict[str, float] = {}
@@ -1070,6 +1073,12 @@ def _self_check_discovery(r: Path, t) -> None:
     t("別張卡指向同號只標被指端待核，指向同號的新卡不被誤標", all("[取代關係待核：F8 宣稱取代此號]" in row for row in hits)
       and "[已被 EXP-7 取代]" in query(r, "F9", k=1)[0] and "待核" not in query(r, "F9", k=1)[0]
       and "待核" not in query(r, "F8", k=1)[0])
+    put(".rsx/knowledge/DERIV-4H-Window-2.md", "# 帶數字段的具名卡\n")
+    put("reports/_handoff/slug.md", "# 2026-12-16_research-knowledge-reuse 與 experiments/2026-12/plm_dislocation_detection_v2\n")
+    put("reports/_handoff/dsn.md", "# 連線 postgres://user:pass@host:5432/db\n")
+    a4 = (r / OUT["assets"]).read_text(encoding="utf-8") if ensure(r) == "built" else ""
+    t("數字開頭的段也能點名；長 slug 與路徑標題保留，帶帳密的連線字串不抄", "DERIV-4H-Window-2" in query(r, "請看 deriv-4h-window-2", k=1)[0]
+      and "research-knowledge-reuse" in a4 and "user:pass" not in a4)
     named = query(r, "看deriv-window的原文", k=1)
     t("具名卡精確命中，重疊來源同一路徑不報同號", len(named) == 1 and "DERIV-Window" in named[0]
       and "[同號" not in named[0] and not query(r, "DERIV-Window", exclude=set(named)))
