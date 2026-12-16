@@ -123,7 +123,11 @@ def _sources(root: Path) -> dict[str, list[tuple[str, list[str], str]]]:
 # 像金鑰的字串：已知前綴、全大寫英數的存取鍵、大小寫與數字混雜的長串、帶帳密的連線字串、PEM 起始。
 # shortcut: 樣式偵測擋不住任意形式的秘密，只擋常見外形；秘密不該寫在文件標題，交接資料要保密就放進 .gitignore。
 _KEYPATH = (r"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[-_A-Za-z0-9]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[-_A-Za-z0-9]{15,}"
-            r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}")
+            r"|xox[abpsr]-[-A-Za-z0-9]{10,}|ya29\.[-_A-Za-z0-9]{20,}"
+            # sk／pk／rk 只認服務商實際發的外形：環境字樣之後有一段含數字的 16 個以上連續英數，或 sk- 接 32 個以上。
+            # 「編號_pk_test_長描述」這種用底線分詞的資料夾名不算。
+            r"|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_](?:live|test|proj|ant|svcacct|or)[-_][-_A-Za-z0-9]*?(?=[A-Za-z]*\d)[A-Za-z0-9]{16,}"
+            r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9]{32,}")
 _KEYPATH_RE = re.compile(_KEYPATH)  # 路徑用最窄的這組：資料夾名常是「編號_描述」，sk_／pk_ 開頭的長描述不是金鑰
 _KEYMARK = (_KEYPATH + r"|(?<![A-Za-z0-9])(?:sk|pk|rk)[-_][-_A-Za-z0-9]{16,}"
             r"|://[^/\s:@]+:[^/\s@]+@|-----BEGIN ")
@@ -883,8 +887,8 @@ def elsewhere(root: Path | str) -> dict:
         done.add((rel, there[0]))
         fallback = Path(rel).parent.name if rel.endswith("/README.md") else Path(rel).stem
         e = _card_entry(rel, fallback, there[1][:200_000].decode("utf-8", "replace"))
-        if e["err"] or _KEYMARK_RE.search(_card_row(e)):
-            continue
+        if e["err"] or _KEYPATH_RE.search(rel) or _KEYMARK_RE.search(_card_row(e).rsplit(" → ", 1)[0]):
+            continue  # 與本工作樹同一套：路徑用窄規則，其餘欄位用寬規則
         mark = ("[已被 " + "、".join(e["sup_by"]) + " 取代]") if e.get("sup_by") else ""
         out["rows"].setdefault(cat, []).append({"row": _card_row(e, mark), "id": e["id"], "rel": rel, "new": here is None,
                                                "ref": _ODD_PATH_RE.sub("_", refs.get(ref, ref))[:60], "sha": ref[:8]})
@@ -1296,8 +1300,16 @@ def _self_check_discovery(r: Path, t) -> None:
     put("reports/_handoff/AKIAIOSFODNN7EXAMPLE.md", "# 檔名帶金鑰\n")
     t("檔名帶金鑰外形的檔不進目錄", ensure(r) in ("fresh", "built") and "AKIA" not in (r / OUT["assets"]).read_text(encoding="utf-8"))
     (r / "reports/_handoff/AKIAIOSFODNN7EXAMPLE.md").unlink()
+    for name in ("sk-live-0123456789abcdef0123", "sk_proj_abcdefgh1jklmnopqrstuv", "sk-or-v1-" + "0a1f" * 16, "sk-" + "a1B2" * 9):
+        put(f"reports/_handoff/{name}.md", "# 檔名帶金鑰\n")
+        t(f"檔名是 {name[:8]}… 外形的檔不進目錄", ensure(r) in ("fresh", "built") and name not in (r / OUT["assets"]).read_text(encoding="utf-8"))
+        (r / f"reports/_handoff/{name}.md").unlink()
     put("experiments/EXP-60_pk_design_matrix_analysis/EXP-60.md", "---\nid: EXP-60\n---\n# 資料夾名帶 pk_ 的正常實驗\n")
     t("資料夾名像 sk_／pk_ 加長描述的正常卡照收", ensure(r) and "`EXP-60`" in (r / OUT["index"]).read_text(encoding="utf-8"))
+    t("環境字樣加分詞描述的路徑不算金鑰", not any(_KEYPATH_RE.search(x) for x in (
+        "experiments/EXP-61_pk_test_design_matrix_analysis/EXP-61.md", "experiments/EXP-62_sk_test_split_validation_data/a.md",
+        "experiments/EXP-64_rk_proj_regression_manifold_fit/a.md", "experiments/EXP-65_sk-ant-colony-optimization-run/a.md",
+        "experiments/EXP-66_pk_test_run_20261216_results/a.md")))
     import contextlib, io
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -1360,12 +1372,15 @@ def _self_check_elsewhere_edges(t) -> None:
             g("checkout", "-qb", name, "main")
             put(".rsx/findings/F6.md", f"---\nid: F6\n---\n# {body}\n")
             put(f".rsx/findings/F10-{name}.md", f"---\nid: F10\n---\n# {name} 的熱傳估算\n")
+            put("experiments/EXP-70_pk_design_matrix_analysis/EXP-70.md", f"---\nid: EXP-70\n---\n# {name} 的設計矩陣\n")
+            put(".rsx/findings/sk-live-0123456789abcdef0123.md", f"---\nid: F77\n---\n# {name} 的檔名帶金鑰\n")
             g("add", "-A")
             g("commit", "-qm", name)
         g("checkout", "-q", "main")
         rows = _rows(r, "index") if ensure(r) else []
         t("兩隊各改同一路徑時兩版都列", sum("光學邊界推導" in x for x in rows) == 2)
         t("他處之間同號不同檔有警示", sum("他處另有同號不同檔" in x for x in rows) == 2)
+        t("他處卡的路徑規則與本工作樹一致", any("`EXP-70`" in x for x in rows) and not any("sk-live" in x for x in rows))
         cache = r / RUN / "elsewhere.json"
         for junk in ("[]", "null", '{"key": 1}', "{"):
             cache.write_text(junk, encoding="utf-8")

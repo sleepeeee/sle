@@ -154,6 +154,8 @@ def test_trust_muse_fallback(tmp_path, monkeypatch, failure):
             clock = [state["deadline"]-1]
             patch.setattr(gem, "time", SimpleNamespace(time=lambda:clock[0], sleep=lambda s:clock.__setitem__(0,clock[0]+s)))
             result, code = gem.cmd_collect(collect)
+            assert code == 3 and result["outcome"] == "INSPECT"  # 久候先提前叫主持者看原頁（0.9.799 的設計），不終結
+            result, code = gem.cmd_collect(collect)
         assert code == 3 and result["reason"] == "timeout"
         assert result["research_recovery"]["next"] == "replan_missing_seat"
         for replay in (True, False):
