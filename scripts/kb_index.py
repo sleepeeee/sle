@@ -163,7 +163,8 @@ def _unsafe(root: Path, p: Path) -> bool:
     except (OSError, ValueError):
         return True
     return (rel == ".rsx/run" or rel.startswith(".rsx/run/")
-            or bool(_SENSITIVE_RE.search(p.name)) or bool(_SENSITIVE_RE.search(rel.rsplit("/", 1)[-1])))
+            or bool(_SENSITIVE_RE.search(p.name)) or bool(_SENSITIVE_RE.search(rel.rsplit("/", 1)[-1]))
+            or bool(_KEYMARK_RE.search(rel)))  # 路徑本身帶金鑰外形的不列（標題退回檔名時才不會把它寫進目錄）
 
 
 def _skip(p: Path, kind: str) -> bool:
@@ -768,8 +769,13 @@ def _rows(root: Path, catalog: str) -> list[str]:
     rows = [l for l in _text(p, 5_000_000).splitlines() if l.startswith("- ")]
     if catalog in ("index", "decisions"):
         local = {norm_id(_row_id(r)) for r in rows}
-        for e in elsewhere(root)["rows"].get(catalog, []):
-            clash = "；本工作樹有同號不同檔" if e["new"] and norm_id(e["id"]) in local else ""
+        there = elsewhere(root)["rows"].get(catalog, [])
+        files: dict[str, set[str]] = {}
+        for e in there:
+            files.setdefault(norm_id(e["id"]), set()).add(e["rel"])
+        for e in there:
+            k = norm_id(e["id"])
+            clash = "；本工作樹有同號不同檔" if e["new"] and k in local else "；他處另有同號不同檔" if len(files[k]) > 1 else ""
             rows.append(f"{e['row']} 〔他處未整合：{e['ref']}@{e['sha']}，{'新卡' if e['new'] else '同路徑內容不同'}{clash}；"
                         f"讀 `git show {e['sha']}:./{e['rel']}`，併入前不是本工作樹的結論〕")
     return rows
@@ -803,7 +809,7 @@ def elsewhere(root: Path | str) -> dict:
     listed = _git(root, "for-each-ref", "--no-merged", "HEAD", "--sort=-committerdate", "--format=%(objectname) %(refname)",
                   "refs/heads", "refs/remotes")
     if listed is None:
-        return _EMPTY
+        return {**_EMPTY, "head": head[:8], "failed": True}
     refs: dict[str, str] = {}  # sha -> 顯示名（最近提交在前；同一提交本地分支優先於遠端追蹤）
     for line in listed.splitlines():
         sha, _, name = line.partition(" ")
@@ -818,7 +824,8 @@ def elsewhere(root: Path | str) -> dict:
     key = hashlib.sha1(json.dumps([KB_FORMAT, head, list(refs.items()), sorted(str(v) for v in src.values())]).encode()).hexdigest()
     cache = root / RUN / "elsewhere.json"
     try:
-        if inside(root, cache) and (got := json.loads(cache.read_text(encoding="utf-8"))).get("key") == key:
+        got = json.loads(cache.read_text(encoding="utf-8")) if inside(root, cache) else None
+        if isinstance(got, dict) and got.get("key") == key and isinstance(got.get("rows"), dict):
             return got
     except (OSError, ValueError):
         pass
@@ -828,15 +835,16 @@ def elsewhere(root: Path | str) -> dict:
     globs = [(c, kind, g) for c, secs in src.items() for _t, gs, kind in secs for g in gs]
     log = _git(root, "log", "--no-renames", "--diff-filter=AM", "--name-only", "--relative", "--source", "--format=@@%S",
                *scan, "--not", "HEAD", "--", *[f":(glob){g}" for _c, _k, g in globs], timeout=30) if scan else ""
-    cand: dict[str, str] = {}  # 相對專案根的路徑 -> 帶來它的 ref（共享提交只記走到它的第一個）
+    failed = log is None
+    cand: dict[tuple[str, str], None] = {}  # (相對專案根的路徑, 帶來它的 ref)；同一路徑可由不同 ref 各帶一版
     cur = ""
     for line in (log or "").splitlines():
         if line.startswith("@@"):
             cur = line[2:]
-        elif line and cur and line not in cand:
-            cand[line] = cur
+        elif line and cur:
+            cand[(line, cur)] = None
     keep = []
-    for rel, ref in cand.items():
+    for rel, ref in cand:
         name = rel.rsplit("/", 1)[-1]
         hit = next(((c, k) for c, k, g in globs if Path(rel).match(g)), None)
         if (not hit or name.startswith((".", "_")) or _SENSITIVE_RE.search(name) or rel.startswith(".rsx/run/")
@@ -844,15 +852,26 @@ def elsewhere(root: Path | str) -> dict:
             continue
         keep.append((rel, ref, hit[0]))
     blobs = _cat(root, [x for rel, ref, _c in keep for x in (f"{ref}:./{rel}", f"HEAD:./{rel}")]) if keep else []
-    for (rel, ref, cat), there, here in zip(keep, blobs[0::2], blobs[1::2]):
-        if there is None or (here is not None and there[0] == here[0]):  # 尖端已刪，或內容已用別的方式進了 HEAD（cherry-pick、squash）
-            continue
+    failed = failed or blobs is None
+    # 這個版本若曾經在 HEAD 的歷史裡出現過（squash、cherry-pick、rebase 整合後 HEAD 又往前改），就不是他處未整合的東西。
+    paths = sorted({rel for rel, _r, _c in keep})
+    seen_here = _git(root, "log", "--no-renames", "--raw", "--no-abbrev", "--format=", "--relative", "HEAD", "--",
+                     *(paths if len(paths) <= 300 else [f":(glob){g}" for _c, _k, g in globs]), timeout=30) if keep else ""
+    failed = failed or seen_here is None
+    was_here = {x for line in (seen_here or "").splitlines() if line.startswith(":") for x in line.split()[2:4]}
+    done: set[tuple[str, str]] = set()
+    for (rel, ref, cat), there, here in zip(keep, (blobs or [])[0::2], (blobs or [])[1::2]):
+        if there is None or (here is not None and there[0] == here[0]) or there[0] in was_here or (rel, there[0]) in done:
+            continue  # 尖端已刪、內容與 HEAD 相同、HEAD 歷史裡有過這一版、或別的 ref 已帶來同一版
+        done.add((rel, there[0]))
         fallback = Path(rel).parent.name if rel.endswith("/README.md") else Path(rel).stem
         e = _card_entry(rel, fallback, there[1][:200_000].decode("utf-8", "replace"))
-        if e["err"]:
+        if e["err"] or _KEYMARK_RE.search(_card_row(e)):
             continue
         out["rows"].setdefault(cat, []).append({"row": _card_row(e), "id": e["id"], "rel": rel, "new": here is None,
                                                "ref": refs.get(ref, ref)[:60], "sha": ref[:8]})
+    if failed:  # git 逾時或出錯：這次的結果不完整，不寫快取，下次重掃
+        return {**out, "failed": True}
     try:
         if inside(root, cache):
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -862,22 +881,22 @@ def elsewhere(root: Path | str) -> dict:
     return out
 
 
-def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None]:
-    """一次 `git cat-file --batch` 讀多個物件；回 (物件 sha, 內容) 或 None（不存在）。"""
+def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None] | None:
+    """一次 `git cat-file --batch` 讀多個物件；每個回 (物件 sha, 內容) 或 None（不存在或不是檔案）。git 失敗回 None。"""
     try:
         r = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], input=("\n".join(specs) + "\n").encode("utf-8"),
                            capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
-        return [None] * len(specs)
+        return None
     out, buf, pos = [], r.stdout, 0
     while len(out) < len(specs) and pos < len(buf):
         nl = buf.find(b"\n", pos)
         if nl < 0:
             break
         hdr = buf[pos:nl].split()
-        if len(hdr) == 3 and hdr[1] == b"blob":
+        if len(hdr) == 3 and hdr[2].isdigit():  # 目錄或子模組也帶內容，要照大小跳過才不會錯位
             n = int(hdr[2])
-            out.append((hdr[0].decode(), buf[nl + 1:nl + 1 + n]))
+            out.append((hdr[0].decode(), buf[nl + 1:nl + 1 + n]) if hdr[1] == b"blob" else None)
             pos = nl + 2 + n
         else:
             out.append(None)
@@ -891,11 +910,13 @@ def scope_line(root: Path | str) -> str:
     tail = "目錄只比對題名與標籤，零命中不等於沒做過"
     if not e["head"]:
         return "〔查詢範圍〕只有本工作目錄（不是 git 專案或已關閉他處查詢）；" + tail
+    if e.get("failed"):
+        return f"〔查詢範圍〕HEAD={e['head']}；這次比對其他分支時 git 逾時或出錯，他處的卡可能沒列全，稍後重查；" + tail
     n = sum(len(v) for v in e["rows"].values())
     cut = f"，另有 {e['cut']} 個較舊的沒掃" if e["cut"] else ""
     shallow = "；淺層 clone，未併入的判斷不可靠" if e["shallow"] else ""
     return (f"〔查詢範圍〕HEAD={e['head']}；{e['refs']} 個未併入的分支{cut}，帶來本工作樹沒有的卡 {n} 張"
-            f"（已一併比對，列尾標「他處未整合」）{shallow}；未提交與未 fetch 的他處內容看不到；" + tail)
+            f"（已一併比對，列尾標「他處未整合」；只看得出內容相同的整合，改寫後才併入的仍會列出）{shallow}；未提交與未 fetch 的他處內容看不到；" + tail)
 
 
 @_scoped
@@ -1161,6 +1182,7 @@ def _self_check() -> int:
         _self_check_discovery(Path(td), t)
     with tempfile.TemporaryDirectory() as td:
         _self_check_elsewhere(Path(td), t)
+    _self_check_elsewhere_edges(t)
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 
@@ -1240,6 +1262,9 @@ def _self_check_discovery(r: Path, t) -> None:
       and all("解析失敗" not in row(f) for f in ("experiments/d/EXP-8.md", "experiments/f/EXP-9.md", "findings/F21.md"))
       and "[已被 F21 取代]" in row("experiments/g/EXP-20.md"))
     t("緊貼字母的金鑰前綴也擋，卡片標題同樣不抄", "AKIA" not in idx and "`K1`" in idx)
+    put("reports/_handoff/AKIAIOSFODNN7EXAMPLE.md", "# 檔名帶金鑰\n")
+    t("檔名帶金鑰外形的檔不進目錄", ensure(r) in ("fresh", "built") and "AKIA" not in (r / OUT["assets"]).read_text(encoding="utf-8"))
+    (r / "reports/_handoff/AKIAIOSFODNN7EXAMPLE.md").unlink()
     put("experiments/h/EXP-50.md", "---\nid: EXP-50\nsupersedes: F51\n---\n")
     put("experiments/i/EXP-50.md", "---\nid: EXP-50\n---\n")
     put(".rsx/findings/F51.md", "---\nid: F51\nsupersedes: EXP-50\n---\n")
@@ -1254,6 +1279,75 @@ def _self_check_discovery(r: Path, t) -> None:
     put(".rsx/findings/F8.md", "---\nid: F8\nsupersedes: EXP7\n---\n")
     t("同號解消即恢復明確取代", ensure(r) == "built" and "[已被 F8 取代]" in query(r, "EXP7", k=1)[0]
       and ensure(r) == "fresh" and check(r) == [])
+
+
+def _self_check_elsewhere_edges(t) -> None:
+    """審查找到的邊界：squash 後 HEAD 再改、兩隊改同一路徑、git 失敗不快取、壞快取、路徑是目錄。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        r = Path(td) / "repo"
+        r.mkdir()
+
+        def g(*a, cwd=r):
+            subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+
+        def put(rel, s, base=r):
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_text(s, encoding="utf-8")
+
+        g("init", "-q", "-b", "main")
+        g("config", "user.email", "t@example.invalid")
+        g("config", "user.name", "t")
+        put(".rsx/sle.lock", 'contract: "x"\n')
+        put(".gitignore", ".rsx/run/\n.rsx/notes/\n")
+        put(".rsx/findings/F1.md", "---\nid: F1\n---\n# 薄膜應力第一版\n")
+        g("add", "-A")
+        g("commit", "-qm", "base")
+        g("checkout", "-qb", "feat")
+        put(".rsx/findings/F1.md", "---\nid: F1\n---\n# 薄膜應力第二版\n")
+        put(".rsx/findings/F8.md", "---\nid: F8\n---\n# 邊界層量測草案\n")
+        g("add", "-A")
+        g("commit", "-qm", "feat")
+        g("checkout", "-q", "main")
+        g("merge", "-q", "--squash", "feat")
+        g("commit", "-qm", "squash")
+        put(".rsx/findings/F1.md", "---\nid: F1\n---\n# 薄膜應力第三版\n")
+        (r / ".rsx/findings/F8.md").unlink()
+        g("add", "-A")
+        g("commit", "-qm", "main moves on")
+        t("squash 整合後 HEAD 再改，舊版不列為他處", not elsewhere(r)["rows"])
+        for name, body in (("teamA", "甲隊的光學邊界推導"), ("teamB", "乙隊的光學邊界推導")):
+            g("checkout", "-qb", name, "main")
+            put(".rsx/findings/F6.md", f"---\nid: F6\n---\n# {body}\n")
+            put(f".rsx/findings/F10-{name}.md", f"---\nid: F10\n---\n# {name} 的熱傳估算\n")
+            g("add", "-A")
+            g("commit", "-qm", name)
+        g("checkout", "-q", "main")
+        rows = _rows(r, "index") if ensure(r) else []
+        t("兩隊各改同一路徑時兩版都列", sum("光學邊界推導" in x for x in rows) == 2)
+        t("他處之間同號不同檔有警示", sum("他處另有同號不同檔" in x for x in rows) == 2)
+        cache = r / RUN / "elsewhere.json"
+        for junk in ("[]", "null", '{"key": 1}', "{"):
+            cache.write_text(junk, encoding="utf-8")
+            t(f"壞快取（{junk}）不崩且重掃", bool(elsewhere(r)["rows"]))
+        cache.unlink()
+        real = globals()["_git"]
+        globals()["_git"] = lambda root, *a, **k: None if a[0] == "log" else real(root, *a, **k)
+        try:
+            bad = elsewhere(r)
+        finally:
+            globals()["_git"] = real
+        t("git 失敗時標失敗、不寫快取，恢復後看得到", bool(bad.get("failed")) and not cache.exists() and bool(elsewhere(r)["rows"]))
+        g("checkout", "-qb", "dirside", "main")
+        put(".rsx/knowledge/zzz.md", "# 目錄旁的正常卡\n")
+        put(".rsx/knowledge/dir.md", "# 這裡是檔\n")
+        g("add", "-A")
+        g("commit", "-qm", "dirside")
+        g("checkout", "-q", "main")
+        put(".rsx/knowledge/dir.md/inner.md", "# 這裡是目錄\n")
+        g("add", "-A")
+        g("commit", "-qm", "dir on main")
+        t("HEAD 同路徑是目錄時後面的卡不被丟掉", any("目錄旁的正常卡" in x["row"] for x in elsewhere(r)["rows"].get("index", [])))
 
 
 def _self_check_elsewhere(td: Path, t) -> None:
