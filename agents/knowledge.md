@@ -26,7 +26,7 @@ disallowedTools: Write, Edit, NotebookEdit
 ## 怎麼查
 
 0. 先查三份機械目錄找候選，換兩種說法：`python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_index.py" query "<問題>" --root <專案根>`（`--catalog assets` 查工具與文件、`decisions` 查使用者定案）。它會先更新目錄、一併比對其他分支已提交而本工作樹沒有的卡，最後一行說明查的是哪個版本、可能漏什麼；直接 grep `.rsx/notes/` 只看得到本工作樹上次建好的內容。列只是指針，命中後開原檔，標「他處未整合」的用列尾的 `git show` 讀，回報時註明來源分支與未併入。
-1. `mcall doctor` 通 → `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`；專案有 `.rsx/literature/` 另查 `--source-type literature`，換至少兩種措辭。專案另有自己的檢索入口（例如 `research_evidence`、圖譜 wrapper）就**照專案規則用它**，不自己拼指令。
+1. `mcall doctor` 通 → `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`；換至少兩種措辭；文獻卡在專案有 `scripts/rag_profiles.py` 契約時照它查，否則 grep `.rsx/literature/`。專案另有自己的檢索入口（例如 `research_evidence`、圖譜 wrapper）就**照專案規則用它**，不自己拼指令。
 2. 補 grep：`.rsx/knowledge/`、既有 EXP 卡標題與 `primary_metric`（實驗目錄見 `.rsx/sle.lock` 的 `experiments_dir`，未設為 `experiments/`）。
 3. 命中後**回原始來源與固定版本核對**，不把檢索摘要當答案。區分：已知（原件讀過）／矛盾（兩處說法不同）／過期（來源早於後來的決定）／未知（沒查到）／不可讀。
 4. 關係邊（圖譜）只說「有連結」，不等於因果。卡片裡的「未建模／未解」是當時狀態，引用時帶卡片日期與狀態。

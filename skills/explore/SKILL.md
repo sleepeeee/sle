@@ -22,7 +22,7 @@ description: sle 的想清楚階段：使用者拋出模糊方向、想做某件
 1. **建／更新問題樹**：把不確定拆成四類節點並標依賴：**事實**（查得到）、**偏好**（他想要什麼、取捨）、**授權**（能不能花錢／動什麼）、**需實測**（查不到、要跑才知道）。使用者的話用原詞引用；先前討論過的內容算線索，先核實仍適用再沿用，不重問。
 2. **處理當前前沿節點**：
    - 事實：自己查，**要有實際的工具呼叫當憑據**；使用者點名要查的外部事實（文獻、現成做法、舊結論）不能拿背景知識代答，沒查到就在出口列為「未驗證」並讓該節點維持未解；使用者點名要查的文獻，至少打開最關鍵的 1–2 個來源原文（WebFetch／Read）再下結論；引用外部來源要標讀到的層級（原件／摘要／搜尋摘錄），只讀到搜尋摘錄的不能寫成「來源支持」，打不開要寫原因。本地先依專案規則分流。盤點用指定目錄，預設跑 `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_index.py" query "<問題>" --root <專案根>`（`--catalog assets|decisions` 換目錄）：它先更新目錄，連其他分支已提交、本工作樹還沒有的卡一起比對，並說明查詢範圍；標「他處未整合」的列用列尾指令讀原文，當線索不當結論。已知原件按權限直讀。內容題依專案指定入口查健康、檢索、回原文，關係題查圖譜。同號先對路徑和版本。專案限定引擎時不另走通用後端。
-     - 未指定內容查法且允許時，`mcall doctor` 通後用 `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`（有 `.rsx/literature/` 另查 `--source-type literature`，換 ≥2 種措辭），再 grep `.rsx/knowledge/`、EXP 標題與 `primary_metric`。通用後端不可用就標明只做了關鍵字匹配。
+     - 未指定內容查法且允許時，`mcall doctor` 通後用 `mcall vec query --source-type rsx_ref "<語義查詢>" --top-k 8`（換 ≥2 種措辭），再 grep `.rsx/knowledge/`、EXP 標題與 `primary_metric`。文獻卡在專案有 `scripts/rag_profiles.py` 契約時照它查，否則 grep `.rsx/literature/`，不查通用後端的文獻庫（收尾不會更新它）。通用後端不可用就標明只做了關鍵字匹配。
      - 外部缺口依需要派 `prior-art`／`lit-scout`，單點查證自己做，派法與信封見 [references/delegation.md](references/delegation.md)。
    - 需實測：在授權內開 `probe-<slug>/`（`README.md` 第一行 `Trigger: …`、第二行 `Status: active`；其餘格式見 `/sle:exp`），結果與**產生它的腳本或完整指令、輸入版本**都存在 probe 內（別人要能重跑），只當**候選假說**，不寫成 REF／Finding 卡、永不當確認證據；要確認得走新預登記與新資料。算力去哪跑依專案規則；超出授權或要花錢就是硬停。
    - 偏好與取捨：interactive 用 `AskUserQuestion`（寫法見「提問紀律」，一題附一個推薦，無依賴的小題可合併）；assisted／autonomous 在授權範圍內選推薦項並寫 AI-PROXY，範圍外照問。
