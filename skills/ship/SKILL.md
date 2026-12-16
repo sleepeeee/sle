@@ -27,7 +27,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 先完成第 6 步並核對實際提交落點，再歸檔 |
 | 6 | **產出捕捉 + commit** | 依任務交接與沉澱知識、核對版號、提交及分發落點 |
-| 7 | **兜底索引** | 索引全部新卡；mcall 不可用則揭露並略過 |
+| 7 | **兜底索引** | 依專案入口核對新卡可見性，分清本地目錄與內容索引，說明缺口 |
 
 > `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
 

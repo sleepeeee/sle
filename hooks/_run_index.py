@@ -91,9 +91,10 @@ def build_standalone_payload() -> dict:
     if project_root is None:
         return {}
     mcall_argv = resolve_mcall_entry()
-    if mcall_argv is None:
-        return {}
     literature_dir = project_root / ".rsx" / "literature"
+    # 與 hook 同路由。無 mcall 仍可獨立執行已配置的文獻索引。
+    if mcall_argv is None and not (literature_dir.is_dir() and has_rag_profiles_contract(project_root)):
+        return {}
     return {
         "mode": "standalone",
         "mcall_argv": mcall_argv,
@@ -198,7 +199,7 @@ def main() -> int:
             return 0
         standalone = True
         if not payload:
-            sys.stderr.write("[sle-auto-index] standalone: mcall 或專案根未找到，略過\n")
+            sys.stderr.write("[sle-auto-index] standalone: 找不到專案根或可用索引入口，略過\n")
             return 0
 
     mcall_argv = payload.get("mcall_argv")
@@ -291,7 +292,7 @@ def main() -> int:
 
         rsx_failed = rc_rsx != 0
         lit_failed = bool(literature_dir) and rc_lit != 0
-        if rsx_failed and (lit_failed or not literature_dir):
+        if (rsx_failed and (lit_failed or not literature_dir)) or (not mcall_argv and lit_failed):
             return 1
         return 0
     finally:

@@ -351,7 +351,7 @@ def _self_check() -> int:
         check("11a_standalone_no_root_no_crash", proc.returncode == 0, f"stdout={proc.stdout} stderr={proc.stderr}")
         check("11b_standalone_no_root_skip_message", "standalone" in proc.stderr, proc.stderr)
 
-    # 情境 b：真實 sle 專案 + 真 RSX_MCALL_PATH（假 mcall.cmd）→ standalone 全流程真的跑完、
+    # 情境 b：真實 sle 專案 + 真 RSX_MCALL_PATH（Windows 用 .cmd，其他平台走 .py）→ standalone 全流程真的跑完、
     #        產生 index.log、鎖釋放（呼應 group 9 的 hook 模式、這裡驗 standalone 模式入口）
     orig_env_11 = os.environ.get("RSX_MCALL_PATH")
     try:
@@ -364,7 +364,7 @@ def _self_check() -> int:
             fake_mcall_cmd.write_text(
                 f'@"{sys.executable}" "{mock_mcall}" %*\r\n', encoding="utf-8"
             )
-            os.environ["RSX_MCALL_PATH"] = str(fake_mcall_cmd)
+            os.environ["RSX_MCALL_PATH"] = str(fake_mcall_cmd if sys.platform == "win32" else mock_mcall)
             proc = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve().parent / "_run_index.py")],
                 cwd=str(root),
@@ -376,6 +376,7 @@ def _self_check() -> int:
             check("11c_standalone_real_project_exit0", proc.returncode == 0, f"stdout={proc.stdout} stderr={proc.stderr}")
             check("11d_standalone_real_project_log_created", log_path.exists())
             check("11e_standalone_real_project_lock_released", not (root / ".rsx" / "run" / "index.lock").exists())
+            check("11f_standalone_mock_ran", log_path.exists() and "MOCK_STANDALONE_RAN" in log_path.read_text(encoding="utf-8"))
     finally:
         if orig_env_11 is not None:
             os.environ["RSX_MCALL_PATH"] = orig_env_11
@@ -463,6 +464,19 @@ def _self_check() -> int:
         )
         check("14c_rsx_ref_skipped_warned", "rsx_ref 索引略過" in log_content, log_content)
         check("14d_lock_released", not lock_path.exists())
+
+        # ship 的無參數入口也須走到 profile，且不依賴測試機是否裝有 mcall。
+        from unittest.mock import patch
+        with patch.object(helper_mod, "resolve_mcall_entry", return_value=None), patch.object(Path, "cwd", return_value=root):
+            log_path.unlink(missing_ok=True)
+            rc = helper_mod.main()
+            log = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+            check("14e_standalone_literature_only", rc == 0 and "mode=standalone" in log and
+                  all(f"RAG_PROFILE_INDEX ['index', '{p}']" in log for p in helper_mod._RAG_PROFILES), log)
+            rag_profiles_script.write_text("raise SystemExit(1)\n", encoding="utf-8")
+            check("14f_only_route_failure_visible", helper_mod.main() == 1 and not lock_path.exists())
+            rag_profiles_script.unlink()
+            check("14g_no_route_skip", helper_mod.build_standalone_payload() == {})
 
     # ── 15. _run_index.py 文獻索引：無 rag_profiles.py 契約 → 略過、不回退呼叫 mcall ──
     with tempfile.TemporaryDirectory() as td:

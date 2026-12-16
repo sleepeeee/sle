@@ -35,12 +35,14 @@
 
 ## 7. 兜底索引
 
-向量索引鉤子不再預設註冊，知識卡寫入當下不會自動索引；本步把這次的所有卡（含批次回填 `integrated_in`）補進索引。`mcall doctor` 通 → 前景呼叫同一支 helper（與 hook 共用鎖）：
+先看專案的查詢、建索引與寫入權限。用本次新增或修訂的卡（含 `integrated_in` 回填）在現行工作樹核對目錄。SLE 管理的目錄可用 `python "${CLAUDE_PLUGIN_ROOT}/scripts/kb_index.py" check --root <專案根>` 查差異，獲准後用 `build` 更新。共用檔照原歸屬處理。目錄有列、內容可搜、其他工作樹也能讀，是三件事。目錄受版控而這一步重建出差異時，併入本次提交或補一個提交。
+
+**專案指定後端或限制寫入時**依其契約處理。只准查詢就不重建。不適用的通用 helper 不跑。索引落後或無權更新，從既有現況指到原件並說清缺口。
+
+**未另指定且獲准時**，向量鉤子預設未註冊。收尾在專案根前景執行，共用原鎖。已裝的 `mcall` 不健康時 `rsx_ref` 那段會失敗並記入 log，文獻段照跑。
 
 ```bash
 python "${CLAUDE_PLUGIN_ROOT}/hooks/_run_index.py"
 ```
 
-exit 3 = 另一個索引程序（例如別的 session 的兜底或手動執行）正持有鎖，等 60–90 秒重試一次；exit 0／1 = 已執行完成（1 = rsx_ref 與 literature 皆失敗，查 `.rsx/run/index.log`）。
-
-**文獻索引依專案分派**：專案有 `scripts/rag_profiles.py` 契約 → 文獻索引走該腳本的三個 profile（`literature_cards`／`literature_fulltext`／`project`），不回退 `mcall vec index --source-type literature`；無契約 → 略過，`.rsx/run/index.log` 記一行「本專案無 RAG profile 契約，已略過索引」。rsx_ref 索引仍走 mcall，兩段互不阻擋：`mcall` 缺席只略過 rsx_ref 那段，有 `rag_profiles.py` 契約的專案文獻索引照常呼叫 helper。`mcall` 不在或 doctor FAIL → rsx_ref 略過，印一行 `[RAG 索引略過：mcall 不可用，知識仍可 grep；要建手動跑上面指令]`，不卡收尾。
+`rsx_ref` 走可用的 `mcall`。文獻有 `.rsx/literature/` 和 `scripts/rag_profiles.py` 契約就獨立索引 `literature_cards`、`literature_fulltext`、`project`，無契約略過，不回退 `mcall`。exit 3 表示撞鎖，等 60–90 秒重試一次。exit 1 表示索引失敗。exit 0 也可能略過或部分失敗，依本次輸出及 `.rsx/run/index.log` 分辨各路結果，缺一路不擋其他路。
