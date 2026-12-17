@@ -1,0 +1,1 @@
+bypass=seats 期限與 Gemini 改版修正；審查以 seats.py 實派 Codex、子代理、GPT 網頁三份與 Gemini 網頁一份處置，處置後未再拍 pin; base=9fd7134d376ef9106fe41571f79001bcaf1e321a; source=refs/heads/seats-deadline-fix; reviewed=492152d659b33d823242c52f984081c3b8c5698a
