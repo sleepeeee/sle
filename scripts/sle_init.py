@@ -632,8 +632,7 @@ def policy_confirm_summary(root: Path) -> list[str]:
              for k, v in pol["council"]["seats"].items() if v["enabled"]]
     out = ["[CONFIRM-POLICY] 此專案的有效設定（繼承全域；請向使用者展示並確認，可覆寫）：",
            f"  審查席位（啟用）：{', '.join(seats) or '無（只有同源子代理保底）'}",
-           f"  git：commit={pol['git']['commit']}、push={pol['git']['push']}；自主程度：{pol['autonomy']['mode']}",
-           f"  新研究任務每關各動作席位下限：{pol['research']['min_seats']}"]
+           f"  git：commit={pol['git']['commit']}、push={pol['git']['push']}；自主程度：{pol['autonomy']['mode']}"]
     out.append("  授權：" + "、".join(f"{k}={v}" for k, v in pol["consent"].items()))
     unasked = [k for k, v in pol["consent"].items() if v == "unasked"]
     if unasked:
@@ -798,13 +797,13 @@ def create_structure(root: Path, project_name: str, ver: str, skip_gitignore: bo
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     _write_if_absent(rsx / "knowledge" / "REF-001-why-sle.md", _ref_001(date, ver), ".rsx/knowledge/REF-001-why-sle.md")
     # 種子防呆（與 ensure_upgrade_structure 同一條件、refactor-python-side 6.1）：
-    # 有 notes 單檔（例：先跑 council.py 生出 notes 才跑 init）代表這是舊結構專案，
+    # 有 notes 單檔（例：先跑派席生出 notes 才跑 init）代表這是舊結構專案，
     # 種入模板會被當成遷移結果、跟「手動建 status.md／log.md」的宣稱打臉 → 兩檔都不種。
     if not (rsx / "notes" / "latest.md").exists() and not (rsx / "notes" / "status.md").exists():
         _write_if_absent(rsx / "notes" / "status.md", _status_md(date), ".rsx/notes/status.md")
         _write_if_absent(rsx / "notes" / "log.md", _log_md(date), ".rsx/notes/log.md")
     elif (rsx / "notes" / "latest.md").exists():
-        # 走這條的代表 init 前就已有 notes（例：先跑過 council.py 或 v0 舊安裝者沒有 sle.lock）。
+        # 走這條的代表 init 前就已有 notes（例：先跑過派席或 v0 舊安裝者沒有 sle.lock）。
         # 不種模板也要讓安裝者知道要自己建檔，否則 awareness directive 會指向不存在的 status.md。
         phase(_LEGACY_LATEST_HINT)
     _warn_legacy_paths(root)

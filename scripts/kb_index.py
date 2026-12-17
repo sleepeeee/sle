@@ -459,7 +459,7 @@ def _id_num(s: str) -> int:
 
 MARK = "<!-- sle:kb-index -->"
 KB_FORMAT = 5  # 改 render／來源規則／解析就 +1
-# 知識 hook 會注入知識的子代理型別（只含實作與查找類）。會注入知識的代理不得當正式審查席（direct_seat from-host-agent 據此拒絕）。
+# 知識 hook 會注入知識的子代理型別（只含實作與查找類）。會注入知識的代理不得當正式審查席（seats.md 的宿主子代理資格檢查據此拒絕）。
 WORK_AGENTS = frozenset({"executor", "executor-terra", "mech-executor", "mech-executor-terra", "explore", "scout", "scout-terra"})
 HEADERS = {
     "index": [MARK, "# 知識索引（機械生成，勿手編）", "",

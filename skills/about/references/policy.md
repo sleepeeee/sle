@@ -26,11 +26,16 @@ python .../sle_policy.py unset <key> --scope ...      restore --scope ...（回�
 python .../sle_policy.py validate|migrate --cwd <cwd>
 ```
 
+## 已退役的鍵
+
+`governance.*`（舊治理模式）、`research.*`（舊席數下限）、`consent` 底下的 CLI 降級同意項、`council.dispatch.*`、`council.review.*`、`council.retry.*`、`council.conversation.*`、`council.fallback.*`、`council.seats.<席>.required`／`fallback` 已沒有讀者。舊設定檔（全域、專案或 `--set`）仍帶著它們時，`resolve`／`get`／`validate`／`show` 照常成功並在 `retired_keys` 提示「已退役、無作用，可刪」；不報錯、不改你的檔案。其餘未知鍵仍退出碼 2。
+
 ## 仍有效的設定
 
 - `council.seats.<席>.enabled`：設 `false` 停用該席，`seats.py` 不派。
 - `consent.web_transfer`：須為 `allow` 才會把內容送到網頁席。
-- `git.commit`、`git.push`：預設 `ask`（先問使用者）；要自主就在自己的全域政策設 `auto`。
+- `git.*`、`history.*`：只給宿主規則讀的偏好，沒有機械讀者。`git.commit`、`git.push` 預設 `ask`（先問使用者）；要自主就在自己的全域政策設 `auto`。
+- `consent.paid_resources`：技能層級約定，程式未強制，花錢前 Agent 照它問。
 - 模型與思考強度偏好讀 `council.models`。
 
 看實際生效值與來源用 `explain <key>`；預設值改前先 `show`，這裡不抄。

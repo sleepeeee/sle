@@ -44,10 +44,10 @@ HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-c
              "agy": "hooks.json"}
 SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".bat", ".cmd", ".js", ".mjs", ".toml", ".yaml", ".yml")  # 比對時副檔名轉小寫
 SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node_modules", ".git", ".sle")  # .sle＝宿主複製時帶進來的發布狀態檔，不是原始碼
-LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
+LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示；council-route 的證據來自 `python scripts/seats.py --live-arm --cwd C:/sle_speace`
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|scripts/(web_seat[^/]*|chatgpt_seat|gemini_web_seat)\.py|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
@@ -719,14 +719,14 @@ def self_check() -> None:
         # V1b 只守「run_verify 有沒有把來源長度契約原樣帶出來」（不另立輸出欄位）；rev 該不該是 HEAD 由 V12 守，別把這裡當成覆蓋
         src = length_contract_problems(cwd, rev="HEAD")
         assert r["source"]["length"]["status"] == ("fail" if src else "ok") and r["source"]["length"]["problems"] == src, f"V1b run_verify 要彙報來源樹長度契約：{r.get('source')}"
-        (roots["codex"] / "scripts/council.py").write_text("# 被改\n", encoding="utf-8")        # diff
+        (roots["codex"] / "scripts/seats.py").write_text("# 被改\n", encoding="utf-8")        # diff
         (roots["claude"] / "skills/ship/SKILL.md").unlink()                                       # 缺檔
         (roots["agy"] / "hooks.json").write_text("{}", encoding="utf-8")                          # hook 沒註冊
         (roots["agy"] / ".rsx").mkdir()                                                           # 夾帶本機殘留
         (roots["claude"] / "scripts/rogue.py").write_text("print(1)", encoding="utf-8")   # 未追蹤的原始碼被複製進宿主
         (roots["claude"] / "scripts/.ruff_cache").mkdir(); (roots["claude"] / "scripts/.ruff_cache/x.json").write_text("{}", encoding="utf-8")  # 快取殘留不算
         r = run()
-        assert "scripts/council.py" in r["codex"]["installed"]["diff"], "V2 內容被改要抓到"
+        assert "scripts/seats.py" in r["codex"]["installed"]["diff"], "V2 內容被改要抓到"
         assert "skills/ship/SKILL.md" in r["claude"]["installed"]["missing"] and r["claude"]["loaded"]["status"] == "fail", "V3 缺檔要抓到、技能未被發現"
         assert r["agy"]["loaded"]["status"] == "fail", "V4 hook 沒註冊要抓到"
         assert r["agy"]["installed"]["junk"] == [".rsx"], "V5 夾帶殘留要抓到"
@@ -744,13 +744,15 @@ def self_check() -> None:
         assert l1("claude", roots["claude"], cwd, version)["status"] == "ok", "V5c：清掉後回到 ok"
         (roots["claude"] / "skills/ship/SKILL.md").unlink()  # 還原 V3 的缺檔，後面 V7 要 claude 仍壞
         # V7 只修好 codex，retry-failed 只重跑壞的宿主（claude 仍壞）
-        (roots["codex"] / "scripts/council.py").write_bytes(R.git_blob(cwd, "HEAD:scripts/council.py")[0])
+        (roots["codex"] / "scripts/seats.py").write_bytes(R.git_blob(cwd, "HEAD:scripts/seats.py")[0])
         r = run(retry=True)
         assert r["codex"]["installed"]["status"] == "ok" and "codex" in r, "V7 修好的宿主重跑後轉綠"
         assert load_state()["installed"]["codex"]["status"] == "ok" and load_state()["installed"]["claude"]["status"] == "fail", "V7 其他宿主的記錄不被覆蓋"
         # V8 L3 只對模型路由／council／hook 類變更要求實呼
         assert l3_required(["skills/ship/SKILL.md", "scripts/council_arms.py"]) == ["scripts/council_arms.py"], "V8"
         assert l3_required([R.CODEX_MARKETPLACE]) == [R.CODEX_MARKETPLACE], "V8 Codex marketplace 必須要求實呼"
+        _web = ["scripts/web_seat.py", "scripts/web_seat_core.py", "scripts/chatgpt_seat.py", "scripts/gemini_web_seat.py"]
+        assert l3_required(_web) == _web, "V8 網頁席 adapter 改動不得靜默略過 L3"
         # 只改原生角色、Codex 角色產生器或拆出的 council 文件，也要實呼（審查 M-6：L1＋L2 看不到角色載入與工具權限）
         for _p in ("agents/falsifier.md", "scripts/gen_codex_agents.py"):
             assert l3_required([_p]) == [_p], ("V8 角色／產生器／council 拆檔必須要求實呼", _p)

@@ -1,5 +1,5 @@
 {
-  "_doc": "SLE 政策唯一權威（預設層）。改行為只改這裡的值或使用者／專案覆寫檔，不改程式與技能文字；用 `python scripts/sle_policy.py explain <key>` 查生效值與來源。council.models 的模型名以 agy models 為準；hard 的 codex 主力 Sol 為使用者明指。",
+  "_doc": "SLE 政策唯一權威（預設層）。改行為只改這裡的值或使用者／專案覆寫檔，不改程式與技能文字；用 `python scripts/sle_policy.py explain <key>` 查生效值與來源。council.models 的模型名以 agy models 為準；hard 的 codex 主力 Sol 為使用者明指。 git.* 只是給宿主規則讀的偏好，沒有機械讀者。已退役的舊鍵（清單見 sle_policy.py 的 RETIRED_KEYS）出現在任何層都只提示、不報錯。",
   "schema_version": 1,
   "council": {
     "models": {
@@ -92,67 +92,11 @@
         "enabled": true
       },
       "chatgpt": {
-        "enabled": true,
-        "required": false,
-        "fallback": "absent"
+        "enabled": true
       },
       "gemini_web": {
-        "enabled": true,
-        "required": false,
-        "fallback": "subagent"
+        "enabled": true
       }
-    },
-    "dispatch": {
-      "claude": {
-        "plan": "split",
-        "ship": "split",
-        "review": "split",
-        "drift_hunt": "split",
-        "muse": "split"
-      },
-      "codex": {
-        "plan": "split",
-        "ship": "split",
-        "review": "split",
-        "drift_hunt": "split",
-        "muse": "split"
-      },
-      "gemini": {
-        "plan": "split",
-        "ship": "split",
-        "review": "split",
-        "drift_hunt": "split",
-        "muse": "split"
-      },
-      "chatgpt": {
-        "plan": "fallback",
-        "ship": "fallback",
-        "review": "fallback",
-        "drift_hunt": "fallback",
-        "muse": "fallback"
-      },
-      "gemini_web": {
-        "plan": "split",
-        "ship": "split",
-        "review": "split",
-        "drift_hunt": "split",
-        "muse": "split"
-      }
-    },
-    "conversation": {
-      "continue_within_change": true
-    },
-    "review": {
-      "max_rounds": {
-        "plan": 3,
-        "ship": 2
-      }
-    },
-    "retry": {
-      "invalid_redispatch": 1
-    },
-    "fallback": {
-      "custom_backends": []
     }
   },
   "git": {
@@ -171,14 +115,9 @@
   },
   "consent": {
     "web_transfer": "unasked",
-    "paid_resources": "unasked",
-    "cli_fallback": "unasked"
+    "paid_resources": "unasked"
   },
-  "governance": {"mode": "guarded"},
   "autonomy": {
     "mode": "interactive"
-  },
-  "research": {
-    "min_seats": 2
   }
 }

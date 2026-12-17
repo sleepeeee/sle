@@ -58,7 +58,7 @@ python scripts/sle_doctor.py
 
 同一項設定也可只對單次覆寫：`--set key=JSON`。
 
-寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。每一項授權逐項寫入；三個 `consent.*` 都問完才把 `setup.confirmed` 設成 `true`（它只是「首次設定已跑過」的紀錄，不代表任何授權）。舊版只設了 `setup.confirmed=true` 的使用者：授權會是 `unasked`，網頁席暫時不派，補問即可。全域 `deny` 不能被專案層推翻。之後開工前你（Agent）先讀對應鍵，已是 `allow`／`deny` 就不再重問。專案層的確認由 `/sle:init` 在初始化時展示並存檔。
+寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。每一項授權逐項寫入；兩個同意項（`consent.web_transfer`、`consent.paid_resources`）都問完才把 `setup.confirmed` 設成 `true`（它只是「首次設定已跑過」的紀錄，不代表任何授權）。舊版只設了 `setup.confirmed=true` 的使用者：授權會是 `unasked`，網頁席暫時不派，補問即可。全域 `deny` 不能被專案層推翻。之後開工前你（Agent）先讀對應鍵，已是 `allow`／`deny` 就不再重問。專案層的確認由 `/sle:init` 在初始化時展示並存檔。
 
 ## 5. Google Docs 歷史紀錄（標準配備）
 

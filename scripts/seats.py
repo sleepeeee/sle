@@ -4,10 +4,11 @@
   seats.py quota
   seats.py run --kind review|drift|muse --prompt <檔> [--read <目錄>]... [--cwd <專案>]
                [--host claude|codex|agy] [--only codex,agy,cc-sh] [--no-web] [--out <回程目錄>]
-               [--difficulty easy|normal|hard] [--deadline <分鐘>]
+               [--difficulty easy|normal|hard] [--deadline <分鐘>] [--include-untracked|--exclude-untracked]
+  seats.py --live-arm [--cwd <專案>]        # L3 實呼（花額度，須使用者授權）
   seats.py --self-check
 
-回程一律落在 <回程目錄>/<席>.md；送出後未完成留 <席>.pending，確認未送出留 <席>.failed。
+回程一律落在 <回程目錄>/<席>.md；送出後未完成留 <席>.pending，確認未送出留 <席>.failed，工具錯誤留 <席>.error（不換家）。
 同一個 --out 再跑一次就是續接：已有 .md／.pending 的席位不重派。
 """
 from __future__ import annotations
@@ -19,11 +20,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import seats_web as W  # noqa: E402
 KIND_CMD = {"review": "review", "drift": "drift_hunt", "muse": "muse"}
 CLI_ARMS = ("claude", "codex", "gemini")  # gemini 臂＝agy CLI
 OTHERS = {"claude": ("codex", "gemini"), "codex": ("claude", "gemini"), "agy": ("claude", "codex")}
@@ -198,18 +202,25 @@ def cmd_run(a) -> int:
     if not a.host:
         print("不知道主持者是誰：請帶 --host claude|codex|agy。"); return 2
     a.cwd = str(Path(a.cwd).resolve())
+    explicit_read = bool(a.read)
     a.read = [str(Path(r).resolve()) for r in (a.read or [a.cwd])]
+    a.include_untracked = a.include_untracked or (explicit_read and not a.exclude_untracked)
     if bad := [r for r in a.read if not Path(r).is_dir()]:
         print(f"--read 目錄不存在：{bad}"); return 2
     prompt = Path(a.prompt).read_text(encoding="utf-8")
     out = Path(a.out) if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}"
     out.mkdir(parents=True, exist_ok=True)
     a.prompt_full = out / "prompt.md"
+    a.out_dir = str(out)
     full = "審查範圍（請只讀這些目錄；這是任務範圍，不是沙箱）：\n" + "".join(f"- {r}\n" for r in a.read) + "\n" + prompt
     ident = {"kind": a.kind, "host": a.host, "cwd": a.cwd, "read": a.read, "prompt": full}
     meta = out / "run.json"
-    stale = [f for f in out.iterdir() if f.suffix in (".md", ".pending", ".failed") and f.stem != "prompt"]
-    if (meta.exists() and json.loads(meta.read_text(encoding="utf-8")) != ident) or (not meta.exists() and stale):
+    stale = [f for f in out.iterdir() if f.suffix in (".md", ".pending", ".failed", ".error") and f.stem != "prompt" and not f.name.endswith(".context.md")]
+    try:
+        old = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else None
+    except ValueError:
+        old = {}  # run.json 損壞：當成不同任務，不續接
+    if (old is not None and old != ident) or (old is None and stale):
         print(f"{out} 是另一個任務的回程目錄（kind、主持者、讀取範圍或 prompt 不同），不能拿來續接；換一個 --out。"); return 2
     meta.write_text(json.dumps(ident, ensure_ascii=False), encoding="utf-8")
     a.prompt_full.write_text(full, encoding="utf-8")
@@ -230,12 +241,17 @@ def cmd_run(a) -> int:
     notes, procs, status = [], {}, {}
     rank = {".md": 0, ".pending": 1, ".failed": 2}  # 續接：同席多個狀態檔時 failed > pending > 有內容的 md
     for f in sorted(out.iterdir(), key=lambda f: rank.get(f.suffix, -1)):
-        if f.suffix in rank and f.stem != "prompt" and not (f.suffix == ".md" and f.stat().st_size == 0):
+        if f.suffix in rank and f.stem != "prompt" and not f.name.endswith(".context.md") and f.stem not in W.WEB_SEATS and not (f.suffix == ".md" and f.stat().st_size == 0):
             status[f.stem] = {".md": "done", ".pending": "pending", ".failed": "failed"}[f.suffix]
             if f.suffix == ".failed" and f.stem in OTHERS[a.host]:
                 remaining[f.stem] = 0
     ccsh = None
     end = time.monotonic() + a.deadline * 60
+    web_status: dict = {}
+    web_thread = None
+    if not a.no_web:  # 網頁席與 CLI 席並行；同意與停用由 run_web 依政策核對
+        web_thread = threading.Thread(target=lambda: web_status.update(W.run_web(a, pol, out, end, notes)), daemon=True)
+        web_thread.start()
     while True:
         if ccsh is None and route(a.host, remaining, disabled, True)[-1] == "cc-sh":
             ccsh = ccsh_ready()
@@ -264,16 +280,17 @@ def cmd_run(a) -> int:
                     remaining[s] = 0
                     notes.append(f"{s}：確認沒送出，改照路由補席")
 
+    if web_thread:
+        web_thread.join(max(0, end - time.monotonic()) + 120)
     q_line = "、".join(f"{k} {('未知' if v is None else f'{round(v * 100)}%')}" for k, v in remaining.items())
     print(f"額度：{q_line}（主持者 {a.host}）")
     print(f"回程目錄：{out}")
-    label = {"done": "完成", "pending": "已送出、結果未到：回原派發位置核對，勿重派", "failed": "確認沒送出"}
+    label = {"done": "完成", "pending": "已送出、結果未到：回原派發位置核對，勿重派", "failed": "確認沒送出", "error": "工具錯誤（不換家，見 .error）"}
+    status.update(web_status)
     for s, st in status.items():
         print(f"- {s}：{label[st]}" + (f" → {out / (s + '.md')}" if st == "done" else ""))
     if "subagent" in route(a.host, remaining, disabled, bool(ccsh)):
         print(f"- 宿主子代理：輪到你派。prompt：{a.prompt_full}；回程寫到 {out / 'subagent.md'}")
-    if not a.no_web:
-        print("- 網頁席：尚未接上 seats.py，本次未派（不影響其他席）")
     for n in notes:
         print(f"  註：{n}")
     return 0
@@ -299,6 +316,8 @@ def cmd_quota(_a) -> int:
         print(f"{k}：{'未知（' + v.get('note', '') + '）' if r is None else f'{round(r * 100)}%'}"
               + (f"，重置 {v['resets']}" if v.get("resets") and r is not None else ""))
     print(f"cc-sh：{'可呼叫' if ccsh_ready() else '叫不到'}")
+    for s, v in W.quota_web().items():
+        print(f"{W.LABEL[s]}：{v}")
     return 0
 
 
@@ -343,7 +362,7 @@ def self_check() -> int:
     with _tf.TemporaryDirectory() as d:
         pf = Path(d) / "p.md"; pf.write_text("x", encoding="utf-8")
         ns = argparse.Namespace(kind="review", prompt=str(pf), cwd=d, read=[], host="claude", difficulty="easy",
-                                deadline=1, only="", no_web=True, out=str(Path(d) / "o"))
+                                deadline=1, only="", no_web=True, out=str(Path(d) / "o"), include_untracked=False, exclude_untracked=False)
         Path(d, "o").mkdir(); Path(d, "o", "run.json").write_text('{"kind": "muse"}', encoding="utf-8")
         import io, contextlib
         buf = io.StringIO()
@@ -355,6 +374,7 @@ def self_check() -> int:
         with contextlib.redirect_stdout(buf):
             rc = cmd_run(ns)
         t("沒有身分檔卻有舊回程→拒絕", rc == 2)
+    W.self_check_cases(t)
     fake = HERE / "seats_ccsh.ps1"
     t("cc-sh 啟動腳本存在", fake.is_file() and "Remove-Item" in fake.read_text(encoding="utf-8"))
     print("seats self-check:", "PASS" if ok else "FAIL")
@@ -365,6 +385,10 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--self-check"]:
         return self_check()
+    if argv[:1] == ["--live-arm"]:  # L3 實呼：claude 臂 spawn／憑證／plugin 載入（花額度，須使用者授權）
+        import council_arms
+        cwd = argv[argv.index("--cwd") + 1] if "--cwd" in argv else "."
+        return council_arms._live_arm_probe(Path(cwd).resolve())
     internal = argv[:1] == ["_arm"] and os.environ.get("SLE_INTERNAL_CALL") == "1"
     if os.environ.get(NESTED) == "1" and not internal:
         print("巢狀呼叫被拒：審查席內不得再派席。"); return 2
@@ -382,6 +406,7 @@ def main(argv=None) -> int:
         p.add_argument("--deadline", type=int, default=40)
         if name == "run":
             p.add_argument("--only"); p.add_argument("--no-web", action="store_true"); p.add_argument("--out")
+            p.add_argument("--include-untracked", action="store_true"); p.add_argument("--exclude-untracked", action="store_true")
         if name == "_arm":
             p.add_argument("--arm", choices=CLI_ARMS, required=True)
     a = ap.parse_args(argv)

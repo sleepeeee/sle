@@ -46,24 +46,18 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 在 `C:\sle` 根目錄執行：
 
 ```powershell
-python scripts/council.py --self-check
 python scripts/sle_policy.py --self-check
 python scripts/sle_init.py --self-check
 python scripts/chatgpt_seat.py --self-check
 python scripts/lit_openalex.py --selfcheck
 python scripts/prepend_log.py --self-check
-python scripts/check_goal_ledger.py --self-check
-python scripts/wait_council.py --self-check
 python scripts/release.py --self-check
 python scripts/sle_doctor.py --self-check
 python scripts/release_verify.py --self-check
 python scripts/qualification_records.py --self-check
-python scripts/direct_seat.py --self-check
-python scripts/research_cli.py --self-check
 python scripts/web_seat.py --self-check
 python scripts/web_seat_core.py --self-check
 python scripts/gemini_web_seat.py --self-check
-python scripts/council_stats.py --self-check
 python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python scripts/gen_codex_agents.py --self-check
@@ -75,13 +69,9 @@ python hooks/test_kb_hooks.py
 python scripts/seats.py --self-check
 ```
 
-雙模式與派發變更可在已安裝 pytest 的環境逐組跑下列低負載離線回歸。Goal 格式檢查未帶 `--mode` 時會依序驗 Guarded 和 Trust，涵蓋跨模式錯用及 CRLF UTF-16 字數上限。
+網頁席的路由、同意與送達判定在 `seats.py --self-check` 與兩個 adapter 的 `--self-check` 內（離線，用假橋接）。Goal 格式檢查未帶 `--mode` 時會依序驗 Guarded 和 Trust，涵蓋跨模式錯用及 CRLF UTF-16 字數上限：
 
 ```powershell
-python -B -m pytest -q -p no:cacheprovider tests/test_governance_mode.py tests/test_consent_gates.py
-python -B -m pytest -q -p no:cacheprovider tests/test_cli_send_permission.py tests/test_web_not_sent_proof.py
-python -B -m pytest -q -p no:cacheprovider tests/test_direct_send_once.py tests/test_direct_return.py
-python -B -m pytest -q -p no:cacheprovider tests/test_trust_transport.py tests/test_trust_web.py
 python -B companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 ```
 
@@ -89,4 +79,4 @@ Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀
 
 只有改動 pointer/routing 才追加 `python scripts/pointer_check.py`；它需要外部 `agent-reach`。self-check 只涵蓋被測分支，不代表每個宿主載入或外部服務 runtime 都已通過。
 
-只有動到 claude 臂的 spawn／憑證／plugin 載入才追加（**會花錢，2026-10-25 實測 `total_cost_usd=0.4315`、促銷額度實扣約 US$0.44**，離線 self-check 不含它）：`python scripts/council.py --live-arm --cwd C:/sle_speace`。`--cwd` 照 AGENTS.md 的工作目錄鐵則指 `C:/sle_speace`，指到本體一樣會生出 `C:/sle/.rsx/run/`。
+只有動到 claude 臂的 spawn／憑證／plugin 載入才追加（**會花錢，2026-10-25 實測 `total_cost_usd=0.4315`、促銷額度實扣約 US$0.44**，離線 self-check 不含它）：`python scripts/seats.py --live-arm --cwd C:/sle_speace`。`--cwd` 照 AGENTS.md 的工作目錄鐵則指 `C:/sle_speace`，指到本體一樣會生出 `C:/sle/.rsx/run/`。

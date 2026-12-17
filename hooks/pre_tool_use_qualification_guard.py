@@ -1,7 +1,7 @@
 """Block agent-side writes to the qualification records directory (Claude Code only).
 
-``~/.sle/qualification/`` holds the two records that ``check_goal_ledger.py contract-check`` reads to
-judge the receiver-support and authorization dimensions. Their whole value is that the agent does not
+``~/.sle/qualification/`` holds the two kinds of records (receiver support, user authorization; ``scripts/qualification_records.py
+--check`` reads the support one) that judge the qualification dimensions. Their whole value is that the agent does not
 write them: support records come from ``scripts/qualification_records.py`` (which only writes after the
 host's L1 and L2 actually pass), authorization records are hand-signed by the user. This guard keeps
 the host's own write tools out of that directory.
@@ -106,7 +106,7 @@ def evaluate(payload: dict[str, Any]) -> str | None:
         "這兩類紀錄是資格四維的外部錨點，代理寫進去就等於自報資格：\n"
         "  · 支援紀錄 → 由產生者跑 `python -B scripts/qualification_records.py`（該宿主的 L1∧L2 真的過才寫得出來）\n"
         "  · 授權紀錄 → 由使用者本人手簽到 grants/ 下，代理只有讀權\n"
-        "要查現況請讀該目錄下的檔（讀取不受限），或跑 `python -B scripts/check_goal_ledger.py contract-check --help`。"
+        "要查現況請讀該目錄下的檔（讀取不受限），或跑 `python -B scripts/qualification_records.py --check`。"
     )
 
 

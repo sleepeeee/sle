@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""council.py 拆檔後的共用底層——從 council.py 搬出（系統性重構 0.8.85）。
+r"""派席（`seats.py`、`council_arms.py`、網頁席 adapter）共用的底層。
 
 只放「兩個以上模組都要用」的頂層名字：退出碼常數、臂別環境變數與模型名、
 `_ArmUnavailable`、`_is_reparse_entry` 這類共用協作者。依賴單向：
-本檔不 import 任何其他 council 檔，葉模組只 import 本檔，入口 import 葉模組與本檔。
+本檔不 import 任何其他派席檔，葉模組只 import 本檔，入口 import 葉模組與本檔。
 
 另外兩群邊界守門也在本檔：(1)「把一個目錄變成只有本使用者能動」的純機制——reparse point
 偵測、私有 temp 根、Windows security descriptor／ACL 驗證、POSIX 權限驗證；(2) 掃描根目錄
@@ -28,10 +28,9 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
-# 席位登記表：council 有哪些席位的唯一正本。新增／換掉席位只改這裡，
-# council.py（--merge-log）、wait_council.py、check_goal_ledger.py 都讀它。
-# CLI_ARMS：council.py 自己起子行程的臂（--arm 的可選值也只認這組）。
-# WEB_SEATS：由主代理經各席位 adapter 派發與收回，council.py 不起子行程；
+# 席位登記表：有哪些席位的唯一正本。新增／換掉席位只改這裡，seats.py 與網頁席都讀它。
+# CLI_ARMS：seats.py 自己起子行程的臂。
+# WEB_SEATS：經各席位 adapter 派發與收回，不由 seats.py 直接起模型子行程；
 # 兩者寫同一套 log.<seat>.jsonl，下游一律當「席位」看待。
 CLI_ARMS = ("codex", "gemini", "claude")
 WEB_SEATS = ("chatgpt", "gemini_web")
@@ -757,20 +756,5 @@ def selfcheck_global_policy() -> str:
     import json, tempfile
     fd, p = tempfile.mkstemp(suffix=".json", prefix="sle_selfcheck_policy_")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow", "cli_fallback": "allow"},
-                   "council": {"dispatch": {"chatgpt": {"review": "split", "plan": "merged", "ship": "merged", "drift_hunt": "split", "muse": "split"}},
-                               "fallback": {"custom_backends": ["school-agent"]}}}, f)
+        json.dump({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow"}}, f)
     return p
-
-
-def retired_entry_guard(allow: tuple = ()) -> None:
-    """舊派席入口已退役：從命令列直接執行就拒絕。SLE 自己的子行程（SLE_INTERNAL_CALL=1）、
-    --self-check 與 allow 列的子指令照常。這是防誤用的軟入口，不是防越權。"""
-    import os, sys
-    argv = sys.argv[1:]
-    flags = [a for a in allow if a.startswith("--")]
-    if (os.environ.get("SLE_INTERNAL_CALL") == "1" or "--self-check" in argv
-            or (argv[:1] and argv[0] in allow) or any(a in argv for a in flags)):
-        return
-    print("此入口已退役，派席請用 scripts/seats.py（手冊：skills/about/references/seats.md）。", file=sys.stderr)
-    raise SystemExit(2)

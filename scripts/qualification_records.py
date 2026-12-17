@@ -1,7 +1,7 @@
 """接收宿主支援紀錄的產生者（資格四維的第三維；規格在 sle_speace 的 research-qualification-producers）。
 
-為什麼要有這個檔案：`check_goal_ledger.py contract-check` 判「接收宿主支援」那一維時只讀一份 JSON。
-在那之前任何人都能自己寫一份說「支援」，讀取端查得出格式對不對，查不出有沒有人真的驗過。
+為什麼要有這個檔案：「接收宿主支援」那一維只讀一份 JSON（本檔的 `verify_record` 是最小讀取端）。
+任何人都能自己寫一份說「支援」，讀取端查得出格式對不對，查不出有沒有人真的驗過。
 本檔把產生者收在一個地方：**只有三個宿主的 L1（逐檔 hash）與 L2（結構檢查：技能可被發現、hook 設定可解析
 且引用的腳本可編譯——不證明宿主真的啟動過並載入這份外掛）真的跑過、而且安裝處那份
 契約檔與被驗 commit（必須就是工作樹 HEAD）逐位元組相同，才寫得出紀錄**。驗不過就不寫，並把該宿主
@@ -11,7 +11,7 @@
   - 支援紀錄（`~/.sle/qualification/support/`）：本檔寫。代理用宿主工具寫不進去，見
     `hooks/pre_tool_use_qualification_guard.py`。
   - 授權紀錄（`~/.sle/qualification/grants/`）：只由使用者手簽，本檔只印位置、永不寫它。
-  - 讀取端一律由 `check_goal_ledger.py contract-check` 現算；本檔不判狀態、不執行 `verify_command`。
+  - 讀取端是本檔的 `verify_record`（`--check` 現算）；寫入端不判狀態、不執行 `verify_command`。
 
 上限（誠實記帳，不是漏掉）：九個欄位仍是寫的人自己填，`verify_command` 從不執行，真正的支點是
 「L1∧L2 不過就寫不出來」與「誰能寫那個目錄」；那個守門擋得住宿主工具的寫檔呼叫，擋不住 shell 重定向。
@@ -37,6 +37,49 @@ GRANTS_DIRNAME = "grants"                              # 使用者手簽區：�
 SUPPORT_TTL_DAYS = 14                                  # 安裝處會被升級與改快取，支援紀錄不能永生
 _FULL_SHA = re.compile(r"[0-9a-f]{40}:")
 CONTRACT_REL ="skills/research-run/references/scientific-hypothesis-lifecycle-v1.md"
+
+CONTRACT_ID = "scientific-hypothesis-lifecycle/v1"   # 契約 id／version 的正本（寫入端與下面的讀取端共用，不留第二份）
+CONTRACT_VERSION = "1.0.0"
+REQUIRED_FIELDS = ("contract_id", "contract_version", "host", "file", "file_sha256", "verify_command", "verified_at",
+                   "expires_at", "plugin_version", "verified_commit", "manifest_file", "manifest_sha256")
+
+
+def verify_record(rec: object, *, host: str, contract: bytes, commit: str | None = None,
+                  now: datetime | None = None) -> tuple[str, str]:
+    """最小讀取端：一份支援紀錄 → (狀態, 成因)。只讀不寫；狀態 ok／unknown／revoked／expired／incompatible。
+
+    只比四件事（欄位、契約 digest、commit、安裝處兩檔現況），沒有外部簽章：寫入權與 hook 才是支點（見本檔開頭）。
+    `contract` 是本機隨版契約的位元組；`commit` 給了就要求紀錄綁的就是它。
+    """
+    if not isinstance(rec, dict):
+        return "unknown", "紀錄不是 JSON 物件"
+    for f in REQUIRED_FIELDS:
+        if not rec.get(f) or not isinstance(rec[f], str):
+            return "unknown", f"紀錄缺 {f} 欄或型別不是字串，第三者無從重驗"
+    if rec.get("revoked_at"):
+        return "revoked", f"紀錄已被撤回（revoked_at={str(rec['revoked_at'])[:40]}）"
+    try:
+        if datetime.fromisoformat(rec["expires_at"]) < (now or datetime.now(timezone.utc)):
+            return "expired", f"效期已過（expires_at={rec['expires_at'][:40]}）；重跑本檔重簽"
+    except ValueError:
+        return "unknown", f"expires_at 讀不出時間（{rec['expires_at'][:40]}）"
+    if rec["contract_id"] != CONTRACT_ID or rec["contract_version"] != CONTRACT_VERSION:
+        return "incompatible", f"簽的是 {rec['contract_id']}/{rec['contract_version']}，現行契約是 {CONTRACT_ID}/{CONTRACT_VERSION}"
+    if rec["host"] != host:
+        return "incompatible", f"紀錄是宿主 {rec['host'][:20]} 的，問的是 {host}；一份宿主紀錄不得共用"
+    if rec["file_sha256"] != RV.sha(contract):
+        return "incompatible", "紀錄的契約 digest 與本機隨版契約不同"
+    if commit is not None and rec["verified_commit"] != commit:
+        return "incompatible", f"紀錄綁的是 {rec['verified_commit'][:7]}，現行 commit 是 {commit[:7]}"
+    for key, shakey, what in (("file", "file_sha256", "被驗契約檔"), ("manifest_file", "manifest_sha256", "安裝處 manifest")):
+        try:
+            got = Path(rec[key]).read_bytes()
+        except OSError:
+            return "incompatible", f"{what}現在讀不到（{rec[key][:80]}）"
+        if RV.sha(got) != rec[shakey]:
+            return "incompatible", f"{what}現況與簽發時不同（安裝處可能已被別版蓋掉）"
+    return "ok", f"{host} 紀錄與 {rec['verified_commit'][:7]} 的隨版契約相符"
+
 
 
 def contract_bytes(cwd: Path, commit: str) -> tuple[bytes | None, str | None]:
@@ -110,8 +153,6 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
     驗不過時不刪舊檔，但會把它標撤回——不然上一次的綠燈會一直撐著那一維。
     函數名底線開頭：它假定 results 與 commit 是同一次核驗的產物，只在模組內由 write() 叫。
     """
-    import check_goal_ledger as cgl  # 契約 id／version 的正本在讀取端，這裡不再寫一份
-
     # 2026-11-30 審查 R4-M01：results 是別人傳進來的 dict，以前完全不讀它的 `_meta`，於是「拿 A commit
     # 的核驗結果去簽 B commit 的支援紀錄」在本函數內查不出來（呼叫方只要傳錯就成立）。
     # run_verify 一定寫 _meta（commit／version／rev），缺欄或值對不上就是這份結果不是這個 commit 的產物：
@@ -199,15 +240,15 @@ def _record_support(cwd: Path, version: str, commit: str, hosts: list[str], resu
                       "revoked_stale": _revoke(h, qual_dir, f"{commit[:7]} 這次核驗未過：{why}", now, version)}
             continue
         rec = {"host": h,
-               "contract_id": cgl._PROTOTYPE_CONTRACT_ID,
-               "contract_version": cgl._PROTOTYPE_VERSION,
+               "contract_id": CONTRACT_ID,
+               "contract_version": CONTRACT_VERSION,
                "plugin_version": version,
                "verified_commit": commit,
                "file": installed_file.as_posix(),
                "file_sha256": RV.sha(got),
                # 2026-11-30 審查 R4-M03：agy 的安裝路徑不含版號，跨版共用同一個目錄（release_verify.host_roots）。
                # 隨版契約檔常常逐位元組相同，光比它就查不出「安裝處其實被別版蓋掉了」，所以連安裝處的 manifest 一起記。
-               # 比對在讀取端（check_goal_ledger._qualification）：每宿主只有一份紀錄檔，在這裡撤舊的馬上會被自己蓋掉。
+               # 比對在讀取端（`verify_record`）：每宿主只有一份紀錄檔，在這裡撤舊的馬上會被自己蓋掉。
                "manifest_file": manifest.as_posix(),
                "manifest_sha256": RV.sha(got_manifest),
                # 2026-11-30 審查 R4-M04：這條命令是「日後重驗同一件事」用的，以前不帶 --rev，
@@ -263,14 +304,30 @@ def write(cwd: Path, commit: str, hosts: list[str] | None = None, home: Path | N
 
 def readback_hint(host: str, qual_dir: Path | None = None) -> str:
     """給使用者一條能把這維真的核起來的命令（缺件時輸出要講得出補法，不能只講缺）。"""
-    import check_goal_ledger as cgl  # id／version 的正本在讀取端，這邊不留第二份副本（副本會漂）
+    me = Path(__file__).resolve().as_posix()
+    return (f'python -B "{me}" --check --hosts {host}'
+            + (f' --qual-dir "{Path(qual_dir).as_posix()}"' if qual_dir else ""))
 
-    p = support_path(host, qual_dir)
-    ledger = (Path(__file__).resolve().parent / "check_goal_ledger.py").as_posix()
-    contract = (R.ROOT / CONTRACT_REL).as_posix()
-    return (f'python -B "{ledger}" contract-check --contract "{contract}" '
-            f'--contract-id {cgl._PROTOTYPE_CONTRACT_ID} --version {cgl._PROTOTYPE_VERSION} '
-            f'--source-repo "{R.ROOT.as_posix()}" --from-pin --host {host} --support-record "{p}"')
+
+def check(hosts: list[str], qual_dir: Path | None = None) -> dict:
+    """讀回現況：每宿主的支援紀錄對照工作樹 HEAD 與隨版契約，回 {宿主: (狀態, 成因)}。只讀不寫。"""
+    commit = R.git("rev-parse", "HEAD", cwd=R.ROOT).stdout.strip()
+    want, err = contract_bytes(R.ROOT, commit)
+    out = {}
+    for h in hosts:
+        p = support_path(h, qual_dir)
+        if want is None:
+            out[h] = ("unknown", f"HEAD 的隨版契約讀不到（{err or CONTRACT_REL}）")
+        elif not p.is_file():
+            out[h] = ("missing", f"{p} 不存在；用 {resign_hint(h, qual_dir)} 產出")
+        else:
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                out[h] = ("unknown", f"{p} 讀不起來或不是 JSON")
+                continue
+            out[h] = verify_record(rec, host=h, contract=want, commit=commit)
+    return out
 
 
 def resign_hint(host: str, qual_dir: Path | None = None) -> str:
@@ -359,6 +416,11 @@ def main(argv: list[str]) -> int:
             return 2
     if "--qual-dir" in argv:
         qual_dir = Path(argv[argv.index("--qual-dir") + 1])
+    if "--check" in argv:
+        res = check(hosts or list(RV.HOSTS), qual_dir)
+        for h, (st, why) in res.items():
+            print(f"[qualification] {h}: {st}（{why}）")
+        return 0 if all(st == "ok" for st, _ in res.values()) else 1
     commit = R.git("rev-parse", "HEAD", cwd=R.ROOT).stdout.strip()
     out = write(R.ROOT, commit, hosts, qual_dir=qual_dir)
     for h, v in out.items():
@@ -378,8 +440,6 @@ def self_check() -> int:
     """兩個方向都驗：合法綠燈路徑必須寫得出來且讀取端判 ok；三種「其實沒驗過」必須一個字都不寫。"""
     import inspect
     import tempfile
-
-    import check_goal_ledger as cgl
 
     # 本檔靠 record=False 叫核驗別自己落盤；他線改掉這個參數時，這裡先紅，不要等 land 的時候才靜默失敗
     assert "record" in inspect.signature(RV.run_verify).parameters, \
@@ -426,16 +486,11 @@ def self_check() -> int:
             return out
 
         def reader(rec_path: Path, host: str = "claude", root: Path | None = None):
-            """拿讀取端逐欄重算，確認「產生端寫得出來的」與「消費端判得出的」是同一件事。
+            """拿本檔的最小讀取端（verify_record）逐欄重算，確認「產生端寫得出來的」與「消費端判得出的」是同一件事。
 
             host 由呼叫端給（R3-m02）：拿 claude 的身份去讀 Codex 那張紀錄，宿主比對那關根本沒走到。
             """
-            own_copy = tmp / f"contract-copy-{rec_path.stem}.md"
-            own_copy.write_bytes(want)  # 讀取端拿它自己這份契約比內容，路徑不同不影響
-            return cgl._qualification(rec_path, "receiver_support",
-                                      contract_id=cgl._PROTOTYPE_CONTRACT_ID,
-                                      version=cgl._PROTOTYPE_VERSION, host=host,
-                                      contract_path=own_copy, record_root=root or qual)
+            return verify_record(json.loads(rec_path.read_text(encoding="utf-8")), host=host, contract=want, commit=commit)
 
         # ① 合法路徑：L1∧L2 過、位元組相符 → 寫得出來，而且讀取端逐欄重算判 ok（產生與消費必須對得上）
         install("claude", want)
@@ -443,7 +498,7 @@ def self_check() -> int:
                              tmp / home, tmp / local, qual)
         assert res["claude"]["status"] == "ok", res
         rec = json.loads(support_path("claude", qual).read_text(encoding="utf-8"))
-        assert {rec["contract_id"], rec["contract_version"]} == {cgl._PROTOTYPE_CONTRACT_ID, cgl._PROTOTYPE_VERSION}, rec
+        assert {rec["contract_id"], rec["contract_version"]} == {CONTRACT_ID, CONTRACT_VERSION}, rec
         assert rec["host"] == "claude" and rec["file_sha256"] == RV.sha(want), rec
         assert "verify --level all --host claude" in rec["verify_command"], rec
         assert datetime.fromisoformat(rec["expires_at"]) > datetime.now(timezone.utc), rec
@@ -452,11 +507,8 @@ def self_check() -> int:
         st, why = reader(support_path("claude", qual))
         assert st == "ok", (st, why)
         hint = readback_hint("claude", qual)  # 補法要真的能把剛剛那份讀成 ok，不能只講缺件
-        assert f'--contract-id {cgl._PROTOTYPE_CONTRACT_ID}' in hint \
-            and f'--version {cgl._PROTOTYPE_VERSION}' in hint, hint
-        # 路徑比正斜線還是反斜線都行（這條是要貼進 PowerShell 的），所以比正規化後的同一個檔案
-        assert os.path.normpath(hint.split('--support-record "')[1].split('"')[0]) \
-            == os.path.normpath(support_path("claude", qual)), hint
+        assert "--check --hosts claude" in hint and f'--qual-dir "{qual.as_posix()}"' in hint, hint
+        assert check(["claude"], qual)["claude"][0] == "ok", check(["claude"], qual)   # 讀回命令的函式本身也判 ok
         # ② L1 不過（這次核驗沒過）→ 不寫新紀錄，而且把該宿主那份還亮著的舊紀錄標撤回。
         #    舊行為是「什麼都不動」，於是上一次的綠燈會一路撐到效期（2026-11-29 審查 Major）。
         #    留檔不刪：誰、何時、為何失效要查得到。

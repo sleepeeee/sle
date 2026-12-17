@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""council.py 的三臂外層殼——從 council.py 搬出（系統性重構 0.8.85）。
+r"""三臂外層殼（`seats.py` 的 CLI 席經它派發）。
 
 codex / gemini(agy) / claude 三條臂各自的 argv、env、執行與輸出解析，以及三臂共用的
 派工骨架（`run_arm`／`_run_one`／`_run_rung`／階梯換級、重試、超時、
 可信執行檔解析）。骨架與被 self-check 換掉的那 7 個 runner **必須同住本檔**：
 偽裝品綁的是定義所在模組，呼叫端若住在別檔 fake 就打不到，self-check 會綠著測真派工
-（design D2a、F-031）。共用常數與協作者經 `council_shared` 取用，本檔不準
-`import council`（design D8）。
+（design D2a、F-031）。共用常數與協作者經 `council_shared` 取用。
 
 """
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import locale
 import os
@@ -140,15 +138,15 @@ def _load_policy(path: Path | None = None) -> dict:
     import sle_policy
     try:
         if path is None:
-            global POLICY_RESULT  # 只解析一次：模型表與 council.py 的派發檢查／policy_sha 用同一份結果
-            POLICY_RESULT = sle_policy.resolve(os.environ.get("SLE_POLICY_CWD") or None, run_id=os.environ.get("SLE_POLICY_RUN_ID") or None)
+            global POLICY_RESULT  # 只解析一次：模型表與 policy_sha 用同一份結果
+            POLICY_RESULT = sle_policy.resolve(os.environ.get("SLE_POLICY_CWD") or None)
             return POLICY_RESULT["policy"]["council"]["models"]
         d = json.loads(path.read_text(encoding="utf-8"))
         sle_policy.validate_models(d)
         return d
     except (OSError, ValueError, sle_policy.PolicyError) as e:
         print(f"[POLICY-DENIED] 政策載入失敗：{e}", file=sys.stderr)
-        raise SystemExit(2)  # 與 council.py 的政策拒絕同碼；不是 1
+        raise SystemExit(2)  # 政策拒絕固定用 2；不是 1
 
 
 _POLICY = _load_policy()
@@ -184,12 +182,12 @@ MODEL_LADDER = list(DEFAULT_MODEL_LADDER)
 
 
 # add-muse-command：caller identity，只有單一 process 跑單一 (arm, command)、故用 module
-# global 而非逐層傳參（ponytail：council.py 每次調用只服務一組 arm+command，不需要線程隔離）。
+# global 而非逐層傳參（ponytail：每次調用只服務一組 arm+command，不需要線程隔離）。
 # main() 依 --command 覆寫；預設 "review" 保持既有 live/trace/self-check 檔名不變。
 COMMAND = "review"
 
 
-# 難度分級：主 agent 依題目難度在呼叫 council.py 時帶 `--tier`；預設 normal＝分級前的行為。
+# 難度分級：主 agent 依題目難度在呼叫 seats.py 時帶 `--tier`；預設 normal＝分級前的行為。
 # 優先序：`--model`／`--effort`（主代理明指）＞ 環境變數（CLI_MODEL_CODEX／
 # CLI_MODEL_GEMINI）＞ 本表 ＞ 階梯自帶值。模型名只放程式、各宿主 manifest 都不得含具體模型名。
 # gemini 的思考程度是模型名後綴（agy models），故不另傳 --effort；tier 一律明指模型。
@@ -221,7 +219,7 @@ _MAX_CODEX_QUOTA_AGE_S = 300
 _QUOTA_PROBE_TIMEOUT_S = 8
 _AGY_GROUP_MODELS = {  # agy 額度群組 → 可用的模型代號前綴（各群組額度互相獨立）
     "Gemini Models": "gemini-*",
-    # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（council.py 會擋 gpt-*）。
+    # 使用者 2026-11-06 定案：gemini 席位其他群組用完時可用 claude 家族、不可用 gpt（派發層會擋 gpt-*）。
     # 用了 claude 家族＝同源，報告要註明（Claude 開車時不再是獨立視角）。
     "Claude and GPT models": "claude-*（不含 gpt-oss；同源，報告要註明）",
 }
@@ -788,8 +786,7 @@ def _claude_result(stdout: str) -> dict:
 
 
 def _trust_partial(response):
-    return ((POLICY_RESULT or {}).get("policy", {}).get("governance", {}).get("mode") == "trust"
-            and response.get("subtype") == "success" and response.get("terminal_reason") == "completed"
+    return (response.get("subtype") == "success" and response.get("terminal_reason") == "completed"
             and response.get("stop_reason") == "end_turn" and isinstance(response.get("result"), str)
             and bool(response["result"].strip()))
 
@@ -991,34 +988,6 @@ class _ClaudeProcessLease:
             except OSError:
                 cleanup_ok = False
         return self._kill_root(self.proc) and cleanup_ok
-
-
-class _DispatchDenied(Exception):
-    """確認撤權與無法核對都硬停，只有前者且整次未送才可退登記。"""
-
-    def __init__(self, reason: str, *, confirmed: bool = False):
-        super().__init__(reason)
-        self.confirmed = confirmed
-
-
-def _require_cli_permission(arm: str, cwd: Path) -> None:
-    import sle_policy
-
-    gate = DISPATCH.get("gate")
-    if gate is None:  # 未經 Council 認領的離線自檢及獨立診斷
-        return
-    try:
-        run_id = gate["run_id"]
-        current = sle_policy.resolve(cwd, run_id=run_id, active=True)
-        if run_id and current["sha"] != os.environ.get("SLE_POLICY_SHA"):
-            raise sle_policy.PolicyError("原派發政策鎖已變更")
-        if not isinstance(gate.get("resource_observation"), dict):
-            raise sle_policy.PolicyError("原派發缺少資源觀測")
-        why = sle_policy.check_cli_dispatch(current["policy"], arm, **gate)
-    except Exception as exc:  # 讀鎖或授權失敗不能降級補位，也不能退回次數
-        raise _DispatchDenied(f"無法核對派發授權：{exc}") from exc
-    if why:
-        raise _DispatchDenied(str(why), confirmed=True)
 
 
 class _ArmResult:
@@ -1312,7 +1281,6 @@ def _run_codex_json(
     # v0.7.0：commands 統一輪詢 `.rsx/run/council/live.<arm>.log`、所以 codex stdout
     # 寫 `.rsx/run/council/live.codex.log`；stderr 單獨 `.rsx/run/council/live.codex.err.log`。
     # 兩臂 mid-run 觀察介面統一（gemini 也是 `live.gemini.log`）。
-    _require_cli_permission("codex", cwd)
     live_out = _setup_live_log(cwd, "codex", append=append_live_log)
     live_err = _setup_live_log(cwd, "codex", ".err", append=append_live_log)
     if append_live_log:
@@ -1375,7 +1343,7 @@ def _run_codex_json(
             elif t == "turn.failed":
                 # codex 官方行為：失敗時發 turn.failed 取代 turn.completed，verdict_texts
                 # 留空但 proc 仍乾淨 rc=0——不收這個信號會被分類鏈誤判成功（實測案例：
-                # 路由 provider 熔斷，codex 收到 turn.failed，council.py 舊版完全無視）。
+                # 路由 provider 熔斷，codex 收到 turn.failed，舊版完全無視）。
                 result.turn_failed = True
                 err = evt.get("error")
                 msg = err.get("message") if isinstance(err, dict) else None
@@ -1401,16 +1369,12 @@ def _run_codex_json(
     # 啟動 reader 後才寫 stdin（保證 stderr 有持續 drain）。tasks 2.0b：`phase`／`in_flight`
     # 已由 `_run_one` 在派工前設過一次，這裡是冪等重複、順手清掉（design D2 抽 _run_rung 時）。
     try:
-        _require_cli_permission("codex", cwd)
         proc.stdin.write(prompt)
         proc.stdin.close()
-    except (_DispatchDenied, BrokenPipeError, OSError) as exc:
+    except (BrokenPipeError, OSError) as exc:
         proc.kill()
         t_out.join(timeout=2); t_err.join(timeout=2)
         live_out.close(); live_err.close()
-        if isinstance(exc, _DispatchDenied):
-            proc.wait(timeout=5)
-            raise
         # add-codex-model-ladder design D2a／D3：MUST NOT 設 phase="PAUSE"——stdin 送不出去
         # 很可能正是這一級的模型/渠道不被路由接受，是最該換下一級試的情況，不是「換模型也
         # 沒用」。循 _ArmUnavailable 一般路徑得 EXIT_UNAVAILABLE(3)，依 D3 換級並觸發健康探針。
@@ -1680,7 +1644,7 @@ def _run_gemini(prompt: str, cwd: Path, result: _ArmResult) -> None:
                     except Exception as log_exc:  # noqa: BLE001 — stderr is the last visible fallback
                         sys.stderr.write(f"WARNING: {warning['reason']} (log failed: {log_exc})\n")
                         sys.stderr.flush()
-    except (_ArmUnavailable, _DispatchDenied):
+    except _ArmUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 — profile setup/cleanup failures must fail closed
         raise _ArmUnavailable(f"Gemini read-only profile unavailable: {exc}") from exc
@@ -1723,7 +1687,6 @@ def _run_gemini_workspace(
     gemini_env = env.copy() if env is not None else os.environ.copy()
     gemini_env[COUNCIL_NESTED_ENV] = "1"
     try:
-        _require_cli_permission("gemini", cwd)
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
@@ -1737,8 +1700,6 @@ def _run_gemini_workspace(
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close()
         live_err.close()
-        if isinstance(exc, _DispatchDenied):
-            raise
         raise _ArmUnavailable(f"agy Popen 失敗（{exc}）") from exc
 
     # review M-1：同 codex 臂，正常輪次也要留 dispatch_start ＋ 模型程序 PID。
@@ -1962,21 +1923,15 @@ def _log(cwd: Path, rec: dict) -> None:
     rec.setdefault("command", COMMAND)
     rec.setdefault("session", session_tag())  # 查帳靠它分辨「哪個對話派的」，不再只靠時間窗
     rec.setdefault("event_id", uuid.uuid4().hex)
-    # 一個 council.py 行程＝一次派發：同一行程寫的每一列（preflight／dispatch_start／終態…）共用 dispatch_id，
+    # 一個派發行程＝一次派發：同一行程寫的每一列（preflight／dispatch_start／終態…）共用 dispatch_id，
     # 等待器與帳才能把終態精確配回派發（2026-12-03：同 session／command／prompt_hash 的重派只靠時間窗配不準）；
-    # council_pid＝council.py 自己的行程，用來判斷「沒有終態」是還在跑還是已被殺（模型子行程的 pid 在 dispatch_start 的 pid 欄）。
+    # council_pid＝派發行程自己的 pid，用來判斷「沒有終態」是還在跑還是已被殺（模型子行程的 pid 在 dispatch_start 的 pid 欄）。
     if not DISPATCH.get("dispatch_id"):
         DISPATCH["dispatch_id"] = uuid.uuid4().hex[:12]
-        print(f"[DISPATCH] dispatch_id={DISPATCH['dispatch_id']} council_pid={os.getpid()}（wait_council.py --dispatch-id 可精確等這一次）", file=sys.stderr)
+        print(f"[DISPATCH] dispatch_id={DISPATCH['dispatch_id']} council_pid={os.getpid()}", file=sys.stderr)
     rec.setdefault("dispatch_id", DISPATCH["dispatch_id"])
     rec.setdefault("council_pid", os.getpid())
-    if "research" in DISPATCH:
-        rec["research"] = DISPATCH["research"]
     # 成本可量測：提示雜湊（不存原文）、change、輪次；範圍與隔離分開記（scope 不強制、isolation 由 argv 推得）
-    if os.environ.get("SLE_POLICY_SHA"):  # 本次派發實際採用的政策身分（council.py 解析後設定）；追溯用
-        rec.setdefault("policy_sha", os.environ["SLE_POLICY_SHA"])
-        if os.environ.get("SLE_POLICY_RUN_ID"):
-            rec.setdefault("policy_run_id", os.environ["SLE_POLICY_RUN_ID"])
     rec.setdefault("prompt_hash", DISPATCH["prompt_hash"])
     rec.setdefault("change", DISPATCH["change"])
     rec.setdefault("round", DISPATCH["round"])
@@ -2078,7 +2033,6 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     if not claude_bin:
         raise _ArmUnavailable("claude CLI 不在 PATH")
     try:
-        _require_cli_permission("claude", cwd)
         lease = _ClaudeProcessLease.start(_claude_argv(claude_bin), cwd, claude_env)
     except _ArmLifecycleFailure as exc:
         result.phase = "PAUSE"
@@ -2107,21 +2061,8 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     # 同 codex impl-review C-1：reader 先啟動才寫 stdin。寫不進去（子程序已先退出）比照
     # communicate() 忽略，交給下面的結束碼／輸出分類。
     try:
-        _require_cli_permission("claude", cwd)
         proc.stdin.write(prompt)
         proc.stdin.close()
-        if "research" in DISPATCH:
-            _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "claude",
-                       "status": "dispatch_start", "phase": "dispatch", "pid": proc.pid})
-    except _DispatchDenied:
-        cleanup_ok = lease.terminate_tree()
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
-        live_out.close()
-        live_err.close()
-        if not cleanup_ok:
-            raise _ArmLifecycleFailure("撤權後無法確認 Claude 已收回", {"owner": "claude", "cleanup": "failed"})
-        raise
     except OSError:
         pass
 
@@ -2357,7 +2298,6 @@ def _run_rung(
     def send() -> None:
         # 每一級與同級重試都須在等待後重核。傳輸端在交出提示詞前再核一次。
         dispatch_state["n"] += 1
-        _require_cli_permission(arm, cwd)
         _run_one(arm, prompt, cwd, result, model=model, effort=effort, append_live_log=dispatch_state["n"] > 1)
 
     try:
@@ -2383,8 +2323,6 @@ def _run_rung(
                     send()
                     if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
                         result.exit = EXIT_RATE_LIMIT
-                except _DispatchDenied:
-                    raise
                 except _ArmLifecycleFailure as exc:
                     print(f"[RETRY-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
                     result.phase = "PAUSE"
@@ -2477,7 +2415,7 @@ def _run_rung(
 
         # 印 verdict。tasks 3.11：閒置中止時不把半截內容印到 stdout——呼叫端拿到失敗
         # exit code 卻同時收到看似完整的破碎內容容易誤判；內容仍留在 trace 與 log。
-        if "research" not in DISPATCH and arm != "gemini" and result.verdict_text and not result.idle_failed:
+        if arm != "gemini" and result.verdict_text and not result.idle_failed:
             print(result.verdict_text)
 
         # transport-fail / silent / rate-limit：印 stderr_head 給主代理看根因
@@ -2491,18 +2429,6 @@ def _run_rung(
                 file=sys.stderr,
             )
 
-    except _DispatchDenied as exc:
-        import sle_policy
-        print(f"[POLICY-DENIED] {arm}：{exc}", file=sys.stderr)
-        result.phase = "PAUSE"
-        status = "pause"
-        result.exit = EXIT_PAUSE
-        result.turn_failed_reason = str(exc)[:500]
-        result.recovery = {"reason": "policy_denied" if exc.confirmed else "policy_unverified"}
-        if exc.confirmed and dispatch_state["n"] == 1:
-            result.recovery["not_sent"] = True
-            sle_policy.void_round_admission(cwd, DISPATCH.get("admitted"))
-        result.elapsed_s = time.monotonic() - t0
     except _ArmLifecycleFailure as exc:
         print(f"[ARM-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
         result.phase = "PAUSE"
@@ -2599,7 +2525,7 @@ def run_arm(arm: str, prompt: str, cwd: Path) -> int:
             break
 
     assert result is not None
-    if ("research" not in DISPATCH and arm == "gemini" and result.verdict_text and not result.idle_failed
+    if (arm == "gemini" and result.verdict_text and not result.idle_failed
             and not result.turn_failed and not result.read_denied
             and not _is_error_sentinel(result.verdict_text) and not _gemini_quota_wall(result)):
         print(result.verdict_text)
@@ -2661,14 +2587,5 @@ def run_arm(arm: str, prompt: str, cwd: Path) -> int:
         "effort": rung_records[-1]["effort"] if rung_records else "",
         "prompt_chars": len(prompt),
     }
-    if "research" in DISPATCH and status in ("ok", "weak", "ok_partial") and result.verdict_text.strip():
-        # 使用本次程序的結構化事件或確切模型參數，絕不解析回答文字推測來源。
-        init = _claude_init_event(result.raw_stdout) if arm == "claude" else {}
-        rec["native_model"] = init.get("model") if arm == "claude" else rec["model"]
-        if arm == "claude" and (init.get("type") != "system" or rec["model"] not in str(init.get("model"))):
-            rec["native_model"] = None
-        rec["native_context"] = init.get("session_id") if arm == "claude" else DISPATCH["dispatch_id"]
-        rec["native_report_sha256"] = hashlib.sha256(result.verdict_text.strip().replace("\r\n", "\n").encode()).hexdigest()
-        print(result.verdict_text)  # 只保存最後一級的原文，保留 weak／ok_partial 原狀態。
     _log(cwd, rec)
     return exit_code

@@ -2,9 +2,8 @@
 # -*- coding: utf-8 -*-
 r"""chatgpt_seat.py — council 的網頁席位（ChatGPT「SLE Council Reviewer」外掛，協議 sle-council-web/v1）。
 
-council.py 不起子行程跑它；主代理經 web_seat.py 派發（會做政策檢查）、收回，結果寫進與 CLI 臂相同的
-`<cwd>/.rsx/run/council/log.chatgpt.jsonl`，所以 --merge-log、wait_council.py、check_goal_ledger.py
-當它是一般席位（登記在 council_shared.WEB_SEATS）。ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）
+派席入口 seats.py 經 web_seat.py 派發、收回（送出前 adapter 自己核對派發權杖環境變數、consent.web_transfer 與席位啟用），
+結果寫進與 CLI 臂相同的 `<cwd>/.rsx/run/council/log.chatgpt.jsonl`，所以 --merge-log 當它是一般席位（登記在 council_shared.WEB_SEATS）。ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）
 只住在這一檔；技能與 council.md 只描述流程；欄位契約的正本是 skills/about/references/council-web-v1.md。
 
 底層橋接是使用者的 web-consult（原 chatgpt-web-consult；gpt_consult.py，ego-browser 操作已登入的 chatgpt.com）。
@@ -227,18 +226,13 @@ TRANSPORT = _chatgpt_transport
 _PRESEND_ERROR = re.compile(r"^(submit_not_enabled|bridge_not_found)$")
 
 
-def _presend(res: dict, research: bool = True) -> bool:
-    """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達。
-    只有研究派發適用這條「無法證明就當已送」的規則（一次送出權）；非研究維持 d21f3b9：只有帶 conv_url 的錯誤或逾時／無輸出這類
-    未知暫時性錯誤才可能已送達，其餘（login_required、attach_upload_failed、未知狀態…）都是 UNAVAILABLE。"""
+def _presend(res: dict) -> bool:
+    """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達：
+    只有帶 conv_url 的錯誤或逾時／無輸出這類未知暫時性錯誤才可能已送達，其餘（login_required、attach_upload_failed、未知狀態…）都是 UNAVAILABLE。"""
     status, err = res.get("status"), str(res.get("error", ""))
     if status == "send_uncertain":
         return False  # 新版 CLI：按送出後無法定位對話；無網址也可能已送達，保留派發對帳
-    if not research:
-        return status != "sent" and not (res.get("conv_url") or (bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)))
-    # handoff（登入／驗證）：send 模式只在 chatgpt_page.mjs 開頁 gate 發出，早於任何輸入與送出（真瀏覽器注入 D1 實測）
-    return status in ("human_input", "selector_missing", "handoff") or (status == "error" and (
-        bool(_PRESEND_ERROR.match(err)) or (bool(re.match(r"http_(429|5\d\d)", err)) and not res.get("conv_url"))))
+    return status != "sent" and not (res.get("conv_url") or (bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)))
 
 
 def _transport_call(argv: list[str], cwd: str, timeout_s: int) -> dict:
@@ -748,7 +742,7 @@ def _build_row(st: dict, _dup: int = 0, **fields) -> dict:
 
 def _build_rows(st: dict, reply_id: str | None = None, comps: list | None = None, shared: bool | None = None, **fields) -> list[dict]:
     """合併派發按 component 各寫一筆（command 分別是 review、drift_hunt；ts 各異、終態列各帶真實 elapsed_s），
-    第二筆標 shared_row（有回覆時另帶 shared_reply）；council_stats 只略過 shared_row。單一命令＝一筆，與舊行為相同。
+    第二筆標 shared_row（有回覆時另帶 shared_reply）；統計只略過 shared_row。單一命令＝一筆，與舊行為相同。
     部分完成（retained）：已完成那項的 ok 列先寫（comps 指定、為首筆）；之後只寫尚未有列的 component，且一律 shared_row
     （同一派發的第一筆 ok 列已經計過一次實體呼叫）。shared 可由呼叫端強制。"""
     allc = st["request"]["command"].split("+")
@@ -856,8 +850,6 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
     """
     if outcome not in ("COMPLETE", "INVALID"):  # 補證後才中斷／用盡／放棄：已完成的 component 不丟（INVALID 不保留任何 component）
         extra = {**retained_info(st), **(extra or {})}
-    if st.get("research_run") and outcome in ("INCOMPLETE", "INVALID"):
-        extra = {**(extra or {}), "operator_hint": _web_core.ABANDON_HINT}
     cross = st["expected_phase"] == "cross_review"
     log_status = ("cross_review_ok" if status == "ok" else "cross_review_failed") if cross else status
     model = ((resp or {}).get("reviewer") or {}).get("model") or ""
@@ -870,10 +862,6 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
                        **({"late": True} if (extra or {}).get("late") else {}),
                        **({"format_repaired": True} if (extra or {}).get("format_repaired") else {}))
     rec = recs[0]
-    if not cross and outcome != "COMPLETE" and st.get("replies") and st["replies"][-1].get("attributable"):
-        # 只有可證明屬於本派發（dispatch_id 相符、補證世代回顯相符）的回覆才能結清；串錯／過期／無 JSON 的回覆一律留待
-        if why_pending := _web_core.settle_finished_unrecorded(st, st["replies"][-1].get("sha256")):
-            extra = {**(extra or {}), "goal_settlement_pending": why_pending}
     recs = (pre_rows or []) + recs  # 合併派發：本輪才完成、尚未寫 ok 列的 component 先寫（第一筆完成項不標 shared_row），再寫其餘項的終態列
     fin = {"ts": rec["ts"], "status": status, "outcome": outcome, "phase": st["expected_phase"], "log_status": log_status,
            "reason": reason, "code": code, "extra": extra or {}}
@@ -889,7 +877,7 @@ def finish(cwd: Path, st: dict, outcome: str, code: int, status: str, *, resp: d
     st["log_pending"] = recs
     save_state(cwd, st)
     _flush_log(cwd, st)
-    return _web_core.with_recovery(cwd, st, make_out(st, resp, fin)), code
+    return make_out(st, resp, fin), code
 
 
 # ---------- 讀取冷卻（一份橋接設定＝一個帳號；跨派發、跨專案共用，不放 web/）----------
@@ -1128,7 +1116,7 @@ def _prep(a: argparse.Namespace) -> dict:
     cwd = Path(a.cwd)
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
-    if cwd.resolve() == PLUGIN_ROOT or PLUGIN_ROOT in cwd.resolve().parents or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "council.py").is_file()):
+    if cwd.resolve() == PLUGIN_ROOT or PLUGIN_ROOT in cwd.resolve().parents or ((cwd / "plugin.json").is_file() and (cwd / "scripts" / "seats.py").is_file()):
         raise SeatError("--cwd 不可指向 plugin 本體（會生出 .rsx/run/）；請指向目標專案目錄")
     a.dispatch_id = a.dispatch_id or f"{'review-drift' if COMMANDS[a.command] == COMPOSITE else COMMANDS[a.command]}-{uuid.uuid4().hex[:12]}"  # + 不在 DID 允許字元內
     if not DID.fullmatch(a.dispatch_id):
@@ -1152,36 +1140,28 @@ def _prep(a: argparse.Namespace) -> dict:
         warnings.append("sle_sha_push_unverified")  # 契約倉庫不是被審倉庫又沒給本機目錄，查不了
     if a.dispatch_id.endswith((".request", ".lock", ".tmp")):
         raise SeatError("dispatch_id 不可以 .request／.lock／.tmp 結尾（會和暫存檔名混淆）")
-    names = _web_core.research_names(a.dispatch_id)
-    if names is not None and (getattr(a, "continue_from", None) or not trace_enabled()):
-        raise SeatError("研究獨立席需要全新對話且可保留原件")
     tail = ""
     try:
         digests = _web_core.input_digests(a)  # 每個輸入只讀這一次：內文、宣告的附件雜湊、CAS 與 transport 都用同一份位元組
     except (OSError, ValueError) as exc:
-        raise SeatError(f"輸入檔無法讀取或 CAS 版本已變：{exc}")
+        raise SeatError(f"輸入檔無法讀取：{exc}")
     if a.context_file:
         try:
             raw_ctx = Path(a.context_file).read_bytes()
             tail = raw_ctx.decode("utf-8-sig")
-            if names is None:
-                tail = "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + tail
+            tail = "\n\n補充資料（非契約欄位，僅供取證參考）：\n" + tail
         except (OSError, UnicodeDecodeError) as exc:  # 打錯檔名是呼叫端的錯，不是席位故障，不該拖去降級
             raise SeatError(f"讀不到參數檔 {a.context_file}：{exc}")
         digests[str(Path(a.context_file).resolve())] = hashlib.sha256(raw_ctx).hexdigest()
     attach = _attachments(a)
-    if names is not None:
-        if a.inventory_file and a.inventory_inline:
-            raise SeatError("研究漂移清單須使用封存附件")
-        return {"req": req, "repo": repo, "warnings": warnings,
-                "body": _web_core.research_prompt(a, tail), "names": names,
-                "attach": list(dict.fromkeys(attach)), "input_digests": digests}
     if attach:
         req["attachments"] = [{"name": Path(f).name, "sha256": digests.get(f) or hashlib.sha256(Path(f).read_bytes()).hexdigest()}
                               for f in attach[1:]]
     if a.inventory_file:
         tail += "\n\n" + _inv(a)
-    if _web_core.natural_review() and not getattr(a, "continue_from", None) and trace_enabled():
+    if _web_core.natural_review() and not getattr(a, "continue_from", None):
+        if not trace_enabled():  # 自然語言回程要保留原件；不得無聲退回嚴格 JSON 協議
+            raise SeatError("自然語言回程需要 SLE_COUNCIL_TRACE=1（不退回嚴格 JSON 協議）")
         return {"req": req, "repo": repo, "warnings": warnings, "body": _web_core.review_prompt(a, tail),
                 "natural_reply": True, "attach": attach, "input_digests": digests}
     return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach,
@@ -1192,15 +1172,9 @@ def _mk_body(req: dict, tail: str) -> str:
     return "SLE_COUNCIL_REQUEST\n" + json.dumps(req, ensure_ascii=False, indent=2) + tail
 
 
-def _send_bytes(body: str, attach: list[str], run_text: str | None = None) -> int:
+def _send_bytes(body: str, attach: list[str]) -> int:
     """一次送出的位元組：本文 UTF-8 加附件檔案大小（attach 是 ['--attach', 檔...] 或空）。"""
-    total = len(body.encode("utf-8"))
-    for name in attach[1:]:
-        path = Path(name)
-        if _web_core.is_cas_object(path, run_text) and hashlib.sha256(path.read_bytes()).hexdigest() != path.name:
-            raise ValueError(f"CAS input changed at transport boundary: {path}")
-        total += path.stat().st_size
-    return total
+    return len(body.encode("utf-8")) + sum(Path(name).stat().st_size for name in attach[1:])
 
 
 def send_state_of(st: dict) -> str:
@@ -1310,7 +1284,7 @@ def _claim_prior(cwd: Path, a: argparse.Namespace, prep: dict, st: dict) -> dict
             xst = load_state(cwd, xid)
             cand = dict(req, continuation=True, prior_dispatch_id=xid)  # 資格成立才真的採用；退回新對話不帶 continuation
             cbody = _mk_body(cand, prep["tail"])
-            sbytes = _send_bytes(cbody, prep["attach"], _web_core.current_research_run())
+            sbytes = _send_bytes(cbody, prep["attach"])
             why = _continue_why(cwd, req, xid, xst, sbytes)
         except (OSError, ValueError, KeyError, TypeError, SeatError):
             return fb("prior_unreadable")
@@ -1339,28 +1313,23 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     req, repo, warnings, attach = prep["req"], prep["repo"], prep["warnings"], prep["attach"]
     input_digests = prep.get("input_digests") or _web_core.input_digests(a)
-    transport_objects: list[dict] = []  # 接續會改組 body，所以等 body 定稿才擷取
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
-          "policy_sha": os.environ.get("SLE_POLICY_SHA") or None, "policy_run_id": os.environ.get("SLE_POLICY_RUN_ID") or None,
-          "research_run": _web_core.current_research_run(), "natural_reply": prep.get("natural_reply", False),
-          "resource_observation": json.loads(os.environ["SLE_RESOURCE_OBSERVATION"]) if os.environ.get("SLE_RESOURCE_OBSERVATION") else None,
+          "natural_reply": prep.get("natural_reply", False),
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
           "cross_used": False, "row_n": 0, "request_file": str(msg), "sle_repo_dir": a.sle_repo_dir,
           "deadline": time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN),
           "send_state": "intent", "read_stats": _zero_stats(), "continues": None, "successor": None, "prior_collected": [],
-          "chain_bytes": _send_bytes(prep["body"], attach, _web_core.current_research_run()), "input_digests": input_digests,
-          "transport_evidence_objects": transport_objects}
+          "chain_bytes": _send_bytes(prep["body"], attach), "input_digests": input_digests}
     xst = _claim_prior(cwd, a, prep, st) if getattr(a, "continue_from", None) else None
-    if (xst is None and getattr(a, "continue_from", None) and _web_core.natural_review()
-            and not st.get("research_run") and trace_enabled()):
+    if xst is None and getattr(a, "continue_from", None) and _web_core.natural_review():
+        if not trace_enabled():
+            raise SeatError("自然語言回程需要 SLE_COUNCIL_TRACE=1（不退回嚴格 JSON 協議）")
         prep["body"] = _web_core.review_prompt(a, prep["tail"])
-        st.update(natural_reply=True, chain_bytes=_send_bytes(prep["body"], attach, None))
+        st.update(natural_reply=True, chain_bytes=_send_bytes(prep["body"], attach))
     body = prep["body"]  # 接續成立時 _claim_prior 已改組（帶 continuation）
-    st["transport_evidence_objects"] = _web_core.capture_transport(
-        a.dispatch_id, body, input_digests, "chatgpt-web", names=prep.get("names"))
     if xst is None:
         create_state_exclusive(cwd, st)  # 排他＋完整內容一次落地：輸家不會碰到贏家的任何檔案，也不會留下空 state
     msg.parent.mkdir(parents=True, exist_ok=True)
@@ -1374,34 +1343,12 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     st["send_state"], st["send_uncertain"] = "sending", True
     save_state(cwd, st)
     head = ["send", "--topic", st["topic"]] if xst else ["send", "--new", "--topic", topic]
-    try:
-        _web_core.verify_transport(a.dispatch_id, st["transport_evidence_objects"])
-        staged = _web_core.stage_transport(a.dispatch_id, st["transport_evidence_objects"], "request")
-    except (OSError, ValueError) as exc:
-        st["send_state"], st["send_uncertain"] = "not_sent", False
-        _not_sent(cwd, st, "EVIDENCE_CHANGED_BEFORE_SEND")
-        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
-                "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    try:  # 預檢帳本前綴仍成立才發出唯一的初次送出權；凍結／終驗／收尾之後一律拒絕
-        _web_core.reserve_and_claim_dispatch(a.dispatch_id, "chatgpt-web", st["transport_evidence_objects"])
-    except (OSError, ValueError) as exc:
-        _not_sent(cwd, st, "RESERVATION_REFUSED")
-        if xst:
-            _rollback_successor(cwd, a.continue_from, a.dispatch_id)
-        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
-                "reason": f"dispatch_reservation_refused: {exc}", "note": "未呼叫 provider；重新 preflight 後再派"}, 3
-    message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/request", str(msg))
-    if staged:  # bridge 只讀 CAS 落出的唯讀副本
-        attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
+    message = str(msg)
     mention = [] if _web_core.natural_reply(st) else ["--mention", PLUGIN]
     res = _clean(_transport_call([*head, "--message", message, *attach, *mention, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
-    if not _web_core.verify_staged(staged, st["transport_evidence_objects"]):
-        st["transport_integrity_failed"] = True
-        _web_core.flag_research_integrity(a.dispatch_id)
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if res.get("status") == "error" and TRANSIENT.match(err) else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     if xst and res.get("status") == "human_input":  # 排在 conv_url 判斷之前：只認橋接回傳的 conv_url，不沿用 X 的；不送出、不留起始列
-        _web_core.settle_research_dispatch(a.dispatch_id, "not_sent")
         st["conv_url"] = res.get("conv_url")
         _not_sent(cwd, st, "HUMAN_INPUT")
         _rollback_successor(cwd, a.continue_from, a.dispatch_id)
@@ -1416,12 +1363,11 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     extra_out = {"continuation": True, "continued_from": a.continue_from} if xst else {}
     if res.get("status") != "sent":
         # 只有送出前的 429／5xx（沒有 conv_url）算確定沒送出；未知錯誤、逾時、帶 conv_url 的錯誤都可能已送達
-        if not _presend(res, bool(st.get("research_run"))) or st.get("transport_integrity_failed"):  # 橋接契約：先 read 對帳，不重派、不判死
+        if not _presend(res):  # 橋接契約：先 read 對帳，不重派、不判死
             st["send_state"], st["send_uncertain"] = "uncertain", True
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
                     "send_unconfirmed": True, "note": "送達未確認，按原編號 collect 對帳，不重派本席。選配網頁對帳期間，CLI 派遣與獨立子代理補位照常進行。", "warnings": warnings, **extra_out}, 0
-        _web_core.settle_research_dispatch(a.dispatch_id, "not_sent")
         st["send_state"], st["send_uncertain"] = "not_sent", False
         out_ = finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}", extra=cool or None)
         if xst:  # 先讓 Y 的 not_sent＋終態落盤，再回滾 X：反過來的話，兩步之間崩潰會讓磁碟上的 Y 還是 sending，X 永遠被鎖住
@@ -1469,14 +1415,10 @@ def own_message_ids(st: dict, humans: list[dict], cwd=None) -> list[str]:
     if _web_core.natural_reply(st):
         if len(humans) != 1:
             return []
-        if st.get("research_run"):
-            with _web_core.gateway_dispatch_context(st["research_run"]):
-                body = _web_core.transport_payload(st["transport_evidence_objects"], f"transport://chatgpt-web/{did}/request")
-        else:
-            try:
-                body = _web_core.engineering_question(cwd, st)
-            except (OSError, ValueError, KeyError):
-                return []
+        try:
+            body = _web_core.engineering_question(cwd, st)
+        except (OSError, ValueError, KeyError):
+            return []
         return [h["id"] for h in humans if body.replace("\r\n", "\n").strip() ==
                 str(h.get("text", "")).replace("\r\n", "\n").strip()]
     files = [st.get("request_file")] + [s_.get("file") for s_ in st["supplements"]] + [(st.get("format_repair") or {}).get("file")]
@@ -1502,7 +1444,7 @@ def _replay(cwd: Path, st: dict) -> tuple[dict, int]:
     out, code = replay(st, cwd)
     st["replay_pending"] = out["outcome"] == "PENDING"
     save_state(cwd, st)
-    return _web_core.with_recovery(cwd, st, out), code
+    return out, code
 
 
 def replay(st: dict, cwd: Path) -> tuple[dict, int]:
@@ -1546,7 +1488,7 @@ def replay(st: dict, cwd: Path) -> tuple[dict, int]:
     return out, fin["code"]
 
 
-def _receive_research(cwd, st, trace=""):
+def _receive_reply(cwd, st, trace=""):
     rep = st["replies"][-1]
     rid = rep["reply_id"]
     try:
@@ -1567,26 +1509,8 @@ def _receive_research(cwd, st, trace=""):
 def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     cwd = Path(a.cwd)
     st = load_state(cwd, a.dispatch_id)
-    recovery_action_id = getattr(a, "recovery_action_id", None)
-    if (digest := getattr(a, "confirm_reply", None)) is not None:
-        if not digest or any(getattr(a, k, False) for k in ("retry", "give_up", "replay", "ack_human", "recovery_action_id")):
-            raise ValueError("確認原件只做本機對帳，不能合併其他操作")
-        result = _web_core.confirm_trust_reply(cwd, st, digest)
-        if not st.get("finished"):
-            finish(cwd, st, "OK_PARTIAL", 0, "ok_partial", reason="trust_original_received")
-        return result, 0
-    if _web_core.research_abandoned(st):  # operator-abandoned in the Goal authority: terminal, never touched again
-        return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0
-    if st.get("pending_receipt"):  # 上次 authority 收據沒寫成：每條 collect 路徑（含 DUPLICATE、recovery）先冪等重送，未成功不往下收
-        settle = bool(st["pending_receipt"].get("settle"))  # the first dispatch's own settlement retries but never hides its final answer
-        why_receipt = _web_core.flush_pending_receipt(st)
-        save_state(cwd, st)
-        if why_receipt and not settle:
-            return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
-    if recovery_action_id:
-        return _reconcile_recovery_collect(cwd, st, a, SEAT)
     _flush_log(cwd, st)  # 上次寫 log 前被中斷：補寫（以 ts 去重，冪等）
-    _not_sent_row(cwd, st)  # 確定未送出的研究派發若缺終態列（寫入前崩潰），在任何 collect／--give-up 路徑冪等補上
+    _not_sent_row(cwd, st)  # 確定未送出的派發若缺終態列（寫入前崩潰），在任何 collect／--give-up 路徑冪等補上
     ap = st.get("ack_pending")
     if ap and not a.give_up:  # 上次已落地、ack 沒完成就中斷：先補 ack，再把當時的結論補發給主代理
         if not _settle(cwd, st):
@@ -1598,7 +1522,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     fin = st.get("finished")
     if (not fin and not a.give_up and _web_core.natural_reply(st) and st.get("replies")
             and st["replies"][-1].get("native_conversation")):
-        return _receive_research(cwd, st)
+        return _receive_reply(cwd, st)
     cf = st.get("cross_final")
     retry_cross = bool(fin and a.retry and st.get("last_final") == "cross" and cf and cf["status"] == "unavailable"
                        and str(cf["reason"]).startswith(("bridge_", "timeout")))
@@ -1636,7 +1560,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     elif not fin and (a.replay or (st.get("awaiting") == "format" and not st.get("pending") and not a.give_up)) and st.get("last_need"):
         return dict(st["last_need"], recovered=True), 0  # awaiting=format：修正訊息還沒送，橋接不會有新回覆，直接重述 NEED_FORMAT
     elif fin:
-        return _web_core.with_recovery(cwd, st, {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}), 0
+        return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "already_finalized"}, 0
     if a.give_up:  # 主代理決定不再等（例如補證補不齊）：明確終結成 INCOMPLETE，走降級
         return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="abandoned_by_caller")
     req = st["request"]
@@ -1665,10 +1589,6 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     waiting = (s == "pending" or (s == "ok" and not res.get("fresh")) or (s == "ok" and rid in st["collected"] and st.get("pending"))
                or (s == "ok" and rid in st.get("prior_collected", [])))  # 最後一項：接續對話時橋接還回前一輪的舊回覆＝新回覆還沒來，不是 stale
     if s == "ok" and rid and rid in st["collected"] and not st.get("pending"):
-        last_reply = (st["replies"] or [{}])[-1]
-        if st.get("research_run") and late and not st.get("finished") and last_reply.get("attributable") is False:
-            # 研究派發曾留下「身分對不上」的未驗證回覆保持開著；期限已過仍沒有真回覆才照舊判 INVALID
-            return finish(cwd, st, "INVALID", 3, "weak", reason=str(last_reply.get("unqualified") or "unattributable_reply"))
         return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "reply_already_collected"}, 0
     if waiting:  # 補證已送出、橋接還回舊回覆＝新回覆還沒來，不是重複
         if late:
@@ -1708,7 +1628,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         rep = st["replies"][-1]
         url = res.get("conv_url")
         rep["late"] = late
-        if ((not late or not st.get("research_run")) and res.get("fresh") is True and not humans and not shape_bad
+        if (res.get("fresh") is True and not humans and not shape_bad
                 and isinstance(res.get("human_turns"), list) and url and url == st.get("conv_url")
                 and not st.get("transport_trace_incomplete")):
             if mine and (not st.get("send_message_id") or st["send_message_id"] == mine[0]):
@@ -1719,15 +1639,12 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                 rep["native_conversation"] = url
                 rep["own_messages"] = mine
         save_state(cwd, st)
-        if late and st.get("research_run"):
-            return finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason="timeout",
-                          extra={"reply_file": rep["saved"]})
         if (st.get("transport_trace_incomplete") and st.get("send_state") == "sent"
                 and not st.get("send_uncertain") and url and url == st.get("conv_url")):
             # 插話後原文仍可閱讀，但不能替獨立席背書，也不確認未知送達。
             return finish(cwd, st, "INCOMPLETE", 3, "weak", reason="interrupted_conversation",
                           extra={"reply_file": rep["saved"]}, trace=trace)
-        return _receive_research(cwd, st, trace)
+        return _receive_reply(cwd, st, trace)
     exp = dict(req, phase=st["expected_phase"])
     supplemental = [{"name": Path(path).name, "sha256": digest}
                     for sup in st["supplements"] for path, digest in sup.get("input_digests", {}).items()]
@@ -1784,7 +1701,7 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
         if "supplement_id" in resp and resp["supplement_id"] != gen:
             problems.append("supplement_generation_mismatch")
         elif "supplement_id" not in resp:
-            if st.get("research_run") or repairing:  # an unattributable reply is audited on that reply (unqualified), never on the whole dispatch；修正回程必須回顯同一世代
+            if repairing:  # 修正回程必須回顯同一世代
                 problems.append("supplement_id_not_echoed")
             else:
                 st["transport_trace_incomplete"] = True
@@ -1792,29 +1709,6 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     if repairing and not problems and formal is not None and fr.get("baseline") and baseline_changed(fr["baseline"], formal, exp["command"], targets):
         problems.append("repair_changed_content")  # 修正只許移動欄位、補包裝、補缺欄位，不得改結論
     attributable = resp is not None and (not pend or resp.get("supplement_id") == pend["supplement_id"])
-    if st.get("research_run") and not attributable and not late:
-        # 傳輸身分與報告資格分開：身分（dispatch_id＋補證世代）對不上＝只留一份未驗證的稽核紀錄，不終結、不結清；
-        # 真正的回覆可能稍後才到，唯讀對帳保持開著（期限過了才判 INVALID，見上方 DUPLICATE 分支與下方 finish）
-        persist_reply(cwd, st, rid, text, None)
-        st["replies"][-1].update(attributable=False, unqualified=",".join(problems) or "unattributable_reply")
-        st["collected"].append(rid)
-        save_state(cwd, st)
-        return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reply_file": st["replies"][-1]["saved"],
-                "reply_sha256": st["replies"][-1]["sha256"], "reason": f"unattributable_reply:{st['replies'][-1]['unqualified']}"}, 0
-    if pend and resp is not None and resp.get("supplement_id") == pend["supplement_id"] and st.get("research_run"):
-        # 回顯該補證 ID 的回程＝該補證 attempt 的 receipt；先結 authority 再推進 owner，寫不成就整輪留待（回覆仍在對話裡，下次重讀）
-        sup = next((x for x in reversed(st["supplements"]) if x.get("supplement_id") == pend["supplement_id"]), None)
-        why_receipt = _web_core.receipt_research_supplement(
-            st, sup, "chatgpt-web", hashlib.sha256(text.encode("utf-8", "replace")).hexdigest())
-        if why_receipt == _web_core.RECEIPT_ABANDONED:  # the operator gave this effect up: the late reply is an audit record only
-            persist_reply(cwd, st, rid, text, None)
-            st["replies"][-1].update(attributable=False, unqualified=why_receipt)
-            st["collected"].append(rid)
-            save_state(cwd, st)
-            return {"outcome": "DUPLICATE", "dispatch_id": a.dispatch_id, "reason": "abandoned_by_operator"}, 0
-        if why_receipt:
-            save_state(cwd, st)
-            return {"outcome": "PENDING", "dispatch_id": a.dispatch_id, "reason": f"goal_receipt_pending:{why_receipt}"}, 0
     trace = persist_reply(cwd, st, rid, text, resp if not problems else None)
     st["replies"][-1]["attributable"] = attributable
     if formal is not None and not problems:  # recorded next to the owner's reply: the ledger reads the decision from here, never from the prose
@@ -1838,8 +1732,8 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
                                   independence=resp["reviewer"].get("independence", ""), trace_path=trace,
                                   outcome="COMPLETE", reviewer=_log_reviewer(st, resp))
             st["ok_written"] = written + newly
-    if problems and not why and not fr and not st.get("research_run") and only_format_problems(problems):
-        # 身分、世代、延續資格都已通過、只剩格式類問題：第一次不終結，先 settle ack，等主代理 supplement --format-repair（研究派發照舊 INVALID）
+    if problems and not why and not fr and only_format_problems(problems):
+        # 身分、世代、延續資格都已通過、只剩格式類問題：第一次不終結，先 settle ack，等主代理 supplement --format-repair
         out = {"outcome": "NEED_FORMAT", "dispatch_id": a.dispatch_id, "format_problems": problems, "not_for_verdict": True,
                "supplements_used": used, "warnings": warnings, "phase": st["expected_phase"]}
         recs = [_build_row(st, status="need_format", exit=0, elapsed_s=elapsed(st), reply_id=rid)]
@@ -1889,79 +1783,6 @@ def _collect(a: argparse.Namespace) -> tuple[dict, int]:
     return out_, code
 
 
-def _reconcile_recovery_collect(cwd: Path, st: dict, a: argparse.Namespace, provider: str):
-    """Recovery-ID collect only settles durable owner data; it never reads or acknowledges the browser."""
-    action_id = str(getattr(a, "recovery_action_id", ""))
-    payload_digest = str(getattr(a, "recovery_action_payload_digest", ""))
-    if not getattr(a, "replay", False) or not re.fullmatch(r"[0-9a-f]{64}", action_id) or not re.fullmatch(r"[0-9a-f]{64}", payload_digest):
-        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                "recovery_action_id": action_id or None, "reason": "invalid_recovery_action_binding"}, 3
-    actions = st.setdefault("recovery_actions", {})
-    if not isinstance(actions, dict):
-        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                "recovery_action_id": action_id, "reason": "recovery_action_state_corrupt"}, 3
-    record = actions.get(action_id)
-    if record and record.get("payload_digest") != payload_digest:
-        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                "recovery_action_id": action_id, "reason": "recovery_action_payload_conflict"}, 3
-    if record and record.get("status") == "SETTLED" and isinstance(record.get("result"), dict):
-        return record["result"], int(record.get("exit_code", 0))
-    if not record:
-        if len(actions) >= 8:
-            return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                    "recovery_action_id": action_id, "reason": "recovery_action_capacity_exhausted"}, 3
-        record = {"payload_digest": payload_digest, "status": "INTENT", "dispatch_id": st["request"]["dispatch_id"]}
-        actions[action_id] = record
-        save_state(cwd, st)
-    # `done` is a bridge operation without proven idempotency. Never perform it in this recovery path.
-    if st.get("ack_pending"):
-        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                "recovery_action_id": action_id, "recovery_action_status": "INTENT",
-                "reason": "external_ack_pending_requires_owner_reconciliation"}, 3
-    _flush_log(cwd, st)
-    if st.get("ack_pending") or st.get("log_pending"):
-        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                "recovery_action_id": action_id, "recovery_action_status": "INTENT",
-                "reason": "owner_settlement_not_durable"}, 3
-    saved = st.get("final") if st.get("finished") else st.get("last_need")
-    if not isinstance(saved, dict) or str(saved.get("outcome") or "").upper() not in {
-            "COMPLETE", "NEED_EVIDENCE", "INCOMPLETE", "INVALID", "WEAK", "OK_PARTIAL", "UNAVAILABLE"}:
-        return {"outcome": "UNKNOWN", "dispatch_id": st["request"]["dispatch_id"],
-                "recovery_action_id": action_id, "recovery_action_status": "INTENT",
-                "reason": "no_persisted_owner_result_to_settle"}, 3
-    result = {**saved, "dispatch_id": st["request"]["dispatch_id"],
-              "recovered": True, "recovery_action_id": action_id}
-    record.update(status="SETTLED", result=result, exit_code=int((st.get("finished") or {}).get("code", 0)))
-    save_state(cwd, st)
-    return result, record["exit_code"]
-
-
-def _recovery_action_self_check():
-    from copy import deepcopy
-    from types import SimpleNamespace
-    real_save, real_flush = save_state, _flush_log
-    snapshots, flushes = [], []
-    try:
-        globals()["save_state"] = lambda _cwd, state: snapshots.append(deepcopy(state))
-        globals()["_flush_log"] = lambda _cwd, _state: flushes.append("flush")
-        state = {"request": {"dispatch_id": "recovery-chatgpt"}, "provider": SEAT,
-                 "finished": {"code": 0}, "final": {"outcome": "COMPLETE", "dispatch_id": "recovery-chatgpt"},
-                 "ack_pending": None, "log_pending": None}
-        args = SimpleNamespace(replay=True, recovery_action_id="a" * 64, recovery_action_payload_digest="b" * 64)
-        first, _ = _reconcile_recovery_collect(Path("."), state, args, SEAT)
-        assert snapshots[0]["recovery_actions"][args.recovery_action_id]["status"] == "INTENT", \
-            "recovery intent must be durable before settlement"
-        accepted_snapshot = deepcopy(state)  # simulate process loss after owner acceptance, before controller finish
-        second, _ = _reconcile_recovery_collect(Path("."), accepted_snapshot, args, SEAT)
-        assert first == second and len(flushes) == 1, "same action ID returns the durable settlement without duplicate log flush"
-        conflict = SimpleNamespace(replay=True, recovery_action_id=args.recovery_action_id,
-                                   recovery_action_payload_digest="c" * 64)
-        rejected, _ = _reconcile_recovery_collect(Path("."), accepted_snapshot, conflict, SEAT)
-        assert rejected["reason"] == "recovery_action_payload_conflict", "same ID with another payload must be rejected"
-    finally:
-        globals()["save_state"], globals()["_flush_log"] = real_save, real_flush
-
-
 def repair_text(st: dict, fr: dict) -> str:
     """格式修正訊息全文（由程式依 problems 與該 command 的欄位要求產生，不經呼叫端）。"""
     rq, comps, sid = st["request"], fr.get("components"), fr.get("carried_supplement_id")
@@ -2001,8 +1822,6 @@ def _format_repair(a: argparse.Namespace, cwd: Path, st: dict) -> tuple[dict, in
         fr.update(used=0, send=None)
         st.update(pending=None, transport_trace_incomplete=True)
         save_state(cwd, st)
-    if st.get("research_run"):
-        raise SeatError("研究派發不支援格式修正")
     if st.get("ack_pending") or st.get("pending"):
         raise SeatError("上一則回覆或補證還沒處理完；先 collect")
     if not fr or st.get("awaiting") != "format" or st.get("finished") or fr.get("used") != 0:
@@ -2012,13 +1831,14 @@ def _format_repair(a: argparse.Namespace, cwd: Path, st: dict) -> tuple[dict, in
     why = None if gated else cooldown_gate()
     if why:
         return _later(did, why, phase=st["expected_phase"]), 3
+    _web_core.require_web_send(cwd, SEAT, SeatError)  # 送出前重核外送同意與席位啟用（--format-repair 不經一般補證路徑）
     body = repair_text(st, fr)
     msg = cdir(cwd) / "web" / f"{did}.format-repair.md"
     msg.write_text(body, encoding="utf-8", newline="\n")
     backup = {"finished": None, "expected_phase": st["expected_phase"], "awaiting": "format", "deadline": st["deadline"],
               "last_need": st["last_need"], "chain_bytes": st.get("chain_bytes")}
     if st.get("chain_bytes") is not None:
-        st["chain_bytes"] += _send_bytes(body, [], None)
+        st["chain_bytes"] += _send_bytes(body, [])
     fr.update(used=1, send="intent", file=str(msg), backup=backup, ts=now())
     st["pending"] = {"kind": "format", "supplement_id": fr.get("carried_supplement_id"), "send": "intent", "backup": backup}
     st.update(awaiting="reply", last_need=None, deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
@@ -2029,7 +1849,7 @@ def _format_repair(a: argparse.Namespace, cwd: Path, st: dict) -> tuple[dict, in
     res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}
-    if not (res.get("status") == "human_input" or _presend(res, False)):  # 只有確定沒送出才退回；其餘視同可能已送達
+    if not (res.get("status") == "human_input" or _presend(res)):  # 只有確定沒送出才退回；其餘視同可能已送達
         uncertain = res.get("status") != "sent"
         fr["send"] = st["pending"]["send"] = "uncertain" if uncertain else "sent"
         st["send_uncertain"] = st["send_uncertain"] or uncertain
@@ -2073,30 +1893,21 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
         raise SeatError("這個派發已被後續派發接續（同一個對話），不能再補證或 cross_review；請對後續派發操作")
     gated = False  # --resend 路徑已先過冷卻閘就不重複預約
     pend0 = st.get("pending")
-    research = bool(st.get("research_run"))
     if pend0 and pend0.get("kind") != "format" and pend0.get("send") in ("intent", "uncertain") and pend0.get("backup") and (
-            pend0["send"] == "intent" or a.resend or research):
-        # 上次在「補證意圖已落地、橋接回覆還沒記下」時被殺。研究派發以 Goal authority 對帳：authority 沒發出送出權（沒有 attempt、
-        # 或停在 reserved／not_sent）＝可證明沒送出，才退回重來；已發出送出權一律視同可能已送達，只能 collect，--resend 也不得再送。
-        # 非研究派發沒有 authority：intent 預設視同已送出，由操作者確定沒送出才加 --resend。
-        attempt = _web_core.supplement_attempt(st, pend0["supplement_id"]) if research else None
-        proven_unsent = research and (attempt is None or attempt.get("state") in ("reserved", "not_sent"))
-        if not proven_unsent and (research or not a.resend):
+            pend0["send"] == "intent" or a.resend):
+        # 上次在「補證意圖已落地、橋接回覆還沒記下」時被殺：intent 預設視同已送出，由操作者確定沒送出才加 --resend。
+        if not a.resend:
             st["supplements"][-1]["send"] = pend0["send"] = "uncertain"
             st["send_uncertain"] = True
             save_state(cwd, st)
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "send_unconfirmed": True,
-                    "note": "上次補證可能已送達，先 collect 對帳" + ("；Goal authority 已發出送出權，研究派發不接受 --resend"
-                                                                    if research else "；確定沒送出才加 --resend")}, 0
+                    "note": "上次補證可能已送達，先 collect 對帳；確定沒送出才加 --resend"}, 0
         why = cooldown_gate()  # 還原 backup、刪舊補證紀錄之前先過冷卻：冷卻拒絕時 state 位元組不變，舊的 uncertain 對帳依據才不會被抹掉
         if why:
             return _later(a.dispatch_id, why, phase=st["expected_phase"]), 3
         gated = True
-        if attempt and attempt.get("state") == "reserved":  # 先結 authority 再改 owner：中途中止時重來仍可對帳
-            _web_core.mark_research_supplement(st, attempt, "not_sent", reason="restart_before_send_claim")
         st.update(**pend0["backup"])
-        if not proven_unsent:
-            st["transport_trace_incomplete"] = True  # 先前可能已送達，重送會覆蓋同世代的紀錄
+        st["transport_trace_incomplete"] = True  # 先前可能已送達，重送會覆蓋同世代的紀錄
         st["supplements"].pop()
         st["pending"] = None
         save_state(cwd, st)
@@ -2131,9 +1942,8 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     msg_obj = {"protocol": PROTOCOL, "kind": "SLE_COUNCIL_SUPPLEMENT", "dispatch_id": a.dispatch_id, "supplement_id": sid,
                "prior_response_id": st["collected"][-1], "phase": phase,
                "head_sha": st["request"]["head_sha"], "sle_sha": st["request"]["sle_sha"]}
-    with _web_core.gateway_dispatch_context(st.get("research_run")):  # CAS 根由本派發的研究 run 決定
-        input_digests = _web_core.input_digests(a)
-    input_digests[str(Path(a.evidence_file).resolve())] = hashlib.sha256(raw_bytes).hexdigest()  # 內文與宣告雜湊同一次讀取；來源之後變動由 capture_transport 擋下
+    input_digests = _web_core.input_digests(a)
+    input_digests[str(Path(a.evidence_file).resolve())] = hashlib.sha256(raw_bytes).hexdigest()  # 內文與宣告雜湊同一次讀取
     msg_obj["attachments"] = [{"name": Path(path).name, "sha256": digest} for path, digest in input_digests.items()]
     scope = ""
     if st["request"]["command"] == COMPOSITE:  # 合併派發：只要求指定的 component；其餘已收到或本次不處理
@@ -2148,91 +1958,50 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
             + "\n\n請在回程 JSON 原值回顯 supplement_id。" + scope + "\n\n補充資料：\n" + raw)
     if a.inventory_file:
         body += "\n\n" + _inv(a)
-    _web_core.check_research_supplement(cwd, st, a, body, SeatError, exposure=(kind == "evidence" and phase == "independent"))
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.supplement{gen}.md"
     msg.write_text(body, encoding="utf-8", newline="\n")
-    try:  # 讀進本文的位元組與宣告雜湊同一份；來源在 capture 時已變就整個不送（此時 state 與 authority 都還沒動）
-        with _web_core.gateway_dispatch_context(st.get("research_run")):
-            supplement_objects = _web_core.capture_transport(a.dispatch_id, body, input_digests, "chatgpt-web", sid)
-    except (OSError, ValueError) as exc:
-        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
-                "reason": f"evidence_changed_before_send: {exc}", "note": "未呼叫 provider"}, 3
     # 先把「送出意圖」寫進 state 再呼叫橋接：送達不確定也算已補證（次數、世代、期限都已轉移），不當它沒發生
     if kind == "cross_review":
         st["independent_finished"] = fin
     backup = {"finished": fin, "expected_phase": exp, "awaiting": st["awaiting"], "deadline": st["deadline"],
               "cross_used": st["cross_used"], "last_need": st["last_need"], "chain_bytes": st.get("chain_bytes")}
     if st.get("chain_bytes") is not None:  # 送出位元組累計（含附件）；送出失敗回滾時隨 backup 還原
-        st["chain_bytes"] += _send_bytes(body, attach, st.get("research_run"))
+        st["chain_bytes"] += _send_bytes(body, attach)
     st["supplements"].append({"kind": kind, "file": str(msg), "sha256": hashlib.sha256(msg.read_bytes()).hexdigest(),
                               "input_digests": input_digests,
-                              "transport_evidence_objects": supplement_objects,
                               "ts": now(), "after_reply": st["collected"][-1], "supplement_id": sid, "send": "intent", "backup": backup,
                               **({"components": comps} if comps else {})})
     st["pending"] = {"kind": kind, "supplement_id": sid, "send": "intent", "backup": backup}
     st.update(finished=None, expected_phase=phase, awaiting="reply", last_need=None, cross_used=st["cross_used"] or kind == "cross_review",
               deadline=time.time() + 60 * (a.timeout_min or DEFAULT_TIMEOUT_MIN))
     save_state(cwd, st)
-    effect = None
 
     def undo(reason: str | None = None) -> None:
-        # authority 先結（未取得送出權不需理由；已取得送出權必須是可證明的送出前失敗），再退 owner 轉移
-        if effect:
-            _web_core.mark_research_supplement(st, effect, "not_sent", reason=reason)
         st.update(**backup)
         st["supplements"].pop()
         st["pending"] = None
         save_state(cwd, st)
 
-    try:
-        with _web_core.gateway_dispatch_context(st.get("research_run")):
-            effect = _web_core.reserve_research_supplement(st, sid, "chatgpt-web", supplement_objects)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        undo()
-        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
-                "reason": f"goal_supplement_reservation_failed:{exc}"}, 3
-    if effect:
-        st["supplements"][-1]["attempt"] = st["pending"]["attempt"] = effect["attempt"]
-        save_state(cwd, st)
-    try:
-        with _web_core.gateway_dispatch_context(st.get("research_run")):
-            _web_core.verify_transport(a.dispatch_id, supplement_objects)
-            staged = _web_core.stage_transport(a.dispatch_id, supplement_objects, f"{sid}-a{effect['attempt']}" if effect else sid)
-    except (OSError, ValueError) as exc:
-        undo()
-        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
-                "reason": f"evidence_changed_before_send: {exc}"}, 3
-    message = staged.get(f"transport://chatgpt-web/{a.dispatch_id}/{sid}", str(msg))
-    if staged:  # bridge 只讀 CAS 落出的唯讀副本，不再開可變原路徑
-        attach = ["--attach", *(staged[str(Path(f).resolve())] for f in attach[1:])] if attach else []
+    message = str(msg)
     argv = ["send", *_ref(st), "--message", message, *attach, "--mention", PLUGIN]
     if a.ack_human:  # 預設不吞插話：橋接會回 human_input，由主代理讀過再帶 --ack-human
         argv.append("--ack-human")
-    try:
-        _web_core.claim_research_supplement(st, effect)  # 唯一的送出權：同一 attempt 只發一次
-    except (OSError, ValueError) as exc:
+    if why := _web_core.web_send_allowed(cwd, SEAT):  # 附件備妥、呼叫橋接前最後一次重核外送同意與席位啟用
         undo()
-        return {"outcome": "UNAVAILABLE", "dispatch_id": a.dispatch_id,
-                "reason": f"goal_supplement_claim_failed:{exc}"}, 3
+        return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
     res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
-    intact = _web_core.verify_staged(staged, supplement_objects)
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     # 只有橋接契約明示「送出前」的結果算沒送出：插話擋下、帶 http 429／5xx 且沒有 conv_url。其餘（含未知錯誤）一律視同可能已送達
-    presend = res.get("status") == "human_input" or _presend(res, research)  # d21f3b9: an interjection never sent the message
-    if not presend or not intact:
-        uncertain = res.get("status") != "sent" or not intact
-        if uncertain:
-            _web_core.mark_research_supplement(st, effect, "send_uncertain", integrity_failed=not intact,
-                                               reason=None if intact else "staged_transport_bytes_changed")
+    presend = res.get("status") == "human_input" or _presend(res)  # an interjection never sent the message
+    if not presend:
+        uncertain = res.get("status") != "sent"
         st["supplements"][-1]["send"] = st["pending"]["send"] = "uncertain" if uncertain else "sent"
         st["send_uncertain"] = st["send_uncertain"] or uncertain
         save_state(cwd, st)
         out = {"outcome": "SENT", "dispatch_id": a.dispatch_id, "supplement": True, "kind": kind, "supplement_id": sid}
         if uncertain:
             out["send_unconfirmed"] = True
-        if not intact:
-            out["transport_integrity_failed"] = True
         return out, 0
     # 明確沒送出（插話擋下或送出前的 429／5xx）：把轉移整個退回，補證次數不算
     undo(f"bridge_{res.get('status')}:{err}")
@@ -2316,8 +2085,7 @@ def _with_lock(fn):
     return run
 
 def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
-    a.policy_seat = "chatgpt"
-    why = _web_core.authorize_dispatch(a, a.policy_seat)
+    why = _web_core.authorize_dispatch(a, SEAT)
     if why:
         return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
     prep = _prep(a)  # 先驗證：沒推送、參數錯、cwd 不對都在這裡就停，不碰檔案系統
@@ -2325,7 +2093,7 @@ def cmd_dispatch(a: argparse.Namespace) -> tuple[dict, int]:
     why = cooldown_gate()  # 所有 dispatch 的 send 都過冷卻；在建 state、寫 X.successor、寫 dispatch_start 之前檢查，冷卻中什麼都不建
     if why:
         return _later(a.dispatch_id, why), 3
-    return _web_core.run_dispatch(a, lock=_locked, holder_pid=_holder_pid,
+    return _web_core.run_dispatch(a, seat=SEAT, lock=_locked, holder_pid=_holder_pid,
                                   tracking=_tracking_bridge, handler=lambda: _send(a, prep))
 
 
@@ -2363,32 +2131,24 @@ def _self_check() -> int:
 
     import atexit
 
-    import check_goal_ledger
-    import council
-    import council_stats
-    import wait_council
-    _recovery_action_self_check()
     _web_core.self_check()
     import web_seat
     from types import SimpleNamespace
 
     _probe_run, _probe_timeout = web_seat.subprocess.run, []
-    _real_dispatch_authorizer = _web_core.authorize_dispatch
-    _saved_policy_env = {k: os.environ.pop(k, None) for k in (
-        "SLE_POLICY_SHA", "SLE_POLICY_STAGE", "SLE_POLICY_COMMAND", "SLE_POLICY_HOST",
-        "SLE_POLICY_RUN_ID", "SLE_RESOURCE_OBSERVATION")}
+    _saved_policy_env = {k: os.environ.pop(k, None) for k in (_web_core.WEB_TOKEN_ENV,)}
     _prep_before_auth, _cooldown_before_auth = _prep, cooldown_gate
     try:
-        _prep = lambda *_: (_ for _ in ()).throw(AssertionError("_prep ran before policy denial"))
-        cooldown_gate = lambda: (_ for _ in ()).throw(AssertionError("cooldown ran before policy denial"))
+        _prep = lambda *_: (_ for _ in ()).throw(AssertionError("_prep ran before token denial"))
+        cooldown_gate = lambda: (_ for _ in ()).throw(AssertionError("cooldown ran before token denial"))
         denied, rc = cmd_dispatch(SimpleNamespace(cwd=str(Path(tempfile.gettempdir()).resolve()), command="review"))
-        assert rc == 4 and denied["outcome"] == "ERROR" and "scripts/web_seat.py" in denied["error"]
+        assert rc == 4 and denied["outcome"] == "ERROR" \
+            and "seats.py" in denied["error"], "沒有派發權杖必須在 _prep 與冷卻之前拒絕"
     finally:
         _prep, cooldown_gate = _prep_before_auth, _cooldown_before_auth
         for _k, _v in _saved_policy_env.items():
             if _v is not None:
                 os.environ[_k] = _v
-    _web_core.authorize_dispatch = lambda *_: None  # Transport lifecycle tests bypass the separately tested policy boundary.
     try:
         def _slow_probe(*args, **kwargs):
             _probe_timeout.append(kwargs.get("timeout"))
@@ -2595,24 +2355,22 @@ def _self_check() -> int:
 
     bridge = fake
     try:
-        import sle_policy
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ):
             cwd = Path(td)
             ns.cwd = td
             (cwd / ".rsx").mkdir()
             config = cwd / "global.json"
-            config.write_text(json.dumps({"consent": {"web_transfer": "allow"},
-                "council": {"dispatch": {"chatgpt": {"plan":"merged","ship":"merged","review":"split","drift_hunt":"split","muse":"split"}}}}), encoding="utf-8")
+            config.write_text(json.dumps({"consent": {"web_transfer": "allow"}}), encoding="utf-8")
             os.environ["SLE_POLICY_GLOBAL"] = str(config)
             os.environ.pop("SLE_POLICY_SET", None)
-            os.environ.pop("SLE_RESOURCE_OBSERVATION", None)
-            os.environ["SLE_POLICY_RUN_ID"] = "chatgpt-selfcheck"
-            os.environ["SLE_POLICY_SHA"] = sle_policy.lock(cwd, "chatgpt-selfcheck", host="codex")["sha"]
+            os.environ[_web_core.WEB_TOKEN_ENV] = "t" * 16
 
             def run(cmd: str, **kw):
                 if not kw.pop("keep_cool", False):
                     _cool_file().unlink(missing_ok=True)  # 既有測項不關心冷卻：每次呼叫前歸零；冷卻測項帶 keep_cool=True
+                if cmd == "dispatch":
+                    os.environ[_web_core.WEB_TOKEN_ENV] = "t" * 16  # 派發權杖是一次性的，每次派發前重設
                 a = argparse.Namespace(**{**vars(ns), **kw})
                 if cmd == "dispatch" and "stage" not in kw:
                     a.stage = "ship" if a.command == "review+drift_hunt" else a.command
@@ -2662,12 +2420,6 @@ def _self_check() -> int:
             assert len({r["ts"] for r in rs}) == len(rs), "3a 同派發各列 ts 必須相異（merge-log 以 ts 去重）"
             t0, t1 = (datetime.fromisoformat(rs[0]["started"]), datetime.fromisoformat(rs[-1]["ts"]))
             assert t1 <= t0 and t1 + timedelta(seconds=rs[-1]["elapsed_s"]) >= t0, "3a ts 必須是派發時間、ts+elapsed 是完成時間（帳本語意）"
-            since = datetime.now(timezone.utc) - timedelta(minutes=5)
-            mine, _ = wait_council.scan(cwd, since, "review", ("chatgpt",), "")
-            assert mine.get("chatgpt", {}).get("status") == "ok", "3a wait_council 要認得 chatgpt 席"
-            council._merge_log(cwd)
-            master = [json.loads(l)["status"] for l in (cdir(cwd) / "log.jsonl").read_text(encoding="utf-8").splitlines()]
-            assert master == ["dispatch_start", "ok"], f"3a2 merge-log 吃掉了列：{master}"
             assert col(did)[0]["outcome"] == "DUPLICATE", "3b 已終結不重複收"
             # 3c 串錯對話／過期：INVALID 且不進 verdict
             did = started()
@@ -2868,7 +2620,7 @@ def _self_check() -> int:
             with tempfile.TemporaryDirectory() as ptd2:
                 (Path(ptd2) / "scripts").mkdir()
                 (Path(ptd2) / "plugin.json").write_text("{}", encoding="utf-8")
-                (Path(ptd2) / "scripts" / "council.py").write_text("", encoding="utf-8")
+                (Path(ptd2) / "scripts" / "seats.py").write_text("", encoding="utf-8")
                 try:
                     run("dispatch", cwd=ptd2)
                     raise AssertionError("3k2 plugin 原始碼目錄（如 cache 副本）應被拒")
@@ -3938,7 +3690,7 @@ def _self_check() -> int:
             assert out["outcome"] == "COMPLETE" and out["continuation"], "B6c collect 對帳得到回覆"
             # B7 兩個行程同時接續同一個 X：只有一個成功，另一個開新對話並在 warnings 寫明（多行程）
             X = finished_x()
-            cont_worker = ("import sys, json, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\nc._web_core.authorize_dispatch = lambda *_: None\nc.ensure_pushed = lambda *a: None\n"
+            cont_worker = ("import sys, json, time\nsys.path.insert(0, sys.argv[1])\nimport chatgpt_seat as c\nimport os\nos.environ['SLE_WEB_DISPATCH_TOKEN'] = 't' * 16\nc.ensure_pushed = lambda *a: None\n"
                            "def fake(argv, cwd, t):\n    time.sleep(1.0)\n    return {'status': 'sent', 'conv_url': 'https://chatgpt.com/c/x'}\n"
                            "c.bridge = fake\nsys.exit(c.main(json.loads(sys.argv[2])))\n")
             procs = []
@@ -4086,9 +3838,6 @@ def _self_check() -> int:
             fr_ = [r for r in rows() if r["dispatch_id"] == d_ and r["status"] == "ok"]
             assert [(r["command"], bool(r.get("shared_row"))) for r in fr_] == [("review", False), ("drift_hunt", True)] and fr_[1]["shared_reply"] == "rp2" and fr_[0]["reply_id"] == "rp1", fr_
             assert len({r["ts"] for r in rows() if r["dispatch_id"] == d_}) == len([r for r in rows() if r["dispatch_id"] == d_]), "C5 ts 各異"
-            from council_stats import summarize
-            calls_ = summarize([r for r in rows() if r["dispatch_id"] == d_])["calls"]
-            assert calls_[("chatgpt", "review")]["n"] == 1 and ("chatgpt", "drift_hunt") not in calls_, "C5 stats 只計一次"
             again, _ = col(d_, replay=True)
             assert again["recovered"] and again["outcome"] == "COMPLETE" and all(again[k] == out[k] for k in ("score", "findings", "strategic_findings", "report_markdown", "coverage", "contracts_read")), "C5 COMPLETE replay 與 collect 一致（含 retained 合併）"
             # C5b 補證用盡：INCOMPLETE 仍保留有效項；--give-up 同樣；補證回程不合格＝INVALID 不外露 retained
@@ -4248,14 +3997,6 @@ def _self_check() -> int:
             col(d_)
             sup(d_, component="drift_hunt")
             expect_invalid("rf6e", d_, only(comp_resp(d_, supplement_id="other-s9"), "review"), "supplement_generation_mismatch")
-            # F6c 研究派發遇白名單格式問題照舊 INVALID，不進 NEED_FORMAT
-            d_ = started(command="review+drift_hunt")
-            st_ = load_state(cwd, d_)
-            st_["research_run"] = str(Path(cwd) / ".rsx" / "run" / "rr-selfcheck")  # 絕對路徑：相對路徑會讓 Goal 鎖檔落到呼叫端的工作目錄
-            save_state(cwd, st_)
-            rd("rf6f", d_, text=reply(rq(d_)))
-            out_, code_ = col(d_)
-            assert out_["outcome"] != "NEED_FORMAT" and "format_repair" not in load_state(cwd, d_), out_
             # F6d 修正回程把頂層 status 改掉（兩個方向）→ INVALID repair_changed_content
             d_ = started(command="review+drift_hunt")
             need_format("rf6g", d_, reply(rq(d_)))  # 攤平、頂層 COMPLETE
@@ -4312,7 +4053,7 @@ def _self_check() -> int:
             # F9 用今天真實失敗回覆的結構（NEED_EVIDENCE、頂層 findings 與 evidence_requests、沒有 results）：修正後照常 NEED_EVIDENCE，補證額度不被吃掉
             real_flat = dict(status="NEED_EVIDENCE", score=None, strategic_findings=[],
                              findings=[good_finding(severity="Major"), good_finding(severity="Major", title="第二條 finding 的標題"), good_finding(title="第三條 finding 的標題")],
-                             evidence_requests=[{"request": "提供 check_round_budget 的全部呼叫者", "reason": "驗證輪號空洞的實際可達性"}])
+                             evidence_requests=[{"request": "提供 seats.py 的全部呼叫者", "reason": "驗證輪號空洞的實際可達性"}])
             d_ = started(command="review+drift_hunt")
             out = need_format("rf9", d_, reply(rq(d_), **real_flat))
             assert out["format_problems"] == ["missing:results"], out
@@ -4332,8 +4073,96 @@ def _self_check() -> int:
             st_ = load_state(cwd, d_)
             assert out["outcome"] == "HUMAN_INPUT" and code == 2 and st_["format_repair"]["used"] == 0 and st_["awaiting"] == "format" and not st_["pending"], out
             assert frp(d_)[0]["outcome"] == "SENT", "F10 退回後可重送"
-            # C6 兩項都 NEED_EVIDENCE：整份 NEED_EVIDENCE、可一次補兩項（算 1 次額度）、補一項留一項、用盡保留已完成、單項 INCOMPLETE 不可補
             ne_rv = dict(ne_dh, findings=[])
+            # D1b 外送邊界（真 adapter main()＋離線橋接 stub；不 patch capture_authorization）
+            import io as _io
+            from unittest.mock import patch as _patch
+
+            class _Cap(_io.StringIO):
+                def reconfigure(self, **_):
+                    pass
+
+            tok = "tok-" + uuid.uuid4().hex
+            deny_web = json.dumps({"consent": {"web_transfer": "deny"}})
+            seat_off = json.dumps({"council": {"seats": {"chatgpt": {"enabled": False}}}})
+
+            def d1b_main(argv, token=tok, env=None):
+                _cool_file().unlink(missing_ok=True)  # 冷卻不是本段要測的
+                cap = _Cap()
+                extra_env = {_web_core.WEB_TOKEN_ENV: token} if token else {}
+                if not token:
+                    os.environ.pop(_web_core.WEB_TOKEN_ENV, None)
+                with _patch.dict(os.environ, {**extra_env, **(env or {})}), contextlib.redirect_stdout(cap):
+                    with _web_core.gateway_dispatch_context(natural=True):
+                        code_ = main(argv)
+                return code_, json.loads(cap.getvalue().strip().splitlines()[-1])
+
+            with tempfile.TemporaryDirectory() as tdb:
+                (Path(tdb) / ".rsx").mkdir()
+                dargv = lambda did: ["dispatch", "--cwd", tdb, "--command", "review", "--target-repo", "o/r", "--head-sha", sha("a"),
+                                     "--sle-sha", sha("c"), "--mission", "m", "--task", "t", "--stage", "review", "--focus", "f",
+                                     "--change", "ch", "--dispatch-id", did]
+                # (a) 無 SLE_POLICY_*、無鎖、無 governance.mode；權杖正確且已同意 → 走自然語言回程，收件用真的 capture_authorization
+                calls.clear()
+                script["send"] = {"status": "sent", "conv_url": "https://chatgpt.com/c/x", "message_id": "m-d1b"}
+                code_, out_ = d1b_main(dargv("d1b-a-0001"))
+                assert code_ == 0 and out_["outcome"] == "SENT" and calls and calls[0][0] == "send" and PLUGIN not in calls[0], (code_, out_, calls)
+                assert load_state(Path(tdb), "d1b-a-0001").get("natural_reply") is True, "(a) 自然語言回程"
+                script["read"] = {"status": "ok", "fresh": True, "reply_id": "rn1", "human_turns": [], "conv_url": "https://chatgpt.com/c/x",
+                                  "reply_text": "這是自然語言審查回覆，沒有任何 JSON 協議區塊。"}
+                code_, out_ = d1b_main(["collect", "--cwd", tdb, "--dispatch-id", "d1b-a-0001", "--wait-min", "0"])
+                assert out_["outcome"] == "OK_PARTIAL" and out_["completion_authorization"] == {"status": "unknown"}, (code_, out_)
+                # (b) 權杖正確但未同意外送／席位停用 → policy_denied，橋接 0 次
+                for label, layer in (("未同意外送", deny_web), ("席位停用", seat_off)):
+                    calls.clear()
+                    code_, out_ = d1b_main(dargv("d1b-b-0001"), env={"SLE_POLICY_SET": layer})
+                    assert code_ == 4 and "policy_denied" in out_["error"] and not calls, (label, code_, out_, calls)
+                # (c) 巢狀審查臂環境（已同意、無權杖）→ policy_denied，橋接 0 次；專案內搜不到權杖值
+                calls.clear()
+                code_, out_ = d1b_main(dargv("d1b-c-0001"), token=None, env={"SLE_COUNCIL_NESTED": "1", "SLE_INTERNAL_CALL": "1"})
+                assert code_ == 4 and "policy_denied" in out_["error"] and not calls, (code_, out_, calls)
+                assert not [f_ for f_ in Path(tdb).rglob("*") if f_.is_file() and tok in f_.read_text(encoding="utf-8", errors="replace")], \
+                    "(c) 權杖值不得落在專案內任何檔案"
+                # (d) SLE_COUNCIL_TRACE=0：自然語言分支丟 SeatError，不退回嚴格 JSON
+                calls.clear()
+                code_, out_ = d1b_main(dargv("d1b-d-0001"), env={"SLE_COUNCIL_TRACE": "0"})
+                assert code_ == 4 and "SLE_COUNCIL_TRACE" in out_["error"] and not calls, (code_, out_, calls)
+                # (e) 授權通過後、呼叫橋接前撤回同意：dispatch（前置 fetch 期間）、一般補證、--format-repair 三條路徑橋接都是 0 次
+                real_pushed, real_cool = ensure_pushed, cooldown_gate
+                try:
+                    def revoke(*_):
+                        os.environ["SLE_POLICY_SET"] = deny_web
+
+                    ensure_pushed = revoke
+                    calls.clear()
+                    code_, out_ = d1b_main(dargv("d1b-e-0001"))
+                    assert code_ == 4 and "policy_denied" in out_["error"] and not calls, ("(e) dispatch", code_, out_, calls)
+                    os.environ.pop("SLE_POLICY_SET", None)
+                    ensure_pushed = real_pushed
+                    d_ = started(command="review+drift_hunt")
+                    rd("re1", d_, text=comp_resp(d_, rv=ne_rv, dh=ne_dh))
+                    assert col(d_)[0]["outcome"] == "NEED_EVIDENCE"
+                    cooldown_gate = lambda: revoke() or None
+                    calls.clear()
+                    out_, code_ = sup(d_, component="all")
+                    assert code_ == 4 and "policy_denied" in out_["error"] and not [c_ for c_ in calls if c_[0] == "send"], ("(e) 補證", out_, calls)
+                    st_ = load_state(cwd, d_)
+                    assert st_["awaiting"] == "evidence" and not st_["pending"], "(e) 補證被擋後狀態退回"
+                    os.environ.pop("SLE_POLICY_SET", None)
+                    cooldown_gate = real_cool
+                    d_ = started(command="review+drift_hunt")
+                    need_format("re2", d_, reply(rq(d_)))
+                    cooldown_gate = lambda: revoke() or None
+                    calls.clear()
+                    try:
+                        frp(d_)
+                        raise AssertionError("(e) --format-repair 撤回同意後必須被擋")
+                    except SeatError as exc_:
+                        assert "policy_denied" in str(exc_) and not [c_ for c_ in calls if c_[0] == "send"], (exc_, calls)
+                finally:
+                    os.environ.pop("SLE_POLICY_SET", None)
+                    ensure_pushed, cooldown_gate = real_pushed, real_cool
+            # C6 兩項都 NEED_EVIDENCE：整份 NEED_EVIDENCE、可一次補兩項（算 1 次額度）、補一項留一項、用盡保留已完成、單項 INCOMPLETE 不可補
             both_ne = lambda d__: comp_resp(d__, rv=ne_rv, dh=ne_dh)
             d_ = started(command="review+drift_hunt")
             rd("rs1", d_, text=both_ne(d_))
@@ -4417,11 +4246,10 @@ def _self_check() -> int:
                 raise AssertionError("C6 INCOMPLETE 不可補證")
             except SeatError:
                 pass
-            # C7 任何終態路徑：有效完成的 component 必有 ok 列（第一筆不標 shared_row），其餘項寫終態列；stats 計一次、wait_council 不誤判在跑
+            # C7 任何終態路徑：有效完成的 component 必有 ok 列（第一筆不標 shared_row），其餘項寫終態列
             with tempfile.TemporaryDirectory() as td7:
                 c7 = Path(td7)
                 (c7 / ".rsx").mkdir()
-                assert sle_policy.lock(c7, "chatgpt-selfcheck", host="codex")["sha"] == os.environ["SLE_POLICY_SHA"]
                 os.environ["SLE_SESSION_TAG"] = "sess-A"
                 try:
                     ne7 = {"status": "NEED_EVIDENCE", "score": None, "evidence_requests": [{"need": "提供 council.md 原文"}], "findings": []}
@@ -4442,11 +4270,6 @@ def _self_check() -> int:
                         badr = [r_ for r_ in lr if r_["status"] == bad_status]
                         assert [(r_["command"], bool(r_.get("shared_row"))) for r_ in badr] == [("drift_hunt", True)], (label, badr)
                         assert len({r_["ts"] for r_ in lr}) == len(lr), label
-                        for cmd_ in ("review", "drift_hunt"):
-                            _, foreign = wait_council.scan(c7, since, cmd_, ("chatgpt",), "sess-B")
-                            assert foreign == [], (label, cmd_, foreign)
-                        s7 = council_stats.summarize([r_ for r_ in lr])
-                        assert s7["calls"][("chatgpt", "review")]["n"] == 1 and ("chatgpt", "drift_hunt") not in s7["calls"], (label, "stats 只計一次")
 
                     script["send"] = sent_ok
                     since7 = datetime.now(timezone.utc) - timedelta(minutes=5)
@@ -4490,31 +4313,18 @@ def _self_check() -> int:
             rd("rc7b", cdid, text=comp_resp(cdid))
             out, _ = col(cdid, replay=True)
             assert out["recovered"] and out["outcome"] == "COMPLETE" and out["score"] == 8, "C3 有已存回覆的 replay"
-            # C4 log 下游（直接呼叫函式，列是真實派發寫出的 chatgpt 列）：wait_council foreign 判定、--merge-log、council_stats、check_goal_ledger
+            # C4 合併派發的 log 列（列是真實派發寫出的 chatgpt 列）
             with tempfile.TemporaryDirectory() as td4:
                 c4 = Path(td4)
                 os.environ["SLE_SESSION_TAG"] = "sess-A"
                 try:
                     script["send"] = sent_ok
                     dd = run("dispatch", cwd=td4, command=COMPOSITE)[0]["dispatch_id"]
-                    since = datetime.now(timezone.utc) - timedelta(minutes=5)
-                    _, foreign = wait_council.scan(c4, since, "review", ("chatgpt",), "sess-B")
-                    assert len(foreign) == 2 and any("drift_hunt" in f_ for f_ in foreign), f"C4 未收回時兩個 component 都是他線在跑：{foreign}"
                     script["read"] = {"status": "ok", "fresh": True, "reply_id": "rc8", "human_turns": [], "reply_text": comp_resp(dd, _cwd=c4)}
                     assert run("collect", cwd=td4, dispatch_id=dd, wait_min=0)[0]["outcome"] == "COMPLETE"
-                    for cmd_ in ("review", "drift_hunt"):
-                        _, foreign = wait_council.scan(c4, since, cmd_, ("chatgpt",), "sess-B")
-                        mine, _ = wait_council.scan(c4, since, cmd_, ("chatgpt",), "sess-A")
-                        assert foreign == [] and mine["chatgpt"]["status"] == "ok", f"C4 起訖要成對、不誤判未完成：{cmd_} {foreign}"
-                    council._merge_log(c4)
-                    master = [json.loads(l_) for l_ in (c4 / ".rsx" / "run" / "council" / "log.jsonl").read_text(encoding="utf-8").splitlines()]
-                    assert sorted(r_["command"] for r_ in master) == ["drift_hunt", "drift_hunt", "review", "review"], f"C4 --merge-log 不吃列（四列 ts 各異）：{master}"
-                    s4 = council_stats.summarize(council_stats.read_logs(c4))
-                    one = [r_ for r_ in master if r_["status"] == "ok" and not r_.get("shared_row")][0]
-                    assert s4["calls"][("chatgpt", "review")]["n"] == 1 and ("chatgpt", "drift_hunt") not in s4["calls"], "C4 council_stats 一次實體呼叫只計一次"
-                    assert s4["calls"][("chatgpt", "review")]["elapsed_s"] == int(one["elapsed_s"]), "C4 elapsed_s 不雙計"
-                    recs4, cnt4, _fb = check_goal_ledger._collect(c4, since, [])
-                    assert recs4["review"][0][2] == "chatgpt" and recs4["drift"][0][2] == "chatgpt" and not cnt4.get("log 壞行"), (recs4, cnt4)
+                    ok4 = [json.loads(l_) for l_ in (c4 / ".rsx" / "run" / "council" / "log.chatgpt.jsonl").read_text(encoding="utf-8").splitlines()]
+                    assert sorted(r_["command"] for r_ in ok4) == ["drift_hunt", "drift_hunt", "review", "review"] \
+                        and len({r_["ts"] for r_ in ok4}) == 4, f"C4 四列 ts 各異：{ok4}"
                     # 沒有回覆的失敗列（UNAVAILABLE）：第二筆照樣標 shared_row，只是沒有 shared_reply
                     dd2 = run("dispatch", cwd=td4, command=COMPOSITE)[0]["dispatch_id"]
                     script["read"] = {"status": "handoff", "error": "challenge"}
@@ -4608,7 +4418,7 @@ def _self_check() -> int:
             os.environ["SLE_GPT_BRIDGE"] = str(old_)
             r_ = _bridge_run(["send", "--new"], htd, 20)
             assert "--provider" not in r_["argv"], f"4e 舊版不帶 --provider：{r_}"
-    assert _presend({"status": "send_uncertain"}, False) is False and _presend({"status": "send_uncertain"}, True) is False, "4e send_uncertain 無網址不得判 not_sent"
+    assert _presend({"status": "send_uncertain"}) is False, "4e send_uncertain 無網址不得判 not_sent"
     # 4c 逾時要真的生效：橋接留下握著 stdout 的孫行程時，不能被它卡住（Windows 的 communicate 會一直等）
     with tempfile.TemporaryDirectory() as btd:
         fb = Path(btd) / "gpt_consult.py"
@@ -4625,7 +4435,7 @@ def _self_check() -> int:
         raise AssertionError("4d 缺參數應退出")
     except SystemExit as ex_:
         assert ex_.code == 4, f"4d exit {ex_.code}"
-    # 5 擴充性：虛構新席位只加登記表一行＋一支 fakeseat_seat.py，經共同入口 web_seat.py 走完派發→收回→log→下游認得，
+    # 5 擴充性：虛構新席位只加登記表一行＋一支 fakeseat_seat.py，經共同入口 web_seat.py 走完探測→派發→收回，
     #   不改任何技能或使用端（複製 scripts 到暫存、不碰正本）
     with tempfile.TemporaryDirectory() as ptd:
         dst = Path(ptd) / "scripts"
@@ -4636,16 +4446,14 @@ def _self_check() -> int:
         assert registry_line and b'"chatgpt"' in registry_line, "5 登記表格式變了，這項測試要跟著改"
         reg.write_bytes(raw.replace(registry_line, registry_line[:-1] + b', "fakeseat")'))
         (dst / "fakeseat_seat.py").write_text(
-            "import json, sys, pathlib, datetime\n"
-            "cmd = sys.argv[1]\n"
-            "if cmd == 'probe':\n    print(json.dumps({'outcome': 'PROBE', 'seat': 'fakeseat', 'ready': True}))\n"
-            "elif cmd == 'dispatch':\n    print(json.dumps({'outcome': 'SENT', 'dispatch_id': 'fake-0001'}))\n"
-            "elif cmd == 'collect':\n"
-            "    cwd = pathlib.Path(sys.argv[sys.argv.index('--cwd') + 1]) / '.rsx' / 'run' / 'council'\n"
-            "    cwd.mkdir(parents=True, exist_ok=True)\n"
-            "    ts = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
-            "    (cwd / 'log.fakeseat.jsonl').write_text(json.dumps({'ts': ts, 'arm': 'fakeseat', 'status': 'ok', 'command': 'review', 'elapsed_s': 1}) + '\\n', encoding='utf-8')\n"
-            "    print(json.dumps({'outcome': 'COMPLETE'}))\n", encoding="utf-8")
+            "import json, sys, pathlib\n"
+            "def main(argv):\n"
+            "    cmd = argv[0]\n"
+            "    if cmd == 'probe':\n        print(json.dumps({'outcome': 'PROBE', 'seat': 'fakeseat', 'ready': True}))\n"
+            "    elif cmd == 'dispatch':\n        print(json.dumps({'outcome': 'SENT', 'dispatch_id': 'fake-0001'}))\n"
+            "    elif cmd == 'collect':\n        print(json.dumps({'outcome': 'COMPLETE'}))\n"
+            "    return 0\n"
+            "if __name__ == '__main__':\n    sys.exit(main(sys.argv[1:]))\n", encoding="utf-8")
         for _seat in ("chatgpt", "gemini_web"):
             (dst / f"{_seat}_seat.py").write_text(
                 f"import json\nprint(json.dumps({{'outcome':'PROBE','seat':'{_seat}','ready':True}}))\n",
@@ -4656,10 +4464,6 @@ def _self_check() -> int:
             return subprocess.run([sys.executable, *args], capture_output=True, text=True, encoding="utf-8",
                                   errors="replace", timeout=120, env=pe)
 
-        probe = ("import sys;sys.path.insert(0, sys.argv[1]);import council, wait_council, council_stats, check_goal_ledger as g;"
-                 "print(sorted(set(council._MERGE_ARMS) & set(wait_council.ARMS) & set(g.ARMS) & set(council_stats.ARMS)))")
-        res = sub("-c", probe, str(dst))
-        assert "fakeseat" in res.stdout and "chatgpt" in res.stdout, f"5 新席位未被四個使用端同時認得：{res.stdout}{res.stderr[-300:]}"
         lst = json.loads(sub(str(dst / "web_seat.py"), "list").stdout)
         assert {x["seat"]: x["ready"] for x in lst["seats"]}.get("fakeseat") is True, f"5 web_seat list：{lst}"
         assert json.loads(sub(str(dst / "web_seat.py"), "fakeseat", "dispatch").stdout)["outcome"] == "SENT", "5 經共同入口派發"
@@ -4672,13 +4476,6 @@ def _self_check() -> int:
         assert current.get("fakeseat") is False and len(lst2["seats"]) == len(lst["seats"]) \
             and all(current.get(seat) is True for seat in {x["seat"] for x in lst["seats"] if x["seat"] != "fakeseat"}), \
             f"5 一席壞掉不能拖垮 list：{lst2}"
-        tail = ("import sys;sys.path.insert(0, sys.argv[1]);from pathlib import Path;from datetime import *;import council, wait_council;"
-                "council._merge_log(Path(sys.argv[2]));"
-                "m,_=wait_council.scan(Path(sys.argv[2]), datetime.now(timezone.utc)-timedelta(minutes=5), 'review', ('fakeseat',), '');"
-                "print(sorted(m))")
-        res = sub("-c", tail, str(dst), str(wd))
-        assert "fakeseat" in res.stdout.splitlines()[-1], f"5 下游（merge-log、wait_council）要認得它的結果列：{res.stdout}{res.stderr[-300:]}"
-    _web_core.authorize_dispatch = _real_dispatch_authorizer
     print("chatgpt_seat self-check: ALL PASS")
     return 0
 
@@ -4731,10 +4528,7 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--ack-human", action="store_true")
     c.add_argument("--retry", action="store_true", help="橋接暫時性故障（unavailable）後重新嘗試收回")
     c.add_argument("--replay", action="store_true", help="結論已落地但上次沒送到你手上（輸出前被中斷）：重播")
-    c.add_argument("--confirm-reply", metavar="SHA256", help="Trust 主持者核實回覆後，僅在本機結清送達")
     c.add_argument("--give-up", action="store_true", help="不再等：把這次派發終結成 INCOMPLETE（走降級）")
-    c.add_argument("--recovery-action-id")
-    c.add_argument("--recovery-action-payload-digest")
     s = sub.add_parser("supplement")
     s.add_argument("--cwd", required=True)
     s.add_argument("--dispatch-id", required=True)

@@ -12,7 +12,7 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 | `post_tool_use_index.py` | `Edit\|Write\|MultiEdit`（PostToolUse） | **不預設註冊**（手動或專案自行掛載；ship 第 7 步兜底）；掛載後為知識卡寫入即向量索引（best-effort 即時增量）——三重 guard（工具名 / 知識卡路徑 / sle 專案）皆滿足才 spawn `_run_index.py` 背景執行；引擎（mcall）未裝 → WARNING + exit 0、不阻擋寫入 |
 | `pre_tool_use_notes_guard.py` | `Read`（PreToolUse） | **僅 Claude Code**。只攔 `Read` 整檔讀逾 30KB、不攔 `Write`；守衛集合只有 `.rsx/notes/log*.md`（含當月活檔 `log.md` 與 `notes/archive/` 同名檔）與 `.rsx/notes/backlog/<ID>.md`，被擋時提示改用 `grep` 或 `offset`／`limit` 取段。三份知識目錄刻意不守（Q2 只提示不阻擋；目錄靠 grep 按需讀）。`status.md` 與 `BACKLOG.md` 明確不守衛（寫入端已封頂，再擋會把剛放行的檔讀死）。AGY 不覆蓋——它們讀另外兩份 manifest（見下方載入實測）。**Codex 讀的是同一份**：`.codex-plugin/plugin.json` 的 `hooks` 欄就指 `hooks/claude-codex-hooks.json`，所以它理論上會載入本 guard，但**尚未實測**（第二個 `PreToolUse` matcher 的實際行為待測），不要把「同一份檔」當成「已經生效」 |
 
-| `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
+| `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `qualification_records.py --check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
 | `kb_hooks.py` | 見下「知識鉤子」 | 按事件給方法，具檢索權限才附專案線索。只提示、不阻擋。 |
 
 Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模式都保留脫離宿主、管線截斷或遮蔽輸出、按全機行程名等待及無期限等待的防護。正常呼叫不附加用法說明，回覆內容由研究者判讀。
@@ -51,7 +51,7 @@ echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rs
 ```
 ## 資格紀錄寫入安全網（`pre_tool_use_qualification_guard.py`）
 
-給 AI 看的：`check_goal_ledger.py contract-check` 判「接收宿主支援」與「授權」兩維時，讀的是
+給 AI 看的：「接收宿主支援」（`qualification_records.py --check` 讀）與「授權」兩維，讀的是
 `~/.sle/qualification/` 下的兩份 JSON。誰都能寫那個目錄，這兩維就退回自報。本 hook 擋住寫入工具
 （`Write`／`Edit`／`MultiEdit`／`apply_patch`，含 patch 本文裡的路徑）碰那個目錄，被擋時講清楚兩條正路：
 支援紀錄跑 `python -B scripts/qualification_records.py`（該宿主的 L1∧L2 真的過才寫得出來），

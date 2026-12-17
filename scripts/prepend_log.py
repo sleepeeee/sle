@@ -20,6 +20,7 @@ Why：AI 主代理直接 Read 整 log.md 再寫回有 context truncate 上限（
 """
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -29,9 +30,48 @@ HEADER = "# sle 工作日誌（最新在最上、按需 grep、不主動載入�
 
 
 @contextmanager
+def file_lock(path: Path):
+    """跨平台非阻塞檔案鎖；行程結束即釋放。拿不到鎖時 yield False。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError:
+                yield False
+                return
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError:
+                yield False
+                return
+        yield True
+    finally:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@contextmanager
 def notes_writer(notes: Path):
     """可信專案中，協作寫者從重讀到原子替換與輪替共用一把鎖。"""
-    from sle_recovery import file_lock
     root = notes.parent.parent
     if not notes.is_dir() or not root.is_dir():
         raise FileNotFoundError(notes)
