@@ -158,8 +158,8 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
                 fp = Path(root) / n
                 try:
                     rp = fp.resolve()  # 符號連結、junction 都會解析到範圍外；--out 內是本次回程檔
-                    if fp.is_symlink() or not any(rp.is_relative_to(Path(sp).resolve()) for sp in paths) or out.resolve() in rp.parents:
-                        m["untracked_excluded"].append(f"{gh[1]}:{n}（符號連結或回程目錄內）")
+                    if fp.is_symlink() or fp.stat().st_nlink > 1 or not any(rp.is_relative_to(Path(sp).resolve()) for sp in paths) or out.resolve() in rp.parents:
+                        m["untracked_excluded"].append(f"{gh[1]}:{n}（符號連結、硬連結或回程目錄內）")
                         continue
                     raw = fp.read_bytes()
                 except OSError:
@@ -544,6 +544,14 @@ def self_check_cases(t) -> None:
                 t("材料：未追蹤符號連結不跟進、範圍外內容不外送", "TOPSECRET-OUTSIDE" not in b2 and any("link.txt" in x for x in m2["untracked_excluded"]))
             except (OSError, NotImplementedError):
                 print("SKIP 材料：符號連結（本機無建立權限）")
+            try:
+                os.link(d / "w" / "outside" / "ext.txt", d / "w" / "sub" / "hard.txt")
+                inner5 = d / "o5"; inner5.mkdir()
+                m5 = build_material([str(d / "w" / "sub")], inner5, True)
+                b5 = Path(m5["attachments"][0]).read_text(encoding="utf-8") if m5["attachments"] else ""
+                t("材料：未追蹤硬連結不外送", "TOPSECRET-OUTSIDE" not in b5 and any("hard.txt" in x for x in m5["untracked_excluded"]))
+            except OSError:
+                print("SKIP 材料：硬連結（本機無法建立）")
             if os.name == "nt":
                 jd = d / "w" / "sub" / "junc"
                 r = subprocess.run(["cmd", "/c", "mklink", "/J", str(jd), str(d / "w" / "outside")], capture_output=True)

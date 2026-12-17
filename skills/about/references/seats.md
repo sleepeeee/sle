@@ -44,7 +44,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 - 未追蹤的新檔：明給 `--read` 時預設送，預設範圍（`--cwd`）時預設不送；`.env*`、`*.pem`、`*secret*`、`*credential*`、`*token*`、`settings.local*`、`*.bak*` 這類檔名永遠略過。輸出會列出送了哪些、略過哪些、因預設排除哪些。
 - GPT 網頁能讀 GitHub 上的固定版本，也看得到附件；Gemini 網頁**沒有** GitHub 通道，只看得到附件，沒改動的檔它看不到，所以它的結論只涵蓋附件。附件用網頁上傳框送出（不貼進輸入框），兩家共用 1.5 MB 上限，超過就兩家都不派、縮小 `--read` 再派；附件為空才不派 Gemini、改派 GPT。題目照使用者平常說話的口吻組（工單式題目會被 Gemini 當成機器人，回一句「我只是一個語言模型」之類的罐頭拒答），收到這種回覆就當這席沒審到。私有倉庫（如 sle_speace）的固定版本 GPT 網頁是否讀得到未驗證，覆蓋以附件為準。
 - 差異是對讀取範圍內全部內容取的，審查對象只是少數檔時請縮小 `--read`。
-- 符號連結與 junction 指到讀取範圍外的未追蹤檔不送；硬連結偵測不到，範圍內若有指向敏感檔的硬連結請先移開。外送同意（`consent.web_transfer=allow`）只認全域層與本次 `--set`，專案層 `.rsx/policy.json` 寫了也不生效。
+- 符號連結、junction 指到讀取範圍外的未追蹤檔不送；硬連結（連結數大於 1）一律不送。外送同意（`consent.web_transfer=allow`）只認全域層與本次 `--set`，專案層 `.rsx/policy.json` 寫了也不生效。
 
 - 額度查不到時照可用派，派了撞牆才換。
 - 確認沒送出才換席；已送出但沒回來的不改派，回原派發位置核對。參數或前置錯誤是工具錯誤（回程目錄裡的 `<席>.error`），不換席，照原文修好後換新的 `--out` 重跑；`web_seat.py <席> status --cwd <專案>` 可列出待收的派發。
