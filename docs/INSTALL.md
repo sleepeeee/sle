@@ -36,36 +36,29 @@ python scripts/sle_doctor.py
 | 要問的事 | 對應鍵 |
 |---|---|
 | 你有哪些 AI 訂閱／CLI？（決定審查席） | `council.seats.*.enabled` |
-| 審查偏好：同源子代理／一個異質／兩個異質／加網頁席 | `council.dispatch.*` |
 | 可以自動 commit 嗎？ | `git.commit`：ask／auto／never |
 | 可以自動 push 嗎？ | `git.push`：ask／auto／never |
 | 可以把內容送到網頁 GPT／Gemini 嗎？ | `consent.web_transfer`：allow／deny（沒問過是 `unasked`） |
 | 可以用付費資源嗎（API 額度、雲端算力）？ | `consent.paid_resources`（技能層級約定：程式未強制，花錢前 Agent 照它問） |
-| 異質席耗盡時，可以降級用同源子代理嗎？ | `consent.cli_fallback`（沒 allow 時 `dispatch-plan` 回 `PAUSE`） |
 | 自主程度 | `autonomy.mode`：interactive／assisted／autonomous（見 skills/about/references/autonomy.md） |
-| 新任務如何舉證？ | `governance.mode` 預設 `guarded`，可選 `trust` |
-| 新研究每關各動作要幾席？ | `research.min_seats` 為 1–3，預設 2，舊任務不變 |
-| 有自備的降級後端嗎？（多數人沒有，留空） | `council.fallback.custom_backends`：目前只認 `school-agent`；沒列就不探測、不呼叫 |
 | 要不要綁 Google Docs 歷史紀錄？ | `history.doc_url`、`history.write` |
 
-新任務先看單次明示設定，再看專案、全域及公開預設。例如單次設定可用 `--set governance.mode=trust`，先確認這是新任務。舊任務與進行中的工作沿用原模式。Guarded 用帳本協助驗證，Trust 以工作紀錄、原件與獨立審查驗證。兩者的研究標準、審查預算、權限和已撤回資格都不變。只有使用者明示才在安全交接點換模式，見[政策](../skills/about/references/policy.md)與[研究交接](../skills/research-run/references/research-seats.md)。
+新任務先看單次明示設定，再看專案、全域及公開預設。派席怎麼選、降級怎麼走只看[派席手冊](../skills/about/references/seats.md)。
 
-**審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**（`dispatch-plan` 回 `subagent-only`、標「同源、非異質」）。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
+**審查底線**：Review 與 Drift Hunt 各至少要一個獨立席位。只有一種訂閱時，保底是**同源獨立子代理**，並標「同源」。不得把同源子代理說成異質模型，不得把主 Agent 自審說成獨立審查。
 
 **審查配置配方**（`--scope global` 是全域，`--scope project --cwd <專案>` 是只改這個專案；`<宿主>` 是你目前用的宿主）：
 
 | 情境 | 做法 |
 |---|---|
-| 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（宿主自己的席位本來就不會被派；其他三個是避免派到你沒有訂閱的臂）；`dispatch-plan` 回 `subagent-only` |
+| 只有一種訂閱（同源子代理保底） | 把 `council.seats.claude／codex／gemini／chatgpt／gemini_web.enabled` **五個全設 `false`**（宿主自己的席位本來就不會被派；其他是避免派到你沒有訂閱的臂） |
 | 一個異質 CLI | 只留 codex 或 gemini 的 `enabled=true`，其餘 false |
 | 兩個異質 CLI | codex 與 gemini 都 `true`（預設） |
 | 網頁席 | `consent.web_transfer` 不是 `allow` 時程式一律拒派網頁席。使用者**不同意**時設 `deny`（並可把 `council.seats.chatgpt／gemini_web.enabled` 設 `false`） |
-| 某階段不用某席 | `council.dispatch.<席>.<plan／ship／review／drift_hunt／muse>` 設 `off`（`merged`／`fallback` 只限網頁席） |
-| 網頁席不可用時 | `council.seats.<網頁席>.fallback`：`subagent`（降同源子代理）或 `absent`（不補） |
 
-Review 與 Drift Hunt 的保底席位不能被關掉；同一項設定也可只對單次覆寫：`--set key=JSON`。
+同一項設定也可只對單次覆寫：`--set key=JSON`。
 
-寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。每一項授權逐項寫入；三個 `consent.*` 都問完才把 `setup.confirmed` 設成 `true`（它只是「首次設定已跑過」的紀錄，不代表任何授權）。舊版只設了 `setup.confirmed=true` 的使用者：三項授權會是 `unasked`，網頁席暫時不派，補問即可。全域 `deny` 不能被專案層推翻。之後開工前你（Agent）先讀對應鍵，已是 `allow`／`deny` 就不再重問。專案層的確認由 `/sle:init` 在初始化時展示並存檔。
+寫入方式：`python scripts/sle_policy.py set <key> <JSON> --scope global`。每一項授權逐項寫入；三個 `consent.*` 都問完才把 `setup.confirmed` 設成 `true`（它只是「首次設定已跑過」的紀錄，不代表任何授權）。舊版只設了 `setup.confirmed=true` 的使用者：授權會是 `unasked`，網頁席暫時不派，補問即可。全域 `deny` 不能被專案層推翻。之後開工前你（Agent）先讀對應鍵，已是 `allow`／`deny` 就不再重問。專案層的確認由 `/sle:init` 在初始化時展示並存檔。
 
 ## 5. Google Docs 歷史紀錄（標準配備）
 
@@ -75,10 +68,10 @@ Review 與 Drift Hunt 的保底席位不能被關掉；同一項設定也可只�
 
 ```powershell
 python scripts/sle_doctor.py
-python scripts/sle_policy.py dispatch-plan --stage review --host <你的宿主> --cwd <專案>
+python scripts/seats.py quota
 ```
 
-`dispatch_status` 不是 `PAUSE`／`pause-no-eligible-resource` 才算審查可用。`fallback-only` 只在 `fallback_ladder` 不為空時可用（程式在空階梯時已改回 `PAUSE`）。若是 `subagent-only`（單一訂閱保底），不需要另外探測：各宿主都能派原生子代理，這是基本能力；實際派不出去時才回 `PAUSE` 並告訴使用者，不得改由主 Agent 自審。只選網頁席時，另確認 `git-check --action push --purpose snapshot` 不是被禁止（`ask_user:true` 代表每次派發前要問你）。
+`seats.py quota` 能列出可用席位額度即算審查可用。只有單一訂閱時不需要另外探測：各宿主都能派原生子代理，實際派不出去時告訴使用者，不得改由主 Agent 自審。
 
 **完整安裝必備（`full_install`）**：Ego Browser、Google Docs 歷史、提示詞架構師、生產力外掛。它們不是核心執行必要，但完整首次安裝要逐項完成：
 

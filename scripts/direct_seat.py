@@ -1568,6 +1568,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _self_check() -> int:
     """模擬（不呼叫任何模型）：產生端輸出必須通過 check_goal_ledger 的 record-seat 與 v2 席位驗證，且各種錯配都被擋。"""
+    os.environ["SLE_INTERNAL_CALL"] = "1"  # self-check 起的子行程屬內部呼叫
     os.environ["SLE_POLICY_GLOBAL"] = __import__("council_shared").selfcheck_global_policy(); os.environ.pop("SLE_POLICY_SET", None)  # 不讀使用者自己的 ~/.sle
     import chatgpt_seat
     import web_seat_core
@@ -2616,4 +2617,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import council_shared
+    council_shared.retired_entry_guard()
     sys.exit(main())

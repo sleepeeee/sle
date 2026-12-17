@@ -63,7 +63,7 @@ trace）+ **韌性**（Popen 並行 reader thread 防死鎖 + 60s 0 event 早夭
 不會因「第一級跑太久」而跳過第二級。`CLI_MODEL_CODEX` 是使用者明確的單模型 pin，會停用自動階梯且不被改寫。
 
 ## env vars
-見 skills/about/references/council.md「環境變數與 CLI 覆寫」（唯一正本；此處不抄）。
+本檔已退役為內部模組；派席見 skills/about/references/seats.md。
 
 ## --command（caller identity；muse 由 add-muse-command 加）
 `review` / `drift_hunt`（接受 `drift-hunt` 別名；預設 `review`，向後相容）/ `muse`。
@@ -493,6 +493,7 @@ def _merge_log(cwd: Path) -> int:
 # ---- self-check ----
 def _self_check() -> int:
     """Inline tests，不調 real codex/agy。"""
+    os.environ["SLE_INTERNAL_CALL"] = "1"; os.environ["SLE_QUOTA_SNAPSHOT_ONLY"] = "1"  # self-check 起的子行程屬內部呼叫
     import tempfile
     import sle_policy
     council_arms.GEMINI_AUTO_SWITCH = False  # 既有 fake 測試假設 gemini 單級；第 102 段才顯式開啟
@@ -4306,8 +4307,8 @@ def main() -> int:
                     help="caller identity：review（預設，向後相容）/ drift_hunt（接受 drift-hunt）/ muse。"
                          "非 review 時 live/trace 檔名帶前綴；所有 log rec 皆含此欄位供合併過濾。add-muse-command 加")
     ap.add_argument("--tier", choices=["easy", "normal", "hard", "saver"], default=None,
-                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 council.md）；額度門檻見 sle_policy_defaults.json（council.models）（不抄數字）；saver "
-                         "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/council.md")
+                    help="題目難度（主 agent 判斷）：easy 省、hard 用最強模型與較高思考程度（各臂對照表見 seats.md）；額度門檻見 sle_policy_defaults.json（council.models）（不抄數字）；saver "
+                         "時用較便宜的模型（codex 開滿思考；各 tier 實際模型看 --quota 輸出的 tiers）；不帶會在 stderr 印 [TIER-DEFAULTED] 提醒並用 normal。準則見 skills/about/references/seats.md")
     ap.add_argument("--difficulty", choices=["easy", "normal", "hard"], default=None,
                     help="只報難度，額度政策由本程式套用（codex／gemini 剩餘低於 saver 門檻且非 easy → saver，印 [TIER-AUTO]；claude 查不到額度＝照難度）；"
                          "與 --tier 擇一，--tier 是明指、不再自動調整")
@@ -4497,4 +4498,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import council_shared
+    council_shared.retired_entry_guard(allow=("--live-arm",))  # 發布實呼驗證仍用
     sys.exit(main())

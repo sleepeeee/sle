@@ -2,11 +2,10 @@
 sle 雙臂對抗審查 prompt
 精神承襲 codex plugin 的 adversarial-review 核心立場，但大幅簡化——
 強模型過度結構化反而限制發揮，故對話式句式為刻意設計、勿改成結構化 checklist。
-council.py 餵入；異質雙臂並行或單臂、由主代理依 --arm 配置決定（臂集合依主駕駛防自審路由：Claude 開車 codex+gemini、Codex 開車 claude+gemini）。
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
 # file-path mode
-# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus + SCAN_ROOTS」、
+# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus + 可讀目錄」、
 # MUST NOT 為檔案 / spec / diff 全文。reviewer 是 agentic CLI、該自己 Read 列出的檔案才能評論。
 -->
 
@@ -22,12 +21,9 @@ User 額外關注：{{USER_FOCUS}}
 列出的檔案 SHALL 用你的工具實際讀取後才能評論、不可靠 prompt 內摘要或自己腦補回答。
 prompt 內摘要僅供導航 / 對焦、絕非完整內容。
 
-`SCAN_ROOTS` 是這次審查的讀取紀律，也是呼叫端唯一的把關點（席位沒有真正的讀取隔離：放行清單只是加分，越界與否靠你遵守；但注入的**拒絕清單命中「讀取」就會把整個席位判成失敗**（寫檔、執行命令被擋是預期的，不會判死），所以照著列出的檔讀，別順手去開工作區裡的 `.git`／`.env`／`.rsx/run/`）：
-只能在列出的絕對根目錄下讀取或搜尋。禁止 `find /`、`find C:\`、
-`Get-ChildItem C:\ -Recurse`、從磁碟根開始的遞迴 glob，或任何未以 `SCAN_ROOTS` 限定的等價命令。
-根目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`，不要把空結果當成沒有問題。
+只讀 prompt 開頭列的目錄：只能在那些絕對目錄下讀取或搜尋，不要從磁碟根開始搜，也不要順手開工作區裡的 `.git`／`.env`／`.rsx/run/`。目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`，不要把空結果當成沒有問題。
 
-`SCAN_ROOTS` 內**唯讀**：禁止 `git commit`／`push`／`checkout`／`reset`／`stash`、禁止建檔改檔（曾有審查臂為驗證 shallow clone，在真 repo 的 main 上建了 3 個 commit 並推到 GitHub）。要建 repo、clone、跑實驗，一律先在自己環境的暫存目錄開一個唯一子目錄（Windows 用 `%TEMP%` 下的一次性目錄），不要在 `SCAN_ROOTS` 內落盤。
+那些目錄內**唯讀**：禁止 `git commit`／`push`／`checkout`／`reset`／`stash`、禁止建檔改檔（曾有審查臂為驗證 shallow clone，在真 repo 的 main 上建了 3 個 commit 並推到 GitHub）。要建 repo、clone、跑實驗，一律先在自己環境的暫存目錄開一個唯一子目錄（Windows 用 `%TEMP%` 下的一次性目錄），不要在那些目錄內落盤。
 
 預設懷疑——假設它會以細微、高代價或難以察覺的方式失敗，直到證據顯示否則。Happy path 才成立的設計視為真實弱點。被拿來放行的測試、自查或判定門檻，要有機會失敗才算數：問它遇到壞輸入會不會失敗，看得出它根本不會失敗就列出來。作者附的檢查清單只是起點，清單外的改動照樣審。**利用所有工具**核對 code、文件、context。
 

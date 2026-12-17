@@ -15,6 +15,8 @@ import os
 import re
 import subprocess
 import sys
+
+os.environ.setdefault("SLE_INTERNAL_CALL", "1")  # 本模組起的舊入口子行程（wait_council 等）屬內部呼叫
 import tempfile
 import time
 import uuid

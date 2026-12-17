@@ -2128,7 +2128,7 @@ def self_check() -> int:
             and check_cli_dispatch(pc, "gemini", "review", host="claude", resource_observation=cli_resources) is None
         cm = HERE / "council.py"
         pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(proj), "--command", "review"], capture_output=True, text=True, encoding="utf-8",
-                            env={**os.environ, **G, "SLE_POLICY_SET": '{"council":{"seats":{"codex":{"enabled":false}}}}'})
+                            env={**os.environ, **G, "SLE_INTERNAL_CALL": "1", "SLE_POLICY_SET": '{"council":{"seats":{"codex":{"enabled":false}}}}'})
         assert pr.returncode == 2 and "POLICY-DENIED" in pr.stderr, "council.py 要真的擋掉被政策關掉的 CLI 臂：" + pr.stderr[-300:]
         bad = td / "badproj"; (bad / ".rsx").mkdir(parents=True); (bad / ".rsx" / "policy.json").write_text('{"git": {"commit": "maybe"}}', encoding="utf-8")
         pr = subprocess.run([sys.executable, str(cm), "--arm", "codex", "--prompt-file", str(td / "p.md"), "--cwd", str(bad)], capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})

@@ -5748,7 +5748,7 @@ def _self_check_body() -> int:
             assert code_of(["fallback", "--run", str(run), "--kind", "review", "--seat", "gemini", "--model", "m-x",
                            str(cwd / "nope.md")]) == 2  # 補位檔不存在
             dispatch([("review", "codex"), ("review", "gemini"), ("drift_hunt", "codex"), ("drift_hunt", "gemini")])
-            # 文件（skills/research-run/references/ledger-ops.md 的 --kind 說明）教的是 `--kind review|drift|muse`，四個 choices 全部都要能登記
+            # 文件（skills/research-run/references/seats.md 的 --kind 說明）教的是 `--kind review|drift|muse`，四個 choices 全部都要能登記
             # （寫進帳檔歸一成 drift）：漏一個鍵就是未捕獲 KeyError，見 KINDS 上方的註解與 gemini C-1。
             assert code_of(["fallback", "--run", str(run), "--kind", "drift", "--seat", "gemini", "--model", "m-x",
                             "--label", "補位備忘", str(rep)]) == 0
@@ -10804,5 +10804,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if ok else 1
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # Guarded 已退役：命令列只放行唯讀子指令
+    import council_shared
+    council_shared.retired_entry_guard(allow=("--help", "-h", "check", "contract-check", "gap-plan", "hypothesis-check", "pre-freeze", "provenance-check"))
     sys.exit(main())

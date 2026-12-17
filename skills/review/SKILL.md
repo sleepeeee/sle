@@ -1,37 +1,30 @@
 ---
 name: review
 description: 對計畫或實作做異質對抗式審查；所有要求席位通過才可提前放行，供 plan 自動迴圈使用。
-argument-hint: '[--arm {auto|codex|gemini|claude|<網頁席位名>|both}] [--prompt-limit N]'
 ---
 
 # sle / review
 
 請主代理以外的獨立 AI（照使用者配置，至少一席）各自專門挑這次變更的毛病，有嚴重疑慮就擋住。自己的作業自己批看不到盲點，所以要外人；外人的立場是動搖信心，不是替變更背書。
 
-Trust 新研究三關依[研究派席](../research-run/references/research-seats.md)。請獨立席挑戰主張、實讀證據並指出反例。由主代理依原文判斷是否同意，跳過下方工程評分、派發範本與固定回傳區塊。
+派席（何時派、怎麼派、路由、降級、回程處置、研究三關、輪數）只看[派席手冊](../about/references/seats.md)，這裡不重抄。
 
 ## 中心思想
 
-1. **不自審**：審查臂必須是主代理以外的獨立來源，至少一席。派幾席、派誰照 `dispatch-plan` 的計畫（使用者配置了幾個異質席位就派幾個，不另外湊數）；`subagent-only`＝使用者沒有任何異質席位，此時派一個同源獨立子代理並標「同源、非異質」。研究每關席數另看原任務鎖定值，詳見[研究派席](../research-run/references/research-seats.md)。`auto`／`both` 是雙臂，主代理並行發兩個單臂 `council.py` 呼叫（`council.py` 本身沒有 `--arm both`）。
-1a. **網頁席位（ChatGPT 等）由政策決定**：派不派、派哪種形態（單派 `review`／合併 `review+drift_hunt`）、是否接續同一對話，一律照 [council.md](../about/references/council.md)「派發卡」先跑 `dispatch-plan`，照輸出的 `web`／`cli`／`order`／`fallback`／`actions` 做（含 `HOST_TOOL_PROBE` 的恢復鏈，見 council.md「網頁席位」節「`INVALID`／逾時後」段），技能不自己判斷預設（政策入口見 [policy.md](../about/references/policy.md)）。它是追加席位、不是必要席（`council.seats.<seat>.required` 預設 false）：`required:true` 的席位失敗回 `PAUSE`（`required-review-seats-unavailable`），不降級；`required:false` 失敗走降級。出席時與其他席同等效力：Critical 一樣擋放行，`verdicts` 多一列該席位名。延續同一對話（`--continue-from`）是延續審查，不是盲審，必須在回報標明。顯式指定單臂時不派網頁席位（`--arm <網頁席位名>` 例外：只派該席，做單席重審）。
-1b. **依額度與難度選模型**：先判斷難度再派，帶 `--difficulty easy|normal|hard`；準則、額度政策與撞額度牆的處置只看 [council.md](../about/references/council.md)「選難度」「撞額度牆時的處置」。
-2. **讓審查者自己讀檔**：給絕對路徑清單、改動摘要與 focus，不貼全文；每席附 Critical／Major／Minor 與可查證 `file:line`（每個 Critical／Major 至少一個）與「整體」評分（建議格式在 [`prompts/adversarial_review.md`](../../prompts/adversarial_review.md)，那是便於歸類的建議、不是通過條件）。席位沒照格式、沒有 `Verdict:` 行，主代理與腳本都不得因體例差異判該席未產出；**三值由主代理照該席「整體」評分歸類**：≥7 `PROCEED`、5–6 `CONDITIONAL`、<5 `FAIL`（評分缺失時讀「一句話理由」自己判並在回報標明是推斷）。要查該席有沒有真讀檔，抽一條 finding 自己 `grep -n` 回原文。
-3. **任何席位的嚴重疑慮未解就不放行**：單臂 Critical 也擋（輪數用完的出口見 [policy.md](../about/references/policy.md)「審查輪數的唯一語意」）；`COMPLETED` 只代表流程跑完，放行要看 `verdicts` 每一席。
-4. **各席意見不同，把分歧攤給使用者**：不取平均、不挑比較寬鬆的那席。被 plan／ship 呼叫時，把分歧與整合判斷寫進回傳結果，由呼叫方決定怎麼處理。
-5. **使用者顯式指定單臂而那臂壞了，直接報錯**：回 `status: PAUSE`、`pause_reason: required-review-seats-unavailable`，附該臂的 exit 與錯誤訊息，建議改用 `--arm auto`；不自動降級、不換人，指定就是信任那一臂。
-6. **補位不冒充**：`auto`／`both` 時外部臂掛了，照 council.md「外部臂失敗的降級階梯」補位（含額度牆，不原樣重跑）。回報中標明補位與同源情形（判定見 council.md「撞額度牆時的處置」）；不假造外部席位、不把補位說成原 CLI 成功、不寫未產生的 trace 路徑。
+1. **不自審**：審查席必須是主代理以外的獨立來源，至少一席；同源子代理要標「同源」。
+2. **讓審查者自己讀檔**：給絕對路徑清單、改動摘要與 focus，不貼全文；請每席附 Critical／Major／Minor 與可查證的 `file:line`，最後給「整體」評分（建議格式在 [`prompts/adversarial_review.md`](../../prompts/adversarial_review.md)，是便於歸類的建議，不是通過條件）。要查該席有沒有真讀檔，抽一條 finding 自己 `grep -n` 回原文。
+3. **任何席位的嚴重疑慮未解就不放行**：單席 Critical 也擋。
+4. **各席意見不同，把分歧攤給使用者**：不取平均、不挑比較寬鬆的那席。被 plan／ship 呼叫時，把分歧與整合判斷寫進回傳結果，由呼叫方決定。
+5. **降級與補位照實寫**：不假造外部席位、不把補位說成原席成功。
 
 ## 怎麼做
 
-1. 先告知即將呼叫審查臂。建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`；`REVIEW_INPUT` 必須列讀取範圍（絕對路徑根目錄＋用途）、檔案絕對路徑、改動摘要與 focus，沒有範圍不得派發；範圍用 `--scan-root` 傳；被 plan／ship 呼叫時必帶 `--change <名> --round <N>`，輪數上限由程式依它擋（policy.md「審查輪數的唯一語意」）（規則見 council.md「file-path mode 的掃描邊界」「派發閘門」）。根目錄缺失或需越界時回 `incomplete-verification`，由主代理補根目錄重派，不把空結果當沒問題。
-2. 並行發要求席位，**照 [council.md](../about/references/council.md)「派發卡」**（鎖、`dispatch-plan`、同一個 `--policy-run-id`、`--policy-host`、`--command review`、等待與 `wait_council.py`）。含政策開啟的網頁席位：照 council.md「網頁席位」（含 push snapshot 的 `git-check` 前置）。等所有已發出的工作完成才算一輪，網頁席位用 `collect` 收回、收尾前 `status` 確認沒有已派未收的，不 fire-and-forget。
-3. Trust 先依[回程判讀](../about/references/policy.md#trust-回程判讀)核實各臂原文。exit 非 0 的失敗分診與監看看 [council-triage.md](../about/references/council-triage.md)；降級補位階梯看 council.md「外部臂失敗的降級階梯」。
-4. 例外：council 回報 `status=orphan_reap_failed`、`exit=8`，或 `phase=PAUSE` 且 recovery cleanup failed，不是可補位的普通故障。立即回 `status: PAUSE`、`failed_arm`、root PID／trace evidence 與 `pause_reason: required-review-seats-unavailable`；不派替代臂、不產生該席 `PROCEED`、不計輪（policy.md）。
-5. 回傳唯一固定結果區塊：`status / failed_arm / evidence / replaces_arm / pause_reason / verdicts`。`status` 只能是 `COMPLETED` 或 `PAUSE`，結構不完整就 `PAUSE`；`orphan_reap_failed` 固定走 `PAUSE`，不得填 `replaces_arm` 掩蓋未收回的 process tree。
-6. 合併 per-arm log（派發卡第 6 點）後收結果。
+1. 告知即將派審。建立 `{{TARGET_LABEL}}`、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`；`REVIEW_INPUT` 列讀取範圍（絕對路徑目錄＋用途）、檔案絕對路徑、改動摘要與 focus。
+2. 依[派席手冊](../about/references/seats.md)派出並讀回程；每條意見由主代理依原文處置。
+3. 回傳：各席是誰、整體判斷（≥7 `PROCEED`、5–6 `CONDITIONAL`、<5 `FAIL`，由主代理依該席評分歸類）、未解分歧與降級情形。
 
 ## 被 plan 或 ship 呼叫時
 
 只回傳這一輪的結果；輪次與放行全由 caller 判斷（[../plan/SKILL.md](../plan/SKILL.md)、[../ship/SKILL.md](../ship/SKILL.md)），review 本身不逐輪問使用者。獨立呼叫時把嚴重疑慮攤給使用者。
 
-各席一致 `PROCEED` 時（或任一席因額度牆退到同源後備時），主代理多自問一句：是不是各席共享同一個盲點（同一份 prompt 定錨、都沒讀同一個關鍵檔、都只做靜態推論沒人跑過）。站得住腳就正常放行並簡短記下；懷疑真有盲點，就在最終向使用者交接時把懷疑點攤出來，由使用者決定要不要補審。這是主代理的內部判斷，`status` 仍只有 `COMPLETED`／`PAUSE`。
+各席一致 `PROCEED` 時（或降級到同源子代理時），主代理多自問一句：是不是各席共享同一個盲點（同一份 prompt 定錨、都沒讀同一個關鍵檔、都只做靜態推論沒人跑過）。站得住腳就正常放行並簡短記下；懷疑真有盲點，就在最終向使用者交接時把懷疑點攤出來，由使用者決定要不要補審。這是主代理的內部判斷。

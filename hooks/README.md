@@ -14,7 +14,6 @@ source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/
 
 | `pre_tool_use_qualification_guard.py` | `Write\|Edit\|MultiEdit\|apply_patch`（PreToolUse） | **僅 Claude Code（註冊於同一份 manifest）**。擋代理把檔案寫進 `~/.sle/qualification/`——那是 `contract-check` 讀的兩份資格紀錄（`support/` 由 `scripts/qualification_records.py` 在 L1∧L2 通過時寫、`grants/` 只有使用者手簽），代理能寫就等於自報資格。讀取不受限。上限如實寫：它只看宿主工具的呼叫參數，`Bash` 重定向繞得過，真正的支點是產生者那邊「驗不過就寫不出來」；AGY 的 manifest 刻意不列；Codex 指同一份檔但**未實測** |
 | `kb_hooks.py` | 見下「知識鉤子」 | 按事件給方法，具檢索權限才附專案線索。只提示、不阻擋。 |
-| `council_dispatch_guard.py` | `Bash\|PowerShell\|shell\|exec_command`（PreToolUse） | 只保護派發與等待。宿主管理背景作業，先保存完整輸出，再從檔案取片段。需要等待時按原派發編號設期限。 |
 
 Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模式都保留脫離宿主、管線截斷或遮蔽輸出、按全機行程名等待及無期限等待的防護。正常呼叫不附加用法說明，回覆內容由研究者判讀。
 
@@ -50,18 +49,6 @@ cat .rsx/run/index.log
 echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rsx/knowledge/REF-test.md"}}' \
   | python "${CLAUDE_PLUGIN_ROOT}/hooks/post_tool_use_index.py"
 ```
-## OpenSpec scaffold guard
-
-`openspec_scaffold_guard.py` 以相同 path policy 配接三個宿主：Claude/Codex/AGY 的 `PreToolUse`。高階寫入工具若目標是沒有 `.openspec.yaml` 的 active change（包含手寫 metadata 本身）會被拒絕；先跑 `openspec new change "<name>"`。已有 metadata 的 artifact、`openspec/specs/**`、`openspec/changes/archive/**` 放行。
-
-限制：這個 hook 不攔 Shell 重導向或 Python/sed/awk 直接寫檔；它是防止 agent 誠實但偷懶手刻 change 的窄 guard，不是完整安全邊界。Claude/Codex 與 AGY 的輸出 JSON 由腳本依事件自動切換。
-
-手動 self-check：
-
-```powershell
-py -3.11 C:/sle/hooks/test_openspec_scaffold_guard.py
-```
-
 ## 資格紀錄寫入安全網（`pre_tool_use_qualification_guard.py`）
 
 給 AI 看的：`check_goal_ledger.py contract-check` 判「接收宿主支援」與「授權」兩維時，讀的是

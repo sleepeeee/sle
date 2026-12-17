@@ -7,8 +7,6 @@ description: user 想在專案啟用 SLE 時可主動建議 — 初始化 .rsx/ 
 
 在還沒有 `.rsx/` 的專案一鍵建好知識與狀態的骨架，產出符合「sle↔srsx 交換契約 v0.1」，全自帶、不依賴 srsx。已有 `.rsx/sle.lock` 則跳過（除非 `--force`）。
 
-> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
-
 ## 怎麼做
 
 ```bash
@@ -52,4 +50,4 @@ CLAUDE.md   # 匯入 @AGENTS.md，另有 sle:awareness 區塊
 
 - 印出產出清單給使用者掃一眼。
 - 接著 `/sle:explore <主題>` 進第一階段。
-- commit：先跑 `sle_policy.py git-check --action commit --cwd <這次初始化的專案路徑>`（不帶 --cwd 會漏掉專案層）：`allow:true` 才做；`ask_user:true` 先問使用者；其餘不 commit、照實寫進收尾。只提交 init 這次產出或改動、且實際存在的路徑（對照上面「產出」清單，例：`git add -- .rsx AGENTS.md CLAUDE.md .gitignore && git commit --only -m "sle init: scaffold .rsx/" -- .rsx AGENTS.md CLAUDE.md .gitignore`；有跑 `--with-opsx` 再加 `openspec`）。不用 `git add -A`：同 repo 其他對話的未提交改動會一起被提交。
+- commit：依使用者的 Git 授權才 commit，沒授權就不 commit、照實寫進收尾。只提交 init 這次產出或改動、且實際存在的路徑（對照上面「產出」清單，例：`git add -- .rsx AGENTS.md CLAUDE.md .gitignore && git commit --only -m "sle init: scaffold .rsx/" -- .rsx AGENTS.md CLAUDE.md .gitignore`；有跑 `--with-opsx` 再加 `openspec`）。不用 `git add -A`：同 repo 其他對話的未提交改動會一起被提交。

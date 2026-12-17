@@ -35,13 +35,10 @@ _AW = ("write_file", "write_to_file", "replace_file_content", "multi_replace_fil
 HOOK_MATCHERS = {
     "claude": (("PostToolUse", "kb_hooks.py", ("Grep", "Bash", "shell", "exec_command", *_W, "AskUserQuestion", "ExitPlanMode")),
                ("PreToolUse", "kb_hooks.py", ("AskUserQuestion", *_W)),
-               ("PreToolUse", "openspec_scaffold_guard.py", _W),
                ("PreToolUse", "pre_tool_use_notes_guard.py", ("Read",)),
                ("PreToolUse", "pre_tool_use_qualification_guard.py", _W),
-               ("PreToolUse", "council_dispatch_guard.py", ("Bash", "shell", "exec_command")),
                ("SessionStart", "kb_hooks.py", ("startup", "resume", "clear", "compact"))),
-    "agy": (("PostToolUse", "kb_hooks.py", ("run_command", "grep_search", *_AW)),
-            ("PreToolUse", "openspec_scaffold_guard.py", _AW)),
+    "agy": (("PostToolUse", "kb_hooks.py", ("run_command", "grep_search", *_AW)),),
 }
 HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
              "agy": "hooks.json"}
@@ -50,7 +47,7 @@ SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|prompts/|hooks/|skills/about/references/council[^/]*\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
@@ -213,14 +210,12 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
         return probs
     kb_events = ("PreInvocation", "SessionStart", "PostToolUse") if host == "agy" else         ("UserPromptSubmit", "PreToolUse", "PostToolUse", "SessionStart")
     if host != "agy":
-        for g in ("pre_tool_use_notes_guard.py", "pre_tool_use_qualification_guard.py", "council_dispatch_guard.py"):
+        for g in ("pre_tool_use_notes_guard.py", "pre_tool_use_qualification_guard.py"):
             if not has("PreToolUse", g):
                 probs.append(f"{host}：{f} 的 PreToolUse 缺 {g}")
     for ev in kb_events:
         if not has(ev, "kb_hooks.py"):
             probs.append(f"{host}：{f} 的 {ev} 缺 kb_hooks.py 節點（知識鉤子會靜默失效）")
-    if not has("PreToolUse", "openspec_scaffold_guard.py"):
-        probs.append(f"{host}：{f} 的 PreToolUse 缺 openspec_scaffold_guard.py")
     for ev, script, need in HOOK_MATCHERS["agy" if host == "agy" else "claude"]:
         ms = has(ev, script)
         got = {t for m in (ms or []) for t in m.split("|")}
@@ -757,8 +752,9 @@ def self_check() -> None:
         assert l3_required(["skills/ship/SKILL.md", "scripts/council_arms.py"]) == ["scripts/council_arms.py"], "V8"
         assert l3_required([R.CODEX_MARKETPLACE]) == [R.CODEX_MARKETPLACE], "V8 Codex marketplace 必須要求實呼"
         # 只改原生角色、Codex 角色產生器或拆出的 council 文件，也要實呼（審查 M-6：L1＋L2 看不到角色載入與工具權限）
-        for _p in ("agents/falsifier.md", "scripts/gen_codex_agents.py", "skills/about/references/council-triage.md"):
+        for _p in ("agents/falsifier.md", "scripts/gen_codex_agents.py"):
             assert l3_required([_p]) == [_p], ("V8 角色／產生器／council 拆檔必須要求實呼", _p)
+        assert (R.ROOT / "skills/about/references/seats.md").is_file(), "V8 seats.md 必須存在"
         assert not any("已實呼：" in x and "✓" in x for x in status(cwd)), "V9 未登記實呼不得顯示成功"
         # V10 舊證據（state 裡沒有 scope）不得被當成宿主內實呼；有 scope 時逐宿主顯示
         merge_state(version, R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip(), lambda s: s.setdefault("live", {}).update({"codex": {"evidence": "x", "sha256": "y", "at": "z"}}))
@@ -1022,14 +1018,11 @@ def self_check() -> None:
                         ("agy PostToolUse 拿掉 write_file", "agy", strip_wf),
                         ("agy 刪 PreInvocation", "agy", lambda c: drop(c, "PreInvocation", "kb_hooks.py")),
                         ("kb PostToolUse matcher 改 NeverMatch", "claude", lambda c: set_m(c, "PostToolUse", "kb_hooks.py", "NeverMatch")),
-                        ("openspec 守門 matcher 改 Nothing", "claude", lambda c: set_m(c, "PreToolUse", "openspec_scaffold_guard.py", "Nothing")),
                         ("向量鉤子掛在 PostToolUseFailure", "claude", lambda c: c["hooks"].setdefault("PostToolUseFailure", []).append(
                             {"hooks": [{"type": "command", "command": "python hooks/post_tool_use_index.py"}]})),
-                        ("agy 守門拿掉 replace_file_content", "agy", lambda c: set_m(c, "PreToolUse", "openspec_scaffold_guard.py",
-                                                                                 "write_file|write_to_file|multi_replace_file_content"))):
+                        ):
         assert mut(h, fn), f"V15 突變「{name}」必須讓 L2 判紅"
-    for name, h, fn in (("刪 council 派發守門", "claude", lambda c: drop(c, "PreToolUse", "council_dispatch_guard.py")),
-                        ("notes 守門 matcher 改 Nothing", "claude", lambda c: set_m(c, "PreToolUse", "pre_tool_use_notes_guard.py", "Nothing"))):
+    for name, h, fn in (("notes 守門 matcher 改 Nothing", "claude", lambda c: set_m(c, "PreToolUse", "pre_tool_use_notes_guard.py", "Nothing")),):
         assert mut(h, fn), f"V15 突變「{name}」必須讓 L2 判紅"
     assert not mut("claude", lambda c: set_m(c, "PostToolUse", "kb_hooks.py", "*")), "V15 萬用 matcher * 應視為全部工具"
     # 經正式 l2() 入口：安裝副本的 matcher 被改壞要判 fail

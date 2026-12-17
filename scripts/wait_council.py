@@ -435,6 +435,7 @@ def _pend_of_start(start: dict) -> dict:
 
 
 def _self_check() -> int:
+    os.environ["SLE_INTERNAL_CALL"] = "1"  # self-check 起的子行程屬內部呼叫
     with tempfile.TemporaryDirectory() as td:
         cwd = Path(td)
         d = cwd / ".rsx" / "run" / "council"
@@ -716,4 +717,6 @@ def _self_check() -> int:
 
 
 if __name__ == "__main__":
+    import council_shared
+    council_shared.retired_entry_guard()
     sys.exit(main())

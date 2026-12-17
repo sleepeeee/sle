@@ -32,7 +32,7 @@ mode: exploratory                 # exploratory | confirmatory —— 深度分�
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
 supports_findings: []             # 佐證哪些 F-NNN；本專案沒有獨立的斷言層，Finding 即決策層；n<3（tentative）SHALL 為空
 hypothesis_refs: []               # 驗證重要科學假說或重要機制／因果時，移除 []，取消下方註解，逐筆填前三欄及事前判別對照。沿用專案實際使用且可驗證的假說紀錄，沒有就報缺口，勿另建平行庫。一般工程、方法比較、其他確認性實驗或純探索留空，不加判別段。
-  # - record_id: ""               # 上層紀錄 ID（≤96 字元，無 / . 空白）。適用目錄與核對方式見 skills/research-run/references/hypothesis-lifecycle-ops.md。其他目錄的 --record-dir 僅供預檢，Guarded 第四關不接受。
+  # - record_id: ""               # 上層紀錄 ID（≤96 字元，無 / . 空白）。適用目錄與核對方式見 skills/research-run/references/hypothesis-lifecycle-ops.md。
   #   revision_ref: ""            # 不可變快照：<完整 commit SHA>/<repo-relative path>#<blob SHA-256>；須能 checkout 回讀；填分支名或 HEAD 視為可變 → unknown
   #   status_ref: ""              # 同快照狀態：<與 revision_ref 同一 commit>/<同 path>#<blob SHA-256>/status；commit 不同即狀態與判讀不同源 → validator 回 mismatch（exit 1，不是 unknown）；快照還必須就是 record_id 那份紀錄本身，指到別的檔案會被擋
   #   historical_only: ""         # 選填。僅 true 表示只作歷史佐證，快照與現況可不同，current_dependency_eligible 仍為 false。其餘引用視為現行依賴，狀態漂移即 mismatch。審查席須核對兩個狀態與時間，判斷能否支持主張，exit 0 不證明假說成立。
@@ -79,7 +79,7 @@ created: <YYYY-MM-DD>
 
 **重要科學假說的確認性驗證或重要機制／因果驗證**才加本段，依 `skills/exp/SKILL.md` 設計站在看結果前完成。把下方整段貼在「設定」與「結果」之間，同時填 `hypothesis_refs`，矩陣可內嵌或用 `prereg_matrix_ref`。探索升格須開新卡。
 
-Trust 逐卡按實際主張核對原件。Guarded 帳本將本段列為確認級，但第四關假說旁證由兩個引用欄觸發。只有本段或只有矩陣都會使單卡 `hypothesis-check` 回 unknown，兩欄均空時第四關不會代為攔下。兩模式都須由審查席確認有無漏填。
+逐卡按實際主張核對原件，由審查席確認有無漏填。
 
 ```markdown
 ## 事前判別對照（重要科學假說的確認性驗證或重要機制／因果驗證適用）

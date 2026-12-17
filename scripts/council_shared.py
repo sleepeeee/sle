@@ -761,3 +761,16 @@ def selfcheck_global_policy() -> str:
                    "council": {"dispatch": {"chatgpt": {"review": "split", "plan": "merged", "ship": "merged", "drift_hunt": "split", "muse": "split"}},
                                "fallback": {"custom_backends": ["school-agent"]}}}, f)
     return p
+
+
+def retired_entry_guard(allow: tuple = ()) -> None:
+    """舊派席入口已退役：從命令列直接執行就拒絕。SLE 自己的子行程（SLE_INTERNAL_CALL=1）、
+    --self-check 與 allow 列的子指令照常。這是防誤用的軟入口，不是防越權。"""
+    import os, sys
+    argv = sys.argv[1:]
+    flags = [a for a in allow if a.startswith("--")]
+    if (os.environ.get("SLE_INTERNAL_CALL") == "1" or "--self-check" in argv
+            or (argv[:1] and argv[0] in allow) or any(a in argv for a in flags)):
+        return
+    print("此入口已退役，派席請用 scripts/seats.py（手冊：skills/about/references/seats.md）。", file=sys.stderr)
+    raise SystemExit(2)

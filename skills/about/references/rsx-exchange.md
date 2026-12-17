@@ -4,7 +4,7 @@
 
 - init 產出什麼
 - Trust 筆記交接
-- notes 結構與預算（Guarded 與舊約）
+- notes 結構與預算（舊約）
 - 與 SRSX 的已知分歧
 - Handoff 流程
 - `.rsx/` 根目錄白名單
@@ -52,7 +52,7 @@
 
 ## notes 結構與預算
 
-以下是 Guarded 與舊約的維護方式。共用專案仍須保護其他工作線，無法安全寫入時只暫緩該項。
+以下是舊約的維護方式。共用專案仍須保護其他工作線，無法安全寫入時只暫緩該項。
 
 sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一個明細目錄與一個溢出去處：
 
@@ -79,7 +79,7 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 ## Handoff 流程（換視窗交接）
 
-新任務依[Trust 筆記交接](#trust-筆記交接)判斷適用範圍。下列步驟適用於 Guarded 與舊約。
+新任務依[Trust 筆記交接](#trust-筆記交接)判斷適用範圍。下列步驟適用於舊約。
 
 
 使用者喊「換視窗 / 寫交接 / 存狀態」等自然語觸發詞，或說「寫交接到 status」這個備援句（一律觸發 handoff，不做意圖判讀）→ 主代理：
@@ -100,7 +100,7 @@ AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子
 
 ### `notes/` 內部白名單（本節是唯一正本）
 
-`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（`/sle:consolidate` 的兩行游標 `date`／`commit`）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。Guarded 與舊約將其他檔案及缺索引的明細標紅。新 Trust 保留既存位置與引用，不能只因檔名或索引缺漏搬移、刪除或阻擋其他安全更新。
+`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（`/sle:consolidate` 的兩行游標 `date`／`commit`）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。舊約將其他檔案及缺索引的明細標紅。新 Trust 保留既存位置與引用，不能只因檔名或索引缺漏搬移、刪除或阻擋其他安全更新。
 
 `scripts/sle_upgrade.py` 的通用維護命令照原約檢查佈局，不從專案預設猜測任務模式。
 

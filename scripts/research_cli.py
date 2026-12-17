@@ -153,7 +153,7 @@ def invoke(arm, prompt, project, start, a):
                 "--arm", arm, "--policy-host", host, "--policy-run-id", start["run_id"], "--command", command,
                 "--policy-stage", command, "--prompt-file", str(path), "--scan-root", str(project / ".rsx/evidence/cas-v1")]
         done = subprocess.run(args, cwd=project, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              env={**os.environ, "PYTHONIOENCODING": "utf-8", "SLE_RESEARCH_DISPATCH_ID": a.dispatch_id})
+                              env={**os.environ, "PYTHONIOENCODING": "utf-8", "SLE_INTERNAL_CALL": "1", "SLE_RESEARCH_DISPATCH_ID": a.dispatch_id})
     row = _terminal(project, arm, a.dispatch_id)
     refused = ((row.get("status") == "caller_error" and done.returncode == 2)
                or (row.get("phase") == "policy_gate" and row.get("status") == "unavailable"

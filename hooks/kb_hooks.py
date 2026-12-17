@@ -30,7 +30,7 @@ SEDIMENT_DECISION = "[SLE 知識沉澱] 影響後續工作的定案，請在 `.r
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
 # 普通工作子代理名單（Q12）：只放實作與查找；verifier、general-purpose（審查補位席）與任何評估、挑錯、證偽角色
 # （plan、sle:falsifier 等）都不放。-terra 是 Codex 同角色的另一模型。
-WORK_AGENTS = K.WORK_AGENTS  # 正本在 kb_index：direct_seat 也用它擋審查席
+WORK_AGENTS = K.WORK_AGENTS  # 正本在 kb_index；審查席不在名單內，所以保持靜默
 
 WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "write_to_file",
                "replace_file_content", "multi_replace_file_content", "notebookedit"}
@@ -347,7 +347,7 @@ def _pick(root: Path, queries: list[tuple[str, str, int]], pushed: set[str], lim
 def _method(host: str, ev: str, p: dict, root: Path) -> str:
     """純方法只靠本次事件，不查資料、不建立匿名提醒紀錄。"""
     if ev == "session_start":
-        return emit(host, p, "[SLE] 獨立審查只讀派件。一般研究按需查現況與原件，沿用同題成果，留下可複用的發現。")
+        return emit(host, p, "[SLE] 按需查現況與原件，沿用同題成果。")
     name, ti = _tool(p)
     patch = name.lower() == "apply_patch"
     if patch:
@@ -363,7 +363,7 @@ def _method(host: str, ev: str, p: dict, root: Path) -> str:
     report = path.parent == Path("reports") and path.suffix.lower() == ".md"
     if ev == "pre_tool" and not (root / path).exists():
         if report or (path.parent in (Path("scripts"), Path("tools")) and path.suffix in K.TOOL_EXT and not path.name.startswith("test_")):
-            return emit(host, p, "[SLE] 一般工作新建前先查有無同題成果或可重用工具。獨立審查只讀派件。")
+            return emit(host, p, "[SLE] 新建前先查有無同題成果或可重用工具。")
     if ev == "post_tool" and report:
         result = p.get("tool_response")
         if not isinstance(result, dict) or result.get("success", True) is not True:
@@ -374,7 +374,7 @@ def _method(host: str, ev: str, p: dict, root: Path) -> str:
             return ""
         created = result.get("type", "create" if patch else None) == "create" and (not patch or result.get("success") is True)
         if created:
-            return emit(host, p, "[SLE] 一般研究若有可複用的發現，請連回原始證據，沒有就略過。獨立審查只讀派件。")
+            return emit(host, p, "[SLE] 有可複用的發現就連回原始證據，沒有就略過。")
     return ""
 
 

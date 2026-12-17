@@ -187,4 +187,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import council_shared
+    council_shared.retired_entry_guard()
     sys.exit(main())

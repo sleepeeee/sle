@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as td:
     with mock.object(H.K, "_lock_keys", side_effect=AssertionError), mock.object(H.K, "ensure", side_effect=AssertionError), \
          mock.object(H, "_sweep", side_effect=AssertionError), mock.object(H, "_has_entry", side_effect=AssertionError):
         hint = ctx(H.handle(start))
-        t("匿名只給方法", "[SLE" in hint and "審查" in hint and not any(x in hint for x in ("INDEX", "F-001", ".rsx", "蝕刻坑")))
+        t("匿名只給方法", "[SLE" in hint and not any(x in hint for x in ("INDEX", "F-001", ".rsx", "蝕刻坑")))
         t("匿名 AGY 只注入開場", hint == ctx(H.handle({"common":{"workspacePaths":[str(r)]},"sessionStartHookArgs":{}})))
         t("匿名新建有方法", ctx(H.handle(create)) and ctx(H.handle(dict(create, tool_input={"file_path":"scripts/new.py"}))))
         t("匿名修改不重播", not H.handle(dict(create, tool_name="Edit")) and not H.handle(dict(create, tool_input={"file_path":"scripts/wait_arms.py"})))

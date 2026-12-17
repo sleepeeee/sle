@@ -20,8 +20,6 @@ argument-hint: '<主題（可多個、對話中已討論出的）>'
 
 ## 怎麼做
 
-> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
-
 **專案規則優先**：目標專案若已規定文獻入口（自有的文獻流程、轉檔入口，或明文禁用本技能），照專案規則，本技能不執行、不另拼步驟。
 
 （選配）OpenAlex 補摘要預設不帶聯絡信箱；要用 polite pool 提高速率，使用者自己設環境變數 `SLE_CONTACT_EMAIL`。

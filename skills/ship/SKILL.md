@@ -7,9 +7,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 接續已定案的 Plan，不重新訪談。先按[治理與接續](../about/references/policy.md#治理與接續)核對原任務、授權、輪次與未決操作。目標專案沒有 `.rsx/` 先 `/sle:init`。
 
-> commit／push／archive 前依 [Git 政策](../about/references/policy.md) 跑 `sle_policy.py git-check`，拒絕就停該操作；全部閘門通過後才可帶 `--gates-passed` 歸檔。
-
-輪數與上限用完的出口見 [policy.md](../about/references/policy.md)「審查輪數的唯一語意」；沒有走 plan 的可逆小修不必跑本流程。
+輪數與上限用完的出口見[派席手冊](../about/references/seats.md)；沒有走 plan 的可逆小修不必跑本流程。
 
 ## 中心思想
 
@@ -28,8 +26,6 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 先完成第 6 步並核對實際提交落點，再歸檔 |
 | 6 | **產出捕捉 + commit** | 依任務交接與沉澱知識、核對版號、提交及分發落點 |
 | 7 | **兜底索引** | 依專案入口核對新卡可見性，分清本地目錄與內容索引，說明缺口 |
-
-> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../about/references/council.md)「派發卡」第 8 點）。
 
 ## 1. 實作
 
@@ -53,13 +49,13 @@ mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
 git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：那是考題暫存區、在 gemini 席位 deny 清單內，席位去讀會被擋、該臂記 turn_failed fail closed（把它列進 SCAN_ROOTS：／--cwd 才是派發前就整席 exit 3）
 ```
 
-列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。review 回 `PAUSE` 先查派發及原件，依 [policy.md](../about/references/policy.md) 判讀與計輪，只有確定未執行才按故障恢復；`COMPLETED` 只表示流程跑完，放行要看 `verdicts` 每一席；兩臂分歧時看 review 回傳的整合判斷，風險分流同 plan §4。
+列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。席位沒回或回程不完整，先回原派發位置核對，確定沒送出才重派；放行看每一席的原文；各席分歧時看 review 回傳的整合判斷，風險分流同 plan §4。
 
-**輪數**依 [policy.md 的審查輪數與末輪收斂](../about/references/policy.md)及本輪 dispatch-plan。第一輪完整審查。仍有預算時只重審受修正影響的席位與範圍，無法界定時才完整重審。若網頁席合併審查和漂移，先備妥清單。全席通過或達上限即停止派審，主代理依原件處置並說明可交付範圍。
+**輪數**依[派席手冊](../about/references/seats.md)。第一輪完整審查。仍有預算時只重審受修正影響的席位與範圍，無法界定時才完整重審。全席通過或達上限即停止派審，主代理依原件處置並說明可交付範圍。
 
 ## 3. 漂移掃描
 
-跑 `/sle:drift-hunt` 核實連帶影響，採納可行的防漂移建議，重用第 2 步的 diff 暫存檔。模型席帶第 2 步最後一輪的 `--round`，算同一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），不派模型席（policy.md「審查輪數的唯一語意」）。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完就由主代理處置，能修就修並重跑測試，修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
+跑 `/sle:drift-hunt` 核實連帶影響，採納可行的防漂移建議，重用第 2 步的 diff 暫存檔。模型席算第 2 步最後一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），不派模型席。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完就由主代理處置，能修就修並重跑測試，修不掉的寫已知風險，碰硬底線的只停受影響操作。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
 
 掃描觸及實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定為專案根 `experiments/`）的 `probe-<slug>/` 時，核實無未解的確認性宣稱或已完成升級，由 ship 主代理（不是 drift-hunt）寫回 `Reviewed: yes`；有未解宣稱就維持或補 `Reviewed: no` 並當成本步要處理的漂移。
 
@@ -70,11 +66,11 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 **正式開跑閘門**（change 有閘門 task 才做；起跑單與簽核定義見 [exp](../exp/SKILL.md)「可偵測性」及其引用的正本）：本步通過後、第 5 步之前，
 - 要簽的那種計算：把起跑單（含先導原始結論行）連同第 2 步殘留的 finding 給使用者看，**他明確回覆同意才開跑**，原話記入起跑單檔；沉默與概括授權不算，沒點頭 → `PAUSE`，不進第 5 步。免簽的那種不打斷使用者：起跑單與先導原文寫進 log 即放行，直接進第 5 步。
 - 開跑（點頭或免簽）後先記工作編號、排中途檢查才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task 再進第 5 步。恢復時先查起跑單已記的工作編號，不重送已送出的計算。
-- 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並呼叫異質雙臂裁決（先判斷難度再帶 `--difficulty`，準則見 council.md「選難度」）。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
+- 先導不合格 → 修計算（bug、設定、環境）自由，修完重跑對應階；動到門檻、判定程式或負對照＝改考卷，標「事後調整過判準」並依[派席手冊](../about/references/seats.md)派審裁決。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
 
 ## 5. 歸檔
 
-驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔。再跑 `git-check --action archive --gates-passed`，通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
+驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔。全部閘門通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
 
 ## 6. 產出捕捉 + commit
 
@@ -88,4 +84,4 @@ git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 不准寫 run/tmp：
 
 簡報結果、缺口、追溯位置與實際提交落點。區分工作分支、分發分支、遠端及宿主驗證。另記一項下次可改進處。
 
-提交或歸檔受阻時分別列原因和 `git-check` 結果，不用舊 HEAD 冒充。
+提交或歸檔受阻時分別列原因，不用舊 HEAD 冒充。

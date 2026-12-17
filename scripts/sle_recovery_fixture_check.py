@@ -575,7 +575,7 @@ def run_matrix(manifest: dict) -> dict:
     for item in results:
         item.pop("action_envelopes", None)
     source_files = ["scripts/sle_policy.py", "scripts/sle_recovery.py", "scripts/check_goal_ledger.py",
-                    "scripts/wait_council.py", "scripts/research_run.ps1", "scripts/sle_recovery_fixture_check.py",
+                    "scripts/wait_council.py", "scripts/sle_recovery_fixture_check.py",
                     "scripts/web_seat_core.py", "scripts/chatgpt_seat.py", "scripts/gemini_web_seat.py"]
     source_hashes = {name: sha256(REPO_ROOT / name) for name in source_files if (REPO_ROOT / name).is_file()}
     revision = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)

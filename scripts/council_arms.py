@@ -233,7 +233,17 @@ def _is_num(x: object) -> bool:
 
 def _quota_codex() -> dict:
     """讀 ~/.codex/sessions 最新 rollout 內最後一筆 rate_limits；是「上次用 codex 時」的快照，附 age_s。
-    primary／secondary 兩個視窗取剩餘較少的；視窗的 resets_at 已過＝該視窗已重置，視為滿額（不留死鎖）。"""
+    primary／secondary 兩個視窗取剩餘較少的；視窗的 resets_at 已過＝該視窗已重置，視為滿額（不留死鎖）。
+    先問官方 app-server 的即時額度（seats.quota_codex）；查不到才退回快照。"""
+    try:
+        if os.environ.get("SLE_QUOTA_SNAPSHOT_ONLY") == "1":  # 自檢用假快照時不打真額度
+            raise RuntimeError
+        import seats
+        live = seats.quota_codex()
+        if live.get("remaining") is not None:
+            return {**live, "source": "codex-app-server"}
+    except Exception:  # noqa: BLE001 — 查不到就退回快照
+        pass
     try:
         now = time.time()
         files = sorted(Path(_safe_home() or ".").glob(".codex/sessions/*/*/*/rollout-*.jsonl"),
@@ -294,7 +304,8 @@ def _quota_agy() -> dict:
     agy = _resolve_trusted_binary("agy")
     if not agy:
         return {"remaining": None, "note": "找不到 agy"}
-    env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "OPENAI_")) and k != "CLAUDECODE"}
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"  # 宿主憑證不帶進 agy 探測
     try:
         cp = subprocess.run([agy, "-p", "/quota", "--output-format", "json", "--log-file", os.devnull],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",

@@ -2,8 +2,6 @@
 
 出門找別人做過沒有，雜訊留在子代理，主 context 只進結論。主代理幾個工具呼叫就能做完的單點查證自己做（那是換掉委派方式，不是省掉外部查證）。
 
-> `${CLAUDE_PLUGIN_ROOT}` 未替換時先組絕對路徑（見 [council.md](../../about/references/council.md)「派發卡」第 8 點）。
-
 ## 角色與選法
 
 角色正本在 `agents/<role>.md`（本文含信封、INVALID_BRIEF、回程格式、通道探測）。依缺口選，不固定派工數：
@@ -36,7 +34,7 @@
 ## 回程怎麼用
 
 - 回程的失效通道與限制要原樣帶進 explore 出口，不丟。
-- 回程是線索，**不計入任何 Council 席位**；muse／review／drift-hunt 只經 council.py／direct seat。
+- 回程是線索，**不算審查席**；muse／review／drift-hunt 的派席只看[派席手冊](../../about/references/seats.md)。
 - **fallback 不繼承工具限制**。文字禁寫和 `git status` 都不能證明隔離。任務要求硬唯讀時，只派工具已限制寫入且可核實的代理，否則不派。一般唯讀查證仍須明示禁止寫入，未受工具保證時揭露限制。
 - Claude 原生 `falsifier` 的工具限制為唯讀。`prior-art`、`lit-scout`、`knowledge` 有 Bash，技術上能寫檔（`knowledge` 只擋 Write／Edit／NotebookEdit）。
 
