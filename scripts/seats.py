@@ -349,6 +349,7 @@ def cmd_run(a) -> int:
     a.prompt_full = out / "prompt.md"
     a.out_dir = str(out)
     full = "審查範圍（請只讀這些目錄；這是任務範圍，不是沙箱）：\n" + "".join(f"- {r}\n" for r in a.read) + "\n" + prompt
+    a.prompt_text = prompt  # 網頁席用：它看不到本機目錄
     ident = {"kind": a.kind, "host": a.host, "cwd": a.cwd, "read": a.read, "prompt": full}
     meta = out / "run.json"
     stale = [f for f in out.iterdir() if f.suffix in (".md", ".pending", ".failed", ".error") and f.stem != "prompt" and not f.name.endswith(".context.md")]
@@ -576,6 +577,8 @@ def self_check() -> int:
     env_nested = {**os.environ, NESTED: "1"}
     cp = subprocess.run([sys.executable, __file__, "quota"], env=env_nested, capture_output=True, text=True, encoding="utf-8")
     t("巢狀呼叫被拒", cp.returncode == 2 and "巢狀" in cp.stdout)
+    cp = subprocess.run([sys.executable, __file__, "--live-arm"], env=env_nested, capture_output=True, text=True, encoding="utf-8")
+    t("巢狀時實叫臂（--live-arm）也被拒", cp.returncode == 2 and "巢狀" in cp.stdout)
     import tempfile as _tf
     with _tf.TemporaryDirectory() as d:
         pf = Path(d) / "p.md"; pf.write_text("x", encoding="utf-8")
@@ -603,13 +606,13 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--self-check"]:
         return self_check()
+    internal = argv[:1] in (["_arm"], ["_guard"]) and os.environ.get("SLE_INTERNAL_CALL") == "1"
+    if os.environ.get(NESTED) == "1" and not internal:  # 自檢不花額度放行；--live-arm 會實叫臂，要擋
+        print(f"巢狀呼叫被拒：審查席內不得再派席（{NESTED}=1）。"); return 2
     if argv[:1] == ["--live-arm"]:  # L3 實呼：claude 臂 spawn／憑證／plugin 載入（花額度，須使用者授權）
         import council_arms
         cwd = argv[argv.index("--cwd") + 1] if "--cwd" in argv else "."
         return council_arms._live_arm_probe(Path(cwd).resolve())
-    internal = argv[:1] in (["_arm"], ["_guard"]) and os.environ.get("SLE_INTERNAL_CALL") == "1"
-    if os.environ.get(NESTED) == "1" and not internal:
-        print("巢狀呼叫被拒：審查席內不得再派席。"); return 2
     if argv[:1] == ["_guard"]:
         return cmd_guard(argv)
     ap = argparse.ArgumentParser(prog="seats.py", description=__doc__.splitlines()[0])

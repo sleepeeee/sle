@@ -537,53 +537,6 @@ def tiers_report() -> dict:
                    "gemini": [_upgraded(t["gemini"], "gemini"), GEMINI_FALLBACK]} for tier, t in TIERS.items()}  # 顯示實際會派的（已升版）名字
 
 
-def announce_dispatch(arm: str, tier_defaulted: bool = False) -> None:
-    """派臂前在 stderr 印計畫：難度、模型階梯、剩餘額度、過期模型。目的是讓主代理「看得到」而不是靠它記得先跑 --quota
-    （2026-11-07 drift：一般派臂沒有任何額度與難度提示）。全程 best-effort，任何例外都吞掉不擋派臂。"""
-    try:
-        if tier_defaulted:
-            print("[TIER-DEFAULTED] 沒帶 --tier，用 normal。設計取捨／跨多檔／安全／被打回過→hard；"
-                  "單檔小改／文件／純確認事實→easy；其餘 normal；codex／Gemini 剩餘<saver 門檻且非 easy→saver", file=sys.stderr)
-        decision = resolve_model(arm)
-        rungs = decision.rungs
-        print(f"[PLAN: {arm} tier={TIER} source={decision.source}] "
-              + " → ".join(f"{m or _AGY_DEFAULT_MARK}" + (f"/{e}" if e else "") for m, e in rungs)
-              + (f"  fallback原因：{decision.reason}" if decision.reason else ""), file=sys.stderr)
-        for _k, _v in retired_env_notices().items():
-            print(f"[ENV-IGNORED] {_k}={_v} 已退役、不影響路由（模型由 --model／--tier 決定）；"
-                  f"請從 shell／settings／使用者環境變數移除", file=sys.stderr)
-        low = []
-        if arm == "codex":
-            q = _quota_codex()
-            r = q.get("remaining")
-            print(f"[QUOTA: codex] " + ("不明" if r is None else f"剩餘 {r:.0%}（快照 {q.get('age_s', '?')}s 前）"), file=sys.stderr)
-            if r is not None and r < QUOTA_SAVER_BELOW:
-                low.append(f"codex {r:.0%}")
-        elif arm == "gemini":
-            for g in _quota_agy().get("groups", []):
-                r = g.get("remaining")
-                used = any(_group_is(g.get("group"), _agy_group("" if m == _AGY_DEFAULT_MARK else m)) for m, _ in rungs)
-                if used:
-                    print(f"[QUOTA: agy/{g.get('group')}] " + ("不明" if r is None else f"剩餘 {r:.0%}"), file=sys.stderr)
-                    if r is not None and r < GEMINI_LOW_BELOW:
-                        low.append(f"agy/{g.get('group')} {r:.0%}")
-        else:
-            print("[QUOTA: claude] 腳本查不到；請用 get_usage 工具確認（不明＝照難度）", file=sys.stderr)
-        if low and (arm == "gemini" or TIER not in ("saver", "easy")):
-            advice = "低額度提醒（用 --difficulty 派的非 easy 題，低於 saver 門檻已自動 saver）" if arm == "gemini" else f"建議改 --tier saver（目前 tier={TIER} 仍照用）"
-            print(f"[QUOTA-LOW] {'、'.join(low)} 低於 {(GEMINI_LOW_BELOW if arm == 'gemini' else QUOTA_SAVER_BELOW):.0%}：{advice}", file=sys.stderr)
-        av = _available_models((arm,)).get(arm, []) if arm != "claude" else []
-        for item in models_check([m for m, _ in rungs if m and m != _AGY_DEFAULT_MARK], av, check_unavailable=(arm == "gemini")):
-            if item["status"] == "unavailable":
-                print(f"[MODEL-UNAVAILABLE] {item['model']} 已不在可用模型清單，請更新 TIERS／階梯", file=sys.stderr)
-            elif item["status"] == "stale":
-                print(f"[MODEL-STALE] {item['model']} 已有更新版 {item['newer']}，請更新 TIERS／階梯", file=sys.stderr)
-            else:
-                print(f"[MODEL-OLDGEN] {item['model']} 不是同廠牌最新一代（最新一代：{item['newest_generation']}）", file=sys.stderr)
-    except Exception as exc:  # noqa: BLE001 — 提示失敗不能擋派臂
-        print(f"[ANNOUNCE-FAILED] {exc}", file=sys.stderr)
-
-
 WRITABLE_COMMANDS = frozenset({"ship"})
 
 
@@ -1129,47 +1082,6 @@ def _run_capture(command, timeout: float, cwd: Path | None = None,
                 return raw.decode(enc, err_mode).replace("\r\n", "\n").replace("\r", "\n")
 
             return rc, _dec(fo.read()), _dec(fe.read()), proc.pid
-
-
-@contextlib.contextmanager
-def _preflight_watchdog(cwd: Path, arm: str, limit_s: float, phase: str = "preflight"):
-    """看門狗：preflight 區塊超過 `limit_s` 未離開就寫 log 並強制結束整個 process。
-
-    `_run_capture` 只能保證「`Popen` 已返回之後」有界；`CreateProcess` 本身卡住時
-    `wait(timeout)` 根本還沒開始計時。這一層是那個縫隙的唯一覆蓋。
-
-    用 daemon thread + `os._exit`：`os._exit` 是 syscall，不經直譯器，主執行緒卡在
-    不可中斷的 Win32 wait 也攔不住。不用獨立 process，因為那會引入「看門狗自己變孤兒」
-    ——正是我們在修的病。**必須先 `_log` 再 `_exit`**，不能靜默消失。
-
-    limit 用固定值而非「距上次輸出」：preflight 是一次性探針、本來就不產串流輸出，
-    沒有「上次輸出」可比；串流階段的 idle 判定由 `_wait_idle` 負責。
-
-    # ponytail: daemon thread + os._exit；若日後發現 thread 排程也被餓死，再上獨立 process
-    """
-    done = threading.Event()
-
-    def _watch() -> None:
-        if done.wait(limit_s):
-            return
-        # capture tempfile 是 delete-on-close；程序退出時由 OS 關閉本程序的 handles。
-        try:
-            _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": arm,
-                       "status": "watchdog_fired", "phase": phase, "limit_s": limit_s,
-                       "exit": EXIT_PAUSE, "capture_tempfiles": "delete-on-close",
-                       "reason": f"{phase} 超過上限仍未返回，強制結束避免無限等待"})
-            print(f"[ARM-UNAVAILABLE: {arm}] {phase} 卡死（>{limit_s}s 未返回），已強制結束。"
-                  f"不重試、不換臂——見 log 的 {phase}_start／{phase}_done receipt。",
-                  file=sys.stderr, flush=True)
-        finally:
-            os._exit(EXIT_PAUSE)
-
-    t = threading.Thread(target=_watch, name=f"preflight-watchdog-{arm}", daemon=True)
-    t.start()
-    try:
-        yield
-    finally:
-        done.set()
 
 
 def _wait_idle(is_done, get_output_count, native_wait, idle_timeout_s: float,

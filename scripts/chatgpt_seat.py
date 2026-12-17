@@ -1162,7 +1162,9 @@ def _prep(a: argparse.Namespace) -> dict:
     if _web_core.natural_review() and not getattr(a, "continue_from", None):
         if not trace_enabled():  # 自然語言回程要保留原件；不得無聲退回嚴格 JSON 協議
             raise SeatError("自然語言回程需要 SLE_COUNCIL_TRACE=1（不退回嚴格 JSON 協議）")
-        return {"req": req, "repo": repo, "warnings": warnings, "body": _web_core.review_prompt(a, tail),
+        # 自然語言回程：補充資料不加「非契約欄位」這類機器標頭，口吻照 review_prompt
+        body = _web_core.review_prompt(a, tail.replace("\n\n補充資料（非契約欄位，僅供取證參考）：\n", "\n\n", 1))
+        return {"req": req, "repo": repo, "warnings": warnings, "body": body,
                 "natural_reply": True, "attach": attach, "input_digests": digests}
     return {"req": req, "repo": repo, "warnings": warnings, "body": _mk_body(req, tail), "tail": tail, "attach": attach,
             "input_digests": digests}

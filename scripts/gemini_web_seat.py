@@ -614,8 +614,9 @@ def _read_text(path: str) -> str:
         raise SeatError(f"證據檔無法讀取或不是 UTF-8：{path}: {exc}")
 
 
-def _input_files(a: argparse.Namespace, upload: bool = False) -> tuple[str, dict[str, str]]:
-    """upload=True：--attach 檔改用網頁上傳，prompt 只留檔名與 sha256（內容不貼進輸入框）。"""
+def _input_files(a: argparse.Namespace, upload: bool = False, bare: bool = False) -> tuple[str, dict[str, str]]:
+    """upload=True：--attach 檔改用網頁上傳，prompt 只留檔名（內容不貼進輸入框）。
+    bare=True（自然語言回程）：不加「輸入證據」「sha256」這類機器標頭，摘要照記在 digests。"""
     chunks = []
     digests = {}
     paths = [getattr(a, "context_file", None), getattr(a, "inventory_file", None), *(getattr(a, "attach", None) or [])]
@@ -630,7 +631,11 @@ def _input_files(a: argparse.Namespace, upload: bool = False) -> tuple[str, dict
         digests[str(resolved)] = digest
         suffix = f"（sha256={digest}）" if index >= 2 else " "
         if upload and index >= 2:
-            chunks.append(f"\n\n--- 上傳附件：{resolved.name}{suffix}：內容在同名上傳檔，請開檔完整閱讀 ---")
+            chunks.append(f"\n\n（附件 {resolved.name} 我上傳了，麻煩打開完整讀過。）" if bare
+                          else f"\n\n--- 上傳附件：{resolved.name}{suffix}：內容在同名上傳檔，請開檔完整閱讀 ---")
+            continue
+        if bare:
+            chunks.append("\n\n" + raw.decode("utf-8-sig"))
             continue
         chunks.append(f"\n\n--- 輸入證據：{resolved.name}{suffix}---\n{raw.decode('utf-8-sig')}")
     if sum(len(x.encode("utf-8")) for x in chunks) > MAX_INPUT_BYTES:
@@ -857,17 +862,13 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
     identity = _identity(a)
-    evidence, input_digests = _input_files(a, upload=True)
+    natural = core.natural_review()
+    evidence, input_digests = _input_files(a, upload=True, bare=natural)
     uploads = [Path(x).resolve().as_posix() for x in (getattr(a, "attach", None) or [])]
     web_request, web_preferred = getattr(a, "_web", None) or _web_request(a)
-    # 實測 2026-12-17：思考程度「高」配上傳附件一律回罐頭拒答（低、中正常讀完附件）。有附件就最多用中，偏離記進回程。
-    upload_cap = bool(uploads) and web_request.get("effort") == "high"
-    if upload_cap:
-        web_request = {**web_request, "effort": "medium"}
-    natural = core.natural_review()
     if natural and os.environ.get("SLE_COUNCIL_TRACE") == "0":
         raise SeatError("自然語言回程需要 SLE_COUNCIL_TRACE=1，未送出")
-    prompt = core.review_prompt(a, evidence) if natural else _prompt(identity, a, evidence)
+    prompt = core.review_prompt(a, evidence, github=False) if natural else _prompt(identity, a, evidence)
     msg = core.council_dir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     state = {"request": identity, "input_digests": input_digests,
              "sle_repo_dir": str(Path(a.sle_repo_dir).resolve()) if getattr(a, "sle_repo_dir", None) else None,
@@ -900,7 +901,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                      failure_operation=result.get("operation"))
         if result.get("model"):  # 送達未確認時模式已核對過：保留，collect 對帳後的揭露才不會丟掉降級
             state.update(model=result["model"], effort=result.get("effort"),
-                         model_deviation=_model_deviation(web_request, web_preferred, result["model"], result.get("effort")) + (["upload_effort_cap"] if upload_cap else []))
+                         model_deviation=_model_deviation(web_request, web_preferred, result["model"], result.get("effort")))
         definitely_not_sent = _pre_input(result)
         capacity = (definitely_not_sent and status == "error" and result.get("operation") == "new_page"
                     and result.get("reason") == "web_page_budget_exhausted")
@@ -921,7 +922,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                 "dispatch_id": a.dispatch_id, "reason": status, "error": result.get("error"),
                 "handoff_required": status in ("login_required", "human_verification")}, 2 if status in ("login_required", "human_verification") else 3
     state.update(send_state="sent", conv_url=result.get("conv_url"), model=result.get("model"), effort=result.get("effort"),
-                 model_deviation=_model_deviation(web_request, web_preferred, result.get("model"), result.get("effort")) + (["upload_effort_cap"] if upload_cap else []),
+                 model_deviation=_model_deviation(web_request, web_preferred, result.get("model"), result.get("effort")),
                  taskspace_id=result.get("taskspace_id"), page_label=result.get("page"), send_uncertain=False)
     _save(cwd, state)
     return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": state["conv_url"],
@@ -1627,9 +1628,6 @@ assert.ok(!quota({url: blank, text: "你想從哪裡著手？", hasTurns: false}
     assert _pre_input({"status": "error", "error": "page.click timed out after 3015ms", "stage": "pre_input"}), "JS 帶 pre_input 的未知例外視為沒送出"
     assert 'e.innerText.split("\\n")[0]' not in _EGO_JS, "比對選單項目文字要略過勾選圖示行（check_small），不能只取第一行"
     assert 'button[aria-label^="所選模型"]' in _EGO_JS and "所選模型[：:]" in _EGO_JS, "模式挑選器認得 2026-12-17 改版後的「所選模型：X」標籤"
-    src = __import__("inspect").getsource(_send)
-    assert 'upload_cap = bool(uploads) and web_request.get("effort") == "high"' in src and '"effort": "medium"' in src, \
-        "有上傳附件時思考程度最多用中（高會被罐頭拒答），偏離記 upload_effort_cap"
     assert _EGO_JS.index('press("Control+a")') < _EGO_JS.index("page.setInputFiles(") < _EGO_JS.index("keyboard.paste(p.prompt)") < _EGO_JS.index("entered = true;") \
         and _EGO_JS.count('press("Control+a"); await page.keyboard.press("Delete")') == 1, "先清輸入框、再上傳、再貼題目：上傳後不得再 Ctrl+A／Delete"
     assert _EGO_JS.index("page.setInputFiles(") < _EGO_JS.index("entered = true;") and '"upload_failed:"' in _EGO_JS, \

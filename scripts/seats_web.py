@@ -35,7 +35,11 @@ DENY = ("*.env", ".env*", "*.pem", "*secret*", "*credential*", "*token*", "setti
 DENY_DIRS = ("secrets", ".ssh", ".aws", ".gnupg")
 GH_RE = re.compile(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", re.I)
 UNTRACKED_CAP = 1_000_000  # 單一未追蹤檔上限；超過只列名不送
-GEMINI_NOTE = ("【材料說明】你只看得到下列附件檔（沒有 GitHub 通道）；沒列在這裡的檔案一律不要推測，需要時回報缺哪些檔。\n")
+GEMINI_NOTE = "你沒辦法看 GitHub，只看得到我上傳的附件。沒附上的檔案就不要猜，缺什麼直接跟我說。\n"
+# 各種派席的開場一句，口吻照使用者（drift 沿用漂移獵人的問法）
+ASK = {"review": "這次想請你幫忙審查，找會出錯或沒想清楚的地方。",
+       "drift": "我們改了這些東西，幫我找找哪些地方還在說舊的話、做舊的事，順著實際用到的地方去追。",
+       "muse": "這題想聽聽你的想法，多給幾個不同方向，也可以挑戰我們的假設。"}
 
 
 # ---------- git ----------
@@ -267,15 +271,15 @@ def _run(cmd: list[str], env: dict, cwd: str, timeout: float) -> tuple[int, str]
 
 def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -> list[str]:
     target = m["repos"][0]
-    ctx = str(a.prompt_full)
-    if seat == "gemini_web":  # Gemini 沒有 GitHub 通道：把「只看附件」的約束放進它收到的 prompt 開頭
-        ctxp = Path(a.out_dir) / "gemini_web.context.md"
-        ctxp.write_text(GEMINI_NOTE + "\n" + Path(a.prompt_full).read_text(encoding="utf-8"), encoding="utf-8")
-        ctx = str(ctxp)
+    # 網頁席看不到本機路徑：給不含「審查範圍」目錄清單的題目；Gemini 另把「只看附件」放在開頭
+    ctxp = Path(a.out_dir) / f"{seat}.context.md"
+    text = getattr(a, "prompt_text", None) or Path(a.prompt_full).read_text(encoding="utf-8")
+    ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
+    ctx = str(ctxp)
     cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
            "--command", STAGE[a.kind], "--dispatch-id", did, "--target-repo", target["repo"], "--head-sha", target["sha"],
-           "--sle-repo", SLE_REPO, "--sle-sha", sle[0], "--mission", f"SLE 派席：{a.kind}",
-           "--task", "依 context-file 的審查要求獨立審查", "--stage", STAGE[a.kind], "--focus", "見 context-file",
+           "--sle-repo", SLE_REPO, "--sle-sha", sle[0], "--mission", ASK[a.kind],
+           "--task", ASK[a.kind], "--stage", STAGE[a.kind], "--focus", ASK[a.kind],
            "--change", f"seats-{Path(a.out_dir).name}", "--round", "1", "--context-file", ctx]
     if sle[1]:
         cmd += ["--sle-repo-dir", sle[1]]

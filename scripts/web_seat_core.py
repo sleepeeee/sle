@@ -126,8 +126,13 @@ def input_digests(a) -> dict:
     return out
 
 
+# 口吻照使用者平常說話（2026-12-18 統計 357 則：口語、「我們」「幫我」「然後」、問句、不條列、不帶編號）。
+# 工單式題目（派發編號、40 位 SHA、「依 context-file」）會被 Gemini 當成機器人而回罐頭拒答。
+CLOSING = "照你自己的判斷就好。看完跟我說你實際讀了哪些、發現什麼問題（附檔名和行號），還有哪裡你沒把握或沒讀到。"
+
+
 def research_prompt(a, evidence: str) -> str:
-    parts = (a.mission, a.task, a.focus, evidence, "請根據提供的材料獨立判斷。若有疑問、反例或沒讀到的部分，請直接說明。")
+    parts = (a.mission, a.task, a.focus, evidence, CLOSING)
     return "\n\n".join(dict.fromkeys(s.strip() for s in parts if s and s.strip()))
 
 
@@ -135,12 +140,13 @@ def natural_review():
     return getattr(_gateway_dispatch, "natural", False)
 
 
-def review_prompt(a, evidence):
-    scope = f"由 {a.base_sha} 至 {a.head_sha}" if a.base_sha else f"為快照 {a.head_sha}"
-    return (f"請獨立審查 {a.target_repo} 的 {a.change}，{a.stage} 第 {a.round} 輪，"
-            f"工作為 {a.command}。範圍{scope}。SLE 契約為 {a.sle_repo}@{a.sle_sha}。"
-            "請說明實讀範圍、判斷和可核對的依據。漂移請找連帶影響及漏改處。\n\n"
-            + research_prompt(a, evidence))
+def review_prompt(a, evidence, github: bool = True):
+    """github=False（Gemini 網頁）：它看不到 GitHub，不給版本碼與契約位置，只留短版本號方便對照。"""
+    ver = f"{a.base_sha[:7]} 到 {a.head_sha[:7]}" if a.base_sha else a.head_sha[:7]
+    head = f"嗨，幫我看一下我們在 {a.target_repo} 這次的改動（版本 {ver}）。"
+    if github:
+        head += f"GitHub 上要看的是 {a.head_sha} 這個版本，審查方式照 {a.sle_repo}@{a.sle_sha} 裡 SLE 的說明。"
+    return head + "\n\n" + research_prompt(a, evidence)
 
 
 def engineering_question(cwd, state):
