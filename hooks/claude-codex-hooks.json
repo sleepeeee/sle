@@ -2,16 +2,6 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|apply_patch",
-        "hooks": [
-          {
-            "type": "command",
-            "timeout": 30,
-            "command": "python -c \"import os,runpy; p=os.getenv('CLAUDE_PLUGIN_ROOT') or os.getenv('PLUGIN_ROOT'); runpy.run_path(os.path.join(p,'hooks','pre_tool_use_qualification_guard.py'), run_name='__main__')\""
-          }
-        ]
-      },
-      {
         "matcher": "Read",
         "hooks": [
           {

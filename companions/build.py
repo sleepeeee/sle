@@ -161,3 +161,4 @@ if __name__=='__main__':
  write(OUT/'FILE-LIST.md','\n'.join(report))
  print('PASS:',len(rows),'archives;',sum(r['skills'] for r in rows),'packaged skill instances; no private identifiers or missing relative Markdown links')
  for r in rows: print(r['file'],r['files'],r.get('inlined_documents',''),r.get('skill_bytes',''))
+ shutil.rmtree(WORK)  # 中間檔不留：plugin 以整個 repo 目錄安裝，留著會被帶進三宿主安裝副本（2026-12-17 兩次 verify 失敗）

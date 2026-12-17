@@ -36,7 +36,6 @@ HOOK_MATCHERS = {
     "claude": (("PostToolUse", "kb_hooks.py", ("Grep", "Bash", "shell", "exec_command", *_W, "AskUserQuestion", "ExitPlanMode")),
                ("PreToolUse", "kb_hooks.py", ("AskUserQuestion", *_W)),
                ("PreToolUse", "pre_tool_use_notes_guard.py", ("Read",)),
-               ("PreToolUse", "pre_tool_use_qualification_guard.py", _W),
                ("SessionStart", "kb_hooks.py", ("startup", "resume", "clear", "compact"))),
     "agy": (("PostToolUse", "kb_hooks.py", ("run_command", "grep_search", *_AW)),),
 }
@@ -210,7 +209,7 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
         return probs
     kb_events = ("PreInvocation", "SessionStart", "PostToolUse") if host == "agy" else         ("UserPromptSubmit", "PreToolUse", "PostToolUse", "SessionStart")
     if host != "agy":
-        for g in ("pre_tool_use_notes_guard.py", "pre_tool_use_qualification_guard.py"):
+        for g in ("pre_tool_use_notes_guard.py",):
             if not has("PreToolUse", g):
                 probs.append(f"{host}：{f} 的 PreToolUse 缺 {g}")
     for ev in kb_events:

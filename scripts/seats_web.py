@@ -26,12 +26,9 @@ ADAPTER = {"gemini_web": HERE / "gemini_web_seat.py", "chatgpt": HERE / "chatgpt
 LABEL = {"gemini_web": "Gemini 網頁", "chatgpt": "GPT 網頁"}
 STAGE = {"review": "review", "drift": "drift_hunt", "muse": "muse"}
 SLE_REPO = "sleepeeee/sle"
-BUDGET = 1_500_000      # GPT 網頁附件總量上限（adapter 沒上限，未驗證、可調）
-# Gemini 要把附件連同 prompt 一起貼進輸入框。2026-12-15 起新收件流程實測：整份請求 ≤193 KB 只要拿到對話網址幾乎都收回；
-# 907 KB（12-17）沒收回（當時另有新對話按鈕改版的問題，大小本身未單獨證實會失敗）。超過就當「放不下」：確認沒送出，
-# 改 GPT 網頁（它讀 GitHub 加上傳附件）。有更大的成功實例再調高。
-GEMINI_BUDGET = 200_000  # 暫定：附件＋prompt＋說明段＋adapter 標頭的總量
-HEADER_MARGIN = 10_000   # adapter 另加的附件標頭、SHA、使命與任務欄位（估計值）
+# 兩家網頁席的附件總量上限（Gemini 與 GPT 都用上傳檔案，不貼進輸入框）。
+# shortcut: 1.5 MB 是估計值（約 40–50 萬 token），沒實測過更大的成功案例；遇到更大的成功實例再調高。
+BUDGET = 1_500_000
 DENY = ("*.env", ".env*", "*.pem", "*secret*", "*credential*", "*token*", "settings.local*", "*.bak*",
         ".npmrc", ".netrc", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*.key", "*.p12", "*.pfx", "*.kdbx",
         ".pypirc", ".pgpass", "kubeconfig", "*password*", "*.keystore", "*.jks", "*.ppk", "service-account*.json")
@@ -175,7 +172,7 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
         m["repos"].append({"repo": gh[1], "root": root, "sha": sha})
         if body.strip():
             mat_dir.mkdir(parents=True, exist_ok=True)
-            f = mat_dir / (gh[1].replace("/", "__") + ".diff")
+            f = mat_dir / (gh[1].replace("/", "__") + ".diff.txt")  # Gemini 網頁收 .diff 上傳卻拒答（2026-12-17 實測），.txt 才讀
             f.write_text(body, encoding="utf-8")
             m["attachments"].append(str(f))
             m["sent"].append((f"{gh[1]}（差異附件）", f.stat().st_size))
@@ -340,32 +337,26 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
     if not sle[0]:
         (out / f"{seats[0]}.error").write_text("工具前置失敗：" + sle[2], encoding="utf-8")
         return {seats[0]: "error"}
-    prompt_bytes = len(Path(a.prompt_full).read_bytes())
     for seat in seats:
+        if material_bytes(m) > BUDGET:  # 兩家都上傳同一批附件：太大就兩家都不派，不因大小換家
+            _mark(out, seat, "failed", f"附件 {material_bytes(m) // 1000} KB 超過上限 {BUDGET // 1000} KB")
+            notes.append(f"{LABEL[seat]}：附件 {material_bytes(m) // 1000} KB 超過上限 {BUDGET // 1000} KB，確認沒送出；縮小 --read 範圍再派")
+            status[seat] = "failed"
+            continue
         if seat == "gemini_web":
             if tracked_empty:
                 _mark(out, seat, "failed", "無可附材料，Gemini 看不到 GitHub")
                 notes.append("Gemini 網頁：無可附材料，確認沒送出，改 GPT 網頁")
                 status[seat] = "failed"
                 continue
-            total = material_bytes(m) + prompt_bytes + len(GEMINI_NOTE.encode("utf-8")) + HEADER_MARGIN
-            if total > GEMINI_BUDGET:
-                _mark(out, seat, "failed", f"要貼給 Gemini 的總量 {total // 1000} KB 超過實測可收回的 {GEMINI_BUDGET // 1000} KB")
-                notes.append(f"Gemini 網頁：附件加 prompt 共 {total // 1000} KB，超過實測可收回的 {GEMINI_BUDGET // 1000} KB，確認沒送出，改 GPT 網頁；要 Gemini 看就縮小 --read 範圍")
-                status[seat] = "failed"
-                continue
             notes.append("Gemini 網頁實讀範圍＝上列附件（它沒有 GitHub 通道，未改動的檔案它看不到）")
-        elif material_bytes(m) > BUDGET:
-            _mark(out, seat, "failed", "附件超過上限")
-            status[seat] = "failed"
-            continue
         elif any(r["root"] and r["repo"].lower() == "sleepeeee/sle_speace" for r in m["repos"]):
             notes.append("GPT 網頁：私有倉庫 sle_speace 的固定 SHA 能否被讀取未驗證，覆蓋以附件為準")
         did = new_id(a.kind)
         token = secrets.token_hex(16)  # 只放在這個子行程的環境，不寫檔（審查臂讀得到專案內的檔）
         env = {**os.environ, "SLE_WEB_DISPATCH_TOKEN": token, "SLE_COUNCIL_TRACE": "1", "SLE_COUNCIL_NESTED": "1", "SLE_INTERNAL_CALL": "1"}
         (out / f"{seat}.pending").write_text(json.dumps({"dispatch_id": did, "cwd": a.cwd}), encoding="utf-8")
-        rc, text = _run(dispatch_cmd(seat, a, did, m, sle, env), env, a.cwd, end - now())
+        rc, text = _run(dispatch_cmd(seat, a, did, m, sle, env), env, a.cwd, max(end - now(), 300))  # 送出途中被砍會變成送了收不回；adapter 單頁上限 240 s
         try:  # 送達不明時回頭查派發當下的回報；寫不出來不影響送達判定
             (out / f"{seat}.dispatch.log").write_text(f"rc={rc}\n{text[-4000:]}".replace(token, "***"), encoding="utf-8")
         except OSError as e:
@@ -620,11 +611,15 @@ def self_check_cases(t) -> None:
                 (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
             st, out, calls, _ = scenario("h", {"gemini_web": {"collect": DONE}}, None, mk_pending)
             t("網頁：續接遇 pending 只收件，不重派", st == {"gemini_web": "done"} and "dispatch" not in calls and "collect" in calls)
-            big = d / "big.diff"; big.write_text("x" * (GEMINI_BUDGET + 1), encoding="utf-8")
+            mid = d / "mid.diff"; mid.write_text("x" * 400_000, encoding="utf-8")
+            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[str(mid)])
+            st, out, calls, _ = scenario("k", {"gemini_web": {"dispatch": SENT, "collect": DONE}})
+            t("網頁：400 KB 附件照派 Gemini（上傳，不因大小換 GPT），派發回報有存檔",
+              st == {"gemini_web": "done"} and "chatgpt" not in calls and (out / "gemini_web.dispatch.log").is_file())
+            big = d / "big.diff"; big.write_text("x" * (BUDGET + 1), encoding="utf-8")
             globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[str(big)])
-            st, out, calls, _ = scenario("k", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：附件超過 Gemini 實測上限→確認沒送出、改 GPT，派發回報有存檔",
-              "gemini_web" not in calls and st == {"gemini_web": "failed", "chatgpt": "done"} and (out / "chatgpt.dispatch.log").is_file())
+            st, out, calls, _ = scenario("l", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
+            t("網頁：附件超過總上限→兩家都不派、確認沒送出", calls == "" and set(st.values()) == {"failed"})
             mat_empty = dict(mat, attachments=[], sent=[])
             globals()["build_material"] = lambda *a, **k: mat_empty
             st, out, calls, _ = scenario("i", {"chatgpt": {"dispatch": SENT, "collect": DONE}})

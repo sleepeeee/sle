@@ -488,7 +488,7 @@ def read_install_file(root: Path, rel: str) -> tuple[str, bytes | None, str]:
     規則：
     - rel 是 root 相對路徑；絕對路徑或含 `..` 一律拒（不給藉口逃出安裝根）。
     - root **以下**每一層（含檔案本身）都不准是連結；根本身可以是別名。整顆安裝根用 junction
-      挂到別處是合法部署（正向對照見 qualification_records 自測⑧c），但根內的連結能把
+      挂到別處是合法部署，但根內的連結能把
       「摘要量到的內容」搬到根外，位置與內容兩關就一起失效（第 6 輪審查 R6-M01）。
     - 有大小上限，超限不讀，也不回傳內容。
     """
@@ -926,32 +926,8 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         msgs.append(f"{wt} 同步失敗：先處理衝突的本機變更（commit 或另存），再 `git -C {wt} read-tree -m -u {old[:7]} {new[:7]}`")
     if msgs:
         return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
-    _record_support_after_land(cwd, new)
     conv_msg = "" if new == work else f"；審查釘驗 {work[:7]}，自動補版為 {new[:7]}"
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}{conv_msg}）"
-
-
-def _record_support_after_land(cwd: Path, commit: str) -> None:
-    """整合成功後寫接收宿主支援紀錄（資格四維第三維的產生者，見 sle_speace 的 research-qualification-producers）。
-
-    寫之前真的把三個宿主的 L1∧L2 跑一遍，安裝處那份契約與被整合 commit 位元組不同就不寫——紀錄的內容不是自報出來的。
-    失敗只印 stderr：支援維只是四維之一，寫不成頂多保持缺件，不得讓已完成的整合回報成敗。
-    shortcut: 核驗取 cwd 的 HEAD、紀錄綁 commit，兩者不同時（land 別的 rev）寧可不寫；要支援別的 rev 請在該工作樹重跑。
-    """
-    try:
-        import qualification_records as QR
-        rec = QR.write(cwd, commit)
-        print("[land] 支援紀錄：" + "、".join(f"{h}={v['status']}" for h, v in rec.items()), file=sys.stderr)
-        miss = [h for h, v in rec.items() if v["status"] != "ok"]
-        if miss:
-            # 要點名是哪幾家、卡在哪一步、補法是哪一支：`release.py verify` 不寫紀錄（它只核驗），
-            # 叫使用者重跑它補不起支援維（2026-11-29 審查 m-1）。
-            why = "；".join(f"{h}：{rec[h].get('why')}" for h in miss)
-            print(f"[land] 支援維未寫入 {miss}（{why}）；補法："
-                  f"python scripts/qualification_records.py --hosts {','.join(miss)}", file=sys.stderr)
-    except Exception as e:  # noqa: BLE001 - 產生者失敗只報不缺件，不影響整合結果
-        print(f"[land] 支援紀錄寫入失敗（{type(e).__name__}: {e}）；支援維保持缺件，補法："
-              f"python scripts/qualification_records.py", file=sys.stderr)
 
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

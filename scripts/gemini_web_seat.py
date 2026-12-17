@@ -348,11 +348,22 @@ try {
       }
     }
     const box = 'loc=role:textbox[name*="Gemini"]';
+    // 附件用頁面內建的多檔上傳框（實測 2026-12-17：.md、.diff 都收，附上後出現「移除「檔名」」鈕）。還沒按 Enter，失敗可證明沒送出。
+    // 先清輸入框再上傳：上傳後才按 Ctrl+A／Delete 會連附件一起弄壞，Gemini 回罐頭拒答（2026-12-17 對照實測）。
+    try { await page.focus(box); await page.keyboard.press("Control+a"); await page.keyboard.press("Delete"); }
+    catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
+    if (p.upload?.length) {
+      try {
+        await page.setInputFiles('input[type=file][multiple]:not([accept])', p.upload);
+        const names = p.upload.map((x) => x.split(/[\\/]/).pop());
+        await page.waitForFunction((ns) => !document.querySelector('[role=progressbar]') && ns.every((n) =>
+          [...document.querySelectorAll("button[aria-label]")].some((b) => /移除|Remove/.test(b.getAttribute("aria-label")) && b.getAttribute("aria-label").includes(n))), names, {timeout: 90000});
+        await page.waitForTimeout(3000);  // 檔案鈕出現後伺服器端可能還在處理；立刻送出曾兩次拿到罐頭拒答（2026-12-17）
+      } catch (e) { emit({status:"error",error:"upload_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
+    }
     // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
     try {
       await page.focus(box);
-      await page.keyboard.press("Control+a");
-      await page.keyboard.press("Delete");
       await page.keyboard.paste(p.prompt);
     } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     // No exception after this point can prove non-delivery, even with a familiar message.
@@ -485,7 +496,8 @@ def _start_failed(exc: OSError) -> dict:
 
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45, native: bool = False, recover_space=None, engineering=False, select: dict | None = None) -> dict:
+             timeout_s: int = 45, native: bool = False, recover_space=None, engineering=False, select: dict | None = None,
+             upload: list | None = None) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
@@ -496,6 +508,7 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
                "create_space": create_space, "recover_space": recover_space}
     if action in ("dispatch", "supplement"):
         payload["select"] = select  # 候選模式與強度（_web_request／_supplement_select 決定）；None＝不碰模式選單
+        payload["upload"] = upload or []
     encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
     script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
     # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
@@ -548,9 +561,9 @@ def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplemen
 
 
 def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False, engineering=False, select: dict | None = None,
-                                  cwd: Path | None = None) -> dict:
+                                  cwd: Path | None = None, upload: list | None = None) -> dict:
     result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, create_space=True,
-                      page_label="p1", new_page=False, timeout_s=150, select=select)
+                      page_label="p1", new_page=False, timeout_s=240, select=select, upload=upload)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
         if not (result.get("status") == "error" and result.get("stage") == "pre_input" and not result.get("operation")
@@ -559,7 +572,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool 
         if cwd is not None and core.web_send_allowed(cwd, SEAT):  # 前一頁確定沒送出：換頁重送前再核對一次外送同意與席位啟用
             break
         result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, page_label=page_label,
-                          new_page=True, timeout_s=150, select=select)
+                          new_page=True, timeout_s=240, select=select, upload=upload)
     return result
 
 
@@ -601,7 +614,8 @@ def _read_text(path: str) -> str:
         raise SeatError(f"證據檔無法讀取或不是 UTF-8：{path}: {exc}")
 
 
-def _input_files(a: argparse.Namespace) -> tuple[str, dict[str, str]]:
+def _input_files(a: argparse.Namespace, upload: bool = False) -> tuple[str, dict[str, str]]:
+    """upload=True：--attach 檔改用網頁上傳，prompt 只留檔名與 sha256（內容不貼進輸入框）。"""
     chunks = []
     digests = {}
     paths = [getattr(a, "context_file", None), getattr(a, "inventory_file", None), *(getattr(a, "attach", None) or [])]
@@ -615,6 +629,9 @@ def _input_files(a: argparse.Namespace) -> tuple[str, dict[str, str]]:
         digest = hashlib.sha256(raw).hexdigest()
         digests[str(resolved)] = digest
         suffix = f"（sha256={digest}）" if index >= 2 else " "
+        if upload and index >= 2:
+            chunks.append(f"\n\n--- 上傳附件：{resolved.name}{suffix}：內容在同名上傳檔，請開檔完整閱讀 ---")
+            continue
         chunks.append(f"\n\n--- 輸入證據：{resolved.name}{suffix}---\n{raw.decode('utf-8-sig')}")
     if sum(len(x.encode("utf-8")) for x in chunks) > MAX_INPUT_BYTES:
         raise SeatError(f"內嵌證據總量超過 {MAX_INPUT_BYTES} bytes")
@@ -840,8 +857,13 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     if not cwd.is_absolute():
         raise SeatError("--cwd 必須是絕對路徑")
     identity = _identity(a)
-    evidence, input_digests = _input_files(a)
+    evidence, input_digests = _input_files(a, upload=True)
+    uploads = [Path(x).resolve().as_posix() for x in (getattr(a, "attach", None) or [])]
     web_request, web_preferred = getattr(a, "_web", None) or _web_request(a)
+    # 實測 2026-12-17：思考程度「高」配上傳附件一律回罐頭拒答（低、中正常讀完附件）。有附件就最多用中，偏離記進回程。
+    upload_cap = bool(uploads) and web_request.get("effort") == "high"
+    if upload_cap:
+        web_request = {**web_request, "effort": "medium"}
     natural = core.natural_review()
     if natural and os.environ.get("SLE_COUNCIL_TRACE") == "0":
         raise SeatError("自然語言回程需要 SLE_COUNCIL_TRACE=1，未送出")
@@ -870,7 +892,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     state["send_state"], state["send_uncertain"] = "sending", True
     _save(cwd, state)
     result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=core.natural_reply(state),
-                                          engineering=True, select=web_request, cwd=cwd)
+                                          engineering=True, select=web_request, cwd=cwd, upload=uploads)
     if result.get("status") != "sent":
         status = result.get("status", "error")
         state.update(taskspace_id=result.get("taskspace_id"), page_label=result.get("page"),
@@ -878,7 +900,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                      failure_operation=result.get("operation"))
         if result.get("model"):  # 送達未確認時模式已核對過：保留，collect 對帳後的揭露才不會丟掉降級
             state.update(model=result["model"], effort=result.get("effort"),
-                         model_deviation=_model_deviation(web_request, web_preferred, result["model"], result.get("effort")))
+                         model_deviation=_model_deviation(web_request, web_preferred, result["model"], result.get("effort")) + (["upload_effort_cap"] if upload_cap else []))
         definitely_not_sent = _pre_input(result)
         capacity = (definitely_not_sent and status == "error" and result.get("operation") == "new_page"
                     and result.get("reason") == "web_page_budget_exhausted")
@@ -899,7 +921,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
                 "dispatch_id": a.dispatch_id, "reason": status, "error": result.get("error"),
                 "handoff_required": status in ("login_required", "human_verification")}, 2 if status in ("login_required", "human_verification") else 3
     state.update(send_state="sent", conv_url=result.get("conv_url"), model=result.get("model"), effort=result.get("effort"),
-                 model_deviation=_model_deviation(web_request, web_preferred, result.get("model"), result.get("effort")),
+                 model_deviation=_model_deviation(web_request, web_preferred, result.get("model"), result.get("effort")) + (["upload_effort_cap"] if upload_cap else []),
                  taskspace_id=result.get("taskspace_id"), page_label=result.get("page"), send_uncertain=False)
     _save(cwd, state)
     return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": state["conv_url"],
@@ -1605,6 +1627,19 @@ assert.ok(!quota({url: blank, text: "你想從哪裡著手？", hasTurns: false}
     assert _pre_input({"status": "error", "error": "page.click timed out after 3015ms", "stage": "pre_input"}), "JS 帶 pre_input 的未知例外視為沒送出"
     assert 'e.innerText.split("\\n")[0]' not in _EGO_JS, "比對選單項目文字要略過勾選圖示行（check_small），不能只取第一行"
     assert 'button[aria-label^="所選模型"]' in _EGO_JS and "所選模型[：:]" in _EGO_JS, "模式挑選器認得 2026-12-17 改版後的「所選模型：X」標籤"
+    src = __import__("inspect").getsource(_send)
+    assert 'upload_cap = bool(uploads) and web_request.get("effort") == "high"' in src and '"effort": "medium"' in src, \
+        "有上傳附件時思考程度最多用中（高會被罐頭拒答），偏離記 upload_effort_cap"
+    assert _EGO_JS.index('press("Control+a")') < _EGO_JS.index("page.setInputFiles(") < _EGO_JS.index("keyboard.paste(p.prompt)") < _EGO_JS.index("entered = true;") \
+        and _EGO_JS.count('press("Control+a"); await page.keyboard.press("Delete")') == 1, "先清輸入框、再上傳、再貼題目：上傳後不得再 Ctrl+A／Delete"
+    assert _EGO_JS.index("page.setInputFiles(") < _EGO_JS.index("entered = true;") and '"upload_failed:"' in _EGO_JS, \
+        "附件在按 Enter 前上傳；上傳失敗標 pre_input（確定沒送出）"
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx, att = Path(tmp) / "ctx.md", Path(tmp) / "own__repo.diff"
+        ctx.write_text("題目", encoding="utf-8"); att.write_text("DIFF-BODY", encoding="utf-8")
+        text, dig = _input_files(argparse.Namespace(context_file=str(ctx), inventory_file=None, attach=[str(att)]), upload=True)
+        assert "題目" in text and "DIFF-BODY" not in text and "上傳附件：own__repo.diff（sha256=" in text and str(att.resolve()) in dig, \
+            "上傳模式：附件內容不貼進 prompt，只列檔名與 sha256，摘要照記"
 
 
 def _self_check():
