@@ -21,7 +21,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 ```
 
 - `${CLAUDE_PLUGIN_ROOT}` 是 SLE 安裝目錄；Codex／agy 用各自的 SLE 安裝路徑，PowerShell 寫法相同。
-- 用宿主的**背景執行**跑 `run`，等完成通知，不要前景等。整次預設最多 40 分鐘（`--deadline`）。
+- 用宿主的**背景執行**跑 `run`，等完成通知，不要前景等。整次預設最多 40 分鐘（`--deadline`）。期限到時還在跑的 CLI 席不會被停掉，會跑完自己寫回程；之後用同一個 `--out` 再跑一次就收件。所以宿主的指令有時間上限時，把 `--deadline` 設得比它短 3 分鐘以上即可（期限從指令開始算，網頁席收尾另需約 30 秒；實測 Claude Code 的指令環境裡臂會活過 seats.py；若你的宿主結束指令時會連子行程一起清掉，期限內沒完成的席還是會遺失）。每席另有 120 分鐘總上限（`SLE_ARM_MAX_MIN`），超過會被停下、回程可能只有半截或沒有；要提早停，先確認 `<席>.pending` 裡那個 pid 仍是 `seats.py _guard` 行程，再結束它的行程樹。
 - `--read` 是交給審查席的閱讀範圍，可重複；省略時只有 `--cwd`。這是寫進 prompt 的任務範圍，不是沙箱。跨 repo 審查要明給。
 - Codex 或 agy 當主持者時加 `--host codex|agy`；Claude Code 會自動辨識。
 - 其他選項：`--only codex,agy,cc-sh` 限定可派的外部席（不想用 cc-sh 就不列它），`--no-web` 不派網頁席，`--include-untracked`／`--exclude-untracked` 調整網頁席是否附未追蹤檔（見下），`--difficulty hard` 用較強模型，`--out <目錄>` 指定回程目錄。
@@ -42,7 +42,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 網頁席怎麼拿到材料（工具自動做，不推送任何東西到 GitHub）：
 - 讀取範圍（`--read`，沒給才是 `--cwd`）內每個 GitHub 倉庫，取「已推送的最近祖先 SHA」當固定版本，再把讀取範圍內從該 SHA 到工作樹的差異當附件送出。範圍外的修改不外送。
 - 未追蹤的新檔：明給 `--read` 時預設送，預設範圍（`--cwd`）時預設不送；`.env*`、`*.pem`、`*secret*`、`*credential*`、`*token*`、`settings.local*`、`*.bak*` 這類檔名永遠略過。輸出會列出送了哪些、略過哪些、因預設排除哪些。
-- GPT 網頁能讀 GitHub 上的固定版本，也看得到附件；Gemini 網頁**沒有** GitHub 通道，只看得到附件，沒改動的檔它看不到，所以它的結論只涵蓋附件。附件為空或放不下時不派 Gemini。私有倉庫（如 sle_speace）的固定版本 GPT 網頁是否讀得到未驗證，覆蓋以附件為準。
+- GPT 網頁能讀 GitHub 上的固定版本，也看得到附件；Gemini 網頁**沒有** GitHub 通道，只看得到附件，沒改動的檔它看不到，所以它的結論只涵蓋附件。附件為空、或附件加 prompt 超過 200 KB 時不派 Gemini，直接換 GPT 網頁（200 KB 是暫定門檻，實測收回過的最大請求約 193 KB；想讓 Gemini 看就縮小 `--read`）。私有倉庫（如 sle_speace）的固定版本 GPT 網頁是否讀得到未驗證，覆蓋以附件為準。
 - 差異是對讀取範圍內全部內容取的，審查對象只是少數檔時請縮小 `--read`。
 - 符號連結與 junction 指到讀取範圍外的未追蹤檔不送；硬連結偵測不到，範圍內若有指向敏感檔的硬連結請先移開。外送同意（`consent.web_transfer=allow`）只認全域層與本次 `--set`，專案層 `.rsx/policy.json` 寫了也不生效。
 
@@ -68,7 +68,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 
 ## 讀回程與處置
 
-- 回程目錄裡：`<席>.md` 是回覆（逾時結束的可能只有半截，讀時留意）；`<席>.pending` 是已送出但結果沒回來，去 `<席>.log` 看派到哪、回原處核對，不要重派；`<席>.failed` 是確認沒送出，工具已照路由補席；`<席>.error` 是工具錯誤，不補席。網頁席檔名是 `gemini_web`、`chatgpt`。
+- 回程目錄裡：`<席>.md` 是回覆（逾時結束的可能只有半截，讀時留意）；輸出說「還在跑」的席，稍後用同一個 `--out` 再跑一次收件；`<席>.pending` 是已送出但結果沒回來，去 `<席>.log`（網頁席另有 `<席>.dispatch.log`）看派到哪、回原處核對，不要重派；`<席>.exit` 是 CLI 席結束時的結束碼（124＝超過總上限被停）；輸出標「半截」的席已結束但回程不能證明完整（臂自報回覆偏弱或中止、超過總上限、或沒留結束碼），採信前核對、不補席；`<席>.failed` 是確認沒送出，工具已照路由補席；`<席>.error` 是工具錯誤，不補席。網頁席檔名是 `gemini_web`、`chatgpt`。
 - 讀每席原文，不靠摘要。每條意見都要處置：採納並修改，或附證據否決。這是判斷，不是格式。
 - 各席意見衝突時，回原件查證，不投票。
 - 交付時照實寫：派了誰、誰沒派成與原因、同源情形、未解分歧。

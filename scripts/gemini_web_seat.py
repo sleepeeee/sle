@@ -65,21 +65,27 @@ def _clean(value):
 
 # 研究席只核對對話中的發話者、原題、順序與完成控制項，不檢查回答措辭。
 _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
-  const turns = [...document.querySelectorAll("user-query, model-response")];
+  // 實測 2026-12-17 改版：題目／回覆從 <user-query>／<model-response> 元素改成 section[data-test-id=…]；新舊都認。
+  const kind = e => e?.localName === "user-query" || e?.getAttribute?.("data-test-id") === "user-query" ? "q"
+    : e?.localName === "model-response" || e?.getAttribute?.("data-test-id") === "model-response" ? "a" : "";
+  const turns = [...document.querySelectorAll("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]")];
   const [question, answer] = turns;
-  if (question?.localName !== "user-query" || (answer && answer.localName !== "model-response")) return false;
+  if (kind(question) !== "q" || (answer && kind(answer) !== "a")) return false;
+  const replyText = () => answer.querySelector("message-content, [data-model-response-turn-id]")?.innerText || "";
   const editorEmpty = () => { const e = document.querySelector('[contenteditable="true"]'); return !!e && !(e.innerText || "").trim(); };
   // 第一則回覆寫完：全頁無停止鍵、該節點不 busy、該節點有複製鈕。
+  // 新版有 data-turn-status（settled＝寫完）就以它為準；舊版看複製鈕。
   const firstDone = () => location.href === conversation && !!answer &&
     !document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]') && answer.getAttribute("aria-busy") !== "true" && !answer.querySelector('[aria-busy="true"]') &&
-    !!answer.querySelector('button[data-test-id="copy-response-button"], message-actions button[aria-label*="複製"], message-actions button[aria-label*="Copy"]');
+    (answer.hasAttribute?.("data-turn-status") ? answer.getAttribute("data-turn-status") === "settled"
+      : !!answer.querySelector('button[data-test-id="copy-response-button"], message-actions button[aria-label*="複製"], message-actions button[aria-label*="Copy"]'));
   // 工程審查（2026-12-16 使用者定案）：身分只看網址、完成只看第一則回覆停止生成，不比題目內容。
   // 題目比對換一種排版就收不到（同日卡兩次：讀 47、29 次）；多輪等差異由收件附註交主代理看。派發前已確認是新對話，第一則就是本派發的。
-  if (engineering) return conversation ? (firstDone() ? answer.querySelector("message-content")?.innerText || "" : false) : editorEmpty();
+  if (engineering) return conversation ? (firstDone() ? replyText() : false) : editorEmpty();
   // 研究派發照舊：單一問答、畫面題目與送出原文逐字相符（朗讀摘要標籤除外）。
   if (turns.length > 2 || !prompt) return false;
   const normalize = text => text.replace(/\r\n?/g, "\n").trim();
-  const query = question.querySelector(".query-text") || question;
+  const query = question.querySelector(".query-text, [data-testid=user-prompt-content]") || question;
   if (normalize(query.innerText || "") !== normalize(prompt)) {
     if ([...(query.childNodes || [])].some(n => n.nodeType === 3 && n.textContent.trim())) return false;
     const lines = [];
@@ -92,7 +98,7 @@ _RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
     if (!lines.length || lines.length !== expected.length || lines.some((line, i) => line !== expected[i])) return false;
   }
   if (!conversation) return editorEmpty();
-  return firstDone() ? answer.querySelector("message-content")?.innerText || "" : false;
+  return firstDone() ? replyText() : false;
 }'''
 
 
@@ -110,10 +116,12 @@ const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
 // 依序試候選模式（design D1／D3）。回傳 {model, effort}＝選單 aria-checked 核對到的值（不讀挑選器 aria-label，實測它是「Neon 高」）。
 // 全部候選都不可用才丟 model_unavailable；點選後核對失敗或付費對話框關不掉丟 model_unverified，不試下一個。絕不點「升級」。
 async function selectGemini(page, {models, effort, effort_explicit: effortExplicit}) {
-  const picker = 'button[aria-label*="開啟模式挑選器"]';
+  // 實測 2026-12-17 改版：aria-label 從「開啟模式挑選器，目前為「X」模式」變成「所選模型：X」；新舊都認。
+  const picker = 'button[data-test-id="bard-mode-menu-button"], button[aria-label*="開啟模式挑選器"], button[aria-label^="所選模型"]';
   // 實測 2026-12-16：模式項目是「說明\n4 Hydrogen」兩行（「自動」項是「自動\n說明」），強度項是「高\n詳盡」；所以取每項全部行，不只第一行。
   const names = () => page.evaluate(() => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].flatMap(e => e.innerText.split("\n")));
   const LEVELS = {"低":"low", "中等":"medium", "高":"high"};
+  // 實測 2026-12-17 改版：已勾選項目的第一行是圖示名 check_small（全小寫英文＋底線），比對文字時略過這類圖示行。
   const openMenu = async () => {
     await page.click(picker, {timeout:15000});
     await page.waitForSelector('[role=menuitemradio][aria-checked=true]', {timeout:5000});
@@ -138,7 +146,7 @@ async function selectGemini(page, {models, effort, effort_explicit: effortExplic
       items[0].click(); return true;
     });
     if (!hit) throw Error("effort_menu_not_found");
-    await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitemradio]')].some(e => ["低", "中等", "高"].includes(e.innerText.split("\n")[0])), null, {timeout:2000}).catch(() => {});
+    await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitemradio]')].some(e => ["低", "中等", "高"].includes(e.innerText.split("\n").map(x => x.trim()).find(x => x && !/^[a-z_]+$/.test(x)))), null, {timeout:2000}).catch(() => {});
   };
   const upgradeDialog = () => page.evaluate(() => [...document.querySelectorAll('[role=dialog]')]
     .some(d => [...d.querySelectorAll("button")].some(b => b.innerText.includes("升級"))));
@@ -174,7 +182,7 @@ async function selectGemini(page, {models, effort, effort_explicit: effortExplic
       if (supported) {
         level = {low:"低", medium:"中等", high:"高"}[effort];
         await openEffort();
-        supported = await page.evaluate(v => [...document.querySelectorAll('[role=menuitemradio]')].some(e => e.innerText.split("\n")[0] === v), level);
+        supported = await page.evaluate(v => [...document.querySelectorAll('[role=menuitemradio]')].some(e => e.innerText.split("\n").map(x => x.trim()).find(x => x && !/^[a-z_]+$/.test(x)) === v), level);
       }
       if (!supported) {
         if (effortExplicit) { await closeMenu(); continue; }  // 呼叫端明確要求的強度此模式沒有：換下一個候選
@@ -189,7 +197,7 @@ async function selectGemini(page, {models, effort, effort_explicit: effortExplic
         await openMenu();
         await openEffort();
       }
-      await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n")[0] === value), level, {timeout:3000});
+      await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n").map(x => x.trim()).find(x => x && !/^[a-z_]+$/.test(x)) === value), level, {timeout:3000});
       const after = await names();
       if (!after.includes(level) || (model !== null && !after.includes(model))) throw Error("model_or_effort_mismatch");
       seenEffort = LEVELS[level];
@@ -206,6 +214,7 @@ const quotaPage = __QUOTA_PAGE__;
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
 {
 let task, page, opened, picked;  // picked 放外層：送出後任何例外都能帶回已核對的模式
+let entered = false;  // 派發按下 Enter 之前的任何例外都證明沒送出（2026-12-17：找不到新對話按鈕被當成送達不明，卡住不換席）
 // 收件自己開的臨時頁：所有收件出口（成功、待收、例外）都關，免得每次輪詢多佔一頁。登入／真人驗證交給使用者的出口不走這裡。
 const closeTemp = async () => { if (["collect", "probe"].includes(p.action) && opened) { try { await opened.close(); } catch {} } };
 const fail = (status, error, extra={}) => emit({status, error, taskspace_id:task?.spaceId, page:page?.label, ...extra});
@@ -274,9 +283,9 @@ try {
     const low = (p.native && p.action === "collect" ? current : current + "\n" + title + "\n" + text).toLowerCase();
     if (/accounts\.google\.com\/servicelogin|sign in to continue|登入以繼續|要求登入/.test(low)) return {status:"login_required", url:current, title};
     if (/captcha|人機驗證|驗證你是人類|unusual traffic|verify you are human/.test(low)) return {status:"human_verification", url:current, title};
-    const model = (snap.match(/目前為「([^」\n]+)」/) || [])[1] || "";  // 模式挑選器的 aria-label：「開啟模式挑選器，目前為「X」模式」；取不到就空字串（reviewer.model 不猜）
+    const model = (snap.match(/目前為「([^」\n]+)」/) || snap.match(/所選模型[：:]\s*([^"\]\n]+)/) || [])[1]?.trim() || "";  // 模式挑選器的 aria-label：「開啟模式挑選器，目前為「X」模式」；取不到就空字串（reviewer.model 不猜）
     const input = /textfield|textbox/.test(snap) && /Gemini|prompt|提示詞/i.test(snap);
-    if (["dispatch", "probe"].includes(p.action) && quotaPage({url: current, text, hasTurns: await page.evaluate(() => !!document.querySelector("user-query, model-response"))}))
+    if (["dispatch", "probe"].includes(p.action) && quotaPage({url: current, text, hasTurns: await page.evaluate(() => !!document.querySelector("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]"))}))
       return {status:"quota_exhausted", url:current, title};
     return {status: input ? "ready" : "ui_unavailable", url:current, title, model, snapshot:snap};
   };
@@ -314,14 +323,17 @@ try {
     if (p.action === "dispatch" && !/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url())) {
       await page.goto("https://gemini.google.com/app", {timeout: 30000});
     }
-    const body = await page.evaluate(() => (document.body?.innerText || ""));
-    if (p.action === "dispatch" && !/你想從哪裡著手|What can I help|Ask Gemini/i.test(body)) {
-      const link = await page.snapshot();
-      if (/新對話|New chat/i.test(link)) await page.click('css=a[aria-label="新對話"]', {label:"start new Gemini chat"});
-      else { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
+    // 實測 2026-12-17：首頁問候語與「新對話」連結的文字、aria-label 都改版過（舊選擇器 a[aria-label="新對話"] 找到 0 個）。
+    // 改看結構：裸 /app 且頁上沒有任何對話紀錄＝空白新對話；不是就再導一次 /app，仍不是就判無法確認（沒碰輸入框，確定沒送出）。
+    const fresh = async () => /^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url())
+      && !(await page.evaluate(() => !!document.querySelector("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]")));
+    if (p.action === "dispatch" && !(await fresh())) {
+      await page.goto("https://gemini.google.com/app", {timeout: 30000});
+      await page.waitForTimeout(2000);
+      if (!(await fresh())) { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
     }
     if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url()) ||
-        await page.evaluate(() => !!document.querySelector("user-query, model-response")))) {
+        await page.evaluate(() => !!document.querySelector("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]")))) {
       fail("error","cannot_confirm_new_chat"); await discard(); process.exit(0);
     }
     if (p.select) {
@@ -344,11 +356,12 @@ try {
       await page.keyboard.paste(p.prompt);
     } catch (e) { emit({status:"error",error:"page_input_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }  // 還沒按 Enter：可證明沒送出
     // No exception after this point can prove non-delivery, even with a familiar message.
+    entered = true;
     await page.press(box, "Enter");
     // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
     const id = p.native ? {prompt:p.prompt, engineering:p.engineering} : p.supplement_id || p.dispatch_id;
     const submitted = p.native ? researchTurn : (key) => {
-      const queries = document.querySelectorAll("user-query");
+      const queries = document.querySelectorAll("user-query, [data-test-id=user-query]");
       const editor = document.querySelector('[contenteditable="true"]');
       return !!editor && !(editor.innerText || "").trim() &&
         (queries[queries.length - 1]?.innerText || "").includes(key);
@@ -389,7 +402,7 @@ try {
         stable = reply && reply.trim() && reply === prevText ? stable + 1 : 0;
         prevText = reply;
         if (stable >= 3) {
-          const counts = await page.evaluate(() => ({questions:document.querySelectorAll("user-query").length, replies:document.querySelectorAll("model-response").length}));
+          const counts = await page.evaluate(() => ({questions:document.querySelectorAll("user-query, [data-test-id=user-query]").length, replies:document.querySelectorAll("model-response, [data-test-id=model-response]").length}));
           emit({status:"ok",native_complete:true,reply_text:reply,conv_url:await page.url(),...counts});
           await closeTemp();
           process.exit(0);
@@ -398,7 +411,7 @@ try {
         continue;
       }
       const visible = await page.evaluate(() => {
-        const selectors = ["model-response", "message-content", "[data-message-author-role='assistant']"];
+        const selectors = ["model-response", "message-content", "[data-model-response-turn-id]", "[data-message-author-role='assistant']"];
         for (const selector of selectors) {
           const values = [...document.querySelectorAll(selector)].map((n) => (n.innerText || n.textContent || "").trim()).filter(Boolean);
           if (values.length) return values;
@@ -430,7 +443,9 @@ try {
 } catch (e) {
   let conv_url;
   try { conv_url = await page?.url(); } catch {}
-  fail("error", String(e?.message || e).slice(0,300), {stage:"unknown", conv_url, model:picked?.model, effort:picked?.effort});
+  const preInput = p.action === "dispatch" && !entered;
+  fail("error", String(e?.message || e).slice(0,300), {stage: preInput ? "pre_input" : "unknown", conv_url, model:picked?.model, effort:picked?.effort});
+  if (preInput) await discard();
   await closeTemp();
 }
 }
@@ -1498,7 +1513,7 @@ const options = {prompt, conversation};
 let busy = false, done = true, answerBusy = false, innerBusy = false, editorText = "";
 const question = {localName:"user-query", querySelector:() => ({innerText:prompt})};
 const answer = {localName:"model-response", getAttribute:a => a === "aria-busy" && answerBusy ? "true" : null,
-                querySelector:s => s === "message-content" ? {innerText:"反例 {"} : s.includes("aria-busy") ? (innerBusy ? {} : null) : done};
+                querySelector:s => s.startsWith("message-content") ? {innerText:"反例 {"} : s.includes("aria-busy") ? (innerBusy ? {} : null) : done};
 let turns = [question, answer];
 const location = {href:conversation};
 const document = {querySelectorAll:() => turns, querySelector:s => s.includes("contenteditable") ? {innerText:editorText} : busy};
@@ -1547,6 +1562,17 @@ turns = [question, answer];
 assert.equal(turn({prompt:"別的", engineering:true}), true, "工程：送出確認不比文字");
 editorText = "殘字"; assert.ok(!turn({prompt, engineering:true}), "工程：輸入框有殘字判送達未確認"); editorText = "";
 turns = []; assert.ok(!turn({prompt, engineering:true}), "工程：沒有題目判未確認");
+// 2026-12-17 改版後的 DOM：section[data-test-id=user-query／model-response]，寫完以 data-turn-status=settled 判定
+let status = "settled";
+const attrs = (id, extra={}) => a => ({"data-test-id":id, ...extra})[a] ?? null;
+const q2 = {localName:"section", getAttribute:attrs("user-query"), querySelector:() => ({innerText:prompt})};
+const a2 = {localName:"section", hasAttribute:a => a === "data-turn-status", getAttribute:a => a === "data-turn-status" ? status : attrs("model-response")(a),
+            querySelector:s => s.includes("data-model-response-turn-id") ? {innerText:"新版回覆"} : null};
+turns = [q2, a2];
+assert.equal(turn(eng), "新版回覆", "新版：settled 就收，回覆取自 data-model-response-turn-id");
+status = "streaming"; assert.ok(!turn(eng), "新版：還在寫（非 settled）不收"); status = "settled";
+assert.equal(turn({prompt:"別的", engineering:true}), true, "新版：送出確認認得新題目節點");
+turns = [a2, q2]; assert.ok(!turn(eng), "新版：第一個節點不是題目不收");
 '''
         subprocess.run([node, "-"], input="const turn = " + _RESEARCH_TURN + ";\n" + fixture,
                        encoding="utf-8", timeout=10, check=True)
@@ -1572,6 +1598,13 @@ assert.ok(!quota({url: blank, text: "你想從哪裡著手？", hasTurns: false}
         'if (!["login_required", "human_verification"].includes(probe.status)) await closeTemp();' in _EGO_JS, "probe 用完要關自己開的頁（登入／驗證頁除外）"
     assert '["ui_unavailable", "quota_exhausted"].includes(probe.status)) await discard();' in _EGO_JS, "quota_exhausted 與 ui_unavailable 一樣關閉自己開的頁"
     assert "ownConv && (!page ||" in _EGO_JS, "收件／補件遇到被借用的既有對話頁時改開自己的頁，不導走它"
+    assert "page.click('css=a[aria-label=\"新對話\"]'" not in _EGO_JS and "const fresh = async () =>" in _EGO_JS, \
+        "新對話判定看結構（裸 /app、無對話紀錄），不靠會改版的文字與按鈕標籤"
+    assert 'entered = true;\n    await page.press(box, "Enter");' in _EGO_JS and \
+        'const preInput = p.action === "dispatch" && !entered;' in _EGO_JS, "派發按 Enter 前的例外一律標 pre_input（確定沒送出），可換席"
+    assert _pre_input({"status": "error", "error": "page.click timed out after 3015ms", "stage": "pre_input"}), "JS 帶 pre_input 的未知例外視為沒送出"
+    assert 'e.innerText.split("\\n")[0]' not in _EGO_JS, "比對選單項目文字要略過勾選圖示行（check_small），不能只取第一行"
+    assert 'button[aria-label^="所選模型"]' in _EGO_JS and "所選模型[：:]" in _EGO_JS, "模式挑選器認得 2026-12-17 改版後的「所選模型：X」標籤"
 
 
 def _self_check():

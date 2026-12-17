@@ -160,6 +160,125 @@ def _kill_tree(p: subprocess.Popen) -> None:
         p.wait(timeout=15)
 
 
+def _alive(pid: int) -> bool:
+    """shortcut: 只看 pid 是否還活著，pid 被重用會誤判成還在跑（最多多等到期限），要精確再比對行程啟動時間。"""
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:  # 行程存在、只是屬別的使用者
+        return True
+    except OSError:
+        return False
+
+
+def _exit_rc(f: Path) -> int | None:
+    try:
+        return int(f.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+class _Running:
+    """先前派出、仍在跑的臂（不是本行程的子行程）：守護程序結束時寫的 <席>.exit 就是真實結束碼。"""
+    def __init__(self, pid: int, exit_file: Path):
+        self.pid, self.exit_file = pid, exit_file
+
+    def poll(self):
+        rc = _exit_rc(self.exit_file)
+        if rc is not None:
+            return rc
+        return None if _alive(self.pid) else -1  # 守護程序被外力殺掉、沒留結束碼
+
+
+ARM_MAX_MIN = float(os.environ.get("SLE_ARM_MAX_MIN", "120"))  # 臂的總時長上限：期限到不殺臂，這是防失控的最後一道
+
+
+def cmd_guard(argv: list[str]) -> int:
+    """_guard --max-min M --exit-file F -- <臂指令>：跑臂、超過總上限就停，結束時把結束碼寫進 F（輸出已全部寫完）。"""
+    i = argv.index("--")
+    opts = dict(zip(argv[1:i:2], argv[2:i:2]))
+    env = dict(os.environ)
+    if argv[i + 3:i + 4] != ["_arm"]:  # 內部通行旗標只給 _arm；cc-sh 等審查席拿到它就能繞過巢狀防護
+        env.pop("SLE_INTERNAL_CALL", None)
+    try:
+        p = subprocess.Popen(argv[i + 1:], stdin=subprocess.DEVNULL, env=env, **_group_kw())  # 自成一個行程群組，超時才砍得到整棵樹
+    except OSError as e:  # 臂根本沒起來：確認沒送出（EXIT_UNAVAILABLE），可補席
+        print(f"[seats] 臂啟動失敗：{e}", file=sys.stderr, flush=True)
+        Path(opts["--exit-file"]).write_text("3", encoding="utf-8")
+        return 3
+    try:
+        rc = p.wait(timeout=float(opts["--max-min"]) * 60)
+    except subprocess.TimeoutExpired:
+        _kill_tree(p)
+        rc = 124
+        print(f"[seats] 臂超過 {opts['--max-min']} 分鐘總上限，已停止", file=sys.stderr, flush=True)
+    Path(opts["--exit-file"]).write_text(str(rc), encoding="utf-8")
+    return rc
+
+
+def _pending_pid(f: Path) -> int | None:
+    """守護程序的 pid；格式不對、或派發已超過總上限（守護程序必已結束，pid 可能被別的行程重用）都回 None。"""
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        pid = int(d.get("pid"))
+        age = time.time() - datetime.strptime(d["ts"], "%Y%m%d-%H%M%S").timestamp()
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return None
+    return pid if pid > 0 and age < (ARM_MAX_MIN + 5) * 60 else None
+
+
+def resume_cli(out: Path, status: dict) -> dict:
+    """續接時 CLI 席的 pending：有結束碼→照結束碼判定；行程還在跑（即使 .md 已有內容，可能還沒寫完）→回傳去等；
+    行程已不在又沒結束碼→ .md 有內容算半截，否則維持 pending。"""
+    procs = {}
+    for s, st in list(status.items()):
+        if st != "pending":
+            continue
+        md, pend, ex = out / f"{s}.md", out / f"{s}.pending", out / f"{s}.exit"
+        if (rc := _exit_rc(ex)) is not None:
+            status[s] = _settle(s, rc, out)
+        elif (pid := _pending_pid(pend)) and _alive(pid):
+            procs[s] = _Running(pid, ex)
+            del status[s]
+        elif pid:  # 行程不在、又沒結束碼：有回程算半截（不能證明完整），沒有就維持待核對
+            status[s] = _settle(s, -1, out)
+        # 沒有 pid（舊格式、損壞、超過總上限的舊派發）：無從判斷，維持待核對
+    return procs
+
+
+def exited_cli(out: Path, status: dict, procs: dict) -> None:
+    """有結束碼＝已派過且結束，一律不重派（.pending 已收掉、.md 可能是空的）：沒送出→failed；結束碼 0 且有回程→done；其餘→partial。"""
+    for f in out.glob("*.exit"):
+        s, rc = f.stem, _exit_rc(f)
+        if rc is None or s in procs or status.get(s) == "failed":
+            continue
+        md = out / f"{s}.md"
+        if rc in NOT_SENT_EXIT:
+            status[s] = "failed"
+        else:
+            status[s] = "done" if rc == 0 and md.is_file() and md.stat().st_size > 0 else "partial"
+
+
+def _detach_kw() -> dict:
+    """臂要活過 seats.py 本身（期限到或呼叫端的指令逾時都不能帶走它）：Windows 另脫離呼叫端的 job。"""
+    if os.name != "nt":
+        return {"start_new_session": True}
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_BREAKAWAY_FROM_JOB}
+
+
 def _launch(seat: str, a, out: Path) -> subprocess.Popen | None:
     md, log = (out / f"{seat}.md").open("w", encoding="utf-8"), (out / f"{seat}.log").open("w", encoding="utf-8")
     if seat == "cc-sh":
@@ -170,31 +289,47 @@ def _launch(seat: str, a, out: Path) -> subprocess.Popen | None:
         cmd = [sys.executable, str(Path(__file__)), "_arm", "--arm", seat, "--prompt", str(a.prompt_full),
                "--cwd", a.cwd, "--kind", a.kind, "--difficulty", a.difficulty, *sum((["--read", r] for r in a.read), [])]
         env = strip_env(os.environ, keep_openai=seat == "codex")
+    (out / f"{seat}.exit").unlink(missing_ok=True)
+    cmd = [sys.executable, str(Path(__file__)), "_guard", "--max-min", str(ARM_MAX_MIN), "--exit-file", str(out / f"{seat}.exit"), "--", *cmd]
+    (out / f"{seat}.pending").write_text(json.dumps({"ts": _now()}), encoding="utf-8")  # 先記派發意圖：啟動途中中斷，續接也不會重派
+    detached = True
     try:
-        p = subprocess.Popen(cmd, stdout=md, stderr=log, stdin=subprocess.DEVNULL, cwd=a.cwd, env=env, **_group_kw())
+        try:
+            p = subprocess.Popen(cmd, stdout=md, stderr=log, stdin=subprocess.DEVNULL, cwd=a.cwd, env=env, **_detach_kw())
+        except PermissionError:  # 呼叫端的 job 不准脫離：退回一般行程群組（呼叫端結束時臂可能一起被帶走）
+            detached = False
+            p = subprocess.Popen(cmd, stdout=md, stderr=log, stdin=subprocess.DEVNULL, cwd=a.cwd, env=env, **_group_kw())
     except OSError as e:
+        (out / f"{seat}.pending").unlink(missing_ok=True)
         (out / f"{seat}.failed").write_text(f"啟動失敗：{e}", encoding="utf-8")
         md.close(); (out / f"{seat}.md").unlink(missing_ok=True)
         return None
     finally:
         md.close(); log.close()
-    (out / f"{seat}.pending").write_text(_now(), encoding="utf-8")
+    (out / f"{seat}.pending").write_text(json.dumps({"pid": p.pid, "ts": _now()}), encoding="utf-8")
+    p.detached = detached
     return p
 
 
 def _settle(seat: str, rc: int | None, out: Path) -> str:
-    """回傳 done／failed／pending。只有確認沒送出（啟動失敗、額度牆）才 failed，可換席。"""
-    md, pending = out / f"{seat}.md", out / f"{seat}.pending"
+    """回傳 done／partial／failed／pending。只有確認沒送出（啟動失敗、額度牆）才 failed，可換席。
+    只有結束碼 0 且有回程才算 done；其餘已結束的（回覆偏弱、閒置中止、暫停、超過總上限、沒留結束碼）都是 partial：
+    已送出不補席，回程不能證明完整，由主代理核對。"""
+    md, pending, ex = out / f"{seat}.md", out / f"{seat}.pending", out / f"{seat}.exit"
     has_text = md.is_file() and md.stat().st_size > 0
     if rc in NOT_SENT_EXIT:
         pending.unlink(missing_ok=True)
         (out / f"{seat}.failed").write_text(f"exit={rc}\n" + (md.read_text(encoding="utf-8", errors="replace")[-500:] if has_text else ""), encoding="utf-8")
         md.unlink(missing_ok=True)
         return "failed"
-    if rc == 0 or (rc is not None and has_text):
-        pending.unlink(missing_ok=True)
+    if rc is None or (rc == -1 and not has_text):
+        return "pending"
+    pending.unlink(missing_ok=True)
+    if rc == 0 and has_text:
         return "done"
-    return "pending"
+    if not ex.exists():  # 守護程序沒留結束碼（-1）：補記，之後再續接也維持 partial，不被 .md 有內容升格成完成
+        ex.write_text(str(rc), encoding="utf-8")
+    return "partial"
 
 
 def cmd_run(a) -> int:
@@ -205,6 +340,7 @@ def cmd_run(a) -> int:
     explicit_read = bool(a.read)
     a.read = [str(Path(r).resolve()) for r in (a.read or [a.cwd])]
     a.include_untracked = a.include_untracked or (explicit_read and not a.exclude_untracked)
+    end = time.monotonic() + a.deadline * 60  # 從指令一開始算：額度查詢等前置也在期限內
     if bad := [r for r in a.read if not Path(r).is_dir()]:
         print(f"--read 目錄不存在：{bad}"); return 2
     prompt = Path(a.prompt).read_text(encoding="utf-8")
@@ -245,8 +381,12 @@ def cmd_run(a) -> int:
             status[f.stem] = {".md": "done", ".pending": "pending", ".failed": "failed"}[f.suffix]
             if f.suffix == ".failed" and f.stem in OTHERS[a.host]:
                 remaining[f.stem] = 0
+    procs.update(resume_cli(out, status))
+    exited_cli(out, status, procs)
+    for s, st in status.items():
+        if st == "failed" and s in OTHERS[a.host]:
+            remaining[s] = 0  # 續接時才知道撞了額度牆：照路由補席
     ccsh = None
-    end = time.monotonic() + a.deadline * 60
     web_status: dict = {}
     web_thread = None
     if not a.no_web:  # 網頁席與 CLI 席並行；同意與停用由 run_web 依政策核對
@@ -257,6 +397,8 @@ def cmd_run(a) -> int:
             ccsh = ccsh_ready()
         want = route(a.host, remaining, disabled, bool(ccsh))
         for s in want:
+            if time.monotonic() >= end:  # 期限過了不再補派：補席要等下一次續接
+                break
             if s != "subagent" and s not in status and s not in procs:
                 p = _launch(s, a, out)
                 if p is None:
@@ -268,27 +410,33 @@ def cmd_run(a) -> int:
             break
         time.sleep(2)
         for s, p in list(procs.items()):
-            if p.poll() is None and time.monotonic() < end:
+            rc = p.poll()
+            if rc is None and time.monotonic() < end:
                 continue
-            killed = p.poll() is None
-            if killed:
-                _kill_tree(p); notes.append(f"{s}：超過 {a.deadline} 分鐘期限，已停止；已有的部分回覆留在 {s}.md")
-            status[s] = _settle(s, None if killed else p.poll(), out)
             del procs[s]
+            if rc is None:  # 期限到但臂還在跑：不殺（殺了回程就沒了），它跑完會自己寫 <席>.md
+                status[s] = "running"
+                notes.append(f"{s}：還在跑（守護程序 pid {p.pid}）；之後用同一個 --out 再跑一次收件，不要重派。最晚 {ARM_MAX_MIN:g} 分鐘總上限會被停下"
+                             + ("" if getattr(p, "detached", True) else "；這個宿主不准臂脫離呼叫端，呼叫端結束時若連子行程一起清掉，這席會遺失"))
+                continue
+            status[s] = _settle(s, rc, out)
             if status[s] == "failed":
                 if s in OTHERS[a.host]:
                     remaining[s] = 0
                     notes.append(f"{s}：確認沒送出，改照路由補席")
 
     if web_thread:
-        web_thread.join(max(0, end - time.monotonic()) + 120)
+        web_thread.join(max(0, end - time.monotonic()) + 30)  # 網頁子行程最少 30 秒逾時，給它收尾
     q_line = "、".join(f"{k} {('未知' if v is None else f'{round(v * 100)}%')}" for k, v in remaining.items())
     print(f"額度：{q_line}（主持者 {a.host}）")
     print(f"回程目錄：{out}")
-    label = {"done": "完成", "pending": "已送出、結果未到：回原派發位置核對，勿重派", "failed": "確認沒送出", "error": "工具錯誤（不換家，見 .error）"}
+    label = {"done": "完成", "pending": "已送出、結果未到：回原派發位置核對，勿重派", "failed": "確認沒送出", "error": "工具錯誤（不換家，見 .error）",
+             "running": "還在跑：稍後用同一個 --out 再跑一次收件，勿重派",
+             "partial": "已結束但回程不能證明完整（回覆偏弱、中止、超過總上限或沒留結束碼）：採信前核對，勿重派"}
     status.update(web_status)
     for s, st in status.items():
-        print(f"- {s}：{label[st]}" + (f" → {out / (s + '.md')}" if st == "done" else ""))
+        md = out / f"{s}.md"
+        print(f"- {s}：{label[st]}" + (f" → {md}" if st in ("done", "partial") and md.is_file() and md.stat().st_size > 0 else ""))
     if "subagent" in route(a.host, remaining, disabled, bool(ccsh)):
         print(f"- 宿主子代理：輪到你派。prompt：{a.prompt_full}；回程寫到 {out / 'subagent.md'}")
     for n in notes:
@@ -348,13 +496,83 @@ def self_check() -> int:
         (o / "gemini.pending").write_text("x"); (o / "gemini.md").write_text("")
         t("額度牆無回程→確認沒送出", _settle("gemini", 6, o) == "failed" and (o / "gemini.failed").exists())
         (o / "claude.pending").write_text("x"); (o / "claude.md").write_text("部分")
-        t("閒置逾時但已有輸出→完成，不改派", _settle("claude", 8, o) == "done")
+        t("臂自報暫停（8）但有輸出→半截，不改派", _settle("claude", 8, o) == "partial")
         (o / "x.pending").write_text("x"); (o / "x.md").write_text("")
-        t("已送出逾時無輸出→待核對", _settle("x", 8, o) == "pending")
+        t("臂已結束（8）但沒輸出→半截（已送出不補席）", _settle("x", 8, o) == "partial" and (o / "x.exit").read_text() == "8")
         (o / "y.pending").write_text("x"); (o / "y.md").write_text("用法錯")
         t("用法錯誤→確認沒送出", _settle("y", 2, o) == "failed")
         (o / "z.pending").write_text("x"); (o / "z.md").write_text("半截")
         t("期限截斷（rc=None）有部分輸出→仍待核對", _settle("z", None, o) == "pending")
+        try:
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], **_detach_kw())
+        except PermissionError:
+            live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], **_group_kw())
+        dead = subprocess.Popen([sys.executable, "-c", "pass"]); dead.wait()
+        try:
+            t("_alive：活的行程是真、已結束的是假", _alive(live.pid) and not _alive(dead.pid))
+            r2 = o / "r"; r2.mkdir()
+            P = lambda pid, ts=None: json.dumps({"pid": pid, "ts": ts or _now()})  # noqa: E731
+            (r2 / "a.pending").write_text(P(dead.pid)); (r2 / "a.md").write_text("沒留結束碼的回程")
+            (r2 / "b.pending").write_text(P(live.pid)); (r2 / "b.md").write_text("")
+            (r2 / "c.pending").write_text(P(dead.pid)); (r2 / "c.md").write_text("")
+            (r2 / "d.pending").write_text("20261217-120000")  # 舊格式（只有時間）
+            (r2 / "e.pending").write_text(P(dead.pid)); (r2 / "e.md").write_text(""); (r2 / "e.exit").write_text("6")
+            (r2 / "f.pending").write_text(P(live.pid)); (r2 / "f.md").write_text("寫到一半")
+            (r2 / "g.pending").write_text(P(dead.pid)); (r2 / "g.md").write_text("完整回程"); (r2 / "g.exit").write_text("0")
+            (r2 / "h.pending").write_text("20261217-120000"); (r2 / "h.md").write_text("舊版留下的半截")
+            (r2 / "i.pending").write_text(P(dead.pid)); (r2 / "i.md").write_text("半截"); (r2 / "i.exit").write_text("124")
+            (r2 / "j.pending").write_text(P(live.pid, "20200101-000000")); (r2 / "j.md").write_text("")  # 超過總上限的舊派發：pid 可能被重用
+            (r2 / "k.pending").write_text(json.dumps({"ts": _now()})); (r2 / "k.md").write_text("")  # 只有派發意圖（啟動途中中斷）
+            st = {x: "pending" for x in "abcdefghijk"}
+            pr = resume_cli(r2, st)
+            t("續接：有結束碼 0→完成；沒結束碼又不在、有回程→半截；沒回程或舊格式→待核對",
+              {k: st[k] for k in "acdg"} == {"a": "partial", "c": "pending", "d": "pending", "g": "done"})
+            t("續接：舊格式 pending 配上有內容的回程→仍待核對，不當完成", st.get("h") == "pending" and (r2 / "h.pending").exists())
+            t("續接：超過總上限（124）→半截，不當完成", st.get("i") == "partial")
+            t("續接：期限後才撞額度牆（結束碼 6）→確認沒送出、可補席", st.get("e") == "failed" and (r2 / "e.failed").is_file())
+            t("續接：.md 已有內容但行程還在→接著等，不收半截", sorted(pr) == ["b", "f"] and "f" not in st and (r2 / "f.pending").exists())
+            t("續接：派發早於總上限→不信 pid（可能被重用），維持待核對", st.get("j") == "pending")
+            t("續接：只有派發意圖沒有 pid→待核對，不重派", st.get("k") == "pending")
+            (r2 / "m.pending").write_text("x"); (r2 / "m.md").write_text("半截")
+            t("續接等到的臂：有結束碼照結束碼；被外力殺掉沒結束碼→沒回程待核對、有回程算半截",
+              _Running(dead.pid, r2 / "e.exit").poll() == 6 and _settle("c", _Running(dead.pid, r2 / "none.exit").poll(), r2) == "pending"
+              and _settle("m", _Running(dead.pid, r2 / "none.exit").poll(), r2) == "partial")
+            gx = o / "g1.exit"
+            cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "0.02", "--exit-file", str(gx), "--",
+                                 sys.executable, "-c", "import time; time.sleep(8)"], capture_output=True, text=True, encoding="utf-8")
+            t("守護程序：超過總上限→停下、結束碼 124 寫進 .exit", cp.returncode == 124 and _exit_rc(gx) == 124 and "總上限" in cp.stderr)
+            gx3 = o / "g3.exit"
+            kid = ("import subprocess, sys, time\n"
+                   "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n"
+                   "print(g.pid, flush=True); time.sleep(20)")
+            cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "0.05", "--exit-file", str(gx3), "--",
+                                 sys.executable, "-c", kid], capture_output=True, text=True, encoding="utf-8")
+            gpid = int((cp.stdout.split() or ["0"])[0])
+            t("守護程序：總上限到時連孫行程一起停", cp.returncode == 124 and gpid > 0 and not _alive(gpid))
+            st_m: dict = {}
+            exited_cli(r2, st_m, {}); exited_cli(r2, st_m, {})
+            t("續接多次：半截維持半截，不被有內容的 .md 升格成完成", st_m.get("m") == "partial" and st_m.get("i") == "partial")
+            r3 = o / "r3"; r3.mkdir()
+            (r3 / "codex.exit").write_text("124"); (r3 / "codex.md").write_text("")  # 超過總上限、沒回程、.pending 已收掉
+            (r3 / "gemini.exit").write_text("0"); (r3 / "gemini.md").write_text("完整")
+            st3: dict = {}
+            exited_cli(r3, st3, {})
+            t("續接：有結束碼的席不重派（124 空回程→半截；0 有回程→完成）", st3 == {"codex": "partial", "gemini": "done"})
+            gx4 = o / "g4.exit"
+            cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "1", "--exit-file", str(gx4), "--",
+                                 str(o / "no-such-arm.exe")], capture_output=True, text=True, encoding="utf-8")
+            t("守護程序：臂起不來→結束碼 3（確認沒送出，可補席）", cp.returncode == 3 and _exit_rc(gx4) == 3 and _settle("zz", 3, o) == "failed")
+            gx5 = o / "g5.exit"
+            cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "1", "--exit-file", str(gx5), "--",
+                                 sys.executable, "-c", "import os; print(os.environ.get('SLE_INTERNAL_CALL', '無'))"],
+                                capture_output=True, text=True, encoding="utf-8", env={**os.environ, "SLE_INTERNAL_CALL": "1"})
+            t("守護程序：內部通行旗標不傳給 _arm 以外的審查席（如 cc-sh）", cp.stdout.strip() == "無")
+            gx2 = o / "g2.exit"
+            cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "1", "--exit-file", str(gx2), "--",
+                                 sys.executable, "-c", "import sys; print('回程'); sys.exit(6)"], capture_output=True, text=True, encoding="utf-8")
+            t("守護程序：臂的輸出原樣傳出、真實結束碼寫進 .exit", cp.returncode == 6 and _exit_rc(gx2) == 6 and "回程" in cp.stdout)
+        finally:
+            _kill_tree(live)
     env_nested = {**os.environ, NESTED: "1"}
     cp = subprocess.run([sys.executable, __file__, "quota"], env=env_nested, capture_output=True, text=True, encoding="utf-8")
     t("巢狀呼叫被拒", cp.returncode == 2 and "巢狀" in cp.stdout)
@@ -389,9 +607,11 @@ def main(argv=None) -> int:
         import council_arms
         cwd = argv[argv.index("--cwd") + 1] if "--cwd" in argv else "."
         return council_arms._live_arm_probe(Path(cwd).resolve())
-    internal = argv[:1] == ["_arm"] and os.environ.get("SLE_INTERNAL_CALL") == "1"
+    internal = argv[:1] in (["_arm"], ["_guard"]) and os.environ.get("SLE_INTERNAL_CALL") == "1"
     if os.environ.get(NESTED) == "1" and not internal:
         print("巢狀呼叫被拒：審查席內不得再派席。"); return 2
+    if argv[:1] == ["_guard"]:
+        return cmd_guard(argv)
     ap = argparse.ArgumentParser(prog="seats.py", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("quota")
