@@ -275,7 +275,7 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
                 if key and any(isinstance(v, dict) and (isinstance(v.get("command"), str) or any(isinstance(h, dict) and "command" in h for h in v.get("hooks", []))) for v in x):
                     ev.add(key)
         walk(cfg)
-        want_ev = {"PreToolUse"}
+        want_ev = {"PreInvocation", "SessionStart", "PostToolUse"} if host == "agy" else {"PreToolUse"}  # agy 無 PreToolUse 守門
         if cfg and not (ev & want_ev):
             probs.append(f"{HOOK_FILE[host]} 沒有在 {sorted(want_ev)} 事件下註冊 command（找到事件：{sorted(ev)}）")
         if not cmds:
