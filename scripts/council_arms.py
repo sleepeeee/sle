@@ -51,6 +51,10 @@ TRACE_CAP_BYTES = 1024 * 1024
 SCAN_ROOTS: list[Path] = []
 
 
+class _NotStarted(_ArmUnavailable):
+    """只有找不到執行檔或無法建立行程可保證未送出。"""
+
+
 def _validated_scan_roots() -> list[Path]:
     """唯讀席位實際要讀的根目錄：`--scan-root` 逐條過 `_check_scan_root`（只擋結構問題）。"""
     if COMMAND.replace("-", "_") in {"review", "drift_hunt"} and not SCAN_ROOTS:
@@ -554,7 +558,7 @@ COUNCIL_NESTED_ENV = "SLE_COUNCIL_NESTED"
 SLE_GEMINI_EXTRA_DIRS = [d.strip() for d in os.environ.get("SLE_GEMINI_EXTRA_DIRS", "").split(os.pathsep) if d.strip()]
 
 
-_RATE_LIMIT_RE = re.compile(r"rate.?limit|429|quota.?exceed", re.I)
+
 
 
 def _codex_env() -> dict[str, str]:
@@ -809,7 +813,7 @@ class _ClaudeProcessLease:
         try:
             proc = subprocess.Popen(argv, **kwargs)
         except OSError as exc:
-            raise _ArmUnavailable(f"claude spawn 失敗：{exc}") from exc
+            raise _NotStarted(f"claude spawn 失敗：{exc}") from exc
 
         try:
             if os.name == "nt":
@@ -981,8 +985,6 @@ def _gemini_quota_wall(result: _ArmResult) -> bool:
         try:
             event = json.loads(line)
         except ValueError:
-            if failed and _QUOTA_WALL_RE.search(line):
-                return True
             continue
         if not isinstance(event, dict):
             continue
@@ -1188,7 +1190,7 @@ def _run_codex_json(
     codex_env = _codex_env()
     exe = _resolve_trusted_binary("codex", codex_env.get("PATH"))
     if exe is None:
-        raise _ArmUnavailable("codex CLI 不在 PATH")
+        raise _NotStarted("codex CLI 不在 PATH")
 
     # v0.7.0：commands 統一輪詢 `.rsx/run/council/live.<arm>.log`、所以 codex stdout
     # 寫 `.rsx/run/council/live.codex.log`；stderr 單獨 `.rsx/run/council/live.codex.err.log`。
@@ -1211,7 +1213,7 @@ def _run_codex_json(
         )
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close(); live_err.close()
-        raise _ArmUnavailable(f"codex Popen 失敗（{exc}）") from exc
+        raise _NotStarted(f"codex Popen 失敗（{exc}）") from exc
 
     # review M-1：lifecycle spec 要求正常輪次留 dispatch_start，且帶得到模型程序 PID。
     _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "codex",
@@ -1583,7 +1585,7 @@ def _run_gemini_workspace(
 
     agy = _resolve_trusted_binary("agy")
     if agy is None:
-        raise _ArmUnavailable("agy CLI 不在 PATH")
+        raise _NotStarted("agy CLI 不在 PATH")
 
     # Read-only runs receive the isolated profile prepared by _run_gemini.
     argv = _gemini_argv(agy, workspace_prompt, workspace_cwd, read_roots)
@@ -1612,7 +1614,7 @@ def _run_gemini_workspace(
     except Exception as exc:  # noqa: BLE001 — spawn fail
         live_out.close()
         live_err.close()
-        raise _ArmUnavailable(f"agy Popen 失敗（{exc}）") from exc
+        raise _NotStarted(f"agy Popen 失敗（{exc}）") from exc
 
     # review M-1：同 codex 臂，正常輪次也要留 dispatch_start ＋ 模型程序 PID。
     _log(cwd, {"ts": datetime.now(timezone.utc).isoformat(), "arm": "gemini",
@@ -1795,10 +1797,9 @@ def _run_gemini_workspace(
     result.unknown_event_lines = int(state["unknown_lines"])
 
 
-def _is_rate_limited(stdout: str, stderr: str) -> bool:
-    """掃 stdout + stderr 末尾 2000 字找 rate-limit pattern。"""
-    tail = (stdout[-2000:] if stdout else "") + "\n" + (stderr[-2000:] if stderr else "")
-    return bool(_RATE_LIMIT_RE.search(tail))
+def _is_rate_limited(stderr: str) -> bool:
+    """只看錯誤通道的額度訊號，審查文字和耗時數字不觸發重送。"""
+    return bool(_QUOTA_WALL_RE.search((stderr or "")[-2000:]))
 
 
 def session_tag() -> str:
@@ -1943,7 +1944,7 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
                "billing": "api_key" if _claude_arm_api_key() else "subscription_oauth"})
     claude_bin = _resolve_trusted_binary("claude", claude_env.get("PATH"))
     if not claude_bin:
-        raise _ArmUnavailable("claude CLI 不在 PATH")
+        raise _NotStarted("claude CLI 不在 PATH")
     try:
         lease = _ClaudeProcessLease.start(_claude_argv(claude_bin), cwd, claude_env)
     except _ArmLifecycleFailure as exc:
@@ -2169,20 +2170,10 @@ def resolve_model(arm: str) -> ModelDecision:
 
 
 def _should_advance_rung(exit_code: int, result: _ArmResult) -> bool:
-    """add-codex-model-ladder design D3：換級判定不是看 exit code 本身，是看「這一級
-    有沒有產出答案」。換級與健康探針豁免共用同一個 `phase` 判準（design D3 末段），
-    不各自寫一份。"""
-    if exit_code in (EXIT_UNAVAILABLE, EXIT_RATE_LIMIT, EXIT_SILENT):
-        return True
-    if exit_code == EXIT_WEAK:
-        # weak 且完全沒有答案（verdict 空）與 silent 同義、換級；weak 但確實答了（只是短）
-        # 不換——業界共識不把輸出品質納入 fallback。
-        return not result.verdict_text.strip()
-    if exit_code == EXIT_PAUSE:
-        # phase == "PAUSE"：授權拒絕或 dispatcher 自身例外判定的
-        # 「換模型也沒用」，不換級。phase != "PAUSE"：in-flight 未分類失敗的 fallback，換級。
-        return result.phase != "PAUSE"
-    return False
+    """送達不明不換級。只有確認尚未派工或遇到額度牆，且沒有回覆時才可再試。"""
+    return not result.verdict_text.strip() and (
+        exit_code == EXIT_RATE_LIMIT or (not result.in_flight and exit_code == EXIT_UNAVAILABLE)
+    )
 
 
 def _run_rung(
@@ -2221,7 +2212,7 @@ def _run_rung(
         # 這個守衛恆假，會讓 rate-limit 重試永遠不會發生（本 change 修復的三個死碼之一）。
         # gemini 額度牆（Resets in 23h…）等多久都一樣：不做同模型重試，直接交給 run_arm 換額度群組。
         gemini_wall = arm == "gemini" and _gemini_quota_wall(result)
-        if arm != "gemini" and result.exit not in (0, EXIT_PAUSE) and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stdout, result.raw_stderr):
+        if arm != "gemini" and not result.verdict_text.strip() and result.exit not in (0, EXIT_PAUSE) and not _has_known_failure_marker(result) and _is_rate_limited(result.raw_stderr):
             if RATE_LIMIT_RETRY_S > 0:
                 print(
                     f"[RATE-LIMIT: {arm}] 偵測到 rate-limit pattern、sleep {RATE_LIMIT_RETRY_S}s retry 1 次",
@@ -2233,7 +2224,7 @@ def _run_rung(
                 result = _ArmResult()
                 try:
                     send()
-                    if result.exit != 0 and _is_rate_limited(result.raw_stdout, result.raw_stderr):
+                    if not result.verdict_text.strip() and result.exit != 0 and _is_rate_limited(result.raw_stderr):
                         result.exit = EXIT_RATE_LIMIT
                 except _ArmLifecycleFailure as exc:
                     print(f"[RETRY-ORPHAN-REAP-FAILED: {arm}] {exc}", file=sys.stderr)
@@ -2348,6 +2339,10 @@ def _run_rung(
         result.exit = EXIT_PAUSE
         status = "orphan_reap_failed"
         result.elapsed_s = time.monotonic() - t0
+    except _NotStarted as exc:
+        print(f"[ARM-NOT-STARTED: {arm}] {exc}", file=sys.stderr)
+        result.exit, status = 125, "not_started"
+        result.elapsed_s = time.monotonic() - t0
     except _ArmUnavailable as exc:
         print(f"[ARM-UNAVAILABLE: {arm}] {exc}", file=sys.stderr)
         # 同上：被守門擋掉的席位（例：SCAN_ROOTS 指進 .rsx/run）事後要能在帳本查出原因，
@@ -2423,9 +2418,7 @@ def run_arm(arm: str, prompt: str, cwd: Path) -> int:
         if idx == len(rungs) - 1:
             break
         if arm == "gemini":
-            # gemini 只在撞額度牆時換級（其他失敗換模型也一樣會死）。不看分類結果：額度牆夾著部分答案時
-            # review／drift_hunt 會被判 weak、muse 會被判成功，若先看分類就永遠換不了級（drift 實測）。
-            if not _gemini_quota_wall(result):
+            if result.verdict_text.strip() or not _gemini_quota_wall(result):
                 break
             dead_group = _agy_group("" if model == _AGY_DEFAULT_MARK else model)
             if dead_group != "unknown":
@@ -2438,8 +2431,7 @@ def run_arm(arm: str, prompt: str, cwd: Path) -> int:
 
     assert result is not None
     if (arm == "gemini" and result.verdict_text and not result.idle_failed
-            and not result.turn_failed and not result.read_denied
-            and not _is_error_sentinel(result.verdict_text) and not _gemini_quota_wall(result)):
+            and not result.read_denied and not _is_error_sentinel(result.verdict_text)):
         print(result.verdict_text)
     global GEMINI_RUNG, GEMINI_LIVE_APPEND
     GEMINI_RUNG = None  # 不讓本次的 rung 模型殘留到下一次呼叫

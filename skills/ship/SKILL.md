@@ -49,7 +49,7 @@ mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
 git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 run/review，不寫 run/tmp（考題暫存區，審查席不該讀）
 ```
 
-列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要（≤300 字）+ focus，不貼 diff 全文。席位沒回或回程不完整，先回原派發位置核對，確定沒送出才重派；放行看每一席的原文；各席分歧時看 review 回傳的整合判斷，風險分流同 plan §4。
+列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要+ focus，不貼 diff 全文。席位沒回或回程不完整，先回原派發位置核對，確定沒送出才重派；放行看每一席的原文；各席分歧時看 review 回傳的整合判斷，風險分流同 plan §4。
 
 **輪數**依[派席手冊](../about/references/seats.md)。第一輪完整審查。仍有預算時只重審受修正影響的席位與範圍，無法界定時才完整重審。全席通過或達上限即停止派審，主代理依原件處置並說明可交付範圍。
 

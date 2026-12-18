@@ -1,6 +1,6 @@
 # 網頁席位契約 sle-council-web/v1
 
-ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的線上契約（wire contract）。**這份是 SLE 側的唯一正本**；外掛在每次派發時從 `sle_sha` 指定的版本動態讀它，不另存第二份業務規則。`chatgpt_seat.py` 的 `ECHO`／`REQUIRED` 常數與本檔逐欄對應，自檢會做欄位存在性檢查（語意由它的突變測試守）。網頁席目前尚未接上派席工具，派席規則見 [seats.md](seats.md)。
+ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的線上契約（wire contract）。**這份是 SLE 側的唯一正本**；外掛在每次派發時從 `sle_sha` 指定的版本動態讀它，不另存第二份業務規則。`chatgpt_seat.py` 的 `ECHO`／`REQUIRED` 常數與本檔逐欄對應，自檢會做欄位存在性檢查（語意由它的突變測試守）。派席規則見 [seats.md](seats.md)。
 
 ## 請求（主代理 → 席位）
 

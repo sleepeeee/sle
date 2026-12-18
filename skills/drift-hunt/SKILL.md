@@ -19,7 +19,7 @@ description: 掃描變更的連帶影響，追查漂移根因並建議如何避�
 
 ## 怎麼跑
 
-1. 以 [`prompts/drift_hunt.md`](../../prompts/drift_hunt.md) 為範本組出給掃描席的 prompt，填 `{{TARGET_LABEL}}`（change 名）、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`（改動檔絕對路徑＋≤300 字摘要＋讀取範圍目錄，不貼全文）。範本裡的 `${CLAUDE_PLUGIN_ROOT}` 派發前換成 plugin 根絕對路徑。
+1. 以 [`prompts/drift_hunt.md`](../../prompts/drift_hunt.md) 為範本組出給掃描席的 prompt，填 `{{TARGET_LABEL}}`（change 名）、`{{USER_FOCUS}}`、`{{REVIEW_INPUT}}`（改動檔絕對路徑＋改動摘要＋讀取範圍目錄，不貼全文）。範本裡的 `${CLAUDE_PLUGIN_ROOT}` 派發前換成 plugin 根絕對路徑。
 
    `REVIEW_INPUT` 另附 `.rsx/` 完整機械清單檔的絕對路徑：用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/drift_inventory.py --cwd <專案根>` 產生，內容是原始 metadata，不由 LLM 摘要或挑重點；以唯一檔名放在 `<cwd>/.rsx/run/review/`，寫完才派工，所有席位結束前不得移除或覆寫，並把 `<cwd>` 列入讀取範圍。清單記錄 `path`、`type`、`bytes`、`mtime_ns`，連結只列本身、不展開目標；席位可看 `run/council`、`run/tmp` 的 metadata，不得開啟其內容。各席共用同一份清單；清單生成失敗時不派工。
 2. 依[派席手冊](../about/references/seats.md)以 `--kind drift` 派出。核實後照 [`templates/drift-hunt.md`](../../templates/drift-hunt.md) 落檔 `.rsx/drift-hunts/<change>.md`（獨立呼叫用 `adhoc-<YYYYMMDD-HHMM>.md`），重跑用 `<change>-2.md`、`-3.md`。

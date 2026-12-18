@@ -8,5 +8,5 @@ Get-ChildItem env: | Where-Object { $_.Name -match '^(ANTHROPIC_|CLAUDE_CODE_|OP
 $env:SLE_COUNCIL_NESTED = '1'
 $prompt = Get-Content -Raw -Encoding utf8 $PromptFile
 $dirs = @(); foreach ($d in ($AddDir -split ';' | Where-Object { $_ })) { $dirs += @('--add-dir', $d) }
-& cc-sh -p $prompt --permission-mode plan --allowedTools 'Read Grep Glob' --output-format text @dirs
+& cc-sh -p $prompt --permission-mode plan --allowedTools 'Read Grep Glob' --output-format text @dirs 6>$null
 exit $LASTEXITCODE

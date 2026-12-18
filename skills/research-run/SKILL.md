@@ -17,7 +17,7 @@ description: 執行或恢復 research-goal 核准的研究時載入，進行三�
 
 ## 起點與恢復
 
-開工、恢復及交付前查[研究文件讀寫、計時與檢索](references/execution-and-delivery.md)。核對核准問題、批次、已用輪次與工時、判準與證據版本、`.rsx/run/seats/` 的回程、已知限制和下一步。從現況、研究卡與原件接手，缺件標未知。中斷後續接用 `seats.py run --out <同一目錄>`（細節見 seats.md），不憑對話記憶。
+開工、恢復及交付前查[研究文件讀寫、計時與檢索](references/execution-and-delivery.md)。核對核准問題、批次、已用輪次與工時、判準與證據版本、`.rsx/run/seats/` 的回程、已知限制和下一步。從現況、研究卡與原件接手，缺件標未知。中斷後依[派席手冊](../about/references/seats.md)續接。
 
 有可獨立查證的工作，按[工作分派與驗收](../about/references/delegation.md)拆派；涉及別隊先查[跨隊複用](../about/references/rsx-exchange.md#跨隊複用)。
 

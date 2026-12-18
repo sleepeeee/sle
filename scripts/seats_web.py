@@ -1,6 +1,6 @@
 """seats.py 的網頁席部分：材料固定、派發、送達判定、收件、額度。手冊：skills/about/references/seats.md。
 
-網頁席只有兩種資訊通道：ChatGPT 讀 GitHub 上的固定 SHA 加附件；Gemini 只看得到內嵌的附件文字。
+網頁席只有兩種資訊通道：ChatGPT 讀 GitHub 上的固定 SHA 加附件；Gemini 只看得到上傳的附件。
 所以材料＝每個讀取範圍倉庫「已推送的最近祖先 SHA」＋讀取範圍內從該 SHA 到工作樹的差異（附件）。
 不推送任何東西到 GitHub；讀取範圍外的內容不外送（設計 D2，change trust-lean-internals）。
 
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -115,41 +116,71 @@ def denied(path: str) -> bool:
     return any(fnmatch.fnmatch(parts[-1], pat) for pat in DENY) or any(d in parts[:-1] for d in DENY_DIRS)
 
 
+def _attachment(path: Path, data: bytes, repo: str, sources: list[str]) -> dict:
+    return {"name": path.name, "path": str(path), "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data), "repo": repo, "sources": sources}
+
+
 def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
     """讀取範圍 → 每個 GitHub 倉庫的固定 SHA 與差異附件。error 非空＝工具前置失敗（不換家）。"""
-    m = {"repos": [], "attachments": [], "sent": [], "denied": [], "untracked_excluded": [], "deleted": [], "error": ""}
+    m = {"repos": [], "attachments": [], "missing": [], "denied": [], "untracked_excluded": [], "deleted": [], "error": ""}
     by_root: dict[str, list[str]] = {}
     for r in read:
         rc, top = _git(r, "rev-parse", "--show-toplevel")
-        if rc != 0:
+        if rc != 0 or not _txt(top):
+            m["missing"].append(f"{r}（讀不到 git 倉庫）")
             continue
         by_root.setdefault(_txt(top), []).append(str(Path(r).resolve()))
     mat_dir = out / "web-material"
     for root, paths in by_root.items():
         gh = github_remote(root)
         if not gh:
+            m["missing"].append(f"{root}（無可用 GitHub remote）")
             continue
         sha, why = pinned_sha(root, gh[0])
         if not sha:
             m["error"] = why
             return m
+        m["repos"].append({"repo": gh[1], "root": root, "sha": sha, "read": paths})
         rel = []
         for p in paths:
             r_ = os.path.relpath(p, root).replace("\\", "/")
             rel.append("." if r_ == "." else r_)
         def names(*args: str) -> list[str]:
             rc, o = _git(root, *args, "--", *rel)
-            return [n for n in o.decode("utf-8", "replace").split("\0") if n] if rc == 0 else []
-        tracked = names("diff", "-z", "--name-only", "--diff-filter=d", sha)
+            if rc or (o and not o.endswith(b"\0")):
+                m["error"] = f"{gh[1]} git {args[0]} 讀取檔案清單失敗"
+                return []
+            return [n for n in o.decode("utf-8", "replace").split("\0") if n]
+        tracked = names("diff", "--no-renames", "-z", "--name-only", "--diff-filter=d", sha)
+        deleted = names("diff", "--no-renames", "-z", "--name-only", "--diff-filter=D", sha)
+        untracked = names("ls-files", "-z", "-o", "--exclude-standard")
+        if m["error"]:
+            return m
         keep = [n for n in tracked if not denied(n)]
-        m["denied"] += [f"{gh[1]}:{n}" for n in tracked if denied(n)]
-        m["deleted"] += [f"{gh[1]}:{n}" for n in names("diff", "-z", "--name-only", "--diff-filter=D", sha)]
-        chunks = []
-        for i in range(0, len(keep), 60):  # 命令列長度上限：分批
-            rc, diff = _git(root, "diff", sha, "--", *keep[i:i + 60])
-            if rc == 0 and diff.strip():
-                chunks.append(diff.decode("utf-8", "replace"))
-        for n in names("ls-files", "-z", "-o", "--exclude-standard"):
+        m["denied"] += [f"{gh[1]}:{n}" for n in tracked + deleted if denied(n)]
+        deleted = [n for n in deleted if not denied(n)]
+        m["deleted"] += [f"{gh[1]}:{n}" for n in deleted]
+        chunks, sources = [], []
+        for i in range(0, len(keep), 60):
+            batch = keep[i:i + 60]
+            # 同一次 diff 取檔名與內文，避免列檔後工作樹改變，或把二進位提示當成已附內容。
+            rc, diff = _git(root, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+                            "--numstat", "-z", "--patch", sha, "--", *batch)
+            stats, _, patch = diff.partition(b"\0\0")
+            rows = [row.split(b"\t", 2) for row in stats.split(b"\0")]
+            if (rc or not patch.strip() or any(len(row) != 3 for row in rows)
+                    or [row[-1].decode("utf-8", "replace") for row in rows] != batch):
+                m["error"] = f"{gh[1]} git diff 失敗或檔名與清單不符"
+                return m
+            for added, _, raw_name in rows:
+                name = raw_name.decode("utf-8", "replace")
+                if added == b"-":
+                    m["missing"].append(f"{gh[1]}:{name}（二進位差異未附內容）")
+                else:
+                    sources.append(name)
+            chunks.append(patch.decode("utf-8", "replace"))
+        for n in untracked:
             if denied(n):
                 m["denied"].append(f"{gh[1]}:{n}")
             elif not include_untracked:
@@ -163,30 +194,30 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
                         continue
                     raw = fp.read_bytes()
                 except OSError:
+                    m["missing"].append(f"{gh[1]}:{n}（讀取失敗）")
                     continue
                 if b"\0" in raw:
+                    m["untracked_excluded"].append(f"{gh[1]}:{n}（二進位檔）")
                     continue
                 if len(raw) > UNTRACKED_CAP:
                     m["untracked_excluded"].append(f"{gh[1]}:{n}（逾 {UNTRACKED_CAP // 1000} KB）")
                     continue
+                sources.append(n)
                 chunks.append(f"--- /dev/null\n+++ b/{n}\n(新檔，尚未追蹤)\n" + raw.decode("utf-8", "replace") + "\n")
-        if m["deleted"]:
-            chunks.append("（讀取範圍內已刪除的檔，只列檔名）\n" + "\n".join(d.split(":", 1)[1] for d in m["deleted"] if d.startswith(gh[1] + ":")) + "\n")
-        body = "".join(chunks)
-        m["repos"].append({"repo": gh[1], "root": root, "sha": sha})
-        if body.strip():
+        if deleted:
+            chunks.append("（讀取範圍內已刪除的檔，只列檔名）\n" + "\n".join(deleted) + "\n")
+        if chunks:
             mat_dir.mkdir(parents=True, exist_ok=True)
-            f = mat_dir / (gh[1].replace("/", "__") + ".diff.txt")  # Gemini 網頁收 .diff 上傳卻拒答（2026-12-17 實測），.txt 才讀
-            f.write_text(body, encoding="utf-8")
-            m["attachments"].append(str(f))
-            m["sent"].append((f"{gh[1]}（差異附件）", f.stat().st_size))
+            f = mat_dir / (gh[1].replace("/", "__") + ".diff.txt")  # Gemini 網頁收 .diff 上傳卻拒答，.txt 才讀
+            if any(Path(item["path"]) == f for item in m["attachments"]):
+                m["error"] = f"附件檔名重複：{f.name}"
+                return m
+            data = "".join(chunks).encode("utf-8")
+            f.write_bytes(data)
+            m["attachments"].append(_attachment(f, data, gh[1], sources))
     if not m["repos"]:
         m["error"] = "讀取範圍內沒有 remote 指向 GitHub 的 git 倉庫，網頁席讀不到任何材料"
     return m
-
-
-def material_bytes(m: dict) -> int:
-    return sum(Path(p).stat().st_size for p in m["attachments"])
 
 
 # ---------- 判定 ----------
@@ -230,10 +261,12 @@ def classify_dispatch(rc: int, out: dict, state: dict | None) -> str:
 
 
 def classify_collect(out: dict) -> str:
-    """done／retry／human／check。對照設計 D4 的表。"""
+    """done 只代表收到，待核的回覆另記 partial。"""
     oc = out.get("outcome")
-    if oc in ("COMPLETE", "OK_PARTIAL") and (out.get("report") or out.get("reply_file") or out.get("report_markdown")):
-        return "done"
+    if oc in ("OK_PARTIAL", "NEED_EVIDENCE", "INCOMPLETE") or out.get("check_before_use"):
+        return "partial"
+    if oc == "COMPLETE":
+        return "partial" if any(out.get(k) for k in ("evidence_requests", "not_for_verdict", "truncated")) else "done"
     if oc in ("PENDING", "ACK_PENDING", "RETRY_LATER", "UNAVAILABLE"):
         return "retry"
     if oc == "HUMAN_INPUT":
@@ -244,9 +277,23 @@ def classify_collect(out: dict) -> str:
 def reply_text(out: dict) -> str:
     for k in ("report", "reply_file"):
         p = out.get(k)
-        if p and Path(p).is_file():
-            return Path(p).read_text(encoding="utf-8", errors="replace")
-    return str(out.get("report_markdown") or "")
+        if isinstance(p, str) and p:
+            try:
+                text = Path(p).read_bytes().decode("utf-8", errors="replace")
+                if text.strip():
+                    return text
+            except (OSError, ValueError):
+                continue
+    for k in ("report_markdown", "preliminary_report_markdown"):
+        if isinstance(out.get(k), str) and out[k].strip():
+            return out[k]
+    return ""
+
+
+# 只攔明確的缺件與截斷訊號，內容能否回答仍由主持者判斷。
+_TEXT_GAP = re.compile(r"\b(?:NEED_EVIDENCE|INCOMPLETE|missing evidence|missing attachments?|reply truncated)\b"
+                       r"|(?:缺少?|未收到|未提供|未附上|看不到|讀不到|無法讀取|無法存取)(?:必要的?)?(?:證據|附件|材料|檔案)"
+                       r"|(?:證據|材料|附件)(?:不足|缺失)|(?:回覆|文字|內容)(?:不完整|不全|被截斷|遭截斷)", re.I)
 
 
 # ---------- 派發 ----------
@@ -273,7 +320,7 @@ def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -
     target = m["repos"][0]
     # 網頁席看不到本機路徑：給不含「審查範圍」目錄清單的題目；Gemini 另把「只看附件」放在開頭
     ctxp = Path(a.out_dir) / f"{seat}.context.md"
-    text = getattr(a, "prompt_text", None) or Path(a.prompt_full).read_text(encoding="utf-8")
+    text = a.prompt_text
     ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
     ctx = str(ctxp)
     cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
@@ -286,7 +333,7 @@ def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -
     for r in m["repos"][1:]:
         cmd += ["--authorized-repo", f"{r['repo']}@{r['sha']}"]
     if m["attachments"]:
-        cmd += ["--attach", *m["attachments"]]
+        cmd += ["--attach", *(item["path"] for item in m["attachments"])]
     return cmd
 
 
@@ -295,56 +342,62 @@ def new_id(kind: str) -> str:
 
 
 def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.monotonic) -> dict:
-    """依序試網頁席（預設只成功一席）。回傳 {席: done|pending|failed|error}。"""
+    """首派依序試網頁席，續接只讀既有回程或收件。"""
     status: dict[str, str] = {}
     seats, why = web_order(pol)
     if not seats:
         notes.append(f"網頁席：不派（{why}）")
-        return status
-    # 續接：已有回程或已送出的不重派；pending 只再收一次件
     for s in WEB_SEATS:
-        md, pend, fail, err = (out / f"{s}.{x}" for x in ("md", "pending", "failed", "error"))
+        md, pend, fail, err, partial = (out / f"{s}.{x}" for x in ("md", "pending", "failed", "error", "partial"))
+        if partial.is_file():
+            notes.append(f"{LABEL[s]}：待核，見 {partial.name}")
+            return {**status, s: "partial"}
         if md.is_file() and md.stat().st_size > 0:
-            return {s: "done"}
+            return {**status, s: "done"}
         if err.is_file():
-            return {s: "error"}
+            return {**status, s: "error"}
         if pend.is_file():
-            try:
-                meta = json.loads(pend.read_text(encoding="utf-8") or "{}")
-            except ValueError:
-                meta = {}
-            if not meta.get("dispatch_id"):
-                notes.append(f"{s}：{pend.name} 損壞或缺派發編號，無法自動收件；請用 web_seat.py {s} status 回原派發位置核對，不要重派")
-                status[s] = "pending"
+            status[s] = "pending"
+            if s not in seats:
+                notes.append(f"{LABEL[s]}：政策未允許收件，保留原派發")
                 return status
-            status[s] = collect(s, a, meta.get("dispatch_id", ""), out, end, notes, now)
+            try:
+                meta = json.loads(pend.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = {}
+            did = meta.get("dispatch_id") if isinstance(meta, dict) else None
+            if not isinstance(did, str) or not re.fullmatch(r"[A-Za-z0-9._-]{8,64}", did) or meta.get("cwd", a.cwd) != a.cwd:
+                notes.append(f"{s}：{pend.name} 損壞或專案不符，請用 web_seat.py {s} status 回原派發位置核對，勿重派")
+                return status
+            status[s] = collect(s, a, did, out, end, notes, now)
             return status
-        if fail.is_file() and s in seats:
+        if fail.is_file():
             seats = [x for x in seats if x != s]
             status[s] = "failed"
-    if not seats:
+    if getattr(a, "resume", False) or not seats:
         return status
     m = build_material(a.read, out, a.include_untracked)
-    if m["error"]:
-        (out / f"{seats[0]}.error").write_text("工具前置失敗：" + m["error"], encoding="utf-8")
-        notes.append(f"網頁席：工具前置失敗，不換家（{m['error']}）")
-        return {seats[0]: "error"}
     tracked_empty = not m["attachments"]
-    lines = [f"- 送出（附件）：{n}（{sz} bytes）" for n, sz in m["sent"]]
-    lines += [f"- 因拒絕清單略過：{d}" for d in m["denied"]]
-    lines += [f"- 因未追蹤預設排除（要送請加 --include-untracked）：{u}" for u in m["untracked_excluded"]]
-    notes.extend(["網頁席外送清單："] + lines if lines else [])
-    if tracked_empty and m["untracked_excluded"]:
-        (out / f"{seats[0]}.error").write_text("讀取範圍內只有未追蹤的新檔被預設排除；請加 --include-untracked", encoding="utf-8")
+    if not m["error"] and tracked_empty and m["untracked_excluded"]:
+        m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
+    if not m["error"]:
+        sle = sle_pin()
+        m["sle"] = {"repo": SLE_REPO, "sha": sle[0]}
+        if not sle[0]:
+            m["error"] = sle[2]
+    manifest = out / "web-material.json"
+    manifest.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+    if m["error"]:
+        _mark(out, seats[0], "error", "工具前置失敗：" + m["error"])
+        notes.append(f"網頁席：不派（{m['error']}，見 {manifest.name}）")
         return {seats[0]: "error"}
-    sle = sle_pin()
-    if not sle[0]:
-        (out / f"{seats[0]}.error").write_text("工具前置失敗：" + sle[2], encoding="utf-8")
-        return {seats[0]: "error"}
+    excluded = len(m["denied"]) + len(m["untracked_excluded"])
+    notes.append(f"網頁材料：附件 {len(m['attachments'])}，排除 {excluded}，缺件 {len(m['missing'])}，詳見 {manifest.name}")
+    size = sum(item["bytes"] for item in m["attachments"])
     for seat in seats:
-        if material_bytes(m) > BUDGET:  # 兩家都上傳同一批附件：太大就兩家都不派，不因大小換家
-            _mark(out, seat, "failed", f"附件 {material_bytes(m) // 1000} KB 超過上限 {BUDGET // 1000} KB")
-            notes.append(f"{LABEL[seat]}：附件 {material_bytes(m) // 1000} KB 超過上限 {BUDGET // 1000} KB，確認沒送出；縮小 --read 範圍再派")
+        if size > BUDGET:  # 兩家都上傳同一批附件：太大就兩家都不派，不因大小換家
+            _mark(out, seat, "failed", f"附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB")
+            notes.append(f"{LABEL[seat]}：附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB，確認沒送出")
             status[seat] = "failed"
             continue
         if seat == "gemini_web":
@@ -353,14 +406,23 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
                 notes.append("Gemini 網頁：無可附材料，確認沒送出，改 GPT 網頁")
                 status[seat] = "failed"
                 continue
-            notes.append("Gemini 網頁實讀範圍＝上列附件（它沒有 GitHub 通道，未改動的檔案它看不到）")
+            notes.append("Gemini 網頁只能看附件，未改動的檔案看不到")
         elif any(r["root"] and r["repo"].lower() == "sleepeeee/sle_speace" for r in m["repos"]):
             notes.append("GPT 網頁：私有倉庫 sle_speace 的固定 SHA 能否被讀取未驗證，覆蓋以附件為準")
         did = new_id(a.kind)
         token = secrets.token_hex(16)  # 只放在這個子行程的環境，不寫檔（審查臂讀得到專案內的檔）
         env = {**os.environ, "SLE_WEB_DISPATCH_TOKEN": token, "SLE_COUNCIL_TRACE": "1", "SLE_COUNCIL_NESTED": "1", "SLE_INTERNAL_CALL": "1"}
+        cmd = dispatch_cmd(seat, a, did, m, sle, env)
+        try:
+            if json.loads(manifest.read_text(encoding="utf-8")) != m or any(
+                    hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest() != item["sha256"]
+                    for item in m["attachments"]):
+                raise ValueError("材料已變更")
+        except (OSError, ValueError):
+            _mark(out, seat, "error", "材料清單或附件核對失敗，未送出")
+            return {**status, seat: "error"}
         (out / f"{seat}.pending").write_text(json.dumps({"dispatch_id": did, "cwd": a.cwd}), encoding="utf-8")
-        rc, text = _run(dispatch_cmd(seat, a, did, m, sle, env), env, a.cwd, max(end - now(), 300))  # 送出途中被砍會變成送了收不回；adapter 單頁上限 240 s
+        rc, text = _run(cmd, env, a.cwd, max(end - now(), 300))  # 送出途中被砍會變成送了收不回；adapter 單頁上限 240 s
         try:  # 送達不明時回頭查派發當下的回報；寫不出來不影響送達判定
             (out / f"{seat}.dispatch.log").write_text(f"rc={rc}\n{text[-4000:]}".replace(token, "***"), encoding="utf-8")
         except OSError as e:
@@ -378,7 +440,7 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
         if st == "error":
             (out / f"{seat}.pending").unlink(missing_ok=True)
             (out / f"{seat}.error").write_text(text[-1500:], encoding="utf-8")
-            notes.append(f"{LABEL[seat]}：工具錯誤，不換家（原文在 {seat}.error）；修好後換新的 --out 重跑；既有待收派發可用 web_seat.py {seat} status --cwd {a.cwd} 對帳")
+            notes.append(f"{LABEL[seat]}：工具錯誤，不換家（原文在 {seat}.error）；保留本次回程，用 web_seat.py {seat} status --cwd {a.cwd} 核對，勿整輪重派")
             status[seat] = "error"
             return status
         if st == "unknown":
@@ -392,7 +454,7 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
 
 
 def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now=time.monotonic) -> str:
-    """輪詢 collect 直到終態或期限。終態有文字→<席>.md；其餘保留 .pending 待核對。"""
+    """輪詢 collect 直到終態或期限。終態原文存 .md，待核提示存 .partial，未收到則保留 .pending。"""
     env = {**os.environ, "SLE_COUNCIL_TRACE": "1"}
     last = {}
     while True:
@@ -400,16 +462,22 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
                         env, a.cwd, end - now())
         last = parse_out(text)
         kind = classify_collect(last)
-        if kind == "done":
+        if kind in ("done", "partial"):
             body = reply_text(last)
-            if not body.strip():
-                notes.append(f"{LABEL[seat]}：終態但回覆文字為空，保留 .pending，回原對話核對（dispatch_id={did}）")
-                return "pending"
-            (out / f"{seat}.md").write_text(body, encoding="utf-8")
+            gap = _TEXT_GAP.search(body)
+            if kind == "partial" or gap or not body.strip() or "\ufffd" in body or rc != 0:
+                kind = "partial"
+                reason = (gap.group() if gap else "缺回覆文字" if not body.strip() else
+                          "回覆文字解碼不全" if "\ufffd" in body else "請核對原對話")
+                info = {k: last[k] for k in ("outcome", "reason", "check_before_use", "notes", "evidence_requests",
+                                              "truncated", "not_for_verdict", "reply_file", "report") if k in last}
+                info.update(dispatch_id=did, rc=rc, check=reason)
+                (out / f"{seat}.partial").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+                notes.append(f"{LABEL[seat]}：{reason}（{seat}.partial），勿重派")
+            if body:
+                (out / f"{seat}.md").write_bytes(body.encode("utf-8"))
             (out / f"{seat}.pending").unlink(missing_ok=True)
-            if last.get("check_before_use"):
-                notes.append(f"{LABEL[seat]}：回覆附 check_before_use，採信前先核對原對話")
-            return "done"
+            return kind
         if kind == "human":
             notes.append(f"{LABEL[seat]}：需要登入或驗證，完成後同一個 --out 再跑一次就會續收")
             break
@@ -479,6 +547,7 @@ sys.exit(step.get("rc", 0))
 def self_check_cases(t) -> None:
     import argparse
     import tempfile
+    from unittest.mock import patch
     t("拒絕清單命中敏感檔名", all(denied(x) for x in (".env", "a/.env.local", "x/secret.json", "k.pem", "a/settings.local.json", "f.bak-2", "my_token.txt"))
       and not denied("seats.py") and not denied("a/design.md"))
     dc = classify_dispatch
@@ -495,10 +564,9 @@ def self_check_cases(t) -> None:
     t("rc 4 即使輸出像沒送出也不換家", dc(4, {"outcome": "ERROR", "send_state": "not_sent"}, None) == "error")
     t("例外或讀不到→不明", dc(1, {}, None) == "unknown")
     cc = classify_collect
-    t("OK_PARTIAL 帶 report→done", cc({"outcome": "OK_PARTIAL", "report": "x"}) == "done")
+    t("OK_PARTIAL 帶 report→待核", cc({"outcome": "OK_PARTIAL", "report": "x"}) == "partial")
     t("PENDING／ACK_PENDING→retry", cc({"outcome": "PENDING"}) == "retry" and cc({"outcome": "ACK_PENDING"}) == "retry")
     t("HUMAN_INPUT→human", cc({"outcome": "HUMAN_INPUT"}) == "human")
-    t("NEED_EVIDENCE／INCOMPLETE 不當終態→待核對", cc({"outcome": "NEED_EVIDENCE", "report": "x"}) == "check" and cc({"outcome": "INCOMPLETE", "report": "x"}) == "check")
     t("INSPECT／RESULT_LOST→待核對", cc({"outcome": "INSPECT"}) == "check" and cc({"outcome": "RESULT_LOST"}) == "check")
     pol = {"consent": {"web_transfer": "allow"}, "council": {"seats": {"gemini_web": {"enabled": True}, "chatgpt": {"enabled": True}}}}
     t("路由：預設 Gemini 網頁優先、GPT 網頁次之", web_order(pol)[0] == ["gemini_web", "chatgpt"])
@@ -531,16 +599,26 @@ def self_check_cases(t) -> None:
             (d / "w" / "sub" / ".env").write_text("TOKEN=1\n")
             out = d / "o"; out.mkdir()
             m = build_material([str(d / "w" / "sub")], out, True)
-            body = Path(m["attachments"][0]).read_text(encoding="utf-8") if m["attachments"] else ""
+            body = Path(m["attachments"][0]["path"]).read_text(encoding="utf-8") if m["attachments"] else ""
             t("材料：固定 SHA＝已推送祖先", bool(m["repos"]) and m["repos"][0]["sha"] == base and not m["error"])
             t("材料：含未推送提交、未提交修改與（明給範圍的）未追蹤新檔", "c.txt" in body and "v2 已修改" in body and "新計畫檔" in body)
             t("材料：讀取範圍外的髒檔不在附件內", "範圍外的修改" not in body and "o.txt" not in body)
+            t("材料：列實際附件來源", sorted(m["attachments"][0]["sources"]) == ["sub/b.txt", "sub/c.txt", "sub/new.txt"])
+            real_git = _git
+            for op in ("--name-only", "--patch", "ls-files"):
+                with patch(__name__ + "._git", lambda root, *args: (1, b"") if op in args else real_git(root, *args)):
+                    t(f"材料：{op} 失敗不送", bool(build_material([str(d / "w" / "sub")], out, True)["error"]))
+            (d / "w" / "sub" / "binary.dat").write_bytes(b"\0abc")
+            g("add", "sub/binary.dat")
+            binary = build_material([str(d / "w" / "sub")], out, True)
+            t("材料：二進位差異列缺件，不列為已附來源", any("binary.dat" in n for n in binary["missing"])
+              and "sub/binary.dat" not in binary["attachments"][0]["sources"])
             (d / "w" / "outside" / "ext.txt").write_text("TOPSECRET-OUTSIDE\n")
             try:
                 os.symlink(d / "w" / "outside" / "ext.txt", d / "w" / "sub" / "link.txt")
                 inner = d / "o3"; inner.mkdir()
                 m2 = build_material([str(d / "w" / "sub")], inner, True)
-                b2 = Path(m2["attachments"][0]).read_text(encoding="utf-8") if m2["attachments"] else ""
+                b2 = Path(m2["attachments"][0]["path"]).read_text(encoding="utf-8") if m2["attachments"] else ""
                 t("材料：未追蹤符號連結不跟進、範圍外內容不外送", "TOPSECRET-OUTSIDE" not in b2 and any("link.txt" in x for x in m2["untracked_excluded"]))
             except (OSError, NotImplementedError):
                 print("SKIP 材料：符號連結（本機無建立權限）")
@@ -548,7 +626,7 @@ def self_check_cases(t) -> None:
                 os.link(d / "w" / "outside" / "ext.txt", d / "w" / "sub" / "hard.txt")
                 inner5 = d / "o5"; inner5.mkdir()
                 m5 = build_material([str(d / "w" / "sub")], inner5, True)
-                b5 = Path(m5["attachments"][0]).read_text(encoding="utf-8") if m5["attachments"] else ""
+                b5 = Path(m5["attachments"][0]["path"]).read_text(encoding="utf-8") if m5["attachments"] else ""
                 t("材料：未追蹤硬連結不外送", "TOPSECRET-OUTSIDE" not in b5 and any("hard.txt" in x for x in m5["untracked_excluded"]))
             except OSError:
                 print("SKIP 材料：硬連結（本機無法建立）")
@@ -558,12 +636,12 @@ def self_check_cases(t) -> None:
                 if r.returncode == 0:
                     inner4 = d / "o4"; inner4.mkdir()
                     m3 = build_material([str(d / "w" / "sub")], inner4, True)
-                    b3 = Path(m3["attachments"][0]).read_text(encoding="utf-8") if m3["attachments"] else ""
+                    b3 = Path(m3["attachments"][0]["path"]).read_text(encoding="utf-8") if m3["attachments"] else ""
                     t("材料：junction 不跟進、範圍外內容不外送", "TOPSECRET-OUTSIDE" not in b3 and "範圍外的修改" not in b3)
                     subprocess.run(["cmd", "/c", "rmdir", str(jd)], capture_output=True)  # 只拆連接點，不動目標
             t("材料：命中拒絕清單的檔不在附件內且列在輸出", "SECRET" not in body and "TOKEN=1" not in body and any("key.pem" in x for x in m["denied"]) and any(".env" in x for x in m["denied"]))
             m2 = build_material([str(d / "w" / "sub")], d / "o2", False)
-            body2 = Path(m2["attachments"][0]).read_text(encoding="utf-8")
+            body2 = Path(m2["attachments"][0]["path"]).read_text(encoding="utf-8")
             t("材料：未追蹤檔預設不送、列為排除", "新計畫檔" not in body2 and any("new.txt" in x for x in m2["untracked_excluded"]) and "v2 已修改" in body2)
             (d / "w" / "only").mkdir(); (d / "w" / "only" / "n.txt").write_text("只有新檔\n")
             m3 = build_material([str(d / "w" / "only")], d / "o3", False)
@@ -582,19 +660,19 @@ def self_check_cases(t) -> None:
         real = (globals()["WEB_SEAT"], globals()["build_material"], globals()["sle_pin"], os.environ.get("FAKE_SCENARIO"), os.environ.get("FAKE_CALLS"))
         globals()["WEB_SEAT"] = fake
         att = d / "m.diff"; att.write_text("diff", encoding="utf-8")
-        mat = {"repos": [{"repo": "own/name", "root": str(d), "sha": "b" * 40}], "attachments": [str(att)], "sent": [("own/name", 4)],
+        mat = {"repos": [{"repo": "own/name", "root": str(d), "sha": "b" * 40}], "attachments": [_attachment(att, att.read_bytes(), "own/name", ["a.py"])], "missing": [],
                "denied": [], "untracked_excluded": [], "deleted": [], "error": ""}
         globals()["build_material"] = lambda *a, **k: mat
         globals()["sle_pin"] = lambda: ("c" * 40, None, "")
         SENT = {"out": {"outcome": "SENT"}}
-        DONE = {"out": {"outcome": "OK_PARTIAL", "report": "@report"}}
+        DONE = {"out": {"outcome": "COMPLETE", "report": "@report"}}
         NOTSENT = {"rc": 3, "out": {"outcome": "UNAVAILABLE"}, "state": {"send_state": "not_sent", "send_uncertain": False}}
 
-        def scenario(name, sc, polx=None, mutate=None):
+        def scenario(name, sc, polx=None, mutate=None, resume=False):
             out = d / name; out.mkdir()
             calls = d / f"{name}.calls"; calls.write_text("")
             os.environ["FAKE_SCENARIO"] = json.dumps(sc); os.environ["FAKE_CALLS"] = str(calls)
-            a = argparse.Namespace(kind="review", cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, out_dir=str(out))
+            a = argparse.Namespace(kind="review", cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume)
             if mutate:
                 mutate(out)
             notes: list[str] = []
@@ -603,6 +681,14 @@ def self_check_cases(t) -> None:
         try:
             st, out, calls, _ = scenario("a", {"gemini_web": {"dispatch": NOTSENT}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
             t("網頁：Gemini 確認沒送出→改 GPT 並收回", st == {"gemini_web": "failed", "chatgpt": "done"} and (out / "chatgpt.md").read_text(encoding="utf-8") == "審查回覆本文" and (out / "gemini_web.failed").is_file())
+            record = json.loads((out / "web-material.json").read_text(encoding="utf-8"))
+            t("網頁：清單記錄倉庫、版本、附件與來源", record["repos"][0]["sha"] == "b" * 40
+              and record["sle"]["sha"] == "c" * 40 and record["attachments"][0]["sources"] == ["a.py"]
+              and record["attachments"][0]["sha256"] == hashlib.sha256(att.read_bytes()).hexdigest())
+            att.write_bytes(b"DIFF")
+            blocked, _, sent, _ = scenario("tamper", {})
+            t("網頁：同長度竄改也擋下，不派任一席", blocked == {"gemini_web": "error"} and not sent)
+            att.write_bytes(b"diff")
             ctxs = list(out.glob("gemini_web.context.md"))
             t("網頁：Gemini 收到的 prompt 開頭有「只看附件」說明", len(ctxs) == 1 and ctxs[0].read_text(encoding="utf-8").startswith(GEMINI_NOTE))
             t("網頁：子行程帶權杖與 TRACE，且權杖沒落在回程目錄", "token=True" in calls and "trace=1" in calls and not any("SLE_WEB_DISPATCH_TOKEN" in p.read_text(errors="ignore") for p in out.rglob("*") if p.is_file()))
@@ -621,18 +707,39 @@ def self_check_cases(t) -> None:
 
             def mk_pending(o):
                 (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
-            st, out, calls, _ = scenario("h", {"gemini_web": {"collect": DONE}}, None, mk_pending)
+            st, out, calls, _ = scenario("h", {"gemini_web": {"collect": DONE}}, None, mk_pending, resume=True)
             t("網頁：續接遇 pending 只收件，不重派", st == {"gemini_web": "done"} and "dispatch" not in calls and "collect" in calls)
+            for name, policy in (("revoked", {"consent": {"web_transfer": "deny"}}),
+                                 ("disabled", {**pol, "council": {"seats": {"gemini_web": {"enabled": False}}}})):
+                st, out, calls, _ = scenario(name, {}, policy, mk_pending, True)
+                t(f"網頁：{name} 保留待收且不呼叫", not calls and st == {"gemini_web": "pending"})
+            st, out, calls, _ = scenario("blank", {"gemini_web": {"dispatch": SENT, "collect": {"out": {"outcome": "COMPLETE"}}}})
+            t("網頁：空白回覆待核不重派", st == {"gemini_web": "partial"} and (out / "gemini_web.partial").exists())
+            for name, reply in (
+                ("part", {"outcome": "OK_PARTIAL", "report": "@report"}),
+                ("check", {"outcome": "COMPLETE", "report": "@report", "check_before_use": "查原對話"}),
+                ("need", {"outcome": "NEED_EVIDENCE", "preliminary_report_markdown": "審查回覆本文", "evidence_requests": ["a.py"]}),
+                ("short", {"outcome": "INCOMPLETE", "report_markdown": "審查回覆本文"}),
+                ("missing", {"outcome": "COMPLETE", "report_markdown": "缺少證據，請提供 a.py"}),
+            ):
+                st, out, calls, _ = scenario(name, {"gemini_web": {"dispatch": SENT, "collect": {"out": reply}}})
+                again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
+                t(f"網頁：{name} 留原文，續接仍待核", st == again == {"gemini_web": "partial"}
+                  and (out / "gemini_web.md").read_text(encoding="utf-8") == reply.get("report_markdown", "審查回覆本文")
+                  and reply["outcome"] in (out / "gemini_web.partial").read_text(encoding="utf-8"))
+            with patch(__name__ + ".build_material") as build:
+                st, out, calls, _ = scenario("resume", {}, resume=True)
+                t("網頁：續接不準備材料、不送出", not st and not calls and not build.called)
             mid = d / "mid.diff"; mid.write_text("x" * 400_000, encoding="utf-8")
-            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[str(mid)])
+            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[_attachment(mid, mid.read_bytes(), "own/name", [])])
             st, out, calls, _ = scenario("k", {"gemini_web": {"dispatch": SENT, "collect": DONE}})
             t("網頁：400 KB 附件照派 Gemini（上傳，不因大小換 GPT），派發回報有存檔",
               st == {"gemini_web": "done"} and "chatgpt" not in calls and (out / "gemini_web.dispatch.log").is_file())
             big = d / "big.diff"; big.write_text("x" * (BUDGET + 1), encoding="utf-8")
-            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[str(big)])
+            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[_attachment(big, big.read_bytes(), "own/name", [])])
             st, out, calls, _ = scenario("l", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
             t("網頁：附件超過總上限→兩家都不派、確認沒送出", calls == "" and set(st.values()) == {"failed"})
-            mat_empty = dict(mat, attachments=[], sent=[])
+            mat_empty = dict(mat, attachments=[])
             globals()["build_material"] = lambda *a, **k: mat_empty
             st, out, calls, _ = scenario("i", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
             t("網頁：附件為空→不派 Gemini，改 GPT", "gemini_web" not in calls and st.get("chatgpt") == "done")

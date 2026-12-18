@@ -27,6 +27,7 @@ PACKAGE_IGNORES = (
     ".agents",
     ".playwright-mcp",
     ".rsx",
+    ".sle",
 )
 
 
@@ -45,7 +46,7 @@ def stage(destination: Path, source: Path | None = None) -> Path:
     return destination
 
 
-JUNK_DIRS = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx", "__pycache__")
+JUNK_DIRS = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx", ".sle", "__pycache__")
 
 
 def self_check() -> None:

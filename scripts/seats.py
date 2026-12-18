@@ -32,7 +32,7 @@ KIND_CMD = {"review": "review", "drift": "drift_hunt", "muse": "muse"}
 CLI_ARMS = ("claude", "codex", "gemini")  # gemini 臂＝agy CLI
 OTHERS = {"claude": ("codex", "gemini"), "codex": ("claude", "gemini"), "agy": ("claude", "codex")}
 STRIP_PREFIX = ("ANTHROPIC_", "CLAUDE_CODE_", "OPENAI_")
-NOT_SENT_EXIT = (2, 3, 6)  # 用法錯誤、EXIT_UNAVAILABLE、EXIT_RATE_LIMIT：確認沒送出，可換席
+NOT_SENT_EXIT = (6, 125)  # 無回文的額度牆或守護程序確認未啟動。3 也可能是送出後斷線。
 NESTED = "SLE_COUNCIL_NESTED"
 
 
@@ -217,8 +217,8 @@ def cmd_guard(argv: list[str]) -> int:
         p = subprocess.Popen(argv[i + 1:], stdin=subprocess.DEVNULL, env=env, **_group_kw())  # 自成一個行程群組，超時才砍得到整棵樹
     except OSError as e:  # 臂根本沒起來：確認沒送出（EXIT_UNAVAILABLE），可補席
         print(f"[seats] 臂啟動失敗：{e}", file=sys.stderr, flush=True)
-        Path(opts["--exit-file"]).write_text("3", encoding="utf-8")
-        return 3
+        Path(opts["--exit-file"]).write_text("125", encoding="utf-8")
+        return 125
     try:
         rc = p.wait(timeout=float(opts["--max-min"]) * 60)
     except subprocess.TimeoutExpired:
@@ -266,7 +266,7 @@ def exited_cli(out: Path, status: dict, procs: dict) -> None:
         if rc is None or s in procs or status.get(s) == "failed":
             continue
         md = out / f"{s}.md"
-        if rc in NOT_SENT_EXIT:
+        if rc in NOT_SENT_EXIT and not (md.is_file() and md.stat().st_size):
             status[s] = "failed"
         else:
             status[s] = "done" if rc == 0 and md.is_file() and md.stat().st_size > 0 else "partial"
@@ -317,9 +317,9 @@ def _settle(seat: str, rc: int | None, out: Path) -> str:
     已送出不補席，回程不能證明完整，由主代理核對。"""
     md, pending, ex = out / f"{seat}.md", out / f"{seat}.pending", out / f"{seat}.exit"
     has_text = md.is_file() and md.stat().st_size > 0
-    if rc in NOT_SENT_EXIT:
+    if rc in NOT_SENT_EXIT and not has_text:
         pending.unlink(missing_ok=True)
-        (out / f"{seat}.failed").write_text(f"exit={rc}\n" + (md.read_text(encoding="utf-8", errors="replace")[-500:] if has_text else ""), encoding="utf-8")
+        (out / f"{seat}.failed").write_text(f"exit={rc}\n", encoding="utf-8")
         md.unlink(missing_ok=True)
         return "failed"
     if rc is None or (rc == -1 and not has_text):
@@ -344,23 +344,32 @@ def cmd_run(a) -> int:
     if bad := [r for r in a.read if not Path(r).is_dir()]:
         print(f"--read 目錄不存在：{bad}"); return 2
     prompt = Path(a.prompt).read_text(encoding="utf-8")
-    out = Path(a.out) if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}"
+    if not prompt.strip():
+        print("題目是空的，請補上要審的對象及問題。"); return 2
+    from web_seat_core import file_lock
+    out = Path(a.out).resolve() if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}-{os.getpid()}"
     out.mkdir(parents=True, exist_ok=True)
+    with file_lock(out / ".run.lock", RuntimeError) as acquired:
+        if not acquired:
+            print(f"{out} 正在派發或收件，請等原指令結束。"); return 2
+        return _dispatch(a, out, prompt, end)
+
+
+def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     a.prompt_full = out / "prompt.md"
     a.out_dir = str(out)
     full = "審查範圍（請只讀這些目錄；這是任務範圍，不是沙箱）：\n" + "".join(f"- {r}\n" for r in a.read) + "\n" + prompt
     a.prompt_text = prompt  # 網頁席用：它看不到本機目錄
     ident = {"kind": a.kind, "host": a.host, "cwd": a.cwd, "read": a.read, "prompt": full}
     meta = out / "run.json"
-    stale = [f for f in out.iterdir() if f.suffix in (".md", ".pending", ".failed", ".error") and f.stem != "prompt" and not f.name.endswith(".context.md")]
+    stale = any(f.name != ".run.lock" for f in out.iterdir())
     try:
         old = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else None
     except ValueError:
         old = {}  # run.json 損壞：當成不同任務，不續接
-    if (old is not None and old != ident) or (old is None and stale):
-        print(f"{out} 是另一個任務的回程目錄（kind、主持者、讀取範圍或 prompt 不同），不能拿來續接；換一個 --out。"); return 2
-    meta.write_text(json.dumps(ident, ensure_ascii=False), encoding="utf-8")
-    a.prompt_full.write_text(full, encoding="utf-8")
+    a.resume = old is not None
+    if (a.resume and (not isinstance(old, dict) or any(old.get(k) != v for k, v in ident.items()))) or (not a.resume and stale):
+        print(f"{out} 是另一個任務的回程目錄，請核對原指令與狀態。"); return 2
 
     try:
         import sle_policy
@@ -369,19 +378,37 @@ def cmd_run(a) -> int:
         print(f"政策讀不到：{e}\n修好再派：python {HERE / 'sle_policy.py'} validate"); return 2
     seats_cfg = (pol.get("council") or {}).get("seats") or {}
     disabled = {s for s, c in seats_cfg.items() if isinstance(c, dict) and c.get("enabled") is False}
-    if a.only:
+    if a.only is not None:
         allowed = {"gemini" if s.strip() == "agy" else s.strip() for s in a.only.split(",")} | {"subagent"}
+        if allowed.difference((*CLI_ARMS, "cc-sh", "subagent")):
+            print("--only 僅接受 claude、codex、agy、gemini、cc-sh。"); return 2
         disabled |= {s for s in (*CLI_ARMS, "cc-sh") if s not in allowed}
 
-    q = quota_all()
-    remaining = {k: v.get("remaining") for k, v in q.items()}
     notes, procs, status = [], {}, {}
+    if a.resume:
+        plan = old.get("route")
+        if not isinstance(plan, dict) or not {"disabled", "remaining", "no_web", "difficulty", "include_untracked"} <= plan.keys():
+            plan = None
+            notes.append("舊派發缺少原選席限制，只收件，不新增席位。")
+        original = set(plan["disabled"]) if plan else set()
+        remaining = dict((plan or {}).get("remaining", {}))
+        a.no_web = a.no_web or bool((plan or {}).get("no_web"))
+        a.difficulty = (plan or {}).get("difficulty", a.difficulty)
+    else:
+        remaining = {s: probe().get("remaining") for s, probe in
+                     (("codex", quota_codex), ("gemini", quota_agy)) if s in OTHERS[a.host] and s not in disabled}
+        original = disabled.copy()
+        plan = dict(disabled=sorted(disabled), remaining=remaining.copy(), no_web=a.no_web,
+                    include_untracked=a.include_untracked, difficulty=a.difficulty)
+        meta.write_text(json.dumps(dict(ident, route=plan), ensure_ascii=False), encoding="utf-8")
+    if not a.resume or not a.prompt_full.exists():
+        a.prompt_full.write_text(full, encoding="utf-8")
+    elif a.prompt_full.read_text(encoding="utf-8") != full:
+        print("原派發的 prompt.md 已變更，請先核對原件。"); return 2
     rank = {".md": 0, ".pending": 1, ".failed": 2}  # 續接：同席多個狀態檔時 failed > pending > 有內容的 md
     for f in sorted(out.iterdir(), key=lambda f: rank.get(f.suffix, -1)):
-        if f.suffix in rank and f.stem != "prompt" and not f.name.endswith(".context.md") and f.stem not in W.WEB_SEATS and not (f.suffix == ".md" and f.stat().st_size == 0):
+        if f.suffix in rank and f.stem in (*OTHERS[a.host], "cc-sh", "subagent") and not (f.suffix == ".md" and f.stat().st_size == 0):
             status[f.stem] = {".md": "done", ".pending": "pending", ".failed": "failed"}[f.suffix]
-            if f.suffix == ".failed" and f.stem in OTHERS[a.host]:
-                remaining[f.stem] = 0
     procs.update(resume_cli(out, status))
     exited_cli(out, status, procs)
     for s, st in status.items():
@@ -390,23 +417,44 @@ def cmd_run(a) -> int:
     ccsh = None
     web_status: dict = {}
     web_thread = None
-    if not a.no_web:  # 網頁席與 CLI 席並行；同意與停用由 run_web 依政策核對
-        web_thread = threading.Thread(target=lambda: web_status.update(W.run_web(a, pol, out, end, notes)), daemon=True)
+    if not a.no_web and (not a.resume or any(f.stem in W.WEB_SEATS for f in out.iterdir())):
+        def web():
+            try:
+                web_status.update(W.run_web(a, pol, out, end, notes))
+            except Exception as exc:
+                (out / "web.error").write_text(str(exc), encoding="utf-8")
+                notes.append("網頁席例外，查 web.error 與原派發，勿重送。")
+        web_thread = threading.Thread(target=web, daemon=True)
         web_thread.start()
     while True:
-        if ccsh is None and route(a.host, remaining, disabled, True)[-1] == "cc-sh":
-            ccsh = ccsh_ready()
-        want = route(a.host, remaining, disabled, bool(ccsh))
+        want = route(a.host, remaining, original, True) if plan else []
+        if "cc-sh" in want and "cc-sh" not in status and "cc-sh" not in procs:
+            if ccsh is None:
+                ccsh = "cc-sh" not in disabled and ccsh_ready()
+                if not ccsh and "cc-sh" not in disabled:
+                    (out / "cc-sh.failed").write_text("找不到 cc-sh", encoding="utf-8")
+                    status["cc-sh"] = "failed"
+            if not ccsh:
+                want.remove("cc-sh")
+                notes.append("cc-sh 未啟用或不可用，僅宿主子代理。")
+        retry = False
         for s in want:
             if time.monotonic() >= end:  # 期限過了不再補派：補席要等下一次續接
                 break
             if s != "subagent" and s not in status and s not in procs:
+                if s in disabled:
+                    notes.append(f"{s}：本次已限制，不派。")
+                    continue
                 p = _launch(s, a, out)
                 if p is None:
-                    status[s] = "failed"; remaining[s] = 0 if s in OTHERS[a.host] else remaining.get(s)
-                    notes.append(f"{s}：啟動失敗，改照路由補席")
+                    status[s] = "failed"
+                    if s in OTHERS[a.host]:
+                        remaining[s] = 0
+                        retry = True
                 else:
                     procs[s] = p
+        if retry:
+            continue
         if not procs:
             break
         time.sleep(2)
@@ -417,36 +465,43 @@ def cmd_run(a) -> int:
             del procs[s]
             if rc is None:  # 期限到但臂還在跑：不殺（殺了回程就沒了），它跑完會自己寫 <席>.md
                 status[s] = "running"
-                notes.append(f"{s}：還在跑（守護程序 pid {p.pid}）；之後用同一個 --out 再跑一次收件，不要重派。最晚 {ARM_MAX_MIN:g} 分鐘總上限會被停下"
-                             + ("" if getattr(p, "detached", True) else "；這個宿主不准臂脫離呼叫端，呼叫端結束時若連子行程一起清掉，這席會遺失"))
+                if not getattr(p, "detached", True):
+                    notes.append(f"{s}：宿主可能在指令結束時清除子行程，請核對原派發。")
                 continue
             status[s] = _settle(s, rc, out)
-            if status[s] == "failed":
-                if s in OTHERS[a.host]:
-                    remaining[s] = 0
-                    notes.append(f"{s}：確認沒送出，改照路由補席")
+            if status[s] == "failed" and s in OTHERS[a.host]:
+                remaining[s] = 0
 
     if web_thread:
-        web_thread.join(max(0, end - time.monotonic()) + 30)  # 網頁子行程最少 30 秒逾時，給它收尾
-    q_line = "、".join(f"{k} {('未知' if v is None else f'{round(v * 100)}%')}" for k, v in remaining.items())
-    print(f"額度：{q_line}（主持者 {a.host}）")
+        web_thread.join()  # 持鎖到有界的網頁操作結束，避免續接搶先收件
+    q_line = "、".join(f"{k} {('未知' if v is None else f'{round(v * 100)}%')}" for k, v in (plan or {}).get("remaining", {}).items())
+    if q_line and not a.resume:
+        print(f"額度：{q_line}（主持者 {a.host}）")
     print(f"回程目錄：{out}")
-    label = {"done": "完成", "pending": "已送出、結果未到：回原派發位置核對，勿重派", "failed": "確認沒送出", "error": "工具錯誤（不換家，見 .error）",
+    label = {"done": "已收件", "pending": "待核對原派發，勿重派", "failed": "未送出", "error": "工具錯誤（不換家，見 .error）",
              "running": "還在跑：稍後用同一個 --out 再跑一次收件，勿重派",
-             "partial": "已結束但回程不能證明完整（回覆偏弱、中止、超過總上限或沒留結束碼）：採信前核對，勿重派"}
+             "partial": "回覆待核對，勿重派"}
     status.update(web_status)
     for s, st in status.items():
         md = out / f"{s}.md"
-        print(f"- {s}：{label[st]}" + (f" → {md}" if st in ("done", "partial") and md.is_file() and md.stat().st_size > 0 else ""))
-    if "subagent" in route(a.host, remaining, disabled, bool(ccsh)):
-        print(f"- 宿主子代理：輪到你派。prompt：{a.prompt_full}；回程寫到 {out / 'subagent.md'}")
-    for n in notes:
+        print(f"- {s}：{label[st]}" + (f" → {md.name}" if st in ("done", "partial") and md.is_file() and md.stat().st_size > 0 else ""))
+    if "subagent" in want and "subagent" not in status:
+        ticket = out / "subagent.requested"
+        if ticket.exists():
+            print("- 宿主子代理：已請主持者派發，先核對進度，勿重派。")
+        else:
+            ticket.touch()
+            print(f"- 宿主子代理：輪到你派。prompt：{a.prompt_full}；回程寫到 {out / 'subagent.md'}")
+    if any(s != "subagent" and s not in status and s not in disabled for s in want):
+        print("期限內未及派完，請用原 --out 續接。")
+    for n in dict.fromkeys(notes):
         print(f"  註：{n}")
     return 0
 
 
 def cmd_arm(a) -> int:
     """單臂子行程：council_arms 的狀態是模組全域，所以一臂一行程。"""
+    os.environ.pop("SLE_INTERNAL_CALL", None)
     os.environ["SLE_POLICY_CWD"] = a.cwd
     import council_arms as ca
     ca.COMMAND = KIND_CMD[a.kind]
@@ -501,7 +556,7 @@ def self_check() -> int:
         (o / "x.pending").write_text("x"); (o / "x.md").write_text("")
         t("臂已結束（8）但沒輸出→半截（已送出不補席）", _settle("x", 8, o) == "partial" and (o / "x.exit").read_text() == "8")
         (o / "y.pending").write_text("x"); (o / "y.md").write_text("用法錯")
-        t("用法錯誤→確認沒送出", _settle("y", 2, o) == "failed")
+        t("非派發證據的結束碼不刪原文", _settle("y", 2, o) == "partial" and (o / "y.md").exists())
         (o / "z.pending").write_text("x"); (o / "z.md").write_text("半截")
         t("期限截斷（rc=None）有部分輸出→仍待核對", _settle("z", None, o) == "pending")
         try:
@@ -562,7 +617,7 @@ def self_check() -> int:
             gx4 = o / "g4.exit"
             cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "1", "--exit-file", str(gx4), "--",
                                  str(o / "no-such-arm.exe")], capture_output=True, text=True, encoding="utf-8")
-            t("守護程序：臂起不來→結束碼 3（確認沒送出，可補席）", cp.returncode == 3 and _exit_rc(gx4) == 3 and _settle("zz", 3, o) == "failed")
+            t("守護程序：臂起不來→結束碼 125（確認沒送出，可補席）", cp.returncode == 125 and _exit_rc(gx4) == 125 and _settle("zz", 125, o) == "failed")
             gx5 = o / "g5.exit"
             cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "1", "--exit-file", str(gx5), "--",
                                  sys.executable, "-c", "import os; print(os.environ.get('SLE_INTERNAL_CALL', '無'))"],
@@ -583,7 +638,7 @@ def self_check() -> int:
     with _tf.TemporaryDirectory() as d:
         pf = Path(d) / "p.md"; pf.write_text("x", encoding="utf-8")
         ns = argparse.Namespace(kind="review", prompt=str(pf), cwd=d, read=[], host="claude", difficulty="easy",
-                                deadline=1, only="", no_web=True, out=str(Path(d) / "o"), include_untracked=False, exclude_untracked=False)
+                                deadline=1, only=None, no_web=True, out=str(Path(d) / "o"), include_untracked=False, exclude_untracked=False)
         Path(d, "o").mkdir(); Path(d, "o", "run.json").write_text('{"kind": "muse"}', encoding="utf-8")
         import io, contextlib
         buf = io.StringIO()
@@ -595,6 +650,65 @@ def self_check() -> int:
         with contextlib.redirect_stdout(buf):
             rc = cmd_run(ns)
         t("沒有身分檔卻有舊回程→拒絕", rc == 2)
+        from unittest.mock import patch
+        from web_seat_core import file_lock
+        def check_run(name, *opts):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main(["run", "--kind", "review", "--host", "claude", "--cwd", d, "--prompt", str(pf),
+                           "--out", str(Path(d) / name), *opts])
+            return rc, buf.getvalue()
+
+        def fail(seat, args, out):
+            (out / f"{seat}.failed").touch()
+
+        with patch("sle_policy.resolve", return_value={"policy": {}}), patch.object(W, "run_web") as web, \
+             patch(__name__ + ".quota_codex", return_value={"remaining": None}) as codex, \
+             patch(__name__ + ".quota_agy", return_value={"remaining": 0}) as agy, \
+             patch(__name__ + ".ccsh_ready", return_value=True), patch(__name__ + "._launch", side_effect=fail) as launch:
+            rc, msg = check_run("failed", "--no-web")
+            t("唯一 CLI 起不來立刻補學校席，保留原額度", rc == 0 and "codex 未知" in msg
+              and [c.args[0] for c in launch.call_args_list] == ["codex", "cc-sh"])
+            agy.return_value = {"remaining": .5}
+            launch.reset_mock()
+            check_run("both", "--no-web")
+            t("雙啟動失敗只補一次", [c.args[0] for c in launch.call_args_list] == ["codex", "gemini", "cc-sh"])
+            launch.reset_mock()
+            check_run("restricted", "--only", "codex", "--no-web")
+            folder = Path(d) / "restricted"
+            (folder / "subagent.md").write_text("ok")
+            codex.reset_mock(); agy.reset_mock()
+            rc, msg = check_run("restricted")
+            t("漏帶限制續接不重派、不重查、不外送", rc == 0 and "輪到你派" not in msg and not web.called
+              and not codex.called and not agy.called and launch.call_count == 1)
+            with file_lock(folder / ".run.lock", RuntimeError):
+                t("同目錄競跑拒絕第二個派遣", check_run("restricted")[0] == 2)
+            check_run("failed")
+            t("學校席失敗不重派", launch.call_count == 1)
+            old = folder / "run.json"
+            old.write_text(json.dumps({k:v for k,v in json.loads(old.read_text(encoding="utf-8")).items() if k != "route"}))
+            t("舊目錄只收件", "只收件" in check_run("restricted")[1] and launch.call_count == 1 and not web.called)
+            (Path(d) / "stale").mkdir(); (Path(d) / "stale/codex.exit").write_text("0")
+            t("遺留結束碼拒絕接錯", check_run("stale")[0] == 2)
+            (folder / "gemini.md").write_text("partial")
+            st = _settle("gemini", 3, folder)
+            t("傳輸斷線不能當未送出", st == "partial" and (folder / "gemini.md").exists())
+    import council_arms as ca
+    with patch.object(ca, "_run_one", side_effect=ca._NotStarted("no executable")):
+        _, rc, _ = ca._run_rung("claude", "q", Path.cwd(), "", "", {"n": 0})
+        t("底層執行檔缺失可補位", rc == 125)
+    t("斷線耗時不是額度牆", not ca._is_rate_limited("connection dropped after 4290 ms")
+      and not ca._is_rate_limited("after 429 ms") and ca._is_rate_limited("HTTP 429"))
+    result = ca._ArmResult()
+    result.in_flight = True
+    t("已派後斷線或靜默不換級", not any(ca._should_advance_rung(rc, result) for rc in (3, 5, 7, 8)))
+    t("額度牆無回覆可換級", ca._should_advance_rung(6, result))
+    result.verdict_text = "partial"
+    t("已有部分回答不再傳送", not ca._should_advance_rung(6, result))
+    with patch.dict(os.environ, {"SLE_INTERNAL_CALL":"1"}), patch.object(ca, "run_arm", return_value=0), patch.object(ca, "tier_for_difficulty"):
+        ns.arm, ns.prompt = "codex", __file__
+        cmd_arm(ns)
+        t("內部旗標不傳給模型", "SLE_INTERNAL_CALL" not in os.environ)
     W.self_check_cases(t)
     fake = HERE / "seats_ccsh.ps1"
     t("cc-sh 啟動腳本存在", fake.is_file() and "Remove-Item" in fake.read_text(encoding="utf-8"))

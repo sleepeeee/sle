@@ -15,7 +15,7 @@
   - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。
   - 本機 directory marketplace（`C:\sle`）：跑 `codex plugin add sle@sle` 建立新版本快取。
   - 更新後以 `codex plugin list --json` 核對版本與安裝目錄，再跑本文件下方的 L1／L2 驗證。
-- **AGY**：先 `trash ~/.gemini/config/plugins/sle` 再 `python scripts/stage_gemini_extension.py <你的使用者目錄>/.gemini/config/plugins/sle`（staging 腳本要求 destination 不存在）。**備份不能留在 `~/.gemini/config/plugins/` 底下**：AGY 把該目錄裡每個子目錄都當外掛啟用（2026-12-01 L3 實呼實測：15 個 `_bak-*` 舊 SLE 備份各帶 16 技能＋1 hook，與新版並存，模型還挑到舊備份的技能路徑）。要備份就放到 `~/.gemini/config/` 的別的資料夾，部署後用 `agy plugin list` 確認只有一個 sle。Gemini CLI 宿主已於 2026-12-10 退役（客戶端停用），SLE 不再提供其擴充。
+- **AGY**：在 `~/.gemini/config/plugins/` 外的同磁碟新目錄執行 `python scripts/stage_gemini_extension.py <新目錄>`。先對新目錄做 L1/L2 核驗，通過才把 `plugins/sle` 移到外面的備份目錄，接著把新目錄移到 `plugins/sle`。切換或複驗失敗就將失敗版移出、把備份移回並複驗。若中途停止且安裝位置空缺，先還原備份。用 `agy plugin list` 確認只有一個 sle。外掛目錄內勿留備份。
 
 ## Codex 角色安裝
 
@@ -67,7 +67,7 @@ python hooks/test_kb_hooks.py
 python scripts/seats.py --self-check
 ```
 
-網頁席的路由、同意與送達判定在 `seats.py --self-check` 與兩個 adapter 的 `--self-check` 內（離線，用假橋接）。Goal 格式檢查未帶 `--mode` 時會依序驗 Guarded 和 Trust，涵蓋跨模式錯用及 CRLF UTF-16 字數上限：
+網頁席的路由、同意與送達判定在 `seats.py --self-check` 與兩個 adapter 的 `--self-check` 內（離線，用假橋接）。Goal 格式依現行範本檢查。
 
 ```powershell
 python -B companions/tests/check-goal-format.py skills/research-goal/SKILL.md

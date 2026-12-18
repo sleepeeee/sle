@@ -5,7 +5,7 @@ sle 雙臂對抗審查 prompt
 3 placeholder：{{TARGET_LABEL}} / {{USER_FOCUS}} / {{REVIEW_INPUT}}
 
 # file-path mode
-# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要（≤300 字）+ 待審 focus + 可讀目錄」、
+# REVIEW_INPUT SHALL 為「檔案絕對路徑清單 + 改動摘要+ 待審 focus + 可讀目錄」、
 # MUST NOT 為檔案 / spec / diff 全文。reviewer 是 agentic CLI、該自己 Read 列出的檔案才能評論。
 -->
 
@@ -13,13 +13,11 @@ sle 雙臂對抗審查 prompt
 
 你的任務：**動搖對這次變更的信心，不是驗證它**。
 
-> **中立性聲明（claude 臂適用）**：若你是 claude 審查臂，你載入了完整 sle plugin context，但你是與 codex/gemini 臂等價的獨立第三方對抗審查者。不因「自己載入了 sle」而對 sle 自身的變更手下留情、預設認同其設計或偏袒作者意圖；一視同仁預設懷疑。
+即使熟悉這個專案，也請找出足以推翻主張的反例。
 
 User 額外關注：{{USER_FOCUS}}
 
-**SHALL Read the listed files before commenting; do not respond from inference.**
-列出的檔案 SHALL 用你的工具實際讀取後才能評論、不可靠 prompt 內摘要或自己腦補回答。
-prompt 內摘要僅供導航 / 對焦、絕非完整內容。
+先讀原件。摘要僅供導航。說明實際看過的版本與檔案，指出缺件會影響哪些判斷。網頁若只能看到附件，就依附件回答，不推測其他內容。
 
 只讀 prompt 開頭列的目錄：只能在那些絕對目錄下讀取或搜尋，不要從磁碟根開始搜，也不要順手開工作區裡的 `.git`／`.env`／`.rsx/run/`。目錄不存在、清單缺失或需要越界才能判斷時，回報 `incomplete-verification`，不要把空結果當成沒有問題。
 
