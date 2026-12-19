@@ -41,12 +41,14 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 ## 2. 審實作
 
+首次派審前先看[第 3 步](#3-漂移掃描)，首輪可能就是最後一輪，模型漂移席要在當輪處置前安排。SLE 本體多線整合先依[收尾操作](references/closeout.md)固定受審版本。把待審來源庫與回程工作目錄分開核對，一般專案兩者相同。SLE 自審依來源庫 AGENTS.md，差異取自來源庫，回程與清單一律留在規格庫。先用 `git -C <來源庫> rev-parse --show-toplevel` 核對實際根目錄。
+
 跑 `/sle:review`，`{{USER_FOCUS}}` =「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。`REVIEW_INPUT` 走 file-path mode：
 
 ```bash
-git add -N <untracked-in-scope>        # 讓新檔出現在 diff
+git -C <來源庫> add -N <untracked-in-scope>        # 讓新檔出現在 diff
 mkdir -p <cwd>/.rsx/run/review         # init 不預建 ignored 目錄
-git diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 run/review，不寫 run/tmp（考題暫存區，審查席不該讀）
+git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 run/review，不寫 run/tmp（考題暫存區，審查席不該讀）
 ```
 
 列改動檔絕對路徑 + diff 暫存檔路徑 + 改動摘要+ focus，不貼 diff 全文。席位沒回或回程不完整，先回原派發位置核對，確定沒送出才重派；放行看每一席的原文；各席分歧時看 review 回傳的整合判斷，風險分流同 plan §4。

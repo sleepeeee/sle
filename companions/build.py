@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Generate portable ChatGPT/Codex, Claude, and single-skill Gemini ZIPs from source/."""
 from pathlib import Path, PurePosixPath
-import json,re,shutil,zipfile,hashlib,sys
+import json,re,shutil,zipfile,hashlib,tempfile
 try:
  import yaml
 except ImportError:
  raise SystemExit('Install PyYAML for the source validation step: python -m pip install pyyaml')
-BASE=Path(__file__).resolve().parent; SRC=BASE/'source'; WORK=BASE/'staging'; OUT=BASE/'exports'
+BASE=Path(__file__).resolve().parent; SRC=BASE/'source'
 PACKAGES=('prompt-architect','productivity-toolkit','sle-council-reviewer')
 COPY_SHARED={
  'prompt-architect':{
@@ -97,10 +97,8 @@ def inline_skill(root, main):
   out.append('## '+labels[p]+'\n\n'+transform(p,s))
  return '---\nname: '+meta['name']+'\ndescription: '+json.dumps(meta['description'],ensure_ascii=False)+'\n---\n\n'+'\n\n---\n\n'.join(out)+'\n',len(queue)
 
-if __name__=='__main__':
- for d in (WORK,OUT):
-  if d.exists():shutil.rmtree(d)
-  d.mkdir()
+def build(WORK: Path, OUT: Path) -> list[dict]:
+ OUT.mkdir()
  results=[]
  for pkg in PACKAGES:
   root=WORK/pkg;shutil.copytree(SRC/pkg,root)
@@ -108,6 +106,7 @@ if __name__=='__main__':
    for ref in refs:
     p=root/'skills'/s/'references'/ref;p.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(SRC/'shared'/ref,p)
   manifest=json.loads((root/'plugin.json').read_text());v=manifest['version']
+  if not re.fullmatch(r'\d+\.\d+\.\d+',v):raise ValueError(v)
   expected=set(x.parent.name for x in (SRC/pkg/'skills').glob('*/SKILL.md'))
   assert len(expected)=={'prompt-architect':4,'productivity-toolkit':8,'sle-council-reviewer':3}[pkg]
   for p in root.glob('skills/*/SKILL.md'):
@@ -120,15 +119,14 @@ if __name__=='__main__':
   gpt=zipdir(root,OUT/f'{pkg}-{v}-chatgpt-codex.zip')
   results.append({'platform':'ChatGPT/Codex','file':gpt.name,'skills':len(expected),'files':len(files(root))})
   # Claude package has native manifest and preserves skill directory layout.
-  claude=WORK/f'{pkg}-claude';shutil.copytree(root,claude)
-  (claude/'plugin.json').unlink();shutil.rmtree(claude/'.codex-plugin')
+  claude=WORK/f'{pkg}-claude'
+  shutil.copytree(root,claude,ignore=lambda d,_: ('plugin.json','.codex-plugin') if Path(d)==root
+                  else ('agents',) if Path(d).parent==root/'skills' else ())
   jsonwrite(claude/'.claude-plugin/plugin.json',{k:manifest[k] for k in ('name','version','description','author','keywords','license')})
   # Claude's manual-only frontmatter; guard still present in skill body on other hosts.
   for p in claude.glob('skills/*/SKILL.md'):
    if p.parent.name in MANUAL:
     s=p.read_text(encoding='utf-8');s=s.replace('\n---\n','\ndisable-model-invocation: true\n---\n',1);write(p,s)
-  # Codex-only UI metadata not needed in Claude package.
-  for p in list(claude.glob('skills/*/agents')):shutil.rmtree(p)
   validate_text(claude)
   cl=zipdir(claude,OUT/f'{pkg}-{v}-claude.zip')
   results.append({'platform':'Claude','file':cl.name,'skills':len(expected),'files':len(files(claude))})
@@ -159,6 +157,45 @@ if __name__=='__main__':
  for r in rows:
   report.extend([f"## {r['file']}",f"平台：{r['platform']}；技能數 {r['skills']}；檔案數 {r['files']}；SHA-256 `{r['sha256']}`",'',*['- `'+m+'`' for m in r['members']], ''])
  write(OUT/'FILE-LIST.md','\n'.join(report))
+ return rows
+
+def publish(batch: Path, dest: Path) -> None:
+ if dest.resolve()!=dest:raise ValueError(f'拒絕寫入連結目錄 {dest}')
+ dest.mkdir(exist_ok=True)
+ inventory=dest/'MANIFEST.json'
+ managed=set()
+ if inventory.exists():
+  for row in json.loads(inventory.read_bytes()):
+   name=row['file']
+   if not re.fullmatch(r'[\w.-]+-\d+\.\d+\.\d+(?:-chatgpt-codex|-claude)?\.zip',name):
+    raise ValueError(name)
+   p=dest/name
+   if p.exists() and not p.is_symlink() and hashlib.sha256(p.read_bytes()).hexdigest()==row['sha256']:
+    managed.add(p)
+  managed.update((inventory,dest/'FILE-LIST.md'))
+ incoming=sorted(batch.iterdir(),key=lambda p:p.name=='MANIFEST.json')
+ for src in incoming:
+  p=dest/src.name
+  if p.is_symlink() or (p.exists() and (p not in managed or not p.is_file())):
+   raise FileExistsError(p)
+ backup=batch.parent/'previous'
+ backup.mkdir()
+ moved=[]
+ try:
+  for p in managed:
+   if p.exists():moved.append((p.rename(backup/p.name),p))
+  for p in incoming:moved.append((p.rename(dest/p.name),p))
+ except BaseException:
+  for current,original in reversed(moved):current.rename(original)
+  raise
+
+if __name__=='__main__':
+ if not __debug__:raise SystemExit('建包驗證需要啟用 assert')
+ temp=Path(tempfile.gettempdir())
+ if temp.stat().st_dev!=BASE.stat().st_dev:raise SystemExit('請將 TMPDIR 設為和 companions 同磁碟的暫存區')
+ work=Path(tempfile.mkdtemp(prefix='companions-',dir=temp))
+ rows=build(work,work/'exports')
+ if len(rows)!=21 or len({r['file'] for r in rows})!=21:raise ValueError('應有 21 個不同的 ZIP')
+ publish(work/'exports',BASE/'exports')
  print('PASS:',len(rows),'archives;',sum(r['skills'] for r in rows),'packaged skill instances; no private identifiers or missing relative Markdown links')
  for r in rows: print(r['file'],r['files'],r.get('inlined_documents',''),r.get('skill_bytes',''))
- shutil.rmtree(WORK)  # 中間檔不留：plugin 以整個 repo 目錄安裝，留著會被帶進三宿主安裝副本（2026-12-17 兩次 verify 失敗）

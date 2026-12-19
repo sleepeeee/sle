@@ -41,7 +41,7 @@ ChatGPT「SLE Council Reviewer」外掛與 `scripts/chatgpt_seat.py` 之間的�
 - `results.review`：與單獨 `review` 的回程相同的 component 欄位（`status`、`contracts_read`、`coverage`、`evidence_requests`、`report_markdown`、`score`、`verdict`、`findings`）。
 - `results.drift_hunt`：與單獨 `drift_hunt` 的回程相同（`score`、`verdict` 為 null，COMPLETE 的 `strategic_findings` 必填）。
 
-以下為機械驗證。Trust 另依[回程判讀](policy.md#trust-回程判讀)分項核實原文。caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單獨命令的規則；envelope 上的 `score`、`verdict`、`report_markdown` 不會被當成任何 component 的內容。**兩個 component 都 `COMPLETE` 才算 `COMPLETE`**；任一驗證不合格＝`INVALID`（`reason` 寫明是哪個 component，且不保留任何 component）。兩項各自驗證、各自補證，不會把同一次呼叫當成兩個獨立席位。
+以下為機械驗證。Trust 另依[回程判讀](seats.md#讀回程與處置)分項核實原文。caller 以 envelope 的身分欄位為底，對兩個 component 各自套用單獨命令的規則；envelope 上的 `score`、`verdict`、`report_markdown` 不會被當成任何 component 的內容。**兩個 component 都 `COMPLETE` 才算 `COMPLETE`**；任一驗證不合格＝`INVALID`（`reason` 寫明是哪個 component，且不保留任何 component）。兩項各自驗證、各自補證，不會把同一次呼叫當成兩個獨立席位。
 
 **部分完成與補證**（以 component 為單位）：
 

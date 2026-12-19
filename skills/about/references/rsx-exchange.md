@@ -100,7 +100,7 @@ AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子
 
 ### `notes/` 內部白名單（本節是唯一正本）
 
-`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（`/sle:consolidate` 的兩行游標 `date`／`commit`）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。舊約將其他檔案及缺索引的明細標紅。新 Trust 保留既存位置與引用，不能只因檔名或索引缺漏搬移、刪除或阻擋其他安全更新。
+`notes/` 底下只准：`status.md`、`scripts/kb_index.py` 機械生成的三份知識目錄 `INDEX.md`／`ASSETS.md`／`DECISIONS.md`（可重建的衍生物，列只是指針）、活檔 `log.md`、月檔 `log-YYYY-MM.md`（單檔逾量另切 `log-YYYY-MM-pN.md`）、`BACKLOG.md`、`sediment-cursor.md`（僅相容舊版游標，現行收尾不再產生）、`backlog/<ID>.md`（該目錄的 `.gitkeep` 與 `README.md` 兩個**確切檔名**豁免）、`archive/log*.md`、`archive/backlog/<ID>.md`。舊約將其他檔案及缺索引的明細標紅。新 Trust 保留既存位置與引用，不能只因檔名或索引缺漏搬移、刪除或阻擋其他安全更新。
 
 `scripts/sle_upgrade.py` 的通用維護命令照原約檢查佈局，不從專案預設猜測任務模式。
 

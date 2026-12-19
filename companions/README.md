@@ -16,7 +16,7 @@
 
 `source/prompt-architect`、`source/productivity-toolkit`、`source/sle-council-reviewer` 是三個外掛的唯一可編輯通用來源；`source/shared` 是共用歷史和科研方法參考。`build.py` 在生成時複製共用參考，產生平台 manifest，內嵌 Gemini 引用並驗證各包。`exports/FILE-LIST.md` 是實際 ZIP 檔案清單與 SHA-256，`exports/MANIFEST.json` 是機械可讀清單。
 
-重建：Python 3.11+，先 `python -m pip install pyyaml`，再 `python build.py`。PyYAML 只為維護者的建包驗證，不是普通技能使用者依賴。由 source 重建，勿手改產物；這樣不必維護三套平台規則。
+重建：Python 3.11+，先 `python -m pip install pyyaml`，再 `python build.py`。PyYAML 只為維護者的建包驗證，不是普通技能使用者依賴。先在與來源同磁碟的系統暫存區驗證，再替換清單管理的成品。跨磁碟時請指定同磁碟 TMPDIR，避免並行發布。由 source 重建，勿手改產物；這樣不必維護三套平台規則。
 
 ## 變更與邊界
 

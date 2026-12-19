@@ -4,7 +4,7 @@ r"""chatgpt_seat.py — council 的網頁席位（ChatGPT「SLE Council Reviewer
 
 派席入口 seats.py 經 web_seat.py 派發、收回（送出前 adapter 自己核對派發權杖環境變數、consent.web_transfer 與席位啟用），
 結果寫進與 CLI 臂相同的 `<cwd>/.rsx/run/council/log.chatgpt.jsonl`，所以 --merge-log 當它是一般席位（登記在 council_shared.WEB_SEATS）。ChatGPT 專屬的事（外掛名、請求／回程契約、驗證）
-只住在這一檔；技能與 council.md 只描述流程；欄位契約的正本是 skills/about/references/council-web-v1.md。
+只住在這一檔；技能與 seats.md 只描述流程；欄位契約的正本是 skills/about/references/council-web-v1.md。
 
 底層橋接是使用者的 web-consult（原 chatgpt-web-consult；gpt_consult.py，ego-browser 操作已登入的 chatgpt.com）。
 本檔不複製它，只以子行程呼叫；找不到橋接＝席位不可用，照既有降級階梯處理。

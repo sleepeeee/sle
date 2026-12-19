@@ -40,6 +40,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 
 ## 網頁材料
 
+漂移席的本機清單與網頁可查範圍見 [drift-hunt](../../drift-hunt/SKILL.md)。網頁回覆已收件不代表完成本機清單核對。
+
 全域 `consent.web_transfer=allow` 且任務許可時，額外嘗試一席。Gemini 優先，確認未送出才換 GPT。沒有網頁席仍繼續。專案政策不能自行開啟外送。
 
 - 工具取各 GitHub 倉庫已推送的最近祖先 SHA 和範圍內差異，不推送。明給 `--read` 時預設附未追蹤檔，否則預設排除。可用 `--exclude-untracked` 或 `--include-untracked` 調整。敏感檔名及未追蹤的跨界連結、硬連結會略過。檔名過濾無法保證內容適合外送。

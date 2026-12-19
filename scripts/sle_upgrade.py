@@ -2072,7 +2072,7 @@ def self_check() -> int:
         p = seed(Path(td) / "e3d")
         (p / "sediment-cursor.md").write_text("date: 2026-12-10\ncommit: abc\n", encoding="utf-8")
         r3d = res_of(Path(td) / "e3d")
-        expect("E3d sediment-cursor.md 是白名單檔（consolidate 游標，不紅不提示）",
+        expect("E3d sediment-cursor.md 是白名單檔（舊游標相容，不紅不提示）",
                not [x for x in r3d["red"] if "非白名單檔" in x] and not r3d["hint"], str(r3d)[:300])
 
         # (L) 2026-11-10 對抗式審查補位席位 4 Critical／6 Major 的回歸防線。

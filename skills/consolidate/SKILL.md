@@ -41,7 +41,7 @@ argument-hint: '[可選：額外要納入的 handoff 檔或 commit 區間]'
    - **README**（已存在且事實變了才改）：只改變動的段落；路徑與指令先用 `ls`／`grep` 驗證，數字回原始報告核對；限制照實寫，不弱化。沒有 README 不自動建，改提議。內部規則不進 README。
    - **規則檔**（`AGENTS.md`／`CLAUDE.md`／`GEMINI.md`、`.claude/rules/`）：**不寫**，列成提案（要加什麼、加在哪、為什麼）。檔頭有 `Generated … DO NOT EDIT` 的，提案指向來源正本。
    - **Skill**：能擴充既有的就不新建；新建依使用者點頭。
-6. **可被找到檢查**（寫完必做）：跑 `python ${CLAUDE_PLUGIN_ROOT}/scripts/kb_index.py build --root <專案根>` 重生目錄，再用卡裡沒出現過的一句口語問法 grep 所屬目錄（決策查 `DECISIONS.md`，其餘 `INDEX.md`），要能命中新卡；命中不了改標題或 tags。`research_evidence` 這類快照式檢索不能驗新卡，只回報 `status` 的 `live_corpus_audit`（`drifted` 就寫「新卡尚未進檢索索引」），不自動重建。要讓「不問就不會去查」的事被提示，就讓它進目錄（寫成卡或擴充 `sle.lock` 的 `kb_*` 來源），不是多寫文字規則。
+6. **可被找到檢查**：只在卡片或目錄來源變動時，依 [ship 索引規則](../ship/references/closeout.md#7-兜底索引) 核對權限與差異。先查 ID 和路徑能否回到正確版本，再以另一種自然問法沿用 [explore 檢索](../explore/SKILL.md) 核對召回。內建 query 會更新目錄，唯讀時只查現有目錄或獲准的唯讀後端，未能驗證就明說。查不到先分清索引過時、範圍與用詞問題，不為整句 grep 改卡。`research_evidence` 這類快照式檢索不能驗新卡，只回報 `status` 的 `live_corpus_audit`（`drifted` 就寫「新卡尚未進檢索索引」），不自動重建。要讓「不問就不會去查」的事被提示，就讓它進目錄（寫成卡或擴充 `sle.lock` 的 `kb_*` 來源），不是多寫文字規則。
 7. **修剪與封存檢查**：
    - 對本次動到的檔：刪死連結與過時敘述；新舊矛盾以本次實測為準；跨檔重複只留單一權威處。保留人類寫的核心規則，除非明確過時。
    - 封存就緒清單：待辦都落地或標明去向；未提交變更列清楚；未驗證處有記錄；有關聯的 OpenSpec change 是否可歸檔，只報狀態，不替使用者歸檔。

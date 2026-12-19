@@ -347,7 +347,14 @@ def cmd_run(a) -> int:
     if not prompt.strip():
         print("題目是空的，請補上要審的對象及問題。"); return 2
     from web_seat_core import file_lock
-    out = Path(a.out).resolve() if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}-{os.getpid()}"
+    out = (Path(a.out) if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}-{os.getpid()}").resolve()
+    council = Path(a.cwd) / ".rsx" / "run" / "council"
+    for path in (Path(a.cwd), out, council, council / "web", council / "traces"):
+        base = path.resolve()
+        for root in (base, *base.parents):
+            if (root / ".git").exists() and (root / "scripts/seats.py").is_file() and (root / ".claude-plugin/plugin.json").is_file() and (root / "RELEASE.md").is_file():
+                print("工作或回程目錄位於 SLE 來源庫，請依其 AGENTS.md 指定規格庫 --cwd，來源庫只用 --read。")
+                return 2
     out.mkdir(parents=True, exist_ok=True)
     with file_lock(out / ".run.lock", RuntimeError) as acquired:
         if not acquired:
@@ -652,6 +659,15 @@ def self_check() -> int:
         t("沒有身分檔卻有舊回程→拒絕", rc == 2)
         from unittest.mock import patch
         from web_seat_core import file_lock
+        src = Path(d, "source")
+        for marker in (".git", "scripts/seats.py", ".claude-plugin/plugin.json", "RELEASE.md"):
+            (src / marker).parent.mkdir(exist_ok=True, parents=True)
+            (src / marker).touch()
+        for cwd, output in ((src, None), (d, str(src / ".rsx/out"))):
+            guarded = argparse.Namespace(**{**vars(ns), "cwd": str(cwd), "out": output})
+            with contextlib.redirect_stdout(buf):
+                t_rc = cmd_run(guarded)
+            t("來源庫錯置在建立回程前拒絕", t_rc == 2 and not (src / ".rsx").exists())
         def check_run(name, *opts):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

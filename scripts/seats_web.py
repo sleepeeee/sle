@@ -113,6 +113,8 @@ def sle_pin() -> tuple[str | None, str | None, str]:
 
 def denied(path: str) -> bool:
     parts = path.replace("\\", "/").lower().split("/")
+    if "/.rsx/run/" in "/" + "/".join(parts) + "/":
+        return True
     return any(fnmatch.fnmatch(parts[-1], pat) for pat in DENY) or any(d in parts[:-1] for d in DENY_DIRS)
 
 
@@ -321,6 +323,8 @@ def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -
     # 網頁席看不到本機路徑：給不含「審查範圍」目錄清單的題目；Gemini 另把「只看附件」放在開頭
     ctxp = Path(a.out_dir) / f"{seat}.context.md"
     text = a.prompt_text
+    if a.kind == "drift":
+        text = "網頁席只核對可取得的材料。本機漂移清單未隨附，請標 incomplete-verification 並列未查範圍。\n" + text
     ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
     ctx = str(ctxp)
     cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
@@ -377,6 +381,9 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
     if getattr(a, "resume", False) or not seats:
         return status
     m = build_material(a.read, out, a.include_untracked)
+    if a.kind == "drift":
+        notes.append("網頁席未附本機漂移清單，僅作部分核對，請由可讀清單的本機席補查。")
+        m["local_inventory_included"] = False
     tracked_empty = not m["attachments"]
     if not m["error"] and tracked_empty and m["untracked_excluded"]:
         m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
@@ -587,7 +594,9 @@ def self_check_cases(t) -> None:
             for k, v in (("user.email", "t@t"), ("user.name", "t")):
                 g("config", k, v)
             (d / "w" / "sub").mkdir(); (d / "w" / "outside").mkdir()
-            for f in ("sub/b.txt", "outside/o.txt", "sub/key.pem"):
+            private = d / "w" / "sub" / ".rsx" / "run"
+            private.mkdir(parents=True)
+            for f in ("sub/.rsx/run/tracked.md", "sub/b.txt", "outside/o.txt", "sub/key.pem"):
                 (d / "w" / f).write_text("v1\n")
             g("add", "."); g("commit", "-q", "-m", "c1"); g("push", "-q", "origin", "HEAD")
             base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(d / "w"), capture_output=True, text=True).stdout.strip()
@@ -597,9 +606,12 @@ def self_check_cases(t) -> None:
             (d / "w" / "outside" / "o.txt").write_text("範圍外的修改\n")
             (d / "w" / "sub" / "new.txt").write_text("新計畫檔\n")
             (d / "w" / "sub" / ".env").write_text("TOKEN=1\n")
+            for name in ("tracked.md", "new.md"):
+                (private / name).write_text("PRIVATE-RUN\n")
             out = d / "o"; out.mkdir()
             m = build_material([str(d / "w" / "sub")], out, True)
             body = Path(m["attachments"][0]["path"]).read_text(encoding="utf-8") if m["attachments"] else ""
+            t("材料：排除已追蹤與未追蹤回程", "PRIVATE-RUN" not in body and sum(".rsx/run/" in x for x in m["denied"]) == 2)
             t("材料：固定 SHA＝已推送祖先", bool(m["repos"]) and m["repos"][0]["sha"] == base and not m["error"])
             t("材料：含未推送提交、未提交修改與（明給範圍的）未追蹤新檔", "c.txt" in body and "v2 已修改" in body and "新計畫檔" in body)
             t("材料：讀取範圍外的髒檔不在附件內", "範圍外的修改" not in body and "o.txt" not in body)
@@ -668,11 +680,11 @@ def self_check_cases(t) -> None:
         DONE = {"out": {"outcome": "COMPLETE", "report": "@report"}}
         NOTSENT = {"rc": 3, "out": {"outcome": "UNAVAILABLE"}, "state": {"send_state": "not_sent", "send_uncertain": False}}
 
-        def scenario(name, sc, polx=None, mutate=None, resume=False):
+        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review"):
             out = d / name; out.mkdir()
             calls = d / f"{name}.calls"; calls.write_text("")
             os.environ["FAKE_SCENARIO"] = json.dumps(sc); os.environ["FAKE_CALLS"] = str(calls)
-            a = argparse.Namespace(kind="review", cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume)
+            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume)
             if mutate:
                 mutate(out)
             notes: list[str] = []
@@ -685,6 +697,9 @@ def self_check_cases(t) -> None:
             t("網頁：清單記錄倉庫、版本、附件與來源", record["repos"][0]["sha"] == "b" * 40
               and record["sle"]["sha"] == "c" * 40 and record["attachments"][0]["sources"] == ["a.py"]
               and record["attachments"][0]["sha256"] == hashlib.sha256(att.read_bytes()).hexdigest())
+            _, drift, _, notes = scenario("local-inventory", {"gemini_web": {"dispatch": SENT, "collect": DONE}}, kind="drift")
+            t("漂移網頁席標明本機清單未附", "incomplete-verification" in (drift / "gemini_web.context.md").read_text(encoding="utf-8")
+              and any("本機席補查" in note for note in notes) and not json.loads((drift / "web-material.json").read_text())["local_inventory_included"])
             att.write_bytes(b"DIFF")
             blocked, _, sent, _ = scenario("tamper", {})
             t("網頁：同長度竄改也擋下，不派任一席", blocked == {"gemini_web": "error"} and not sent)
