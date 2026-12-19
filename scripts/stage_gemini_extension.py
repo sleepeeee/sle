@@ -1,4 +1,4 @@
-"""Stage the SLE package for Antigravity (AGY): copy the source tree minus local residue.
+"""Stage the SLE package for Antigravity (AGY): package the committed Git tree.
 
 AGY reads the root hooks.json; source hooks/hooks.json stays the empty placeholder.
 (File name kept for deploy scripts; the Gemini CLI host was retired 2026-12-10.)
@@ -8,45 +8,47 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
-# 分發包不得夾帶的本機殘留（SLE-143）：這些目錄只被 .gitignore 擋住，不會自己從源碼
-# 目錄消失，照單全收就會把 session 排程與 worktree 快照一起部署到宿主上。
-# ignore_patterns 比的是路徑段的完整名稱，所以 ".claude" 不會連 ".claude-plugin"
-# 一起擋掉（後者是必要的 manifest 目錄）；self_check 用假源碼把這條鎖住。
-PACKAGE_IGNORES = (
-    ".git",
-    "__pycache__",
-    "*.pyc",
-    ".claude",
-    ".vscode",
-    ".codex",
-    ".agents",
-    ".playwright-mcp",
-    ".rsx",
-    ".sle",
-)
+JUNK_DIRS = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx", ".sle", "__pycache__", ".git")
+
+
+def excluded(name: str) -> bool:
+    name = name.lower()
+    return (name in JUNK_DIRS or name in (".env", "backup", "backups")
+            or name.startswith((".env.", ".sle.bak-")) or name.endswith((".pyc", ".bak", ".backup", ".old", ".orig", "~")))
 
 
 def stage(destination: Path, source: Path | None = None) -> Path:
     source = (PLUGIN_ROOT if source is None else source).resolve()
-    destination = destination.resolve()
-    if destination == PLUGIN_ROOT or PLUGIN_ROOT in destination.parents:
+    resolved = destination.resolve()
+    if any(root == resolved or root in resolved.parents for root in (PLUGIN_ROOT, source)):
         raise ValueError("destination must be outside the plugin source")
     if destination.exists():
         raise FileExistsError(destination)
-    shutil.copytree(
-        source,
-        destination,
-        ignore=shutil.ignore_patterns(*PACKAGE_IGNORES),
-    )
-    return destination
-
-
-JUNK_DIRS = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx", ".sle", "__pycache__")
+    # 只取提交內容，不跟隨工作樹連結，也不複製未提交的本機設定。
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=source, stdout=archive, check=True)
+        archive.seek(0)
+        destination.mkdir(parents=True)
+        with tarfile.open(fileobj=archive) as tree:
+            for entry in tree:
+                path = Path(entry.name)
+                if path.anchor or ".." in path.parts or not (entry.isfile() or entry.isdir()):
+                    raise ValueError(f"不安全的發布路徑：{entry.name}")
+                if entry.isdir() or any(excluded(part) for part in path.parts):
+                    continue
+                target = destination / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tree.extractfile(entry) as src, target.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+                target.chmod(entry.mode & 0o755)
+    return resolved
 
 
 def self_check() -> None:
@@ -54,13 +56,9 @@ def self_check() -> None:
         temp = Path(raw_temp)
         destination = temp / "sle-agy"
         staged = stage(destination)
-        assert (staged / "hooks.json").read_bytes() == (PLUGIN_ROOT / "hooks.json").read_bytes()
-        assert (staged / "skills" / "explore" / "SKILL.md").is_file()
-        assert (staged / "hooks" / "hooks.json").read_bytes() == (
-            PLUGIN_ROOT / "hooks" / "hooks.json"
-        ).read_bytes()
-        # 真源碼這一輪確實存在 .claude/ 與 .vscode/，所以這幾條不是空轉；
-        # 但源碼一旦被清乾淨它們就會變成恆真，所以下面另用假源碼做非空轉的檢查。
+        for rel in ("hooks.json", "skills/explore/SKILL.md", "hooks/hooks.json"):
+            assert (staged / rel).read_bytes() == subprocess.check_output(
+                ["git", "show", f"HEAD:{rel}"], cwd=PLUGIN_ROOT)
         for junk in JUNK_DIRS:
             assert not (staged / junk).exists(), f"分發包夾帶了本機殘留 {junk}（SLE-143）"
         assert not list(staged.rglob("*.pyc")), "不該帶編譯產物 .pyc"
@@ -77,9 +75,20 @@ def self_check() -> None:
         (fake_src / "hooks" / "hooks.json").write_text('{"hooks": {}}', encoding="utf-8")
         (fake_src / "hooks.json").write_text('{"agy": 1}', encoding="utf-8")
         for junk in JUNK_DIRS:
+            if junk == ".git":
+                continue
             (fake_src / junk).mkdir()
             (fake_src / junk / "leftover.txt").write_text("session residue", encoding="utf-8")
+        for junk in (".env", "scripts/.env.local", "scripts/test.bak", "scripts/file~"):
+            (fake_src / junk).write_text("fixture", encoding="utf-8")
+        for args in (["init", "-q"], ["add", "-f", "."],
+                     ["-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "fixture", "--no-verify", "--no-gpg-sign"]):
+            subprocess.run(["git", *args], cwd=fake_src, check=True)
+        (fake_src / "scripts/local.txt").write_text("fixture", encoding="utf-8")
+        (fake_src / "hooks.json").write_text("dirty", encoding="utf-8")
         fake_staged = stage(temp / "fake-staged", source=fake_src)
+        assert not (fake_staged / ".env").exists() and not (fake_staged / "scripts").exists()
         assert (fake_staged / ".claude-plugin" / "plugin.json").is_file(), (
             ".claude-plugin 是必要 manifest 目錄，不能被 .claude 的 ignore 誤擋"
         )

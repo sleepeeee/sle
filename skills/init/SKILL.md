@@ -5,9 +5,11 @@ description: user 想在專案啟用 SLE 時可主動建議 — 初始化 .rsx/ 
 
 # sle / init — 初始化（建出 .rsx/）
 
-在還沒有 `.rsx/` 的專案一鍵建好知識與狀態的骨架，產出符合「sle↔srsx 交換契約 v0.1」，全自帶、不依賴 srsx。已有 `.rsx/sle.lock` 則跳過（除非 `--force`）。
+在還沒有 `.rsx/` 的專案一鍵建好知識與狀態的骨架，產出符合「sle↔srsx 交換契約 v0.1」，全自帶、不依賴 srsx。已有 `.rsx/sle.lock` 時預設保留原件，補缺失結構、入口和忽略規則，仍會核對 OpenSpec。結束碼 0 不保證 OpenSpec 已完成，遇到「未完成」或「未確認」須核對既有目錄、上次結果及工具整合。
 
 ## 怎麼做
+
+以下 `${CLAUDE_PLUGIN_ROOT}` 代表目前宿主的 SLE 安裝目錄。PowerShell 用 `$env:CLAUDE_PLUGIN_ROOT`，沒有此變數時直接填入該宿主的實際安裝路徑。
 
 ```bash
 python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx

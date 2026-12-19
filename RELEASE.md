@@ -15,7 +15,7 @@
   - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。
   - 本機 directory marketplace（`C:\sle`）：跑 `codex plugin add sle@sle` 建立新版本快取。
   - 更新後以 `codex plugin list --json` 核對版本與安裝目錄，再跑本文件下方的 L1／L2 驗證。
-- **AGY**：在 `~/.gemini/config/plugins/` 外的同磁碟新目錄執行 `python scripts/stage_gemini_extension.py <新目錄>`。先對新目錄做 L1/L2 核驗，通過才把 `plugins/sle` 移到外面的備份目錄，接著把新目錄移到 `plugins/sle`。切換或複驗失敗就將失敗版移出、把備份移回並複驗。若中途停止且安裝位置空缺，先還原備份。用 `agy plugin list` 確認只有一個 sle。外掛目錄內勿留備份。
+- **AGY**：在 `~/.gemini/config/plugins/` 外的同磁碟新目錄執行 `python scripts/stage_gemini_extension.py <新目錄>`。暫存只取該 clone 已提交的 HEAD，先對新目錄做 L1/L2 核驗，通過才把 `plugins/sle` 移到外面的備份目錄，接著把新目錄移到 `plugins/sle`。切換或複驗失敗就將失敗版移出、把備份移回並複驗。若中途停止且安裝位置空缺，先還原備份。用 `agy plugin list` 確認只有一個 sle。外掛目錄內勿留備份。
 
 ## Codex 角色安裝
 

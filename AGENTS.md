@@ -21,7 +21,7 @@
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。自主執行是各階段原生能力（autonomy 模式），沒有另外的託管技能；歸檔只在驗收與放行閘門過後。審查輪數見 `skills/about/references/seats.md`。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改可分發的 skill、script、template、prompt、hook 或 `docs/dependencies.json` 必須升版。只用 `python scripts/release.py bump --to X.Y.Z` 在 HEAD 上加最小刻度（0.9.3 → 0.9.31 → 0.9.32），同步三份 version 和五處 description。禁止預設 +1 或手改 manifest。Codex、AGY 依版本辨識快取，未升版不算發布。變更記 git log，不寫進 description。
+修改可分發的 skill、script、template、prompt、hook 或 `docs/dependencies.json` 必須升版。只用 `python scripts/release.py bump --to X.Y.Z` 在 HEAD 上加最小刻度（0.9.3 → 0.9.31 → 0.9.32），同步三份 version 和五處 description。手動 bump 禁止預設 +1 或手改 manifest。走 `release.py land` 的獨立整合分支則依 RELEASE.md 自動配置，勿重複升版。Codex、AGY 依版本辨識快取，未升版不算發布。變更記 git log，不寫進 description。
 
 審查席位怎麼選、怎麼降級、輪數：`skills/about/references/seats.md`（唯一手冊）。
 

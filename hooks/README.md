@@ -3,7 +3,7 @@
 Hook 腳本共用，但事件 manifest 依宿主分開：Claude 與 Codex 由各自 plugin manifest 指向
 `hooks/claude-codex-hooks.json`；AGY 讀 plugin 根目錄的 `hooks.json`（Gemini CLI 宿主已於 2026-12-10 退役）。
 
-source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/AGY 的事件 schema 互撞。AGY 部署走 `scripts/stage_gemini_extension.py`（複製來源並排除本機殘留，步驟見 `RELEASE.md`）。
+source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/AGY 的事件 schema 互撞。AGY 部署走 `scripts/stage_gemini_extension.py`（從已提交的 clone HEAD 建立暫存副本，排除本機殘留與未提交內容，步驟見 `RELEASE.md`）。
 
 ## 現有 hook
 

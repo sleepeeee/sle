@@ -21,7 +21,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 ## 怎麼做
 
 1. **接續或建立 change**
-   - 專案無 `.rsx/` 先 `/sle:init`。從 `.rsx/notes/status.md` 接手。新 Trust 按需查相關待辦與原件，見[筆記交接](../about/references/rsx-exchange.md#trust-筆記交接)。
+   - 專案無 `.rsx/` 先 `/sle:init`。從 `.rsx/notes/status.md` 接手。舊格式先依[筆記預算](../about/references/rsx-exchange.md)跑 `sle_upgrade.py --check-notes <root>`，非零先處理紅牌，禁止寫回。新 Trust 按需查相關待辦與原件，見[筆記交接](../about/references/rsx-exchange.md#trust-筆記交接)。
    - 先讀 explore 出口的共享理解摘要與 AI-PROXY 清單（未解項、風險、授權範圍帶進 proposal；授權沒涵蓋的事不在計畫裡預設放行）。以其定案的目標、status 與 proposal 比對 active changes：只接續目標相符且 `tasks.md` 未完成的 change，不覆寫既有內容；多個候選都相符就依 status、最近交接與 proposal 範圍選，證據仍判不了才 `PAUSE` 列出候選讓使用者決定。
    - 沒有相符者就 `opsx:propose`，固定走官方 CLI 三步：`openspec new change "<name>"` → `openspec status --change "<name>" --json` → 對每個 artifact 跑 `openspec instructions <artifact> --change "<name>" --json`。禁止照舊 change 目錄手刻新目錄或 `.openspec.yaml`；hook 擋下寫入就先跑上述 CLI。
 
