@@ -171,14 +171,15 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
             return m
         # 基準、本機提交或索引中的識別檔可能已從工作樹移除，僅查變動路徑。
         past = set()
-        markers = {(p / "run.json").as_posix() for r in rel for p in Path(r).parents}
+        signals = ("run.json", ".run.lock", "subagent.requested")
+        markers = {(p / name).as_posix() for r in rel for p in Path(r).parents for name in signals}
         for query in (("diff", sha), ("diff", "HEAD"), ("diff",),
                       ("log", "--format=", "-m", "--full-history", f"{sha}..HEAD")):
             changed = names(*query, "--no-renames", "-z", "--name-only", "--diff-filter=MDT",
                             scope=[*rel, *markers])
             if m["error"]:
                 return m
-            past.update((Path(root) / n).parent for n in changed if Path(n).name.lower() == "run.json")
+            past.update((Path(root) / n).parent for n in changed if Path(n).name.lower() in signals)
         dest = out.resolve()
 
         @functools.cache
@@ -187,12 +188,18 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
                 return True
             if folder.is_relative_to(dest) or folder in past:
                 return True
-            marker = folder / "run.json"
+            marker = folder / signals[0]
             inside = any(folder.is_relative_to(p) for p in paths)
             try:
                 info = folder.lstat()
                 if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     return True
+                for name in signals[1:]:
+                    try:
+                        (folder / name).lstat()
+                        return True
+                    except FileNotFoundError:
+                        continue
                 info = marker.lstat()
             except FileNotFoundError:
                 return False
@@ -270,6 +277,8 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
             m["attachments"].append(_attachment(f, data, gh[1], sources))
     if not m["repos"]:
         m["error"] = "讀取範圍內沒有 remote 指向 GitHub 的 git 倉庫，網頁席讀不到任何材料"
+    elif m["missing"] and m["repos"][0]["repo"].lower() == "sleepeeee/sle_speace":
+        m["error"] = "跨庫材料缺件，不能以規格庫代替待審來源庫"
     elif {r["repo"].lower() for r in m["repos"]} == {SLE_REPO, "sleepeeee/sle_speace"}:
         m["repos"].sort(key=lambda r: r["repo"].lower() != SLE_REPO)
     return m
@@ -681,11 +690,22 @@ def self_check_cases(t) -> None:
                     pair = build_material(order, out, False)
                     t("材料：來源庫與規格庫調序仍審來源版本", not pair["error"] and pair["repos"][0]["repo"] == SLE_REPO
                       and pair["repos"][0]["sha"] == base and len(pair["repos"]) == 2)
+            with patch(__name__ + ".github_remote", lambda root: None if Path(root).name == "w" else ("origin", "sleepeeee/sle_speace")):
+                for order in (roots, roots[::-1]):
+                    t("材料：來源庫無法辨識時不以規格庫替代", bool(build_material(order, out, False)["error"]))
+                t("材料：單獨審規格庫仍可用", not build_material(roots[:1], out, False)["error"])
             (old / "nested" / "tracked.md").write_text("PRIVATE-RUN")
             (old / "subagent.md").write_text("PRIVATE-RUN")
             (old / "deleted.md").rename(d / "deleted.md")
             fresh = old.parent / "previous"
             fresh.mkdir()
+            for signal in (".run.lock", "subagent.requested"):
+                orphan = old.parent / ("orphan" + signal)
+                (orphan / "nested").mkdir(parents=True)
+                (orphan / signal).touch()
+                (orphan / "nested/subagent.md").write_text("PRIVATE-ORPHAN")
+                result = build_material([str(orphan / "nested")], out, True)
+                t(f"材料：遺失識別檔仍依 {signal} 排除回程", not result["error"] and not result["attachments"] and bool(result["denied"]))
             (fresh / "run.json").write_bytes((old / "run.json").read_bytes())
             (fresh / "subagent.md").write_text("PRIVATE-RUN")
             normal = old.parent / "ordinary"
