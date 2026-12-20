@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -118,6 +120,14 @@ def denied(path: str) -> bool:
     return any(fnmatch.fnmatch(parts[-1], pat) for pat in DENY) or any(d in parts[:-1] for d in DENY_DIRS)
 
 
+def _seat_identity(data: bytes) -> bool:
+    try:
+        obj = json.loads(data)
+    except (ValueError, RecursionError):
+        return True  # 識別檔損壞，無法確認可送
+    return isinstance(obj, dict) and {"kind", "host", "cwd", "read", "prompt"} <= obj.keys()
+
+
 def _attachment(path: Path, data: bytes, repo: str, sources: list[str]) -> dict:
     return {"name": path.name, "path": str(path), "sha256": hashlib.sha256(data).hexdigest(),
             "bytes": len(data), "repo": repo, "sources": sources}
@@ -159,9 +169,58 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
         untracked = names("ls-files", "-z", "-o", "--exclude-standard")
         if m["error"]:
             return m
-        keep = [n for n in tracked if not denied(n)]
-        m["denied"] += [f"{gh[1]}:{n}" for n in tracked + deleted if denied(n)]
-        deleted = [n for n in deleted if not denied(n)]
+        # 已移除或改寫的識別檔仍可能出現在基準差異裡。
+        past = set()
+        for n in tracked + deleted:
+            if Path(n).name.lower() != "run.json" or denied(n):
+                continue
+            rc, entry = _git(root, "ls-tree", "-l", "-z", sha, "--", n)
+            if not rc and not entry:
+                continue
+            size = entry.partition(b"\t")[0].split()
+            if not rc and len(size) == 4 and size[-1].isdigit() and int(size[-1]) <= BUDGET:
+                rc, data = _git(root, "cat-file", "blob", f"{sha}:{n}")
+                if not rc and not _seat_identity(data):
+                    continue
+            past.add((Path(root) / n).parent)
+        dest = out.resolve()
+
+        @functools.cache
+        def private_dir(folder: Path) -> bool:
+            if folder != Path(root) and private_dir(folder.parent):
+                return True
+            if folder.is_relative_to(dest) or folder in past:
+                return True
+            marker = folder / "run.json"
+            inside = any(folder.is_relative_to(p) for p in paths)
+            if not inside:
+                rc, entry = _git(root, "ls-tree", "-z", sha, "--", marker.relative_to(root).as_posix())
+                if rc or entry:
+                    return True
+            try:
+                info = folder.lstat()
+                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return True
+                info = marker.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+            # --read 只含子目錄時，祖先只查標記存在，不開檔。
+            if (not inside or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or info.st_size > BUDGET):
+                return True
+            try:
+                return _seat_identity(marker.read_bytes())
+            except OSError:
+                return True
+
+        candidates = tracked + deleted + (untracked if include_untracked else [])
+        blocked = {n for n in candidates if denied(n) or private_dir((Path(root) / n).parent)}
+        m["denied"] += [f"{gh[1]}:{n}" for n in sorted(blocked)]
+        keep = [n for n in tracked if n not in blocked]
+        deleted = [n for n in deleted if n not in blocked]
         m["deleted"] += [f"{gh[1]}:{n}" for n in deleted]
         chunks, sources = [], []
         for i in range(0, len(keep), 60):
@@ -183,9 +242,9 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
                     sources.append(name)
             chunks.append(patch.decode("utf-8", "replace"))
         for n in untracked:
-            if denied(n):
-                m["denied"].append(f"{gh[1]}:{n}")
-            elif not include_untracked:
+            if n in blocked:
+                continue
+            if not include_untracked:
                 m["untracked_excluded"].append(f"{gh[1]}:{n}")
             else:
                 fp = Path(root) / n
@@ -219,6 +278,8 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
             m["attachments"].append(_attachment(f, data, gh[1], sources))
     if not m["repos"]:
         m["error"] = "讀取範圍內沒有 remote 指向 GitHub 的 git 倉庫，網頁席讀不到任何材料"
+    elif {r["repo"].lower() for r in m["repos"]} == {SLE_REPO, "sleepeeee/sle_speace"}:
+        m["repos"].sort(key=lambda r: r["repo"].lower() != SLE_REPO)
     return m
 
 
@@ -598,6 +659,11 @@ def self_check_cases(t) -> None:
             private.mkdir(parents=True)
             for f in ("sub/.rsx/run/tracked.md", "sub/b.txt", "outside/o.txt", "sub/key.pem"):
                 (d / "w" / f).write_text("v1\n")
+            old = d / "w" / "sub" / "old"
+            (old / "nested").mkdir(parents=True)
+            (old / "nested" / "tracked.md").write_text("v1")
+            (old / "deleted.md").write_text("v1")
+            (old / "run.json").write_text(json.dumps(dict(kind="review", host="codex", cwd="w", read=["w"], prompt="PRIVATE-RUN")))
             g("add", "."); g("commit", "-q", "-m", "c1"); g("push", "-q", "origin", "HEAD")
             base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(d / "w"), capture_output=True, text=True).stdout.strip()
             (d / "w" / "sub" / "c.txt").write_text("本機未推送提交\n"); g("add", "."); g("commit", "-q", "-m", "c2")
@@ -616,6 +682,39 @@ def self_check_cases(t) -> None:
             t("材料：含未推送提交、未提交修改與（明給範圍的）未追蹤新檔", "c.txt" in body and "v2 已修改" in body and "新計畫檔" in body)
             t("材料：讀取範圍外的髒檔不在附件內", "範圍外的修改" not in body and "o.txt" not in body)
             t("材料：列實際附件來源", sorted(m["attachments"][0]["sources"]) == ["sub/b.txt", "sub/c.txt", "sub/new.txt"])
+            g("clone", "-q", str(d / "bare.git"), str(d / "spec"), cwd=d)
+            with patch(__name__ + ".github_remote", lambda root: ("origin", SLE_REPO if Path(root).name == "w" else "sleepeeee/sle_speace")):
+                roots = [str(d / "spec"), str(d / "w")]
+                for order in (roots, roots[::-1]):
+                    pair = build_material(order, out, False)
+                    t("材料：來源庫與規格庫調序仍審來源版本", not pair["error"] and pair["repos"][0]["repo"] == SLE_REPO
+                      and pair["repos"][0]["sha"] == base and len(pair["repos"]) == 2)
+            (old / "nested" / "tracked.md").write_text("PRIVATE-RUN")
+            (old / "subagent.md").write_text("PRIVATE-RUN")
+            (old / "deleted.md").rename(d / "deleted.md")
+            fresh = old.parent / "previous"
+            fresh.mkdir()
+            (fresh / "run.json").write_bytes((old / "run.json").read_bytes())
+            (fresh / "subagent.md").write_text("PRIVATE-RUN")
+            normal = old.parent / "ordinary"
+            normal.mkdir()
+            (normal / "run.json").write_text('{"kind":"review"}')
+            def check_old(label: str, dest: Path) -> None:
+                result = build_material([str(old.parent)], dest, True)
+                data = Path(result["attachments"][0]["path"]).read_text(encoding="utf-8")
+                t(label, not result["error"] and "sub/old/" not in data and "sub/previous/" not in data
+                  and "sub/ordinary/run.json" in data
+                  and not result["deleted"] and not any("sub/old/" in x for x in result["attachments"][0]["sources"]))
+            check_old("材料：排除舊自訂回程與下層，保留一般 run.json", out)
+            narrow = build_material([str(old / "nested")], out, True)
+            t("材料：只讀舊回程下層也不送", not narrow["attachments"] and bool(narrow["denied"]))
+            (old / "run.json").rename(d / "saved.json")
+            check_old("材料：已刪除回程識別檔時仍排除舊回程", out)
+            narrow = build_material([str(old / "nested")], out, True)
+            t("材料：祖先識別檔已刪除仍不送下層", not narrow["attachments"] and bool(narrow["denied"]))
+            active = build_material([str(old.parent)], old.parent, True)
+            t("材料：當前回程的追蹤檔不送", not active["attachments"] and not active["error"]
+              and any("sub/b.txt" in x for x in active["denied"]))
             real_git = _git
             for op in ("--name-only", "--patch", "ls-files"):
                 with patch(__name__ + "._git", lambda root, *args: (1, b"") if op in args else real_git(root, *args)):

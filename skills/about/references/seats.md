@@ -6,7 +6,7 @@
 
 | 動作 | 何時 |
 |---|---|
-| review（`--kind review`） | plan 定版前；ship 實作完；研究主張被依賴或寫卡前 |
+| review（`--kind review`） | plan 定版前、ship 實作完、研究主張作正式前提或寫入結論卡前 |
 | drift-hunt（`--kind drift`） | plan 與 ship 各一次；研究收尾 |
 | muse（`--kind muse`） | 有競爭方向、卡關、想要異質視角時；只給線索，不放行 |
 | 終驗 | 研究交付前，你自己派**全新 context**的子代理（優先 `verifier`，不得 fork）；不經 seats.py、不用外部席 |
@@ -39,6 +39,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 額度未知照派。政策停用或明示排除的席位不派。確認未送出才換席。送達不明、傳輸中斷或只有部分回覆，回原處核對，勿重送。
 
 ## 網頁材料
+
+工作或讀取範圍內的新回程使用工作目錄的 `.rsx/run/seats/<任務>`。舊路徑只供原任務續接。材料排除可辨識的舊回程樹，授權範圍外的祖先有 `run.json` 時保守略過下層。仍須核實沒有夾帶舊回覆或盲審禁讀資料。SLE 本體與規格庫一起派時以本體為主，其他跨庫任務先列主庫，派前核對可達版本，回程對照 `web-material.json`。
 
 漂移席的本機清單與網頁可查範圍見 [drift-hunt](../../drift-hunt/SKILL.md)。網頁回覆已收件不代表完成本機清單核對。
 
@@ -73,6 +75,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 - 交付時照實寫：派了誰、誰沒派成與原因、同源情形、未解分歧。
 
 ## 研究的三關
+
+正式研究依下表。僅記錄探針、探索卡或開發線索不觸發正式審查，也不取得結論資格。依[研究執行](../../research-run/SKILL.md#探索怎麼用)區分選法與採信，原約較嚴時從其規定。
 
 | 關 | 時點 | 派什麼 |
 |---|---|---|

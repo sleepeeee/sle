@@ -102,9 +102,12 @@ def self_check():
             assert "INVALID_BRIEF" in body, f"{fm['name']} 缺 INVALID_BRIEF"
             for k in ENVELOPE:
                 assert k in body, f"{fm['name']} 缺信封欄 {k}"
-            if fm["name"] == "falsifier":
-                tools = {x.strip() for x in fm.get("tools", "").split(",")}
-                assert tools and not tools & {"Bash", "Edit", "Write"}, tools
+            if fm["name"] in {"falsifier", "lit-scout", "prior-art"}:
+                tools = json.loads(fm["tools"])
+                expected = ["Read", "Glob", "Grep"]
+                if fm["name"] != "falsifier":
+                    expected += ["Bash", "WebSearch", "WebFetch"]
+                assert tools == expected, tools
             if fm["name"] == "knowledge":
                 assert {"Write", "Edit"} <= {x.strip() for x in fm.get("disallowedTools", "").split(",")}, fm
     assert names == {"prior-art", "lit-scout", "falsifier", "knowledge"}, names

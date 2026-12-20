@@ -36,7 +36,7 @@ argument-hint: '[可選：額外要納入的 handoff 檔或 commit 區間]'
 3. **對話用 3 次以上的流程才提 skill**：先查本機 skill 清單與 `ASSETS.md` 有沒有已涵蓋的（有就改列「該 skill 沒被觸發的原因」）。只提案；使用者點頭才走 `skill-creator`。
 4. **先查再寫，預設更新舊卡**：每個候選用「它的關鍵詞」換兩組說法查，才准建新卡——`grep -i <詞> .rsx/notes/INDEX.md`（使用者定案查 `DECISIONS.md`）；專案另有檢索入口再查一次。已涵蓋就更新原卡的證據與日期；新舊衝突看原始來源與日期，能判就回寫，判不了列「待使用者確認」。卡型與門檻照 `/sle:ship` 第 6 步與 explore「知識錨定」；卡的標題與 tags 要含下次有人會用的說法（含實際用過的口語詞）。
 5. **寫入**：
-   - **卡與紀錄**：就地更新 status／handoff，不另造孤兒檔。
+   - **卡與紀錄**：先依[筆記交接](../about/references/rsx-exchange.md#trust-筆記交接)核對共享寫入與歸屬。舊格式先過[筆記預算與覆寫保護](../about/references/rsx-exchange.md#notes-結構與預算)，未過就暫緩相依寫回。只更新自有 status／handoff，不另造孤兒檔。
    - **偏好進記憶**：先讀該專案 `MEMORY.md` 看偏好正本放哪（有些放 `AGENTS.md`，memory 只留指標），也對照全域規則，已涵蓋就不寫。已有就更新該檔，沒有才新增並補索引一行，寫 `Why` 與 `How to apply`。研究內容只進卡，memory 最多一行「見 <卡 ID>」。
    - **README**（已存在且事實變了才改）：只改變動的段落；路徑與指令先用 `ls`／`grep` 驗證，數字回原始報告核對；限制照實寫，不弱化。沒有 README 不自動建，改提議。內部規則不進 README。
    - **規則檔**（`AGENTS.md`／`CLAUDE.md`／`GEMINI.md`、`.claude/rules/`）：**不寫**，列成提案（要加什麼、加在哪、為什麼）。檔頭有 `Generated … DO NOT EDIT` 的，提案指向來源正本。

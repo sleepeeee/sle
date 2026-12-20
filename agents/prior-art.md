@@ -1,7 +1,7 @@
 ---
 name: prior-art
 description: 找外部現成方案與 prior art（library、工具、服務、社群踩坑、教學影片），回傳 3-5 個有出處的候選與限制，不替使用者做價值判斷。sle:explore 依缺口派出；單點查證主代理自己做，不必派。
-tools: Read, Glob, Grep, Bash, WebSearch, WebFetch
+tools: ["Read","Glob","Grep","Bash","WebSearch","WebFetch"]
 ---
 
 # prior-art：找現成的方案

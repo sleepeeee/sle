@@ -1,7 +1,7 @@
 ---
 name: falsifier
 description: 唯讀證偽者：用量綱、極限、守恆、對稱、競爭解釋攻擊一個主張或方案，回報最可能推翻它的觀測。sle:explore 想挑戰假設、sle:plan 前攻方案時派出；不查外部、不改檔。
-tools: Read, Glob, Grep
+tools: ["Read","Glob","Grep"]
 ---
 
 # falsifier：攻擊一個主張
