@@ -158,8 +158,8 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
         for p in paths:
             r_ = os.path.relpath(p, root).replace("\\", "/")
             rel.append("." if r_ == "." else r_)
-        def names(*args: str) -> list[str]:
-            rc, o = _git(root, *args, "--", *rel)
+        def names(*args: str, scope=rel) -> list[str]:
+            rc, o = _git(root, *args, "--", *scope)
             if rc or (o and not o.endswith(b"\0")):
                 m["error"] = f"{gh[1]} git {args[0]} 讀取檔案清單失敗"
                 return []
@@ -169,20 +169,16 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
         untracked = names("ls-files", "-z", "-o", "--exclude-standard")
         if m["error"]:
             return m
-        # 已移除或改寫的識別檔仍可能出現在基準差異裡。
+        # 基準、本機提交或索引中的識別檔可能已從工作樹移除，僅查變動路徑。
         past = set()
-        for n in tracked + deleted:
-            if Path(n).name.lower() != "run.json" or denied(n):
-                continue
-            rc, entry = _git(root, "ls-tree", "-l", "-z", sha, "--", n)
-            if not rc and not entry:
-                continue
-            size = entry.partition(b"\t")[0].split()
-            if not rc and len(size) == 4 and size[-1].isdigit() and int(size[-1]) <= BUDGET:
-                rc, data = _git(root, "cat-file", "blob", f"{sha}:{n}")
-                if not rc and not _seat_identity(data):
-                    continue
-            past.add((Path(root) / n).parent)
+        markers = {(p / "run.json").as_posix() for r in rel for p in Path(r).parents}
+        for query in (("diff", sha), ("diff", "HEAD"), ("diff",),
+                      ("log", "--format=", "-m", "--full-history", f"{sha}..HEAD")):
+            changed = names(*query, "--no-renames", "-z", "--name-only", "--diff-filter=MDT",
+                            scope=[*rel, *markers])
+            if m["error"]:
+                return m
+            past.update((Path(root) / n).parent for n in changed if Path(n).name.lower() == "run.json")
         dest = out.resolve()
 
         @functools.cache
@@ -193,10 +189,6 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
                 return True
             marker = folder / "run.json"
             inside = any(folder.is_relative_to(p) for p in paths)
-            if not inside:
-                rc, entry = _git(root, "ls-tree", "-z", sha, "--", marker.relative_to(root).as_posix())
-                if rc or entry:
-                    return True
             try:
                 info = folder.lstat()
                 if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -216,7 +208,7 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
             except OSError:
                 return True
 
-        candidates = tracked + deleted + (untracked if include_untracked else [])
+        candidates = tracked + deleted + untracked
         blocked = {n for n in candidates if denied(n) or private_dir((Path(root) / n).parent)}
         m["denied"] += [f"{gh[1]}:{n}" for n in sorted(blocked)]
         keep = [n for n in tracked if n not in blocked]
@@ -712,7 +704,25 @@ def self_check_cases(t) -> None:
             check_old("材料：已刪除回程識別檔時仍排除舊回程", out)
             narrow = build_material([str(old / "nested")], out, True)
             t("材料：祖先識別檔已刪除仍不送下層", not narrow["attachments"] and bool(narrow["denied"]))
+            for layer in ("intermediate", "HEAD", "index"):
+                local = old.parent / layer
+                (local / "nested").mkdir(parents=True)
+                (local / "run.json").write_bytes((d / "saved.json").read_bytes())
+                (local / "nested/subagent.md").write_text("PRIVATE-LOCAL")
+                g("add", f"sub/{layer}")
+                if layer != "index":
+                    g("commit", "-q", "-m", "local receipt")
+                (local / "run.json").rename(d / f"{layer}.json")
+                if layer == "intermediate":
+                    g("commit", "-q", "-m", "remove marker", "--", f"sub/{layer}/run.json")
+                for scope in (local, local / "nested"):
+                    result = build_material([str(scope)], out, True)
+                    t(f"材料：僅 {layer} 留有識別檔時排除 {scope.name} 回覆",
+                      not result["error"] and not result["attachments"]
+                      and any(x.endswith("/nested/subagent.md") for x in result["denied"]))
             active = build_material([str(old.parent)], old.parent, True)
+            private_only = build_material([str(fresh)], out, False)
+            t("材料：不附新檔也先辨識敏感回程", bool(private_only["denied"]) and not private_only["untracked_excluded"])
             t("材料：當前回程的追蹤檔不送", not active["attachments"] and not active["error"]
               and any("sub/b.txt" in x for x in active["denied"]))
             real_git = _git
