@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -113,7 +115,17 @@ def sle_pin() -> tuple[str | None, str | None, str]:
 
 def denied(path: str) -> bool:
     parts = path.replace("\\", "/").lower().split("/")
+    if "/.rsx/run/" in "/" + "/".join(parts) + "/":
+        return True
     return any(fnmatch.fnmatch(parts[-1], pat) for pat in DENY) or any(d in parts[:-1] for d in DENY_DIRS)
+
+
+def _seat_identity(data: bytes) -> bool:
+    try:
+        obj = json.loads(data)
+    except (ValueError, RecursionError):
+        return True  # 識別檔損壞，無法確認可送
+    return isinstance(obj, dict) and {"kind", "host", "cwd", "read", "prompt"} <= obj.keys()
 
 
 def _attachment(path: Path, data: bytes, repo: str, sources: list[str]) -> dict:
@@ -125,9 +137,11 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
     """讀取範圍 → 每個 GitHub 倉庫的固定 SHA 與差異附件。error 非空＝工具前置失敗（不換家）。"""
     m = {"repos": [], "attachments": [], "missing": [], "denied": [], "untracked_excluded": [], "deleted": [], "error": ""}
     by_root: dict[str, list[str]] = {}
+    missing_repo = False
     for r in read:
         rc, top = _git(r, "rev-parse", "--show-toplevel")
         if rc != 0 or not _txt(top):
+            missing_repo = True
             m["missing"].append(f"{r}（讀不到 git 倉庫）")
             continue
         by_root.setdefault(_txt(top), []).append(str(Path(r).resolve()))
@@ -135,6 +149,7 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
     for root, paths in by_root.items():
         gh = github_remote(root)
         if not gh:
+            missing_repo = True
             m["missing"].append(f"{root}（無可用 GitHub remote）")
             continue
         sha, why = pinned_sha(root, gh[0])
@@ -146,8 +161,8 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
         for p in paths:
             r_ = os.path.relpath(p, root).replace("\\", "/")
             rel.append("." if r_ == "." else r_)
-        def names(*args: str) -> list[str]:
-            rc, o = _git(root, *args, "--", *rel)
+        def names(*args: str, scope=rel) -> list[str]:
+            rc, o = _git(root, *args, "--", *scope)
             if rc or (o and not o.endswith(b"\0")):
                 m["error"] = f"{gh[1]} git {args[0]} 讀取檔案清單失敗"
                 return []
@@ -157,9 +172,86 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
         untracked = names("ls-files", "-z", "-o", "--exclude-standard")
         if m["error"]:
             return m
-        keep = [n for n in tracked if not denied(n)]
-        m["denied"] += [f"{gh[1]}:{n}" for n in tracked + deleted if denied(n)]
-        deleted = [n for n in deleted if not denied(n)]
+        # 舊標記可能只剩在本機提交或索引。範圍外只看路徑，範圍內區分同名設定。
+        past = set()
+        signals = ("run.json", ".run.lock", "subagent.requested")
+        markers = {(p / name).as_posix() for r in rel for p in Path(r).parents for name in signals}
+        def remember(n: str, mode: str, oid: str) -> None:
+            path = Path(root) / n
+            if path.name.lower() not in signals or path.parent in past:
+                return
+            if (path.name.lower() == "run.json" and not denied(n)
+                    and any(path.is_relative_to(p) for p in paths)
+                    and mode in ("100644", "100755") and re.fullmatch(r"[a-f0-9]{40}", oid)):
+                rc, size = _git(root, "cat-file", "-s", oid)
+                if not rc and size.strip().isdigit() and int(size) <= BUDGET:
+                    rc, data = _git(root, "cat-file", "blob", oid)
+                    if not rc and not _seat_identity(data):
+                        return
+            past.add(path.parent)
+
+        # skip-worktree 可隱藏刪除。直接核對索引，再往回查已替換或移除的版本。
+        scope = [*rel, *markers]
+        for entry in names("ls-files", "--stage", "-z", scope=scope):
+            meta, sep, n = entry.partition("\t")
+            fields = meta.split()
+            if not sep or len(fields) != 3:
+                m["error"] = "無法核對索引清單"
+                return m
+            remember(n, fields[0], fields[1])
+        for query in (("diff", "--cached", "HEAD"),
+                      ("log", "--format=", "-m", "--full-history", f"{sha}..HEAD")):
+            changed = names(*query, "--no-renames", "-z", "--raw", "--no-abbrev", "--diff-filter=MDT",
+                            scope=scope)
+            if m["error"] or len(changed) % 2:
+                m["error"] = m["error"] or "無法核對舊回程變動清單"
+                return m
+            for header, n in zip(changed[::2], changed[1::2]):
+                fields = header.split()
+                if len(fields) != 5 or not header.startswith(":"):
+                    m["error"] = "無法核對舊回程版本"
+                    return m
+                remember(n, fields[0][1:], fields[2])
+        dest = out.resolve()
+
+        @functools.cache
+        def private_dir(folder: Path) -> bool:
+            if folder != Path(root) and private_dir(folder.parent):
+                return True
+            if folder.is_relative_to(dest) or folder in past:
+                return True
+            marker = folder / signals[0]
+            inside = any(folder.is_relative_to(p) for p in paths)
+            try:
+                info = folder.lstat()
+                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return True
+                for name in signals[1:]:
+                    try:
+                        (folder / name).lstat()
+                        return True
+                    except FileNotFoundError:
+                        continue
+                info = marker.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+            # --read 只含子目錄時，祖先只查標記存在，不開檔。
+            if (not inside or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or info.st_size > BUDGET):
+                return True
+            try:
+                return _seat_identity(marker.read_bytes())
+            except OSError:
+                return True
+
+        candidates = tracked + deleted + untracked
+        blocked = {n for n in candidates if denied(n) or private_dir((Path(root) / n).parent)}
+        m["denied"] += [f"{gh[1]}:{n}" for n in sorted(blocked)]
+        keep = [n for n in tracked if n not in blocked]
+        deleted = [n for n in deleted if n not in blocked]
         m["deleted"] += [f"{gh[1]}:{n}" for n in deleted]
         chunks, sources = [], []
         for i in range(0, len(keep), 60):
@@ -181,9 +273,9 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
                     sources.append(name)
             chunks.append(patch.decode("utf-8", "replace"))
         for n in untracked:
-            if denied(n):
-                m["denied"].append(f"{gh[1]}:{n}")
-            elif not include_untracked:
+            if n in blocked:
+                continue
+            if not include_untracked:
                 m["untracked_excluded"].append(f"{gh[1]}:{n}")
             else:
                 fp = Path(root) / n
@@ -215,8 +307,14 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
             data = "".join(chunks).encode("utf-8")
             f.write_bytes(data)
             m["attachments"].append(_attachment(f, data, gh[1], sources))
-    if not m["repos"]:
+    repos = {r["repo"].lower() for r in m["repos"]}
+    spec_repo = "sleepeeee/sle_speace"
+    if not repos:
         m["error"] = "讀取範圍內沒有 remote 指向 GitHub 的 git 倉庫，網頁席讀不到任何材料"
+    elif missing_repo and spec_repo in repos and SLE_REPO not in repos:
+        m["error"] = "跨庫材料缺件，不能以規格庫代替待審來源庫"
+    elif repos == {SLE_REPO, spec_repo}:
+        m["repos"].sort(key=lambda r: r["repo"].lower() != SLE_REPO)
     return m
 
 
@@ -321,6 +419,8 @@ def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -
     # 網頁席看不到本機路徑：給不含「審查範圍」目錄清單的題目；Gemini 另把「只看附件」放在開頭
     ctxp = Path(a.out_dir) / f"{seat}.context.md"
     text = a.prompt_text
+    if a.kind == "drift":
+        text = "網頁席只核對可取得的材料。本機漂移清單未隨附，請標 incomplete-verification 並列未查範圍。\n" + text
     ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
     ctx = str(ctxp)
     cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
@@ -377,6 +477,9 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
     if getattr(a, "resume", False) or not seats:
         return status
     m = build_material(a.read, out, a.include_untracked)
+    if a.kind == "drift":
+        notes.append("網頁席未附本機漂移清單，僅作部分核對，請由可讀清單的本機席補查。")
+        m["local_inventory_included"] = False
     tracked_empty = not m["attachments"]
     if not m["error"] and tracked_empty and m["untracked_excluded"]:
         m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
@@ -587,23 +690,111 @@ def self_check_cases(t) -> None:
             for k, v in (("user.email", "t@t"), ("user.name", "t")):
                 g("config", k, v)
             (d / "w" / "sub").mkdir(); (d / "w" / "outside").mkdir()
-            for f in ("sub/b.txt", "outside/o.txt", "sub/key.pem"):
+            private = d / "w" / "sub" / ".rsx" / "run"
+            private.mkdir(parents=True)
+            ordinary = d / "w" / "outside" / "run.json"
+            ordinary.write_text('{"kind":"job"}')
+            for f in ("sub/.rsx/run/tracked.md", "sub/b.txt", "outside/o.txt", "sub/key.pem"):
                 (d / "w" / f).write_text("v1\n")
+            old = d / "w" / "sub" / "old"
+            (old / "nested").mkdir(parents=True)
+            (old / "nested" / "tracked.md").write_text("v1")
+            (old / "deleted.md").write_text("v1")
+            (old / "run.json").write_text(json.dumps(dict(kind="review", host="codex", cwd="w", read=["w"], prompt="PRIVATE-RUN")))
             g("add", "."); g("commit", "-q", "-m", "c1"); g("push", "-q", "origin", "HEAD")
             base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(d / "w"), capture_output=True, text=True).stdout.strip()
             (d / "w" / "sub" / "c.txt").write_text("本機未推送提交\n"); g("add", "."); g("commit", "-q", "-m", "c2")
             (d / "w" / "sub" / "b.txt").write_text("v2 已修改\n")
             (d / "w" / "sub" / "key.pem").write_text("SECRET\n")
             (d / "w" / "outside" / "o.txt").write_text("範圍外的修改\n")
+            ordinary.write_text('{"kind":"updated"}')
             (d / "w" / "sub" / "new.txt").write_text("新計畫檔\n")
             (d / "w" / "sub" / ".env").write_text("TOKEN=1\n")
+            for name in ("tracked.md", "new.md"):
+                (private / name).write_text("PRIVATE-RUN\n")
             out = d / "o"; out.mkdir()
             m = build_material([str(d / "w" / "sub")], out, True)
             body = Path(m["attachments"][0]["path"]).read_text(encoding="utf-8") if m["attachments"] else ""
+            t("材料：排除已追蹤與未追蹤回程", "PRIVATE-RUN" not in body and sum(".rsx/run/" in x for x in m["denied"]) == 2)
             t("材料：固定 SHA＝已推送祖先", bool(m["repos"]) and m["repos"][0]["sha"] == base and not m["error"])
             t("材料：含未推送提交、未提交修改與（明給範圍的）未追蹤新檔", "c.txt" in body and "v2 已修改" in body and "新計畫檔" in body)
             t("材料：讀取範圍外的髒檔不在附件內", "範圍外的修改" not in body and "o.txt" not in body)
             t("材料：列實際附件來源", sorted(m["attachments"][0]["sources"]) == ["sub/b.txt", "sub/c.txt", "sub/new.txt"])
+            g("clone", "-q", str(d / "bare.git"), str(d / "spec"), cwd=d)
+            normal_change = build_material([str(ordinary.parent)], out, False)
+            t("材料：一般任務設定修改仍附同目錄差異", not normal_change["error"]
+              and any("outside/o.txt" in a["sources"] and "outside/run.json" in a["sources"] for a in normal_change["attachments"]))
+            (d / "spec" / "sub" / "b.txt").write_bytes(b"\0binary")
+            with patch(__name__ + ".github_remote", lambda root: ("origin", SLE_REPO if Path(root).name == "w" else "sleepeeee/sle_speace")):
+                roots = [str(d / "spec"), str(d / "w")]
+                for order in (roots, roots[::-1]):
+                    pair = build_material(order, out, False)
+                    t("材料：二進位缺件與雙庫調序不影響主庫", pair["missing"] and not pair["error"] and pair["repos"][0]["repo"] == SLE_REPO
+                      and pair["repos"][0]["sha"] == base and len(pair["repos"]) == 2)
+            with patch(__name__ + ".github_remote", lambda root: None if Path(root).name == "w" else ("origin", "sleepeeee/sle_speace")):
+                for order in (roots, roots[::-1]):
+                    t("材料：來源庫無法辨識時不以規格庫替代", bool(build_material(order, out, False)["error"]))
+                t("材料：單獨審規格庫仍可用", not build_material(roots[:1], out, False)["error"])
+            with patch(__name__ + ".github_remote", lambda root: ("origin", "other/project" if Path(root).name == "w" else "sleepeeee/sle_speace")):
+                for order in (roots, roots[::-1]):
+                    t("材料：第三庫不能掩蓋來源缺失", bool(build_material([*order, str(d / "missing")], out, False)["error"]))
+            (old / "nested" / "tracked.md").write_text("PRIVATE-RUN")
+            (old / "subagent.md").write_text("PRIVATE-RUN")
+            (old / "deleted.md").rename(d / "deleted.md")
+            fresh = old.parent / "previous"
+            fresh.mkdir()
+            for signal in (".run.lock", "subagent.requested"):
+                orphan = old.parent / ("orphan" + signal)
+                (orphan / "nested").mkdir(parents=True)
+                (orphan / signal).touch()
+                (orphan / "nested/subagent.md").write_text("PRIVATE-ORPHAN")
+                result = build_material([str(orphan / "nested")], out, True)
+                t(f"材料：遺失識別檔仍依 {signal} 排除回程", not result["error"] and not result["attachments"] and bool(result["denied"]))
+            (fresh / "run.json").write_bytes((old / "run.json").read_bytes())
+            (fresh / "subagent.md").write_text("PRIVATE-RUN")
+            normal = old.parent / "ordinary"
+            normal.mkdir()
+            (normal / "run.json").write_text('{"kind":"review"}')
+            def check_old(label: str, dest: Path) -> None:
+                result = build_material([str(old.parent)], dest, True)
+                data = Path(result["attachments"][0]["path"]).read_text(encoding="utf-8")
+                t(label, not result["error"] and "sub/old/" not in data and "sub/previous/" not in data
+                  and "sub/ordinary/run.json" in data
+                  and not result["deleted"] and not any("sub/old/" in x for x in result["attachments"][0]["sources"]))
+            check_old("材料：排除舊自訂回程與下層，保留一般 run.json", out)
+            narrow = build_material([str(old / "nested")], out, True)
+            t("材料：只讀舊回程下層也不送", not narrow["attachments"] and bool(narrow["denied"]))
+            (old / "run.json").rename(d / "saved.json")
+            check_old("材料：已刪除回程識別檔時仍排除舊回程", out)
+            narrow = build_material([str(old / "nested")], out, True)
+            t("材料：祖先識別檔已刪除仍不送下層", not narrow["attachments"] and bool(narrow["denied"]))
+            g("update-index", "--skip-worktree", "sub/old/run.json")
+            for scope in (old, old / "nested"):
+                sparse = build_material([str(scope)], out, True)
+                t(f"材料：稀疏工作樹仍隔離 {scope.name} 回覆",
+                  not sparse["error"] and not sparse["attachments"] and bool(sparse["denied"]))
+            g("update-index", "--no-skip-worktree", "sub/old/run.json")
+            for layer in ("intermediate", "HEAD", "index"):
+                local = old.parent / layer
+                (local / "nested").mkdir(parents=True)
+                (local / "run.json").write_bytes((d / "saved.json").read_bytes())
+                (local / "nested/subagent.md").write_text("PRIVATE-LOCAL")
+                g("add", f"sub/{layer}")
+                if layer != "index":
+                    g("commit", "-q", "-m", "local receipt")
+                (local / "run.json").rename(d / f"{layer}.json")
+                if layer == "intermediate":
+                    g("commit", "-q", "-m", "remove marker", "--", f"sub/{layer}/run.json")
+                for scope in (local, local / "nested"):
+                    result = build_material([str(scope)], out, True)
+                    t(f"材料：僅 {layer} 留有識別檔時排除 {scope.name} 回覆",
+                      not result["error"] and not result["attachments"]
+                      and any(x.endswith("/nested/subagent.md") for x in result["denied"]))
+            active = build_material([str(old.parent)], old.parent, True)
+            private_only = build_material([str(fresh)], out, False)
+            t("材料：不附新檔也先辨識敏感回程", bool(private_only["denied"]) and not private_only["untracked_excluded"])
+            t("材料：當前回程的追蹤檔不送", not active["attachments"] and not active["error"]
+              and any("sub/b.txt" in x for x in active["denied"]))
             real_git = _git
             for op in ("--name-only", "--patch", "ls-files"):
                 with patch(__name__ + "._git", lambda root, *args: (1, b"") if op in args else real_git(root, *args)):
@@ -668,11 +859,11 @@ def self_check_cases(t) -> None:
         DONE = {"out": {"outcome": "COMPLETE", "report": "@report"}}
         NOTSENT = {"rc": 3, "out": {"outcome": "UNAVAILABLE"}, "state": {"send_state": "not_sent", "send_uncertain": False}}
 
-        def scenario(name, sc, polx=None, mutate=None, resume=False):
+        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review"):
             out = d / name; out.mkdir()
             calls = d / f"{name}.calls"; calls.write_text("")
             os.environ["FAKE_SCENARIO"] = json.dumps(sc); os.environ["FAKE_CALLS"] = str(calls)
-            a = argparse.Namespace(kind="review", cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume)
+            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume)
             if mutate:
                 mutate(out)
             notes: list[str] = []
@@ -685,6 +876,9 @@ def self_check_cases(t) -> None:
             t("網頁：清單記錄倉庫、版本、附件與來源", record["repos"][0]["sha"] == "b" * 40
               and record["sle"]["sha"] == "c" * 40 and record["attachments"][0]["sources"] == ["a.py"]
               and record["attachments"][0]["sha256"] == hashlib.sha256(att.read_bytes()).hexdigest())
+            _, drift, _, notes = scenario("local-inventory", {"gemini_web": {"dispatch": SENT, "collect": DONE}}, kind="drift")
+            t("漂移網頁席標明本機清單未附", "incomplete-verification" in (drift / "gemini_web.context.md").read_text(encoding="utf-8")
+              and any("本機席補查" in note for note in notes) and not json.loads((drift / "web-material.json").read_text())["local_inventory_included"])
             att.write_bytes(b"DIFF")
             blocked, _, sent, _ = scenario("tamper", {})
             t("網頁：同長度竄改也擋下，不派任一席", blocked == {"gemini_web": "error"} and not sent)

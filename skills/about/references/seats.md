@@ -6,7 +6,7 @@
 
 | 動作 | 何時 |
 |---|---|
-| review（`--kind review`） | plan 定版前；ship 實作完；研究主張被依賴或寫卡前 |
+| review（`--kind review`） | plan 定版前、ship 實作完、研究主張作正式前提或寫入結論卡前 |
 | drift-hunt（`--kind drift`） | plan 與 ship 各一次；研究收尾 |
 | muse（`--kind muse`） | 有競爭方向、卡關、想要異質視角時；只給線索，不放行 |
 | 終驗 | 研究交付前，你自己派**全新 context**的子代理（優先 `verifier`，不得 fork）；不經 seats.py、不用外部席 |
@@ -40,6 +40,10 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 
 ## 網頁材料
 
+工作或讀取範圍內的新回程使用工作目錄的 `.rsx/run/seats/<任務>`。舊路徑只供原任務續接。材料排除可辨識的舊回程樹，授權範圍外的祖先有 `run.json` 時保守略過下層。仍須核實沒有夾帶舊回覆或盲審禁讀資料。SLE 本體與規格庫一起派時以本體為主，其他跨庫任務先列主庫，派前核對可達版本，回程對照 `web-material.json`。
+
+漂移席的本機清單與網頁可查範圍見 [drift-hunt](../../drift-hunt/SKILL.md)。網頁回覆已收件不代表完成本機清單核對。
+
 全域 `consent.web_transfer=allow` 且任務許可時，額外嘗試一席。Gemini 優先，確認未送出才換 GPT。沒有網頁席仍繼續。專案政策不能自行開啟外送。
 
 - 工具取各 GitHub 倉庫已推送的最近祖先 SHA 和範圍內差異，不推送。明給 `--read` 時預設附未追蹤檔，否則預設排除。可用 `--exclude-untracked` 或 `--include-untracked` 調整。敏感檔名及未追蹤的跨界連結、硬連結會略過。檔名過濾無法保證內容適合外送。
@@ -71,6 +75,8 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 - 交付時照實寫：派了誰、誰沒派成與原因、同源情形、未解分歧。
 
 ## 研究的三關
+
+正式研究依下表。僅記錄探針、探索卡或開發線索不觸發正式審查，也不取得結論資格。依[研究執行](../../research-run/SKILL.md#探索怎麼用)區分選法與採信，原約較嚴時從其規定。
 
 | 關 | 時點 | 派什麼 |
 |---|---|---|

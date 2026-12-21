@@ -1445,10 +1445,11 @@ def _is_gemini_read_tool(tool_name: object) -> bool:
 
 # 2026-11-02 user 決定不做讀取隔離：席位可讀任何路徑（allow 是 `read_file(*)`）。原因是 agy 對
 # 「不在 allow 內」的讀取會想問使用者、headless 無人可答而自動拒，整輪作廢零輸出（exit 3）。
-# 只留 `.rsx/run/council|tmp` 的明確 deny——那裡放考題暫存與派發旁證（log／trace），讀到會破壞審查獨立性；
+# 只留 `.rsx/run/council|seats|tmp` 的明確 deny——那裡放考題暫存與派發旁證（log／trace），讀到會破壞審查獨立性；
 # 明確 deny 是可存活的工具錯誤，council 仍會判 turn_failed fail closed。
 _GEMINI_DENY_SUBDIRS = (
     ".rsx/run/council",
+    ".rsx/run/seats",
     ".rsx/run/tmp",
 )
 

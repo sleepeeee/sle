@@ -347,7 +347,19 @@ def cmd_run(a) -> int:
     if not prompt.strip():
         print("題目是空的，請補上要審的對象及問題。"); return 2
     from web_seat_core import file_lock
-    out = Path(a.out).resolve() if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}-{os.getpid()}"
+    out = (Path(a.out) if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}-{os.getpid()}").resolve()
+    council = Path(a.cwd) / ".rsx" / "run" / "council"
+    for path in (Path(a.cwd), out, council, council / "web", council / "traces"):
+        base = path.resolve()
+        for root in (base, *base.parents):
+            if (root / ".git").exists() and (root / "scripts/seats.py").is_file() and (root / ".claude-plugin/plugin.json").is_file() and (root / "RELEASE.md").is_file():
+                print("工作或回程目錄位於 SLE 來源庫，請依其 AGENTS.md 指定規格庫 --cwd，來源庫只用 --read。")
+                return 2
+    if not (out / "run.json").is_file():
+        protected = Path(a.cwd) / ".rsx" / "run" / "seats"
+        if protected not in out.parents and (not a.out or any(out.is_relative_to(p) for p in [a.cwd, *a.read])):
+            print("工作或讀取範圍內的新回程須位於 --cwd 的 .rsx/run/seats/ 下，舊任務請在原目錄續接。")
+            return 2
     out.mkdir(parents=True, exist_ok=True)
     with file_lock(out / ".run.lock", RuntimeError) as acquired:
         if not acquired:
@@ -652,11 +664,32 @@ def self_check() -> int:
         t("沒有身分檔卻有舊回程→拒絕", rc == 2)
         from unittest.mock import patch
         from web_seat_core import file_lock
+        src = Path(d, "source")
+        for marker in (".git", "scripts/seats.py", ".claude-plugin/plugin.json", "RELEASE.md"):
+            (src / marker).parent.mkdir(exist_ok=True, parents=True)
+            (src / marker).touch()
+        for cwd, output in ((src, None), (d, str(src / ".rsx/out"))):
+            guarded = argparse.Namespace(**{**vars(ns), "cwd": str(cwd), "out": output})
+            with contextlib.redirect_stdout(buf):
+                t_rc = cmd_run(guarded)
+            t("來源庫錯置在建立回程前拒絕", t_rc == 2 and not (src / ".rsx").exists())
+        repo = Path(d, "project")
+        (repo / ".git").mkdir(parents=True)
+        unsafe = repo / "old"
+        request = argparse.Namespace(**{**vars(ns), "cwd": str(repo), "out": str(unsafe)})
+        with contextlib.redirect_stdout(buf), patch(__name__ + "._dispatch", return_value=0) as dispatch:
+            t("庫內新回程拒絕一般路徑", cmd_run(request) == 2 and not unsafe.exists())
+            unsafe.mkdir()
+            (unsafe / "run.json").write_text("{}")
+            t("舊回程仍交原身分核對", cmd_run(request) == 0 and dispatch.called)
+            request.out = str(repo / ".rsx/run/seats/new")
+            t("庫內受保護回程可用", cmd_run(request) == 0 and dispatch.call_count == 2)
+        receipts = Path(d) / ".rsx/run/seats"
         def check_run(name, *opts):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = main(["run", "--kind", "review", "--host", "claude", "--cwd", d, "--prompt", str(pf),
-                           "--out", str(Path(d) / name), *opts])
+                           "--out", str(receipts / name), *opts])
             return rc, buf.getvalue()
 
         def fail(seat, args, out):
@@ -675,7 +708,7 @@ def self_check() -> int:
             t("雙啟動失敗只補一次", [c.args[0] for c in launch.call_args_list] == ["codex", "gemini", "cc-sh"])
             launch.reset_mock()
             check_run("restricted", "--only", "codex", "--no-web")
-            folder = Path(d) / "restricted"
+            folder = receipts / "restricted"
             (folder / "subagent.md").write_text("ok")
             codex.reset_mock(); agy.reset_mock()
             rc, msg = check_run("restricted")
@@ -688,7 +721,7 @@ def self_check() -> int:
             old = folder / "run.json"
             old.write_text(json.dumps({k:v for k,v in json.loads(old.read_text(encoding="utf-8")).items() if k != "route"}))
             t("舊目錄只收件", "只收件" in check_run("restricted")[1] and launch.call_count == 1 and not web.called)
-            (Path(d) / "stale").mkdir(); (Path(d) / "stale/codex.exit").write_text("0")
+            (receipts / "stale").mkdir(); (receipts / "stale/codex.exit").write_text("0")
             t("遺留結束碼拒絕接錯", check_run("stale")[0] == 2)
             (folder / "gemini.md").write_text("partial")
             st = _settle("gemini", 3, folder)

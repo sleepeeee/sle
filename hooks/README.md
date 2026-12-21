@@ -3,7 +3,7 @@
 Hook 腳本共用，但事件 manifest 依宿主分開：Claude 與 Codex 由各自 plugin manifest 指向
 `hooks/claude-codex-hooks.json`；AGY 讀 plugin 根目錄的 `hooks.json`（Gemini CLI 宿主已於 2026-12-10 退役）。
 
-source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/AGY 的事件 schema 互撞。AGY 部署走 `scripts/stage_gemini_extension.py`（複製來源並排除本機殘留，步驟見 `RELEASE.md`）。
+source 的 `hooks/hooks.json` 刻意保持 `{"hooks":{}}`，避免 Claude/Codex/AGY 的事件 schema 互撞。AGY 部署走 `scripts/stage_gemini_extension.py`（從已提交的 clone HEAD 建立暫存副本，排除本機殘留與未提交內容，步驟見 `RELEASE.md`）。
 
 ## 現有 hook
 
@@ -37,6 +37,7 @@ directory-source plugin 靠 version 變化才更新 cache，漏一份該宿主�
 ## 驗證 hook 真的有載入
 
 ```bash
+# 先確認已手動掛載 post_tool_use_index.py，預設未啟用。
 # PostToolUse auto-index：用 Claude/Codex 的 Write 或 Edit 工具（不是 shell echo/redirect——
 # hook matcher 只認 Write/Edit/MultiEdit 這三個工具事件，echo 不會觸發）在 sle 專案寫一張知識卡，
 # 例如請 AI「在 .rsx/knowledge/REF-test.md 寫一行測試文字」，稍等幾秒（背景執行）後檢查：

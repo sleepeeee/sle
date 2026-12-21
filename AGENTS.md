@@ -15,13 +15,13 @@
 - `--cwd` **一律指 `C:/sle_speace`**，絕不指 `C:/sle`。回程與暫存落點綁定 `--cwd`，指到本體就會生出 `C:/sle/.rsx/run/`。
 - 這不只是弄髒目錄：審查席拿到的 `git diff HEAD` 也在 `--cwd` 底下跑，指錯 repo 等於整輪審查看的是錯的變更、結論不可信。
 - 要讓審查席讀到本體的源碼，用 `--read C:/sle` 加 prompt 內列**絕對路徑**，不要為此改 `--cwd`。
-- 這條是本 repo 最常踩的坑，沒有程式守門，只能靠呼叫前自己確認。
+- `seats.py run` 會拒絕將工作或回程目錄指入本體。派席前仍要核對差異確實取自來源庫。`--live-arm` 沒有這項保護，同樣須明指定規格庫。
 
 ## 唯一工作流程與改動邊界
 
 本專案唯一研發流程是 SLE：`/sle:explore` → `/sle:plan` → `/sle:ship`；`/sle:review` 是阻擋式審查，`/sle:drift-hunt` 僅提供連帶影響資訊，`/sle:muse` 不放行變更。自主執行是各階段原生能力（autonomy 模式），沒有另外的託管技能；歸檔只在驗收與放行閘門過後。審查輪數見 `skills/about/references/seats.md`。不要在 source repo 直接啟動目標專案的治理流程，也不要提供底層替代命令。
 
-修改可分發的 skill、script、template、prompt、hook 或 `docs/dependencies.json` 必須升版。只用 `python scripts/release.py bump --to X.Y.Z` 在 HEAD 上加最小刻度（0.9.3 → 0.9.31 → 0.9.32），同步三份 version 和五處 description。禁止預設 +1 或手改 manifest。Codex、AGY 依版本辨識快取，未升版不算發布。變更記 git log，不寫進 description。
+修改可分發的 skill、script、template、prompt、hook 或 `docs/dependencies.json` 必須升版。只用 `python scripts/release.py bump --to X.Y.Z` 在 HEAD 上加最小刻度（0.9.3 → 0.9.31 → 0.9.32），同步三份 version 和五處 description。手動 bump 禁止預設 +1 或手改 manifest。走 `release.py land` 的獨立整合分支則依 RELEASE.md 自動配置，勿重複升版。Codex、AGY 依版本辨識快取，未升版不算發布。變更記 git log，不寫進 description。
 
 審查席位怎麼選、怎麼降級、輪數：`skills/about/references/seats.md`（唯一手冊）。
 

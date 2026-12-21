@@ -13,13 +13,13 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 import release as R
+from stage_gemini_extension import excluded, stage
 
 # shortcut: 狀態檔讀改寫無鎖（並行 verify 可能互蓋，原子 replace 只保證不留半截檔）；真的並行用時加 msvcrt/fcntl 鎖。
 # 放 git common dir：所有 worktree 共用一份（不受 .gitignore／清理 worktree 影響），不進版控
@@ -46,7 +46,7 @@ SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示；council-route 的證據來自 `python scripts/seats.py --live-arm --cwd C:/sle_speace`
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|scripts/(web_seat[^/]*|chatgpt_seat|gemini_web_seat)\.py|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(scripts/sle_policy(?:\.py|_defaults\.json)$|agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|scripts/(web_seat[^/]*|chatgpt_seat|gemini_web_seat)\.py|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
@@ -87,6 +87,8 @@ def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None,
     if err:
         raise RuntimeError(f"{err}；讀不出來源清單就不做 L1 判定")
     out = [n for n in names if R.DIST_RE.match(n) or n in TOP_FILES]
+    if host == "agy":
+        out = [n for n in out if not any(excluded(part) for part in Path(n).parts)]
     if host in ("claude", "codex"):
         try:
             source_version = R.read_json(R.VERSIONED[0], cwd, rev)["version"]
@@ -94,7 +96,7 @@ def source_files(cwd: Path, rev: str = "HEAD", install_root: Path | None = None,
             raise RuntimeError(f"讀取來源版號失敗，無法判定 Codex catalog 是否為必要檔：{e}") from e
         if R.CODEX_MARKETPLACE in names or R.vtuple(source_version) >= R.vtuple("0.9.33"):
             out.append(R.CODEX_MARKETPLACE)
-    if install_root is not None and MCP_FILE in names and (install_root / MCP_FILE).is_file():
+    if install_root is not None and MCP_FILE in names and R.read_install_file(install_root, MCP_FILE)[0] != "missing":
         out.append(MCP_FILE)
     return sorted(out)
 
@@ -109,7 +111,8 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
     if not root.is_dir():
         return {"status": "absent", **res, "detail": f"{root} 不存在"}
     over = OVERRIDES.get(host, {})
-    catalog_status, catalog_data, catalog_reason = R.read_install_file(root, R.CODEX_MARKETPLACE)
+    inst_v = None
+    catalog_ok = False
     try:
         wanted = source_files(cwd, rev, install_root=root, host=host)
     except RuntimeError as e:
@@ -120,7 +123,6 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
             res["diff"].append(rel)
             res.setdefault("unreadable", []).append(f"{rel}：{serr}")
             continue
-        tgt = root / rel
         res["files"] += 1
         if src is None:
             # 清單是同一個 rev 的 `git ls-tree` 讀出來的，它列了這顆檔卻 cat-file 不到＝自相矛盾，
@@ -128,48 +130,58 @@ def l1(host: str, root: Path, cwd: Path, version: str, rev: str = "HEAD") -> dic
             res["diff"].append(rel)
             res.setdefault("unreadable", []).append(f"{rel}：來源清單列了它，但 {rev[:7]} 裡 cat-file 不到")
             continue
+        status, got, reason = R.read_install_file(root, rel)
+        if status == "missing":
+            res["missing"].append(rel)
+            continue
+        if status != "ok":
+            res["diff"].append(rel)
+            res.setdefault("unreadable", []).append(f"{rel}：{status} {reason}")
+            continue
         if rel == R.CODEX_MARKETPLACE:
-            if catalog_status == "missing":
-                res["missing"].append(rel)
-                continue
-            if catalog_status != "ok":
-                res["diff"].append(rel)
-                res.setdefault("unreadable", []).append(f"{rel}：{catalog_reason}")
-                continue
-            got = catalog_data
-        else:
-            if not tgt.is_file():
-                res["missing"].append(rel)
-                continue
-            got = tgt.read_bytes()
+            catalog_ok = True
+        if rel == R.VERSIONED[0]:
+            try:
+                inst_v = json.loads(got.decode("utf-8"))["version"]
+            except (ValueError, KeyError, TypeError):
+                pass
         if got != src:
             (res["eol_only"] if got.replace(b"\r\n", b"\n") == src.replace(b"\r\n", b"\n") else res["diff"]).append(rel)
-    res["junk"] = []
-    for j in JUNK_TOP:
-        p = root / j
-        if not p.exists():
-            continue
-        if j == ".agents" and host in ("claude", "codex"):
-            allowed = {"plugins", f"plugins/{R.CODEX_MARKETPLACE.rsplit('/', 1)[-1]}"}
-            found = {x.relative_to(p).as_posix() for x in p.rglob("*")}
-            if catalog_status == "ok" and found <= allowed:
-                continue
-        res["junk"].append(j)
     # 供應鏈溯源：宿主副本裡有「來源 commit 沒有」的原始碼檔＝未發布程式正在被載入（directory-source 整目錄複製工作樹會夾帶未追蹤檔）
     tracked_list, terr = R.gz_ok("ls-tree", "-r", "--name-only", rev, cwd=cwd)
     if terr:  # 來源追蹤清單讀不出來時，extra 檢查會把來源自己的檔唸成「宿主夾帶」，或反過來放過真的夾帶
         res["extra"].append(f"<來源清單讀不出來：{terr}；不做夾帶判定>")
         tracked_list = []
     tracked = set(tracked_list)
-    for f in root.rglob("*"):  # 整個安裝根都掃（含根目錄的 .mcp.json、evil.py、.claude-plugin/*.json），不只 dist 目錄
-        rel = f.relative_to(root).as_posix()
-        parts = rel.split("/")
-        if f.is_file() and f.suffix.lower() in SRC_EXT and not any(d in parts[:-1] for d in SKIP_DIRS)                 and parts[0] not in JUNK_TOP and rel not in tracked and rel not in over:
-            res["extra"].append(rel)
-    try:
-        inst_v = json.loads((root / R.VERSIONED[0]).read_text(encoding="utf-8"))["version"]
-    except (OSError, ValueError, KeyError):
-        inst_v = None
+
+    def scan_error(err):
+        res["extra"].append(f"安裝目錄無法核對：{err}")
+
+    for directory, dirs, files in os.walk(root, onerror=scan_error):
+        for name in dirs[:] + files:
+            path = Path(directory) / name
+            rel = path.relative_to(root).as_posix()
+            if R.is_link(path):
+                res["extra"].append(rel)
+                if name in dirs:
+                    dirs.remove(name)
+                continue
+            if catalog_ok and rel in (".agents", ".agents/plugins", R.CODEX_MARKETPLACE):
+                continue
+            if rel.startswith(".agents/"):
+                if ".agents" not in res["junk"]:
+                    res["junk"].append(".agents")
+            elif host == "agy" and name in files and name.endswith(".pyc") and path.parent.name == "__pycache__":
+                continue  # 宿主執行後產生的快取
+            elif rel in JUNK_TOP or (host == "agy" and excluded(name) and name != "__pycache__"):
+                res["junk"].append(rel)
+            elif name in dirs:
+                if host == "agy" or name not in SKIP_DIRS:
+                    continue
+            elif rel not in tracked and rel not in over and (host == "agy" or path.suffix.lower() in SRC_EXT):
+                res["extra"].append(rel)
+            if name in dirs:
+                dirs.remove(name)
     res["installed_version"] = inst_v
     # claude／codex 的快取是宿主 CLI 整目錄複製來源（含本機殘留如 .vscode），我們管不到：只回報不算失敗（SLE-143）；
     # agy 走 stage_gemini_extension.py，夾帶就是我們的錯。
@@ -233,20 +245,44 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
         return {"status": "fail", "problems": [f"{serr}；讀不出來源技能清單就不做 L2 判定"]}
     want = {n.split("/")[1] for n in skill_files if n.endswith("/SKILL.md") and n.count("/") == 2}
     found = set()
-    for sk in sorted((root / "skills").glob("*/SKILL.md")):
-        m = re.match(r"---\r?\n(.*?)\r?\n---", sk.read_text(encoding="utf-8"), re.S)
+    skills = root / "skills"
+    if R.is_link(skills):
+        probs.append("skills 是連結")
+    else:
+        try:
+            for folder in skills.iterdir():
+                if R.is_link(folder):
+                    probs.append(f"技能目錄 {folder.name} 是連結")
+                elif folder.is_dir() and os.path.lexists(folder / "SKILL.md"):
+                    found.add(folder.name)
+        except OSError as e:
+            probs.append(f"技能目錄無法核對：{e}")
+
+    def installed_text(rel):
+        status, data, reason = R.read_install_file(root, rel)
+        if status != "ok":
+            raise OSError(f"{status} {reason}")
+        return data.decode("utf-8")
+
+    for skill in sorted(found):
+        try:
+            content = installed_text(f"skills/{skill}/SKILL.md")
+        except (OSError, UnicodeError) as e:
+            probs.append(f"技能 {skill} 讀不到：{e}")
+            continue
+        m = re.match(r"---\r?\n(.*?)\r?\n---", content, re.S)
         fm = m.group(1) if m else ""
         name = re.search(r"^name:\s*(.+)$", fm, re.M)
-        if not (name and re.search(r"^description:", fm, re.M)) or name.group(1).strip() != sk.parent.name:
-            probs.append(f"技能 {sk.parent.name} 的 frontmatter 缺 name/description 或 name 與目錄不符")
-        found.add(sk.parent.name)
+        if not (name and re.search(r"^description:", fm, re.M)) or name.group(1).strip() != skill:
+            probs.append(f"技能 {skill} 的 frontmatter 缺 name/description 或 name 與目錄不符")
     if want - found:
         probs.append(f"技能未被發現：{sorted(want - found)}")
     if found - want:
         probs.append(f"安裝副本有來源已沒有的舊技能：{sorted(found - want)}")
-    hf = root / HOOK_FILE[host]
     try:
-        cfg = json.loads(hf.read_text(encoding="utf-8"))
+        cfg = json.loads(installed_text(HOOK_FILE[host]))
+        if not isinstance(cfg, dict):
+            raise ValueError("hook 設定必須是物件")
     except (OSError, ValueError) as e:
         probs.append(f"hook 設定 {HOOK_FILE[host]} 讀不到或不是 JSON：{e}")
         cfg = None
@@ -280,17 +316,18 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
         if not cmds:
             probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
         # 安裝副本帶了知識鉤子，就必須逐事件真的註冊（否則整組知識提示靜默失效，L2 也不會紅）
-        probs += hook_registration_problems(host, cfg, (root / "hooks" / "kb_hooks.py").is_file())
+        kb, _, reason = R.read_install_file(root, "hooks/kb_hooks.py")
+        if kb not in ("missing", "ok"):
+            probs.append(f"kb_hooks.py：{kb} {reason}")
+        probs += hook_registration_problems(host, cfg, kb == "ok")
         for c in cmds:
             if not _script_refs(c) and re.search(r"\.py", c):
                 probs.append(f"hook command 看得到 .py 卻抽不出腳本路徑（驗證空轉風險）：{c[:80]}")
         for rel in sorted({r for c in cmds for r in _script_refs(c)}):
-            f = root / rel
-            if not f.is_file():
-                probs.append(f"hook 引用的 {rel} 在安裝副本裡不存在")
-                continue
             try:
-                ast.parse(f.read_text(encoding="utf-8"))
+                ast.parse(installed_text(rel))
+            except (OSError, UnicodeError) as e:
+                probs.append(f"hook 引用的 {rel} 讀不到：{e}")
             except SyntaxError as e:
                 probs.append(f"hook 腳本 {rel} 語法錯：{e}")
     return {"status": "ok" if not probs else "fail", "problems": probs, "skills": len(found)}
@@ -710,6 +747,29 @@ def self_check() -> None:
                 "V1c Codex marketplace catalog symlink／junction 必須讓 L1 失敗"
         finally:
             R.read_install_file = safe_read_install_file
+        agy = roots["agy"]
+        hook = agy / "hooks.json"
+        original = hook.read_bytes()
+        hook.write_bytes(original.ljust(R.INSTALL_FILE_MAX + 1))
+        assert any("too_big" in p for p in l1("agy", agy, cwd, version)["unreadable"])
+        assert any("too_big" in p for p in l2("agy", agy, cwd)["problems"])
+        hook.write_bytes(original)
+        for rel in ("scripts/.env.local", "scripts/run.bak", "local.txt"):
+            (agy / rel).write_text("fixture", encoding="utf-8")
+        contaminated = l1("agy", agy, cwd, version)
+        assert contaminated["status"] == "fail" and "local.txt" in contaminated["extra"]
+        assert {"scripts/.env.local", "scripts/run.bak"} <= set(contaminated["junk"])
+        for rel in ("scripts/.env.local", "scripts/run.bak", "local.txt"):
+            (agy / rel).unlink()
+        blocked = {R.VERSIONED[0], "skills/ship/SKILL.md", "hooks.json", "hooks/kb_hooks.py"}
+        R.read_install_file = lambda root, rel: ("link", None, rel) if rel in blocked else safe_read_install_file(root, rel)
+        try:
+            denied = l1("agy", agy, cwd, version)
+            assert blocked <= set(denied["diff"]) and denied["installed_version"] is None
+            assert l2("agy", agy, cwd)["status"] == "fail"
+            assert l2("claude", roots["claude"], cwd)["status"] == "fail"
+        finally:
+            R.read_install_file = safe_read_install_file
         historical = R._mkrepo(str(t), "historical-catalog")
         R.git("rm", R.CODEX_MARKETPLACE, cwd=historical)
         R.git("commit", "-q", "--no-verify", "-m", "historical without Codex catalog", cwd=historical)
@@ -753,7 +813,7 @@ def self_check() -> None:
         _web = ["scripts/web_seat.py", "scripts/web_seat_core.py", "scripts/chatgpt_seat.py", "scripts/gemini_web_seat.py"]
         assert l3_required(_web) == _web, "V8 網頁席 adapter 改動不得靜默略過 L3"
         # 只改原生角色、Codex 角色產生器或拆出的 council 文件，也要實呼（審查 M-6：L1＋L2 看不到角色載入與工具權限）
-        for _p in ("agents/falsifier.md", "scripts/gen_codex_agents.py"):
+        for _p in ("scripts/sle_policy.py", "scripts/sle_policy_defaults.json", "agents/falsifier.md", "scripts/gen_codex_agents.py"):
             assert l3_required([_p]) == [_p], ("V8 角色／產生器／council 拆檔必須要求實呼", _p)
         assert (R.ROOT / "skills/about/references/seats.md").is_file(), "V8 seats.md 必須存在"
         assert not any("已實呼：" in x and "✓" in x for x in status(cwd)), "V9 未登記實呼不得顯示成功"
@@ -1029,7 +1089,20 @@ def self_check() -> None:
     # 經正式 l2() 入口：安裝副本的 matcher 被改壞要判 fail
     with tempfile.TemporaryDirectory() as td:
         inst = Path(td) / "inst"
-        shutil.copytree(R.ROOT, inst, ignore=shutil.ignore_patterns(".git", "__pycache__", ".rsx", ".claude", ".codex", ".agents"))
+        stage(inst, R.ROOT)
+        import subprocess as sp
+        sample = Path(td) / "sample"
+        sample.mkdir()
+        for name in (R.VERSIONED[0], "scripts/test.bak", "scripts/.env.local", "scripts/.sle.bak-old/file.py"):
+            f = sample / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text('{"version":"0.0.1"}', encoding="utf-8")
+        for args in (["init", "-q"], ["add", "-f", "."], ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample", "--no-gpg-sign"]):
+            sp.run(["git", *args], cwd=sample, check=True)
+        clean = stage(Path(td) / "clean", sample)
+        assert not (clean / "scripts").exists()
+        verified = l1("agy", clean, sample, "0.0.1")
+        assert verified["status"] == "ok", verified
         assert l2("claude", inst, R.ROOT)["status"] == "ok", f"V15 l2 原版副本應 ok：{l2('claude', inst, R.ROOT)}"
         c = copy.deepcopy(hs["claude"]); set_m(c, "PostToolUse", "kb_hooks.py", "NeverMatch")
         (inst / HOOK_FILE["claude"]).write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")

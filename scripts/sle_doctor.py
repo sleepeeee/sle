@@ -4,6 +4,7 @@
 退出碼：0＝核心齊全（含至少一個宿主）；1＝核心缺件。
 用法：python scripts/sle_doctor.py [--self-check]"""
 import json
+import re
 import os, shutil, sys, subprocess
 from pathlib import Path
 
@@ -11,7 +12,6 @@ DEPS = Path(__file__).resolve().parent.parent / "docs" / "dependencies.json"
 
 
 def _ver(t: str):
-    import re
     m = re.search(r"(\d+)\.(\d+)", t or "")
     return (int(m[1]), int(m[2])) if m else None
 
@@ -45,7 +45,7 @@ MANUAL_ACK = ("prompt-architect", "productivity-plugin")  # 只有這兩個無�
 def report(deps: dict, prober=probe, history_doc_url: str = "", acknowledged=()) -> dict:
     res = {i["id"]: {**{k: i[k] for k in ("tier", "affects") if k in i}, **prober(i)} for i in deps["items"]}
     if "google-docs-history" in res:  # Docs 連動的實際證據是使用者已設定文件網址，不是任何執行檔
-        good = history_doc_url.startswith("https://docs.google.com/document/d/") and len(history_doc_url) > 45  # 只驗形狀；連得上與否是執行期的事
+        good = bool(re.match(r"https://docs\.google\.com/document/d/[A-Za-z0-9_-]+(?:[/?#]|$)", history_doc_url))  # 只驗形狀；連得上與否是執行期的事
         res["google-docs-history"].update(status="ok" if good else "pending", detail="已設定 history.doc_url" if good else "尚未設定有效的 history.doc_url（需 https://docs.google.com/document/d/… 網址）")
     for k in acknowledged:  # 網頁版外掛這類無法探測的項目：使用者明說「已安裝」才算；拒絕或沒回答仍是未完成
         if k in MANUAL_ACK and k in res and res[k]["status"] in ("manual", "pending"):
@@ -92,6 +92,8 @@ def self_check() -> int:
     ok = lambda i: {"status": "ok"}
     r = report(fd, ok, "")
     assert r["core_ok"] and not r["full_ok"] and r["incomplete_full"] == ["google-docs-history"], "沒設 Docs 網址：核心可用但完整安裝未完成"
+    assert not report(fd, ok, "https://docs.google.com/document/d/?usp=sharing")["full_ok"]
+    assert report(fd, ok, GOOD + "/edit")["full_ok"]
     assert not report(fd, ok, "not-a-url")["full_ok"], "非網址不算已設定 Docs"
     assert not report(fd, ok, "", ["google-docs-history"])["full_ok"], "Docs 不能靠口頭確認蓋過沒網址"
     assert report(fd, ok, "https://docs.google.com/document/d/" + "x" * 30)["full_ok"]

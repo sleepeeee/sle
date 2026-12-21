@@ -575,17 +575,24 @@ def update_gitignore(root: Path, skip: bool) -> None:
 
 # ───── opsx 整合（--with-opsx）─────────────────────────────────────
 
-def maybe_init_opsx(root: Path, with_opsx: bool) -> None:
+def opsx_ready(root: Path) -> bool:
+    return all((root / "openspec" / name).is_dir() for name in ("changes", "specs"))
+
+
+def maybe_init_opsx(root: Path, with_opsx: bool) -> bool | None:
     if (root / "openspec").exists():
-        phase("偵測到 openspec/，與既有 opsx 整合（不重複 init）")
-        return
+        if not opsx_ready(root):
+            phase("  WARN: openspec/ 缺少 changes 或 specs，請先檢查既有內容，未自動覆寫")
+            return False
+        phase("偵測到既有 OpenSpec 目錄，僅核對結構，不重複 init")
+        return None
     if not with_opsx:
         phase("  [提示] 後續 /sle:plan / /sle:ship 內部用 opsx；補裝：`openspec init` 或重跑 --with-opsx")
-        return
+        return False
     exe = shutil.which("openspec")
     if exe is None:
         phase("  WARN: openspec CLI 不在 PATH；跳過自動 init（手動 `openspec init`）")
-        return
+        return False
     tools = _opsx_tools(exe)
     phase(f"Running: openspec init --tools {tools} ...")
     r = None
@@ -594,11 +601,14 @@ def maybe_init_opsx(root: Path, with_opsx: bool) -> None:
             r = subprocess.run([exe, "init", "--tools", t], cwd=str(root), capture_output=True, text=True, timeout=60, check=False)
         except (OSError, subprocess.SubprocessError) as exc:  # 逾時可能留下半成品：不盲目重試，請使用者檢查 openspec/ 後手動補
             phase(f"  WARN: openspec init 失敗（{exc}）；檢查 openspec/ 是否有半成品，再手動 `openspec init`，或重跑本入口 --with-opsx")
-            return
+            return False
         if r.returncode == 0:
-            break
+            phase("openspec init 已執行")
+            return opsx_ready(root)
         phase(f"  WARN: openspec init --tools {t} exit {r.returncode}")
-    phase("openspec init 完成" if r and r.returncode == 0 else "  WARN: openspec init 未完成；手動 `openspec init`")
+        if (root / "openspec").exists():
+            break
+    return False
 
 
 _OPSX_HOSTS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}  # 宿主執行檔 → OpenSpec 的工具名
@@ -844,22 +854,20 @@ def main(argv: list[str] | None = None) -> int:
         # ship drift verify Drift 1 採納：升級路徑也須觸發 update_gitignore、否則 .sle/ + .sle.bak-*/ 補不到
         update_gitignore(root, a.skip_gitignore)
         phase("已偵測既有 .rsx/ 初始化（sle.lock 存在）。--force 才覆寫；升級補建已執行。")
-        maybe_init_opsx(root, a.with_opsx)  # 上次 OpenSpec 沒做完時，重跑同一個入口就能補上（已有 openspec/ 會直接略過）
-        for line in policy_confirm_summary(root):
-            phase(line)
-        return 0
+    else:
+        project_name = detect_project_name(root, a.project_name)
+        create_structure(root, project_name, ver, a.skip_gitignore)
+        phase(f"sle {ver} 骨架已建於 {(root / '.rsx').as_posix()}")
 
-    project_name = detect_project_name(root, a.project_name)
-    phase(f"專案名：{project_name}")
-
-    create_structure(root, project_name, ver, a.skip_gitignore)
-    maybe_init_opsx(root, a.with_opsx)
-
-    phase(f"Done. sle {ver} 初始化於 {(root / '.rsx').as_posix()}")
+    ready = maybe_init_opsx(root, a.with_opsx)
     for line in policy_confirm_summary(root):
         phase(line)
-    if a.with_opsx and not (root / "openspec").exists():
-        phase("[未完成] OpenSpec 尚未初始化：SLE 骨架已建，但 /sle:plan、/sle:ship 需要它；請處理上面的 WARN 後重跑本入口 --with-opsx")
+    if a.with_opsx and ready is None:
+        phase("[未確認] 既有目錄無法證明上次 OpenSpec 初始化成功。請核對上次結果與所需工具整合，勿覆寫原件。")
+        return 0
+    if a.with_opsx and not ready:
+        phase("[未完成] SLE 骨架已就緒，OpenSpec 未確認完成。檢查半成品與上方警告後再執行 openspec init。")
+        return 0
     phase("下一步：先確認上面的政策，再 `/sle:explore <主題>` 開始第一個 change。")
     return 0
 
@@ -877,6 +885,26 @@ def _self_check() -> int:
     for mod in imported:
         top = mod.split(".")[0]
         assert top not in ("srsx", "workflow_cli", "packs", "maintain_core"), f"零 srsx 依賴違反：import {mod}"
+
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        with patch.object(shutil, "which", return_value=None):
+            assert not maybe_init_opsx(root, True)
+        (root / "openspec").mkdir()
+        assert not maybe_init_opsx(root, True)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        def failed_init(*args, **kwargs):
+            for sub in ("changes", "specs"):
+                (root / "openspec" / sub).mkdir(parents=True)
+            return subprocess.CompletedProcess([], 1)
+        with patch.dict(globals(), _opsx_tools=lambda _: "none"), patch.object(shutil, "which", return_value="openspec"), patch.object(subprocess, "run", failed_init):
+            assert maybe_init_opsx(root, True) is False
+        with patch.dict(globals(), ensure_project_root=lambda **kw: root, phase=lambda msg: messages.append(msg)):
+            messages = []
+            assert main(["--no-input", "--with-opsx", "--skip-gitignore"]) == 0
+            assert any("[未確認]" in msg for msg in messages) and not any("下一步：" in msg for msg in messages)
 
     # 1) 新專案 init 部署三檔結構
     with tempfile.TemporaryDirectory() as td:

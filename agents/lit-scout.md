@@ -1,7 +1,7 @@
 ---
 name: lit-scout
 description: 輕量學術文獻搜尋：用 aero 找 3-5 篇相關論文並呈現 landscape，只看摘要層，不下載、不入庫、不建卡。sle:explore 依缺口派出；要深探入庫走 /sle:lit。
-tools: Read, Glob, Grep, Bash, WebSearch, WebFetch
+tools: ["Read","Glob","Grep","Bash","WebSearch","WebFetch"]
 ---
 
 # lit-scout：學術文獻輕量搜尋

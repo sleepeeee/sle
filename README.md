@@ -46,7 +46,7 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 
 核心必要：git、Python ≥ 3.11、一個宿主、OpenSpec。完整首次安裝另需：Ego Browser、Google Docs 歷史、提示詞架構師與生產力外掛（`companions/` 有各平台安裝包）；缺了不擋核心，但 `sle_doctor.py` 會標「完整設定未完成」。Agent-Reach、RAG 等為選配。完整分級：[docs/dependencies.json](docs/dependencies.json)；探測：`python scripts/sle_doctor.py`。
 
-## 安裝配套外掛（完整首次安裝必備）
+## 安裝配套外掛
 
 三個外掛的原始碼和各平台安裝包都在本倉庫的 [`companions/`](companions/)：
 
@@ -60,7 +60,7 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 2. 照 [docs/PLUGINS.md](docs/PLUGINS.md) 的步驟上傳。
 3. 建自己的 Google Docs 歷史文件，網址交給 Agent（見 [history-template.md](docs/history-template.md)）。
 
-沒裝這些外掛，SLE 的核心照常運作，但 `python scripts/sle_doctor.py` 會標「完整設定未完成」。Gemini 版 Council Reviewer 只供閱讀，不要當審查席用。這些 ZIP 尚未在真實平台上傳驗證。
+完整首次安裝依 [安裝手冊](docs/INSTALL.md) 與 `docs/dependencies.json` 的 `full_install` 判定。Council Reviewer 為選配，平台支援及限制見[外掛手冊](docs/PLUGINS.md)。這些 ZIP 尚未在真實平台上傳驗證。
 
 ## 個人化累積
 

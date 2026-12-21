@@ -939,10 +939,12 @@ def _cat(root: Path, specs: list[str]) -> list[tuple[str, bytes] | None] | None:
 
 def scope_line(root: Path | str, catalog: str = "index") -> str:
     """一行說清這次查的是哪個版本、可能漏什麼。"""
-    e = elsewhere(Path(root))
     tail = "目錄只比對題名與標籤，零命中不等於沒做過"
-    if catalog == "assets" and e["head"]:
-        return f"〔查詢範圍〕HEAD={e['head']}；工具與文件目錄只查本工作樹，沒有比對其他分支；" + tail
+    if catalog == "assets":
+        head = (_git(Path(root), "rev-parse", "HEAD", timeout=10) or "").strip()
+        version = f"HEAD={head[:8]}；" if head else ""
+        return f"〔查詢範圍〕{version}工具與文件目錄只查本工作樹，沒有比對其他分支；" + tail
+    e = elsewhere(Path(root))
     if not e["head"]:
         return "〔查詢範圍〕只有本工作目錄（不是 git 專案或已關閉他處查詢）；" + tail
     if e.get("failed"):
@@ -1397,6 +1399,16 @@ def _self_check_elsewhere_edges(t) -> None:
         t("git 失敗時標失敗、不寫快取；冷卻內不重試，過後看得到", bool(bad.get("failed")) and not cache.exists() and bool(cool.get("failed")) and bool(elsewhere(r)["rows"]))
         hits = query(r, "併入前確認本工作樹的結論 git show", k=5)
         t("尾註的樣板字不會讓無關的他處卡命中", not any("他處未整合" in x for x in hits))
+        from unittest.mock import patch
+        import contextlib, io
+        with patch.dict(globals(), elsewhere=lambda *_: 1 / 0):
+            t("資產查詢不掃其他分支", "只查本工作樹" in scope_line(r, "assets"))
+        for status in ("busy", "fresh", "unverified"):
+            err, out = io.StringIO(), io.StringIO()
+            with patch.dict(globals(), ensure=lambda *_: status, query=lambda *_: ["row"], find_root=lambda *_: r), contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                rc = main(["query", "x", "--catalog", "assets"])
+            t(f"查詢狀態 {status}", rc == 0 and ("row" in out.getvalue()) == (status != "unverified")
+              and ("過期" in err.getvalue()) == (status == "busy") and ("無法核實" in err.getvalue()) == (status == "unverified"))
         t("範圍行依目錄說：assets 不宣稱比對過他處", "只查本工作樹" in scope_line(r, "assets") and "已一併比對" in scope_line(r, "index"))
         t("列尾指令加了引號", all('git show "' in x for x in rows if "他處未整合" in x))
         (r / RUN / "elsewhere.off").write_text("", encoding="utf-8")
@@ -1616,7 +1628,10 @@ def main(argv=None) -> int:
         print("過時：" + "、".join(stale) if stale else "最新")
         return 1 if stale else 0
     if a.cmd == "query":
-        if ensure(root) == "unverified":
+        status = ensure(root)
+        if status == "busy":
+            print("索引正在重建，結果可能過期或不完整，稍後請重查", file=sys.stderr)
+        if status == "unverified":
             print("gitignore 無法核實，目錄未更新，不輸出任何列", file=sys.stderr)
             return 0
         for line in query(root, a.text or "", a.catalog, a.k):
