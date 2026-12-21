@@ -559,11 +559,27 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
 def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now=time.monotonic) -> str:
     """輪詢 collect 直到終態或期限。終態原文存 .md，待核提示存 .partial，未收到則保留 .pending。"""
     env = {**os.environ, "SLE_COUNCIL_TRACE": "1"}
-    last = {}
+    cmd = [sys.executable, str(WEB_SEAT), seat, "collect", "--cwd", a.cwd, "--dispatch-id", did, "--wait-min", "2"]
+    recovery = []
+    retry_reason = ""
     while True:
-        rc, text = _run([sys.executable, str(WEB_SEAT), seat, "collect", "--cwd", a.cwd, "--dispatch-id", did, "--wait-min", "2"],
-                        env, a.cwd, end - now())
+        rc, text = _run(cmd + recovery, env, a.cwd, end - now())
         last = parse_out(text)
+        if seat == "chatgpt":
+            oc, why = last.get("outcome"), str(last.get("reason", ""))
+            if oc == "DUPLICATE" and why == "already_finalized" and not recovery and not retry_reason and now() < end:
+                recovery = ["--replay"]
+                continue
+            if oc == "UNAVAILABLE":
+                if retry_reason or now() >= end or not re.fullmatch(r"timeout|bridge_error:(http_(429|5\d\d)|bridge_timeout)", why):
+                    break
+                retry_reason = why
+                recovery = ["--retry"]
+                continue
+            # 重播待核或重試仍冷卻時，保留原派發供下次續收。
+            if oc == "PENDING" and (recovery == ["--replay"] or why in ("cooldown", "cooldown_lock")):
+                break
+            recovery = []
         kind = classify_collect(last)
         if kind in ("done", "partial"):
             body = reply_text(last)
@@ -587,8 +603,11 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
         if kind == "check" or now() >= end:
             break
         time.sleep(5)
+    if retry_reason:
+        last["retry_reason"] = retry_reason
     (out / f"{seat}.log").write_text(json.dumps(last, ensure_ascii=False), encoding="utf-8")
-    notes.append(f"{LABEL[seat]}：已送出、結果未到；回原對話核對，勿重派（dispatch_id={did}，細節 {seat}.log）")
+    reason = last.get("reason") or last.get("outcome") or f"rc={rc}"
+    notes.append(f"{LABEL[seat]}：尚未收回（{reason}），請核對原對話是否已有答覆，勿重派（dispatch_id={did}，細節 {seat}.log）")
     return "pending"
 
 
@@ -635,7 +654,7 @@ sc = json.loads(os.environ["FAKE_SCENARIO"])
 cwd = opt("--cwd")
 did = opt("--dispatch-id")
 Path(os.environ["FAKE_CALLS"]).open("a").write(f"{seat} {action} token={'SLE_WEB_DISPATCH_TOKEN' in os.environ} trace={os.environ.get('SLE_COUNCIL_TRACE')}\n")
-step = sc.get(seat, {}).get(action, {})
+step = sc.get(seat, {}).get(next((k for k in ("--retry", "--replay") if k in args), action), {})
 if action == "dispatch" and step.get("state"):
     d = Path(cwd) / ".rsx" / "run" / "council" / "web"; d.mkdir(parents=True, exist_ok=True)
     (d / f"{did}.json").write_text(json.dumps(step["state"]))
@@ -903,6 +922,38 @@ def self_check_cases(t) -> None:
                 (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
             st, out, calls, _ = scenario("h", {"gemini_web": {"collect": DONE}}, None, mk_pending, resume=True)
             t("網頁：續接遇 pending 只收件，不重派", st == {"gemini_web": "done"} and "dispatch" not in calls and "collect" in calls)
+            pending = json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)})
+            def mk_gpt(o):
+                (o / "chatgpt.pending").write_text(pending)
+            dup = {"out": {"outcome": "DUPLICATE", "reason": "already_finalized"}}
+            busy = {"rc": 3, "out": {"outcome": "UNAVAILABLE", "reason": "bridge_error:http_429"}}
+            cool = {"out": {"outcome": "PENDING", "reason": "cooldown"}}
+            locked = {"out": {"outcome": "PENDING", "reason": "cooldown_lock", "retry_at": "later"}}
+            missing = {"rc": 3, "out": {"outcome": "UNAVAILABLE", "reason": "bridge_target_turn_missing"}}
+            for name, steps, expected, count in (
+                ("replay", {"collect": dup, "--replay": DONE}, "done", 2),
+                ("retry", {"collect": dup, "--replay": busy, "--retry": DONE}, "done", 3),
+                ("still-busy", {"collect": busy, "--retry": busy}, "pending", 2),
+                ("replay-wait", {"collect": dup, "--replay": cool}, "pending", 2),
+                ("locked", {"collect": dup, "--replay": busy, "--retry": locked}, "pending", 3),
+                ("cool", {"collect": busy, "--retry": cool}, "pending", 2),
+                ("turn-missing", {"collect": missing}, "pending", 1),
+            ):
+                st, out, calls, notes = scenario(name, {"chatgpt": steps}, mutate=mk_gpt, resume=True)
+                t(f"網頁：GPT 續收 {name} 不重派", st == {"chatgpt": expected} and calls.count("collect") == count
+                  and "dispatch" not in calls and (out / "chatgpt.pending").exists() == (expected == "pending"))
+                if expected == "pending":
+                    if name == "locked":
+                        log = json.loads((out / "chatgpt.log").read_text(encoding="utf-8"))
+                        t("網頁：鎖競爭保留重試時間", log["reason"] == "cooldown_lock" and log["retry_at"] == "later")
+                    cause = "cooldown" if name == "replay-wait" else steps.get("--replay", steps["collect"])["out"]["reason"]
+                    t(f"網頁：{name} 保留失敗原因", cause in (out / "chatgpt.log").read_text(encoding="utf-8")
+                      and (out / "chatgpt.pending").read_text() == pending and not (out / "chatgpt.md").exists()
+                      and "核對原對話" in notes[-1])
+                else:
+                    again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
+                    t(f"網頁：{name} 原文已收，續接不再收件", again == st and (d / f"{name}.calls").read_text() == calls
+                      and (out / "chatgpt.md").read_text(encoding="utf-8") == "審查回覆本文")
             for name, policy in (("revoked", {"consent": {"web_transfer": "deny"}}),
                                  ("disabled", {**pol, "council": {"seats": {"gemini_web": {"enabled": False}}}})):
                 st, out, calls, _ = scenario(name, {}, policy, mk_pending, True)
