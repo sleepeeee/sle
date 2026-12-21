@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -259,6 +260,21 @@ def resume_cli(out: Path, status: dict) -> dict:
     return procs
 
 
+def _has_reply(md: Path) -> bool:
+    if not md.is_file():
+        return False
+    if md.stem != "cc-sh":
+        return md.stat().st_size > 0
+    # 舊 PowerShell 啟動器曾把警告送入正文，原始回程保留供核對。
+    with md.open(encoding="utf-8-sig", errors="replace") as stream:
+        # 舊警告可能跨行，無法區分後續正文時整份留待核對。
+        for line in stream:
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+            if line:
+                return not re.match(r"(?:WARNING|警告)\s*[:：]", line, re.I)
+        return False
+
+
 def exited_cli(out: Path, status: dict, procs: dict) -> None:
     """有結束碼＝已派過且結束，一律不重派（.pending 已收掉、.md 可能是空的）：沒送出→failed；結束碼 0 且有回程→done；其餘→partial。"""
     for f in out.glob("*.exit"):
@@ -269,7 +285,7 @@ def exited_cli(out: Path, status: dict, procs: dict) -> None:
         if rc in NOT_SENT_EXIT and not (md.is_file() and md.stat().st_size):
             status[s] = "failed"
         else:
-            status[s] = "done" if rc == 0 and md.is_file() and md.stat().st_size > 0 else "partial"
+            status[s] = "done" if rc == 0 and _has_reply(md) else "partial"
 
 
 def _detach_kw() -> dict:
@@ -325,7 +341,7 @@ def _settle(seat: str, rc: int | None, out: Path) -> str:
     if rc is None or (rc == -1 and not has_text):
         return "pending"
     pending.unlink(missing_ok=True)
-    if rc == 0 and has_text:
+    if rc == 0 and _has_reply(md):
         return "done"
     if not ex.exists():  # 守護程序沒留結束碼（-1）：補記，之後再續接也維持 partial，不被 .md 有內容升格成完成
         ex.write_text(str(rc), encoding="utf-8")
@@ -419,8 +435,10 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
         print("原派發的 prompt.md 已變更，請先核對原件。"); return 2
     rank = {".md": 0, ".pending": 1, ".failed": 2}  # 續接：同席多個狀態檔時 failed > pending > 有內容的 md
     for f in sorted(out.iterdir(), key=lambda f: rank.get(f.suffix, -1)):
-        if f.suffix in rank and f.stem in (*OTHERS[a.host], "cc-sh", "subagent") and not (f.suffix == ".md" and f.stat().st_size == 0):
+        if f.suffix in rank and f.stem in (*OTHERS[a.host], "cc-sh", "subagent"):
             status[f.stem] = {".md": "done", ".pending": "pending", ".failed": "failed"}[f.suffix]
+            if f.suffix == ".md" and not _has_reply(f):
+                status[f.stem] = "partial"
     procs.update(resume_cli(out, status))
     exited_cli(out, status, procs)
     for s, st in status.items():
@@ -559,6 +577,13 @@ def self_check() -> int:
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         o = Path(d)
+        for body, expected in (("WARNING: blocked\n", "partial"), ("  \n", "partial"), ("WARNING: blocked\n答", "partial"), ("\x1b[33mWARNING：blocked\n continued", "partial"), ("答", "done"), ("", "partial")):
+            (o / "cc-sh.md").write_text(body, encoding="utf-8")
+            (o / "cc-sh.exit").write_text("0")
+            t("學校席首收 " + repr(body), _settle("cc-sh", 0, o) == expected)
+            resumed = {}
+            exited_cli(o, resumed, {})
+            t("學校席續接 " + repr(body), resumed["cc-sh"] == expected)
         (o / "codex.pending").write_text("x"); t("無回程又沒 exit→待核對", _settle("codex", None, o) == "pending")
         (o / "codex.md").write_text("答"); t("有回程→完成", _settle("codex", 0, o) == "done" and not (o / "codex.pending").exists())
         (o / "gemini.pending").write_text("x"); (o / "gemini.md").write_text("")

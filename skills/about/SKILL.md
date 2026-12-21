@@ -26,7 +26,7 @@ description: SLE 的設計理念、品質把關方式、資產誕生時機的說
 | REF | explore／plan／ship 任一階段 | 達門檻當下寫、`source:` 標確定程度（official-docs／experiment／inferred），ship 判定 |
 | ADR | `/sle:plan` 架構級拍板當下（ship 兜底） | 判斷觸發 |
 | Finding | explore／plan／ship 任一階段 | 有門檻；當下寫 `status: tentative`，ship 第 6 步判定 confirmed／disproved |
-| LIT 卡 + RUN log | `/sle:lit` | 批量入庫是該技能本職，非 offer 制 |
+| LIT 卡 + RUN log | `/sle:lit` | 從查原件到文獻回顧按需分流，專案適配優先 |
 | EXP 卡 | `/sle:exp` | 開實驗就開卡，過程層永不刪 |
 | 圖與產生它的腳本 | `/sle:fig` | 有東西要畫才產 |
 
