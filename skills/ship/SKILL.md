@@ -23,7 +23,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 | 2 | **審實作** — `/sle:review` | 全部必要席 `PROCEED`，或依第 2 步處置用完輪數的風險 |
 | 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，finding 修正或記錄 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
-| 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 先完成第 6 步並核對實際提交落點，再歸檔 |
+| 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 依第 5 步核對政策，先完成第 6 步與落點驗證 |
 | 6 | **產出捕捉 + commit** | 依任務交接與沉澱知識、核對版號、提交及分發落點 |
 | 7 | **兜底索引** | 依專案入口核對新卡可見性，分清本地目錄與內容索引，說明缺口 |
 
@@ -72,7 +72,7 @@ git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 r
 
 ## 5. 歸檔
 
-驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔。全部閘門通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
+驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔。依[專案政策](../about/references/policy.md)核對 `git.archive_after_release`，關閉就保留 change，繼續其他收尾。允許且全部閘門通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
 
 ## 6. 產出捕捉 + commit
 

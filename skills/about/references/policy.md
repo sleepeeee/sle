@@ -34,7 +34,9 @@ python .../sle_policy.py validate|migrate --cwd <cwd>
 
 - `council.seats.<席>.enabled`：設 `false` 停用該席，`seats.py` 不派。
 - `consent.web_transfer`：須為 `allow` 才會把內容送到網頁席。
-- `git.*`、`history.*`：只給宿主規則讀的偏好，沒有機械讀者。`git.commit`、`git.push` 預設 `ask`（先問使用者）；要自主就在自己的全域政策設 `auto`。
+- `git.*`、`history.*`：只給宿主規則讀的偏好，沒有機械讀者。`git.commit`、`git.push` 預設 `ask`（先問使用者）；執行前用 `explain` 核對專案生效值。`ask` 核對本次同一操作是否已明確獲准，缺授權才問。`never` 不做，`auto` 仍限授權範圍。
+- 未放行的工作分支或草稿 PR 也算快照。`git.push_review_snapshots=false` 時即使推送為 `auto` 也只留本機，不問一次同意來繞過。正式放行後依 `git.push` 和專案規則發布。
+- `git.archive_after_release=false` 時保留開放中的變更，不自動同步規格或歸檔。允許歸檔仍須先驗收並核對交付落點。
 - `consent.paid_resources`：技能層級約定，程式未強制，花錢前 Agent 照它問。
 - 模型與思考強度偏好讀 `council.models`。
 
