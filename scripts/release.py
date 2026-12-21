@@ -776,7 +776,7 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
 
 
 def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
-    """自動補版必須只是「形式轉換」——審查釘驗的是 work，補出來的 new 若還改了別的，等於未審內容搭這班車進 main。
+    """自動補版必須只是「形式轉換」——以整合來源 work 為準，補出來的 new 若還改了別的，等於未審內容搭這班車進 main。
 
     查兩件事（第 7 輪審查 R7-M05）：
     ① `work..new` 只准出現三份 manifest 與 marketplace，別的路徑一個都不准出現；
@@ -851,12 +851,13 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if repair_of is not None:
         if not pin or no_pin_reason is not None or source != work or not re.fullmatch("[0-9a-f]{40}", repair_of):
             return 2, "審後修補須提供原釘、受審與已驗修補的完整 SHA，不可旁路"
-        if git("rev-list", "--parents", "-n", "1", work, cwd=cwd).stdout.split() != [work, repair_of]:
-            return 2, "修補必須是受審提交的直接子提交，不能夾帶其他歷史"
+        chain = git("rev-list", "--parents", "-n", "2", work, cwd=cwd)
+        if chain.returncode or chain.stdout.split() != [work, repair_of, repair_of, old]:
+            return 2, "目標、受審、修補須依序直接相接，不能夾帶其他歷史"
     if old == work:
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
-        return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
+        return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；核實新基準、重放並重驗後再整合"
     entries, err = change_set(cwd, old, work)
     if err:
         # 讀不出來就當「動到了」處理：這裡回空清單會被當成「沒動分發檔」而免掉審查釘，那是假綠。
@@ -893,10 +894,10 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
-        # 審查釘核驗的是 work；自動補版出來的 new 是「第二顆 commit」，不查就等於讓未審內容搭班車（R7-M05）。
+        # work 是補版前的整合來源；自動補版出來的 new 是「第二顆 commit」，不查就等於讓未審內容搭班車（R7-M05）。
         bp = bump_only_problems(cwd, work, new)
         if bp:
-            return 2, f"自動補版越界（審查釘驗的是 {work[:7]}，補出 {new[:7]}）：" + "；".join(bp)
+            return 2, f"自動補版越界（整合來源 {work[:7]}，補出 {new[:7]}）：" + "；".join(bp)
     # 技能長度契約在整合閘門也擋（2026-11-30 審查 R3-M05）。判準只有一份：呼叫 release_verify 那個純函式，
     # 這裡不多寫一份規則（兩份遲早漂）。以前只有 verify 會紅，而 land 不查——「沒跑 verify 就 land」能把超標技能推出去。
     # 2026-11-30 審查 R4-C01：以前這裡用 `"讀不到" not in p` 放掉缺檔，註解還宣稱「缺檔由 tree_problems 負責」——
@@ -924,7 +925,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         _before_cas()
     r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
     if r.returncode != 0:
-        return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
+        return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；核實新基準、重放並重驗後再整合"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={pin_sha[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     # 自動補版時留痕要寫出「審查原本驗的是哪顆」：不然事後只看到 new，查不出它前面還有沒有別人動過（R7-M05）。
@@ -941,7 +942,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         msgs.append(f"{wt} 同步失敗：先處理衝突的本機變更（commit 或另存），再 `git -C {wt} read-tree -m -u {old[:7]} {new[:7]}`")
     if msgs:
         return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
-    conv_msg = "" if new == work else f"；審查釘驗 {work[:7]}，自動補版為 {new[:7]}"
+    conv_msg = "" if new == work else f"；整合來源 {work[:7]}，自動補版為 {new[:7]}"
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}{conv_msg}）"
 
 
@@ -1943,6 +1944,18 @@ def land_self_check() -> None:
         (repo / "extra.md").write_text("額外", encoding="utf-8")
         mixed = commit("混入其他檔")
         assert land(repo, mixed, repair_of=reviewed, **opts)[0] == 2
+        # 插入草稿再還原，兩份樹和原釘都相同，仍不得把草稿帶進歷史。
+        def replay(tree, parent):
+            return run("commit-tree", tree + "^{tree}", "-p", parent, "-m", "重放")
+
+        draft = replay(mixed, base)
+        restored = replay(reviewed, draft)
+        assert review_pin.verify(pf, repo, rev=restored)["ok"]
+        assert land(repo, replay(fixed, restored), repair_of=restored, **opts)[0] == 2
+        run("switch", "--detach", reviewed)
+        run("update-index", "--chmod=+x", "skills/example.md")
+        run("commit", "-qm", "只改模式")
+        assert land(repo, run("rev-parse", "HEAD"), repair_of=reviewed, **opts)[0] == 2
         assert run("rev-parse", "integration") == base
         code, msg = land(repo, fixed, repair_of=reviewed, **opts)
         assert code == 0 and run("rev-parse", "integration") == fixed, msg

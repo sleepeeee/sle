@@ -145,11 +145,11 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
                         if not isinstance(v, dict)
                         or any(f not in v for f in ("sha256", "mode", "git_mode")))
     if incomplete:
-        probs.append(f"pin 記錄欄位不完整（缺 sha256／mode／git_mode）{incomplete[:6]}，重新釘住")
+        probs.append(f"pin 記錄欄位不完整（缺 sha256／mode／git_mode）{incomplete[:6]}，請找回原釘並核對")
     want = sha("\n".join(f"{k}\0{v.get('sha256')}\0{v.get('mode')}\0{v.get('git_mode')}"
                          for k, v in sorted(pinned.items())).encode())
     if want != pf.get("snapshot"):
-        probs.append("pin 檔的 snapshot 與內容不符（被改過或寫壞），重新釘住")
+        probs.append("pin 檔的 snapshot 與內容不符（被改過或寫壞），請找回原釘並核對")
     if rev:  # 提交模式：讀取走與 land 同一份變更事實（第 8 輪審查 R8-C02——自己 diff 且沒帶 --no-renames，
         #        改名搬檔只看得到新路徑，被刪的舊分發路徑從頭到尾沒進過核驗範圍）
         entries, cerr = change_set(cwd, since or pf["base"], rev)
@@ -211,7 +211,7 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
     if gitmode:
         probs.append(f"審後 Git 檔案模式已變 {gitmode[:6]}（例如 100644↔100755：blob 不變、sha256 查不出）")
     if nomode:
-        probs.append(f"pin 沒綁檔案形態或確切 Git 模式（舊格式），證據不足，重新釘住 {nomode[:6]}")
+        probs.append(f"pin 沒綁檔案形態或確切 Git 模式（舊格式），證據不足，請找回原釘並核對 {nomode[:6]}")
     if gone:
         probs.append(f"目標差異缺少受審變更 {gone[:6]}")
     if rev:
