@@ -6,7 +6,7 @@
   python scripts/release.py check --staged    # 同上但讀 git index（pre-commit hook 用）
   python scripts/release.py check-commit REV  # 重播單一歷史提交：改了可分發檔卻沒升版 → exit 1
   python scripts/release.py install-hook      # 在本 repo 安裝 pre-commit：python scripts/release.py check --staged
-  python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE]
+  python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE] [--repair-of SHA]
                                               # 受控整合：fast-forward 檢查＋缺版時代配版號＋update-ref 帶舊值（compare-and-swap）
   python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--rev <完整 SHA>] [--home D] [--local D]
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
@@ -776,7 +776,7 @@ def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
 
 
 def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
-    """自動補版必須只是「形式轉換」——審查釘驗的是 work，補出來的 new 若還改了別的，等於未審內容搭這班車進 main。
+    """自動補版必須只是「形式轉換」——以整合來源 work 為準，補出來的 new 若還改了別的，等於未審內容搭這班車進 main。
 
     查兩件事（第 7 輪審查 R7-M05）：
     ① `work..new` 只准出現三份 manifest 與 marketplace，別的路徑一個都不准出現；
@@ -793,10 +793,10 @@ def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
     extra = sorted({e["path"] for e in entries} - set(allowed))
     if extra:
         out.append(f"補版提交動到版號檔以外的檔案 {extra[:5]}")
-    # 補版必須是被審提交直系下一顆：否則 new 可能來自別條線，`reviewed=` 留痕就成了錯的追溯（R8-M02）。
+    # 補版必須是整合來源直系下一顆：否則 new 可能來自別條線，`reviewed=` 留痕就成了錯的追溯（R8-M02）。
     par = git("rev-parse", "--verify", "-q", f"{new}^", cwd=cwd)
     if par.returncode != 0 or par.stdout.strip() != work:
-        out.append(f"補版提交 {new[:7]} 的父提交不是被審查的 {work[:7]}"
+        out.append(f"補版提交 {new[:7]} 的父提交不是整合來源 {work[:7]}"
                    f"（得到 {par.stdout.strip()[:12] or '無父提交'}）")
     for e in entries:
         if e["path"] not in allowed:
@@ -837,7 +837,7 @@ def _checked_out_at(cwd: Path, target: str) -> Path | None:
 
 
 def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main", pin: str | None = None,
-         _before_cas=None, no_pin_reason: str | None = None) -> tuple[int, str]:
+         _before_cas=None, no_pin_reason: str | None = None, repair_of: str | None = None) -> tuple[int, str]:
     """受控整合：回傳 (exit code, 訊息)。0 成功／無事可做；3 競爭（target 已前進，什麼都沒寫）；2 其他拒絕。"""
     def rp(r: str) -> str:
         return git("rev-parse", "--verify", "-q", r + "^{commit}", cwd=cwd).stdout.strip()
@@ -848,10 +848,17 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     old, work = rp(target), rp(source)
     if not old or not work:
         return 2, f"解析不到 target={target} 或 source={source}"
+    if repair_of is not None:
+        if not pin or no_pin_reason is not None or source != work or not re.fullmatch("[0-9a-f]{40}", repair_of):
+            return 2, "審後修補須提供原釘、受審與已驗修補的完整 SHA，不可旁路"
     if old == work:
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
-        return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；先在工作 worktree rebase 再 land"
+        return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；核實新基準、重放並重驗後再整合"
+    if repair_of:
+        chain = git("rev-list", "--parents", "-n", "2", work, cwd=cwd)
+        if chain.returncode or chain.stdout.split() != [work, repair_of, repair_of, old]:
+            return 2, "目標、受審、修補須依序直接相接，不能夾帶其他歷史"
     entries, err = change_set(cwd, old, work)
     if err:
         # 讀不出來就當「動到了」處理：這裡回空清單會被當成「沒動分發檔」而免掉審查釘，那是假綠。
@@ -870,9 +877,17 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
             raw = Path(pin).read_bytes()
         except OSError as e:
             return 2, f"讀不到審查釘 {str(pin)[-80:]}（{type(e).__name__}）；查不了就不整合"
-        res = review_pin.verify_bytes(raw, cwd, rev=work, since=old)  # old..work＝本分支相對 target 的淨變更，rebase 後仍成立
+        res = review_pin.verify_bytes(raw, cwd, rev=repair_of or work, since=old)
         if not res["ok"]:
-            return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
+            return 2, "審查證據不符，拒絕整合（見 RELEASE.md「審後修補」）：" + "；".join(res["problems"])
+        if repair_of:
+            # 只驗結構。主持者仍須逐段核對用途，並在 source 上完成驗收。
+            delta, err = change_set(cwd, repair_of, work)
+            files = json.loads(raw)["files"]
+            if err or not delta or any(e["path"] not in files or e["status"] != "M" or
+                                       e["old_mode"] != e["new_mode"] or e["new_mode"] not in ("100644", "100755")
+                                       for e in delta):
+                return 2, "修補限原釘內普通檔的內容變更，缺差異或無法核實也不整合"
         pin_sha = res.get("pin_sha256")
         if not pin_sha:
             return 2, "審查釘核驗沒回傳摘要，留痕會變成查不了的宣稱；拒絕整合"
@@ -880,10 +895,10 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     new = work
     if changed and vtuple(read_json(VERSIONED[0], cwd, work)["version"]) <= vtuple(base_v):
         new = _bump_commit(cwd, work, base_v)
-        # 審查釘核驗的是 work；自動補版出來的 new 是「第二顆 commit」，不查就等於讓未審內容搭班車（R7-M05）。
+        # work 是補版前的整合來源；自動補版出來的 new 是「第二顆 commit」，不查就等於讓未審內容搭班車（R7-M05）。
         bp = bump_only_problems(cwd, work, new)
         if bp:
-            return 2, f"自動補版越界（審查釘驗的是 {work[:7]}，補出 {new[:7]}）：" + "；".join(bp)
+            return 2, f"自動補版越界（整合來源 {work[:7]}，補出 {new[:7]}）：" + "；".join(bp)
     # 技能長度契約在整合閘門也擋（2026-11-30 審查 R3-M05）。判準只有一份：呼叫 release_verify 那個純函式，
     # 這裡不多寫一份規則（兩份遲早漂）。以前只有 verify 會紅，而 land 不查——「沒跑 verify 就 land」能把超標技能推出去。
     # 2026-11-30 審查 R4-C01：以前這裡用 `"讀不到" not in p` 放掉缺檔，註解還宣稱「缺檔由 tree_problems 負責」——
@@ -911,11 +926,13 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         _before_cas()
     r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
     if r.returncode != 0:
-        return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；rebase 後重跑"
+        return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；核實新基準、重放並重驗後再整合"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={pin_sha[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     # 自動補版時留痕要寫出「審查原本驗的是哪顆」：不然事後只看到 new，查不出它前面還有沒有別人動過（R7-M05）。
-    conv = "" if new == work else f"; reviewed={work}"
+    if repair_of:
+        how += f"; repair-of={repair_of}"
+    conv = "" if new == work or repair_of else f"; reviewed={work}"
     nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}{conv}", new, cwd=cwd)
     # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。留痕失敗也要照樣同步，否則工作樹停在舊樹、下次提交會還原這次整合
     sync_bad = bool(wt) and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
@@ -926,7 +943,7 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         msgs.append(f"{wt} 同步失敗：先處理衝突的本機變更（commit 或另存），再 `git -C {wt} read-tree -m -u {old[:7]} {new[:7]}`")
     if msgs:
         return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
-    conv_msg = "" if new == work else f"；審查釘驗 {work[:7]}，自動補版為 {new[:7]}"
+    conv_msg = "" if new == work else f"；整合來源 {work[:7]}，自動補版為 {new[:7]}"
     return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}{conv_msg}）"
 
 
@@ -1880,7 +1897,7 @@ def land_self_check() -> None:
         r8_bump_case("非 marketplace 檔的巢狀 description 被改", "動到 version／description 以外的欄位",
                      work_patch={"meta": {"description": "審過的"}},
                      inj={"patch": {VERSIONED[0]: {"meta": {"description": "未審的"}}}}, ok_control=True)
-        r8_bump_case("補版掛在別的父提交上", "父提交不是被審查的", bad_parent=True)
+        r8_bump_case("補版掛在別的父提交上", "父提交不是整合來源", bad_parent=True)
         # 正向對照：正常補版在**真實 pin** 下必須通過，而且留痕寫得出審查原本驗的是哪顆（補版是第二顆 commit）。
         #        （L10w 那條用旁路理由走同一支補版，這條補上「帶 pin」的那一半。）
         (main / "skills" / "t804ok.md").write_text("審過的\n", encoding="utf-8", newline="\n")
@@ -1900,6 +1917,55 @@ def land_self_check() -> None:
         g("branch", "-D", "r8bump")
         r8_clean("T-R8-04")
 
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _mkrepo(tmp)
+        def run(*args):
+            return git(*args, cwd=repo).stdout.strip()
+
+        def commit(text):
+            (repo / "skills/example.md").write_text(text, encoding="utf-8")
+            run("add", "-A")
+            run("commit", "-qm", text)
+            return run("rev-parse", "HEAD")
+
+        base = run("rev-parse", "HEAD")
+        run("branch", "integration")
+        bump(repo)
+        (repo / "skills/example.md").write_text("受審", encoding="utf-8")
+        pf = Path(tmp) / "review.json"
+        pf.write_text(json.dumps(review_pin.pin(repo)), encoding="utf-8")
+        reviewed = commit("受審")
+        fixed = commit("修正")
+        opts = dict(target="integration", pin=str(pf))
+        advanced = run("commit-tree", base + "^{tree}", "-p", base, "-m", "目標前進")
+        run("branch", "advanced", advanced)
+        assert land(repo, fixed, "advanced", str(pf), repair_of=reviewed)[0] == 3
+        assert run("rev-parse", "advanced") == advanced
+        assert land(repo, fixed, **opts)[0] == 2
+        assert land(repo, "HEAD", repair_of=reviewed, **opts)[0] == 2
+        assert land(repo, fixed, "integration", repair_of=reviewed, no_pin_reason="測試")[0] == 2
+        assert land(repo, commit("夾帶"), repair_of=reviewed, **opts)[0] == 2
+        run("switch", "--detach", reviewed)
+        (repo / "extra.md").write_text("額外", encoding="utf-8")
+        mixed = commit("混入其他檔")
+        assert land(repo, mixed, repair_of=reviewed, **opts)[0] == 2
+        # 插入草稿再還原，兩份樹和原釘都相同，仍不得把草稿帶進歷史。
+        def replay(tree, parent):
+            return run("commit-tree", tree + "^{tree}", "-p", parent, "-m", "重放")
+
+        draft = replay(mixed, base)
+        restored = replay(reviewed, draft)
+        assert review_pin.verify(pf, repo, rev=restored)["ok"]
+        assert land(repo, replay(fixed, restored), repair_of=restored, **opts)[0] == 2
+        run("switch", "--detach", reviewed)
+        run("update-index", "--chmod=+x", "skills/example.md")
+        run("commit", "-qm", "只改模式")
+        assert land(repo, run("rev-parse", "HEAD"), repair_of=reviewed, **opts)[0] == 2
+        assert run("rev-parse", "integration") == base
+        code, msg = land(repo, fixed, repair_of=reviewed, **opts)
+        assert code == 0 and run("rev-parse", "integration") == fixed, msg
+        note = run("notes", "--ref=sle-land", "show", fixed)
+        assert note.startswith("pin=") and f"repair-of={reviewed}" in note and f"source={fixed}" in note
 
 
 def fault_self_check() -> None:
@@ -2057,8 +2123,15 @@ def main(argv: list[str]) -> int:
             print(f"[release] {e}", file=sys.stderr)
         return 1 if errs else 0
     if cmd == "land":
-        opt = {a: argv[i + 1] for i, a in enumerate(argv) if a in ("--source", "--target", "--review-pin", "--no-review-pin") and i + 1 < len(argv)}
-        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"), pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"))
+        keys = argv[1::2]
+        if len(argv) % 2 == 0 or len(set(keys)) != len(keys) or any(
+                k not in ("--source", "--target", "--review-pin", "--no-review-pin", "--repair-of") for k in keys
+        ) or any(v.startswith("--") for v in argv[2::2]):
+            print("land 選項缺值、重複或無法辨識", file=sys.stderr)
+            return 2
+        opt = dict(zip(keys, argv[2::2]))
+        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"),
+                         pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"), repair_of=opt.get("--repair-of"))
         if opt.get("--no-review-pin"):
             print(f"[release] 旁路審查釘：{opt['--no-review-pin']}", file=sys.stderr)
         print(f"[release] {msg}", file=sys.stderr if code else sys.stdout)

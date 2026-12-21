@@ -1,11 +1,11 @@
 """審查對象固定：審查證據綁 base 提交、逐檔 sha256（含未追蹤檔）與 Git 檔案形態、diff 總 hash。
 
   python scripts/review_pin.py pin --out FILE [--scope PATH…]   # 審查前拍快照（--scope 外的髒檔記為 excluded，不算審過）
-  python scripts/review_pin.py verify FILE [--rev REV]          # 對照工作樹或某提交；掃入未審路徑／審後被改 → exit 1
+  python scripts/review_pin.py verify FILE [--rev REV [--since BASE]]          # 對照工作樹或某提交；掃入未審路徑／審後被改 → exit 1
   python scripts/review_pin.py --self-check
 
-增量審查判準（審後變更）：被釘住的檔 hash 變了，或出現未釘住的路徑；其中凡屬可分發路徑（skills|scripts|hooks|prompts|
-templates…）一律要求對「變更清單」做增量審查；只動文件類檔案只記錄、不擋。
+任何快照差異（含文件）都會拒絕。needs_incremental_review 保留相容，表示涉及分發差異或無法核實，
+不指示加輪。輪滿後依 RELEASE.md「審後修補」核對原釘與已驗收提交。
 shortcut: 只比 sha256、不存行級 delta；blob 寫進 git object db 供人工 `git diff <blob>` 對照，gc 前（預設 2 週）有效；
 要長期保存審查證據時改存 refs/sle-review/*。
 """
@@ -145,11 +145,11 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
                         if not isinstance(v, dict)
                         or any(f not in v for f in ("sha256", "mode", "git_mode")))
     if incomplete:
-        probs.append(f"pin 記錄欄位不完整（缺 sha256／mode／git_mode）{incomplete[:6]}，重新釘住")
+        probs.append(f"pin 記錄欄位不完整（缺 sha256／mode／git_mode）{incomplete[:6]}，請找回原釘並核對")
     want = sha("\n".join(f"{k}\0{v.get('sha256')}\0{v.get('mode')}\0{v.get('git_mode')}"
                          for k, v in sorted(pinned.items())).encode())
     if want != pf.get("snapshot"):
-        probs.append("pin 檔的 snapshot 與內容不符（被改過或寫壞），重新釘住")
+        probs.append("pin 檔的 snapshot 與內容不符（被改過或寫壞），請找回原釘並核對")
     if rev:  # 提交模式：讀取走與 land 同一份變更事實（第 8 輪審查 R8-C02——自己 diff 且沒帶 --no-renames，
         #        改名搬檔只看得到新路徑，被刪的舊分發路徑從頭到尾沒進過核驗範圍）
         entries, cerr = change_set(cwd, since or pf["base"], rev)
@@ -201,7 +201,7 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
                       and cur[r]["mode"] != pinned[r]["mode"])
     gitmode = sorted(r for r in cur if r in pinned and pinned[r].get("git_mode") and cur[r].get("git_mode")
                      and cur[r]["git_mode"] != pinned[r]["git_mode"])
-    gone = sorted(r for r in pinned if r not in cur and pinned[r]["sha256"] != "<deleted>")
+    gone = sorted(set(pinned) - cur.keys())
     if swept:
         probs.append(f"掃入未審查路徑 {swept[:6]}")
     if changed:
@@ -211,9 +211,9 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
     if gitmode:
         probs.append(f"審後 Git 檔案模式已變 {gitmode[:6]}（例如 100644↔100755：blob 不變、sha256 查不出）")
     if nomode:
-        probs.append(f"pin 沒綁檔案形態或確切 Git 模式（舊格式），證據不足，重新釘住 {nomode[:6]}")
+        probs.append(f"pin 沒綁檔案形態或確切 Git 模式（舊格式），證據不足，請找回原釘並核對 {nomode[:6]}")
     if gone:
-        probs.append(f"審過的檔不在目標裡 {gone[:6]}")
+        probs.append(f"目標差異缺少受審變更 {gone[:6]}")
     if rev:
         # pin 必須覆蓋「這次要整合的全部分發變更」，而且要把它們留在範圍內（第 8 輪審查 R8-C02 後半）：
         # 一份存在但只釘了改名目的地的 pin，過去能一路過關，被刪的舊分發檔從未受審。
@@ -228,7 +228,7 @@ def verify_bytes(raw: bytes, cwd: Path, rev: str | None = None, since: str | Non
             probs.append(f"被推到審查範圍外的可分發檔其實在待整合集合裡 {exd[:6]}：不准")
     delta = sorted(set(swept + changed + modediff + gitmode + nomode + gone))
     return {"ok": not probs, "problems": probs, "delta": delta,
-            # 判準與 land／pre-push 同一份：只改 manifest 也算動到分發內容，得要求補審（第 7 輪審查 R7-C01）。
+            # 判準與 land／pre-push 同一份：只改 manifest 也算動到分發內容（第 7 輪審查 R7-C01）。
             "needs_incremental_review": any(is_distributable(f) for f in delta),
             "snapshot": pf.get("snapshot"), "pin_sha256": pin_sha}
 
@@ -252,6 +252,14 @@ def self_check() -> None:
         (repo / "skills/a.md").write_text("a", encoding="utf-8"); (repo / "scripts/y.py").write_text("y", encoding="utf-8")
         g("add", "-A"); g("commit", "-q", "-m", "init")
         base = g("rev-parse", "HEAD").stdout.strip()
+        g("mv", "skills/a.md", "note.md")
+        moved = json.dumps(pin(repo)).encode()
+        g("commit", "-qm", "搬移")
+        assert verify_bytes(moved, repo, rev="HEAD")["ok"]
+        g("restore", "--source", base, "--staged", "--worktree", "skills/a.md")
+        g("commit", "-qm", "漏刪")
+        assert not verify_bytes(moved, repo, rev="HEAD")["ok"]
+        g("reset", "--hard", base)
         # 本線改 skills/a.md；他線同時改了 scripts/y.py（a2417ee 的情境）
         (repo / "skills/a.md").write_text("a2", encoding="utf-8"); (repo / "scripts/y.py").write_text("y2", encoding="utf-8")
         pf = repo.parent / "pin-test.json"
@@ -265,7 +273,7 @@ def self_check() -> None:
         assert verify(pf, repo, rev="HEAD")["ok"], "只收審過的路徑應通過"
         (repo / "skills/a.md").write_text("a3", encoding="utf-8"); g("commit", "-q", "--only", "-m", "審後又改", "--", "skills/a.md")
         r = verify(pf, repo, rev="HEAD")
-        assert not r["ok"] and r["delta"] == ["skills/a.md"] and r["needs_incremental_review"], f"審後變更要要求增量審查：{r}"
+        assert not r["ok"] and r["delta"] == ["skills/a.md"] and r["needs_incremental_review"], f"審後分發差異須標出並拒絕：{r}"
 
         # R6-M03（第 6 輪審查）：pin 過去只綁 blob，不綁 Git 檔案形態。普通檔換成 symlink（120000）
         # 時 blob 一模一樣，只比 sha256 的 verify 照樣綠，等於審查過的是普通檔、落地的是連結。
@@ -442,7 +450,15 @@ if __name__ == "__main__":
         out.write_text(json.dumps(pin(Path.cwd(), scope), indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[review_pin] 已釘住 → {out}")
     elif a[:1] == ["verify"] and len(a) >= 2:
-        res = verify(Path(a[1]), Path.cwd(), a[a.index("--rev") + 1] if "--rev" in a else None)
+        import argparse
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        parser.add_argument("pin_file", type=Path)
+        parser.add_argument("--rev")
+        parser.add_argument("--since")
+        opts = parser.parse_args(a[1:])
+        if opts.since is not None and (not opts.rev or not opts.since):
+            parser.error("--since 必須與 --rev 一起指定有效提交")
+        res = verify(opts.pin_file, Path.cwd(), opts.rev, since=opts.since)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         sys.exit(0 if res["ok"] else 1)
     else:

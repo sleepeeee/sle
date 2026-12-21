@@ -14,7 +14,7 @@
 - **舊格式 status.md**：切 MISSION 與 TACTICAL 段（marker、預算與自足要求見 rsx-exchange.md；MISSION 原樣回寫）。**覆寫前先逐條 `grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`（含所有月檔）**：查得到的才刪，查不到先補進 log 再刪，驗證不過就不刪。
 - **舊格式 `log*.md`**：本次工作日誌段（`## YYYY-MM-DD <change>` + 內容）用 `prepend_log.py` prepend，不 Read 整檔再拼接寫回（用法見 rsx-exchange.md）。
 - **版本**：專案含 `plugin.json`／`package.json`／`pyproject.toml`／`Cargo.toml` 這類 manifest → commit 前確認版本已 bump，依目標專案的版號規則（沒有規則就在 HEAD 版號上加最小一號）；sle 自身見該 repo 的 AGENTS.md（`release.py bump --to` 最小刻度，pre-commit 會擋未升版）。版號在 commit 當下讀 `git show HEAD:<manifest>` 再決定，不沿用 plan 或實作時記下的號碼（他線可能已先用掉）。
-- **整合（SLE 自身）**：多線並行時，審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 固定審查對象。以來源專案 AGENTS.md 和 RELEASE.md 核實升版與提交規則。整合時在來源端使用 `python scripts/release.py land --source <分支> --review-pin <釘住檔>`，exit 3 表示分發分支已前進，先對齊新版再重驗。
+- **整合（SLE 自身）**：多線並行時，審查前用 `python scripts/review_pin.py pin --out <檔> --scope <路徑…>` 固定審查對象。依來源庫 AGENTS.md 和 RELEASE.md 升版與提交。末輪後的必要修正按 RELEASE.md「審後修補」保留原釘並驗收最終版本。整合時在來源端使用 `python scripts/release.py land --source <分支> --review-pin <釘住檔>`，exit 3 表示分發分支已前進，先對齊新版再重驗。
 - 只提交本 change 明確路徑。以 `git add -- <路徑…>` 後接 `git commit --only -m "sle ship: <change>" -- <路徑…>`，不得混入其他對話的修改。
 - **commit 落點**（commit 後必跑，結果要進出口那一句）：先取分發分支的**實名**再驗，不要寫死 `main`（本機預設可能叫 `master`）：
 

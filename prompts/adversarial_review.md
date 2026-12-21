@@ -36,7 +36,7 @@ User 額外關注：{{USER_FOCUS}}
 每個 Critical / Major SHALL 至少引用 1 個非 prompt 檔案的具體行號。
 
 ```
-## Critical（必修，下一階段前不准放行）
+## Critical（本輪阻斷，說明實際後果與核實方法）
 - **C-1：<標題>**
   - 證據：<file:line>
   - 信心：0.0–1.0
