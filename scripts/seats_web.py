@@ -576,8 +576,8 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
                 retry_reason = why
                 recovery = ["--retry"]
                 continue
-            # 冷卻時尚未重開，等下次續收。真正重開後只做普通收件。
-            if recovery == ["--retry"] and oc == "PENDING" and why == "cooldown":
+            # 重播待核或重試仍冷卻時，保留原派發供下次續收。
+            if oc == "PENDING" and (recovery == ["--replay"] or why in ("cooldown", "cooldown_lock")):
                 break
             recovery = []
         kind = classify_collect(last)
@@ -928,11 +928,14 @@ def self_check_cases(t) -> None:
             dup = {"out": {"outcome": "DUPLICATE", "reason": "already_finalized"}}
             busy = {"rc": 3, "out": {"outcome": "UNAVAILABLE", "reason": "bridge_error:http_429"}}
             cool = {"out": {"outcome": "PENDING", "reason": "cooldown"}}
+            locked = {"out": {"outcome": "PENDING", "reason": "cooldown_lock", "retry_at": "later"}}
             missing = {"rc": 3, "out": {"outcome": "UNAVAILABLE", "reason": "bridge_target_turn_missing"}}
             for name, steps, expected, count in (
                 ("replay", {"collect": dup, "--replay": DONE}, "done", 2),
                 ("retry", {"collect": dup, "--replay": busy, "--retry": DONE}, "done", 3),
                 ("still-busy", {"collect": busy, "--retry": busy}, "pending", 2),
+                ("replay-wait", {"collect": dup, "--replay": cool}, "pending", 2),
+                ("locked", {"collect": dup, "--replay": busy, "--retry": locked}, "pending", 3),
                 ("cool", {"collect": busy, "--retry": cool}, "pending", 2),
                 ("turn-missing", {"collect": missing}, "pending", 1),
             ):
@@ -940,7 +943,11 @@ def self_check_cases(t) -> None:
                 t(f"網頁：GPT 續收 {name} 不重派", st == {"chatgpt": expected} and calls.count("collect") == count
                   and "dispatch" not in calls and (out / "chatgpt.pending").exists() == (expected == "pending"))
                 if expected == "pending":
-                    t(f"網頁：{name} 保留失敗原因", steps["collect"]["out"]["reason"] in (out / "chatgpt.log").read_text(encoding="utf-8")
+                    if name == "locked":
+                        log = json.loads((out / "chatgpt.log").read_text(encoding="utf-8"))
+                        t("網頁：鎖競爭保留重試時間", log["reason"] == "cooldown_lock" and log["retry_at"] == "later")
+                    cause = "cooldown" if name == "replay-wait" else steps.get("--replay", steps["collect"])["out"]["reason"]
+                    t(f"網頁：{name} 保留失敗原因", cause in (out / "chatgpt.log").read_text(encoding="utf-8")
                       and (out / "chatgpt.pending").read_text() == pending and not (out / "chatgpt.md").exists()
                       and "核對原對話" in notes[-1])
                 else:
