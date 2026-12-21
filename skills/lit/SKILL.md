@@ -1,104 +1,39 @@
 ---
 name: lit
-description: 需要深探文獻入庫時可用（批量下載前 SHALL 告知）— 建三層 LIT 卡＋RAG 索引
-argument-hint: '<主題（可多個、對話中已討論出的）>'
+description: 研究問題需要查原文、核對條件、找反例、接續舊搜尋或做完整文獻回顧時使用。依需要搜尋、閱讀與建卡。
+argument-hint: '<研究問題或主題>'
 ---
 
-# sle / lit — 文獻深探（搜 → 讀 → 建卡 → 入庫）
+# Literature Intelligence v1
 
-給主題，AI 去搜論文、下載、讀全文，做成知識卡；之後查資料先查卡，不用重讀原文（像借書做筆記卡）。前提：專案已 `/sle:init`，產物落 `.rsx/literature/`。
+可獨立使用。專案禁用時遵守禁令。由專案入口轉入時接著用其資料範圍、工具和審查要求，勿反向再呼叫入口。未指定路徑時以本技能目錄上兩層為外掛根。沒有寫入權仍可唯讀查核，勿自動初始化或開 Goal。
 
-## 原則
+## 先找上次讀到哪裡
 
-1. **到卡片為止。** 交付物是卡片；全文 md 與圖資產是管線的一部分，要不要灌進 chunk-RAG 由專案的 profile 契約決定，不是本技能擅自決定。之後要卡片以下的細節，先搜卡、再讀候選 PDF，不重跑本技能。
-2. **PDF 不餵進對話。** 主代理只讀卡的常駐層（一分鐘結論＋關聯）。
-3. **識別碼誠實。** DOI、標題、作者只能來自工具回傳或既有卡，查不到就寫查不到，不准自己組。
-4. **搜尋故障不等於沒文獻。** 工具掛了要明說「搜尋失敗」，不能當成零命中去下缺口結論；只有搜尋成功但結果為空，才叫真零命中。
-5. **寧多收不漏。** 只剔除「摘要明講不相關」的；看不出來就下載。
-6. **共享資源歸主代理序列做，讀全文建卡歸子代理並行。** 網路、既有卡、檔名空間由主代理一篇一篇處理（並行會搶瀏覽器連線、撞檔名）；讀一篇論文建一張新卡互不相干，才派子代理並行。
-7. **每一步都對得上帳。** 派幾篇收幾篇，run log 的每個候選都有下場、加總等於候選數。
+從問題、同義詞、識別碼和失敗方法找允許讀的 RUN、卡、實驗與更正。先辨認專案、工作樹、版本、可用模式和更新時間。依專案內容入口查詢，關係用圖譜，截斷時縮小範圍。未收錄、失效或查無結果，明說缺口，按專案規則回目錄及原件。未指定工具可直接查 `.rsx/literature/`。跨樹或跨專案先核可見權、來源與證據資格，禁讀其他隊盲件。主持人回查歷史，獨立席只給本題准讀材料。
 
-## 怎麼做
+- 「這個值在哪個溫度量的？」從卡定位頁、圖表、公式和量測條件。普通查核有足夠原件就回答，缺哪個版本或反例才補搜，不要求五路或多席。
+- 「這個結論還站得住嗎？」追原件、修正、失敗條件及競爭解釋，分清實測、作者推論、自己的推導和未審探索。缺可信依據就保留未知。
+- 「有沒有其他領域做過，足以主張首創嗎？」漏掉一篇可能改變判斷，走下方高覆蓋。若只查一個公式也發現適用條件互斥，依風險擴查。不得用有限未命中支持首創。
 
-**專案規則優先**：目標專案若已規定文獻入口（自有的文獻流程、轉檔入口，或明文禁用本技能），照專案規則，本技能不執行、不另拼步驟。
+## 高覆蓋及中斷
 
-（選配）OpenAlex 補摘要預設不帶聯絡信箱；要用 polite pool 提高速率，使用者自己設環境變數 `SLE_CONTACT_EMAIL`。
+五路按專案定義。無設定時用學術聚合（如 AERO）、一般網頁、Google Scholar、向後參考與向前引用。各路換同義及跨領域措辭，Scholar 以前三頁與引用追蹤為基準，增減說明理由、實際範圍與缺口。先查舊票根再補差異。每頁或每批立即把完整合法識別清單連回同一 RUN，原始命中與去重候選分開，禁止只存首筆。
 
-aero 入口：先探測（`aero --help` 或專案／全域規則記載的安裝路徑）；找不到就明說「需安裝 aeroscholar-cli」，不猜替代路徑。下文以 `aero` 代稱該入口。首跑先 `mkdir -p <cwd>/.rsx/literature/pdfs`。
+探針成功不代表正式頁已讀。驗證或登入受阻時記最後有效頁、待核頁、未跑項和續接條件，通知真人並繼續其他來源。不繞驗證，真人完成後先核原頁、派送狀態和現行權限，只補缺件。無原回程留缺件，重新調查另記日期。工具錯誤、超時、結構異常記 SEARCH_FAILED，僅成功且無資料的查詢記零命中。
 
-### 1. 搜尋
-- 解析 args 主題（可多個）；沒有 args 就從對話收斂主題、跟使用者確認一句。
-- 每個主題至少用兩種措辭搜（同義詞會漏召回）：
-  ```
-  aero search "<措辭>" --limit 10 --full --format json
-  ```
-  `--full` 才有摘要；回傳 `{total, data[]}`。每次搜尋留一筆票根（query／sources／hits 數）進 run log。
-- aero 非零退出、超時或回傳結構異常 = `SEARCH_FAILED`：對話中明說工具故障。某主題失敗，其他主題照常；全部失敗就只產出含票根與故障記錄的 run log、告知使用者、不建卡。
+按[派席手冊](../about/references/seats.md)核對授權、額度、可用路由與實際模型家族。摘要篩選是探索工作，不佔用正式審查名義。先定兩個不同家族，逐項核對摘要、候選和問題脈絡的外送權，未授權不得傳送。凍結同一批候選 ID、摘要版本與指紋，各自隔離作答，不給另一席結果。看完不挑席。逐筆取聯集，只有兩方均依摘要明確判無關才排除並記理由。缺摘要先合法補值，仍缺或意見不明就保留。單家族可補資料、探索，不能代替雙家族或排除候選。
 
-### 2. 補摘要、過濾、去重
-- `abstract` 為空的候選，批次補摘要（每個 DOI 必加引號，DOI 可含 `<>()&` 等 shell 特殊字元）：
-  ```
-  python ${CLAUDE_PLUGIN_ROOT}/scripts/lit_openalex.py "<doi1>" "<doi2>" ...
-  ```
-  補不到就照原則 5 處理（標題明顯無關才剔，其餘進下載）。
-- 有摘要且摘要明講不相關 → 剔，記 irrelevant＋一句理由。
-- DOI 帶 `.s001`／`.s002` 這類尾綴是 Crossref 的補充材料紀錄：先剝掉尾綴回正文 DOI 再去重，run log 記正規化了幾篇。
-- 以 DOI 查 `.rsx/literature/` 既有卡：已有 full-text 卡 → 跳過、既有卡 `topics:` 追加本輪主題、記 duplicate（搜尋結果內部重複也算）；既有 **abstract-only** 卡 → 不算 duplicate，進下載，成功後重建為 full-text（沿用舊卡的 `card_path`，派工標 `upgrade: true`，由子代理讀舊卡保留 `created:` 與 `referenced_by`、加 `upgraded:` 後覆寫；子代理失敗時舊卡原封不動）。
+中斷保留輸入、原回程、派送識別及未決狀態，先查原處。只有確定未送出才換合規獨立家族，已收件逐筆核實版本與有效內容，警告不是回答。版本變動另記批次。獨立的讀文與建卡照做。各模式共用權限、網頁外送與降級政策，正式審查席次、獨立性、輪數與標準不變。
 
-### 3. 序列下載＋驗檔
-- **下載前先告知使用者**篇數與預估時間；待建卡超過 10 篇（每篇約一個子代理呼叫）先攤篇數與分幾批、問使用者點頭，不靜默砍量。
-- 一篇一篇下載，**必帶 `--auto-browser`**：
-  ```
-  aero download "<doi>" --auto-browser -o "<cwd>/.rsx/literature/pdfs"
-  ```
-  DOI 與路徑必加引號；無 DOI 的候選傳它有的識別碼（arXiv id 或原始 URL）。`--auto-browser` 走瀏覽器通道；通道怎麼備妥（埠、profile、校園路由）依專案或全域瀏覽器規則，不通就照原則 4 如實回報下載失敗，不自行改用別的瀏覽器自動化。單篇給 90 秒；連續 3 篇失敗就停（多半斷網），剩下的有摘要走 abstract-only、沒摘要計 failed。每篇降級都記理由：拿不到全文記 `paywall`，超時或驗壞記 `extract-failed`。
-- 下載後驗檔（用裝有 pypdf 的 Python：aero 同環境或專案環境；`<pdf_path>` 與 `prompts/lit_ingest.md` 同名）：
-  ```
-  python -c "import sys; sys.stdout.reconfigure(encoding='utf-8'); from pypdf import PdfReader; r=PdfReader(r'<pdf_path>'); has_text=any(len(p.extract_text() or '')>100 for p in r.pages[:3]); print(len(r.pages), has_text)"
-  ```
-  HTML 錯誤頁重下 1 次；有頁無字（掃描檔）標待 OCR；驗壞就降級 abstract-only，不中斷整批。
-- **主代理統一發檔名**：按 `templates/lit.md` 規則 1 為每篇算好 `card_path`，撞名要同時避開磁碟既有檔和**本輪已發出的名字**；子代理不自己決定檔名。
-- 下載失敗或壞檔的篇：主代理直接照 `${CLAUDE_PLUGIN_ROOT}/templates/lit.md` 建 abstract-only 卡，不派子代理。
+## 讀取與交付
 
-### 4. 全文轉檔
-- 轉檔引擎依專案規則：專案規定唯一轉檔入口就只用它，本技能不自選 OCR 引擎；專案有 `scripts/rag_profiles.py` 契約時，呼叫該專案既有的轉檔腳本（例如 `.rsx/scripts/convert_pdf_to_fulltext.py <cid>`）。沒有這份契約的專案，仍產出全文 md 與 `figures/<cid>/`＋`manifest.json`。
-- 落點：`.rsx/literature/pdfs-md/<cid>.md`、`.rsx/literature/figures/<cid>/fig-<NNN>.png`、同目錄 `manifest.json`（欄位：`cid`／`pdf_sha256`／`engine`／`engine_backend`／`engine_options`／`extracted_at`／`derived_caption_accuracy`／`figures[]`／`filtered_out[]`；`figures[]` 每筆含 `file`／`asset_sha256`／`page`／`bbox`／`label`／`caption`／`caption_source`）。md 與圖同一工作單元落地，任一半失敗就算本篇轉檔未完成。
-- 轉檔後回填卡片 frontmatter 的 `fulltext_md:` 與 `figures:`；只落檔不回填等於沒做完。
+核對 DOI、作者、出版年、版本、勘誤與原件位置。補充 DOI 保留完整，確認關係再連回正文。題名相似或共作者不足以合併。再查可讀性、卡片指紋與批准版，讀過同版按需重讀而不重抓。異常先比 Git、原文與批准版本，不能重設雜湊過關。
 
-### 5. 並行建卡
-- 每篇一個中階模型子代理（內容性工作不下放最小模型），同訊息並行、每批 ≤3、批間序列。
-- Prompt = 讀 `${CLAUDE_PLUGIN_ROOT}/prompts/lit_ingest.md`，替換 `{{DISPATCH_JSON}}`（D9 格式：`{doi, title, abstract, fulltext_md, figures, card_path, topics}`；升級舊卡時加 `upgrade: true`）與 `{{TOPICS_CONTEXT}}`。
-- **派幾收幾**：逐篇收結構化回報，不准有靜默消失的篇。`failed` 的重派 1 次；仍失敗有摘要就由主代理建 abstract-only 卡，無任何內容計 failed。`reason: card_path-exists` 是撞名，先換新尾碼的 `card_path` 再重派。
+下載、校機傳輸、外部模型、索引和散布各別核權，權限不明只留合法書目與待辦。輕量讀取須經專案允許，不算完整轉檔或正式全文卡。按價值保留頁碼、條件、單位、限制或完整卡。比較多篇時連回原件，列分歧和後續可推翻條件，新證據影響舊主張時追查下游並保留歷史與審查資格。
 
-### 6. 收帳
-- **crossref 回填**（主代理單線）：收齊各篇回報的 `cites`，以 DOI（次以精確標題）對庫內卡，回填被引卡的 `referenced_by`（已有就跳過）；對不到就跳過並在 run log 記一行。
-- **run log** 落 `.rsx/literature/RUN-<YYYYMMDD>-<slug>.md`：
-  ```markdown
-  ---
-  id: RUN-<YYYYMMDD>-<slug>
-  title: RUN <日期> — <主題摘要>（流水帳）
-  date: <YYYY-MM-DD>
-  topics: [<主題們>]
-  counts: {candidates: N, fulltext: F, abstract_only: A, failed: E, irrelevant: X, duplicate: D}
-  ---
-  # RUN <日期> <slug>
-  ## 主題一：<主題>
-  - 票根：query="<措辭1>" sources=<...> hits=<n>；query="<措辭2>" ...
-  - 候選處置表：| DOI/title | 處置 (fulltext/abstract-only/failed/irrelevant/duplicate/upgraded) | 理由 |
-  ## 異常記錄
-  - SEARCH_FAILED／補摘要失敗篇數與是否熔斷／降級理由分佈（paywall／extract-failed 各幾篇）／下載中止／回填跳過（有才寫）
-  ## 零命中方向
-  - <主題>：兩措辭均成功且零命中（票根見上）（無則寫「無」）
-  ```
-  **對帳等式**：`N = F + A + E + irrelevant + duplicate`。
+搜尋有新進度就增補既有 RUN（預設 `.rsx/literature/RUN-日期-主題.md`），記問題、別名、版本、來源、查詢、日期、範圍、候選、處置理由、讀到哪裡、反例、失敗與再試條件。每個唯一候選只有一個目前狀態，含待核，核對總數並保留舊處置。按價值、額度與平台限制分批，篇數本身不觸發確認。
 
-### 7. 索引與總結
-- 專案有 `scripts/rag_profiles.py`（如研究專案）就索引三個 profile：
-  ```
-  python scripts/rag_profiles.py index literature_cards
-  python scripts/rag_profiles.py index literature_fulltext
-  python scripts/rag_profiles.py index project
-  ```
-  沒有就不索引，run log 記一行「本專案無 RAG profile 契約，已略過索引」；不要回退呼叫 `mcall vec index --source-type literature`（會把資產寫進和專案契約無關的 collection）。
-- 主代理**只讀新卡的常駐層**，回對話總結：各主題讀到什麼、對使用者問題的意義、卡片清單、對帳數字。之後查詢：`python scripts/rag_profiles.py query <profile> "<問題>"`，無此契約的專案用卡片搜尋／grep。
-- 文獻支持的假設要驗證時，下一步指向 `/sle:exp`；多主題匯總要判斷研究方向時指向 `/sle:research-goal`。
+要批量處理時優先用專案適配。無專案規定才讀[通用操作](operations.md)。依專案規則驗證後才啟用索引，失敗保留前版與原件路徑。回報實際查了哪裡、原件支持到哪裡、未解與下一個能改變判斷的證據。
+
+要驗證文獻假設時提示 `/sle:exp`，要從多個主題決定研究方向時提示 `/sle:research-goal`。純入庫只提醒一句，不強迫接續，也不用本技能作為 ship 放行條件。
