@@ -6,7 +6,7 @@
   python scripts/release.py check --staged    # 同上但讀 git index（pre-commit hook 用）
   python scripts/release.py check-commit REV  # 重播單一歷史提交：改了可分發檔卻沒升版 → exit 1
   python scripts/release.py install-hook      # 在本 repo 安裝 pre-commit：python scripts/release.py check --staged
-  python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE]
+  python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE] [--repair-of SHA]
                                               # 受控整合：fast-forward 檢查＋缺版時代配版號＋update-ref 帶舊值（compare-and-swap）
   python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--rev <完整 SHA>] [--home D] [--local D]
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
@@ -793,10 +793,10 @@ def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
     extra = sorted({e["path"] for e in entries} - set(allowed))
     if extra:
         out.append(f"補版提交動到版號檔以外的檔案 {extra[:5]}")
-    # 補版必須是被審提交直系下一顆：否則 new 可能來自別條線，`reviewed=` 留痕就成了錯的追溯（R8-M02）。
+    # 補版必須是整合來源直系下一顆：否則 new 可能來自別條線，`reviewed=` 留痕就成了錯的追溯（R8-M02）。
     par = git("rev-parse", "--verify", "-q", f"{new}^", cwd=cwd)
     if par.returncode != 0 or par.stdout.strip() != work:
-        out.append(f"補版提交 {new[:7]} 的父提交不是被審查的 {work[:7]}"
+        out.append(f"補版提交 {new[:7]} 的父提交不是整合來源 {work[:7]}"
                    f"（得到 {par.stdout.strip()[:12] or '無父提交'}）")
     for e in entries:
         if e["path"] not in allowed:
@@ -1897,7 +1897,7 @@ def land_self_check() -> None:
         r8_bump_case("非 marketplace 檔的巢狀 description 被改", "動到 version／description 以外的欄位",
                      work_patch={"meta": {"description": "審過的"}},
                      inj={"patch": {VERSIONED[0]: {"meta": {"description": "未審的"}}}}, ok_control=True)
-        r8_bump_case("補版掛在別的父提交上", "父提交不是被審查的", bad_parent=True)
+        r8_bump_case("補版掛在別的父提交上", "父提交不是整合來源", bad_parent=True)
         # 正向對照：正常補版在**真實 pin** 下必須通過，而且留痕寫得出審查原本驗的是哪顆（補版是第二顆 commit）。
         #        （L10w 那條用旁路理由走同一支補版，這條補上「帶 pin」的那一半。）
         (main / "skills" / "t804ok.md").write_text("審過的\n", encoding="utf-8", newline="\n")

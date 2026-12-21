@@ -1,7 +1,7 @@
 """審查對象固定：審查證據綁 base 提交、逐檔 sha256（含未追蹤檔）與 Git 檔案形態、diff 總 hash。
 
   python scripts/review_pin.py pin --out FILE [--scope PATH…]   # 審查前拍快照（--scope 外的髒檔記為 excluded，不算審過）
-  python scripts/review_pin.py verify FILE [--rev REV]          # 對照工作樹或某提交；掃入未審路徑／審後被改 → exit 1
+  python scripts/review_pin.py verify FILE [--rev REV [--since BASE]]          # 對照工作樹或某提交；掃入未審路徑／審後被改 → exit 1
   python scripts/review_pin.py --self-check
 
 任何快照差異（含文件）都會拒絕。needs_incremental_review 保留相容，表示涉及分發差異或無法核實，
@@ -450,7 +450,15 @@ if __name__ == "__main__":
         out.write_text(json.dumps(pin(Path.cwd(), scope), indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[review_pin] 已釘住 → {out}")
     elif a[:1] == ["verify"] and len(a) >= 2:
-        res = verify(Path(a[1]), Path.cwd(), a[a.index("--rev") + 1] if "--rev" in a else None)
+        import argparse
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        parser.add_argument("pin_file", type=Path)
+        parser.add_argument("--rev")
+        parser.add_argument("--since")
+        opts = parser.parse_args(a[1:])
+        if opts.since is not None and (not opts.rev or not opts.since):
+            parser.error("--since 必須與 --rev 一起指定有效提交")
+        res = verify(opts.pin_file, Path.cwd(), opts.rev, since=opts.since)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         sys.exit(0 if res["ok"] else 1)
     else:
