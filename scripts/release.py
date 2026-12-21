@@ -837,7 +837,7 @@ def _checked_out_at(cwd: Path, target: str) -> Path | None:
 
 
 def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main", pin: str | None = None,
-         _before_cas=None, no_pin_reason: str | None = None) -> tuple[int, str]:
+         _before_cas=None, no_pin_reason: str | None = None, repair_of: str | None = None) -> tuple[int, str]:
     """受控整合：回傳 (exit code, 訊息)。0 成功／無事可做；3 競爭（target 已前進，什麼都沒寫）；2 其他拒絕。"""
     def rp(r: str) -> str:
         return git("rev-parse", "--verify", "-q", r + "^{commit}", cwd=cwd).stdout.strip()
@@ -848,6 +848,11 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     old, work = rp(target), rp(source)
     if not old or not work:
         return 2, f"解析不到 target={target} 或 source={source}"
+    if repair_of is not None:
+        if not pin or no_pin_reason is not None or source != work or not re.fullmatch("[0-9a-f]{40}", repair_of):
+            return 2, "審後修補須提供原釘、受審與已驗修補的完整 SHA，不可旁路"
+        if git("rev-list", "--parents", "-n", "1", work, cwd=cwd).stdout.split() != [work, repair_of]:
+            return 2, "修補必須是受審提交的直接子提交，不能夾帶其他歷史"
     if old == work:
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
@@ -870,9 +875,17 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
             raw = Path(pin).read_bytes()
         except OSError as e:
             return 2, f"讀不到審查釘 {str(pin)[-80:]}（{type(e).__name__}）；查不了就不整合"
-        res = review_pin.verify_bytes(raw, cwd, rev=work, since=old)  # old..work＝本分支相對 target 的淨變更，rebase 後仍成立
+        res = review_pin.verify_bytes(raw, cwd, rev=repair_of or work, since=old)
         if not res["ok"]:
-            return 2, "審查證據不符，拒絕整合：" + "；".join(res["problems"])
+            return 2, "審查證據不符，拒絕整合（見 RELEASE.md「審後修補」）：" + "；".join(res["problems"])
+        if repair_of:
+            # 只驗結構。主持者仍須逐段核對用途，並在 source 上完成驗收。
+            delta, err = change_set(cwd, repair_of, work)
+            files = json.loads(raw)["files"]
+            if err or not delta or any(e["path"] not in files or e["status"] != "M" or
+                                       e["old_mode"] != e["new_mode"] or e["new_mode"] not in ("100644", "100755")
+                                       for e in delta):
+                return 2, "修補限原釘內普通檔的內容變更，缺差異或無法核實也不整合"
         pin_sha = res.get("pin_sha256")
         if not pin_sha:
             return 2, "審查釘核驗沒回傳摘要，留痕會變成查不了的宣稱；拒絕整合"
@@ -915,7 +928,9 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={pin_sha[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     # 自動補版時留痕要寫出「審查原本驗的是哪顆」：不然事後只看到 new，查不出它前面還有沒有別人動過（R7-M05）。
-    conv = "" if new == work else f"; reviewed={work}"
+    if repair_of:
+        how += f"; repair-of={repair_of}"
+    conv = "" if new == work or repair_of else f"; reviewed={work}"
     nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}{conv}", new, cwd=cwd)
     # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。留痕失敗也要照樣同步，否則工作樹停在舊樹、下次提交會還原這次整合
     sync_bad = bool(wt) and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
@@ -1900,6 +1915,39 @@ def land_self_check() -> None:
         g("branch", "-D", "r8bump")
         r8_clean("T-R8-04")
 
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _mkrepo(tmp)
+        def run(*args):
+            return git(*args, cwd=repo).stdout.strip()
+
+        def commit(text):
+            (repo / "skills/example.md").write_text(text, encoding="utf-8")
+            run("add", "-A")
+            run("commit", "-qm", text)
+            return run("rev-parse", "HEAD")
+
+        base = run("rev-parse", "HEAD")
+        run("branch", "integration")
+        bump(repo)
+        (repo / "skills/example.md").write_text("受審", encoding="utf-8")
+        pf = Path(tmp) / "review.json"
+        pf.write_text(json.dumps(review_pin.pin(repo)), encoding="utf-8")
+        reviewed = commit("受審")
+        fixed = commit("修正")
+        opts = dict(target="integration", pin=str(pf))
+        assert land(repo, fixed, **opts)[0] == 2
+        assert land(repo, "HEAD", repair_of=reviewed, **opts)[0] == 2
+        assert land(repo, fixed, "integration", repair_of=reviewed, no_pin_reason="測試")[0] == 2
+        assert land(repo, commit("夾帶"), repair_of=reviewed, **opts)[0] == 2
+        run("switch", "--detach", reviewed)
+        (repo / "extra.md").write_text("額外", encoding="utf-8")
+        mixed = commit("混入其他檔")
+        assert land(repo, mixed, repair_of=reviewed, **opts)[0] == 2
+        assert run("rev-parse", "integration") == base
+        code, msg = land(repo, fixed, repair_of=reviewed, **opts)
+        assert code == 0 and run("rev-parse", "integration") == fixed, msg
+        note = run("notes", "--ref=sle-land", "show", fixed)
+        assert note.startswith("pin=") and f"repair-of={reviewed}" in note and f"source={fixed}" in note
 
 
 def fault_self_check() -> None:
@@ -2057,8 +2105,15 @@ def main(argv: list[str]) -> int:
             print(f"[release] {e}", file=sys.stderr)
         return 1 if errs else 0
     if cmd == "land":
-        opt = {a: argv[i + 1] for i, a in enumerate(argv) if a in ("--source", "--target", "--review-pin", "--no-review-pin") and i + 1 < len(argv)}
-        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"), pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"))
+        keys = argv[1::2]
+        if len(argv) % 2 == 0 or len(set(keys)) != len(keys) or any(
+                k not in ("--source", "--target", "--review-pin", "--no-review-pin", "--repair-of") for k in keys
+        ) or any(v.startswith("--") for v in argv[2::2]):
+            print("land 選項缺值、重複或無法辨識", file=sys.stderr)
+            return 2
+        opt = dict(zip(keys, argv[2::2]))
+        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"),
+                         pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"), repair_of=opt.get("--repair-of"))
         if opt.get("--no-review-pin"):
             print(f"[release] 旁路審查釘：{opt['--no-review-pin']}", file=sys.stderr)
         print(f"[release] {msg}", file=sys.stderr if code else sys.stdout)

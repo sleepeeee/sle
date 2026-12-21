@@ -39,7 +39,17 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 2. 整合：`python scripts/release.py land --source <分支或提交> [--review-pin <釘住檔>]`（動了可分發檔時必填；旁路須明寫 `--no-review-pin <理由>`）。條件：source 必須是 target（預設 `refs/heads/main`）的後代；動了可分發檔而版號沒高於 target 時，由 land 在 target 當下的舊值上 +1 並產生一個 release 提交；最後以 `git update-ref <ref> <new> <old>` 帶舊值寫入（別線先到就失敗、什麼都不寫，exit 3，先 rebase 再重跑）。target 若被某 worktree 檢出，會先把該 worktree 同步前進，有衝突變更就拒絕。
 3. 發布後驗證（免費）：`python scripts/release.py verify`。L1 逐檔比對三宿主安裝副本（hash／版本／缺檔／殘留）；L2 查安裝結構（技能有沒有被發現、hook 有沒有註冊）；兩者都不代表宿主真的載入完成，那屬 L3。另有 `source length`：量**要發布的那個 commit** 的技能長度契約，判準只有一份（`release_verify.length_contract_problems`）。`verify` 紅＝exit 1；`land` 用同一判準，技能超標、關鍵段缺失或讀不到技能檔就 exit 2 拒絕整合。它不寫狀態檔，`--host` 與 `--retry-failed` 也不跳過它。安裝處檔案的讀取判準只有一份（`release.read_install_file`：根以下拒絕 symlink／junction、有大小上限、失敗分類成 `missing`／`outside_root`／`link`／`too_big`／`unreadable`）。發布前想先驗還沒 land 的候補：`verify --rev <完整 SHA>`，輸出會提示「這不是 HEAD」。壞的宿主修好後 `verify --host <h>` 或 `--retry-failed` 只重跑它。`status` 看各段狀態；`python scripts/release.py l3 --from <整合前 target SHA>` 判斷這次變更要不要實呼（必須明確指定基準，避免漏掉較早提交的必要實呼），實呼花額度、須使用者授權，做完用 `record-live` 登記證據（證據 JSON 必須有 `scope`：`council-route`＝路由與政策載入實呼、`host-skill-load`＝宿主載入 plugin 後技能被發現、`host-workflow`＝宿主內實際跑工作流；沒有 scope 一律顯示「scope 未知」；另須 `host`、`commit`＝當前 HEAD、`result:"pass"`，過期或失敗的拒收），否則一律顯示「未驗證」。
 4. 推送守門：`land` 會在整合後的提交上留 `refs/notes/sle-land` 留痕（pin 摘要或旁路理由）；`python scripts/release.py install-hook` 另裝 pre-push，推 main 且動了可分發檔卻沒有留痕就擋（緊急旁路 `SLE_ALLOW_UNLANDED_PUSH=<理由>`，理由會印出）。pre-push 要使用者同意後才安裝（它改本機 git 設定）。留痕記 `base`（land 前的 target 位置），pre-push 沿 base 鏈往回接到遠端已有的祖先，鏈上每一段動了可分發檔都要有留痕（舊版只驗 tip，疊一個文件提交就能遮住前面的未審提交；改名搬檔也用 `--no-renames` 計入）。**限制要看清楚**：note 只存在本機、不隨 push 走、任何人可手動補（含手寫 base）；`--no-verify` 可繞過 hook；rebase 會讓舊 note 丟失（保守誤擋）。所以它防的是 Agent 的誤操作，不是蓄意繞過；蓄意繞過只能靠遠端強制（方案見 sle_speace 的 backlog 筆記，需使用者核准才設）。所以它防的是「忘了走 land」的誤操作，不是惡意繞過；真正的強制要在遠端（分支保護）做。
-5. 審查對象：審查前 `python scripts/review_pin.py pin --out <檔> --scope <本線路徑…>`；提交前或 land 時 `verify`／`--review-pin` 比對，掃入未審路徑或審後內容變更都會擋，可分發檔的變更要求增量審查。
+5. 審查對象：審查前 `python scripts/review_pin.py pin --out <檔> --scope <本線路徑…>`；提交後用 `verify <原釘> --rev <受審提交>` 核對。一般 land 仍拒絕任何快照差異。發現差異先看下節，工具不裁決審查輪次。
+
+### 審後修補
+
+依[工程輪滿後](skills/about/references/seats.md#工程輪滿後)處置。尚有預算、需要實質重審時，只送受影響範圍。輪滿後由主持者在原授權內驗收，無須請示加輪。以下只用於落實既有意見。
+
+1. 保留原釘、受審提交及原始意見。核對原釘基準與整合目標，查清新增歷史。從原受審提交另起乾淨線，將必要修補與回歸整理成一筆直接提交，保留其他人的原線。可多步修測。限原釘內普通檔、模式不變。額外測試可在隔離目錄跑。
+2. 逐段核對 `git diff --no-ext-diff --no-textconv --no-renames --binary <受審SHA> <修補SHA>`，包括同檔其他功能。從乾淨修補版重現原反例的修復，執行相關回歸與發布驗收。記下兩個完整 SHA、原釘摘要、意見、差異依據、測試及殘餘風險。工具不能認定用途或測試結果。
+3. 確認上述條件後在來源庫執行 `python scripts/release.py land --review-pin <原釘> --repair-of <受審完整SHA> --source <已驗修補完整SHA> --target <目標分支>`。沿用原釘查受審版，另核修補邊界並在既有 note 區分兩版。無修正時照常 land。
+
+有額外功能、未解安全問題、缺證或測試失敗，只停相關交付，先隔離、修復、重驗。不能只看末版淨差異、換釘或用旁路消除失敗。目標前進時先查新基準，保留原線，在乾淨線重放受審差異，原釘仍須核對通過，再套用修補重測。無法對應時不放行。
 
 ## 可跑的 self-check
 
