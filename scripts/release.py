@@ -851,13 +851,14 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     if repair_of is not None:
         if not pin or no_pin_reason is not None or source != work or not re.fullmatch("[0-9a-f]{40}", repair_of):
             return 2, "審後修補須提供原釘、受審與已驗修補的完整 SHA，不可旁路"
-        chain = git("rev-list", "--parents", "-n", "2", work, cwd=cwd)
-        if chain.returncode or chain.stdout.split() != [work, repair_of, repair_of, old]:
-            return 2, "目標、受審、修補須依序直接相接，不能夾帶其他歷史"
     if old == work:
         return 0, "source 已是 target，無事可做"
     if git("merge-base", "--is-ancestor", old, work, cwd=cwd).returncode != 0:
         return 3, f"競爭：{target} 已前進到 {old[:7]}，source {work[:7]} 不是它的後代；核實新基準、重放並重驗後再整合"
+    if repair_of:
+        chain = git("rev-list", "--parents", "-n", "2", work, cwd=cwd)
+        if chain.returncode or chain.stdout.split() != [work, repair_of, repair_of, old]:
+            return 2, "目標、受審、修補須依序直接相接，不能夾帶其他歷史"
     entries, err = change_set(cwd, old, work)
     if err:
         # 讀不出來就當「動到了」處理：這裡回空清單會被當成「沒動分發檔」而免掉審查釘，那是假綠。
@@ -1936,6 +1937,10 @@ def land_self_check() -> None:
         reviewed = commit("受審")
         fixed = commit("修正")
         opts = dict(target="integration", pin=str(pf))
+        advanced = run("commit-tree", base + "^{tree}", "-p", base, "-m", "目標前進")
+        run("branch", "advanced", advanced)
+        assert land(repo, fixed, "advanced", str(pf), repair_of=reviewed)[0] == 3
+        assert run("rev-parse", "advanced") == advanced
         assert land(repo, fixed, **opts)[0] == 2
         assert land(repo, "HEAD", repair_of=reviewed, **opts)[0] == 2
         assert land(repo, fixed, "integration", repair_of=reviewed, no_pin_reason="測試")[0] == 2
