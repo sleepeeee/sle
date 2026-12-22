@@ -567,8 +567,20 @@ def codex_catalog_problems(data: object) -> list[str]:
     return problems
 
 
-def vtuple(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in v.split("."))
+def vtuple(v: str) -> tuple[float, ...]:
+    major, minor, patch = v.split(".")
+    if (major, minor) == ("0", "9") and len(patch) > 2:  # 舊制 0.9.x 長版號按小數比：0.9.800001 視為 80.0001，低於 0.9.81
+        return int(major), int(minor), float(f"{patch[:2]}.{patch[2:]}")
+    return int(major), int(minor), int(patch)
+
+
+def next_version(v: str) -> str:
+    major, minor, patch = vtuple(v)
+    if patch >= 99:  # 每段最多兩位數：0.9.99 → 0.10.0
+        minor, patch = minor + 1, -1
+        if minor > 99:
+            major, minor = major + 1, 0
+    return f"{major}.{minor}.{int(patch) + 1}"
 
 
 def descriptions(rel: str, data: dict) -> list[str]:
@@ -579,11 +591,10 @@ def descriptions(rel: str, data: dict) -> list[str]:
 
 def bump(cwd: Path = ROOT, to: str | None = None) -> str:
     head = read_json(VERSIONED[0], cwd, "HEAD")["version"]
-    major, minor, patch = vtuple(head)
-    new = f"{major}.{minor}.{patch + 1}"
+    new = next_version(head)
     if to is not None:  # 明確指定目標版（例：0.8.x → 0.9.0 的正式升版）；只准往上，不准同版或回退
-        if not re.fullmatch(r"\d+\.\d+\.\d+", to) or vtuple(to) <= vtuple(head):
-            raise SystemExit(f"[release] --to 必須是 X.Y.Z 且高於 HEAD 版號 {head}：{to!r}")
+        if not re.fullmatch(r"\d+\.\d{1,2}\.\d{1,2}", to) or vtuple(to) <= vtuple(head):
+            raise SystemExit(f"[release] --to 必須是 X.Y.Z（Y、Z 最多兩位數）且高於 HEAD 版號 {head}：{to!r}")
         new = to
     for rel in VERSIONED + (MARKETPLACE,):
         p = cwd / rel
@@ -740,8 +751,7 @@ def read_json_strict(rel: str, cwd: Path, rev: str) -> dict:
 
 def _bump_commit(cwd: Path, parent: str, base_version: str) -> str:
     """在 parent 的樹上改寫版號檔、產生新提交；用暫存 index，不碰任何工作樹或 HEAD。"""
-    major, minor, patch = vtuple(base_version)
-    new = f"{major}.{minor}.{patch + 1}"
+    new = next_version(base_version)
     with tempfile.TemporaryDirectory() as tmp:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
         if git("read-tree", parent, cwd=cwd, env=env).returncode != 0:
@@ -1158,7 +1168,10 @@ def self_check() -> None:
         assert bump(repo) == "0.1.2" and problems(repo) == [], "S4b：bump 必須讀 HEAD 再 +1"
         assert bump(repo) == "0.1.2", "S4c：重跑 bump 要冪等（讀 HEAD，不是讀工作樹再累加）"
         assert bump(repo, to="0.2.0") == "0.2.0" and problems(repo) == [], "S4d：bump --to 指定更高的版號（例 0.8.x → 0.9.0）"
-        for bad in ("0.1.1", "0.1.0", "abc", "1.2"):
+        for old, new in (("0.9.800001", "0.9.81"), ("0.9.81", "0.9.82"), ("0.9.99", "0.10.0"), ("0.99.99", "1.0.0")):
+            assert next_version(old) == new and vtuple(new) > vtuple(old), f"S4g：{old} 的下一版必須是較高的 {new}"
+        assert vtuple("0.9.799999") < vtuple("0.9.800000") < vtuple("0.9.800001"), "S4h：舊制長版號之間的先後不變"
+        for bad in ("0.1.1", "0.1.0", "abc", "1.2", "0.1.200"):
             try:
                 bump(repo, to=bad)
                 raise AssertionError(f"S4e：--to {bad} 必須拒絕（不高於 HEAD 或格式不對）")
