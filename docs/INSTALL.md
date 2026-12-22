@@ -39,7 +39,7 @@ python scripts/sle_doctor.py
 | 可以自動 commit 嗎？ | `git.commit`：ask／auto／never |
 | 可以自動 push 嗎？ | `git.push`：ask／auto／never |
 | 可以把內容送到網頁 GPT／Gemini 嗎？ | `consent.web_transfer`：allow／deny（沒問過是 `unasked`） |
-| 可以用付費資源嗎（API 額度、雲端算力）？ | `consent.paid_resources`（技能層級約定：程式未強制，花錢前 Agent 照它問） |
+| 可以用付費資源嗎（API 額度、雲端算力）？ | `consent.paid_resources`（技能層級約定：程式未強制，花錢前 Agent 照它問，`deny` 時連既有點數也不用） |
 | 自主程度 | `autonomy.mode`：interactive／assisted／autonomous（見 skills/about/references/autonomy.md） |
 | 要不要綁 Google Docs 歷史紀錄？ | `history.doc_url`、`history.write` |
 
