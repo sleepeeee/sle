@@ -347,7 +347,7 @@ literature RAG 索引。產物落 `.rsx/literature/`（LIT 卡 + RUN log）。�
 
 ## 實驗記錄（ad-hoc、非階段）
 
-`/sle:exp <想跑什麼>`：陪一個實驗走完一生——設計站六問（mode 分級）→ 開卡 → 跑（含背景長訓練生命週期）→
+`/sle:exp <想跑什麼>`：陪一個實驗走完一生——設計站七問（mode 分級）→ 開卡 → 跑（含背景長訓練生命週期）→
 收卡。change 內（ship 執行含訓練/評估/數值實驗的 task）與 ad-hoc 獨立呼叫共用一個入口。產物落{exp_where} 根目錄只允許 `EXP-NN_<slug>/`、`probe-<slug>/`、`shared/`、`README.md`；probe 需 Trigger/Status，confirmatory 三特徵升級正式 EXP，`Reviewed: yes` 且被本 change 觸及仍須重掃。工具型 skill、
 不參與 ship 收尾守門；EXP 卡過程層、永不刪。
 
