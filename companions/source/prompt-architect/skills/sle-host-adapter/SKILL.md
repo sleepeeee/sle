@@ -14,7 +14,7 @@ description: "Check SLE effective version, capabilities and entrypoint when prep
 只在設計決策受影響時擴讀：
 - 探索/原生 Agent/模式：`skills/explore/SKILL.md`、`skills/explore/references/delegation.md`、`skills/about/references/autonomy.md`、`skills/exp/SKILL.md`。能力存在不證宿主已安裝或實際可調用；不把角色當正式席。autopilot 依現行顯式入口，不自動啟用。
 - 中斷、批次關閉、依賴與新路線：依 `research-run` 指路核對原件、依賴、當前授權與在途狀態（派席回程在 `.rsx/run/seats/`）。來源缺失或舊 run 不假造收據、不強制遷移。
-- 機制/因果假說資格：`skills/research-run/references/hypothesis-lifecycle-ops.md` 與其隨版契約；實際本機支援與手簽待接收端依法查。
+- 機制/因果假說資格：`skills/research-run/references/hypothesis-lifecycle-ops.md` 與其隨版契約；實際本機支援與使用者授權待接收端依法查。
 - 輸出、呈現與停止有變：當前 `research-goal`/`research-run` 及其引用；若需資料呈現讀 `skills/about/references/presentation.md`。派席只依 `skills/about/references/seats.md`，不維護另一套流程。
 
 有效入口支持 native 就按正本交付；入口確實不支持/契約未知才走合法非 native 或條件 brief，不能把接收端實際接受尚未核實等同入口不支援。僅更換接收宿主，科學使命、範圍、答案資格與授權不變；已知能力差異實質影響可行性才明說。跨宿主保持原 Goal/run、證據、計時及審查歷史。設計不修改或啟動 SLE。

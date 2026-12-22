@@ -27,7 +27,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 2. **補齊 artifacts**：`proposal.md`、`tasks.md`、必要的 `design.md` 與最小 spec delta，長度配合內容，不湊章節。目標 repo、opsx 或既有 artifacts 讀不了，回 `PAUSE` 附 evidence。
 
-   **昂貴計算**（觸發、起跑單、先導、簽核與否的唯一正本：[exp](../exp/SKILL.md)「可偵測性」段與 `~/.agent-rules/shared/costly-run-preflight.md`，不存在時用 [preflight-fallback.md](../exp/references/preflight-fallback.md)；本檔不複製門檻）：把 `tasks.md` 拆成「建置＋先導」（含入口檢查：正式啟動方式先讀先導判定值、不合格拒跑，貼一次拒跑實測）與「正式開跑閘門」；依賴正式結果的 task 標「閘門後」；起跑單檔放 change 目錄，先導跑完由主代理填好。先導壓不下來 → `PAUSE`。
+   **昂貴計算**（哪些算、先導怎麼跑、何時要問使用者只看 [exp](../exp/SKILL.md)「可偵測性」段）：把 `tasks.md` 拆成「建置＋先導」（含入口檢查：正式啟動方式先讀先導判定值、不合格拒跑，貼一次拒跑實測）與「正式開跑閘門」；依賴正式結果的 task 標「閘門後」；起跑單檔放 change 目錄，先導跑完由主代理填好。先導壓不下來 → `PAUSE`。屬於要先問的情形，出口告知使用者 ship 會停在閘門等回覆。
 
 3. **審查迴圈**（何時派、輪數上限與用完出口只看[派席手冊](../about/references/seats.md)，全席 `PROCEED` 可提前結束）
    - 每輪先 `/sle:drift-hunt`、再 `/sle:review`，focus 是挑計畫毛病：未列風險、漏掉的案例、是否最小化、有無過度設計、scope 是否合理。`REVIEW_INPUT` 列讀取範圍、`proposal.md`、`tasks.md`、`design.md`（若有）、全部 spec delta、本輪 drift-hunt 報告路徑，與已完成輪次清單。重大使命、架構、策略或契約漂移必須進 review 裁決。

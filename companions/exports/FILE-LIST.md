@@ -4,7 +4,7 @@
 靜態驗證：JSON、YAML、技能名、相對引用、私人識別碼掃描、ZIP 內容與 CRC 均通過；未實際安裝、呼叫 Google Docs 或執行模型。
 
 ## prompt-architect-0.14.3-chatgpt-codex.zip
-平台：ChatGPT/Codex；技能數 4；檔案數 16；SHA-256 `7e6d1387b4486ed618b05ac2b72b1ddaeaa57bab24cdad737f1a9f41a12da224`
+平台：ChatGPT/Codex；技能數 4；檔案數 16；SHA-256 `41781fdf3ebc00b19e617948a88202488182a82e4da2d1e5f588d1a67cb168c2`
 
 - `.codex-plugin/plugin.json`
 - `LICENSE`
@@ -24,7 +24,7 @@
 - `skills/sle-host-adapter/SKILL.md`
 
 ## prompt-architect-0.14.3-claude.zip
-平台：Claude；技能數 4；檔案數 13；SHA-256 `517d9cd0594acab8c36590ca58d6e7b35c48ab5bdcf672de4d8478ae8cc3b8ff`
+平台：Claude；技能數 4；檔案數 13；SHA-256 `8d524717ad18b08d8c1d6aa3b3593fcfc9a1a582b68b201897473f17a7e22f3f`
 
 - `.claude-plugin/plugin.json`
 - `LICENSE`
@@ -41,31 +41,31 @@
 - `skills/sle-host-adapter/SKILL.md`
 
 ## gemini-claude-command-transport-0.14.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `3594c4eff9550603f5260033122f9acdf2b3ccb043b59aeb1764d6c94b2093b6`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `c8965f57d86878c9435dd0a287e43a01a641d2d3a17627f499c2f72839a26891`
 
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-prompt-architect-0.14.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `b423c0684c79fbc6e39ebdd844354f0a6f50d369b37a4888e6f69c6bbf56a2d3`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `852304df55cfaa16b01be1bdc9bd618b0787df9f9b7e52f17c52e8990dd10e05`
 
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-sle-goal-designer-0.14.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `a4fecc86a5154a26c4191df0419e73dc6a9d045e758d4f34d4f20826f29a241b`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `5bd12ff640a6e89ced42dd09e4040c7c374c7156eef15dc2dbeaed33b64b02f5`
 
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-sle-host-adapter-0.14.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `0ee94250a78856914685cf09c8a11a9dad0ff4963ca3f182e729eee7c9f2e32f`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `b4b0e1ec98fb4976cb71a1c9c0529b6cd61c8f5544508abaef9c327e4f53e43b`
 
 - `LICENSE.md`
 - `SKILL.md`
 
 ## productivity-toolkit-0.1.5-chatgpt-codex.zip
-平台：ChatGPT/Codex；技能數 8；檔案數 28；SHA-256 `3fa4f988f5198e19c82ec3c289b4c28cec1269bb2f22d9c6996ac4998fbf557f`
+平台：ChatGPT/Codex；技能數 8；檔案數 28；SHA-256 `7bc33a83b7df0d563dcdec17c773f1830c2964e5a869a81cf22250f0acca068d`
 
 - `.codex-plugin/plugin.json`
 - `ATTRIBUTION.md`
@@ -97,7 +97,7 @@
 - `skills/writing-for-agents/SKILL.md`
 
 ## productivity-toolkit-0.1.5-claude.zip
-平台：Claude；技能數 8；檔案數 19；SHA-256 `14ac84e2392024294d421848e3e9453c1c115797c6aff5014a370b8d90bdb06f`
+平台：Claude；技能數 8；檔案數 19；SHA-256 `d0dab485734013723b00bde977d8d89f756a894bf7d489c15c7a15013d3cc263`
 
 - `.claude-plugin/plugin.json`
 - `ATTRIBUTION.md`
@@ -120,63 +120,63 @@
 - `skills/writing-for-agents/SKILL.md`
 
 ## gemini-grill-me-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `a57f4ef0f05c2248fa4fdd94c55cf2473d89981cc05454ce5949cc63305ac354`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `9730cfb2ca9f6ff3b40243a3846e7818ab0e77355137febea8b08145c549a7f9`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-grilling-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `3c27afd282d4a1c4ff08f8f32d9ed723662247d153b470b7121c359a1235ca66`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `433fe65792ad82c0b14bd2697c4cca331d3039891256a0ba74101e67763c66c2`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-handoff-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `a3f47a21c647a2fcf281bcefe3d9a2460aa58c35ede18d3dc400eaa6ffdd74c2`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `30dcaf9b9e9c21fcee215693703f9b742b6f9d2e429466795f3c6e03be2d470b`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-productivity-router-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `81c706420d1794d419f177f27ea4c36c7e7058969be9bc80ae273703a5069bd5`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `f9a5573f895ab79306080d7894a3529c3a0b57e3011a186819f2b3aabdea4ce4`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-teach-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `39077df858a54e20c661184e6b283559ae87fcb5ec2bcb3579a8a3fb58003434`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `4266ffc5aa61952447a00ca963a71a37373fa8bd4d1159713b2d8295a8b6ca11`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-to-questionnaire-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `eb7f1a2350f9b69f2c97e82854b2074a371b0b87ccef398f2a83daa52010aee5`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `b66a4801edc792d46fe718e78689de38f2db11acc6a637ed8a43f626ca0d6a8e`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-wait-what-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `08ecdbbfd2f8bc8bba8035f574fe31cdc2069270e2d771f4e0d1461eed8fa954`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `04c67d8d307877b35129bcb5032715c93ccd31d73adde97a15215ce9963a6097`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-writing-for-agents-0.1.5.zip
-平台：Gemini；技能數 1；檔案數 3；SHA-256 `30c0754b01eaf4e649af5fb60ab6bda86e686ecbadb0343c4b227b578fd928e5`
+平台：Gemini；技能數 1；檔案數 3；SHA-256 `643aed25f8745a20c3eb3b37cd5caaee21706f0eace8973f11db25af1a79869b`
 
 - `ATTRIBUTION.md`
 - `LICENSE.md`
 - `SKILL.md`
 
 ## sle-council-reviewer-0.1.3-chatgpt-codex.zip
-平台：ChatGPT/Codex；技能數 3；檔案數 8；SHA-256 `5f3f7c099811ce4c2ac5cbd6fb3a1e33c80176a21fb1ebf59d8731a48210bbac`
+平台：ChatGPT/Codex；技能數 3；檔案數 8；SHA-256 `2de4c2126b963d4b7de648f50f20cf00d9f5ac6357f9bdfb6a067847277474be`
 
 - `.codex-plugin/plugin.json`
 - `LICENSE`
@@ -188,7 +188,7 @@
 - `skills/review/SKILL.md`
 
 ## sle-council-reviewer-0.1.3-claude.zip
-平台：Claude；技能數 3；檔案數 7；SHA-256 `8afb11794ebcc8cf8c717f7fbd0483cb27fe1d73d361cfceef0601dedc2c7003`
+平台：Claude；技能數 3；檔案數 7；SHA-256 `3749135d32cd4769063141632a6fa12bbfc1b955878eb996da57233b122bc83f`
 
 - `.claude-plugin/plugin.json`
 - `LICENSE`
@@ -199,19 +199,19 @@
 - `skills/review/SKILL.md`
 
 ## gemini-drift-hunt-0.1.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `d2532537bb95cd5aeabfe3cd0aaf101ff7fc9d505150f86289642c615f146dd5`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `ceaba74a26d52cd0aae0e5cce64c99cf02aed6b70cdcb8d946285497864afa1a`
 
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-muse-0.1.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `cbd86eb9ff9ae57fddc88c7781fae0ab1ea21afda52ba673bc038d9d3b108c1f`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `868d44fe6efdaa6e0956e806179e884af92a612a57e7e853e3ef51e423539c74`
 
 - `LICENSE.md`
 - `SKILL.md`
 
 ## gemini-review-0.1.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `a7ea6457ddc2fcd6eefa6e522bde285281723ae99ae13217865963eaa0e68d35`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `d8cd9b538af705227beb4e7ec956d2fcac4165fa3cf05719dbf50269d763e137`
 
 - `LICENSE.md`
 - `SKILL.md`
