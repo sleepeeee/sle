@@ -32,6 +32,7 @@ SLE_REPO = "sleepeeee/sle"
 # 兩家網頁席的附件總量上限（Gemini 與 GPT 都用上傳檔案，不貼進輸入框）。
 # shortcut: 1.5 MB 是估計值（約 40–50 萬 token），沒實測過更大的成功案例；遇到更大的成功實例再調高。
 BUDGET = 1_500_000
+CHECK_PROMPT = "這是單席附件收發測試。只讀取 receipt.txt，僅回覆檔中的完整識別碼。無須查詢倉庫或審查程式。"
 DENY = ("*.env", ".env*", "*.pem", "*secret*", "*credential*", "*token*", "settings.local*", "*.bak*",
         ".npmrc", ".netrc", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*.key", "*.p12", "*.pfx", "*.kdbx",
         ".pypirc", ".pgpass", "kubeconfig", "*password*", "*.keystore", "*.jks", "*.ppk", "service-account*.json")
@@ -347,13 +348,14 @@ def classify_dispatch(rc: int, out: dict, state: dict | None) -> str:
     oc = out.get("outcome")
     if oc == "SENT":
         return "sent"
+    from web_seat_core import delivery_possible
+    if delivery_possible(out) or delivery_possible(state or {}):
+        return "unknown"
     if rc == 4:  # 參數或前置錯誤是工具錯誤；但狀態檔顯示可能已送出時，不當沒送出也不當單純錯誤
-        return "unknown" if state and (state.get("send_uncertain") or state.get("send_state") in ("sending", "sent", "uncertain")) else "error"
+        return "error"
     if state is not None and state.get("send_state") == "not_sent" and state.get("send_uncertain") is False:
         return "not_sent"
     if rc == 3 and oc == "RETRY_LATER" and state is None:
-        return "not_sent"
-    if rc == 3 and oc == "ENV_ERROR" and state is None:
         return "not_sent"
     return "unknown"
 
@@ -419,15 +421,18 @@ def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -
     # 網頁席看不到本機路徑：給不含「審查範圍」目錄清單的題目；Gemini 另把「只看附件」放在開頭
     ctxp = Path(a.out_dir) / f"{seat}.context.md"
     text = a.prompt_text
+    ask = CHECK_PROMPT if getattr(a, "web_check", None) else ASK[a.kind]
     if a.kind == "drift":
         text = "網頁席只核對可取得的材料。本機漂移清單未隨附，請標 incomplete-verification 並列未查範圍。\n" + text
     ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
     ctx = str(ctxp)
     cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
            "--command", STAGE[a.kind], "--dispatch-id", did, "--target-repo", target["repo"], "--head-sha", target["sha"],
-           "--sle-repo", SLE_REPO, "--sle-sha", sle[0], "--mission", ASK[a.kind],
-           "--task", ASK[a.kind], "--stage", STAGE[a.kind], "--focus", ASK[a.kind],
+           "--sle-repo", SLE_REPO, "--sle-sha", sle[0], "--mission", ask,
+           "--task", ask, "--stage", STAGE[a.kind], "--focus", ask,
            "--change", f"seats-{Path(a.out_dir).name}", "--round", "1", "--context-file", ctx]
+    if seat in (getattr(a, "web_current", None) or []):
+        cmd.append("--web-current")
     if sle[1]:
         cmd += ["--sle-repo-dir", sle[1]]
     for r in m["repos"][1:]:
@@ -441,13 +446,49 @@ def new_id(kind: str) -> str:
     return f"{STAGE[kind]}-{uuid.uuid4().hex[:12]}"
 
 
+def check_reply(cwd, out, seat, status):
+    """只驗單席收發。保留原件待核標記，不判審查通過。"""
+    import web_seat_core as core
+    if status != {seat: "partial"}:
+        return False
+    try:
+        meta = json.loads((out / f"{seat}.partial").read_text(encoding="utf-8"))
+        did = meta["dispatch_id"]
+        if not re.fullmatch(r"muse-[a-f0-9]{12}", did):
+            return False
+        state = state_of(cwd, did) or {}
+        final = state["final"]
+        original = final.get("extra") or final
+        code = (out / "receipt.txt").read_bytes()
+        reply = (out / f"{seat}.md").read_bytes()
+        digest = state["input_digests"][str((out / "receipt.txt").resolve())]
+        return (meta["outcome"] == final["outcome"] == "OK_PARTIAL" and meta["rc"] == 0
+                and (seat == "gemini_web" or meta["reason"] == final["reason"] == "trust_original_received")
+                and not state.get("collect_notes") and digest == hashlib.sha256(code).hexdigest()
+                and not any(meta.get(k) for k in ("notes", "truncated", "check_before_use", "not_for_verdict"))
+                and state["provider"] == seat and state["request"]["dispatch_id"] == did
+                and state["send_state"] == "sent" and state["send_uncertain"] is False
+                and not state.get("ack_pending") and not original.get("late")
+                and len(state.get("reply_hashes") or state.get("replies") or []) == 1
+                and core.replay_original(Path(cwd), state, original)
+                and hashlib.sha256(reply).hexdigest() == original["reply_sha256"]
+                and bool(re.fullmatch(rb"SLE-[0-9a-f]{32}", code))
+                and reply.strip().splitlines() in ([code], [code, b"receipt.txt"]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.monotonic) -> dict:
     """首派依序試網頁席，續接只讀既有回程或收件。"""
     status: dict[str, str] = {}
     seats, why = web_order(pol)
+    check = getattr(a, "web_check", None)
+    if check:
+        seats = [check] if check in seats else []
+        why = why or "指定驗收席未啟用"
     if not seats:
         notes.append(f"網頁席：不派（{why}）")
-    for s in WEB_SEATS:
+    for s in ([check] if check else WEB_SEATS):
         md, pend, fail, err, partial = (out / f"{s}.{x}" for x in ("md", "pending", "failed", "error", "partial"))
         if partial.is_file():
             notes.append(f"{LABEL[s]}：待核，見 {partial.name}")
@@ -476,7 +517,25 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
             status[s] = "failed"
     if getattr(a, "resume", False) or not seats:
         return status
-    m = build_material(a.read, out, a.include_untracked)
+    if check:
+        # 獨立驗收不掃描工作樹，識別碼只進附件，禁止跨投。
+        sle = sle_pin()
+        if not sle[0] or not sle[1]:
+            notes.append("收發驗證須在已推送的 SLE 來源庫執行")
+            return {check: "error"}
+        receipt = out / "receipt.txt"
+        data = ("SLE-" + secrets.token_hex(16)).encode("ascii")
+        try:
+            with receipt.open("xb") as f:
+                f.write(data)
+        except OSError:
+            notes.append("無法建立驗收附件，保留原件並停止")
+            return {check: "error"}
+        m = {"repos": [{"root": sle[1], "repo": SLE_REPO, "sha": sle[0]}],
+             "attachments": [_attachment(receipt, data, SLE_REPO, [])],
+             "missing": [], "denied": [], "untracked_excluded": [], "error": ""}
+    else:
+        m = build_material(a.read, out, a.include_untracked)
     if a.kind == "drift":
         notes.append("網頁席未附本機漂移清單，僅作部分核對，請由可讀清單的本機席補查。")
         m["local_inventory_included"] = False
@@ -484,7 +543,8 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
     if not m["error"] and tracked_empty and m["untracked_excluded"]:
         m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
     if not m["error"]:
-        sle = sle_pin()
+        if not check:
+            sle = sle_pin()
         m["sle"] = {"repo": SLE_REPO, "sha": sle[0]}
         if not sle[0]:
             m["error"] = sle[2]
@@ -505,6 +565,14 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
             continue
         if seat == "gemini_web":
             if tracked_empty:
+                import web_seat_core as core
+                try:
+                    strict = core.web_selection(core.web_model(seat)) == "require"
+                except (ValueError, OSError):
+                    strict = True
+                if strict:
+                    _mark(out, seat, "error", "嚴格指定或設定無法核實，缺附件不改派")
+                    return {**status, seat: "error"}
                 _mark(out, seat, "failed", "無可附材料，Gemini 看不到 GitHub")
                 notes.append("Gemini 網頁：無可附材料，確認沒送出，改 GPT 網頁")
                 status[seat] = "failed"
@@ -531,13 +599,20 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
         except OSError as e:
             notes.append(f"{LABEL[seat]}：派發回報寫檔失敗（{e}），不影響判定")
         res = parse_out(text)
-        st = classify_dispatch(rc, res, state_of(a.cwd, did))
+        state = state_of(a.cwd, did)
+        st = classify_dispatch(rc, res, state)
+        if state and state.get("model_deviation"):
+            notes.append(f"{LABEL[seat]}：選模偏離，核對原派遣 model_deviation；同任務若為一般偏好失效，下次可用 --web-current {seat}")
+        if st == "not_sent" and (res.get("block_fallback") or res.get("handoff_required")
+                                 or res.get("outcome") == "HUMAN_INPUT" or rc == 2
+                                 or ((state or {}).get("web_model_preferred") or {}).get("selection") == "require"):
+            _mark(out, seat, "error", "確認未送，禁止改派，核對原派遣與派席手冊")
+            notes.append(f"{LABEL[seat]}：確認未送，不換家。依派席手冊排錯，登入或真人驗證交使用者。")
+            return {**status, seat: "error"}
         if st == "not_sent":
             (out / f"{seat}.pending").unlink(missing_ok=True)
             _mark(out, seat, "failed", f"確認沒送出：{res.get('outcome')} {res.get('reason') or res.get('error') or ''}")
-            notes.append(f"{LABEL[seat]}：確認沒送出（{res.get('outcome')}），改照路由換席")
-            if res.get("outcome") == "HUMAN_INPUT" or rc == 2:
-                notes.append(f"{LABEL[seat]}：需要使用者登入或驗證")
+            notes.append(f"{LABEL[seat]}：確認沒送出，查原派遣與派席手冊，依本次路由處理")
             status[seat] = "failed"
             continue
         if st == "error":
@@ -606,6 +681,8 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
     if retry_reason:
         last["retry_reason"] = retry_reason
     (out / f"{seat}.log").write_text(json.dumps(last, ensure_ascii=False), encoding="utf-8")
+    if last.get("reason") in ("cooldown", "cooldown_lock"):
+        notes.append(f"{LABEL[seat]}：冷卻結束後以同一 --out 續收，時間見 {seat}.log 的 retry_at")
     reason = last.get("reason") or last.get("outcome") or f"rc={rc}"
     notes.append(f"{LABEL[seat]}：尚未收回（{reason}），請核對原對話是否已有答覆，勿重派（dispatch_id={did}，細節 {seat}.log）")
     return "pending"
@@ -676,7 +753,11 @@ def self_check_cases(t) -> None:
     t("SENT→sent", dc(0, {"outcome": "SENT"}, None) == "sent")
     t("狀態檔 not_sent→確認沒送出", dc(3, {"outcome": "UNAVAILABLE"}, {"send_state": "not_sent", "send_uncertain": False}) == "not_sent")
     t("RETRY_LATER 且無狀態檔→確認沒送出", dc(3, {"outcome": "RETRY_LATER"}, None) == "not_sent")
-    t("ENV_ERROR 且無狀態檔→確認沒送出", dc(3, {"outcome": "ENV_ERROR"}, None) == "not_sent")
+    t("ENV_ERROR 缺原狀態不可推斷沒送出", dc(3, {"outcome": "ENV_ERROR"}, None) == "unknown")
+    t("未決意圖不得換家", dc(3, {"send_state": "intent"}, {"send_state": "not_sent", "send_uncertain": False}) == "unknown")
+    for k in ("sent", "after_send", "send_message_id", "conv_url"):
+        failed = {"send_state": "not_sent", "send_uncertain": False}
+        t("送達衝突 " + k, dc(3, {k: True}, failed) == dc(3, {}, {**failed, k: True}) == "unknown")
     t("ENV_ERROR 但有狀態檔→不明", dc(3, {"outcome": "ENV_ERROR"}, {"send_state": "sending"}) == "unknown")
     t("BUSY 不算沒送出", dc(3, {"outcome": "BUSY"}, None) == "unknown")
     t("rc 4 且狀態檔寫 not_sent→仍是工具錯誤；狀態檔不明→待核對", dc(4, {"outcome": "ERROR"}, {"send_state": "not_sent", "send_uncertain": False}) == "error"
@@ -878,17 +959,30 @@ def self_check_cases(t) -> None:
         DONE = {"out": {"outcome": "COMPLETE", "report": "@report"}}
         NOTSENT = {"rc": 3, "out": {"outcome": "UNAVAILABLE"}, "state": {"send_state": "not_sent", "send_uncertain": False}}
 
-        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review"):
+        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review", check=None):
             out = d / name; out.mkdir()
             calls = d / f"{name}.calls"; calls.write_text("")
             os.environ["FAKE_SCENARIO"] = json.dumps(sc); os.environ["FAKE_CALLS"] = str(calls)
-            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume)
+            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume, web_check=check)
             if mutate:
                 mutate(out)
             notes: list[str] = []
             st = run_web(a, polx or pol, out, time.monotonic() + 60, notes, now=time.monotonic)
             return st, out, calls.read_text(), notes
         try:
+            with patch.dict(globals(), sle_pin=lambda: ("c" * 40, str(d), ""), build_material=None):
+                for seat in WEB_SEATS:
+                    st, out, calls, _ = scenario("only-" + seat, {seat: {"dispatch": NOTSENT}}, check=seat)
+                    t("隔離驗收不跨投 " + seat, st == {seat: "failed"} and calls.count("dispatch") == 1)
+                    code = (out / "receipt.txt").read_text(encoding="ascii")
+                    (out / f"{seat}.md").write_text(code, encoding="ascii")
+                    t("隨機碼只在附件且待核不通過", code not in (out / f"{seat}.context.md").read_text(encoding="utf-8")
+                      and not check_reply(d, out, seat, {seat: "partial"}))
+            for tag, detail in (("strict", {"block_fallback": True}), ("login", {"handoff_required": True})):
+                first = {**NOTSENT, "out": {**NOTSENT["out"], **detail}}
+                st, _, calls, _ = scenario(tag, {"gemini_web": {"dispatch": first}})
+                t("未送但禁止跨投 " + tag, st == {"gemini_web": "error"} and "chatgpt" not in calls)
+            t("矛盾證據不換家", dc(3, {"message_id": "x"}, NOTSENT["state"]) == "unknown")
             st, out, calls, _ = scenario("a", {"gemini_web": {"dispatch": NOTSENT}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
             t("網頁：Gemini 確認沒送出→改 GPT 並收回", st == {"gemini_web": "failed", "chatgpt": "done"} and (out / "chatgpt.md").read_text(encoding="utf-8") == "審查回覆本文" and (out / "gemini_web.failed").is_file())
             record = json.loads((out / "web-material.json").read_text(encoding="utf-8"))
@@ -986,7 +1080,11 @@ def self_check_cases(t) -> None:
             t("網頁：附件超過總上限→兩家都不派、確認沒送出", calls == "" and set(st.values()) == {"failed"})
             mat_empty = dict(mat, attachments=[])
             globals()["build_material"] = lambda *a, **k: mat_empty
-            st, out, calls, _ = scenario("i", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
+            with patch("web_seat_core.web_model", return_value={"selection": "require"}):
+                st, _, calls, _ = scenario("strict-empty", {})
+                t("缺附件且嚴格指定不能改投", st == {"gemini_web": "error"} and not calls)
+            with patch("web_seat_core.web_model", return_value={}):
+                st, out, calls, _ = scenario("i", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
             t("網頁：附件為空→不派 Gemini，改 GPT", "gemini_web" not in calls and st.get("chatgpt") == "done")
             globals()["build_material"] = lambda *a, **k: dict(mat_empty, untracked_excluded=["own/name:n.txt"])
             st, out, calls, _ = scenario("j", {"chatgpt": {"dispatch": SENT}})

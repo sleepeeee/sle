@@ -40,11 +40,27 @@ def web_model(seat: str) -> dict:
     if seat not in config:
         return {}
     entry = config[seat]
-    if (not isinstance(entry, dict) or set(entry) != {"model", "effort"}
+    if entry == {"selection": "current"}:
+        return entry
+    if (not isinstance(entry, dict) or set(entry) - {"selection"} != {"model", "effort"}
+            or entry.get("selection", "prefer") not in ("prefer", "require", "current")
             or not isinstance(entry["model"], str) or not WEB_MODEL_RE.fullmatch(entry["model"])
             or entry["effort"] not in WEB_EFFORTS):
         raise ValueError(f"invalid web-models.json: {seat}")
     return entry
+
+
+def delivery_possible(row):
+    """與送前失敗衝突的送達跡象，優先於可重試或換席訊號。"""
+    return (row.get("phase") == "after_send" or row.get("send_state") not in (None, "not_sent")
+            or any(row.get(k) for k in ("conv_url", "message_id", "send_message_id", "send_unconfirmed",
+                                        "send_uncertain", "after_send", "sent")))
+
+
+def web_selection(pref, current=False):
+    """當次略過選模不可放寬強制條件。"""
+    mode = (pref or {}).get("selection", "prefer" if pref else "current")
+    return "current" if current and mode == "prefer" else mode
 
 
 _DID = re.compile(r"[A-Za-z0-9_.-]{8,64}")
@@ -558,6 +574,23 @@ def self_check() -> None:
                                        "council": {"seats": {"chatgpt": {"enabled": enabled}, "gemini_web": {"enabled": True}}}}}
     with tempfile.TemporaryDirectory(prefix="sle-web-auth-") as temp:
         a = SimpleNamespace(cwd=temp, dispatch_id="seat-0003")
+        with patch.object(Path, "home", return_value=Path(temp)):
+            config = Path(temp) / ".sle/web-models.json"
+            config.parent.mkdir()
+            assert web_selection(web_model("chatgpt")) == "current"
+            for seat in ("gemini_web", "chatgpt"):
+                for mode in (None, "prefer", "require", "current", "invalid"):
+                    item = {} if mode == "current" else {"model": "Example", "effort": "high"}
+                    if mode:
+                        item["selection"] = mode
+                    config.write_text(json.dumps({seat: item}), encoding="utf-8")
+                    try:
+                        pref = web_model(seat)
+                    except ValueError:
+                        assert mode == "invalid"
+                    else:
+                        assert web_selection(pref) == (mode or "prefer")
+                        assert web_selection(pref, True) == ("require" if mode == "require" else "current")
         token = "t" * 16
         with patch.object(sle_policy, "resolve", return_value=policy()):
             assert web_send_allowed(temp, "chatgpt") is None
