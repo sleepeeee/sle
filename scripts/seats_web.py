@@ -754,6 +754,7 @@ def self_check_cases(t) -> None:
     t("狀態檔 not_sent→確認沒送出", dc(3, {"outcome": "UNAVAILABLE"}, {"send_state": "not_sent", "send_uncertain": False}) == "not_sent")
     t("RETRY_LATER 且無狀態檔→確認沒送出", dc(3, {"outcome": "RETRY_LATER"}, None) == "not_sent")
     t("ENV_ERROR 缺原狀態不可推斷沒送出", dc(3, {"outcome": "ENV_ERROR"}, None) == "unknown")
+    t("未決意圖不得換家", dc(3, {"send_state": "intent"}, {"send_state": "not_sent", "send_uncertain": False}) == "unknown")
     for k in ("sent", "after_send", "send_message_id", "conv_url"):
         failed = {"send_state": "not_sent", "send_uncertain": False}
         t("送達衝突 " + k, dc(3, {k: True}, failed) == dc(3, {}, {**failed, k: True}) == "unknown")

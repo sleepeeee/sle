@@ -52,7 +52,7 @@ def web_model(seat: str) -> dict:
 
 def delivery_possible(row):
     """與送前失敗衝突的送達跡象，優先於可重試或換席訊號。"""
-    return (row.get("phase") == "after_send" or row.get("send_state") not in (None, "not_sent", "intent")
+    return (row.get("phase") == "after_send" or row.get("send_state") not in (None, "not_sent")
             or any(row.get(k) for k in ("conv_url", "message_id", "send_message_id", "send_unconfirmed",
                                         "send_uncertain", "after_send", "sent")))
 

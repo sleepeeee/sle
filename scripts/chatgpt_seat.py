@@ -224,7 +224,7 @@ def _presend(res: dict) -> bool:
     """只有已知送前錯誤能結案；任何送達跡象優先。"""
     status, err = res.get("status"), str(res.get("error", ""))
     if (res.get("phase") not in (None, "before_send") or res.get("provider") not in (None, SEAT)
-            or _web_core.delivery_possible(res) or res.get("send_state") == "intent"):
+            or _web_core.delivery_possible(res)):
         return False
     if err.startswith("web_model_unverified:"):
         return (status == "selector_missing" and res.get("phase") == "before_send" and res.get("provider") == SEAT

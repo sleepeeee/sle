@@ -360,8 +360,15 @@ try {
         const visible = e => e.getClientRects().length > 0;
         const editors = [...document.querySelectorAll('[contenteditable=true]')].filter(visible);
         const normalize = s => s.replace(/\s+/g," ").trim();
-        const chips = [...document.querySelectorAll('button[aria-label]')].filter(visible)
-          .map(b => b.getAttribute("aria-label")).filter(s => /^(移除「|Remove file)/.test(s));
+        const form = editors[0]?.closest("form");
+        if (!form) return false;
+        const tiles = [...form.querySelectorAll('[data-test-id="attachment-tile"]')];
+        const entries = [...form.querySelectorAll('ul[aria-label="附加檔案"] > *, ul[aria-label="Attachments"] > *')];
+        const buttons = [...form.querySelectorAll('button[aria-label]')].filter(b => /^(移除|Remove)/i.test(b.getAttribute("aria-label")));
+        if (tiles.length !== names.length || entries.length !== names.length ||
+            !entries.every(item => tiles.filter(tile => item.contains(tile)).length === 1) ||
+            !tiles.every(tile => buttons.filter(b => tile.contains(b)).length === 1)) return false;
+        const chips = buttons.map(b => b.getAttribute("aria-label"));
         const files = [...document.querySelectorAll('input[type=file]')].flatMap(e => [...e.files].map(f=>f.name)).sort();
         return editors.length === 1 && normalize(editors[0].innerText) === normalize(expected) &&
           ![...document.querySelectorAll('[role=dialog],[role=menu],[role=menuitemradio],[aria-modal=true]')].some(visible) &&
@@ -1682,9 +1689,9 @@ assert.ok(!quota({url: blank, text: "你想從哪裡著手？", hasTurns: false}
         fixture = r"""
 const assert = require("node:assert/strict");
 const p = {action:"dispatch"}, fresh = async()=>true;
-const editor = {innerText:"",getClientRects:()=>[1]};
 let files=[];
-const document = {querySelectorAll:q=>q.includes("contenteditable")?[editor]:q==="button[aria-label]"?files:[]};
+const editor = {innerText:"",getClientRects:()=>[1],closest:()=>({querySelectorAll:()=>files})};
+const document = {querySelectorAll:q=>q.includes("contenteditable")?[editor]:[]};
 const page = {evaluate:async(fn,arg)=>fn(arg)};
 const fail = ()=>{throw Error("unsafe")};
 (async()=>{
@@ -1692,11 +1699,13 @@ const fail = ()=>{throw Error("unsafe")};
   editor.innerText="草稿";
   await assert.rejects(guardComposer(),/unsafe/);
   editor.innerText="題目\n\n內容";
-  files=[{getClientRects:()=>[1],getAttribute:()=>"移除「a.txt」"}];
+  files=[{contains(x){return this===x},getAttribute:()=>"移除「a.txt」"}];
   await guardComposer("題目\n內容",["a.txt"]);
   await assert.rejects(guardComposer("題目",["a.txt"]),/unsafe/);
   await assert.rejects(guardComposer("題目 內容",[]),/unsafe/);
   await assert.rejects(guardComposer("題目 內容",["b.txt"]),/unsafe/);
+  files.push({contains(x){return this===x},getAttribute:()=>"Remove attachment private.pdf"});
+  await assert.rejects(guardComposer("題目 內容",["a.txt"]),/unsafe/);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         subprocess.run([node, "-"], input=guard + fixture, encoding="utf-8", timeout=10, check=True)
