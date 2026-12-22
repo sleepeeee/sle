@@ -1,5 +1,9 @@
 # SLE plugin source 專案規則
 
+## 目前凍結（2026-12-23 起，使用者決定）
+
+凍結到使用者說論文初稿完成。期間只修會擋住工作的錯誤，例如流程跑不下去、會弄丟或弄錯資料、花錢或安全問題。修到能繼續就好，不順便改別的。其他想法、優化與新功能記進規格庫的 BACKLOG，不開 change。使用者明說要改時照使用者的。
+
 ## Source / spec 分界
 
 - `C:\sle` 是可分發 plugin 的 source SSOT：`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/` 與三宿主 manifest 都在此維護。
