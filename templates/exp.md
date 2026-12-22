@@ -28,7 +28,7 @@ id: EXP-<NN>                      # 全域流水號；主代理串行分配（�
 change: <openspec change name>    # ad-hoc 呼叫填 "ad-hoc"；升級為正式 change 後此欄 MUST NOT 改（歷史誠實）
 status: pending                   # pending | running | done | failed | aborted
                                    # 狀態機：pending→running→done|failed|aborted；沒答到的 run 卡維持 running、runs 記「無效：原因」
-mode: exploratory                 # exploratory | confirmatory —— 深度分級（七問全過或僅①②，靠模型的加⑦）見 skills/exp/SKILL.md 設計站
+mode: exploratory                 # exploratory | confirmatory —— 深度分級（適用的問全過或僅①②，⑦適用時也答）見 skills/exp/SKILL.md 設計站
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
 supports_findings: []             # 佐證哪些 F-NNN；本專案沒有獨立的斷言層，Finding 即決策層；n<3（tentative）SHALL 為空
 hypothesis_refs: []               # 驗證重要科學假說或重要機制／因果時，移除 []，取消下方註解，逐筆填前三欄及事前判別對照。沿用專案實際使用且可驗證的假說紀錄，沒有就報缺口，勿另建平行庫。一般工程、方法比較、其他確認性實驗或純探索留空，不加判別段。
@@ -61,7 +61,8 @@ created: <YYYY-MM-DD>
 # EXP-<NN>：<短題>
 
 ## 目的（一句、可偽證形式）
-<本實驗要回答什麼問題；靠模型或模擬時加一句：已知最大的模型缺口（附出處）、這題有沒有處理、會限制哪句結論>
+<本實驗要回答什麼問題>
+<問⑦適用時另起一段：專案已知最大的模型缺口與出處、這題有沒有處理、沒處理會限制哪句結論>
 
 ## 設定（與 baseline 的 diff）
 <只寫差異；全 config 在同資料夾 config.yaml>
