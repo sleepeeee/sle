@@ -18,7 +18,7 @@ description: 要把一輪研究交給新對話執行時用——先討論定案�
 
 與 GPT 網頁端共用的兩份背景必讀，提候選方向前逐份打開。篇幅長、混有他線或只是盤點都不是略過的理由，試過仍讀不到才寫明原因並繼續。
 
-- `history.doc_url` 有設定時，用已授權的 Google 連接器讀。只能整份取回也照取，再從存下的結果篩標題，只展開同一研究線的條目。
+- 歷史文件網址用 `python ${CLAUDE_PLUGIN_ROOT}/scripts/sle_policy.py get history.doc_url` 查，有設定就用已授權的 Google 連接器讀。只能整份取回也照取，先讀文件開頭的用途與查找說明，再依說明篩全部標題，只展開同一研究線的條目。
 - 本機有 Codex 同步的提示詞架構師時（`~/.codex/plugins/cache/*/prompt-architect/<版本>/skills/`，取最高版），讀 `prompt-architect`、`sle-goal-designer`、對應研究線三份 `SKILL.md`，以及其中與本題相關的引用檔。
 
 盤點回報列出歷史文件中同研究線最新條目的標題、外掛版本與已讀檔名。
