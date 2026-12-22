@@ -359,7 +359,12 @@ def cmd_run(a) -> int:
     end = time.monotonic() + a.deadline * 60  # 從指令一開始算：額度查詢等前置也在期限內
     if bad := [r for r in a.read if not Path(r).is_dir()]:
         print(f"--read 目錄不存在：{bad}"); return 2
-    prompt = Path(a.prompt).read_text(encoding="utf-8")
+    check = getattr(a, "web_check", None)
+    if check and (a.no_web or a.kind != "muse" or a.prompt or not a.out):
+        print("單席收發驗證須用 --kind muse、獨立 --out、固定題目且允許網頁。"); return 2
+    if not check and not a.prompt:
+        print("一般派遣需要 --prompt。"); return 2
+    prompt = W.CHECK_PROMPT if check else Path(a.prompt).read_text(encoding="utf-8")
     if not prompt.strip():
         print("題目是空的，請補上要審的對象及問題。"); return 2
     from web_seat_core import file_lock
@@ -389,6 +394,9 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     full = "審查範圍（請只讀這些目錄；這是任務範圍，不是沙箱）：\n" + "".join(f"- {r}\n" for r in a.read) + "\n" + prompt
     a.prompt_text = prompt  # 網頁席用：它看不到本機目錄
     ident = {"kind": a.kind, "host": a.host, "cwd": a.cwd, "read": a.read, "prompt": full}
+    check = getattr(a, "web_check", None)
+    if check:
+        ident["web_check"] = check
     meta = out / "run.json"
     stale = any(f.name != ".run.lock" for f in out.iterdir())
     try:
@@ -396,7 +404,7 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     except ValueError:
         old = {}  # run.json 損壞：當成不同任務，不續接
     a.resume = old is not None
-    if (a.resume and (not isinstance(old, dict) or any(old.get(k) != v for k, v in ident.items()))) or (not a.resume and stale):
+    if (a.resume and (not isinstance(old, dict) or old.get("web_check") != check or any(old.get(k) != v for k, v in ident.items()))) or (not a.resume and stale):
         print(f"{out} 是另一個任務的回程目錄，請核對原指令與狀態。"); return 2
 
     try:
@@ -404,6 +412,15 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
         pol = sle_policy.resolve(a.cwd)["policy"]
     except BaseException as e:  # noqa: BLE001 — 讀不到就無法尊重使用者停用的席位，所以停
         print(f"政策讀不到：{e}\n修好再派：python {HERE / 'sle_policy.py'} validate"); return 2
+    if check:
+        if not a.resume:
+            meta.write_text(json.dumps(ident, ensure_ascii=False), encoding="utf-8")
+        notes = []
+        status = W.run_web(a, pol, out, end, notes)
+        print(status, *notes, sep="\n")
+        passed = W.check_reply(a.cwd, out, check, status)
+        print("單席原件與附件識別碼相符，僅驗收收發。" if passed else "尚未核實收發，查原派遣，勿重送。")
+        return 0 if passed else 1
     seats_cfg = (pol.get("council") or {}).get("seats") or {}
     disabled = {s for s, c in seats_cfg.items() if isinstance(c, dict) and c.get("enabled") is False}
     if a.only is not None:
@@ -793,13 +810,15 @@ def main(argv=None) -> int:
     for name in ("run", "_arm"):
         p = sub.add_parser(name)
         p.add_argument("--kind", choices=sorted(KIND_CMD), required=True)
-        p.add_argument("--prompt", required=True)
+        p.add_argument("--prompt", required=name != "run")
         p.add_argument("--cwd", default=".")
         p.add_argument("--read", action="append", default=[])
         p.add_argument("--host", choices=("claude", "codex", "agy"))
         p.add_argument("--difficulty", choices=("easy", "normal", "hard"), default="normal")
         p.add_argument("--deadline", type=int, default=40)
         if name == "run":
+            p.add_argument("--web-check", choices=W.WEB_SEATS, help="隔離驗收，只送合成隨機碼附件至指定網頁席")
+            p.add_argument("--web-current", action="append", choices=W.WEB_SEATS, default=[], help="該席本次略過非強制偏好")
             p.add_argument("--only"); p.add_argument("--no-web", action="store_true"); p.add_argument("--out")
             p.add_argument("--include-untracked", action="store_true"); p.add_argument("--exclude-untracked", action="store_true")
         if name == "_arm":

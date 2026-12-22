@@ -180,12 +180,6 @@ def _bridge_run_inner(argv: list[str], cwd: str, timeout_s: int) -> dict:
     if bridge_path is None:
         return {"status": "error", "error": "bridge_not_found"}
     if argv and argv[0] == "send":
-        try:
-            pref = _web_core.web_model(SEAT)
-        except (ValueError, OSError):
-            return {"status": "selector_missing", "error": "invalid_web_model_config"}
-        if pref:
-            argv = [*argv, "--web-model", pref["model"], "--web-effort", pref["effort"]]
         if _bridge_has_provider(bridge_path):  # 新版 CLI 新對話預設 gemini，SLE 的 ChatGPT 席必須明指
             argv = [*argv, "--provider", "chatgpt"]
     _mark_bridge(None, argv)  # 啟動前先記：Popen 成功到 pid 落地之間被殺，下一次也看得到「可能有孤兒」
@@ -223,16 +217,30 @@ TRANSPORT = _chatgpt_transport
 
 
 # shortcut: 依外部橋接 chatgpt_page.mjs 的送出流程，這些結果都發生在按下送出鈕之前；橋接改流程時要重核這份清單。
-_PRESEND_ERROR = re.compile(r"^(submit_not_enabled|bridge_not_found)$")
+_PRESEND_ERROR = re.compile(r"submit_not_enabled|bridge_not_found|http_(429|5\d\d)")
 
 
 def _presend(res: dict) -> bool:
-    """橋接可證明「沒送出」的結果；其他結果（含未知錯誤、逾時、送出後才確認失敗）一律視同可能已送達：
-    只有帶 conv_url 的錯誤或逾時／無輸出這類未知暫時性錯誤才可能已送達，其餘（login_required、attach_upload_failed、未知狀態…）都是 UNAVAILABLE。"""
+    """只有已知送前錯誤能結案；任何送達跡象優先。"""
     status, err = res.get("status"), str(res.get("error", ""))
-    if status == "send_uncertain":
-        return False  # 新版 CLI：按送出後無法定位對話；無網址也可能已送達，保留派發對帳
-    return status != "sent" and not (res.get("conv_url") or (bool(TRANSIENT.match(err)) and not re.match(r"http_(429|5\d\d)", err)))
+    if (res.get("phase") not in (None, "before_send") or res.get("provider") not in (None, SEAT)
+            or _web_core.delivery_possible(res) or res.get("send_state") == "intent"):
+        return False
+    if err.startswith("web_model_unverified:"):
+        return (status == "selector_missing" and res.get("phase") == "before_send" and res.get("provider") == SEAT
+                and res.keys() <= {"status", "error", "phase", "provider", "space_id", "screenshot", "run_dir"})
+    return status in ("selector_missing", "handoff") or (status == "error" and bool(_PRESEND_ERROR.fullmatch(err)))
+
+
+def _model_args(st: dict) -> list[str]:
+    """補件沿用原派遣，不重新讀取使用者偏好或從網頁文字產生參數。"""
+    req = st.get("web_model_request") or {}
+    if req.get("selection", "current") == "current":
+        return []
+    if (not isinstance(req.get("model"), str) or not _web_core.WEB_MODEL_RE.fullmatch(req["model"])
+            or req.get("effort") not in _web_core.WEB_EFFORTS):
+        raise SeatError("invalid_web_model_request")
+    return ["--web-model", req["model"], "--web-effort", req["effort"]]
 
 
 def _transport_call(argv: list[str], cwd: str, timeout_s: int) -> dict:
@@ -1313,11 +1321,18 @@ def _rollback_successor(cwd: Path, xid: str, yid: str) -> None:
 
 def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     cwd = Path(a.cwd)
+    try:
+        pref = _web_core.web_model(SEAT)
+    except (ValueError, OSError) as exc:
+        raise SeatError(f"invalid_web_model_config: {exc}") from exc
+    selection = _web_core.web_selection(pref, getattr(a, "web_current", False))
     req, repo, warnings, attach = prep["req"], prep["repo"], prep["warnings"], prep["attach"]
     input_digests = prep.get("input_digests") or _web_core.input_digests(a)
     msg = cdir(cwd) / "web" / f"{a.dispatch_id}.request.md"
     topic = f"sle-{a.dispatch_id}"
     st = {"request": req, "topic": topic, "started": now(), "bridge_cwd": str(repo), "session": session_tag(),
+          "web_model_preferred": pref or None, "web_model_request": {**pref, "selection": selection},
+          "model": None, "effort": None, "model_deviation": ["current"] if selection == "current" and pref.get("model") else [],
           "natural_reply": prep.get("natural_reply", False),
           "collected": [], "replies": [], "supplements": [], "send_uncertain": False, "expected_phase": "independent",
           "awaiting": "reply", "finished": None, "final": None, "pending": None, "ack_pending": None, "last_need": None,
@@ -1347,7 +1362,23 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
     head = ["send", "--topic", st["topic"]] if xst else ["send", "--new", "--topic", topic]
     message = str(msg)
     mention = [] if _web_core.natural_reply(st) else ["--mention", PLUGIN]
-    res = _clean(_transport_call([*head, "--message", message, *attach, *mention, *(["--ack-human"] if xst and a.ack_human else [])], str(repo), 660))
+    argv = [*head, "--message", message, *attach, *mention, *(["--ack-human"] if xst and a.ack_human else [])]
+    res = _clean(_transport_call([*argv, *_model_args(st)], str(repo), 660))
+    if (selection == "prefer" and not xst and _presend(res)
+            and str(res.get("error", "")).startswith("web_model_unverified:")):
+        # 橋接已清除送前 pending。只准同一份輸入、同一 topic 再開一次空白頁。
+        try:
+            unchanged = (_web_core.input_digests(a) == input_digests
+                         and hashlib.sha256(msg.read_bytes()).hexdigest() == st["request_sha256"])
+        except (ValueError, OSError):
+            unchanged = False
+        if unchanged and not _web_core.web_send_allowed(cwd, SEAT):
+            st["model_deviation"] = ["web_model_unverified"]
+            st["web_model_request"] = {"selection": "current"}
+            save_state(cwd, st)
+            res = _clean(_transport_call(argv, str(repo), 660))
+        else:
+            res = {"status": "selector_missing", "error": "policy_or_input_changed"}
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if res.get("status") == "error" and TRANSIENT.match(err) else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     if xst and res.get("status") == "human_input":  # 排在 conv_url 判斷之前：只認橋接回傳的 conv_url，不沿用 X 的；不送出、不留起始列
@@ -1371,6 +1402,8 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
             return {"outcome": "SENT", "dispatch_id": a.dispatch_id, "conv_url": st["conv_url"], "topic": st["topic"],
                     "send_unconfirmed": True, "note": "送達未確認，按原編號 collect 對帳，不重派本席。選配網頁對帳期間，CLI 派遣與獨立子代理補位照常進行。", "warnings": warnings, **extra_out}, 0
         st["send_state"], st["send_uncertain"] = "not_sent", False
+        if selection == "require" or err == "policy_or_input_changed" or res.get("status") == "handoff":
+            cool = {**cool, "block_fallback": True}
         out_ = finish(cwd, st, "UNAVAILABLE", 3, "unavailable", reason=f"send_{res.get('status')}:{res.get('error', '')}", extra=cool or None)
         if xst:  # 先讓 Y 的 not_sent＋終態落盤，再回滾 X：反過來的話，兩步之間崩潰會讓磁碟上的 Y 還是 sending，X 永遠被鎖住
             _rollback_successor(cwd, a.continue_from, a.dispatch_id)
@@ -1848,7 +1881,7 @@ def _format_repair(a: argparse.Namespace, cwd: Path, st: dict) -> tuple[dict, in
     argv = ["send", *_ref(st), "--message", str(msg), "--mention", PLUGIN]
     if a.ack_human:
         argv.append("--ack-human")
-    res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
+    res = _clean(_transport_call([*argv, *_model_args(st)], st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}
     if not (res.get("status") == "human_input" or _presend(res)):  # 只有確定沒送出才退回；其餘視同可能已送達
@@ -1991,7 +2024,7 @@ def _supplement(a: argparse.Namespace) -> tuple[dict, int]:
     if why := _web_core.web_send_allowed(cwd, SEAT):  # 附件備妥、呼叫橋接前最後一次重核外送同意與席位啟用
         undo()
         return {"outcome": "ERROR", "error": f"policy_denied: {why}"}, 4
-    res = _clean(_transport_call(argv, st["bridge_cwd"], 660))
+    res = _clean(_transport_call([*argv, *_model_args(st)], st["bridge_cwd"], 660))
     err = str(res.get("error", ""))
     cool = cooldown_update(res) if TRANSIENT.match(err) and res.get("status") == "error" else {}  # send 階段的 429／5xx／逾時也先更新冷卻
     # 只有橋接契約明示「送出前」的結果算沒送出：插話擋下、帶 http 429／5xx 且沒有 conv_url。其餘（含未知錯誤）一律視同可能已送達
@@ -3725,6 +3758,29 @@ def _self_check() -> int:
             cb1 = load_state(cwd, d8b)["chain_bytes"]
             sup(d8b)
             assert load_state(cwd, d8b)["chain_bytes"] > cb1, "B8 補證送出累加"
+            pref = {"model": "Example", "effort": "high"}
+            miss = {"provider": SEAT, "phase": "before_send", "status": "selector_missing",
+                    "error": "web_model_unverified:model_or_effort_mismatch"}
+            with patch.object(_web_core, "web_model", return_value=pref):
+                script["send"] = [miss, {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}]
+                out, code = run("dispatch")
+                state = load_state(cwd, out["dispatch_id"])
+                assert code == 0 and state["model_deviation"] == ["web_model_unverified"] and not _model_args(state)
+                assert calls[-2] == calls[-1] + ["--web-model", "Example", "--web-effort", "high"]
+                started(web_current=True)
+                assert "--web-model" not in calls[-1]
+                for conflict in ({"phase": "after_send"}, {"message_id": "m"}, {"provider": "gemini"},
+                                 {"phase": None}, {"conv_url": "https://chatgpt.com/c/x"}, {"sent": True}):
+                    n = len(calls)
+                    script["send"] = {**miss, **conflict}
+                    assert run("dispatch")[0]["send_unconfirmed"] and len(calls) == n + 1
+                script["send"] = [miss, {"status": "error", "error": "bridge_timeout"}]
+                assert run("dispatch")[0]["send_unconfirmed"] and not script["send"]
+            with patch.object(_web_core, "web_model", return_value={**pref, "selection": "require"}):
+                script["send"] = miss
+                n = len(calls)
+                out, code = run("dispatch", web_current=True)
+                assert code == 3 and out["block_fallback"] and len(calls) == n + 1 and "--web-model" in calls[-1]
             # --- C 合併派發 ---
             def comp_resp(did, rv=None, dh=None, _cwd=None, **top):
                 q = load_state(_cwd or cwd, did)["request"]
@@ -4497,6 +4553,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--self-check", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     d = sub.add_parser("dispatch")
+    d.add_argument("--web-current", action="store_true", help="本次略過非強制選模偏好")
     d.add_argument("--cwd", required=True)
     d.add_argument("--repo-dir", help="被審 repo 的本機目錄（驗 SHA 已推送、橋接的工作目錄）；預設 --cwd")
     d.add_argument("--sle-repo-dir", help="契約倉庫（--sle-repo）的本機目錄，用來驗 --sle-sha 已推送；與被審 repo 同一個時不用給")
