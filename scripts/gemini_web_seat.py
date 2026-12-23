@@ -127,7 +127,9 @@ async function selectGemini(page, {models, effort, effort_explicit: effortExplic
         [...el.querySelectorAll("mat-icon, .material-symbols-outlined, [data-mat-icon-name], [aria-label]")].some(i =>
           [i.textContent.trim(), i.getAttribute("data-mat-icon-name"), i.getAttribute("aria-label")].some(x => /^(lock|locked|鎖定|上鎖)$/i.test(x)));
       const auto = ["自動", "Auto"].includes(lines[0]);
-      const label = auto ? lines[0] : lines.length === 2 || (lines.length === 3 && ["全新","New"].includes(lines[1])) ? lines.at(-1) : null;
+      const raw = auto ? lines[0] : lines.length === 2 || (lines.length === 3 && ["全新","New"].includes(lines[1])) ? lines.at(-1) : null;
+      // 實測 2026-12-23：中文介面把 Hydrogen 譯成「氦」，Neon 仍是英文。
+      const label = {"氦":"Hydrogen", "氖":"Neon", "碳":"Carbon"}[raw] || raw;
       // 只認已核對的描述在前、標籤在後的版型。未知英文雙行可能是反序。
       const knownOrder = auto || /[\u3400-\u9fff]/.test(lines[0]) || lines[0] === "Deep analysis";
       const valid = knownOrder && !locked && !["低","中等","高","Low","Medium","High"].includes(lines[0]) &&
@@ -1725,6 +1727,9 @@ const select = (...models) => selectGemini(page,{models});
   rows=[row("check_small\nDeep analysis\nNeon", true)];
   assert.equal((await select()).model,"Neon");
   assert.equal((await select("Neon")).model,"Neon");
+  rows=[row("全天候貼心協助\n氦"),row("check_small\n深入分析\nNeon", true)];
+  assert.equal((await select("Hydrogen")).model,"Hydrogen"); clicks=0;
+  rows=[row("check_small\nDeep analysis\nNeon", true)];
   for(const name of ["4 Neon","Deep analysis","check_small"]) await assert.rejects(select(name),/model_unavailable/);
   rows=[row("自動\n簡介",true),row("說明\nCarbon",false,true),row("中等\nMedium")];
   assert.equal((await select()).model,"自動");

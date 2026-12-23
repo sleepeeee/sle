@@ -358,7 +358,7 @@ def cmd_run(a) -> int:
     a.include_untracked = a.include_untracked or (explicit_read and not a.exclude_untracked)
     end = time.monotonic() + a.deadline * 60  # 從指令一開始算：額度查詢等前置也在期限內
     if bad := [r for r in a.read if not Path(r).is_dir()]:
-        print(f"--read 目錄不存在：{bad}"); return 2
+        print(f"--read 只收存在的目錄，單一檔案請指到它的目錄並在題目寫出路徑：{bad}"); return 2
     check = getattr(a, "web_check", None)
     if check and (a.no_web or a.kind != "muse" or a.prompt or not a.out):
         print("單席收發驗證須用 --kind muse、獨立 --out、固定題目且允許網頁。"); return 2
@@ -464,6 +464,8 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     ccsh = None
     web_status: dict = {}
     web_thread = None
+    if a.no_web and (pol.get("consent") or {}).get("web_transfer") == "allow":
+        notes.append("網頁席：已用 --no-web 關閉。使用者已常設同意外送，只有他明說這次不要才該關，否則下次派席拿掉這個旗標。")
     if not a.no_web and (not a.resume or any(f.stem in W.WEB_SEATS for f in out.iterdir())):
         def web():
             try:
@@ -525,7 +527,7 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     if q_line and not a.resume:
         print(f"額度：{q_line}（主持者 {a.host}）")
     print(f"回程目錄：{out}")
-    label = {"done": "已收件", "pending": "待核對原派發，勿重派", "failed": "未送出", "error": "工具錯誤（不換家，見 .error）",
+    label = {"done": "已收件", "pending": "還沒收回，用同一個 --out 再跑一次續收，勿重派", "failed": "沒有審查結果（原因見 .failed）", "error": "工具錯誤（不換家，見 .error）",
              "running": "還在跑：稍後用同一個 --out 再跑一次收件，勿重派",
              "partial": "回覆待核對，勿重派"}
     status.update(web_status)

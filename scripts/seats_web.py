@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,6 +40,9 @@ DENY = ("*.env", ".env*", "*.pem", "*secret*", "*credential*", "*token*", "setti
 DENY_DIRS = ("secrets", ".ssh", ".aws", ".gnupg")
 GH_RE = re.compile(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", re.I)
 UNTRACKED_CAP = 1_000_000  # 單一未追蹤檔上限；超過只列名不送
+WHOLE_BUDGET = 600_000  # 已推送原檔附全文的總量，和差異共用 BUDGET
+WHOLE_CAP = 200_000  # 單一原檔上限，避免一個大表吃掉整份附件
+WHOLE_FIRST = (".md", ".tex", ".py", ".ts", ".js", ".txt", ".yaml", ".yml", ".toml", ".ps1", ".sh")
 GEMINI_NOTE = "你沒辦法看 GitHub，只看得到我上傳的附件。沒附上的檔案就不要猜，缺什麼直接跟我說。\n"
 # 各種派席的開場一句，口吻照使用者（drift 沿用漂移獵人的問法）
 ASK = {"review": "這次想請你幫忙審查，找會出錯或沒想清楚的地方。",
@@ -129,14 +133,107 @@ def _seat_identity(data: bytes) -> bool:
     return isinstance(obj, dict) and {"kind", "host", "cwd", "read", "prompt"} <= obj.keys()
 
 
+ME = Path.home().name
+PRIVATE = (
+    *([(re.compile(rb"(?i)(?:(?<![a-z0-9])|(?<=%5c)|(?<=%2f))" + re.escape(ME.encode()) + rb"(?![a-z0-9])"), "<帳號已遮>")]
+      if len(ME) >= 4 and ME.lower() not in ("user", "users", "admin", "root", "home", "ubuntu", "runner", "administrator") else []),
+    # 要有磁碟代號，或開頭就是 /home、/Users，才算本機路徑；api/users/list、app/home/page.tsx 不動
+    (re.compile(rb"(?i)(?:\b[a-z]:|/mnt/[a-z]|(?<![\w./-])/[a-z])[\\/]+users[\\/]+[^\\/\s\"'<>|`:*?]+"), "<使用者資料夾>"),
+    (re.compile(rb"(?<![\w./-])/(?:home|Users)/[^\\/\s\"'<>|`:*?]+"), "<使用者資料夾>"),
+    (re.compile(rb"(?i)\b(?:sk-[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[0-9a-z]{16}|aiza[0-9a-z_-]{30,}"
+                rb"|ya29\.[0-9a-z_-]{20,}|hf_[a-z0-9]{20,}|xox[abprs]-[0-9a-z-]{10,})"), "<金鑰已遮>"),
+    (re.compile(rb"(?i)(?<=bearer )[a-z0-9._~+/=-]{20,}"), "<金鑰已遮>"),
+    (re.compile(rb"(?i)\b(?:password|passwd|secret|api[_-]?key|token)[\"']?\s*[:=]\s*[\"'](?=[^\"'\s]*\d)[^\"'\s]{8,}[\"']"), "<密碼或金鑰已遮>"),
+    (re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), "<金鑰已遮>"),
+    # 結尾要是網域字母，套件版本 pkg@1.2.3 和 @AGENTS.md 這種檔名不算信箱
+    (re.compile(rb"(?<![\\\w.%+-])[\w.%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?!(?:md|py|js|ts|mjs|json|txt|ya?ml|toml|tex|csv|sh|ps1)\b)[A-Za-z]{2,}\b"), "<帳號已遮>"),
+    # 一律四段，10.2.3 這種章節號不算
+    (re.compile(rb"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}(?![\d.])"), "<內網位址>"),
+)
+
+
+def redact(data: bytes) -> bytes:
+    """外送前遮掉本機帳號與路徑、信箱、內網位址與常見金鑰。只換掉命中的字，其他內容不動。"""
+    for pat, word in PRIVATE:
+        data = pat.sub(word.encode(), data)
+    return data
+
+
 def _attachment(path: Path, data: bytes, repo: str, sources: list[str]) -> dict:
     return {"name": path.name, "path": str(path), "sha256": hashlib.sha256(data).hexdigest(),
             "bytes": len(data), "repo": repo, "sources": sources}
 
 
-def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
+def mentioned(root: str, sha: str, prompt: str) -> list[str]:
+    """題目裡寫到、而且倉庫真的有的檔或目錄。"""
+    rc, o = _git(root, "ls-tree", "-r", "-t", "-z", "--name-only", "--full-tree", sha)
+    known = set(o.decode("utf-8", "replace").split("\0")) - {""} if not rc else set()
+    base = root.replace("\\", "/").rstrip("/").lower()
+    found = {}
+    for word in re.split(r"[\s`\"'()\[\]<>（）「」『』，。、；：！？*|]+", prompt.replace("\\", "/")):
+        word = re.sub(r":\d+(?:-\d+)?$", "", word.strip(".,;:")).rstrip("/")
+        if word.lower().startswith(base + "/"):
+            word = word[len(base) + 1:]
+        word = word.removeprefix("./")
+        if word in known:
+            found[word] = None
+    return list(found)
+
+
+def whole_files(root: str, remote: str, sha: str, rel: list[str], skip: set[str], blocked, held: list[str], room: int, prompt: str = "") -> tuple[bytes, list[str], list[str]]:
+    """Gemini 看不到 GitHub，把已推送且沒改動的文字檔附全文。回傳（內容、已附、沒附）。只讀 sha 裡的版本，不碰工作樹。"""
+    named = mentioned(root, sha, prompt) if prompt else []
+    scope = rel
+    if "." in rel:  # 整個倉庫太大，只取題目提到的，和這個分支改過的檔
+        scope = list(named)
+        for base in (f"{remote}/HEAD", f"{remote}/main", f"{remote}/master"):
+            rc, mb = _git(root, "merge-base", base, sha)
+            if not rc:
+                rc, o = _git(root, "diff", "--no-renames", "-z", "--name-only", "--diff-filter=d", _txt(mb), sha)
+                scope += [n for n in o.decode("utf-8", "replace").split("\0") if n] if not rc else []
+                break
+        if not scope:
+            return b"", [], []
+    first = {*rel, *named}
+    rows = {}
+    for i in range(0, len(scope), 60):
+        rc, o = _git(root, "ls-tree", "-r", "-l", "-z", "--full-tree", sha, "--", *scope[i:i + 60])
+        if rc:
+            return b"", [], []
+        for entry in o.decode("utf-8", "replace").split("\0"):
+            meta, sep, n = entry.partition("\t")
+            f = meta.split()
+            if sep and len(f) == 4 and f[0] in ("100644", "100755") and f[3].isdigit() and n not in skip:
+                if blocked(n):
+                    held.append(n)
+                else:
+                    rows[n] = (f[2], int(f[3]))
+    room = min(room, WHOLE_BUDGET)
+    parts, sources, omitted = [], [], []
+    for n in sorted(rows, key=lambda n: (n not in first, not n.lower().endswith(WHOLE_FIRST), rows[n][1], n)):
+        oid, size = rows[n]
+        if size > (room if n in first else min(room, WHOLE_CAP)):
+            omitted.append(n)
+            continue
+        rc, data = _git(root, "cat-file", "blob", oid)
+        if rc or b"\0" in data:
+            omitted.append(n)
+            continue
+        head = f"\n===== {n}（已推送版本全文）=====\n".encode()
+        parts.append(head + data)
+        room -= len(head) + len(data)
+        sources.append(n)
+    if not parts:
+        return b"", [], sorted(omitted)
+    top = f"以下是 {sha[:12]} 版的原檔全文，這些檔這次沒有改動。\n"
+    if omitted:
+        top += f"另有 {len(omitted)} 個檔沒附上（太大、二進位或超過總量），不要猜內容：\n" + "\n".join(sorted(omitted)[:200]) + "\n"
+    return top.encode() + b"".join(parts), sources, sorted(omitted)
+
+
+def build_material(read: list[str], out: Path, include_untracked: bool, prompt: str = "") -> dict:
     """讀取範圍 → 每個 GitHub 倉庫的固定 SHA 與差異附件。error 非空＝工具前置失敗（不換家）。"""
-    m = {"repos": [], "attachments": [], "missing": [], "denied": [], "untracked_excluded": [], "deleted": [], "error": ""}
+    m = {"repos": [], "attachments": [], "missing": [], "denied": [], "untracked_excluded": [], "deleted": [], "omitted": [], "redacted": False, "error": ""}
     by_root: dict[str, list[str]] = {}
     missing_repo = False
     for r in read:
@@ -305,7 +402,25 @@ def build_material(read: list[str], out: Path, include_untracked: bool) -> dict:
             if any(Path(item["path"]) == f for item in m["attachments"]):
                 m["error"] = f"附件檔名重複：{f.name}"
                 return m
-            data = "".join(chunks).encode("utf-8")
+            raw = "".join(chunks).encode("utf-8")
+            data = redact(raw)
+            m["redacted"] |= data != raw
+            f.write_bytes(data)
+            m["attachments"].append(_attachment(f, data, gh[1], sources))
+        room = BUDGET - 20_000 - sum(item["bytes"] for item in m["attachments"])
+        held: list[str] = []
+        data, sources, omitted = whole_files(root, gh[0], sha, rel, set(tracked) | set(deleted),
+                                             lambda n: denied(n) or private_dir((Path(root) / n).parent), held, room, prompt)
+        m["denied"] += [f"{gh[1]}:{n}" for n in sorted(set(held))]
+        m["omitted"] += [f"{gh[1]}:{n}" for n in omitted]
+        if data:
+            raw, data = data, redact(data)
+            m["redacted"] |= data != raw
+            mat_dir.mkdir(parents=True, exist_ok=True)
+            f = mat_dir / (gh[1].replace("/", "__") + ".files.txt")
+            if any(Path(item["path"]) == f for item in m["attachments"]):
+                m["error"] = f"附件檔名重複：{f.name}"
+                return m
             f.write_bytes(data)
             m["attachments"].append(_attachment(f, data, gh[1], sources))
     repos = {r["repo"].lower() for r in m["repos"]}
@@ -424,6 +539,9 @@ def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -
     ask = CHECK_PROMPT if getattr(a, "web_check", None) else ASK[a.kind]
     if a.kind == "drift":
         text = "網頁席只核對可取得的材料。本機漂移清單未隨附，請標 incomplete-verification 並列未查範圍。\n" + text
+    text = redact(text.encode("utf-8")).decode("utf-8")
+    if m.get("redacted") or "已遮>" in text:
+        text = "附件裡 <帳號已遮>、<使用者資料夾> 這類字是我遮掉的私人資訊，不是原文寫錯。\n" + text
     ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
     ctx = str(ctxp)
     cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
@@ -511,6 +629,11 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
                 notes.append(f"{s}：{pend.name} 損壞或專案不符，請用 web_seat.py {s} status 回原派發位置核對，勿重派")
                 return status
             status[s] = collect(s, a, did, out, end, notes, now)
+            if refused(out, s):  # 續接不重組材料，只清掉假回覆並請主持者重派
+                set_aside(out, s, "續接")
+                _mark(out, s, "failed", "已送達，但只回罐頭拒答，不算審查")
+                status[s] = "failed"
+                notes.append(f"{LABEL[s]}：只收到罐頭拒答，不算審查，多半是該模式額度用完。請換新的 --out 重派一次，會自動改用 {SPARE_MODEL} 或 GPT。")
             return status
         if fail.is_file():
             seats = [x for x in seats if x != s]
@@ -535,12 +658,13 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
              "attachments": [_attachment(receipt, data, SLE_REPO, [])],
              "missing": [], "denied": [], "untracked_excluded": [], "error": ""}
     else:
-        m = build_material(a.read, out, a.include_untracked)
+        m = build_material(a.read, out, a.include_untracked, a.prompt_text)
     if a.kind == "drift":
         notes.append("網頁席未附本機漂移清單，僅作部分核對，請由可讀清單的本機席補查。")
         m["local_inventory_included"] = False
     tracked_empty = not m["attachments"]
-    if not m["error"] and tracked_empty and m["untracked_excluded"]:
+    no_diff = not any(item["name"].endswith(".diff.txt") for item in m["attachments"])
+    if not m["error"] and no_diff and m["untracked_excluded"] and (tracked_empty or not a.include_untracked):
         m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
     if not m["error"]:
         if not check:
@@ -555,9 +679,11 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
         notes.append(f"網頁席：不派（{m['error']}，見 {manifest.name}）")
         return {seats[0]: "error"}
     excluded = len(m["denied"]) + len(m["untracked_excluded"])
-    notes.append(f"網頁材料：附件 {len(m['attachments'])}，排除 {excluded}，缺件 {len(m['missing'])}，詳見 {manifest.name}")
+    notes.append(f"網頁材料：附件 {len(m['attachments'])}，沒附上的原檔 {len(m.get('omitted', []))}，排除 {excluded}，缺件 {len(m['missing'])}，詳見 {manifest.name}")
     size = sum(item["bytes"] for item in m["attachments"])
-    for seat in seats:
+    queue, turned_down, dids, tries = [(s, None) for s in seats], set(), {}, 0
+    while queue:
+        seat, model = queue.pop(0)
         if size > BUDGET:  # 兩家都上傳同一批附件：太大就兩家都不派，不因大小換家
             _mark(out, seat, "failed", f"附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB")
             notes.append(f"{LABEL[seat]}：附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB，確認沒送出")
@@ -577,13 +703,14 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
                 notes.append("Gemini 網頁：無可附材料，確認沒送出，改 GPT 網頁")
                 status[seat] = "failed"
                 continue
-            notes.append("Gemini 網頁只能看附件，未改動的檔案看不到")
+            notes.append("Gemini 網頁只能看附件，沒附上的檔列在 web-material.json 的 omitted")
         elif any(r["root"] and r["repo"].lower() == "sleepeeee/sle_speace" for r in m["repos"]):
             notes.append("GPT 網頁：私有倉庫 sle_speace 的固定 SHA 能否被讀取未驗證，覆蓋以附件為準")
         did = new_id(a.kind)
+        dids[seat] = did
         token = secrets.token_hex(16)  # 只放在這個子行程的環境，不寫檔（審查臂讀得到專案內的檔）
         env = {**os.environ, "SLE_WEB_DISPATCH_TOKEN": token, "SLE_COUNCIL_TRACE": "1", "SLE_COUNCIL_NESTED": "1", "SLE_INTERNAL_CALL": "1"}
-        cmd = dispatch_cmd(seat, a, did, m, sle, env)
+        cmd = dispatch_cmd(seat, a, did, m, sle, env) + (["--web-model", model] if model else [])
         try:
             if json.loads(manifest.read_text(encoding="utf-8")) != m or any(
                     hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest() != item["sha256"]
@@ -603,7 +730,7 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
         st = classify_dispatch(rc, res, state)
         if state and state.get("model_deviation"):
             notes.append(f"{LABEL[seat]}：選模偏離，核對原派遣 model_deviation；同任務若為一般偏好失效，下次可用 --web-current {seat}")
-        if st == "not_sent" and (res.get("block_fallback") or res.get("handoff_required")
+        if st == "not_sent" and ((res.get("block_fallback") and not (model and "web_model_" in str(res.get("error") or res.get("reason") or ""))) or res.get("handoff_required")
                                  or res.get("outcome") == "HUMAN_INPUT" or rc == 2
                                  or ((state or {}).get("web_model_preferred") or {}).get("selection") == "require"):
             _mark(out, seat, "error", "確認未送，禁止改派，核對原派遣與派席手冊")
@@ -624,11 +751,72 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
         if st == "unknown":
             (out / f"{seat}.pending").write_text(json.dumps({"dispatch_id": did, "cwd": a.cwd}), encoding="utf-8")
             notes.append(f"{LABEL[seat]}：送達不明，不改派；回原派發位置核對（dispatch_id={did}）")
+            notes.append(by_hand(seat, out, a.cwd, did))
             status[seat] = "pending"
             return status
         status[seat] = collect(seat, a, did, out, end, notes, now)
-        return status
+        if check or not refused(out, seat) or ((state or {}).get("web_model_preferred") or {}).get("selection") == "require":
+            return status
+        used = (state or {}).get("model") or model or "目前"
+        set_aside(out, seat, used)
+        tries += 1  # 備用模式帶附件偶爾也會拒答，重開新對話常就成功，所以最多給它兩次
+        again = tries < 3
+        notes.append(f"{LABEL[seat]}：{used} 模式只回罐頭拒答，不算審查。改用{'新對話的 ' + SPARE_MODEL + ' 模式' if again else ' GPT 網頁'}。")
+        if again:
+            queue.insert(0, (seat, SPARE_MODEL))
+        else:
+            _mark(out, seat, "failed", "已送達，但只回罐頭拒答，不算審查")
+            turned_down.add(seat)
+            status[seat] = "failed"
+    lost = [s for s in seats if s in dids and s not in turned_down and status.get(s) == "failed"]
+    if lost and m["attachments"] and not check:
+        notes.append(by_hand(lost[0], out, a.cwd, dids[lost[0]]))  # 沒有任何一席收到：像人一樣自己送一次
     return status
+
+
+SPARE_MODEL = "Hydrogen"  # 偏好的 Gemini 模式額度用完時改用這個
+REFUSAL = re.compile(r"我(?:只)?是(?:一?個)?(?:大型)?(?:語言模型|文字型)|我只能(?:產生|處理)文字|超出.{0,4}我的能力|幫不上忙|我(?:無法|沒辦法)(?:幫忙|協助)|I(?:'m| am) (?:just |only )?a (?:large )?language model|I (?:can't|cannot|am unable to) (?:help|assist)", re.I)
+
+
+def refused(out: Path, seat: str) -> bool:
+    """Gemini 的模式額度用完時不明說，只回一句跟題目無關的拒答（2026-12-23 實測連 1+1 也拒）。這不是審查意見。"""
+    try:
+        text = (out / f"{seat}.md").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return (seat == "gemini_web" and 0 < len(text) <= 120 and bool(REFUSAL.search(text[:60]))
+            and not re.search(r"PROCEED|CONDITIONAL|FAIL|PASS|Critical|Major|Minor|結論|通過|放行|沒問題|建議", text))
+
+
+def set_aside(out: Path, seat: str, used: str) -> None:
+    """拒答原句留檔，但不佔該席的回程檔。"""
+    (out / f"{seat}.md").replace(out / f"{seat}.refused-{len(list(out.glob(seat + '.refused-*'))) + 1}-{re.sub(r'[^0-9A-Za-z一-鿿-]', '_', used)}.txt")
+    (out / f"{seat}.partial").unlink(missing_ok=True)
+
+
+def cool_wait(last: dict) -> float | None:
+    """冷卻還剩幾秒。沒給可用的時間就回 None。"""
+    try:
+        t = datetime.fromisoformat(str(last.get("retry_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0.0, t.timestamp() - time.time()) if t.tzinfo else None
+
+
+def by_hand(seat: str, out: Path, cwd: str, did: str) -> str:
+    """程式做不下去時，給接手的人對話網址、附件和存放位置，不必自己找。有沒有送出只看派發狀態檔，不明就先看原對話。"""
+    state = state_of(cwd, did) or {}
+    sent = "unknown" if state.get("send_uncertain") else {"sent": "yes", "not_sent": "no"}.get(state.get("send_state"), "unknown")
+    ask = state.get("request_file") or out / (seat + ".context.md")
+    url = state.get("conv_url")
+    look = (f"用 ego-browser 打開 {url}" if url else f"用 ego-browser 到 {LABEL[seat]}的最近對話找這一題") + f"（題目見 {ask}）"
+    save = f"核對題目和附件是這一題、回覆已寫完，再把全文存成 {out / (seat + '.md')}，首行寫「人工從瀏覽器抄回」、對話網址和模型"
+    if sent == "yes":
+        return f"{LABEL[seat]}接手：{look}，還在寫就等，寫完{save}。勿重送。"
+    send = f"開新對話，上傳 {out / 'web-material'} 裡的附件，貼上 {ask} 的內容送出，寫完{save}"
+    if sent == "no":
+        return f"{LABEL[seat]}接手：確定沒送出。{send}。登入或真人驗證交使用者。"
+    return f"{LABEL[seat]}接手：{look}。有這一題就等它寫完，{save}。確定沒有才{send}。"
 
 
 def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now=time.monotonic) -> str:
@@ -637,6 +825,7 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
     cmd = [sys.executable, str(WEB_SEAT), seat, "collect", "--cwd", a.cwd, "--dispatch-id", did, "--wait-min", "2"]
     recovery = []
     retry_reason = ""
+    kind = "retry"
     while True:
         rc, text = _run(cmd + recovery, env, a.cwd, end - now())
         last = parse_out(text)
@@ -651,8 +840,15 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
                 retry_reason = why
                 recovery = ["--retry"]
                 continue
-            # 重播待核或重試仍冷卻時，保留原派發供下次續收。
-            if oc == "PENDING" and (recovery == ["--replay"] or why in ("cooldown", "cooldown_lock")):
+            if oc == "PENDING" and why in ("cooldown", "cooldown_lock"):
+                # 每次讀取後固定冷卻 30 秒，429 才更久。期限內就等到時間再收，不因冷卻放棄。
+                left = cool_wait(last)
+                if left is None or now() + left + 1 >= end:
+                    break
+                time.sleep(max(left + 1, 5))  # 重試時間已過卻仍說冷卻時，不要每秒打一次
+                continue
+            # 重播待核時，保留原派發供下次續收。
+            if oc == "PENDING" and recovery == ["--replay"]:
                 break
             recovery = []
         kind = classify_collect(last)
@@ -684,7 +880,8 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
     if last.get("reason") in ("cooldown", "cooldown_lock"):
         notes.append(f"{LABEL[seat]}：冷卻結束後以同一 --out 續收，時間見 {seat}.log 的 retry_at")
     reason = last.get("reason") or last.get("outcome") or f"rc={rc}"
-    notes.append(f"{LABEL[seat]}：尚未收回（{reason}），請核對原對話是否已有答覆，勿重派（dispatch_id={did}，細節 {seat}.log）")
+    notes.append(by_hand(seat, out, a.cwd, did))
+    notes.append(f"{LABEL[seat]}：尚未收回（{reason}），先用同一 --out 再跑一次續收，還是收不回就核對原對話並人工接手，勿重派（dispatch_id={did}，細節 {seat}.log）")
     return "pending"
 
 
@@ -934,6 +1131,33 @@ def self_check_cases(t) -> None:
             m2 = build_material([str(d / "w" / "sub")], d / "o2", False)
             body2 = Path(m2["attachments"][0]["path"]).read_text(encoding="utf-8")
             t("材料：未追蹤檔預設不送、列為排除", "新計畫檔" not in body2 and any("new.txt" in x for x in m2["untracked_excluded"]) and "v2 已修改" in body2)
+            texts = lambda mm: "".join(Path(x["path"]).read_text(encoding="utf-8") for x in mm["attachments"])
+            (d / "w" / "pub").mkdir()
+            (d / "w" / "pub" / "same.md").write_text("已推送沒改的內容\n", encoding="utf-8")
+            (d / "w" / "pub" / "paths.md").write_text("C:\\Users\\someone\\a.md /home/someone/b me@example.com 100.70.1.2 10.0.0.5 版本 0.10.1.2 間距 10.25 μm\n", encoding="utf-8")
+            (d / "w" / "pub" / "big.csv").write_text("9" * (WHOLE_CAP + 1))
+            (d / "w" / "pub" / "api_token.md").write_text("SECRET-WHOLE\n")
+            g("add", "pub"); g("commit", "-q", "-m", "c3", "--", "pub"); g("push", "-q", "origin", "HEAD")
+            mw = build_material([str(d / "w" / "pub")], d / "o6", False)
+            bw = texts(mw)
+            t("材料：已推送沒改動的檔附全文（Gemini 看不到 GitHub）", not mw["error"] and "已推送沒改的內容" in bw)
+            t("材料：太大的原檔不附但列名", any("big.csv" in x for x in mw["omitted"]) and "big.csv" in bw and "9999" not in bw)
+            t("材料：外送前遮掉使用者資料夾、帳號與內網位址", not any(x in bw for x in ("someone", "me@example", "100.70.1.2", "10.0.0.5")) and "0.10.1.2" in bw and "10.25 μm" in bw)
+            keep = "GET api/users/list app/home/page.tsx '../home/Component' section 10.2.3 token = 'WEB_TOKEN_ENV' /users/list '\\n@AGENTS.md' sle@0.9.88 react@18.2.0"
+            t("材料：遮蔽不改壞一般程式碼與章節號", redact(keep.encode()).decode() == keep)
+            leak = ["github_pat_" + "a1" * 12, "AIza" + "b2" * 18, "hf_" + "c3" * 12, "xoxb-1234567890-ab", "Bearer " + "d4" * 12, "password='hunter2222'",
+                    "/home/someone/x", "/c/Users/someone/x", "C:\\\\Users\\\\someone\\\\x", f"C--Users-{ME}-p", f"C%3A%5CUsers%5C{ME}%5Cx"]
+            t("材料：遮掉常見金鑰與本機帳號", all(redact(x.encode()).decode() != x for x in leak) and not any("someone" in redact(x.encode()).decode() for x in leak))
+            (d / "w" / "pub" / "pic.png").write_bytes(b"\x89PNG\0")
+            wb = argparse.Namespace(read=[str(d / "w" / "pub")], include_untracked=True)
+            mb = build_material(wb.read, d / "o10", True)
+            t("材料：多一張未追蹤圖片時，已推送的檔仍附得出去", "已推送沒改的內容" in texts(mb) and any("pic.png" in x for x in mb["untracked_excluded"]))
+            t("材料：被擋的敏感原檔有列名", any("api_token.md" in x for x in mb["denied"]))
+            t("材料：附全文時仍擋敏感檔名", "SECRET-WHOLE" not in bw)
+            t("材料：附全文不帶舊回程與範圍外的檔", "PRIVATE-RUN" not in texts(build_material([str(d / "w" / "sub")], d / "o7", False)) and "o.txt" not in bw)
+            ask = f"請看 `pub/same.md:3` 和 {d / 'w' / 'pub' / 'big.csv'}，還有不存在的 nope/x.md。"
+            t("材料：整個倉庫當範圍時附題目提到的檔", sorted(mentioned(str(d / "w"), "HEAD", ask)) == ["pub/big.csv", "pub/same.md"]
+              and "已推送沒改的內容" in texts(build_material([str(d / "w")], d / "o8", False, ask)))
             (d / "w" / "only").mkdir(); (d / "w" / "only" / "n.txt").write_text("只有新檔\n")
             m3 = build_material([str(d / "w" / "only")], d / "o3", False)
             t("材料：範圍只有未追蹤新檔→附件空、列排除檔名", not m3["attachments"] and any("n.txt" in x for x in m3["untracked_excluded"]))
@@ -959,11 +1183,11 @@ def self_check_cases(t) -> None:
         DONE = {"out": {"outcome": "COMPLETE", "report": "@report"}}
         NOTSENT = {"rc": 3, "out": {"outcome": "UNAVAILABLE"}, "state": {"send_state": "not_sent", "send_uncertain": False}}
 
-        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review", check=None):
+        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review", check=None, include=False):
             out = d / name; out.mkdir()
             calls = d / f"{name}.calls"; calls.write_text("")
             os.environ["FAKE_SCENARIO"] = json.dumps(sc); os.environ["FAKE_CALLS"] = str(calls)
-            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=False, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume, web_check=check)
+            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=include, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume, web_check=check)
             if mutate:
                 mutate(out)
             notes: list[str] = []
@@ -1003,6 +1227,49 @@ def self_check_cases(t) -> None:
             t("網頁：參數錯誤→工具錯誤，不換家、不派 GPT", st == {"gemini_web": "error"} and "chatgpt" not in calls and (out / "gemini_web.error").is_file())
             st, out, calls, _ = scenario("c", {"gemini_web": {"dispatch": SENT, "collect": {"rc": 3, "out": {"outcome": "INSPECT"}}}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
             t("網頁：送出後收不到→待核對，不改派", st == {"gemini_web": "pending"} and "chatgpt dispatch" not in calls and (out / "gemini_web.pending").is_file())
+            no = {"out": {"outcome": "OK_PARTIAL", "report_markdown": "這個要求已經超出我的能力範圍，我只能產生文字。"}}
+            real_collect, turns = collect, iter([no["out"]["report_markdown"], "審查回覆本文", *[no["out"]["report_markdown"]] * 3, "審查回覆本文"])
+
+            def scripted(seat, a_, did, o_, *rest):
+                (o_ / f"{seat}.pending").unlink(missing_ok=True)
+                (o_ / f"{seat}.md").write_text(next(turns), encoding="utf-8")
+                return "done"
+            globals()["collect"] = scripted
+            try:
+                st, out, calls, notes = scenario("quota1", {"gemini_web": {"dispatch": SENT}, "chatgpt": {"dispatch": SENT}})
+                t("網頁：罐頭拒答不當審查，換模式重送一次", st == {"gemini_web": "done"} and calls.count("gemini_web dispatch") == 2 and "chatgpt" not in calls
+                  and (out / "gemini_web.md").read_text(encoding="utf-8") == "審查回覆本文" and any("罐頭拒答" in x for x in notes) and list(out.glob("gemini_web.refused-*")))
+                st, out, calls, notes = scenario("quota2", {"gemini_web": {"dispatch": SENT}, "chatgpt": {"dispatch": SENT}})
+                t("網頁：換模式後連兩次仍拒答才換 GPT", st == {"gemini_web": "failed", "chatgpt": "done"} and calls.count("gemini_web dispatch") == 3 and len(list(out.glob("gemini_web.refused-*"))) == 3
+                  and not (out / "gemini_web.md").exists() and not any("確定沒送出" in x for x in notes))
+            finally:
+                globals()["collect"] = real_collect
+            def mk_pending(o):
+                (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
+            (d / "talk").mkdir(); (d / "talk" / "gemini_web.md").write_text("這段在講語言模型。" + "正常審查內容。" * 40, encoding="utf-8")
+            t("網頁：長回覆提到語言模型不誤判成拒答", not refused(d / "talk", "gemini_web"))
+            short = ["PROCEED，語言模型部分沒問題。", "語言模型產生的判斷未經獨立驗證，不能當正式研究結論。", "這段超出規格的能力範圍，應刪掉。"]
+            said_no = ["我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。", "這個要求已經超出我的能力範圍，我只能產生文字。", "我是語言模型，這件事恐怕幫不上忙。"]
+
+            def judge(x):
+                (d / "talk" / "gemini_web.md").write_text(x, encoding="utf-8")
+                return refused(d / "talk", "gemini_web")
+            t("網頁：短的正常意見不誤判，三句真實拒答都認得", not any(map(judge, short)) and all(map(judge, said_no)))
+            canned = {"out": {"outcome": "OK_PARTIAL", "report_markdown": "我只是個語言模型，所以幫不上忙。"}}
+            st, out, calls, notes = scenario("late-refusal", {"gemini_web": {"collect": canned}}, None, mk_pending, resume=True)
+            again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
+            t("網頁：續接收到拒答也不當審查，再續接仍不算", st == again == {"gemini_web": "failed"} and not (out / "gemini_web.md").exists()
+              and list(out.glob("gemini_web.refused-*")) and any("重派" in x for x in notes))
+            excluded = dict(mat, attachments=[dict(_attachment(att, att.read_bytes(), "own/name", ["a.py"]), name="x.files.txt")], untracked_excluded=["own/name:p.png"])
+            globals()["build_material"] = lambda *a, **k: excluded
+            st, out, calls, _ = scenario("png", {"gemini_web": {"dispatch": SENT, "collect": DONE}}, include=True)
+            globals()["build_material"] = lambda *a, **k: mat
+            t("網頁：範圍裡有未追蹤圖片時照樣派出", st == {"gemini_web": "done"})
+            web = d / ".rsx/run/council/web"; web.mkdir(parents=True, exist_ok=True)
+            for sent, want in (("sent", "勿重送"), ("not_sent", "確定沒送出"), ("uncertain", "確定沒有才")):
+                (web / "review-hand00000001.json").write_text(json.dumps({"send_state": sent, "request_file": "R.md"}))
+                line = by_hand("gemini_web", d, str(d), "review-hand00000001")
+                t(f"網頁：接手說明依送達狀態 {sent}", want in line and (sent == "sent" or "R.md" in line))
             st, out, calls, _ = scenario("d", {"gemini_web": {"dispatch": {"rc": 3, "out": {"outcome": "BUSY"}}}, "chatgpt": {"dispatch": SENT}})
             t("網頁：BUSY→待核對，不改派", st == {"gemini_web": "pending"} and "chatgpt" not in calls)
             st, out, calls, _ = scenario("e", {"gemini_web": {"dispatch": {"rc": 3, "out": {"outcome": "RETRY_LATER"}}}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
@@ -1012,8 +1279,6 @@ def self_check_cases(t) -> None:
             st, out, calls, _ = scenario("g", {"chatgpt": {"dispatch": SENT, "collect": DONE}}, {**pol, "council": {"seats": {"gemini_web": {"enabled": False}, "chatgpt": {"enabled": True}}}})
             t("網頁：Gemini 被停用→直接 GPT", st == {"chatgpt": "done"} and "gemini_web" not in calls)
 
-            def mk_pending(o):
-                (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
             st, out, calls, _ = scenario("h", {"gemini_web": {"collect": DONE}}, None, mk_pending, resume=True)
             t("網頁：續接遇 pending 只收件，不重派", st == {"gemini_web": "done"} and "dispatch" not in calls and "collect" in calls)
             pending = json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)})
@@ -1048,6 +1313,16 @@ def self_check_cases(t) -> None:
                     again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
                     t(f"網頁：{name} 原文已收，續接不再收件", again == st and (d / f"{name}.calls").read_text() == calls
                       and (out / "chatgpt.md").read_text(encoding="utf-8") == "審查回覆本文")
+            soon = lambda s: datetime.fromtimestamp(time.time() + s, timezone.utc).isoformat()  # noqa: E731
+            for name, left, want, reads in (("waits", 0.2, "done", 3), ("too-long", 9999, "pending", 1)):
+                o = d / ("cool-" + name); o.mkdir()
+                seq = iter([{"outcome": "PENDING", "reason": "cooldown", "retry_at": soon(left)}] * 2 + [{"outcome": "COMPLETE", "report_markdown": "審查回覆本文"}])
+                hits, said = [], []
+                web = d / ".rsx/run/council/web"; web.mkdir(parents=True, exist_ok=True)
+                (web / "review-abc123abc123.json").write_text(json.dumps({"send_state": "sent", "conv_url": "https://chatgpt.com/c/x"}))
+                with patch(__name__ + "._run", lambda *a_, **k_: (hits.append(1), (0, json.dumps(next(seq), ensure_ascii=False)))[1]), patch("time.sleep", lambda s: None):
+                    got = collect("chatgpt", argparse.Namespace(cwd=str(d)), "review-abc123abc123", o, time.monotonic() + 60, said)
+                t(f"網頁：GPT 冷卻 {name}，期限內等到再收，超過才交接", got == want and len(hits) == reads and (want == "done" or any("接手" in x and "勿重送" in x for x in said)))
             for name, policy in (("revoked", {"consent": {"web_transfer": "deny"}}),
                                  ("disabled", {**pol, "council": {"seats": {"gemini_web": {"enabled": False}}}})):
                 st, out, calls, _ = scenario(name, {}, policy, mk_pending, True)
