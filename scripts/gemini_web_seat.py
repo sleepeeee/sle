@@ -230,6 +230,19 @@ async function selectGemini(page, {models, effort, effort_explicit: effortExplic
 }
 const researchTurn = __RESEARCH_TURN__;
 const quotaPage = __QUOTA_PAGE__;
+// 同一段文字連讀四次都沒變才算寫完；離開原對話或時間到還沒寫完回 null。
+const readTurn = async (page, until) => {
+  let prev = "", stable = 0;
+  do {
+    if (await page.url() !== p.conv_url) return null;
+    const reply = await page.evaluate(researchTurn, {prompt:p.prompt, conversation:p.conv_url, engineering:p.engineering});
+    stable = reply && reply.trim() && reply === prev ? stable + 1 : 0;
+    prev = reply;
+    if (stable >= 3) return reply;
+    if (Date.now() < until) await page.waitForTimeout(1200);
+  } while (Date.now() <= until);
+  return null;
+};
 const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
 {
 let task, page, opened, picked;  // picked 放外層：送出後任何例外都能帶回已核對的模式
@@ -457,22 +470,26 @@ try {
     }
     const waitMs = Math.max(p.native ? 5000 : 0, Math.min(p.wait_ms || 0, 120000));
     const until = Date.now() + waitMs;
+    if (p.native) {
+      const label = opened ? null : page.label;  // 臨時收件頁會關掉，待收時只回報原分頁
+      let reply = await readTurn(page, until);
+      // 實測 2026-12-23：原分頁可能停在「思考中」，回覆其實早已寫完。另開一頁再讀一次；原分頁不重新載入，生成中重載會離開對話。
+      if (!reply && !opened) {
+        try {
+          page = await openPage();
+          await page.goto(p.conv_url, {timeout:15000});
+          reply = await readTurn(page, Date.now() + 12000);
+        } catch {}  // 開不了或逾時就維持待收，下次再試
+      }
+      if (reply) {
+        const counts = await page.evaluate(() => ({questions:document.querySelectorAll("user-query, [data-test-id=user-query]").length, replies:document.querySelectorAll("model-response, [data-test-id=model-response]").length}));
+        emit({status:"ok",native_complete:true,reply_text:reply,conv_url:await page.url(),...counts});
+      } else emit({status:"pending",taskspace_id:task.spaceId,page:label});
+      await closeTemp();
+      process.exit(0);
+    }
     let prevText = "", stable = 0;
     do {
-      if (p.native) {
-        if (await page.url() !== p.conv_url) break;
-        const reply = await page.evaluate(researchTurn, {prompt:p.prompt, conversation:p.conv_url, engineering:p.engineering});
-        stable = reply && reply.trim() && reply === prevText ? stable + 1 : 0;
-        prevText = reply;
-        if (stable >= 3) {
-          const counts = await page.evaluate(() => ({questions:document.querySelectorAll("user-query, [data-test-id=user-query]").length, replies:document.querySelectorAll("model-response, [data-test-id=model-response]").length}));
-          emit({status:"ok",native_complete:true,reply_text:reply,conv_url:await page.url(),...counts});
-          await closeTemp();
-          process.exit(0);
-        }
-        if (Date.now() < until) await page.waitForTimeout(1200);
-        continue;
-      }
       const visible = await page.evaluate(() => {
         const selectors = ["model-response", "message-content", "[data-model-response-turn-id]", "[data-message-author-role='assistant']"];
         for (const selector of selectors) {
@@ -1138,7 +1155,7 @@ def _collect_native(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
         else:
             prompt = core.engineering_question(cwd, state)
             result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
-                              wait_ms=wait_s*1000, timeout_s=wait_s+30, recover_space=recover or None,
+                              wait_ms=wait_s*1000, timeout_s=wait_s+75, recover_space=recover or None,
                               engineering=True)
             state["read_stats"]["read"] += 1
             text = result.get("reply_text")
@@ -1711,6 +1728,38 @@ const fail = ()=>{throw Error("unsafe")};
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         subprocess.run([node, "-"], input=guard + fixture, encoding="utf-8", timeout=10, check=True)
+        reader = _EGO_JS[_EGO_JS.index("const readTurn ="): _EGO_JS.index("const emit =")]
+        native = _EGO_JS[_EGO_JS.index("    if (p.native) {\n      const label ="): _EGO_JS.index("    let prevText =")]
+        fixture = r"""
+const assert = require("node:assert/strict");
+const p = {native:true, conv_url:"U"}, researchTurn = 1, task = {spaceId:7};
+const tab = (label, text, url="U") => ({label, closed:false, reads:0, async goto(u){ this.at = url === "slow" ? "" : url === "V" ? "V" : u; if (url === "slow") throw Error("timeout"); },
+  url:async function(){ return this.at }, async waitForTimeout(){},
+  evaluate:async function(f){ this.reads++; return f !== researchTurn ? {questions:1,replies:1} : text === "growing" ? "字".repeat(Math.ceil(this.reads / 3)) : text; }});
+const at = t => (t.at = "U", t);  // 原分頁已停在原對話；另開的頁要 goto 之後才在
+const run = async (page, fresh) => {
+  let opened, out, waitMs = 0, until = Date.now() + 30;
+  const openPage = async()=>{ page = undefined; if (!fresh) throw Error("Page budget reached"); return opened = fresh; };
+  const emit = v=>{out=v}, closeTemp = async()=>{ if (opened) opened.closed = true; }, process = {exit(){throw "exit"}};
+  const now = Date.now; let t = now(); Date.now = ()=>t += 5;
+  try { await (async()=>{ __NATIVE__ })(); } catch (e) { if (e !== "exit") throw e; } finally { Date.now = now; }
+  return out;
+};
+(async()=>{
+  const spare = tab("p9","另頁"), later = {status:"pending",taskspace_id:7,page:"p1"};
+  assert.equal((await run(at(tab("p1","原頁")), spare)).reply_text, "原頁");
+  assert.deepEqual([spare.reads, spare.closed], [0, false]);
+  assert.equal((await run(at(tab("p1",false)), spare)).reply_text, "另頁");
+  assert.equal(spare.closed, true);
+  // 還沒寫完、還在變動、被導到別處、開頁逾時：都繼續待收，另開的頁要關
+  for (const t of [tab("p9",false), tab("p9","growing"), tab("p9","別的對話","V"), tab("p9","另頁","slow")]) {
+    assert.deepEqual(await run(at(tab("p1","growing")), t), later);
+    assert.equal(t.closed, true);
+  }
+  assert.deepEqual(await run(at(tab("p1",false)), null), later);
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+        subprocess.run([node, "-"], input=reader + fixture.replace("__NATIVE__", native), encoding="utf-8", timeout=10, check=True)
         selector = _EGO_JS[_EGO_JS.index("async function selectGemini"): _EGO_JS.index("const researchTurn =")]
         fixture = r"""
 const assert = require("node:assert/strict");

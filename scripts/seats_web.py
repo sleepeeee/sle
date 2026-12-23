@@ -816,7 +816,7 @@ def by_hand(seat: str, out: Path, cwd: str, did: str) -> str:
     send = f"開新對話，上傳 {out / 'web-material'} 裡的附件，貼上 {ask} 的內容送出，寫完{save}"
     if sent == "no":
         return f"{LABEL[seat]}接手：確定沒送出。{send}。登入或真人驗證交使用者。"
-    return f"{LABEL[seat]}接手：{look}。有這一題就等它寫完，{save}。確定沒有才{send}。"
+    return f"{LABEL[seat]}接手：{look}。有這一題就等它寫完，{save}。生成中的題目可能要寫完才顯示，隔幾分鐘再看一次，確定沒有才{send}。"
 
 
 def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now=time.monotonic) -> str:
@@ -835,7 +835,7 @@ def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now
                 recovery = ["--replay"]
                 continue
             if oc == "UNAVAILABLE":
-                if retry_reason or now() >= end or not re.fullmatch(r"timeout|bridge_error:(http_(429|5\d\d)|bridge_timeout)", why):
+                if retry_reason or now() >= end or not re.fullmatch(r"timeout|bridge_error:(http_(429|5\d\d|fetch_failed)|bridge_timeout)", why):
                     break
                 retry_reason = why
                 recovery = ["--retry"]

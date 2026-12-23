@@ -71,7 +71,7 @@ MIN_REPORT_CHARS = 50
 MAX_REPLY_CHARS = 2_000_000
 MAX_JSON_DEPTH = 30
 MAX_READ_ERRORS = 3  # 橋接連續讀取失敗幾次才判不可用（http 429／5xx、逾時等暫時性錯誤先重試）
-TRANSIENT = re.compile(r"^(http_(429|5\d\d)|bridge_timeout|bridge_no_json|ego 未產生結果|Command .* timed out)")
+TRANSIENT = re.compile(r"^(http_(429|5\d\d|fetch_failed)|bridge_timeout|bridge_no_json|ego 未產生結果|Command .* timed out)")
 BRIDGE_RELATIVES = ("web-consult/scripts/gpt_consult.py", "chatgpt-web-consult/scripts/gpt_consult.py")  # 新名優先，舊名只為相容
 BRIDGE_ROOTS = (".claude/skills", ".agents/skills", ".gemini/config/skills")
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -217,18 +217,22 @@ TRANSPORT = _chatgpt_transport
 
 
 # shortcut: 依外部橋接 chatgpt_page.mjs 的送出流程，這些結果都發生在按下送出鈕之前；橋接改流程時要重核這份清單。
-_PRESEND_ERROR = re.compile(r"submit_not_enabled|bridge_not_found|http_(429|5\d\d)")
+_PRESEND_ERROR = re.compile(r"submit_not_enabled|bridge_not_found|http_(429|5\d\d|fetch_failed)")
 
 
 def _presend(res: dict) -> bool:
     """只有已知送前錯誤能結案；任何送達跡象優先。"""
     status, err = res.get("status"), str(res.get("error", ""))
+    # 續聊時橋接會附上原對話的網址。已明說還沒按送出、又是已知的送前錯誤，這個網址只表示在哪個對話，不是送達跡象。
+    if res.get("phase") == "before_send" and status == "error" and _PRESEND_ERROR.fullmatch(err):
+        res = {k: v for k, v in res.items() if k != "conv_url"}
     if (res.get("phase") not in (None, "before_send") or res.get("provider") not in (None, SEAT)
             or _web_core.delivery_possible(res)):
         return False
     if err.startswith("web_model_unverified:"):
+        # takeover 是橋接給人的接手說明（裡面的網址是「去哪裡看」），不是送達跡象；其他沒見過的欄位仍從嚴。
         return (status == "selector_missing" and res.get("phase") == "before_send" and res.get("provider") == SEAT
-                and res.keys() <= {"status", "error", "phase", "provider", "space_id", "screenshot", "run_dir"})
+                and res.keys() <= {"status", "error", "phase", "provider", "space_id", "screenshot", "run_dir", "takeover"})
     return status in ("selector_missing", "handoff") or (status == "error" and bool(_PRESEND_ERROR.fullmatch(err)))
 
 
@@ -1395,7 +1399,7 @@ def _send(a: argparse.Namespace, prep: dict) -> tuple[dict, int]:
         st["send_message_id"] = res["message_id"]  # binding_not_saved 時橋接沒記到 seen：之後用 --conv 首讀要以它當基線，不吞插話
     extra_out = {"continuation": True, "continued_from": a.continue_from} if xst else {}
     if res.get("status") != "sent":
-        # 只有送出前的 429／5xx（沒有 conv_url）算確定沒送出；未知錯誤、逾時、帶 conv_url 的錯誤都可能已送達
+        # 已知的送前錯誤才算確定沒送出（見 _presend）；未知錯誤、逾時、沒標明送出前卻帶 conv_url 的錯誤都可能已送達
         if not _presend(res):  # 橋接契約：先 read 對帳，不重派、不判死
             st["send_state"], st["send_uncertain"] = "uncertain", True
             save_state(cwd, st)
@@ -2822,7 +2826,12 @@ def _self_check() -> int:
             did = started()
             rd("r26", did, status="NEED_EVIDENCE", evidence_requests=[{"need": "提供 council.md 原文"}], score=None)
             col(did)
-            script["send"] = {"status": "error", "error": "http_429"}
+            url_ = load_state(cwd, did)["conv_url"]
+            early = {"status": "error", "error": "http_429", "phase": "before_send", "provider": SEAT, "conv_url": url_, "takeover": {"conv_url": url_}}
+            assert _presend(early) and _presend({**early, "error": "http_fetch_failed"}), "續聊送出前被擋，附上原對話網址不算送達"
+            assert not any(_presend({**early, **x}) for x in ({"phase": None}, {"phase": "after_send"}, {"message_id": "m"}, {"sent": True},
+                                                              {"error": "sent_message_not_confirmed"})), "有其他送達跡象時仍從嚴"
+            script["send"] = early
             out, code = run("supplement", dispatch_id=did, evidence_file=str(evf), phase=None)
             st = load_state(cwd, did)
             assert out["outcome"] == "RETRY_LATER" and code == 3 and not st["finished"] and not st["supplements"] and st["awaiting"] == "evidence", out
@@ -3760,7 +3769,8 @@ def _self_check() -> int:
             assert load_state(cwd, d8b)["chain_bytes"] > cb1, "B8 補證送出累加"
             pref = {"model": "Example", "effort": "high"}
             miss = {"provider": SEAT, "phase": "before_send", "status": "selector_missing",
-                    "error": "web_model_unverified:model_or_effort_mismatch"}
+                    "error": "web_model_unverified:model_or_effort_mismatch",
+                    "takeover": {"conv_url": None, "message_file": "m.md", "next": "這次確定沒送出"}}
             with patch.object(_web_core, "web_model", return_value=pref):
                 script["send"] = [miss, {"status": "sent", "conv_url": "https://chatgpt.com/c/x"}]
                 out, code = run("dispatch")
@@ -3770,7 +3780,7 @@ def _self_check() -> int:
                 started(web_current=True)
                 assert "--web-model" not in calls[-1]
                 for conflict in ({"phase": "after_send"}, {"message_id": "m"}, {"provider": "gemini"},
-                                 {"phase": None}, {"conv_url": "https://chatgpt.com/c/x"}, {"sent": True}):
+                                 {"phase": None}, {"conv_url": "https://chatgpt.com/c/x"}, {"sent": True}, {"unknown": 1}):
                     n = len(calls)
                     script["send"] = {**miss, **conflict}
                     assert run("dispatch")[0]["send_unconfirmed"] and len(calls) == n + 1
