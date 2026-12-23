@@ -64,7 +64,7 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 
 ## 個人化累積
 
-[Google Docs 歷史紀錄範本](docs/history-template.md)：你的偏好、決策、訪談紀錄只追加不覆寫；AI 的建議不會被當成你的決定，歷史偏好也不會自動擴大權限。
+[Google Docs 歷史紀錄範本](docs/history-template.md)：你的訪談、設計討論與 Goal 只追加不覆寫；AI 的建議不會被當成你的決定，歷史偏好也不會自動擴大權限。
 
 ## 更多文件
 

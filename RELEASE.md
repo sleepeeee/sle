@@ -64,6 +64,7 @@ python scripts/prepend_log.py --self-check
 python scripts/release.py --self-check
 python scripts/sle_doctor.py --self-check
 python scripts/release_verify.py --self-check
+python scripts/design_history.py --self-check
 python scripts/web_seat.py --self-check
 python scripts/web_seat_core.py --self-check
 python scripts/gemini_web_seat.py --self-check
