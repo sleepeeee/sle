@@ -12,7 +12,7 @@ description: SLE 的設計理念、品質把關方式、資產誕生時機的說
 ## 中心思想
 
 1. **共用工作方法。** Explore 查證與定方向，Plan 定方案及驗收，Ship 實作、獨立驗證與交付。以工作紀錄和原件交叉核對，保留授權、審查、反證及歷史資格。
-2. **Review 判斷放行。** Plan 審計畫，Ship 審成果。Drift Hunt 唯讀追查連帶影響，主代理核實後寫入 `.rsx/drift-hunts/<id>.md`，不單獨阻擋。Muse 提出假設，不放行。
+2. **Review 判斷放行。** Plan 審計畫，Ship 審成果。Drift Hunt 追查連帶影響，也整理散在各處的重複。掃描席唯讀，主代理核實後寫入 `.rsx/drift-hunts/<id>.md`，不單獨阻擋。Muse 提出假設，不放行。
 3. **禁止自審。** 派席、降級與研究三關只看[派席手冊](references/seats.md)；如實標示同源。
 4. **依工作驗收。** 工程歸檔前跑 `openspec validate <change> --strict`，工具缺失則人工對齊並揭露。昂貴計算先看 [exp 的可偵測性](../exp/SKILL.md)。研究依 research-run 核對三關、終驗、失效及交付；探索不當正式放行，缺證據列未完成。
 5. **打不通就留空值，不冒充過關。** 檢查、探測、審查遇到工具不可用、逾時或無法判定時，SHALL 記為未知／未查證，MUST NOT 用預設值或樂觀假設冒充已過關。

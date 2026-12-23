@@ -9,7 +9,10 @@
 
 ## 三宿主部署方式不同
 
-- **Claude Code**：走 directory marketplace（`C:\sle`），跑 `claude plugin marketplace update sle` 再 `claude plugin update sle@sle` 建新版本快取（已開的 session 要重啟才換）。
+- **Claude Code**：
+  - 本機 directory marketplace（`C:\sle`）：Claude 直接讀 `C:\sle` 的檔案，不讀快取（[官方說明](https://code.claude.com/docs/en/plugins/loading.md)，2026-12 的實際載入位置也是這裡）。主線的檔案一改，重開 session 或跑 `/reload-plugins` 就用新的，未提交的也算。已開的 session 也可能提早讀到新的技能內文，所以進行中的工作放獨立工作樹。
+  - 仍要跑 `claude plugin marketplace update sle` 再 `claude plugin update sle@sle`，讓安裝紀錄與快取跟上。`release.py verify` 比對的是快取，它通過不代表 Claude 讀的是那份。
+  - 從 GitHub 安裝的人讀自己電腦的快取副本。
 - **Codex**：
   - 首次從 GitHub 安裝：`codex plugin marketplace add sleepeeee/sle`，再跑 `codex plugin add sle@sle`。首次註冊非預設分支時，marketplace add 加 `--ref <分支>`。
   - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。

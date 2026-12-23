@@ -1909,7 +1909,8 @@ CLAUDE_ARM_EFFORT = _POLICY["claude_default"][1]   # 合法值 low/medium/high/x
 def _claude_argv(claude_bin: str) -> list[str]:
     # stream-json 才有 mid-run 事件讓閒置看門狗判斷死活（舊 `json` 格式做完才一次吐）；
     # `-p` 模式下 stream-json 必須搭 `--verbose`，否則 CLI 直接報錯退出（2026-09-29 實測）。
-    argv = [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+    # 沒有逐段事件的話，一次長生成整段靜默，會被閒置看門狗當卡死。
+    argv = [claude_bin, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"]
     if _is_readonly_command():
         argv += ["--permission-mode", "plan"]
     _m, _e = _claude_pin()
@@ -2004,7 +2005,8 @@ def _run_claude(prompt: str, cwd: Path, result: _ArmResult) -> None:
     t_err.join(timeout=5)
     live_out.close()
     live_err.close()
-    result.raw_stdout = "".join(stdout_lines)
+    # 逐段事件只用來判死活；留在紀錄裡會把 trace 上限吃光。
+    result.raw_stdout = "".join(x for x in stdout_lines if not x.startswith('{"type":"stream_event"'))
     result.raw_stderr = "".join(stderr_lines)
     # 拿 CLI 的自報對帳我們自己的宣稱（上面那筆 billing_mode 是 spawn 前自己算的，不是證據）：
     # 宣告用 key 就必須看到 apiKeySource=ANTHROPIC_API_KEY；宣告 sonnet 席位，model 就要含這個家族名

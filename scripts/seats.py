@@ -207,25 +207,100 @@ class _Running:
 ARM_MAX_MIN = float(os.environ.get("SLE_ARM_MAX_MIN", "120"))  # 臂的總時長上限：期限到不殺臂，這是防失控的最後一道
 
 
+def _progress(msg: str) -> None:
+    print(f"[cc-sh] {datetime.now():%H:%M:%S} {msg}", file=sys.stderr, flush=True)
+
+
+def _follow(p: subprocess.Popen, max_s: float) -> int:
+    """學校席的 stream-json：每個事件算一次活動，進度寫 stderr（<席>.log），最後的回文寫 stdout（<席>.md）。
+    死活沿用 codex／agy／claude 臂的閒置判定（SLE_IDLE_TIMEOUT_S）。一個事件都沒有就結束＝沒起跑，確認未送出。"""
+    import council_arms as ca
+    events, chars, tools, result, end = 0, 0, 0, None, time.monotonic() + max_s
+
+    def read():
+        nonlocal events, chars, tools, result
+        shown, doing = 0.0, "已啟動"
+        for line in p.stdout:
+            try:
+                e = json.loads(line)
+                kind = e["type"]
+            except (ValueError, TypeError, KeyError):
+                print(line.rstrip(), file=sys.stderr, flush=True)
+                continue
+            events += 1
+            if kind == "result":
+                result = e
+                continue
+            inner = e.get("event") or {}
+            delta, block = inner.get("delta") or {}, inner.get("content_block") or {}
+            chars += sum(len(delta.get(k) or "") for k in ("thinking", "text", "partial_json"))
+            tools += block.get("type") == "tool_use"
+            doing = {"thinking": "思考中", "text": "寫回覆", "tool_use": f"呼叫 {block.get('name')}"}.get(block.get("type"), doing)
+            if e.get("subtype") == "api_retry":
+                doing = "閘道重試中"
+            if time.monotonic() - shown >= 30:
+                shown = time.monotonic()
+                _progress(f"{doing}，累計輸出 {chars} 字、工具 {tools} 次")
+
+    def wait(t):
+        left = max(0.0, end - time.monotonic())
+        try:
+            p.wait(timeout=left if t is None else min(t, left))
+            return True
+        except subprocess.TimeoutExpired:
+            return t is None
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    outcome = ca._wait_idle(lambda: p.poll() is not None or time.monotonic() >= end, lambda: events, wait, ca.IDLE_TIMEOUT_S)
+    stopped = p.poll() is None
+    _kill_tree(p)
+    reader.join(timeout=5)
+    if result and isinstance(result.get("result"), str):
+        sys.stdout.write(result["result"])
+        sys.stdout.flush()
+    if stopped and outcome == "idle":
+        _progress(f"超過 {ca.IDLE_TIMEOUT_S} 秒沒有任何事件，停止（已輸出 {chars} 字、工具 {tools} 次）")
+        return ca.EXIT_SILENT
+    if stopped:
+        _progress("超過總上限，已停止")
+        return 124
+    if not events:
+        _progress("沒有任何事件就結束：沒起跑，確認未送出")
+        return 125
+    _progress(f"結束，累計輸出 {chars} 字、工具 {tools} 次")
+    return p.returncode or int(bool(result and result.get("is_error")))
+
+
 def cmd_guard(argv: list[str]) -> int:
-    """_guard --max-min M --exit-file F -- <臂指令>：跑臂、超過總上限就停，結束時把結束碼寫進 F（輸出已全部寫完）。"""
+    """_guard --max-min M --exit-file F [--stream 1] -- <臂指令>：跑臂、超過總上限就停，結束時把結束碼寫進 F（輸出已全部寫完）。
+    --stream 1：臂吐 stream-json（學校席），另看事件判死活。"""
     i = argv.index("--")
     opts = dict(zip(argv[1:i:2], argv[2:i:2]))
     env = dict(os.environ)
     if argv[i + 3:i + 4] != ["_arm"]:  # 內部通行旗標只給 _arm；cc-sh 等審查席拿到它就能繞過巢狀防護
         env.pop("SLE_INTERNAL_CALL", None)
+    stream = "--stream" in opts
+    pipe = {}
+    if stream:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        pipe = dict(stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     try:
-        p = subprocess.Popen(argv[i + 1:], stdin=subprocess.DEVNULL, env=env, **_group_kw())  # 自成一個行程群組，超時才砍得到整棵樹
+        p = subprocess.Popen(argv[i + 1:], stdin=subprocess.DEVNULL, env=env, **pipe, **_group_kw())  # 自成一個行程群組，超時才砍得到整棵樹
     except OSError as e:  # 臂根本沒起來：確認沒送出（EXIT_UNAVAILABLE），可補席
         print(f"[seats] 臂啟動失敗：{e}", file=sys.stderr, flush=True)
         Path(opts["--exit-file"]).write_text("125", encoding="utf-8")
         return 125
-    try:
-        rc = p.wait(timeout=float(opts["--max-min"]) * 60)
-    except subprocess.TimeoutExpired:
-        _kill_tree(p)
-        rc = 124
-        print(f"[seats] 臂超過 {opts['--max-min']} 分鐘總上限，已停止", file=sys.stderr, flush=True)
+    if stream:
+        rc = _follow(p, float(opts["--max-min"]) * 60)
+    else:
+        try:
+            rc = p.wait(timeout=float(opts["--max-min"]) * 60)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p)
+            rc = 124
+            print(f"[seats] 臂超過 {opts['--max-min']} 分鐘總上限，已停止", file=sys.stderr, flush=True)
     Path(opts["--exit-file"]).write_text(str(rc), encoding="utf-8")
     return rc
 
@@ -306,7 +381,8 @@ def _launch(seat: str, a, out: Path) -> subprocess.Popen | None:
                "--cwd", a.cwd, "--kind", a.kind, "--difficulty", a.difficulty, *sum((["--read", r] for r in a.read), [])]
         env = strip_env(os.environ, keep_openai=seat == "codex")
     (out / f"{seat}.exit").unlink(missing_ok=True)
-    cmd = [sys.executable, str(Path(__file__)), "_guard", "--max-min", str(ARM_MAX_MIN), "--exit-file", str(out / f"{seat}.exit"), "--", *cmd]
+    cmd = [sys.executable, str(Path(__file__)), "_guard", "--max-min", str(ARM_MAX_MIN), "--exit-file", str(out / f"{seat}.exit"),
+           *(["--stream", "1"] if seat == "cc-sh" else []), "--", *cmd]
     (out / f"{seat}.pending").write_text(json.dumps({"ts": _now()}), encoding="utf-8")  # 先記派發意圖：啟動途中中斷，續接也不會重派
     detached = True
     try:
@@ -346,6 +422,14 @@ def _settle(seat: str, rc: int | None, out: Path) -> str:
     if not ex.exists():  # 守護程序沒留結束碼（-1）：補記，之後再續接也維持 partial，不被 .md 有內容升格成完成
         ex.write_text(str(rc), encoding="utf-8")
     return "partial"
+
+
+def _last_progress(out: Path) -> str:
+    try:
+        lines = (out / "cc-sh.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return next((x for x in reversed(lines) if x.startswith("[cc-sh] ")), "")
 
 
 def cmd_run(a) -> int:
@@ -534,6 +618,8 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     for s, st in status.items():
         md = out / f"{s}.md"
         print(f"- {s}：{label[st]}" + (f" → {md.name}" if st in ("done", "partial") and md.is_file() and md.stat().st_size > 0 else ""))
+        if s == "cc-sh" and st in ("running", "partial") and (last := _last_progress(out)):
+            print(f"  最後進度：{last}")
     if "subagent" in want and "subagent" not in status:
         ticket = out / "subagent.requested"
         if ticket.exists():
@@ -685,6 +771,38 @@ def self_check() -> int:
             t("守護程序：臂的輸出原樣傳出、真實結束碼寫進 .exit", cp.returncode == 6 and _exit_rc(gx2) == 6 and "回程" in cp.stdout)
         finally:
             _kill_tree(live)
+    with tempfile.TemporaryDirectory() as d:  # 學校席看事件判死活：假 cc-sh 走真的 _guard 與 _settle
+        o = Path(d)
+        head = "import json,time,sys\ndef ev(**k): print(json.dumps(k), flush=True)\n"
+        start = "ev(type='system', subtype='init')\n"
+        think = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'thinking': 'x'}})\n"
+
+        def school(body: str, max_min: str = "0.2"):
+            for f in ("cc-sh.failed", "cc-sh.exit"):
+                (o / f).unlink(missing_ok=True)
+            (o / "cc-sh.pending").write_text("x")
+            with (o / "cc-sh.md").open("wb") as md, (o / "cc-sh.log").open("wb") as log:
+                rc = subprocess.run([sys.executable, __file__, "_guard", "--max-min", max_min, "--exit-file", str(o / "cc-sh.exit"),
+                                     "--stream", "1", "--", sys.executable, "-c", head + body], stdout=md, stderr=log,
+                                    env={**os.environ, "SLE_INTERNAL_CALL": "1", "SLE_IDLE_TIMEOUT_S": "3"}).returncode
+            st = _settle("cc-sh", rc, o)
+            return rc, st, *((o / f).read_text(encoding="utf-8", errors="replace") if (o / f).exists() else "" for f in ("cc-sh.md", "cc-sh.log"))
+
+        rc, st, md, log = school(start + think + "time.sleep(30)")
+        t("學校席：起跑後沒有事件→閒置中止（7），已送出記半截", rc == 7 and st == "partial" and "沒有任何事件，停止" in log)
+        rc, st, md, log = school(start + "for i in range(10):\n    time.sleep(0.5); " + think + "ev(type='result', result='審查回文')")
+        t("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
+          rc == 0 and st == "done" and md == "審查回文" and "累計輸出" in log)
+        rc, st, md, log = school("print('warning: not started', file=sys.stderr)")
+        t("學校席：啟動器沒起跑（結束碼 0、零事件）→確認沒送出，不叫人等或核對", rc == 125 and st == "failed" and (o / "cc-sh.failed").exists())
+        rc, st, md, log = school(start + "ev(type='result', result='API Error', is_error=True)")
+        t("學校席：回報錯誤→不當完成", rc == 1 and st == "partial" and md == "API Error")
+        rc, st, md, log = school(start + "while True:\n    time.sleep(0.5); " + think, "0.05")
+        t("學校席：一直有事件也受總上限（124）", rc == 124 and st == "partial" and _last_progress(o).endswith("超過總上限，已停止"))
+    ps = (HERE / "seats_ccsh.ps1").read_text(encoding="utf-8")
+    t("學校席要逐段事件", all(x in ps for x in ("stream-json", "--verbose", "--include-partial-messages")))
+    import council_arms as _ca
+    t("claude 臂也要逐段事件", "--include-partial-messages" in _ca._claude_argv("claude"))
     env_nested = {**os.environ, NESTED: "1"}
     cp = subprocess.run([sys.executable, __file__, "quota"], env=env_nested, capture_output=True, text=True, encoding="utf-8")
     t("巢狀呼叫被拒", cp.returncode == 2 and "巢狀" in cp.stdout)

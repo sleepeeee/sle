@@ -31,7 +31,7 @@ Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模�
 （`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、根目錄 `plugin.json`）
 一起 bump 到同一版號，加上 `.claude-plugin/marketplace.json` 的**兩個 description 欄**
 （頂層 `description` 與 `plugins[0].description`；那檔沒有 `version` 欄，不是版號來源）。
-directory-source plugin 靠 version 變化才更新 cache，漏一份該宿主就繼續跑舊版；marketplace 那兩欄沒同步，
+Codex 靠 version 變化才更新 cache，漏了就繼續跑舊版（Claude 從本機資料夾安裝時不讀 cache，見 `RELEASE.md`）；marketplace 那兩欄沒同步，
 `codex plugin list` 就會講出錯的版號。正本見根目錄 `AGENTS.md`。
 
 ## 驗證 hook 真的有載入

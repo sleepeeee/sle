@@ -9,7 +9,7 @@ $env:SLE_COUNCIL_NESTED = '1'
 $prompt = Get-Content -Raw -Encoding utf8 $PromptFile
 $dirs = @(); foreach ($d in ($AddDir -split ';' | Where-Object { $_ })) { $dirs += @('--add-dir', $d) }
 $global:LASTEXITCODE = 0
-& cc-sh -p $prompt --permission-mode plan --allowedTools 'Read Grep Glob' --output-format text @dirs 6>$null 3>&1 |
+& cc-sh -p $prompt --permission-mode plan --allowedTools 'Read Grep Glob' --output-format stream-json --verbose --include-partial-messages @dirs 6>$null 3>&1 |
     ForEach-Object {
         if ($_ -is [System.Management.Automation.WarningRecord]) { [Console]::Error.WriteLine($_.Message) }
         else { $_ }
