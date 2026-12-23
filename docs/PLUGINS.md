@@ -17,6 +17,7 @@
 - 離線：結構格式與自然語言兩種回程的規則已寫入 `core.md`／`protocol.md`，build 與引用檢查通過。
 - 未實測：Gemini 技能上傳、`@` 選用審查員、SLE Gemini 席與 Gemini 審查員的實機往返。
 - 未實測：ChatGPT 席經 `web-consult`（原 `chatgpt-web-consult`，不在本倉庫）橋接的新版 CLI 實機往返；SLE 端已相容新舊版 CLI。
+- Gemini 席的頁面操作也引用 `web-consult`（`gemini_page.mjs`），送出前核對檔頭的 `seat-api` 版號。找不到或版號不合時不開瀏覽器，直接換下一席。
 
 ## 使用者要做的（需要網頁操作）
 

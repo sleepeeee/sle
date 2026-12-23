@@ -80,6 +80,12 @@ python scripts/seats.py --self-check
 
 網頁席的路由、同意與送達判定在 `seats.py --self-check` 與兩個 adapter 的 `--self-check` 內（離線，用假橋接）。Goal 格式依現行範本檢查。
 
+Gemini 的頁面操作不在本庫，在技能庫 `web-consult/scripts/gemini_page.mjs`，頁面測試也在那裡。改到兩邊的欄位時，先把技能庫併入主線，再發布本庫。發布前跑一次收發驗收（只送隨機碼）：
+
+```powershell
+python scripts/seats.py run --kind muse --web-check gemini_web --cwd C:/sle_speace --out C:/sle_speace/.rsx/run/seats/<新名稱>
+```
+
 ```powershell
 python -B companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 ```

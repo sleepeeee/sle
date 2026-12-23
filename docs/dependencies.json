@@ -109,7 +109,7 @@
     "ego-browser"
    ],
    "probe": [],
-   "affects": "Gemini 網頁席",
+   "affects": "Gemini 網頁席（頁面程式引用 web-consult 的 gemini_page.mjs，本體不另存）",
    "note": "需要使用者自己的 Gemini 帳號"
   },
   {

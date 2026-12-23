@@ -8,7 +8,6 @@ provider-neutral state, log, locking, and command lifecycle with other web seats
 from __future__ import annotations
 
 import argparse
-import base64
 import contextlib
 import hashlib
 import io
@@ -63,473 +62,21 @@ def _clean(value):
     return value
 
 
-# 研究席只核對對話中的發話者、原題、順序與完成控制項，不檢查回答措辭。
-_RESEARCH_TURN = r'''({prompt, conversation, engineering}) => {
-  // 實測 2026-12-17 改版：題目／回覆從 <user-query>／<model-response> 元素改成 section[data-test-id=…]；新舊都認。
-  const kind = e => e?.localName === "user-query" || e?.getAttribute?.("data-test-id") === "user-query" ? "q"
-    : e?.localName === "model-response" || e?.getAttribute?.("data-test-id") === "model-response" ? "a" : "";
-  const turns = [...document.querySelectorAll("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]")];
-  const [question, answer] = turns;
-  if (kind(question) !== "q" || (answer && kind(answer) !== "a")) return false;
-  const replyText = () => answer.querySelector("message-content, [data-model-response-turn-id]")?.innerText || "";
-  const editorEmpty = () => { const e = document.querySelector('[contenteditable="true"]'); return !!e && !(e.innerText || "").trim(); };
-  // 第一則回覆寫完：全頁無停止鍵、該節點不 busy、該節點有複製鈕。
-  // 新版有 data-turn-status（settled＝寫完）就以它為準；舊版看複製鈕。
-  const firstDone = () => location.href === conversation && !!answer &&
-    !document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]') && answer.getAttribute("aria-busy") !== "true" && !answer.querySelector('[aria-busy="true"]') &&
-    (answer.hasAttribute?.("data-turn-status") ? answer.getAttribute("data-turn-status") === "settled"
-      : !!answer.querySelector('button[data-test-id="copy-response-button"], message-actions button[aria-label*="複製"], message-actions button[aria-label*="Copy"]'));
-  // 工程審查（2026-12-16 使用者定案）：身分只看網址、完成只看第一則回覆停止生成，不比題目內容。
-  // 題目比對換一種排版就收不到（同日卡兩次：讀 47、29 次）；多輪等差異由收件附註交主代理看。派發前已確認是新對話，第一則就是本派發的。
-  if (engineering) return conversation ? (firstDone() ? replyText() : false) : editorEmpty();
-  // 研究派發照舊：單一問答、畫面題目與送出原文逐字相符（朗讀摘要標籤除外）。
-  if (turns.length > 2 || !prompt) return false;
-  const normalize = text => text.replace(/\r\n?/g, "\n").trim();
-  const query = question.querySelector(".query-text, [data-testid=user-prompt-content]") || question;
-  if (normalize(query.innerText || "") !== normalize(prompt)) {
-    if ([...(query.childNodes || [])].some(n => n.nodeType === 3 && n.textContent.trim())) return false;
-    const lines = [];
-    for (const node of query.children || []) {
-      if (node.matches("h5.screen-reader-user-query-label")) continue;
-      if (!node.matches("p.query-text-line")) return false;
-      lines.push(node.textContent);
-    }
-    const expected = normalize(prompt).split("\n");
-    if (!lines.length || lines.length !== expected.length || lines.some((line, i) => line !== expected[i])) return false;
-  }
-  if (!conversation) return editorEmpty();
-  return firstDone() ? replyText() : false;
-}'''
+# 頁面操作只有一份，在 web-consult 的 gemini_page.mjs（一般諮詢也用它）。選擇器改版只改那裡，本檔不得另存。
+PAGE_API = 1  # 對應該檔的「// seat-api: N」；欄位或語意有不相容的改變才一起加號
 
 
-# 額度用盡頁判斷：樣式沿用 web-consult 的 gemini_page.mjs（已達…上限、用量…上限、reached your … limit、upgrade to continue；
-# shortcut: 文字樣式未實測，只能驗「不誤判」）。只在新對話的空白頁比對，對話內容裡的同樣字不算額度頁。
-_QUOTA_PAGE = r'''({url, text, hasTurns}) => /^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(url) && !hasTurns &&
-  /已達.{0,12}上限|用量.{0,6}上限|reached your .{0,20}limit|upgrade to continue/i.test(text)'''
-
-
-# Runs inside Ego Lite's documented Node runtime. It touches only the visible
-# Gemini page through TaskSpace/Page APIs; it does not call Gemini APIs or inspect
-# browser storage, cookies, or network traffic.
-_EGO_JS = r'''import fs from "node:fs/promises";
-const p = JSON.parse(Buffer.from("__PAYLOAD_B64__", "base64").toString("utf8"));
-// 依序試候選模式（design D1／D3）。回傳 {model, effort}＝選單 aria-checked 核對到的值（不讀挑選器 aria-label，實測它是「Neon 高」）。
-// 全部候選都不可用才丟 model_unavailable；點選後核對失敗或付費對話框關不掉丟 model_unverified，不試下一個。絕不點「升級」。
-async function selectGemini(page, {models, effort, effort_explicit: effortExplicit}) {
-  // 實測 2026-12-17 改版：aria-label 從「開啟模式挑選器，目前為「X」模式」變成「所選模型：X」；新舊都認。
-  const picker = 'button[data-test-id="bard-mode-menu-button"], button[aria-label*="開啟模式挑選器"], button[aria-label^="所選模型"]';
-  // 僅接受模型列的標籤欄，無法確認結構時不猜。
-  const modelRow = (target = null) => page.evaluate(name => {
-    const menu = document.querySelector('[role=menuitemradio]')?.closest('[role=menu], .cdk-overlay-pane');
-    const rows = [...(menu?.querySelectorAll('[role=menuitemradio]') || [])].map(el => {
-      const lines = el.innerText.split("\n").map(x => x.trim()).filter(x => x && x !== "check_small");
-      const locked = el.disabled || el.getAttribute("aria-disabled") === "true" || lines.includes("lock") ||
-        [...el.querySelectorAll("mat-icon, .material-symbols-outlined, [data-mat-icon-name], [aria-label]")].some(i =>
-          [i.textContent.trim(), i.getAttribute("data-mat-icon-name"), i.getAttribute("aria-label")].some(x => /^(lock|locked|鎖定|上鎖)$/i.test(x)));
-      const auto = ["自動", "Auto"].includes(lines[0]);
-      const raw = auto ? lines[0] : lines.length === 2 || (lines.length === 3 && ["全新","New"].includes(lines[1])) ? lines.at(-1) : null;
-      // 實測 2026-12-23：中文介面把 Hydrogen 譯成「氦」，Neon 仍是英文。
-      const label = {"氦":"Hydrogen", "氖":"Neon", "碳":"Carbon"}[raw] || raw;
-      // 只認已核對的描述在前、標籤在後的版型。未知英文雙行可能是反序。
-      const knownOrder = auto || /[\u3400-\u9fff]/.test(lines[0]) || lines[0] === "Deep analysis";
-      const valid = knownOrder && !locked && !["低","中等","高","Low","Medium","High"].includes(lines[0]) &&
-        label && !["Low","Medium","High","lock"].includes(label) && (auto || /^[A-Za-z0-9][A-Za-z0-9. -]{0,63}$/.test(label));
-      return {el, label:valid ? label : null, checked:el.getAttribute("aria-checked") === "true"};
-    });
-    const hits = rows.filter(r => name === null ? r.checked : r.label === name);
-    if (hits.length !== 1 || !hits[0].label || rows.filter(r => r.label === hits[0].label).length !== 1) return null;
-    if (name !== null && !hits[0].checked) hits[0].el.click();
-    return hits[0].label;
-  }, target);
-  const checkedLevel = () => page.evaluate(() => {
-    const labels = [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')]
-      .map(e => e.innerText.split("\n").map(x => x.trim()).find(x => x && x !== "check_small"))
-      .filter(x => ["低", "中等", "高"].includes(x));
-    return labels.length === 1 ? labels[0] : null;
-  });
-  const LEVELS = {"低":"low", "中等":"medium", "高":"high"};
-  // 實測 2026-12-17 改版：已勾選項目的第一行是圖示名 check_small（全小寫英文＋底線），比對文字時略過這類圖示行。
-  const openMenu = async () => {
-    await page.click(picker, {timeout:15000});
-    await page.waitForSelector('[role=menuitemradio][aria-checked=true]', {timeout:5000});
-  };
-  // 關完要等選單真的卸載，下一個候選的 openMenu 才不會讀到正在淡出的舊選單。
-  const closeMenu = async () => {
-    await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
-    await page.waitForFunction(() => !document.querySelector('[role=menuitemradio]'), null, {timeout:2000}).catch(() => {});
-  };
-  // 只看模式選單本身，不看整頁：對話內容或側欄標題也可能出現「思考程度」。
-  const hasEffortMenu = () => page.evaluate(() => {
-    const menu = document.querySelector('[role=menuitemradio]')?.closest('[role=menu], .cdk-overlay-pane');
-    return !!menu && (menu.innerText || "").includes("思考程度");
-  });
-  // 點開子選單後等強度項目掛上再讀（page.evaluate 不會自動等待）。
-  // 實測 2026-12-16：「思考程度」是模式選單（role=menu）裡的 role=menuitem；只在該選單內找、恰好一個才點。
-  const openEffort = async () => {
-    const hit = await page.evaluate(() => {
-      const menu = document.querySelector('[role=menuitemradio]')?.closest('[role=menu], .cdk-overlay-pane');
-      const items = [...(menu?.querySelectorAll('[role=menuitem]') || [])].filter(e => (e.innerText || "").split("\n")[0].trim() === "思考程度");
-      if (items.length !== 1) return false;
-      items[0].click(); return true;
-    });
-    if (!hit) throw Error("effort_menu_not_found");
-    await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitemradio]')].some(e => ["低", "中等", "高"].includes(e.innerText.split("\n").map(x => x.trim()).find(x => x && !/^[a-z_]+$/.test(x)))), null, {timeout:2000}).catch(() => {});
-  };
-  const upgradeDialog = () => page.evaluate(() => [...document.querySelectorAll('[role=dialog]')]
-    .some(d => [...d.querySelectorAll("button")].some(b => b.innerText.includes("升級"))));
-  const dismissUpgrade = async () => {
-    await page.evaluate(() => {
-      const d = [...document.querySelectorAll('[role=dialog]')].find(x => [...x.querySelectorAll("button")].some(b => b.innerText.includes("升級")));
-      [...(d?.querySelectorAll("button") || [])].find(b => b.innerText.includes("暫時不要"))?.click();
-    });
-    await page.waitForTimeout(600);
-    if (await upgradeDialog()) { await page.keyboard.press("Escape"); await page.waitForTimeout(600); }
-    if (await upgradeDialog()) throw Error("model_unverified");
-  };
-  for (const model of models.length ? models : [null]) {
-    await openMenu();
-    if (model !== null && await modelRow() !== model) {
-      if (!await modelRow(model)) { await closeMenu(); continue; }
-      await page.waitForTimeout(800);
-      if (await upgradeDialog()) { await dismissUpgrade(); continue; }  // 點下去才跳付費解鎖框：關掉，視為此候選不可用
-      await openMenu();
-    }
-    const seenModel = await modelRow();
-    if (model !== null && seenModel !== model) throw Error("model_unverified");
-    let level = null, seenEffort = null;
-    if (effort) {
-      let supported = await hasEffortMenu();
-      if (supported) {
-        level = {low:"低", medium:"中等", high:"高"}[effort];
-        await openEffort();
-        supported = await page.evaluate(v => [...document.querySelectorAll('[role=menuitemradio]')].some(e => e.innerText.split("\n").map(x => x.trim()).find(x => x && !/^[a-z_]+$/.test(x)) === v), level);
-      }
-      if (!supported) {
-        if (effortExplicit) { await closeMenu(); continue; }  // 呼叫端明確要求的強度此模式沒有：換下一個候選
-        level = null;  // 偏好檔來的強度：不設，effort 記 null
-      }
-    }
-    if (level) {
-      if (await checkedLevel() !== level) {
-        const label = {low:"低 快速高效", medium:"中等 適中", high:"高 詳盡"}[effort];
-        await page.click('loc=role:menuitemradio[name="' + label + '"]');
-        await closeMenu();  // 點強度後舊選單可能還在淡出：先等它卸載再重開
-        await openMenu();
-        await openEffort();
-      }
-      await page.waitForFunction(value => [...document.querySelectorAll('[role=menuitemradio][aria-checked=true]')].some(e => e.innerText.split("\n").map(x => x.trim()).find(x => x && !/^[a-z_]+$/.test(x)) === value), level, {timeout:3000});
-      if (await checkedLevel() !== level || (model !== null && await modelRow() !== model)) throw Error("model_or_effort_mismatch");
-      seenEffort = LEVELS[level];
-    } else if (!effort && await hasEffortMenu()) {
-      try { await openEffort(); seenEffort = LEVELS[await checkedLevel()] ?? null; } catch {}  // 只讀不動；讀不到記 null
-    }
-    await closeMenu();
-    return {model: seenModel, effort: seenEffort};
-  }
-  throw Error("model_unavailable");
-}
-const researchTurn = __RESEARCH_TURN__;
-const quotaPage = __QUOTA_PAGE__;
-// 同一段文字連讀四次都沒變才算寫完；離開原對話或時間到還沒寫完回 null。
-const readTurn = async (page, until) => {
-  let prev = "", stable = 0;
-  do {
-    if (await page.url() !== p.conv_url) return null;
-    const reply = await page.evaluate(researchTurn, {prompt:p.prompt, conversation:p.conv_url, engineering:p.engineering});
-    stable = reply && reply.trim() && reply === prev ? stable + 1 : 0;
-    prev = reply;
-    if (stable >= 3) return reply;
-    if (Date.now() < until) await page.waitForTimeout(1200);
-  } while (Date.now() <= until);
-  return null;
-};
-const emit = (value) => console.log("SLE_RESULT:" + Buffer.from(JSON.stringify(value), "utf8").toString("base64"));
-{
-let task, page, opened, picked;  // picked 放外層：送出後任何例外都能帶回已核對的模式
-let editing = false;
-let entered = false;  // 派發按下 Enter 之前的任何例外都證明沒送出（2026-12-17：找不到新對話按鈕被當成送達不明，卡住不換席）
-// 收件自己開的臨時頁：所有收件出口（成功、待收、例外）都關，免得每次輪詢多佔一頁。登入／真人驗證交給使用者的出口不走這裡。
-const closeTemp = async () => { if (["collect", "probe"].includes(p.action) && opened) { try { await opened.close(); } catch {} } };
-const fail = (status, error, extra={}) => emit({status, error, taskspace_id:task?.spaceId, page:page?.label, ...extra});
-// 本次派發自己開、確定沒送出任何字的空白頁：結束前關掉，不佔 TaskSpace 分頁額度。
-// 先清空輸入框：實測 2026-12-15 有未送出的派發全文殘留在別處的 Gemini 輸入框，被後來的送件一起送出（來源未定）。
-// 結果已先 emit；最多等 10 s，卡住的分頁不得拖到 Python 逾時、把「確定沒送出」翻成「可能已送出」。
-const discard = async () => {
-  if (p.action !== "dispatch" || !opened) return;
-  await Promise.race([(async () => {
-    if (editing) try { await opened.focus('loc=role:textbox[name*="Gemini"]'); await opened.keyboard.press("Control+a"); await opened.keyboard.press("Delete"); } catch {}
-    try { await opened.close(); } catch {}
-  })(), new Promise((done) => setTimeout(done, 10000))]);
-};
-async function openPage() {
-  page = undefined;
-  try { return opened = await task.newPage(); }
-  catch (e) {
-    // Only this call site proves the dispatch has not touched the editor.
-    const error = String(e?.message || e).slice(0,300);
-    if (p.action !== "dispatch") throw e;
-    fail("error", error, {stage:"pre_input", operation:"new_page",
-      reason:/\bPage budget reached\b/i.test(error) ? "web_page_budget_exhausted" : "page_creation_failed"});
-    process.exit(0);
-  }
-}
-try {
-  const entries = await listTaskSpaces();
-  let entry = entries.find((x) => x.name === p.taskspace);
-  if (!entry && p.create_space) task = await taskSpace(p.taskspace);
-  else if (!entry) { fail("error", "taskspace_missing"); process.exit(0); }
-  else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
-  else task = await taskSpace(entry.id);
-  let pages = await task.pages();
-  if (p.action === "close") {
-    // 只關仍停在本派發對話網址的分頁；標籤可能被重用，裸 /app 認不出是誰的，一律保留。
-    const target = pages.find((x) => x.label === p.page_label);
-    const own = !!target && /^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(p.conv_url || "") && await target.url() === p.conv_url;
-    if (own) await target.close();
-    emit({status: own ? "closed" : "kept"}); process.exit(0);
-  }
-  // 並行派發不得導走別人的待收件頁。
-  // probe 也自開一頁、用完關閉：不借用既有分頁（可能正顯示別的待收對話）。
-  page = p.new_page || (entry && (p.action === "dispatch" || p.action === "probe")) ? await openPage() : pages.find((x) => x.label === p.page_label);
-  if (p.recover_space) {
-    // 僅回到原工作區與頁籤，不能改用第一個分頁或把裸 /app 當作對話。
-    if (!page || task.spaceId !== p.recover_space) { fail("pending","original_page_missing"); process.exit(0); }
-    const current = await page.url();
-    if (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(current)) { fail("pending","waiting_for_url"); process.exit(0); }
-    p.conv_url = current;
-  }
-  // 實測 2026-12-16：原收件頁被關後借用 pages[0] 會把別的派發的分頁導走。原頁不在、或同名標籤已被重用到別的網址時，
-  // 收件與補件改開自己的新頁：收件頁收完關掉（closeTemp），補件頁留著當之後的對話頁。
-  const ownConv = ["collect", "supplement"].includes(p.action) && !p.recover_space && /^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(p.conv_url || "");
-  if (ownConv && (!page || await page.url() !== p.conv_url)) page = await openPage();
-  if (!page) page = pages[0] || await openPage();
-  let url = await page.url();
-  if (!url || !url.startsWith("https://gemini.google.com/")) {
-    await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
-    url = await page.url();
-  }
-  let inspect = async () => {
-    const current = await page.url();
-    const title = await page.title();
-    const text = await page.evaluate(() => (document.body?.innerText || "").slice(-120000));
-    const snap = await page.snapshot();
-    const low = (p.native && p.action === "collect" ? current : current + "\n" + title + "\n" + text).toLowerCase();
-    if (/accounts\.google\.com\/servicelogin|sign in to continue|登入以繼續|要求登入/.test(low)) return {status:"login_required", url:current, title};
-    if (/captcha|人機驗證|驗證你是人類|unusual traffic|verify you are human/.test(low)) return {status:"human_verification", url:current, title};
-    const model = (snap.match(/目前為「([^」\n]+)」/) || snap.match(/所選模型[：:]\s*([^"\]\n]+)/) || [])[1]?.trim() || "";  // 模式挑選器的 aria-label：「開啟模式挑選器，目前為「X」模式」；取不到就空字串（reviewer.model 不猜）
-    const input = /textfield|textbox/.test(snap) && /Gemini|prompt|提示詞/i.test(snap);
-    if (["dispatch", "probe"].includes(p.action) && quotaPage({url: current, text, hasTurns: await page.evaluate(() => !!document.querySelector("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]"))}))
-      return {status:"quota_exhausted", url:current, title};
-    return {status: input ? "ready" : "ui_unavailable", url:current, title, model, snapshot:snap};
-  };
-  // 裸的 /app（送出瞬間網址還沒變成 /app/<對話 id>）不是對話網址：不能據此導航，否則會跳去一個空白新對話。
-  const convTarget = !!p.conv_url && !/^https:\/\/gemini\.google\.com\/app\/?$/.test(p.conv_url);
-  let probe;
-  try { probe = await inspect(); }
-  catch (e) {
-    // 實測 2026-12-01：分頁 renderer 卡死時 evaluate 逾時，之後每次探測都會挑到它。關掉自己的卡死分頁、換新分頁重試一次。
-    if (p.recover_space || !/did not answer|timed out|renderer/i.test(String(e?.message || e))) throw e;
-    try { await page.close(); } catch {}
-    page = await openPage();
-    await page.goto(p.url || "https://gemini.google.com/app", {timeout: 30000});
-    url = await page.url();  // 換頁後以新頁網址為準，後面才會依 conv_url 導回原對話
-    probe = await inspect();
-  }
-  if (probe.status === "login_required" || probe.status === "human_verification") await task.handOff();
-  if (p.action === "probe") {
-    emit({ ...probe, taskspace_id: task.spaceId, page: page.label });
-    if (!["login_required", "human_verification"].includes(probe.status)) await closeTemp();  // 登入／人機驗證的頁交給使用者，不關
-    process.exit(0);
-  }
-  if (probe.status !== "ready") {
-    emit({...probe, taskspace_id:task.spaceId,page:page.label});
-    if (["ui_unavailable", "quota_exhausted"].includes(probe.status)) await discard();  // 登入／人機驗證要把頁交給使用者，不關
-    process.exit(0);
-  }
-  if (p.action === "dispatch" || p.action === "supplement") {
-    if (p.action === "supplement" && convTarget && url !== p.conv_url) {
-      if (!p.conv_url.startsWith("https://gemini.google.com/")) { emit({status:"error",error:"invalid_conversation_url"}); process.exit(0); }
-      await page.goto(p.conv_url, {timeout:30000});
-    }
-    // 派發一定要在空白新對話：網址不是裸 /app（已有對話 id）就導回 /app。實測 2026-12-01：舊對話頁的整頁文字也含 "Ask Gemini"（輸入框標籤），
-    // 只看文字會誤判成已在新對話，結果後面的派發全接在同一個對話裡（context_id 相同、回程混在一起、被判重複報告）。
-    if (p.action === "dispatch" && !/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url())) {
-      await page.goto("https://gemini.google.com/app", {timeout: 30000});
-    }
-    // 實測 2026-12-17：首頁問候語與「新對話」連結的文字、aria-label 都改版過（舊選擇器 a[aria-label="新對話"] 找到 0 個）。
-    // 改看結構：裸 /app 且頁上沒有任何對話紀錄＝空白新對話；不是就再導一次 /app，仍不是就判無法確認（沒碰輸入框，確定沒送出）。
-    const fresh = async () => /^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url())
-      && !(await page.evaluate(() => !!document.querySelector("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]")));
-    if (p.action === "dispatch" && !(await fresh())) {
-      await page.goto("https://gemini.google.com/app", {timeout: 30000});
-      await page.waitForTimeout(2000);
-      if (!(await fresh())) { emit({status:"error",error:"cannot_confirm_new_chat",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
-    }
-    if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(await page.url()) ||
-        await page.evaluate(() => !!document.querySelector("user-query, model-response, [data-test-id=user-query], [data-test-id=model-response]")))) {
-      fail("error","cannot_confirm_new_chat"); await discard(); process.exit(0);
-    }
-    const filenames = (p.upload || []).map(x => x.split(/[\\/]/).pop()).sort();
-    const guardComposer = async (expected="", names=[]) => {
-      const ready = await page.evaluate(({expected, names}) => {
-        const visible = e => e.getClientRects().length > 0;
-        const editors = [...document.querySelectorAll('[contenteditable=true]')].filter(visible);
-        const normalize = s => s.replace(/\s+/g," ").trim();
-        const form = editors[0]?.closest("form");
-        if (!form) return false;
-        const tiles = [...form.querySelectorAll('[data-test-id="attachment-tile"]')];
-        const entries = [...form.querySelectorAll('ul[aria-label="附加檔案"] > *, ul[aria-label="Attachments"] > *')];
-        const buttons = [...form.querySelectorAll('button[aria-label]')].filter(b => /^(移除|Remove)/i.test(b.getAttribute("aria-label")));
-        if (tiles.length !== names.length || entries.length !== names.length ||
-            !entries.every(item => tiles.filter(tile => item.contains(tile)).length === 1) ||
-            !tiles.every(tile => buttons.filter(b => tile.contains(b)).length === 1)) return false;
-        const chips = buttons.map(b => b.getAttribute("aria-label"));
-        const files = [...document.querySelectorAll('input[type=file]')].flatMap(e => [...e.files].map(f=>f.name)).sort();
-        return editors.length === 1 && normalize(editors[0].innerText) === normalize(expected) &&
-          ![...document.querySelectorAll('[role=dialog],[role=menu],[role=menuitemradio],[aria-modal=true]')].some(visible) &&
-          chips.length === names.length && new Set(names).size === names.length &&
-          names.every(n => chips.includes("移除「"+n+"」") || chips.includes("Remove file "+n)) &&
-          (!files.length || JSON.stringify(files) === JSON.stringify(names));
-      }, {expected, names}).catch(() => false);
-      if (!ready || (p.action === "dispatch" && !await fresh().catch(() => false))) {
-        fail("error","unsafe_composer",{stage:"pre_input",block_fallback:true});
-        process.exit(0);
-      }
-    };
-    await guardComposer();
-    if (p.select && !p.select.current) {
-      try {
-        picked = await selectGemini(page, p.select);
-      } catch (e) {
-        const reason = e.message === "model_unavailable" ? "web_model_unavailable" : "web_model_unverified";
-        if (p.action !== "dispatch" || (p.select.models.length && !p.select.prefer)) {
-          fail("error", reason + ":" + (reason === "web_model_unavailable" ? "model_unavailable" : "selection_failed"), {stage:"pre_input",block_fallback:true});
-          await discard(); process.exit(0);
-        }
-        for (const _ of [1, 2]) await page.keyboard.press("Escape").catch(() => {});
-        picked = {model:null, effort:null, deviation:reason};
-      }
-    }
-    await guardComposer();
-    const box = 'loc=role:textbox[name*="Gemini"]';
-    // 附件用頁面內建的多檔上傳框（實測 2026-12-17：.md、.diff 都收，附上後出現「移除「檔名」」鈕）。還沒按 Enter，失敗可證明沒送出。
-    // 空白檢查後不再清除草稿，僅清理自己貼入的內容。
-    if (p.upload?.length) {
-      try {
-        await page.setInputFiles('input[type=file][multiple]:not([accept])', p.upload);
-        const names = p.upload.map((x) => x.split(/[\\/]/).pop());
-        await page.waitForFunction((ns) => !document.querySelector('[role=progressbar]') && ns.every((n) =>
-          [...document.querySelectorAll("button[aria-label]")].some((b) => /移除|Remove/.test(b.getAttribute("aria-label")) && b.getAttribute("aria-label").includes(n))), names, {timeout: 90000});
-        await page.waitForTimeout(3000);  // 檔案鈕出現後伺服器端可能還在處理；立刻送出曾兩次拿到罐頭拒答（2026-12-17）
-      } catch (e) { emit({status:"error",error:"upload_failed:"+String(e?.message||e).slice(0,250),stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }
-    }
-    // 實測 2026-12-01：page.fill() 的 Input.insertText 在 Gemini 輸入框 15 s 內不回（字其實已進框、確認不回）；keyboard.paste 約 1 s 完成。
-    try {
-      await page.focus(box);
-      await guardComposer("", filenames);
-      editing = true;
-      await page.keyboard.paste(p.prompt);
-    } catch (e) { emit({status:"error",error:"page_input_failed:editor",deviation:picked?.deviation,stage:"pre_input",taskspace_id:task.spaceId,page:page.label}); await discard(); process.exit(0); }  // 還沒按 Enter：可證明沒送出
-    await guardComposer(p.prompt, filenames);
-    // No exception after this point can prove non-delivery, even with a familiar message.
-    entered = true;
-    await page.press(box, "Enter");
-    // 頁面可能暫顯新發言又退回草稿。只送一次，同時核對新發言與輸入框，未知交給原派發收回。
-    const id = p.native ? {prompt:p.prompt, engineering:p.engineering} : p.supplement_id || p.dispatch_id;
-    const submitted = p.native ? researchTurn : (key) => {
-      const queries = document.querySelectorAll("user-query, [data-test-id=user-query]");
-      const editor = document.querySelector('[contenteditable="true"]');
-      return !!editor && !(editor.innerText || "").trim() &&
-        (queries[queries.length - 1]?.innerText || "").includes(key);
-    };
-    try {
-      await page.waitForFunction(submitted, id, {timeout: 8000});
-      await page.waitForTimeout(1200);
-      if (!(await page.evaluate(submitted, id))) throw new Error("draft restored");
-    } catch {
-      emit({status:"error",error:"send_unconfirmed",taskspace_id:task.spaceId,page:page.label,conv_url:await page.url(),model:picked?.model,effort:picked?.effort,deviation:picked?.deviation});
-      process.exit(0);
-    }
-    // 送出瞬間網址還是 /app；等它變成 /app/<對話 id> 才能讓 collect／supplement 回到同一個對話（等不到就維持原樣，collect 仍會在同一分頁找）
-    for (let i = 0; i < 90; i++) {  // 輪詢 page.url()（實測 drift 這類長 prompt 要 >30 s 才變成 /app/<id>，等太短會留下裸 /app 而收錯對話）（waitForFunction 實測抓不到 SPA 的網址變化）；等不到就維持裸 /app，collect 不會據此導航
-      if (/^https:\/\/gemini\.google\.com\/app\/[0-9a-zA-Z_-]{6,}/.test(await page.url())) break;
-      await page.waitForTimeout(1000);
-    }
-    const sentUrl = await page.url();
-    if (p.native && (!/^https:\/\/gemini\.google\.com\/app\/[\w-]{6,}$/.test(sentUrl) ||
-        !(await page.evaluate(submitted, id)))) {
-      fail("error","send_unconfirmed",{conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:picked?.model,effort:picked?.effort,deviation:picked?.deviation}); process.exit(0);
-    }
-    emit({status:"sent",conv_url:sentUrl,taskspace_id:task.spaceId,page:page.label,model:picked?.model,effort:picked?.effort,deviation:picked?.deviation});
-    process.exit(0);
-  }
-  if (p.action === "collect") {
-    if (convTarget && url !== p.conv_url) {
-      if (!p.conv_url.startsWith("https://gemini.google.com/")) { fail("error","invalid_conversation_url"); process.exit(0); }
-      await page.goto(p.conv_url, {timeout:30000});
-    }
-    const waitMs = Math.max(p.native ? 5000 : 0, Math.min(p.wait_ms || 0, 120000));
-    const until = Date.now() + waitMs;
-    if (p.native) {
-      const label = opened ? null : page.label;  // 臨時收件頁會關掉，待收時只回報原分頁
-      let reply = await readTurn(page, until);
-      // 實測 2026-12-23：原分頁可能停在「思考中」，回覆其實早已寫完。另開一頁再讀一次；原分頁不重新載入，生成中重載會離開對話。
-      if (!reply && !opened) {
-        try {
-          page = await openPage();
-          await page.goto(p.conv_url, {timeout:15000});
-          reply = await readTurn(page, Date.now() + 12000);
-        } catch {}  // 開不了或逾時就維持待收，下次再試
-      }
-      if (reply) {
-        const counts = await page.evaluate(() => ({questions:document.querySelectorAll("user-query, [data-test-id=user-query]").length, replies:document.querySelectorAll("model-response, [data-test-id=model-response]").length}));
-        emit({status:"ok",native_complete:true,reply_text:reply,conv_url:await page.url(),...counts});
-      } else emit({status:"pending",taskspace_id:task.spaceId,page:label});
-      await closeTemp();
-      process.exit(0);
-    }
-    let prevText = "", stable = 0;
-    do {
-      const visible = await page.evaluate(() => {
-        const selectors = ["model-response", "message-content", "[data-model-response-turn-id]", "[data-message-author-role='assistant']"];
-        for (const selector of selectors) {
-          const values = [...document.querySelectorAll(selector)].map((n) => (n.innerText || n.textContent || "").trim()).filter(Boolean);
-          if (values.length) return values;
-        }
-        return [];
-      });
-      const latest = visible[visible.length - 1] || "";
-      const busy = /正在思考|Thinking|Generating/i.test((await page.evaluate(() => document.body?.innerText || "")).slice(-2000));
-      // 實測 2026-12-01：Gemini 長 JSON 是邊寫邊長，「出現 dispatch id 且沒在思考」會在寫到第 223 字時就收走。
-      // 改成：文字連續 3 次輪詢（約 3.6 s）不再變化，且花括號配平，才算寫完。
-      if (latest.includes(p.supplement_id || p.dispatch_id) && !busy) {
-        stable = latest === prevText ? stable + 1 : 0;
-        prevText = latest;
-        const balanced = (latest.match(/{/g) || []).length === (latest.match(/}/g) || []).length;
-        if ((stable >= 3 || waitMs === 0) && balanced) {
-          emit({status:"ok",reply_text:latest,conv_url:await page.url(),taskspace_id:task.spaceId,page:opened && p.action === "collect" ? null : page.label});
-          await closeTemp();
-          process.exit(0);
-        }
-      } else { stable = 0; prevText = ""; }
-      if (Date.now() >= until) break;
-      await page.waitForTimeout(1200);
-    } while (Date.now() <= until);
-    emit({status:"pending",taskspace_id:task.spaceId,page:opened ? null : page.label});  // 臨時收件頁會關掉，不回報死標籤
-    await closeTemp();
-    process.exit(0);
-  }
-  fail("error", "unknown_action");
-} catch (e) {
-  let conv_url;
-  try { conv_url = await page?.url(); } catch {}
-  const preInput = p.action === "dispatch" && !entered;
-  fail("error", String(e?.message || e).slice(0,300), {stage: preInput ? "pre_input" : "unknown", conv_url, model:picked?.model, effort:picked?.effort,deviation:picked?.deviation});
-  if (preInput) await discard();
-  await closeTemp();
-}
-}
-'''.replace("__RESEARCH_TURN__", _RESEARCH_TURN).replace("__QUOTA_PAGE__", _QUOTA_PAGE)
+def _page_script() -> tuple[str | None, str]:
+    """回 (全文, "") 或 (None, 原因)。跟 GPT 橋接從同一處找；讀到哪份就執行哪份，核對後才被更新也不會換成別版。"""
+    bridge = _fmt.find_bridge()
+    try:
+        text = bridge.with_name("gemini_page.mjs").read_text(encoding="utf-8") if bridge else None
+    except OSError:
+        text = None
+    if text is None:
+        return None, "gemini_page_missing"
+    found = re.search(r"^// seat-api: (\d+)\s*$", text, re.M)
+    return (text, "") if found and int(found.group(1)) == PAGE_API else (None, "gemini_page_outdated")
 
 
 # 這些結果都發生在 JS 碰輸入框之前（或 ego 行程根本沒起來）：可證明沒送出。其餘錯誤（逾時、ego 結束碼、未知例外）一律視同可能已送出。
@@ -563,75 +110,57 @@ def _start_failed(exc: OSError) -> dict:
     return {"status": "error", "error": f"ego_start_failed:{type(exc).__name__}:{exc}", "stage": "pre_input"}
 
 
+def _page_result(folder: Path) -> dict | None:
+    """頁面程式寫好的結果；沒寫、寫壞都回 None。"""
+    try:
+        out = json.loads((folder / "res.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return out if isinstance(out, dict) else None
+
+
 def _ego_exec(action: str, *, prompt: str = "", dispatch_id: str = "", supplement_id: str | None = None, conv_url: str | None = None,
              wait_ms: int = 0, create_space: bool = False, page_label: str = "p1", new_page: bool = False,
-             timeout_s: int = 45, native: bool = False, recover_space=None, engineering=False, select: dict | None = None,
+             timeout_s: int = 45, native: bool = False, recover_space=None, select: dict | None = None,
              upload: list | None = None) -> dict:
     cli = shutil.which("ego-browser")
     if not cli:
         return {"status": "error", "error": "ego_browser_not_found"}
-    payload = {"action": action, "taskspace": TASKSPACE_NAME, "page_label": page_label, "new_page": new_page,
-               "url": GEMINI_URL, "native": native, "engineering": engineering,
-               "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
-               "conv_url": conv_url, "wait_ms": wait_ms,
-               "create_space": create_space, "recover_space": recover_space}
+    script, problem = _page_script()
+    if script is None:
+        return {"status": "error", "error": problem, "stage": "pre_input"}
+    payload = {"mode": action, "taskspace": TASKSPACE_NAME, "page_label": page_label, "new_page": new_page,
+               "native": native, "prompt": prompt, "dispatch_id": dispatch_id, "supplement_id": supplement_id,
+               "conv_url": conv_url, "wait_ms": wait_ms, "create_space": create_space, "recover_space": recover_space}
     if action in ("dispatch", "supplement"):
         payload["select"] = select  # 候選模式與強度（_web_request／_supplement_select 決定）；None＝不碰模式選單
         payload["upload"] = upload or []
-    encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-    script = _EGO_JS.replace("__PAYLOAD_B64__", encoded)
-    # 只有「暫存模組寫不出、行程起不來」才是 pre_input；行程一旦啟動，之後任何狀況（逾時、結束碼、清理暫存目錄失敗）都不能再當成沒送出。
-    # 結果在 with 外面才處理：Windows 上暫存目錄清理的 PermissionError 不得改寫已經送出的結果。
-    result, early = None, None
+    # 只有「暫存檔寫不出、行程起不來」才是 pre_input；行程一旦啟動，沒有結果檔就不能當成沒送出。
+    started, trouble = False, None
     try:
         with tempfile.TemporaryDirectory(prefix="sle-gemini-ego-", ignore_cleanup_errors=True) as tmp:
-            module = Path(tmp) / "run.mjs"
-            try:
-                module.write_text(script, encoding="utf-8")
-                uri = module.as_uri()
-            except OSError as exc:
-                early = _start_failed(exc)
+            folder = Path(tmp)
+            (folder / "run.mjs").write_text(script, encoding="utf-8")
+            (folder / "req.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            entry = f"globalThis.REQ_URI='{folder.as_uri()}/'; await import('{(folder / 'run.mjs').as_uri()}')"
+            try:  # subprocess.run 的 OSError 只來自行程起不來（找不到／拒絕執行）；通訊階段的失敗是 TimeoutExpired 或結束碼
+                ran = subprocess.run([cli, "nodejs", "-e", entry], capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace", timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                started, trouble = True, "ego_timeout"
             else:
-                try:  # subprocess.run 的 OSError 只來自行程起不來（找不到／拒絕執行）；通訊階段的失敗是 TimeoutExpired 或結束碼
-                    result = subprocess.run([cli, "nodejs", "-e", f"await import('{uri}')"], capture_output=True, text=True,
-                                            encoding="utf-8", errors="replace", timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    early = {"status": "error", "error": "ego_timeout"}
-                except OSError as exc:
-                    early = _start_failed(exc)
+                started = True
+                trouble = (f"ego_exit_{ran.returncode}:{ran.stderr[-1200:]}" if ran.returncode
+                           else f"ego_no_result:{((ran.stdout or '') + (ran.stderr or ''))[-300:]}")
+            # 頁面程式先寫結果才收拾分頁，所以逾時或異常結束時，已寫好的結果仍是事實，優先採用
+            return _page_result(folder) or {"status": "error", "error": trouble}
     except OSError as exc:
-        if result is None and early is None:  # 連暫存目錄都建不出來：模組還沒寫
-            return _start_failed(exc)
-        # 否則是離開 with 時清理失敗：結果已定，不受影響
-    if early is not None:
-        return early
-    if result.returncode:
-        return {"status": "error", "error": f"ego_exit_{result.returncode}:{result.stderr[-1200:]}"}
-    output = (result.stdout or "") + "\n" + (result.stderr or "")
-    marker = re.search(r"SLE_RESULT:([A-Za-z0-9+/=]+)", output)
-    if marker:
-        try:
-            decoded = base64.b64decode(marker.group(1), validate=True).decode("utf-8")
-            return json.loads(decoded)
-        except (ValueError, UnicodeDecodeError) as exc:
-            decode_error = f"result_decode:{type(exc).__name__}:{exc}"
-    else:
-        decode_error = "result_marker_missing"
-    for line in reversed(output.splitlines()):
-        try:
-            out = json.loads(line)
-            if isinstance(out, str):
-                out = json.loads(out)
-            if isinstance(out, dict):
-                return out
-        except ValueError:
-            continue
-    return {"status": "error", "error": f"ego_no_json:{decode_error}:{output[-300:]}"}
+        return {"status": "error", "error": trouble or "ego_no_result"} if started else _start_failed(exc)
 
 
-def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False, engineering=False, select: dict | None = None,
+def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool = False, select: dict | None = None,
                                   cwd: Path | None = None, upload: list | None = None) -> dict:
-    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, create_space=True,
+    result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, create_space=True,
                       page_label="p1", new_page=False, timeout_s=240, select=select, upload=upload)
     # 只有 JS 證明「按 Enter 之前」輸入失敗（stage=pre_input 且 page_input_failed）才換新頁重試，最多兩個新頁；其他錯誤一律不重送。
     for page_label in ("p2", "p3"):
@@ -642,7 +171,7 @@ def _dispatch_with_page_recovery(prompt: str, dispatch_id: str, *, native: bool 
             break
         if result.get("deviation") and (select or {}).get("prefer"):
             select = {"current": True}
-        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, engineering=engineering, page_label=page_label,
+        result = _run_ego("dispatch", prompt=prompt, dispatch_id=dispatch_id, native=native, page_label=page_label,
                           new_page=True, timeout_s=240, select=select, upload=upload)
     return result
 
@@ -975,7 +504,7 @@ def _send(a: argparse.Namespace) -> tuple[dict, int]:
     state["send_state"], state["send_uncertain"] = "sending", True
     _save(cwd, state)
     result = _dispatch_with_page_recovery(prompt, a.dispatch_id, native=core.natural_reply(state),
-                                          engineering=True, select=web_request, cwd=cwd, upload=uploads)
+                                          select=web_request, cwd=cwd, upload=uploads)
     deviation = _model_deviation(web_request, web_preferred, result.get("model"), result.get("effort"))
     if result.get("deviation") in ("web_model_unavailable", "web_model_unverified"):
         deviation = [result["deviation"]]
@@ -1021,7 +550,7 @@ def _reviewer(state: dict) -> dict:
     url = state.get("conv_url")
     if not (isinstance(url, str) and re.match(r"https://gemini\.google\.com/app/[0-9a-zA-Z_-]{6,}", url)):
         # 派發時網址還沒變成真對話 id（裸 /app）：不能拿它算 context_id——所有這類派發會得到同一個值，「席位獨立」的判斷就失效
-        # （2026-12-01 實測，四次派發同一個 context_id）。改用 dispatch_id；每次派發都開新對話（見 _EGO_JS），所以 dispatch_id 一對一對應一個對話。
+        # （2026-12-01 實測，四次派發同一個 context_id）。改用 dispatch_id；每次派發都開新對話（見 gemini_page.mjs），所以 dispatch_id 一對一對應一個對話。
         url = "dispatch:" + str((state.get("request") or {}).get("dispatch_id") or "")
     context = f"taskspace:{state.get('taskspace_id')}/{state.get('page_label')}/conversation:{hashlib.sha256(url.encode('utf-8')).hexdigest()[:16]}"
     return {"host": "google-gemini-web", "model": state.get("model") or "Gemini web UI model unreported",
@@ -1155,8 +684,7 @@ def _collect_native(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
         else:
             prompt = core.engineering_question(cwd, state)
             result = _run_ego("collect", native=True, prompt=prompt, conv_url=url, page_label=state.get("page_label") or "p1",
-                              wait_ms=wait_s*1000, timeout_s=wait_s+75, recover_space=recover or None,
-                              engineering=True)
+                              wait_ms=wait_s*1000, timeout_s=wait_s+75, recover_space=recover or None)
             state["read_stats"]["read"] += 1
             text = result.get("reply_text")
             if recover and re.fullmatch(conversation, result.get("conv_url") or ""):
@@ -1164,7 +692,8 @@ def _collect_native(cwd: Path, state: dict, wait_s: int) -> tuple[dict, int]:
             if (not re.fullmatch(conversation, url or "") or result.get("status") != "ok" or result.get("native_complete") is not True or result.get("conv_url") != url
                     or not isinstance(text, str) or not text.strip()):
                 _save(cwd, state)
-                if time.time() > state["deadline"] and not text:  # 過期限仍讀不到（含橋接錯誤）就終結，不讓派發與分頁永遠佔著
+                usable = result.get("error") not in ("gemini_page_missing", "gemini_page_outdated")  # 頁面程式暫時不合：裝好就能收，不終結
+                if usable and time.time() > state["deadline"] and not text:  # 過期限仍讀不到（含橋接錯誤）就終結，不讓派發與分頁永遠佔著
                     return _finalize(cwd, state, "UNAVAILABLE", "timeout", {}, 3)
                 if result.get("status") in ("login_required", "human_verification"):  # 交給使用者，不偽裝成還在等（派發端同規則）
                     return {"outcome": "HUMAN_INPUT", "dispatch_id": did, "reason": result["status"],
@@ -1615,226 +1144,79 @@ def parser():
     return ap
 
 
-def _research_turn_self_check() -> None:
-    """以離線頁面元素檢查實際送件、收件判斷。"""
-    if node := shutil.which("node"):
-        fixture = r'''
-const assert = require("node:assert/strict");
-const prompt = "問題\n證據", conversation = "https://gemini.google.com/app/selfcheck";
-const options = {prompt, conversation};
-let busy = false, done = true, answerBusy = false, innerBusy = false, editorText = "";
-const question = {localName:"user-query", querySelector:() => ({innerText:prompt})};
-const answer = {localName:"model-response", getAttribute:a => a === "aria-busy" && answerBusy ? "true" : null,
-                querySelector:s => s.startsWith("message-content") ? {innerText:"反例 {"} : s.includes("aria-busy") ? (innerBusy ? {} : null) : done};
-let turns = [question, answer];
-const location = {href:conversation};
-const document = {querySelectorAll:() => turns, querySelector:s => s.includes("contenteditable") ? {innerText:editorText} : busy};
-// 研究派發照舊：單一問答、逐字相符才收
-assert.equal(turn({prompt}), true);
-assert.equal(turn(options), "反例 {");
-assert.ok(!turn({...options, prompt:"問題"}));
-assert.ok(!turn({...options, conversation:conversation+"2"}));
-for (turns of [[answer,question], [question,question], [question,answer,question], [question,answer,answer]]) {
-  assert.ok(!turn(options));
-}
-turns = [question, answer];
-busy = true;
-assert.ok(!turn(options));
-busy = false;
-const part = (tag, textContent, children=[]) => ({matches:x => x===tag, textContent, children});
-const extra = {nodeType:3, textContent:"ADDITIONAL INSTRUCTION"};
-const plain = {children:prompt.split("\n").map(text=>part("p.query-text-line", text)), innerText:prompt + extra.textContent};
-plain.childNodes = [...plain.children, extra];
-question.querySelector = () => plain;
-assert.ok(!turn(options), "研究：夾帶裸文字不收");
-delete plain.childNodes;
-assert.equal(turn(options), "反例 {", "研究：朗讀標籤外逐行相符可收");
-question.querySelector = () => ({children:[part("p.query-text-line", "問題"), part("ul.query-bullet-list", "", [part("li.query-bullet-item", "證據")])]});
-assert.ok(!turn(options), "研究：清單渲染不收（照舊）");
-question.querySelector = () => ({innerText:prompt});
-done = false;
-assert.ok(!turn(options));
-done = true;
-// 工程審查（2026-12-16 定案）：只看網址與第一則回覆寫完，不比題目
-const eng = {prompt, conversation, engineering:true};
-question.querySelector = () => ({innerText:"完全不同的題目"});
-assert.equal(turn(eng), "反例 {", "工程：題目不同仍收");
-assert.equal(turn({...eng, prompt:""}), "反例 {", "工程：不需要原題");
-for (turns of [[question, answer, question], [question, answer, question, answer]]) assert.equal(turn(eng), "反例 {", "工程：多輪仍收第一則");
-turns = [question, answer];
-assert.ok(!turn({...eng, conversation:conversation+"2"}), "工程：網址不符不收");
-busy = true; assert.ok(!turn(eng), "工程：生成中不收"); busy = false;
-answerBusy = true; assert.ok(!turn(eng), "工程：第一則 busy 不收"); answerBusy = false;
-innerBusy = true; assert.ok(!turn(eng), "工程：第一則內部 busy 不收"); innerBusy = false;
-done = false; assert.ok(!turn(eng), "工程：第一則無複製鈕不收"); done = true;
-turns = [question]; assert.ok(!turn(eng), "工程：還沒有回覆不收");
-turns = [answer, question]; assert.ok(!turn(eng), "工程：第一個節點不是題目不收");
-turns = [question, answer];
-// 工程送出確認：輸入框清空＋有題目，不比文字
-assert.equal(turn({prompt:"別的", engineering:true}), true, "工程：送出確認不比文字");
-editorText = "殘字"; assert.ok(!turn({prompt, engineering:true}), "工程：輸入框有殘字判送達未確認"); editorText = "";
-turns = []; assert.ok(!turn({prompt, engineering:true}), "工程：沒有題目判未確認");
-// 2026-12-17 改版後的 DOM：section[data-test-id=user-query／model-response]，寫完以 data-turn-status=settled 判定
-let status = "settled";
-const attrs = (id, extra={}) => a => ({"data-test-id":id, ...extra})[a] ?? null;
-const q2 = {localName:"section", getAttribute:attrs("user-query"), querySelector:() => ({innerText:prompt})};
-const a2 = {localName:"section", hasAttribute:a => a === "data-turn-status", getAttribute:a => a === "data-turn-status" ? status : attrs("model-response")(a),
-            querySelector:s => s.includes("data-model-response-turn-id") ? {innerText:"新版回覆"} : null};
-turns = [q2, a2];
-assert.equal(turn(eng), "新版回覆", "新版：settled 就收，回覆取自 data-model-response-turn-id");
-status = "streaming"; assert.ok(!turn(eng), "新版：還在寫（非 settled）不收"); status = "settled";
-assert.equal(turn({prompt:"別的", engineering:true}), true, "新版：送出確認認得新題目節點");
-turns = [a2, q2]; assert.ok(!turn(eng), "新版：第一個節點不是題目不收");
-'''
-        subprocess.run([node, "-"], input="const turn = " + _RESEARCH_TURN + ";\n" + fixture,
-                       encoding="utf-8", timeout=10, check=True)
-
-
-def _quota_page_self_check() -> None:
-    """額度頁判斷（只在新對話空白頁比對）、probe 自開頁並關閉、quota_exhausted 與 ui_unavailable 一樣關自己開的頁。"""
-    if node := shutil.which("node"):
-        fixture = r'''
-const assert = require("node:assert/strict");
-const blank = "https://gemini.google.com/app";
-for (const text of ["您已達到每日用量上限", "你已達用量上限，請稍後", "You've reached your daily limit", "Upgrade to continue"])
-  assert.ok(quota({url: blank, text, hasTurns: false}), "空白新對話頁出現額度字樣＝額度用盡：" + text);
-assert.ok(!quota({url: blank + "/abcdef123456", text: "已達用量上限", hasTurns: false}), "對話網址不比對");
-assert.ok(!quota({url: blank, text: "已達用量上限", hasTurns: true}), "頁內已有對話內容不比對");
-assert.ok(!quota({url: blank, text: "你想從哪裡著手？", hasTurns: false}), "正常空白頁不誤判");
-'''
-        subprocess.run([node, "-"], input="const quota = " + _QUOTA_PAGE + ";\n" + fixture,
-                       encoding="utf-8", timeout=10, check=True)
-        guard = _EGO_JS[_EGO_JS.index("const guardComposer ="): _EGO_JS.index("    await guardComposer();")]
-        fixture = r"""
-const assert = require("node:assert/strict");
-const p = {action:"dispatch"}, fresh = async()=>true;
-let files=[];
-const editor = {innerText:"",getClientRects:()=>[1],closest:()=>({querySelectorAll:()=>files})};
-const document = {querySelectorAll:q=>q.includes("contenteditable")?[editor]:[]};
-const page = {evaluate:async(fn,arg)=>fn(arg)};
-const fail = ()=>{throw Error("unsafe")};
-(async()=>{
-  await guardComposer();
-  editor.innerText="草稿";
-  await assert.rejects(guardComposer(),/unsafe/);
-  editor.innerText="題目\n\n內容";
-  files=[{contains(x){return this===x},getAttribute:()=>"移除「a.txt」"}];
-  await guardComposer("題目\n內容",["a.txt"]);
-  await assert.rejects(guardComposer("題目",["a.txt"]),/unsafe/);
-  await assert.rejects(guardComposer("題目 內容",[]),/unsafe/);
-  await assert.rejects(guardComposer("題目 內容",["b.txt"]),/unsafe/);
-  files.push({contains(x){return this===x},getAttribute:()=>"Remove attachment private.pdf"});
-  await assert.rejects(guardComposer("題目 內容",["a.txt"]),/unsafe/);
-})().catch(e=>{console.error(e);process.exitCode=1});
-"""
-        subprocess.run([node, "-"], input=guard + fixture, encoding="utf-8", timeout=10, check=True)
-        reader = _EGO_JS[_EGO_JS.index("const readTurn ="): _EGO_JS.index("const emit =")]
-        native = _EGO_JS[_EGO_JS.index("    if (p.native) {\n      const label ="): _EGO_JS.index("    let prevText =")]
-        fixture = r"""
-const assert = require("node:assert/strict");
-const p = {native:true, conv_url:"U"}, researchTurn = 1, task = {spaceId:7};
-const tab = (label, text, url="U") => ({label, closed:false, reads:0, async goto(u){ this.at = url === "slow" ? "" : url === "V" ? "V" : u; if (url === "slow") throw Error("timeout"); },
-  url:async function(){ return this.at }, async waitForTimeout(){},
-  evaluate:async function(f){ this.reads++; return f !== researchTurn ? {questions:1,replies:1} : text === "growing" ? "字".repeat(Math.ceil(this.reads / 3)) : text; }});
-const at = t => (t.at = "U", t);  // 原分頁已停在原對話；另開的頁要 goto 之後才在
-const run = async (page, fresh) => {
-  let opened, out, waitMs = 0, until = Date.now() + 30;
-  const openPage = async()=>{ page = undefined; if (!fresh) throw Error("Page budget reached"); return opened = fresh; };
-  const emit = v=>{out=v}, closeTemp = async()=>{ if (opened) opened.closed = true; }, process = {exit(){throw "exit"}};
-  const now = Date.now; let t = now(); Date.now = ()=>t += 5;
-  try { await (async()=>{ __NATIVE__ })(); } catch (e) { if (e !== "exit") throw e; } finally { Date.now = now; }
-  return out;
-};
-(async()=>{
-  const spare = tab("p9","另頁"), later = {status:"pending",taskspace_id:7,page:"p1"};
-  assert.equal((await run(at(tab("p1","原頁")), spare)).reply_text, "原頁");
-  assert.deepEqual([spare.reads, spare.closed], [0, false]);
-  assert.equal((await run(at(tab("p1",false)), spare)).reply_text, "另頁");
-  assert.equal(spare.closed, true);
-  // 還沒寫完、還在變動、被導到別處、開頁逾時：都繼續待收，另開的頁要關
-  for (const t of [tab("p9",false), tab("p9","growing"), tab("p9","別的對話","V"), tab("p9","另頁","slow")]) {
-    assert.deepEqual(await run(at(tab("p1","growing")), t), later);
-    assert.equal(t.closed, true);
-  }
-  assert.deepEqual(await run(at(tab("p1",false)), null), later);
-})().catch(e=>{console.error(e);process.exitCode=1});
-"""
-        subprocess.run([node, "-"], input=reader + fixture.replace("__NATIVE__", native), encoding="utf-8", timeout=10, check=True)
-        selector = _EGO_JS[_EGO_JS.index("async function selectGemini"): _EGO_JS.index("const researchTurn =")]
-        fixture = r"""
-const assert = require("node:assert/strict");
-let clicks = 0, rows;
-const row = (innerText, checked=false, disabled=false) => ({
-  innerText, disabled, getAttribute:k=>k==="aria-checked"?String(checked):null, querySelectorAll:()=>[],
-  click(){clicks++; rows=[row(innerText,true)]}
-});
-const menu = {innerText:"",querySelectorAll:()=>rows};
-const document = {querySelector:()=>({closest:()=>menu}),querySelectorAll:()=>[]};
-const page = {evaluate:(fn,arg)=>fn(arg),click(){},waitForSelector(){},waitForTimeout(){},keyboard:{press(){}},async waitForFunction(){}};
-const select = (...models) => selectGemini(page,{models});
-(async()=>{
-  rows=[row("check_small\nDeep analysis\nNeon", true)];
-  assert.equal((await select()).model,"Neon");
-  assert.equal((await select("Neon")).model,"Neon");
-  rows=[row("全天候貼心協助\n氦"),row("check_small\n深入分析\nNeon", true)];
-  assert.equal((await select("Hydrogen")).model,"Hydrogen"); clicks=0;
-  rows=[row("check_small\nDeep analysis\nNeon", true)];
-  for(const name of ["4 Neon","Deep analysis","check_small"]) await assert.rejects(select(name),/model_unavailable/);
-  rows=[row("自動\n簡介",true),row("說明\nCarbon",false,true),row("中等\nMedium")];
-  assert.equal((await select()).model,"自動");
-  for(const name of ["Carbon","Medium"]) await assert.rejects(select(name),/model_unavailable/);
-  rows=[row("說明\nNeon",true),row("說明\nNeon")];
-  assert.equal((await select()).model,null);
-  await assert.rejects(select("Neon"),/model_unavailable/);
-  assert.equal(clicks,0);
-  rows=[row("Neon\nFast",true)];
-  await assert.rejects(select("Fast"),/model_unavailable/);
-  rows=[row("說明\n4 Neon")];
-  assert.equal((await select("4 Neon")).model,"4 Neon");
-  assert.equal(clicks,1);
-})().catch(e=>{console.error(e);process.exitCode=1});
-"""
-        subprocess.run([node, "-"], input=selector + fixture, encoding="utf-8", timeout=10, check=True)
-    assert "quota_exhausted" in _PRE_INPUT_STATUS, "額度頁要算送出前失敗（確認沒送出，才會換家）"
-    assert 'p.action === "dispatch" || p.action === "probe"' in _EGO_JS, "probe 自開一頁，不借用既有（可能正顯示別的待收對話的）分頁"
-    assert '["collect", "probe"].includes(p.action) && opened' in _EGO_JS and \
-        'if (!["login_required", "human_verification"].includes(probe.status)) await closeTemp();' in _EGO_JS, "probe 用完要關自己開的頁（登入／驗證頁除外）"
-    assert '["ui_unavailable", "quota_exhausted"].includes(probe.status)) await discard();' in _EGO_JS, "quota_exhausted 與 ui_unavailable 一樣關閉自己開的頁"
-    assert "ownConv && (!page ||" in _EGO_JS, "收件／補件遇到被借用的既有對話頁時改開自己的頁，不導走它"
-    assert "page.click('css=a[aria-label=\"新對話\"]'" not in _EGO_JS and "const fresh = async () =>" in _EGO_JS, \
-        "新對話判定看結構（裸 /app、無對話紀錄），不靠會改版的文字與按鈕標籤"
-    assert 'entered = true;\n    await page.press(box, "Enter");' in _EGO_JS and \
-        'const preInput = p.action === "dispatch" && !entered;' in _EGO_JS, "派發按 Enter 前的例外一律標 pre_input（確定沒送出），可換席"
+def _page_script_self_check() -> None:
+    """引用共用頁面程式：找不到、版號不合都確定沒送出；結果檔優先於逾時與結束碼；兩端欄位對得上。
+    頁面行為本身的測試在 web-consult 的 tests/test_chatgpt_web_consult.py。"""
+    from unittest.mock import patch
+    from urllib.parse import unquote, urlparse
     for conflict in ({"after_send":True}, {"send_message_id":"x"}, {"message_id":"id"}, {"conv_url":GEMINI_URL+"/example"}, {"phase":"after_send"}, {"send_uncertain":True}):
         assert not _pre_input({"status":"error", "stage":"pre_input", **conflict})
-    assert _pre_input({"status": "error", "error": "page.click timed out after 3015ms", "stage": "pre_input"}), "JS 帶 pre_input 的未知例外視為沒送出"
-    assert 'e.innerText.split("\\n")[0]' not in _EGO_JS, "比對選單項目文字要略過勾選圖示行（check_small），不能只取第一行"
-    assert 'button[aria-label^="所選模型"]' in _EGO_JS and "所選模型[：:]" in _EGO_JS, "模式挑選器認得 2026-12-17 改版後的「所選模型：X」標籤"
-    assert _EGO_JS.index("unsafe_composer") < _EGO_JS.index("page.setInputFiles(") < _EGO_JS.index("keyboard.paste(p.prompt)") < _EGO_JS.index("entered = true;") \
-        and 'await page.keyboard.press("Delete")' not in _EGO_JS, "空白檢查後才上傳，不能先刪草稿"
-    assert _EGO_JS.index("page.setInputFiles(") < _EGO_JS.index("entered = true;") and '"upload_failed:"' in _EGO_JS, \
-        "附件在按 Enter 前上傳；上傳失敗標 pre_input（確定沒送出）"
+    assert _pre_input({"status": "error", "error": "page.click timed out after 3015ms", "stage": "pre_input"}), "帶 pre_input 的未知例外視為沒送出"
+    assert "quota_exhausted" in _PRE_INPUT_STATUS, "額度頁要算送出前失敗（確認沒送出，才會換家）"
     with tempfile.TemporaryDirectory() as tmp:
         ctx, att = Path(tmp) / "ctx.md", Path(tmp) / "own__repo.diff"
         ctx.write_text("題目", encoding="utf-8"); att.write_text("DIFF-BODY", encoding="utf-8")
         text, dig = _input_files(argparse.Namespace(context_file=str(ctx), inventory_file=None, attach=[str(att)]), upload=True)
         assert "題目" in text and "DIFF-BODY" not in text and "上傳附件：own__repo.diff（sha256=" in text and str(att.resolve()) in dig, \
             "上傳模式：附件內容不貼進 prompt，只列檔名與 sha256，摘要照記"
+        bridge, page = Path(tmp) / "gpt_consult.py", Path(tmp) / "gemini_page.mjs"
+        ran = []
+
+        def fake(result=None, raw=None, code=0, boom=None):
+            def run(cmd, **_kw):
+                folder = Path(unquote(urlparse(re.search(r"REQ_URI='([^']+)'", cmd[-1]).group(1)).path).lstrip("/" if os.name == "nt" else ""))
+                ran.append((json.loads((folder / "req.json").read_text(encoding="utf-8")), (folder / "run.mjs").read_text(encoding="utf-8")))
+                if result is not None or raw is not None:
+                    (folder / "res.json").write_text(raw if raw is not None else json.dumps(result), encoding="utf-8")
+                if boom:
+                    raise boom
+                return subprocess.CompletedProcess(cmd, code, "", "")
+            return run
+
+        def call(**kw):
+            with patch.object(subprocess, "run", fake(**kw)):
+                return _run_ego("dispatch", prompt="題目", dispatch_id="gemini-page-check", select={"models": []}, upload=["C:/x/a.txt"])
+        late = subprocess.TimeoutExpired("ego", 1)
+        with patch.object(shutil, "which", return_value="ego-browser"), patch.object(_fmt, "find_bridge", return_value=None):
+            assert call() == {"status": "error", "error": "gemini_page_missing", "stage": "pre_input"} and not ran
+        with patch.object(shutil, "which", return_value="ego-browser"), patch.object(_fmt, "find_bridge", return_value=bridge):
+            assert call()["error"] == "gemini_page_missing" and not ran, "橋接在、頁面程式不在"
+            for old in ("// 沒有版號\n", f"// seat-api: {PAGE_API + 1}\n"):
+                page.write_text(old, encoding="utf-8")
+                got = call()
+                assert got["error"] == "gemini_page_outdated" and _pre_input(got) and not ran, "版號不合：不開瀏覽器，確定沒送出"
+            page.write_text(f"// seat-api: {PAGE_API}\n// 本文\n", encoding="utf-8")
+            assert call(result={"status": "sent"}) == {"status": "sent"}
+            assert ran[-1][0]["mode"] == "dispatch" and ran[-1][0]["upload"] == ["C:/x/a.txt"] and ran[-1][1].endswith("// 本文\n"), "執行的就是核對過的那份全文"
+            not_sent = {"status": "error", "error": "upload_failed:x", "stage": "pre_input"}
+            assert _pre_input(call(result=not_sent, boom=late)), "收拾分頁卡到逾時：已寫好的沒送出仍算數"
+            assert call(result={"status": "sent"}, code=1)["status"] == "sent", "異常結束：已寫好的送達仍算數"
+            for kw in ({"boom": late}, {"code": 1}, {}, {"raw": "{\"status\":"}, {"raw": "[]"}):
+                got = call(**kw)
+                assert got["status"] == "error" and not _pre_input(got), ("沒有可用結果：不能當成沒送出", kw, got)
+            assert _pre_input(call(boom=FileNotFoundError("ego"))), "行程起不來：確定沒送出"
+    text, why = _page_script()
+    if text is None:
+        print(f"注意：本機的 web-consult 頁面程式不可用（{why}），略過跨檔欄位核對", file=sys.stderr)
+        return
+    # Python 送的欄位頁面端都要讀得到（曾因 effort_explicit／effortExplicit 名稱不符，明確強度被靜默忽略）
+    sig = re.search(r"async function selectGemini\(page, \{([^}]*)\}\)", text).group(1)
+    assert {k.split(":")[0].strip() for k in sig.split(",")} == {"models", "effort", "effort_explicit"}, sig
+    for field in (*ran[-1][0], "status", "stage", "reason", "operation", "block_fallback", "taskspace_id", "page", "conv_url", "model", "effort",
+                  "deviation", "native_complete", "reply_text", "questions", "replies"):
+        assert re.search(rf"\b{field}\b", text), f"共用頁面程式沒有欄位 {field}"
 
 
 def _self_check():
     global _run_ego, _identity, _input_files
     from types import SimpleNamespace
-    _research_turn_self_check()
-    _quota_page_self_check()
+    _page_script_self_check()
     core.self_check()
     # 派發必須在空白新對話：判斷看網址（裸 /app），不能只看整頁文字（舊對話頁也含 "Ask Gemini"，2026-12-01 實測會接在舊對話後面）
     # 裸 /app 的派發：不同 dispatch_id 必須得到不同 context_id（否則所有席位算成同一個 context）
     _s = lambda d: {"conv_url": "https://gemini.google.com/app", "taskspace_id": 1, "page_label": "p1", "request": {"dispatch_id": d}}
     assert _reviewer(_s("a"))["context_id"] != _reviewer(_s("b"))["context_id"], "裸 /app 的兩次派發不得共用 context_id"
     assert _reviewer({**_s("a"), "conv_url": "https://gemini.google.com/app/abcdef123456"})["context_id"] != _reviewer(_s("a"))["context_id"]
-    guard = _EGO_JS.index('p.action === "dispatch" && !/^https:')
-    assert 'await page.goto("https://gemini.google.com/app"' in _EGO_JS[guard:guard + 400], "dispatch 前的網址守門被改掉了"
     transport_calls = []
     real_transport = _run_ego
     saved_policy_env = {k: os.environ.pop(k, None) for k in (core.WEB_TOKEN_ENV,)}
@@ -2429,9 +1811,7 @@ def _self_check():
                 out_, code_, st_ = sel_dispatch("gemini-sel-eff0001", web_effort="low")
                 assert sel_calls[-1][1] == {"models": ["4 Neon"], "effort": "low", "effort_explicit": True, "override_args": True} \
                     and st_["model_deviation"] == ["override"], (sel_calls[-1], st_)
-                # JS 端要讀得到 Python 送的每個選取欄位（ship r1 抓到 effort_explicit／effortExplicit 名稱不符，明確強度被靜默忽略）
-                sig = re.search(r"async function selectGemini\(page, \{([^}]*)\}\)", _EGO_JS).group(1)
-                assert {k.split(":")[0].strip() for k in sig.split(",")} >= set(sel_calls[-1][1]) - {"override_args"}, sig
+                # 頁面端讀不讀得到這些欄位，在 _page_script_self_check 核對
 
                 # 1.4 model_deviation 真值表（經 _web_request 走完整缺省鏈）
                 def dev(preferred, models=(), effort=None, got=(None, None)):
