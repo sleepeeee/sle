@@ -1572,6 +1572,9 @@ def _self_check():
                 restart(de, 6, deadline=time.time() + 4 * 60, last_inspect_at=None)
                 out = gcol(de)[0]
                 assert out["outcome"] == "INSPECT" and out["reason"] == "bridge boom", "期限 10 分鐘時 5 分鐘就提醒，原 reason 保留"
+                read.return_value = {"status": "error", "error": "gemini_page_outdated", "stage": "pre_input"}
+                restart(de, 25, deadline=time.time() - 60, last_inspect_at=None)
+                assert gcol(de)[0]["outcome"] in ("PENDING", "INSPECT") and not _load(root, de).get("final"), "頁面程式暫時不合：過期限也不終結，裝好仍能收"
                 read.return_value = {"status": "human_verification", "taskspace_id": 9, "page": "p3"}
                 restart(de, 25, deadline=time.time() + 60 * 60, last_inspect_at=None)
                 out, code = gcol(de)
