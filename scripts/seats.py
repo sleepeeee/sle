@@ -207,35 +207,48 @@ class _Running:
 ARM_MAX_MIN = float(os.environ.get("SLE_ARM_MAX_MIN", "120"))  # 臂的總時長上限：期限到不殺臂，這是防失控的最後一道
 
 
+SAME_CALL_MAX = 5  # 583 次學校對話：正常最多連續 2 次，出事的是 6、8、13 次（2026-12-24）
+
+
 def _progress(msg: str) -> None:
     print(f"[cc-sh] {datetime.now():%H:%M:%S} {msg}", file=sys.stderr, flush=True)
 
 
 def _follow(p: subprocess.Popen, max_s: float) -> int:
     """學校席的 stream-json：每個事件算一次活動，進度寫 stderr（<席>.log），最後的回文寫 stdout（<席>.md）。
-    死活沿用 codex／agy／claude 臂的閒置判定（SLE_IDLE_TIMEOUT_S）。一個事件都沒有就結束＝沒起跑，確認未送出。"""
+    沒有進展就停：閒置沿用 codex／agy／claude 臂的 SLE_IDLE_TIMEOUT_S，同一個工具呼叫連做 SAME_CALL_MAX 次算原地打轉。
+    一個事件都沒有就結束＝沒起跑，確認未送出：啟動事件早於連線（2026-12-24 用連不上的網址實測）。"""
     import council_arms as ca
-    events, chars, tools, result, end = 0, 0, 0, None, time.monotonic() + max_s
+    events, chars, tools, result, looped, end = 0, 0, 0, None, "", time.monotonic() + max_s
+    texts = []
 
     def read():
-        nonlocal events, chars, tools, result
-        shown, doing = 0.0, "已啟動"
+        nonlocal events, chars, tools, result, looped
+        shown, doing, last, same = 0.0, "已啟動", None, 0
         for line in p.stdout:
             try:
                 e = json.loads(line)
                 kind = e["type"]
-            except (ValueError, TypeError, KeyError):
+                events += 1
+                if kind == "result":
+                    result = e
+                    continue
+                if kind == "assistant":
+                    for b in e["message"]["content"]:
+                        if b["type"] == "tool_use":
+                            call = (b["name"], json.dumps(b["input"], sort_keys=True))
+                            last, same = call, same + 1 if call == last else 1
+                            if same >= SAME_CALL_MAX:
+                                looped = b["name"]
+                inner = e.get("event") or {}
+                delta, block = inner.get("delta") or {}, inner.get("content_block") or {}
+                chars += sum(len(delta.get(k) or "") for k in ("thinking", "text", "partial_json"))
+                texts.append(delta.get("text") or "")
+                tools += block.get("type") == "tool_use"
+                doing = {"thinking": "思考中", "text": "寫回覆", "tool_use": f"呼叫 {block.get('name')}"}.get(block.get("type"), doing)
+            except (ValueError, TypeError, KeyError, AttributeError):  # 看不懂的一行留在 log，不能讓讀取停掉
                 print(line.rstrip(), file=sys.stderr, flush=True)
                 continue
-            events += 1
-            if kind == "result":
-                result = e
-                continue
-            inner = e.get("event") or {}
-            delta, block = inner.get("delta") or {}, inner.get("content_block") or {}
-            chars += sum(len(delta.get(k) or "") for k in ("thinking", "text", "partial_json"))
-            tools += block.get("type") == "tool_use"
-            doing = {"thinking": "思考中", "text": "寫回覆", "tool_use": f"呼叫 {block.get('name')}"}.get(block.get("type"), doing)
             if e.get("subtype") == "api_retry":
                 doing = "閘道重試中"
             if time.monotonic() - shown >= 30:
@@ -252,13 +265,24 @@ def _follow(p: subprocess.Popen, max_s: float) -> int:
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
-    outcome = ca._wait_idle(lambda: p.poll() is not None or time.monotonic() >= end, lambda: events, wait, ca.IDLE_TIMEOUT_S)
+    outcome = ca._wait_idle(lambda: p.poll() is not None or result or looped or time.monotonic() >= end, lambda: events, wait, ca.IDLE_TIMEOUT_S)
+    if result:  # 回文到了：給它幾秒自己收尾，不退出就收掉，不等到閒置門檻
+        wait(min(10, ca.IDLE_TIMEOUT_S))
     stopped = p.poll() is None
     _kill_tree(p)
     reader.join(timeout=5)
     if result and isinstance(result.get("result"), str):
         sys.stdout.write(result["result"])
         sys.stdout.flush()
+    text = "".join(texts).strip()
+    if text and (not result or text != str(result.get("result")).strip()):  # 有時審查寫在前一則，最後只說「前面已給」
+        print(f"過程中寫過的文字（回程只收最後一則）：\n{text}", file=sys.stderr, flush=True)
+    if stopped and result:
+        _progress("回文已收到，行程沒有自己結束，已收掉")
+        return int(bool(result.get("is_error")))
+    if stopped and looped:
+        _progress(f"同一個工具呼叫連做 {SAME_CALL_MAX} 次（{looped}），原地打轉，停止")
+        return ca.EXIT_SILENT
     if stopped and outcome == "idle":
         _progress(f"超過 {ca.IDLE_TIMEOUT_S} 秒沒有任何事件，停止（已輸出 {chars} 字、工具 {tools} 次）")
         return ca.EXIT_SILENT
@@ -793,6 +817,20 @@ def self_check() -> int:
         rc, st, md, log = school(start + "for i in range(10):\n    time.sleep(0.5); " + think + "ev(type='result', result='審查回文')")
         t("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
           rc == 0 and st == "done" and md == "審查回文" and "累計輸出" in log)
+        call = "ev(type='assistant', message={'content': [{'type': 'tool_use', 'name': 'Grep', 'input': {'pattern': %s}}]})\n"
+        rc, st, md, log = school(start + "for i in range(40):\n    time.sleep(0.3); " + call % "'x'")
+        t("學校席：一直有事件但同一個呼叫重複→原地打轉中止（7），看得到原因", rc == 7 and st == "partial" and "原地打轉" in _last_progress(o))
+        rc, st, md, log = school(start + "for i in range(8):\n    " + call % "str(i // 2)" + "ev(type='result', result='審查回文')")
+        t("學校席：不同的呼叫、偶爾重複→不停", rc == 0 and st == "done")
+        rc, st, md, log = school(start + "ev(type='stream_event', event='odd')\nev(type='assistant', message=None)\n" + think + "ev(type='result', result='審查回文')")
+        t("學校席：看不懂的事件不影響後面收件", rc == 0 and st == "done" and md == "審查回文" and "odd" in log)
+        rc, st, md, log = school(start + "ev(type='result', result='審查回文')\ntime.sleep(30)")
+        t("學校席：回文到了但行程不退出→收掉並算完成", rc == 0 and st == "done" and md == "審查回文")
+        rc, st, md, log = school(start + think.replace("thinking", "text").replace("'x'", "'半截意見'"))
+        t("學校席：沒有最終回文→不算完成，寫到一半的留在 log", st == "partial" and md == "" and "半截意見" in log)
+        say = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'text': '%s'}})\n"
+        rc, st, md, log = school(start + say % "真正的審查" + say % "前面已給" + "ev(type='result', result='前面已給')")
+        t("學校席：審查寫在前一則→log 找得到", rc == 0 and md == "前面已給" and "真正的審查" in log)
         rc, st, md, log = school("print('warning: not started', file=sys.stderr)")
         t("學校席：啟動器沒起跑（結束碼 0、零事件）→確認沒送出，不叫人等或核對", rc == 125 and st == "failed" and (o / "cc-sh.failed").exists())
         rc, st, md, log = school(start + "ev(type='result', result='API Error', is_error=True)")

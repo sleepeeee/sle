@@ -37,7 +37,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 
 - 用安裝目錄替換 `${CLAUDE_PLUGIN_ROOT}`。PowerShell 讀環境變數用 `$env:CLAUDE_PLUGIN_ROOT`。Codex、agy 指向各自的安裝目錄並加 `--host codex|agy`。Claude Code 自動辨識。
 - 在背景跑 `run` 並等通知。預設等 40 分鐘（`--deadline`），守護程序每席總上限 120 分鐘（`SLE_ARM_MAX_MIN`）。預留宿主收尾時間。若宿主會清掉子行程，逾時可能遺失回覆。
-- 命令列席超過 `SLE_IDLE_TIMEOUT_S`（預設 600 秒）沒有任何新輸出就停（結束碼 7），有輸出就繼續等。學校席想太久是常事：回文最後才寫進 `.md`，死活看 `cc-sh.log` 最後的進度行，別因為 `.md` 還空著就停它。
+- 命令列席超過 `SLE_IDLE_TIMEOUT_S`（預設 600 秒）沒有任何新輸出就停（結束碼 7），有輸出就繼續等。學校席另看有沒有進展：同一個工具呼叫連做 5 次也停。學校席想太久是常事：回文最後才寫進 `.md`，死活看 `cc-sh.log` 最後的進度行，別因為 `.md` 還空著就停它。`.md` 只說「前面已給」時，內容在 `cc-sh.log`。
 - `--read` 可重複，預設只有 `--cwd`。它界定交付材料及提示範圍，沒有沙箱隔離。只給本題目錄。派 SLE 自身審查時見來源倉庫 AGENTS 的工作目錄規則。
 - `--only` 限制外部命令列席位（claude、codex、agy（別名 gemini）、cc-sh，逗號分隔）。`--no-web` 關閉網頁席，只在使用者明說這次不要外送時用。難題可加 `--difficulty hard`。
 - 同一任務用原指令與同一 `--out` 續接。沿用首派額度與限制、核對現行政策，只收原網頁回覆，舊版缺限制時只收件。變更題目、證據版本或授權範圍要另開任務，先核對已送出的席位。
