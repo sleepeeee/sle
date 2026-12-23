@@ -8,7 +8,7 @@
   seats.py --live-arm [--cwd <專案>]        # L3 實呼（花額度，須使用者授權）
   seats.py --self-check
 
-回程一律落在 <回程目錄>/<席>.md；送出後未完成留 <席>.pending，確認未送出留 <席>.failed，工具錯誤留 <席>.error（不換家）。
+回程一律落在 <回程目錄>/<席>.md。其他狀態檔的意思見手冊「讀回程與處置」。
 同一個 --out 再跑一次就是續接：已有 .md／.pending 的席位不重派。
 """
 from __future__ import annotations
@@ -29,6 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seats_web as W  # noqa: E402
+from council_shared import file_lock  # noqa: E402
 KIND_CMD = {"review": "review", "drift": "drift_hunt", "muse": "muse"}
 CLI_ARMS = ("claude", "codex", "gemini")  # gemini 臂＝agy CLI
 OTHERS = {"claude": ("codex", "gemini"), "codex": ("claude", "gemini"), "agy": ("claude", "codex")}
@@ -475,7 +476,6 @@ def cmd_run(a) -> int:
     prompt = W.CHECK_PROMPT if check else Path(a.prompt).read_text(encoding="utf-8")
     if not prompt.strip():
         print("題目是空的，請補上要審的對象及問題。"); return 2
-    from web_seat_core import file_lock
     out = (Path(a.out) if a.out else Path(a.cwd) / ".rsx" / "run" / "seats" / f"{_now()}-{a.kind}-{os.getpid()}").resolve()
     council = Path(a.cwd) / ".rsx" / "run" / "council"
     for path in (Path(a.cwd), out, council, council / "web", council / "traces"):
@@ -526,15 +526,16 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
         notes = []
         status = W.run_web(a, pol, out, end, notes)
         print(status, *notes, sep="\n")
-        passed = W.check_reply(a.cwd, out, check, status)
+        passed = W.check_reply(out, check, status)
         print("單席原件與附件識別碼相符，僅驗收收發。" if passed else "尚未核實收發，查原派遣，勿重送。")
         return 0 if passed else 1
     seats_cfg = (pol.get("council") or {}).get("seats") or {}
     disabled = {s for s, c in seats_cfg.items() if isinstance(c, dict) and c.get("enabled") is False}
     if a.only is not None:
         allowed = {"gemini" if s.strip() == "agy" else s.strip() for s in a.only.split(",")} | {"subagent"}
-        if allowed.difference((*CLI_ARMS, "cc-sh", "subagent")):
-            print("--only 僅接受 claude、codex、agy、gemini、cc-sh。"); return 2
+        if allowed.difference((*CLI_ARMS, "cc-sh", "subagent", *W.WEB_SEATS)):
+            print("--only 僅接受 claude、codex、agy、gemini、cc-sh、gemini_web、chatgpt。"); return 2
+        a.web_only = [s for s in W.WEB_SEATS if s in allowed]  # 沒點名網頁席：網頁照平常派
         disabled |= {s for s in (*CLI_ARMS, "cc-sh") if s not in allowed}
 
     notes, procs, status = [], {}, {}
@@ -574,7 +575,7 @@ def _dispatch(a, out: Path, prompt: str, end: float) -> int:
     web_thread = None
     if a.no_web and (pol.get("consent") or {}).get("web_transfer") == "allow":
         notes.append("網頁席：已用 --no-web 關閉。使用者已常設同意外送，只有他明說這次不要才該關，否則下次派席拿掉這個旗標。")
-    if not a.no_web and (not a.resume or any(f.stem in W.WEB_SEATS for f in out.iterdir())):
+    if not a.no_web and (not a.resume or (out / "web-state.json").is_file() or any(f.stem in W.WEB_SEATS for f in out.iterdir())):
         def web():
             try:
                 web_status.update(W.run_web(a, pol, out, end, notes))
@@ -863,7 +864,6 @@ def self_check() -> int:
             rc = cmd_run(ns)
         t("沒有身分檔卻有舊回程→拒絕", rc == 2)
         from unittest.mock import patch
-        from web_seat_core import file_lock
         src = Path(d, "source")
         for marker in (".git", "scripts/seats.py", ".claude-plugin/plugin.json", "RELEASE.md"):
             (src / marker).parent.mkdir(exist_ok=True, parents=True)
@@ -938,6 +938,15 @@ def self_check() -> int:
     t("額度牆無回覆可換級", ca._should_advance_rung(6, result))
     result.verdict_text = "partial"
     t("已有部分回答不再傳送", not ca._should_advance_rung(6, result))
+    with tempfile.TemporaryDirectory() as td:
+        def agy_ends(status: str) -> bool:  # 假 agy：寫了半截文字，最後回這個終止狀態
+            lines = [{"event": "step_update", "step_update": {"state": "ACTIVE", "text": "半截報告"}}, {"event": "result", "result": {"status": status, "response": "半截報告"}}]
+            code = "import json;[print(json.dumps(x), flush=True) for x in " + repr(lines) + "]"
+            r = ca._ArmResult()
+            with patch.object(ca, "_resolve_trusted_binary", return_value=sys.executable), patch.object(ca, "_gemini_argv", return_value=[sys.executable, "-c", code]):
+                ca._run_gemini_workspace("q", Path(td), Path(td), r)
+            return r.turn_failed
+        t("AGY 四種失敗狀態都不能當成審完", all(agy_ends(x) for x in ("ERROR", "CANCELED", "INTERRUPTED", "INVALID")) and not agy_ends("SUCCESS"))
     with patch.dict(os.environ, {"SLE_INTERNAL_CALL":"1"}), patch.object(ca, "run_arm", return_value=0), patch.object(ca, "tier_for_difficulty"):
         ns.arm, ns.prompt = "codex", __file__
         cmd_arm(ns)

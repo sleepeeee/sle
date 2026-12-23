@@ -94,7 +94,7 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 ## `.rsx/` 根目錄白名單
 
-只允許：`knowledge/`、`reviews/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`evidence/`（正式證據原件與快照，保留引用，不當暫存清理）、`user-decisions/`（使用者定案卡，模板 `templates/user-decision.md`，DECISIONS.md 的來源）、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。
+只允許：`knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`evidence/`（正式證據原件與快照，保留引用，不當暫存清理）、`user-decisions/`（使用者定案卡，模板 `templates/user-decision.md`，DECISIONS.md 的來源）、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。舊的 `reviews/` 原地保留，不搬、不刪、不再新增。審查原文要留底就放 `evidence/<任務名>/`。
 
 AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子目錄，不散落專案根，也不另創 `.rsx/` 子目錄。這條是 AI-only 規則：使用者個人檔案與專案既有工具／設定檔不在管轄範圍；產出者不明時只列非阻擋 warning。
 

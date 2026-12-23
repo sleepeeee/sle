@@ -61,16 +61,12 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 ```powershell
 python scripts/sle_policy.py --self-check
 python scripts/sle_init.py --self-check
-python scripts/chatgpt_seat.py --self-check
 python scripts/lit_openalex.py --selfcheck
 python scripts/prepend_log.py --self-check
 python scripts/release.py --self-check
 python scripts/sle_doctor.py --self-check
 python scripts/release_verify.py --self-check
 python scripts/design_history.py --self-check
-python scripts/web_seat.py --self-check
-python scripts/web_seat_core.py --self-check
-python scripts/gemini_web_seat.py --self-check
 python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python scripts/gen_codex_agents.py --self-check
@@ -81,9 +77,9 @@ python hooks/test_kb_hooks.py
 python scripts/seats.py --self-check
 ```
 
-網頁席的路由、同意與送達判定在 `seats.py --self-check` 與兩個 adapter 的 `--self-check` 內（離線，用假橋接）。Goal 格式依現行範本檢查。
+網頁席的路由、同意與每一格怎麼走在 `seats.py --self-check` 內（離線，用假的 web-consult）。Goal 格式依現行範本檢查。
 
-Gemini 的頁面操作不在本庫，在技能庫 `web-consult/scripts/gemini_page.mjs`，頁面測試也在那裡。改到兩邊的欄位時，先把技能庫併入主線，再發布本庫。發布前跑一次收發驗收（只送隨機碼）：
+網頁的送出與讀回不在本庫，在技能庫 `web-consult/scripts/`，頁面測試也在那裡。改到兩邊的參數或欄位時，先把技能庫併入主線，再發布本庫。發布前跑一次收發驗收（只送隨機碼）：
 
 ```powershell
 python scripts/seats.py run --kind muse --web-check gemini_web --cwd C:/sle_speace --out C:/sle_speace/.rsx/run/seats/<新名稱>

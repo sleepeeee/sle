@@ -1036,23 +1036,20 @@ def check_push(lines: list[str], cwd: Path = ROOT) -> list[str]:
     return errs
 
 
-HOOK = "#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec python scripts/release.py check --staged\n"
-PUSH_HOOK = "#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec python scripts/release.py check-push\n"
+HOOK = '#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec "$(command -v python || command -v python3)" scripts/release.py check --staged\n'
+PUSH_HOOK = '#!/bin/sh\n# 由 scripts/release.py install-hook 安裝\nexec "$(command -v python || command -v python3)" scripts/release.py check-push\n'
 
 
 def install_hook(cwd: Path = ROOT) -> Path:
     hooks = Path(git("rev-parse", "--git-path", "hooks", cwd=cwd).stdout.strip())
-    hook = (cwd / hooks / "pre-commit") if not hooks.is_absolute() else hooks / "pre-commit"
-    if hook.exists() and hook.read_text(encoding="utf-8") != HOOK:
-        raise SystemExit(f"[release] {hook} 已有別的內容，不覆蓋；請手動合併")
-    hook.write_text(HOOK, encoding="utf-8", newline="\n")
-    hook.chmod(0o755)
-    ph = hook.with_name("pre-push")
-    if ph.exists() and ph.read_text(encoding="utf-8") != PUSH_HOOK:
-        raise SystemExit(f"[release] {ph} 已有別的內容，不覆蓋；請手動合併")
-    ph.write_text(PUSH_HOOK, encoding="utf-8", newline="\n")
-    ph.chmod(0o755)
-    return hook
+    want = {(hooks if hooks.is_absolute() else cwd / hooks) / name: body for name, body in (("pre-commit", HOOK), ("pre-push", PUSH_HOOK))}
+    for hook, body in want.items():  # 先看完兩個再寫。沒改過的舊版掛勾是我們自己裝的，直接換新
+        if hook.exists() and hook.read_text(encoding="utf-8") not in (body, body.replace('"$(command -v python || command -v python3)"', "python")):
+            raise SystemExit(f"[release] {hook} 已有別的內容，不覆蓋；請手動合併")
+    for hook, body in want.items():
+        hook.write_text(body, encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+    return next(iter(want))
 
 
 def self_check() -> None:
@@ -1193,7 +1190,15 @@ def self_check() -> None:
         (repo / "scripts/release.py").write_text(Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")
         g("add", "--", "scripts/release.py", *VERSIONED, MARKETPLACE)
         g("commit", "-q", "-m", "release", "--no-verify")
-        install_hook(repo)
+        hook = install_hook(repo)
+        hook.write_text(HOOK.replace('"$(command -v python || command -v python3)"', "python"), encoding="utf-8", newline="\n")
+        assert install_hook(repo).read_text(encoding="utf-8") == HOOK, "S7：自己裝過的舊掛勾要能換新"
+        hook.write_text(HOOK + "echo mine\n", encoding="utf-8", newline="\n")
+        try:
+            install_hook(repo)
+            raise AssertionError("S7：使用者改過的掛勾不能覆蓋")
+        except SystemExit:
+            hook.write_text(HOOK, encoding="utf-8", newline="\n")
         (repo / "skills/a.md").write_text("c", encoding="utf-8")
         g("add", "--", "skills/a.md")
         r = g("commit", "-q", "--only", "-m", "no bump", "--", "skills/a.md")
@@ -2112,11 +2117,14 @@ def fault_self_check() -> None:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] in ("-h", "--help"):
+    if not argv or "-h" in argv or "--help" in argv:  # `bump --help` 也只印說明，不動版號
         print(__doc__)
         return 0
     cmd = argv[0]
     if cmd == "--self-check":
+        before = (ROOT / ".claude-plugin/plugin.json").read_bytes()
+        os.environ.pop("SLE_RELEASE_DEFER", None)  # 呼叫端設了延後配版號，會讓「沒升版要擋」那條假失敗
+        assert main(["bump", "--help"]) == 0 and (ROOT / ".claude-plugin/plugin.json").read_bytes() == before, "bump --help 不得升版"
         import release_verify  # noqa: F401  讓 release_verify 用的那份 release 副本也進 _module_copies，fast_reads 才蓋得齊
         with fast_reads():
             self_check()

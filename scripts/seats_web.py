@@ -1,8 +1,9 @@
-"""seats.py 的網頁席部分：材料固定、派發、送達判定、收件、額度。手冊：skills/about/references/seats.md。
+"""seats.py 的網頁席部分：備材料、問網頁、收回覆。手冊：skills/about/references/seats.md。
 
 網頁席只有兩種資訊通道：ChatGPT 讀 GitHub 上的固定 SHA 加附件；Gemini 只看得到上傳的附件。
 所以材料＝每個讀取範圍倉庫「已推送的最近祖先 SHA」＋讀取範圍內從該 SHA 到工作樹的差異（附件）。
-不推送任何東西到 GitHub；讀取範圍外的內容不外送（設計 D2，change trust-lean-internals）。
+不推送任何東西到 GitHub；讀取範圍外的內容不外送。
+送出與讀回交給 web-consult 技能的 gpt_consult.py，這裡只決定問誰、沒拿到審查時問下一個誰。
 
 本檔只由 seats.py 呼叫；自檢在 seats.py --self-check 內呼叫 self_check_cases()。
 """
@@ -19,16 +20,15 @@ import stat
 import subprocess
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-WEB_SEAT = HERE / "web_seat.py"
-WEB_SEATS = ("gemini_web", "chatgpt")  # 順序即預設優先序：Gemini 網頁優先，額度用盡才換 GPT 網頁
-ADAPTER = {"gemini_web": HERE / "gemini_web_seat.py", "chatgpt": HERE / "chatgpt_seat.py"}
+from council_shared import WEB_SEATS  # 順序即優先序：Gemini 網頁先，GPT 網頁後
+
+SITE = {"gemini_web": "gemini", "chatgpt": "chatgpt"}  # web-consult 的站別名
 LABEL = {"gemini_web": "Gemini 網頁", "chatgpt": "GPT 網頁"}
-STAGE = {"review": "review", "drift": "drift_hunt", "muse": "muse"}
+SPARE_MODEL = "Hydrogen"  # Gemini 偏好的模式沒拿到審查時改用這個
+PATIENCE = 20 * 60  # 一格寫超過這麼久就同時問下一格。歷史上一成的回覆要 10 到 15 分鐘
 SLE_REPO = "sleepeeee/sle"
 # 兩家網頁席的附件總量上限（Gemini 與 GPT 都用上傳檔案，不貼進輸入框）。
 # shortcut: 1.5 MB 是估計值（約 40–50 萬 token），沒實測過更大的成功案例；遇到更大的成功實例再調高。
@@ -48,6 +48,7 @@ GEMINI_NOTE = "你沒辦法看 GitHub，只看得到我上傳的附件。沒附�
 ASK = {"review": "這次想請你幫忙審查，找會出錯或沒想清楚的地方。",
        "drift": "幫我找找哪些地方還在說舊的話、做舊的事，哪件事寫在好幾處、下次會有人漏改，順著實際用到的地方去追。",
        "muse": "這題想聽聽你的想法，多給幾個不同方向，也可以挑戰我們的假設。"}
+CLOSING = "照你自己的判斷就好。看完跟我說你實際讀了哪些、發現什麼問題（附檔名和行號），還有哪裡你沒把握或沒讀到。"
 
 
 # ---------- git ----------
@@ -96,24 +97,6 @@ def pinned_sha(root: str | Path, remote: str) -> tuple[str | None, str]:
         if rc == 0 and re.fullmatch(r"[0-9a-f]{40}", _txt(mb)):
             return _txt(mb), ""
     return None, f"找不到 HEAD 與 {remote} 遠端分支的共同祖先（還沒推送過？）"
-
-
-def sle_pin() -> tuple[str | None, str | None, str]:
-    """SLE 契約的 (SHA, 本機倉庫目錄或 None, 錯誤)。plugin 根是 sleepeeee/sle 的 checkout 就取已推送祖先，否則問遠端 main。"""
-    root = HERE.parent
-    rc, top = _git(root, "rev-parse", "--show-toplevel")
-    gh = github_remote(_txt(top)) if rc == 0 else None
-    if gh and gh[1].lower() == SLE_REPO:
-        sha, why = pinned_sha(_txt(top), gh[0])
-        if sha:
-            return sha, _txt(top), ""
-    try:
-        p = subprocess.run(["git", "ls-remote", f"https://github.com/{SLE_REPO}", "refs/heads/main"],
-                           capture_output=True, timeout=120)
-        sha = _txt(p.stdout).split()[0] if p.returncode == 0 and p.stdout.strip() else ""
-    except (OSError, subprocess.TimeoutExpired, IndexError):
-        sha = ""
-    return (sha, None, "") if re.fullmatch(r"[0-9a-f]{40}", sha) else (None, None, "查不到 SLE 契約倉庫的 SHA")
 
 
 # ---------- 材料 ----------
@@ -210,7 +193,8 @@ def whole_files(root: str, remote: str, sha: str, rel: list[str], skip: set[str]
                     rows[n] = (f[2], int(f[3]))
     room = min(room, WHOLE_BUDGET)
     parts, sources, omitted = [], [], []
-    for n in sorted(rows, key=lambda n: (n not in first, not n.lower().endswith(WHOLE_FIRST), rows[n][1], n)):
+    turn = lambda n: next((i for i, r in enumerate(rel) if n == r or n.startswith(r.rstrip("/") + "/")), len(rel))  # noqa: E731  裝不下時，先列的 --read 先收
+    for n in sorted(rows, key=lambda n: (n not in first and n not in named, turn(n), not n.lower().endswith(WHOLE_FIRST), rows[n][1], n)):
         oid, size = rows[n]
         if size > (room if n in first else min(room, WHOLE_CAP)):
             omitted.append(n)
@@ -439,81 +423,204 @@ def build_material(read: list[str], out: Path, include_untracked: bool, prompt: 
     return m
 
 
-# ---------- 判定 ----------
-
-def state_of(cwd: str, did: str) -> dict | None:
-    p = Path(cwd) / ".rsx" / "run" / "council" / "web" / f"{did}.json"
-    try:
-        s = json.loads(p.read_text(encoding="utf-8"))
-        return s if isinstance(s, dict) else {}
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        return {}
-
-
-def parse_out(text: str) -> dict:
-    for line in reversed(text.strip().splitlines()):
-        try:
-            d = json.loads(line)
-            if isinstance(d, dict):
-                return d
-        except ValueError:
-            continue
-    return {}
-
-
-def classify_dispatch(rc: int, out: dict, state: dict | None) -> str:
-    """sent／not_sent／error／unknown。只有確認沒送出才可換家；參數錯誤是工具錯誤，不是沒送出（設計 D3）。"""
-    oc = out.get("outcome")
-    if oc == "SENT":
-        return "sent"
-    from web_seat_core import delivery_possible
-    if delivery_possible(out) or delivery_possible(state or {}):
-        return "unknown"
-    if rc == 4:  # 參數或前置錯誤是工具錯誤；但狀態檔顯示可能已送出時，不當沒送出也不當單純錯誤
-        return "error"
-    if state is not None and state.get("send_state") == "not_sent" and state.get("send_uncertain") is False:
-        return "not_sent"
-    if rc == 3 and oc == "RETRY_LATER" and state is None:
-        return "not_sent"
-    return "unknown"
-
-
-def classify_collect(out: dict) -> str:
-    """done 只代表收到，待核的回覆另記 partial。"""
-    oc = out.get("outcome")
-    if oc in ("OK_PARTIAL", "NEED_EVIDENCE", "INCOMPLETE") or out.get("check_before_use"):
-        return "partial"
-    if oc == "COMPLETE":
-        return "partial" if any(out.get(k) for k in ("evidence_requests", "not_for_verdict", "truncated")) else "done"
-    if oc in ("PENDING", "ACK_PENDING", "RETRY_LATER", "UNAVAILABLE"):
-        return "retry"
-    if oc == "HUMAN_INPUT":
-        return "human"
-    return "check"
-
-
-def reply_text(out: dict) -> str:
-    for k in ("report", "reply_file"):
-        p = out.get(k)
-        if isinstance(p, str) and p:
-            try:
-                text = Path(p).read_bytes().decode("utf-8", errors="replace")
-                if text.strip():
-                    return text
-            except (OSError, ValueError):
-                continue
-    for k in ("report_markdown", "preliminary_report_markdown"):
-        if isinstance(out.get(k), str) and out[k].strip():
-            return out[k]
-    return ""
-
+# ---------- 判讀回覆 ----------
 
 # 只攔明確的缺件與截斷訊號，內容能否回答仍由主持者判斷。
 _TEXT_GAP = re.compile(r"\b(?:NEED_EVIDENCE|INCOMPLETE|missing evidence|missing attachments?|reply truncated)\b"
                        r"|(?:缺少?|未收到|未提供|未附上|看不到|讀不到|無法讀取|無法存取)(?:必要的?)?(?:證據|附件|材料|檔案)"
                        r"|(?:證據|材料|附件)(?:不足|缺失)|(?:回覆|文字|內容)(?:不完整|不全|被截斷|遭截斷)", re.I)
+REFUSAL = re.compile(r"我(?:只)?是(?:一?個)?(?:大型)?(?:語言模型|文字型)|我只能(?:產生|處理)文字|超出.{0,4}我的能力|幫不上忙|我(?:無法|沒辦法)(?:幫忙|協助)|I(?:'m| am) (?:just |only )?a (?:large )?language model|I (?:can't|cannot|am unable to) (?:help|assist)|^(?:抱歉，)?發生錯誤(?:[。！]|，請稍後再試。?)?$|^something went wrong\.?(?: \(\d+\))?$|(?:我|抱歉).{0,20}做不到這|我(?:無法|沒辦法)回答這", re.I)
+
+
+def refused(text: str, seat: str = "gemini_web") -> bool:
+    """Gemini 的模式額度用完時不明說，只回一句跟題目無關的拒答（2026-12-23 實測連 1+1 也拒）。這不是審查意見。GPT 沒有這種情況。"""
+    text = text.strip()
+    if seat != "gemini_web" or not 0 < len(text) <= 120 or re.search(r"PROCEED|CONDITIONAL|FAIL|PASS|Critical|Major|Minor|結論|通過|放行|沒問題|沒有問題|建議", text):
+        return False
+    # 罐頭句的說法一直換，認不完。很短、只用第一人稱講自己，沒提到問題、檔案、數字或缺材料，就不是審查。
+    about_self = (len(text) <= 60 and re.search(r"我|\bI\b", text) and not _TEXT_GAP.search(text)
+                  and not re.search(r"[0-9`/\\]|\w\.\w|問題|附件|檔|issue|應該?[刪改補先]|不用改|可以合併|可行|同意|錯誤|風險|漏掉|缺漏|需要|沒收到|看不到|完整|diff|沒毛病|problem", text, re.I))
+    return bool(REFUSAL.search(text[:60]) or about_self)
+
+
+# ---------- 送出與讀回：全部交給 web-consult ----------
+
+def consult_cli() -> Path | None:
+    """web-consult 的命令列程式。操作網頁、記對話、對帳與防重送都在它那裡，本檔不另存一份。"""
+    env = os.environ.get("SLE_WEB_CONSULT", "").strip()
+    spots = [Path(env)] if env else [Path.home() / root / "web-consult/scripts/gpt_consult.py"
+                                     for root in (".claude/skills", ".agents/skills", ".codex/skills", ".gemini/config/skills")]
+    return next((p for p in spots if p.is_file()), None)
+
+
+def consult(a, out: Path, *args: str, timeout: float) -> dict:
+    """呼叫一次，回它印的那行 JSON。每次的結果都留在 web.log，事後查得到。"""
+    cli = consult_cli()
+    if cli is None:
+        return {"status": "error", "usage_error": True, "error": "找不到 web-consult 技能"}
+    try:
+        p = subprocess.run([sys.executable, str(cli), *args], cwd=a.cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        lines = [x for x in p.stdout.splitlines() if x.startswith("{")]
+        # 參數不合（技能太舊）會在開網頁前就結束，沒有 JSON。這是工具錯，換家也一樣
+        res = json.loads(lines[-1]) if lines else {"status": "error", "error": p.stderr[-300:].strip(), **({"usage_error": True} if p.returncode == 2 else {})}
+    except (subprocess.TimeoutExpired, OSError, ValueError) as e:
+        res = {"status": "error", "error": f"{type(e).__name__}"}
+    brief = {k: v for k, v in res.items() if k not in ("reply_text", "prompt_block", "human_turns", "takeover")}
+    with (out / "web.log").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "do": args[0], "topic": args[args.index("--topic") + 1] if "--topic" in args else None, **brief}, ensure_ascii=False) + "\n")
+    return res
+
+
+def web_model(seat: str) -> dict:
+    """使用者在 ~/.sle/web-models.json 的偏好。專案內容不能替使用者改網頁模型。"""
+    try:
+        entry = json.loads((Path.home() / ".sle" / "web-models.json").read_text(encoding="utf-8-sig")).get(seat) or {}
+    except FileNotFoundError:
+        return {}
+    efforts = ("low", "medium", "high", *(["instant"] if seat == "chatgpt" else []))  # 網頁上的「即時」只有 GPT 有
+    if not isinstance(entry, dict) or entry.get("selection", "prefer") not in ("prefer", "require", "current") \
+            or (entry.get("selection") != "current" and (not entry.get("model") or entry.get("effort") not in efforts)):
+        raise ValueError(f"~/.sle/web-models.json 的 {seat} 看不懂")
+    return entry
+
+
+def ladder(seats: list[str], current=()) -> list[dict]:
+    """依序要試的每一格。嚴格指定（require）的席只用該模式，後面不再有別的格。"""
+    steps = []
+    for seat in seats:
+        pref = web_model(seat)
+        mode = pref.get("selection", "prefer" if pref else "current")
+        if mode == "prefer" and seat in current:
+            mode = "current"
+        first = {"seat": seat, "model": pref["model"], "effort": pref["effort"]} if mode != "current" else {"seat": seat, "model": None, "effort": None}
+        if mode == "require":
+            return [*steps, {**first, "must": True}]
+        steps.append(first)
+        if seat == "gemini_web":
+            steps.append({"seat": seat, "model": SPARE_MODEL, "effort": None})
+    return steps
+
+
+def question(a, seat: str, m: dict) -> str:
+    """口吻照使用者平常說話。工單式題目（派發編號、「依 context-file」）會被 Gemini 當成機器人而回罐頭拒答（2026-12-18 統計）。"""
+    if getattr(a, "web_check", None):
+        return CHECK_PROMPT
+    main, *more = m["repos"]
+    head = f"嗨，幫我看一下我們在 {main['repo']} 這次的改動（版本 {main['sha'][:7]}）。"
+    text = a.prompt_text
+    if a.kind == "drift":
+        text = "網頁席只核對可取得的材料。本機漂移清單未隨附，請標 incomplete-verification 並列未查範圍。\n" + text
+    text = redact(text.encode("utf-8")).decode("utf-8")
+    if m.get("redacted") or "已遮>" in text:
+        text = "附件裡 <帳號已遮>、<使用者資料夾> 這類字是我遮掉的私人資訊，不是原文寫錯。\n" + text
+    if seat == "gemini_web":
+        text = GEMINI_NOTE + "\n" + text
+    else:
+        head += f"GitHub 上要看的是 {main['sha']} 這個版本" + "".join(f"，還有 {r['repo']} 的 {r['sha']}" for r in more) + "。"
+    files = [f"（附件 {item['name']} 我上傳了，麻煩打開完整讀過。）" for item in m["attachments"]]
+    return "\n\n".join([head, ASK[a.kind], text, *files, CLOSING])
+
+
+CONFIRM = 3  # 分鐘。回頭再讀一格至少給這麼久：web-consult 要連看幾次才敢說對方不會再回
+DEAD = {"stalled": "已送達，但伺服器上只剩題目，不會有回覆", "gen_error": "對方回報生成失敗"}  # 確定不會有審查的讀取結果
+
+
+def look(a, out: Path, seat: str, topic: str, minutes: float) -> tuple[str, str]:
+    """回原對話讀一次。回 (結果, 回覆或原因)：ok 有審查／part 有審查但要先核對／none 確定沒有／unsent 這題根本沒送過／wait 還在寫／
+    locked 要登入才看得到／busy 網站叫我們慢一點／miss 這次沒讀到／broken web-consult 本身不能用。後五種都不等於沒有審查。"""
+    minutes = max(0, min(8, minutes))
+    res = consult(a, out, "read", "--topic", topic, "--wait-min", str(int(minutes)), timeout=max(1, minutes) * 60 + 240)
+    status, why = res.get("status"), str(res.get("error") or res.get("reason") or res.get("status"))[:120]
+    if status == "ok":
+        return ("part" if res.get("human_turns") else "ok"), res.get("reply_text") or ""
+    if status in DEAD:  # 卡死的只有使用者自己動手救得回來：程式代送「繼續」2026-12-24 試了 5 則，4 則罐頭拒答、1 則又卡死
+        url = res.get("conv_url") if status == "stalled" else None
+        return "none", DEAD[status] + (f"。想救回這則，請使用者自己在 {url} 打「繼續」" if url else "")
+    if status == "send_uncertain" and why != "sent_message_ambiguous":
+        return "none", "找不到這則題目的對話，多半沒送出"
+    if res.get("usage_error"):  # 主題沒記下，代表送出前就中斷。其他（找不到技能、紀錄檔壞了）是工具壞了，題目可能早就送出
+        return ("unsent", f"沒有送出紀錄（{why}）") if why.startswith("topic 未綁定") else ("broken", f"web-consult 不能用（{why}）")
+    if status == "handoff":
+        return "locked", "讀回時要求登入或真人驗證。請使用者在 ego-browser 處理"
+    if status == "pending":
+        return "wait", "還在寫"
+    return ("busy" if re.search(r"http_(?:429|5\d\d)", why) else "miss"), why
+
+
+def ask(a, out: Path, step: dict, topic: str, sent: bool, last: bool, m: dict, end: float, notes: list[str], now) -> tuple[str, str]:
+    """問一格。回 (結果, 回覆或原因)：ok 有審查／part 有審查但要先核對／none 確定沒有／unsent 上次記了要送卻沒送／open 送了但還沒讀到／login 要登入，沒送出／locked 送了但要登入才看得到／broken 送了但讀取工具壞了／deny 使用者不讓送這一格／stop 不能再試別格。"""
+    seat, site, name = step["seat"], SITE[step["seat"]], LABEL[step["seat"]]
+    if not sent:
+        body = out / f"{seat}.context.md"
+        body.write_text(question(a, seat, m), encoding="utf-8")
+        base = ["send", "--new", "--topic", topic, "--provider", site, "--no-fallback", "--message", str(body)]
+        files = ["--attach", *(item["path"] for item in m["attachments"])] if m["attachments"] else []
+        as_is = False  # 改用網頁目前的模式
+        while True:  # 每一次送出前都重查：選模式可能花好幾分鐘，使用者可能剛撤回同意
+            step = allowed(a, step)
+            if step is None:
+                return "deny", "外送同意已撤回、該席已停用，或偏好改成只用別的模式，不送"
+            if altered(m):
+                return "stop", "附件在派席後被改過，未送出"
+            pick = ["--web-model", step["model"], *(["--web-effort", step["effort"]] if step["effort"] else [])] if step["model"] and (step.get("must") or not as_is) else []
+            res = consult(a, out, *base, *pick, *files, timeout=720)
+            if res.get("draft_saved"):
+                notes.append(f"{name}：輸入框原本有草稿，已另存 {res['draft_saved']}（保留 7 天）")
+            if res.get("quota") and res.get("status") == "sent":
+                notes.append(f"{name}：帳號額度用完，這席{'沒看到用哪個模式' if res.get('effort') in (None, 'unknown') else '是「' + res['effort'] + '」模式回的'}（{res['quota']}）")
+            if res.get("usage_error"):
+                return "stop", f"web-consult 不接受這次呼叫，沒有送出：{res.get('error')}"
+            if not (pick and res.get("phase") == "before_send" and "web_model" in str(res.get("error"))):
+                break
+            if step.get("must"):
+                return "stop", f"指定的模式 {step['model']} 選不到，沒有送出"
+            notes.append(f"{name}：{step['model']} 模式選不到，改用網頁目前的模式。同一任務再派時可加 --web-current {seat}")
+            as_is = True
+        if res.get("status") == "handoff":
+            return "login", "需要登入或真人驗證，沒有送出。請使用者在 ego-browser 處理"
+        if res.get("status") != "sent" and res.get("phase") == "before_send":
+            return "none", f"確定沒送出（{res.get('error') or res.get('status')}）"
+    # 送出了，或說不準有沒有送出：都回原對話讀，由 web-consult 對帳
+    bad, began = 0, now()
+    while True:
+        got, text = look(a, out, seat, topic, (end - now()) / 60)
+        if got in ("ok", "part", "none", "unsent", "locked", "broken"):
+            return got, text
+        bad = 0 if got == "wait" else bad + 1
+        why = "還在寫" if got == "wait" else f"連續 {bad} 次讀不到（{text}）"
+        # 後面還有別的格：讀不到或寫太久就先去問，回頭再讀這一格。最後一格讀到期限為止
+        if now() >= end or not last and (bad >= (10 if got == "busy" else 3) or now() - began > PATIENCE):
+            return "open", why
+        time.sleep(60 if got == "busy" else 20 if bad else 3)
+
+
+def picked(a, seats: list[str]) -> list[str]:
+    """這次指令只要其中幾家時（收發驗收、--only），就只留那幾家。"""
+    only = [getattr(a, "web_check", None)] if getattr(a, "web_check", None) else getattr(a, "web_only", None)
+    return [s for s in seats if s in only] if only else seats
+
+
+def allowed(a, step: dict) -> dict | None:
+    """這一格現在還能不能送。回現行的送法，None＝不送。派席途中使用者可能撤回同意、停用該席，或把偏好改成只用某個模式。"""
+    import sle_policy
+    try:
+        seats = picked(a, web_order(sle_policy.resolve(a.cwd)["policy"])[0])
+        if step["seat"] not in seats:
+            return None
+        must = next((x for x in ladder(seats, getattr(a, "web_current", None) or []) if x.get("must")), None)
+    except (sle_policy.PolicyError, ValueError):
+        return None
+    if must and step["seat"] == must["seat"]:  # 只用某個模式：照現行的強度送，別的模式不送
+        return must if step["model"] == must["model"] else None
+    return step if not must or seats.index(step["seat"]) < seats.index(must["seat"]) else None  # 排在它前面的照問，後面的不問
+
+
+def altered(m: dict) -> bool:
+    """附件在派席後被改過或不見了。"""
+    try:
+        return any(hashlib.sha256(Path(x["path"]).read_bytes()).hexdigest() != x["sha256"] for x in m["attachments"])
+    except OSError:
+        return True
 
 
 # ---------- 派發 ----------
@@ -526,372 +633,13 @@ def web_order(pol: dict) -> tuple[list[str], str]:
     return seats, ("" if seats else "網頁席都被政策停用")
 
 
-def _run(cmd: list[str], env: dict, cwd: str, timeout: float) -> tuple[int, str]:
+def check_reply(out: Path, seat: str, status: dict) -> bool:
+    """只驗單席收發：回覆就是附件裡的隨機碼。不代表審查通過。"""
     try:
-        p = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=max(30, timeout))
-        return p.returncode, p.stdout
-    except subprocess.TimeoutExpired as e:
-        return 98, (e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
-    except OSError as e:
-        return 99, json.dumps({"outcome": "ERROR", "error": f"啟動失敗：{e}"})
-
-
-def dispatch_cmd(seat: str, a, did: str, m: dict, sle: tuple, token_env: dict) -> list[str]:
-    target = m["repos"][0]
-    # 網頁席看不到本機路徑：給不含「審查範圍」目錄清單的題目；Gemini 另把「只看附件」放在開頭
-    ctxp = Path(a.out_dir) / f"{seat}.context.md"
-    text = a.prompt_text
-    ask = CHECK_PROMPT if getattr(a, "web_check", None) else ASK[a.kind]
-    if a.kind == "drift":
-        text = "網頁席只核對可取得的材料。本機漂移清單未隨附，請標 incomplete-verification 並列未查範圍。\n" + text
-    text = redact(text.encode("utf-8")).decode("utf-8")
-    if m.get("redacted") or "已遮>" in text:
-        text = "附件裡 <帳號已遮>、<使用者資料夾> 這類字是我遮掉的私人資訊，不是原文寫錯。\n" + text
-    ctxp.write_text((GEMINI_NOTE + "\n" if seat == "gemini_web" else "") + text, encoding="utf-8")
-    ctx = str(ctxp)
-    cmd = [sys.executable, str(WEB_SEAT), seat, "dispatch", "--cwd", a.cwd, "--repo-dir", target["root"],
-           "--command", STAGE[a.kind], "--dispatch-id", did, "--target-repo", target["repo"], "--head-sha", target["sha"],
-           "--sle-repo", SLE_REPO, "--sle-sha", sle[0], "--mission", ask,
-           "--task", ask, "--stage", STAGE[a.kind], "--focus", ask,
-           "--change", f"seats-{Path(a.out_dir).name}", "--round", "1", "--context-file", ctx]
-    if seat in (getattr(a, "web_current", None) or []):
-        cmd.append("--web-current")
-    if sle[1]:
-        cmd += ["--sle-repo-dir", sle[1]]
-    for r in m["repos"][1:]:
-        cmd += ["--authorized-repo", f"{r['repo']}@{r['sha']}"]
-    if m["attachments"]:
-        cmd += ["--attach", *(item["path"] for item in m["attachments"])]
-    return cmd
-
-
-def new_id(kind: str) -> str:
-    return f"{STAGE[kind]}-{uuid.uuid4().hex[:12]}"
-
-
-def check_reply(cwd, out, seat, status):
-    """只驗單席收發。保留原件待核標記，不判審查通過。"""
-    import web_seat_core as core
-    if status != {seat: "partial"}:
+        code = (out / "receipt.txt").read_text(encoding="ascii")
+        return status.get(seat) in ("done", "partial") and bool(re.fullmatch(r"SLE-[0-9a-f]{32}", code)) and code in (out / f"{seat}.md").read_text(encoding="utf-8")
+    except (OSError, ValueError):
         return False
-    try:
-        meta = json.loads((out / f"{seat}.partial").read_text(encoding="utf-8"))
-        did = meta["dispatch_id"]
-        if not re.fullmatch(r"muse-[a-f0-9]{12}", did):
-            return False
-        state = state_of(cwd, did) or {}
-        final = state["final"]
-        original = final.get("extra") or final
-        code = (out / "receipt.txt").read_bytes()
-        reply = (out / f"{seat}.md").read_bytes()
-        digest = state["input_digests"][str((out / "receipt.txt").resolve())]
-        return (meta["outcome"] == final["outcome"] == "OK_PARTIAL" and meta["rc"] == 0
-                and (seat == "gemini_web" or meta["reason"] == final["reason"] == "trust_original_received")
-                and not state.get("collect_notes") and digest == hashlib.sha256(code).hexdigest()
-                and not any(meta.get(k) for k in ("notes", "truncated", "check_before_use", "not_for_verdict"))
-                and state["provider"] == seat and state["request"]["dispatch_id"] == did
-                and state["send_state"] == "sent" and state["send_uncertain"] is False
-                and not state.get("ack_pending") and not original.get("late")
-                and len(state.get("reply_hashes") or state.get("replies") or []) == 1
-                and core.replay_original(Path(cwd), state, original)
-                and hashlib.sha256(reply).hexdigest() == original["reply_sha256"]
-                and bool(re.fullmatch(rb"SLE-[0-9a-f]{32}", code))
-                and reply.strip().splitlines() in ([code], [code, b"receipt.txt"]))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
-
-
-def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.monotonic) -> dict:
-    """首派依序試網頁席，續接只讀既有回程或收件。"""
-    status: dict[str, str] = {}
-    seats, why = web_order(pol)
-    check = getattr(a, "web_check", None)
-    if check:
-        seats = [check] if check in seats else []
-        why = why or "指定驗收席未啟用"
-    if not seats:
-        notes.append(f"網頁席：不派（{why}）")
-    for s in ([check] if check else WEB_SEATS):
-        md, pend, fail, err, partial = (out / f"{s}.{x}" for x in ("md", "pending", "failed", "error", "partial"))
-        if partial.is_file():
-            notes.append(f"{LABEL[s]}：待核，見 {partial.name}")
-            return {**status, s: "partial"}
-        if md.is_file() and md.stat().st_size > 0:
-            return {**status, s: "done"}
-        if err.is_file():
-            return {**status, s: "error"}
-        if pend.is_file():
-            status[s] = "pending"
-            if s not in seats:
-                notes.append(f"{LABEL[s]}：政策未允許收件，保留原派發")
-                return status
-            try:
-                meta = json.loads(pend.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                meta = {}
-            did = meta.get("dispatch_id") if isinstance(meta, dict) else None
-            if not isinstance(did, str) or not re.fullmatch(r"[A-Za-z0-9._-]{8,64}", did) or meta.get("cwd", a.cwd) != a.cwd:
-                notes.append(f"{s}：{pend.name} 損壞或專案不符，請用 web_seat.py {s} status 回原派發位置核對，勿重派")
-                return status
-            status[s] = collect(s, a, did, out, end, notes, now)
-            if refused(out, s):  # 續接不重組材料，只清掉假回覆並請主持者重派
-                set_aside(out, s, "續接")
-                _mark(out, s, "failed", "已送達，但只回罐頭拒答，不算審查")
-                status[s] = "failed"
-                notes.append(f"{LABEL[s]}：只收到罐頭拒答，不算審查，多半是該模式額度用完。請換新的 --out 重派一次，會自動改用 {SPARE_MODEL} 或 GPT。")
-            return status
-        if fail.is_file():
-            seats = [x for x in seats if x != s]
-            status[s] = "failed"
-    if getattr(a, "resume", False) or not seats:
-        return status
-    if check:
-        # 獨立驗收不掃描工作樹，識別碼只進附件，禁止跨投。
-        sle = sle_pin()
-        if not sle[0] or not sle[1]:
-            notes.append("收發驗證須在已推送的 SLE 來源庫執行")
-            return {check: "error"}
-        receipt = out / "receipt.txt"
-        data = ("SLE-" + secrets.token_hex(16)).encode("ascii")
-        try:
-            with receipt.open("xb") as f:
-                f.write(data)
-        except OSError:
-            notes.append("無法建立驗收附件，保留原件並停止")
-            return {check: "error"}
-        m = {"repos": [{"root": sle[1], "repo": SLE_REPO, "sha": sle[0]}],
-             "attachments": [_attachment(receipt, data, SLE_REPO, [])],
-             "missing": [], "denied": [], "untracked_excluded": [], "error": ""}
-    else:
-        m = build_material(a.read, out, a.include_untracked, a.prompt_text)
-    if a.kind == "drift":
-        notes.append("網頁席未附本機漂移清單，僅作部分核對，請由可讀清單的本機席補查。")
-        m["local_inventory_included"] = False
-    tracked_empty = not m["attachments"]
-    no_diff = not any(item["name"].endswith(".diff.txt") for item in m["attachments"])
-    if not m["error"] and no_diff and m["untracked_excluded"] and (tracked_empty or not a.include_untracked):
-        m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
-    if not m["error"]:
-        if not check:
-            sle = sle_pin()
-        m["sle"] = {"repo": SLE_REPO, "sha": sle[0]}
-        if not sle[0]:
-            m["error"] = sle[2]
-    manifest = out / "web-material.json"
-    manifest.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
-    if m["error"]:
-        _mark(out, seats[0], "error", "工具前置失敗：" + m["error"])
-        notes.append(f"網頁席：不派（{m['error']}，見 {manifest.name}）")
-        return {seats[0]: "error"}
-    excluded = len(m["denied"]) + len(m["untracked_excluded"])
-    notes.append(f"網頁材料：附件 {len(m['attachments'])}，沒附上的原檔 {len(m.get('omitted', []))}，排除 {excluded}，缺件 {len(m['missing'])}，詳見 {manifest.name}")
-    size = sum(item["bytes"] for item in m["attachments"])
-    queue, turned_down, dids, tries = [(s, None) for s in seats], set(), {}, 0
-    while queue:
-        seat, model = queue.pop(0)
-        if size > BUDGET:  # 兩家都上傳同一批附件：太大就兩家都不派，不因大小換家
-            _mark(out, seat, "failed", f"附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB")
-            notes.append(f"{LABEL[seat]}：附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB，確認沒送出")
-            status[seat] = "failed"
-            continue
-        if seat == "gemini_web":
-            if tracked_empty:
-                import web_seat_core as core
-                try:
-                    strict = core.web_selection(core.web_model(seat)) == "require"
-                except (ValueError, OSError):
-                    strict = True
-                if strict:
-                    _mark(out, seat, "error", "嚴格指定或設定無法核實，缺附件不改派")
-                    return {**status, seat: "error"}
-                _mark(out, seat, "failed", "無可附材料，Gemini 看不到 GitHub")
-                notes.append("Gemini 網頁：無可附材料，確認沒送出，改 GPT 網頁")
-                status[seat] = "failed"
-                continue
-            notes.append("Gemini 網頁只能看附件，沒附上的檔列在 web-material.json 的 omitted")
-        elif any(r["root"] and r["repo"].lower() == "sleepeeee/sle_speace" for r in m["repos"]):
-            notes.append("GPT 網頁：私有倉庫 sle_speace 的固定 SHA 能否被讀取未驗證，覆蓋以附件為準")
-        did = new_id(a.kind)
-        dids[seat] = did
-        token = secrets.token_hex(16)  # 只放在這個子行程的環境，不寫檔（審查臂讀得到專案內的檔）
-        env = {**os.environ, "SLE_WEB_DISPATCH_TOKEN": token, "SLE_COUNCIL_TRACE": "1", "SLE_COUNCIL_NESTED": "1", "SLE_INTERNAL_CALL": "1"}
-        cmd = dispatch_cmd(seat, a, did, m, sle, env) + (["--web-model", model] if model else [])
-        try:
-            if json.loads(manifest.read_text(encoding="utf-8")) != m or any(
-                    hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest() != item["sha256"]
-                    for item in m["attachments"]):
-                raise ValueError("材料已變更")
-        except (OSError, ValueError):
-            _mark(out, seat, "error", "材料清單或附件核對失敗，未送出")
-            return {**status, seat: "error"}
-        (out / f"{seat}.pending").write_text(json.dumps({"dispatch_id": did, "cwd": a.cwd}), encoding="utf-8")
-        rc, text = _run(cmd, env, a.cwd, max(end - now(), 300))  # 送出途中被砍會變成送了收不回；adapter 單頁上限 240 s
-        try:  # 送達不明時回頭查派發當下的回報；寫不出來不影響送達判定
-            (out / f"{seat}.dispatch.log").write_text(f"rc={rc}\n{text[-4000:]}".replace(token, "***"), encoding="utf-8")
-        except OSError as e:
-            notes.append(f"{LABEL[seat]}：派發回報寫檔失敗（{e}），不影響判定")
-        res = parse_out(text)
-        state = state_of(a.cwd, did)
-        st = classify_dispatch(rc, res, state)
-        if state and state.get("model_deviation"):
-            notes.append(f"{LABEL[seat]}：選模偏離，核對原派遣 model_deviation；同任務若為一般偏好失效，下次可用 --web-current {seat}")
-        if st == "not_sent" and ((res.get("block_fallback") and not (model and "web_model_" in str(res.get("error") or res.get("reason") or ""))) or res.get("handoff_required")
-                                 or res.get("outcome") == "HUMAN_INPUT" or rc == 2
-                                 or ((state or {}).get("web_model_preferred") or {}).get("selection") == "require"):
-            _mark(out, seat, "error", "確認未送，禁止改派，核對原派遣與派席手冊")
-            notes.append(f"{LABEL[seat]}：確認未送，不換家。依派席手冊排錯，登入或真人驗證交使用者。")
-            return {**status, seat: "error"}
-        if st == "not_sent":
-            (out / f"{seat}.pending").unlink(missing_ok=True)
-            _mark(out, seat, "failed", f"確認沒送出：{res.get('outcome')} {res.get('reason') or res.get('error') or ''}")
-            notes.append(f"{LABEL[seat]}：確認沒送出，查原派遣與派席手冊，依本次路由處理")
-            status[seat] = "failed"
-            continue
-        if st == "error":
-            (out / f"{seat}.pending").unlink(missing_ok=True)
-            (out / f"{seat}.error").write_text(text[-1500:], encoding="utf-8")
-            notes.append(f"{LABEL[seat]}：工具錯誤，不換家（原文在 {seat}.error）；保留本次回程，用 web_seat.py {seat} status --cwd {a.cwd} 核對，勿整輪重派")
-            status[seat] = "error"
-            return status
-        if st == "unknown":
-            (out / f"{seat}.pending").write_text(json.dumps({"dispatch_id": did, "cwd": a.cwd}), encoding="utf-8")
-            notes.append(f"{LABEL[seat]}：送達不明，不改派；回原派發位置核對（dispatch_id={did}）")
-            notes.append(by_hand(seat, out, a.cwd, did))
-            status[seat] = "pending"
-            return status
-        status[seat] = collect(seat, a, did, out, end, notes, now)
-        if check or not refused(out, seat) or ((state or {}).get("web_model_preferred") or {}).get("selection") == "require":
-            return status
-        used = (state or {}).get("model") or model or "目前"
-        set_aside(out, seat, used)
-        tries += 1  # 備用模式帶附件偶爾也會拒答，重開新對話常就成功，所以最多給它兩次
-        again = tries < 3
-        notes.append(f"{LABEL[seat]}：{used} 模式只回罐頭拒答，不算審查。改用{'新對話的 ' + SPARE_MODEL + ' 模式' if again else ' GPT 網頁'}。")
-        if again:
-            queue.insert(0, (seat, SPARE_MODEL))
-        else:
-            _mark(out, seat, "failed", "已送達，但只回罐頭拒答，不算審查")
-            turned_down.add(seat)
-            status[seat] = "failed"
-    lost = [s for s in seats if s in dids and s not in turned_down and status.get(s) == "failed"]
-    if lost and m["attachments"] and not check:
-        notes.append(by_hand(lost[0], out, a.cwd, dids[lost[0]]))  # 沒有任何一席收到：像人一樣自己送一次
-    return status
-
-
-SPARE_MODEL = "Hydrogen"  # 偏好的 Gemini 模式額度用完時改用這個
-REFUSAL = re.compile(r"我(?:只)?是(?:一?個)?(?:大型)?(?:語言模型|文字型)|我只能(?:產生|處理)文字|超出.{0,4}我的能力|幫不上忙|我(?:無法|沒辦法)(?:幫忙|協助)|I(?:'m| am) (?:just |only )?a (?:large )?language model|I (?:can't|cannot|am unable to) (?:help|assist)|^(?:抱歉，)?發生錯誤(?:[。！]|，請稍後再試。?)?$|^something went wrong\.?(?: \(\d+\))?$|(?:我|抱歉).{0,20}做不到這|我(?:無法|沒辦法)回答這", re.I)
-
-
-def refused(out: Path, seat: str) -> bool:
-    """Gemini 的模式額度用完時不明說，只回一句跟題目無關的拒答（2026-12-23 實測連 1+1 也拒）。這不是審查意見。"""
-    try:
-        text = (out / f"{seat}.md").read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    if seat != "gemini_web" or not 0 < len(text) <= 120 or re.search(r"PROCEED|CONDITIONAL|FAIL|PASS|Critical|Major|Minor|結論|通過|放行|沒問題|沒有問題|建議", text):
-        return False
-    # 罐頭句的說法一直換，認不完。很短、只用第一人稱講自己，沒提到問題、檔案、數字或缺材料，就不是審查。
-    about_self = (len(text) <= 60 and re.search(r"我|\bI\b", text) and not _TEXT_GAP.search(text)
-                  and not re.search(r"[0-9`/\\]|\w\.\w|問題|附件|檔|issue|應該?[刪改補先]|不用改|可以合併|可行|同意|錯誤|風險|漏掉|缺漏|需要|沒收到|看不到|完整|diff|沒毛病|problem", text, re.I))
-    return bool(REFUSAL.search(text[:60]) or about_self)
-
-
-def set_aside(out: Path, seat: str, used: str) -> None:
-    """拒答原句留檔，但不佔該席的回程檔。"""
-    (out / f"{seat}.md").replace(out / f"{seat}.refused-{len(list(out.glob(seat + '.refused-*'))) + 1}-{re.sub(r'[^0-9A-Za-z一-鿿-]', '_', used)}.txt")
-    (out / f"{seat}.partial").unlink(missing_ok=True)
-
-
-def cool_wait(last: dict) -> float | None:
-    """冷卻還剩幾秒。沒給可用的時間就回 None。"""
-    try:
-        t = datetime.fromisoformat(str(last.get("retry_at")).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return max(0.0, t.timestamp() - time.time()) if t.tzinfo else None
-
-
-def by_hand(seat: str, out: Path, cwd: str, did: str) -> str:
-    """程式做不下去時，給接手的人對話網址、附件和存放位置，不必自己找。有沒有送出只看派發狀態檔，不明就先看原對話。"""
-    state = state_of(cwd, did) or {}
-    sent = "unknown" if state.get("send_uncertain") else {"sent": "yes", "not_sent": "no"}.get(state.get("send_state"), "unknown")
-    ask = state.get("request_file") or out / (seat + ".context.md")
-    url = state.get("conv_url")
-    look = (f"用 ego-browser 打開 {url}" if url else f"用 ego-browser 到 {LABEL[seat]}的最近對話找這一題") + f"（題目見 {ask}）"
-    save = f"核對題目和附件是這一題、回覆已寫完，再把全文存成 {out / (seat + '.md')}，首行寫「人工從瀏覽器抄回」、對話網址和模型"
-    if sent == "yes":
-        return f"{LABEL[seat]}接手：{look}，還在寫就等，寫完{save}。勿重送。"
-    send = f"開新對話，上傳 {out / 'web-material'} 裡的附件，貼上 {ask} 的內容送出，寫完{save}"
-    if sent == "no":
-        return f"{LABEL[seat]}接手：確定沒送出。{send}。登入或真人驗證交使用者。"
-    return f"{LABEL[seat]}接手：{look}。有這一題就等它寫完，{save}。生成中的題目可能要寫完才顯示，隔幾分鐘再看一次，確定沒有才{send}。"
-
-
-def collect(seat: str, a, did: str, out: Path, end: float, notes: list[str], now=time.monotonic) -> str:
-    """輪詢 collect 直到終態或期限。終態原文存 .md，待核提示存 .partial，未收到則保留 .pending。"""
-    env = {**os.environ, "SLE_COUNCIL_TRACE": "1"}
-    cmd = [sys.executable, str(WEB_SEAT), seat, "collect", "--cwd", a.cwd, "--dispatch-id", did, "--wait-min", "2"]
-    recovery = []
-    retry_reason = ""
-    kind = "retry"
-    while True:
-        rc, text = _run(cmd + recovery, env, a.cwd, end - now())
-        last = parse_out(text)
-        if seat == "chatgpt":
-            oc, why = last.get("outcome"), str(last.get("reason", ""))
-            if oc == "DUPLICATE" and why == "already_finalized" and not recovery and not retry_reason and now() < end:
-                recovery = ["--replay"]
-                continue
-            if oc == "UNAVAILABLE":
-                if retry_reason or now() >= end or not re.fullmatch(r"timeout|bridge_error:(http_(429|5\d\d|fetch_failed)|bridge_timeout)", why):
-                    break
-                retry_reason = why
-                recovery = ["--retry"]
-                continue
-            if oc == "PENDING" and why in ("cooldown", "cooldown_lock"):
-                # 每次讀取後固定冷卻 30 秒，429 才更久。期限內就等到時間再收，不因冷卻放棄。
-                left = cool_wait(last)
-                if left is None or now() + left + 1 >= end:
-                    break
-                time.sleep(max(left + 1, 5))  # 重試時間已過卻仍說冷卻時，不要每秒打一次
-                continue
-            # 重播待核時，保留原派發供下次續收。
-            if oc == "PENDING" and recovery == ["--replay"]:
-                break
-            recovery = []
-        kind = classify_collect(last)
-        if kind in ("done", "partial"):
-            body = reply_text(last)
-            gap = _TEXT_GAP.search(body)
-            if kind == "partial" or gap or not body.strip() or "\ufffd" in body or rc != 0:
-                kind = "partial"
-                reason = (gap.group() if gap else "缺回覆文字" if not body.strip() else
-                          "回覆文字解碼不全" if "\ufffd" in body else "請核對原對話")
-                info = {k: last[k] for k in ("outcome", "reason", "check_before_use", "notes", "evidence_requests",
-                                              "truncated", "not_for_verdict", "reply_file", "report") if k in last}
-                info.update(dispatch_id=did, rc=rc, check=reason)
-                (out / f"{seat}.partial").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
-                notes.append(f"{LABEL[seat]}：{reason}（{seat}.partial），勿重派")
-            if body:
-                (out / f"{seat}.md").write_bytes(body.encode("utf-8"))
-            (out / f"{seat}.pending").unlink(missing_ok=True)
-            return kind
-        if kind == "human":
-            notes.append(f"{LABEL[seat]}：需要登入或驗證，完成後同一個 --out 再跑一次就會續收")
-            break
-        if kind == "check" or now() >= end:
-            break
-        time.sleep(5)
-    if retry_reason:
-        last["retry_reason"] = retry_reason
-    (out / f"{seat}.log").write_text(json.dumps(last, ensure_ascii=False), encoding="utf-8")
-    if last.get("reason") in ("cooldown", "cooldown_lock"):
-        notes.append(f"{LABEL[seat]}：冷卻結束後以同一 --out 續收，時間見 {seat}.log 的 retry_at")
-    reason = last.get("reason") or last.get("outcome") or f"rc={rc}"
-    notes.append(by_hand(seat, out, a.cwd, did))
-    notes.append(f"{LABEL[seat]}：尚未收回（{reason}），先用同一 --out 再跑一次續收，還是收不回就核對原對話並人工接手，勿重派（dispatch_id={did}，細節 {seat}.log）")
-    return "pending"
 
 
 def _mark(out: Path, seat: str, ext: str, why: str) -> None:
@@ -899,55 +647,279 @@ def _mark(out: Path, seat: str, ext: str, why: str) -> None:
     (out / f"{seat}.{ext}").write_text(why, encoding="utf-8")
 
 
-# ---------- 額度 ----------
+def _keep(out: Path, seat: str, text: str, notes: list[str], check: str = "") -> str:
+    """收下回覆。要先核對的（check、看起來缺件、空白）另記 .partial，仍留原文。"""
+    gap = _TEXT_GAP.search(text)
+    why = check or (f"回覆提到「{gap.group()}」" if gap else "空白回覆" if not text.strip() else "")
+    if why:  # 先標再放正文：中斷在中間，續接只會重讀，不會把要核對的當成完成
+        (out / f"{seat}.partial").write_text(json.dumps({"check": why}, ensure_ascii=False), encoding="utf-8")
+    tmp = out / f"{seat}.md.tmp"
+    tmp.write_bytes(text.encode("utf-8"))
+    os.replace(tmp, out / f"{seat}.md")
+    (out / f"{seat}.pending").unlink(missing_ok=True)
+    if not why:
+        return "done"
+    notes.append(f"{LABEL[seat]}：{why}，採用前先核對")
+    return "partial"
+
+
+def by_hand(out: Path, seats: list[str]) -> list[str]:
+    """沒拿到審查時，給接手的人對話網址、附件和存放位置。seats＝現在還准另外送出的那幾家。沒有就只給舊對話，不教人另外送出。"""
+    urls = []
+    for line in (out / "web.log").read_text(encoding="utf-8").splitlines() if (out / "web.log").is_file() else []:
+        url = json.loads(line).get("conv_url")
+        if url and url not in urls:
+            urls.append(url)
+    seen = f"先看這些對話有沒有寫完的回覆：{'、'.join(urls)}。" if urls else ""
+    ways = [f"{LABEL[s]}貼 {out / (s + '.context.md')}，全文存成 {out / (s + '.md')}" for s in seats if (out / f"{s}.context.md").is_file()]
+    if not ways:
+        return [f"網頁席接手：用 ego-browser {seen}不要另外送出"] if urls else []
+    return [f"網頁席接手：用 ego-browser {seen}{'都沒有就' if urls else ''}開新對話，上傳 {out / 'web-material'} 裡的附件，貼上題目送出。"
+            f"{'。'.join(ways)}。首行寫「人工從瀏覽器抄回」、對話網址和模型。"]
+
+
+def legacy(a, out: Path, seat: str, meta: dict, notes: list[str]) -> str:
+    """0.9.95 以前派出的：狀態檔裡有對話網址，直接讀回。"""
+    did = str(meta["dispatch_id"])
+    if not re.fullmatch(r"[A-Za-z0-9._-]{8,64}", did) or meta.get("cwd", a.cwd) != a.cwd:
+        notes.append(f"{LABEL[seat]}：{seat}.pending 損壞或屬於別的專案，不讀。請回原派發位置核對，勿重派")
+        return "pending"
+    try:
+        url = json.loads((Path(a.cwd) / ".rsx/run/council/web" / f"{did}.json").read_text(encoding="utf-8")).get("conv_url")
+    except (OSError, ValueError):
+        url = None
+    if not url:
+        notes.append(f"{LABEL[seat]}：舊版派出的（{did}），找不到對話網址，請用 ego-browser 從最近對話核對")
+        return "pending"
+    res = consult(a, out, "read", "--conv", url, "--latest", "--wait-min", str(CONFIRM), timeout=420)
+    text = res.get("reply_text") or ""
+    if res.get("status") == "ok" and not refused(text, seat):
+        return _keep(out, seat, text, notes, "舊版派出的，讀到的是該對話最後一則")
+    if res.get("status") != "ok" and res.get("status") not in DEAD:  # 限流、要登入、讀不到：不等於對方沒回
+        notes.append(f"{LABEL[seat]}：舊版派出的，這次沒讀到（{res.get('error') or res.get('status')}），見 {url}")
+        return "pending"
+    _mark(out, seat, "failed", f"舊版派出的，沒有審查：{DEAD.get(res.get('status'), '罐頭拒答')}")
+    notes.append(f"{LABEL[seat]}：舊版派出的那則沒有回覆（{url}）。要補這一席請換新的 --out 重派")
+    return "failed"
+
+
+def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.monotonic) -> dict:
+    """首派照階梯一格一格問，拿到審查就停。續接接著上次那一格。"""
+    status: dict[str, str] = {}
+    seats, why = web_order(pol)
+    check = getattr(a, "web_check", None)
+    if seats:
+        seats = picked(a, seats)
+        why = "" if seats else "指定的網頁席未啟用"
+    if not seats:
+        notes.append(f"網頁席：不派（{why}）")
+    state, at = out / "web-state.json", None  # 進度的唯一正本。各席的 .pending／.failed／.error 都照它寫
+    for s in WEB_SEATS:
+        md, half = out / f"{s}.md", (out / f"{s}.partial").is_file()
+        if md.is_file() and (half or md.stat().st_size):
+            for x in WEB_SEATS if state.is_file() else ():  # 收下後、清掉別家的待收前中斷過
+                (out / f"{x}.pending").unlink(missing_ok=True)
+            return {s: "partial" if half else "done"}
+    if state.is_file():
+        try:
+            at = json.loads(state.read_text(encoding="utf-8"))
+            steps, _ = at["steps"], (at["id"], at["n"], at["sent"])
+            m = json.loads((out / "web-material.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError, TypeError):
+            notes.append("網頁席：web-state.json 看不懂，照 web.log 的對話網址核對")
+            return {s: "pending" for s in WEB_SEATS if (out / f"{s}.pending").is_file()}
+    else:
+        for s in WEB_SEATS:
+            for ext in ("failed", "error", "pending"):
+                if (out / f"{s}.{ext}").is_file():
+                    status[s] = ext
+            if status.get(s) == "pending" and seats:
+                try:
+                    return {**status, s: legacy(a, out, s, json.loads((out / f"{s}.pending").read_text(encoding="utf-8")), notes)}
+                except (OSError, ValueError, KeyError, TypeError):
+                    notes.append(f"{s}：{s}.pending 看不懂，照 web.log 的對話網址核對")
+                    return status
+        if getattr(a, "resume", False) or not seats:
+            return status
+        m, bad = _material(a, out, seats, check, notes)
+        if bad:
+            return bad
+        try:
+            steps = ladder(seats, getattr(a, "web_current", None) or [])
+        except ValueError as e:
+            _mark(out, seats[0], "error", str(e))
+            notes.append(f"網頁席：不派（{e}）")
+            return {seats[0]: "error"}
+        if check:
+            steps = steps[:1]
+        if not m["attachments"]:  # Gemini 看不到 GitHub，沒附件就沒東西可看
+            steps = [x for x in steps if x["seat"] != "gemini_web"]
+            notes.append("Gemini 網頁：沒有可附材料，不派")
+        if not steps:
+            _mark(out, seats[0], "error", "沒有可附材料，Gemini 看不到東西，也沒有別家可問")
+            return {seats[0]: "error"}
+        at = {"id": secrets.token_hex(4), "n": 0, "sent": False}
+    n, sent, halt = at["n"], at["sent"], at.get("halt")  # halt：工具錯或指定的模式選不到的那一家
+    left: list[int] = list(at.get("left") or [])  # 送了但還沒讀到的格：不等於沒有審查，之後還要回去讀
+    told: dict[str, list[str]] = dict(at.get("told") or {})  # 每一家問過的格各是什麼結果
+    locked: set[int] = set()  # 要登入才看得到的格：每讀一次就多開一頁給使用者，所以這次只回頭讀一次
+    again = at.get("again", True) and not any(x.get("must") for x in steps)  # 能不能教人另外開新對話送出。被擋過一次就記著，續接也不改口
+    topic = lambda i: f"sle-{out.name}-{at['id']}-{i}"  # noqa: E731  帶隨機碼：別的專案可能用同名的回程目錄
+    label = lambda i: f"{LABEL[steps[i]['seat']]}{'（' + steps[i]['model'] + '）' if steps[i]['model'] else ''}"  # noqa: E731
+
+    def save(asking: str | None = None) -> None:
+        """記下進度：先整份換掉正本（中斷也不會剩半截），再照它重寫各席的狀態檔。
+        正在問的和還有格沒讀到的那幾家是 .pending，問完又確定沒有的才是 .failed。"""
+        tmp = out / "web-state.json.tmp"
+        tmp.write_text(json.dumps({"id": at["id"], "n": n, "sent": sent, "left": left, "told": told, "halt": halt, "again": again, "steps": steps}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, state)
+        wait = {asking, *(steps[i]["seat"] for i in left)}
+        for s in WEB_SEATS:
+            if s not in wait and s not in told:
+                continue
+            status[s] = "pending" if s in wait else "error" if s == halt else "failed"
+            for ext in {"pending", "failed", "error"} - {status[s]}:
+                (out / f"{s}.{ext}").unlink(missing_ok=True)
+            (out / f"{s}.{status[s]}").write_text("進度在 web-state.json" if s in wait else "\n".join(told[s]), encoding="utf-8")
+
+    def hand() -> list[str]:
+        """接手指示。印之前再查一次現在准不准：附件被改過就從此不再教人送。改成只用某個模式的那家也不列，人工接手管不到模式。"""
+        nonlocal again
+        if again and altered(m):
+            again = False
+            save(steps[n]["seat"] if n < len(steps) else None)
+        ok = [x["seat"] for x in steps if (cur := allowed(a, x)) and not cur.get("must")] if again else []
+        return by_hand(out, [s for s in WEB_SEATS if s in ok])
+
+    def take(i: int, got: str, text: str) -> bool:
+        """第 i 格真的有審查就收下。罐頭拒答另存，不算審查。"""
+        seat = steps[i]["seat"]
+        if got not in ("ok", "part"):
+            return False
+        if refused(text, seat):
+            (out / f"{seat}.refused-{i + 1}.txt").write_text(text, encoding="utf-8")
+            return False
+        status[seat] = _keep(out, seat, text, notes, "有人在同一個對話插話" if got == "part" else "")
+        told.pop(seat, None)
+        for x in WEB_SEATS:  # 已經有一席審查，不再等別家
+            if (out / f"{x}.pending").is_file():
+                (out / f"{x}.pending").unlink()
+                told.pop(x, None)
+                status.pop(x, None)
+                notes.append(f"{LABEL[x]}：還沒讀到審查。已有別席的審查，不再等。對話網址在 web.log")
+        left.clear()
+        save()
+        return True
+
+    def back() -> bool:
+        """回去讀之前沒讀到的格。確定沒有的才從清單拿掉。回 True＝這次到此為止。"""
+        for i in (x for x in list(left) if x not in locked):
+            got, text = look(a, out, steps[i]["seat"], topic(i), min(CONFIRM, (end - now()) / 60))
+            if take(i, got, text):
+                return True
+            if got == "broken":
+                save(steps[n]["seat"] if n < len(steps) else None)
+                notes.append(f"{label(i)}：題目送了，{text}。修好後用同一個 --out 再跑一次續收")
+                return True
+            if got == "locked":
+                locked.add(i)
+            if got in ("ok", "part", "none", "unsent"):
+                left.remove(i)
+                told.setdefault(steps[i]["seat"], []).append(f"{label(i)}：回頭再讀，{'只回罐頭拒答' if got in ('ok', 'part') else text}")
+        return False
+
+    save(steps[n]["seat"] if n < len(steps) else None)
+    if not seats or back():
+        return status
+    while n < len(steps):
+        seat = steps[n]["seat"]
+        if not sent and now() >= end:
+            save(seat)
+            notes.append(f"{label(n)}：期限到了還沒問，用同一個 --out 再跑一次會接著問")
+            return status
+        before, sent = sent, True
+        save(seat)  # 先記再送：中斷後續接只讀回，不會重送
+        got, text = ask(a, out, steps[n], topic(n), before, n + 1 == len(steps), m, end, notes, now)
+        if take(n, got, text):
+            return status
+        if got == "unsent" and before:  # 上次記完要送、還沒送就中斷。web-consult 說沒有紀錄，同一格重問不會重複
+            sent = False
+            continue
+        if got == "broken":
+            notes.append(f"{label(n)}：題目送了，{text}。修好後用同一個 --out 再跑一次續收")
+            return status
+        if got == "open" and now() >= end:
+            notes += [f"{label(n)}：期限到了，{text}。用同一個 --out 再跑一次續收。不續收就照下一行接手", *hand()]
+            return status
+        if got in ("ok", "part"):
+            text = "只回罐頭拒答，多半是這個模式額度用完"
+        if got in ("open", "locked"):
+            left.append(n)
+            text += "。先問別的，晚點再回來讀"
+        told.setdefault(seat, []).append(f"{label(n)}：{text}")
+        n, sent = n + 1, False
+        if got == "stop":
+            halt, n = seat, len(steps)
+        again = again and got not in ("stop", "deny")
+        while got in ("login", "locked") and n < len(steps) and steps[n]["seat"] == seat:
+            n += 1  # 同一站換模式也一樣要登入
+        notes.append(told[seat][-1] + (f"。改問 {label(n)}" if n < len(steps) else ""))
+    save()
+    while set(left) - locked and now() < end:
+        if back():
+            return status
+        save()
+        if set(left) - locked:
+            time.sleep(60)
+    if locked:
+        notes.append(f"{'、'.join(label(i) for i in left if i in locked)}：要登入或真人驗證才看得到回覆。請使用者在 ego-browser 處理，再用同一個 --out 跑一次")
+    if set(left) - locked:
+        notes.append(f"{'、'.join(label(i) for i in left if i not in locked)}：題目送了，還沒讀到回覆，不等於沒有。用同一個 --out 再跑一次會再讀")
+    if not check:
+        notes += hand()
+    return status
+
+
+def _material(a, out: Path, seats: list[str], check: str | None, notes: list[str]) -> tuple[dict, dict | None]:
+    """備妥附件與清單。回 (材料, None)，或 (材料, 不派的狀態)。"""
+    if check:  # 收發驗收不碰工作樹：隨機碼只放附件，題目裡沒有
+        receipt, data = out / "receipt.txt", ("SLE-" + secrets.token_hex(16)).encode("ascii")
+        receipt.write_bytes(data)
+        m = {"repos": [], "attachments": [_attachment(receipt, data, "", [])], "missing": [], "denied": [], "untracked_excluded": [], "error": ""}
+    else:
+        m = build_material(a.read, out, a.include_untracked, a.prompt_text)
+    if a.kind == "drift":
+        notes.append("網頁席未附本機漂移清單，僅作部分核對，請由可讀清單的本機席補查。")
+        m["local_inventory_included"] = False
+    no_diff = not any(item["name"].endswith(".diff.txt") for item in m["attachments"])
+    if not check and not m["error"] and no_diff and m["untracked_excluded"] and (not m["attachments"] or not a.include_untracked):
+        m["error"] = "無可附內容，請核對排除清單和 --include-untracked 設定"
+    size = sum(item["bytes"] for item in m["attachments"])
+    if not m["error"] and size > BUDGET:
+        m["error"] = f"附件 {size // 1000} KB 超過上限 {BUDGET // 1000} KB，請縮小 --read"
+    (out / "web-material.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+    if m["error"]:
+        _mark(out, seats[0], "error", m["error"])
+        notes.append(f"網頁席：不派（{m['error']}，見 web-material.json）")
+        return m, {seats[0]: "error"}
+    notes.append(f"網頁材料：附件 {len(m['attachments'])}，沒附上的原檔 {len(m.get('omitted', []))}，排除 {len(m['denied']) + len(m['untracked_excluded'])}，"
+                 f"缺件 {len(m['missing'])}，詳見 web-material.json")
+    return m, None
+
 
 def quota_web() -> dict:
-    """直接問 adapter probe（≥45 秒）；網頁額度預查不到的標未知，照可用。不送任何字。"""
-    res = {}
-    env = {**os.environ}
-    for seat in WEB_SEATS:
-        if not ADAPTER[seat].is_file():
-            res[seat] = "叫不到（缺 adapter）"
-            continue
-        rc, text = _run([sys.executable, str(ADAPTER[seat]), "probe"], env, str(HERE), 60)
-        d = parse_out(text)
-        if rc == 98:
-            res[seat] = "未知（探測逾時，照可用處理）"
-        elif d.get("ready"):
-            res[seat] = "可用" + ("（額度要送出後才知道）" if seat == "chatgpt" else "")
-        elif "quota" in str(d.get("reason", "")):
-            res[seat] = "額度用盡"
-        elif d.get("reason") in ("login_required", "human_verification"):
-            res[seat] = "需登入或驗證"
-        else:
-            res[seat] = f"叫不到（{d.get('reason') or d.get('error') or rc}）"
-    return res
+    """網頁額度要送出後才知道，這裡只說有沒有啟用，不開網頁。"""
+    import sle_policy
+    try:
+        on, why = web_order(sle_policy.resolve(os.getcwd())["policy"])
+    except sle_policy.PolicyError as e:
+        on, why = [], f"政策讀不到：{e}"
+    if consult_cli() is None:
+        on, why = [], "找不到 web-consult 技能"
+    return {s: "已啟用（額度要送出後才知道）" if s in on else f"不會派（{why or '政策停用'}）" for s in WEB_SEATS}
 
 
 # ---------- 自檢 ----------
-
-_FAKE = r'''
-import json, os, sys
-from pathlib import Path
-seat, action = sys.argv[1], sys.argv[2]
-args = sys.argv[3:]
-def opt(k):
-    return args[args.index(k) + 1] if k in args else None
-sc = json.loads(os.environ["FAKE_SCENARIO"])
-cwd = opt("--cwd")
-did = opt("--dispatch-id")
-Path(os.environ["FAKE_CALLS"]).open("a").write(f"{seat} {action} token={'SLE_WEB_DISPATCH_TOKEN' in os.environ} trace={os.environ.get('SLE_COUNCIL_TRACE')}\n")
-step = sc.get(seat, {}).get(next((k for k in ("--retry", "--replay") if k in args), action), {})
-if action == "dispatch" and step.get("state"):
-    d = Path(cwd) / ".rsx" / "run" / "council" / "web"; d.mkdir(parents=True, exist_ok=True)
-    (d / f"{did}.json").write_text(json.dumps(step["state"]))
-out = dict(step.get("out", {}))
-if out.get("report") == "@report":
-    p = Path(cwd) / "fake-report.md"; p.write_text("審查回覆本文", encoding="utf-8"); out["report"] = str(p)
-print(json.dumps(out))
-sys.exit(step.get("rc", 0))
-'''
-
 
 def self_check_cases(t) -> None:
     import argparse
@@ -955,28 +927,7 @@ def self_check_cases(t) -> None:
     from unittest.mock import patch
     t("拒絕清單命中敏感檔名", all(denied(x) for x in (".env", "a/.env.local", "x/secret.json", "k.pem", "a/settings.local.json", "f.bak-2", "my_token.txt"))
       and not denied("seats.py") and not denied("a/design.md"))
-    dc = classify_dispatch
-    t("SENT→sent", dc(0, {"outcome": "SENT"}, None) == "sent")
-    t("狀態檔 not_sent→確認沒送出", dc(3, {"outcome": "UNAVAILABLE"}, {"send_state": "not_sent", "send_uncertain": False}) == "not_sent")
-    t("RETRY_LATER 且無狀態檔→確認沒送出", dc(3, {"outcome": "RETRY_LATER"}, None) == "not_sent")
-    t("ENV_ERROR 缺原狀態不可推斷沒送出", dc(3, {"outcome": "ENV_ERROR"}, None) == "unknown")
-    t("未決意圖不得換家", dc(3, {"send_state": "intent"}, {"send_state": "not_sent", "send_uncertain": False}) == "unknown")
-    for k in ("sent", "after_send", "send_message_id", "conv_url"):
-        failed = {"send_state": "not_sent", "send_uncertain": False}
-        t("送達衝突 " + k, dc(3, {k: True}, failed) == dc(3, {}, {**failed, k: True}) == "unknown")
-    t("ENV_ERROR 但有狀態檔→不明", dc(3, {"outcome": "ENV_ERROR"}, {"send_state": "sending"}) == "unknown")
-    t("BUSY 不算沒送出", dc(3, {"outcome": "BUSY"}, None) == "unknown")
-    t("rc 4 且狀態檔寫 not_sent→仍是工具錯誤；狀態檔不明→待核對", dc(4, {"outcome": "ERROR"}, {"send_state": "not_sent", "send_uncertain": False}) == "error"
-      and dc(4, {"outcome": "ERROR"}, {"send_state": "uncertain", "send_uncertain": True}) == "unknown")
     t("拒絕清單：.npmrc、id_rsa、*.key、secrets/ 目錄", all(denied(x) for x in (".npmrc", "a/id_rsa", "x.key", "secrets/prod.yaml", "a/.ssh/config")))
-    t("參數錯誤（rc 4）是工具錯誤，不是沒送出", dc(4, {"outcome": "ERROR", "error": "參數錯誤：x"}, None) == "error")
-    t("rc 4 即使輸出像沒送出也不換家", dc(4, {"outcome": "ERROR", "send_state": "not_sent"}, None) == "error")
-    t("例外或讀不到→不明", dc(1, {}, None) == "unknown")
-    cc = classify_collect
-    t("OK_PARTIAL 帶 report→待核", cc({"outcome": "OK_PARTIAL", "report": "x"}) == "partial")
-    t("PENDING／ACK_PENDING→retry", cc({"outcome": "PENDING"}) == "retry" and cc({"outcome": "ACK_PENDING"}) == "retry")
-    t("HUMAN_INPUT→human", cc({"outcome": "HUMAN_INPUT"}) == "human")
-    t("INSPECT／RESULT_LOST→待核對", cc({"outcome": "INSPECT"}) == "check" and cc({"outcome": "RESULT_LOST"}) == "check")
     pol = {"consent": {"web_transfer": "allow"}, "council": {"seats": {"gemini_web": {"enabled": True}, "chatgpt": {"enabled": True}}}}
     t("路由：預設 Gemini 網頁優先、GPT 網頁次之", web_order(pol)[0] == ["gemini_web", "chatgpt"])
     t("未同意外送→不派網頁席", web_order({**pol, "consent": {"web_transfer": "unasked"}})[0] == [])
@@ -1172,7 +1123,7 @@ def self_check_cases(t) -> None:
             keep = "GET api/users/list app/home/page.tsx '../home/Component' section 10.2.3 token = 'WEB_TOKEN_ENV' /users/list '\\n@AGENTS.md' sle@0.9.88 react@18.2.0"
             t("材料：遮蔽不改壞一般程式碼與章節號", redact(keep.encode()).decode() == keep)
             leak = ["github_pat_" + "a1" * 12, "AIza" + "b2" * 18, "hf_" + "c3" * 12, "xoxb-1234567890-ab", "Bearer " + "d4" * 12, "password='hunter2222'",
-                    "/home/someone/x", "/c/Users/someone/x", "C:\\\\Users\\\\someone\\\\x", f"C--Users-{ME}-p", f"C%3A%5CUsers%5C{ME}%5Cx"]
+                    "/home/someone/x", "/c/Users/someone/x", "C:\\\\Users\\\\someone\\\\x", *([f"C--Users-{ME}-p", f"C%3A%5CUsers%5C{ME}%5Cx"] if PRIVATE[0][1] == "<帳號已遮>" else [])]  # ubuntu 這類通用帳號名不遮
             t("材料：遮掉常見金鑰與本機帳號", all(redact(x.encode()).decode() != x for x in leak) and not any("someone" in redact(x.encode()).decode() for x in leak))
             (d / "w" / "pub" / "pic.png").write_bytes(b"\x89PNG\0")
             wb = argparse.Namespace(read=[str(d / "w" / "pub")], include_untracked=True)
@@ -1193,211 +1144,351 @@ def self_check_cases(t) -> None:
         m5 = build_material([d], Path(d) / "o", True)
         t("材料：讀取範圍沒有 GitHub 倉庫→工具前置失敗", bool(m5["error"]))
 
-    # 派發流程：假 web_seat 逐情境驗送達判定與換家
+    # 派發流程：假的 web-consult 逐情境驗每一格怎麼走
+    t("模式偏好：先偏好、再備用、最後 GPT；嚴格指定就沒有下一格", _ladder_cases())
+    for name, ok in _consult_cases():
+        t("web-consult 呼叫：" + name, ok)
+    short = ["PROCEED，語言模型部分沒問題。", "語言模型產生的判斷未經獨立驗證，不能當正式研究結論。", "這段超出規格的能力範圍，應刪掉。", "沒有發現問題。", "我沒有發現問題。", "沒發現任何問題，可以合併。", "看起來可以，不用改。", "LGTM", "Pass.", "REJECT", "不可行。",
+             "NEED_EVIDENCE", "缺少附件，無法判定。", "我看不到附件，請重新上傳。", "審查回覆本文", "發生錯誤時沒有重試，應該補上。", "發生錯誤時迴圈不會停。", "現在的鎖做不到這點，兩個行程仍會同時寫入。", "`lock.py` 第 12 行做不到這件事。",
+             "The handler prints 'something went wrong' and swallows the error.", "我需要完整的程式碼才能判斷。", "我沒收到任何內容，請重新上傳。", "I need the full diff to review this.", "I see no problems.", "我看過了，沒毛病。", "這段在講語言模型。" + "正常審查內容。" * 40]
+    said_no = ["我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。", "這個要求已經超出我的能力範圍，我只能產生文字。", "我是語言模型，這件事恐怕幫不上忙。",
+               "我的程式設計裡沒有這樣的功能。", "I'm not programmed to do that.", "抱歉，發生錯誤。", "Something went wrong (1076)", "抱歉，我是 Gemini 3，目前做不到這件事。", "抱歉，我無法回答這個問題。"]
+    t("拒答：短的正常意見不誤判，換了說法的罐頭拒答也認得", not any(map(refused, short)) and all(map(refused, said_no)))
+
+    REPLY = "審查回覆本文，第 3 行有問題。"
+    SENT, OK = {"status": "sent", "started": True, "conv_url": "https://gemini.google.com/app/aaaaaaaa"}, {"status": "ok", "reply_text": REPLY}
+    DEAD = {"status": "stalled", "reason": "no_reply_on_server", "conv_url": "https://gemini.google.com/app/aaaaaaaa"}
+    NOT = {"status": "error", "phase": "before_send", "error": "quota_before_send"}
+    LOGIN = {"status": "handoff", "phase": "before_send", "error": "login"}
+    CANNED = {"status": "ok", "reply_text": "我只能產生文字，這件事幫不上忙。"}
+    both = {"consent": {"web_transfer": "allow"}, "council": {"seats": {"gemini_web": {"enabled": True}, "chatgpt": {"enabled": True}}}}
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
-        fake = d / "fake_web_seat.py"; fake.write_text(_FAKE, encoding="utf-8")
-        prompt = d / "prompt.md"; prompt.write_text("審查 x", encoding="utf-8")
-        real = (globals()["WEB_SEAT"], globals()["build_material"], globals()["sle_pin"], os.environ.get("FAKE_SCENARIO"), os.environ.get("FAKE_CALLS"))
-        globals()["WEB_SEAT"] = fake
-        att = d / "m.diff"; att.write_text("diff", encoding="utf-8")
-        mat = {"repos": [{"repo": "own/name", "root": str(d), "sha": "b" * 40}], "attachments": [_attachment(att, att.read_bytes(), "own/name", ["a.py"])], "missing": [],
-               "denied": [], "untracked_excluded": [], "deleted": [], "error": ""}
-        globals()["build_material"] = lambda *a, **k: mat
-        globals()["sle_pin"] = lambda: ("c" * 40, None, "")
-        SENT = {"out": {"outcome": "SENT"}}
-        DONE = {"out": {"outcome": "COMPLETE", "report": "@report"}}
-        NOTSENT = {"rc": 3, "out": {"outcome": "UNAVAILABLE"}, "state": {"send_state": "not_sent", "send_uncertain": False}}
+        att = d / "m.diff.txt"
+        att.write_bytes(b"diff")
+        mat = {"repos": [{"repo": "own/name", "root": str(d), "sha": "b" * 40}], "attachments": [_attachment(att, b"diff", "own/name", ["a.py"])],
+               "missing": [], "denied": [], "untracked_excluded": [], "omitted": [], "error": ""}
 
-        def scenario(name, sc, polx=None, mutate=None, resume=False, kind="review", check=None, include=False):
-            out = d / name; out.mkdir()
-            calls = d / f"{name}.calls"; calls.write_text("")
-            os.environ["FAKE_SCENARIO"] = json.dumps(sc); os.environ["FAKE_CALLS"] = str(calls)
-            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=include, prompt_full=prompt, prompt_text=prompt.read_text(encoding="utf-8"), out_dir=str(out), resume=resume, web_check=check)
-            if mutate:
-                mutate(out)
-            notes: list[str] = []
-            st = run_web(a, polx or pol, out, time.monotonic() + 60, notes, now=time.monotonic)
-            return st, out, calls.read_text(), notes
-        try:
-            with patch.dict(globals(), sle_pin=lambda: ("c" * 40, str(d), ""), build_material=None):
-                for seat in WEB_SEATS:
-                    st, out, calls, _ = scenario("only-" + seat, {seat: {"dispatch": NOTSENT}}, check=seat)
-                    t("隔離驗收不跨投 " + seat, st == {seat: "failed"} and calls.count("dispatch") == 1)
-                    code = (out / "receipt.txt").read_text(encoding="ascii")
-                    (out / f"{seat}.md").write_text(code, encoding="ascii")
-                    t("隨機碼只在附件且待核不通過", code not in (out / f"{seat}.context.md").read_text(encoding="utf-8")
-                      and not check_reply(d, out, seat, {seat: "partial"}))
-            for tag, detail in (("strict", {"block_fallback": True}), ("login", {"handoff_required": True})):
-                first = {**NOTSENT, "out": {**NOTSENT["out"], **detail}}
-                st, _, calls, _ = scenario(tag, {"gemini_web": {"dispatch": first}})
-                t("未送但禁止跨投 " + tag, st == {"gemini_web": "error"} and "chatgpt" not in calls)
-            t("矛盾證據不換家", dc(3, {"message_id": "x"}, NOTSENT["state"]) == "unknown")
-            st, out, calls, _ = scenario("a", {"gemini_web": {"dispatch": NOTSENT}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：Gemini 確認沒送出→改 GPT 並收回", st == {"gemini_web": "failed", "chatgpt": "done"} and (out / "chatgpt.md").read_text(encoding="utf-8") == "審查回覆本文" and (out / "gemini_web.failed").is_file())
-            record = json.loads((out / "web-material.json").read_text(encoding="utf-8"))
-            t("網頁：清單記錄倉庫、版本、附件與來源", record["repos"][0]["sha"] == "b" * 40
-              and record["sle"]["sha"] == "c" * 40 and record["attachments"][0]["sources"] == ["a.py"]
-              and record["attachments"][0]["sha256"] == hashlib.sha256(att.read_bytes()).hexdigest())
-            _, drift, _, notes = scenario("local-inventory", {"gemini_web": {"dispatch": SENT, "collect": DONE}}, kind="drift")
-            t("漂移網頁席標明本機清單未附", "incomplete-verification" in (drift / "gemini_web.context.md").read_text(encoding="utf-8")
-              and any("本機席補查" in note for note in notes) and not json.loads((drift / "web-material.json").read_text())["local_inventory_included"])
-            att.write_bytes(b"DIFF")
-            blocked, _, sent, _ = scenario("tamper", {})
-            t("網頁：同長度竄改也擋下，不派任一席", blocked == {"gemini_web": "error"} and not sent)
-            att.write_bytes(b"diff")
-            ctxs = list(out.glob("gemini_web.context.md"))
-            t("網頁：Gemini 收到的 prompt 開頭有「只看附件」說明", len(ctxs) == 1 and ctxs[0].read_text(encoding="utf-8").startswith(GEMINI_NOTE))
-            t("網頁：子行程帶權杖與 TRACE，且權杖沒落在回程目錄", "token=True" in calls and "trace=1" in calls and not any("SLE_WEB_DISPATCH_TOKEN" in p.read_text(errors="ignore") for p in out.rglob("*") if p.is_file()))
-            st, out, calls, _ = scenario("b", {"gemini_web": {"dispatch": {"rc": 4, "out": {"outcome": "ERROR", "error": "參數錯誤：--x"}}}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：參數錯誤→工具錯誤，不換家、不派 GPT", st == {"gemini_web": "error"} and "chatgpt" not in calls and (out / "gemini_web.error").is_file())
-            st, out, calls, _ = scenario("c", {"gemini_web": {"dispatch": SENT, "collect": {"rc": 3, "out": {"outcome": "INSPECT"}}}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：送出後收不到→待核對，不改派", st == {"gemini_web": "pending"} and "chatgpt dispatch" not in calls and (out / "gemini_web.pending").is_file())
-            no = {"out": {"outcome": "OK_PARTIAL", "report_markdown": "這個要求已經超出我的能力範圍，我只能產生文字。"}}
-            real_collect, turns = collect, iter([no["out"]["report_markdown"], "審查回覆本文", *[no["out"]["report_markdown"]] * 3, "審查回覆本文"])
+        def go(name, script, policy=both, resume=False, kind="review", check=None, prefs=None, material=mat, minutes=60, include=False, setup=None, later=None, out=None, only=None):
+            """script：依序回的結果。回 (狀態, 目錄, 每次呼叫的參數, 提示)。"""
+            out = out or d / name
+            out.mkdir(exist_ok=True)
+            if setup:
+                setup(out)
+            calls, notes, clock, todo = [], [], [0.0], list(script)
 
-            def scripted(seat, a_, did, o_, *rest):
-                (o_ / f"{seat}.pending").unlink(missing_ok=True)
-                (o_ / f"{seat}.md").write_text(next(turns), encoding="utf-8")
-                return "done"
-            globals()["collect"] = scripted
+            def fake(a_, out_, *args, timeout):
+                calls.append(args)
+                clock[0] += 60
+                res = todo.pop(0)
+                res = res() if callable(res) else res  # 可執行的：在這次呼叫當下順便改掉別的東西
+                with (out_ / "web.log").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({k: v for k, v in res.items() if k != "reply_text"}) + "\n")
+                return res
+            a = argparse.Namespace(kind=kind, cwd=str(d), read=[str(d)], include_untracked=include, prompt_text="審查 x", resume=resume, web_check=check, web_only=only)
+            pols = iter(later or [])
+            with patch.dict(globals(), consult=fake, build_material=lambda *x, **k: json.loads(json.dumps(material)), web_model=lambda s: (prefs or {}).get(s, {})), \
+                 patch("sle_policy.resolve", lambda cwd: {"policy": next(pols, policy)}), patch("time.sleep", lambda s: clock.__setitem__(0, clock[0] + s)):
+                st = run_web(a, policy, out, minutes * 60, notes, now=lambda: clock[0])
+            assert not todo, (name, "還有沒用到的結果", todo)
+            return st, out, calls, notes
+        does = lambda calls: [(c[0], c[c.index("--provider") + 1] if "--provider" in c else "", c[c.index("--web-model") + 1] if "--web-model" in c else "") for c in calls]  # noqa: E731
+
+        st, out, calls, _ = go("a", [SENT, OK])
+        t("一次就成：送一次、讀一次，留原文", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["send", "read"]
+          and (out / "gemini_web.md").read_text(encoding="utf-8") == REPLY and not list(out.glob("*.pending")))
+        ctx = (out / "gemini_web.context.md").read_text(encoding="utf-8")
+        t("題目：Gemini 寫明只看附件，不帶派發編號與工單字樣", GEMINI_NOTE in ctx and "m.diff.txt" in ctx and "dispatch" not in ctx and "b" * 40 not in ctx)
+        st, out, calls, notes = go("b", [SENT, DEAD, SENT, OK], prefs={"gemini_web": {"model": "Neon", "effort": "medium"}})
+        t("卡死就換備用模式重問", st == {"gemini_web": "done"} and does(calls) == [("send", "gemini", "Neon"), ("read", "", ""), ("send", "gemini", SPARE_MODEL), ("read", "", "")]
+          and any("只剩題目" in x and "app/aaaaaaaa 打「繼續」" in x for x in notes) and calls[0][3] != calls[2][3] and all("--no-fallback" in c for c in calls if c[0] == "send"))
+        st, out, calls, _ = go("c", [SENT, DEAD, SENT, CANNED, SENT, OK])
+        t("Gemini 兩格都不成就問 GPT", st == {"gemini_web": "failed", "chatgpt": "done"} and does(calls)[4][1] == "chatgpt" and list(out.glob("gemini_web.refused-*"))
+          and "b" * 40 in (out / "chatgpt.context.md").read_text(encoding="utf-8"))
+        st, out, calls, notes = go("d", [NOT, NOT, SENT, OK])
+        t("確定沒送出就直接問下一格，不去讀", st == {"gemini_web": "failed", "chatgpt": "done"} and [c[0] for c in calls] == ["send", "send", "send", "read"])
+        st, out, calls, notes = go("e", [LOGIN, SENT, OK])
+        t("要登入：提醒使用者，不在同一站再試，改問 GPT", st == {"gemini_web": "failed", "chatgpt": "done"} and does(calls)[1][1] == "chatgpt" and any("登入" in x and "使用者" in x for x in notes))
+        LOST = {"status": "error", "error": "TimeoutExpired"}
+        st, out, calls, _ = go("f", [LOST, OK])
+        t("說不準有沒有送出：先回原對話讀，讀得到就不重問", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["send", "read"])
+        USAGE = {"status": "error", "usage_error": True, "error": "topic 未綁定"}
+        st, out, calls, _ = go("g2", [USAGE])
+        t("呼叫方式錯是工具錯：不換家", st == {"gemini_web": "error"} and len(calls) == 1)
+        st, out, calls, _ = go("g3", [], minutes=0)
+        (out / "web-state.json").write_text((out / "web-state.json").read_text(encoding="utf-8").replace('"sent": false', '"sent": true'), encoding="utf-8")
+        st, _, calls, _ = go("g3", [USAGE, SENT, OK], resume=True, out=out)
+        t("記了要送卻沒真的送：續接時同一格重問，不跳過", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["read", "send", "read"] and calls[0][2] == calls[1][3])
+        st, out, calls, _ = go("g", [LOST, {"status": "send_uncertain"}, SENT, OK])
+        t("對帳後找不到這則才問下一格", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["send", "read", "send", "read"])
+        st, out, calls, _ = go("h", [SENT, {"status": "error", "error": "http_429"}, {"status": "pending"}, {"status": "error", "error": "http_500"}, OK])
+        t("讀取遇到暫時錯誤繼續讀，不重問", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["send"] + ["read"] * 4)
+        st, out, calls, _ = go("i", [SENT, *[{"status": "error", "error": "x"}] * 3, SENT, OK])
+        t("連續三次讀不到才問下一格", st == {"gemini_web": "done"} and [c[0] for c in calls].count("send") == 2)
+        BLIND = {"status": "error", "error": "未產生結果"}
+        st, out, calls, notes = go("i6", [SENT, *[BLIND] * 3, NOT, SENT, DEAD, OK])
+        t("讀不到的那格不算沒有審查：別格都不成就回頭再讀", st["gemini_web"] == "done" and calls[-1][2] == calls[0][3] and not list(out.glob("*.pending")) and not (out / "gemini_web.failed").exists())
+        st, out, calls, notes = go("i7", [SENT, *[BLIND] * 3, NOT, SENT, DEAD, *[BLIND] * 2], minutes=11)
+        t("到期限還讀不到：留待收，不寫成沒有審查", st["gemini_web"] == "pending" and (out / "gemini_web.pending").is_file() and not (out / "gemini_web.failed").exists() and any("不等於沒有" in x for x in notes))
+        st, _, calls, _ = go("i7", [OK], resume=True, out=out)
+        t("之後續接：讀回原對話就收下，不重送", st["gemini_web"] == "done" and [c[0] for c in calls] == ["read"])
+        t("回頭再讀給足判定卡死的時間", int(calls[0][calls[0].index("--wait-min") + 1]) >= 3)
+        both_pending = lambda o: sorted(p.name for p in o.glob("*.pending"))  # noqa: E731
+        st, out, calls, notes = go("i10", [SENT, *[BLIND] * 3, NOT, NOT, *[BLIND] * 2], minutes=9)
+        t("Gemini 還沒讀到、GPT 確定沒送出：只有 GPT 標沒有審查", st == {"gemini_web": "pending", "chatgpt": "failed"} and both_pending(out) == ["gemini_web.pending"])
+        st, _, calls, _ = go("i10", [DEAD], resume=True, out=out)
+        t("續接後確認真的沒有回覆：改標沒有審查，不會永遠待收", st["gemini_web"] == "failed" and not both_pending(out) and "只剩題目" in (out / "gemini_web.failed").read_text(encoding="utf-8"))
+        st, _, calls, _ = go("i10", [], resume=True, out=out)
+        t("確認沒有之後再續接：不再呼叫", st == {"gemini_web": "failed", "chatgpt": "failed"} and not calls)
+        st, out, calls, _ = go("i11", [SENT, *[BLIND] * 3, NOT, SENT, *[BLIND] * 4], minutes=11)
+        t("兩家都還沒讀到：兩家都留待收，不寫沒有審查", st == {"gemini_web": "pending", "chatgpt": "pending"} and len(both_pending(out)) == 2 and not list(out.glob("*.failed")))
+        st, _, calls, notes = go("i11", [BLIND, OK], resume=True, out=out)
+        t("續接讀到其中一家就收：另一家不算沒有審查，也不再等", st == {"chatgpt": "done"} and not both_pending(out) and not list(out.glob("*.failed")) and any("不再等" in x for x in notes))
+        st, out, calls, _ = go("i12", [SENT, *[BLIND] * 3, NOT, USAGE, *[BLIND] * 2], minutes=9)
+        t("後面那家是工具錯：前面沒讀到的還留著", st == {"gemini_web": "pending", "chatgpt": "error"} and both_pending(out) == ["gemini_web.pending"])
+        st, _, calls, _ = go("i12", [OK], resume=True, out=out)
+        t("工具錯之後續接：仍讀回前面那格，GPT 仍標工具錯", st == {"gemini_web": "done", "chatgpt": "error"} and [c[0] for c in calls] == ["read"])
+        st, out, calls, _ = go("i8", [SENT, {"status": "handoff"}, SENT, DEAD, OK])
+        t("送了才要求登入：跳過同一站，之後仍回來讀", st["gemini_web"] == "done" and does(calls)[2][1] == "chatgpt")
+        st, out, calls, notes = go("i13", [SENT, {"status": "handoff"}, NOT, {"status": "handoff"}])
+        t("一直要登入：只回頭讀一次就停，請使用者處理，留待收", st == {"gemini_web": "pending", "chatgpt": "failed"} and len(calls) == 4 and any("請使用者" in x and "--out" in x for x in notes))
+        GONE = {"status": "error", "usage_error": True, "error": "找不到 web-consult 技能"}
+        st, out, calls, _ = go("i14", [SENT, {"status": "pending"}], minutes=1)
+        st, _, calls, notes = go("i14", [GONE], resume=True, out=out)
+        t("續接時工具壞了：不當成沒送過，也不問別家", st == {"gemini_web": "pending"} and [c[0] for c in calls] == ["read"] and any("修好後" in x for x in notes))
+        st, _, calls, _ = go("i14", [OK], resume=True, out=out)
+        t("工具修好後續接：收得回原回覆", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["read"])
+        st, out, calls, _ = go("i15", [SENT, *[BLIND] * 3, NOT, SENT, DEAD, GONE])
+        t("回頭讀時工具壞了：留待收", st["gemini_web"] == "pending" and (out / "gemini_web.pending").is_file() and not (out / "gemini_web.failed").exists())
+        st, out, calls, _ = go("i9", [NOT, NOT, SENT, *[BLIND] * 12, OK])
+        t("最後一格讀不到：一直讀到期限", st["chatgpt"] == "done")
+        SLOW = {"status": "error", "error": "http_429"}
+        st, out, calls, _ = go("i2", [NOT, NOT, SENT, *[SLOW] * 12, OK])
+        t("網站限流：多等幾次再讀，不放棄", st["chatgpt"] == "done")
+        st, out, calls, _ = go("i16", [SENT, *[SLOW] * 6, OK])
+        t("後面還有別的格時也一樣：限流不急著換", st == {"gemini_web": "done"} and [c[0] for c in calls].count("send") == 1)
+        TWO = {"status": "send_uncertain", "error": "sent_message_ambiguous"}
+        st, out, calls, _ = go("i17", [LOST, TWO, TWO, TWO, SENT, OK])
+        t("對帳找到兩則一樣的：不當成沒送出，再讀幾次才問下一格", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["send", *["read"] * 3, "send", "read"])
+        st, out, calls, notes = go("quota", [{**NOT}, NOT, {**SENT, "quota": "額度 12/27 恢復", "effort": "instant"}, OK])
+        blind = go("quota2", [NOT, NOT, {**SENT, "quota": "額度 12/27 恢復", "effort": "unknown"}, OK])[3]
+        t("GPT 額度用完仍送出時，說明是哪個模式回的，沒看到就照實說", st["chatgpt"] == "done" and any("instant" in x and "12/27" in x for x in notes) and any("沒看到用哪個模式" in x for x in blind))
+        (d / "other").mkdir()
+        mine, theirs = (go("same", [SENT, OK], out=x / "same")[2][0][3] for x in (d, d / "other"))
+        t("別的專案用同名的回程目錄：主題名不同", mine != theirs and mine.startswith("sle-same-") and theirs.startswith("sle-same-"))
+        WAIT = {"status": "pending", "doing": "讀檔中"}
+        st, out, calls, notes = go("i3", [SENT, *[WAIT] * 20, SENT, OK])
+        t("寫超過 20 分鐘就問下一格，原對話留著", st == {"gemini_web": "done"} and [c[0] for c in calls].count("send") == 2 and any("還在寫" in x for x in notes))
+        st, out, calls, _ = go("i4", [NOT, NOT, SENT, *[WAIT] * 30, OK])
+        t("最後一格沒有下一家：一直等到寫完或期限", st["chatgpt"] == "done")
+        st, out, _, _ = go("i5", [SENT, {**OK, "human_turns": ["x"]}])
+        t("對話裡有人插話：標待核", st == {"gemini_web": "partial"} and (out / "gemini_web.md").is_file())
+        st, out, calls, notes = go("j", [SENT, {"status": "pending"}], minutes=1)
+        t("期限到還在寫：留待收、不問別家", st == {"gemini_web": "pending"} and (out / "gemini_web.pending").is_file() and any("續收" in x for x in notes) and any("接手" in x and "app/aaaaaaaa" in x for x in notes))
+        topic = calls[0][3]
+        st, _, calls, _ = go("j", [OK], resume=True, out=out)
+        t("續接：只讀原對話，不重送", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["read"] and calls[0][2] == topic)
+        st, _, calls, _ = go("j", [], resume=True, out=out)
+        t("已收件再續接：不再呼叫", st == {"gemini_web": "done"} and not calls)
+        st, out, calls, _ = go("k", [SENT, {"status": "pending"}], minutes=1)
+        st, _, calls, _ = go("k", [DEAD, SENT, OK], resume=True, out=out)
+        t("續接時才發現卡死：接著問下一格", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["read", "send", "read"])
+        st, out, calls, notes = go("l", [NOT, NOT, NOT])
+        t("每一格都不成：標沒有審查，給人工接手的位置", st == {"gemini_web": "failed", "chatgpt": "failed"} and any("接手" in x and "web-material" in x for x in notes))
+        st, out, _, notes = go("l2", [SENT, DEAD, SENT, DEAD, SENT, {"status": "gen_error"}])
+        t("人工接手附上問過的對話網址", any("接手" in x and "app/aaaaaaaa" in x for x in notes))
+        strict = {"gemini_web": {"model": "Neon", "effort": "medium", "selection": "require"}}
+        BADMODE = {"status": "selector_missing", "phase": "before_send", "error": "web_model_unverified:model_unavailable"}
+        st, out, calls, notes = go("m", [BADMODE], prefs=strict)
+        t("嚴格指定選不到：不送、不換家，也不教人手動送", st == {"gemini_web": "error"} and len(calls) == 1 and not any("開新對話" in x for x in notes))
+        st, out, calls, _ = go("n", [SENT, CANNED], prefs=strict)
+        t("嚴格指定時拒答也不換模式、不換家", st == {"gemini_web": "failed"} and [c[0] for c in calls] == ["send", "read"])
+        prefer = {"gemini_web": {"model": "Neon", "effort": "medium"}}
+        st, out, calls, _ = go("q5", [BADMODE], prefs=prefer, later=[both, *[{**both, "consent": {"web_transfer": "deny"}}] * 3])
+        t("選模式失敗時使用者撤回同意：不改用別的模式送出", len(calls) == 1 and st == {"gemini_web": "failed", "chatgpt": "failed"})
+        st, out, _, _ = go("q6", [], prefs=prefer, minutes=0)
+        st, _, calls, _ = go("q6", [BADMODE], resume=True, out=out, prefs={"gemini_web": {"model": "Neon", "effort": "high", "selection": "require"}})
+        t("續接前改成嚴格指定別的強度：照新強度送，選不到就停", st == {"gemini_web": "error"} and len(calls) == 1 and calls[0][calls[0].index("--web-effort") + 1] == "high")
+        st, out, calls, _ = go("w1", [SENT, *[{"status": "error", "error": "x"}] * 3, NOT, SENT, *[{"status": "error", "error": "x"}] * 4], minutes=11)
+        for f in out.glob("*.pending"):
+            f.unlink()  # 寫完正本、還沒寫各席狀態檔時中斷
+        (out / "chatgpt.failed").write_text("舊的", encoding="utf-8")
+        st, _, calls, _ = go("w1", [OK], resume=True, out=out)
+        t("狀態檔寫到一半中斷：照正本接續，不重送、不漏讀", st == {"gemini_web": "done"} and [c[0] for c in calls] == ["read"] and not list(out.glob("*.failed")))
+        _, _, _, notes = go("o2", [{**BADMODE, "draft_saved": "D.txt"}, SENT, OK], prefs={"gemini_web": {"model": "Old", "effort": "medium"}})
+        t("換模式重送前清掉的草稿：照樣說存在哪", any("D.txt" in x for x in notes))
+        st, out, calls, notes = go("o", [BADMODE, SENT, OK], prefs={"gemini_web": {"model": "Old", "effort": "medium"}})
+        t("一般偏好改名：同一格改用網頁目前的模式", st == {"gemini_web": "done"} and does(calls)[1] == ("send", "gemini", "") and any("選不到" in x for x in notes))
+        st, out, calls, _ = go("m2", [SENT, OK], prefs={"gemini_web": {"model": "Neon", "effort": "medium"}, "chatgpt": {"model": "G", "effort": "high", "selection": "require"}})
+        t("只嚴格指定 GPT：排在前面的 Gemini 照問", st == {"gemini_web": "done"} and does(calls)[0] == ("send", "gemini", "Neon"))
+        deny = {**both, "consent": {"web_transfer": "deny"}}
+        st, out, calls, _ = go("p", [], policy=deny)
+        t("未同意外送：完全不呼叫", st == {} and not calls)
+        st, out, calls, notes = go("q4", [SENT, DEAD], later=[both, deny, deny])
+        t("撤回同意後：只給舊對話網址，不教人另外送出", any("接手" in x and "app/aaaaaaaa" in x for x in notes) and not any("開新對話" in x for x in notes))
+        st, out, calls, _ = go("q", [NOT], later=[both, deny, deny])
+        t("派席途中撤回同意：後面都不送", st == {"gemini_web": "failed", "chatgpt": "failed"} and len(calls) == 1)
+        st, out, calls, _ = go("only", [SENT, OK], only=["chatgpt"], prefs={"gemini_web": {"model": "Neon", "effort": "medium", "selection": "require"}})
+        t("--only chatgpt：只問 GPT，不受 Gemini 的嚴格指定影響", st == {"chatgpt": "done"} and does(calls)[0][1] == "chatgpt")
+        off = {**both, "council": {"seats": {"gemini_web": {"enabled": False}}}}
+        st, out, calls, _ = go("q2", [NOT, SENT, OK], later=[both, off, off])
+        t("派席途中只停用 Gemini：跳過它，照樣問 GPT", st == {"gemini_web": "failed", "chatgpt": "done"} and does(calls)[1][1] == "chatgpt")
+        st, out, calls, _ = go("q3", [SENT, {"status": "pending"}], minutes=1, prefs={"gemini_web": {"model": "Neon", "effort": "medium"}})
+        st, _, calls, _ = go("q3", [DEAD], resume=True, out=out, prefs={"gemini_web": {"model": "Neon", "effort": "medium", "selection": "require"}})
+        t("續接前改成只用某個模式：不再往別的格送", st["gemini_web"] == "failed" and [c[0] for c in calls] == ["read"])
+        st, out, calls, _ = go("r", [SENT, OK], policy={**both, "council": {"seats": {"gemini_web": {"enabled": False}}}})
+        t("Gemini 停用：直接問 GPT", st == {"chatgpt": "done"} and does(calls)[0][1] == "chatgpt")
+        st, out, calls, _ = go("s", [SENT, OK], material={**mat, "attachments": []})
+        t("沒有附件：不派 Gemini，問 GPT", st == {"chatgpt": "done"})
+        st, out, calls, _ = go("u", [], material={**mat, "attachments": [], "untracked_excluded": ["own/name:n.txt"]})
+        t("只有被預設排除的新檔：不派並指向旗標", not calls and "--include-untracked" in (out / "gemini_web.error").read_text(encoding="utf-8"))
+        st, out, calls, _ = go("v", [SENT, OK], material={**mat, "untracked_excluded": ["own/name:p.png"], "attachments": [dict(mat["attachments"][0], name="x.files.txt")]}, include=True)
+        t("範圍裡有未追蹤圖片時照樣派出", st == {"gemini_web": "done"})
+        st, out, calls, _ = go("w", [], material={**mat, "attachments": [dict(mat["attachments"][0], bytes=BUDGET + 1)]})
+        t("附件超過上限：不派並說明", not calls and st == {"gemini_web": "error"} and "上限" in (out / "gemini_web.error").read_text(encoding="utf-8"))
+        st, out, calls, _ = go("x", [], material={**mat, "error": "查不到"})
+        t("材料前置失敗：不派", not calls and st == {"gemini_web": "error"})
+        att.write_bytes(b"DIFF")
+        st, out, calls, _ = go("y", [])
+        t("附件被改過：不送", not calls and st == {"gemini_web": "error"})
+        att.unlink()
+        st, out, calls, _ = go("y2", [])
+        t("附件不見了：不送，記工具錯", not calls and st == {"gemini_web": "error"})
+        att.write_bytes(b"diff")
+        st, out, _, notes = go("z", [SENT, {"status": "ok", "reply_text": "缺少證據，請提供 a.py"}])
+        st2, _, calls, _ = go("z", [], resume=True, out=out)
+        t("回覆提到缺件：標待核並留原文，續接仍待核", st == st2 == {"gemini_web": "partial"} and not calls and (out / "gemini_web.md").is_file())
+        _, out, _, notes = go("drift", [SENT, OK], kind="drift")
+        t("漂移席標明本機清單未附", "incomplete-verification" in (out / "gemini_web.context.md").read_text(encoding="utf-8") and any("本機席補查" in x for x in notes)
+          and not json.loads((out / "web-material.json").read_text(encoding="utf-8"))["local_inventory_included"])
+        for seat in WEB_SEATS:
+            code = {}
+            st, out, calls, _ = go("only-" + seat, [SENT, {"status": "ok", "reply_text": "SLE-假的"}], check=seat)
+            real = (out / "receipt.txt").read_text(encoding="ascii")
+            wrong = check_reply(out, seat, st)
+            (out / f"{seat}.md").write_text(real, encoding="utf-8")
+            t("收發驗收只問該席，識別碼不在題目裡，抄對才算過 " + seat, len(calls) == 2 and does(calls)[0][1] == SITE[seat]
+              and real not in (out / f"{seat}.context.md").read_text(encoding="utf-8") and not wrong and check_reply(out, seat, st))
+        # 舊版派出的
+        web = d / ".rsx/run/council/web"
+        web.mkdir(parents=True)
+        (web / "review-abc123abc123.json").write_text(json.dumps({"conv_url": "https://gemini.google.com/app/bbbbbbbb"}))
+        old = lambda did: lambda o: (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": did, "cwd": str(d)}))  # noqa: E731
+        st, out, calls, _ = go("old1", [OK], resume=True, setup=old("review-abc123abc123"))
+        t("舊版派出的：用對話網址讀回，標待核", st == {"gemini_web": "partial"} and calls[0][:3] == ("read", "--conv", "https://gemini.google.com/app/bbbbbbbb"))
+        st, out, calls, _ = go("old2", [], resume=True, setup=old("review-none00000000"))
+        t("舊版派出的沒有網址：留待核", st == {"gemini_web": "pending"} and not calls)
+        st, out, calls, _ = go("old3", [DEAD], resume=True, setup=old("review-abc123abc123"))
+        t("舊版派出的已卡死：標沒有審查", st == {"gemini_web": "failed"})
+        for n, bad in enumerate(({"status": "error", "error": "http_429"}, {"status": "handoff"}, {"status": "send_uncertain"}, {"status": "pending"})):
+            st, out, calls, _ = go(f"old4-{n}", [bad], resume=True, setup=old("review-abc123abc123"))
+            t(f"舊版派出的這次讀不到（{bad['status']}）：留待核，不說對方沒回", st == {"gemini_web": "pending"} and (out / "gemini_web.pending").is_file())
+        st, out, calls, _ = go("old5", [CANNED], resume=True, setup=old("review-abc123abc123"))
+        t("舊版派出的只回罐頭拒答：不當審查收下", st == {"gemini_web": "failed"} and not (out / "gemini_web.md").exists())
+        for n, meta in enumerate(({"dispatch_id": "../../x", "cwd": str(d)}, {"dispatch_id": "review-abc123abc123", "cwd": str(d / "別的專案")})):
+            st, out, calls, _ = go(f"old6-{n}", [], resume=True, setup=lambda o: (o / "gemini_web.pending").write_text(json.dumps(meta)))
+            t(f"舊版派出的編號不對或屬於別的專案：不讀（{n}）", st == {"gemini_web": "pending"} and not calls)
+        # 停下之後續接，不能改口叫人另外送出
+        told_send = lambda notes: any("開新對話" in x for x in notes)  # noqa: E731
+
+        def spoil(res):
+            def run():
+                att.write_bytes(b"DIFF")
+                return res
+            return run
+        st, out, calls, n1 = go("h1", [SENT, spoil(DEAD)])
+        st, _, calls, n2 = go("h1", [], resume=True, out=out)
+        t("附件中途被改：不再送，續接也不教人另外送", not calls and not told_send(n1 + n2) and any("不要另外送出" in x for x in n2))
+        att.write_bytes(b"diff")
+        st, _, calls, n3 = go("h1", [], resume=True, out=out)
+        t("附件改回來也一樣：停過就不改口", not calls and not told_send(n3))
+        st, out, _, _ = go("h2", [], prefs=prefer, minutes=0)
+        other = {"gemini_web": {"model": "Carbon", "effort": "medium", "selection": "require"}}
+        for i in (1, 2):
+            st, _, calls, notes = go("h2", [], resume=True, out=out, prefs=other)
+            t(f"改成只用別的模式後續接：不送，也不教人另外送（第 {i} 次）", not calls and not told_send(notes))
+        st, out, _, n1 = go("h3", [NOT, NOT, NOT])
+        st, _, _, n2 = go("h3", [], resume=True, out=out, policy=off)
+        t("之後停用 Gemini：接手指示只剩 GPT", any("gemini_web.context.md" in x for x in n1) and any("chatgpt.context.md" in x and "gemini_web.context.md" not in x for x in n2))
+        att.write_bytes(b"DIFF")
+        t("都問完後附件才被改：續接不教人拿改過的附件去送", not told_send(go("h3", [], resume=True, out=out)[3]))
+        att.write_bytes(b"diff")
+        t("之後附件改回來：也不改口", not told_send(go("h3", [], resume=True, out=out)[3]))
+        st, out, _, _ = go("h4", [NOT, NOT, NOT], prefs=prefer)
+        n1 = go("h4", [], resume=True, out=out, prefs={"gemini_web": {**prefer["gemini_web"], "selection": "require"}})[3]
+        t("都問完後改成只用某個模式：不教人用別的模式另外送", not told_send(n1))
+        st, out, calls, _ = go("h5", [spoil(BADMODE)], prefs=prefer)
+        t("選模式失敗那段時間附件被改：不改用別的模式送出", len(calls) == 1 and st == {"gemini_web": "error"})
+        att.write_bytes(b"diff")
+        (d / "cut").mkdir()
+        with patch("os.replace", side_effect=OSError):
             try:
-                st, out, calls, notes = scenario("quota1", {"gemini_web": {"dispatch": SENT}, "chatgpt": {"dispatch": SENT}})
-                t("網頁：罐頭拒答不當審查，換模式重送一次", st == {"gemini_web": "done"} and calls.count("gemini_web dispatch") == 2 and "chatgpt" not in calls
-                  and (out / "gemini_web.md").read_text(encoding="utf-8") == "審查回覆本文" and any("罐頭拒答" in x for x in notes) and list(out.glob("gemini_web.refused-*")))
-                st, out, calls, notes = scenario("quota2", {"gemini_web": {"dispatch": SENT}, "chatgpt": {"dispatch": SENT}})
-                t("網頁：換模式後連兩次仍拒答才換 GPT", st == {"gemini_web": "failed", "chatgpt": "done"} and calls.count("gemini_web dispatch") == 3 and len(list(out.glob("gemini_web.refused-*"))) == 3
-                  and not (out / "gemini_web.md").exists() and not any("確定沒送出" in x for x in notes))
-            finally:
-                globals()["collect"] = real_collect
-            def mk_pending(o):
-                (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
-            (d / "talk").mkdir(); (d / "talk" / "gemini_web.md").write_text("這段在講語言模型。" + "正常審查內容。" * 40, encoding="utf-8")
-            t("網頁：長回覆提到語言模型不誤判成拒答", not refused(d / "talk", "gemini_web"))
-            short = ["PROCEED，語言模型部分沒問題。", "語言模型產生的判斷未經獨立驗證，不能當正式研究結論。", "這段超出規格的能力範圍，應刪掉。", "沒有發現問題。", "我沒有發現問題。", "沒發現任何問題，可以合併。", "看起來可以，不用改。", "No issues found.", "I found no issues.",
-                     "LGTM", "Pass.", "REJECT", "不可行。", "NEED_EVIDENCE", "缺少附件，無法判定。", "我看不到附件，請重新上傳。", "審查回覆本文",
-                     "發生錯誤時沒有重試，應該補上。", "發生錯誤時迴圈不會停。", "現在的鎖做不到這點，兩個行程仍會同時寫入。", "`lock.py` 第 12 行做不到這件事。",
-                     "The handler prints 'something went wrong' and swallows the error.", "我需要完整的程式碼才能判斷。", "我沒收到任何內容，請重新上傳。", "I need the full diff to review this.", "I see no problems.", "我看過了，沒毛病。"]
-            said_no = ["我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。", "這個要求已經超出我的能力範圍，我只能產生文字。", "我是語言模型，這件事恐怕幫不上忙。",
-                       "我的程式設計裡沒有這樣的功能。", "I'm not programmed to do that.", "抱歉，發生錯誤。", "Something went wrong (1076)", "抱歉，我是 Gemini 3，目前做不到這件事。", "抱歉，我無法回答這個問題。"]
+                _keep(d / "cut", "gemini_web", "缺少證據", [])
+            except OSError:
+                pass
+        t("收件寫到一半中斷：待核已先標好，正文還沒放", (d / "cut/gemini_web.partial").is_file() and not (d / "cut/gemini_web.md").exists())
+        st, out, calls, _ = go("s2", [], material={**mat, "attachments": []}, prefs=strict)
+        t("只准用 Gemini 又沒有附件：記工具錯，不會無聲消失", st == {"gemini_web": "error"} and (out / "gemini_web.error").is_file() and not calls)
+        st, out, calls, _ = go("gpt-short", [SENT, {"status": "ok", "reply_text": "我讀完了，改得很好。"}], only=["chatgpt"])
+        t("GPT 的短回覆不當成罐頭拒答", st == {"chatgpt": "done"})
+        st, out, calls, _ = go("k1", [SENT, {"status": "pending"}], minutes=1)
+        (out / "gemini_web.partial").write_text("{}", encoding="utf-8")
+        st, _, calls, _ = go("k1", [{"status": "ok", "reply_text": "缺少證據"}], resume=True, out=out)
+        t("收到一半中斷（只標了待核、正文還沒放）：重讀，仍標待核", st == {"gemini_web": "partial"} and [c[0] for c in calls] == ["read"])
+        (out / "chatgpt.pending").write_text("舊的", encoding="utf-8")
+        go("k1", [], resume=True, out=out)
+        t("收下後中斷，別家的待收沒清掉：續接時清掉", not list(out.glob("*.pending")))
+        st, out, calls, _ = go("late", [], resume=True)
+        t("原本沒派網頁的任務，續接不新增", st == {} and not calls)
 
-            def judge(x):
-                (d / "talk" / "gemini_web.md").write_text(x, encoding="utf-8")
-                return refused(d / "talk", "gemini_web")
-            t("網頁：短的正常意見不誤判，換了說法的罐頭拒答也認得", not any(map(judge, short)) and all(map(judge, said_no)))
-            canned = {"out": {"outcome": "OK_PARTIAL", "report_markdown": "我只是個語言模型，所以幫不上忙。"}}
-            st, out, calls, notes = scenario("late-refusal", {"gemini_web": {"collect": canned}}, None, mk_pending, resume=True)
-            again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
-            t("網頁：續接收到拒答也不當審查，再續接仍不算", st == again == {"gemini_web": "failed"} and not (out / "gemini_web.md").exists()
-              and list(out.glob("gemini_web.refused-*")) and any("重派" in x for x in notes))
-            excluded = dict(mat, attachments=[dict(_attachment(att, att.read_bytes(), "own/name", ["a.py"]), name="x.files.txt")], untracked_excluded=["own/name:p.png"])
-            globals()["build_material"] = lambda *a, **k: excluded
-            st, out, calls, _ = scenario("png", {"gemini_web": {"dispatch": SENT, "collect": DONE}}, include=True)
-            globals()["build_material"] = lambda *a, **k: mat
-            t("網頁：範圍裡有未追蹤圖片時照樣派出", st == {"gemini_web": "done"})
-            web = d / ".rsx/run/council/web"; web.mkdir(parents=True, exist_ok=True)
-            for sent, want in (("sent", "勿重送"), ("not_sent", "確定沒送出"), ("uncertain", "確定沒有才")):
-                (web / "review-hand00000001.json").write_text(json.dumps({"send_state": sent, "request_file": "R.md"}))
-                line = by_hand("gemini_web", d, str(d), "review-hand00000001")
-                t(f"網頁：接手說明依送達狀態 {sent}", want in line and (sent == "sent" or "R.md" in line))
-            st, out, calls, _ = scenario("d", {"gemini_web": {"dispatch": {"rc": 3, "out": {"outcome": "BUSY"}}}, "chatgpt": {"dispatch": SENT}})
-            t("網頁：BUSY→待核對，不改派", st == {"gemini_web": "pending"} and "chatgpt" not in calls)
-            st, out, calls, _ = scenario("e", {"gemini_web": {"dispatch": {"rc": 3, "out": {"outcome": "RETRY_LATER"}}}, "chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：冷卻（RETRY_LATER、無狀態檔）→確認沒送出，改 GPT", st.get("chatgpt") == "done")
-            st, out, calls, _ = scenario("f", {}, {**pol, "consent": {"web_transfer": "unasked"}})
-            t("網頁：未同意外送→完全不呼叫網頁席", st == {} and calls == "")
-            st, out, calls, _ = scenario("g", {"chatgpt": {"dispatch": SENT, "collect": DONE}}, {**pol, "council": {"seats": {"gemini_web": {"enabled": False}, "chatgpt": {"enabled": True}}}})
-            t("網頁：Gemini 被停用→直接 GPT", st == {"chatgpt": "done"} and "gemini_web" not in calls)
 
-            st, out, calls, _ = scenario("h", {"gemini_web": {"collect": DONE}}, None, mk_pending, resume=True)
-            t("網頁：續接遇 pending 只收件，不重派", st == {"gemini_web": "done"} and "dispatch" not in calls and "collect" in calls)
-            pending = json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)})
-            def mk_gpt(o):
-                (o / "chatgpt.pending").write_text(pending)
-            dup = {"out": {"outcome": "DUPLICATE", "reason": "already_finalized"}}
-            busy = {"rc": 3, "out": {"outcome": "UNAVAILABLE", "reason": "bridge_error:http_429"}}
-            cool = {"out": {"outcome": "PENDING", "reason": "cooldown"}}
-            locked = {"out": {"outcome": "PENDING", "reason": "cooldown_lock", "retry_at": "later"}}
-            missing = {"rc": 3, "out": {"outcome": "UNAVAILABLE", "reason": "bridge_target_turn_missing"}}
-            for name, steps, expected, count in (
-                ("replay", {"collect": dup, "--replay": DONE}, "done", 2),
-                ("retry", {"collect": dup, "--replay": busy, "--retry": DONE}, "done", 3),
-                ("still-busy", {"collect": busy, "--retry": busy}, "pending", 2),
-                ("replay-wait", {"collect": dup, "--replay": cool}, "pending", 2),
-                ("locked", {"collect": dup, "--replay": busy, "--retry": locked}, "pending", 3),
-                ("cool", {"collect": busy, "--retry": cool}, "pending", 2),
-                ("turn-missing", {"collect": missing}, "pending", 1),
-            ):
-                st, out, calls, notes = scenario(name, {"chatgpt": steps}, mutate=mk_gpt, resume=True)
-                t(f"網頁：GPT 續收 {name} 不重派", st == {"chatgpt": expected} and calls.count("collect") == count
-                  and "dispatch" not in calls and (out / "chatgpt.pending").exists() == (expected == "pending"))
-                if expected == "pending":
-                    if name == "locked":
-                        log = json.loads((out / "chatgpt.log").read_text(encoding="utf-8"))
-                        t("網頁：鎖競爭保留重試時間", log["reason"] == "cooldown_lock" and log["retry_at"] == "later")
-                    cause = "cooldown" if name == "replay-wait" else steps.get("--replay", steps["collect"])["out"]["reason"]
-                    t(f"網頁：{name} 保留失敗原因", cause in (out / "chatgpt.log").read_text(encoding="utf-8")
-                      and (out / "chatgpt.pending").read_text() == pending and not (out / "chatgpt.md").exists()
-                      and "核對原對話" in notes[-1])
-                else:
-                    again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
-                    t(f"網頁：{name} 原文已收，續接不再收件", again == st and (d / f"{name}.calls").read_text() == calls
-                      and (out / "chatgpt.md").read_text(encoding="utf-8") == "審查回覆本文")
-            soon = lambda s: datetime.fromtimestamp(time.time() + s, timezone.utc).isoformat()  # noqa: E731
-            for name, left, want, reads in (("waits", 0.2, "done", 3), ("too-long", 9999, "pending", 1)):
-                o = d / ("cool-" + name); o.mkdir()
-                seq = iter([{"outcome": "PENDING", "reason": "cooldown", "retry_at": soon(left)}] * 2 + [{"outcome": "COMPLETE", "report_markdown": "審查回覆本文"}])
-                hits, said = [], []
-                web = d / ".rsx/run/council/web"; web.mkdir(parents=True, exist_ok=True)
-                (web / "review-abc123abc123.json").write_text(json.dumps({"send_state": "sent", "conv_url": "https://chatgpt.com/c/x"}))
-                with patch(__name__ + "._run", lambda *a_, **k_: (hits.append(1), (0, json.dumps(next(seq), ensure_ascii=False)))[1]), patch("time.sleep", lambda s: None):
-                    got = collect("chatgpt", argparse.Namespace(cwd=str(d)), "review-abc123abc123", o, time.monotonic() + 60, said)
-                t(f"網頁：GPT 冷卻 {name}，期限內等到再收，超過才交接", got == want and len(hits) == reads and (want == "done" or any("接手" in x and "勿重送" in x for x in said)))
-            for name, policy in (("revoked", {"consent": {"web_transfer": "deny"}}),
-                                 ("disabled", {**pol, "council": {"seats": {"gemini_web": {"enabled": False}}}})):
-                st, out, calls, _ = scenario(name, {}, policy, mk_pending, True)
-                t(f"網頁：{name} 保留待收且不呼叫", not calls and st == {"gemini_web": "pending"})
-            st, out, calls, _ = scenario("blank", {"gemini_web": {"dispatch": SENT, "collect": {"out": {"outcome": "COMPLETE"}}}})
-            t("網頁：空白回覆待核不重派", st == {"gemini_web": "partial"} and (out / "gemini_web.partial").exists())
-            for name, reply in (
-                ("part", {"outcome": "OK_PARTIAL", "report": "@report"}),
-                ("check", {"outcome": "COMPLETE", "report": "@report", "check_before_use": "查原對話"}),
-                ("need", {"outcome": "NEED_EVIDENCE", "preliminary_report_markdown": "審查回覆本文", "evidence_requests": ["a.py"]}),
-                ("short", {"outcome": "INCOMPLETE", "report_markdown": "審查回覆本文"}),
-                ("missing", {"outcome": "COMPLETE", "report_markdown": "缺少證據，請提供 a.py"}),
-            ):
-                st, out, calls, _ = scenario(name, {"gemini_web": {"dispatch": SENT, "collect": {"out": reply}}})
-                again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
-                t(f"網頁：{name} 留原文，續接仍待核", st == again == {"gemini_web": "partial"}
-                  and (out / "gemini_web.md").read_text(encoding="utf-8") == reply.get("report_markdown", "審查回覆本文")
-                  and reply["outcome"] in (out / "gemini_web.partial").read_text(encoding="utf-8"))
-            with patch(__name__ + ".build_material") as build:
-                st, out, calls, _ = scenario("resume", {}, resume=True)
-                t("網頁：續接不準備材料、不送出", not st and not calls and not build.called)
-            mid = d / "mid.diff"; mid.write_text("x" * 400_000, encoding="utf-8")
-            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[_attachment(mid, mid.read_bytes(), "own/name", [])])
-            st, out, calls, _ = scenario("k", {"gemini_web": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：400 KB 附件照派 Gemini（上傳，不因大小換 GPT），派發回報有存檔",
-              st == {"gemini_web": "done"} and "chatgpt" not in calls and (out / "gemini_web.dispatch.log").is_file())
-            big = d / "big.diff"; big.write_text("x" * (BUDGET + 1), encoding="utf-8")
-            globals()["build_material"] = lambda *a, **k: dict(mat, attachments=[_attachment(big, big.read_bytes(), "own/name", [])])
-            st, out, calls, _ = scenario("l", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：附件超過總上限→兩家都不派、確認沒送出", calls == "" and set(st.values()) == {"failed"})
-            mat_empty = dict(mat, attachments=[])
-            globals()["build_material"] = lambda *a, **k: mat_empty
-            with patch("web_seat_core.web_model", return_value={"selection": "require"}):
-                st, _, calls, _ = scenario("strict-empty", {})
-                t("缺附件且嚴格指定不能改投", st == {"gemini_web": "error"} and not calls)
-            with patch("web_seat_core.web_model", return_value={}):
-                st, out, calls, _ = scenario("i", {"chatgpt": {"dispatch": SENT, "collect": DONE}})
-            t("網頁：附件為空→不派 Gemini，改 GPT", "gemini_web" not in calls and st.get("chatgpt") == "done")
-            globals()["build_material"] = lambda *a, **k: dict(mat_empty, untracked_excluded=["own/name:n.txt"])
-            st, out, calls, _ = scenario("j", {"chatgpt": {"dispatch": SENT}})
-            t("網頁：只有被預設排除的未追蹤檔→兩家都不派並指向旗標", calls == "" and "--include-untracked" in (out / "gemini_web.error").read_text(encoding="utf-8"))
-        finally:
-            (globals()["WEB_SEAT"], globals()["build_material"], globals()["sle_pin"]) = real[:3]
-            for k, v in (("FAKE_SCENARIO", real[3]), ("FAKE_CALLS", real[4])):
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+def _ladder_cases() -> bool:
+    from unittest.mock import patch
+    pref = {"gemini_web": {"model": "Neon", "effort": "medium"}, "chatgpt": {"model": "G", "effort": "high"}}
+    with patch.dict(globals(), web_model=lambda s: pref.get(s, {})):
+        usual = [(x["seat"], x["model"]) for x in ladder(list(WEB_SEATS))]
+        now_mode = [(x["seat"], x["model"]) for x in ladder(list(WEB_SEATS), ["gemini_web"])]
+    with patch.dict(globals(), web_model=lambda s: {**pref[s], "selection": "require"}):
+        strict = ladder(list(WEB_SEATS), ["gemini_web"])
+    with patch.dict(globals(), web_model=lambda s: {}):
+        plain = [(x["seat"], x["model"]) for x in ladder(list(WEB_SEATS))]
+    return (usual == [("gemini_web", "Neon"), ("gemini_web", SPARE_MODEL), ("chatgpt", "G")] and now_mode[0] == ("gemini_web", None)
+            and _bad_effort() and [(x["seat"], x["model"], x.get("must")) for x in strict] == [("gemini_web", "Neon", True)] and plain[0] == ("gemini_web", None) and plain[-1] == ("chatgpt", None))
+
+
+def _bad_effort() -> bool:
+    """instant 只有 GPT 有：Gemini 設了就當場說看不懂，不要送到一半才失敗。"""
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d, patch("pathlib.Path.home", lambda: Path(d)):
+        (Path(d) / ".sle").mkdir()
+        (Path(d) / ".sle/web-models.json").write_text(json.dumps({s: {"model": "M", "effort": "instant"} for s in WEB_SEATS}), encoding="utf-8")
+        try:
+            return web_model("chatgpt")["effort"] == "instant" and not web_model("gemini_web")
+        except ValueError as e:
+            return "gemini_web" in str(e)
+
+
+def _consult_cases():
+    """真的起一個假的命令列程式，驗輸出解析。"""
+    import argparse
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        cli = d / "gpt_consult.py"
+        a = argparse.Namespace(cwd=str(d))
+        body = {"good": "print('雜訊'); print('{\"status\": \"ok\", \"reply_text\": \"內容\", \"conv_url\": \"U\"}')", "usage": "import sys; sys.exit('usage: x') if 0 else (sys.stderr.write('unrecognized arguments'), sys.exit(2))",
+                "crash": "raise SystemExit(1)", "slow": "import time; time.sleep(30)"}
+        got = {}
+        with patch.dict(os.environ, {"SLE_WEB_CONSULT": str(cli)}):
+            for name, code in body.items():
+                cli.write_text("import sys; sys.stdout.reconfigure(encoding='utf-8')\n" + code, encoding="utf-8")
+                got[name] = consult(a, d, "read", "--topic", "T", timeout=2 if name == "slow" else 30)
+            cli.unlink()
+            got["gone"] = consult(a, d, "send", timeout=5)
+        log = (d / "web.log").read_text(encoding="utf-8")
+        yield "正常輸出照收，回覆本文不進紀錄", got["good"]["reply_text"] == "內容" and "內容" not in log and '"T"' in log
+        yield "參數不合＝工具錯", got["usage"].get("usage_error") is True
+        yield "程式中斷或逾時＝說不準", not any(k in got[x] for x in ("crash", "slow") for k in ("phase", "usage_error"))
+        yield "找不到技能＝工具錯", got["gone"].get("usage_error") is True

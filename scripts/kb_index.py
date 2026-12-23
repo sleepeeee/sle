@@ -1598,6 +1598,9 @@ def _self_check_unverified(td: Path, t) -> None:
         finally:
             subprocess.run = real_run
         t("非 git 專案 git 逾時照常建置", res == "built" and (pn / OUT["index"]).exists())
+        from unittest.mock import patch
+        with patch(__name__ + ".ensure", lambda *a, **k: "unverified"):
+            t("build 無法核實 gitignore 時結束碼 3", main(["build", "--root", str(pn)]) == 3)
 
 
 def main(argv=None) -> int:

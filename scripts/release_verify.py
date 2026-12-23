@@ -46,7 +46,7 @@ SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示；council-route 的證據來自 `python scripts/seats.py --live-arm --cwd C:/sle_speace`
 JUNK_TOP = (".claude", ".vscode", ".codex", ".agents", ".playwright-mcp", ".rsx")
 # 需要實呼才知道有沒有壞的變更（模型路由、council 派發與權限、宿主整合）；其餘本地驗證已足夠
-L3_RE = re.compile(r"^(scripts/sle_policy(?:\.py|_defaults\.json)$|agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|scripts/(web_seat[^/]*|chatgpt_seat|gemini_web_seat)\.py|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
+L3_RE = re.compile(r"^(scripts/sle_policy(?:\.py|_defaults\.json)$|agents/|scripts/gen_codex_agents\.py|scripts/council[^/]*\.(py|json)|scripts/seats[^/]*|prompts/|hooks/|skills/about/references/(council[^/]*|seats)\.md|hooks\.json|\.agents/plugins/marketplace\.json)")
 # 技能的長度契約（數字正本在 openspec specs 的 sle-research-run／sle-rigor／sle-research-goal）；全文＝反膨脹上限，前綴／段＝自動補回窗內的關鍵規則
 LENGTH_CONTRACTS: dict[str, dict] = {
     "research-run": {"full_max": 12500, "critical_prefix_heading": "審查與路線關閉", "critical_prefix_max": 8000},
@@ -810,8 +810,7 @@ def self_check() -> None:
         # V8 L3 只對模型路由／council／hook 類變更要求實呼
         assert l3_required(["skills/ship/SKILL.md", "scripts/council_arms.py"]) == ["scripts/council_arms.py"], "V8"
         assert l3_required([R.CODEX_MARKETPLACE]) == [R.CODEX_MARKETPLACE], "V8 Codex marketplace 必須要求實呼"
-        _web = ["scripts/web_seat.py", "scripts/web_seat_core.py", "scripts/chatgpt_seat.py", "scripts/gemini_web_seat.py"]
-        assert l3_required(_web) == _web, "V8 網頁席 adapter 改動不得靜默略過 L3"
+        assert l3_required(["scripts/seats_web.py"]) == ["scripts/seats_web.py"], "V8 網頁席改動不得靜默略過 L3"
         # 只改原生角色、Codex 角色產生器或拆出的 council 文件，也要實呼（審查 M-6：L1＋L2 看不到角色載入與工具權限）
         for _p in ("scripts/sle_policy.py", "scripts/sle_policy_defaults.json", "agents/falsifier.md", "scripts/gen_codex_agents.py"):
             assert l3_required([_p]) == [_p], ("V8 角色／產生器／council 拆檔必須要求實呼", _p)

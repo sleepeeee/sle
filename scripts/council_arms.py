@@ -104,6 +104,7 @@ COUNCIL_TRACE = os.environ.get("SLE_COUNCIL_TRACE", "1") != "0"
 
 
 GEMINI_PROMPT_LIMIT = _safe_env_int("SLE_GEMINI_PROMPT_LIMIT", 16000)
+_GEMINI_FAILED = {"ERROR", "CANCELED", "INTERRUPTED", "INVALID"}  # agy 官方列的失敗終止狀態。漏一個，帶著半截文字就會被當成審完
 
 
 # 模型只由 `--model`（main() 寫入）／TIERS 決定。舊環境變數 SLE_GEMINI_MODEL／SLE_CODEX_MODEL 已退役：
@@ -993,7 +994,7 @@ def _gemini_quota_wall(result: _ArmResult) -> bool:
             return True
         if not isinstance(payload, dict):
             continue
-        if event.get("event") == "result" and str(payload.get("status") or "").upper() in {"ERROR", "CANCELED"}:
+        if event.get("event") == "result" and str(payload.get("status") or "").upper() in _GEMINI_FAILED:
             if _QUOTA_WALL_RE.search(str(payload.get("error") or "")):
                 return True
     return False
@@ -1651,7 +1652,7 @@ def _run_gemini_workspace(
                 tool_info = payload.get("tool_info")
                 tool_error = tool_info.get("error") if isinstance(tool_info, dict) else None
                 step_state = str(payload.get("state") or "").upper()
-                if tool_error or step_state in {"ERROR", "CANCELED"}:
+                if tool_error or step_state in _GEMINI_FAILED:
                     # 中途某一次工具呼叫失敗 **只記錄、不判死**。會自己試錯的 agent 探路
                     # 失敗是常態：掃全 traces 得到 199 次工具錯誤，其中 read 檔不存在 30、
                     # 被自家 deny 規則擋 13、provider 5xx 自己重試撐過去 2… 都與
@@ -1704,7 +1705,7 @@ def _run_gemini_workspace(
                         result.read_denied = True
                         result.turn_failed_reason = f"Gemini denied tool actions: {', '.join(unreadable)}"[:500]
                 status = str(payload.get("status") or "").upper()
-                if status in {"ERROR", "CANCELED"}:
+                if status in _GEMINI_FAILED:
                     result.turn_failed = True
                     err = payload.get("error")
                     msg = err.get("message") if isinstance(err, dict) else err

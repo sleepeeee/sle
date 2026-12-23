@@ -2870,8 +2870,14 @@ def self_check() -> int:
 
         root = Path(td) / "relative-root"
         seed(root)
-        relative_root = os.path.relpath(root, Path.cwd())
-        cli_rc = main(["--fix-notes", relative_root])
+        here, beside = Path.cwd(), Path(td) / "beside"
+        beside.mkdir()
+        os.chdir(beside)  # 暫存區和目前目錄可能在不同磁碟，相對路徑要從旁邊算
+        try:
+            relative_root = os.path.relpath(root, beside)
+            cli_rc = main(["--fix-notes", relative_root])
+        finally:
+            os.chdir(here)
         expect("K17c CLI 相對路徑含 .. 正常結束", cli_rc == 0, f"root={relative_root!r}, rc={cli_rc}")
 
         # 不明歸屬的既存明細、未知區或別名列：不可追加，也不可只把未知區先搬走。

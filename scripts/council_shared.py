@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""派席（`seats.py`、`council_arms.py`、網頁席 adapter）共用的底層。
+r"""派席（`seats.py`、`council_arms.py`、`seats_web.py`）共用的底層。
 
 只放「兩個以上模組都要用」的頂層名字：退出碼常數、臂別環境變數與模型名、
 `_ArmUnavailable`、`_is_reparse_entry` 這類共用協作者。依賴單向：
@@ -22,19 +22,57 @@ from __future__ import annotations
 
 import contextlib
 import os
+import errno
 import stat
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
 # 席位登記表：有哪些席位的唯一正本。新增／換掉席位只改這裡，seats.py 與網頁席都讀它。
 # CLI_ARMS：seats.py 自己起子行程的臂。
-# WEB_SEATS：經各席位 adapter 派發與收回，不由 seats.py 直接起模型子行程；
-# 兩者寫同一套 log.<seat>.jsonl，下游一律當「席位」看待。
+# WEB_SEATS：由 seats_web.py 透過 web-consult 技能問網頁版。順序即優先序：先問 Gemini 網頁，沒拿到審查才問 GPT 網頁。
 CLI_ARMS = ("codex", "gemini", "claude")
-WEB_SEATS = ("chatgpt", "gemini_web")
+WEB_SEATS = ("gemini_web", "chatgpt")
 ALL_SEATS = CLI_ARMS + WEB_SEATS
+
+@contextmanager
+def file_lock(path: Path, env_error: type[Exception]) -> Iterator[bool]:
+    """A process lock whose ownership is released by the OS when a process exits."""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR)
+    got = False
+    try:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            got = True
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) not in (33,):
+                raise env_error(f"取鎖失敗（不是鎖衝突，可能是不支援鎖的檔案系統或權限）：{exc}")
+        if got:
+            try:
+                os.lseek(fd, 1, os.SEEK_SET)
+                os.write(fd, str(os.getpid()).encode().ljust(16))
+            except OSError:
+                pass
+        yield got
+    finally:
+        if got and sys.platform == "win32":
+            try:
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
 
 def _is_reparse_entry(path: Path) -> bool:
     try:
@@ -400,30 +438,17 @@ def _secure_directory(path: Path, *, read_control: bool = False,
             os.close(handle)
 
 
-def _path_overlaps(first: Path, second: Path) -> bool:
-    try:
-        common = os.path.commonpath([os.path.normcase(str(first)), os.path.normcase(str(second))])
-        return common in {os.path.normcase(str(first)), os.path.normcase(str(second))}
-    except ValueError:
-        return False
-
-
 # 守的是 `.rsx/run/<子目錄>`：這兩個子目錄放考題與暫存 prompt，席位讀到等於看答案。
 # 名字不帶 SNAPSHOT——它與本次已退役的複製快照機制無關，帶上會讓人以為是殭屍常數。
 _FORBIDDEN_RUN_SUBDIRS = frozenset({"council", "tmp"})
 
 
-def _check_scan_root(root: Path, snapshot_root: Path | None = None) -> Path:
+def _check_scan_root(root: Path) -> Path:
     """守門：這條根目錄的**結構**能不能給唯讀席位用（UNC／磁碟根／連結點／非目錄）。三臂與
     `--merge-log`、`--live-arm` 都經 `_checked_cwd_arg` 走這裡驗 cwd；宣告的 SCAN_ROOTS 由 `_run_gemini` 驗。
     2026-11-02 起不再擋敏感目錄名（`.claude`、`.ssh`…）與家目錄：user 決定席位直接讀、不做隱私隔離
     （agy 對清單外的讀取無人可答覆，會整輪作廢，白名單反而是 exit 3 的根因）。只留
-    `.rsx/run/council|tmp`——那裡是各席的考題與 verdict，讀到會破壞審查獨立性。
-    `snapshot_root` 是複製快照時代留下的參數，**目前沒有任何生產路徑會給它**（複製快照的機制已整個
-    拔除，席位一律就地讀真實目錄）：五個呼叫端只有 self-check 第 96 例順手傳了 `Path.cwd()`，
-    而那條在更前面就因 UNC 被擋掉，所以下方的重疊檢查（`_path_overlaps`）**現況走不到、也沒有任何
-    測試蓋它**。拔不拔（連同這個未用參數）由第 3 步 drift-hunt 判，本輪不擅自縮簽名——
-    已登記 BACKLOG `SLE-137`。"""
+    `.rsx/run/council|tmp`——那裡是各席的考題與 verdict，讀到會破壞審查獨立性。"""
     if os.name == "nt" and _is_unsupported_windows_scan_root(root):
         raise _ArmUnavailable(f"council seat refuses an unsupported UNC/device root: {root}")
     if not root.is_absolute() or len(root.parts) < 2:
@@ -435,7 +460,6 @@ def _check_scan_root(root: Path, snapshot_root: Path | None = None) -> Path:
         raise _ArmUnavailable(f"council seat root is not a directory: {root}")
     try:
         resolved = root.resolve(strict=True)
-        snapshot = snapshot_root.resolve(strict=True) if snapshot_root is not None else None
     except OSError as exc:
         raise _ArmUnavailable(f"council seat path resolution failed: {exc}") from exc
     # `.rsx/run` 是 SLE 自己的執行期目錄，不能整包給席位讀；但「整包」不等於「全部子目錄」：
@@ -451,8 +475,6 @@ def _check_scan_root(root: Path, snapshot_root: Path | None = None) -> Path:
             break
         label = f".rsx/run/{inside[0]}" if inside else ".rsx/run"
         raise _ArmUnavailable(f"council seat refuses a root inside {label}: {root}")
-    if snapshot is not None and _path_overlaps(resolved, snapshot):
-        raise _ArmUnavailable(f"council seat root overlaps the arm temporary directory: {root}")
     return resolved
 
 
@@ -749,12 +771,3 @@ def _private_temp_subdirectory(name: str) -> Iterator[_SecureDirectory]:
                 directory_info.st_uid, directory_info.st_mode, expected_owner, directory.path,
             )
             yield directory
-
-
-def selfcheck_global_policy() -> str:
-    """自檢用：回一個「首次設定已確認」的全域政策檔路徑（網頁席位的機械閘門要求 setup.confirmed）。"""
-    import json, tempfile
-    fd, p = tempfile.mkstemp(suffix=".json", prefix="sle_selfcheck_policy_")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"setup": {"confirmed": True}, "consent": {"web_transfer": "allow", "paid_resources": "allow"}}, f)
-    return p

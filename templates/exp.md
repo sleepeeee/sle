@@ -95,6 +95,7 @@ primary_metric: ""            # 如 per-class-F1 / mAP；mode: confirmatory 時 
 baseline: false               # 本 EXP 是否為 baseline 組；新 metric 首個非-baseline 的 confirmatory 前 SHALL 有同 metric baseline:true+done 卡
 split_strategy: ""            # by-wafer | by-image | by-region | n/a（涉 train/test 切分不得填 n/a）
 split_reason: ""              # ≥10 字；為什麼這樣切（防同 wafer/樣本進 train 又進 test 的假高分）
+independent_unit: ""          # 處理施加在哪一層，獨立複製就在哪一層，如 wafer（n=3）。影像張數、seed 數不算 n
 vram_budget_gb: 10            # 依實際執行設備填（學校 RTX PRO 6000 96 GB／Colab GPU；本機 3080 只有 10 GB 且不跑實驗）；申報用欄位，不機械驗、跑前 nvidia-smi 量測
 data_source: ""               # synthetic | real（決定 data_version hash 策略）
 

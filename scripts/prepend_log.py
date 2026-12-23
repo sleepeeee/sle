@@ -139,7 +139,7 @@ def prepend(log_path: Path, new_content: str) -> None:
     entry = new_content.rstrip().replace("\r\n", "\n").replace("\r", "\n")
     entry_bytes = entry.encode("utf-8").replace(b"\n", newline)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(log_path, header + newline * 2 + entry_bytes + newline * 2 + body)
+    _atomic_write(log_path, header + newline * 2 + entry_bytes + (newline * 2 + body if body.strip() else newline))
 
 
 def _self_check() -> int:
@@ -152,7 +152,7 @@ def _self_check() -> int:
 
         # 新檔固定 LF，中文與多次插入的原始歷史均保留。
         prepend(log, "## 2026-06-29 test-1\n- 中文內容")
-        assert log.read_bytes() == header + "\n\n## 2026-06-29 test-1\n- 中文內容\n\n".encode("utf-8")
+        assert log.read_bytes() == header + "\n\n## 2026-06-29 test-1\n- 中文內容\n".encode("utf-8")
         for i in range(2, 6):
             before = log.read_bytes()
             prepend(log, f"## 2026-06-29 test-{i}\n- entry")
@@ -751,7 +751,7 @@ def _section_digests(*dirs) -> list:
             continue
         for p in sorted(d.glob("log*.md")):
             _, secs = _split_sections(_read_log_text(p))
-            out += [hashlib.sha256(s.encode("utf-8")).hexdigest() for s in secs]
+            out += [hashlib.sha256(s.rstrip("\r\n").encode("utf-8")).hexdigest() for s in secs]  # 段落間的空行不算內容
     return sorted(out)
 
 
@@ -762,8 +762,19 @@ def _read_log_text(path: Path) -> str:
         return f.read()
 
 
+def _glue(sections: list[str], tail: str = "") -> str:
+    """接起各段：段與段之間留一個空行，檔尾只留一個換行（git diff --check 會擋檔尾空行）。"""
+    out = ""
+    for s in [*sections, tail]:
+        if s:
+            nl = "\r\n" if "\r\n" in (out or s) else "\n"
+            out += (nl if out and not out.endswith(("\n\n", "\n\r\n")) else "") + s
+    body = out.rstrip("\r\n")
+    return body + ("\r\n" if out[len(body):].startswith("\r") else "\n") if body else out
+
+
 def _new_log_text(sections: list[str]) -> str:
-    body = "".join(sections)
+    body = _glue(sections)
     first_newline = body.find("\n")
     newline = "\r\n" if first_newline > 0 and body[first_newline - 1] == "\r" else "\n"
     return HEADER.rstrip("\n") + newline * 2 + body
@@ -1246,7 +1257,7 @@ def _split_one_oversized(notes: Path, path: Path) -> list:
         p = notes / f"{stem}-p{_next_part_index(notes, stem)}.md"
         _atomic_write(p, _new_log_text(batch).encode("utf-8"))
         actions.append(f"split {path.name} → {p.name}")
-    _atomic_write(path, (head + "".join(batches[0])).encode("utf-8"))
+    _atomic_write(path, (head + _glue(batches[0])).encode("utf-8"))
     return actions
 
 
@@ -1314,13 +1325,13 @@ def rotate_notes(notes, today=None) -> list:
             joined = "".join(body)
             # shortcut: 中途失敗後重跑可能留下重複段落；沒有搬遷交易記錄時，無法區分
             # 真正重複事件與上次已寫入的段落。保留全部，升級需可驗證的交易記錄。
-            _atomic_write(target, (head + "".join(secs) + joined).encode("utf-8"))
+            _atomic_write(target, (head + _glue(secs, joined)).encode("utf-8"))
         else:
             _atomic_write(target, _new_log_text(secs).encode("utf-8"))
         actions.append(f"prepend {len(secs)} 段 → log-{month}.md（新段在前）")
 
     for path, (head, keep, n_past) in pending.items():
-        _atomic_write(path, (head + "".join(keep)).encode("utf-8"))
+        _atomic_write(path, (head + _glue(keep) if keep else _glue([head])).encode("utf-8"))
         actions.append(f"rotate {path.name} → 月檔 {n_past} 段")
 
     # 僅切分已知活檔和受管月檔。未識別的歷史原件保持原位。
