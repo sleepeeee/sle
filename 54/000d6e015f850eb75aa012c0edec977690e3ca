@@ -1,0 +1,1 @@
+bypass=使用者 2026-12-23 同意：送審前漏做版本釘。第 2 輪審查時系統存下的差異檔 sha256 60ef2e68…9c69 與受審提交 7bf34e4 逐行相同，之後 8ebe275 只加 3 行自檢; base=ae4868f38de27fb99266c79c1b801b20d85b8068; source=refactor/shared-gemini-page; reviewed=8ebe2756b2201685ef3057ef3a8ccdc52486f5e0
