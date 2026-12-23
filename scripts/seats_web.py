@@ -244,6 +244,17 @@ def build_material(read: list[str], out: Path, include_untracked: bool, prompt: 
             continue
         by_root.setdefault(_txt(top), []).append(str(Path(r).resolve()))
     mat_dir = out / "web-material"
+    # 每棵工作樹先定一個不重複的附件名，差異檔和全文檔共用，對方才配得對。同一倉庫讀到兩棵樹才加資料夾名。
+    label: dict[str, str] = {}
+    owner = {r: gh_[1] for r in by_root if (gh_ := github_remote(r))}
+    for r, repo in owner.items():
+        name = repo.replace("/", "__")
+        if [x.lower() for x in owner.values()].count(repo.lower()) > 1:
+            name += "__" + re.sub(r"[^\w.-]", "_", redact(Path(r).name.encode()).decode())
+        n, base = 2, name
+        while name.lower() in {x.lower() for x in label.values()}:
+            name, n = f"{base}__v{n}", n + 1
+        label[r] = name
     for root, paths in by_root.items():
         gh = github_remote(root)
         if not gh:
@@ -398,10 +409,7 @@ def build_material(read: list[str], out: Path, include_untracked: bool, prompt: 
             chunks.append("（讀取範圍內已刪除的檔，只列檔名）\n" + "\n".join(deleted) + "\n")
         if chunks:
             mat_dir.mkdir(parents=True, exist_ok=True)
-            f = mat_dir / (gh[1].replace("/", "__") + ".diff.txt")  # Gemini 網頁收 .diff 上傳卻拒答，.txt 才讀
-            if any(Path(item["path"]) == f for item in m["attachments"]):
-                m["error"] = f"附件檔名重複：{f.name}"
-                return m
+            f = mat_dir / f"{label[root]}.diff.txt"  # Gemini 網頁收 .diff 上傳卻拒答，.txt 才讀
             raw = "".join(chunks).encode("utf-8")
             data = redact(raw)
             m["redacted"] |= data != raw
@@ -417,10 +425,7 @@ def build_material(read: list[str], out: Path, include_untracked: bool, prompt: 
             raw, data = data, redact(data)
             m["redacted"] |= data != raw
             mat_dir.mkdir(parents=True, exist_ok=True)
-            f = mat_dir / (gh[1].replace("/", "__") + ".files.txt")
-            if any(Path(item["path"]) == f for item in m["attachments"]):
-                m["error"] = f"附件檔名重複：{f.name}"
-                return m
+            f = mat_dir / f"{label[root]}.files.txt"
             f.write_bytes(data)
             m["attachments"].append(_attachment(f, data, gh[1], sources))
     repos = {r["repo"].lower() for r in m["repos"]}
@@ -775,7 +780,7 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
 
 
 SPARE_MODEL = "Hydrogen"  # 偏好的 Gemini 模式額度用完時改用這個
-REFUSAL = re.compile(r"我(?:只)?是(?:一?個)?(?:大型)?(?:語言模型|文字型)|我只能(?:產生|處理)文字|超出.{0,4}我的能力|幫不上忙|我(?:無法|沒辦法)(?:幫忙|協助)|I(?:'m| am) (?:just |only )?a (?:large )?language model|I (?:can't|cannot|am unable to) (?:help|assist)", re.I)
+REFUSAL = re.compile(r"我(?:只)?是(?:一?個)?(?:大型)?(?:語言模型|文字型)|我只能(?:產生|處理)文字|超出.{0,4}我的能力|幫不上忙|我(?:無法|沒辦法)(?:幫忙|協助)|I(?:'m| am) (?:just |only )?a (?:large )?language model|I (?:can't|cannot|am unable to) (?:help|assist)|^(?:抱歉，)?發生錯誤(?:[。！]|，請稍後再試。?)?$|^something went wrong\.?(?: \(\d+\))?$|(?:我|抱歉).{0,20}做不到這|我(?:無法|沒辦法)回答這", re.I)
 
 
 def refused(out: Path, seat: str) -> bool:
@@ -784,8 +789,12 @@ def refused(out: Path, seat: str) -> bool:
         text = (out / f"{seat}.md").read_text(encoding="utf-8").strip()
     except OSError:
         return False
-    return (seat == "gemini_web" and 0 < len(text) <= 120 and bool(REFUSAL.search(text[:60]))
-            and not re.search(r"PROCEED|CONDITIONAL|FAIL|PASS|Critical|Major|Minor|結論|通過|放行|沒問題|建議", text))
+    if seat != "gemini_web" or not 0 < len(text) <= 120 or re.search(r"PROCEED|CONDITIONAL|FAIL|PASS|Critical|Major|Minor|結論|通過|放行|沒問題|沒有問題|建議", text):
+        return False
+    # 罐頭句的說法一直換，認不完。很短、只用第一人稱講自己，沒提到問題、檔案、數字或缺材料，就不是審查。
+    about_self = (len(text) <= 60 and re.search(r"我|\bI\b", text) and not _TEXT_GAP.search(text)
+                  and not re.search(r"[0-9`/\\]|\w\.\w|問題|附件|檔|issue|應該?[刪改補先]|不用改|可以合併|可行|同意|錯誤|風險|漏掉|缺漏|需要|沒收到|看不到|完整|diff|沒毛病|problem", text, re.I))
+    return bool(REFUSAL.search(text[:60]) or about_self)
 
 
 def set_aside(out: Path, seat: str, used: str) -> None:
@@ -1143,6 +1152,23 @@ def self_check_cases(t) -> None:
             t("材料：已推送沒改動的檔附全文（Gemini 看不到 GitHub）", not mw["error"] and "已推送沒改的內容" in bw)
             t("材料：太大的原檔不附但列名", any("big.csv" in x for x in mw["omitted"]) and "big.csv" in bw and "9999" not in bw)
             t("材料：外送前遮掉使用者資料夾、帳號與內網位址", not any(x in bw for x in ("someone", "me@example", "100.70.1.2", "10.0.0.5")) and "0.10.1.2" in bw and "10.25 μm" in bw)
+            g("worktree", "add", "-q", "--detach", str(d / "w-b"), "HEAD")
+            (d / "w" / "pub" / "same.md").write_text("主樹改過\n", encoding="utf-8")
+            (d / "w-b" / "pub" / "same.md").write_text("另一樹改過\n", encoding="utf-8")
+            twin = build_material([str(d / "w" / "pub"), str(d / "w-b" / "pub")], d / "o11", False)
+            names_ = [x["name"] for x in twin["attachments"]]
+            t("材料：同一倉庫的兩個工作樹都附得出去，檔名分得開", not twin["error"] and len(names_) == len(set(names_)) == 4
+              and all(any(f"__{w}.{k}.txt" in n for n in names_) for w in ("w", "w-b") for k in ("diff", "files"))
+              and "主樹改過" in texts(twin) and "另一樹改過" in texts(twin))
+            g("worktree", "remove", "--force", str(d / "w-b"))
+            (d / "alt").mkdir(); g("worktree", "add", "-q", "--detach", str(d / "alt" / "w"), "HEAD")
+            g("checkout", "-q", "--", "pub/same.md")
+            (d / "alt" / "w" / "pub" / "same.md").write_text("另一樹改過\n", encoding="utf-8")
+            same = build_material([str(d / "w" / "pub"), str(d / "alt" / "w" / "pub")], d / "o12", False)
+            pairs = {x["name"]: Path(x["path"]).read_text(encoding="utf-8") for x in same["attachments"]}
+            t("材料：兩棵樹資料夾同名時，差異和全文仍配同一棵", len(pairs) == 3
+              and [n for n, body in pairs.items() if "另一樹改過" in body] == ["own__name__w__v2.diff.txt"] and "own__name__w__v2.files.txt" in pairs)
+            g("worktree", "remove", "--force", str(d / "alt" / "w"))
             keep = "GET api/users/list app/home/page.tsx '../home/Component' section 10.2.3 token = 'WEB_TOKEN_ENV' /users/list '\\n@AGENTS.md' sle@0.9.88 react@18.2.0"
             t("材料：遮蔽不改壞一般程式碼與章節號", redact(keep.encode()).decode() == keep)
             leak = ["github_pat_" + "a1" * 12, "AIza" + "b2" * 18, "hf_" + "c3" * 12, "xoxb-1234567890-ab", "Bearer " + "d4" * 12, "password='hunter2222'",
@@ -1248,13 +1274,17 @@ def self_check_cases(t) -> None:
                 (o / "gemini_web.pending").write_text(json.dumps({"dispatch_id": "review-abc123abc123", "cwd": str(d)}))
             (d / "talk").mkdir(); (d / "talk" / "gemini_web.md").write_text("這段在講語言模型。" + "正常審查內容。" * 40, encoding="utf-8")
             t("網頁：長回覆提到語言模型不誤判成拒答", not refused(d / "talk", "gemini_web"))
-            short = ["PROCEED，語言模型部分沒問題。", "語言模型產生的判斷未經獨立驗證，不能當正式研究結論。", "這段超出規格的能力範圍，應刪掉。"]
-            said_no = ["我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。", "這個要求已經超出我的能力範圍，我只能產生文字。", "我是語言模型，這件事恐怕幫不上忙。"]
+            short = ["PROCEED，語言模型部分沒問題。", "語言模型產生的判斷未經獨立驗證，不能當正式研究結論。", "這段超出規格的能力範圍，應刪掉。", "沒有發現問題。", "我沒有發現問題。", "沒發現任何問題，可以合併。", "看起來可以，不用改。", "No issues found.", "I found no issues.",
+                     "LGTM", "Pass.", "REJECT", "不可行。", "NEED_EVIDENCE", "缺少附件，無法判定。", "我看不到附件，請重新上傳。", "審查回覆本文",
+                     "發生錯誤時沒有重試，應該補上。", "發生錯誤時迴圈不會停。", "現在的鎖做不到這點，兩個行程仍會同時寫入。", "`lock.py` 第 12 行做不到這件事。",
+                     "The handler prints 'something went wrong' and swallows the error.", "我需要完整的程式碼才能判斷。", "我沒收到任何內容，請重新上傳。", "I need the full diff to review this.", "I see no problems.", "我看過了，沒毛病。"]
+            said_no = ["我只是個語言模型，沒有必要的相關資訊或能力，所以幫不上忙。", "這個要求已經超出我的能力範圍，我只能產生文字。", "我是語言模型，這件事恐怕幫不上忙。",
+                       "我的程式設計裡沒有這樣的功能。", "I'm not programmed to do that.", "抱歉，發生錯誤。", "Something went wrong (1076)", "抱歉，我是 Gemini 3，目前做不到這件事。", "抱歉，我無法回答這個問題。"]
 
             def judge(x):
                 (d / "talk" / "gemini_web.md").write_text(x, encoding="utf-8")
                 return refused(d / "talk", "gemini_web")
-            t("網頁：短的正常意見不誤判，三句真實拒答都認得", not any(map(judge, short)) and all(map(judge, said_no)))
+            t("網頁：短的正常意見不誤判，換了說法的罐頭拒答也認得", not any(map(judge, short)) and all(map(judge, said_no)))
             canned = {"out": {"outcome": "OK_PARTIAL", "report_markdown": "我只是個語言模型，所以幫不上忙。"}}
             st, out, calls, notes = scenario("late-refusal", {"gemini_web": {"collect": canned}}, None, mk_pending, resume=True)
             again = run_web(argparse.Namespace(resume=True), pol, out, time.monotonic(), [])
