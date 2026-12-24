@@ -82,9 +82,9 @@ python companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 
 每次推送，GitHub 會在 Linux 與 Windows 主機各跑一次上面這份清單（`.github/workflows/self-check.yml` 直接讀這個區塊）。結果是公開的，所以清單只放離線檢查。要登入、會送出內容或會花錢的驗收寫在下面，不要放進清單。
 
-網頁席的路由、同意與每一格怎麼走在 `seats.py --self-check` 內（離線，用假的 web-consult）。Goal 格式的檢查對照現行範本。
+網頁席的出題、同意與收件在 `seats.py --self-check` 內（離線，用假的 web-consult）。它也會擋「`run_web` 以外的地方自己去問網頁」。Goal 格式的檢查對照現行範本。
 
-網頁的送出與讀回不在本庫，在技能庫 `web-consult/scripts/`，頁面測試也在那裡。改到兩邊的參數或欄位時，先把技能庫併入主線，再發布本庫。發布前跑一次收發驗收（只送隨機碼）：
+先問誰、換誰、怎麼認出拒答、怎麼操作網頁都不在本庫，在技能庫 `web-consult/scripts/`，測試也在那裡。改到兩邊的參數或欄位時，先把技能庫併入主線，再發布本庫。發布前跑一次收發驗收（只送隨機碼）：
 
 ```powershell
 python scripts/seats.py run --kind muse --web-check gemini_web --cwd C:/sle_speace --out C:/sle_speace/.rsx/run/seats/<新名稱>

@@ -1005,7 +1005,7 @@ def main(argv=None) -> int:
         p.add_argument("--deadline", type=int, default=40)
         if name == "run":
             p.add_argument("--web-check", choices=W.WEB_SEATS, help="隔離驗收，只送合成隨機碼附件至指定網頁席")
-            p.add_argument("--web-current", action="append", choices=W.WEB_SEATS, default=[], help="該席本次略過非強制偏好")
+            p.add_argument("--web-current", action="append", choices=W.WEB_SEATS, default=[], help="這幾家先用網頁目前的模式，這次不看偏好")
             p.add_argument("--only"); p.add_argument("--no-web", action="store_true"); p.add_argument("--out")
             p.add_argument("--include-untracked", action="store_true"); p.add_argument("--exclude-untracked", action="store_true")
         if name == "_arm":

@@ -33,7 +33,7 @@ from typing import BinaryIO
 
 # 席位登記表：有哪些席位的唯一正本。新增／換掉席位只改這裡，seats.py 與網頁席都讀它。
 # CLI_ARMS：seats.py 自己起子行程的臂。
-# WEB_SEATS：由 seats_web.py 透過 web-consult 技能問網頁版。順序即優先序：先問 Gemini 網頁，沒拿到審查才問 GPT 網頁。
+# WEB_SEATS：由 seats_web.py 叫 web-consult 技能的 ask 去問網頁版。先問誰、換誰由 ask 決定。
 CLI_ARMS = ("codex", "gemini", "claude")
 WEB_SEATS = ("gemini_web", "chatgpt")
 ALL_SEATS = CLI_ARMS + WEB_SEATS
