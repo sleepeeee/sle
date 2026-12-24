@@ -189,7 +189,8 @@ _SHA40 = re.compile(r"[0-9a-f]{40}")
 
 
 class fast_reads:
-    """自檢專用：只換「怎麼取得同一個結果」，不改任何判定（Windows 上每個 git 子行程約 26–90 ms，自檢啟動數千個）。
+    """只換「怎麼取得同一個結果」，不改任何判定。自檢、`land`、`verify` 都用（Windows 上每個 git 子行程約 26–90 ms，
+    自檢啟動數千個，核對三宿主原本也要約 600 個）。
 
     - `git_blob`／`git show REV:path`／`git rev-parse --verify -q X`：每個 .git 目錄常駐一個 `git cat-file --batch`，
       命中 blob／物件才用；missing、非 blob、含換行或 `:path`（index）一律原樣交回真的函式，錯誤訊息與 missing 語意不變。
@@ -2126,6 +2127,17 @@ def main(argv: list[str]) -> int:
         os.environ.pop("SLE_RELEASE_DEFER", None)  # 呼叫端設了延後配版號，會讓「沒升版要擋」那條假失敗
         assert main(["bump", "--help"]) == 0 and (ROOT / ".claude-plugin/plugin.json").read_bytes() == before, "bump --help 不得升版"
         import release_verify  # noqa: F401  讓 release_verify 用的那份 release 副本也進 _module_copies，fast_reads 才蓋得齊
+        # 正式的 verify 與 land 也要走批次讀取（在 fast_reads 外面驗，裡面驗一定是真）
+        seen: list = []
+        note = lambda *a, **k: seen.append(all("fast_reads" in m.git.__qualname__ for m in _module_copies()))  # noqa: E731
+        real = release_verify.main, globals()["land"]
+        release_verify.main, globals()["land"] = (lambda a: note() or 0), (lambda **k: note() or (0, "測試"))
+        try:
+            main(["verify"])
+            main(["land", "--source", "HEAD"])
+        finally:
+            release_verify.main, globals()["land"] = real
+        assert seen == [True, True] and "fast_reads" not in git.__qualname__, f"verify／land 要只開一個 git，結束要還原：{seen}"
         with fast_reads():
             self_check()
         return 0
@@ -2151,15 +2163,18 @@ def main(argv: list[str]) -> int:
             print("land 選項缺值、重複或無法辨識", file=sys.stderr)
             return 2
         opt = dict(zip(keys, argv[2::2]))
-        code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"),
-                         pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"), repair_of=opt.get("--repair-of"))
+        import release_verify  # noqa: F401  先載入，fast_reads 才蓋得到它用的那份 release 副本
+        with fast_reads():
+            code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"),
+                             pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"), repair_of=opt.get("--repair-of"))
         if opt.get("--no-review-pin"):
             print(f"[release] 旁路審查釘：{opt['--no-review-pin']}", file=sys.stderr)
         print(f"[release] {msg}", file=sys.stderr if code else sys.stdout)
         return code
     if cmd in ("verify", "status", "l3", "record-live"):
         import release_verify
-        return release_verify.main(argv)
+        with fast_reads():
+            return release_verify.main(argv)
     if cmd == "check-commit" and len(argv) == 2:
         errs = check_commit(argv[1])
         for e in errs:

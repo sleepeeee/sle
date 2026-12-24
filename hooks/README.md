@@ -104,13 +104,13 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 | 行為 | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | 新提問檢索 | 原生（`UserPromptSubmit`） | 原生（同一份註冊） | 原生（`PreInvocation` 的 `injectSteps`） |
-| 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 原生（Grep、shell 內 grep/rg/findstr/Select-String） | 原生，只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次可注入時有餘裕才補注） |
+| 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 背景（Grep、shell 內 grep/rg/findstr/Select-String），不擋指令，晚一步送到 | 背景，只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次可注入時有餘裕才補注） |
 | 提問使用者／寫卡前查定案 | 原生（`PreToolUse` 的 AskUserQuestion、ExitPlanMode、寫卡） | 只有寫卡前（沒有 AskUserQuestion） | 不支援 |
 | 新建工具檔前查資產 | 原生（Write 新檔到工具目錄） | 原生（apply_patch 新檔） | 不支援 |
 | 新建主報告前查既有資產 | Write 建立 reports 頂層 Markdown 時用檔名及可得標題查詢 | apply_patch 新增檔同左 | 不支援 |
 | 使用者定案後提醒寫 UD 卡 | 原生（AskUserQuestion／ExitPlanMode 之後，下一次提問或 SessionStart 補送） | 不支援（沒有對應工具） | 不支援 |
 | 寫出成果時提醒寫卡 | 原生（寫出報告或實驗成果後，每個提示週期一次，專用交接目錄 _handoff 除外） | 同 Claude（apply_patch） | 部分（下一次可用的提問或 SessionStart 補送） |
-| 目錄新鮮度 | 檢索前先 `kb_index.ensure`（簽章沒變就秒回） | 同 | 同 |
+| 目錄新鮮度 | 檢索前先 `kb_index.ensure`。大專案一次要好幾秒，所以沒有要查的工具事件不檢查 | 同 | 同 |
 | 其他分支已提交的卡 | 開場提示張數；提問與搜尋時跟本地列一起比對，列尾標「他處未整合」與來源 | 同 | 同（限可注入的事件） |
 
 規則：只用 additionalContext／injectSteps，**從不** deny／block；無命中、非 SLE 專案、`SLE_COUNCIL_NESTED=1`（審查臂與 direct seat）、名單外或型別不明的子代理（工作名單見 `kb_index.WORK_AGENTS`，型別轉小寫核對）、

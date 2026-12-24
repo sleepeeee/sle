@@ -297,6 +297,26 @@ with tempfile.TemporaryDirectory() as td:
     t("補送後當輪不重複", not w("defer", "reports/b.md"))
     t("忙碌跨壓縮後直接寫可送", "知識沉澱" in w("wait", "reports/b.md"))
     t("直接送後不留待送項", "知識沉澱" not in ctx(H.handle({**claude_prompt, "session_id": "wait"})))
+    # 沒有要查也不會提醒的工具事件，不得檢查目錄（大專案一次要好幾秒）
+    asked = []
+    H.K.ensure = lambda root, force=False: asked.append(1) or "fresh"
+    work = {**base, "session_id": "quick", "thread_source": "subagent", "agent_id": "a9", "agent_type": "executor"}
+    try:
+        for who, name, ti in ((work, "Bash", {"command": "git status --short"}), (work, "Write", {"file_path": str(r / "src" / "a.py"), "content": "x"}),
+                              ({**base, "session_id": "quick"}, "Bash", {"command": "python run.py"}),
+                              ({**base, "session_id": "quick"}, "AskUserQuestion", {"questions": []})):
+            H.handle({**who, "hook_event_name": "PostToolUse", "tool_name": name, "tool_input": ti})
+        H.handle({**work, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": str(r / "src" / "a.py"), "content": "x"}})
+        t("沒有要查的工具事件不檢查目錄", asked == [])
+        H.handle({**work, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "grep -rn 蝕刻坑 ."}})
+        t("有搜尋才檢查一次目錄", asked == [1])
+    finally:
+        H.K.ensure = real_ensure
+    # 註冊：搜尋後的提示在背景跑，不擋指令；要趕在寫檔、提問當下的不能進背景
+    reg = json.loads((Path(__file__).parent / "claude-codex-hooks.json").read_text(encoding="utf-8"))["hooks"]
+    nodes = [(ev, set(n.get("matcher", "").split("|")), h.get("async") is True) for ev, ns in reg.items() for n in ns for h in n["hooks"]]
+    t("搜尋工具後的掛勾一律在背景", all(bg for ev, m, bg in nodes if ev == "PostToolUse" and m & {"Bash", "Grep", "PowerShell", "shell", "exec_command"}))
+    t("其餘掛勾都不在背景", not any(bg for ev, m, bg in nodes if ev != "PostToolUse" or m & {"Write", "Edit", "apply_patch", "AskUserQuestion"}))
     # gitignore 無法核實：ensure 回 unverified 當 busy 靜默；檢索途中拋 IgnoreUnverified 也整次不輸出
     H.K.ensure = lambda root, force=False: "unverified"
     t("unverified 時提問不輸出", H.handle({**claude_prompt, "session_id": "s37"}) == "")

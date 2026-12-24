@@ -24,7 +24,18 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Grep|Bash|PowerShell|shell|exec_command|Write|Edit|MultiEdit|apply_patch|AskUserQuestion|ExitPlanMode",
+        "matcher": "Grep|Bash|PowerShell|shell|exec_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import os,runpy; p=os.getenv('CLAUDE_PLUGIN_ROOT') or os.getenv('PLUGIN_ROOT'); runpy.run_path(os.path.join(p,'hooks','kb_hooks.py'), run_name='__main__')\"",
+            "timeout": 30,
+            "async": true
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit|apply_patch|AskUserQuestion|ExitPlanMode",
         "hooks": [
           {
             "type": "command",

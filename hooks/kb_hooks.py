@@ -378,6 +378,31 @@ def _method(host: str, ev: str, p: dict, root: Path) -> str:
     return ""
 
 
+def _tool_queries(ev: str, name: str, ti: dict, root: Path, cwd: str | None, main_agent: bool) -> list[tuple[str, str, int]]:
+    """這次工具事件要查什麼：(文字, 目錄, 列數)。空清單＝不查。只看事件本身，不碰狀態。"""
+    n, out = name.lower(), []
+    if ev == "post_tool":
+        s = search_text(name, ti)
+        out = [(s, "index", 3), (s, "assets", 2), (s, "decisions", 1)]
+    elif ev == "pre_tool" and n in ASK_TOOLS:
+        t = ask_text(name, ti)
+        out = [(t, "decisions", 2), (t, "index", 2)]
+    elif ev == "pre_tool" and n in WRITE_TOOLS:
+        for raw in _paths(ti):
+            rel = _rel(root, raw, cwd)
+            if not rel:
+                continue
+            if _is_card(root, rel):
+                t = Path(rel).stem + "\n" + _content(ti)
+                out += [(t, "decisions", 2), (t, "index", 2)]
+            elif (main_agent and n in ("write", "apply_patch") and Path(rel).parent == Path("reports")
+                  and rel.lower().endswith(".md") and not (root / rel).exists()):
+                out.append((_report_query(raw, ti), "assets", 3))
+            elif _is_new_tool(root, rel, raw):
+                out.append((Path(rel).stem.replace("_", " ") + "\n" + _content(ti), "assets", 3))
+    return [q for q in out if q[0] and q[0].strip()]
+
+
 def handle(p: dict) -> str:
     if os.environ.get("SLE_COUNCIL_NESTED") == "1":
         return ""
@@ -396,9 +421,14 @@ def handle(p: dict) -> str:
         return ""
     if anonymous:
         return _method(host, ev, p, root)
-    busy = K.ensure(root) in ("busy", "unverified")  # 別人正在重建、或 gitignore 無法核實：這次只更新狀態，不檢索、不輸出
     name, ti = _tool(p)
     n = name.lower()
+    main_agent = "agent_id" not in p
+    tool_queries = _tool_queries(ev, name, ti, root, p.get("cwd"), main_agent)
+    # 大專案檢查目錄一次要好幾秒：沒有要查、也不會提醒的工具事件（多數指令）不檢查。
+    # busy＝別人正在重建、或 gitignore 無法核實：這次只更新狀態，不檢索、不輸出。要在拿狀態鎖之前算完，免得佔著鎖。
+    busy = (ev in ("prompt", "session_start") or bool(tool_queries) or (main_agent and n in WRITE_TOOLS)) \
+        and K.ensure(root) in ("busy", "unverified")
     prompt = str(p.get("prompt") or p.get("lastUserInput") or "") if ev in ("prompt", "session_start") else ""
     if _NOTIFY_RE.match(prompt):
         return ""
@@ -411,10 +441,9 @@ def handle(p: dict) -> str:
     try:
         before = st.copy()
         pushed = set(st.get("pushed", []))
-        queries: list[tuple[str, str, int]] = []  # (文字, 目錄, 列數)
+        queries = [] if host == "agy" else tool_queries
         later: list[tuple[str, str, int]] = []  # AGY 延後搜尋：當次提問選完後才用剩餘列數
         extra: list[str] = []
-        main_agent = "agent_id" not in p
         can_send = ev in ("prompt", "session_start")
 
         if ev in ("prompt", "session_start"):
@@ -440,32 +469,11 @@ def handle(p: dict) -> str:
             if ev == "session_start" and not busy and (n_else := sum(len(v) for v in K.elsewhere(root)["rows"].values())):
                 extra.append(f"[SLE] 其他分支已提交、本工作樹還沒有的知識卡 {n_else} 張。查既有成果時用 "
                              f"`python \"{Path(K.__file__).as_posix()}\" query \"<問題>\" --root <專案根>`，會一併比對並標出來源（grep 目錄只看得到本工作樹的）。它們併入前只是線索，不是本工作樹的結論。")
-        elif ev == "pre_tool":
-            if n in ASK_TOOLS:
-                t = ask_text(name, ti)
-                queries += [(t, "decisions", 2), (t, "index", 2)]
-            elif n in WRITE_TOOLS:
-                for raw in _paths(ti):
-                    rel = _rel(root, raw, p.get("cwd"))
-                    if not rel:
-                        continue
-                    if _is_card(root, rel):
-                        t = Path(rel).stem + "\n" + _content(ti)
-                        queries += [(t, "decisions", 2), (t, "index", 2)]
-                    elif (main_agent and n in ("write", "apply_patch") and Path(rel).parent == Path("reports")
-                          and rel.lower().endswith(".md") and not (root / rel).exists()):
-                        queries.append((_report_query(raw, ti), "assets", 3))
-                    elif _is_new_tool(root, rel, raw):
-                        queries.append((Path(rel).stem.replace("_", " ") + "\n" + _content(ti), "assets", 3))
         elif ev == "post_tool":
             if n in ASK_TOOLS and main_agent:
                 st["pend_decision"] = True
-            s = search_text(name, ti)
-            if s:
-                if host == "agy":
-                    st["queued"] = [s[:500]]  # 只留最近一次搜尋
-                else:
-                    queries += [(s, "index", 3), (s, "assets", 2), (s, "decisions", 1)]
+            if host == "agy" and tool_queries:
+                st["queued"] = [tool_queries[0][0][:500]]  # 只留最近一次搜尋
             if n in WRITE_TOOLS:
                 rels = [r for r in (_rel(root, raw, p.get("cwd")) for raw in _paths(ti)) if r]
                 cards = [r for r in rels if _is_card(root, r)]
