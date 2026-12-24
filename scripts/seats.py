@@ -766,7 +766,7 @@ def self_check() -> int:
             t("守護程序：超過總上限→停下、結束碼 124 寫進 .exit", cp.returncode == 124 and _exit_rc(gx) == 124 and "總上限" in cp.stderr)
             gx3 = o / "g3.exit"
             kid = ("import subprocess, sys, time\n"
-                   "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                   "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                    "print(g.pid, flush=True); time.sleep(20)")
             for slow in (1, 4):  # 電腦很忙時 Python 要好幾秒才起得來，孫行程還沒生就到上限；放寬再試一次
                 cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", str(0.05 * slow), "--exit-file", str(gx3), "--",
