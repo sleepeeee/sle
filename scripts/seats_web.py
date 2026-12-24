@@ -607,7 +607,9 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
         if here == seen:
             time.sleep(20)
         seen = here
-    if not res and not waiting and old:  # 早就有結果，這次又沒時間叫
+    if old and not waiting and not tries and res.get("status") in (None, "error"):  # 早就有結論，這次沒時間叫或工具壞了：照舊
+        if res:
+            notes.append(f"網頁席：web-consult 出錯（{res.get('error')}），結果跟上次一樣")
         return old
     maybe = bool(tries) if "tries" in res else bool(tries) or bool(waiting) and getattr(a, "resume", False) or lost > 1
     return _collect(a, out, m, res, tries, maybe, next(iter(waiting or old), seats[0] if seats else WEB_SEATS[0]), old, notes, check)
@@ -620,7 +622,7 @@ def _collect(a, out: Path, m: dict, res: dict, tries: list[dict], maybe: bool, h
     for t in tries:
         by.setdefault(seat_of[t["provider"]], set()).add(t.get("state"))
         home = seat_of[t["provider"]]
-        if t.get("state") != "ok":
+        if t.get("state") != "ok" and st != "ok":  # 有答案時 warning 已經說了誰回的、前面為什麼沒成
             notes.append(f"網頁席：{t['who']}{t.get('why', '')}")
         if t.get("quota"):
             notes.append(f"網頁席：{t['who']}帳號額度用完，這則{'沒看到用哪個模式' if t.get('seen') in (None, 'unknown') else '是「' + t['seen'] + '」模式回的'}（{t['quota']}）")
@@ -631,9 +633,12 @@ def _collect(a, out: Path, m: dict, res: dict, tries: list[dict], maybe: bool, h
     status = {s: "pending" if states - over else "failed" for s, states in by.items()}
     if st == "ok":
         won = seat_of[res["provider"]]
-        for s in WEB_SEATS:
-            (out / f"{s}.pending").unlink(missing_ok=True)
+        if res.get("warning"):
+            notes.append(f"網頁席：{res['warning']}")
         status = {s: v for s, v in status.items() if v == "failed" and s != won}  # 還在寫的那家不再等，也不算沒有審查
+        for s in WEB_SEATS:  # 檔案跟這次的結果一致，不留舊標記
+            for ext in ("pending", "failed", "error"):
+                (out / f"{s}.{ext}").unlink(missing_ok=True)
         for s in status:
             _mark(out, s, "failed", "沒有審查，每一次的結果在 web.log")
         return {**status, won: _keep(out, won, res.get("reply_text") or "", notes, "有人在同一個對話插話" if res.get("human_turns") else "")}
@@ -642,12 +647,12 @@ def _collect(a, out: Path, m: dict, res: dict, tries: list[dict], maybe: bool, h
             status = {home: "failed"}
             notes.append(f"網頁席：沒有送出（{res.get('error') or st}）")
     elif st == "error" and not maybe:  # 一次都沒送出：找不到技能、設定檔寫錯
-        status = old or {home: "error"}
+        status = {home: "error"}
         notes.append(f"網頁席：沒有送出（{res.get('error')}）")
     else:
         if "pending" not in status.values():
             status[home] = "pending"
-        notes.append("網頁席：" + (f"web-consult 出錯（{res.get('error')}），題目可能已經送出。修好後" if st == "error" else
+        notes.append("網頁席：" + (f"web-consult 出錯（{res.get('error')}），題目可能已經送出。修不好就照 web.log 的對話網址核對，要重問就換新的 --out。修好後" if st == "error" else
                                  "還沒讀到回覆，不等於沒有。請使用者在 ego-browser 登入或完成真人驗證，再" if st == "handoff" else
                                  "還沒讀到回覆，不等於沒有。" if any(states - over for states in by.values()) else "期限到了還沒問完。")
                      + "用同一個 --out 再跑一次，會接著上次的進度，不會重送")
@@ -655,7 +660,8 @@ def _collect(a, out: Path, m: dict, res: dict, tries: list[dict], maybe: bool, h
         _mark(out, s, v, "進度由 web-consult 記，主題在 web-state.json" if v == "pending" else str(res.get("error") or "沒有審查，每一次的結果在 web.log"))
     for s in WEB_SEATS:
         if s not in status:
-            (out / f"{s}.pending").unlink(missing_ok=True)
+            for ext in ("pending", "failed", "error"):
+                (out / f"{s}.{ext}").unlink(missing_ok=True)
     hand = res.get("takeover") or {}
     urls = list(hand.get("conv_urls") or [])
     look = f"先看這些對話有沒有寫完的回覆：{'、'.join(urls)}。" if urls else ""
@@ -944,7 +950,7 @@ def self_check_cases(t) -> None:
     def tried(state, who="Gemini（Neon 中）", site="gemini", why="只回拒答", **more):
         return {"who": who, "provider": site, "state": state, "why": why, "conv_url": URL, **more}
     OK = {"status": "ok", "provider": "gemini", "reply_text": REPLY, "human_turns": [], "tries": [tried("ok", why="有回覆")]}
-    SWITCHED = {**OK, "tries": [tried("dead"), tried("ok", "Gemini（Hydrogen 高）", why="有回覆")]}
+    SWITCHED = {**OK, "warning": "這則是 Gemini（Hydrogen 高）回的。Gemini（Neon 中）只回拒答", "tries": [tried("dead"), tried("ok", "Gemini（Hydrogen 高）", why="有回覆")]}
     GPT = {**OK, "provider": "chatgpt", "tries": [tried("dead"), tried("ok", "ChatGPT（網頁目前的模式）", "chatgpt", "有回覆")]}
     WAIT = {"status": "pending", "tries": [tried("asking", why="還在寫")], **TAKE}
     NONE = {"status": "failed", "tries": [tried("dead"), tried("dead", "ChatGPT（網頁目前的模式）", "chatgpt")], **TAKE}
@@ -1064,7 +1070,14 @@ def self_check_cases(t) -> None:
         st, out, _, _ = go("h8", [NONE])
         t("都沒有審查後又沒時間續接：照舊回報", go("h8", [], resume=True, out=out, minutes=0)[0] == {"gemini_web": "failed", "chatgpt": "failed"})
         st, _, _, _ = go("h8", [OK], resume=True, out=out)
-        t("後來問到了：那家的沒有審查標記要清掉", st == {"gemini_web": "done"} and "gemini_web" not in files(out, "failed"))
+        t("後來問到了：舊標記要清掉，檔案跟回報一致", st == {"gemini_web": "done"} and not files(out, "failed"))
+        st, out, _, _ = go("h10", [NONE])
+        before = (out / "gemini_web.failed").read_text(encoding="utf-8")
+        for bad in ([LOST] * 3, [USAGE]):
+            st, _, _, _ = go("h10", bad, resume=True, out=out)
+            t("已知沒有審查，續接時工具壞了：不會變回待收，原因也不蓋掉", st == {"gemini_web": "failed", "chatgpt": "failed"} and (out / "gemini_web.failed").read_text(encoding="utf-8") == before and not files(out, "pending"))
+        st, _, _, notes = go("h11", [{**SWITCHED, "warning": "這則是 Gemini（Neon 要高，網頁顯示不明）回的"}])
+        t("ask 的提醒照樣說出來", any("網頁顯示不明" in x for x in notes))
         st, out, calls, _ = go("h9", [{**WAIT, "tries": [tried("dead")]}], minutes=2.5)
         t("剩不到兩分鐘不再送新的一則，留待收", st == {"gemini_web": "pending"} and len(calls) == 1)
         st, out, calls, _ = go("s2", [], material={**mat, "attachments": []}, only=["gemini_web"])
@@ -1122,29 +1135,36 @@ def _one_copy(root: Path = Path(__file__).resolve().parents[1]) -> bool:
     """本體要問網頁，只有一條路：run_web 叫 web-consult 的 ask。別的地方碰到網頁工具、諮詢程式或網站就紅。
     要不同的行為，去改 web-consult 的 ask 或替它加參數，不要在這裡另寫。"""
     import ast
-    words = ("gpt_consult", "ego-browser", "web-models.json", "chatgpt.com", "gemini.google.com")
+    words = ("gpt_consult", "SLE_WEB_CONSULT", "ego-browser", "web-models.json", "://chatgpt.com", "://gemini.google.com")
     tests = {"self_check_cases", "_consult_cases", "_one_copy"}
     may_say = {"consult_cli", "run_web", "_collect"} | tests  # 找程式的位置，和印給人看的提示
-    may_call = {"consult", "consult_cli", "run_web", "quota_web"} | tests
+    may_find = {"consult", "quota_web"} | tests  # quota_web 只看裝了沒
 
     def bad(f: Path) -> str:
         src = f.read_text(encoding="utf-8", errors="replace")
         if f.suffix != ".py":
             return next((f"提到 {w}" for w in words if w in src), "")
         home = f.name == "seats_web.py" and f.parent.name == "scripts"
-        for top in ast.parse(src).body:
+        tree = ast.parse(src)
+        docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}  # 說明文字怎麼寫都行
+        asks = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call) and len(n.args) > 2 and getattr(n.args[2], "value", "") == "ask"}
+        for top in tree.body:
             name = getattr(top, "name", "")
             for n in ast.walk(top):
+                if id(n) in docs:
+                    continue
                 said = next((w for w in words if isinstance(n, ast.Constant) and isinstance(n.value, str) and w in n.value), "")
                 if said and not (home and name in may_say) and not (f.name == "sle_doctor.py" and said == "ego-browser"):  # 體檢只查有沒有裝
                     return f"第 {n.lineno} 行提到 {said}"
-                used = getattr(n, "id", "") or getattr(n, "attr", "")
-                if isinstance(n, (ast.Name, ast.Attribute)) and used in ("consult", "consult_cli") and not (home and name in may_call):
-                    return f"第 {n.lineno} 行用了 {used}"
-                if home and name == "run_web" and isinstance(n, ast.Call) and getattr(n.func, "id", "") == "consult" and getattr(n.args[2], "value", "") != "ask":
-                    return f"第 {n.lineno} 行叫的不是 ask"
+                used = n.attr if isinstance(n, ast.Attribute) else n.id if isinstance(n, ast.Name) and home else ""
+                if used == "consult" and not (home and name == "run_web" and id(n) in asks) and name not in tests:  # 只准直接叫，不准取別名
+                    return f"第 {n.lineno} 行用了 consult，而且不是在 run_web 裡叫 ask"
+                if used == "consult_cli" and not (home and name in may_find):
+                    return f"第 {n.lineno} 行自己去找諮詢程式"
+                if home and name in ("run_web", "_collect") and getattr(n, "id", "") == "subprocess":
+                    return f"第 {n.lineno} 行自己叫子行程"
         return ""
-    for f in sorted(x for d in ("scripts", "hooks", "skills") for x in (root / d).rglob("*") if x.suffix in (".py", ".mjs", ".js", ".ps1", ".sh")):
+    for f in sorted(x for d in ("scripts", "hooks", "skills") for x in (root / d).rglob("*") if x.suffix in (".py", ".mjs", ".js", ".ps1", ".sh", ".json")):
         if why := bad(f):
             print(f"{f.relative_to(root)} {why}。問網頁只准經過 seats_web.py 的 run_web 叫 web-consult 的 ask")
             return False
