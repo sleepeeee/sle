@@ -16,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pre_tool_use_notes_guard as hook  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import sle_upgrade  # noqa: E402
+
 BIG, SMALL = 31 * 1024, 29 * 1024   # 31KB / 29KB（門檻 30,000 bytes）
 
 
@@ -34,6 +37,9 @@ def _self_check() -> int:
     def check(tag: str, cond: bool, extra: str = "") -> None:
         if not cond:
             fails.append(f"{tag}{': ' + extra if extra else ''}")
+
+    check("0 讀取門檻與寫入端的明細上限同值", hook.MAX_BYTES == sle_upgrade.DETAIL_MAX,
+          f"MAX_BYTES={hook.MAX_BYTES} DETAIL_MAX={sle_upgrade.DETAIL_MAX}")
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

@@ -11,6 +11,7 @@ change：sle-native-knowledge-index、sle-kb-hardening-gemini-cli-retirement。�
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -22,15 +23,28 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import kb_index as K  # noqa: E402
+
+
+def _load_kb():
+    """kb_index 用得到才匯入：多數工具事件（主代理沒有角色訊號、不是寫檔）什麼都不必查就結束。"""
+    global K, WORK_AGENTS
+    import kb_index as K
+    WORK_AGENTS = K.WORK_AGENTS  # 正本在 kb_index；審查席不在名單內，所以保持靜默
+
+
+def __getattr__(name: str):  # 外部（自檢）取 K／WORK_AGENTS 時才載入
+    if name in ("K", "WORK_AGENTS"):
+        _load_kb()
+        return globals()[name]
+    raise AttributeError(name)
 
 NOTE = "[SLE 知識目錄] 相關線索不是證據，引用前請讀原件。"
 SEDIMENT = "[SLE 知識沉澱] 讓接手者能從現況找到成果。可複用的發現、負結果或方法連回原卡及證據，沒有值得記的就略過。"
 SEDIMENT_DECISION = "[SLE 知識沉澱] 影響後續工作的定案，請在 `.rsx/user-decisions/` 保留使用者原話。"
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
-# 普通工作子代理名單（Q12）：只放實作與查找；verifier、general-purpose（審查補位席）與任何評估、挑錯、證偽角色
-# （plan、sle:falsifier 等）都不放。-terra 是 Codex 同角色的另一模型。
-WORK_AGENTS = K.WORK_AGENTS  # 正本在 kb_index；審查席不在名單內，所以保持靜默
+LOCK_WAIT_S = 2.0  # 等狀態鎖的上限；自檢調小，免得故意占鎖的情境白等
+# 普通工作子代理名單（Q12，正本 kb_index.WORK_AGENTS）：只放實作與查找；verifier、general-purpose（審查補位席）與
+# 任何評估、挑錯、證偽角色（plan、sle:falsifier 等）都不放。-terra 是 Codex 同角色的另一模型。
 
 WRITE_TOOLS = {"write", "edit", "multiedit", "apply_patch", "write_file", "write_to_file",
                "replace_file_content", "multi_replace_file_content", "notebookedit"}
@@ -88,6 +102,7 @@ def _can_hint(p: dict) -> bool:
     if "agent_id" not in p and "agent_type" not in p:
         return source == "user" and role is None
     aid, kind = p.get("agent_id"), p.get("agent_type")
+    _load_kb()
     return (isinstance(aid, str) and bool(aid.strip()) and isinstance(kind, str)
             and kind.lower() in WORK_AGENTS and role in (None, kind) and source in (None, "subagent"))
 
@@ -181,10 +196,10 @@ def _save(sp: Path | None, st: dict) -> None:
 
 
 def _lock(sp: Path | None) -> int | None:
-    """狀態交易鎖（每個狀態檔一把）：非阻塞鎖自己重試最多 2 秒；等不到回 None，呼叫端照常輸出但不去重、不寫狀態。"""
+    """狀態交易鎖（每個狀態檔一把）：非阻塞鎖自己重試最多 LOCK_WAIT_S 秒；等不到回 None，呼叫端照常輸出但不去重、不寫狀態。"""
     if sp is None:
         return None
-    end = time.monotonic() + 2
+    end = time.monotonic() + LOCK_WAIT_S
     while True:
         fd = K._acquire(sp.with_suffix(".lock"))
         if fd is not None or time.monotonic() > end:
@@ -404,6 +419,11 @@ def _tool_queries(ev: str, name: str, ti: dict, root: Path, cwd: str | None, mai
 
 
 def handle(p: dict) -> str:
+    with contextlib.ExitStack() as scope:  # 這次觸發內共用的東西，離開就丟
+        return _handle(p, scope)
+
+
+def _handle(p: dict, scope: contextlib.ExitStack) -> str:
     if os.environ.get("SLE_COUNCIL_NESTED") == "1":
         return ""
     p = normalize(p)
@@ -416,11 +436,13 @@ def handle(p: dict) -> str:
     if anonymous and ev != "session_start" and (
             host == "agy" or ev == "prompt" or _tool(p)[0].lower() not in ("write", "apply_patch")):
         return ""
+    _load_kb()
     root = project_root(p)
     if not root:
         return ""
     if anonymous:
         return _method(host, ev, p, root)
+    scope.enter_context(K.reuse_elsewhere())
     name, ti = _tool(p)
     n = name.lower()
     main_agent = "agent_id" not in p

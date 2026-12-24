@@ -839,7 +839,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     if a.self_check:
-        return _self_check()
+        import sle_policy
+        with sle_policy.isolated_global():
+            return _self_check()
 
     ver = _sle_version()
     phase(f"sle {ver} — 檢查專案根...")
@@ -875,6 +877,8 @@ def main(argv: list[str] | None = None) -> int:
 # ───── self-check ─────────────────────────────────────────────────
 
 def _self_check() -> int:
+    import sle_policy
+    sle_policy.assert_isolated()
     assert _parse_opsx_supported("--tools <tools>  list of: amazon-q,\n  claude, codex, antigravity.\n  Also accepted: windsurf") == {"amazon-q", "claude", "codex", "antigravity"}, "從 OpenSpec help 解析支援的工具名"
     assert _parse_opsx_supported("沒有這段") == set(), "解析不到就空集合（呼叫端退回 none）"
     import tempfile

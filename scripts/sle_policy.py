@@ -17,12 +17,14 @@ r"""sle_policy.py — SLE 政策的唯一解析入口（預設 < 全域 < 專案
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import fnmatch
 import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -64,6 +66,29 @@ def defaults() -> dict:
 
 def global_path() -> Path:
     return Path(os.environ.get("SLE_POLICY_GLOBAL") or Path.home() / ".sle" / "policy.json")
+
+
+_ISOLATED = "self-check-no-global.json"
+
+
+@contextlib.contextmanager
+def isolated_global():
+    """別支自檢用：全域政策指到不存在的臨時檔、清掉單次覆寫，使用者的設定不影響結果；子行程跟著。"""
+    keys = ("SLE_POLICY_GLOBAL", "SLE_POLICY_SET", "SLE_POLICY_CWD")
+    old = {k: os.environ.pop(k, None) for k in keys}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["SLE_POLICY_GLOBAL"] = str(Path(td) / _ISOLATED)
+            yield
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
+def assert_isolated() -> None:
+    assert global_path().name == _ISOLATED, f"自檢不得讀使用者的全域政策：{global_path()}"
 
 
 def project_root(cwd: str | Path) -> Path:
@@ -477,11 +502,28 @@ def wizard(scope: str, cwd) -> int:
 
 
 def self_check() -> int:
-    import subprocess, tempfile
+    import contextlib, io, subprocess, tempfile
+    def spawn(*args, env=None, stdin=None):
+        """真的起一個行程：只留給「入口本身」要驗的地方。"""
+        return subprocess.run([sys.executable, str(Path(__file__)), *args], input=stdin, capture_output=True, text=True,
+                              encoding="utf-8", env={**os.environ, **(env or {})})
     def cli(*args, env=None):
-        e = {**os.environ, **(env or {})}
-        p = subprocess.run([sys.executable, str(Path(__file__)), *args], capture_output=True, text=True, encoding="utf-8", env=e)
-        return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None)
+        """同一行程呼叫 main()，環境變數用完還原。起 60 多個行程要好幾秒，行為跟子行程一樣。"""
+        keep = dict(os.environ)
+        os.environ.update(env or {})
+        buf = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rc = main(list(args))
+                except SystemExit as e:  # argparse 不認得的子指令
+                    rc = e.code
+        finally:
+            os.environ.clear()
+            os.environ.update(keep)
+        buf.flush()
+        text = buf.buffer.getvalue().decode("utf-8")
+        return rc, (json.loads(text) if text.strip() else None)
     with tempfile.TemporaryDirectory() as td:
         td = Path(td); proj = td / "proj"; (proj / ".rsx").mkdir(parents=True)
         (td / "empty" / ".rsx").mkdir(parents=True)
@@ -567,8 +609,8 @@ def self_check() -> int:
         rc, o = cli("validate", *C, "--set", "governance={}", "--set", "council.dispatch={}", env=G); assert rc == 0, o
         # 退役提示測試用：已刪的子指令名
         for gone in ("lock", "dispatch-plan", "git-check", "capability-observe", "enforced"):
-            p_ = subprocess.run([sys.executable, str(Path(__file__)), gone], capture_output=True, text=True, env={**os.environ, **G})
-            assert p_.returncode == 2, f"子指令 {gone} 已刪除"
+            assert cli(gone, env=G)[0] == 2, f"子指令 {gone} 已刪除"
+        p_ = spawn("lock", env=G); assert p_.returncode == 2, "經真正的行程入口，結束碼也要是 2"
         # 5 還原與遷移
         rc, _ = cli("set", "git.commit", '"auto"', "--scope", "project", *C, env=G); assert rc == 0
         rc, _ = cli("set", "git.commit", '"never"', "--scope", "project", *C, env=G); assert rc == 0
@@ -582,7 +624,7 @@ def self_check() -> int:
         rc, o = cli("validate", *C, env=G); assert rc == 2 and "99" in o["error"], "比現行新的設定檔必須拒收"
         (td / "g.json").write_text(WEB_ON, encoding="utf-8")
         # 5b 互動精靈：第一項（claude 席）改成 false，其餘跳過
-        w = subprocess.run([sys.executable, str(Path(__file__)), "wizard", "--scope", "project", *C], input="false\nq\n", capture_output=True, text=True, encoding="utf-8", env={**os.environ, **G})
+        w = spawn("wizard", "--scope", "project", *C, env=G, stdin="false\nq\n")
         assert w.returncode == 0, w.stderr
         rc, o = cli("get", "council.seats.claude.enabled", *C, env=G); assert o is False, "精靈寫入專案層"
         pj.unlink()
@@ -621,6 +663,10 @@ def self_check() -> int:
         (td / "g.json").write_text(json.dumps({"consent": {"web_transfer": "deny"}}), encoding="utf-8")
         pj.write_text(json.dumps({"schema_version": 1, "consent": {"web_transfer": "allow"}}), encoding="utf-8")
         rc, o = cli("get", "consent.web_transfer", *C, env=G); assert o == "deny", "全域 deny 不能被專案層推翻"
+        # 付費資源沒有「只認全域」那一道，全靠全域拒絕優先
+        (td / "g.json").write_text(json.dumps({"consent": {"paid_resources": "deny"}}), encoding="utf-8")
+        pj.write_text(json.dumps({"schema_version": 1, "consent": {"paid_resources": "allow"}}), encoding="utf-8")
+        rc, o = cli("get", "consent.paid_resources", *C, env=G); assert o == "deny", "全域拒絕付費不能被專案層推翻"
         pj.unlink()
         # 8 舊 git.autopilot 鍵讀得進來、不報未知鍵
         (td / "g.json").write_text(json.dumps({"git": {"autopilot": {"commit": "inherit"}}}), encoding="utf-8")

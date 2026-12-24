@@ -39,9 +39,9 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 版號的正式配置在整合階段，不在各 worktree：
 
 1. 工作 worktree 只管內容。想延後版號就設 `SLE_RELEASE_DEFER=1`（pre-commit 對「未升版」只警告）；不設則維持原本的擋法。pre-commit 可被 `--no-verify` 繞過，只是早期防錯。
-2. 整合：`python scripts/release.py land --source <分支或提交> [--review-pin <釘住檔>]`（動了可分發檔時必填；旁路須明寫 `--no-review-pin <理由>`）。條件：source 必須是 target（預設 `refs/heads/main`）的後代；動了可分發檔而版號沒高於 target 時，由 land 在 target 當下的舊值上 +1 並產生一個 release 提交；最後以 `git update-ref <ref> <new> <old>` 帶舊值寫入（別線先到就失敗、什麼都不寫，exit 3，先 rebase 再重跑）。target 若被某 worktree 檢出，會先把該 worktree 同步前進，有衝突變更就拒絕。
+2. 整合：`python scripts/release.py land --source <分支或提交> [--review-pin <釘住檔>]`（動了可分發檔時必填；旁路須明寫 `--no-review-pin <理由>`）。條件：source 必須是 target（預設 `refs/heads/main`）的後代；動了可分發檔而版號沒高於 target 時，由 land 在 target 當下的舊值上 +1 並產生一個 release 提交；最後以 `git update-ref <ref> <new> <old>` 帶舊值寫入（別線先到就失敗、什麼都不寫，exit 3，先 rebase 再重跑）。寫入前的順序：先試跑同步（不動檔），再當場跑全套自檢（見「可跑的 self-check」的「發布前」），跑完重新找哪個 worktree 檢出 target（兩個以上就拒絕）並再試跑一次，然後寫入 target、緊接著同步那個 worktree（它若已切走就不同步並說明；同步途中才切走會回 4 並附還原指令），最後寫留痕。有衝突變更就拒絕，target 不動。整個 `land` 期間不理會本機的 `git replace` 與 grafts。
 3. 發布後驗證（免費）：`python scripts/release.py verify`。L1 逐檔比對三宿主安裝副本（hash／版本／缺檔／殘留）；L2 查安裝結構（技能有沒有被發現、hook 有沒有註冊）；兩者都不代表宿主真的載入完成，那屬 L3。另有 `source length`：量**要發布的那個 commit** 的技能長度契約，判準只有一份（`release_verify.length_contract_problems`）。`verify` 紅＝exit 1；`land` 用同一判準，技能超標、關鍵段缺失或讀不到技能檔就 exit 2 拒絕整合。它不寫狀態檔，`--host` 與 `--retry-failed` 也不跳過它。安裝處檔案的讀取判準只有一份（`release.read_install_file`：根以下拒絕 symlink／junction、有大小上限、失敗分類成 `missing`／`outside_root`／`link`／`too_big`／`unreadable`）。發布前想先驗還沒 land 的候補：`verify --rev <完整 SHA>`，輸出會提示「這不是 HEAD」。壞的宿主修好後 `verify --host <h>` 或 `--retry-failed` 只重跑它。`status` 看各段狀態；`python scripts/release.py l3 --from <整合前 target SHA>` 判斷這次變更要不要實呼（必須明確指定基準，避免漏掉較早提交的必要實呼），實呼花額度、須使用者授權，做完用 `record-live` 登記證據（證據 JSON 必須有 `scope`：`council-route`＝路由與政策載入實呼、`host-skill-load`＝宿主載入 plugin 後技能被發現、`host-workflow`＝宿主內實際跑工作流；沒有 scope 一律顯示「scope 未知」；另須 `host`、`commit`＝當前 HEAD、`result:"pass"`，過期或失敗的拒收），否則一律顯示「未驗證」。
-4. 推送守門：`land` 會在整合後的提交上留 `refs/notes/sle-land` 留痕（pin 摘要或旁路理由）；`python scripts/release.py install-hook` 另裝 pre-push，推 main 且動了可分發檔卻沒有留痕就擋（緊急旁路 `SLE_ALLOW_UNLANDED_PUSH=<理由>`，理由會印出）。pre-push 要使用者同意後才安裝（它改本機 git 設定）。留痕記 `base`（land 前的 target 位置），pre-push 沿 base 鏈往回接到遠端已有的祖先，鏈上每一段動了可分發檔都要有留痕（舊版只驗 tip，疊一個文件提交就能遮住前面的未審提交；改名搬檔也用 `--no-renames` 計入）。**限制要看清楚**：note 只存在本機、不隨 push 走、任何人可手動補（含手寫 base）；`--no-verify` 可繞過 hook；rebase 會讓舊 note 丟失（保守誤擋）。所以它防的是 Agent 的誤操作，不是蓄意繞過；蓄意繞過只能靠遠端強制（方案見 sle_speace 的 backlog 筆記，需使用者核准才設）。所以它防的是「忘了走 land」的誤操作，不是惡意繞過；真正的強制要在遠端（分支保護）做。
+4. 推送守門：`land` 會在整合後的提交上留 `refs/notes/sle-land` 留痕（pin 摘要或旁路理由）；`python scripts/release.py install-hook` 另裝 pre-push，推 main 且動了可分發檔卻沒有留痕就擋（緊急旁路 `SLE_ALLOW_UNLANDED_PUSH=<理由>`，理由會印出）。pre-push 要使用者同意後才安裝（它改本機 git 設定）。留痕記 `base`（land 前的 target 位置），pre-push 沿 base 鏈往回接到遠端已有的祖先，鏈上每一段動了可分發檔都要有留痕（舊版只驗 tip，疊一個文件提交就能遮住前面的未審提交；改名搬檔也用 `--no-renames` 計入）。**限制要看清楚**：note 只存在本機、不隨 push 走、任何人可手動補（含手寫 base）；`--no-verify` 可繞過 hook；rebase 會讓舊 note 丟失（保守誤擋）。所以它防的是 Agent「忘了走 land」這類誤操作，不是蓄意繞過或惡意繞過；蓄意繞過只能靠遠端強制（方案見 sle_speace 的 backlog 筆記，需使用者核准才設），真正的強制要在遠端（分支保護）做。
 5. 審查對象：審查前 `python scripts/review_pin.py pin --out <檔> --scope <本線路徑…>`；提交後用 `verify <原釘> --rev <受審提交>` 核對。一般 land 仍拒絕任何快照差異。發現差異先看下節，工具不裁決審查輪次。
 
 ### 審後修補
@@ -58,9 +58,15 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 
 ## 可跑的 self-check
 
-在 `C:\sle` 根目錄執行：
+在 `C:\sle` 根目錄執行 `python scripts/release.py checks`：前景只跑這一個指令，要跑很久就放背景等通知。它照下面的清單跑。
+
+- **日常沿用**：只限 `release.py` 的 `CHECK_INPUTS` 列出的支（輸入都在本庫、純離線）。它讀的檔、Python 版本與直譯器路徑、git 版本與設定、`SLE_*`／`PYTHON*` 環境變數都沒變，且 24 小時內通過過，就沿用。`--all` 改看整個庫（任何改動都重跑），`--no-cache` 不沿用。
+- **不沿用、每次實跑**：沒列在 `CHECK_INPUTS` 的支（新加的支預設如此）。要列進去先核實它只讀本庫、不讀使用者設定；讀政策的自檢用 `sle_policy.isolated_global()` 隔開。
+- **讀檔稽核**只用來找漏宣告，不能證明清單完整：`exists()`、被忽略的檔、子程序換掉 `PYTHONPATH` 都看不到。
+- **發布前**：`land` 不論改了哪個檔，一律開一棵乾淨工作樹，對整合後的提交當場全跑，紅了拒絕。清單比目標分支少的指令會逐條印「這次拿掉：…」，不擋。
 
 ```powershell
+python scripts/check_reuse.py --self-check
 python scripts/sle_policy.py --self-check
 python scripts/sle_init.py --self-check
 python scripts/lit_openalex.py --selfcheck
@@ -80,7 +86,7 @@ python scripts/seats.py --self-check
 python companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 ```
 
-每次推送，GitHub 會在 Linux 與 Windows 主機各跑一次上面這份清單（`.github/workflows/self-check.yml` 直接讀這個區塊）。結果是公開的，所以清單只放離線檢查。要登入、會送出內容或會花錢的驗收寫在下面，不要放進清單。
+每次推送，GitHub 會在 Linux 與 Windows 主機各跑一次上面這份清單（`.github/workflows/self-check.yml` 呼叫 `release.py checks --all --no-cache`）。結果是公開的，所以清單只放離線檢查。要登入、會送出內容或會花錢的驗收寫在下面，不要放進清單。
 
 網頁席的出題、同意與收件在 `seats.py --self-check` 內（離線，用假的 web-consult）。它也會擋「`run_web` 以外的地方自己去問網頁」。Goal 格式的檢查對照現行範本。
 

@@ -711,7 +711,8 @@ def quota_web() -> dict:
         on, why = [], f"政策讀不到：{e}"
     if consult_cli() is None:
         on, why = [], "找不到 web-consult 技能"
-    return {s: "已啟用（額度要送出後才知道）" if s in on else f"不會派（{why or '政策停用'}）" for s in WEB_SEATS}
+    note = {"chatgpt": "照派。高階額度用完會自動改用即時模式，上面 codex 是 0% 也能用"}  # 規則正本在 web-consult 的「開新的一題」
+    return {s: note.get(s, "已啟用（額度要送出後才知道）") if s in on else f"不會派（{why or '政策停用'}）" for s in WEB_SEATS}
 
 
 # ---------- 自檢 ----------
@@ -1186,7 +1187,7 @@ def _consult_cases():
         with patch.dict(os.environ, {"SLE_WEB_CONSULT": str(cli)}):
             for name, code in body.items():
                 cli.write_text("import sys; sys.stdout.reconfigure(encoding='utf-8')\n" + code, encoding="utf-8")
-                got[name] = consult(a, d, "ask", "--topic", "T", timeout=2 if name == "slow" else 30)
+                got[name] = consult(a, d, "ask", "--topic", "T", timeout=0.5 if name == "slow" else 30)
             cli.unlink()
             got["gone"] = consult(a, d, "ask", timeout=5)
         log = (d / "web.log").read_text(encoding="utf-8")

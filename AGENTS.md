@@ -29,7 +29,7 @@
 
 ## 驗證
 
-修改前依 [RELEASE.md 的驗證清單](RELEASE.md#可跑的-self-check) 選取所有相關 self-check、Hook／模式回歸與發布驗收。Notes、pointer、Claude 臂各有適用條件。付費實呼須有授權，離線結果不得當作宿主實際載入證據。
+改完跑 `python scripts/release.py checks`，它會自己挑有關的自檢。清單與發布驗收見 [RELEASE.md](RELEASE.md#可跑的-self-check)。Notes、pointer、Claude 臂各有適用條件。付費實呼須有授權，離線結果不得當作宿主實際載入證據。
 
 ## 資料、秘密與工作樹
 

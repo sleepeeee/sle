@@ -1,5 +1,4 @@
-# 每次推送，在 GitHub 的免費主機跑 RELEASE.md「可跑的 self-check」那份清單。
-# 清單只有 RELEASE.md 一份，這裡直接讀，不另外抄。
+# 每次推送，在 GitHub 的免費主機跑 `release.py checks`。清單與說明見 RELEASE.md「可跑的 self-check」。
 name: self-check
 on:
   push:
@@ -43,12 +42,4 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             MSYS_NO_PATHCONV=1 icacls "$t" /inheritance:r /grant:r "$USERNAME:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
           fi
-          tr -d '\r' < RELEASE.md | sed '1,/^## 可跑的 self-check/d;1,/^```powershell/d' | sed '/^```$/,$d' | grep '^python ' > "$RUNNER_TEMP/checks"
-          echo "共 $(wc -l < "$RUNNER_TEMP/checks") 支"
-          one() {
-            s=$SECONDS; out=$($1 2>&1); rc=$?
-            if [ $rc -eq 0 ]; then echo "過 $((SECONDS-s))s $1"; else printf '沒過 rc=%s %s\n%s\n' "$rc" "$1" "$(tail -n 60 <<< "$out")"; fi
-            return $rc
-          }
-          export -f one
-          xargs -P 4 -I{} bash -c 'one "{}"' < "$RUNNER_TEMP/checks"
+          python scripts/release.py checks --all --no-cache

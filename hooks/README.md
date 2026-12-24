@@ -27,12 +27,8 @@ Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模�
 /plugin update sle@sle && /reload-plugins
 ```
 
-（或重啟 session）。發布一個版本要動**四份檔、五處**：三份有 `version` 欄的宿主 manifest
-（`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、根目錄 `plugin.json`）
-一起 bump 到同一版號，加上 `.claude-plugin/marketplace.json` 的**兩個 description 欄**
-（頂層 `description` 與 `plugins[0].description`；那檔沒有 `version` 欄，不是版號來源）。
-Codex 靠 version 變化才更新 cache，漏了就繼續跑舊版（Claude 從本機資料夾安裝時不讀 cache，見 `RELEASE.md`）；marketplace 那兩欄沒同步，
-`codex plugin list` 就會講出錯的版號。正本見根目錄 `AGENTS.md`。
+（或重啟 session）。版號用 `python scripts/release.py bump` 改（規則見根目錄 `AGENTS.md`）。
+Codex 靠 version 變化才更新 cache，漏了就繼續跑舊版（Claude 從本機資料夾安裝時不讀 cache，見 `RELEASE.md`）。
 
 ## 驗證 hook 真的有載入
 
@@ -59,11 +55,7 @@ echo '{"tool_name":"Write","tool_input":{"file_path":"<你的-sle-專案根>/.rs
 已知上限：只攔 `Read` 工具。`Bash` 的 `cat`／PowerShell 的 `Get-Content` 讀同一個檔它看不到——
 這是提示網，不是強制品管，真正的封頂在寫入端（`scripts/sle_upgrade.py`）。
 
-手動 self-check：
-
-```bash
-python C:/sle/hooks/test_pre_tool_use_notes_guard.py
-```
+手動 self-check：見 [RELEASE.md 的清單](../RELEASE.md#可跑的-self-check)，用 `python scripts/release.py checks` 跑。
 
 
 ### 宿主載入實測（誠實標，未測前不得宣稱多宿主）
@@ -123,12 +115,7 @@ gitignore 無法核實（git 工作樹內批次查詢逾時、git 起不來、�
 已知上限：子代理靠型別名單辨識，違規把審查派給名單內型別會被注入；檢索是字面比對（相對 idf），
 同義詞撞不到；第一次在大型專案建目錄約 10 秒（之後秒回），timeout 設 30 秒。
 
-手動 self-check：
-
-```bash
-python C:/sle/hooks/test_kb_hooks.py
-python C:/sle/scripts/kb_index.py --self-check
-```
+手動 self-check：見 [RELEASE.md 的清單](../RELEASE.md#可跑的-self-check)，用 `python scripts/release.py checks` 跑。
 
 ### 宿主載入實測
 

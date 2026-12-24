@@ -15,6 +15,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import kb_hooks as H  # noqa: E402
 
+DEFAULT_LOCK_WAIT = H.LOCK_WAIT_S
+H.LOCK_WAIT_S = 0.3  # 只影響本行程；併發那段起的子行程仍用正式值
+
 ok = True
 
 
@@ -460,6 +463,17 @@ with tempfile.TemporaryDirectory() as td:
                         input=json.dumps({**claude_prompt, "session_id": "s50"}, ensure_ascii=False).encode("utf-8"), capture_output=True)
     t("行程輸出 UTF-8 JSON", cp.returncode == 0 and "F-001" in json.loads(cp.stdout.decode("utf-8"))["hookSpecificOutput"]["additionalContext"])
 
+    # 主代理沒有角色訊號的工具事件、非提問事件：直接結束，不匯入 kb_index
+    probe = ("import json, sys; sys.path.insert(0, sys.argv[1]); import kb_hooks as H; "
+             "out = H.handle(json.loads(sys.argv[2])); print('F-001' in out); print('kb_index' in sys.modules)")
+    search = {"cwd": str(r), "session_id": "s-probe", "hook_event_name": "PostToolUse", "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}}
+    for label, ev, loaded in (("主代理沒有角色訊號", search, "False"),
+                              ("工作子代理", {**search, "agent_id": "a1", "agent_type": "executor"}, "True")):
+        cp = subprocess.run([sys.executable, "-c", probe, str(HERE), json.dumps(ev)], capture_output=True, text=True, encoding="utf-8")
+        said, imported = (cp.stdout.split() + ["", ""])[:2]
+        t(f"{label}：{'不' if loaded == 'False' else ''}匯入 kb_index", cp.returncode == 0 and imported == loaded)
+        t(f"{label}：{'不提示' if loaded == 'False' else '照樣提示命中的卡'}", said == loaded)
+
     # 併發：同一 session 8 個行程同時搜尋，狀態交易有鎖 → 同一列只輸出一次、狀態檔仍是合法 JSON
     pay = json.dumps({**base, "session_id": "s99", "hook_event_name": "PostToolUse", "tool_name": "Grep",
                       "tool_input": {"pattern": "蝕刻坑壁角定義"}}, ensure_ascii=False).encode("utf-8")
@@ -476,7 +490,7 @@ with tempfile.TemporaryDirectory() as td:
         p_.wait()
     t("8 行程同時搶同一 session 的狀態鎖：F-001 剛好輸出一次", sum("F-001" in o_ for o_ in outs) == 1)
     t("併發後狀態檔都是合法 JSON", all(json.loads(f_.read_text(encoding="utf-8")) is not None for f_ in (r / ".rsx" / "run" / "kb-hooks").glob("*.json")))
-    # 確定性的鎖測試：測試先占住 s97 的狀態鎖，鉤子要等滿 2 秒、逾時後照常輸出但不寫狀態
+    # 確定性的鎖測試：測試先占住 s97 的狀態鎖，鉤子要等滿上限、逾時後照常輸出但不寫狀態
     g97 = {**base, "session_id": "s97", "hook_event_name": "PostToolUse", "tool_name": "Grep", "tool_input": {"pattern": "蝕刻坑壁角定義"}}
     sp97 = H._state_path(r, g97)
     held = H.K._acquire(sp97.with_suffix(".lock"))
@@ -484,7 +498,8 @@ with tempfile.TemporaryDirectory() as td:
     o97 = H.handle(g97)
     waited = time.monotonic() - t0
     H.K._release(held)
-    t("狀態鎖被占用：等約 2 秒、照常輸出、不寫狀態", waited >= 1.9 and "F-001" in ctx(o97) and not sp97.exists())
+    t("狀態鎖被占用：等滿上限、照常輸出、不寫狀態", waited >= H.LOCK_WAIT_S * 0.9 and "F-001" in ctx(o97) and not sp97.exists())
+    t("正式的鎖等待上限是 2 秒", DEFAULT_LOCK_WAIT == 2.0)
 
     active = dict(base, session_id="used",hook_event_name="PostToolUse",tool_name="Write",
                   tool_input={"file_path":"reports/prior.md"},tool_response={"type":"update"})
@@ -544,6 +559,26 @@ with tempfile.TemporaryDirectory() as td:
         t("開場提示他處卡數量與查法", "還沒有的知識卡 1 張" in start and "kb_index.py" in start)
         hit = ctx(H.handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": "側壁粗糙度的頻譜判準有人驗證過嗎？"}))
         t("提問時他處卡一起命中並標來源", "F-900" in hit and "他處未整合：teamA@" in hit)
+        # 一次觸發查三份目錄，他處卡只掃一次；下一次觸發要重掃，不能沿用
+        scans, real_git = [], H.K._git
+
+        def scan(i: int) -> tuple[str, int]:
+            before = scans.count("for-each-ref")
+            H.K._git = lambda root, *a, **k: scans.append(a[0]) or real_git(root, *a, **k)
+            try:
+                out = ctx(H.handle({**base, "session_id": f"wt-scan{i}", "hook_event_name": "UserPromptSubmit", "prompt": "側壁粗糙度的頻譜判準有人驗證過嗎？"}))
+            finally:
+                H.K._git = real_git
+            return out, scans.count("for-each-ref") - before
+
+        first = scan(1)
+        g("checkout", "-q", "-b", "teamB")
+        (r / ".rsx" / "findings" / "F-902.md").write_text("---\nid: F-902\nstatus: verified\ntitle: 側壁粗糙度的頻譜判準另一次驗證\n---\n", encoding="utf-8")
+        g("add", "-A"), g("commit", "-q", "-m", "B"), g("checkout", "-q", "main")
+        second = scan(2)
+        t("同一次觸發只掃一次他處卡", first[1] == 1)
+        t("下一次觸發重掃，找得到剛出現的他處卡", second[1] == 1 and "F-902" not in first[0] and "F-902" in second[0])
+        g("branch", "-q", "-D", "teamB")
         g("merge", "-q", "--no-edit", "teamA")
         t("併入後開場不再提示", "還沒有的知識卡" not in ctx(H.handle({**base, "session_id": "wt2", "hook_event_name": "SessionStart"})))
 

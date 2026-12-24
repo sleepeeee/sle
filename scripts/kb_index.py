@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import json
@@ -806,7 +807,29 @@ def _git(root: Path, *args: str, timeout: int = 20) -> str | None:
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
+_ELSE_MEMO: dict[Path, dict] | None = None
+
+
+@contextlib.contextmanager
+def reuse_elsewhere():
+    """一次掛勾觸發內，多個查詢共用同一份他處卡掃描（每次掃描要開好幾個 git）。出了這個範圍就丟掉。"""
+    global _ELSE_MEMO
+    keep, _ELSE_MEMO = _ELSE_MEMO, {}
+    try:
+        yield
+    finally:
+        _ELSE_MEMO = keep
+
+
 def elsewhere(root: Path | str) -> dict:
+    if _ELSE_MEMO is None:
+        return _elsewhere(root)
+    if Path(root) not in _ELSE_MEMO:
+        _ELSE_MEMO[Path(root)] = _elsewhere(root)
+    return _ELSE_MEMO[Path(root)]
+
+
+def _elsewhere(root: Path | str) -> dict:
     """其他分支／遠端追蹤分支／分離頭工作樹已提交、HEAD 沒有的卡。
     回 {"head","refs","cut","shallow","rows":{catalog:[{row,id,rel,ref,sha,new}]}}。
     git 不可用、不是 git 專案、或專案在 `.rsx/sle.lock` 設 `kb_elsewhere: off`（或環境變數 SLE_KB_ELSEWHERE=0）時回空。"""

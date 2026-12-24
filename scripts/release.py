@@ -2,12 +2,13 @@
 
 用法（在 C:/sle 根目錄）：
   python scripts/release.py bump [--to X.Y.Z] # 讀 HEAD 的版號 +1（或 --to 指定更高的版號，例 0.9.0），寫齊三份 version 與五處 description
+  python scripts/release.py checks [--all] [--no-cache]  # 說明見 RELEASE.md「可跑的 self-check」
   python scripts/release.py check             # 工作樹：三份版號一致、描述正確、改了可分發檔就必須已升版
   python scripts/release.py check --staged    # 同上但讀 git index（pre-commit hook 用）
   python scripts/release.py check-commit REV  # 重播單一歷史提交：改了可分發檔卻沒升版 → exit 1
   python scripts/release.py install-hook      # 在本 repo 安裝 pre-commit：python scripts/release.py check --staged
   python scripts/release.py land [--source REV] [--target REF] [--review-pin FILE] [--repair-of SHA]
-                                              # 受控整合：fast-forward 檢查＋缺版時代配版號＋update-ref 帶舊值（compare-and-swap）
+                                              # 受控整合：缺版時代配版號、當場跑全套自檢、帶舊值寫入。順序與條件見 RELEASE.md 的「整合」
   python scripts/release.py verify [--level 1|2|all] [--host H]... [--retry-failed] [--rev <完整 SHA>] [--home D] [--local D]
                                               # L1 產物 hash／L2 結構檢查（免費）；結果記入 <git common dir>/sle-release-state.json
                                               # （各 worktree 共用、不進版控；工作樹下的 .sle/release-state.json 是舊路徑殘留，沒人讀）
@@ -23,6 +24,8 @@ land 在 target 當下的舊值上 +1 並以 update-ref 帶舊值寫入，別線
 """
 from __future__ import annotations
 
+import contextlib
+import fnmatch
 import json
 import hashlib
 import os
@@ -30,6 +33,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from pathlib import Path
 
@@ -838,18 +842,36 @@ def bump_only_problems(cwd: Path, work: str, new: str) -> list[str]:
     return out
 
 
-def _checked_out_at(cwd: Path, target: str) -> Path | None:
-    cur = None
+@contextlib.contextmanager
+def _original_objects():
+    """期間的 git（含子程序）不理會本機的 git replace 與 grafts：祖先判斷、受測內容、寫進 ref 的都是原物件。"""
+    forced = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+    before = {k: os.environ.get(k) for k in forced}
+    os.environ.update(forced)
+    try:
+        yield
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _checked_out_at(cwd: Path, target: str) -> list[Path]:
+    found, cur = [], None
     for line in git("worktree", "list", "--porcelain", cwd=cwd).stdout.splitlines():
         if line.startswith("worktree "):
             cur = Path(line[9:])
         elif line == f"branch {target}":
-            return cur
-    return None
+            found.append(cur)
+    return found
 
 
+@_original_objects()
 def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main", pin: str | None = None,
-         _before_cas=None, no_pin_reason: str | None = None, repair_of: str | None = None) -> tuple[int, str]:
+         _before_cas=None, no_pin_reason: str | None = None, repair_of: str | None = None,
+         gate=None) -> tuple[int, str]:
     """受控整合：回傳 (exit code, 訊息)。0 成功／無事可做；3 競爭（target 已前進，什麼都沒寫）；2 其他拒絕。"""
     def rp(r: str) -> str:
         return git("rev-parse", "--verify", "-q", r + "^{commit}", cwd=cwd).stdout.strip()
@@ -923,22 +945,55 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
     errs = tree_problems(cwd, new, old)
     if errs:
         return 2, "整合閘門不過：" + "；".join(errs)
-    wt = _checked_out_at(cwd, target)
-    if wt and not wt.is_dir():
-        return 2, f"{wt}（target 檢出的工作樹）不存在，無法同步前進（ref 未動）"
-    if wt:
-        # 訊息要帶 read-tree 自己的話：它會點出是哪個檔案「將丟失本地修改」，只講「有衝突變更」
-        # 等於叫使用者自己去猜（2026-11-30 第 5 輪自測卡兩次都卡在看不出是哪個檔）。
-        rt = git("read-tree", "-m", "-u", "-n", old, new, cwd=wt)
-        if rt.returncode != 0:
-            why = ((rt.stderr or "") + (rt.stdout or "")).strip()[:400]
-            return 2, (f"{wt} 的工作樹或 index 無法同步前進；先處理後重跑（ref 未動）"
-                       f"｜read-tree {old[:7]}→{new[:7]}：{why or '無輸出，手動跑 git read-tree -m -u -n 看'}")
+    def probe() -> tuple[Path | None, str]:
+        """找出檢出 target 的工作樹並試跑同步。回 (工作樹, 拒絕理由)。"""
+        found = _checked_out_at(cwd, target)
+        if len(found) > 1:
+            return None, (f"{target} 同時被 {len(found)} 個工作樹檢出；讓多的切走再重跑（ref 未動）："
+                          + "、".join(map(str, found)))
+        wt = found[0] if found else None
+        if wt and not wt.is_dir():
+            return wt, f"{wt}（target 檢出的工作樹）不存在，無法同步前進（ref 未動）"
+        if wt:
+            # 訊息要帶 read-tree 自己的話：它會點出是哪個檔案「將丟失本地修改」，只講「有衝突變更」
+            # 等於叫使用者自己去猜（2026-11-30 第 5 輪自測卡兩次都卡在看不出是哪個檔）。
+            rt = git("read-tree", "-m", "-u", "-n", old, new, cwd=wt)
+            if rt.returncode != 0:
+                why = ((rt.stderr or "") + (rt.stdout or "")).strip()[:400]
+                return wt, (f"{wt} 的工作樹或 index 無法同步前進；先處理後重跑（ref 未動）"
+                            f"｜read-tree {old[:7]}→{new[:7]}：{why or '無輸出，手動跑 git read-tree -m -u -n 看'}")
+        return wt, ""
+
+    if gate:  # 不論改了哪個檔都跑：清單讀得到的範圍不另列名單
+        if why := probe()[1]:  # 先試一次：同步不了就別白跑全套
+            return 2, why
+        kept = _listed(cwd, new)
+        for cmd in _listed(cwd, old):
+            if cmd not in kept:
+                print(f"[release] 這次拿掉：{cmd}", flush=True)
+        if why := gate(new):  # 驗的是整合後會成為 target 的那顆
+            return 2, "整合閘門不過：" + why
+    # 全套要跑幾十秒，期間可能有人切分支或改檔：工作樹一定在這裡重找、重試，緊貼 update-ref 與同步
+    wt, why = probe()
+    if why:
+        return 2, why
     if _before_cas:
         _before_cas()
     r = git("update-ref", "-m", f"sle land {new[:7]}", target, new, old, cwd=cwd)  # 第三參數＝預期舊值（CAS）
     if r.returncode != 0:
         return 3, f"競爭：寫入瞬間 {target} 已被別線移動，未寫入（{r.stderr.strip()}）；核實新基準、重放並重驗後再整合"
+    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。緊貼 update-ref，動手前確認它還在 target 上
+    sync_bad, moved, raced = False, "", ""
+    if wt:
+        if git("symbolic-ref", "-q", "HEAD", cwd=wt).stdout.strip() != target:
+            moved = f"；{wt} 的 HEAD 已不指向 {target}，沒有同步它"
+        else:
+            sync_bad = git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
+            # 確認與同步之間的空窗防不掉（沒有鎖），事後再看一次抓出來
+            now = git("symbolic-ref", "-q", "HEAD", cwd=wt).stdout.strip()
+            if now != target:
+                raced = (f"{wt} 在同步途中從 {target} 切到 {now or 'detached HEAD'}，同步可能寫進了那一邊；先 `git -C {wt} status`，"
+                         f"出現不是你做的暫存變更就 `git -C {wt} read-tree -m -u {new[:7]} {old[:7]}` 還原")
     # 整合留痕：推送守門靠它確認「這個 tip 經過 land」；旁路理由也因此留存（以前只印 stderr）
     how = f"pin={pin_sha[:16]}" if pin else (f"bypass={no_pin_reason}" if changed else "no-dist")
     # 自動補版時留痕要寫出「審查原本驗的是哪顆」：不然事後只看到 new，查不出它前面還有沒有別人動過（R7-M05）。
@@ -946,17 +1001,17 @@ def land(cwd: Path = ROOT, source: str = "HEAD", target: str = "refs/heads/main"
         how += f"; repair-of={repair_of}"
     conv = "" if new == work or repair_of else f"; reviewed={work}"
     nr = git("notes", "--ref=sle-land", "add", "-f", "-m", f"{how}; base={old}; source={source}{conv}", new, cwd=cwd)
-    # CAS 成功後才動工作樹：失敗不需要回滾別線的成果，只要明說。留痕失敗也要照樣同步，否則工作樹停在舊樹、下次提交會還原這次整合
-    sync_bad = bool(wt) and git("read-tree", "-m", "-u", old, new, cwd=wt).returncode != 0
     msgs = []
     if nr.returncode != 0:  # 不可靜默：沒留痕的 tip 之後會被 pre-push 擋，使用者要知道為什麼
         msgs.append(f"land 留痕寫入失敗（{nr.stderr.strip()}）；請手動 `git notes --ref=sle-land add -m \"<理由>\" {new[:7]}`")
-    if sync_bad:  # ref 已在 new、HEAD＝new，`reset --keep new` 什麼都不會更新；要用 old→new 的兩路合併保留本機變更
+    if raced:
+        msgs.append(raced)
+    elif sync_bad:  # ref 已在 new、HEAD＝new，`reset --keep new` 什麼都不會更新；要用 old→new 的兩路合併保留本機變更
         msgs.append(f"{wt} 同步失敗：先處理衝突的本機變更（commit 或另存），再 `git -C {wt} read-tree -m -u {old[:7]} {new[:7]}`")
     if msgs:
-        return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs)
+        return 4, f"{target} 已前進到 {new[:7]}，但 " + "；".join(msgs) + moved
     conv_msg = "" if new == work else f"；整合來源 {work[:7]}，自動補版為 {new[:7]}"
-    return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}{conv_msg}）"
+    return 0, f"{target} {old[:7]} → {new[:7]}（版號 {read_json(VERSIONED[0], cwd, new)['version']}{conv_msg}）{moved}"
 
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -1214,9 +1269,72 @@ def self_check() -> None:
         g("commit", "-q", "--no-verify", "-m", "漏升版", "--", "skills/a.md")
         assert check_commit("HEAD", repo) and not check_commit("HEAD^", repo), "S8：check-commit 判別錯誤"
     print("[release] self-check OK（S1–S8）")
-    land_self_check()
-    print("[release] land／歷史重播 OK（L1–L10、T-R8-01／02／04）")
-    fault_self_check()
+
+
+_PARTS = ("base", "land", "fault")  # 三段各用自己的臨時 repo，可以同時跑
+
+
+def _self_check_parts() -> int:
+    """三段各開一個行程同時跑（時間幾乎都花在開 git），任一段紅就紅。"""
+    from concurrent.futures import ThreadPoolExecutor
+    run = lambda p: subprocess.run([sys.executable, __file__, "--self-check", p], stdin=subprocess.DEVNULL,  # noqa: E731
+                                   capture_output=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    sys.stdout.reconfigure(errors="replace")
+    ok = True
+    with ThreadPoolExecutor(max_workers=len(_PARTS)) as pool:
+        for name, cp in zip(_PARTS, pool.map(run, _PARTS)):
+            out = cp.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+            print(out + cp.stderr.decode("utf-8", "replace"), end="")
+            # 結束碼與最後一行都要是通過：中途用 0 離開的段不能算過
+            ok &= cp.returncode == 0 and out.strip().splitlines()[-1:] == [f"[release] self-check {name}: PASS"]
+    print(f"[release] self-check {'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+def _self_check_part(part: str) -> int:
+    before = (ROOT / ".claude-plugin/plugin.json").read_bytes()
+    os.environ.pop("SLE_RELEASE_DEFER", None)  # 呼叫端設了延後配版號，會讓「沒升版要擋」那條假失敗
+    for key in ("GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE"):  # 閘門會帶進來，留著就測不出 land 弄丟保護
+        os.environ.pop(key, None)
+    import release_verify  # noqa: F401  讓 release_verify 用的那份 release 副本也進 _module_copies，fast_reads 才蓋得齊
+    if part == "base":
+        import io
+        real_push, real_in = globals()["check_push"], sys.stdin
+        try:  # 正式的 check-push 入口：檢查說不行就要擋
+            globals()["check_push"], sys.stdin = (lambda lines: ["擋"] if lines == ["x"] else []), io.StringIO("x\n")
+            assert main(["check-push"]) == 1, "check-push 入口要照檢查結果擋下"
+        finally:
+            globals()["check_push"], sys.stdin = real_push, real_in
+        assert main(["bump", "--help"]) == 0 and (ROOT / ".claude-plugin/plugin.json").read_bytes() == before, "bump --help 不得升版"
+        # 正式的 verify 與 land 也要走批次讀取（在 fast_reads 外面驗，裡面驗一定是真）
+        seen: list = []
+        gates: list = []
+        note = lambda *a, **k: (gates.append(k.get("gate")) if "source" in k else None) or seen.append(all("fast_reads" in m.git.__qualname__ for m in _module_copies()))  # noqa: E731
+        real = release_verify.main, globals()["land"]
+        release_verify.main, globals()["land"] = (lambda a: note() or 0), (lambda **k: note(**k) or (0, "測試"))
+        try:
+            main(["verify"])
+            main(["land", "--source", "HEAD"])
+        finally:
+            release_verify.main, globals()["land"] = real
+        assert seen == [True, True] and "fast_reads" not in git.__qualname__, f"verify／land 要只開一個 git，結束要還原：{seen}"
+        assert gates == [full_check_gate], "正式的 land 入口要掛發布前全套閘門"
+        with tempfile.TemporaryDirectory() as td:  # 物件遺失要講成讀取失敗，不能講成檔案不存在
+            repo = _mkrepo(td)
+            oid = git("rev-parse", f"HEAD:{VERSIONED[0]}", cwd=repo).stdout.strip()
+            obj = repo / ".git/objects" / oid[:2] / oid[2:]
+            os.replace(obj, Path(td) / "moved")
+            with fast_reads():
+                lost, gone = git_blob(repo, f"HEAD:{VERSIONED[0]}"), git_blob(repo, "HEAD:沒有這個檔")
+            assert lost[0] is None and lost[1] and gone == (None, None), f"物件遺失與檔案不存在要分開講：{lost} {gone}"
+    with fast_reads():
+        {"base": self_check, "land": land_self_check, "fault": fault_self_check}[part]()
+    if part == "base":
+        _checks_self_check()
+    if part == "land":
+        print("[release] land／歷史重播 OK（L1–L10、T-R8-01／02／04）")
+    print(f"[release] self-check {part}: PASS")
+    return 0
 
 
 
@@ -2118,42 +2236,532 @@ def fault_self_check() -> None:
     print("[release] 讀取失敗注入 OK（T-R8-05：pre-commit／推送／L1／L3）")
 
 
+# ---------- 全套自檢：`release.py checks` 與發布前全跑 ----------
+# 清單只有 RELEASE.md「可跑的 self-check」一份。日常跑法可沿用先前通過的結果 CHECK_TTL 秒；發布前一律重跑。
+
+CHECK_HEADING = "## 可跑的 self-check"
+CHECK_TTL = 24 * 3600
+# 列在這裡＝輸入都在本庫、純離線，通過可沿用；值是它讀的路徑（fnmatch，`*` 跨資料夾）。
+# 值 None＝鍵看整個庫加 HEAD 的 tree（要跑 git，或子行程對不了帳的）。
+# 沒列的（新加的支預設如此）每次實跑：會讀使用者設定、已安裝的宿主、網路、庫外檔案，或沒核實過的。
+# 執行時的 audit hook 只用來找漏宣告，不能證明清單完整：exists()／stat、被忽略的檔、
+# 子行程換掉 PYTHONPATH 之後讀的東西都看不到。靠期限與發布前全跑補。
+CHECK_INPUTS: dict[str, tuple[str, ...] | None] = {
+    "scripts/check_reuse.py": ("scripts/*",),
+    "scripts/sle_policy.py": ("scripts/*",),
+    "scripts/sle_init.py": ("scripts/*", ".claude-plugin/*"),
+    "scripts/lit_openalex.py": ("scripts/lit_openalex.py",),
+    "scripts/prepend_log.py": ("scripts/*",),
+    "scripts/sle_doctor.py": ("scripts/*", "docs/dependencies.json"),
+    "scripts/design_history.py": ("scripts/design_history.py",),
+    "scripts/review_pin.py": ("scripts/*",),
+    "scripts/release.py": ("scripts/*", ".gitignore", ".claude-plugin/*"),
+    "scripts/gen_codex_agents.py": ("scripts/*", "agents/*"),
+    "scripts/kb_index.py": ("scripts/*",),
+    "hooks/test_pre_tool_use_notes_guard.py": ("hooks/*", "scripts/*"),
+    "hooks/test_kb_hooks.py": ("hooks/*", "scripts/kb_index.py"),
+    "companions/tests/check-goal-format.py": ("companions/*", "skills/research-goal/*"),
+    "scripts/seats.py": None,
+    "scripts/release_verify.py": None,
+    "scripts/stage_gemini_extension.py": None,
+    "hooks/test_post_tool_use_index.py": None,
+}
+_AUDIT_HOOK = """import atexit, os, sys
+_root, _log = os.environ.get("SLE_AUDIT_ROOT"), os.environ.get("SLE_AUDIT_LOG")
+if _root and _log:
+    _root = os.path.normcase(os.path.realpath(_root))
+    _fd = os.open(_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    def _rel(p):
+        try:
+            a = os.path.realpath(os.fsdecode(p))
+        except (TypeError, ValueError, OSError):
+            return None
+        n = os.path.normcase(a)
+        if n == _root:
+            return "."
+        return a[len(_root) + 1:].replace(os.sep, "/") if n.startswith(_root + os.sep) else None
+    def _w(kind, what):
+        if what and "__pycache__" not in what:
+            os.write(_fd, (kind + " " + what.replace("\\n", " ") + "\\n").encode("utf-8", "replace"))
+    def _hook(ev, args):
+        if ev == "open" and isinstance(args[0], (str, bytes)):
+            _w("R", _rel(args[0]))
+        elif ev in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes, os.PathLike)):
+            _w("D", _rel(args[0]))
+        elif ev == "subprocess.Popen":
+            argv, cwd, env = args[1], args[2], args[3]
+            line = argv if isinstance(argv, str) else " ".join(map(str, argv))
+            words = line.replace('"', "").split()
+            exe = os.path.basename(str(args[0] or (words[0] if words else ""))).lower()
+            first = os.path.basename(words[0]).lower() if words else ""
+            if exe.startswith("git") or first.startswith("git"):
+                where = words[words.index("-C") + 1] if "-C" in words[:-1] else (cwd or os.getcwd())
+                # 在別處開新庫（目標是庫外的絕對路徑）不讀本庫
+                elsewhere = "init" in words and os.path.isabs(words[-1]) and _rel(words[-1]) is None
+                if not elsewhere and _rel(where) is not None or any(w.startswith("--git-dir=") and _rel(w[10:]) is not None for w in words):
+                    _w("G", " ".join(words[1:]))
+            elif "python" in exe + first:
+                blind = "-S" in words or "-I" in words or (env is not None and "SLE_AUDIT_LOG" not in env)
+                if blind and os.path.normcase(_root) in os.path.normcase(line.replace("/", os.sep)):
+                    _w("U", line[:200])
+    sys.addaudithook(_hook)
+    def _modules():
+        for m in list(sys.modules.values()):
+            _w("R", _rel(getattr(m, "__file__", None) or ""))
+    atexit.register(_modules)
+"""
+# 只問版本或位置、不讀內容的 git 指令
+_GIT_PLACE_ONLY = re.compile(r"^--version$|^(-C \S+ )?rev-parse( --path-format=absolute)? --(git-common-dir|show-toplevel|git-dir)$")
+
+
+def check_commands(text: str) -> list[str]:
+    """RELEASE.md 那個區塊裡的指令。解析不到任何一支就拒絕，不能當成「全部通過」。"""
+    tail = ("\n" + text.replace("\r\n", "\n")).partition("\n" + CHECK_HEADING + "\n")[2]
+    block = tail.partition("```powershell\n")[2].partition("\n```")[0]
+    cmds = [line.strip() for line in block.split("\n") if line.startswith("python ")]
+    if not cmds:
+        raise SystemExit(f"[release] RELEASE.md「{CHECK_HEADING[3:]}」讀不到任何指令")
+    return cmds
+
+
+def _checks_dir(root: Path) -> Path:
+    r = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root)
+    if r.returncode or not r.stdout.strip():
+        raise SystemExit(f"[release] 找不到 git common dir：{r.stderr.strip()}")
+    return Path(r.stdout.strip()) / "sle-checks"
+
+
+def _check_key(root: Path, cmd: str, inputs: tuple[str, ...] | None, snap, head_tree: str) -> str:
+    """check_reuse 的鍵，外加這支指令、SLE_*／PYTHON* 環境變數、git 設定、本檔內容；--all 再加 HEAD 的 tree。"""
+    import check_reuse
+    env = sorted((k, v) for k, v in os.environ.items() if k.startswith(("SLE_", "PYTHON")) and k not in ("SLE_RELEASE_DEFER", "PYTHONOPTIMIZE"))
+    config = git("config", "--list", cwd=root).stdout  # 多支自檢在臨時 repo 跑 git，結果跟著使用者的 git 設定
+    extra = (cmd, json.dumps(env), config, hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), head_tree if inputs is None else "")
+    return check_reuse.fingerprint(root, inputs, extra, snap)
+
+
+def _check_inputs(cmd: str, whole: bool) -> tuple[str, ...] | None:
+    return None if whole else CHECK_INPUTS.get(cmd.split()[1])
+
+
+def _audit_gaps(lines: list[str], inputs: tuple[str, ...], tracked: set[str]) -> list[str]:
+    import check_reuse
+    covered = lambda n: any(check_reuse._match(n, p) for p in inputs)  # noqa: E731
+    out = set()
+    for kind, _, what in (line.partition(" ") for line in lines):
+        if kind == "R" and what in tracked and not covered(what):
+            out.add(f"讀了清單外的 {what}")
+        elif kind == "D" and what not in (".", "scripts", "hooks", "companions", "companions/tests") \
+                and not any(p.startswith(what + "/") for p in inputs):
+            out.add(f"列了清單外的資料夾 {what}")
+        elif kind == "G" and not _GIT_PLACE_ONLY.match(what):
+            out.add(f"對本庫跑了 git {what}")
+        elif kind == "U":
+            out.add(f"起了對不了帳的子行程 {what}")
+    return sorted(out)
+
+
+def _run_check(root: Path, cmd: str, inputs: tuple[str, ...] | None, tracked: set[str]) -> tuple[int, str]:
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env.pop("PYTHONOPTIMIZE", None)  # 它讓 assert 全部失效，紅的會變綠
+    with tempfile.TemporaryDirectory() as td:
+        log = Path(td) / "audit.log"
+        if inputs is not None:
+            (Path(td) / "sitecustomize.py").write_text(_AUDIT_HOOK, encoding="utf-8")
+            env.update(PYTHONPATH=os.pathsep.join(filter(None, [td, env.get("PYTHONPATH")])), SLE_AUDIT_ROOT=str(root), SLE_AUDIT_LOG=str(log))
+        cp = subprocess.run([sys.executable, *cmd.split()[1:]], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        out = (cp.stdout + cp.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
+        if inputs is None or cp.returncode:
+            return cp.returncode, out
+        if not log.is_file():
+            return 1, out + "\n[checks] 對帳掛勾沒有生效，不能當作清單沒漏"
+        gaps = _audit_gaps(log.read_text(encoding="utf-8", errors="replace").splitlines(), inputs, tracked)
+        if gaps:
+            return 1, out + "\n[checks] release.py 的 CHECK_INPUTS 漏了：\n" + "\n".join(gaps[:30])
+    return 0, out
+
+
+def run_checks(root: Path = ROOT, whole: bool = False, use_cache: bool = True) -> int:
+    """跑 root 的清單。回傳 exit code。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    import check_reuse
+    root = Path(root)
+    sys.stdout.reconfigure(errors="replace")
+    cmds = check_commands((root / "RELEASE.md").read_text(encoding="utf-8"))
+    store = _checks_dir(root) / "pass"
+
+    def state() -> tuple[tuple, str]:
+        return check_reuse.snapshot(root), git("rev-parse", "HEAD^{tree}", cwd=root).stdout.strip()
+
+    snap, tree = state()
+    todo, reused, failed = [], 0, []
+    for cmd in cmds:
+        inputs = _check_inputs(cmd, whole)
+        key = _check_key(root, cmd, inputs, snap, tree)
+        if use_cache and check_reuse.fresh(store, cmd, key, CHECK_TTL / 3600):
+            reused += 1
+            print(f"沿用（內容沒變、先前通過；發布前會全部重跑） {cmd}")
+        else:
+            todo.append((cmd, inputs, key))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        def one(item):
+            began = time.monotonic()
+            rc, out = _run_check(root, item[0], item[1], set(snap[0]))
+            return item, rc, out, time.monotonic() - began
+        passed = []
+        for done in as_completed([pool.submit(one, item) for item in todo]):
+            (cmd, inputs, key), rc, out, took = done.result()
+            if rc == 0:
+                print(f"過 {took:.0f}s {cmd}", flush=True)
+                passed.append((cmd, inputs, key))
+            else:
+                failed.append(cmd)
+                check_reuse.forget(store, cmd, key)
+                print(f"沒過 rc={rc} {cmd}\n" + "\n".join(out.split("\n")[-60:]), flush=True)
+    after, tree_after = state()
+    if (after, tree_after) != (snap, tree):
+        print("[checks] 跑的途中檔案有變動，這次結果不代表現在的內容，請再跑一次")
+    for cmd, inputs, key in passed:  # 跑的途中檔案變了，這次通過就不能代表新內容
+        # 不沿用的支不留紀錄，自然沒得沿用
+        if cmd.split()[1] in CHECK_INPUTS and _check_key(root, cmd, inputs, after, tree_after) == key:
+            check_reuse.record(store, cmd, key)
+    print(f"[checks] 共 {len(cmds)} 支：實跑 {len(todo)}、沿用 {reused}、沒過 {len(failed)}")
+    return 1 if failed else 0
+
+
+@_original_objects()
+def full_check_gate(rev: str, cwd: Path = ROOT) -> str:
+    """發布前全部跑一次：對 rev 開一棵乾淨工作樹當場跑，不沿用任何先前結果。回空字串＝放行。"""
+    print(f"[release] 在乾淨工作樹對 {rev[:7]} 跑全套", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        tree = Path(td) / "candidate"
+        r = git("worktree", "add", "-q", "--detach", str(tree), rev, cwd=cwd)
+        if r.returncode:
+            return f"開不了檢查用的工作樹：{r.stderr.strip()}"
+        try:
+            rc = run_checks(tree, whole=True, use_cache=False)
+        finally:
+            git("worktree", "remove", "--force", str(tree), cwd=cwd)
+    return "" if rc == 0 else "全套自檢沒過（見上面的輸出）"
+
+
+def _listed(cwd: Path, rev: str) -> list[str]:
+    """rev 的清單；讀不到就當空的（只用來比對少了哪幾支，不決定放行）。"""
+    r = git("show", f"{rev}:RELEASE.md", cwd=cwd)
+    try:
+        return check_commands(r.stdout)
+    except SystemExit:
+        return []
+
+
+def _checks_self_check() -> None:
+    """故障注入：不該沿用的情境一種一種試，外加對帳與發布閘門。"""
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td) / "r"
+        (repo / "scripts").mkdir(parents=True)
+        g = lambda *a: git(*a, cwd=repo)  # noqa: E731
+        g("init", "-q", "-b", "main"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
+        put = lambda rel, text: (repo / rel).write_text(text, encoding="utf-8", newline="\n")  # noqa: E731
+        cmd = "python scripts/kb_index.py"  # 借用清單裡一支有列輸入的名字
+        put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\n{cmd}\n```\n")
+        put("scripts/kb_index.py", "import os, sys\nsys.dont_write_bytecode = True\nimport dep\n"
+            "sys.exit(int(os.path.exists(os.path.join(os.path.dirname(__file__), 'red')) or not dep.X))\n")
+        put("scripts/dep.py", "X = 1\n")
+
+        def run(**kw) -> tuple[int, str]:
+            buf = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            with contextlib.redirect_stdout(buf):
+                rc = run_checks(repo, **kw)
+            buf.flush()
+            return rc, buf.buffer.getvalue().decode("utf-8")
+
+        def ran(**kw) -> bool:
+            rc, out = run(**kw)
+            assert rc == 0, out
+            return "實跑 1、沿用 0" in out
+
+        g("add", "-A"); g("commit", "-q", "-m", "c1")
+        assert ran() and not ran(), "C1 第一次實跑、內容沒變就沿用"
+        assert "發布前會全部重跑" in run()[1], "C1a 沿用那行要講清楚發布前會重跑"
+        os.environ["SLE_CHECKS_PROBE"] = "1"
+        try:
+            assert ran() and not ran(), "C1c 換 SLE_ 環境變數不得沿用"
+        finally:
+            del os.environ["SLE_CHECKS_PROBE"]
+        g("config", "core.abbrev", "9")
+        assert ran() and not ran(), "C1d 改 git 設定不得沿用"
+        assert ran(use_cache=False), "C1b --no-cache 一定實跑"
+        for why, rel, text in (("C2 改被測檔", "scripts/kb_index.py", (repo / "scripts/kb_index.py").read_text(encoding="utf-8") + "# 改\n"),
+                               ("C3 改匯入檔", "scripts/dep.py", "X = 2\n"),
+                               ("C4 新增未追蹤檔", "scripts/new.py", "Y = 1\n")):
+            put(rel, text)
+            assert ran() and not ran(), why + "不得沿用"
+        put("scripts/dep.py", "X = 0\n")
+        assert run()[0] == 1, "C3b 匯入檔改壞要紅"
+        put("scripts/dep.py", "X = 2\n")
+        real = sys.version
+        try:
+            sys.version = "0.0.0 換版本"
+            assert ran(), "C5 換 Python 版本不得沿用"
+        finally:
+            sys.version = real
+        for entry in (_checks_dir(repo) / "pass").glob("*.ok"):
+            entry.write_text(str(time.time() - CHECK_TTL - 1), encoding="utf-8")
+        assert ran(), "C6 超過期限不得沿用"
+        put("scripts/red", "")
+        assert run()[0] == 1 and run()[0] == 1, "C7 紅了就是紅，下一次也不能沿用"
+        (repo / "scripts/red").unlink()
+        assert run(use_cache=False)[0] == 0
+        put("scripts/red", "")
+        (repo / ".git/info/exclude").write_text("scripts/red\n", encoding="utf-8")  # 鍵看不到這個檔：同一把鍵先綠後紅
+        assert run(use_cache=False)[0] == 1
+        (repo / "scripts/red").unlink()
+        assert ran(), "C8 同一把鍵上次失敗，先前的通過紀錄要作廢"
+        # 對帳：清單外的讀取、子行程的讀取、對本庫跑 git 都要紅
+        put("other.txt", "x")
+        for why, body in (("C9 本行程讀清單外的檔", "open(os.path.join(here, '..', 'other.txt')).read()"),
+                          ("C10 子行程讀清單外的檔", "subprocess.run([sys.executable, '-c', 'open(\"other.txt\").read()'], cwd=os.path.join(here, '..'), check=True)"),
+                          ("C11 對本庫跑 git", "subprocess.run(['git', 'log', '-1'], cwd=here, check=True)")):
+            put("scripts/kb_index.py", f"import os, subprocess, sys\nhere = os.path.dirname(os.path.abspath(__file__))\n{body}\n")
+            rc, out = run()
+            assert rc == 1 and "CHECK_INPUTS 漏了" in out, f"{why}要紅：{out}"
+        (repo / "other.txt").unlink()
+        body = "import os, sys\nsys.dont_write_bytecode = True\nimport dep\nsys.exit(int(not dep.X))\n"
+        put("scripts/kb_index.py", body)
+        assert "途中檔案有變動" not in run(use_cache=False)[1], "C15a 沒變動不得出聲"
+        put("scripts/kb_index.py", body.replace("import dep\n", "import dep\nopen(os.path.join(os.path.dirname(__file__), 'late.py'), 'w').close()\n"))
+        rc, out = run(use_cache=False)
+        assert rc == 0 and "途中檔案有變動" in out, f"C15b 跑的途中檔案變了要講出來、結束碼不變：{rc} {out}"
+        (repo / "scripts/late.py").unlink()
+        put("scripts/kb_index.py", body)
+        # 沒列輸入的支（讀使用者設定之類）每次實跑
+        put("scripts/unlisted.py", "import sys\nsys.exit(0)\n")
+        put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\npython scripts/unlisted.py\n```\n")
+        assert ran() and ran() and ran(whole=True) and ran(whole=True), "C13 不沿用的支每次都要實跑"
+        put("scripts/seats.py", "import sys\nsys.exit(0)\n")  # 值 None 的支：鍵看整個庫
+        put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\npython scripts/seats.py\n```\n")
+        assert ran() and not ran(), "C14 整庫鍵的支內容沒變要沿用"
+        put("elsewhere.txt", "1")
+        assert ran() and not ran(), "C14b 整庫鍵的支任何檔一改就重跑"
+        (repo / "elsewhere.txt").unlink()
+        put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\n{cmd}\n```\n")
+        # 發布閘門：不認任何先前結果，只認乾淨工作樹當場跑的
+        flag = Path(td) / "flag"  # 庫外的檔：同一份內容可以先綠後紅
+
+        def commit(body: str) -> str:
+            put("scripts/kb_index.py", "import os, sys\nhere = os.path.dirname(os.path.abspath(__file__))\n" + body + "\n")
+            g("add", "-A"); g("commit", "-q", "--allow-empty", "-m", "c")
+            return g("rev-parse", "HEAD").stdout.strip()
+
+        def gate(rev: str) -> str:
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+                return full_check_gate(rev, repo)
+
+        rev = commit(f"sys.exit(int(os.path.exists({str(flag)!r})))")
+        assert run()[0] == 0 and run(use_cache=False, whole=True)[0] == 0 and gate(rev) == "", "R1 全綠要放行"
+        flag.write_text("", encoding="utf-8")
+        assert gate(rev), "R2 同一份內容先前全綠、這次紅：要拒絕"
+        for flag_name in ("--skip-worktree", "--assume-unchanged"):
+            rev = commit("sys.exit(1)")
+            g("update-index", flag_name, "scripts/kb_index.py")
+            put("scripts/kb_index.py", "import sys\nsys.exit(0)\n")
+            assert run(use_cache=False)[0] == 0 and gate(rev), f"R3 {flag_name} 讓工作樹變綠：紅提交仍要拒絕"
+            g("update-index", flag_name.replace("--", "--no-", 1), "scripts/kb_index.py")
+        rev = commit("sys.exit(0 if os.path.exists(os.path.join(here, 'green')) else 1)")
+        put("scripts/green", "")
+        (repo / ".git/info/exclude").write_text("scripts/green\n", encoding="utf-8")
+        assert run(use_cache=False)[0] == 0 and gate(rev), "R4 靠被忽略的檔變綠：要拒絕"
+        assert "candidate" not in g("worktree", "list").stdout, "R5 檢查用的工作樹要收掉"
+        rev = commit("sys.exit(1)")
+        put("scripts/green.py", "import sys\nsys.exit(0)\n")
+        red = g("rev-parse", "HEAD:scripts/kb_index.py").stdout.strip()
+        g("replace", red, g("hash-object", "-w", "scripts/green.py").stdout.strip())
+        assert gate(rev), "R11 git replace 成綠檔：紅提交仍要拒絕"
+        g("replace", "-d", red)
+        optimize = os.environ.pop("PYTHONOPTIMIZE", None)
+        try:
+            commit("sys.exit(0)")
+            assert ran(), "R14 前置：先全綠一次"
+            rev = commit("assert False")
+            os.environ["PYTHONOPTIMIZE"] = "1"
+            assert run()[0] == 1 and gate(rev), "R14 PYTHONOPTIMIZE=1 不得讓 assert 失效"
+            del os.environ["PYTHONOPTIMIZE"]
+            commit("sys.exit(0)")
+            assert run()[0] == 0
+            os.environ["PYTHONOPTIMIZE"] = "1"
+            assert not ran(), "R14b 沿用鍵不受 PYTHONOPTIMIZE 影響"
+        finally:
+            os.environ.pop("PYTHONOPTIMIZE", None)
+            if optimize is not None:
+                os.environ["PYTHONOPTIMIZE"] = optimize
+        real_run = subprocess.run
+        try:
+            for tail, want in (("", 0), ("中途離開\n", 1)):
+                subprocess.run = lambda argv, **k: subprocess.CompletedProcess(argv, 0, f"[release] self-check {argv[-1]}: PASS\n{tail}\n".encode("utf-8"), b"")
+                with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+                    got = _self_check_parts()
+                assert got == want, f"R21 分段自檢只認最後一個非空白行（{tail!r} → {got}）"
+        finally:
+            subprocess.run = real_run
+        put("RELEASE.md", "沒有區塊\n")
+        try:
+            run()
+        except SystemExit as e:
+            assert "讀不到任何指令" in str(e)
+        else:
+            raise AssertionError("C12 解析到 0 支必須失敗")
+    with tempfile.TemporaryDirectory() as td:  # land 本身：閘門紅就不寫 ref，閘門拿到的是整合後的提交
+        repo = _mkrepo(td)
+        g = lambda *a: git(*a, cwd=repo)  # noqa: E731
+        listing = lambda *c: (repo / "RELEASE.md").write_text(  # noqa: E731
+            f"{CHECK_HEADING}\n\n```powershell\n" + "".join(f"python {x}\n" for x in c) + "```\n", encoding="utf-8")
+        listing("a.py", "b.py")
+        g("add", "RELEASE.md"); g("commit", "-q", "-m", "list")
+        old = g("rev-parse", "main").stdout.strip()
+        g("checkout", "-q", "-b", "w")
+        (repo / "skills/a.md").write_text("b", encoding="utf-8")
+        g("commit", "-q", "-am", "w")
+        work = g("rev-parse", "w").stdout.strip()
+        g("checkout", "-q", "main")
+        seen: list = []
+        code, msg = land(cwd=repo, source="w", no_pin_reason="測試", gate=lambda x: seen.append(x) or "紅")
+        assert (code, g("rev-parse", "main").stdout.strip()) == (2, old) and "紅" in msg, f"R6 閘門紅不得整合：{code} {msg}"
+        assert seen[0] != work and g("rev-parse", seen[0] + "^").stdout.strip() == work, "R6b 驗的是補版後的整合提交"
+        code, msg = land(cwd=repo, source="w", no_pin_reason="測試", gate=lambda x: "")
+        assert code == 0 and g("rev-parse", "main").stdout.strip() != old, f"R7 閘門過才整合：{code} {msg}"
+        g("checkout", "-q", "-b", "doc", "main")
+        listing("a.py")
+        g("commit", "-q", "-am", "只改 RELEASE.md")
+        g("checkout", "-q", "main")
+        seen.clear()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code, msg = land(cwd=repo, source="doc", gate=lambda x: seen.append(x) or "")
+        assert code == 0 and len(seen) == 1, f"R8 只改 RELEASE.md 也要跑全套：{code} {msg}"
+        assert "這次拿掉：python b.py" in buf.getvalue() and "python a.py" not in buf.getvalue(), f"R9 少掉的指令要逐條印出：{buf.getvalue()}"
+        g("checkout", "-q", "-b", "tests", "main")
+        (repo / "companions/tests").mkdir(parents=True, exist_ok=True)
+        (repo / "companions/tests/x.py").write_text("x\n", encoding="utf-8")
+        g("add", "companions"); g("commit", "-q", "-m", "只改不分發的測試")
+        g("checkout", "-q", "main")
+        seen.clear()
+        code, msg = land(cwd=repo, source="tests", gate=lambda x: seen.append(x) or "紅")
+        assert code == 2 and len(seen) == 1, f"R10 不分發的檔也要跑全套：{code} {msg}"
+        # 全套要跑幾十秒，期間別人可能動 main 檢出的工作樹
+        old = g("rev-parse", "main").stdout.strip()
+        skill = repo / "skills/a.md"
+        g("checkout", "-q", "-b", "late", "main")
+        skill.write_text("late", encoding="utf-8")
+        g("commit", "-q", "-am", "late")
+        g("checkout", "-q", "main")
+        code, msg = land(cwd=repo, source="late", no_pin_reason="測試", gate=lambda x: skill.write_text("改到一半", encoding="utf-8") and "")
+        assert (code, g("rev-parse", "main").stdout.strip()) == (2, old), f"R12 閘門期間改了衝突檔：ref 不得動：{code} {msg}"
+        assert skill.read_text(encoding="utf-8") == "改到一半", "R12b 別人的改動要原樣留著"
+        g("checkout", "-q", "--", "skills/a.md")
+        code, msg = land(cwd=repo, source="late", no_pin_reason="測試", gate=lambda x: g("checkout", "-q", "-b", "feature") and "")
+        assert code == 0 and g("rev-parse", "main").stdout.strip() != old, f"R13 閘門期間切走：main 照樣前進：{code} {msg}"
+        assert g("rev-parse", "HEAD").stdout.strip() == old and not g("status", "--porcelain").stdout.strip(), \
+            f"R13b main 的改動不得灌進別的分支：{g('status', '--porcelain').stdout}"
+
+        def ahead(name: str) -> str:
+            """從 main 開一條多一個文件提交的分支，回到 main。"""
+            g("checkout", "-q", "-b", name, "main")
+            (repo / f"{name}.md").write_text(name, encoding="utf-8")
+            g("add", f"{name}.md"); g("commit", "-q", "-m", name)
+            sha = g("rev-parse", "HEAD").stdout.strip()
+            g("checkout", "-q", "main")
+            return sha
+
+        g("checkout", "-q", "main")
+        ahead("s1")
+        old = g("rev-parse", "main").stdout.strip()
+        code, msg = land(cwd=repo, source="s1", _before_cas=lambda: g("checkout", "-q", "-b", "elsewhere"))
+        assert code == 0 and "沒有同步" in msg and not g("status", "--porcelain").stdout.strip(), \
+            f"R15 寫 ref 前一刻切走：不得同步別的分支：{code} {msg}"
+        g("checkout", "-q", "main")
+        ahead("s2")
+        calls, real = [], globals()["git"]
+
+        def spy(*a, **k):
+            if a[:3] == ("read-tree", "-m", "-u") and a[3] != "-n":
+                calls.append("sync")
+            elif a[0] == "notes" and "add" in a:
+                calls.append("notes")
+            return real(*a, **k)
+
+        globals()["git"] = spy
+        try:
+            code, msg = land(cwd=repo, source="s2")
+        finally:
+            globals()["git"] = real
+        assert code == 0 and calls == ["sync", "notes"], f"R16 同步要在寫留痕之前：{code} {calls}"
+        ahead("s3")
+        old = g("rev-parse", "main").stdout.strip()
+        second = Path(td) / "second"
+        g("worktree", "add", "-q", "-f", str(second), "main")
+        code, msg = land(cwd=repo, source="s3")
+        assert code == 2 and "second" in msg and g("rev-parse", "main").stdout.strip() == old, f"R17 兩個工作樹檢出 target 要拒絕：{code} {msg}"
+        g("worktree", "remove", "--force", str(second))
+        side = ahead("s4")
+        g("checkout", "-q", "main")
+        (repo / "x.md").write_text("x", encoding="utf-8")
+        g("add", "x.md"); g("commit", "-q", "-m", "x")
+        old = g("rev-parse", "main").stdout.strip()
+        g("replace", "--graft", side, old)
+        code, msg = land(cwd=repo, source=side)
+        assert code == 3 and g("rev-parse", "main").stdout.strip() == old, f"R18 git replace --graft 不得騙過祖先判斷：{code} {msg}"
+        g("replace", "-d", side)
+        (repo / ".git/info").mkdir(exist_ok=True)
+        (repo / ".git/info/grafts").write_text(f"{side} {old}\n", encoding="utf-8")
+        code, msg = land(cwd=repo, source=side)
+        assert code == 3 and g("rev-parse", "main").stdout.strip() == old, f"R19 info/grafts 不得騙過祖先判斷：{code} {msg}"
+        (repo / ".git/info/grafts").unlink()
+        g("checkout", "-q", "-b", "raced", "main")
+        g("checkout", "-q", "main")
+        ahead("s5")
+        real = globals()["git"]
+
+        def switching(*a, **k):
+            if a[:3] == ("read-tree", "-m", "-u") and a[3] != "-n":
+                real("checkout", "-q", "raced", cwd=repo)  # 確認過 HEAD 之後、同步之前
+            return real(*a, **k)
+
+        globals()["git"] = switching
+        try:
+            code, msg = land(cwd=repo, source="s5")
+        finally:
+            globals()["git"] = real
+        undo = re.search(r"read-tree -m -u (\w+) (\w+)", msg)
+        assert code == 4 and "refs/heads/raced" in msg and undo, f"R20 同步途中被切走要回 4 並說明：{code} {msg}"
+        g("read-tree", "-m", "-u", *undo.groups())
+        assert not g("status", "--porcelain").stdout.strip(), f"R20b 照訊息還原後那個分支要乾淨：{g('status', '--porcelain').stdout}"
+    print("[release] checks OK（C1–C15、R1–R21）")
+
+
 def main(argv: list[str]) -> int:
     if not argv or "-h" in argv or "--help" in argv:  # `bump --help` 也只印說明，不動版號
         print(__doc__)
         return 0
     cmd = argv[0]
     if cmd == "--self-check":
-        before = (ROOT / ".claude-plugin/plugin.json").read_bytes()
-        os.environ.pop("SLE_RELEASE_DEFER", None)  # 呼叫端設了延後配版號，會讓「沒升版要擋」那條假失敗
-        assert main(["bump", "--help"]) == 0 and (ROOT / ".claude-plugin/plugin.json").read_bytes() == before, "bump --help 不得升版"
-        import release_verify  # noqa: F401  讓 release_verify 用的那份 release 副本也進 _module_copies，fast_reads 才蓋得齊
-        # 正式的 verify 與 land 也要走批次讀取（在 fast_reads 外面驗，裡面驗一定是真）
-        seen: list = []
-        note = lambda *a, **k: seen.append(all("fast_reads" in m.git.__qualname__ for m in _module_copies()))  # noqa: E731
-        real = release_verify.main, globals()["land"]
-        release_verify.main, globals()["land"] = (lambda a: note() or 0), (lambda **k: note() or (0, "測試"))
-        try:
-            main(["verify"])
-            main(["land", "--source", "HEAD"])
-        finally:
-            release_verify.main, globals()["land"] = real
-        assert seen == [True, True] and "fast_reads" not in git.__qualname__, f"verify／land 要只開一個 git，結束要還原：{seen}"
-        with tempfile.TemporaryDirectory() as td:  # 物件遺失要講成讀取失敗，不能講成檔案不存在
-            repo = _mkrepo(td)
-            oid = git("rev-parse", f"HEAD:{VERSIONED[0]}", cwd=repo).stdout.strip()
-            obj = repo / ".git/objects" / oid[:2] / oid[2:]
-            os.replace(obj, Path(td) / "moved")
-            with fast_reads():
-                lost, gone = git_blob(repo, f"HEAD:{VERSIONED[0]}"), git_blob(repo, "HEAD:沒有這個檔")
-            assert lost[0] is None and lost[1] and gone == (None, None), f"物件遺失與檔案不存在要分開講：{lost} {gone}"
-        with fast_reads():
-            self_check()
-        return 0
+        if len(argv) == 1:
+            return _self_check_parts()
+        if argv[1] not in _PARTS:
+            print(f"不認得的自檢段：{argv[1]}（{'／'.join(_PARTS)}）", file=sys.stderr)
+            return 2
+        return _self_check_part(argv[1])
     if cmd == "bump":
         to = argv[argv.index("--to") + 1] if "--to" in argv and argv.index("--to") + 1 < len(argv) else None
         print(f"[release] 版號 → {bump(to=to)}（三份 version 與五處 description 已寫齊）")
         return 0
+    if cmd == "checks":
+        if set(argv[1:]) - {"--all", "--no-cache"}:
+            print("checks 只認得 --all 與 --no-cache", file=sys.stderr)
+            return 2
+        return run_checks(whole="--all" in argv, use_cache="--no-cache" not in argv)
     if cmd == "check":
         errs = problems(staged="--staged" in argv)
         if os.environ.get("SLE_RELEASE_DEFER") == "1":  # 漸進遷移：版號改在 land 配置，pre-commit 只警告
@@ -2175,7 +2783,8 @@ def main(argv: list[str]) -> int:
         import release_verify  # noqa: F401  先載入，fast_reads 才蓋得到它用的那份 release 副本
         with fast_reads():
             code, msg = land(source=opt.get("--source", "HEAD"), target=opt.get("--target", "refs/heads/main"),
-                             pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"), repair_of=opt.get("--repair-of"))
+                             pin=opt.get("--review-pin"), no_pin_reason=opt.get("--no-review-pin"), repair_of=opt.get("--repair-of"),
+                             gate=full_check_gate)
         if opt.get("--no-review-pin"):
             print(f"[release] 旁路審查釘：{opt['--no-review-pin']}", file=sys.stderr)
         print(f"[release] {msg}", file=sys.stderr if code else sys.stdout)

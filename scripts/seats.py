@@ -685,13 +685,153 @@ def cmd_quota(_a) -> int:
     return 0
 
 
-def self_check() -> int:
+def _school_cases(extra: int) -> list[tuple]:
+    """(名稱, 假臂的程式, 總上限分鐘, 判定)。extra＝電腦很忙時整組時限一起放寬的秒數。"""
+    start = "ev(type='system', subtype='init')\n"
+    think = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'thinking': 'x'}})\n"
+    call = "ev(type='assistant', message={'content': [{'type': 'tool_use', 'name': 'Grep', 'input': {'pattern': %s}}]})\n"
+    say = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'text': '%s'}})\n"
+    slow_loop = "for i in range(%d):\n    time.sleep(0.5); "
+    return [
+        ("學校席：起跑後沒有事件→閒置中止（7），已送出記半截",
+         start + think + f"time.sleep({7 + extra})\nev(type='result', result='門檻沒照設定')", 0.2,
+         lambda r: r.rc == 7 and r.st == "partial" and "沒有任何事件，停止" in r.log),
+        ("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
+         start + slow_loop % (10 + 2 * extra) + think + "ev(type='result', result='審查回文')", 0.2 + extra / 60,
+         lambda r: r.rc == 0 and r.st == "done" and r.md == "審查回文" and "累計輸出" in r.log),
+        ("學校席：一直有事件但同一個呼叫重複→原地打轉中止（7），看得到原因",
+         start + "for i in range(40):\n    time.sleep(0.3); " + call % "'x'", 0.2,
+         lambda r: r.rc == 7 and r.st == "partial" and "原地打轉" in r.progress),
+        ("學校席：不同的呼叫、偶爾重複→不停",
+         start + "for i in range(8):\n    " + call % "str(i // 2)" + "ev(type='result', result='審查回文')", 0.2,
+         lambda r: r.rc == 0 and r.st == "done"),
+        ("學校席：看不懂的事件不影響後面收件",
+         start + "ev(type='stream_event', event='odd')\nev(type='assistant', message=None)\n" + think + "ev(type='result', result='審查回文')", 0.2,
+         lambda r: r.rc == 0 and r.st == "done" and r.md == "審查回文" and "odd" in r.log),
+        ("學校席：回文到了但行程不退出→收掉並算完成",
+         start + "ev(type='result', result='審查回文')\ntime.sleep(30)", 0.2,
+         lambda r: r.rc == 0 and r.st == "done" and r.md == "審查回文" and r.gone),
+        ("學校席：沒有最終回文→不算完成，寫到一半的留在 log",
+         start + think.replace("thinking", "text").replace("'x'", "'半截意見'"), 0.2,
+         lambda r: r.st == "partial" and r.md == "" and "半截意見" in r.log),
+        ("學校席：審查寫在前一則→log 找得到",
+         start + say % "真正的審查" + say % "前面已給" + "ev(type='result', result='前面已給')", 0.2,
+         lambda r: r.rc == 0 and r.md == "前面已給" and "真正的審查" in r.log),
+        ("學校席：啟動器沒起跑（結束碼 0、零事件）→確認沒送出，不叫人等或核對",
+         "print('warning: not started', file=sys.stderr)", 0.2,
+         lambda r: r.rc == 125 and r.st == "failed" and r.failed),
+        ("學校席：回報錯誤→不當完成",
+         start + "ev(type='result', result='API Error', is_error=True)", 0.2,
+         lambda r: r.rc == 1 and r.st == "partial" and r.md == "API Error"),
+        ("學校席：一直有事件也受總上限（124）",
+         start + slow_loop % (12 + 2 * extra) + think + "ev(type='result', result='上限沒照設定')", 0.05,
+         lambda r: r.rc == 124 and r.st == "partial" and r.progress.endswith("超過總上限，已停止")),
+    ]
+
+
+def _school_run(body: str, max_min: float, extra: int):
+    """假 cc-sh 走真的 _guard 與 _settle。回傳判定要看的東西，外加假臂真的跑起來前等了幾秒。"""
+    import tempfile
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as d:
+        o = Path(d)
+        head = f"import json,os,time,sys\nopen({str(o / 'born')!r}, 'w').write(str(time.time()))\nopen({str(o / 'pid')!r}, 'w').write(str(os.getpid()))\ndef ev(**k): print(json.dumps(k), flush=True)\n"
+        (o / "cc-sh.pending").write_text("x")
+        asked = time.time()
+        with (o / "cc-sh.md").open("wb") as md, (o / "cc-sh.log").open("wb") as log:
+            rc = subprocess.run([sys.executable, __file__, "_guard", "--max-min", str(max_min + extra / 60), "--exit-file", str(o / "cc-sh.exit"),
+                                 "--stream", "1", "--", sys.executable, "-c", head + body], stdin=subprocess.DEVNULL, stdout=md, stderr=log,
+                                env={**os.environ, "SLE_INTERNAL_CALL": "1", "SLE_IDLE_TIMEOUT_S": str(3 + extra)}).returncode
+        wait = float((o / "born").read_text()) - asked if (o / "born").exists() else 99
+        st = _settle("cc-sh", rc, o)
+        pid = int((o / "pid").read_text()) if (o / "pid").exists() else 0
+        limit = time.monotonic() + 5
+        while pid and _alive(pid) and time.monotonic() < limit:
+            time.sleep(0.1)
+        gone = bool(pid) and not _alive(pid)
+        if pid and not gone:  # 沒收掉的假臂佔著 log，不清掉的話暫存目錄刪不了、看不到是哪條紅
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(1)
+        text = lambda f: (o / f).read_text(encoding="utf-8", errors="replace") if (o / f).exists() else ""  # noqa: E731
+        return SimpleNamespace(rc=rc, st=st, md=text("cc-sh.md"), log=text("cc-sh.log"), progress=_last_progress(o),
+                               failed=(o / "cc-sh.failed").exists(), wait=wait, gone=gone)
+
+
+def _school_self_check(t) -> None:
+    """學校席看事件判死活。各情境互不相干、大半時間在等假臂，所以同時跑。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run(extra: int, only=None) -> dict:
+        cases = [c for c in _school_cases(extra) if only is None or c[0] in only]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            got = list(pool.map(lambda c: _school_run(c[1], c[2], extra), cases))
+        return {c[0]: (bool(c[3](r)), r.wait) for c, r in zip(cases, got)}
+
+    first = run(0)
+    # 時限連 Python 啟動也算在內，電腦很忙時會誤判。自己啟動不慢的就是真的壞掉，不重跑
+    slow = {name for name, (good, wait) in first.items() if not good and wait > 1}
+    again: dict = {}
+    if slow:
+        print(f"學校席：{'、'.join(sorted(slow))}沒過，但 Python 啟動要等很久，時限多給 8 秒重跑")
+        again = run(8, slow)
+    for name, (good, _) in first.items():
+        t(name, again[name][0] if name in slow else good)
+
+
+_PARTS = ("core", "school", "web")
+
+
+def _parts_verdict_self_check(t) -> None:
+    """分段結果只認最後一個非空白行：中途印過通過字樣、之後才離開的段不算過。"""
+    import contextlib
+    import io
+    real = subprocess.run
+    try:
+        for tail, want in (("", 0), ("中途離開\n", 1)):
+            subprocess.run = lambda argv, **k: subprocess.CompletedProcess(argv, 0, f"seats self-check {argv[-1]}: PASS\n{tail}\n".encode("utf-8"), b"")
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+                got = self_check()
+            t(f"分段自檢只認最後一行（{'有' if tail else '沒有'}多餘輸出）", got == want)
+    finally:
+        subprocess.run = real
+
+
+def self_check(part: str | None = None) -> int:
+    """不帶段名：三段各開一個行程同時跑（多數時間在等子行程，彼此不共用狀態），任一段紅就紅。"""
+    if part is None:
+        from concurrent.futures import ThreadPoolExecutor
+        run = lambda p: subprocess.run([sys.executable, __file__, "--self-check", p], stdin=subprocess.DEVNULL,  # noqa: E731
+                                       capture_output=True, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        sys.stdout.reconfigure(errors="replace")
+        ok = True
+        with ThreadPoolExecutor(max_workers=len(_PARTS)) as pool:
+            for name, cp in zip(_PARTS, pool.map(run, _PARTS)):
+                out = cp.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+                print(out + cp.stderr.decode("utf-8", "replace"), end="")
+                # 結束碼與最後一行都要是通過：中途用 0 離開的段不能算過
+                ok &= cp.returncode == 0 and out.strip().splitlines()[-1:] == [f"seats self-check {name}: PASS"]
+        print("seats self-check:", "PASS" if ok else "FAIL")
+        return 0 if ok else 1
+    if part not in _PARTS:
+        print(f"不認得的自檢段：{part}（{'／'.join(_PARTS)}）")
+        return 2
+    import sle_policy
+    sle_policy.assert_isolated()
     ok = True
 
     def t(name, cond):
         nonlocal ok
         ok &= bool(cond)
         print(("PASS " if cond else "FAIL ") + name)
+
+    {"core": _core_self_check, "school": _school_self_check, "web": W.self_check_cases}[part](t)
+    if part == "core":
+        _parts_verdict_self_check(t)
+    print(f"seats self-check {part}:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def _core_self_check(t) -> None:
     r = lambda rem, dis=set(), cc=True, h="claude": route(h, rem, set(dis), cc)  # noqa: E731
     t("兩家都夠→codex+agy", r({"codex": .5, "gemini": .5}) == ["codex", "gemini"])
     t("agy 0%→子代理+codex", r({"codex": .5, "gemini": 0}) == ["subagent", "codex"])
@@ -802,62 +942,6 @@ def self_check() -> int:
             t("守護程序：臂的輸出原樣傳出、真實結束碼寫進 .exit", cp.returncode == 6 and _exit_rc(gx2) == 6 and "回程" in cp.stdout)
         finally:
             _kill_tree(live)
-    def school_checks(extra: int, t):
-        with tempfile.TemporaryDirectory() as d:  # 學校席看事件判死活：假 cc-sh 走真的 _guard 與 _settle
-            o = Path(d)
-            head = f"import json,time,sys\nopen({str(o / 'born')!r}, 'w').write(str(time.time()))\ndef ev(**k): print(json.dumps(k), flush=True)\n"
-            start = "ev(type='system', subtype='init')\n"
-            think = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'thinking': 'x'}})\n"
-
-            def school(body: str, max_min: float = 0.2):
-                for f in ("cc-sh.failed", "cc-sh.exit", "born"):
-                    (o / f).unlink(missing_ok=True)
-                (o / "cc-sh.pending").write_text("x")
-                asked = time.time()
-                with (o / "cc-sh.md").open("wb") as md, (o / "cc-sh.log").open("wb") as log:
-                    rc = subprocess.run([sys.executable, __file__, "_guard", "--max-min", str(max_min + extra / 60), "--exit-file", str(o / "cc-sh.exit"),
-                                         "--stream", "1", "--", sys.executable, "-c", head + body], stdout=md, stderr=log,
-                                        env={**os.environ, "SLE_INTERNAL_CALL": "1", "SLE_IDLE_TIMEOUT_S": str(3 + extra)}).returncode
-                late.append(float((o / "born").read_text()) - asked if (o / "born").exists() else 99)
-                st = _settle("cc-sh", rc, o)
-                return rc, st, *((o / f).read_text(encoding="utf-8", errors="replace") if (o / f).exists() else "" for f in ("cc-sh.md", "cc-sh.log"))
-
-            rc, st, md, log = school(start + think + f"time.sleep({7 + extra})\nev(type='result', result='門檻沒照設定')")
-            t("學校席：起跑後沒有事件→閒置中止（7），已送出記半截", rc == 7 and st == "partial" and "沒有任何事件，停止" in log)
-            rc, st, md, log = school(start + "for i in range(%d):\n    time.sleep(0.5); " % (10 + 2 * extra) + think + "ev(type='result', result='審查回文')", 0.2 + extra / 60)
-            t("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
-              rc == 0 and st == "done" and md == "審查回文" and "累計輸出" in log)
-            call = "ev(type='assistant', message={'content': [{'type': 'tool_use', 'name': 'Grep', 'input': {'pattern': %s}}]})\n"
-            rc, st, md, log = school(start + "for i in range(40):\n    time.sleep(0.3); " + call % "'x'")
-            t("學校席：一直有事件但同一個呼叫重複→原地打轉中止（7），看得到原因", rc == 7 and st == "partial" and "原地打轉" in _last_progress(o))
-            rc, st, md, log = school(start + "for i in range(8):\n    " + call % "str(i // 2)" + "ev(type='result', result='審查回文')")
-            t("學校席：不同的呼叫、偶爾重複→不停", rc == 0 and st == "done")
-            rc, st, md, log = school(start + "ev(type='stream_event', event='odd')\nev(type='assistant', message=None)\n" + think + "ev(type='result', result='審查回文')")
-            t("學校席：看不懂的事件不影響後面收件", rc == 0 and st == "done" and md == "審查回文" and "odd" in log)
-            rc, st, md, log = school(start + "ev(type='result', result='審查回文')\ntime.sleep(30)")
-            t("學校席：回文到了但行程不退出→收掉並算完成", rc == 0 and st == "done" and md == "審查回文")
-            rc, st, md, log = school(start + think.replace("thinking", "text").replace("'x'", "'半截意見'"))
-            t("學校席：沒有最終回文→不算完成，寫到一半的留在 log", st == "partial" and md == "" and "半截意見" in log)
-            say = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'text': '%s'}})\n"
-            rc, st, md, log = school(start + say % "真正的審查" + say % "前面已給" + "ev(type='result', result='前面已給')")
-            t("學校席：審查寫在前一則→log 找得到", rc == 0 and md == "前面已給" and "真正的審查" in log)
-            rc, st, md, log = school("print('warning: not started', file=sys.stderr)")
-            t("學校席：啟動器沒起跑（結束碼 0、零事件）→確認沒送出，不叫人等或核對", rc == 125 and st == "failed" and (o / "cc-sh.failed").exists())
-            rc, st, md, log = school(start + "ev(type='result', result='API Error', is_error=True)")
-            t("學校席：回報錯誤→不當完成", rc == 1 and st == "partial" and md == "API Error")
-            rc, st, md, log = school(start + "for i in range(%d):\n    time.sleep(0.5); " % (12 + 2 * extra) + think + "ev(type='result', result='上限沒照設定')", 0.05)
-            t("學校席：一直有事件也受總上限（124）", rc == 124 and st == "partial" and _last_progress(o).endswith("超過總上限，已停止"))
-
-    late: list = []  # 每次從派出到假臂真的跑起來，等了幾秒
-    first: list = []
-    school_checks(0, lambda name, good: first.append((name, good, late[-1])))
-    slow = {name for name, good, wait in first if not good and wait > 1}  # 時限連 Python 啟動也算在內，電腦很忙時會誤判。自己啟動不慢的就是真的壞掉，不重跑
-    again: dict = {}
-    if slow:
-        print(f"學校席：{'、'.join(sorted(slow))}沒過，但 Python 啟動要等很久，時限多給 8 秒重跑")
-        school_checks(8, lambda name, good: again.update({name: good}))
-    for name, good, _ in first:
-        t(name, again[name] if name in slow else good)
     ps = (HERE / "seats_ccsh.ps1").read_text(encoding="utf-8")
     t("學校席要逐段事件", all(x in ps for x in ("stream-json", "--verbose", "--include-partial-messages")))
     import council_arms as _ca
@@ -971,17 +1055,16 @@ def self_check() -> int:
         ns.arm, ns.prompt = "codex", __file__
         cmd_arm(ns)
         t("內部旗標不傳給模型", "SLE_INTERNAL_CALL" not in os.environ)
-    W.self_check_cases(t)
     fake = HERE / "seats_ccsh.ps1"
     t("cc-sh 啟動腳本存在", fake.is_file() and "Remove-Item" in fake.read_text(encoding="utf-8"))
-    print("seats self-check:", "PASS" if ok else "FAIL")
-    return 0 if ok else 1
 
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--self-check"]:
-        return self_check()
+        import sle_policy
+        with sle_policy.isolated_global():
+            return self_check(*argv[1:2])
     internal = argv[:1] in (["_arm"], ["_guard"]) and os.environ.get("SLE_INTERNAL_CALL") == "1"
     if os.environ.get(NESTED) == "1" and not internal:  # 自檢不花額度放行；--live-arm 會實叫臂，要擋
         print(f"巢狀呼叫被拒：審查席內不得再派席（{NESTED}=1）。"); return 2

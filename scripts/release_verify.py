@@ -899,13 +899,32 @@ def self_check() -> None:
             subprocess.run(["git", "add", "-A"], cwd=e, check=True)
             subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "t"], cwd=e, check=True)
             subprocess.run(["git", "archive", "-o", str(t / "e.tar"), "HEAD"], cwd=e, check=True)
+            with tarfile.open(t / "e.tar") as tf:
+                want = {m.name: tf.extractfile(m).read() for m in tf if m.isfile()}
             for h, root in host_roots(version, home2, local2).items():
-                shutil.rmtree(root, ignore_errors=True)
-                root.mkdir(parents=True)
-                with tarfile.open(t / "e.tar") as tf:
-                    tf.extractall(root)
-                if h == "agy":
-                    shutil.rmtree(root / ".agents", ignore_errors=True)
+                sync(root, {n: b for n, b in want.items() if not (h == "agy" and n.startswith(".agents/"))})
+
+        def sync(root: Path, want: dict):
+            """讓 root 跟 want 完全一樣，只動不一樣的檔。整份刪掉重解壓要寫幾千個檔，是這支自檢最慢的地方。"""
+            have = {}
+            for d, dirs, files in os.walk(root, topdown=False):
+                for n in files:
+                    f = Path(d) / n
+                    have[f.relative_to(root).as_posix()] = f
+                for n in dirs:  # 多出來的空資料夾也算殘留
+                    sub = Path(d) / n
+                    if not any(k.startswith(sub.relative_to(root).as_posix() + "/") for k in want):
+                        for k in [k for k, f in have.items() if sub in f.parents]:
+                            have.pop(k).unlink()
+                        sub.rmdir()
+            for name, f in have.items():
+                if name not in want and f.exists():
+                    f.unlink()
+            for name, body in want.items():
+                f = root / name
+                if name not in have or f.read_bytes() != body:
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(body)
 
         def cli():
             buf = io.StringIO()
