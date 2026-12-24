@@ -474,16 +474,18 @@ def consult(a, out: Path, *args: str, timeout: float) -> dict:
 def web_model(seat: str) -> dict:
     """使用者在 ~/.sle/web-models.json 的偏好。專案內容不能替使用者改網頁模型。"""
     try:
-        entry = json.loads((Path.home() / ".sle" / "web-models.json").read_text(encoding="utf-8-sig")).get(seat) or {}
+        data = json.loads((Path.home() / ".sle" / "web-models.json").read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return {}
+    entry = data.get(seat, {}) if isinstance(data, dict) else None  # 沒寫這一席是照預設，寫了別的東西是寫錯
     efforts = ("low", "medium", "high", *(["instant"] if seat == "chatgpt" else []))  # 網頁上的「即時」只有 GPT 有
-    def usable(x) -> bool:
-        return isinstance(x, dict) and bool(x.get("model")) and x.get("effort") in efforts
 
-    if not isinstance(entry, dict) or entry.get("selection", "prefer") not in ("prefer", "require", "current") \
+    def usable(x) -> bool:
+        return isinstance(x, dict) and isinstance(x.get("model"), str) and bool(x["model"].strip()) and x.get("effort") in efforts
+
+    if not isinstance(entry, dict) or set(entry) - {"model", "effort", "selection", "spare"} or entry.get("selection", "prefer") not in ("prefer", "require", "current") \
             or not (usable(entry) or entry.get("selection") == "current" or set(entry) <= {"spare"}) \
-            or not (isinstance(entry.get("spare", []), list) and all(map(usable, entry.get("spare", [])))):
+            or not (isinstance(entry.get("spare", []), list) and all(usable(x) and set(x) == {"model", "effort"} for x in entry.get("spare", []))):
         raise ValueError(f"~/.sle/web-models.json 的 {seat} 看不懂")
     return entry
 
@@ -500,7 +502,7 @@ def ladder(seats: list[str], current=()) -> list[dict]:
         if mode == "require":
             return [*steps, {**first, "must": True}]
         steps.append(first)
-        steps += [{"seat": seat, "model": x["model"], "effort": x["effort"]} for x in pref.get("spare", SPARE.get(seat, []))]
+        steps += [{"seat": seat, "model": x["model"], "effort": x["effort"], "spare": True} for x in pref.get("spare", SPARE.get(seat, []))]
     return steps
 
 
@@ -577,6 +579,8 @@ def ask(a, out: Path, step: dict, topic: str, sent: bool, last: bool, m: dict, e
                 break
             if step.get("must"):
                 return "stop", f"指定的模式 {step['model']} 選不到，沒有送出"
+            if step.get("spare"):  # 備用的選不到就問下一格。網頁目前的模式多半就是剛才拒答的那個
+                return "none", f"{step['model']} 模式選不到，沒有送出"
             notes.append(f"{name}：{step['model']} 模式選不到，改用網頁目前的模式。同一任務再派時可加 --web-current {seat}")
             as_is = True
         if res.get("status") == "handoff":
@@ -1321,6 +1325,8 @@ def self_check_cases(t) -> None:
         _, _, _, notes = go("o2", [{**BADMODE, "draft_saved": "D.txt"}, SENT, OK], prefs={"gemini_web": {"model": "Old", "effort": "medium"}})
         t("換模式重送前清掉的草稿：照樣說存在哪", any("D.txt" in x for x in notes))
         st, out, calls, notes = go("o", [BADMODE, SENT, OK], prefs={"gemini_web": {"model": "Old", "effort": "medium"}})
+        _, _, spared, _ = go("o3", [SENT, CANNED, BADMODE, SENT, OK], prefs=prefer)
+        t("備用模式選不到：問下一家，不回頭問剛拒答的模式", [c[:2] for c in does(spared) if c[0] == "send"] == [("send", "gemini"), ("send", "gemini"), ("send", "chatgpt")] and ("send", "gemini", "") not in does(spared))
         t("一般偏好改名：同一格改用網頁目前的模式", st == {"gemini_web": "done"} and does(calls)[1] == ("send", "gemini", "") and any("選不到" in x for x in notes))
         st, out, calls, _ = go("m2", [SENT, OK], prefs={"gemini_web": {"model": "Neon", "effort": "medium"}, "chatgpt": {"model": "G", "effort": "high", "selection": "require"}})
         t("只嚴格指定 GPT：排在前面的 Gemini 照問", st == {"gemini_web": "done"} and does(calls)[0] == ("send", "gemini", "Neon"))
@@ -1473,7 +1479,8 @@ def _spare_cases() -> bool:
             ({"gemini_web": {**neon, "selection": "require", "spare": [low]}}, [first]),
             ({"gemini_web": {**neon, "spare": []}, "chatgpt": {"model": "G", "effort": "high", "spare": [{"model": "G", "effort": "instant"}]}},
              [first, ("chatgpt", "G", "high"), ("chatgpt", "G", "instant")])]
-    bad = [{**neon, "spare": high}, {**neon, "spare": [{"model": "Hydrogen"}]}, {**neon, "spare": [{"model": "Hydrogen", "effort": "instant"}]}, {**neon, "spare": None}]
+    bad = [{**neon, "spare": high}, {**neon, "spare": [{"model": "Hydrogen"}]}, {**neon, "spare": [{"model": "Hydrogen", "effort": "instant"}]}, {**neon, "spare": None},
+           {**neon, "spare": [{**high, "selection": "require"}]}, {**neon, "spare": [{**high, "model": 123}]}, {**neon, "model": " "}, {**neon, "spares": []}, False, [], None]
     with tempfile.TemporaryDirectory() as d, patch("pathlib.Path.home", lambda: Path(d)):
         (Path(d) / ".sle").mkdir()
         put = lambda x: (Path(d) / ".sle/web-models.json").write_text(json.dumps(x), encoding="utf-8")  # noqa: E731
@@ -1481,8 +1488,8 @@ def _spare_cases() -> bool:
             put(prefs)
             if pick() != want:
                 return False
-        for entry in bad:
-            put({"gemini_web": entry})
+        for prefs in [*({"gemini_web": x} for x in bad), []]:
+            put(prefs)
             try:
                 pick()
                 return False

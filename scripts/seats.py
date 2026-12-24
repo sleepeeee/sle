@@ -819,7 +819,7 @@ def self_check() -> int:
                 st = _settle("cc-sh", rc, o)
                 return rc, st, *((o / f).read_text(encoding="utf-8", errors="replace") if (o / f).exists() else "" for f in ("cc-sh.md", "cc-sh.log"))
 
-            rc, st, md, log = school(start + think + f"time.sleep({5 + extra})\nev(type='result', result='門檻沒照設定')")
+            rc, st, md, log = school(start + think + f"time.sleep({7 + extra})\nev(type='result', result='門檻沒照設定')")
             t("學校席：起跑後沒有事件→閒置中止（7），已送出記半截", rc == 7 and st == "partial" and "沒有任何事件，停止" in log)
             rc, st, md, log = school(start + "for i in range(%d):\n    time.sleep(0.5); " % (10 + 2 * extra) + think + "ev(type='result', result='審查回文')", 0.2 + extra / 60)
             t("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
@@ -845,15 +845,16 @@ def self_check() -> int:
             rc, st, md, log = school(start + "for i in range(%d):\n    time.sleep(0.5); " % (12 + 2 * extra) + think + "ev(type='result', result='上限沒照設定')", 0.05)
             t("學校席：一直有事件也受總上限（124）", rc == 124 and st == "partial" and _last_progress(o).endswith("超過總上限，已停止"))
 
-    got: list = []
     late: list = []  # 每次從派出到假臂真的跑起來，等了幾秒
-    school_checks(0, lambda name, ok: got.append((name, ok)))
-    if not all(ok for _, ok in got) and max(late) > 1:  # 時限連 Python 啟動也算在內，電腦很忙時會誤判。啟動不慢就是真的壞掉，不重跑
-        print("學校席：" + "、".join(n for n, ok in got if not ok) + f"沒過，但 Python 啟動要等 {max(late):.0f} 秒，時限多給 8 秒重跑")
-        got.clear()
-        school_checks(8, lambda name, ok: got.append((name, ok)))
-    for name, ok in got:
-        t(name, ok)
+    first: list = []
+    school_checks(0, lambda name, good: first.append((name, good, late[-1])))
+    slow = {name for name, good, wait in first if not good and wait > 1}  # 時限連 Python 啟動也算在內，電腦很忙時會誤判。自己啟動不慢的就是真的壞掉，不重跑
+    again: dict = {}
+    if slow:
+        print(f"學校席：{'、'.join(sorted(slow))}沒過，但 Python 啟動要等很久，時限多給 8 秒重跑")
+        school_checks(8, lambda name, good: again.update({name: good}))
+    for name, good, _ in first:
+        t(name, again[name] if name in slow else good)
     ps = (HERE / "seats_ccsh.ps1").read_text(encoding="utf-8")
     t("學校席要逐段事件", all(x in ps for x in ("stream-json", "--verbose", "--include-partial-messages")))
     import council_arms as _ca

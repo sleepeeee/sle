@@ -87,7 +87,7 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/seats.py run --kind review --prompt <prompt
 
 偏好寫在家目錄 `~/.sle/web-models.json`，各席可用 `{"model":"Example","effort":"high","selection":"prefer"}`，model 填網頁上實際的模式名稱，effort 是 low、medium、high，GPT 另有 instant（網頁上的「即時」）。`prefer` 選不到就改用網頁目前的模式。`current` 不選模式。`require` 只用該席該模式，選不到就不派，也不問下一格。
 
-備用模式寫在同一席的 `spare`，照順序試，兩家都能設，例如 `"spare":[{"model":"Hydrogen","effort":"high"}]`。沒寫 `spare` 就用預設，寫 `[]` 就不試備用。`require` 不看 `spare`。改完下一次派席就生效。
+備用模式寫在同一席的 `spare`，照順序試，兩家都能設，例如 `"spare":[{"model":"Hydrogen","effort":"high"}]`。沒寫 `spare` 就用預設，寫 `[]` 就不試備用。備用模式選不到就問下一格。`require` 不看 `spare`。改完下一次派席就生效。
 
 一般偏好失效時，同一任務再派可加 `--web-current gemini_web` 或 `--web-current chatgpt`，不要自動改全域偏好。
 
