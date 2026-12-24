@@ -774,6 +774,9 @@ def self_check() -> int:
                 gpid = int((cp.stdout.split() or ["0"])[0])
                 if gpid:
                     break
+            gone = time.monotonic() + 2  # Linux 上孫行程停了還要等系統收走，才查不到
+            while gpid and _alive(gpid) and time.monotonic() < gone:
+                time.sleep(0.1)
             t("守護程序：總上限到時連孫行程一起停", cp.returncode == 124 and gpid > 0 and not _alive(gpid))
             st_m: dict = {}
             exited_cli(r2, st_m, {}); exited_cli(r2, st_m, {})

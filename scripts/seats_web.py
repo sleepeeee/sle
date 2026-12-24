@@ -502,7 +502,8 @@ def ladder(seats: list[str], current=()) -> list[dict]:
         if mode == "require":
             return [*steps, {**first, "must": True}]
         steps.append(first)
-        steps += [{"seat": seat, "model": x["model"], "effort": x["effort"], "spare": True} for x in pref.get("spare", SPARE.get(seat, []))]
+        steps += [{"seat": seat, "model": x["model"], "effort": x["effort"], "spare": True} for x in pref.get("spare", SPARE.get(seat, []))
+                  if (x["model"], x["effort"]) != (first["model"], first["effort"])]  # 跟偏好一模一樣的不必再問一次
     return steps
 
 
@@ -1475,6 +1476,7 @@ def _spare_cases() -> bool:
     good = [({"gemini_web": neon}, [first, ("gemini_web", "Hydrogen", "high"), gpt]),
             ({"gemini_web": {**neon, "spare": [low, high]}}, [first, ("gemini_web", "Carbon", "low"), ("gemini_web", "Hydrogen", "high"), gpt]),
             ({"gemini_web": {**neon, "spare": []}}, [first, gpt]),
+            ({"gemini_web": high}, [("gemini_web", "Hydrogen", "high"), gpt]),
             ({"gemini_web": {"spare": [low]}}, [("gemini_web", None, None), ("gemini_web", "Carbon", "low"), gpt]),
             ({"gemini_web": {**neon, "selection": "require", "spare": [low]}}, [first]),
             ({"gemini_web": {**neon, "spare": []}, "chatgpt": {"model": "G", "effort": "high", "spare": [{"model": "G", "effort": "instant"}]}},
