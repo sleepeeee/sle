@@ -14,7 +14,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 1. **禁止自審。** 計畫寫完依政策派獨立席審查。
 2. **輪數用完不代表通過。** 殘項依第 4 步處置並交接。
 3. **分歧按風險處置。** 任一席 `FAIL` 即按 `FAIL` 處理，不平均、不挑寬鬆者。其餘分歧由主代理裁決，在該輪處置摘要記 [AI-PROXY](../about/references/autonomy.md)；涉及第 4 步 `PAUSE` 清單則提請使用者決定。
-4. 每輪先做 drift-hunt 追查連帶影響，放行看 review。
+4. 每輪先做 drift-hunt 追查連帶影響與散落，放行看 review。
 5. proposal 明列未驗證假設，審查不能代替實測。
 6. 全席通過或分流允許繼續，直接接 `/sle:ship`。
 

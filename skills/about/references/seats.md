@@ -7,7 +7,7 @@
 | 動作 | 何時 |
 |---|---|
 | review（`--kind review`） | plan 定版前、ship 實作完、研究主張作正式前提或寫入結論卡前 |
-| drift-hunt（`--kind drift`） | plan 與 ship 各一次；研究收尾；使用者要整理重複而範圍一次讀不完時 |
+| drift-hunt（`--kind drift`） | plan 與 ship 各一次；研究收尾；使用者直接呼叫而範圍一次讀不完時 |
 | muse（`--kind muse`） | 有競爭方向、卡關、想要異質視角時；只給線索，不放行 |
 | 終驗 | 研究交付前，你自己派**全新 context**的子代理（優先 `verifier`，不得 fork）；不經 seats.py、不用外部席 |
 
