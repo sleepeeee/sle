@@ -7,7 +7,7 @@ description: 執行或恢復 research-goal 核准的研究時載入，進行三�
 
 只用於接收 Goal 或直接執行研究。開工、換題或恢復時核對本技能與 [研究方法](../rigor/SKILL.md)。遵守原核准 Goal 的使命、授權、禁令與交付條件，不改寫在途契約。禁止外審時只保留探索結果，明記缺少審查。
 
-**派席、三關、盲審、降級資格、終驗、輪數，一律照 [seats.md](../about/references/seats.md)，本技能不重抄。**
+**派席、三關、盲審、降級資格、終驗、輪數，一律照 [seats.md](../about/references/seats.md)，本技能不重抄。** 執行時照[工作理念](../about/references/principles.md)。
 
 ## 研究持續原則
 

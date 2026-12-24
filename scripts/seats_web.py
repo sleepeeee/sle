@@ -27,7 +27,7 @@ from council_shared import WEB_SEATS  # 順序即優先序：Gemini 網頁先，
 
 SITE = {"gemini_web": "gemini", "chatgpt": "chatgpt"}  # web-consult 的站別名
 LABEL = {"gemini_web": "Gemini 網頁", "chatgpt": "GPT 網頁"}
-SPARE_MODEL = "Hydrogen"  # Gemini 偏好的模式沒拿到審查時改用這個
+SPARE = {"gemini_web": [{"model": "Hydrogen", "effort": "high"}]}  # 偏好的模式沒拿到審查時依序改用這些。使用者可在 web-models.json 用 spare 換掉
 PATIENCE = 20 * 60  # 一格寫超過這麼久就同時問下一格。歷史上一成的回覆要 10 到 15 分鐘
 SLE_REPO = "sleepeeee/sle"
 # 兩家網頁席的附件總量上限（Gemini 與 GPT 都用上傳檔案，不貼進輸入框）。
@@ -433,7 +433,7 @@ REFUSAL = re.compile(r"我(?:只)?是(?:一?個)?(?:大型)?(?:語言模型|文�
 
 
 def refused(text: str, seat: str = "gemini_web") -> bool:
-    """Gemini 的模式額度用完時不明說，只回一句跟題目無關的拒答（2026-12-23 實測連 1+1 也拒）。這不是審查意見。GPT 沒有這種情況。"""
+    """Gemini 有時只回一句跟題目無關的拒答，不說原因（2026-12-24 用量 0% 也照拒，使用者自己打字卻正常）。這不是審查意見。GPT 沒有這種情況。"""
     text = text.strip()
     if seat != "gemini_web" or not 0 < len(text) <= 120 or re.search(r"PROCEED|CONDITIONAL|FAIL|PASS|Critical|Major|Minor|結論|通過|放行|沒問題|沒有問題|建議", text):
         return False
@@ -478,8 +478,12 @@ def web_model(seat: str) -> dict:
     except FileNotFoundError:
         return {}
     efforts = ("low", "medium", "high", *(["instant"] if seat == "chatgpt" else []))  # 網頁上的「即時」只有 GPT 有
+    def usable(x) -> bool:
+        return isinstance(x, dict) and bool(x.get("model")) and x.get("effort") in efforts
+
     if not isinstance(entry, dict) or entry.get("selection", "prefer") not in ("prefer", "require", "current") \
-            or (entry.get("selection") != "current" and (not entry.get("model") or entry.get("effort") not in efforts)):
+            or not (usable(entry) or entry.get("selection") == "current" or set(entry) <= {"spare"}) \
+            or not (isinstance(entry.get("spare", []), list) and all(map(usable, entry.get("spare", [])))):
         raise ValueError(f"~/.sle/web-models.json 的 {seat} 看不懂")
     return entry
 
@@ -489,15 +493,14 @@ def ladder(seats: list[str], current=()) -> list[dict]:
     steps = []
     for seat in seats:
         pref = web_model(seat)
-        mode = pref.get("selection", "prefer" if pref else "current")
+        mode = pref.get("selection", "prefer" if pref.get("model") else "current")
         if mode == "prefer" and seat in current:
             mode = "current"
         first = {"seat": seat, "model": pref["model"], "effort": pref["effort"]} if mode != "current" else {"seat": seat, "model": None, "effort": None}
         if mode == "require":
             return [*steps, {**first, "must": True}]
         steps.append(first)
-        if seat == "gemini_web":
-            steps.append({"seat": seat, "model": SPARE_MODEL, "effort": None})
+        steps += [{"seat": seat, "model": x["model"], "effort": x["effort"]} for x in pref.get("spare", SPARE.get(seat, []))]
     return steps
 
 
@@ -852,7 +855,7 @@ def run_web(a, pol: dict, out: Path, end: float, notes: list[str], now=time.mono
             notes += [f"{label(n)}：期限到了，{text}。用同一個 --out 再跑一次續收。不續收就照下一行接手", *hand()]
             return status
         if got in ("ok", "part"):
-            text = "只回罐頭拒答，多半是這個模式額度用完"
+            text = "只回罐頭拒答，網頁沒說原因"
         if got in ("open", "locked"):
             left.append(n)
             text += "。先問別的，晚點再回來讀"
@@ -1200,7 +1203,7 @@ def self_check_cases(t) -> None:
         ctx = (out / "gemini_web.context.md").read_text(encoding="utf-8")
         t("題目：Gemini 寫明只看附件，不帶派發編號與工單字樣", GEMINI_NOTE in ctx and "m.diff.txt" in ctx and "dispatch" not in ctx and "b" * 40 not in ctx)
         st, out, calls, notes = go("b", [SENT, DEAD, SENT, OK], prefs={"gemini_web": {"model": "Neon", "effort": "medium"}})
-        t("卡死就換備用模式重問", st == {"gemini_web": "done"} and does(calls) == [("send", "gemini", "Neon"), ("read", "", ""), ("send", "gemini", SPARE_MODEL), ("read", "", "")]
+        t("卡死就換備用模式重問", st == {"gemini_web": "done"} and does(calls) == [("send", "gemini", "Neon"), ("read", "", ""), ("send", "gemini", SPARE["gemini_web"][0]["model"]), ("read", "", "")]
           and any("只剩題目" in x and "app/aaaaaaaa 打「繼續」" in x for x in notes) and calls[0][3] != calls[2][3] and all("--no-fallback" in c for c in calls if c[0] == "send"))
         st, out, calls, _ = go("c", [SENT, DEAD, SENT, CANNED, SENT, OK])
         t("Gemini 兩格都不成就問 GPT", st == {"gemini_web": "failed", "chatgpt": "done"} and does(calls)[4][1] == "chatgpt" and list(out.glob("gemini_web.refused-*"))
@@ -1452,8 +1455,40 @@ def _ladder_cases() -> bool:
         strict = ladder(list(WEB_SEATS), ["gemini_web"])
     with patch.dict(globals(), web_model=lambda s: {}):
         plain = [(x["seat"], x["model"]) for x in ladder(list(WEB_SEATS))]
-    return (usual == [("gemini_web", "Neon"), ("gemini_web", SPARE_MODEL), ("chatgpt", "G")] and now_mode[0] == ("gemini_web", None)
-            and _bad_effort() and [(x["seat"], x["model"], x.get("must")) for x in strict] == [("gemini_web", "Neon", True)] and plain[0] == ("gemini_web", None) and plain[-1] == ("chatgpt", None))
+    return (usual == [("gemini_web", "Neon"), ("gemini_web", SPARE["gemini_web"][0]["model"]), ("chatgpt", "G")] and now_mode[0] == ("gemini_web", None)
+            and _bad_effort() and _spare_cases() and [(x["seat"], x["model"], x.get("must")) for x in strict] == [("gemini_web", "Neon", True)] and plain[0] == ("gemini_web", None) and plain[-1] == ("chatgpt", None))
+
+
+def _spare_cases() -> bool:
+    """備用模式照使用者的設定檔走：順序、強度、關掉、兩家都能設；寫錯當場說看不懂。"""
+    import tempfile
+    from unittest.mock import patch
+    pick = lambda: [(x["seat"], x["model"], x["effort"]) for x in ladder(list(WEB_SEATS))]  # noqa: E731
+    neon, high, low = {"model": "Neon", "effort": "medium"}, {"model": "Hydrogen", "effort": "high"}, {"model": "Carbon", "effort": "low"}
+    first, gpt = ("gemini_web", "Neon", "medium"), ("chatgpt", None, None)
+    good = [({"gemini_web": neon}, [first, ("gemini_web", "Hydrogen", "high"), gpt]),
+            ({"gemini_web": {**neon, "spare": [low, high]}}, [first, ("gemini_web", "Carbon", "low"), ("gemini_web", "Hydrogen", "high"), gpt]),
+            ({"gemini_web": {**neon, "spare": []}}, [first, gpt]),
+            ({"gemini_web": {"spare": [low]}}, [("gemini_web", None, None), ("gemini_web", "Carbon", "low"), gpt]),
+            ({"gemini_web": {**neon, "selection": "require", "spare": [low]}}, [first]),
+            ({"gemini_web": {**neon, "spare": []}, "chatgpt": {"model": "G", "effort": "high", "spare": [{"model": "G", "effort": "instant"}]}},
+             [first, ("chatgpt", "G", "high"), ("chatgpt", "G", "instant")])]
+    bad = [{**neon, "spare": high}, {**neon, "spare": [{"model": "Hydrogen"}]}, {**neon, "spare": [{"model": "Hydrogen", "effort": "instant"}]}, {**neon, "spare": None}]
+    with tempfile.TemporaryDirectory() as d, patch("pathlib.Path.home", lambda: Path(d)):
+        (Path(d) / ".sle").mkdir()
+        put = lambda x: (Path(d) / ".sle/web-models.json").write_text(json.dumps(x), encoding="utf-8")  # noqa: E731
+        for prefs, want in good:
+            put(prefs)
+            if pick() != want:
+                return False
+        for entry in bad:
+            put({"gemini_web": entry})
+            try:
+                pick()
+                return False
+            except ValueError:
+                pass
+    return True
 
 
 def _bad_effort() -> bool:

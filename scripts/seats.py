@@ -766,11 +766,14 @@ def self_check() -> int:
             t("守護程序：超過總上限→停下、結束碼 124 寫進 .exit", cp.returncode == 124 and _exit_rc(gx) == 124 and "總上限" in cp.stderr)
             gx3 = o / "g3.exit"
             kid = ("import subprocess, sys, time\n"
-                   "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n"
+                   "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                    "print(g.pid, flush=True); time.sleep(20)")
-            cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", "0.05", "--exit-file", str(gx3), "--",
-                                 sys.executable, "-c", kid], capture_output=True, text=True, encoding="utf-8")
-            gpid = int((cp.stdout.split() or ["0"])[0])
+            for slow in (1, 4):  # 電腦很忙時 Python 要好幾秒才起得來，孫行程還沒生就到上限；放寬再試一次
+                cp = subprocess.run([sys.executable, __file__, "_guard", "--max-min", str(0.05 * slow), "--exit-file", str(gx3), "--",
+                                     sys.executable, "-c", kid], capture_output=True, text=True, encoding="utf-8")
+                gpid = int((cp.stdout.split() or ["0"])[0])
+                if gpid:
+                    break
             t("守護程序：總上限到時連孫行程一起停", cp.returncode == 124 and gpid > 0 and not _alive(gpid))
             st_m: dict = {}
             exited_cli(r2, st_m, {}); exited_cli(r2, st_m, {})
@@ -796,48 +799,61 @@ def self_check() -> int:
             t("守護程序：臂的輸出原樣傳出、真實結束碼寫進 .exit", cp.returncode == 6 and _exit_rc(gx2) == 6 and "回程" in cp.stdout)
         finally:
             _kill_tree(live)
-    with tempfile.TemporaryDirectory() as d:  # 學校席看事件判死活：假 cc-sh 走真的 _guard 與 _settle
-        o = Path(d)
-        head = "import json,time,sys\ndef ev(**k): print(json.dumps(k), flush=True)\n"
-        start = "ev(type='system', subtype='init')\n"
-        think = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'thinking': 'x'}})\n"
+    def school_checks(extra: int, t):
+        with tempfile.TemporaryDirectory() as d:  # 學校席看事件判死活：假 cc-sh 走真的 _guard 與 _settle
+            o = Path(d)
+            head = f"import json,time,sys\nopen({str(o / 'born')!r}, 'w').write(str(time.time()))\ndef ev(**k): print(json.dumps(k), flush=True)\n"
+            start = "ev(type='system', subtype='init')\n"
+            think = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'thinking': 'x'}})\n"
 
-        def school(body: str, max_min: str = "0.2"):
-            for f in ("cc-sh.failed", "cc-sh.exit"):
-                (o / f).unlink(missing_ok=True)
-            (o / "cc-sh.pending").write_text("x")
-            with (o / "cc-sh.md").open("wb") as md, (o / "cc-sh.log").open("wb") as log:
-                rc = subprocess.run([sys.executable, __file__, "_guard", "--max-min", max_min, "--exit-file", str(o / "cc-sh.exit"),
-                                     "--stream", "1", "--", sys.executable, "-c", head + body], stdout=md, stderr=log,
-                                    env={**os.environ, "SLE_INTERNAL_CALL": "1", "SLE_IDLE_TIMEOUT_S": "3"}).returncode
-            st = _settle("cc-sh", rc, o)
-            return rc, st, *((o / f).read_text(encoding="utf-8", errors="replace") if (o / f).exists() else "" for f in ("cc-sh.md", "cc-sh.log"))
+            def school(body: str, max_min: float = 0.2):
+                for f in ("cc-sh.failed", "cc-sh.exit", "born"):
+                    (o / f).unlink(missing_ok=True)
+                (o / "cc-sh.pending").write_text("x")
+                asked = time.time()
+                with (o / "cc-sh.md").open("wb") as md, (o / "cc-sh.log").open("wb") as log:
+                    rc = subprocess.run([sys.executable, __file__, "_guard", "--max-min", str(max_min + extra / 60), "--exit-file", str(o / "cc-sh.exit"),
+                                         "--stream", "1", "--", sys.executable, "-c", head + body], stdout=md, stderr=log,
+                                        env={**os.environ, "SLE_INTERNAL_CALL": "1", "SLE_IDLE_TIMEOUT_S": str(3 + extra)}).returncode
+                late.append(float((o / "born").read_text()) - asked if (o / "born").exists() else 99)
+                st = _settle("cc-sh", rc, o)
+                return rc, st, *((o / f).read_text(encoding="utf-8", errors="replace") if (o / f).exists() else "" for f in ("cc-sh.md", "cc-sh.log"))
 
-        rc, st, md, log = school(start + think + "time.sleep(30)")
-        t("學校席：起跑後沒有事件→閒置中止（7），已送出記半截", rc == 7 and st == "partial" and "沒有任何事件，停止" in log)
-        rc, st, md, log = school(start + "for i in range(10):\n    time.sleep(0.5); " + think + "ev(type='result', result='審查回文')")
-        t("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
-          rc == 0 and st == "done" and md == "審查回文" and "累計輸出" in log)
-        call = "ev(type='assistant', message={'content': [{'type': 'tool_use', 'name': 'Grep', 'input': {'pattern': %s}}]})\n"
-        rc, st, md, log = school(start + "for i in range(40):\n    time.sleep(0.3); " + call % "'x'")
-        t("學校席：一直有事件但同一個呼叫重複→原地打轉中止（7），看得到原因", rc == 7 and st == "partial" and "原地打轉" in _last_progress(o))
-        rc, st, md, log = school(start + "for i in range(8):\n    " + call % "str(i // 2)" + "ev(type='result', result='審查回文')")
-        t("學校席：不同的呼叫、偶爾重複→不停", rc == 0 and st == "done")
-        rc, st, md, log = school(start + "ev(type='stream_event', event='odd')\nev(type='assistant', message=None)\n" + think + "ev(type='result', result='審查回文')")
-        t("學校席：看不懂的事件不影響後面收件", rc == 0 and st == "done" and md == "審查回文" and "odd" in log)
-        rc, st, md, log = school(start + "ev(type='result', result='審查回文')\ntime.sleep(30)")
-        t("學校席：回文到了但行程不退出→收掉並算完成", rc == 0 and st == "done" and md == "審查回文")
-        rc, st, md, log = school(start + think.replace("thinking", "text").replace("'x'", "'半截意見'"))
-        t("學校席：沒有最終回文→不算完成，寫到一半的留在 log", st == "partial" and md == "" and "半截意見" in log)
-        say = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'text': '%s'}})\n"
-        rc, st, md, log = school(start + say % "真正的審查" + say % "前面已給" + "ev(type='result', result='前面已給')")
-        t("學校席：審查寫在前一則→log 找得到", rc == 0 and md == "前面已給" and "真正的審查" in log)
-        rc, st, md, log = school("print('warning: not started', file=sys.stderr)")
-        t("學校席：啟動器沒起跑（結束碼 0、零事件）→確認沒送出，不叫人等或核對", rc == 125 and st == "failed" and (o / "cc-sh.failed").exists())
-        rc, st, md, log = school(start + "ev(type='result', result='API Error', is_error=True)")
-        t("學校席：回報錯誤→不當完成", rc == 1 and st == "partial" and md == "API Error")
-        rc, st, md, log = school(start + "while True:\n    time.sleep(0.5); " + think, "0.05")
-        t("學校席：一直有事件也受總上限（124）", rc == 124 and st == "partial" and _last_progress(o).endswith("超過總上限，已停止"))
+            rc, st, md, log = school(start + think + f"time.sleep({5 + extra})\nev(type='result', result='門檻沒照設定')")
+            t("學校席：起跑後沒有事件→閒置中止（7），已送出記半截", rc == 7 and st == "partial" and "沒有任何事件，停止" in log)
+            rc, st, md, log = school(start + "for i in range(%d):\n    time.sleep(0.5); " % (10 + 2 * extra) + think + "ev(type='result', result='審查回文')", 0.2 + extra / 60)
+            t("學校席：總時間超過閒置門檻但一直有事件→不停，回文只留最後答案、log 看得到進度",
+              rc == 0 and st == "done" and md == "審查回文" and "累計輸出" in log)
+            call = "ev(type='assistant', message={'content': [{'type': 'tool_use', 'name': 'Grep', 'input': {'pattern': %s}}]})\n"
+            rc, st, md, log = school(start + "for i in range(40):\n    time.sleep(0.3); " + call % "'x'")
+            t("學校席：一直有事件但同一個呼叫重複→原地打轉中止（7），看得到原因", rc == 7 and st == "partial" and "原地打轉" in _last_progress(o))
+            rc, st, md, log = school(start + "for i in range(8):\n    " + call % "str(i // 2)" + "ev(type='result', result='審查回文')")
+            t("學校席：不同的呼叫、偶爾重複→不停", rc == 0 and st == "done")
+            rc, st, md, log = school(start + "ev(type='stream_event', event='odd')\nev(type='assistant', message=None)\n" + think + "ev(type='result', result='審查回文')")
+            t("學校席：看不懂的事件不影響後面收件", rc == 0 and st == "done" and md == "審查回文" and "odd" in log)
+            rc, st, md, log = school(start + "ev(type='result', result='審查回文')\ntime.sleep(30)")
+            t("學校席：回文到了但行程不退出→收掉並算完成", rc == 0 and st == "done" and md == "審查回文")
+            rc, st, md, log = school(start + think.replace("thinking", "text").replace("'x'", "'半截意見'"))
+            t("學校席：沒有最終回文→不算完成，寫到一半的留在 log", st == "partial" and md == "" and "半截意見" in log)
+            say = "ev(type='stream_event', event={'type': 'content_block_delta', 'delta': {'text': '%s'}})\n"
+            rc, st, md, log = school(start + say % "真正的審查" + say % "前面已給" + "ev(type='result', result='前面已給')")
+            t("學校席：審查寫在前一則→log 找得到", rc == 0 and md == "前面已給" and "真正的審查" in log)
+            rc, st, md, log = school("print('warning: not started', file=sys.stderr)")
+            t("學校席：啟動器沒起跑（結束碼 0、零事件）→確認沒送出，不叫人等或核對", rc == 125 and st == "failed" and (o / "cc-sh.failed").exists())
+            rc, st, md, log = school(start + "ev(type='result', result='API Error', is_error=True)")
+            t("學校席：回報錯誤→不當完成", rc == 1 and st == "partial" and md == "API Error")
+            rc, st, md, log = school(start + "for i in range(%d):\n    time.sleep(0.5); " % (12 + 2 * extra) + think + "ev(type='result', result='上限沒照設定')", 0.05)
+            t("學校席：一直有事件也受總上限（124）", rc == 124 and st == "partial" and _last_progress(o).endswith("超過總上限，已停止"))
+
+    got: list = []
+    late: list = []  # 每次從派出到假臂真的跑起來，等了幾秒
+    school_checks(0, lambda name, ok: got.append((name, ok)))
+    if not all(ok for _, ok in got) and max(late) > 1:  # 時限連 Python 啟動也算在內，電腦很忙時會誤判。啟動不慢就是真的壞掉，不重跑
+        print("學校席：" + "、".join(n for n, ok in got if not ok) + f"沒過，但 Python 啟動要等 {max(late):.0f} 秒，時限多給 8 秒重跑")
+        got.clear()
+        school_checks(8, lambda name, ok: got.append((name, ok)))
+    for name, ok in got:
+        t(name, ok)
     ps = (HERE / "seats_ccsh.ps1").read_text(encoding="utf-8")
     t("學校席要逐段事件", all(x in ps for x in ("stream-json", "--verbose", "--include-partial-messages")))
     import council_arms as _ca

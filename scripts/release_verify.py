@@ -815,6 +815,11 @@ def self_check() -> None:
         for _p in ("scripts/sle_policy.py", "scripts/sle_policy_defaults.json", "agents/falsifier.md", "scripts/gen_codex_agents.py"):
             assert l3_required([_p]) == [_p], ("V8 角色／產生器／council 拆檔必須要求實呼", _p)
         assert (R.ROOT / "skills/about/references/seats.md").is_file(), "V8 seats.md 必須存在"
+        # 工作理念只有一份正本，每個技能都要連過去；新技能漏連在這裡就會紅
+        _way = (R.ROOT / "skills/about/references/principles.md").resolve()
+        _no = [p.parent.name for p in sorted((R.ROOT / "skills").glob("*/SKILL.md"))
+               if _way not in [(p.parent / x).resolve() for x in re.findall(r"\]\(([^)#\s]*principles\.md)", p.read_text(encoding="utf-8"))]]
+        assert _way.is_file() and not _no, ("V8 技能沒連到工作理念，或連結點不開", _no)
         assert not any("已實呼：" in x and "✓" in x for x in status(cwd)), "V9 未登記實呼不得顯示成功"
         # V10 舊證據（state 裡沒有 scope）不得被當成宿主內實呼；有 scope 時逐宿主顯示
         merge_state(version, R.git("rev-parse", "HEAD", cwd=cwd).stdout.strip(), lambda s: s.setdefault("live", {}).update({"codex": {"evidence": "x", "sha256": "y", "at": "z"}}))
