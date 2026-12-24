@@ -57,7 +57,7 @@ git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 r
 
 ## 3. 漂移掃描
 
-跑 `/sle:drift-hunt` 核實連帶影響與散落，查到後照它的表處置，重用第 2 步的 diff 暫存檔。模型席算第 2 步最後一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），散落由主代理自己照 `prompts/drift_hunt.md` 找，不派模型席。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完照第 2 步處置。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。主代理分流驗證後修正或記錄。
+跑 `/sle:drift-hunt` 核實連帶影響與散落，查到後照它的表處置，重用第 2 步的 diff 暫存檔。模型席算第 2 步最後一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），散落由主代理自己照 `prompts/drift_hunt.md` 找，不派模型席。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完照第 2 步處置。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。
 
 掃描觸及實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定為專案根 `experiments/`）的 `probe-<slug>/` 時，核實無未解的確認性宣稱或已完成升級，由 ship 主代理（不是 drift-hunt）寫回 `Reviewed: yes`；有未解宣稱就維持或補 `Reviewed: no` 並當成本步要處理的漂移。
 
