@@ -8,7 +8,7 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 
 一個實驗一張卡，保留失敗與中止。可由 `/sle:ship` 的實驗任務或獨立呼叫進入，後者填 `change: ad-hoc`。研究 Goal 的三關及結果資格依 [研究執行](../research-run/SKILL.md)，實驗卡的 `mode` 只指研究類型，不切換治理或增加授權。
 
-前提：專案已 `/sle:init`。實驗目錄是 `.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`，開第一張卡時才建。卡的格式見 `${CLAUDE_PLUGIN_ROOT}/templates/exp.md`。
+前提：專案已 `/sle:init`。實驗目錄是 `.rsx/sle.lock` 的 `experiments_dir`，未設定時為專案根 `experiments/`，開第一張卡時才建。卡的格式見 `${CLAUDE_PLUGIN_ROOT}/templates/exp.md`。執行時照[工作理念](../about/references/principles.md)。
 
 ## 原則
 

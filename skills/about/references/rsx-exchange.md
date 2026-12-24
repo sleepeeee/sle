@@ -69,7 +69,7 @@ sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一
 
 **職責分界**：歷史問 `log*.md`、待辦問 `BACKLOG.md`（它的明細問 `notes/backlog/`），其他不要來 status 攬。
 
-**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前兩處。有 `AUTO` 項目就執行 `--fix-notes` 並重驗（避免 `Done`／明細封存只報不做）；非零 exit 不得繼續寫回 status／BACKLOG。**黃牌清單（哪區逾 30 列、最舊 10 列）SHALL 原帖在使用者可見的輸出裡**：上限靠攤出來才有效，默默跳過等於沒有。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替；寫 `log*.md` 一律用該腳本 prepend（`cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md`），不 Read 整檔再拼接寫回（大檔會被截斷、尾部歷史被靜默抹掉）。
+**這些數字誰當真**：`scripts/sle_upgrade.py --check-notes <root>`（唯讀）與 `--fix-notes <root>`（只做上表定義好的搬移，冪等、不收刪除參數與萬用字元）。紅牌 fail loud 不寫回，但每條紅牌自帶出口，執行者不需要自己刪內容；工具訊息寫「人工確認」「人工拆段」的，主代理先自己核對處理，查不出來才問使用者；執法點是 `/sle:plan` 開場、`/sle:ship` 第 6 步覆寫前兩處。有 `AUTO` 項目就執行 `--fix-notes` 並重驗（避免 `Done`／明細封存只報不做）；非零 exit 不得繼續寫回 status／BACKLOG。**黃牌清單（哪區逾 30 列、最舊 10 列）SHALL 原帖在使用者可見的輸出裡**：上限靠攤出來才有效，默默跳過等於沒有。日誌三層預算由 `prepend_log.py` 每次寫入後自動輪替；寫 `log*.md` 一律用該腳本 prepend（`cat <<'EOF' | python ${CLAUDE_PLUGIN_ROOT}/scripts/prepend_log.py .rsx/notes/log.md`），不 Read 整檔再拼接寫回（大檔會被截斷、尾部歷史被靜默抹掉）。
 
 ## 與 SRSX 的已知分歧
 

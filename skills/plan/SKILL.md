@@ -5,7 +5,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 # sle / plan
 
-依 Explore 定案完成計畫、獨立審查與 Ship 交接。續作先核對[治理與接續](../about/references/policy.md#治理與接續)，保留原模式、任務識別及已用輪次。
+依 Explore 定案完成計畫、獨立審查與 Ship 交接。續作先核對[治理與接續](../about/references/policy.md#治理與接續)，保留原模式、任務識別及已用輪次。執行時照[工作理念](../about/references/principles.md)。
 
 可逆小修、一般除錯、低風險探索不必開 change 或送審；輪數上限與用完的出口只有一份正本：[派席手冊](../about/references/seats.md)。
 

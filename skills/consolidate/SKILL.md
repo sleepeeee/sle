@@ -39,7 +39,7 @@ argument-hint: '[可選：額外要納入的 handoff 檔或 commit 區間]'
    - **卡與紀錄**：先依[筆記交接](../about/references/rsx-exchange.md#trust-筆記交接)核對共享寫入與歸屬。舊格式先過[筆記預算與覆寫保護](../about/references/rsx-exchange.md#notes-結構與預算)，未過就暫緩相依寫回。只更新自有 status／handoff，不另造孤兒檔。
    - **偏好進記憶**：先讀該專案 `MEMORY.md` 看偏好正本放哪（有些放 `AGENTS.md`，memory 只留指標），也對照全域規則，已涵蓋就不寫。已有就更新該檔，沒有才新增並補索引一行，寫 `Why` 與 `How to apply`。研究內容只進卡，memory 最多一行「見 <卡 ID>」。
    - **README**（已存在且事實變了才改）：只改變動的段落；路徑與指令先用 `ls`／`grep` 驗證，數字回原始報告核對；限制照實寫，不弱化。沒有 README 不自動建，改提議。內部規則不進 README。
-   - **規則檔**（`AGENTS.md`／`CLAUDE.md`／`GEMINI.md`、`.claude/rules/`）：新規則**不寫**，列成提案（要加什麼、加在哪、為什麼）。過時的路徑、死連結和抄進去的步驟直接改。檔頭有 `Generated … DO NOT EDIT` 的，改動與提案都指向來源正本。
+   - **規則檔**（`AGENTS.md`／`CLAUDE.md`／`GEMINI.md`、`.claude/rules/`）：新規則**不寫**，列成提案（要加什麼、加在哪、為什麼）。過時的路徑、死連結和抄進去的步驟直接改，算限制的照[工作理念](../about/references/principles.md#看到的都算這次的)先問。檔頭有 `Generated … DO NOT EDIT` 的，改動與提案都指向來源正本。
    - **Skill**：能擴充既有的就不新建；新建依使用者點頭。
 6. **可被找到檢查**：只在卡片或目錄來源變動時，依 [ship 索引規則](../ship/references/closeout.md#7-兜底索引) 核對權限與差異。先查 ID 和路徑能否回到正確版本，再以另一種自然問法沿用 [explore 檢索](../explore/SKILL.md) 核對召回。內建 query 會更新目錄，唯讀時只查現有目錄或獲准的唯讀後端，未能驗證就明說。查不到先分清索引過時、範圍與用詞問題，不為整句 grep 改卡。`research_evidence` 這類快照式檢索不能驗新卡，只回報 `status` 的 `live_corpus_audit`（`drifted` 就寫「新卡尚未進檢索索引」），不自動重建。要讓「不問就不會去查」的事被提示，就讓它進目錄（寫成卡或擴充 `sle.lock` 的 `kb_*` 來源），不是多寫文字規則。
 7. **修剪與封存檢查**：

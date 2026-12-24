@@ -9,7 +9,7 @@ description: SLE 的設計理念、品質把關方式、資產誕生時機的說
 
 派席（含無回應、逾時、降級）看[派席手冊](references/seats.md)。
 
-使用者定案的四條[工作理念](references/principles.md)：看到就修、自己做、只寫一份、修根因。全部技能都照做。
+使用者定案的[工作理念](references/principles.md)，全部技能都照做。
 
 ## 中心思想
 
