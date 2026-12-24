@@ -58,9 +58,9 @@ sle 的 notes 從單檔 `latest.md`（Zone A + Zone B）拆成三檔，另加一
 
 | 檔 | 在幹嘛 | 載入策略 | 寫入時機 | 預算與溢出出口 |
 |---|---|---|---|---|
-| `status.md` | 當前狀態（大方向 + 戰術 + 交接補充），新視窗讀完就懂 | AI 主動載入（目標 ≤2KB，它是每個新對話都要付的開場稅） | ship 收尾覆寫 TACTICAL 段；使用者喊換視窗時即時更新 | TACTICAL 整段 ≤2,000 bytes、只准三個 `###` 小節（結構不符判紅）；每節以一行非空正文為目標，空白行不計，舊內容超過一行目前僅提示、不擋寫回：人工確認原文能從 `log*.md` 或 `findings/` 找回後再濃縮並保留連結。MISSION 逾 4,000 bytes 只提示不擋（只有 explore 與使用者能縮它，ship MUST NOT 動）。超長內容落 `findings/`，這裡只留一句話＋連結 |
-| `log*.md` | 工作日誌段，prepend、最新在最上、append-only；跨月自動分檔 | 不主動載入；要查歷史就 `grep` **所有月檔**，MUST NOT 整檔讀 | ship 收尾 prepend 一段 | 單檔 >200,000 bytes 且至少兩段時切 `-pN`；單段或無段落超量則保留並提示人工拆段；跨月 rotate 出 `log-YYYY-MM.md`；活區逾 12 個月檔群整群移 `notes/archive/`（搬不刪，按檔名日期序、不按 mtime） |
-| `BACKLOG.md` | 待辦追蹤 SSOT（5 區，srsx 相容），角色是**索引** | 按需讀；`/sle:plan` 開場必讀，所以一格必須短 | ship parking + 使用者自己編 | 待辦三區 >30 列＝黃牌（照常寫回，把最舊 10 列攤給使用者看）；單格 >200 bytes＝紅牌，出口是拆明細檔、不是叫執行者刪內容；`Done`／`Closed-candidate` >30 列時，無明細關聯的列可自動搬 `log*.md` 並留佔位列；有明細或引用時保留原列與檔案、輸出 SKIP 等人工確認，不保證自動收斂；不同資料列的 ID 映射到同一明細檔、其他列引用同一檔，或目標明細已存在而歸屬無法確認時保留並提示，避免混寫 |
+| `status.md` | 當前狀態（大方向 + 戰術 + 交接補充），新視窗讀完就懂 | AI 主動載入（目標 ≤2KB，它是每個新對話都要付的開場稅） | ship 收尾覆寫 TACTICAL 段；使用者喊換視窗時即時更新 | TACTICAL 整段 ≤2,000 bytes、只准三個 `###` 小節（結構不符判紅）；每節以一行非空正文為目標，空白行不計，舊內容超過一行目前僅提示、不擋寫回：主代理自己 grep，確認原文能從 `log*.md` 或 `findings/` 找回，就濃縮並保留連結。MISSION 逾 4,000 bytes 只提示不擋（只有 explore 與使用者能縮它，ship MUST NOT 動）。超長內容落 `findings/`，這裡只留一句話＋連結 |
+| `log*.md` | 工作日誌段，prepend、最新在最上、append-only；跨月自動分檔 | 不主動載入；要查歷史就 `grep` **所有月檔**，MUST NOT 整檔讀 | ship 收尾 prepend 一段 | 單檔 >200,000 bytes 且至少兩段時切 `-pN`；單段或無段落超量則工具保留原檔並提示，主代理按日期補段落標題、不改內文；跨月 rotate 出 `log-YYYY-MM.md`；活區逾 12 個月檔群整群移 `notes/archive/`（搬不刪，按檔名日期序、不按 mtime） |
+| `BACKLOG.md` | 待辦追蹤 SSOT（5 區，srsx 相容），角色是**索引** | 按需讀；`/sle:plan` 開場必讀，所以一格必須短 | ship parking + 使用者自己編 | 待辦三區 >30 列＝黃牌（照常寫回，把最舊 10 列攤給使用者看）；單格 >200 bytes＝紅牌，出口是拆明細檔、不是叫執行者刪內容；`Done`／`Closed-candidate` >30 列時，無明細關聯的列可自動搬 `log*.md` 並留佔位列；有明細或引用時工具保留原列與檔案並輸出 SKIP，主代理核對歸屬後處理，查不出歸屬才問使用者；不同資料列的 ID 映射到同一明細檔、其他列引用同一檔，或目標明細已存在而歸屬無法確認時保留並提示，避免混寫 |
 | `notes/backlog/<ID>.md` | 一條待辦的全文明細 | **一次只開一個**，要明細才開 | 從 BACKLOG 那一格溢出 | 單檔 >30,000 bytes 且索引引用明確時，在 `notes/archive/backlog/` 建立逐 byte 相同的獨立快照並更新索引；原路徑保留作外部連結相容入口。活檔仍受整檔 Read guard 保護；引用不明或快照權限無法驗證時保留原狀並輸出 SKIP |
 
 `status.md` 內含 MISSION 與 TACTICAL 兩個 marker 區：ship 收尾不洗 MISSION、只覆寫 TACTICAL。四個 marker（`<!-- MISSION_START -->`／`<!-- MISSION_END -->`／`<!-- TACTICAL_START -->`／`<!-- TACTICAL_END -->`）必須各出現一次、順序固定、不在 code fence 內，任一不滿足 fail loud 不寫回；TACTICAL 內容要自足（引用的問題、結論、待辦、警告寫全文，超長落 `findings/` 或 `backlog/<ID>.md`，此處只留一句話＋連結）。覆寫前該內容要能在 `log*.md` 裡 grep 到（含所有月檔：`grep -rn --include="log*.md" "<要被覆寫的那句>" .rsx/notes`），查不到先補進 log 再刪、驗證不過就不刪（這是刪除安全閘，不是客套）。
@@ -96,7 +96,7 @@ SRSX 仍用單檔 `latest.md` + `notes/archive/YYYY-MM.md` 按月歸檔，它的
 
 只允許：`knowledge/`、`decisions/`、`findings/`、`notes/`、`drift-hunts/`、`run/`、`evidence/`（正式證據原件與快照，保留引用，不當暫存清理）、`user-decisions/`（使用者定案卡，模板 `templates/user-decision.md`，DECISIONS.md 的來源）、存在即代表有在用的 `literature/`、`sle.lock`、`policy.json`（專案政策覆寫，機器設定檔、非知識資產，由 `scripts/sle_policy.py` 寫入；它的上一版備份放 `run/policy/`），以及 SRSX 認養後合法產生的 `rsx.lock` / `config.yaml` / `_STANDARDS*` / `init_magnet` 等機械資產。舊的 `reviews/` 原地保留，不搬、不刪、不再新增。審查原文要留底就放 `evidence/<任務名>/`。
 
-AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子目錄，不散落專案根，也不另創 `.rsx/` 子目錄。這條是 AI-only 規則：使用者個人檔案與專案既有工具／設定檔不在管轄範圍；產出者不明時只列非阻擋 warning。
+AI 產出的 ADR、Finding、REF、診斷或交接等知識資產放到對應子目錄，不散落專案根，也不另創 `.rsx/` 子目錄。這條是 AI-only 規則：使用者個人檔案與專案既有工具／設定檔不在管轄範圍；產出者不明的先不搬，列成非阻擋 warning 並問使用者。
 
 ### `notes/` 內部白名單（本節是唯一正本）
 

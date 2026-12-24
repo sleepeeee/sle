@@ -53,7 +53,7 @@ repro:                            # 跑實驗時 AI 順手擷取代填，人零�
   seeds: []                       # 清單，與 runs 一一對應
   env_lock: results/env.txt       # pip freeze + CUDA 版本；指標路徑，不內嵌內容
 runs: []                          # 每 run 一項：{seed, primary_metric 值, 其他 metrics}；SHALL 全記（長度 ≥ seeds 長度，禁挑 seed）
-                                   # confidence 依 n：n<3 → tentative｜3≤n<5 → low｜n≥5 → standard（DRL 類從嚴 n≥10）
+                                   # confidence 標籤怎麼分，看 /sle:exp 第 4 步「結果報告」
                                    # 報 std 時註明 ddof（0=母體／1=樣本），同一份產出全程用同一個；混用在小 n 下系統性偏差且不報錯
 next: ""                          # optional：後續 EXP id 或建議文字；死路彙整的豁免信號
 created: <YYYY-MM-DD>

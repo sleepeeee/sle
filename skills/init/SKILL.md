@@ -30,7 +30,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/sle_init.py" --no-input --with-opsx
 ├── decisions/  findings/  drift-hunts/  user-decisions/   # 空，待 ADR／Finding／drift hunt／使用者定案卡
 ├── notes/status.md                       # 當前狀態（MISSION + TACTICAL marker），AI 主動載入
 ├── notes/log*.md                         # 工作日誌（prepend，不主動載入、按需 grep；從單檔起步，跨月自動 rotate 出 log-YYYY-MM.md 月檔）
-├── notes/BACKLOG.md                      # 待辦正本，舊格式分 5 區、每區 ≤30 列
+├── notes/BACKLOG.md                      # 待辦正本，舊格式的分區與上限見 rsx-exchange.md
 ├── notes/backlog/                        # 舊格式長待辦明細，新 Trust 依研究問題按需讀取
 ├── notes/{INDEX,ASSETS,DECISIONS}.md      # 知識／工具／使用者定案三份目錄（kb_index.py 機械生成，按需 grep，列只是指針）
 └── sle.lock                              # contract: sle-rsx-exchange-v0.1、generator: sle@ver

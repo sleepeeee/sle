@@ -15,13 +15,13 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 2. **放行看 review，drift-hunt 只提供資訊。**
 3. **昂貴計算先過先導。** 先導原文寫進 log 就開跑，何時要先問使用者見 [exp](../exp/SKILL.md)「可偵測性」。先導不合格不原樣重跑碰運氣。
 4. 達門檻就寫卡，留下足以接手的 status 與可核對的提交。
-5. **按後果分流。** 假設可能本身就錯：依模式回 `/sle:explore`（[autonomy.md](../about/references/autonomy.md)「回 explore 的邊」）；後果屬 plan「收斂時的風險分流」`PAUSE` 清單的，只停受影響的操作，授權內先排障；plan 已列、實際改動沒升級為安全類的同一已知風險照第 2 步記錄後繼續。
+5. **按後果分流。** 假設可能本身就錯：依模式回 `/sle:explore`（[autonomy.md](../about/references/autonomy.md)「回 explore 的邊」）；後果屬 plan「收斂時的風險分流」`PAUSE` 清單的，只停受影響的操作，授權內先排障；plan 已列、實際改動沒升級為安全類的同一已知風險照第 1、2 步處置後繼續。
 
 | # | 步驟 | 完成條件 |
 |---|---|---|
 | 1 | **實作** — `opsx:apply` 照 `tasks.md` 做 | 測試過；同一測試連兩次失敗且假設可能錯 → PAUSE |
-| 2 | **審實作** — `/sle:review` | 全部必要席 `PROCEED`，或依第 2 步處置用完輪數的風險 |
-| 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，過時與散落照它的表處置，finding 修正或記錄 |
+| 2 | **先掃再審** — 自己掃一次漂移並修完，再 `/sle:review` | 送審前能修的都修完；全部必要席 `PROCEED`，或依第 2 步處置用完輪數的風險 |
+| 3 | **漂移掃描** — `/sle:drift-hunt` | 落檔 `.rsx/drift-hunts/`，查到的照[工作理念](../about/references/principles.md#看到的都算這次的)處置完 |
 | 4 | **機械關卡** — `openspec validate <change> --strict` | 通過（openspec 未配置 → 人工對齊，不死鎖）；有閘門時接著處理閘門 |
 | 5 | **歸檔** — `opsx:sync` → `opsx:archive` | 依第 5 步核對政策，先完成第 6 步與落點驗證 |
 | 6 | **產出捕捉 + commit** | 依任務交接與沉澱知識、核對版號、提交及分發落點 |
@@ -29,7 +29,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 ## 1. 實作
 
-`opsx:apply` 照 `tasks.md` 做。實作中冒出可跨 change 重用的發現，當下照 explore「知識錨定」寫卡。卡住時按順序查根因：重現 → 最小化 → 看中間輸出 → 對齊文件 → 回 `.rsx/knowledge/` 既有 REF。plan 帶進來的低風險 `CONDITIONAL` 殘項照一般 task 做並驗收，「已知風險」段不是待辦、照抄進第 6 步的 log，不豁免第 2 步。
+`opsx:apply` 照 `tasks.md` 做。實作中冒出可跨 change 重用的發現，當下照 explore「知識錨定」寫卡。卡住時按順序查根因：重現 → 最小化 → 看中間輸出 → 對齊文件 → 回 `.rsx/knowledge/` 既有 REF。plan 帶進來的低風險 `CONDITIONAL` 殘項照一般 task 做並驗收，「已知風險」段逐條再看一次，授權內修得掉的就修好並驗過，修不掉的寫明原因、抄進第 6 步的 log，都不豁免第 2 步。
 
 **FAIL→PAUSE**：同一測試連兩次失敗、且假設可能本身就錯 → 停掉調參，列「假設 vs 實測」衝突表，派子代理多角度驗證後才改 spec 或實作；驗證後確認是方向錯而非實作錯，照中心思想第 5 點回 explore 或 PAUSE。ship 內替使用者做的可逆決定用 AI-PROXY 一行記進收尾 log。
 
@@ -41,7 +41,7 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 ## 2. 審實作
 
-首次派審前先看[第 3 步](#3-漂移掃描)，首輪可能就是最後一輪，模型漂移席要在當輪處置前安排。SLE 本體多線整合先依[收尾操作](references/closeout.md)固定受審版本。把待審來源庫與回程工作目錄分開核對，一般專案兩者相同。SLE 自審依來源庫 AGENTS.md，差異取自來源庫，回程與清單一律留在規格庫。先用 `git -C <來源庫> rev-parse --show-toplevel` 核對實際根目錄。
+送審前主代理先照 [drift-hunt](../drift-hunt/SKILL.md) 自己掃一次，不派席也還不落檔，能修的修完才固定受審版本。[第 3 步](#3-漂移掃描)的首輪可能就是最後一輪，模型漂移席要在當輪處置前安排。SLE 本體多線整合先依[收尾操作](references/closeout.md)固定受審版本。把待審來源庫與回程工作目錄分開核對，一般專案兩者相同。SLE 自審依來源庫 AGENTS.md，差異取自來源庫，回程與清單一律留在規格庫。先用 `git -C <來源庫> rev-parse --show-toplevel` 核對實際根目錄。
 
 跑 `/sle:review`，`{{USER_FOCUS}}` =「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。`REVIEW_INPUT` 走 file-path mode：
 
@@ -57,7 +57,7 @@ git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 r
 
 ## 3. 漂移掃描
 
-跑 `/sle:drift-hunt` 核實連帶影響與散落，查到後照它的表處置，重用第 2 步的 diff 暫存檔。模型席算第 2 步最後一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），散落由主代理自己照 `prompts/drift_hunt.md` 找，不派模型席。重大漂移：輪數還有剩就回第 2 步當下一輪審；已用完照第 2 步處置。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。
+跑 `/sle:drift-hunt` 核實連帶影響與散落，查到後照它的表處置，送審前那次掃到的一起落檔。模型席重用第 2 步的 diff 暫存檔，算第 2 步最後一輪，不另開一輪；所以它要排在該輪處置完之前派。若最後一輪已處置完才想到要掃，只跑確定性檢查（`drift_inventory.py`、grep、hash），散落由主代理自己照 `prompts/drift_hunt.md` 找，不派模型席。重大漂移，或審後又改了程式：輪數還有剩就回第 2 步當下一輪審；已用完照第 2 步處置。落檔 `.rsx/drift-hunts/<change-name>.md`，重跑加序號 `-2`／`-3`。
 
 掃描觸及實驗目錄（`.rsx/sle.lock` 的 `experiments_dir`，未設定為專案根 `experiments/`）的 `probe-<slug>/` 時，核實無未解的確認性宣稱或已完成升級，由 ship 主代理（不是 drift-hunt）寫回 `Reviewed: yes`；有未解宣稱就維持或補 `Reviewed: no` 並當成本步要處理的漂移。
 
@@ -68,7 +68,7 @@ git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 r
 **正式開跑閘門**（change 有閘門 task 才做；起跑單與何時要問見 [exp](../exp/SKILL.md)「可偵測性」及其引用的正本）：本步通過後、第 5 步之前，
 - 起跑單與先導原文寫進 log 就開跑，不打斷使用者。屬於要先問的情形，把起跑單（含先導原始結論行）和第 2 步殘留的 finding 給使用者看，針對這件事明確同意才開跑，原話記入起跑單檔。沉默和籠統授權不算，未獲同意就 `PAUSE`，不進第 5 步。
 - 開跑後先記工作編號、排中途檢查才算開跑；開跑後可結束回合，由中途檢查或完成通知叫醒後接續，跑完做「閘門後」task 再進第 5 步。恢復時先查起跑單已記的工作編號，不重送已送出的計算。
-- 先導不合格 → 修錯（bug、寫錯的設定、環境）自由，修完重跑對應階；因結果而調設定照 [exp](../exp/SKILL.md)「可偵測性」重新定版；動到已定版的門檻、判定程式或負對照＝改考卷，屬[硬停](../about/references/autonomy.md#硬停清單任何模式都停)，取得使用者原話才改，標「事後調整過判準」並依[派席手冊](../about/references/seats.md)派審。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
+- 先導沒過照 [exp](../exp/SKILL.md)「可偵測性」處置；動到已定版的門檻、判定程式或負對照＝改考卷，屬[硬停](../about/references/autonomy.md#硬停清單任何模式都停)，取得使用者原話才改，標「事後調整過判準」並依[派席手冊](../about/references/seats.md)派審。同一問題修 3 次仍不過 → `PAUSE`，寫 log 等使用者回來。不能跳過先導直接上正式規模。
 
 ## 5. 歸檔
 
@@ -84,6 +84,6 @@ git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 r
 
 ## 出口
 
-簡報結果、缺口、追溯位置與實際提交落點。區分工作分支、分發分支、遠端及宿主驗證。另記一項下次可改進處。漂移掃描列到下一件的，說有幾件並接著做。
+簡報結果、缺口、追溯位置與實際提交落點。區分工作分支、分發分支、遠端及宿主驗證。過程中看到流程可以改進的，這次就改，改不了的說明原因。審查和漂移沒修的，說是哪幾件和原因。
 
 提交或歸檔受阻時分別列原因，不用舊 HEAD 冒充。

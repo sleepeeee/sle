@@ -71,6 +71,7 @@ Codex：`codex plugin marketplace add sleepeeee/sle`，再 `codex plugin add sle
 | 想知道 | 看 |
 |---|---|
 | 設計理念、審查與漂移分工 | `/sle:about` |
+| 工作理念：看到就修、自己做、只寫一份、修根因 | [skills/about/references/principles.md](skills/about/references/principles.md) |
 | 審查席位、降級 | [skills/about/references/seats.md](skills/about/references/seats.md) |
 | 政策 | [skills/about/references/policy.md](skills/about/references/policy.md) |
 | 發布與升級 | [RELEASE.md](RELEASE.md) |

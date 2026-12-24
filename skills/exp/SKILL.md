@@ -62,7 +62,6 @@ argument-hint: '<想跑什麼（一句話描述實驗意圖）>'
 ```bash
 git rev-parse HEAD                                  # → repro.code_commit
 # data_version＋data_version_kind：四種 kind 與各自能證明什麼，正本在 templates/exp.md 的欄位註解，本檔不重寫
-#   只有 per-file-sha256（逐檔內容雜湈，<1GB）可作可信內容校驗；synthetic-params 與 name-size-manifest 只是資料識別
 pip freeze > results/env.txt                         # → repro.env_lock；另補一行 CUDA：有 nvidia-smi 用 `nvidia-smi --query-gpu=driver_version,cuda_version --format=csv,noheader`，無 GPU 記 "N/A"
 # seeds：本次要跑的 seed 清單，先寫入 repro.seeds；之後要跟 baseline 成對比較就直接沿用 baseline 卡的 seeds 原值
 ```
@@ -73,7 +72,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 **昂貴計算**指預計超過 1 小時、跨夜、要花錢、一次開多台或同時放多件長工作，不限訓練、含 ad-hoc。
 
-- **開跑。** 寫起跑單（工作、花費上限、停損、先導三區：明顯過／中間／明顯不過）、跑先導，把原始結論行寫進 log 就開跑，不等使用者簽核。從 ship 呼叫時第 1 步只跑到先導。正式開跑腳本先讀先導判定值，不合格就拒跑。自檢題目、選機與額度照 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時讀 [references/preflight-fallback.md](references/preflight-fallback.md)。ad-hoc 的起跑單放該 EXP 資料夾，要外部審查就改走 plan→ship。
+- **開跑。** 寫起跑單（工作、花費上限、停損、先導三區：明顯過／中間／明顯不過）、跑先導，把原始結論行寫進 log 就開跑，不等使用者簽核。從 ship 呼叫時第 1 步只跑到先導。正式開跑腳本先讀先導判定值，明顯過、之後又沒改設定與判定程式才開跑，其餘拒跑。落在中間或不過，先查程式、設定、環境有沒有錯，修好重跑對應階。沒有錯就不開跑這組設定，換設定要重新定版並重跑先導。自檢題目、選機與額度照 `~/.agent-rules/shared/costly-run-preflight.md`；不存在時讀 [references/preflight-fallback.md](references/preflight-fallback.md)。ad-hoc 的起跑單放該 EXP 資料夾，要外部審查就改走 plan→ship。
 - **先問使用者。** 會超過使用者已設的硬上限、需要額外付費、改變研究使命、要花錢卻找不到使用者給過的額度，或要改已定版的門檻、判定程式、負對照（改後重新定版並標「事後調整過判準」）。同意要針對這件事，沉默和籠統授權都不算，原話記入起跑單，已問過的同一件事不重問。政策 `consent.paid_resources=deny` 時不花錢，也不用既有點數。專案另有更嚴規定從其規定。
 - **先導後改過東西。** 改過程式或設定就重跑先導。因先導結果而改會影響結論的設定（模型參數、前處理、選樣等）不算修錯，要在正式跑前重新定版並記下試過哪些。先導資料只當開發資料，確認性結果只用定版前沒曝光的資料，沒有這種資料就標 post-hoc。
 
@@ -83,7 +82,7 @@ pip freeze > results/env.txt                         # → repro.env_lock；另�
 
 ### 背景長跑
 
-- 在授權的執行端保存 log，開頭印一次卡號、`repro.code_commit`、seed 與 baseline 參數差異，結尾印可查的指標（如 `RESULT primary_metric=0.8123 seed=3 epochs=40`）。估計超過十分鐘另加週期性軌跡。缺結構化結果行就在觀察欄註明，從原始 log 補記全 runs，不要求重跑。
+- 在授權的執行端保存 log，開頭印一次卡號、`repro.code_commit`、seed 與 baseline 參數差異，結尾印可查的指標（如 `RESULT primary_metric=0.8123 seed=3 epochs=40`）。估計超過十分鐘另加週期性軌跡。缺結構化結果行就在觀察欄註明，從原始 log 補記全 runs，不要求重跑，並當場把啟動指令改好，下次會印。
 - 短實驗（約 10 分鐘內）依宿主規則等完成。長跑用背景任務，保存 `results/train.log`、工作識別與 `status: running`。設定完成通知或監控後釋放控制權，不阻塞乾等。
 - 完成通知到達後，讀結構化結果加 log 尾段（不全文讀入大 log）再收卡（原則 4）。
 - 觸發起跑單的長跑：釋放控制權前先排叫醒（宿主的排程工具，要跨 session 就用持久排程）或指定監控腳本，記在卡觀察欄；每次檢查照起跑單第 5 題，碰到停損先停止該計算，再依[派席手冊](../about/references/seats.md)派審裁決並附原始輸出原文；超出授權的取捨照 [autonomy.md](../about/references/autonomy.md)（改停損、改門檻或延後停損要使用者新授權），不自行擴權。恢復時以原工作識別查狀態，未決或送達未知不可重送。
