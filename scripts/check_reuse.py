@@ -3,11 +3,10 @@
 """「讀的東西沒變就沿用上次通過的結果」的快取鍵、讀取、寫入（正本；別的專案匯入本檔）。只用標準庫。
 
   key = fingerprint(root, paths, extra)      # git 出錯會丟例外：呼叫端要改成照跑
-  if not fresh(store, name, key): 跑檢查，通過才 record(store, name, key)
+  if not fresh(store, name, key): 跑檢查，最後一起 settle(store, {name: (key, 過了沒)}, 重算鍵的函式)
 
-看不到的東西：被 git 忽略的檔、庫外的檔，以及換行轉換或 git filter 讓 git 認為沒變的位元組差別。本檔自己不讀任何環境變數：鍵只看得到呼叫端放進 extra 的。
-`release.py checks` 放的是名字以 SLE_ 或 PYTHON 開頭的（SLE_RELEASE_DEFER 除外）與 `git config --list`；
-PATH、HOME、TEMP、CLAUDE_CONFIG_DIR、CODEX_HOME、GIT_* 等都看不到。靠期限與發布前全跑補。
+看不到的東西：被 git 忽略的檔、庫外的檔，以及換行轉換或 git filter 讓 git 認為沒變的位元組差別。
+本檔自己不讀任何環境變數，鍵只看得到呼叫端放進 extra 的，放了哪些看各呼叫端。漏掉的靠期限與發布前全跑補。
 """
 from __future__ import annotations
 
@@ -87,7 +86,10 @@ def _entry(store, name: str, key: str) -> Path:
     return Path(store) / (hashlib.sha256(f"{name}\0{key}".encode("utf-8")).hexdigest() + ".ok")
 
 
-def fresh(store, name: str, key: str, hours: float = 24) -> bool:
+HOURS = 24  # 通過紀錄的期限，各呼叫端共用
+
+
+def fresh(store, name: str, key: str, hours: float = HOURS) -> bool:
     try:
         age = time.time() - float(_entry(store, name, key).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -104,6 +106,20 @@ def record(store, name: str, key: str) -> None:
 def forget(store, name: str, key: str) -> None:
     """同一把鍵這次失敗了（例如強制重跑），之前的通過紀錄作廢。"""
     _entry(store, name, key).unlink(missing_ok=True)
+
+
+def settle(store, ran: dict, again) -> set[str]:
+    """跑完收尾。ran：{名稱: (鍵, 過了沒)}；again(名稱清單)：重新算鍵，回 {名稱: 鍵}。
+    沒過就作廢舊紀錄；過了而且內容沒變才記。回傳跑的途中內容變了的名稱，它們的結果不代表現在的內容，呼叫端要講出來。"""
+    for name, (key, passed) in ran.items():
+        if not passed:
+            forget(store, name, key)
+    now = again(list(ran)) if ran else {}
+    moved = {name for name, (key, _) in ran.items() if now[name] != key}
+    for name, (key, passed) in ran.items():
+        if passed and name not in moved:
+            record(store, name, key)
+    return moved
 
 
 def self_check() -> int:
@@ -192,6 +208,22 @@ def self_check() -> int:
         t("紀錄時間在未來不沿用", not fresh(store, "n", base))
         record(store, "n", base); forget(store, "n", base)
         t("作廢後不沿用", not fresh(store, "n", base))
+        for name in ("過", "沒過", "過了但變了"):
+            forget(store, name, base)
+        record(store, "沒過", base)
+        moved = settle(store, {"過": (base, True), "沒過": (base, False), "過了但變了": (base, True)},
+                       lambda names: {n: "新鍵" if n == "過了但變了" else base for n in names})
+        t("收尾：過了才記、沒過作廢、途中變了不記也講出來",
+          (fresh(store, "過", base), fresh(store, "沒過", base), fresh(store, "過了但變了", base), moved) == (True, False, False, {"過了但變了"}))
+
+        def boom(names):
+            raise OSError("算不出鍵")
+        record(store, "沒過", base)
+        try:
+            settle(store, {"沒過": (base, False), "過2": (base, True)}, boom)
+        except OSError:
+            pass
+        t("收尾：重算鍵失敗時，沒過的照樣作廢、過的不記", not fresh(store, "沒過", base) and not fresh(store, "過2", base))
     print("check_reuse self-check:", "FAIL" if bad else "PASS")
     return 1 if bad else 0
 

@@ -60,10 +60,11 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 
 在 `C:\sle` 根目錄執行 `python scripts/release.py checks`：前景只跑這一個指令，要跑很久就放背景等通知。它照下面的清單跑。
 
-- **日常沿用**：只限 `release.py` 的 `CHECK_INPUTS` 列出的支（輸入都在本庫、純離線）。它讀的檔、Python 版本與直譯器路徑、git 版本與設定、`SLE_*`／`PYTHON*` 環境變數都沒變，且 24 小時內通過過，就沿用。`--all` 改看整個庫（任何改動都重跑），`--no-cache` 不沿用。
+- **日常沿用**：只限 `release.py` 的 `CHECK_INPUTS` 列出的支（輸入都在本庫、純離線）。它讀的檔、Python 版本與直譯器路徑、git 版本與設定、`SLE_*`／`PYTHON*` 環境變數都沒變，且通過紀錄還在期限內（`check_reuse.HOURS`），就沿用。`--all` 改看整個庫（任何改動都重跑），`--no-cache` 不沿用。
 - **不沿用、每次實跑**：沒列在 `CHECK_INPUTS` 的支（新加的支預設如此）。要列進去先核實它只讀本庫、不讀使用者設定；讀政策的自檢用 `sle_policy.isolated_global()` 隔開。
+- **時限**：每支超過 `release.py` 的 `CHECK_TIMEOUT` 就停掉整串子程序、算沒過。
 - **讀檔稽核**只用來找漏宣告，不能證明清單完整：`exists()`、被忽略的檔、子程序換掉 `PYTHONPATH` 都看不到。
-- **發布前**：`land` 不論改了哪個檔，一律開一棵乾淨工作樹，對整合後的提交當場全跑，紅了拒絕。清單比目標分支少的指令會逐條印「這次拿掉：…」，不擋。
+- **發布前**：`land` 不論改了哪個檔，一律開一棵乾淨工作樹，對整合後的提交當場全跑，紅了拒絕。跑的途中受測內容變了也算沒過。清單比目標分支少的指令會逐條印「這次拿掉：…」，不擋。
 
 ```powershell
 python scripts/check_reuse.py --self-check

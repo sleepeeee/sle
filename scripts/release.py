@@ -2237,10 +2237,10 @@ def fault_self_check() -> None:
 
 
 # ---------- 全套自檢：`release.py checks` 與發布前全跑 ----------
-# 清單只有 RELEASE.md「可跑的 self-check」一份。日常跑法可沿用先前通過的結果 CHECK_TTL 秒；發布前一律重跑。
+# 清單只有 RELEASE.md「可跑的 self-check」一份。日常跑法在期限（check_reuse.HOURS）內可沿用先前通過的結果；發布前一律重跑。
 
 CHECK_HEADING = "## 可跑的 self-check"
-CHECK_TTL = 24 * 3600
+CHECK_TIMEOUT = 15 * 60  # 每支自檢的時限（秒）
 # 列在這裡＝輸入都在本庫、純離線，通過可沿用；值是它讀的路徑（fnmatch，`*` 跨資料夾）。
 # 值 None＝鍵看整個庫加 HEAD 的 tree（要跑 git，或子行程對不了帳的）。
 # 沒列的（新加的支預設如此）每次實跑：會讀使用者設定、已安裝的宿主、網路、庫外檔案，或沒核實過的。
@@ -2331,13 +2331,17 @@ def _checks_dir(root: Path) -> Path:
     return Path(r.stdout.strip()) / "sle-checks"
 
 
-def _check_key(root: Path, cmd: str, inputs: tuple[str, ...] | None, snap, head_tree: str) -> str:
-    """check_reuse 的鍵，外加這支指令、SLE_*／PYTHON* 環境變數、git 設定、本檔內容；--all 再加 HEAD 的 tree。"""
-    import check_reuse
+def _key_env(root: Path) -> tuple[str, ...]:
+    """每支的鍵都一樣的那部分：SLE_*／PYTHON* 環境變數、git 設定、本檔內容。一批取一次。"""
     env = sorted((k, v) for k, v in os.environ.items() if k.startswith(("SLE_", "PYTHON")) and k not in ("SLE_RELEASE_DEFER", "PYTHONOPTIMIZE"))
     config = git("config", "--list", cwd=root).stdout  # 多支自檢在臨時 repo 跑 git，結果跟著使用者的 git 設定
-    extra = (cmd, json.dumps(env), config, hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), head_tree if inputs is None else "")
-    return check_reuse.fingerprint(root, inputs, extra, snap)
+    return json.dumps(env), config, hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def _check_key(root: Path, cmd: str, inputs: tuple[str, ...] | None, snap, head_tree: str, env: tuple[str, ...]) -> str:
+    """check_reuse 的鍵，外加這支指令與 _key_env；看整個庫的支再加 HEAD 的 tree。"""
+    import check_reuse
+    return check_reuse.fingerprint(root, inputs, (cmd, *env, head_tree if inputs is None else ""), snap)
 
 
 def _check_inputs(cmd: str, whole: bool) -> tuple[str, ...] | None:
@@ -2364,15 +2368,24 @@ def _audit_gaps(lines: list[str], inputs: tuple[str, ...], tracked: set[str]) ->
 def _run_check(root: Path, cmd: str, inputs: tuple[str, ...] | None, tracked: set[str]) -> tuple[int, str]:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     env.pop("PYTHONOPTIMIZE", None)  # 它讓 assert 全部失效，紅的會變綠
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:  # 漏網的子程序握著輸出檔時，刪不掉不能蓋掉結果
         log = Path(td) / "audit.log"
         if inputs is not None:
             (Path(td) / "sitecustomize.py").write_text(_AUDIT_HOOK, encoding="utf-8")
             env.update(PYTHONPATH=os.pathsep.join(filter(None, [td, env.get("PYTHONPATH")])), SLE_AUDIT_ROOT=str(root), SLE_AUDIT_LOG=str(log))
-        cp = subprocess.run([sys.executable, *cmd.split()[1:]], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True)
-        out = (cp.stdout + cp.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
-        if inputs is None or cp.returncode:
-            return cp.returncode, out
+        import seats
+        captured, late = Path(td) / "out", ""
+        with captured.open("wb") as sink:  # 寫檔不接管線：孫程序握著管線時，逾時後讀管線會一直卡住
+            p = subprocess.Popen([sys.executable, *cmd.split()[1:]], cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=sink,
+                                 stderr=subprocess.STDOUT, **(seats._group_kw() if os.name != "nt" else {}))  # Windows 的 taskkill /T 不需要群組
+            try:
+                rc = p.wait(timeout=CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                seats._kill_tree(p)
+                rc, late = 124, f"\n[checks] 超過 {CHECK_TIMEOUT} 秒沒跑完，已停掉整串子程序：{cmd}"
+        out = captured.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n") + late
+        if inputs is None or rc:
+            return rc, out
         if not log.is_file():
             return 1, out + "\n[checks] 對帳掛勾沒有生效，不能當作清單沒漏"
         gaps = _audit_gaps(log.read_text(encoding="utf-8", errors="replace").splitlines(), inputs, tracked)
@@ -2381,8 +2394,8 @@ def _run_check(root: Path, cmd: str, inputs: tuple[str, ...] | None, tracked: se
     return 0, out
 
 
-def run_checks(root: Path = ROOT, whole: bool = False, use_cache: bool = True) -> int:
-    """跑 root 的清單。回傳 exit code。"""
+def run_checks(root: Path = ROOT, whole: bool = False, use_cache: bool = True, strict: bool = False) -> int:
+    """跑 root 的清單。回傳 exit code。strict＝跑的途中受測內容變了要算沒過（發布閘門）。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     import check_reuse
@@ -2395,11 +2408,13 @@ def run_checks(root: Path = ROOT, whole: bool = False, use_cache: bool = True) -
         return check_reuse.snapshot(root), git("rev-parse", "HEAD^{tree}", cwd=root).stdout.strip()
 
     snap, tree = state()
-    todo, reused, failed = [], 0, []
+    env = _key_env(root)
+    todo, reused, failed, ran = [], 0, [], {}
     for cmd in cmds:
         inputs = _check_inputs(cmd, whole)
-        key = _check_key(root, cmd, inputs, snap, tree)
-        if use_cache and check_reuse.fresh(store, cmd, key, CHECK_TTL / 3600):
+        # 沒登記的支不沿用：不算鍵、不查紀錄
+        key = _check_key(root, cmd, inputs, snap, tree, env) if cmd.split()[1] in CHECK_INPUTS else None
+        if key and use_cache and check_reuse.fresh(store, cmd, key):
             reused += 1
             print(f"沿用（內容沒變、先前通過；發布前會全部重跑） {cmd}")
         else:
@@ -2407,27 +2422,33 @@ def run_checks(root: Path = ROOT, whole: bool = False, use_cache: bool = True) -
     with ThreadPoolExecutor(max_workers=4) as pool:
         def one(item):
             began = time.monotonic()
-            rc, out = _run_check(root, item[0], item[1], set(snap[0]))
+            try:
+                rc, out = _run_check(root, item[0], item[1], set(snap[0]))
+            except Exception as e:  # noqa: BLE001  只算這支沒過，其他照收
+                rc, out = 1, f"[checks] 執行時丟例外：{type(e).__name__}: {e}"
             return item, rc, out, time.monotonic() - began
-        passed = []
         for done in as_completed([pool.submit(one, item) for item in todo]):
             (cmd, inputs, key), rc, out, took = done.result()
+            if key:
+                ran[cmd] = (key, rc == 0)
             if rc == 0:
                 print(f"過 {took:.0f}s {cmd}", flush=True)
-                passed.append((cmd, inputs, key))
             else:
                 failed.append(cmd)
-                check_reuse.forget(store, cmd, key)
                 print(f"沒過 rc={rc} {cmd}\n" + "\n".join(out.split("\n")[-60:]), flush=True)
-    after, tree_after = state()
-    if (after, tree_after) != (snap, tree):
+    seen: list = []
+
+    def again(names: list[str]) -> dict[str, str]:
+        seen.append(state())
+        now = _key_env(root)
+        return {cmd: _check_key(root, cmd, _check_inputs(cmd, whole), *seen[0], now) for cmd in names}
+
+    moved = check_reuse.settle(store, ran, again)
+    changed = bool(moved) or (seen[0] if seen else state()) != (snap, tree)
+    if changed:
         print("[checks] 跑的途中檔案有變動，這次結果不代表現在的內容，請再跑一次")
-    for cmd, inputs, key in passed:  # 跑的途中檔案變了，這次通過就不能代表新內容
-        # 不沿用的支不留紀錄，自然沒得沿用
-        if cmd.split()[1] in CHECK_INPUTS and _check_key(root, cmd, inputs, after, tree_after) == key:
-            check_reuse.record(store, cmd, key)
     print(f"[checks] 共 {len(cmds)} 支：實跑 {len(todo)}、沿用 {reused}、沒過 {len(failed)}")
-    return 1 if failed else 0
+    return 1 if failed or (strict and changed) else 0
 
 
 @_original_objects()
@@ -2440,10 +2461,10 @@ def full_check_gate(rev: str, cwd: Path = ROOT) -> str:
         if r.returncode:
             return f"開不了檢查用的工作樹：{r.stderr.strip()}"
         try:
-            rc = run_checks(tree, whole=True, use_cache=False)
+            rc = run_checks(tree, whole=True, use_cache=False, strict=True)
         finally:
             git("worktree", "remove", "--force", str(tree), cwd=cwd)
-    return "" if rc == 0 else "全套自檢沒過（見上面的輸出）"
+    return "" if rc == 0 else "全套自檢沒過，或跑的途中受測內容變了（見上面的輸出）"
 
 
 def _listed(cwd: Path, rev: str) -> list[str]:
@@ -2459,6 +2480,9 @@ def _checks_self_check() -> None:
     """故障注入：不該沿用的情境一種一種試，外加對帳與發布閘門。"""
     import contextlib
     import io
+
+    import check_reuse
+    import seats
     with tempfile.TemporaryDirectory() as td:
         repo = Path(td) / "r"
         (repo / "scripts").mkdir(parents=True)
@@ -2509,7 +2533,7 @@ def _checks_self_check() -> None:
         finally:
             sys.version = real
         for entry in (_checks_dir(repo) / "pass").glob("*.ok"):
-            entry.write_text(str(time.time() - CHECK_TTL - 1), encoding="utf-8")
+            entry.write_text(str(time.time() - check_reuse.HOURS * 3600 - 1), encoding="utf-8")
         assert ran(), "C6 超過期限不得沿用"
         put("scripts/red", "")
         assert run()[0] == 1 and run()[0] == 1, "C7 紅了就是紅，下一次也不能沿用"
@@ -2537,7 +2561,71 @@ def _checks_self_check() -> None:
         assert rc == 0 and "途中檔案有變動" in out, f"C15b 跑的途中檔案變了要講出來、結束碼不變：{rc} {out}"
         (repo / "scripts/late.py").unlink()
         put("scripts/kb_index.py", body)
+        # 例外只算那支沒過、舊紀錄作廢，其他照收
+        put("scripts/seats.py", "import sys\nsys.exit(0)\n")
+        put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\n{cmd}\npython scripts/seats.py\n```\n")
+        assert run()[0] == 0
+        real_check = globals()["_run_check"]
+
+        def boom(root, name, *a):
+            if "seats" in name:
+                raise OSError("起不來")
+            return real_check(root, name, *a)
+
+        globals()["_run_check"] = boom
+        try:
+            rc, out = run(use_cache=False)
+        finally:
+            globals()["_run_check"] = real_check
+        assert rc == 1 and "OSError" in out and f"s {cmd}" in out, f"C16 丟例外只算那支沒過：{rc} {out}"
+        assert "實跑 1、沿用 1" in run()[1], "C16b 丟例外那支的舊通過紀錄要作廢"
+        # git 設定一批取一次；沒登記的支不算鍵
+        calls, real_git, real_key = [], globals()["git"], globals()["_check_key"]
+        globals()["git"] = lambda *a, **k: calls.append(a[0]) or real_git(*a, **k)
+        try:
+            run(use_cache=False)
+        finally:
+            globals()["git"] = real_git
+        assert calls.count("config") == 2, f"C17 git 設定前後各取一次：{calls.count('config')}"
+        put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\npython scripts/unlisted.py\n```\n")
+        put("scripts/unlisted.py", "import sys\nsys.exit(0)\n")
+        calls.clear()
+        globals()["_check_key"] = lambda *a: calls.append("key") or real_key(*a)
+        try:
+            run()
+        finally:
+            globals()["_check_key"] = real_key
+        assert not calls, "C18 沒登記的支不算鍵"
+        # 時限：孫程序握著輸出也要回得來
+        flag = Path(td) / "grandchild"
+        spawn = ("import subprocess, sys, time\n"
+                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=sys.stdout, stderr=sys.stderr)\n"
+                 f"open({str(flag)!r}, 'w').write(str(p.pid))\n")
+        real_limit = globals()["CHECK_TIMEOUT"]
+        try:
+            for label, tail, limit, want in (("C19 逾時", "time.sleep(60)\n", 8, 1), ("C20 檢查結束但孫程序還握著輸出", "", 40, 0)):
+                put("scripts/unlisted.py", spawn + tail)
+                flag.unlink(missing_ok=True)
+                globals()["CHECK_TIMEOUT"] = limit
+                began = time.monotonic()
+                rc, out = run()
+                took = time.monotonic() - began
+                pid = int(flag.read_text()) if flag.exists() else 0
+                alive = pid and seats._alive(pid)
+                gone_by = time.monotonic() + 5
+                while want and pid and seats._alive(pid) and time.monotonic() < gone_by:
+                    time.sleep(0.1)
+                alive = bool(pid) and seats._alive(pid)
+                if alive:
+                    os.kill(pid, 9 if os.name != "nt" else 15)
+                assert rc == want and took < 35 and pid, f"{label}：{rc} {took:.0f}s pid={pid} {out}"
+                if want:
+                    assert "超過 8 秒" in out and "unlisted.py" in out and not alive, f"{label}要點名並清掉整串：alive={alive} {out}"
+        finally:
+            globals()["CHECK_TIMEOUT"] = real_limit
         # 沒列輸入的支（讀使用者設定之類）每次實跑
+        put("scripts/unlisted.py", "import sys\nsys.exit(0)\n")
+
         put("scripts/unlisted.py", "import sys\nsys.exit(0)\n")
         put("RELEASE.md", f"{CHECK_HEADING}\n\n```powershell\npython scripts/unlisted.py\n```\n")
         assert ran() and ran() and ran(whole=True) and ran(whole=True), "C13 不沿用的支每次都要實跑"
@@ -2575,6 +2663,8 @@ def _checks_self_check() -> None:
         (repo / ".git/info/exclude").write_text("scripts/green\n", encoding="utf-8")
         assert run(use_cache=False)[0] == 0 and gate(rev), "R4 靠被忽略的檔變綠：要拒絕"
         assert "candidate" not in g("worktree", "list").stdout, "R5 檢查用的工作樹要收掉"
+        rev = commit("open(os.path.join(here, 'late.py'), 'w').close()")
+        assert gate(rev), "R22 發布閘門跑的途中受測內容變了要算沒過"
         rev = commit("sys.exit(1)")
         put("scripts/green.py", "import sys\nsys.exit(0)\n")
         red = g("rev-parse", "HEAD:scripts/kb_index.py").stdout.strip()
@@ -2738,7 +2828,7 @@ def _checks_self_check() -> None:
         assert code == 4 and "refs/heads/raced" in msg and undo, f"R20 同步途中被切走要回 4 並說明：{code} {msg}"
         g("read-tree", "-m", "-u", *undo.groups())
         assert not g("status", "--porcelain").stdout.strip(), f"R20b 照訊息還原後那個分支要乾淨：{g('status', '--porcelain').stdout}"
-    print("[release] checks OK（C1–C15、R1–R21）")
+    print("[release] checks OK（C1–C20、R1–R22）")
 
 
 def main(argv: list[str]) -> int:

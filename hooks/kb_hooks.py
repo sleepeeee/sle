@@ -131,6 +131,7 @@ def _tool(p: dict) -> tuple[str, dict]:
     return name, ti if isinstance(ti, dict) else {}
 
 
+# 碩班 scripts/project_governance.py 的 patch_text 有同樣用途：宿主換欄位名時兩邊都要改。
 def _patch_text(ti: dict) -> str:
     patch = ti.get("patch") or ti.get("input") or ti.get("command")
     return patch if isinstance(patch, str) else ""
