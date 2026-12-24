@@ -425,10 +425,11 @@ def handle(p: dict) -> str:
     n = name.lower()
     main_agent = "agent_id" not in p
     tool_queries = _tool_queries(ev, name, ti, root, p.get("cwd"), main_agent)
+    rels = [r for r in (_rel(root, raw, p.get("cwd")) for raw in _paths(ti)) if r] if ev == "post_tool" and n in WRITE_TOOLS else []
+    made = main_agent and any(_is_output(root, r) for r in rels)  # 主代理剛寫出成果檔，可能要提醒沉澱
     # 大專案檢查目錄一次要好幾秒：沒有要查、也不會提醒的工具事件（多數指令）不檢查。
     # busy＝別人正在重建、或 gitignore 無法核實：這次只更新狀態，不檢索、不輸出。要在拿狀態鎖之前算完，免得佔著鎖。
-    busy = (ev in ("prompt", "session_start") or bool(tool_queries) or (main_agent and n in WRITE_TOOLS)) \
-        and K.ensure(root) in ("busy", "unverified")
+    busy = (ev in ("prompt", "session_start") or bool(tool_queries) or made) and K.ensure(root) in ("busy", "unverified")
     prompt = str(p.get("prompt") or p.get("lastUserInput") or "") if ev in ("prompt", "session_start") else ""
     if _NOTIFY_RE.match(prompt):
         return ""
@@ -474,16 +475,14 @@ def handle(p: dict) -> str:
                 st["pend_decision"] = True
             if host == "agy" and tool_queries:
                 st["queued"] = [tool_queries[0][0][:500]]  # 只留最近一次搜尋
-            if n in WRITE_TOOLS:
-                rels = [r for r in (_rel(root, raw, p.get("cwd")) for raw in _paths(ti)) if r]
-                cards = [r for r in rels if _is_card(root, r)]
-                if cards:  # 同一次呼叫有寫卡：已沉澱，不提醒成果
-                    st.pop("pend_output", None)
-                    if any(r.startswith(".rsx/user-decisions/") for r in cards):
-                        st.pop("pend_decision", None)
-                elif main_agent and not st.get("sed_done") and any(_is_output(root, r) for r in rels):
-                    st["pend_output"] = True
-                    can_send = host != "agy"
+            cards = [r for r in rels if _is_card(root, r)]
+            if cards:  # 同一次呼叫有寫卡：已沉澱，不提醒成果
+                st.pop("pend_output", None)
+                if any(r.startswith(".rsx/user-decisions/") for r in cards):
+                    st.pop("pend_decision", None)
+            elif made and not st.get("sed_done"):
+                st["pend_output"] = True
+                can_send = host != "agy"
 
         try:
             rows = [] if busy else _pick(root, queries, pushed)

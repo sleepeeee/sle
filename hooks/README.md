@@ -104,7 +104,7 @@ Codex 實測須先確認安裝版本，再用隔離專案中超過 30KB 的測�
 | 行為 | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | 新提問檢索 | 原生（`UserPromptSubmit`） | 原生（同一份註冊） | 原生（`PreInvocation` 的 `injectSteps`） |
-| 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 背景（Grep、shell 內 grep/rg/findstr/Select-String），不擋指令，晚一步送到 | 背景，只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次可注入時有餘裕才補注） |
+| 搜尋後附目錄（INDEX／ASSETS／DECISIONS） | 背景（Grep、shell 內 grep/rg/findstr/Select-String），不擋指令，晚一步送到 | 同左（依官方文件，未實測），只有 shell 搜尋（Codex 沒有 Grep 工具） | 部分（`PostToolUse` 只記錄，下一次可注入時有餘裕才補注） |
 | 提問使用者／寫卡前查定案 | 原生（`PreToolUse` 的 AskUserQuestion、ExitPlanMode、寫卡） | 只有寫卡前（沒有 AskUserQuestion） | 不支援 |
 | 新建工具檔前查資產 | 原生（Write 新檔到工具目錄） | 原生（apply_patch 新檔） | 不支援 |
 | 新建主報告前查既有資產 | Write 建立 reports 頂層 Markdown 時用檔名及可得標題查詢 | apply_patch 新增檔同左 | 不支援 |

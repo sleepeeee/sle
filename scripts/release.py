@@ -420,10 +420,11 @@ class fast_reads:
                 return cache[key], None
             got = batch(cwd, spec)
             if got and got[1] == "missing" and ":" in spec and not spec.startswith(":"):
-                # rev 能解析、只是路徑不在樹裡＝real 的 "does not exist"／"exists on disk, but not in"，都回 (None, None)；
-                # rev 本身解析不了（"invalid object name"）real 當讀取失敗，交回真的
-                tree = batch(cwd, spec.split(":", 1)[0] + "^{tree}")
-                if tree and tree[1] == "tree":
+                # rev 能解析、路徑確實不在樹裡＝real 的 "does not exist"／"exists on disk, but not in"，都回 (None, None)；
+                # rev 解析不了，或樹裡有這個檔但物件遺失，real 都當讀取失敗，交回真的
+                rev, rel = spec.split(":", 1)
+                ent = listing(cwd, rev)
+                if ent is not None and rel not in ent:
                     return None, None
             if got is None or got[1] != "blob":
                 return real_blob(cwd, spec)
@@ -2138,6 +2139,14 @@ def main(argv: list[str]) -> int:
         finally:
             release_verify.main, globals()["land"] = real
         assert seen == [True, True] and "fast_reads" not in git.__qualname__, f"verify／land 要只開一個 git，結束要還原：{seen}"
+        with tempfile.TemporaryDirectory() as td:  # 物件遺失要講成讀取失敗，不能講成檔案不存在
+            repo = _mkrepo(td)
+            oid = git("rev-parse", f"HEAD:{VERSIONED[0]}", cwd=repo).stdout.strip()
+            obj = repo / ".git/objects" / oid[:2] / oid[2:]
+            os.replace(obj, Path(td) / "moved")
+            with fast_reads():
+                lost, gone = git_blob(repo, f"HEAD:{VERSIONED[0]}"), git_blob(repo, "HEAD:沒有這個檔")
+            assert lost[0] is None and lost[1] and gone == (None, None), f"物件遺失與檔案不存在要分開講：{lost} {gone}"
         with fast_reads():
             self_check()
         return 0

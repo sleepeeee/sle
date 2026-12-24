@@ -302,11 +302,11 @@ with tempfile.TemporaryDirectory() as td:
     H.K.ensure = lambda root, force=False: asked.append(1) or "fresh"
     work = {**base, "session_id": "quick", "thread_source": "subagent", "agent_id": "a9", "agent_type": "executor"}
     try:
-        for who, name, ti in ((work, "Bash", {"command": "git status --short"}), (work, "Write", {"file_path": str(r / "src" / "a.py"), "content": "x"}),
-                              ({**base, "session_id": "quick"}, "Bash", {"command": "python run.py"}),
-                              ({**base, "session_id": "quick"}, "AskUserQuestion", {"questions": []})):
-            H.handle({**who, "hook_event_name": "PostToolUse", "tool_name": name, "tool_input": ti})
-        H.handle({**work, "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": str(r / "src" / "a.py"), "content": "x"}})
+        plain = {"file_path": str(r / "src" / "a.py"), "content": "x"}
+        for who in (work, {**base, "session_id": "quick"}):
+            for ev, name, ti in (("PostToolUse", "Bash", {"command": "git status --short"}), ("PostToolUse", "Write", plain),
+                                 ("PreToolUse", "Write", plain), ("PostToolUse", "AskUserQuestion", {"questions": []})):
+                H.handle({**who, "hook_event_name": ev, "tool_name": name, "tool_input": ti})
         t("沒有要查的工具事件不檢查目錄", asked == [])
         H.handle({**work, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "grep -rn 蝕刻坑 ."}})
         t("有搜尋才檢查一次目錄", asked == [1])
@@ -315,7 +315,9 @@ with tempfile.TemporaryDirectory() as td:
     # 註冊：搜尋後的提示在背景跑，不擋指令；要趕在寫檔、提問當下的不能進背景
     reg = json.loads((Path(__file__).parent / "claude-codex-hooks.json").read_text(encoding="utf-8"))["hooks"]
     nodes = [(ev, set(n.get("matcher", "").split("|")), h.get("async") is True) for ev, ns in reg.items() for n in ns for h in n["hooks"]]
-    t("搜尋工具後的掛勾一律在背景", all(bg for ev, m, bg in nodes if ev == "PostToolUse" and m & {"Bash", "Grep", "PowerShell", "shell", "exec_command"}))
+    search = {"Bash", "Grep", "PowerShell", "shell", "exec_command"}
+    found = [(m, bg) for ev, m, bg in nodes if ev == "PostToolUse" and m & search]
+    t("搜尋工具後的掛勾有註冊、一律在背景", found and set().union(*(m for m, _ in found)) >= search and all(bg for _, bg in found))
     t("其餘掛勾都不在背景", not any(bg for ev, m, bg in nodes if ev != "PostToolUse" or m & {"Write", "Edit", "apply_patch", "AskUserQuestion"}))
     # gitignore 無法核實：ensure 回 unverified 當 busy 靜默；檢索途中拋 IgnoreUnverified 也整次不輸出
     H.K.ensure = lambda root, force=False: "unverified"
