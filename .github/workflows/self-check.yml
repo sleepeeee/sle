@@ -1,0 +1,54 @@
+# 每次推送，在 GitHub 的免費主機跑 RELEASE.md「可跑的 self-check」那份清單。
+# 清單只有 RELEASE.md 一份，這裡直接讀，不另外抄。
+name: self-check
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: self-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  self-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1" # GitHub 的 Windows 是英文版，預設編碼讀寫不了中文。代價是抓不到「忘了指定編碼」的錯
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 設定 git（換行照原檔，自檢要能在臨時 repo 提交）
+        run: |
+          git config --global core.autocrlf false
+          git config --global init.defaultBranch main
+          git config --global user.name self-check
+          git config --global user.email self-check@example.invalid
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: 跑全部自檢
+        run: |
+          # Windows 主機預設的暫存資料夾路徑是縮寫，權限也沒有「繼承」標記，兩個都跟一般電腦不同。換成一個乾淨的
+          t="$RUNNER_TEMP/t"; mkdir -p "$t"; export TMPDIR="$t" TEMP="$t" TMP="$t"
+          if [ "$RUNNER_OS" = Windows ]; then
+            MSYS_NO_PATHCONV=1 icacls "$t" /inheritance:r /grant:r "$USERNAME:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+          fi
+          tr -d '\r' < RELEASE.md | sed '1,/^## 可跑的 self-check/d;1,/^```powershell/d' | sed '/^```$/,$d' | grep '^python ' > "$RUNNER_TEMP/checks"
+          echo "共 $(wc -l < "$RUNNER_TEMP/checks") 支"
+          one() {
+            s=$SECONDS; out=$($1 2>&1); rc=$?
+            if [ $rc -eq 0 ]; then echo "過 $((SECONDS-s))s $1"; else printf '沒過 rc=%s %s\n%s\n' "$rc" "$1" "$(tail -n 60 <<< "$out")"; fi
+            return $rc
+          }
+          export -f one
+          xargs -P 4 -I{} bash -c 'one "{}"' < "$RUNNER_TEMP/checks"

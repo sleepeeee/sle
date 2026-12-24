@@ -75,18 +75,17 @@ python hooks/test_pre_tool_use_notes_guard.py
 python scripts/kb_index.py --self-check
 python hooks/test_kb_hooks.py
 python scripts/seats.py --self-check
+python companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 ```
 
-網頁席的路由、同意與每一格怎麼走在 `seats.py --self-check` 內（離線，用假的 web-consult）。Goal 格式依現行範本檢查。
+每次推送，GitHub 會在 Linux 與 Windows 主機各跑一次上面這份清單（`.github/workflows/self-check.yml` 直接讀這個區塊）。結果是公開的，所以清單只放離線檢查。要登入、會送出內容或會花錢的驗收寫在下面，不要放進清單。
+
+網頁席的路由、同意與每一格怎麼走在 `seats.py --self-check` 內（離線，用假的 web-consult）。Goal 格式的檢查對照現行範本。
 
 網頁的送出與讀回不在本庫，在技能庫 `web-consult/scripts/`，頁面測試也在那裡。改到兩邊的參數或欄位時，先把技能庫併入主線，再發布本庫。發布前跑一次收發驗收（只送隨機碼）：
 
 ```powershell
 python scripts/seats.py run --kind muse --web-check gemini_web --cwd C:/sle_speace --out C:/sle_speace/.rsx/run/seats/<新名稱>
-```
-
-```powershell
-python -B companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 ```
 
 Notes 預算入口：`python scripts/sle_upgrade.py --check-notes <root>` 唯讀檢查；只有輸出 `AUTO` 項目或紅牌需修復時，才執行明確變更入口 `--fix-notes <root>`，然後重跑唯讀檢查。一般 `prepend_log.py <log.md>` 寫入後會自動執行日誌三層輪替。
