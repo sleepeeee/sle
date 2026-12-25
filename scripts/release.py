@@ -2254,6 +2254,7 @@ CHECK_INPUTS: dict[str, tuple[str, ...] | None] = {
     "scripts/prepend_log.py": ("scripts/*",),
     "scripts/sle_doctor.py": ("scripts/*", "docs/dependencies.json"),
     "scripts/design_history.py": ("scripts/design_history.py",),
+    "scripts/design_reads.py": ("scripts/design_reads.py",),
     "scripts/review_pin.py": ("scripts/*",),
     "scripts/release.py": ("scripts/*", ".gitignore", ".claude-plugin/*"),
     "scripts/gen_codex_agents.py": ("scripts/*", "agents/*"),

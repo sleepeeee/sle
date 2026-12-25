@@ -76,6 +76,7 @@ python scripts/release.py --self-check
 python scripts/sle_doctor.py --self-check
 python scripts/release_verify.py --self-check
 python scripts/design_history.py --self-check
+python scripts/design_reads.py --self-check
 python scripts/review_pin.py --self-check
 python scripts/stage_gemini_extension.py --self-check
 python scripts/gen_codex_agents.py --self-check
