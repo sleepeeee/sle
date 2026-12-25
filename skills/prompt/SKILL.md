@@ -1,6 +1,6 @@
 ---
 name: prompt
-description: 要寫或改一段貼給 AI 代理的一般提示詞時用，例如工程、審查、交接、寫作、同一對話的補充指示。正式研究 Goal（/goal 指令）改用 research-goal。只設計，不執行任務。
+description: 要寫或改一段貼給 AI 代理的一般提示詞時用，例如工程、審查、交接、寫作、同一對話的補充指示。目標提示詞和正式研究 Goal（/goal 指令）改用 research-goal。只設計，不執行任務。
 ---
 
 # sle / prompt — 寫一般提示詞
