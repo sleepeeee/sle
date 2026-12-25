@@ -4,7 +4,7 @@
     "file": "prompt-architect-0.30.2-chatgpt-codex.zip",
     "skills": 2,
     "files": 19,
-    "sha256": "3afcdbdb4bb1df2a875170bdf1523eecf607ce2ce29428344168b2ee75ae3d00",
+    "sha256": "ead8db1d81bfdff07cd469545eeadf340a69bb6075e6dbfaf500ae4722de27ee",
     "members": [
       ".codex-plugin/plugin.json",
       "LICENSE",
@@ -32,7 +32,7 @@
     "file": "prompt-architect-0.30.2-claude.zip",
     "skills": 2,
     "files": 18,
-    "sha256": "86fb2a472ccda8d6bd68a20d05face92112024a9b6b92197108063f2026cd22d",
+    "sha256": "1f62fa3c753afc0d1dde4fc5794fe51ed66c902ef48c64083353e0ae1a516d5c",
     "members": [
       ".claude-plugin/plugin.json",
       "LICENSE",
@@ -60,8 +60,8 @@
     "skills": 1,
     "files": 2,
     "inlined_documents": 4,
-    "skill_bytes": 18583,
-    "sha256": "179d3c3373c3ed04bb0235b770b8da4cc4d0e49dd3a6b9c9d343bbe22b7c7847",
+    "skill_bytes": 18648,
+    "sha256": "54dd4666fe0e59b2d993024a5dcba30f076d429a1f75f4db8b27d25925cf7880",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -73,8 +73,8 @@
     "skills": 1,
     "files": 2,
     "inlined_documents": 13,
-    "skill_bytes": 85875,
-    "sha256": "728cc996cdbcc15d65cb196c73b8d632f5d9616d53b6ae62822a19d4d5c3ea17",
+    "skill_bytes": 86101,
+    "sha256": "c9bb35322c2fc51befc54a9ad13656745bf90f28e73f308a20739ce42f21bc13",
     "members": [
       "LICENSE.md",
       "SKILL.md"
