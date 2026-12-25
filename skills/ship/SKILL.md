@@ -1,6 +1,6 @@
 ---
 name: ship
-description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引。plan 完成後直接呼叫；使用者說要實作、跑 apply、把 change 做完或收尾歸檔時也用。
+description: 接收已完成的 plan，自動實作、審查、驗證、歸檔與索引。plan 完成後直接呼叫；使用者說要跑 apply、把 change 做完或收尾歸檔時也用。要有 OpenSpec change，只是提交推送不用。
 ---
 
 # sle / ship — 做 + 收尾

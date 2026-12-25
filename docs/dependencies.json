@@ -78,10 +78,9 @@
   },
   {
    "id": "prompt-architect",
-   "tier": "standard",
+   "tier": "feature",
    "probe": [],
-   "affects": "提示詞架構師（GPT／Claude／Gemini 外掛）",
-   "full_install": true,
+   "affects": "在網頁版設計提示詞與研究 Goal（電腦上用 SLE 自己的 prompt、research-goal）",
    "install": "見 docs/PLUGINS.md（各平台安裝包與步驟）"
   },
   {

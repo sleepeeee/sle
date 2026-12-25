@@ -35,6 +35,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+      - run: python -m pip install pyyaml # 建包檢查要用
       - name: 跑全部自檢
         run: |
           # Windows 主機預設的暫存資料夾路徑是縮寫，權限也沒有「繼承」標記，兩個都跟一般電腦不同。換成一個乾淨的

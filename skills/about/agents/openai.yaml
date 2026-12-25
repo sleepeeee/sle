@@ -1,0 +1,5 @@
+interface:
+  display_name: SLE 說明書
+  short_description: "SLE 的設計理念與把關方式"
+policy:
+  allow_implicit_invocation: false

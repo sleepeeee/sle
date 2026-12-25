@@ -9,7 +9,7 @@
 3. 把網址交給你的 Agent，設為 `history.doc_url`。寫入預設要先問你（`history.write=ask`），想讓它自動存就改成 `auto`。
 4. 授權只用宿主內的 Google Docs 連接器按鈕，不給密碼或 token。
 
-何時存、存什麼、怎麼核對，只寫在[共用規則](../companions/source/shared/history-policy.md)。重點是只追加不覆寫、寫完讀回核對、AI 的建議不算你的決定、歷史偏好不會擴大 AI 的權限。
+何時存、存什麼、怎麼核對，只寫在[設計歷史](../skills/prompt/references/history.md)。重點是只追加不覆寫、寫完讀回核對、AI 的建議不算你的決定、歷史偏好不會擴大 AI 的權限。
 
 ## 範本
 

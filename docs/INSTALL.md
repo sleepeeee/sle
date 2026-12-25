@@ -73,11 +73,11 @@ python scripts/seats.py quota
 
 `seats.py quota` 能列出可用席位額度即算審查可用。只有單一訂閱時不需要另外探測：各宿主都能派原生子代理，實際派不出去時告訴使用者，不得改由主 Agent 自審。
 
-**完整安裝必備（`full_install`）**：Ego Browser、Google Docs 歷史、提示詞架構師、生產力外掛。它們不是核心執行必要，但完整首次安裝要逐項完成：
+**完整安裝必備（`full_install`）**：Ego Browser、Google Docs 歷史、生產力外掛。它們不是核心執行必要，但完整首次安裝要逐項完成：
 
 - Ego Browser：Windows 到 https://lite.ego.app/ 下載安裝程式並執行，開啟 ego lite 完成 onboarding，再開新終端機讓 PATH 生效。
 - Google Docs 歷史：照 [history-template.md](history-template.md) 建自己的文件，設 `history.doc_url`。
-- 兩個外掛：見 [PLUGINS.md](PLUGINS.md)；無法探測，使用者明說裝好才記進 `setup.acknowledged`。
+- 生產力外掛：見 [PLUGINS.md](PLUGINS.md)；無法探測，使用者明說裝好才記進 `setup.acknowledged`。
 
 使用者拒絕或無法授權時，不冒稱完成：`sle_doctor.py` 會回 `full_ok:false` 與 `incomplete_full`，你要對使用者寫「完整設定尚未完成」及受影響能力（`affects`）。核心工作（`core_ok:true`）照常，不被擋。執行期的局部故障（Docs 暫時連不上）不等於安裝未完成。
 

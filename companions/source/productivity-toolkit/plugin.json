@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "productivity-toolkit",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Seven independent productivity workflows, a lightweight router, and user-configured interview history. MIT adaptation of Matt Pocock skills.",
   "author": {
     "name": "SLE contributors"

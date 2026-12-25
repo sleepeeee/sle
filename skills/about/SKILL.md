@@ -1,6 +1,7 @@
 ---
 name: about
-description: SLE 的設計理念、品質把關方式、資產誕生時機的說明書，本身不做事。需要知道 sle 為什麼這樣設計、review 與 drift-hunt 怎麼分工、知識產出落在哪個階段、跟 srsx 怎麼相容時查閱；**派席（審查、漂移、發想、終驗）的手冊與失敗處理在 `references/seats.md`**。
+description: SLE 的說明書：設計理念、品質把關方式、資產誕生時機。使用者打 /sle:about 時讀，其他技能直接讀 references/ 裡的檔。
+disable-model-invocation: true
 ---
 
 # sle / about：設計理念說明書
@@ -32,7 +33,7 @@ description: SLE 的設計理念、品質把關方式、資產誕生時機的說
 | EXP 卡 | `/sle:exp` | 開實驗就開卡，過程層永不刪 |
 | 圖與產生它的腳本 | `/sle:fig` | 有東西要畫才產 |
 
-研究情境的交接與執行見 [`/sle:research-goal`](../research-goal/SKILL.md)、[`/sle:research-run`](../research-run/SKILL.md)；思考素養見 [`/sle:rigor`](../rigor/SKILL.md)；外部文章〈Claude-shaped science〉與 SLE 的對照（支持與挑戰）見 [references/claude-shaped-science.md](references/claude-shaped-science.md)。其餘工具型技能（muse、lit、exp、fig、debug）各自的說明看它們自己的 SKILL.md。
+寫一般提示詞見 [`/sle:prompt`](../prompt/SKILL.md)；研究情境的交接與執行見 [`/sle:research-goal`](../research-goal/SKILL.md)、[`/sle:research-run`](../research-run/SKILL.md)；思考素養見 [`/sle:rigor`](../rigor/SKILL.md)；外部文章〈Claude-shaped science〉與 SLE 的對照（支持與挑戰）見 [references/claude-shaped-science.md](references/claude-shaped-science.md)。其餘工具型技能（init、muse、lit、exp、fig、debug、consolidate）各自的說明看它們自己的 SKILL.md。
 
 ## sle ↔ srsx 交換契約
 

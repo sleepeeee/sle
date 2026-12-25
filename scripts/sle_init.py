@@ -326,7 +326,7 @@ def _awareness_block(ver: str, exp_dir: str = "experiments") -> str:
 
 > Trust 從 `.rsx/notes/status.md` 接手，按需查原件。Guarded 與舊約依序讀取：本檔 → .rsx/notes/status.md → .rsx/notes/BACKLOG.md
 > （`.rsx/notes/log*.md` 為歷史日誌、按月分檔、不主動載入、要查歷史就 grep 所有月檔，MUST NOT 整檔讀。）
-> SLE 設計/流程哲學/資料目錄契約/產出時機 → `/sle:about`（跨切設計參考）。
+> SLE 設計/流程哲學/資料目錄契約/產出時機 → SLE 外掛的 `skills/about/`（跨切設計參考，使用者可用 `/sle:about` 打開）。
 
 | 階段 | 指令 |
 |---|---|

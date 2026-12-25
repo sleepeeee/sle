@@ -1,13 +1,23 @@
 # 提示詞架構師、生產力外掛與 Council Reviewer：分發
 
-原始碼與建包都在本倉庫 [companions/](../companions/)：`source/` 是唯一可編輯來源，`python companions/build.py` 產生 `companions/exports/`（ChatGPT／Codex、Claude 各一包，Gemini 每技能一包，共 21 個 ZIP，清單與 SHA-256 見 `exports/FILE-LIST.md`）。
+建包都在本倉庫 [companions/](../companions/)。提示詞架構師的內容直接取自 SLE 的 `skills/prompt` 與 `skills/research-goal`，另外兩個外掛的正本在 `source/`。`python companions/build.py` 產生 `companions/exports/`（ChatGPT／Codex、Claude 各一包，Gemini 每技能一包，共 19 個 ZIP，清單與 SHA-256 見 `exports/FILE-LIST.md`）。遇到私人內容會停下來，不產生。
 
-## 與維護者私人原版的關係（2026-12-11 逐檔比對）
+## 自己帳號用的提示詞架構師
 
-- SKILL.md 以私人原版（提示詞架構師 0.14.1、生產力外掛 0.1.4、Council Reviewer 0.1.0）為底，15 個技能中 11 個與原版**完全相同**，其餘只差 4–6 行去私人化文字。
-- 移除：兩個研究章程技能、研究專屬參考、固定文件 ID、聯絡資訊。通用行為案例保留在 `companions/tests/`（17 檔，已去私人化）。
-- 歷史規則改為使用者自己的 `history.doc_url`（共用規則 `source/shared/history-policy.md`）。
-- 私人原版未被改動，也不會被覆蓋。
+想讓網頁版知道你的歷史文件和專案，在 `~/.sle/web-pack.json` 寫：
+
+```json
+{"out": "倉庫外的資料夾", "log": "設計成效紀錄的路徑", "files": [{"path": "私人檔路徑", "name": "包內檔名.md", "when": "什麼時候要讀"}]}
+```
+
+再跑 `python companions/build.py --web`。歷史文件網址取自 `~/.sle/policy.json`。產出只能放在倉庫外，更新自己的外掛用，不要公開分享。
+
+## 與維護者私人原版的關係
+
+- 生產力外掛（0.1.4）與 Council Reviewer（0.1.0）以私人原版為底，只差去私人化文字。
+- 提示詞架構師從 0.29.0 起由 SLE 產生，正本就是 SLE 的技能，不再另存一份。
+- 移除：固定文件 ID、聯絡資訊、研究專屬參考。
+- 歷史規則改為使用者自己的 `history.doc_url`，內容取自 `skills/prompt/references/history.md`。
 
 ## Council Reviewer 的相容說明
 

@@ -85,6 +85,7 @@ python scripts/kb_index.py --self-check
 python hooks/test_kb_hooks.py
 python scripts/seats.py --self-check
 python companions/tests/check-goal-format.py skills/research-goal/SKILL.md
+python companions/tests/check-build.py
 ```
 
 每次推送，GitHub 會在 Linux 與 Windows 主機各跑一次上面這份清單（`.github/workflows/self-check.yml` 呼叫 `release.py checks --all --no-cache`）。結果是公開的，所以清單只放離線檢查。要登入、會送出內容或會花錢的驗收寫在下面，不要放進清單。
