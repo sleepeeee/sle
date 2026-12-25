@@ -37,7 +37,7 @@ description: 把 explore 定案的方向變成可執行的 OpenSpec change：用
 
 4. **收斂時的風險分流**（輪數用完、或有殘項時）
    - **寫進 `tasks.md` 後接 ship**：只剩 `CONDITIONAL` 的 Minor，且每項具體、局部、可逆、能寫成明確 task 與驗收條件；記下來源席位、finding、修正方式與驗收條件。
-   - **最後一輪用完仍有 `FAIL`、Critical/Major（含前輪修法新引入的）、方向不明、必要假設未驗證或與核心目標衝突**：授權內修得掉的都修好並自己驗過，不開下一輪；修不掉的照計畫往下，每條寫進 `tasks.md` 的「已知風險」段（來源席位、finding、為什麼這次修不掉；與核心目標衝突的列最前）並放進回報，這個 change 產出的研究結果標 exploratory。修法會違反使用者固定底線（範圍、資源、安全、授權）或 proposal 明確不動項時不套用，finding 照列已知風險。
+   - **最後一輪用完仍有 `FAIL`、Critical/Major（含前輪修法新引入的）、方向不明、必要假設未驗證或與核心目標衝突**：授權內修得掉的都修好並自己驗過，不開下一輪；修不掉的照計畫往下，每條寫進 `tasks.md` 的「已知風險」段（來源席位、finding、為什麼這次修不掉；與核心目標衝突的列最前）並放進回報，其中會改變研究判定的風險，依[四件證據](../research-run/references/qualification.md)影響那幾句結論的資格。修法會違反使用者固定底線（範圍、資源、安全、授權）或 proposal 明確不動項時不套用，finding 照列已知風險。
    - **`PAUSE`**（只停受影響的操作，不依賴它的工作照分流繼續；列 evidence、已試的修正與需要的決策）：涉及權限或秘密、資料破壞、不可逆 migration、對外契約破壞、金錢或外部系統副作用、會引入資安漏洞（資料外洩、竄改、服務癱瘓）（即使標成 Minor）；缺使用者專屬資訊。與上一條都符合時照本條停。
 
 5. **完成**：核心目標不自行更改，其餘自己修，不逐輪回頭問使用者；審查顯示核心方向本身可能錯時回 `/sle:explore`（模式規則見 [autonomy.md](../about/references/autonomy.md)「回 explore 的邊」）。架構級決策（多決策／不可逆／跨模組）才照 `templates/adr.md` 寫 `.rsx/decisions/ADR-NN-<topic>.md`。全席 `PROCEED` 或分流結果是往下就呼叫 `/sle:ship`；殘項與已知風險都列給 ship，不豁免 ship 對實作的完整 review。

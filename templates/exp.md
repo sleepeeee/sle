@@ -30,7 +30,7 @@ status: pending                   # pending | running | done | failed | aborted
                                    # 狀態機：pending→running→done|failed|aborted；沒答到的 run 卡維持 running、runs 記「無效：原因」
 mode: exploratory                 # exploratory | confirmatory —— 深度分級（①至⑥全過或僅①②，⑦適用時也答）見 skills/exp/SKILL.md 設計站
 references_to: []                 # 基於哪些 LIT-/REF-/EXP-
-supports_findings: []             # 佐證哪些 F-NNN；本專案沒有獨立的斷言層，Finding 即決策層；n<3（tentative）SHALL 為空
+supports_findings: []             # 佐證哪些 F-NNN；本專案沒有獨立的斷言層，Finding 即決策層；n<3（tentative，例外看 skills/exp/SKILL.md 問④）SHALL 為空
 hypothesis_refs: []               # 驗證重要科學假說或重要機制／因果時，移除 []，取消下方註解，逐筆填前三欄及事前判別對照。沿用專案實際使用且可驗證的假說紀錄，沒有就報缺口，勿另建平行庫。一般工程、方法比較、其他確認性實驗或純探索留空，不加判別段。
   # - record_id: ""               # 上層紀錄 ID（≤96 字元，無 / . 空白）。適用目錄與核對方式見 skills/research-run/references/hypothesis-lifecycle-ops.md。
   #   revision_ref: ""            # 不可變快照：<完整 commit SHA>/<repo-relative path>#<blob SHA-256>；須能 checkout 回讀；填分支名或 HEAD 視為可變 → unknown
@@ -51,8 +51,8 @@ repro:                            # 跑實驗時 AI 順手擷取代填，人零�
                                    # per-file-sha256 ＝ 逐檔內容雜湈聚合（<1GB 用）：唯一可作為內容校驗的 kind；要宣稱資料未被篡改或跨機可重現，只有這條夠
                                    # 舊卡兩欄皆缺失 ＝ unknown：MUST NOT 追溯補標成任一 kind（那等於替歷史資料偽造校驗資格），需要校驗就重取
   seeds: []                       # 清單，與 runs 一一對應
-  env_lock: results/env.txt       # pip freeze + CUDA 版本；指標路徑，不內嵌內容
-runs: []                          # 每 run 一項：{seed, primary_metric 值, 其他 metrics}；SHALL 全記（長度 ≥ seeds 長度，禁挑 seed）
+  env_lock: results/env.txt       # pip freeze + CUDA 版本；指標路徑，不內嵌內容。多台時每台一份 env.<機器>.txt
+runs: []                          # 每 run 一項：{seed, primary_metric 值, 其他 metrics}，多台時加 machine；SHALL 全記（長度 ≥ seeds 長度，禁挑 seed）
                                    # confidence 標籤怎麼分，看 /sle:exp 第 4 步「結果報告」
                                    # 報 std 時註明 ddof（0=母體／1=樣本），同一份產出全程用同一個；混用在小 n 下系統性偏差且不報錯
 next: ""                          # optional：後續 EXP id 或建議文字；死路彙整的豁免信號
@@ -96,8 +96,9 @@ baseline: false               # 本 EXP 是否為 baseline 組；新 metric 首�
 split_strategy: ""            # by-wafer | by-image | by-region | n/a（涉 train/test 切分不得填 n/a）
 split_reason: ""              # ≥10 字；為什麼這樣切（防同 wafer/樣本進 train 又進 test 的假高分）
 independent_unit: ""          # 處理施加在哪一層，獨立複製就在哪一層，如 wafer（n=3）。影像張數、seed 數不算 n
-vram_budget_gb: 10            # 依實際執行設備填（學校 RTX PRO 6000 96 GB／Colab GPU；本機 3080 只有 10 GB 且不跑實驗）；申報用欄位，不機械驗、跑前 nvidia-smi 量測
+vram_budget_gb: 10            # 依實際執行設備填，多台時填最小的那張；申報用欄位，不機械驗、跑前 nvidia-smi 量測
 data_source: ""               # synthetic | real（決定 data_version hash 策略）
+compute_split: ""             # 怎麼拆／各台跑什麼／兩台結果能不能混；不拆寫一句理由（見 /sle:exp「多台算力一起用」）
 
 # ── 訓練骨架（optional、依實驗自行增刪）──────
 checkpoint_dir: results/ckpt  # 續跑用
@@ -113,6 +114,6 @@ notes: ""
 
 1. **永不刪、答完凍結**：放棄的實驗標 `aborted`，MUST NOT 刪檔。卡被回答後（`done`／`failed`／`aborted`）准凍結的欄位與例外，**以 `skills/exp/SKILL.md` 第 4 步「卡凍結」為唯一正本**，本範本不重列（兩處曾各寫一份並已分岔：這裡多凍結「觀察」、SKILL 沒列）。
 2. **一實驗一資料夾**：`EXP-NN_<slug>/`（`EXP-NN.md`＋`config.yaml`＋`results/`）；`results/` 是重產物（checkpoint／曲線／env.txt）SHALL gitignore，卡本體進 git。
-3. **n<3 標 `tentative`**：`supports_findings` SHALL 為空、MUST NOT 在對話中當確認性結論陳述；exploratory 結果 MUST NOT 升格為確認性主張。
+3. **n<3 標 `tentative`**（只講那一個樣品，或只講模型本身、每次跑都一樣的計算除外，看四件證據）：`supports_findings` SHALL 為空、MUST NOT 在對話中當確認性結論陳述；exploratory 結果 MUST NOT 升格為確認性主張（唯一例外見 `skills/exp/SKILL.md` 第 1 步的已知風險）。
 4. **repro 由 AI 跑實驗當下代填**，MUST NOT 事後補；`data_version` 依資料量級選 hash 策略（見欄位註解）。
 5. **prereg 先 commit 再跑**，使 prereg 與結果分屬不同 commit；完整流程見 `skills/exp/SKILL.md` 第 3 步。
