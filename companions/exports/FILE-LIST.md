@@ -4,7 +4,7 @@
 靜態驗證：JSON、YAML、技能名、相對引用、私人識別碼掃描、ZIP 內容與 CRC 均通過；未實際安裝、呼叫 Google Docs 或執行模型。
 
 ## prompt-architect-0.30.3-chatgpt-codex.zip
-平台：ChatGPT/Codex；技能數 2；檔案數 19；SHA-256 `dee2471a66985678274f913255d47a47a4fc62fb0f5b76f4938f0eedbc2954d5`
+平台：ChatGPT/Codex；技能數 2；檔案數 19；SHA-256 `cdc48e3f235a798de38786de41cdef3e54d81098aaa859d47db68fa4ab9714ad`
 
 - `.codex-plugin/plugin.json`
 - `LICENSE`
@@ -27,7 +27,7 @@
 - `skills/research-goal/SKILL.md`
 
 ## prompt-architect-0.30.3-claude.zip
-平台：Claude；技能數 2；檔案數 18；SHA-256 `a6ae790310526317ae6e6cffa29a13dbef9ee1c35325f5e056b1dae46faa1c19`
+平台：Claude；技能數 2；檔案數 18；SHA-256 `615e8ada478021019269d05956eb05f59266cf5416fb1f6279027261a61de2e6`
 
 - `.claude-plugin/plugin.json`
 - `LICENSE`
@@ -55,7 +55,7 @@
 - `SKILL.md`
 
 ## gemini-research-goal-0.30.3.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `d5d77515369fd171716d859b50062ad595b68cac7d748149a9f6dd54a533e292`
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `5cb3a0476df361a4700949e1e382c15c42a58300b66b8f8b6d8b62497f8af657`
 
 - `LICENSE.md`
 - `SKILL.md`
