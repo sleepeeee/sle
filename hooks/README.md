@@ -27,7 +27,7 @@ Claude／Codex 的共用 shell 事件無法可靠辨識任務模式。兩種模�
 /plugin update sle@sle && /reload-plugins
 ```
 
-（或重啟 session）。版號用 `python scripts/release.py bump` 改（規則見根目錄 `AGENTS.md`）。
+（或重啟 session）。版號和發布照根目錄 `AGENTS.md`「更新 SLE 怎麼做」。
 Codex 靠 version 變化才更新 cache，漏了就繼續跑舊版（Claude 從本機資料夾安裝時不讀 cache，見 `RELEASE.md`）。
 
 ## 驗證 hook 真的有載入

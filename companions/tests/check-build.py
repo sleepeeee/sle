@@ -233,9 +233,11 @@ def unbumped(root: Path, shipped: dict) -> list[str]:
 
     head, mains = rev("HEAD"), {rev("refs/heads/main"), rev("refs/remotes/origin/main")} - {""}
     bases = mains - {head}
-    if head in mains or not bases:      # 就在主線上：和目前這筆、上次動到安裝包之前的那筆比
+    if head in mains or not bases:      # 就在主線上：和目前這筆、上次動到安裝包之前發布的那一版比
         touched = git(root, "log", "-1", "--format=%H", "HEAD", "--", "companions/exports").stdout.decode().strip()
-        bases |= {head, rev(touched + "^")}
+        # 找的是發布過的版本，不是前一筆提交：審後修補是受審、修補兩筆，中間那筆沒有發布過
+        released = git(root, "log", "-1", "--format=%H", touched + "^", "--", ".claude-plugin/plugin.json").stdout.decode().strip()
+        bases |= {head, released}
     assert all(bases), "找不到上一版，沒辦法檢查有沒有升版號"
     bad = set()
     for base in bases:
@@ -259,10 +261,16 @@ def pack(text: str) -> bytes:
 
 lab = top / "lab"
 (lab / "companions/exports").mkdir(parents=True)
+(lab / ".claude-plugin").mkdir()
+releases = 0
 
 
-def commit(name: str, text: str) -> dict:
+def commit(name: str, text: str, release: bool = True) -> dict:
+    global releases
     (lab / "companions/exports" / name).write_bytes(pack(text))
+    if release:
+        releases += 1
+        (lab / ".claude-plugin/plugin.json").write_text(str(releases), encoding="utf-8")
     git(lab, "add", "-A").check_returncode()
     git(lab, "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "x", "--no-verify").check_returncode()
     return {name: members(pack(text))}
@@ -287,6 +295,11 @@ git(lab, "update-ref", "refs/remotes/origin/main", "HEAD~2").check_returncode()
 git(lab, "branch", "-D", "main").check_returncode()
 assert unbumped(lab, changed) == ["a-1.0.0.zip"], "只有遠端主線時也要抓到"
 assert unbumped(lab, commit("a-1.0.1.zip", "乙")) == []
+git(lab, "checkout", "-qB", "main").check_returncode()
+git(lab, "update-ref", "-d", "refs/remotes/origin/main").check_returncode()
+commit("a-1.0.2.zip", "受審版", release=False)
+assert unbumped(lab, commit("a-1.0.2.zip", "修補版")) == [], "同一次發布裡的受審、修補兩筆，不算改了內容沒升版"
+assert unbumped(lab, commit("a-1.0.2.zip", "發布後又改")) == ["a-1.0.2.zip"], "發布過的版號再改內容，要抓到"
 
 # 倉庫裡的安裝包：和原始檔重建的一樣，清單對得上，改了內容有升版號
 fresh = {p.name: members(p.read_bytes()) for p in out.glob("*.zip")}

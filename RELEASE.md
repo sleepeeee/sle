@@ -50,7 +50,7 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 版號的正式配置在整合階段，不在各 worktree：
 
 1. 工作 worktree 只管內容。想延後版號就設 `SLE_RELEASE_DEFER=1`（pre-commit 對「未升版」只警告）；不設則維持原本的擋法。pre-commit 可被 `--no-verify` 繞過，只是早期防錯。
-2. 整合：`python scripts/release.py land --source <分支或提交> [--review-pin <釘住檔>]`（動了可分發檔時必填；旁路須明寫 `--no-review-pin <理由>`；只改 `AGENTS.md`、`README.md`、`RELEASE.md` 這類檔不用釘，也不升版）。條件：source 必須是 target（預設 `refs/heads/main`）的後代；動了可分發檔而版號沒高於 target 時，由 land 在 target 當下的舊值上 +1 並產生一個 release 提交；最後以 `git update-ref <ref> <new> <old>` 帶舊值寫入（別線先到就失敗、什麼都不寫，exit 3，先 rebase 再重跑）。寫入前的順序：先試跑同步（不動檔），再當場跑全套自檢（見「可跑的 self-check」的「發布前」），跑完重新找哪個 worktree 檢出 target（兩個以上就拒絕）並再試跑一次，然後寫入 target、緊接著同步那個 worktree（它若已切走就不同步並說明；同步途中才切走會回 4 並附還原指令），最後寫留痕。有衝突變更就拒絕，target 不動。整個 `land` 期間不理會本機的 `git replace` 與 grafts。
+2. 整合：`python scripts/release.py land --source <分支或提交> [--review-pin <釘住檔>]`（動了可分發檔時必填；旁路須明寫 `--no-review-pin <理由>`；只改根目錄的 `AGENTS.md`、`README.md`、`RELEASE.md` 不用釘，也不升版）。條件：source 必須是 target（預設 `refs/heads/main`）的後代；動了可分發檔而版號沒高於 target 時，由 land 在 target 當下的舊值上 +1 並產生一個 release 提交；最後以 `git update-ref <ref> <new> <old>` 帶舊值寫入（別線先到就失敗、什麼都不寫，exit 3，先 rebase 再重跑）。寫入前的順序：先試跑同步（不動檔），再當場跑全套自檢（見「可跑的 self-check」的「發布前」），跑完重新找哪個 worktree 檢出 target（兩個以上就拒絕）並再試跑一次，然後寫入 target、緊接著同步那個 worktree（它若已切走就不同步並說明；同步途中才切走會回 4 並附還原指令），最後寫留痕。有衝突變更就拒絕，target 不動。整個 `land` 期間不理會本機的 `git replace` 與 grafts。
 3. 發布後驗證（免費）：`python scripts/release.py verify`。L1 逐檔比對三宿主安裝副本（hash／版本／缺檔／殘留）；L2 查安裝結構（技能有沒有被發現、hook 有沒有註冊）；兩者都不代表宿主真的載入完成，那屬 L3。另有 `source length`：量**要發布的那個 commit** 的技能長度契約，判準只有一份（`release_verify.length_contract_problems`）。`verify` 紅＝exit 1；`land` 用同一判準，技能超標、關鍵段缺失或讀不到技能檔就 exit 2 拒絕整合。它不寫狀態檔，`--host` 與 `--retry-failed` 也不跳過它。安裝處檔案的讀取判準只有一份（`release.read_install_file`：根以下拒絕 symlink／junction、有大小上限、失敗分類成 `missing`／`outside_root`／`link`／`too_big`／`unreadable`）。發布前想先驗還沒 land 的候補：`verify --rev <完整 SHA>`，輸出會提示「這不是 HEAD」。壞的宿主修好後 `verify --host <h>` 或 `--retry-failed` 只重跑它。`status` 看各段狀態；`python scripts/release.py l3 --from <整合前 target SHA>` 判斷這次變更要不要實呼（必須明確指定基準，避免漏掉較早提交的必要實呼），實呼花額度、須使用者授權，做完用 `record-live` 登記證據（證據 JSON 必須有 `scope`：`council-route`＝路由與政策載入實呼、`host-skill-load`＝宿主載入 plugin 後技能被發現、`host-workflow`＝宿主內實際跑工作流；沒有 scope 一律顯示「scope 未知」；另須 `host`、`commit`＝當前 HEAD、`result:"pass"`，過期或失敗的拒收），否則一律顯示「未驗證」。
 4. 推送守門：`land` 會在整合後的提交上留 `refs/notes/sle-land` 留痕（pin 摘要或旁路理由）；`python scripts/release.py install-hook` 另裝 pre-push，推 main 且動了可分發檔卻沒有留痕就擋（緊急旁路 `SLE_ALLOW_UNLANDED_PUSH=<理由>`，理由會印出）。pre-push 要使用者同意後才安裝（它改本機 git 設定）。留痕記 `base`（land 前的 target 位置），pre-push 沿 base 鏈往回接到遠端已有的祖先，鏈上每一段動了可分發檔都要有留痕（舊版只驗 tip，疊一個文件提交就能遮住前面的未審提交；改名搬檔也用 `--no-renames` 計入）。**限制要看清楚**：note 不隨一般 push 走（要另外推 `refs/notes/sle-land`）、任何人可手動補（含手寫 base）；`--no-verify` 可繞過 hook；rebase 會讓舊 note 丟失（保守誤擋）。所以它防的是 Agent「忘了走 land」這類誤操作，不是蓄意繞過或惡意繞過；蓄意繞過只能靠遠端強制（方案見 sle_speace 的 backlog 筆記，需使用者核准才設），真正的強制要在遠端（分支保護）做。
 5. 審查對象：審查前 `python scripts/review_pin.py pin --out <檔> --scope <本線路徑…>`，要在提交之前跑，它只收還沒提交的改動。先提交再釘會得到空釘（`files` 是空的），`land` 會回「掃入未審查路徑」。重建過安裝包時 `--scope` 要含 `companions`。提交後用 `verify <原釘> --rev <受審提交>` 核對。一般 land 仍拒絕任何快照差異。發現差異先看下節，工具不裁決審查輪次。
@@ -65,11 +65,18 @@ Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`
 
 審後才查到的舊問題，要改原釘外的檔或新增檔案時：受審版先照常整合，接著在同一個任務馬上另做一筆，自己釘住、審過再整合。那一筆是獨立的改動，只審它自己的差異，輪次另計，原來的意見不重送。不留到以後，也不走旁路。
 
-有額外功能、未解安全問題、缺證或測試失敗，只停相關交付，先隔離、修復、重驗。不能只看末版淨差異、換釘或用旁路消除失敗。目標前進時先查新基準，保留原線，先以原釘核對原受審版，再於乾淨線重放受審差異。用 `python scripts/review_pin.py verify <原釘> --rev <重放提交> --since <新目標完整SHA>` 對齊 land 的基準。通過後再套用修補重測。無法對應時不放行。
+有額外功能、未解安全問題、缺證或測試失敗，只停相關交付，先隔離、修復、重驗。不能只看末版淨差異、換釘或用旁路消除失敗。目標前進時先查新基準，保留原線，先以原釘核對原受審版，再於乾淨線重放受審差異。用 `python scripts/review_pin.py verify <原釘> --rev <重放提交> --since <新目標完整SHA>` 對齊 land 的基準。通過後再套用修補重測。別人也改到同一個檔時，就算 git 自動合得起來，整檔內容也變了，原釘一定通不過。兩條線都重建過安裝包更會直接衝突，因為每次重建都會改寫 `companions/exports/` 整批檔。這時照順序做：
+
+1. `git rebase main`。`companions/exports/` 衝突就先 `git rm -rqf companions/exports`，再 `git checkout main -- companions/exports`（少了前一個，主線沒有的安裝包會一直卡在衝突）。其他檔照內容合，再 `git rebase --continue`，做到 rebase 結束。
+2. `git reset --soft main`，退回還沒提交的狀態。
+3. 外掛版號別人已經用掉就再升一格，跑 `python companions/build.py` 和 `release.py checks`。
+4. 重釘，只重審受影響的檔，再提交。
+
+無法對應時不放行。
 
 ## 可跑的 self-check
 
-在 `C:\sle` 根目錄執行 `python scripts/release.py checks`：前景只跑這一個指令，要跑很久就放背景等通知。它照下面的清單跑。
+在要檢查的那棵工作樹根目錄執行 `python scripts/release.py checks`（它只檢查自己所在的那一份）：前景只跑這一個指令，要跑很久就放背景等通知。它照下面的清單跑。
 
 - **日常沿用**：只限 `release.py` 的 `CHECK_INPUTS` 列出的支（輸入都在本庫、純離線）。它讀的檔、Python 版本與直譯器路徑、git 版本與設定、`SLE_*`／`PYTHON*` 環境變數都沒變，且通過紀錄還在期限內（`check_reuse.HOURS`），就沿用。`--all` 改看整個庫（任何改動都重跑），`--no-cache` 不沿用。
 - **不沿用、每次實跑**：沒列在 `CHECK_INPUTS` 的支（新加的支預設如此）。要列進去先核實它只讀本庫、不讀使用者設定；讀政策的自檢用 `sle_policy.isolated_global()` 隔開。

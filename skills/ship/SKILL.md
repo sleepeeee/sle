@@ -35,13 +35,13 @@ description: 接收已完成的 plan，自動實作、審查、驗證、歸檔�
 
 **派工**依[工作分派與驗收](../about/references/delegation.md)。按 tasks 找可獨立查證的瓶頸，主代理整合並驗收。第 2 步起由主代理主持，另派獨立評估席。
 
-**多檔一致**（版本號、描述、README、模板）先列清單。SLE 並行整合須在審查前照[版本與整合](references/closeout.md)釘住範圍。訓練、評估、數值實驗走 `/sle:exp`。
+**多檔一致**（版本號、描述、README、模板）先列清單。SLE 本體須在審查前照[版本與整合](references/closeout.md)釘住範圍。訓練、評估、數值實驗走 `/sle:exp`。
 
 **本步不花錢**：explore 在授權內做過的 probe 結果只當候選輸入，不重跑、也不當放行證據。正式開跑閘門 task 與標「閘門後」的 task 一律不做（工作代理與 `/sle:exp` 路徑同），只做建置與先導（起跑單與先導照 [exp](../exp/SKILL.md)「可偵測性」段，入口檢查拒跑實測照 plan 第 2 步）。
 
 ## 2. 審實作
 
-送審前主代理先照 [drift-hunt](../drift-hunt/SKILL.md) 自己掃一次，不派席也還不落檔，能修的修完才固定受審版本。[第 3 步](#3-漂移掃描)的首輪可能就是最後一輪，模型漂移席要在當輪處置前安排。SLE 本體多線整合先依[收尾操作](references/closeout.md)固定受審版本。把待審來源庫與回程工作目錄分開核對，一般專案兩者相同。SLE 自審依來源庫 AGENTS.md，差異取自來源庫，回程與清單一律留在規格庫。先用 `git -C <來源庫> rev-parse --show-toplevel` 核對實際根目錄。
+送審前主代理先照 [drift-hunt](../drift-hunt/SKILL.md) 自己掃一次，不派席也還不落檔，能修的修完才固定受審版本。[第 3 步](#3-漂移掃描)的首輪可能就是最後一輪，模型漂移席要在當輪處置前安排。SLE 本體先依[收尾操作](references/closeout.md)固定受審版本。把待審來源庫與回程工作目錄分開核對，一般專案兩者相同。SLE 自審依來源庫 AGENTS.md，差異取自來源庫，回程與清單一律留在規格庫。先用 `git -C <來源庫> rev-parse --show-toplevel` 核對實際根目錄。
 
 跑 `/sle:review`，`{{USER_FOCUS}}` =「挑實作毛病：是否符合 proposal、是否漏 tasks 項、邊界 case、是否誤砍既有功能」。`REVIEW_INPUT` 走 file-path mode：
 
