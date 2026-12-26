@@ -1,10 +1,10 @@
 [
   {
     "platform": "ChatGPT/Codex",
-    "file": "prompt-architect-0.30.3-chatgpt-codex.zip",
+    "file": "prompt-architect-0.30.4-chatgpt-codex.zip",
     "skills": 2,
     "files": 19,
-    "sha256": "cdc48e3f235a798de38786de41cdef3e54d81098aaa859d47db68fa4ab9714ad",
+    "sha256": "488c68c3e33e555c38a444ab2a60e8f71e996790117ee80db154780c740e53d2",
     "members": [
       ".codex-plugin/plugin.json",
       "LICENSE",
@@ -29,10 +29,10 @@
   },
   {
     "platform": "Claude",
-    "file": "prompt-architect-0.30.3-claude.zip",
+    "file": "prompt-architect-0.30.4-claude.zip",
     "skills": 2,
     "files": 18,
-    "sha256": "615e8ada478021019269d05956eb05f59266cf5416fb1f6279027261a61de2e6",
+    "sha256": "7b444269be3e0bd269db01381aca5cc4d98e48a5d833b8603370cefcfb361d69",
     "members": [
       ".claude-plugin/plugin.json",
       "LICENSE",
@@ -56,12 +56,12 @@
   },
   {
     "platform": "Gemini",
-    "file": "gemini-prompt-0.30.3.zip",
+    "file": "gemini-prompt-0.30.4.zip",
     "skills": 1,
     "files": 2,
     "inlined_documents": 4,
     "skill_bytes": 18648,
-    "sha256": "16aa182fb151d4c53a0242583a0328bcf367be9d4a00b5445e57f3b13ee611a5",
+    "sha256": "50dd1029402f4ea1a5605f8d519bc7d409cbe9adbbba0f24fd360edb871c4908",
     "members": [
       "LICENSE.md",
       "SKILL.md"
@@ -69,12 +69,12 @@
   },
   {
     "platform": "Gemini",
-    "file": "gemini-research-goal-0.30.3.zip",
+    "file": "gemini-research-goal-0.30.4.zip",
     "skills": 1,
     "files": 2,
     "inlined_documents": 13,
-    "skill_bytes": 89680,
-    "sha256": "5cb3a0476df361a4700949e1e382c15c42a58300b66b8f8b6d8b62497f8af657",
+    "skill_bytes": 89590,
+    "sha256": "e0aa458b277ee200232e83b47f59adecd3fd0c7dfb9539a81f6d654228abaf41",
     "members": [
       "LICENSE.md",
       "SKILL.md"
