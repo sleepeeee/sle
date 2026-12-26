@@ -154,7 +154,8 @@ def wanted(src, root, prev):
             for i in step:
                 if re.fullmatch(r"[`*\s、和與及或]*", gaps[i - 1]):
                     a, b = (i - 1, i) if step.step > 0 else (i, i - 1)
-                    levels[b] = levels[a] if levels[b] == 1 and levels[a] in (-1, 2) else levels[b]
+                    same = (-1, 0, 2) if gaps[i - 1].strip("`* ") == "或" else (-1, 2)      # 「甲 或 乙（挑著讀）」是同一份檔的兩種檔名
+                    levels[b] = levels[a] if levels[b] == 1 and levels[a] in same else levels[b]
         here, only, gone = [], False, {}     # 這一句最近提到的夾；only：剛寫了資料夾，檔名只能在裡面找；gone：上一個檔在哪幾夾找不到
         for i, ((start, end, tok), level) in enumerate(zip(hits, levels)):
             if level < 0:
@@ -319,6 +320,8 @@ def self_check():
             text, short = one(x)
             assert "找不到" not in text and short == ["h/R-1/工作.md"], text
         assert "找不到：h/x.md" in one("`h/x.md` 或 `h/y.md`")[0]
+        text, short = one("`h/R-1/` 的 `README.md`、`工作.md` 或 `work.md`（挑著讀）")
+        assert short == ["h/R-1/README.md"] and "等於沒打開：h/R-1/工作.md" in text, text
         one("依據 docs/long.md，題目會改 ch/c2.tex。")
         short = report([brief, root / "one.md"], root, [], log)[1]
         assert "docs/long.md" not in short, "摘要寫挑著讀的，後面的檔提到不能變成要讀完"

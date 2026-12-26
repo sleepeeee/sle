@@ -3,8 +3,8 @@
 提示詞架構師的技能取自 SLE 的 skills/，其餘取自 source/。三個外掛各有 GPT/Codex 與 Claude 一包；Gemini 每技能一包。
 靜態驗證：JSON、YAML、技能名、相對引用、私人識別碼掃描、ZIP 內容與 CRC 均通過；未實際安裝、呼叫 Google Docs 或執行模型。
 
-## prompt-architect-0.30.2-chatgpt-codex.zip
-平台：ChatGPT/Codex；技能數 2；檔案數 19；SHA-256 `ead8db1d81bfdff07cd469545eeadf340a69bb6075e6dbfaf500ae4722de27ee`
+## prompt-architect-0.30.3-chatgpt-codex.zip
+平台：ChatGPT/Codex；技能數 2；檔案數 19；SHA-256 `dee2471a66985678274f913255d47a47a4fc62fb0f5b76f4938f0eedbc2954d5`
 
 - `.codex-plugin/plugin.json`
 - `LICENSE`
@@ -26,8 +26,8 @@
 - `skills/research-goal/scripts/check-goal-format.py`
 - `skills/research-goal/SKILL.md`
 
-## prompt-architect-0.30.2-claude.zip
-平台：Claude；技能數 2；檔案數 18；SHA-256 `1f62fa3c753afc0d1dde4fc5794fe51ed66c902ef48c64083353e0ae1a516d5c`
+## prompt-architect-0.30.3-claude.zip
+平台：Claude；技能數 2；檔案數 18；SHA-256 `a6ae790310526317ae6e6cffa29a13dbef9ee1c35325f5e056b1dae46faa1c19`
 
 - `.claude-plugin/plugin.json`
 - `LICENSE`
@@ -48,14 +48,14 @@
 - `skills/research-goal/scripts/check-goal-format.py`
 - `skills/research-goal/SKILL.md`
 
-## gemini-prompt-0.30.2.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `54dd4666fe0e59b2d993024a5dcba30f076d429a1f75f4db8b27d25925cf7880`
+## gemini-prompt-0.30.3.zip
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `16aa182fb151d4c53a0242583a0328bcf367be9d4a00b5445e57f3b13ee611a5`
 
 - `LICENSE.md`
 - `SKILL.md`
 
-## gemini-research-goal-0.30.2.zip
-平台：Gemini；技能數 1；檔案數 2；SHA-256 `c9bb35322c2fc51befc54a9ad13656745bf90f28e73f308a20739ce42f21bc13`
+## gemini-research-goal-0.30.3.zip
+平台：Gemini；技能數 1；檔案數 2；SHA-256 `d5d77515369fd171716d859b50062ad595b68cac7d748149a9f6dd54a533e292`
 
 - `LICENSE.md`
 - `SKILL.md`
