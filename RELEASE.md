@@ -6,6 +6,15 @@
 
 發布後的驗收不是看版本號、是比檔案 hash——`md5sum C:/sle/skills/<改過的>/SKILL.md` 對上該宿主 cache 裡的同一支。
 
+## ChatGPT 網頁版 SLE 同步部署
+
+每次 SLE 升版都要更新維護者私人帳號的 `@SLE`，包含只改腳本或 hooks 的版本。只改根目錄說明文件沿用免升版例外。`release.py verify --level all` 只驗三個本機宿主，網頁版另驗。執行發布的宿主缺 Plugin Creator 或登入權限時，把已推送的 SHA 和待辦交給有權限的宿主，標明網頁待部署。
+
+1. **認清目標。** 用 Plugin Creator 查本人私人外掛，核對 `name=sle`、顯示名稱 SLE、範圍 USER 和上次保存的外掛 ID。讀回檔案和 current_release_id，對照上次發布的包。若有線上獨有修改，先保全並核對來源。不要覆蓋其他外掛、重建同名外掛或變更分享範圍。
+2. **從已推送的乾淨版本建包。** 取 `.codex-plugin/plugin.json` 的名稱、版本與描述，根目錄使用 Agent Plugins 1.0 的 `plugin.json`，保留線上介面欄位。取 `git ls-files skills` 的全部檔案，原路徑映射給 `companions/build.py` 的 `from_sle`，不改公開配套包清單。`build.py --web` 只產生提示詞架構師。網頁 SLE 要包含所有技能與參考檔，註明來源版號和本機執行限制，排除本機 hooks、私有設定和工作資料。將範例中的本機路徑與研究線名稱泛化，連結檢查區分 `backlog/<ID>.md` 和 `figures/<slug>/x.svg` 兩個語法示例與真實連結。用現有 `validate_text`、`zipdir` 驗證並建包，留在倉庫外的 `~/.sle/web-sle/<版號>/`。
+3. **更新原外掛。** 已同版同內容就直接驗收。否則用 `update_plugin` 帶上讀回的 expected_release_id。更新採覆蓋方式，另核對移除或改名的舊檔，只列出確認已退役的受管路徑。版本衝突或送達不明先回讀，不盲目重送。
+4. **驗收。** 重新讀取雲端版號與完整清單，逐檔比對技能和支援檔，核對網頁技能數。從外掛頁「在對話中試用」開新對話，確認選中 SLE，要求唯讀回答來源版號、本次相關技能及另一份包內參考檔的具體內容，逐項對照原文。禁用真實派席或專案寫入做冒煙測試。私人發布紀錄保留來源 SHA、ZIP 雜湊、外掛及 release ID、回讀結果和對話連結。分報已更新、已回讀、已實呼，任一缺證都不能宣稱四端驗收通過。
+
 ## 三宿主部署方式不同
 
 - **Claude Code**：

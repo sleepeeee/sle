@@ -19,15 +19,15 @@ Claude、Codex、AGY 讀同一份。`CLAUDE.md` 只有一行指到這裡，要�
 2. **開獨立工作樹。** `git -C C:/sle worktree add -b <分支> C:/wt/sle-<名稱> main`，之後都在裡面改。從本機的 `main` 開，因為第 6 步比的是它，別條線可能已經整合但還沒推。不要直接改 `C:/sle`，Claude 直接讀那個資料夾，改到一半的內容會馬上被其他對話用到。
 3. **決定要不要開規格變更。** 改了流程、規則或程式行為，走 `/sle:explore` → `/sle:plan` → `/sle:ship`，change 開在 `C:/sle_speace`（先 `cd` 過去再跑 `openspec new change <名稱>`），下面第 4 到第 9 步是 ship 在本庫的具體指令，ship 的漂移追查、`openspec validate --strict` 和歸檔照做。使用者已經定案的不重問。錯字、說明文字和可逆小修不用開 change，也不用派外部席，找一個沒參與的代理看過差異就好，第 5 步的釘住照做。
 4. **改內容，不碰版號。** 先找舊句改寫或刪掉，真的沒有才新增。
-   - 改到會包進網頁外掛的檔（清單是 `companions/build.py` 的 `FROM_SLE`），把用到它的外掛 `companions/source/<外掛>/plugin.json` 升一格，再跑 `python companions/build.py`。
+   - 改到會包進配套外掛的檔（清單是 `companions/build.py` 的 `FROM_SLE`），把用到它的外掛 `companions/source/<外掛>/plugin.json` 升一格，再跑 `python companions/build.py`。
    - 跑 `python scripts/release.py checks`。輸入沒變、先前通過的會沿用，其餘實跑。
 5. **釘住，送審，才提交。**
    - 派審前先釘：`mkdir -p C:/sle_speace/.rsx/run/<名稱>`，再 `python scripts/review_pin.py pin --out C:/sle_speace/.rsx/run/<名稱>/pin.json --scope <改到的每個路徑>`。它只收還沒提交的改動，先提交再釘會釘到空的，整合時被拒。改過再送審就重釘。
    - 派席照下一節。最後一輪釘好後，把那份內容原樣提交成一筆。審完還要修的另外提交第二筆，照 RELEASE.md「審後修補」。
    - 每次提交都帶 `SLE_RELEASE_DEFER=1`（寫在 `git commit` 前面），不然會因為還沒升版被擋。
 6. **整合進主線。** 在 `C:/sle` 跑 `python scripts/release.py land --source <完整 SHA> --review-pin <釘住檔>`，有審後修補再加 `--repair-of <受審完整 SHA>`。它會配版號、跑全套自檢、更新主線，放背景等通知。結束碼 3 是別人先進了主線：回工作樹 `git rebase main` 再跑一次，釘住檔照用，`--source` 和 `--repair-of` 換成新的 SHA。別人也改到同一個檔，或兩邊都重建過安裝包，原釘就作廢，照 RELEASE.md「審後修補」最後一段重釘。
-7. **推送，裝到三個平台。** 留痕要一起推：`git push origin main refs/notes/sle-land`。被拒就先查遠端多了誰的提交，不強推。接著照 RELEASE.md「三宿主部署方式不同」裝 Claude、Codex、AGY（這台電腦的 Claude 和 Codex 都是從 `C:\sle` 資料夾裝的，看「本機 directory marketplace」那條），最後 `python scripts/release.py verify --level all` 三個都過才算發布。推送後 GitHub 會再跑一次自檢，在 `C:/sle` 用 `gh run list -L 1` 看到這次的提交是 success 才算完，紅了就查原因。
-8. **更新網頁外掛。** 第 4 步升過提示詞架構師的版號才做，照 [improve-design-method](skills/research-goal/references/improve-design-method.md) 第 5 步。
+7. **推送，裝到三個平台。** 留痕要一起推：`git push origin main refs/notes/sle-land`。被拒就先查遠端多了誰的提交，不強推。接著照 RELEASE.md「三宿主部署方式不同」裝 Claude、Codex、AGY（這台電腦的 Claude 和 Codex 都是從 `C:\sle` 資料夾裝的，看「本機 directory marketplace」那條），最後 `python scripts/release.py verify --level all` 三個都過後繼續第 8 步。推送後 GitHub 會再跑一次自檢，在 `C:/sle` 用 `gh run list -L 1` 看到這次的提交是 success 才算完，紅了就查原因。
+8. **同步部署 ChatGPT 網頁版 SLE。** 每次 SLE 升版都要照 [網頁版部署與驗收](RELEASE.md#chatgpt-網頁版-sle-同步部署) 更新同一個私人 `@SLE`，回讀並開新對話實呼。四端都驗過才算發布完成。若第 4 步另升過提示詞架構師的版號，還要照 [improve-design-method](skills/research-goal/references/improve-design-method.md) 第 5 步。
 9. **收尾。** `C:/sle_speace` 的規格條文、`.rsx/notes/log.md` 和 `status.md` 跟上這一版，寫明哪裡沒驗證。改的是設計提示詞的方法，另記設計成效紀錄。然後收掉自己的工作樹、分支和 AGY 備份。回報時把「已推送」「已安裝」「實際用過」分開講。
 
 **版號**：可分發的檔（`skills/`、`scripts/`、`hooks/`、`prompts/`、`templates/`、`agents/`、`hooks.json`、`docs/dependencies.json`、宿主 manifest）有改就要升，因為 Codex 和 AGY 靠版號認快取，沒升就拿不到新版。平常由第 6 步自動加最小一格（0.9.30 → 0.9.31，0.9.99 → 0.10.0），不要自己先升，也不手改 manifest。不走 `land` 時才用 `python scripts/release.py bump`。改了什麼寫在 git 提交裡，不寫進 description。
