@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 from datetime import datetime
@@ -31,7 +33,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+from seats import _alive, _group_kw, _kill_tree  # noqa: E402
+
 HOME = Path.home()
+GROUP = {} if os.name == "nt" else _group_kw()  # Linux 要自成一組才關得乾淨。Windows 不用，自成一組反而收不到 Ctrl+C
 SITE = {  # 網頁上的三處：哪個網站、清單上顯示的名稱
     "claude-account": ("claude", "Sle"),
     "chatgpt-sle": ("chatgpt", "SLE"),
@@ -57,13 +62,17 @@ def run(*cmd: str, timeout: int = 300, cwd: Path | None = None) -> str:
     exe = shutil.which(cmd[0])
     if not exe:
         raise Stop(f"找不到 {cmd[0]}")
+    p = subprocess.Popen([exe, *cmd[1:]], cwd=cwd or ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **GROUP)
     try:
-        p = subprocess.run([exe, *cmd[1:]], cwd=cwd or ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise Stop(f"{' '.join(cmd[:4])} 超過 {timeout} 秒沒回應") from None
+        out, err = p.communicate(timeout=timeout)
+    except BaseException as e:  # 逾時，或有人按了 Ctrl+C
+        _kill_tree(p)  # codex、claude 在 Windows 上外面包一層，只關最外層會一直等
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise Stop(f"{' '.join(cmd[:4])} 超過 {timeout} 秒沒回應") from None
+        raise
     if p.returncode:
-        raise Stop(f"{' '.join(cmd[:4])} 失敗：{(p.stderr or p.stdout).strip()[-400:]}")
-    return p.stdout
+        raise Stop(f"{' '.join(cmd[:4])} 失敗：{(err or out).strip()[-400:]}")
+    return out
 
 
 def manifest(files: Files) -> dict:
@@ -241,6 +250,7 @@ class Web:
         want = self.build(live)
         have, new = version_of(live), version_of(want)
         diff = differ(want, live)
+        self.now = live  # 給 mirror 比對用
         if not diff:
             if not check:
                 self.accept(pid, live)
@@ -282,6 +292,7 @@ class Web:
         if (now := self.only_one()) != pid:
             raise Stop(f"換版後編號變成 {now}，原本是 {pid}")
         self.accept(pid, live)
+        self.now = live
         return f"{have} → {new}，同一個外掛，{len(want)} 個檔讀回相符"
 
     def read_back(self, pid: str, want: Files, left: str) -> Files:
@@ -301,6 +312,23 @@ class Web:
                     raise Stop(left.format(brief(diff)))
                 raise Stop(f"送出後讀回的還不是 {new}（線上 {version_of(live)}，{brief(diff)}）。{later}")
             time.sleep(min(5, self.wait))
+
+    def mirror(self, check: bool, cache: Path | None = None, refresh=None) -> str:
+        """Codex 裡也有一份網頁外掛的副本。它不一定會自己跟上，所以叫它抓，再逐檔核對。"""
+        name, new = manifest(self.now)["name"], version_of(self.now)
+        root = (cache or HOME / ".codex/plugins/cache/created-by-me-remote") / name
+
+        def behind() -> str:
+            have = max((p.name for p in root.iterdir() if p.is_dir()), key=vtuple, default="") if root.is_dir() else ""
+            if have != new:  # 舊版夾可能還留著，Codex 用最高的那版
+                return f"Codex 裡的網頁副本是 {have or '（沒有）'}，線上是 {new}"
+            diff = differ(self.now, folder(root / new))
+            return f"Codex 裡的網頁副本和線上不同：{brief(diff)}" if diff else ""
+        if behind() and not check:
+            (refresh or refresh_codex)()
+        if why := behind():
+            raise Stop(why if check else f"{why}。叫 Codex 抓過了還是這樣，先看它是不是用 ChatGPT 帳號登入。版號對但內容不同，就把 {root / new} 丟進回收筒再跑")
+        return f"Codex 裡的網頁副本也是 {new}"
 
     def try_out(self, version: str) -> str:
         """開一個新對話問它讀到的版號。問網頁的程式只有 web-consult 的 ask，這裡只呼叫。"""
@@ -333,6 +361,35 @@ class Web:
             raise Stop(f"檔案已核對，但新對話沒答出 {version} 和「{title}」：{(res.get('reply_text') or res.get('error') or res['status'])[:200]}")
         self.save(tried=version)
         return f"新對話讀到 {version} 和一份參考檔"
+
+
+def refresh_codex(cmd: list[str] | None = None, limit: float = 90) -> None:
+    """叫 Codex 把網頁外掛的副本對齊線上。用它自己的程式介面，不經過模型，不改設定。"""
+    exe = shutil.which("codex")
+    if not cmd and not exe:
+        raise Stop("找不到 codex")
+    p = subprocess.Popen(cmd or [exe, "app-server"], cwd=HOME, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **GROUP)
+    timer = threading.Timer(limit, _kill_tree, [p])
+    timer.start()
+    try:
+        for i, (method, params) in enumerate((("initialize", {"clientInfo": {"name": "sle_deploy", "title": "SLE deploy", "version": "1"}}), ("plugin/reconcile", {"reason": "SLE deploy"}))):
+            p.stdin.write(json.dumps({"id": i, "method": method, "params": params}) + "\n")
+            p.stdin.flush()
+            reply = next((x for x in map(json.loads, p.stdout) if x.get("id") == i and "method" not in x), {"error": f"{limit:.0f} 秒內沒有回應，或中途斷線"})
+            if "error" in reply:
+                raise Stop(f"叫 Codex 更新網頁副本時，{method} 沒成功：{reply['error']}")
+            if not i:
+                p.stdin.write('{"method": "initialized"}\n')
+    except OSError as e:
+        raise Stop(f"叫 Codex 更新網頁副本時斷線：{e}") from None
+    finally:
+        timer.cancel()
+        try:  # 說完了，先讓它自己收尾
+            p.stdin.close()
+            p.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        _kill_tree(p)
 
 
 # ---------- 本機那三處 ----------
@@ -435,7 +492,7 @@ def main(argv: list[str]) -> int:
     store = HOME / ".sle/deploy"
     store.mkdir(parents=True, exist_ok=True)
     version = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
-    failed = 0
+    failed: set[str] = set()
     with file_lock(store / "lock", Stop) as got:
         if not got:
             print("另一個程序正在部署，等它做完再跑")
@@ -448,19 +505,22 @@ def main(argv: list[str]) -> int:
             if key in SITE:
                 web = Web(key, store, build[key])
                 steps = [web.adopt] if a.adopt else [lambda: web.deploy(a.check)]
+                if SITE[key][0] == "chatgpt" and not a.adopt:
+                    steps.append(lambda: web.mirror(a.check))
                 if key == "chatgpt-sle" and not a.check and not a.adopt:
                     steps.append(lambda: web.try_out(version))
             for step in steps:
                 try:
                     print(f"[好]   {key}：{step()}", flush=True)
                 except Exception as e:  # 一處出錯不影響別處，什麼錯都一樣
-                    failed += 1
+                    failed.add(key)
                     print(f"[沒過] {key}：{e if isinstance(e, Stop) else f'{type(e).__name__}: {e}'}", flush=True)
-                    break
+                    if step is steps[0]:  # 線上那份沒更新成，後面不用看。後面幾步彼此無關，一個沒過也照跑
+                        break
             for n in notes:
                 print(f"       {n}", flush=True)
     rest = [t for t in TARGETS if t not in a.only]
-    done = f"{failed} 處沒過" if failed else f"這 {len(a.only)} 處是 {version}" if rest else f"全部都是 {version}（提示詞架構師另有自己的版號）"
+    done = f"{len(failed)} 處沒過" if failed else f"這 {len(a.only)} 處是 {version}" if rest else f"全部都是 {version}（提示詞架構師另有自己的版號）"
     print("全部完成" if a.adopt and not failed else done + (f"，還沒看：{'、'.join(rest)}" if rest and not a.adopt else ""))
     return 1 if failed else 0
 
@@ -503,7 +563,8 @@ def self_check() -> int:
                 if adopt:
                     w.adopt()
                 edit(w)
-                return "好 " + w.deploy(check), site
+                said = "好 " + w.deploy(check)
+                return said if not differ(want, w.now) else f"留給副本比對的不是線上現況（{version_of(w.now)}）", site
             except Stop as e:
                 return f"停 {e}", site
 
@@ -638,6 +699,108 @@ def self_check() -> int:
     site.after = boom
     r, s = go(site, new)
     t("送出那一步報錯但其實送到：讀回為準", r.startswith("好 1.0.0 → 1.0.1") and s.pushed == 1)
+
+    # Codex 裡的網頁副本
+    def copy(have: Files | None, check=False, works=True, spare="") -> tuple[str, int]:
+        asked: list[int] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sle"
+
+            def put(files: Files) -> None:
+                shutil.rmtree(root, ignore_errors=True)
+                for n, data in files.items():
+                    at = root / version_of(files) / n
+                    at.parent.mkdir(parents=True, exist_ok=True)
+                    at.write_bytes(data)
+            if have:
+                put(have)
+            w = Web("chatgpt-sle", Path(tmp), lambda live: new, Site(new))
+            w.now = new
+            (root / spare if spare else Path(tmp) / "x").mkdir(parents=True)
+            try:
+                return "好 " + w.mirror(check, Path(tmp), lambda: (asked.append(1), works and put(new))), len(asked)
+            except Stop as e:
+                return f"停 {e}", len(asked)
+    t("Codex 副本落後或沒有：叫它抓，核對過才算", all(copy(x) == ("好 Codex 裡的網頁副本也是 1.0.1", 1) for x in (old, None)))
+    t("Codex 副本已是新版：不叫，旁邊留著舊版夾也算", copy(new) == copy(new, spare="0.9.9") == ("好 Codex 裡的網頁副本也是 1.0.1", 0))
+    t("Codex 副本有新版夾但還有更高的：不算", copy(new, spare="1.0.10", works=False)[0].startswith("停 Codex 裡的網頁副本是 1.0.10"))
+    t("Codex 副本只看不改：落後要說，不叫它抓", copy(old, check=True) == ("停 Codex 裡的網頁副本是 1.0.0，線上是 1.0.1", 0))
+    t("Codex 抓了還是舊的、或版號對但內容不同：沒過", copy(old, works=False)[0].startswith("停") and "skills/a/SKILL.md" in copy({**pack("1.0.1", "別的")}, works=False)[0])
+    with tempfile.TemporaryDirectory() as tmp:
+        fake, pid = Path(tmp) / "server.py", Path(tmp) / "pid"
+        fake.write_text("""import json, os, pathlib, sys, time
+pathlib.Path(__file__).with_name("pid").write_text(str(os.getpid()))
+if sys.argv[1] == "hang":
+    time.sleep(40)
+seen = []
+for line in sys.stdin:
+    m = json.loads(line)
+    seen.append(m["method"])
+    if m["method"] == "initialize":
+        print(json.dumps({"method": "note"}), flush=True)
+        print(json.dumps({"id": m["id"], "result": {}}), flush=True)
+    if m["method"] == "plugin/reconcile":
+        good = seen == ["initialize", "initialized", "plugin/reconcile"] and sys.argv[1] != "bad"
+        print(json.dumps({"id": m["id"], **({"result": {}} if good else {"error": "no"})}), flush=True)
+        time.sleep(40)  # 答完不肯走
+""", encoding="utf-8")
+        shell = [sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[1:])", sys.executable, str(fake)]  # 像 codex.CMD 那樣外面包一層
+
+        def ask(how: str, call=lambda how: refresh_codex([*shell, how], limit=3)) -> tuple[str, bool]:
+            began = time.monotonic()
+            try:
+                call(how)
+                said = "好"
+            except Stop as e:
+                said = str(e)
+            for _ in range(30):  # 裡面那層也要不在了
+                if not _alive(int(pid.read_text())):
+                    break
+                time.sleep(.1)
+            else:
+                said += "，還留著程序"
+            return said, time.monotonic() - began < 15
+        t("叫 Codex 對齊：照順序說話，它答完不走也收得掉", ask("ok") == ("好", True))
+        said, quick = ask("bad")
+        t("叫 Codex 對齊：它說不行就停", "plugin/reconcile 沒成功：no" in said and quick)
+        said, quick = ask("hang")
+        t("叫 Codex 對齊：它卡住就到時間停，不會一直等", said.endswith("initialize 沒成功：3 秒內沒有回應，或中途斷線") and quick)
+        said, quick = ask("hang", lambda how: run(*shell, how, timeout=2))
+        t("一般指令卡住：到時間停，裡面那層也收掉", said.endswith("超過 2 秒沒回應") and quick)
+
+    # 主流程：每一處跑哪幾步、哪一步沒過會怎樣
+    def flow(*argv: str, broken: str = "") -> tuple[int, list[str], str]:
+        g, did, out = globals(), [], io.StringIO()
+        was = {k: g[k] for k in ("HOME", "local", "not_ready")}, {k: getattr(Web, k) for k in ("deploy", "mirror", "try_out")}
+
+        def step(what: str):
+            def f(w, arg):
+                did.append(f"{w.key} {what}{'（只看）' if arg is True else ''}")
+                if broken == what:
+                    raise Stop("壞了")
+                return "好"
+            return f
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                g.update(HOME=Path(tmp), not_ready=lambda: "", local=lambda host, check, version: did.append(host) or "好")
+                for k in was[1]:
+                    setattr(Web, k, step(k))
+                with contextlib.redirect_stdout(out):
+                    code = main(list(argv))
+            finally:
+                g.update(was[0])
+                for k, f in was[1].items():
+                    setattr(Web, k, f)
+        return code, did, out.getvalue().strip().splitlines()[-1]
+    sle, arch = "chatgpt-sle", "chatgpt-architect"
+    code, did, last = flow()
+    t("全部部署：每一處和 Codex 副本都做到", code == 0 and last.startswith("全部都是") and did == ["claude", "codex", "agy", "claude-account deploy", f"{sle} deploy", f"{sle} mirror", f"{sle} try_out", f"{arch} deploy", f"{arch} mirror"])
+    code, did, last = flow("--check", "--only", sle)
+    t("只看一處：副本也看，不問新對話，說出還沒看的", code == 0 and did == [f"{sle} deploy（只看）", f"{sle} mirror（只看）"] and "還沒看：claude、" in last)
+    code, did, last = flow("--only", sle, broken="mirror")
+    t("副本沒過：新對話照試，只算一處", code == 1 and did[-1] == f"{sle} try_out" and last.startswith("1 處沒過，還沒看"))
+    code, did, last = flow("--only", sle, broken="deploy")
+    t("線上沒更新成：後面不做", code == 1 and did == [f"{sle} deploy"])
 
     # 新對話試用：假的問網頁程式照真的收法，每次照 plan 的下一行回答
     with tempfile.TemporaryDirectory() as tmp:
