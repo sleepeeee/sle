@@ -184,11 +184,16 @@ class Web:
         d = Path(tempfile.mkdtemp(prefix=f"{self.key}-{op}-", dir=self.store))
         (d / "req.json").write_text(json.dumps({"site": self.site, "name": self.name, "op": op, **req}, ensure_ascii=False), encoding="utf-8")
         js = (Path(__file__).parent / "web_plugin.mjs").as_uri()
-        err = ""
-        try:
-            run("ego-browser", "nodejs", "-e", f"globalThis.REQ_URI='{d.as_uri()}'; await import('{js}')", timeout=180)
-        except Stop as e:  # 收拾分頁時出錯，已經寫好的結果照樣算數
-            err = str(e)
+        # 瀏覽器沒開著時，第一次會連不上，但會把它叫起來。查看和下載可以再試一次，換新版不行，可能已經送出
+        for again in ((True, False) if op != "push" else (False,)):
+            err = ""
+            try:
+                run("ego-browser", "nodejs", "-e", f"globalThis.REQ_URI='{d.as_uri()}'; await import('{js}')", timeout=180)
+            except Stop as e:  # 收拾分頁時出錯，已經寫好的結果照樣算數
+                err = str(e)
+            if not again or (d / "res.json").is_file():
+                break
+            time.sleep(min(5, self.wait))
         try:
             res = json.loads((d / "res.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -699,6 +704,30 @@ def self_check() -> int:
     site.after = boom
     r, s = go(site, new)
     t("送出那一步報錯但其實送到：讀回為準", r.startswith("好 1.0.0 → 1.0.1") and s.pushed == 1)
+
+    # 叫瀏覽器：前 dead 次連不上，之後才寫結果
+    def wake(op: str, dead: int) -> tuple[str, int]:
+        global run
+        real, tried = run, []
+
+        def fake(*cmd: str, **kw) -> str:
+            tried.append(cmd)
+            if len(tried) <= dead:
+                raise Stop("連不上")
+            folder_ = re.search(r"REQ_URI='([^']+)'", cmd[-1])[1]
+            next(x for x in Path(tmp).iterdir() if x.as_uri() == folder_).joinpath("res.json").write_text('{"ok": true, "ids": ["p1"]}', encoding="utf-8")
+            return ""
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                run = fake
+                return str(Web("chatgpt-sle", Path(tmp), None, wait=0).page(op).get("ids")), len(tried)
+            except Stop as e:
+                return f"停 {e}", len(tried)
+            finally:
+                run = real
+    t("瀏覽器沒開著：查看和下載等一下再試一次", wake("find", 0) == ("['p1']", 1) and wake("find", 1) == wake("pull", 1) == ("['p1']", 2))
+    t("瀏覽器一直連不上：試兩次就停", wake("find", 9) == ("停 瀏覽器沒有回結果。連不上", 2))
+    t("換新版那步連不上：不重試", wake("push", 1) == ("停 瀏覽器沒有回結果。連不上", 1))
 
     # Codex 裡的網頁副本
     def copy(have: Files | None, check=False, works=True, spare="") -> tuple[str, int]:
