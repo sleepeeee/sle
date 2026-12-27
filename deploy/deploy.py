@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import secrets
 import shutil
@@ -312,9 +313,22 @@ class Web:
         ref = "skills/about/references/seats.md"
         title = (ROOT / ref).read_text(encoding="utf-8").splitlines()[0].lstrip("# ")
         ask = f"請讀這個外掛裡的兩個檔，照原文回答兩件事：research-goal 技能檔開頭「由 SLE x.y.z 產生」那一行寫的版號，還有 {ref} 第一行的標題。讀不到就說讀不到，不要猜。"
-        # 主題帶隨機碼：同一個主題會接回舊對話，重試就讀不到新版
-        out = run(sys.executable, str(cli), "ask", "--topic", f"sle-deploy-{version}-{secrets.token_hex(3)}", "--sites", "chatgpt", "--mention", "SLE:research-goal", "--message", ask, "--wait-min", "8", timeout=900)
-        res = json.loads([x for x in out.splitlines() if x.startswith("{")][-1])
+        # 同一個主題會接著收，不重問，所以沒拿到答案前都沿用它。答錯了，或 30 分鐘還沒結果，才換新主題開新對話
+        old = self.saved()
+        topic = old.get("asking", "")
+        if not topic.startswith(f"sle-deploy-{version}-") or time.time() - old.get("asked_at", 0) > 1800:
+            topic = f"sle-deploy-{version}-{secrets.token_hex(3)}"
+            self.save(asking=topic, asked_at=time.time())
+        with tempfile.TemporaryDirectory(dir=self.store) as tmp:
+            (Path(tmp) / "ask.md").write_text(ask, encoding="utf-8")  # --message 收的是檔案路徑
+            for _ in range(3):
+                out = run(sys.executable, str(cli), "ask", "--topic", topic, "--sites", "chatgpt", "--mention", "SLE:research-goal", "--message", str(Path(tmp) / "ask.md"), "--wait-min", "4", timeout=780)
+                res = json.loads([x for x in out.splitlines() if x.startswith("{")][-1])
+                if res["status"] != "pending":
+                    break
+            else:
+                raise Stop("檔案已核對，新對話還沒答完。30 分鐘內再跑會接著收，不會重問")
+        self.save(asking="")
         if not all(x in res.get("reply_text", "") for x in (version, title)):
             raise Stop(f"檔案已核對，但新對話沒答出 {version} 和「{title}」：{(res.get('reply_text') or res.get('error') or res['status'])[:200]}")
         self.save(tried=version)
@@ -624,6 +638,50 @@ def self_check() -> int:
     site.after = boom
     r, s = go(site, new)
     t("送出那一步報錯但其實送到：讀回為準", r.startswith("好 1.0.0 → 1.0.1") and s.pushed == 1)
+
+    # 新對話試用：假的問網頁程式照真的收法，每次照 plan 的下一行回答
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "cli.py").write_text("""import argparse, json, pathlib
+p = argparse.ArgumentParser()
+p.add_argument("do", choices=["ask"])
+p.add_argument("--sites", choices=["chatgpt"], required=True)
+p.add_argument("--mention", choices=["SLE:research-goal"], required=True)
+for x in ("--topic", "--message", "--wait-min"):
+    p.add_argument(x, required=True)
+a, d = p.parse_args(), pathlib.Path(__file__).parent
+assert "seats.md" in pathlib.Path(a.message).read_text(encoding="utf-8")
+with (d / "topics").open("a") as f:
+    f.write(a.topic + "\\n")
+now, *rest = (d / "plan").read_text(encoding="utf-8").splitlines()
+(d / "plan").write_text("\\n".join(rest), encoding="utf-8")
+if now == "error":
+    raise SystemExit("送出後斷線")
+print(json.dumps({"status": now} if now == "pending" else {"status": "ok", "reply_text": now}))
+""", encoding="utf-8")
+        title = (ROOT / "skills/about/references/seats.md").read_text(encoding="utf-8").splitlines()[0].lstrip("# ")
+        (d / "plan").write_text("\n".join([f"1.0.0 {title}", "1.0.1 別的標題", *["pending"] * 4, "error", "error", f"1.0.1 {title}"]), encoding="utf-8")
+        (d / "topics").write_text("")
+        was = os.environ.get("SLE_WEB_CONSULT")
+        os.environ["SLE_WEB_CONSULT"] = str(d / "cli.py")
+        said = []
+        try:
+            for i in range(7):
+                w = Web("chatgpt-sle", d, None, Site(new))
+                if i == 4:  # 同一題拖過 30 分鐘
+                    w.save(asked_at=time.time() - 1801)
+                try:
+                    said.append(w.try_out("1.0.1"))
+                except Stop as e:
+                    said.append(f"停 {e}")
+        finally:
+            os.environ.pop("SLE_WEB_CONSULT") if was is None else os.environ.update(SLE_WEB_CONSULT=was)
+        asked = (d / "topics").read_text().split()
+    # 依序：答錯版號、答錯標題、等三次沒好、又等一次後斷線、過了 30 分鐘換題又斷線、答對、不再問
+    t("新對話答錯版號或標題：沒過，下次開新對話", "沒答出" in said[0] and "沒答出" in said[1] and len(set(asked[:3])) == 3)
+    t("新對話還沒答完：用同一題接著收，不重問", "接著收" in said[2] and "斷線" in said[3] and len(set(asked[2:7])) == 1)
+    t("新對話同一題拖過 30 分鐘：換新題，斷線也不多問", "斷線" in said[4] and asked[7] != asked[6] and asked[8] == asked[7] and said[5].startswith("新對話讀到 1.0.1"))
+    t("新對話答對過：不再問", "之前試過" in said[6] and len(asked) == 9)
 
     # agy 對調：真的在暫存夾搬資料夾。reject 是哪個位置的新版會被核對打回
     def agy(reject="", at="config/plugins/sle", spare="") -> tuple[str, str, list[str]]:
