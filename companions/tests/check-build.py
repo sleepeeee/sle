@@ -127,12 +127,12 @@ assert b"private Google Docs ID" in build("--web", config).stderr and not (home 
 skill.write_bytes(clean)
 manifest.write_bytes(original)
 
-# 從網頁包裡檢查真的 Goal：合格的過，太長、固定句被改、少資源句的都要擋
+# 從網頁包裡檢查真的 Goal：合格的過，太長、固定句被改、少資源句、完成條件沒寫收場的都要擋
 checker = [sys.executable, "-X", "utf8", "scripts/check-goal-format.py", "SKILL.md"]
 fixed = subprocess.run([*checker, "--print-fixed"], cwd=web / "research-goal", check=True, capture_output=True).stdout.decode("utf-8").replace("\r\n", "\n").strip()
 resource = re.search(r"寫一句「(本 goal 不授權額外付費；[^」]+)」", (web / "research-goal/SKILL.md").read_text(encoding="utf-8")).group(1)
-goal = f"/goal 逐題說明終態與證據。\n背景。\n{resource}\n題 1：找反例。\n{fixed}"
-for text, ok in ((goal, True), (goal.replace("背景。", "背" * 4000), False), (goal.replace("資格只看四件證據", "資格看席次"), False), (goal.replace(resource, ""), False)):
+goal = f"/goal 逐題說明終態與證據，做完「收場」才算完成。\n背景。\n{resource}\n題 1：找反例。\n{fixed}"
+for text, ok in ((goal, True), (goal.replace("背景。", "背" * 4000), False), (goal.replace("資格只看四件證據", "資格看席次"), False), (goal.replace(resource, ""), False), (goal.replace("，做完「收場」才算完成", ""), False)):
     (home / "goal.txt").write_text(text, encoding="utf-8")
     assert (subprocess.run([*checker, str(home / "goal.txt")], cwd=web / "research-goal", capture_output=True).returncode == 0) is ok, text[:40]
 assert "寫入設定 `ask`" in (web / "prompt/SKILL.md").read_text(encoding="utf-8"), "沒設定就是先問"

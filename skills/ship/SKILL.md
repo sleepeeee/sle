@@ -72,7 +72,7 @@ git -C <來源庫> diff HEAD > <cwd>/.rsx/run/review/<change>-diff.txt   # 寫 r
 
 ## 5. 歸檔
 
-驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔。依[專案政策](../about/references/policy.md)核對 `git.archive_after_release`，關閉就保留 change，繼續其他收尾。允許且全部閘門通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
+驗收和風險分流允許時，先完成第 6 步。提交落點未通過不得歸檔，研究 Goal 中途記「待收場併回」的例外見收尾操作。依[專案政策](../about/references/policy.md)核對 `git.archive_after_release`，關閉就保留 change，繼續其他收尾。允許且全部閘門通過才 `opsx:sync` 套 spec delta，接著 `opsx:archive`。
 
 ## 6. 產出捕捉 + commit
 

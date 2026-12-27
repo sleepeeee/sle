@@ -45,6 +45,8 @@ def validate(payload: str, fixed: str, resource: str, budget: int = 4000) -> lis
         errs.append('source fixed budget')
     if not body.endswith('\n' + fixed) or body.count(fixed) != 1:
         errs.append('fixed text/placement')
+    if not re.search('收場.*才算完成', body.replace(fixed, '')):      # 宿主照完成條件判斷做完沒，只提到收場不夠
+        errs.append('completion without 收場')
     if body.count('接收者任務：') != 1:
         errs.append('multiple recipient instructions')
     if body.count(resource) != 1:
@@ -56,7 +58,7 @@ def validate(payload: str, fixed: str, resource: str, budget: int = 4000) -> lis
 
 def run_tests(fixed: str, resource: str) -> unittest.TestResult:
     # 只測合成文字，不啟動研究。
-    condition = '/goal 題 1 說明終態、依據與限制，交代整體完成程度。'
+    condition = '/goal 題 1 說明終態、依據與限制，做完「收場」才算完成。'
     head = condition + '\n背景：純文字回歸 fixture；不啟動研究。\n' + resource + '\n題 1：證明或給出反例。\n'
     sample = head + fixed
 
@@ -64,12 +66,19 @@ def run_tests(fixed: str, resource: str) -> unittest.TestResult:
         def test_exact_current_contract(self) -> None:
             self.assertEqual(validate(sample, fixed, resource), [])
 
+        def test_completion_reaches_wrap_up(self) -> None:
+            stop_early = sample.replace('做完「收場」才算完成', '終驗通過即完成', 1)
+            for bad in (stop_early, stop_early.replace('背景：', '背景：上一輪已收場，', 1)):
+                self.assertIn('completion without 收場', validate(bad, fixed, resource))
+            no_merge = sample.replace('做完「收場」才算', '做完「收場」裡准許的部分，列出留著什麼和原因，才算', 1)
+            self.assertEqual(validate(no_merge, fixed, resource), [])
+
         def test_exclusive_recipient(self) -> None:
             bad = head + '接收者任務：另一模式\n' + fixed
             self.assertIn('multiple recipient instructions', validate(bad, fixed, resource))
 
         def test_fixed_content(self) -> None:
-            for word in ('sle:rigor', 'sle:research-run', '獨立審查', '漂移', '終驗', '自然交付'):
+            for word in ('sle:rigor', 'sle:research-run', '獨立審查', '漂移', '終驗', '自然交付', '做完收場'):
                 self.assertIn(word, fixed)
             self.assertNotRegex(fixed, r'六欄|終態總表|題 N 結果|最後一回合|查帳|帳本|(?i:guard)')
 

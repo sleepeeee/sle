@@ -19,7 +19,7 @@
 - **commit 落點**（commit 後必跑，結果要進出口那一句）：先取分發分支的**實名**再驗，不要寫死 `main`（本機預設可能叫 `master`）：
 
   ```bash
-  git remote get-url origin                          # 缺 origin 時另查 git remote
+  git remote get-url origin && git fetch origin      # 缺 origin 時另查 git remote；fetch 失敗就寫「落點未核實」，不拿舊紀錄當通過
   git symbolic-ref --short refs/remotes/origin/HEAD  # 例：origin/main → 分發分支就是 main
   git rev-parse --verify origin/main                 # 印出 SHA = 本機知道遠端分支在哪（main 換成取到的實名）
   git merge-base --is-ancestor HEAD origin/main      # exit 0 = 遠端分發分支已拿到這次改動（同上換實名）
@@ -30,7 +30,7 @@
   - 先用 `git remote` 確認確實沒有遠端，才驗本機主要分支並註明「本 repo 無遠端」。只有 origin 不存在時要先辨識實際遠端，不得當成本地專案。
   - 有 origin 但第二行 `not a symbolic ref`（exit 128）→ 依次試 `origin/main`、`origin/master` 取實名；都取不到就 fail loud，出口寫「取不到分發分支」，不憑印象猜。
   - 有 origin 卻在第三行 `Needed a single revision`（exit 128）＝這分支從沒推過或沒 fetch，**不是通過**，不得套用「本 repo 無遠端」。
-  - 第四行 exit 1＝遠端還沒拿到（未合併或未推）；desktop app 的 worktree 分支上多半如此 → 先走 app 的同步／合併流程併回 main 再重驗，不自己硬 merge，仍不過就 fail loud。exit 128＝ref 不存在，走上面的降級。detached HEAD 不影響（`--is-ancestor` 比的是 commit）。
+  - 第四行 exit 1＝遠端還沒拿到（未合併或未推）；desktop app 的 worktree 分支上多半如此 → 先走 app 的同步／合併流程併回 main 再重驗，不自己硬 merge，仍不過就 fail loud。研究 Goal 還沒收場時先不併：本機驗收過就記「待收場併回」，研究照常往下，不說已發布，主線落點由研究的[收場](../../research-run/SKILL.md#收場)補驗。這時政策准許歸檔，就可以先在工作分支上歸檔。exit 128＝ref 不存在，走上面的降級。detached HEAD 不影響（`--is-ancestor` 比的是 commit）。
 
   只按專案授權的發行流程更新分發分支；推同名工作分支只算快照。分支包含修改不代表宿主已載入。發布另依專案 RELEASE.md 驗證各宿主的快取雜湊、實際載入與回滾條件。
 
