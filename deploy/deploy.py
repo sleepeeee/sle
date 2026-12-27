@@ -181,7 +181,7 @@ class Web:
             err = str(e)
         try:
             res = json.loads((d / "res.json").read_text(encoding="utf-8"))
-        except OSError:
+        except (OSError, ValueError):
             raise Stop(f"瀏覽器沒有回結果。{err}") from None
         if not res["ok"]:
             raise (Stop if res.get("sent", True) else NotSent)(f"網頁步驟停住：{res['error']}。分頁還開著，先看截圖 {res.get('screen', '（沒拍到）')}，再決定怎麼做。沒登入就請使用者登入")
@@ -225,14 +225,14 @@ class Web:
         return f"記下線上現況 {version_of(live)}，{len(live)} 個檔" + (f"。和上次基準不同：{brief(diff)}" if diff else "")
 
     def beyond(self, base: Files, live: Files) -> list[str]:
-        """和 base 差在哪。網站沒清掉的舊檔不算，它們要和上次讀回的一模一樣才叫舊檔，別的都當成有人加的。"""
+        """和 base 差在哪。網站沒清掉的舊檔不算，它們要和上次讀回的每個位元組都一樣才叫舊檔，別的都當成有人加的。"""
         last = read_zip(self.baseline("live"))
-        old = {n for n in live.keys() - base.keys() if n in last and not differ({n: last[n]}, {n: live[n]})}
+        old = {n for n in live.keys() - base.keys() if last.get(n) == live[n]}
         return differ(base, {n: d for n, d in live.items() if n not in old})
 
     def deploy(self, check: bool) -> str:
         pid, old = self.only_one(), self.saved()
-        if not old:
+        if not old or not self.baseline("live").is_file():
             raise Stop(f"還沒有基準。先確認線上那份沒有獨有的修改，再跑 --adopt {self.key}")
         if pid != old["id"]:
             raise Stop(f"線上的編號是 {pid}，上次是 {old['id']}，不是同一個外掛")
@@ -247,49 +247,59 @@ class Web:
         if check:
             raise Stop(f"線上是 {have}，這一版是 {new}：{brief(diff)}")
         left = f"{new} 已在線上，但網站還留著這一版拿掉的檔：{{}}。到外掛的編輯頁刪掉，再跑一次"
-        if not self.beyond(want, live):
+        last = read_zip(self.baseline("live"))
+        if not self.beyond(want, live) and version_of(last) != new:  # 上次讀回就是這個版號的話，是本庫刪了檔沒升版，往下會說
             raise Stop(left.format(brief(diff)))
         sent = read_zip(self.baseline("sent")) if self.baseline("sent").is_file() else None
-        landed = sent is not None and not self.beyond(sent, live)  # 上次送的那包確定已經在線上
-        if not landed and (edits := self.beyond(read_zip(self.baseline("live")), live)):
+        if sent is not None and not self.beyond(sent, live):  # 上次送的那包已經在線上。先記成基準，下一包沒送成才不會忘了它
+            self.accept(pid, live)
+            sent = None
+        elif edits := self.beyond(last, live):
             raise Stop(f"線上內容和上次讀回的不同，可能有人在網頁上改過：{brief(edits)}。先把修改收回本庫，再跑 --adopt {self.key}")
         if vtuple(new) <= vtuple(have):
             raise Stop(f"內容變了但版號沒有比線上高（{new}，線上 {have}）：{brief(diff)}")
         if (a := manifest(want)["name"]) != (b := manifest(live)["name"]):  # claude.ai 靠名稱決定取代哪一個，不同就會多一個
             raise Stop(f"要送的外掛叫 {a}，線上那個叫 {b}")
         ago = time.time() - old.get("sent_at", 0)
-        if sent is not None and not landed and ago < RESEND:
+        if sent is not None and ago < RESEND:
             raise Stop(f"{ago / 60:.0f} 分鐘前送過一次，線上還是 {have}，可能還在處理。滿 {RESEND // 60} 分鐘再跑")
         # 從這裡起就會改到線上。ChatGPT 選檔就等於發布，所以上面每一項都要先過
         self.save(sent_at=time.time())
         write_zip(self.baseline("sent"), want)
         try:
             stuck = self.page("push", id=pid, file=str(self.baseline("sent"))).get("note", "")
-        except NotSent:
-            self.baseline("sent").unlink()
+        except NotSent:  # 這包沒送出去，紀錄退回送之前的樣子
+            write_zip(self.baseline("sent"), sent) if sent else self.baseline("sent").unlink()
+            self.save(sent_at=old.get("sent_at", 0))
             raise
         except Stop as e:  # 送出之後才停，照樣去讀
             stuck = str(e)
-        stuck = f"（{stuck}）" if stuck else ""
-        later = f"不重送。過 {RESEND // 60} 分鐘再跑一次，會先讀回"
-        end = time.monotonic() + self.wait
-        while True:
-            try:
-                live = self.pull(pid)
-            except Stop as e:
-                raise Stop(f"已送出，但讀不回來：{e}{stuck}。{later}") from None
-            if not (diff := differ(want, live)):
-                break
-            if time.monotonic() > end:
-                self.only_one()  # 真的多出一個同名時，先說這件事
-                if not self.beyond(want, live):
-                    raise Stop(left.format(brief(diff)))
-                raise Stop(f"送出後讀回的還不是 {new}（線上 {version_of(live)}，{brief(diff)}）{stuck}。{later}")
-            time.sleep(min(5, self.wait))
+        try:
+            live = self.read_back(pid, want, left)
+        except Stop as e:
+            raise Stop(f"{e}" + (f"。送出時網頁說：{stuck}" if stuck else "")) from None
         if (now := self.only_one()) != pid:
             raise Stop(f"換版後編號變成 {now}，原本是 {pid}")
         self.accept(pid, live)
         return f"{have} → {new}，同一個外掛，{len(want)} 個檔讀回相符"
+
+    def read_back(self, pid: str, want: Files, left: str) -> Files:
+        """送出後反覆下載，直到讀到要的內容。讀不到就停，絕不重送。"""
+        new, end = version_of(want), time.monotonic() + self.wait
+        later = f"不重送。過 {RESEND // 60} 分鐘再跑一次，會先讀回"
+        while True:
+            try:
+                live = self.pull(pid)
+            except Stop as e:
+                raise Stop(f"已送出，但讀不回來：{e}。{later}") from None
+            if not (diff := differ(want, live)):
+                return live
+            if time.monotonic() > end:
+                self.only_one()  # 真的多出一個同名時，先說這件事
+                if not self.beyond(want, live):
+                    raise Stop(left.format(brief(diff)))
+                raise Stop(f"送出後讀回的還不是 {new}（線上 {version_of(live)}，{brief(diff)}）。{later}")
+            time.sleep(min(5, self.wait))
 
     def try_out(self, version: str) -> str:
         """開一個新對話問它讀到的版號。問網頁的程式只有 web-consult 的 ask，這裡只呼叫。"""
@@ -349,11 +359,11 @@ def local(host: str, check: bool, version: str) -> str:
 
 
 def swap_agy(version: str, gemini: Path | None = None, check=verify) -> None:
-    """先在旁邊備好新版並核對，通過才對調。對調後核對失敗就換回舊版。"""
+    """先在旁邊備好新版並核對，通過才對調。對調後核對失敗就換回原本那份。備份等新版在正式位置核對過才丟。"""
     g = gemini or HOME / ".gemini"
-    live, stage, prev = g / "config/plugins/sle", g / f"sle-stage-{version}", g / "sle-prev"
-    if prev.exists() and not live.exists():  # 上次對調到一半斷了
-        prev.rename(live)
+    live, stage = g / "config/plugins/sle", g / f"sle-stage-{version}"
+    if not live.exists() and (spare := sorted(g.glob("sle-prev*"))):  # 上次對調到一半斷了，名稱帶時間，最後一個最新
+        spare[-1].rename(live)
     if not live.exists():
         raise Stop(f"原本沒有裝：{live}")
     recycle(stage)
@@ -362,18 +372,22 @@ def swap_agy(version: str, gemini: Path | None = None, check=verify) -> None:
     run(sys.executable, "scripts/stage_gemini_extension.py", str(new))
     if bad := check("agy", stage):
         raise Stop(f"備好的新版核對沒過，舊版還在用：{bad}")
-    recycle(prev)  # 有核對過的新版在手，才丟上次留下的備份。先丟的話，現用那份剛好是壞的就沒得換回
+    # 以前留下的備份先不丟。現用那份剛好是壞的時，那可能是唯一好的一份
+    prev = g / f"sle-prev-{datetime.now():%Y%m%d-%H%M%S}"
     live.rename(prev)
     try:
         new.rename(live)
         if bad := check("agy", None if gemini is None else gemini.parent):
-            live.rename(new)
-            raise Stop(f"對調後核對沒過，已換回舊版：{bad}")
+            try:
+                live.rename(new)
+            except OSError as e:
+                raise Stop(f"對調後核對沒過（{bad}），又換不回去：{e}。原本那份在 {prev}") from None
+            raise Stop(f"對調後核對沒過，已換回原本那份：{bad}")
     finally:
         if not live.exists():
             prev.rename(live)
-    recycle(prev)
-    recycle(stage)
+    for p in (*g.glob("sle-prev*"), *g.glob("sle-stage-*")):
+        recycle(p)
 
 
 # ---------- 主流程 ----------
@@ -432,8 +446,8 @@ def main(argv: list[str]) -> int:
             for n in notes:
                 print(f"       {n}", flush=True)
     rest = [t for t in TARGETS if t not in a.only]
-    print(f"{failed} 處沒過" if failed else "全部完成" if a.adopt else f"這 {len(a.only)} 處是 {version}，還沒看：{'、'.join(rest)}" if rest
-          else f"全部都是 {version}（提示詞架構師另有自己的版號）")
+    done = f"{failed} 處沒過" if failed else f"這 {len(a.only)} 處是 {version}" if rest else f"全部都是 {version}（提示詞架構師另有自己的版號）"
+    print("全部完成" if a.adopt and not failed else done + (f"，還沒看：{'、'.join(rest)}" if rest and not a.adopt else ""))
     return 1 if failed else 0
 
 
@@ -506,6 +520,8 @@ def self_check() -> int:
     t("有人在網頁上改過：停，沒送", "有人在網頁上改過" in r and "skills/a/SKILL.md" in r and s.pushed == 0)
     r, s = go(Site(old), pack("1.0.0", "內容不同"))
     t("內容變了沒升版：停，沒送", "版號沒有比線上高" in r and s.pushed == 0)
+    r, s = go(Site({**old, "skills/在用的.md": b"x"}), old)
+    t("本庫刪了檔沒升版：說版號，不叫人去網頁刪", "版號沒有比線上高" in r and "刪掉" not in r and s.pushed == 0)
     r, s = go(Site(old), new, adopt=False)
     t("沒有基準：停，沒送", "還沒有基準" in r and s.pushed == 0)
     r, s = go(Site(old), new, check=True)
@@ -521,7 +537,8 @@ def self_check() -> int:
     t("網站留著已拿掉的舊檔：說出檔名和怎麼做", "已在線上" in r and "多出 skills/舊的.md" in r)
     r, s = go(Site({**old, **gone}), new, edit=lambda w: setattr(w.page, "files", {**new, **gone}))
     t("舊檔還沒刪又跑一次：不說成有人改過，也不送", "已在線上" in r and s.pushed == 0)
-    for mine in ({"skills/網頁上加的.md": b"y"}, {"skills/舊的.md": b"y"}):  # 全新的檔，或改過的舊檔
+    gone = {"skills/舊的.md": b"---\na: 1\n---\n"}
+    for mine in ({"skills/網頁上加的.md": b"y"}, {"skills/舊的.md": b"---\na: 1\n# \xe5\x88\xa5\xe5\x88\xaa\n---\n"}):  # 全新的檔，或只加了一行註解的舊檔
         r, s = go(Site({**old, **gone}), new, edit=lambda w, m=mine: setattr(w.page, "files", {**new, **m}))
         t(f"網頁上多出的 {next(iter(mine))} 不是原來那份：當成有人改過，不叫人刪", "有人在網頁上改過" in r and "刪掉" not in r and s.pushed == 0)
     r, s = go(Site(old), {**new, "plugin.json": b'{"name": "other", "version": "1.0.1"}'})
@@ -578,6 +595,26 @@ def self_check() -> int:
         return page
     r, s = go(Site(old), new, edit=stop_at(NotSent, False))
     t("還沒送出就停：直接說，不等也不鎖", r == "停 按鈕不見了")
+
+    def broken(w: Web) -> None:  # 送之前選單打不開
+        site = w.page
+        stop_at(NotSent, False)(w)
+        try:
+            w.deploy(False)
+        except NotSent:
+            pass
+        w.page = site
+
+    def late(w: Web) -> None:  # 上一包送達不明又過了時限，這一包沒送成，上一包這時才生效
+        write_zip(w.baseline("sent"), new)
+        w.save(sent_at=1.0)
+        broken(w)
+        w.page.files = new
+    for how, name in ((lambda w: (lost(w), broken(w)), "剛送到"), (late, "晚一點才生效")):
+        r, s = go(Site({**old, **gone}), pack("1.0.2"), edit=how)
+        t(f"這一包沒送成、上一包{name}，再跑：不當成有人改過", r.startswith("好 1.0.1 → 1.0.2"))
+    r, s = go(Site(old), new, edit=lambda w: (late(w), setattr(w.page, "files", old)))
+    t("過了時限重送卻沒送成：馬上可以再試", r.startswith("好 1.0.0 → 1.0.1"))
     r, s = go(Site(old), new, edit=stop_at(Stop, True))
     t("送出後讀不回來：兩個原因都說，不重送", all(x in r for x in ("已送出", "沒登入", "按鈕不見了", "不重送")))
 
@@ -621,8 +658,9 @@ def self_check() -> int:
     t("agy 正常對調：換新、備份清掉", agy() == ("好", "新", ["config"]))
     said, now, left = agy("備好", spare="更舊")
     t("agy 備好的新版不合格：舊版沒動，上次的備份也還在", "備好的不合格" in said and now == "舊" and "sle-prev" in left)
-    said, now, _ = agy("現用")
-    t("agy 對調後不合格：換回舊版", "已換回舊版" in said and now == "舊")
+    said, now, left = agy("現用", spare="唯一好的")
+    t("agy 對調後不合格：換回原本那份，以前的備份也還在", "已換回原本那份" in said and now == "舊" and "sle-prev" in left)
+    t("agy 對調成功：以前的備份一起清掉", agy(spare="更舊") == ("好", "新", ["config"]))
     t("agy 上次斷在一半：先還原再更新", agy(at="sle-prev")[:2] == ("好", "新"))
 
     def ready(status: str, heads: str) -> str:

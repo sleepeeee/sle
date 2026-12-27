@@ -15,7 +15,7 @@ Claude、Codex、AGY 讀同一份。`CLAUDE.md` 只有一行指到這裡，要�
 
 **只改根目錄的 `AGENTS.md`、`README.md`、`RELEASE.md`**（`hooks/README.md` 這種放在可分發資料夾裡的不算）：它們不影響平台怎麼運作，所以不升版、不釘住、不派審，只做第 1、2、4、6、7 步的「改、檢查、提交、整合、推送」，再收掉工作樹。第 6 步不帶 `--review-pin`，第 7 步推完看 GitHub 自檢就好，裝在各處的那幾份等下次升版才會跟著更新。
 
-**只改 `deploy/`** 也不升版、不釘住、不部署。但它會動到線上的外掛，所以要跑過 `python deploy/deploy.py --self-check`，並請沒參與的代理看過差異才提交。
+**只改 `deploy/`** 也照上面那幾步，不升版、不釘住、不部署。它會動到線上的外掛，所以要跑過 `python deploy/deploy.py --self-check`，並請沒參與的代理看過差異才提交。
 
 1. **先看有沒有人在改。** 跑 `git -C C:/sle fetch`、`git -C C:/sle status --short`、`git -C C:/sle worktree list`。主資料夾有沒提交的東西，或別條線在改同一個檔，先弄清楚是誰的再動。本機主線落後就先 `git -C C:/sle merge --ff-only origin/main`，不然做到第 7 步會推不上去。
 2. **開獨立工作樹。** `git -C C:/sle worktree add -b <分支> C:/wt/sle-<名稱> main`，之後都在裡面改。從本機的 `main` 開，因為第 6 步比的是它，別條線可能已經整合但還沒推。不要直接改 `C:/sle`，Claude 直接讀那個資料夾，改到一半的內容會馬上被其他對話用到。

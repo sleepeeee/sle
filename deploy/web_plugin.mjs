@@ -40,10 +40,10 @@ const download = async (item) => {
 const settled = async (what, look) => {
   let last = null;
   return until(what, async () => {
+    await sleep(700); // 先等再看，看完馬上決定，不拿舊的結果放行
     const now = JSON.stringify(await look());
     const same = now === last && now !== "null";
     last = now;
-    await sleep(700);
     return same && JSON.parse(now);
   });
 };
