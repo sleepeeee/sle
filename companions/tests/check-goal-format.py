@@ -45,7 +45,7 @@ def validate(payload: str, fixed: str, resource: str, budget: int = 4000) -> lis
         errs.append('source fixed budget')
     if not body.endswith('\n' + fixed) or body.count(fixed) != 1:
         errs.append('fixed text/placement')
-    if not re.search('收場.*才算完成', body.replace(fixed, '')):      # 宿主照完成條件判斷做完沒，只提到收場不夠
+    if not re.search('收場.*才算完成', body.split('\n', 1)[0]):      # 首行是完成條件，宿主照它判斷做完沒，寫在別處不算
         errs.append('completion without 收場')
     if body.count('接收者任務：') != 1:
         errs.append('multiple recipient instructions')
@@ -68,7 +68,7 @@ def run_tests(fixed: str, resource: str) -> unittest.TestResult:
 
         def test_completion_reaches_wrap_up(self) -> None:
             stop_early = sample.replace('做完「收場」才算完成', '終驗通過即完成', 1)
-            for bad in (stop_early, stop_early.replace('背景：', '背景：上一輪已收場，', 1)):
+            for bad in (stop_early, stop_early.replace('背景：', '背景：上一輪做完收場才算完成。', 1)):
                 self.assertIn('completion without 收場', validate(bad, fixed, resource))
             no_merge = sample.replace('做完「收場」才算', '做完「收場」裡准許的部分，列出留著什麼和原因，才算', 1)
             self.assertEqual(validate(no_merge, fixed, resource), [])
