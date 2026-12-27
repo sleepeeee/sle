@@ -37,7 +37,7 @@ FROM_SLE={
  'sle-council-reviewer':{}}
 RESEARCH={b for a,b in FROM_SLE['prompt-architect'].items() if not a.startswith('skills/prompt/')}      # 只裝一般提示詞那個技能時不載入
 MANUAL={'grill-me','handoff','teach','to-questionnaire','wait-what'}
-LINK=re.compile(r'\[([^\]\n]+)\]\(([^)\s]+)\)')
+LINK=re.compile(r'\[([^\]\n]+)\]\(([^)\s<]+)\)')      # 帶 <…> 的是寫法示範，不是真的連結
 PRIVATE_PATTERNS={
  'private Google Docs ID':r'docs\.google\.com/document/d/[A-Za-z0-9_-]{12,}',
  'absolute local path':r'(?i)\b[A-Z]:[\\/][\w.]',
@@ -60,9 +60,10 @@ def target(path,url,root):
  assert t.is_file(),f'missing packaged reference: {path} -> {url}'
  return t
 
-def from_sle(pkg,root):
+NOTE='整份都沒附連結的規則名、檔名和 `/sle:` 指令只在電腦上的 SLE 有，由接收者照做，這裡讀不到，也不說讀過。'
+def from_sle(pkg,root,mapping=None,note=NOTE,reword=()):
  """把 SLE 的正本複製進包，連結改指包內位置。"""
- table={(SLE/a).resolve():root/b for a,b in FROM_SLE[pkg].items()}
+ table={(SLE/a).resolve():root/b for a,b in (FROM_SLE[pkg] if mapping is None else mapping).items()}
  version=json.loads((SLE/'.claude-plugin/plugin.json').read_text(encoding='utf-8'))['version']
  for src,dst in table.items():
   s=src.read_text(encoding='utf-8')
@@ -76,9 +77,9 @@ def from_sle(pkg,root):
     return f'[{m.group(1)}]({Path(os.path.relpath(table[t],dst.parent)).as_posix()}{"#"+anchor if anchor else ""})'
    s=LINK.sub(sub,s).replace('${CLAUDE_PLUGIN_ROOT}/companions/tests/','scripts/')
    s=s.replace('PLM/Etch Pit 等','各專案／研究線的')      # 假說契約原件不能改字，分發時才換掉研究線名稱
+   for a,b in reword:s=s.replace(a,b)
    if dst.name=='SKILL.md':
-    note=f'> 由 SLE {version} 產生。整份都沒附連結的規則名、檔名和 `/sle:` 指令只在電腦上的 SLE 有，由接收者照做，這裡讀不到，也不說讀過。\n'
-    s=re.sub(r'(?m)^(# .+\n)',lambda m:m.group(1)+'\n'+note,s,count=1)
+    s=re.sub(r'(?m)^(# .+\n)',lambda m:f'{m.group(1)}\n> 由 SLE {version} 產生。{note}\n',s,count=1)
    elif src.name=='SKILL.md':s=front(s)[1]+'\n'
   write(dst,s)
 
@@ -149,23 +150,35 @@ def codex_manifest(root,manifest):
  legacy.update({'skills':'./skills','interface':manifest['extensions']['com.openai']['interface']})
  jsonwrite(root/'.codex-plugin/plugin.json',legacy)
 
-def build_web(config: Path) -> Path:
- """自己帳號用的網頁包，放在 <out>/<外掛版號>/prompt-architect。config：out＝輸出夾；files＝[{path, name, when}]；log＝設計成效紀錄（不進包）。"""
+def assemble_sle(root,paths,extensions):
+ """網頁版 SLE：全部技能與參考檔。paths＝skills/ 底下有進版控的檔；extensions＝線上那份 plugin.json 的介面欄位，原樣沿用。"""
+ from_sle('sle',root,{p:p for p in paths},'網頁可讀包內技能與參考資料。需要本機檔案、腳本、hooks 或派席時，明示缺口並交回本機，不能聲稱已執行。',
+          (('C:/sle_speace','SLE 規格庫'),('蝕刻坑','材料實驗')))
+ meta=json.loads((SLE/'.codex-plugin/plugin.json').read_text(encoding='utf-8'))
+ jsonwrite(root/'plugin.json',{**{k:meta[k] for k in ('name','version','description')},'$schema':'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json','extensions':extensions})
+ validate_text(root)
+
+def web_config(config: Path) -> tuple[dict,list[str]]:
+ """讀 web-pack.json，回（設定，要寫進技能的使用者段落）。"""
  cfg=json.loads(config.read_text(encoding='utf-8'));here=config.resolve().parent
  path=lambda s:here/Path(s).expanduser()                   # 相對路徑從設定檔所在的資料夾算
- out=path(cfg['out']).resolve()
+ cfg['out']=path(cfg['out']).resolve()
  for f in cfg['files']:f['path']=path(f['path'])
+ names=[f['name'] for f in cfg['files']]
+ assert all(re.fullmatch(r'[\w-]+\.md',n) for n in names) and len({n.casefold() for n in names})==len(names),f'私人檔名只能是不重複的 xxx.md：{names}'
+ policy=config.parent/'policy.json'
+ history=(json.loads(policy.read_text(encoding='utf-8')).get('history') if policy.exists() else None) or {}
+ return cfg,['','## 這位使用者','',*([f"- 設計歷史文件：{history['doc_url']}（寫入設定 `{history.get('write','ask')}`）"] if history.get('doc_url') else [])]
+
+def build_web(config: Path) -> Path:
+ """自己帳號用的網頁包，放在 <out>/<外掛版號>/prompt-architect。config：out＝輸出夾；files＝[{path, name, when}]；log＝設計成效紀錄（不進包）。"""
+ cfg,lines=web_config(config);out=cfg['out']
  version=json.loads((SRC/'prompt-architect/plugin.json').read_text(encoding='utf-8'))['version']
  assert re.fullmatch(r'\d+\.\d+\.\d+',version),f'版號格式不對：{version}'
  final=(out/version/'prompt-architect').resolve()          # 中間有資料夾連結時，看真正會寫到哪裡
  for p in (out,final):                                    # 暫存夾開在 out 裡，兩個位置都要看
   assert not p.is_relative_to(SLE) and not any((d/'.git/HEAD').is_file() or (d/'.git').is_file() for d in (p,*p.parents)),f'私人內容不能寫進公開倉庫或任何 git 專案：{p}'
- names=[f['name'] for f in cfg['files']]
- assert all(re.fullmatch(r'[\w-]+\.md',n) for n in names) and len({n.casefold() for n in names})==len(names),f'私人檔名只能是不重複的 xxx.md：{names}'
  if final.exists():raise SystemExit(f'這個版號已經產生過。SLE 的檔改了就升 source/prompt-architect/plugin.json 的版號。只改私人檔就先把這份移走。都沒改就直接用：{final}')
- policy=config.parent/'policy.json'
- history=(json.loads(policy.read_text(encoding='utf-8')).get('history') if policy.exists() else None) or {}
- lines=['','## 這位使用者','',*([f"- 設計歷史文件：{history['doc_url']}（寫入設定 `{history.get('write','ask')}`）"] if history.get('doc_url') else [])]
  out.mkdir(parents=True,exist_ok=True)
  with tempfile.TemporaryDirectory(prefix='.build-',dir=out) as tmp:      # 檢查過才改名過去；失敗時整夾清掉，不留半份也不留私人內容
   assemble_web(Path(tmp)/'prompt-architect',cfg['files'],lines)

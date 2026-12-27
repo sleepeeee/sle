@@ -10,7 +10,7 @@
 {"out": "倉庫外的資料夾", "log": "設計成效紀錄的路徑", "files": [{"path": "私人檔路徑", "name": "包內檔名.md", "when": "什麼時候要讀"}]}
 ```
 
-再跑 `python companions/build.py --web`。歷史文件網址取自 `~/.sle/policy.json`。產出只能放在倉庫外，更新自己的外掛用，不要公開分享。
+再跑 `python companions/build.py --web`。本庫維護者更新自己那份不用手動跑，見 [部署](../RELEASE.md#部署)。歷史文件網址取自 `~/.sle/policy.json`。產出只能放在倉庫外，更新自己的外掛用，不要公開分享。
 
 ## 與維護者私人原版的關係
 

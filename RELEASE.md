@@ -6,40 +6,30 @@
 
 發布後的驗收不是看版本號、是比檔案 hash——`md5sum C:/sle/skills/<改過的>/SKILL.md` 對上該宿主 cache 裡的同一支。
 
-## ChatGPT 網頁版 SLE 同步部署
+## 部署
 
-每次 SLE 升版都要更新維護者私人帳號的 `@SLE`，包含只改腳本或 hooks 的版本。只改根目錄說明文件沿用免升版例外。`release.py verify --level all` 只驗三個本機宿主，網頁版另驗。執行發布的宿主缺 Plugin Creator 或登入權限時，把已推送的 SHA 和待辦交給有權限的宿主，標明網頁待部署。`codex exec` 能讀回核對，但更新要人按同意，背景執行按不了，所以改用互動的 Codex。
+這張表是唯一的部署清單。推送後在 `C:/sle` 跑 `python deploy/deploy.py`，它把每一處更新到這一版，再逐檔讀回核對。
 
-1. **認清目標。** 用 Plugin Creator 查本人私人外掛，核對 `name=sle`、顯示名稱 SLE、範圍 USER 和上次保存的外掛 ID。讀回檔案和 current_release_id，對照上次發布的包。若有線上獨有修改，先保全並核對來源。不要覆蓋其他外掛、重建同名外掛或變更分享範圍。
-2. **從已推送的乾淨版本建包。** 取 `.codex-plugin/plugin.json` 的名稱、版本與描述，根目錄使用 Agent Plugins 1.0 的 `plugin.json`，保留線上介面欄位。取 `git ls-files skills` 的全部檔案，原路徑映射給 `companions/build.py` 的 `from_sle`，不改公開配套包清單。`build.py --web` 只產生提示詞架構師。網頁 SLE 要包含所有技能與參考檔，註明來源版號和本機執行限制，排除本機 hooks、私有設定和工作資料。將範例中的本機路徑與研究線名稱泛化，連結檢查區分 `backlog/<ID>.md` 和 `figures/<slug>/x.svg` 兩個語法示例與真實連結。用現有 `validate_text`、`zipdir` 驗證並建包，留在倉庫外的 `~/.sle/web-sle/<版號>/`。
-3. **更新原外掛。** 已同版同內容就直接驗收。否則用 `update_plugin` 帶上讀回的 expected_release_id。更新採覆蓋方式，另核對移除或改名的舊檔，只列出確認已退役的受管路徑。版本衝突或送達不明先回讀，不盲目重送。
-4. **驗收。** 重新讀取雲端版號與完整清單，逐檔比對技能和支援檔，核對網頁技能數。從外掛頁「在對話中試用」開新對話，確認選中 SLE，要求唯讀回答來源版號、本次相關技能及另一份包內參考檔的具體內容，逐項對照原文。禁用真實派席或專案寫入做冒煙測試。私人發布紀錄保留來源 SHA、ZIP 雜湊、外掛及 release ID、回讀結果和對話連結。分報已更新、已回讀、已實呼，任一缺證都不能宣稱四端驗收通過。
+| 名稱 | 給誰用 | 程式怎麼更新 |
+|---|---|---|
+| `claude` | 終端機版 Claude | `claude plugin update` |
+| `codex` | Codex | `codex plugin add` |
+| `agy` | agy | 在旁邊備好新版，核對過才對調，不合格就換回舊版 |
+| `claude-account` | Claude 桌面版、雲端對話 | 瀏覽器上傳，按「取代」。只核對帳號那份的檔案，不開新對話 |
+| `chatgpt-sle` | ChatGPT 網頁的 `@SLE` | 瀏覽器在原外掛「上傳新版本」，再開新對話，問它讀到的版號和一份參考檔的標題 |
+| `chatgpt-architect` | ChatGPT 網頁的提示詞架構師 | 同上，不開新對話。它自己沒升版就跳過 |
 
-## 三宿主部署方式不同
+- **一律更新原本那個。** 同名外掛要剛好一個、編號要和上次一樣，線上內容也要和上次讀回的一樣，少一項就在送出前停下。程式不新建也不刪除外掛。
+- **只看不改**：`--check`，約半分鐘，六處都看。`release.py verify` 只看前三處，它全過不代表網頁那三處是新的（2026-12-27 桌面版就這樣停在 0.10.8）。
+- **中斷或沒過就再跑一次。** 已經是這一版的會跳過。送出後讀不到新版的，10 分鐘內再跑只讀回，不送第二次。`--only <名稱>` 只做幾處。
+- **說「有人在網頁上改過」**：先把網頁上的修改收回本庫，再跑 `--adopt <名稱>` 把線上現況記成基準。沒看過差異不要跑 `--adopt`。
+- **提示詞架構師的私人附件**沿用線上那份，和本機不同只會提醒。使用者說要更新，才把架構師升一格並加 `--private`。
+- **網頁步驟停住**：分頁會留著，先看截圖。沒登入就請使用者登入。網站改了按鈕就修 `deploy/web_plugin.mjs`，修它不必升版，規則見 `AGENTS.md`「更新 SLE 怎麼做」開頭。
+- **不要拿正式外掛試畫面。** ChatGPT 選檔就等於發布，沒有確認視窗，也不能取消。
+- **沒有 ego-browser 的宿主**先跑 `--only claude codex agy`。最後一行會列出還沒看的，交接時照抄。
+- 已經開著的對話仍用舊內容，開新對話才換。
 
-- **Claude Code**：
-  - 本機 directory marketplace（`C:\sle`）：Claude 直接讀 `C:\sle` 的檔案，不讀快取（[官方說明](https://code.claude.com/docs/en/plugins/loading.md)，2026-12 的實際載入位置也是這裡）。主線的檔案一改，重開 session 或跑 `/reload-plugins` 就用新的，未提交的也算。已開的 session 也可能提早讀到新的技能內文，所以進行中的工作放獨立工作樹。
-  - 仍要跑 `claude plugin marketplace update sle` 再 `claude plugin update sle@sle`，讓安裝紀錄與快取跟上。`release.py verify` 比對的是快取，它通過不代表 Claude 讀的是那份。
-  - 從 GitHub 安裝的人讀自己電腦的快取副本。
-  - 桌面版對話另外會讀 claude.ai 帳號裡自己上傳的同名副本（My Uploads），而且優先於本機這份。2026-12-27 實測，本機已是 0.10.14，桌面版的代理載到的還是帳號裡的 0.10.8。每次升版都直接更新它，使用者 2026-12-27 說「以後也直接換」，不必再問。直接指 `C:/sle` 會被判成不是外掛，所以先做一份乾淨的：`O=~/.sle/claude-account/<版號>/sle; mkdir -p $O; git archive HEAD .claude-plugin/plugin.json LICENSE THIRD_PARTY.md agents companions docs hooks prompts scripts skills templates | tar -x -C $O`，刪掉 `$O/companions/exports/` 裡的 zip，`claude plugin validate $O` 過了再用 SavePlugin 指它的 Windows 路徑。帳號那份若有本機沒有的修改，先保全再換。工具自己可能會跳確認，讓使用者按。`claude plugin list` 和 `release.py verify` 都看不出這個差異。開新對話用 Skill 載入一個這次改過的技能，核對它回報的位置和內容才算數。
-- **Codex**：
-  - 首次從 GitHub 安裝：`codex plugin marketplace add sleepeeee/sle`，再跑 `codex plugin add sle@sle`。首次註冊非預設分支時，marketplace add 加 `--ref <分支>`。
-  - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。
-  - 本機 directory marketplace（`C:\sle`）：跑 `codex plugin add sle@sle` 建立新版本快取。
-  - 更新後用 `python scripts/release.py verify` 核對。`codex plugin list --json` 曾經卡住不動，結束它不影響安裝。
-- **AGY**：先在旁邊備好新版並核驗，通過才跟舊版對調。在 `C:/sle` 用 bash 跑：
-
-  ```bash
-  G=~/.gemini; S=$G/sle-stage-<新版號>; B=$G/sle-prev-<舊版號>      # 兩個都要是還不存在的名字
-  mkdir -p $S/.gemini/config/plugins
-  python scripts/stage_gemini_extension.py $S/.gemini/config/plugins/sle
-  python scripts/release.py verify --level all --host agy --home $S   # 沒過就停在這裡，舊版還在用
-  mv $G/config/plugins/sle $B && mv $S/.gemini/config/plugins/sle $G/config/plugins/sle
-  agy plugin list                                                     # 只能有一個 sle
-  python scripts/release.py verify --level all
-  ```
-
-  暫存只取已提交的 HEAD。對調後複驗失敗，就把失敗版移出、備份移回再複驗。中途停住、安裝位置是空的，先還原備份。備份不要放在 `plugins/` 裡面，複驗通過後連同 `$S` 送回收筒。
+本機那份 Claude 直接讀 `C:\sle` 的檔案，不讀快取（[官方說明](https://code.claude.com/docs/en/plugins/loading.md)）。主線的檔案一改就可能被其他對話讀到，未提交的也算，所以進行中的工作放獨立工作樹。別人從 GitHub 安裝和更新的指令在 [INSTALL](docs/INSTALL.md)。
 
 ## Codex 角色安裝
 
@@ -115,6 +105,7 @@ python hooks/test_kb_hooks.py
 python scripts/seats.py --self-check
 python companions/tests/check-goal-format.py skills/research-goal/SKILL.md
 python companions/tests/check-build.py
+python deploy/deploy.py --self-check
 ```
 
 每次推送，GitHub 會在 Linux 與 Windows 主機各跑一次上面這份清單（`.github/workflows/self-check.yml` 呼叫 `release.py checks --all --no-cache`）。結果是公開的，所以清單只放離線檢查。要登入、會送出內容或會花錢的驗收寫在下面，不要放進清單。
