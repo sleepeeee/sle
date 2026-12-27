@@ -21,7 +21,7 @@
   - 本機 directory marketplace（`C:\sle`）：Claude 直接讀 `C:\sle` 的檔案，不讀快取（[官方說明](https://code.claude.com/docs/en/plugins/loading.md)，2026-12 的實際載入位置也是這裡）。主線的檔案一改，重開 session 或跑 `/reload-plugins` 就用新的，未提交的也算。已開的 session 也可能提早讀到新的技能內文，所以進行中的工作放獨立工作樹。
   - 仍要跑 `claude plugin marketplace update sle` 再 `claude plugin update sle@sle`，讓安裝紀錄與快取跟上。`release.py verify` 比對的是快取，它通過不代表 Claude 讀的是那份。
   - 從 GitHub 安裝的人讀自己電腦的快取副本。
-  - 桌面版對話另外會讀 claude.ai 帳號裡自己上傳的同名副本（My Uploads），而且優先於本機這份。2026-12-27 實測，本機已是 0.10.14，桌面版的代理載到的還是帳號裡的 0.10.8。每次升版都要更新它：在桌面版對話用 SavePlugin 指 `C:/sle`，使用者按同意才會上傳。`claude plugin list` 和 `release.py verify` 都看不出這個差異。開新對話用 Skill 載入一個這次改過的技能，核對它回報的位置和內容才算數。
+  - 桌面版對話另外會讀 claude.ai 帳號裡自己上傳的同名副本（My Uploads），而且優先於本機這份。2026-12-27 實測，本機已是 0.10.14，桌面版的代理載到的還是帳號裡的 0.10.8。每次升版都直接更新它，使用者 2026-12-27 說「以後也直接換」，不必再問。直接指 `C:/sle` 會被判成不是外掛，所以先做一份乾淨的：`O=~/.sle/claude-account/<版號>/sle; mkdir -p $O; git archive HEAD .claude-plugin/plugin.json LICENSE THIRD_PARTY.md agents companions docs hooks prompts scripts skills templates | tar -x -C $O`，刪掉 `$O/companions/exports/` 裡的 zip，`claude plugin validate $O` 過了再用 SavePlugin 指它的 Windows 路徑。帳號那份若有本機沒有的修改，先保全再換。工具自己可能會跳確認，讓使用者按。`claude plugin list` 和 `release.py verify` 都看不出這個差異。開新對話用 Skill 載入一個這次改過的技能，核對它回報的位置和內容才算數。
 - **Codex**：
   - 首次從 GitHub 安裝：`codex plugin marketplace add sleepeeee/sle`，再跑 `codex plugin add sle@sle`。首次註冊非預設分支時，marketplace add 加 `--ref <分支>`。
   - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。
