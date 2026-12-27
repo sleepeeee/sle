@@ -8,7 +8,7 @@
 
 ## ChatGPT 網頁版 SLE 同步部署
 
-每次 SLE 升版都要更新維護者私人帳號的 `@SLE`，包含只改腳本或 hooks 的版本。只改根目錄說明文件沿用免升版例外。`release.py verify --level all` 只驗三個本機宿主，網頁版另驗。執行發布的宿主缺 Plugin Creator 或登入權限時，把已推送的 SHA 和待辦交給有權限的宿主，標明網頁待部署。
+每次 SLE 升版都要更新維護者私人帳號的 `@SLE`，包含只改腳本或 hooks 的版本。只改根目錄說明文件沿用免升版例外。`release.py verify --level all` 只驗三個本機宿主，網頁版另驗。執行發布的宿主缺 Plugin Creator 或登入權限時，把已推送的 SHA 和待辦交給有權限的宿主，標明網頁待部署。`codex exec` 能讀回核對，但更新要人按同意，背景執行按不了，所以改用互動的 Codex。
 
 1. **認清目標。** 用 Plugin Creator 查本人私人外掛，核對 `name=sle`、顯示名稱 SLE、範圍 USER 和上次保存的外掛 ID。讀回檔案和 current_release_id，對照上次發布的包。若有線上獨有修改，先保全並核對來源。不要覆蓋其他外掛、重建同名外掛或變更分享範圍。
 2. **從已推送的乾淨版本建包。** 取 `.codex-plugin/plugin.json` 的名稱、版本與描述，根目錄使用 Agent Plugins 1.0 的 `plugin.json`，保留線上介面欄位。取 `git ls-files skills` 的全部檔案，原路徑映射給 `companions/build.py` 的 `from_sle`，不改公開配套包清單。`build.py --web` 只產生提示詞架構師。網頁 SLE 要包含所有技能與參考檔，註明來源版號和本機執行限制，排除本機 hooks、私有設定和工作資料。將範例中的本機路徑與研究線名稱泛化，連結檢查區分 `backlog/<ID>.md` 和 `figures/<slug>/x.svg` 兩個語法示例與真實連結。用現有 `validate_text`、`zipdir` 驗證並建包，留在倉庫外的 `~/.sle/web-sle/<版號>/`。
@@ -21,6 +21,7 @@
   - 本機 directory marketplace（`C:\sle`）：Claude 直接讀 `C:\sle` 的檔案，不讀快取（[官方說明](https://code.claude.com/docs/en/plugins/loading.md)，2026-12 的實際載入位置也是這裡）。主線的檔案一改，重開 session 或跑 `/reload-plugins` 就用新的，未提交的也算。已開的 session 也可能提早讀到新的技能內文，所以進行中的工作放獨立工作樹。
   - 仍要跑 `claude plugin marketplace update sle` 再 `claude plugin update sle@sle`，讓安裝紀錄與快取跟上。`release.py verify` 比對的是快取，它通過不代表 Claude 讀的是那份。
   - 從 GitHub 安裝的人讀自己電腦的快取副本。
+  - 桌面版對話另外會讀 claude.ai 帳號裡自己上傳的同名副本（My Uploads），而且優先於本機這份。2026-12-27 實測，本機已是 0.10.14，桌面版的代理載到的還是帳號裡的 0.10.8。每次升版都要更新它：在桌面版對話用 SavePlugin 指 `C:/sle`，使用者按同意才會上傳。`claude plugin list` 和 `release.py verify` 都看不出這個差異。開新對話用 Skill 載入一個這次改過的技能，核對它回報的位置和內容才算數。
 - **Codex**：
   - 首次從 GitHub 安裝：`codex plugin marketplace add sleepeeee/sle`，再跑 `codex plugin add sle@sle`。首次註冊非預設分支時，marketplace add 加 `--ref <分支>`。
   - 已註冊 GitHub marketplace：先跑 `codex plugin marketplace upgrade sle` 刷新遠端 catalog，再跑 `codex plugin add sle@sle` 更新快取；upgrade 沿用已註冊的 ref。

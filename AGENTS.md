@@ -26,7 +26,7 @@ Claude、Codex、AGY 讀同一份。`CLAUDE.md` 只有一行指到這裡，要�
    - 派席照下一節。最後一輪釘好後，把那份內容原樣提交成一筆。審完還要修的另外提交第二筆，照 RELEASE.md「審後修補」。
    - 每次提交都帶 `SLE_RELEASE_DEFER=1`（寫在 `git commit` 前面），不然會因為還沒升版被擋。
 6. **整合進主線。** 在 `C:/sle` 跑 `python scripts/release.py land --source <完整 SHA> --review-pin <釘住檔>`，有審後修補再加 `--repair-of <受審完整 SHA>`。它會配版號、跑全套自檢、更新主線，放背景等通知。結束碼 3 是別人先進了主線：回工作樹 `git rebase main` 再跑一次，釘住檔照用，`--source` 和 `--repair-of` 換成新的 SHA。別人也改到同一個檔，或兩邊都重建過安裝包，原釘就作廢，照 RELEASE.md「審後修補」最後一段重釘。
-7. **推送，裝到三個平台。** 留痕要一起推：`git push origin main refs/notes/sle-land`。被拒就先查遠端多了誰的提交，不強推。接著照 RELEASE.md「三宿主部署方式不同」裝 Claude、Codex、AGY（這台電腦的 Claude 和 Codex 都是從 `C:\sle` 資料夾裝的，看「本機 directory marketplace」那條），最後 `python scripts/release.py verify --level all` 三個都過後繼續第 8 步。推送後 GitHub 會再跑一次自檢，在 `C:/sle` 用 `gh run list -L 1` 看到這次的提交是 success 才算完，紅了就查原因。
+7. **推送，裝到三個平台。** 留痕要一起推：`git push origin main refs/notes/sle-land`。被拒就先查遠端多了誰的提交，不強推。接著照 RELEASE.md「三宿主部署方式不同」裝 Claude、Codex、AGY（這台電腦的 Claude 和 Codex 都是從 `C:\sle` 資料夾裝的，看「本機 directory marketplace」那條。Claude 桌面版另讀帳號裡的副本，要一起更新），最後 `python scripts/release.py verify --level all` 三個都過後繼續第 8 步。推送後 GitHub 會再跑一次自檢，在 `C:/sle` 用 `gh run list -L 1` 看到這次的提交是 success 才算完，紅了就查原因。
 8. **同步部署 ChatGPT 網頁版 SLE。** 每次 SLE 升版都要照 [網頁版部署與驗收](RELEASE.md#chatgpt-網頁版-sle-同步部署) 更新同一個私人 `@SLE`，回讀並開新對話實呼。四端都驗過才算發布完成。若第 4 步另升過提示詞架構師的版號，還要照 [improve-design-method](skills/research-goal/references/improve-design-method.md) 第 5 步。
 9. **收尾。** `C:/sle_speace` 的規格條文、`.rsx/notes/log.md` 和 `status.md` 跟上這一版，寫明哪裡沒驗證。改的是設計提示詞的方法，另記設計成效紀錄。然後收掉自己的工作樹、分支和 AGY 備份。回報時把「已推送」「已安裝」「實際用過」分開講。
 
