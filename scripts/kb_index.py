@@ -204,7 +204,9 @@ def _expand(root: Path, sources) -> list[tuple[str, str, Path]]:
                     seen.add((cat, p))
                     out.append((cat, si, kind, p))
     ignored = _git_ignored(root, [p for *_r, p in out])
-    return [t for t in out if t[3] not in ignored] if ignored else out
+    out = [t for t in out if t[3] not in ignored]
+    _prefetch_dirs(root, [p for *_r, p in out if p.is_dir()])
+    return out
 
 
 class IgnoreUnverified(Exception):
@@ -657,7 +659,6 @@ def _ensure(root: Path, force: bool) -> str:
         return "unsafe"  # notes／run 被換成連到專案外的連結：不讀不寫
     sources = _sources(root)
     expanded = _expand(root, sources)
-    _prefetch_dirs(root, [p for _c, _s, _k, p in expanded if p.is_dir()])
     src_stats = {p: _stat_key(p, root) for _c, _s, _k, p in expanded}
     sig = _signature(root, expanded, src_stats)
     cache_p = run / "cache.json"
@@ -678,7 +679,6 @@ def _ensure(root: Path, force: bool) -> str:
         _real.cache_clear()
         _DIR_DOCS.clear()
         expanded = _expand(root, sources)
-        _prefetch_dirs(root, [p for _c, _s, _k, p in expanded if p.is_dir()])
         src_stats = {p: _stat_key(p, root) for _c, _s, _k, p in expanded}
         old = cache.get("files", {}) if not force and cache.get("format") == KB_FORMAT else {}
         files, entries = {}, {}
@@ -1232,6 +1232,19 @@ def _self_check() -> int:
             ensure(r, force=True)
             a = (r / OUT["assets"]).read_text(encoding="utf-8")
             t("資料夾子檔被 gitignore 排除就不取標題", "私有子檔標題" not in a and "公開子檔標題" in a)
+            # 資料夾再多也一次問完：每個資料夾各開一次 git，大專案光檢查就要多好幾秒
+            for i in range(3):
+                (r / "reports" / f"pack{i}").mkdir()
+                (r / "reports" / f"pack{i}" / "a.md").write_text(f"# 第 {i} 包\n", encoding="utf-8")
+            real_run, asked = subprocess.run, []
+            subprocess.run = lambda cmd, *a, **k: (asked.append(cmd) if "check-ignore" in cmd else None, real_run(cmd, *a, **k))[1]
+            try:
+                stale = check(r)
+            finally:
+                subprocess.run = real_run
+            t("檢查目錄時，不管幾個資料夾都只問兩次 gitignore", len(asked) == 2 and OUT["assets"].name in stale)
+            ensure(r)
+            t("重建之後檢查就沒有過時的", check(r) == [])
             # 快取只活在一次呼叫：上一次 query 解析過的路徑，換掉後下一次 query 要重新解析
             q1 = query(r, "蝕刻坑壁角定義")
             _real(r / OUT["index"])
