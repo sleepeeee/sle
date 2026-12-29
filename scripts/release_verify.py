@@ -202,7 +202,12 @@ def hook_config(host: str, read) -> dict:
     服務型檢查（mcp_tool）沒有 command，補上那個服務的啟動指令，後面的核對就能一視同仁。"""
     manifest = json.loads(read(f".{host}-plugin/plugin.json")) if host != "agy" else {"hooks": "hooks.json"}
     listed = [manifest["hooks"]] if isinstance(manifest["hooks"], str) else manifest["hooks"]  # 少列一份，該有的 matcher 就會缺
-    cfgs = [json.loads(read(f.removeprefix("./"))) for f in listed]
+    cfgs = []
+    for f in listed:
+        try:
+            cfgs.append(json.loads(read(f.removeprefix("./"))))
+        except ValueError as e:
+            raise ValueError(f"{f}：{e}") from e
     if not all(isinstance(c, dict) for c in cfgs):
         raise ValueError("hook 設定必須是物件")
     if host == "agy":

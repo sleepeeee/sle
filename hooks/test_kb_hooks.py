@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory() as td:
                 {"agent_type":"executor","agent_id":"a","threadSource":None},
                 {"common":{"agentType":"verifier"}}, {"thread_source":"user","common":{"agentRole":"verifier"}}):
         t("無效或審查角色不投遞 " + str(bad), not H.handle(start | bad) and not H.handle(create | bad))
-    from unittest.mock import patch as mock
+    from unittest.mock import Mock, patch as mock
     with mock.object(H.K, "_lock_keys", side_effect=AssertionError), mock.object(H.K, "ensure", side_effect=AssertionError), \
          mock.object(H, "_sweep", side_effect=AssertionError), mock.object(H, "_has_entry", side_effect=AssertionError):
         hint = ctx(H.handle(start))
@@ -356,6 +356,9 @@ with tempfile.TemporaryDirectory() as td:
         got = S.answer("tools/call", {"arguments": args, "_meta": {"threadId": thread}})
         return got["content"][0]["text"], got["isError"]
 
+    def flagged(word: str, got: tuple[str, bool]) -> bool:
+        return word in got[0] and got[1] is True
+
     def later(args: dict, thread: str = "sub") -> tuple[str, bool]:
         """搜尋當下一定馬上回空白，等背景那支處理完，回下一次呼叫拿到的。"""
         first = says(args, thread)
@@ -363,7 +366,7 @@ with tempfile.TemporaryDirectory() as td:
         return says(call("git status"), thread) if first == ("", False) else first
     limit = S.jobs.maxsize
     with mock.object(S, "jobs", queue.Queue(1)):
-        t("常駐服務：排隊滿了就說沒查，不無限堆積", limit == 8 and says(call(find)) == ("", False) and "在排隊" in says(call(find))[0])
+        t("常駐服務：排隊滿了就說沒查，不無限堆積", limit == 8 and says(call(find)) == ("", False) and flagged("在排隊", says(call(find))))
     asked = []
     with mock.object(S, "look_up", side_effect=lambda event: asked.append(event) or ""):
         threading.Thread(target=S.work, daemon=True).start()
@@ -378,9 +381,11 @@ with tempfile.TemporaryDirectory() as td:
             t("常駐服務：巢狀審查不查", later(call(find)) == ("", False) and not asked)
         later(call(find))
         t("常駐服務：工作代理搜尋才查，身分照樣帶到", [(e["agent_id"], e["agent_type"], e["session_id"]) for e in asked] == [("sub", "executor", "main")])
-        t("常駐服務：沒給對話編號就標成失敗", "對話編號" in says(call(find), "")[0])
-        t("常駐服務：子代理沒有對話紀錄檔就標成失敗", "對話紀錄檔" in later(call(find, transcript_path=None))[0])
-        for name, source, kind in (("種類不對", "cli", "other"), ("子代理少了型別那層", {"subagent": {}}, "session_meta"), ("沒看過的來源", {"new": {}}, "session_meta")):
+        t("常駐服務：沒給對話編號就標成失敗", flagged("對話編號", says(call(find), "")))
+        t("常駐服務：子代理沒有對話紀錄檔就標成失敗", flagged("對話紀錄檔", later(call(find, transcript_path=None))))
+        for name, source, kind in (("種類不對", "cli", "other"), ("子代理少了型別那層", {"subagent": {}}, "session_meta"), ("沒看過的來源", {"new": {}}, "session_meta"),
+                                   ("沒看過的來源字", "new", "session_meta"), ("沒看過的子代理字", {"subagent": "new"}, "session_meta"),
+                                   ("型別不是字", {"subagent": {"thread_spawn": {"agent_role": []}}}, "session_meta")):
             odd = call(find, transcript_path=record("odd", source, kind))
             asked.clear()
             text, failed = later(odd)
@@ -409,18 +414,35 @@ with tempfile.TemporaryDirectory() as td:
         fake[name] = td / name
         fake[name].mkdir()
         (fake[name] / "kb_hooks.py").write_text("import os, pathlib, subprocess, sys, time\n" + body + "\n", encoding="utf-8")
-    with mock.object(S, "HERE", str(fake["程式出錯"])):
+    with mock.object(S, "HERE", str(fake["程式出錯"])), mock.dict(os.environ, {"PYTHONIOENCODING": "cp950"}):
         for _ in range(2):
             S.jobs.put((call(find), logs["executor"], "sub"))
         S.jobs.join()
         text, failed = says(call("git status"))
         t("常駐服務：查詢程式連錯兩次，下一次呼叫標成失敗，兩次都說", failed and text.count("程式自己壞了") == 2)
     with mock.multiple(S, HERE=str(fake["查太久"]), LIMIT=3):
-        t("常駐服務：查太久就連它開的程式一起關掉，下一次呼叫標成失敗", "TimeoutExpired" in later(call(find))[0] and gone(fake["查太久"]))
+        t("常駐服務：查太久就連它開的程式一起關掉，下一次呼叫標成失敗", flagged("TimeoutExpired", later(call(find))) and gone(fake["查太久"]) and S.running is None)
+    (fake["查太久"] / "pids").unlink()
+    with mock.multiple(S, HERE=str(fake["查太久"]), closing=True):
+        t("常駐服務：收工之後，排隊的不再開始查", S.look_up(call(find)) == "" and not (fake["查太久"] / "pids").exists())
+    cut = Mock(**{"buffer.write.side_effect": BrokenPipeError})
+    with mock.multiple(S, running=Mock(), closing=False), mock.object(os, "chdir"), mock.object(S.threading, "Thread"), \
+            mock.object(sys, "stdin", Mock(buffer=[b'{"id": 1, "method": "ping"}'])), mock.object(sys, "stdout", cut):
+        try:
+            S.main()
+        except BrokenPipeError:
+            pass
+        ended = S.running.terminate_tree.called and S.closing
+    t("常駐服務：Codex 那頭先斷了，正在查的照樣關掉", ended)
     # kb_hooks 的 --strict：沒查成要拋錯。平常照舊靜默
     work = {**call(find), "agent_id": "strict", "agent_type": "executor"}
-    states = []
-    with mock.object(H.K, "ensure", side_effect=lambda root, force=False: states.pop(0)), mock.object(H.time, "sleep"):
+    states, waits = [], []
+
+    def waited(_s) -> None:
+        waits.append(1)
+        if len(waits) == 3:
+            H.K._release(building)
+    with mock.object(H.K, "ensure", side_effect=lambda root, force=False: states.pop(0)), mock.object(H.time, "sleep", side_effect=waited):
         def handled(strict: bool, *order: str) -> str:
             states[:] = order
             with mock.object(H, "STRICT", strict):
@@ -428,7 +450,12 @@ with tempfile.TemporaryDirectory() as td:
                     return H.handle(work)
                 except Exception as e:  # noqa: BLE001
                     return f"拋錯 {e}"
-        t("kb_hooks：別人正在建目錄時，平常靜默，--strict 等它建好再查", handled(False, "busy") == "" and "F-001" in handled(True, "busy", "busy", "fresh"))
+        building = H.K._acquire(r / H.K.RUN / "build.lock")
+        with mock.object(H, "BUILD_WAIT_S", -1):
+            t("kb_hooks：別人建目錄建太久，--strict 拋錯，不一直等", handled(True, "busy").startswith("拋錯") and not waits)
+        t("kb_hooks：等的時間比服務的上限短，說得出原因", H.BUILD_WAIT_S < S.LIMIT)
+        t("kb_hooks：別人正在建目錄時，平常靜默，--strict 等鎖放了才再查，中間不重掃",
+          handled(False, "busy") == "" and "F-001" in handled(True, "busy", "fresh") and len(waits) == 3)
         t("kb_hooks：gitignore 無法核實時，平常靜默，--strict 拋錯", handled(False, "unverified") == "" and handled(True, "unverified").startswith("拋錯"))
         with mock.object(H, "_pick", side_effect=H.K.IgnoreUnverified("x")):
             t("kb_hooks：查到一半無法核實時，平常靜默，--strict 拋錯", handled(False, "fresh") == "" and handled(True, "fresh").startswith("拋錯"))
@@ -438,7 +465,7 @@ with tempfile.TemporaryDirectory() as td:
       broke[0].returncode == 0 and not broke[0].stderr and broke[1].returncode != 0 and b"ZeroDivisionError" in broke[1].stderr)
     # 照設定檔寫的啟動方式真的跑：Claude 那條的輸出就是標準答案，Codex 的服務要一樣
     direct = subprocess.run([shutil.which(claude_hook["command"]), *(a.replace("${CLAUDE_PLUGIN_ROOT}", str(HERE.parent)) for a in claude_hook["args"])],
-                            input=json.dumps({**call(find), "agent_id": "direct", "agent_type": "executor"}).encode(), capture_output=True).stdout
+                            input=json.dumps({**call(find), "agent_id": "direct", "agent_type": "executor"}).encode(), capture_output=True, cwd=td).stdout
     server = subprocess.Popen([shutil.which(spec["command"]), *spec["args"]], cwd=HERE.parent / spec["cwd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def ask(method: str, thread: str = "", **params) -> dict:
@@ -467,7 +494,6 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         server.stdin.close()
         t("常駐服務：對話結束就關", server.wait(10) == 0)
-    (fake["查太久"] / "pids").unlink()
     server = subprocess.Popen([sys.executable, "-S", "-c", f"import sys; sys.path.insert(0, {str(HERE)!r}); import codex_search_service as S; S.HERE = {str(fake['查太久'])!r}; S.main()"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:

@@ -424,20 +424,21 @@ def codex_git(version: str) -> Path:
     return host_roots(version, HOME, HOME)["codex"] / ".git"
 
 
-def drop_git(git: Path) -> None:
-    """只拿安裝處自己的 .git。安裝處要是連到別處的捷徑（例如連回來源庫），那是別人的版本紀錄，不能動。"""
-    if git.exists() and git.resolve() != HOME.resolve() / git.relative_to(HOME):
-        raise Stop(f"Codex 的安裝處連到別的地方，不動那裡的 .git：{git} 其實在 {git.resolve()}")
-    recycle(git)
+def own_copy(git: Path) -> None:
+    """安裝處要是連到別處的捷徑（例如連回來源庫），重裝會寫進那裡，拿掉的 .git 也是別人的版本紀錄，都不能動。"""
+    if git.resolve() != HOME.resolve() / git.relative_to(HOME):
+        raise Stop(f"Codex 的安裝處連到別的地方，不動那裡：{git.parent} 其實在 {git.parent.resolve()}")
 
 
 def local(host: str, check: bool, version: str) -> str:
-    bad = verify(host)
     git = codex_git(version) if host == "codex" else None
+    if git:
+        own_copy(git)
+    bad = verify(host)
     if git and git.exists() and not bad:
         if check:
             raise Stop(f"Codex 那份還帶著 .git，每次檢查都要多讀一遍：{git}")
-        drop_git(git)
+        recycle(git)
         if bad := verify(host):
             raise Stop(f"拿掉 .git 之後核對沒過：{bad}")
         return f"已經是 {version}，拿掉了 .git。{TRUST}"
@@ -450,7 +451,8 @@ def local(host: str, check: bool, version: str) -> str:
         run("claude", "plugin", "update", "sle@sle")
     elif host == "codex":
         run("codex", "plugin", "add", "sle@sle")
-        drop_git(git)
+        own_copy(git)
+        recycle(git)
     else:
         swap_agy(version)  # 裡面已經核對過
         return f"更新到 {version}"
@@ -889,16 +891,23 @@ for line in sys.stdin:
             source = Path(tmp) / "source"
             (source / ".git").mkdir(parents=True)
             copy.rename(Path(tmp) / "old")
-            if os.name == "nt":
-                import _winapi
-                _winapi.CreateJunction(str(source), str(copy))
-            else:
-                copy.symlink_to(source)
-            done = len(ran)
-            for name, first in (("已經是這一版", ""), ("剛裝好", "還沒裝")):
+
+            def link(*cmd) -> str:
+                ran.append(cmd[0])
+                if not copy.exists():
+                    if os.name == "nt":
+                        import _winapi
+                        _winapi.CreateJunction(str(source), str(copy))
+                    else:
+                        copy.symlink_to(source)
+                return ""
+            g.update(verify=lambda host: "還沒裝", run=link)
+            ran.clear()
+            t("Codex：裝出來的是連回來源庫的捷徑，不動來源庫的 .git", "連到別的地方" in look(False) and ran == ["codex"] and (source / ".git").exists())
+            for name, first in (("內容相符", ""), ("內容不符", "還沒裝")):
                 g["verify"] = lambda host: first
-                g["run"] = lambda *cmd: ran.append(cmd[0]) if cmd[0] != "codex" else ""
-                t(f"Codex：安裝處連回來源庫，{name}也不動來源庫的 .git", "連到別的地方" in look(False) and (source / ".git").exists() and len(ran) == done)
+                t(f"Codex：安裝處早就是捷徑，{name}，看和裝都先停，不重裝也不動 .git",
+                  all("連到別的地方" in look(check) for check in (True, False)) and ran == ["codex"] and (source / ".git").exists())
         finally:
             g.update(zip(("HOME", "run", "verify"), was))
 

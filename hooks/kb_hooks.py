@@ -42,6 +42,7 @@ NOTE = "[SLE 知識目錄] 相關線索不是證據，引用前請讀原件。"
 SEDIMENT = "[SLE 知識沉澱] 讓接手者能從現況找到成果。可複用的發現、負結果或方法連回原卡及證據，沒有值得記的就略過。"
 SEDIMENT_DECISION = "[SLE 知識沉澱] 影響後續工作的定案，請在 `.rsx/user-decisions/` 保留使用者原話。"
 STRICT = "--strict" in sys.argv[1:]  # codex_search_service.py 代跑時帶：沒查成要拋錯，不能和「沒命中」一樣靜默
+BUILD_WAIT_S = 25  # --strict 時等別人建目錄最多幾秒，要比 codex_search_service.py 的 LIMIT 短，才說得出原因
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
 LOCK_WAIT_S = 2.0  # 等狀態鎖的上限；自檢調小，免得故意占鎖的情境白等
 # 普通工作子代理名單（Q12，正本 kb_index.WORK_AGENTS）：只放實作與查找；verifier、general-purpose（審查補位席）與
@@ -454,9 +455,15 @@ def _handle(p: dict, scope: contextlib.ExitStack) -> str:
     # 大專案檢查目錄一次要好幾秒：沒有要查、也不會提醒的工具事件（多數指令）不檢查。
     # busy＝別人正在重建、或 gitignore 無法核實：這次只更新狀態，不檢索、不輸出。要在拿狀態鎖之前算完，免得佔著鎖。
     state = K.ensure(root) if ev in ("prompt", "session_start") or tool_queries or made else ""
-    while STRICT and state == "busy":  # 沒有人在等，等別人建好再查。最久多久由代跑的那支管
+    end = time.monotonic() + BUILD_WAIT_S
+    while STRICT and state == "busy":  # 沒有人在等這支，等別人建好再查。只問鎖放了沒，不然每問一次都把整個專案重掃一遍
+        if time.monotonic() > end:
+            raise RuntimeError("別人建目錄建太久，沒有查")
         time.sleep(0.5)
-        state = K.ensure(root)
+        held = K._acquire(root / K.RUN / "build.lock")
+        if held is not None:
+            K._release(held)
+            state = K.ensure(root)
     if STRICT and state == "unverified":
         raise RuntimeError("gitignore 無法核實，不檢索")
     busy = state in ("busy", "unverified")

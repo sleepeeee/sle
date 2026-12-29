@@ -29,30 +29,40 @@ import kb_hooks as H  # noqa: E402
 NAME = "sle_search_hint"  # 同 .codex-plugin/plugin.json 與 codex-search-hooks.json，自檢會核對
 TOOL = {"name": "after_command", "description": "SLE 搜尋後的目錄提示，只給 hook 呼叫", "inputSchema": {"type": "object"},
         "_meta": {"ui": {"visibility": ["app"]}}}
+# 不是工作代理的對話種類，照 Codex 原始碼的 SessionSource、SubAgentSource 全列。沒列到的一律當沒看過
+NOT_WORKERS = {"cli", "vscode", "exec", "mcp", "unknown", "custom", "internal",
+               "subagent review", "subagent compact", "subagent memory_consolidation", "subagent other"}
 LIMIT = 30  # 秒。查一次最久跑多久，同 Claude 那條檢查的上限
 jobs: queue.Queue = queue.Queue(maxsize=8)  # 排隊的搜尋。滿了就說沒查，不無限堆積
 ready: dict[str, list[str]] = {}  # 對話編號 → 算好還沒交回的提示
 broken: dict[str, list[str]] = {}  # 對話編號 → 沒查成的原因，還沒說出去的
 roles: dict[str, str | None] = {}  # 對話紀錄檔 → 代理型別
 lock = threading.Lock()
+gate = threading.Lock()  # 「開始查」和「收工」不能同時發生，不然剛開的那支沒有人關。回話那條線平常不碰它
 running = None  # 正在查的那一支
+closing = False  # 對話結束了，排隊的不再開始查
+
+
+def _tag(x) -> tuple:
+    """Codex 寫種類的方式：沒有附資料時是一個字，有附資料時是只有一個鍵的物件。"""
+    return (x, None) if isinstance(x, str) else next(iter(x.items())) if isinstance(x, dict) and len(x) == 1 else (None, None)
 
 
 def role_of(transcript: str) -> str | None:
     """子代理的型別，寫在它自己的對話紀錄第一行。主對話和 Codex 內建的審查、壓縮回 None，規則同 Codex 給一般 hook 的 agent_type。
 
-    沒看過的寫法一律拋錯，也不記住：當成主對話的話，提示會整批消失又沒人知道。種類見 Codex 原始碼的 SessionSource。"""
+    沒看過的寫法一律拋錯，也不記住：當成主對話的話，提示會整批消失又沒人知道。"""
     if transcript not in roles:
         with open(transcript, encoding="utf-8") as f:
             first = json.loads(f.readline())
-        source = first["payload"]["source"] if first["type"] == "session_meta" else {}
-        kind = source.get("subagent") if isinstance(source, dict) else None
-        if isinstance(kind, dict) and "thread_spawn" in kind:
-            roles[transcript] = kind["thread_spawn"]["agent_role"] or "default"
-        elif isinstance(source, str) or isinstance(kind, str) or "other" in (kind or {}) or {"custom", "internal"} & set(source):
-            roles[transcript] = None
-        else:
+        name, inner = _tag(first["payload"]["source"]) if first["type"] == "session_meta" else (None, None)
+        if name == "subagent":
+            name, inner = _tag(inner)
+            name = f"subagent {name}"
+        role = inner["agent_role"] if name == "subagent thread_spawn" else ""
+        if name not in NOT_WORKERS | {"subagent thread_spawn"} or not isinstance(role, (str, type(None))):
             raise ValueError(f"對話紀錄檔第一行的寫法沒看過：{str(first)[:80]}")
+        roles[transcript] = None if name in NOT_WORKERS else role or "default"
     return roles[transcript]
 
 
@@ -72,15 +82,21 @@ def asker(event: dict, transcript: str | None, thread: str) -> dict | None:
 
 def look_up(asked: dict) -> str:
     global running
-    from council_arms import _ClaudeProcessLease as Lease  # 連它開的 git 一起管，這支服務死了也會跟著關。用到才載入
-    running = Lease.start([sys.executable, os.path.join(HERE, "kb_hooks.py"), "--strict"], Path(asked["cwd"]), dict(os.environ),
-                          getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # 現成的整組關閉：連它開的 git 一起管。用到才載入，scripts/ 由 asker 裡的 H._load_kb() 加進搜尋路徑
+    from council_arms import _ClaudeProcessLease as Lease
+    with gate:
+        if closing:
+            return ""
+        running = mine = Lease.start([sys.executable, os.path.join(HERE, "kb_hooks.py"), "--strict"], Path(asked["cwd"]),
+                                     {**os.environ, "PYTHONIOENCODING": "utf-8"}, getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        out, err = running.proc.communicate(json.dumps(asked), timeout=LIMIT)
-        if running.proc.returncode:
-            raise RuntimeError(err.strip().rpartition("\n")[2] or f"結束碼 {running.proc.returncode}")
+        out, err = mine.proc.communicate(json.dumps(asked), timeout=LIMIT)
+        if mine.proc.returncode:
+            raise RuntimeError(err.strip().rpartition("\n")[2] or f"結束碼 {mine.proc.returncode}")
     finally:
-        running.terminate_tree()
+        with gate:
+            running = None
+            mine.terminate_tree()
     return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
 
 
@@ -133,8 +149,20 @@ def answer(method: str, params: dict) -> dict | None:
 
 
 def main() -> int:
+    global closing
     os.chdir(os.path.abspath(os.sep))  # 啟動時站在外掛資料夾裡，不離開的話 Windows 更新外掛時刪不掉它
     threading.Thread(target=work, daemon=True).start()
+    try:
+        serve()
+    finally:  # 對話結束，或 Codex 那頭先斷了：沒有人會收，不留在背景跑
+        with gate:
+            closing = True
+            if running:
+                running.terminate_tree()
+    return 0
+
+
+def serve() -> None:
     for line in sys.stdin.buffer:  # 服務死了 Codex 不會重開，一行壞資料不值得賠掉整個對話
         try:
             message = json.loads(line)
@@ -150,9 +178,6 @@ def main() -> int:
             reply = {"error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
         sys.stdout.buffer.write(json.dumps({"jsonrpc": "2.0", "id": ident, **reply}).encode() + b"\n")
         sys.stdout.buffer.flush()
-    if running:  # 對話結束了，沒有人會收，不留在背景跑
-        running.terminate_tree()
-    return 0
 
 
 if __name__ == "__main__":
