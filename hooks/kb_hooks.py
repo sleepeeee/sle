@@ -41,6 +41,7 @@ def __getattr__(name: str):  # 外部（自檢）取 K／WORK_AGENTS 時才載�
 NOTE = "[SLE 知識目錄] 相關線索不是證據，引用前請讀原件。"
 SEDIMENT = "[SLE 知識沉澱] 讓接手者能從現況找到成果。可複用的發現、負結果或方法連回原卡及證據，沒有值得記的就略過。"
 SEDIMENT_DECISION = "[SLE 知識沉澱] 影響後續工作的定案，請在 `.rsx/user-decisions/` 保留使用者原話。"
+STRICT = "--strict" in sys.argv[1:]  # codex_search_service.py 代跑時帶：沒查成要拋錯，不能和「沒命中」一樣靜默
 MAX_ROWS = 5  # 每次注入的總列數上限（跨三份目錄）
 LOCK_WAIT_S = 2.0  # 等狀態鎖的上限；自檢調小，免得故意占鎖的情境白等
 # 普通工作子代理名單（Q12，正本 kb_index.WORK_AGENTS）：只放實作與查找；verifier、general-purpose（審查補位席）與
@@ -452,7 +453,13 @@ def _handle(p: dict, scope: contextlib.ExitStack) -> str:
     made = main_agent and any(_is_output(root, r) for r in rels)  # 主代理剛寫出成果檔，可能要提醒沉澱
     # 大專案檢查目錄一次要好幾秒：沒有要查、也不會提醒的工具事件（多數指令）不檢查。
     # busy＝別人正在重建、或 gitignore 無法核實：這次只更新狀態，不檢索、不輸出。要在拿狀態鎖之前算完，免得佔著鎖。
-    busy = (ev in ("prompt", "session_start") or bool(tool_queries) or made) and K.ensure(root) in ("busy", "unverified")
+    state = K.ensure(root) if ev in ("prompt", "session_start") or tool_queries or made else ""
+    while STRICT and state == "busy":  # 沒有人在等，等別人建好再查。最久多久由代跑的那支管
+        time.sleep(0.5)
+        state = K.ensure(root)
+    if STRICT and state == "unverified":
+        raise RuntimeError("gitignore 無法核實，不檢索")
+    busy = state in ("busy", "unverified")
     prompt = str(p.get("prompt") or p.get("lastUserInput") or "") if ev in ("prompt", "session_start") else ""
     if _NOTIFY_RE.match(prompt):
         return ""
@@ -525,6 +532,8 @@ def _handle(p: dict, scope: contextlib.ExitStack) -> str:
                 elif sp.is_file() and not sp.is_symlink() and sp.stat().st_nlink == 1:
                     os.utime(sp)  # 七日清理看最後使用時間
         except K.IgnoreUnverified:
+            if STRICT:
+                raise
             return ""  # 檢索中 gitignore 無法核實：整次不輸出
     finally:
         if held is not None:
@@ -563,7 +572,8 @@ def main() -> int:
         if out:
             sys.stdout.buffer.write(out.encode("utf-8"))  # 不經主控台編碼：cp950 會把中文輸出炸掉
     except Exception:  # 鉤子壞掉只回到沒有鉤子的現狀：stdout、stderr 都不輸出（有些宿主會把 stderr 顯示給使用者）
-        pass
+        if STRICT:
+            raise
     return 0
 
 

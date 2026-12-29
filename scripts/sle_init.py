@@ -47,7 +47,7 @@ def _experiments_dir(root: Path) -> str:
 
 def _sle_version() -> str:
     """從 Claude 宿主 manifest 讀真實版本，避免 generator 版本與 plugin 漂移。
-    sle 另有三份宿主 manifest（Codex/Gemini/Antigravity），version 依約定與此份同步；
+    sle 另有兩份宿主 manifest（Codex/Antigravity），version 依約定與此份同步；
     此函式只取 Claude 那份當代表值。"""
     pj = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
     try:

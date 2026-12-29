@@ -20,8 +20,10 @@
 | `chatgpt-architect` | ChatGPT 網頁的提示詞架構師 | 同上，不開新對話。它自己沒升版就跳過 |
 
 - **一律更新原本那個。** 同名外掛要剛好一個、編號要和上次一樣，線上內容也要和上次讀回的一樣，少一項就在送出前停下。程式不新建也不刪除外掛。
-- **只看不改**：`--check`，約半分鐘，六處都看。`release.py verify` 只看前三處，它全過不代表網頁那三處是新的（2026-12-27 桌面版就這樣停在 0.10.8）。
+- **只看不改**：`--check`，約半分鐘，六處都看。`release.py verify` 只看前三處，它全過不代表網頁那三處是新的（2026-12-27 桌面版就這樣停在 0.10.8），也不看 Codex 那份有沒有 `.git`。
 - **Codex 裡有兩份同名 SLE，兩份都留著**（使用者 2026-12-28 決定）。一份從 `C:\sle` 裝，就是上表的 `codex`。另一份是 ChatGPT 網頁外掛的副本，單獨用網頁時只有這份。它不一定會自己跟上，所以程式更新網頁那兩個之後會叫 Codex 抓新的，再逐檔核對，`--check` 也會看。
+- **Codex 每次更新後，使用者要先完全關掉再重開 Codex，再到「設定 → Hooks」（終端機版輸入 `/hooks`）重新信任 SLE 的每一條檢查**，沒按之前一條都不跑。開著的桌面程式會記住舊的外掛資料夾和設定。這一步只能使用者自己按。
+- **Codex 從 `C:\sle` 裝的那份不留 `.git`。** Codex 安裝時整個資料夾照抄，之後每跑一次檢查都把它全部讀一遍核對指紋。部署程式裝好就把 `.git` 移到回收筒，`--check` 也會看。拿掉會改變指紋，所以要在使用者按信任之前做完。
 - **中斷或沒過就再跑一次。** 已經是這一版的會跳過。送出後讀不到新版的，10 分鐘內再跑只讀回，不送第二次。`--only <名稱>` 只做幾處。
 - **說「有人在網頁上改過」**：先把網頁上的修改收回本庫，再跑 `--adopt <名稱>` 把線上現況記成基準。沒看過差異不要跑 `--adopt`。
 - **提示詞架構師的私人附件**沿用線上那份，和本機不同只會提醒。使用者說要更新，才把架構師升一格並加 `--private`。
@@ -44,7 +46,7 @@ python scripts/gen_codex_agents.py --dest <明確目錄>   # 產出 sle-<role>.t
 
 ## hook schema 分流
 
-Claude/Codex 使用 `hooks/claude-codex-hooks.json`，AGY 使用根 `hooks.json`（部署時由 `scripts/stage_gemini_extension.py` staging 複製）；不要直接改 plugin cache 或把不同宿主 schema 混用。staging 的細部步驟見 `hooks/README.md`。
+三個宿主各讀哪幾個設定檔、AGY 的 staging 怎麼做，都見 `hooks/README.md`；不要手動改 plugin cache（部署程式拿掉 Codex 那份的 `.git` 是唯一例外）或把不同宿主 schema 混用。
 
 ## 並行工作與整合發布（release.py land／verify／status）
 

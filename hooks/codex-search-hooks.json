@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash|PowerShell|shell|exec_command|apply_patch",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "sle_search_hint",
+            "tool": "after_command",
+            "input": {
+              "hook_event_name": "${hook_event_name}",
+              "session_id": "${session_id}",
+              "transcript_path": "${transcript_path}",
+              "cwd": "${cwd}",
+              "tool_name": "${tool_name}",
+              "tool_input": "${tool_input}"
+            },
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

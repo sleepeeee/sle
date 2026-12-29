@@ -2260,7 +2260,7 @@ CHECK_INPUTS: dict[str, tuple[str, ...] | None] = {
     "scripts/gen_codex_agents.py": ("scripts/*", "agents/*"),
     "scripts/kb_index.py": ("scripts/*",),
     "hooks/test_pre_tool_use_notes_guard.py": ("hooks/*", "scripts/*"),
-    "hooks/test_kb_hooks.py": ("hooks/*", "scripts/kb_index.py"),
+    "hooks/test_kb_hooks.py": ("hooks/*", "scripts/*", ".claude-plugin/*", ".codex-plugin/*", ".mcp.json"),
     "companions/tests/check-goal-format.py": ("companions/*", "skills/research-goal/*"),
     "companions/tests/check-build.py": None,
     "scripts/seats.py": None,

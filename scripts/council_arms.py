@@ -783,7 +783,8 @@ class _ClaudeProcessLease:
 
     Windows uses a Job Object with KILL_ON_JOB_CLOSE; POSIX uses a fresh
     process group.  The lease is deliberately Claude-only so existing Codex
-    ownership rules remain unchanged.
+    ownership rules remain unchanged.  hooks/codex_search_service.py also uses it
+    for the single lookup it runs in the background.
     """
 
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -795,7 +796,7 @@ class _ClaudeProcessLease:
         self.job_handle = job_handle
 
     @classmethod
-    def start(cls, argv: list[str], cwd: Path, env: dict[str, str]) -> "_ClaudeProcessLease":
+    def start(cls, argv: list[str], cwd: Path, env: dict[str, str], flags: int = 0) -> "_ClaudeProcessLease":
         kwargs: dict[str, object] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
@@ -807,7 +808,7 @@ class _ClaudeProcessLease:
             "cwd": str(cwd),
         }
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | flags
         else:
             kwargs["start_new_session"] = True
 

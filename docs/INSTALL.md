@@ -24,7 +24,7 @@ python scripts/sle_doctor.py
 ## 3. 安裝 SLE 外掛
 
 - Claude Code：`/plugin marketplace add sleepeeee/sle` 然後 `/plugin install sle@sle`
-- Codex：`codex plugin marketplace add sleepeeee/sle` 然後 `codex plugin add sle@sle`
+- Codex：`codex plugin marketplace add sleepeeee/sle` 然後 `codex plugin add sle@sle`。裝好和每次更新後，請使用者先完全關掉再重開 Codex，自己到「設定 → Hooks」（終端機版輸入 `/hooks`）信任 SLE 的檢查，沒按就不會跑
 - AGY：在 clone 的目錄跑 `python scripts/stage_gemini_extension.py <你的使用者目錄>/.gemini/config/plugins/sle`（目的地必須不存在；舊版先移到 `plugins/` 以外再裝）。細節與邊界見 [hooks/README.md](../hooks/README.md)。
 
 裝完重啟宿主，確認技能清單看得到 `sle:*`。
@@ -91,7 +91,7 @@ python scripts/seats.py quota
 
 **一般使用者更新**（從 GitHub 安裝的）：
 - Claude Code：`claude plugin marketplace update sle`，再 `claude plugin update sle@sle`，重啟宿主。
-- Codex：`codex plugin marketplace upgrade sle`，再 `codex plugin add sle@sle`。
+- Codex：`codex plugin marketplace upgrade sle`，再 `codex plugin add sle@sle`，然後照第 3 步請使用者重新信任檢查。
 - AGY：重新 clone 或 pull 後，照第 3 步的 staging 指令（目的地先移走）。
 
 [RELEASE.md](../RELEASE.md) 是**維護者**的發布與部署流程，一般使用者不必看。

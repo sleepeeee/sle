@@ -33,6 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+from release_verify import host_roots  # noqa: E402
 from seats import _alive, _group_kw, _kill_tree  # noqa: E402
 
 HOME = Path.home()
@@ -46,6 +47,7 @@ TARGETS = ("claude", "codex", "agy", *SITE)
 # 帳號那份只帶這些。整包送時 claude.ai 說沒有外掛（2026-12-26），根目錄的 plugin.json 等是給別的宿主的
 CLAUDE_PARTS = (".claude-plugin/plugin.json", "LICENSE", "THIRD_PARTY.md", "agents", "companions", "docs", "hooks", "prompts", "scripts", "skills", "templates")
 GENERATED = ".codex-plugin/plugin.json"  # ChatGPT 每次自己重寫這個檔
+TRUST = "請使用者先完全關掉再重開 Codex（開著的會記住舊的外掛），再到「設定 → Hooks」（終端機版輸入 /hooks）重新信任 SLE 的每一條檢查，沒按之前都不會跑"
 RESEND = 600  # 秒。送出後讀不到新版，這段時間內再跑也只讀回，不送第二次
 Files = dict[str, bytes]
 
@@ -415,10 +417,32 @@ def recycle(p: Path) -> None:
             raise Stop(f"舊資料夾沒進回收筒：{p}")
 
 
+def codex_git(version: str) -> Path:
+    """Codex 每跑一次外掛的檢查，都先把整個外掛資料夾讀一遍核對指紋，而它安裝時連 .git 也複製。
+
+    2026-12-30 照它的算法量：5353 檔裡有 5177 檔是 .git，讀一遍約 0.5 秒處理器時間，拿掉後 0.02 秒。"""
+    return host_roots(version, HOME, HOME)["codex"] / ".git"
+
+
+def drop_git(git: Path) -> None:
+    """只拿安裝處自己的 .git。安裝處要是連到別處的捷徑（例如連回來源庫），那是別人的版本紀錄，不能動。"""
+    if git.exists() and git.resolve() != HOME.resolve() / git.relative_to(HOME):
+        raise Stop(f"Codex 的安裝處連到別的地方，不動那裡的 .git：{git} 其實在 {git.resolve()}")
+    recycle(git)
+
+
 def local(host: str, check: bool, version: str) -> str:
     bad = verify(host)
+    git = codex_git(version) if host == "codex" else None
+    if git and git.exists() and not bad:
+        if check:
+            raise Stop(f"Codex 那份還帶著 .git，每次檢查都要多讀一遍：{git}")
+        drop_git(git)
+        if bad := verify(host):
+            raise Stop(f"拿掉 .git 之後核對沒過：{bad}")
+        return f"已經是 {version}，拿掉了 .git。{TRUST}"
     if not bad:
-        return f"已經是 {version}"
+        return f"已經是 {version}" + (f"。更新後還沒按過信任的話，{TRUST}" if git else "")  # 上次可能停在提醒之前
     if check:
         raise Stop(bad)
     if host == "claude":
@@ -426,12 +450,13 @@ def local(host: str, check: bool, version: str) -> str:
         run("claude", "plugin", "update", "sle@sle")
     elif host == "codex":
         run("codex", "plugin", "add", "sle@sle")
+        drop_git(git)
     else:
         swap_agy(version)  # 裡面已經核對過
         return f"更新到 {version}"
     if bad := verify(host):
         raise Stop(f"裝完核對沒過：{bad}")
-    return f"更新到 {version}"
+    return f"更新到 {version}" + (f"。{TRUST}" if git else "")
 
 
 def swap_agy(version: str, gemini: Path | None = None, check=verify) -> None:
@@ -830,6 +855,52 @@ for line in sys.stdin:
     t("副本沒過：新對話照試，只算一處", code == 1 and did[-1] == f"{sle} try_out" and last.startswith("1 處沒過，還沒看"))
     code, did, last = flow("--only", sle, broken="deploy")
     t("線上沒更新成：後面不做", code == 1 and did == [f"{sle} deploy"])
+
+    # Codex 那份不留 .git：裝好就拿掉，之後又出現也抓得到，不必重裝
+    with tempfile.TemporaryDirectory() as tmp:
+        g, was = globals(), (HOME, run, verify)
+        copy, ran = Path(tmp) / ".codex/plugins/cache/sle/sle/1.0.1", []
+
+        def fake(*cmd: str) -> str:
+            ran.append(cmd[0])
+            if cmd[0] == "codex":
+                (copy / ".git").mkdir(parents=True)
+            else:
+                Path(cmd[1]).rename(Path(tmp) / f"bin{len(ran)}")
+            return ""
+
+        def look(check: bool) -> str:
+            try:
+                return local("codex", check, "1.0.1")
+            except Stop as e:
+                return f"停 {e}"
+        try:
+            g.update(HOME=Path(tmp), run=fake, verify=lambda host: "" if copy.exists() else "還沒裝")
+            t("Codex：只看不裝", look(True) == "停 還沒裝" and not ran)
+            said = look(False)
+            t("Codex：裝好就拿掉 .git，提醒重新信任", ran == ["codex", "trash"] and copy.exists() and not (copy / ".git").exists() and TRUST in said)
+            t("Codex：已經是這一版就不動，照樣提醒（上次可能停在提醒之前）", TRUST in look(False) and len(ran) == 2)
+            (copy / ".git").mkdir()
+            t("Codex：又帶著 .git 時只看會說", "還帶著 .git" in look(True) and len(ran) == 2)
+            t("Codex：又帶著 .git 時只拿掉，不重裝", TRUST in look(False) and ran[2:] == ["trash"] and copy.exists() and not (copy / ".git").exists())
+            (copy / ".git").mkdir()
+            g["verify"] = lambda host: "" if (copy / ".git").exists() else "少了檔"
+            t("Codex：拿掉 .git 後核對沒過就停", look(False) == "停 拿掉 .git 之後核對沒過：少了檔")
+            source = Path(tmp) / "source"
+            (source / ".git").mkdir(parents=True)
+            copy.rename(Path(tmp) / "old")
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(source), str(copy))
+            else:
+                copy.symlink_to(source)
+            done = len(ran)
+            for name, first in (("已經是這一版", ""), ("剛裝好", "還沒裝")):
+                g["verify"] = lambda host: first
+                g["run"] = lambda *cmd: ran.append(cmd[0]) if cmd[0] != "codex" else ""
+                t(f"Codex：安裝處連回來源庫，{name}也不動來源庫的 .git", "連到別的地方" in look(False) and (source / ".git").exists() and len(ran) == done)
+        finally:
+            g.update(zip(("HOME", "run", "verify"), was))
 
     # 新對話試用：假的問網頁程式照真的收法，每次照 plan 的下一行回答
     with tempfile.TemporaryDirectory() as tmp:

@@ -32,15 +32,14 @@ HOOK_EVENTS = {"PreToolUse", "PostToolUse", "SessionStart", "Stop", "UserPromptS
 _W = ("Write", "Edit", "MultiEdit", "apply_patch")
 _AW = ("write_file", "write_to_file", "replace_file_content", "multi_replace_file_content")
 # 每個鉤子腳本在各事件至少要涵蓋的工具（matcher 以 | 分隔；多了可以，少了就判紅）
+_SHARED = (("PreToolUse", "kb_hooks.py", ("AskUserQuestion", *_W)),
+           ("PreToolUse", "pre_tool_use_notes_guard.py", ("Read",)),
+           ("SessionStart", "kb_hooks.py", ("startup", "resume", "clear", "compact")))
 HOOK_MATCHERS = {
-    "claude": (("PostToolUse", "kb_hooks.py", ("Grep", "Bash", "shell", "exec_command", *_W, "AskUserQuestion", "ExitPlanMode")),
-               ("PreToolUse", "kb_hooks.py", ("AskUserQuestion", *_W)),
-               ("PreToolUse", "pre_tool_use_notes_guard.py", ("Read",)),
-               ("SessionStart", "kb_hooks.py", ("startup", "resume", "clear", "compact"))),
+    "claude": (("PostToolUse", "kb_hooks.py", ("Grep", "Bash", "PowerShell", *_W, "AskUserQuestion", "ExitPlanMode")), *_SHARED),
+    "codex": (("PostToolUse", "kb_hooks.py", _W), ("PostToolUse", "hooks/codex_search_service.py", ("Bash", "PowerShell", "shell", "exec_command", "apply_patch")), *_SHARED),
     "agy": (("PostToolUse", "kb_hooks.py", ("run_command", "grep_search", *_AW)),),
 }
-HOOK_FILE = {"claude": "hooks/claude-codex-hooks.json", "codex": "hooks/claude-codex-hooks.json",
-             "agy": "hooks.json"}
 SRC_EXT = (".py", ".md", ".json", ".sh", ".ps1", ".bat", ".cmd", ".js", ".mjs", ".toml", ".yaml", ".yml")  # 比對時副檔名轉小寫
 SKIP_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache", "node_modules", ".git", ".sle")  # .sle＝宿主複製時帶進來的發布狀態檔，不是原始碼
 LIVE_SCOPES = ("council-route", "host-skill-load", "host-workflow")  # 實呼證據的範圍，status 逐宿主顯示；council-route 的證據來自 `python scripts/seats.py --live-arm --cwd C:/sle_speace`
@@ -197,6 +196,27 @@ def _script_refs(cmd: str) -> list[str]:
     return refs + re.findall(r"((?:hooks|scripts)/[\w.-]+\.py)", cmd)
 
 
+def hook_config(host: str, read) -> dict:
+    """把一個宿主的檢查設定併成一份。read(路徑) 回檔案文字。
+
+    服務型檢查（mcp_tool）沒有 command，補上那個服務的啟動指令，後面的核對就能一視同仁。"""
+    manifest = json.loads(read(f".{host}-plugin/plugin.json")) if host != "agy" else {"hooks": "hooks.json"}
+    listed = [manifest["hooks"]] if isinstance(manifest["hooks"], str) else manifest["hooks"]  # 少列一份，該有的 matcher 就會缺
+    cfgs = [json.loads(read(f.removeprefix("./"))) for f in listed]
+    if not all(isinstance(c, dict) for c in cfgs):
+        raise ValueError("hook 設定必須是物件")
+    if host == "agy":
+        return cfgs[0]
+    out: dict = {"hooks": {}}
+    servers = manifest.get("mcpServers", {})
+    for ev, groups in (x for c in cfgs for x in c["hooks"].items()):
+        for h in (h for g in groups for h in g["hooks"]):
+            run = servers.get(h.get("server"), {}) if h.get("type") == "mcp_tool" else h
+            h["command"] = " ".join([run.get("command", ""), *run.get("args", [])]).strip()
+        out["hooks"].setdefault(ev, []).extend(groups)
+    return out
+
+
 def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
     """逐事件節點核對鉤子註冊：知識鉤子掛對事件、守門鉤子掛對 matcher、向量索引鉤子不得預設註冊。"""
     nodes: list[tuple[str, str, list[str]]] = []  # (事件, matcher, 該節點的 command 們)
@@ -212,7 +232,7 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
                 else:
                     walk(v, key)
     walk(cfg)
-    f, probs = HOOK_FILE[host], []
+    f, probs = "hook 設定", []
     def has(ev: str, script: str) -> list[str] | None:
         return [m for e, m, cs in nodes if e == ev and any(script in c for c in cs)] or None
     if any("post_tool_use_index.py" in c for _, _, cs in nodes for c in cs):
@@ -227,10 +247,10 @@ def hook_registration_problems(host: str, cfg, has_kb: bool) -> list[str]:
     for ev in kb_events:
         if not has(ev, "kb_hooks.py"):
             probs.append(f"{host}：{f} 的 {ev} 缺 kb_hooks.py 節點（知識鉤子會靜默失效）")
-    for ev, script, need in HOOK_MATCHERS["agy" if host == "agy" else "claude"]:
-        ms = has(ev, script)
-        got = {t for m in (ms or []) for t in m.split("|")}
-        if ms and not {"", "*", ".*"} & set(ms) and not set(need) <= got:  # 空、*、.* 都＝全部工具
+    for ev, script, need in HOOK_MATCHERS[host]:
+        ms = has(ev, script) or []  # 整條被刪掉也算缺
+        got = {t for m in ms for t in m.split("|")}
+        if not {"", "*", ".*"} & set(ms) and not set(need) <= got:  # 空、*、.* 都＝全部工具
             probs.append(f"{host}：{f} 的 {ev} {script} matcher 缺 {sorted(set(need) - got)}")
     return probs
 
@@ -280,11 +300,9 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
     if found - want:
         probs.append(f"安裝副本有來源已沒有的舊技能：{sorted(found - want)}")
     try:
-        cfg = json.loads(installed_text(HOOK_FILE[host]))
-        if not isinstance(cfg, dict):
-            raise ValueError("hook 設定必須是物件")
-    except (OSError, ValueError) as e:
-        probs.append(f"hook 設定 {HOOK_FILE[host]} 讀不到或不是 JSON：{e}")
+        cfg = hook_config(host, installed_text)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        probs.append(f"hook 設定讀不到或格式不對：{type(e).__name__}: {e}")
         cfg = None
     if cfg is not None:
         cmds: list[str] = []
@@ -312,9 +330,9 @@ def l2(host: str, root: Path, cwd: Path, rev: str = "HEAD") -> dict:
         walk(cfg)
         want_ev = {"PreInvocation", "SessionStart", "PostToolUse"} if host == "agy" else {"PreToolUse"}  # agy 無 PreToolUse 守門
         if cfg and not (ev & want_ev):
-            probs.append(f"{HOOK_FILE[host]} 沒有在 {sorted(want_ev)} 事件下註冊 command（找到事件：{sorted(ev)}）")
+            probs.append(f"hook 設定 沒有在 {sorted(want_ev)} 事件下註冊 command（找到事件：{sorted(ev)}）")
         if not cmds:
-            probs.append(f"{HOOK_FILE[host]} 沒有任何 command：hook 沒有註冊")
+            probs.append(f"hook 設定 沒有任何 command：hook 沒有註冊")
         # 安裝副本帶了知識鉤子，就必須逐事件真的註冊（否則整組知識提示靜默失效，L2 也不會紅）
         kb, _, reason = R.read_install_file(root, "hooks/kb_hooks.py")
         if kb not in ("missing", "ok"):
@@ -1075,9 +1093,9 @@ def self_check() -> None:
             (roots2["codex"] / MCP_FILE).unlink()
         finally:
             R.ROOT = keep
-    # V15 L2 鉤子註冊逐事件核對：真實設定原版綠，五種突變各自紅（只在記憶體突變，不寫檔）
+    # V15 L2 鉤子註冊逐事件核對：真實設定原版綠，每種突變各自紅（只在記憶體突變，不寫檔）
     import copy
-    hs = {h: json.loads((R.ROOT / HOOK_FILE[h]).read_text(encoding="utf-8")) for h in ("claude", "agy")}
+    hs = {h: hook_config(h, lambda f: (R.ROOT / f).read_text(encoding="utf-8")) for h in HOSTS}
     for h in hs:
         assert not hook_registration_problems(h, hs[h], True), f"V15 原版 {h} 必須綠：{hook_registration_problems(h, hs[h], True)}"
     def mut(h, fn):
@@ -1099,6 +1117,10 @@ def self_check() -> None:
     for name, h, fn in (("刪 claude PostToolUse kb", "claude", lambda c: drop(c, "PostToolUse", "kb_hooks.py")),
                         ("kb 移離 UserPromptSubmit", "claude", move_kb),
                         ("PostToolUse 加回 post_tool_use_index", "claude", add_idx),
+                        ("刪 codex 搜尋服務", "codex", lambda c: drop(c, "PostToolUse", "codex_search_service.py")),
+                        ("codex 搜尋服務 matcher 少 Bash", "codex", lambda c: set_m(c, "PostToolUse", "codex_search_service.py", "shell|exec_command|apply_patch")),
+                        ("codex 搜尋服務 matcher 少 PowerShell", "codex", lambda c: set_m(c, "PostToolUse", "codex_search_service.py", "Bash|shell|exec_command|apply_patch")),
+                        ("claude 搜尋提示 matcher 少 PowerShell", "claude", lambda c: set_m(c, "PostToolUse", "kb_hooks.py", "Grep|Bash|Write|Edit|MultiEdit|apply_patch|AskUserQuestion|ExitPlanMode")),
                         ("agy PostToolUse 拿掉 write_file", "agy", strip_wf),
                         ("agy 刪 PreInvocation", "agy", lambda c: drop(c, "PreInvocation", "kb_hooks.py")),
                         ("kb PostToolUse matcher 改 NeverMatch", "claude", lambda c: set_m(c, "PostToolUse", "kb_hooks.py", "NeverMatch")),
@@ -1127,9 +1149,23 @@ def self_check() -> None:
         verified = l1("agy", clean, sample, "0.0.1")
         assert verified["status"] == "ok", verified
         assert l2("claude", inst, R.ROOT)["status"] == "ok", f"V15 l2 原版副本應 ok：{l2('claude', inst, R.ROOT)}"
-        c = copy.deepcopy(hs["claude"]); set_m(c, "PostToolUse", "kb_hooks.py", "NeverMatch")
-        (inst / HOOK_FILE["claude"]).write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
-        assert l2("claude", inst, R.ROOT)["status"] != "ok", "V15 l2 入口：matcher 改壞仍判 ok"
+        assert l2("codex", inst, R.ROOT)["status"] == "ok", f"V15 l2 原版副本應 ok：{l2('codex', inst, R.ROOT)}"
+        for h, f in (("claude", "hooks/claude-search-hooks.json"), ("codex", "hooks/codex-search-hooks.json"), ("claude", "hooks/claude-codex-hooks.json")):
+            whole = (inst / f).read_text(encoding="utf-8")
+            c = json.loads(whole); c["hooks"]["PostToolUse"][0]["matcher"] = "NeverMatch"
+            (inst / f).write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+            assert l2(h, inst, R.ROOT)["status"] != "ok", f"V15 l2 入口：{f} 的 matcher 改壞仍判 ok"
+            (inst / f).write_text(whole, encoding="utf-8")
+        for h, name, fn in (("codex", "檢查叫的服務不存在", lambda m: m.update(mcpServers={"renamed": m["mcpServers"]["sle_search_hint"]})),
+                            ("codex", "設定檔只剩共用那份", lambda m: m.update(hooks=m["hooks"][:1])),
+                            ("claude", "設定檔寫回舊的單一檔名", lambda m: m.update(hooks=m["hooks"][0]))):
+            manifest = inst / f".{h}-plugin/plugin.json"
+            whole = manifest.read_text(encoding="utf-8")
+            m = json.loads(whole); fn(m)
+            manifest.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+            assert l2(h, inst, R.ROOT)["status"] != "ok", f"V15 l2 入口：{h} {name}仍判 ok"
+            manifest.write_text(whole, encoding="utf-8")
+        assert l2("codex", inst, R.ROOT)["status"] == "ok", "V15 l2 入口：改回來要恢復 ok，否則上面的紅是別的原因"
     print("[release_verify] self-check OK（V1–V15）")
 
 

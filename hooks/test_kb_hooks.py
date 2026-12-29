@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import codex_search_service as S  # noqa: E402
 import kb_hooks as H  # noqa: E402
 
 DEFAULT_LOCK_WAIT = H.LOCK_WAIT_S
@@ -315,13 +320,167 @@ with tempfile.TemporaryDirectory() as td:
         t("有搜尋才檢查一次目錄", asked == [1])
     finally:
         H.K.ensure = real_ensure
-    # 註冊：搜尋後的提示在背景跑，不擋指令；要趕在寫檔、提問當下的不能進背景
-    reg = json.loads((Path(__file__).parent / "claude-codex-hooks.json").read_text(encoding="utf-8"))["hooks"]
-    nodes = [(ev, set(n.get("matcher", "").split("|")), h.get("async") is True) for ev, ns in reg.items() for n in ns for h in n["hooks"]]
-    search = {"Bash", "Grep", "PowerShell", "shell", "exec_command"}
-    found = [(m, bg) for ev, m, bg in nodes if ev == "PostToolUse" and m & search]
-    t("搜尋工具後的掛勾有註冊、一律在背景", found and set().union(*(m for m, _ in found)) >= search and all(bg for _, bg in found))
-    t("其餘掛勾都不在背景", not any(bg for ev, m, bg in nodes if ev != "PostToolUse" or m & {"Write", "Edit", "apply_patch", "AskUserQuestion"}))
+    # 註冊：搜尋後的提示不擋指令。Claude 在背景跑，Codex 只問常駐服務、不開程式。要趕在寫檔、提問當下的不能進背景
+    after_search = {}
+    for host, search in (("claude", {"Bash", "Grep", "PowerShell"}), ("codex", {"Bash", "PowerShell", "shell", "exec_command"})):
+        manifest = json.loads((HERE.parent / f".{host}-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        nodes = [(ev, set(n.get("matcher", "").split("|")), h) for f in manifest["hooks"]
+                 for ev, ns in json.loads((HERE.parent / f).read_text(encoding="utf-8"))["hooks"].items() for n in ns for h in n["hooks"]]
+        found = [(m, h) for ev, m, h in nodes if ev == "PostToolUse" and m & search]
+        t(f"{host}：搜尋工具後的掛勾剛好一條", len(found) == 1 and found[0][0] >= search)
+        after_search[host] = (*found[0], manifest)
+        t(f"{host}：其餘掛勾都不在背景", not any(h.get("async") or h["type"] != "command" for _ev, _m, h in nodes if h is not found[0][1]))
+    _, claude_hook, _ = after_search["claude"]
+    t("claude：指令不等它，最久 30 秒", claude_hook["async"] is True and claude_hook["timeout"] == S.LIMIT == 30)
+    matcher, hook, manifest = after_search["codex"]
+    ask_for = ("hook_event_name", "session_id", "transcript_path", "cwd", "tool_name", "tool_input")
+    t("codex：叫的是這支服務的這個工具，服務壞了最多等 3 秒，改檔後也叫一次",
+      (hook["type"], hook["server"], hook["tool"], hook["timeout"]) == ("mcp_tool", S.NAME, S.TOOL["name"], 3) and "apply_patch" in matcher)
+    t("codex：欄位剛好這六個（少了服務會壞，多要 agent_type 主對話會失敗）", hook["input"] == {k: "${%s}" % k for k in ask_for})
+    spec = manifest["mcpServers"][hook["server"]]
+    switches = {x for f in (S.__file__, H.__file__, H.K.__file__)
+                for x in re.findall(r"""(?:environ(?:\.get\(|\[)|getenv\()["'](SLE_\w+)""", Path(f).read_text(encoding="utf-8"))}
+    t("codex：三支程式會看的開關都有傳給服務", "SLE_COUNCIL_NESTED" in switches and set(spec["env_vars"]) == switches)
+    t("根目錄沒有 .mcp.json（Claude 會自動載入它）", not (HERE.parent / ".mcp.json").exists())
+    # Codex 的常駐服務：該不該提示、提示什麼都和直接跑 kb_hooks.py 一樣，差別只在晚一次呼叫交回
+    def record(name: str, source, kind: str = "session_meta") -> str:
+        f = td / f"{name}.jsonl"
+        f.write_text(json.dumps({"type": kind, "payload": {"source": source}}) + "\n{}\n", encoding="utf-8")
+        return str(f)
+    logs = {k: record(str(k), {"subagent": {"thread_spawn": {"agent_role": k}}} if k else "cli") for k in ("executor", "verifier", None)}
+    call = lambda cmd, kind="executor", tool="Bash", **k: {"hook_event_name": "PostToolUse", "session_id": "main", "cwd": str(r), "transcript_path": logs[kind],
+                                                           "tool_name": tool, "tool_input": {"command": cmd}, **k}
+    find = "grep -rn 蝕刻坑壁角定義 ."
+
+    def says(args: dict, thread: str = "sub") -> tuple[str, bool]:
+        got = S.answer("tools/call", {"arguments": args, "_meta": {"threadId": thread}})
+        return got["content"][0]["text"], got["isError"]
+
+    def later(args: dict, thread: str = "sub") -> tuple[str, bool]:
+        """搜尋當下一定馬上回空白，等背景那支處理完，回下一次呼叫拿到的。"""
+        first = says(args, thread)
+        S.jobs.join()
+        return says(call("git status"), thread) if first == ("", False) else first
+    limit = S.jobs.maxsize
+    with mock.object(S, "jobs", queue.Queue(1)):
+        t("常駐服務：排隊滿了就說沒查，不無限堆積", limit == 8 and says(call(find)) == ("", False) and "在排隊" in says(call(find))[0])
+    asked = []
+    with mock.object(S, "look_up", side_effect=lambda event: asked.append(event) or ""):
+        threading.Thread(target=S.work, daemon=True).start()
+        for name, args, thread in (("普通指令", call("git status --short"), "sub"), ("改檔", call("*** Begin Patch", tool="apply_patch"), "sub"),
+                                   ("主對話搜尋", call(find, None), "main"), ("不留紀錄的主對話搜尋", call(find, transcript_path=None), "main"),
+                                   ("主對話開的另一個對話搜尋", call(find, None), "sub"), ("審查代理搜尋", call(find, "verifier"), "sub"),
+                                   ("Codex 內建審查搜尋", call(find, transcript_path=record("review", {"subagent": "review"})), "sub"),
+                                   ("別的程式開的對話搜尋", call(find, transcript_path=record("custom", {"custom": "x"})), "sub"),
+                                   ("不是 SLE 專案", call(find, cwd=str(td)), "sub")):
+            t(f"常駐服務：{name}不查、不提示", later(args, thread) == ("", False) and not asked)
+        with mock.dict(os.environ, {"SLE_COUNCIL_NESTED": "1"}):
+            t("常駐服務：巢狀審查不查", later(call(find)) == ("", False) and not asked)
+        later(call(find))
+        t("常駐服務：工作代理搜尋才查，身分照樣帶到", [(e["agent_id"], e["agent_type"], e["session_id"]) for e in asked] == [("sub", "executor", "main")])
+        t("常駐服務：沒給對話編號就標成失敗", "對話編號" in says(call(find), "")[0])
+        t("常駐服務：子代理沒有對話紀錄檔就標成失敗", "對話紀錄檔" in later(call(find, transcript_path=None))[0])
+        for name, source, kind in (("種類不對", "cli", "other"), ("子代理少了型別那層", {"subagent": {}}, "session_meta"), ("沒看過的來源", {"new": {}}, "session_meta")):
+            odd = call(find, transcript_path=record("odd", source, kind))
+            asked.clear()
+            text, failed = later(odd)
+            record("odd", {"subagent": {"thread_spawn": {"agent_role": "executor"}}})
+            t(f"常駐服務：紀錄檔{name}就標成失敗，修好後認得回來", failed and "沒看過" in text and later(odd) == ("", False) and len(asked) == 1)
+            S.roles.clear()
+    S.ready["sub"], S.broken["sub"] = ["算好的"], ["第一次壞了", "第二次壞了"]
+    t("常駐服務：別的對話拿不到", says(call("git status"), "other") == ("", False))
+    text, failed = says(call("git status"))
+    t("常駐服務：沒查成的每一次都先說，算好的提示留到再下一次，各交一次",
+      failed and "第一次壞了" in text and "第二次壞了" in text and ctx(says(call("git status"))[0]) == "算好的" and says(call("git status")) == ("", False))
+    from seats import _alive
+
+    def gone(folder: Path) -> bool:
+        """假的查詢程式和它再開的那支都關了。關掉要一點時間，最多等 5 秒。"""
+        pids = [int(x) for x in (folder / "pids").read_text().split()]
+        for _ in range(100):
+            if not any(map(_alive, pids)):
+                return True
+            time.sleep(0.05)
+        return False
+    fake = {}
+    for name, body in (("程式出錯", "sys.exit('程式自己壞了' if '--strict' in sys.argv else 0)"),
+                       ("查太久", "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=-3, stdout=-3, stderr=-3)\n"
+                                  "pathlib.Path(__file__).with_name('pids').write_text(f'{os.getpid()} {kid.pid}')\ntime.sleep(60)")):
+        fake[name] = td / name
+        fake[name].mkdir()
+        (fake[name] / "kb_hooks.py").write_text("import os, pathlib, subprocess, sys, time\n" + body + "\n", encoding="utf-8")
+    with mock.object(S, "HERE", str(fake["程式出錯"])):
+        for _ in range(2):
+            S.jobs.put((call(find), logs["executor"], "sub"))
+        S.jobs.join()
+        text, failed = says(call("git status"))
+        t("常駐服務：查詢程式連錯兩次，下一次呼叫標成失敗，兩次都說", failed and text.count("程式自己壞了") == 2)
+    with mock.multiple(S, HERE=str(fake["查太久"]), LIMIT=3):
+        t("常駐服務：查太久就連它開的程式一起關掉，下一次呼叫標成失敗", "TimeoutExpired" in later(call(find))[0] and gone(fake["查太久"]))
+    # kb_hooks 的 --strict：沒查成要拋錯。平常照舊靜默
+    work = {**call(find), "agent_id": "strict", "agent_type": "executor"}
+    states = []
+    with mock.object(H.K, "ensure", side_effect=lambda root, force=False: states.pop(0)), mock.object(H.time, "sleep"):
+        def handled(strict: bool, *order: str) -> str:
+            states[:] = order
+            with mock.object(H, "STRICT", strict):
+                try:
+                    return H.handle(work)
+                except Exception as e:  # noqa: BLE001
+                    return f"拋錯 {e}"
+        t("kb_hooks：別人正在建目錄時，平常靜默，--strict 等它建好再查", handled(False, "busy") == "" and "F-001" in handled(True, "busy", "busy", "fresh"))
+        t("kb_hooks：gitignore 無法核實時，平常靜默，--strict 拋錯", handled(False, "unverified") == "" and handled(True, "unverified").startswith("拋錯"))
+        with mock.object(H, "_pick", side_effect=H.K.IgnoreUnverified("x")):
+            t("kb_hooks：查到一半無法核實時，平常靜默，--strict 拋錯", handled(False, "fresh") == "" and handled(True, "fresh").startswith("拋錯"))
+    broke = [subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(HERE)!r}); import kb_hooks as H; H.handle = lambda p: 1 / 0; sys.exit(H.main())", *flag],
+                            input=b"{}", capture_output=True) for flag in ([], ["--strict"])]
+    t("kb_hooks 自己壞掉：平常靜默，--strict 拋錯",
+      broke[0].returncode == 0 and not broke[0].stderr and broke[1].returncode != 0 and b"ZeroDivisionError" in broke[1].stderr)
+    # 照設定檔寫的啟動方式真的跑：Claude 那條的輸出就是標準答案，Codex 的服務要一樣
+    direct = subprocess.run([shutil.which(claude_hook["command"]), *(a.replace("${CLAUDE_PLUGIN_ROOT}", str(HERE.parent)) for a in claude_hook["args"])],
+                            input=json.dumps({**call(find), "agent_id": "direct", "agent_type": "executor"}).encode(), capture_output=True).stdout
+    server = subprocess.Popen([shutil.which(spec["command"]), *spec["args"]], cwd=HERE.parent / spec["cwd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def ask(method: str, thread: str = "", **params) -> dict:
+        server.stdin.write(json.dumps({"id": 1, "method": method, "params": {**params, "_meta": {"threadId": thread}}}).encode() + b"\n")
+        server.stdin.flush()
+        return json.loads(server.stdout.readline())
+
+    def after(args: dict, thread: str) -> tuple[str, bool]:
+        got = ask("tools/call", thread, name=S.TOOL["name"], arguments=args)["result"]
+        return got["content"][0]["text"], got["isError"]
+    try:
+        server.stdin.write("壞資料\n[]\n".encode())
+        t("常駐服務：壞資料不會弄死它，工具不給 AI 看", ask("tools/list")["result"]["tools"][0]["_meta"]["ui"]["visibility"] == ["app"])
+        t("常駐服務：不認得的方法回錯誤", ask("resources/list").get("error", {}).get("code") == -32601)
+        server.stdin.write(b'{"id": 1, "method": "initialize", "params": [1]}\n')
+        server.stdin.flush()
+        t("常駐服務：參數不對只回錯誤，不會死", json.loads(server.stdout.readline())["error"]["code"] == -32603 and "result" in ask("ping"))
+        first, got = after(call(find), "sub"), ("", False)
+        for _ in range(100):  # 算好之前每次都要馬上回空白
+            got = after(call("git status"), "sub")
+            if got[0]:
+                break
+            time.sleep(0.1)
+        t("常駐服務：算完在下一次呼叫交回，內容和 Claude 那條相同", first == ("", False) and "F-001" in ctx(got[0]) and json.loads(got[0]) == json.loads(direct))
+        t("常駐服務：只交一次", after(call("git status"), "sub") == ("", False))
+    finally:
+        server.stdin.close()
+        t("常駐服務：對話結束就關", server.wait(10) == 0)
+    (fake["查太久"] / "pids").unlink()
+    server = subprocess.Popen([sys.executable, "-S", "-c", f"import sys; sys.path.insert(0, {str(HERE)!r}); import codex_search_service as S; S.HERE = {str(fake['查太久'])!r}; S.main()"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        stuck = [after(call(find), "sub")]
+        for _ in range(200):
+            if (fake["查太久"] / "pids").exists():
+                break
+            time.sleep(0.05)
+        stuck.append(after(call("git status"), "sub"))
+        t("常駐服務：查詢卡住時，搜尋和普通指令照樣馬上回", stuck == [("", False)] * 2)
+    finally:
+        server.stdin.close()
+        t("常駐服務：查到一半對話結束，查詢和它開的程式都關掉", server.wait(10) == 0 and gone(fake["查太久"]))
     # gitignore 無法核實：ensure 回 unverified 當 busy 靜默；檢索途中拋 IgnoreUnverified 也整次不輸出
     H.K.ensure = lambda root, force=False: "unverified"
     t("unverified 時提問不輸出", H.handle({**claude_prompt, "session_id": "s37"}) == "")

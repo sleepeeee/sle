@@ -14,8 +14,8 @@ inspected; ``Write``/``Edit`` are never blocked here. Partial reads (offset/limi
 are the intended escape hatch, so they pass.
 
 Host coverage is honest: this guard is registered in ``claude-codex-hooks.json``.
-Claude Code loads that file, so it is the only host with a green test. Codex points
-its own manifest (``.codex-plugin/plugin.json`` → ``hooks``) at the *same* file, so
+Claude Code loads that file, so it is the only host with a green test. Codex lists
+the *same* file in its own manifest (``.codex-plugin/plugin.json`` → ``hooks``), so
 it is expected to load this guard too, but that has never been measured — do not
 claim Codex coverage until someone runs the check in hooks/README.md. AGY reads
 its own manifest (root ``hooks.json``), which deliberately does not list this guard.
