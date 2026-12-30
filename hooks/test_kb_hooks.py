@@ -169,6 +169,23 @@ with tempfile.TemporaryDirectory() as td:
     bash = {**base, "session_id": "s5", "hook_event_name": "PostToolUse", "tool_name": "Bash",
             "tool_input": {"command": "cd x && rg -n '蝕刻坑壁角定義' .rsx | head"}}
     t("shell rg 後附目錄", "F-001" in ctx(H.handle(bash)))
+    # 一次搜多個字：引號裡的 | ; && 是要找的內容，管線後面的指令不是
+    for name, tool, cmd, want in (
+            ("單引號", "Bash", "rg 'A|B|C' .", "A|B|C"), ("雙引號", "Bash", 'grep -E "A|B"', "A|B"), ("管線後面不算", "Bash", "rg A | head", "A"),
+            ("一行好幾段", "Bash", "cd x&&rg -n 'A;B && C' . 2>&1 | head -5; grep D y", "A;B && C D"),
+            ("Bash 的引號跳脫", "Bash", r'rg "a \"A|B\"" . | head', r'a \"A|B\"'),
+            ("PowerShell 的引號跳脫", "PowerShell", 'rg "a `"A|B`"" . | Select-Object -First 3', 'a `"A|B`"'),
+            ("PowerShell 路徑結尾的反斜線", "PowerShell", r'rg "A B|C" "C:\x\" | Select-String -Pattern "D|E"', "A B|C D|E"),
+            ("工具名看不出是 PowerShell", "shell", r'rg "A B|C" "C:\x\" | Select-Object -First 3', "A B|C"),
+            ("換行也是分段", "Bash", "cd C:\\x\\\nrg 'A B|C' .\nls", "A B|C"),
+            ("前後註解各有一個撇號", "Bash", "# don't\nrg 'A B|C' . # it's\n# won't", "A B|C"),
+            ("內嵌文字有落單的引號", "Bash", "cat > a <<E\ndon't\nE\nrg 'A B|C' . | head", "A B|C"),
+            ("同一行有落單的引號", "Bash", "rg 'A B|C' . | head; echo \"x", "A B|C")):
+        got = H.search_text(tool, {"command": cmd})
+        t(f"抽搜尋的字：{name}", got == want or print(f"  要 {want!r}，抽到 {got!r}"))
+    for tool, cmd in (("Bash", "git status --short | head"), ("Bash", "git commit -m \"修 rg 'A|B'; grep C\""), ("Bash", "ssh host 'cd x && grep A y | head'"),
+                      ("Bash", "python -c \"print('a|grep b'); x = 1\" && ls"), ("PowerShell", r'Get-ChildItem "C:\x\" | Select-Object Name')):
+        t(f"不是搜尋就抽不到字：{cmd}", H.search_text(tool, {"command": cmd}) == "")
     t("同一提問內同一搜尋不重推", H.handle(grep) == "")
     asked, real_q = [], H.K.query
     H.K.query = lambda root, text, cat="index", k=5, exclude=None: asked.append(k) or real_q(root, text, cat, k)
