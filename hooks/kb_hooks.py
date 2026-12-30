@@ -244,8 +244,8 @@ def _h(root: Path, row: str) -> str:
 def _shell(esc: str) -> tuple[re.Pattern, re.Pattern]:
     """一種殼的拆字規則。esc 是讓引號不算數的符號：Bash 用反斜線，PowerShell 用反引號，它的反斜線只是路徑。"""
     quoted = rf"""'([^']*)'|"((?:{esc}.|[^"{esc}])*)"|{esc}([^\n])"""
-    # 依序是：註解、隔開前後兩段的符號、一個字、落單的引號
-    return re.compile(rf"""(?<![^\s|;&])#[^\n]*|[|;&\n]+|(?:{quoted}|[^\s|;&'"])+|['"]""", re.S), re.compile(quoted, re.S)
+    # 依序是：註解、隔開前後兩段的符號、一個字、落單的引號。re.A：全形空格不算空白，Bash 也不拿它斷字
+    return re.compile(rf"""(?<![^\s|;&])#[^\n]*|[|;&\n]+|(?:{quoted}|[^\s|;&'"])+|['"]""", re.S | re.A), re.compile(quoted, re.S)
 
 
 _SHELLS = (_shell(r"\\"), _shell("`"))  # Bash、PowerShell
@@ -254,7 +254,7 @@ _SHELLS = (_shell(r"\\"), _shell("`"))  # Bash、PowerShell
 def _segments(cmd: str, shells: tuple) -> list[list[str]]:
     """把指令切成一段一段的字。引號裡的 | ; && 換行是內容，不切。
 
-    shell、run_command 這類工具名看不出是哪種殼，所以照順序試，引號都成對才算數。"""
+    工具名不一定看得出是哪種殼（例如 shell、run_command），所以照順序試，引號都成對才算數。"""
     tries = []
     for token, quoted in shells:
         segs, paired = [[]], True

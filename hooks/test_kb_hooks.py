@@ -173,12 +173,15 @@ with tempfile.TemporaryDirectory() as td:
     for name, tool, cmd, want in (
             ("單引號", "Bash", "rg 'A|B|C' .", "A|B|C"), ("雙引號", "Bash", 'grep -E "A|B"', "A|B"), ("管線後面不算", "Bash", "rg A | head", "A"),
             ("一行好幾段", "Bash", "cd x&&rg -n 'A;B && C' . 2>&1 | head -5; grep D y", "A;B && C D"),
+            ("別的指令和搜尋同一行", "Bash", "git status;rg 'A B|C' .", "A B|C"), ("前一個成功才搜尋", "Bash", "git status&&rg 'A B|C' .", "A B|C"),
+            ("沒加引號的全形空格", "Bash", "rg 蝕刻　坑 .", "蝕刻　坑"),
             ("Bash 的引號跳脫", "Bash", r'rg "a \"A|B\"" . | head', r'a \"A|B\"'),
             ("PowerShell 的引號跳脫", "PowerShell", 'rg "a `"A|B`"" . | Select-Object -First 3', 'a `"A|B`"'),
             ("PowerShell 路徑結尾的反斜線", "PowerShell", r'rg "A B|C" "C:\x\" | Select-String -Pattern "D|E"', "A B|C D|E"),
+            ("工具名看不出是 Bash", "shell", r'rg "a \"A|B\"" . | head', r'a \"A|B\"'),
             ("工具名看不出是 PowerShell", "shell", r'rg "A B|C" "C:\x\" | Select-Object -First 3', "A B|C"),
-            ("換行也是分段", "Bash", "cd C:\\x\\\nrg 'A B|C' .\nls", "A B|C"),
-            ("前後註解各有一個撇號", "Bash", "# don't\nrg 'A B|C' . # it's\n# won't", "A B|C"),
+            ("換行也是分段", "Bash", "git status\nrg 'A B|C' .\nls", "A B|C"), ("前一行用反斜線收尾", "Bash", "cd C:\\x\\\nrg 'A B|C' .", "A B|C"),
+            ("前後註解各有一個撇號", "Bash", "# don't\nrg 'A B|C' . # won't", "A B|C"),
             ("內嵌文字有落單的引號", "Bash", "cat > a <<E\ndon't\nE\nrg 'A B|C' . | head", "A B|C"),
             ("同一行有落單的引號", "Bash", "rg 'A B|C' . | head; echo \"x", "A B|C")):
         got = H.search_text(tool, {"command": cmd})
